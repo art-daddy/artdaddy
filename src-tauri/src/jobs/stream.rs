@@ -192,10 +192,11 @@ impl Tail {
   }
 }
 
-/// A line of ffmpeg's `-progress` report (`key=value`, no space), not something the worker said.
+/// A line of ffmpeg's `-progress` report (`key=value`: a one-word key, a value with no space but the padding ffmpeg puts
+/// before some numbers, as in `bitrate=  12.3kbits/s`), not something the worker said.
 fn is_progress(line: &str) -> bool {
   line.split_once('=').is_some_and(|(key, value)| !key.is_empty() &&
-    key.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') && !value.chars().any(char::is_whitespace))
+    key.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') && !value.trim().chars().any(char::is_whitespace))
 }
 
 /// The exit code the app ends a Windows worker with ("STOP"), so its end is told apart from the worker's own.
@@ -2012,6 +2013,178 @@ mod tests {
     assert_ne!(code, 0);
     assert!(errors.contains("nonexistent_stream_encoder"), "{errors}");
     assert!(errors.contains("native streaming render failed"), "{errors}");
+  }
+
+  // art-daddy/backlog#591: what an export reports is the failure that came first, never the first in the order the results
+  // happen to be read (the continuous audio before the producers, the producers before the final encoder). Read from the
+  // last line the render writes, the one the page reports: a worker's own words also reach the diagnostics before it.
+  fn reported(diagnostics: &str) -> &str {
+    diagnostics.lines().rev().find(|line| line.starts_with("native streaming render failed: ")).unwrap_or_default()
+  }
+
+  #[test]
+  #[ignore = "requires the real bundled ffmpeg"]
+  fn a_producer_that_fails_first_is_reported_rather_than_the_audio_its_stop_cut_short() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = continuous_spec(dir.path());
+    let input = spec.steps[0].iter().position(|arg| arg == "-i").unwrap();
+    spec.steps[0][input + 1] = "nonexistent_stream_source".into();
+    let (code, diagnostics) = run(&spec, Arc::new(|| Ok(())));
+    assert_ne!(code, 0);
+    let reported = reported(&diagnostics);
+    println!("reported: {reported}");
+    assert!(reported.contains("producer 2 failed"), "{diagnostics}");
+    assert!(reported.contains("nonexistent_stream_source"), "the producer's own words travel with its failure: {diagnostics}");
+  }
+
+  #[test]
+  #[ignore = "requires the real bundled ffmpeg"]
+  fn a_final_encoder_that_fails_first_is_reported_rather_than_the_producer_its_end_cut_short() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = spec(dir.path());
+    let final_args = spec.steps.last_mut().unwrap();
+    let encoder = final_args.iter().position(|arg| arg == "-c:v").unwrap();
+    final_args[encoder + 1] = "nonexistent_stream_encoder".into();
+    let (code, diagnostics) = run(&spec, Arc::new(|| Ok(())));
+    assert_ne!(code, 0);
+    let reported = reported(&diagnostics);
+    println!("reported: {reported}");
+    assert!(reported.contains("final encoder failed"), "{diagnostics}");
+    assert!(reported.contains("nonexistent_stream_encoder"), "the encoder's own words travel with its failure: {diagnostics}");
+    assert!(!reported.contains("producer 1 failed"), "{diagnostics}");
+  }
+
+  // Every order the results can be read in reports the same failure: a cause before a symptom before a knock-on whatever
+  // their times, and of two of a kind the earlier.
+  #[test]
+  fn the_failure_reported_does_not_depend_on_the_order_the_results_are_read_in() {
+    fn orders<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+      if items.len() <= 1 { return vec![items.to_vec()]; }
+      (0..items.len()).flat_map(|index| {
+        let mut rest = items.to_vec();
+        let first = rest.remove(index);
+        orders(&rest).into_iter().map(move |mut order| { order.insert(0, first.clone()); order })
+      }).collect()
+    }
+    let start = Instant::now();
+    let failure = |weight, after: u64, text: &str| Err(Failure { weight, at: start + Duration::from_millis(after), text: text.into() });
+    let cases: [(Vec<Result<(), Failure>>, Result<(), String>); 5] = [
+      (vec![failure(Weight::KnockOn, 0, "stopped by the app"), failure(Weight::Symptom, 1, "pipe closed"),
+        failure(Weight::Cause, 3, "later cause"), failure(Weight::Cause, 2, "first cause"), Ok(())], Err("first cause".into())),
+      (vec![failure(Weight::KnockOn, 0, "stopped by the app"), failure(Weight::Symptom, 5, "pipe closed"), Ok(())], Err("pipe closed".into())),
+      (vec![failure(Weight::KnockOn, 9, "later knock-on"), failure(Weight::KnockOn, 4, "first knock-on"), Ok(())], Err("first knock-on".into())),
+      (vec![Ok(()), Ok(()), Ok(())], Ok(())),
+      (vec![failure(Weight::Cause, 7, "the only cause"), Ok(())], Err("the only cause".into())),
+    ];
+    for (results, expected) in cases {
+      for order in orders(&results) { assert_eq!(first_cause(order), expected); }
+    }
+  }
+
+  #[test]
+  fn a_workers_last_words_are_kept_without_its_progress_report() {
+    let mut tail = Tail::default();
+    tail.push("frame=12\nfps=0.0\nbitrate=  12.3kbits/s\nspeed=   1x\nprogress=continue\n", false);
+    tail.push("[in#0 @ 0000021] Error opening input: No such file or direc", false);
+    tail.push("tory\r\nError opening input file nonexistent_stream_source.\n\n", false);
+    tail.push("Conversion failed!", true);
+    assert_eq!(tail.summary(), "[in#0 @ 0000021] Error opening input: No such file or directory | \
+      Error opening input file nonexistent_stream_source. | Conversion failed!");
+    for said in ["[h264_amf @ 000001] AMF failed: result=AMF_FAIL", "Unknown encoder 'nonexistent_stream_encoder'",
+      "Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height", "a = b", "=1"] {
+      assert!(!is_progress(said), "{said}");
+    }
+  }
+
+  #[test]
+  fn a_workers_last_words_stay_short_and_keep_their_end() {
+    let mut tail = Tail::default();
+    for line in 0..100 { tail.push(&format!("line {line} {}\n", "é".repeat(400)), false); }
+    // A line longer than the tail holds, cut inside a character.
+    tail.push(&format!("x{}", "é".repeat(600)), false);
+    tail.push("\nthe last words", true);
+    let summary = tail.summary();
+    assert!(summary.chars().count() <= TAIL_CHARS, "{} characters", summary.chars().count());
+    assert!(summary.ends_with("the last words"), "{summary}");
+    assert!(summary.contains("x\u{e9}") && summary.contains("..."), "{summary}");
+    assert!(!summary.contains("line 0 "), "{summary}");
+    let mut short = Tail::default();
+    short.push("", true);
+    assert_eq!(short.summary(), "");
+  }
+
+  #[test]
+  #[ignore = "controlled worker; invoked by its stop test"]
+  fn stop_marking_child() {
+    let root = std::env::current_dir().unwrap();
+    if !root.file_name().unwrap_or_default().to_string_lossy().starts_with("artdaddy-stop-qa-") { return; }
+    let mut told = [0u8; 1];
+    if std::io::stdin().read_exact(&mut told).is_ok() {
+      match told[0] {
+        b'x' => std::process::exit(3),
+        // An end that looks like the app's, from elsewhere: Windows' code the app ends a worker with, a SIGKILL on Unix (as the
+        // kernel's out-of-memory killer sends).
+        #[cfg(windows)]
+        b's' => std::process::exit(STOPPED_BY_APP as i32),
+        #[cfg(unix)]
+        b's' => unsafe { libc::kill(libc::getpid(), libc::SIGKILL); },
+        _ => {}
+      }
+    }
+    std::thread::sleep(Duration::from_secs(60));
+    std::process::exit(4);
+  }
+
+  // A worker the app ends while stopping the work is a knock-on of whatever stopped it; one that ended by itself keeps its
+  // own end, even when the stop came after it and its end looks like the app's.
+  #[test]
+  fn a_worker_the_app_ended_is_told_apart_from_one_that_ended_by_itself() {
+    use std::io::Write;
+    let dir = tempfile::Builder::new().prefix("artdaddy-stop-qa-").tempdir().unwrap();
+    let start = |control: &Arc<Control>| {
+      let args = strings(&["--exact", "jobs::stream::tests::stop_marking_child", "--ignored", "--nocapture"]);
+      let guard: StartGuard = Arc::new(|| Ok(()));
+      control.spawn(&std::env::current_exe().unwrap(), &args, dir.path().to_str(), true, WorkerRole::PartitionProducer, &guard).unwrap()
+    };
+    let control = || Arc::new(Control::new(Some(super::super::now_ms() + 60_000), None).unwrap());
+    let stopped = control();
+    let worker = start(&stopped);
+    let _input = worker.child().take_stdin().unwrap();
+    stopped.stop();
+    let ended = worker.wait().unwrap_err();
+    assert_eq!(ended.weight, Weight::KnockOn, "{}", ended.text);
+    for told in [b"x", b"s"] {
+      let control = control();
+      let worker = start(&control);
+      worker.child().take_stdin().unwrap().write_all(told).unwrap();
+      let until = Instant::now() + Duration::from_secs(30);
+      while matches!(worker.child().try_wait(), Ok(None)) && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
+      control.stop();
+      let ended = worker.wait().unwrap_err();
+      assert_eq!(ended.weight, Weight::Cause, "told {:?}: {}", told[0] as char, ended.text);
+      assert!(ended.text.contains("worker exited with"), "{}", ended.text);
+    }
+  }
+
+  // The person cancels, and the workers' memory still squeezes the PC a moment after: the report says cancelled.
+  #[test]
+  fn a_cancel_is_reported_rather_than_what_the_watch_saw_after_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let squeezed = Arc::new(AtomicBool::new(false));
+    let squeezing = squeezed.clone();
+    let control = Arc::new(Control::new(Some(super::super::now_ms() + 120_000), None).unwrap()
+      .with_floor_every(1024 * 1024 * 1024, Duration::from_millis(10),
+        move || Some(if squeezing.load(Ordering::SeqCst) { 100 * 1024 * 1024 } else { 8 * 1024 * 1024 * 1024 })));
+    let registry: Registry = Arc::default();
+    registry.lock().unwrap().insert(("cancelled".into(), 1), control.clone());
+    control.watch();
+    assert!(cancel(&registry, "cancelled", 1));
+    squeezed.store(true, Ordering::SeqCst);
+    let until = Instant::now() + Duration::from_secs(30);
+    while control.state.lock().unwrap().resource_failure.is_none() && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
+    assert!(control.state.lock().unwrap().resource_failure.is_some(), "the watch never saw the squeeze after the cancel");
+    let error = control.settle().unwrap_err();
+    assert!(error.contains("cancelled") && !error.contains("memory floor"), "{error}");
   }
 
   #[test]
