@@ -168,16 +168,16 @@ mod platform {
   use super::*;
   use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
   use std::os::windows::process::CommandExt;
-  use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+  use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE, STILL_ACTIVE};
   use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, THREADENTRY32, TH32CS_SNAPTHREAD};
   use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW,
     QueryInformationJobObject, SetInformationJobObject, JobObjectBasicAndIoAccountingInformation, JobObjectExtendedLimitInformation,
     JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
-  use windows_sys::Win32::System::Threading::{OpenProcess, OpenThread, ResumeThread, SetProcessInformation, CREATE_NO_WINDOW,
-    CREATE_SUSPENDED, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
-    PROCESS_POWER_THROTTLING_STATE, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, ProcessPowerThrottling,
-    THREAD_SUSPEND_RESUME};
+  use windows_sys::Win32::System::Threading::{GetExitCodeThread, GetProcessIdOfThread, OpenProcess, OpenThread, ResumeThread,
+    SetProcessInformation, SuspendThread, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+    PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
+    PROCESS_TERMINATE, ProcessPowerThrottling, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME};
 
   /// Asks Windows to run `process` at full speed whatever the app's window does (art-daddy/backlog#474; the owner, 9 Dec 2026:
   /// "Full speed always", on mains and on battery alike).
@@ -322,6 +322,90 @@ mod platform {
       Ok((ticks / 10_000, used.IoInfo.ReadTransferCount, u64::from(used.BasicInfo.TotalPageFaultCount)))
     }
   }
+
+  /// A render worker held still while the PC is short of memory (art-daddy/backlog#600): every thread of it suspended, its
+  /// memory, pipes and connections kept. Letting it go (dropping this) resumes each thread once, so the worker runs on from
+  /// where it stopped. A held worker is ended like any other: Windows ends a process whatever its threads are doing.
+  ///
+  /// Windows has no call that stops a whole process, so each thread is suspended on its own, and a thread the worker starts
+  /// while it is being held is missed by the look that came before it. So a hold looks again until a look finds no thread
+  /// it has not held, and the watch holds again on every look while the export waits (`again`). A suspend takes effect
+  /// when the thread next enters the kernel, a few instructions later at most.
+  pub struct Frozen { child: Arc<SharedChild>, threads: std::collections::HashMap<u32, OwnedHandle> }
+
+  impl Frozen {
+    pub fn hold(child: &Arc<SharedChild>) -> Result<Self, String> {
+      let mut frozen = Self { child: Arc::clone(child), threads: std::collections::HashMap::new() };
+      frozen.again()?;
+      Ok(frozen)
+    }
+
+    /// Holds every thread of the worker that is not held yet. An error leaves the threads held so far held, until this is
+    /// dropped.
+    pub fn again(&mut self) -> Result<(), String> {
+      for _ in 0..16 {
+        if !self.look()? { return Ok(()); }
+      }
+      Err(format!("render worker {} kept starting threads while it was being held", self.child.id()))
+    }
+
+    /// One look at the PC's threads, holding each of the worker's not held yet. Whether it held one.
+    fn look(&mut self) -> Result<bool, String> {
+      let pid = self.child.id();
+      let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+      if snapshot == INVALID_HANDLE_VALUE { return Err(std::io::Error::last_os_error().to_string()); }
+      let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+      let mut entry = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+      let mut present = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
+      let mut held = false;
+      while present {
+        if entry.th32OwnerProcessID == pid && !self.threads.contains_key(&entry.th32ThreadID) {
+          if let Some(thread) = hold_thread(pid, entry.th32ThreadID)? {
+            self.threads.insert(entry.th32ThreadID, thread);
+            held = true;
+          }
+        }
+        present = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
+      }
+      Ok(held)
+    }
+  }
+
+  impl Drop for Frozen {
+    fn drop(&mut self) {
+      for (id, thread) in self.threads.drain() {
+        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+          let error = std::io::Error::last_os_error();
+          if !thread_ended(&thread) { log::warn!("render worker {} thread {id} could not be let go: {error}", self.child.id()); }
+        }
+      }
+    }
+  }
+
+  /// Suspends thread `id` of process `pid`. `None`: the thread ended before it was held, or its id is now another process's.
+  fn hold_thread(pid: u32, id: u32) -> Result<Option<OwnedHandle>, String> {
+    let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_QUERY_LIMITED_INFORMATION, 0, id) };
+    if thread.is_null() {
+      let error = std::io::Error::last_os_error();
+      if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) { return Ok(None); }
+      return Err(format!("cannot hold thread {id} of render worker {pid}: {error}"));
+    }
+    let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+    // An ended thread's id can be given to a new thread of any process; the handle held from here on keeps it this one's.
+    if unsafe { GetProcessIdOfThread(thread.as_raw_handle()) } != pid { return Ok(None); }
+    if unsafe { SuspendThread(thread.as_raw_handle()) } == u32::MAX {
+      let error = std::io::Error::last_os_error();
+      if thread_ended(&thread) { return Ok(None); }
+      return Err(format!("cannot hold thread {id} of render worker {pid}: {error}"));
+    }
+    Ok(Some(thread))
+  }
+
+  fn thread_ended(thread: &OwnedHandle) -> bool {
+    let mut code = 0u32;
+    let read = unsafe { GetExitCodeThread(thread.as_raw_handle(), &mut code) };
+    read != 0 && code != STILL_ACTIVE as u32
+  }
 }
 
 #[cfg(not(windows))]
@@ -336,6 +420,13 @@ mod platform {
       Ok(Self)
     }
     pub fn spawn(&self, command: &mut Command) -> Result<SharedChild, String> {
+      // Each worker leads a process group of its own (art-daddy/backlog#600). A worker held still (`Frozen`) does not end
+      // when the app dies, as nothing is left to let it go or end it. A group is orphaned when no member's parent is in
+      // another group of the same session, and when a group with a stopped member becomes orphaned the kernel sends the
+      // group SIGHUP and then SIGCONT (POSIX `_exit`), which ends ffmpeg. A worker in the app's own group is never in a
+      // newly orphaned group of its own when the app dies; a worker in its own group, whose parent is the app, is.
+      #[cfg(unix)]
+      std::os::unix::process::CommandExt::process_group(command, 0);
       SharedChild::spawn(command).map_err(|error| error.to_string())
     }
     pub fn commit_accounting(&self) -> Result<(usize, usize), String> {
@@ -345,9 +436,54 @@ mod platform {
       Err("aggregate processor accounting is not available on this platform".into())
     }
   }
+
+  /// A render worker held still while the PC is short of memory (art-daddy/backlog#600): stopped by SIGSTOP, its memory,
+  /// pipes and connections kept, and let go (dropping this) by SIGCONT, so it runs on from where it stopped. A stopped
+  /// worker is ended like any other: SIGKILL ends a stopped process. Signals to a worker already waited on are not sent,
+  /// so its id cannot reach another process.
+  #[cfg(unix)]
+  pub struct Frozen { child: Arc<SharedChild> }
+
+  #[cfg(unix)]
+  impl Frozen {
+    pub fn hold(child: &Arc<SharedChild>) -> Result<Self, String> {
+      let mut frozen = Self { child: Arc::clone(child) };
+      frozen.again()?;
+      Ok(frozen)
+    }
+
+    /// Stops the worker again, should anything outside the app have let it go.
+    pub fn again(&mut self) -> Result<(), String> {
+      use shared_child::unix::SharedChildExt;
+      self.child.send_signal(libc::SIGSTOP)
+        .map_err(|error| format!("cannot hold render worker {}: {error}", self.child.id()))
+    }
+  }
+
+  #[cfg(unix)]
+  impl Drop for Frozen {
+    fn drop(&mut self) {
+      use shared_child::unix::SharedChildExt;
+      if let Err(error) = self.child.send_signal(libc::SIGCONT) {
+        log::warn!("render worker {} could not be let go: {error}", self.child.id());
+      }
+    }
+  }
+
+  /// A PC with neither Windows' threads nor signals cannot hold a worker still: the export stops at the floor as before.
+  #[cfg(not(unix))]
+  pub struct Frozen;
+
+  #[cfg(not(unix))]
+  impl Frozen {
+    pub fn hold(_child: &Arc<SharedChild>) -> Result<Self, String> {
+      Err("render workers cannot be held on this platform".into())
+    }
+    pub fn again(&mut self) -> Result<(), String> { Ok(()) }
+  }
 }
 
-pub(super) use platform::Budget;
+pub(super) use platform::{Budget, Frozen};
 #[cfg(windows)]
 pub(crate) use platform::spawn_for_export;
 
@@ -682,6 +818,212 @@ mod resident_tests {
       assert_eq!(std::fs::read(root.path().join("completed.bin")).unwrap(), b"completed");
       std::fs::remove_file(root.path().join("completed.bin")).unwrap();
     }
+  }
+}
+
+// A worker held still must do nothing at all, run on from where it stopped once let go, and end with the app if the app dies
+// while it is held (art-daddy/backlog#600). Each is shown on a real process of this test binary whose threads count out loud.
+#[cfg(all(test, any(windows, unix)))]
+mod freeze_tests {
+  use super::*;
+  use std::collections::HashMap;
+  use std::io::{BufRead, BufReader, Write};
+  use std::process::Stdio;
+  use std::sync::mpsc::{self, Receiver};
+  use std::time::{Duration, Instant};
+
+  const CHILD: &str = "ARTDADDY_FREEZE_CHILD";
+  const COUNTERS: [&str; 4] = ["main", "a", "b", "c"];
+
+  /// Started by the tests below: the test's own thread and three more each print `count <name> <n>` every 10 ms, and the
+  /// test's thread starts and ends a thread before each line, so a hold that misses a thread is seen.
+  #[test]
+  #[ignore = "a counting worker; started by the freeze tests"]
+  fn freeze_counting_child() {
+    if std::env::var(CHILD).as_deref() != Ok("count") { return; }
+    fn say(name: &str, n: u64) {
+      let mut out = std::io::stdout().lock();
+      if writeln!(out, "count {name} {n}").and_then(|()| out.flush()).is_err() { std::process::exit(5); }
+    }
+    for name in ["a", "b", "c"] {
+      std::thread::spawn(move || for n in 0.. { say(name, n); std::thread::sleep(Duration::from_millis(10)); });
+    }
+    for n in 0.. {
+      let _ = std::thread::spawn(|| std::thread::sleep(Duration::from_millis(1))).join();
+      say("main", n);
+      std::thread::sleep(Duration::from_millis(10));
+    }
+  }
+
+  /// A counting worker started as an export's workers are, and its counts as they come.
+  fn counting(budget: &Budget) -> (Arc<SharedChild>, Receiver<(String, u64)>) {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "jobs::budget::freeze_tests::freeze_counting_child", "--ignored", "--nocapture", "--test-threads=1"])
+      .env(CHILD, "count").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let child = Arc::new(budget.spawn(&mut command).unwrap());
+    let stdout = child.take_stdout().unwrap();
+    let (send, counts) = mpsc::channel();
+    std::thread::spawn(move || {
+      for line in BufReader::new(stdout).lines() {
+        let Ok(line) = line else { return };
+        // libtest prints the test's name on the same line, before what the test prints.
+        let Some(at) = line.find("count ") else { continue };
+        let mut words = line[at + "count ".len()..].split_whitespace();
+        let (Some(name), Some(Ok(n))) = (words.next(), words.next().map(str::parse::<u64>)) else { continue };
+        if send.send((name.to_owned(), n)).is_err() { return; }
+      }
+    });
+    (child, counts)
+  }
+
+  /// The counts that come within `wait`, each name's last one kept in `last`; how many came.
+  fn drain(counts: &Receiver<(String, u64)>, last: &mut HashMap<String, u64>, wait: Duration) -> usize {
+    let until = Instant::now() + wait;
+    let mut came = 0;
+    while let Some(left) = until.checked_duration_since(Instant::now()) {
+      let Ok((name, n)) = counts.recv_timeout(left) else { break };
+      last.insert(name, n);
+      came += 1;
+    }
+    came
+  }
+
+  /// Until every thread has counted once.
+  fn running(counts: &Receiver<(String, u64)>) -> HashMap<String, u64> {
+    let mut last = HashMap::new();
+    let since = Instant::now();
+    while COUNTERS.iter().any(|name| !last.contains_key(*name)) {
+      assert!(since.elapsed() < Duration::from_secs(30), "the worker never counted on every thread: {last:?}");
+      drain(counts, &mut last, Duration::from_millis(100));
+    }
+    last
+  }
+
+  #[test]
+  fn a_held_worker_does_nothing_until_it_is_let_go_and_then_runs_on_from_where_it_stopped() {
+    let budget = Budget::new(1 << 30).unwrap();
+    let (child, counts) = counting(&budget);
+    let mut last = running(&counts);
+    let mut frozen = Frozen::hold(&child).unwrap();
+    // What it wrote before it was held, still on its way through the pipe.
+    drain(&counts, &mut last, Duration::from_millis(300));
+    let held = last.clone();
+    assert_eq!(drain(&counts, &mut last, Duration::from_secs(1)), 0, "a held worker went on: {last:?} after {held:?}");
+    frozen.again().unwrap();
+    frozen.again().unwrap();
+    assert_eq!(drain(&counts, &mut last, Duration::from_millis(500)), 0, "holding again let it go: {last:?} after {held:?}");
+    assert!(child.try_wait().unwrap().is_none(), "the worker ended while it was held");
+    drop(frozen);
+    let mut next = HashMap::new();
+    let since = Instant::now();
+    while COUNTERS.iter().any(|name| !next.contains_key(*name)) {
+      assert!(since.elapsed() < Duration::from_secs(5), "a worker let go did not run on: {next:?} after {held:?}");
+      if let Ok((name, n)) = counts.recv_timeout(Duration::from_millis(100)) { next.entry(name).or_insert(n); }
+    }
+    for name in COUNTERS {
+      assert_eq!(next[name], held[name] + 1, "{name} did not run on from where it stopped");
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+  }
+
+  /// Plays the app: starts a counting worker as an export's workers are started, holds it once it counts, says its id, and
+  /// waits to be killed. Started by `a_held_worker_ends_with_an_app_that_dies`.
+  #[test]
+  #[ignore = "a held app; started by a_held_worker_ends_with_an_app_that_dies"]
+  fn freeze_app_child() {
+    if std::env::var(CHILD).as_deref() != Ok("app") { return; }
+    let budget = Budget::new(1 << 30).unwrap();
+    let (child, counts) = counting(&budget);
+    running(&counts);
+    let _frozen = Frozen::hold(&child).unwrap();
+    // A stop takes effect after the signal is sent; the parent must see a worker that is stopped, not one about to be.
+    #[cfg(unix)]
+    {
+      let since = Instant::now();
+      while !Worker(child.id()).stopped() {
+        assert!(since.elapsed() < Duration::from_secs(10), "the held worker never stopped");
+        std::thread::sleep(Duration::from_millis(20));
+      }
+    }
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "held {}", child.id()).unwrap();
+    out.flush().unwrap();
+    drop(out);
+    std::thread::sleep(Duration::from_secs(120));
+    drop(budget);
+  }
+
+  /// The app dies (killed: no exit handler, no destructor) while it holds its worker: the worker must end with it, not wait
+  /// held for ever. On Windows the job the app held ends it; elsewhere the worker's own process group, orphaned with a
+  /// stopped member, is sent SIGHUP and SIGCONT.
+  #[test]
+  fn a_held_worker_ends_with_an_app_that_dies() {
+    let mut app = Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", "jobs::budget::freeze_tests::freeze_app_child", "--ignored", "--nocapture", "--test-threads=1"])
+      .env(CHILD, "app").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+      .spawn().unwrap();
+    let mut said = BufReader::new(app.stdout.take().unwrap());
+    let mut line = String::new();
+    let pid = loop {
+      line.clear();
+      assert_ne!(said.read_line(&mut line).unwrap(), 0, "the app ended before it held its worker");
+      if let Some(at) = line.find("held ") { break line[at + "held ".len()..].trim().parse::<u32>().unwrap(); }
+    };
+    // Taken while the app lives, so the id cannot be another process's by the time it is read.
+    let worker = Worker::open(pid);
+    app.kill().unwrap();
+    app.wait().unwrap();
+    let since = Instant::now();
+    while !worker.ended() {
+      if since.elapsed() > Duration::from_secs(10) {
+        worker.end();
+        panic!("a held worker outlived the app that held it");
+      }
+      std::thread::sleep(Duration::from_millis(50));
+    }
+  }
+
+  #[cfg(windows)]
+  struct Worker(std::os::windows::io::OwnedHandle);
+
+  #[cfg(windows)]
+  impl Worker {
+    fn open(pid: u32) -> Self {
+      use std::os::windows::io::FromRawHandle;
+      use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+      let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_TERMINATE, 0, pid) };
+      assert!(!process.is_null(), "{}", std::io::Error::last_os_error());
+      Self(unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(process) })
+    }
+    fn ended(&self) -> bool {
+      use std::os::windows::io::AsRawHandle;
+      let waited = unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(self.0.as_raw_handle(), 0) };
+      waited == 0
+    }
+    fn end(&self) {
+      use std::os::windows::io::AsRawHandle;
+      unsafe { windows_sys::Win32::System::Threading::TerminateProcess(self.0.as_raw_handle(), 1) };
+    }
+  }
+
+  #[cfg(unix)]
+  struct Worker(u32);
+
+  #[cfg(unix)]
+  impl Worker {
+    fn open(pid: u32) -> Self { Self(pid) }
+    fn status(&self) -> Option<sysinfo::ProcessStatus> {
+      let mut system = sysinfo::System::new();
+      let pid = sysinfo::Pid::from_u32(self.0);
+      if !system.refresh_process_specifics(pid, sysinfo::ProcessRefreshKind::new()) { return None; }
+      system.process(pid).map(|process| process.status())
+    }
+    fn stopped(&self) -> bool { matches!(self.status(), Some(sysinfo::ProcessStatus::Stop)) }
+    fn ended(&self) -> bool {
+      matches!(self.status(), None | Some(sysinfo::ProcessStatus::Zombie | sysinfo::ProcessStatus::Dead))
+    }
+    fn end(&self) { unsafe { libc::kill(self.0 as libc::pid_t, libc::SIGKILL) }; }
   }
 }
 
