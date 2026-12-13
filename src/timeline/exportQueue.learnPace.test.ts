@@ -296,6 +296,40 @@ describe("nor an export past the four-hour question, nor one the PC slept throug
   });
 });
 
+describe("nor an export the app held while the PC was short of memory (art-daddy/backlog#600)", () => {
+  /** A run of the project the app holds for ten minutes a minute in (its own words on the job's output, src-tauri/src/jobs/stream.rs
+   *  PAUSED_MARK every five seconds, then RESUMED_MARK), and that then makes the rest: its time is the render's plus the hold. */
+  async function heldRun(kit: Kit): Promise<void> {
+    const run = await startRun({ kit, dest: `C:/out/held-${++nextDest}.mp4` });
+    await run.to(60, steady(WORK));
+    while (run.at() < 660) {
+      run.jobs.stdout(run.id, "artdaddy_paused=memory\n");
+      await run.to(run.at() + 5, nothing, "idle");
+    }
+    run.jobs.stdout(run.id, "artdaddy_resumed\n");
+    await run.to(600 + WORK, resumed(60, 600));
+    await run.end("finish");
+    expect(stateOf(run.id)).toBe("done");
+    expect(asking(run.id)).toBe(false);
+  }
+
+  it("held ten minutes and then finished: the same project is expected near its real pace, before a clean run and after one", async () => {
+    const kit = await fresh();
+    await heldRun(kit);
+    const after = await nextExport(kit);
+    nearRealPace(after.seconds);
+    expect(after.asked).not.toMatch(/many hours|take a long time|take a while/);
+
+    // The opposite order: a clean run teaches the project's time, and a held run after it leaves that time where it was.
+    await cleanRun(kit);
+    await heldRun(kit);
+    const measured = await nextExport(kit);
+    expect(measured.guessed).toBe(false);
+    expect(measured.seconds).toBeGreaterThanOrEqual(WORK);
+    expect(measured.seconds).toBeLessThan(WORK * 1.1);
+  });
+});
+
 describe("one bad sample cannot hold every later estimate", () => {
   /** What an older build learned from a run like the QA build's: the same project, four hours of waiting in its time. */
   const learnedByAnOlderBuild: ExportCalibration = {

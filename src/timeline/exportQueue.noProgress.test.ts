@@ -19,8 +19,9 @@ import {
   manageExportsTool,
   whenExportTelemetrySettles,
 } from "./exportQueue";
+import { ACTIVITY_STALE_SECONDS } from "./exportActivity";
 import { STALL_STOP_SECONDS } from "./exportTrace";
-import { describeLiveStatus, describeNoProgressQuestion } from "./exportWords";
+import { describeLiveStatus, describeNoProgressQuestion, PAUSED_WORDS } from "./exportWords";
 
 const exportBeacon = vi.hoisted(() => vi.fn(async (_event: unknown) => undefined));
 vi.mock("../api/exportEvents", () => ({ reportExport: exportBeacon }));
@@ -314,6 +315,86 @@ describe("what production can count of a stuck export on the graphics chip (the 
       mode_reason: "person",
       project_id: "project-launch",
     });
+  });
+});
+
+// At the PC's memory floor the app process holds the export's processes still (art-daddy/backlog#600) and says so on the job's
+// output (src-tauri/src/jobs/stream.rs PAUSED_MARK at once and every five seconds while held, RESUMED_MARK when it lets go). A held
+// export makes nothing and its processes use nothing, as a frozen one does, but it is not stuck: nothing may ask about it, call it
+// stalled, or give it a time left, and the time held is not counted as its silence.
+describe("an export the app holds while the PC is short of memory (art-daddy/backlog#600)", () => {
+  const PAUSED_MARK = "artdaddy_paused=memory\n";
+  const RESUMED_MARK = "artdaddy_resumed\n";
+  /** The app holds the export for `seconds`, saying so every five seconds; nothing is made and its processes use nothing. */
+  async function heldFor(run: Run, seconds: number): Promise<void> {
+    const until = run.at() + seconds;
+    while (run.at() < until) {
+      run.jobs.stdout(run.id, PAUSED_MARK);
+      await run.to(run.at() + 5, nothing, "idle");
+    }
+  }
+
+  it("held its whole ten minutes: never asked, never stopped, said to be paused with no figure, and then it finishes", async () => {
+    const run = await startRun();
+    await run.to(MOVED_UNTIL, steady(400));
+    run.jobs.stdout(run.id, PAUSED_MARK);
+    // The card says it as the app says it, not at the watch's next tick.
+    expect(describeLiveStatus(feed(run.id)!, Date.now())).toBe(PAUSED_WORDS);
+    await heldFor(run, 600);
+    expect(stateOf(run.id)).toBe("running");
+    expect(asking(run.id)).toBe(false);
+    expect(vi.mocked(askForAttention)).not.toHaveBeenCalled();
+    expect(run.jobs.killed).toEqual([]);
+    expect(describeLiveStatus(feed(run.id)!, Date.now())).toBe(PAUSED_WORDS);
+    const held = await row(run.id);
+    expect(held).toMatchObject({ state: "running", stage: "rendering" });
+    for (const claim of ["time_left_s", "time_left", "stalled_for_s", "quiet_for_s", "working"])
+      expect(held, claim).not.toHaveProperty(claim);
+    expect(held.note ?? "").not.toMatch(/Waiting for your answer/);
+
+    // The app lets it go: it moves on from where it was, and the card says how far it is again, with a time left from its
+    // running pace (355 s of render left at 1x), not one that reads the hold as the render being slow.
+    run.jobs.stdout(run.id, RESUMED_MARK);
+    expect(feed(run.id)?.paused).toBe(false);
+    await run.to(run.at() + 5, (t) => steady(400)(t - 600));
+    expect(describeLiveStatus(feed(run.id)!, Date.now())).toMatch(
+      / · Rendering and encoding · 11% · about 6 min left$/,
+    );
+    await run.to(1000, (t) => steady(400)(t - 600));
+    await run.end("finish");
+    expect(stateOf(run.id)).toBe("done");
+    const { report, story } = await reported();
+    expect(questionsIn(story)).toEqual([]);
+    // The hold is not a standstill, and it is not told off the PC (no new telemetry, the scrum master's Q10).
+    expect(report.longest_gap_s).toBeLessThan(60);
+    expect(JSON.stringify(report)).not.toMatch(/paused|resumed/);
+  });
+
+  it("counts only its running time: standing still after a hold is asked about three minutes later, not at once", async () => {
+    const run = await startRun();
+    await run.to(MOVED_UNTIL, steady(400));
+    await heldFor(run, 600);
+    run.jobs.stdout(run.id, RESUMED_MARK);
+    await run.to(run.at() + STALL_STOP_SECONDS - 10, nothing, "idle");
+    expect(asking(run.id)).toBe(false);
+    await run.to(run.at() + 20, nothing, "idle");
+    expect(asking(run.id)).toBe(true);
+    expect(describeNoProgressQuestion(feed(run.id)!, Date.now())).toBe("No progress for 3 min");
+    expect(cancelExport(run.id, "person_card")).toBe(true);
+    await run.end("finish");
+  });
+
+  it("stops saying paused once the app has not said it for twenty seconds, with nothing else heard from it", async () => {
+    const run = await startRun();
+    await run.to(MOVED_UNTIL, steady(400));
+    await heldFor(run, 60);
+    expect(feed(run.id)?.paused).toBe(true);
+    // The app process says nothing more: no mark, no activity, nothing made. Only the card's own clock can end the hold.
+    await run.to(run.at() + ACTIVITY_STALE_SECONDS + 5, nothing, "none");
+    expect(feed(run.id)?.paused).toBe(false);
+    expect(describeLiveStatus(feed(run.id)!, Date.now())).not.toBe(PAUSED_WORDS);
+    expect(cancelExport(run.id, "person_card")).toBe(true);
+    await run.end("finish");
   });
 });
 

@@ -38,7 +38,7 @@ import {
   whenExportTelemetrySettles,
   whenExportsSettle,
 } from "./exportQueue";
-import { describeLiveStatus } from "./exportWords";
+import { describeLiveStatus, PAUSED_WORDS } from "./exportWords";
 import { addClipsTool } from "./placement";
 import { exportTimelineTool, RENDER_CONTRACT_VERSION } from "./render";
 import { findChip, markChipSuspect, type ChipVerdict } from "./chipTest";
@@ -2052,6 +2052,41 @@ describe("an export outlives a crash of the page", () => {
         stage: "rendering",
         progress_percent: 70,
       });
+
+      t.jobs.exit(a.job_id, 0);
+      expect((await whenExportEnds(a.job_id))?.state).toBe("done");
+      await whenExportsSettle();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("one taken over while the app holds it (the PC short of memory) says paused from the app's next word, and how far it is once the app lets it go", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      const t = await setup();
+      const a = await t.exportNow();
+      await flush();
+      pageCrashes(t.jobs);
+      await adoptExports({ contextFor: t.nextPage });
+      await flush();
+      const block = (frame: number, us: number) =>
+        `frame=${frame}\nout_time_us=${us}\nout_time_ms=${us}\nprogress=continue\n`;
+      t.jobs.stdout(a.job_id, block(300, 10_000_000));
+      expect(describeLiveStatus(useExportJob.getState().live!, Date.now())).not.toBe(PAUSED_WORDS);
+      // The app process says it holds the export, as it does every five seconds while it holds it (stream.rs PAUSED_MARK).
+      vi.setSystemTime(Date.now() + 5_000);
+      t.jobs.stdout(a.job_id, "artdaddy_paused=memory\n");
+      expect(useExportJob.getState().live).toMatchObject({ jobId: a.job_id, paused: true });
+      expect(describeLiveStatus(useExportJob.getState().live!, Date.now())).toBe(PAUSED_WORDS);
+      const held = listExportOutcomes().find((row) => row.job_id === a.job_id)!;
+      for (const claim of ["time_left_s", "time_left", "stalled_for_s", "quiet_for_s"])
+        expect(held, claim).not.toHaveProperty(claim);
+      // It lets go (stream.rs RESUMED_MARK), and the render moves on.
+      vi.setSystemTime(Date.now() + 600_000);
+      t.jobs.stdout(a.job_id, "artdaddy_resumed\n" + block(330, 11_000_000));
+      expect(useExportJob.getState().live).toMatchObject({ paused: false, heldMs: 600_000 });
+      expect(describeLiveStatus(useExportJob.getState().live!, Date.now())).not.toBe(PAUSED_WORDS);
 
       t.jobs.exit(a.job_id, 0);
       expect((await whenExportEnds(a.job_id))?.state).toBe("done");
