@@ -13,8 +13,10 @@
 //   - s8-cancel: Cancel while the chip export of the 4K project runs (its final has read for 15 s); then the same export again.
 //   - s8-chip-over-cap, s8-x264-over-cap, s8-unsliced-over-cap: the app's own watcher stops attempt 1 (memorySqueeze.mjs, as
 //     15-memory-retry.mjs does): a chip export starts again once on the lean command (4 slices, the read on one thread) and delivers the
-//     same file; an x264 export does the same where this build cuts more than 4 slices (it has nothing leaner where it cuts 4); a 6K
-//     export, whose intermediate is not sliced, is not started again into the same command.
+//     same file; an x264 export does the same where this build cuts more than 4 slices or runs its x264 on more threads than today's 2 at
+//     4K (art-daddy/backlog#596, the normal setting only, as the faster one keeps 2: then the same frames, its size within 2%, as x264's
+//     bytes follow its thread count; it has nothing leaner where it cuts 4 on 2); a 6K export, whose intermediate is not sliced and whose
+//     x264 runs 2 threads either way, is not started again into the same command.
 //   - s8-smallpc (named): the 4K chip export with the app, and every ffmpeg it starts, held to 4 logical processors (process affinity).
 //   - s8-l10, s8-long (named, long): ten minutes of vertical video in 180 cuts with music (b474-l10-timed's project), and a project folder
 //     ARTDADDY_QA_S8_LONG names (internals/timeline.json and library.json, its media found by file name in ARTDADDY_QA_STREAMED_MEDIA), on
@@ -88,6 +90,41 @@ const HEAD = git("rev-parse", "HEAD");
 function declaredSlices() {
   const src = readFileSync(path.join(PAGE_ROOT, "src", "timeline", "render.ts"), "utf8");
   return Number(/const INTERMEDIATE_SLICES = (\d+);/.exec(src)?.[1] ?? NaN);
+}
+
+/** The threads this build's streamed final x264 runs on for a picture of `width`x`height`, read from its own source (src/timeline/exportOptions.ts
+ *  `finalEncoderPolicy`): `normal`, STREAMED_X264_THREADS up to STREAMED_X264_MAX_PIXELS at the normal setting (art-daddy/backlog#596), and
+ *  `frugal`, the lean command's: today's one up to 1080p and two above, which is also the normal count of the faster setting (`faster`: x264's
+ *  veryfast, which gained nothing from more threads) and of a build that declares neither. */
+function x264ThreadsFor({ width, height }, faster = false) {
+  const pixels = width * height;
+  const frugal = pixels > 1920 * 1080 ? 2 : 1;
+  const src = readFileSync(path.join(PAGE_ROOT, "src", "timeline", "exportOptions.ts"), "utf8");
+  const threads = /export const STREAMED_X264_THREADS = (\d+);/.exec(src);
+  const max = /export const STREAMED_X264_MAX_PIXELS = (\d+) \* (\d+);/.exec(src);
+  return { normal: !faster && threads && max && pixels <= Number(max[1]) * Number(max[2]) ? Number(threads[1]) : frugal, frugal };
+}
+
+/** The final x264's own thread count from its command line (the flag after `-c:v libx264`; the read's comes before its input), or null. */
+function x264Threads(cmd) {
+  const m = /-c:v\s+"?libx264"?(?:\s+\S+)*?\s+-threads:v\s+"?(\d+)/.exec(String(cmd ?? ""));
+  return m ? Number(m[1]) : null;
+}
+
+/** Whether the final x264 runs the faster setting (x264's veryfast) by its command line. */
+function fasterX264(cmd) {
+  return /-c:v\s+"?libx264"?(?:\s+\S+)*?\s+-preset\s+"?veryfast/.test(String(cmd ?? ""));
+}
+
+/** An x264 file made on another thread count than its reference: x264 splits each frame among its threads, so its bytes cannot be the
+ *  reference's. As many frames, and its size within 2% of the reference's (art-daddy/backlog#596: within 0.05% where it was measured). */
+function likeReference(t, how, got, key) {
+  const ref = shared.ref[key];
+  if (!ref) return t.notRun(`${how}: no ${key} reference in this run`);
+  t.check(`${how}: as many frames as the ${key} export of the same project`, got.frames === ref.frames, `${got.frames} vs ${ref.frames}`);
+  const off = Math.abs(got.bytes - ref.bytes) / ref.bytes;
+  t.check(`${how}: its size within 2% of the ${key} export's (x264 on another thread count)`, off <= 0.02, `${got.bytes} vs ${ref.bytes} bytes (${(off * 100).toFixed(3)}%)`);
+  return { sha: got.sha256, sizeOff: off };
 }
 
 function keepS8(t, name, value) {
@@ -347,7 +384,8 @@ async function sixKProject(t, label) {
 /** The export of the open project stopped by the app's own watcher while its first attempt runs (memorySqueeze.mjs takes the PC under the
  *  export's floor while attempt 1's final runs, as the retry's QA did), judged against what THIS build should do:
  *  - `expectRestart`: it starts again once by itself on today's lean command (producers on STAGING_LEAN_SLICES slices and as many ffv1
- *    threads, the final's read on one thread, the same encoder), delivers, and the file is byte for byte `refKey`'s file of this run;
+ *    threads, the final's read on one thread, the same encoder, an x264 on its frugal thread count), delivers, and the file is byte for byte
+ *    `refKey`'s file of this run (an x264 restarted on fewer threads than the reference ran: as many frames, its size within 2%);
  *  - otherwise: it is not started again into the same command (one final), it ends Failed with the memory sentence, and nothing is left.
  *  `chip` false runs it on the processor (the Graphics chip switch Off). `sliced` false: an intermediate the producers do not slice. */
 async function overCap(t, { label, file, chip, expectRestart, refKey, sliced = true, dims = { width: 3840, height: 2160, seconds: 30 } }) {
@@ -375,6 +413,9 @@ async function overCap(t, { label, file, chip, expectRestart, refKey, sliced = t
   t.check(`${label}: attempt 1 is the normal command: ${chip ? "the chip" : "libx264"} reading on ${normalRead} thread(s), every producer on ${sliced ? `this build's ${declared} slices` : "no slices"}`,
     !!a1 && wantEncoder.test(a1.encoder ?? "") && a1.readThreads === normalRead && byAttempt.attempt1.length >= 1 && byAttempt.attempt1.every((p) => (sliced ? p.slices === declared && p.encodeThreads === declared : p.slices === null)),
     JSON.stringify({ final: a1 && [a1.encoder, a1.readThreads], producers: byAttempt.attempt1 }));
+  const x264 = chip ? null : x264ThreadsFor(dims, fasterX264(a1?.cmd));
+  if (x264)
+    t.check(`${label}: attempt 1's x264 runs on this build's ${x264.normal} thread(s) for ${dims.width}x${dims.height} at its ${fasterX264(a1?.cmd) ? "faster" : "normal"} setting`, x264Threads(a1?.cmd) === x264.normal, String(x264Threads(a1?.cmd)));
   t.check(`${label}: the PC was taken under the export's floor while attempt 1 ran`, a1?.squeeze?.result?.underAtMs != null, JSON.stringify(a1?.squeeze ?? null).slice(0, 400));
   t.check(`${label}: attempt 1 was stopped while it ran: its final ended while the PC was short`, a1?.squeeze?.result?.end?.why === "target ended", JSON.stringify(a1?.squeeze?.result?.end ?? null));
   const stops = stopLines(run);
@@ -389,16 +430,20 @@ async function overCap(t, { label, file, chip, expectRestart, refKey, sliced = t
     t.check(`${label}: the restart's final reads on one thread, on the same encoder`, a2?.readThreads === 1 && a2?.encoder === a1?.encoder, JSON.stringify(a2 && [a2.encoder, a2.readThreads]));
     t.check(`${label}: the restart's producers run today's lean command: ${STAGING_LEAN_SLICES} slices on ${STAGING_LEAN_SLICES} ffv1 threads (staging's)`,
       byAttempt.attempt2.length >= 1 && byAttempt.attempt2.every((p) => p.slices === STAGING_LEAN_SLICES && p.encodeThreads === STAGING_LEAN_SLICES), JSON.stringify(byAttempt.attempt2));
+    if (x264)
+      t.check(`${label}: the restart's x264 runs on today's ${x264.frugal} thread(s)`, x264Threads(a2?.cmd) === x264.frugal, String(x264Threads(a2?.cmd)));
     if (a1 && a2) {
-      const one = normalized(a1.cmd).replace(/-threads:v \d+ -f concat/, "-threads:v N -f concat");
-      const two = normalized(a2.cmd).replace(/-threads:v \d+ -f concat/, "-threads:v N -f concat");
-      t.check(`${label}: the restart's final command is attempt 1's but for the read's thread count`, one === two, one === two ? "" : `${one.slice(0, 300)} ... vs ... ${two.slice(0, 300)}`);
+      // The read's thread count, and the final x264's own (art-daddy/backlog#596), are what a frugal restart may change in the final.
+      const masked = (cmd) => normalized(cmd).replace(/-threads:v \d+ -f concat/, "-threads:v N -f concat").replace(/(-c:v "?libx264"?(?: \S+)*? -threads:v )"?\d+"?/, "$1N");
+      const one = masked(a1.cmd);
+      const two = masked(a2.cmd);
+      t.check(`${label}: the restart's final command is attempt 1's but for the read's thread count and the x264's`, one === two, one === two ? "" : `${one.slice(0, 300)} ... vs ... ${two.slice(0, 300)}`);
       lean = { final: normalized(a2.cmd), producers: prods.filter((h) => h.firstAt > a1End).map((h) => normalized(h.cmd)) };
     }
     t.check(`${label}: the export ended Done and names the file`, run.status === "Done" && run.saved === `Saved to ${file}`, `${run.status} ${run.saved ?? run.error ?? ""}`);
     if (run.status === "Done" && existsSync(file)) {
       got = await judged(t, file, dims);
-      Object.assign(got, await sameAsReference(t, label, file, refKey));
+      Object.assign(got, x264 && x264.normal !== x264.frugal ? likeReference(t, label, got, refKey) : await sameAsReference(t, label, file, refKey));
     }
     t.check(`${label}: one row for this file in the export list at the end: done, attempt 2, started again for the extra memory`, rows.length === 1 && rows[0].state === "done" && rows[0].attempt === 2 && rows[0].restartReason === "extra_memory", JSON.stringify(run.rows).slice(0, 500));
     t.check(`${label}: the dialog says why it started again, in the memory restart's words`, run.series.some((s) => s.restarted === AFTER_WORDS), JSON.stringify([...new Set(run.series.map((s) => s.restarted))]));
@@ -578,15 +623,18 @@ export const scenarios = [
     needsMcp: true,
     async run(t) {
       if (!needs4k(t)) return;
-      // An x264 export whose producers cut more than today's lean 4 slices has a leaner command to start again on (round 2 of #148):
-      // a build that cuts 8 must restart it; staging (4 slices: its normal command is the lean one) has nothing lighter to start.
-      const expectRestart = declaredSlices() > STAGING_LEAN_SLICES;
       // The reference: the same export, not squeezed, just before (a profile's first 4K x264 export runs on medium and the later ones on
-      // veryfast, "x264_fast": the over-cap export is a later one). Where this build cuts 4 slices it is also the lean file.
+      // veryfast, "x264_fast": the over-cap export is a later one). Where this build cuts 4 slices on today's threads it is also the lean file.
       const out = outDir(t);
       const refFile = path.join(out, "s8 x264 reference.mp4");
       const ref = await exportOn(t, { label: "x264 reference", file: refFile, dims: { width: 3840, height: 2160, seconds: 30 }, chip: false });
       if (ref.got) shared.ref.x264ref = { ...ref.got, file: refFile };
+      // An x264 export that spends memory its lean command does not has a leaner command to start again on: producers that cut more than
+      // today's lean 4 slices (round 2 of #148), or a final x264 on more threads than today's 2 at 4K (art-daddy/backlog#596: the normal
+      // setting only, so the setting the reference just ran, which the over-cap export runs too). Staging before both (4 slices, 2 threads:
+      // its normal command is the lean one) has nothing lighter to start.
+      const threads = x264ThreadsFor({ width: 3840, height: 2160 }, fasterX264(ref.run.finals[0]?.cmd));
+      const expectRestart = declaredSlices() > STAGING_LEAN_SLICES || threads.normal > threads.frugal;
       if (expectRestart && !shared.ref.x264ref) return t.notRun("the reference x264 export delivered no file");
       await overCap(t, { label: "x264 over-cap", file: path.join(out, "s8 x264 over cap.mp4"), chip: false, expectRestart, refKey: "x264ref" });
     },

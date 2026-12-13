@@ -392,8 +392,8 @@ describe("a 4K export the chip runs in one pass, when the chip stops it", () => 
       expect(second.meta.renderTransport, "on the streamed engine").toBe("partition-pipes-v1");
       const final = second.steps![second.steps!.length - 1];
       expect(final[final.lastIndexOf("-c:v") + 1]).toBe("libx264");
-      // x264 above 1080p on the streamed engine: its encoder pinned to two threads.
-      expect(final[final.lastIndexOf("-threads:v") + 1]).toBe("2");
+      // x264 up to DCI 4K on the streamed engine: its encoder pinned to four threads (art-daddy/backlog#596).
+      expect(final[final.lastIndexOf("-threads:v") + 1]).toBe("4");
       expect(listExportRecords()[0]).toMatchObject({
         state: "running",
         attempt: 2,

@@ -24,6 +24,9 @@ import {
   ONE_PASS_ON_CHIP_CASES,
   ONE_PASS_ON_CHIP_CHANGED,
   ONE_PASS_ON_CHIP_WITHOUT_LENGTH,
+  THREADS4_CASES,
+  THREADS4_CHANGED,
+  encoderNow,
   engineNow,
   onePassOnChip,
 } from "./__fixtures__/estimateLegacyMoves";
@@ -108,19 +111,21 @@ const outputOf = (entry: GoldenCase) => ({
   fps: entry.output[2],
 });
 
-/** What a case says now: the golden's own numbers, or, for a dialog case a later change of the engine rule reaches (art-daddy/backlog#474, fix 2:
- *  __fixtures__/estimateLegacyMoves.ts), 0.27.0's own function read for the engine the dialog assumes now. */
+/** What a case says now: the golden's own numbers, or, for a case a later change of the engine or encoder rule reaches (art-daddy/backlog#474,
+ *  fix 2, a dialog case on the chip; art-daddy/backlog#596, the processor's four threads on the streamed engine:
+ *  __fixtures__/estimateLegacyMoves.ts), 0.27.0's own function read for the engine and encoder the estimate assumes now. */
 function wantedOf(entry: GoldenCase): GoldenCase["expected"] {
   const workload = golden.workloads[entry.workload];
   const engine = engineNow(entry, workload, outputOf(entry));
-  if (engine === entry.engine) return entry.expected;
+  const encoder = encoderNow(entry, outputOf(entry), engine);
+  if (engine === entry.engine && encoder === entry.encoder) return entry.expected;
   const result = estimateExport(
     workload,
     outputOf(entry),
     entry.settings.quality,
     engine,
     historyOf(entry),
-    entry.encoder,
+    encoder,
   );
   return {
     seconds: result.seconds,
@@ -130,6 +135,14 @@ function wantedOf(entry: GoldenCase): GoldenCase["expected"] {
     temporaryBytes: result.temporaryBytes,
   };
 }
+
+/** Whether art-daddy/backlog#596's rule reaches a case: its estimate reads another encoder than the one the golden recorded. */
+const reachesThreads4 = (entry: GoldenCase): boolean =>
+  encoderNow(
+    entry,
+    outputOf(entry),
+    engineNow(entry, golden.workloads[entry.workload], outputOf(entry)),
+  ) !== entry.encoder;
 
 describe("the legacy estimate golden (0.27.0's numbers)", () => {
   it("is the file that was captured from 0.27.0, not a regenerated one", () => {
@@ -188,7 +201,8 @@ describe("the legacy estimate golden (0.27.0's numbers)", () => {
       };
       if (JSON.stringify(now) !== JSON.stringify(entry.expected)) moved.push(entry.id);
       if (entry.call === "dialog") {
-        // The dialog reads the engine the planner chooses: a case fix 2 reaches reads the one-pass engine (wantedOf).
+        // The dialog reads the engine and encoder the planner chooses: a case fix 2 reaches reads the one-pass engine, one #596 reaches the
+        // processor's four threads (wantedOf).
         const wanted = wantedOf(entry);
         const dialog = estimateForDialog(
           workload,
@@ -230,9 +244,52 @@ describe("the legacy estimate golden (0.27.0's numbers)", () => {
       (entry) => JSON.stringify(wantedOf(entry)) !== JSON.stringify(entry.expected),
     );
     expect(changed).toHaveLength(ONE_PASS_ON_CHIP_CHANGED);
+    // Nothing the rule does not reach moves (a case #596's rule reaches is the next test's).
+    for (const entry of golden.cases)
+      if (!reached.includes(entry) && !reachesThreads4(entry))
+        expect(wantedOf(entry), entry.id).toBe(entry.expected);
+  });
+
+  it("is moved by art-daddy/backlog#596's rule in exactly the processor's normal-setting cases on the streamed engine up to DCI 4K, which read four threads no sample of the golden ran on", () => {
+    const reached = golden.cases.filter(reachesThreads4);
+    expect(reached).toHaveLength(THREADS4_CASES);
+    for (const entry of reached) {
+      expect(entry.engine, entry.id).toBe("partition-pipes-v1");
+      expect(entry.encoder.startsWith("x264-crf"), entry.id).toBe(true);
+      expect(entry.output[0] * entry.output[1], entry.id).toBeLessThanOrEqual(4096 * 2160);
+      // No sample ran on four threads: the case says the guess from the size or nothing, and never claims a size or a memory.
+      const wanted = wantedOf(entry);
+      expect(wanted.seconds === null || wanted.guessed, entry.id).toBe(true);
+      expect([wanted.finalBytes, wanted.memoryBytes, wanted.temporaryBytes], entry.id).toEqual([
+        null,
+        null,
+        null,
+      ]);
+    }
+    // The chip's cases, the faster setting's, the one-pass engine's and a picture above DCI 4K keep their encoder.
+    for (const entry of golden.cases)
+      if (
+        entry.encoder.startsWith("chip-") ||
+        entry.encoder.startsWith("x264-fast") ||
+        entry.engine === "file-sequence-v1" ||
+        entry.output[0] * entry.output[1] > 4096 * 2160
+      )
+        expect(reached, entry.id).not.toContain(entry);
+    const changed = reached.filter(
+      (entry) => JSON.stringify(wantedOf(entry)) !== JSON.stringify(entry.expected),
+    );
+    expect(changed).toHaveLength(THREADS4_CHANGED);
+    // A measurement on one or two threads no longer speaks for four: every case that read one says another number.
+    for (const entry of reached)
+      if (entry.expected.seconds !== null && !entry.expected.guessed)
+        expect(changed, entry.id).toContain(entry);
     // Nothing the rule does not reach moves.
     for (const entry of golden.cases)
-      if (!reached.includes(entry)) expect(wantedOf(entry), entry.id).toBe(entry.expected);
+      if (
+        !reached.includes(entry) &&
+        !onePassOnChip(entry, golden.workloads[entry.workload], outputOf(entry))
+      )
+        expect(wantedOf(entry), entry.id).toBe(entry.expected);
   });
 });
 
@@ -256,8 +313,8 @@ describe("estimate() with estimate_v2 off says exactly what the golden says", ()
     ...over,
   });
 
-  /** What the record must be, written from the golden's own numbers (or, where fix 2 reaches a dialog case, 0.27.0's own function for the
-   *  one-pass engine: wantedOf) and nothing the estimator computes. */
+  /** What the record must be, written from the golden's own numbers (or, where fix 2 or #596 reaches a case, 0.27.0's own function for the
+   *  engine and encoder it reads now: wantedOf) and nothing the estimator computes. */
   const recordOf = (entry: GoldenCase) => {
     const wanted = wantedOf(entry);
     return wanted.seconds === null

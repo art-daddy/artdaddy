@@ -1395,6 +1395,7 @@ function planRenderCommand(
   const encoder = finalEncoderPolicy(plan.output, selection.backend, options.mode, {
     chip: options.chip,
     faster: options.faster,
+    frugal: options.frugal,
   }).encoder;
   if (window) return { ...plan, selection, workload };
   if (stream)
@@ -2795,18 +2796,20 @@ function buildSingleRenderCommand(
     String(outFps),
   );
   if (options.engine === "partition-pipes-v1") {
+    // The final x264's threads are the policy's (at the normal setting four up to DCI 4K, two above; built frugal, and at the faster setting,
+    // one up to 1080p and two above), whatever the rung: the streamed engine has only the normal rung (`ladderOf`), and its gentler command is
+    // its frugal build (art-daddy/backlog#596). A producer (not composed) encodes its part's lossless intermediate, whose threads
+    // `sliceIntermediate` sets.
     if (!chip)
       cmd.push(
         "-threads:v",
         String(
-          capThreads(
-            composed
-              ? finalEncoderPolicy({ width: ow, height: oh }, options.engine, options.mode, {
-                  faster: options.faster,
-                }).threads
-              : 1,
-            RUNG_THREAD_CAPS[rungOf(options.rung)].encoder,
-          ),
+          composed
+            ? finalEncoderPolicy({ width: ow, height: oh }, options.engine, options.mode, {
+                faster: options.faster,
+                frugal: options.frugal,
+              }).threads
+            : 1,
         ),
       );
   } else if (rungOf(options.rung) > 0 && !chip)

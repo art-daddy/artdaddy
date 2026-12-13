@@ -156,9 +156,10 @@ afterEach(async () => {
 });
 
 describe("required export preflight", () => {
+  // The processor's streamed export of a 1080p picture, as a plan records it now: its final x264 on four threads (art-daddy/backlog#596).
   const calibration: Pick<
     ExportCalibration,
-    "workload" | "output" | "quality" | "engine" | "revision"
+    "workload" | "output" | "quality" | "engine" | "encoder" | "revision"
   > = {
     workload: {
       width: 1920,
@@ -174,6 +175,7 @@ describe("required export preflight", () => {
     output: { width: 1920, height: 1080, fps: 30 },
     quality: "medium",
     engine: "partition-pipes-v1",
+    encoder: "x264-crf-threads4",
     revision: EXPORT_SPEED_REVISION,
   };
 
@@ -1637,9 +1639,10 @@ describe("whose export it is reported as", () => {
 // report says.
 describe("the questions an export asks before it starts", () => {
   const GB = 1e9;
+  // The processor's streamed export of a 1080p picture, as a plan records it now: its final x264 on four threads (art-daddy/backlog#596).
   const calibration: Pick<
     ExportCalibration,
-    "workload" | "output" | "quality" | "engine" | "revision"
+    "workload" | "output" | "quality" | "engine" | "encoder" | "revision"
   > = {
     workload: {
       width: 1920,
@@ -1655,6 +1658,7 @@ describe("the questions an export asks before it starts", () => {
     output: { width: 1920, height: 1080, fps: 30 },
     quality: "medium",
     engine: "partition-pipes-v1",
+    encoder: "x264-crf-threads4",
     revision: EXPORT_SPEED_REVISION,
   };
   const roomy = {
@@ -3357,6 +3361,8 @@ describe("what happened to an export, as its report tells it", () => {
     output: { width: 1080, height: 1920, fps: 30 },
     quality: "medium",
     engine,
+    // The processor's streamed export records its final x264's four threads (art-daddy/backlog#596); the one-pass export, x264's own count.
+    ...(engine === "partition-pipes-v1" ? { encoder: "x264-crf-threads4" as const } : {}),
     revision: EXPORT_SPEED_REVISION,
   });
   // What the app process prints at the end of a run, formatted as src-tauri/src/jobs/stream.rs does.

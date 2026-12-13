@@ -11,7 +11,16 @@
 // case says what the golden says. A change of the rule shows up as a change of ONE_PASS_ON_CHIP_CASES or ONE_PASS_ON_CHIP_CHANGED.
 // Since the rule asks for one part of the streamed engine (and a whole frame rate), it reaches no case of the golden: the dialog's 4K project
 // is 150 seconds and longer, which the streamed engine draws in more than one part, so every case says what the golden says again.
-import { sizeClassOf } from "../exportEncoder";
+//
+// art-daddy/backlog#596 (13 Dec 2026): the streamed engine's final x264 runs four threads up to DCI 4K (4096 x 2160 pixels) at the normal
+// setting, where it ran one up to 1080p and two above, and an export is estimated and remembered under the encoder it runs (`x264-crf-threads4`),
+// so a measurement made on one or two threads no longer speaks for it. The cases whose encoder is the processor's normal setting (Full, or Fast
+// with no chip named), whose engine is the streamed one and whose delivered picture is at most DCI 4K are read for that encoder, the dialog's and
+// the plan's (export) alike: their number is 0.27.0's own function (`estimateExport`) for it, which no sample of the golden ran on, so the number
+// is the guess from the size (or none), as for a case with no history. The chip's cases, the faster setting's (it keeps the threads it had: four
+// made it no faster where it was measured), the one-pass engine's and a picture above DCI 4K, whose final keeps its two threads, say what the
+// golden says. A change of the rule shows up as a change of THREADS4_CASES or THREADS4_CHANGED.
+import { sizeClassOf, type ExportEncoder } from "../exportEncoder";
 import { exceedsFileSequencePicture, type ExportEngine, type ExportMode } from "../exportOptions";
 import type { RenderWorkload } from "../renderPlan";
 
@@ -62,4 +71,28 @@ export function engineNow(
   output: { width: number; height: number; fps: number },
 ): ExportEngine {
   return onePassOnChip(entry, workload, output) ? "file-sequence-v1" : entry.engine;
+}
+
+/** How many cases of the golden art-daddy/backlog#596's rule reaches, and how many of those say another number. Counted from the golden with the
+ *  rule below when the rule was made (13 Dec 2026), never set to whatever a run finds: the rule reaches the 22 cases of the processor's normal
+ *  setting on the streamed engine (15 at x264-crf, delivered at 1080p, and 7 at x264-crf-threads2, at 1440p and 2160p; none is above DCI 4K),
+ *  and the 15 that read a measurement say another number. The other 7 were the guess from the size, which the thread count does not move. (The
+ *  first form of the rule moved the faster setting's 23 cases too: 45 cases, 30 of them another number.) */
+export const THREADS4_CASES = 22;
+export const THREADS4_CHANGED = 15;
+
+/** The encoder a case's estimate reads now (art-daddy/backlog#596): the four-thread variant of the processor's normal setting on the streamed
+ *  engine up to DCI 4K, else the one the golden recorded. Written from the rule, not from the code that applies it. */
+export function encoderNow(
+  entry: { encoder: ExportEncoder },
+  output: { width: number; height: number },
+  engine: ExportEngine,
+): ExportEncoder {
+  if (
+    !entry.encoder.startsWith("x264-crf") ||
+    engine !== "partition-pipes-v1" ||
+    output.width * output.height > 4096 * 2160
+  )
+    return entry.encoder;
+  return "x264-crf-threads4";
 }

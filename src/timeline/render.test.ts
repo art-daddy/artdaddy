@@ -990,7 +990,7 @@ describe("buildRenderCommand", () => {
         }
   });
 
-  it("builds today's proven command when asked frugal, the producers' 4 slices on as many threads and the read on one thread and nothing else, and says an export spends extra memory exactly where those differ: every streamed export with a sliced intermediate, whichever encoder the final runs (art-daddy/backlog#474)", () => {
+  it("builds today's proven command when asked frugal, the producers' 4 slices on as many threads, the read on one thread and the final x264 on today's threads and nothing else, and says an export spends extra memory exactly where those differ: every streamed export with a sliced intermediate, whichever encoder the final runs, and every one whose final x264 runs more threads than today's (art-daddy/backlog#474, art-daddy/backlog#596)", () => {
     const CONCAT = ["-f", "concat", "-safe", "1", "-i", "segments.ffconcat"];
     const readAt = (args: string[]): number =>
       args.findIndex((_, index) =>
@@ -1004,9 +1004,22 @@ describe("buildRenderCommand", () => {
           slices: step.args[step.args.indexOf("-slices") + 1],
           threads: step.args[step.args.indexOf("-threads:v", step.args.indexOf("-c:v")) + 1],
         }));
+    /** Where the final's own encoder threads sit (the `-threads:v` after its last `-c:v`), or -1 where it names none (the chip). */
+    const finalThreadsAt = (args: string[]): number => {
+      const at = args.indexOf("-threads:v", args.lastIndexOf("-c:v"));
+      return at < 0 ? -1 : at + 1;
+    };
     // Today's lean command: the 4 slices staging's producers cut before #148 made the count 8, encoded on as many threads. Written out here,
     // not read from render.ts: a frugal build is held to what staging ran.
     const LEAN = { slices: "4", threads: "4" };
+    // The final x264's threads, the export's and its frugal build's: four up to DCI 4K and two above (art-daddy/backlog#596), where staging
+    // ran one up to 1080p and two above. The 4K export is delivered at 1080p, so its final encodes 1080p.
+    const X264: Record<string, [string, string]> = {
+      "1080p": ["4", "1"],
+      "4K to 1080p": ["4", "1"],
+      tiny: ["4", "1"],
+      "8K": ["2", "2"],
+    };
     const cases: { label: string; canvas: { width: number; height: number }; options: Any }[] = [
       { label: "1080p", canvas: { width: 1920, height: 1080 }, options: {} },
       {
@@ -1078,7 +1091,27 @@ describe("buildRenderCommand", () => {
           expect(sliced, what).toBe(label === "1080p" || label === "4K to 1080p");
           // the chip reads on the producers' slices, the processor on one thread (#140's round 2)
           expect(plan.args[at], what).toBe(sliced && name === "the chip" ? own[0].slices : "1");
-          // putting the export's own read and slices back gives the export's own plan, whole
+          // the final x264 runs the export's threads, and its frugal build today's; the chip names none
+          const threadsAt = finalThreadsAt(plan.args);
+          const x264 = name === "the processor";
+          expect(threadsAt >= 0, what).toBe(x264);
+          const [threads, frugalThreads] = x264 ? X264[label] : [null, null];
+          if (x264) {
+            expect(plan.args[threadsAt], `${what}: the final x264`).toBe(threads);
+            expect(
+              frugal.args[finalThreadsAt(frugal.args)],
+              `${what}: frugal, the final x264`,
+            ).toBe(frugalThreads);
+            // the id the export is remembered under names the threads it ran (exportEncoder.ts `encoderIdFor`)
+            for (const [built, count] of [
+              [plan, threads],
+              [frugal, frugalThreads],
+            ] as const)
+              expect(built.encoder, what).toBe(
+                count === "1" ? "x264-crf" : `x264-crf-threads${count}`,
+              );
+          }
+          // putting the export's own read, slices, final threads and the id it is remembered under back gives the export's own plan, whole
           const back = structuredClone(frugal);
           back.args[at] = plan.args[at];
           for (const step of back.steps ?? [])
@@ -1087,11 +1120,15 @@ describe("buildRenderCommand", () => {
               step.args[step.args.indexOf("-threads:v", step.args.indexOf("-c:v")) + 1] =
                 own[0].threads;
             }
+          if (x264) back.args[finalThreadsAt(back.args)] = plan.args[threadsAt];
+          back.encoder = plan.encoder;
           expect(back, what).toEqual(plan);
-          expect(spendsExtraMemory(plan), what).toBe(sliced);
-          if (sliced) spent++;
+          const moreThreads = threads !== frugalThreads;
+          expect(spendsExtraMemory(plan), what).toBe(sliced || moreThreads);
+          if (sliced || moreThreads) spent++;
         }
-    expect(spent).toBe(8);
+    // 1080p and 4K to 1080p slice on either encoder (8), and the tiny export's final x264 runs four threads where it ran one (2)
+    expect(spent).toBe(10);
     // a plan nothing here made has no frugal build, and spends nothing it could leave out
     const one = tl(
       [{ media_ref: "/video.mp4", source_in: 0, source_out: 2, timeline_in: 0, timeline_out: 2 }],
@@ -1893,15 +1930,18 @@ describe("buildRenderCommand", () => {
         reason: "resource-pressure",
       });
       expect(processor.transport).toBe("partition-pipes-v1");
-      expect(processor.encoder).toBe("x264-crf-threads2");
+      expect(processor.encoder).toBe("x264-crf-threads4");
       expect(processor.args[processor.args.lastIndexOf("-c:v") + 1]).toBe("libx264");
-      expect(processor.args[processor.args.lastIndexOf("-threads:v") + 1]).toBe("2");
+      expect(processor.args[processor.args.lastIndexOf("-threads:v") + 1]).toBe("4");
       // Byte for byte the command the processor gets when it was chosen in the first place.
       const chosen = buildRenderCommand(timeline, "/chip.mp4", { ...onChip, mode: "quality" });
       expect([processor.args, processor.steps]).toEqual([chosen.args, chosen.steps]);
       // Its decoders and graph already run on one thread: the gentler rungs would be the same command.
       expect(ladderOf(plan)).toEqual([0]);
       expect(rebuildAtRung(plan, 2)!.args).toEqual(plan.args);
+      // The streamed engine has no gentler rung either: its final keeps its threads, which only its frugal build gives back (art-daddy/backlog#596).
+      expect(ladderOf(processor)).toEqual([0]);
+      expect(rebuildAtRung(processor, 2)!.args).toEqual(processor.args);
     });
 
     it("is never the one pass for a frugal build: the start again after a stop at the memory cap is the streamed command", () => {

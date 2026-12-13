@@ -20,8 +20,8 @@ import {
   encoderIdFor,
   sizeClassOf,
   type ChipMaker,
-  type EncoderKind,
   type ExportEncoder,
+  type X264Threads,
 } from "./exportEncoder";
 import { rungOf, type PeakSample, type Plan, type Rung } from "./exportPlan";
 import type { LeanOptions } from "./leanOptions";
@@ -32,23 +32,52 @@ import type { ExportResources } from "../platform/host";
  *  rungs made many exports faster and hungrier in other ways, so the times and peaks 0.27.0 stored (revision 1) no longer describe them. */
 export const EXPORT_SPEED_REVISION = 2;
 
+/** The largest picture whose streamed final x264 runs STREAMED_X264_THREADS threads: DCI 4K. Above it (6K, 8K) nothing was measured, and the
+ *  final keeps the two threads it had. */
+export const STREAMED_X264_MAX_PIXELS = 4096 * 2160;
+
+/** The threads the streamed engine's final x264 runs up to STREAMED_X264_MAX_PIXELS at the normal setting (art-daddy/backlog#596, 13 Dec
+ *  2026). Measured in pairs on the public client's GitHub runners (4 processors on Windows and Linux, 3 on the Mac) on a ten-minute 1080 x 1920
+ *  export: 1.60 to 1.65 times as fast as one thread and 1.09 to 1.17 times as fast as two, its peak at most half a GiB above one thread's and far
+ *  under the least memory a worker is given (src-tauri/src/jobs/budget.rs); at 4K 1.06 to 1.07 times as fast as two. x264's own count (one and a
+ *  half per processor) gained at most a few percent more there and grows with the PC, as its memory does (what made the one-pass engine leave
+ *  4K: FILE_SEQUENCE_MAX_PIXELS), so the count is pinned and the file does not depend on the PC's processor count. The faster setting (x264
+ *  veryfast) was measured the same way and four threads gained it nothing (0.93 to 1.05 times at 1080 x 1920, 0.99 to 1.00 at 4K): it keeps
+ *  the counts it had. */
+export const STREAMED_X264_THREADS = 4;
+
 /** The encoder an export runs and is remembered under. The chip is used only when Fast was chosen AND a chip is named
- *  (exportEncoder.ts `chooseEncoder` decides that); the faster setting only for Full quality's processor path. Anything
- *  else is today's encoder, id for id. */
+ *  (exportEncoder.ts `chooseEncoder` decides that); the faster setting only for Full quality's processor path. The one-pass engine's
+ *  x264 is today's encoder, id for id. The streamed engine pins its final x264's threads, and the id names the count: at the normal
+ *  setting four up to STREAMED_X264_MAX_PIXELS and two above. Built frugal (render.ts ExportOptions `frugal`), it keeps the counts it had
+ *  before art-daddy/backlog#596, one up to 1080p and two above, so a stop for memory starts again on the command that ran before; the
+ *  faster setting keeps them too (STREAMED_X264_THREADS). */
 export function finalEncoderPolicy(
   output: { width: number; height: number },
   engine: ExportEngine,
   mode: ExportMode = "quality",
-  route: { chip?: ChipMaker | null; faster?: boolean } = {},
-): { encoder: ExportEncoder; threads: 1 | 2 | null } {
+  route: { chip?: ChipMaker | null; faster?: boolean; frugal?: boolean } = {},
+): { encoder: ExportEncoder; threads: X264Threads | null } {
   const chip = mode === "fast" ? (route.chip ?? null) : null;
-  const twoThreads =
-    engine === "partition-pipes-v1" && chip === null && output.width * output.height > 1920 * 1080;
-  const kind: EncoderKind = chip ?? (route.faster ? "x264_fast" : "x264");
-  return {
-    encoder: encoderIdFor({ kind, twoThreads }),
-    threads: engine === "partition-pipes-v1" ? (twoThreads ? 2 : 1) : null,
-  };
+  const streamed = engine === "partition-pipes-v1";
+  if (chip !== null)
+    return { encoder: encoderIdFor({ kind: chip, threads: null }), threads: streamed ? 1 : null };
+  if (!streamed)
+    return {
+      encoder: encoderIdFor({ kind: route.faster ? "x264_fast" : "x264", threads: null }),
+      threads: null,
+    };
+  const pixels = output.width * output.height;
+  // The counts the streamed final x264 ran before art-daddy/backlog#596.
+  const before = pixels > 1920 * 1080 ? 2 : 1;
+  if (route.faster)
+    return { encoder: encoderIdFor({ kind: "x264_fast", threads: before }), threads: before };
+  const threads: X264Threads = route.frugal
+    ? before
+    : pixels <= STREAMED_X264_MAX_PIXELS
+      ? STREAMED_X264_THREADS
+      : 2;
+  return { encoder: encoderIdFor({ kind: "x264", threads }), threads };
 }
 
 // ffmpeg opens every input of a command at the start and decodes each on its own pool of frame threads, so the decoders hold (inputs x
@@ -75,7 +104,8 @@ export function decoderThreads(engine: ExportEngine, videoInputs: number): numbe
 // The one-pass engine's software encoder keeps frame and lookahead buffers per thread, and its default thread count follows the processor
 // count (one and a half per processor), so its memory grows with the machine as well as the picture. At 4K with every default, one clip failed
 // outright on a 16-processor Windows machine (the 4 GiB job limit, x264 could not allocate a frame) and finished at 74 % of the resident cutoff on
-// 8; eight clips failed on 4, 8 and 16. The streamed engine, whose final encoder is pinned to two threads, finished the same projects at 2.1-2.7
+// 8; eight clips failed on 4, 8 and 16. The streamed engine, whose final encoder was pinned to two threads then (four up to DCI 4K since
+// art-daddy/backlog#596: STREAMED_X264_THREADS, a count that does not grow with the PC), finished the same projects at 2.1-2.7
 // GiB on 4, 8 and 16 processors. Pictures above this size therefore leave the one-pass engine under the Automatic policy when the processor (x264)
 // encodes. The graphics chip keeps no such buffers on the processor, so a picture the chip encodes stays in one pass (`exceedsOnePass`) where the
 // project has few clips (CHIP_ONE_PASS_MAX_CLIPS). The size is the one the render composites at (the authored canvas made even), and a delivery
@@ -408,8 +438,12 @@ function encoderGain(encoder: ExportEncoder): number {
   return 1;
 }
 
-/** The processor's normal setting that an encoder is measured against: the same threading, so a streamed 4K export is
- *  compared with the two-thread processor run it would have been. */
+/** The processor's normal setting that an encoder is measured against: a run on the threads the encoder itself runs, or on the threads the
+ *  streamed engine gave x264 before art-daddy/backlog#596 (one up to 1080p, two above). The faster setting: the normal setting on its own
+ *  threads, so a streamed export is compared with the processor run it would have been. The chip: the run the estimate read before. A run on
+ *  the four threads the normal setting gets since is faster, and the gain divided into it would promise the faster setting or the chip more
+ *  than it gives. Where no such run exists (the normal setting's new streamed exports are remembered on four threads), the estimate is the
+ *  guess from the size. */
 function processorEquivalent(
   encoder: ExportEncoder,
   engine: ExportEngine,
@@ -849,7 +883,10 @@ export interface ExportOptions {
    *  8 slices themselves, whichever encoder the final runs (ffv1 keeps buffers for every slice; a frugal build cuts today's
    *  lean 4, render.ts `LEAN_INTERMEDIATE_SLICES`), and the clips' decoder threads a memory ceiling gives a one-pass command
    *  the graphics chip encodes beyond today's count (`memoryCeiling`, decoderBudget.ts: 1.0 to 1.1 GB more on a 2-minute
-   *  edit of 14 HD clips). A frugal plan never changes what is made, only how, and it is held to what staging 0a8cffaf built
+   *  edit of 14 HD clips), and the streamed final's x264 on four threads up to DCI 4K at the normal setting, where today's command
+   *  runs one up to 1080p and two above (`finalEncoderPolicy`, art-daddy/backlog#596: at most half a GiB more at the peak on the
+   *  runners it was measured on). A frugal plan never changes what is drawn, only how; the file differs only as x264's encode of it does
+   *  on another thread count (the same settings, its size within 0.05% where measured). It is held to what staging 0a8cffaf built
    *  (the frugal fixture of exportFullGuard.test.ts). Left out of a frugal build too, so that it stays today's command, though
    *  they spend less memory and so make no export one that spends extra memory: the spans fix 4 joins end to end (render.ts
    *  `joinPlan`), and the watermark made once (a frugal build draws it as that build did, `markEachFrame`). */

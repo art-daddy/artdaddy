@@ -177,8 +177,9 @@ describe("estimate: the legacy path (estimate_v2 off)", () => {
   });
 
   it("takes the engine the caller names, as the admission door does", () => {
+    // The streamed engine's final x264 runs four threads at 1080p, and its measurement is remembered under that id (art-daddy/backlog#596).
     const history = [
-      sample({ engine: "partition-pipes-v1", encoder: "x264-crf", elapsedSeconds: 333 }),
+      sample({ engine: "partition-pipes-v1", encoder: "x264-crf-threads4", elapsedSeconds: 333 }),
     ];
     expect(estimate(request({ flags: off, history }))!.basis).toBe("guess");
     expect(estimate(request({ flags: off, history, engine: "partition-pipes-v1" }))).toMatchObject({

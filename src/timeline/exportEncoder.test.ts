@@ -96,6 +96,7 @@ describe("the encoder ids history is kept under", () => {
       expect.arrayContaining([
         "x264-crf",
         "x264-crf-threads2",
+        "x264-crf-threads4",
         "x264-fast",
         "x264-fast-threads2",
         "chip-amd",
@@ -106,18 +107,37 @@ describe("the encoder ids history is kept under", () => {
   });
 
   it("is today's id for today's exports, and a different one as soon as anything about the encoder differs", () => {
-    expect(encoderIdFor({ kind: "x264", twoThreads: false })).toBe("x264-crf");
-    expect(encoderIdFor({ kind: "x264", twoThreads: true })).toBe("x264-crf-threads2");
-    expect(encoderIdFor({ kind: "x264_fast", twoThreads: false })).toBe("x264-fast");
-    expect(encoderIdFor({ kind: "x264_fast", twoThreads: true })).toBe("x264-fast-threads2");
-    for (const maker of CHIP_MAKERS) {
-      expect(encoderIdFor({ kind: maker, twoThreads: false })).toBe(`chip-${maker}`);
-      expect(encoderIdFor({ kind: maker, twoThreads: true })).toBe(`chip-${maker}`);
+    // No pinned count (the one-pass engine's) and one thread are the ids exports have always had.
+    for (const threads of [null, 1] as const) {
+      expect(encoderIdFor({ kind: "x264", threads })).toBe("x264-crf");
+      expect(encoderIdFor({ kind: "x264_fast", threads })).toBe("x264-fast");
     }
-    const ids = new Set<string>();
-    for (const kind of ["x264", "x264_fast", ...CHIP_MAKERS] as const)
-      for (const twoThreads of [false, true]) ids.add(encoderIdFor({ kind, twoThreads }));
-    for (const id of ids) expect(ENCODER_IDS as readonly string[]).toContain(id);
+    expect(encoderIdFor({ kind: "x264", threads: 2 })).toBe("x264-crf-threads2");
+    expect(encoderIdFor({ kind: "x264_fast", threads: 2 })).toBe("x264-fast-threads2");
+    expect(encoderIdFor({ kind: "x264", threads: 4 })).toBe("x264-crf-threads4");
+    // The chip has no x264 threads to name.
+    for (const maker of CHIP_MAKERS)
+      for (const threads of [null, 1, 2, 4] as const)
+        expect(encoderIdFor({ kind: maker, threads })).toBe(`chip-${maker}`);
+    for (const id of [
+      ...([null, 1, 2, 4] as const).map((threads) => encoderIdFor({ kind: "x264", threads })),
+      ...([null, 1, 2] as const).map((threads) => encoderIdFor({ kind: "x264_fast", threads })),
+    ])
+      expect(ENCODER_IDS as readonly string[]).toContain(id);
+  });
+
+  it("never lets a measurement at one pinned x264 thread count speak for another, and names the count in the id (art-daddy/backlog#596)", () => {
+    const x264 = ([1, 2, 4] as const).map((threads) => encoderIdFor({ kind: "x264", threads }));
+    // The faster setting runs one or two threads only (art-daddy/backlog#596: four gained it nothing where it was measured).
+    const faster = ([1, 2] as const).map((threads) => encoderIdFor({ kind: "x264_fast", threads }));
+    expect(new Set([...x264, ...faster]).size).toBe(5);
+    // What reads an id back (the QA harness checks the final's -threads:v against it) can tell the count from the id alone.
+    for (const threads of [2, 4] as const)
+      expect(encoderIdFor({ kind: "x264", threads }), `x264 on ${threads}`).toMatch(
+        new RegExp(`-threads${threads}$`),
+      );
+    expect(encoderIdFor({ kind: "x264_fast", threads: 2 })).toMatch(/-threads2$/);
+    for (const id of [x264[0], faster[0]]) expect(id).not.toMatch(/-threads\d+$/);
   });
 });
 

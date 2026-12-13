@@ -18,6 +18,7 @@ export type Tier = "high" | "medium" | "low";
 export const ENCODER_IDS = [
   "x264-crf",
   "x264-crf-threads2",
+  "x264-crf-threads4",
   "x264-fast",
   "x264-fast-threads2",
   "chip-amd",
@@ -28,10 +29,30 @@ export type ExportEncoder = (typeof ENCODER_IDS)[number];
 
 export type EncoderKind = "x264" | "x264_fast" | ChipMaker;
 
-export function encoderIdFor(input: { kind: EncoderKind; twoThreads: boolean }): ExportEncoder {
-  if (input.kind === "x264") return input.twoThreads ? "x264-crf-threads2" : "x264-crf";
-  if (input.kind === "x264_fast") return input.twoThreads ? "x264-fast-threads2" : "x264-fast";
-  return `chip-${input.kind}`;
+/** The thread counts the streamed engine pins its final x264 to (exportOptions.ts `finalEncoderPolicy`); null is a count it does
+ *  not pin (the one-pass engine leaves it to ffmpeg). The faster setting runs one or two: four made it no faster where it was
+ *  measured (art-daddy/backlog#596), so no id names it on four. */
+export type X264Threads = 1 | 2 | 4;
+
+/** The id names x264's pinned thread count, so a measurement made at one count never estimates another (art-daddy/backlog#596). */
+export function encoderIdFor(
+  input:
+    | { kind: "x264"; threads: X264Threads | null }
+    | { kind: "x264_fast"; threads: 1 | 2 | null }
+    | { kind: ChipMaker; threads: X264Threads | null },
+): ExportEncoder {
+  switch (input.kind) {
+    case "x264":
+      return input.threads === 4
+        ? "x264-crf-threads4"
+        : input.threads === 2
+          ? "x264-crf-threads2"
+          : "x264-crf";
+    case "x264_fast":
+      return input.threads === 2 ? "x264-fast-threads2" : "x264-fast";
+    default:
+      return `chip-${input.kind}`;
+  }
 }
 
 /** What each tier stands for on each maker's chip. AMD was measured against x264 CRF 18, 23 and 28 on real footage

@@ -632,7 +632,7 @@ try {
     // The command's thread count and the history identity are two views of one product decision: assert that they agree instead of
     // carrying a second copy of the thread policy here (the product's own tests walk the policy for every preset).
     if (native.selection.backend === "partition-pipes-v1")
-      assert.equal(native.encoderThreads, native.calibrationEncoder === "x264-crf-threads2" ? "2" : "1",
+      assert.equal(native.encoderThreads, /-threads(\d+)$/.exec(native.calibrationEncoder ?? "")?.[1] ?? "1",
         `Final encoder threads ${native.encoderThreads} disagree with the recorded history identity ${native.calibrationEncoder}`);
     assert.ok(native.calibrationRecords > 0, "Validated published exports must populate encoder-specific local measured history");
     if (fastEncoderProbe) {
