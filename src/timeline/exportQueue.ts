@@ -897,23 +897,26 @@ export function exportVia(
   return ctx?.surface === "mcp" ? "mcp" : "menu";
 }
 
-/** A chip's maker as the trace says it: 1 AMD, 2 NVIDIA, 3 Intel, 4 Apple, and 10 more for the 4K size class at 30 frames a second and 20 more for the one at 60
- *  (the server keeps any whole number, so a class costs nothing there). */
-const MAKER_CODES: Record<ChipMaker, number> = { amd: 1, nvidia: 2, intel: 3, apple: 4 };
-const CLASS_CODES: Record<SizeClass, number> = { hd: 0, uhd: 10, uhd60: 20 };
-export function makerCode(maker: ChipMaker, sizeClass?: SizeClass): number {
-  return MAKER_CODES[maker] + (sizeClass ? CLASS_CODES[sizeClass] : 0);
-}
-
-const isChipEncoder = (encoder: string): encoder is ChipMaker =>
-  (CHIP_MAKERS as readonly string[]).includes(encoder);
-
 /** The encoders and chips the server's report lists (api/exportVocabulary.ts). The report leaves out one it does not list
  *  yet (a Mac's chip, until the server learns it first): the export still says the rest. */
 const isReportedEncoder = (encoder: string): encoder is ExportEncoderKind =>
   (EXPORT_ENCODERS as readonly string[]).includes(encoder);
 const isReportedChip = (chip: string): chip is ExportChip =>
   (EXPORT_CHIPS as readonly string[]).includes(chip);
+
+/** A chip's maker as the trace says it: 1 AMD, 2 NVIDIA, 3 Intel, and 10 more for the 4K size class at 30 frames a second and 20 more for the one at 60
+ *  (the server keeps any whole number, so a class costs nothing there). A maker the server's list does not name yet (a Mac's
+ *  chip, until the server and both privacy texts name it) is told as 0: the test's result, class and time still go, its maker does not. */
+const MAKER_CODES: Record<ExportChip, number> = { amd: 1, nvidia: 2, intel: 3 };
+const CLASS_CODES: Record<SizeClass, number> = { hd: 0, uhd: 10, uhd60: 20 };
+export function makerCode(maker: ChipMaker, sizeClass?: SizeClass): number {
+  return (
+    (isReportedChip(maker) ? MAKER_CODES[maker] : 0) + (sizeClass ? CLASS_CODES[sizeClass] : 0)
+  );
+}
+
+const isChipEncoder = (encoder: string): encoder is ChipMaker =>
+  (CHIP_MAKERS as readonly string[]).includes(encoder);
 
 /** The graphics chip's part of an export's story (exportChoice.ts): its tests, the Mode row the person was shown, and the
  *  mode the export ran in. A PC with no chip has nothing to tell. */

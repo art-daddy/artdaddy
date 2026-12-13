@@ -46,6 +46,7 @@ import oldTable from "./__fixtures__/chooseEncoder.golden.json";
 import { combinations, readTable, type Table } from "./__fixtures__/chooseEncoderTable";
 import { amd, harness, nvidia, type Behaviour } from "../test/chipHarness";
 import { CHIP_MAKERS, SIZE_CLASSES } from "./exportEncoder";
+import { EXPORT_CHIPS } from "../api/exportVocabulary";
 import { setCanvasTool } from "./ops";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -897,7 +898,8 @@ describe("the graphics chip, from the export tool to the card", () => {
 
   // The number is what the server is told of a chip test: the maker and the class in one whole number. Written out, so that a class
   // added later without a number of its own, or a number two classes share, is a failure here and not a report nobody can read.
-  it("numbers every test by maker and class: 1 to 4 at 1080p, 11 to 14 at 4K, 21 to 24 at 4K 60, and no two the same", () => {
+  // A maker the server's list does not name yet (a Mac's chip) is told by its class alone: the server learns a fact before an app sends it.
+  it("numbers every test by maker and class: 1 to 3 at 1080p, 11 to 13 at 4K, 21 to 23 at 4K 60, no two the same, and a maker the server does not list yet by its class alone", () => {
     const numbers = Object.fromEntries(
       CHIP_MAKERS.flatMap((maker) =>
         SIZE_CLASSES.map((sizeClass) => [`${maker}/${sizeClass}`, makerCode(maker, sizeClass)]),
@@ -913,11 +915,22 @@ describe("the graphics chip, from the export tool to the card", () => {
       "intel/hd": 3,
       "intel/uhd": 13,
       "intel/uhd60": 23,
-      "apple/hd": 4,
-      "apple/uhd": 14,
-      "apple/uhd60": 24,
+      "apple/hd": 0,
+      "apple/uhd": 10,
+      "apple/uhd60": 20,
     });
     expect(new Set(Object.values(numbers)).size).toBe(Object.values(numbers).length);
+  });
+
+  // The same rule walked over every maker and class against the server's own list (api/exportVocabulary.ts), so it holds the day the
+  // table above is rewritten: the ones digit names a maker exactly when the server lists that maker.
+  it("names a chip's maker in the trace only when the server's list names it", () => {
+    for (const maker of CHIP_MAKERS)
+      for (const sizeClass of SIZE_CLASSES)
+        expect(
+          makerCode(maker, sizeClass) % 10 !== 0,
+          `${maker}/${sizeClass} names its maker only when the server lists it`,
+        ).toBe((EXPORT_CHIPS as readonly string[]).includes(maker));
   });
 
   // A 3840 by 2160 project at 60 frames a second, through the real lookup, the real choice and the real command: the chip is used
@@ -1031,7 +1044,7 @@ describe("the graphics chip, from the export tool to the card", () => {
     const NO_SESSION =
       "native render failed: [h264_videotoolbox @ 0x7fee3df0b640] Cannot create compression session: -12908\n";
 
-    it("runs a long export on the Mac's encoder, and its report leaves out the encoder and chip the server does not list yet", async () => {
+    it("runs a long export on the Mac's encoder, and its report leaves out the encoder, chip and maker the server does not list yet", async () => {
       const t = await longProject();
       vi.mocked(findChip).mockResolvedValue({
         chip: appleChip(),
@@ -1059,12 +1072,13 @@ describe("the graphics chip, from the export tool to the card", () => {
       const report = reported.at(-1)!;
       expect(report).toMatchObject({ status: "done", mode_reason: "chip_default" });
       // The server's list of encoders and chips has no Mac yet, and a value outside it is dropped on the way; the report
-      // leaves the two out itself, so what it sends is what is kept.
+      // leaves the two out itself, so what it sends is what is kept. The chip test's step says its result, class and time
+      // but no maker (0), the same rule: the server and both privacy texts name a maker before an app sends it.
       expect(report).not.toHaveProperty("encoder");
       expect(report).not.toHaveProperty("chip");
       expect((report.trace as Any[]).find((e) => e.e === "chip_test")).toMatchObject({
         v: "passed",
-        n: 4,
+        n: 0,
         m: 1400,
       });
     });
@@ -1090,7 +1104,7 @@ describe("the graphics chip, from the export tool to the card", () => {
       expect(reported.at(-1)).not.toHaveProperty("encoder");
       expect(story(reported.at(-1)!)).toEqual(expect.arrayContaining(["chip_failed:chip"]));
       expect((reported.at(-1)!.trace as Any[]).find((e) => e.e === "chip_failed")).toMatchObject({
-        n: 4,
+        n: 0,
       });
 
       await retryExport(started.job_id);
