@@ -4,16 +4,28 @@
 // Off is the person's own switch (artdaddy.chipPref.v1): the chip is then never tested, offered or used (`findChip` reads it).
 // Where this row is drawn the dialog leaves out the old Mode row (Full quality / Fast), which says the same about the same chip: `onDrawn` is how the
 // dialog knows.
-import { useEffect, useLayoutEffect, useState } from "react";
+// Where the dialog provides `ChipRowReporter` (the D2 view, whose Advanced settings door hides this row), the row also tells it what it knows and hands
+// it the way back to Auto, so the front can say a saved Off or an old NVIDIA driver with the door closed (#608, timeline/chipNotice.ts).
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 
 import { exportFlag } from "../api/exportFlags";
 import { processorName } from "../platform/host";
 import { chipAdvice } from "../timeline/chipAdvice";
+import { CHIP_NOTICE_WORDS, offCostsSpeed } from "../timeline/chipNotice";
 import { readChipPref, writeChipPref, type ChipPref } from "../timeline/chipPref";
 import { chipRowModel, type ChipRowState } from "../timeline/chipRow";
 import { chipStatusOf, findChip, liftChipSetAside, type ChipStatus } from "../timeline/chipTest";
 import { sizeClassOf, type SizeClass } from "../timeline/exportEncoder";
 import { deliveredPicture, type ExportResolution } from "../timeline/exportOptions";
+import { ChipRowReporter } from "./chipRowReport";
 
 const TRY_AGAIN = "Try it again now";
 
@@ -109,36 +121,36 @@ export default function ChipRow({
     };
   }, [sizeClass, pref, again]);
 
-  const model = chipRowModel({
+  // What the row knows: the model's inputs, and what it tells the dialog's front.
+  const facts = {
     found: status?.found === true,
     pref,
-    testing,
     verdict: status?.verdict ?? "unknown",
     setAside: status?.setAside === true,
     flagsOn: status?.flagsOn === true,
-    quickFlagOn: exportFlag("quick_export"),
     sizeServed: sizeClass !== null,
-  });
+  };
+  const model = chipRowModel({ ...facts, testing, quickFlagOn: exportFlag("quick_export") });
   const drawn = model.visible && model.note !== null;
   // Answered: the first look has put the chip's status in, or has ended without one.
   const answered = status !== null || !testing;
   useLayoutEffect(() => {
     if (answered) onDrawn?.(drawn);
   }, [answered, drawn, onDrawn]);
-  if (!model.visible || model.note === null) return null;
 
-  const choose = (next: ChipPref): void => {
-    if (next === pref) return;
+  // The switch. One function for the row's whole life, so the dialog's front can hold the way back to Auto and press it as the Auto choice would.
+  const prefNow = useRef(pref);
+  prefNow.current = pref;
+  const onChangeNow = useRef(onChange);
+  onChangeNow.current = onChange;
+  const choose = useCallback((next: ChipPref): void => {
+    if (next === prefNow.current) return;
+    prefNow.current = next;
     writeChipPref(storage(), next);
     setPref(next);
-    onChange?.();
-  };
-  const tryAgain = (): void => {
-    void liftChipSetAside().then(() => {
-      onChange?.();
-      setAgain((count) => count + 1);
-    });
-  };
+    onChangeNow.current?.();
+  }, []);
+  const turnOn = useCallback(() => choose("auto"), [choose]);
 
   // Words that are the person's to act on, only where the row has settled on an answer (and never beside "Off").
   const hint =
@@ -152,6 +164,49 @@ export default function ChipRow({
           processor,
         })
       : null;
+
+  // What the row knows, told to the dialog's front once the first look has answered (nothing before: "not known yet" must not read as "no chip").
+  const report = useContext(ChipRowReporter);
+  const { found, verdict, setAside, flagsOn, sizeServed } = facts;
+  const adviceKind = hint?.kind ?? null;
+  const adviceText = hint?.text ?? null;
+  useEffect(() => {
+    if (!report) return;
+    const advice =
+      adviceKind !== null && adviceText !== null ? { kind: adviceKind, text: adviceText } : null;
+    report(
+      answered
+        ? { facts: { found, pref, verdict, setAside, flagsOn, sizeServed, advice }, turnOn }
+        : null,
+    );
+  }, [
+    report,
+    answered,
+    found,
+    pref,
+    verdict,
+    setAside,
+    flagsOn,
+    sizeServed,
+    adviceKind,
+    adviceText,
+    turnOn,
+  ]);
+  useEffect(() => () => report?.(null), [report]);
+
+  // Off says it is slower exactly where the Off note says what Off costs.
+  const slowerId = useId();
+  const offSlower = offCostsSpeed(facts);
+
+  if (!model.visible || model.note === null) return null;
+
+  const tryAgain = (): void => {
+    void liftChipSetAside().then(() => {
+      onChange?.();
+      setAgain((count) => count + 1);
+    });
+  };
+
   const shownNote = (model.state === "none" ? undefined : notes?.[model.state]) ?? model.note;
   const link = model.action === "try_again_now" && shownNote.endsWith(TRY_AGAIN);
 
@@ -164,19 +219,35 @@ export default function ChipRow({
           aria-label="Graphics chip"
           className="flex min-h-9 min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-1 text-sm text-neutral-100"
         >
-          {(["auto", "off"] as const).map((value) => (
-            <label key={value} className="inline-flex items-center gap-2">
-              <input
-                type="radio"
-                name="chip-pref"
-                value={value}
-                checked={pref === value}
-                onChange={() => choose(value)}
-                className="accent-accent"
-              />
-              {value === "auto" ? "Auto" : "Off"}
-            </label>
-          ))}
+          {(["auto", "off"] as const).map((value) => {
+            // The mark is outside the label, so the choice is still named "Off"; it describes the choice instead.
+            const marked = value === "off" && offSlower;
+            return (
+              <span key={value} className="inline-flex items-center gap-1.5">
+                <label className="inline-flex items-center gap-2">
+                  <input
+                    type="radio"
+                    name="chip-pref"
+                    value={value}
+                    checked={pref === value}
+                    onChange={() => choose(value)}
+                    aria-describedby={marked ? slowerId : undefined}
+                    className="accent-accent"
+                  />
+                  {value === "auto" ? "Auto" : "Off"}
+                </label>
+                {marked && (
+                  <span
+                    id={slowerId}
+                    data-testid="chip-row-off-slower"
+                    className="text-xs text-neutral-400"
+                  >
+                    {CHIP_NOTICE_WORDS.offSlower}
+                  </span>
+                )}
+              </span>
+            );
+          })}
         </div>
       </div>
       <p data-testid="chip-row-note" className="mt-0.5 pl-[5.75rem] leading-snug">
