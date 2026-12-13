@@ -19,6 +19,8 @@ const read = (rel) => readFileSync(path.join(ROOT, rel), "utf8");
 const BY_HAND = {
   adapters_of_this_pc:
     "reads this PC's graphics adapters and only prints what it found: a diagnostic for a PC with a graphics chip, which no CI runner has",
+  an_export_held_still_for_minutes_keeps_its_pipes_its_sink_and_its_chip_session:
+    "holds a real export still for as long as ARTDADDY_FREEZE_GATE_SECONDS says, encoding on an AMD graphics chip, which no CI runner has (art-daddy/backlog#600)",
 };
 
 function filesUnder(rel, keep) {

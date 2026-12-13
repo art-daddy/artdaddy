@@ -2344,3 +2344,135 @@ mod tests {
     assert_eq!(legacy_starts.load(Ordering::Relaxed), 0);
   }
 }
+
+/// Whether an export held still for minutes keeps everything it holds open: the pipes between its workers, the app's own
+/// output sink and the graphics chip's encoder session (art-daddy/backlog#600). Run by hand on a PC with an AMD graphics
+/// chip, which no CI runner has: ARTDADDY_FREEZE_GATE_SECONDS says how long to hold the export, and the test does nothing
+/// without it.
+///   cargo test --lib -- jobs::stream::freeze_gate:: --include-ignored --nocapture --test-threads 1
+#[cfg(all(test, windows))]
+mod freeze_gate {
+  use super::*;
+  use super::super::budget::Frozen;
+  use sha2::Digest;
+  use std::sync::mpsc;
+
+  const FRAMES: usize = 480;
+  const SMALL_FRAME: usize = 64 * 36 * 3 / 2;
+
+  fn ffmpeg() -> std::path::PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries").join("artdaddy-ffmpeg-x86_64-pc-windows-msvc.exe")
+  }
+
+  fn strings(args: &[&str]) -> Vec<String> { args.iter().map(|arg| (*arg).to_owned()).collect() }
+
+  /// Two partitions drawn at 1080p, streamed through the app's pipes into the AMD chip's encoder with the arguments the app
+  /// gives it (exportEncoder.ts) and written through the app's own output sink.
+  fn chip_export(root: &Path, stage: &Path) -> JobSpec {
+    let producer = |pattern: &str, name: &str| strings(&["-y", "-v", "error", "-nostdin", "-f", "lavfi", "-i", pattern,
+      "-c:v", "ffv1", "-pix_fmt", "yuv420p", "-an", "-t", "8", "-f", "nut", name]);
+    let mut last = strings(&["-y", "-v", "error", "-nostdin", "-f", "concat", "-safe", "1", "-i", "segments.ffconcat",
+      "-c:v", "h264_amf", "-pix_fmt", "yuv420p", "-usage", "transcoding", "-quality", "quality", "-rc", "cqp",
+      "-qp_i", "18", "-qp_p", "18", "-qp_b", "18", "-an", "-t", "16"]);
+    last.push(stage.to_string_lossy().into_owned());
+    JobSpec { id: "freeze-gate".into(), lane: "export".into(), program: "ffmpeg".into(),
+      args: producer("testsrc2=s=1920x1080:r=30:d=8", "part0.nut"),
+      steps: vec![producer("testsrc2=s=1920x1080:r=30:d=8,hue=H=t", "part1.nut"), last],
+      cwd: Some(root.to_string_lossy().into_owned()),
+      meta: serde_json::json!({ "_native_final_stage": stage.to_string_lossy(), "pcFloor": false, "activityMarks": false }) }
+  }
+
+  /// One run of the export, held still for `hold` once the chip has written part of the file while a producer still draws:
+  /// the file it wrote, its frames decoded small, and what the hold saw.
+  fn export(hold: Option<Duration>) -> (Vec<u8>, Vec<u8>, String) {
+    let root = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let stage = out.path().join("chip.mp4");
+    std::fs::File::create(&stage).unwrap();
+    let workspace = super::super::Workspace::new(20_000_000_000);
+    let key = super::super::Supervisor::workspace_key(&stage);
+    let _claim = workspace.claim_output(&key, &|| Ok(())).unwrap();
+    let spec = chip_export(root.path(), &stage);
+    let (sender, receiver) = mpsc::channel();
+    let log = Arc::new(Mutex::new(String::new()));
+    let kept = log.clone();
+    let observer: Observer = Arc::new(move |event| match event {
+      ProcEvent::Exit(code) => { let _ = sender.send(code); },
+      ProcEvent::Stderr(text) => kept.lock().unwrap().push_str(&text),
+      ProcEvent::Stdout(_) => {},
+    });
+    let registry: Registry = Arc::default();
+    let started = Instant::now();
+    let pid = spawn(&ffmpeg(), &spec, observer, Arc::new(|| Ok(())), registry.clone(), workspace.clone()).unwrap();
+    let control = registry.lock().unwrap().get(&(spec.id.clone(), pid)).cloned().unwrap();
+    let mut seen = String::from("not held");
+    if let Some(hold) = hold {
+      let until = Instant::now() + Duration::from_secs(120);
+      loop {
+        let written = control.output_written();
+        let producing = control.state.lock().unwrap().children.values()
+          .any(|worker| matches!(worker.role, WorkerRole::PartitionProducer));
+        if written > 0 && producing { break; }
+        assert!(Instant::now() < until, "the export never reached its middle: written={written}");
+        std::thread::sleep(Duration::from_millis(20));
+      }
+      let mut held: HashMap<u32, (WorkerRole, Arc<SharedChild>, Frozen)> = HashMap::new();
+      let hold_all = |held: &mut HashMap<u32, (WorkerRole, Arc<SharedChild>, Frozen)>| {
+        let workers = control.state.lock().unwrap().children.values().cloned().collect::<Vec<_>>();
+        for worker in workers {
+          match held.get_mut(&worker.child.id()) {
+            Some((_, _, frozen)) => frozen.again().unwrap(),
+            None => { held.insert(worker.child.id(), (worker.role, worker.child.clone(), Frozen::hold(&worker.child).unwrap())); },
+          }
+        }
+      };
+      hold_all(&mut held);
+      let at = started.elapsed();
+      // Bytes the encoder sent before it stopped can still be on their way to the sink: count from a moment later.
+      std::thread::sleep(Duration::from_millis(500));
+      hold_all(&mut held);
+      let still = control.output_written();
+      let begun = Instant::now();
+      while begun.elapsed() < hold {
+        std::thread::sleep(Duration::from_secs(1).min(hold.saturating_sub(begun.elapsed())).max(Duration::from_millis(1)));
+        hold_all(&mut held);
+        assert_eq!(control.output_written(), still, "a held export went on writing");
+        for (role, child, _) in held.values() {
+          assert!(matches!(child.try_wait(), Ok(None)), "a held {} ended while held", serde_json::json!(role));
+        }
+      }
+      let roles = held.values().map(|(role, child, _)| format!("{} {}", serde_json::json!(role), child.id())).collect::<Vec<_>>();
+      seen = format!("held {} workers ({}) {:.1} s into the export at {still} bytes written, for {:.1} s",
+        held.len(), roles.join(", "), at.as_secs_f64(), begun.elapsed().as_secs_f64());
+      held.clear();
+    }
+    let let_go = Instant::now();
+    let code = receiver.recv_timeout(Duration::from_secs(600)).expect("the export did not settle");
+    let log = log.lock().unwrap().clone();
+    assert_eq!(code, Some(0), "{seen}\n{log}");
+    seen.push_str(&format!("; settled {:.1} s after that, {:.1} s in all", let_go.elapsed().as_secs_f64(), started.elapsed().as_secs_f64()));
+    let bytes = std::fs::read(&stage).unwrap();
+    let decoded = Command::new(ffmpeg()).args(["-nostdin", "-v", "error", "-i"]).arg(&stage)
+      .args(["-map", "0:v:0", "-vf", "scale=64:36", "-pix_fmt", "yuv420p", "-f", "rawvideo", "pipe:1"]).output().unwrap();
+    assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+    assert_eq!(decoded.stdout.len(), FRAMES * SMALL_FRAME, "{seen}: the file does not hold every frame");
+    (bytes, decoded.stdout, seen)
+  }
+
+  fn hash(bytes: &[u8]) -> String { format!("{:x}", sha2::Sha256::digest(bytes)) }
+
+  #[test]
+  #[ignore = "needs an AMD graphics chip and ARTDADDY_FREEZE_GATE_SECONDS; run by hand"]
+  fn an_export_held_still_for_minutes_keeps_its_pipes_its_sink_and_its_chip_session() {
+    let Ok(seconds) = std::env::var("ARTDADDY_FREEZE_GATE_SECONDS") else { return };
+    let hold = Duration::from_secs(seconds.parse().expect("ARTDADDY_FREEZE_GATE_SECONDS is a whole number of seconds"));
+    let (first, first_frames, first_seen) = export(None);
+    let (again, again_frames, again_seen) = export(None);
+    let (held, held_frames, held_seen) = export(Some(hold));
+    println!("FREEZE GATE uninterrupted: {} ({} bytes; frames {}; {first_seen})", hash(&first), first.len(), hash(&first_frames));
+    println!("FREEZE GATE again:         {} ({} bytes; frames {}; {again_seen})", hash(&again), again.len(), hash(&again_frames));
+    println!("FREEZE GATE held:          {} ({} bytes; frames {}; {held_seen})", hash(&held), held.len(), hash(&held_frames));
+    assert_eq!(hash(&first), hash(&again), "the chip does not write the same file twice, so a held run cannot be compared by its bytes");
+    assert_eq!(hash(&held), hash(&first), "the export held still wrote a different file");
+  }
+}
