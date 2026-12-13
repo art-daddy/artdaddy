@@ -521,6 +521,47 @@ describe("while the app holds the export because the PC is short of memory", () 
     expect(held.t).toBe(SLOW_AFTER_SECONDS + HELD);
     expect(held.view).toEqual(plain.view);
   });
+
+  it("reads the pace from the first picture on the same clock, when the hold came before the first picture", () => {
+    // A streamed export four times over its estimate (1,500 s said, 6,000 s of running) whose first picture comes 65 s in,
+    // held for ten minutes 30 s in: before that picture.
+    const HELD = 600;
+    const rec = record({ estimate: { seconds: 1500, basis: "history" } });
+    const feedAt = (running: number, over: Partial<LiveFacts> = {}): LiveFacts => {
+      const share = Math.max(0, Math.min(1, (running - 65) / (6000 - 65)));
+      return {
+        stage: share > 0 ? "rendering" : "preparing",
+        startedAt: START,
+        fraction: share > 0 ? share / 2 : null,
+        etaSec: null,
+        step: 0,
+        steps: 2,
+        lastMoveAt: START + running * 1000,
+        busy: true,
+        ...over,
+      };
+    };
+    const firstSlow = (held: boolean) => {
+      __resetHelp3c();
+      __resetFacts3c();
+      for (let t = TICK; t <= 300 + (held ? HELD : 0); t += TICK) {
+        const holding = held && t > 30 && t <= 30 + HELD;
+        const running = !held || t <= 30 ? t : holding ? 30 : t - HELD;
+        const feed = holding
+          ? feedAt(30, { paused: true, pausedAt: START + 30_000 })
+          : feedAt(
+              running,
+              held && t > 30 ? { heldMs: HELD * 1000, lastMoveAt: START + t * 1000 } : {},
+            );
+        const view = tick(t, feed, rec)?.view;
+        if (view?.kind === "slow") return { running, view };
+      }
+      return null;
+    };
+    const plain = firstSlow(false);
+    expect(plain?.running).toBeGreaterThanOrEqual(SLOW_AFTER_SECONDS);
+    expect(firstSlow(true)).toEqual(plain);
+  });
 });
 
 describe("the switch for the help (S2): read at every look, never remembered", () => {
