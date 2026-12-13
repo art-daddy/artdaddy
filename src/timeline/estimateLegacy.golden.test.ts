@@ -250,21 +250,17 @@ describe("the legacy estimate golden (0.27.0's numbers)", () => {
         expect(wantedOf(entry), entry.id).toBe(entry.expected);
   });
 
-  it("is moved by art-daddy/backlog#596's rule in exactly the processor's normal-setting cases on the streamed engine up to DCI 4K, which read four threads no sample of the golden ran on", () => {
+  it("is moved by art-daddy/backlog#596's rule in exactly the processor's normal-setting cases on the streamed engine up to DCI 4K, which read four threads no sample of the golden ran on, and only in their memory", () => {
     const reached = golden.cases.filter(reachesThreads4);
     expect(reached).toHaveLength(THREADS4_CASES);
     for (const entry of reached) {
       expect(entry.engine, entry.id).toBe("partition-pipes-v1");
       expect(entry.encoder.startsWith("x264-crf"), entry.id).toBe(true);
       expect(entry.output[0] * entry.output[1], entry.id).toBeLessThanOrEqual(4096 * 2160);
-      // No sample ran on four threads: the case says the guess from the size or nothing, and never claims a size or a memory.
-      const wanted = wantedOf(entry);
-      expect(wanted.seconds === null || wanted.guessed, entry.id).toBe(true);
-      expect([wanted.finalBytes, wanted.memoryBytes, wanted.temporaryBytes], entry.id).toEqual([
-        null,
-        null,
-        null,
-      ]);
+      // No sample ran on four threads: the case reads the same export's run on the threads the final had before (one up to 1080p, two
+      // above: the encoder the golden recorded) and says its time and sizes, as the golden does, or the same guess from the size. A
+      // peak measured on fewer threads is never claimed for four.
+      expect(wantedOf(entry), entry.id).toEqual({ ...entry.expected, memoryBytes: null });
     }
     // The chip's cases, the faster setting's, the one-pass engine's and a picture above DCI 4K keep their encoder.
     for (const entry of golden.cases)
@@ -279,10 +275,9 @@ describe("the legacy estimate golden (0.27.0's numbers)", () => {
       (entry) => JSON.stringify(wantedOf(entry)) !== JSON.stringify(entry.expected),
     );
     expect(changed).toHaveLength(THREADS4_CHANGED);
-    // A measurement on one or two threads no longer speaks for four: every case that read one says another number.
+    // Exactly the cases that claimed a memory say none.
     for (const entry of reached)
-      if (entry.expected.seconds !== null && !entry.expected.guessed)
-        expect(changed, entry.id).toContain(entry);
+      expect(changed.includes(entry), entry.id).toBe(entry.expected.memoryBytes !== null);
     // Nothing the rule does not reach moves.
     for (const entry of golden.cases)
       if (

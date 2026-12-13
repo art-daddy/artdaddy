@@ -55,10 +55,11 @@
 // above had moved already. `exportFullGuard.mark.sha256.json` was printed from the tree after that change, derived from the base fixture
 // (MARK_COMBINED), also kept untouched. Last (13 Dec 2026, art-daddy/backlog#596), the streamed engine's final x264 runs four threads up to DCI 4K
 // (4096 x 2160) at the processor's normal setting where it ran one up to 1080p and two above, whatever the rung, and the encoder id names the count
-// (the faster setting and a frugal build keep the old counts): the plans and the submitted commands of such exports move (sections A and C); and
-// because a measurement made at one count never estimates another, so do the encoder choice's answers (B, D) and the export calls (C) whose
-// expected time a measurement of this PC at the old count spoke for. `exportFullGuard.threads.sha256.json` was printed from the tree after that
-// change, derived from the mark fixture: it is the one the four sections below compare with.
+// (the faster setting and a frugal build keep the old counts): the plans and the submitted commands of such exports move (sections A and C), and
+// nothing else: until this PC has measured four threads for an export, its run of the same export at the old count speaks for their time and
+// sizes (four threads were never slower), so no answer of the encoder choice (B, D) moves, nor an export call that runs no such x264.
+// `exportFullGuard.threads.sha256.json` was printed from the tree after that change, derived from the mark fixture: it is the one the four
+// sections below compare with.
 // Eleven describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
 //
@@ -177,7 +178,7 @@ const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
 /** The combined hash of the fixture printed after the streamed engine's final x264 began to run four threads up to DCI 4K (art-daddy/backlog#596;
  *  set once, when the fixture was made; see the header). */
-const PINNED_COMBINED = "268e4b3bcf826d489ac2b4c3c334886099c20dd3c1c2014a56e647cb90953d26";
+const PINNED_COMBINED = "f87171cae789ed036fcae70d65aa783af93e2f9cbcc09d734f9405a96118e91f";
 /** The combined hash of the fixture printed after the watermark began to be made once per export, before the threads (kept as the record; see the
  *  header). */
 const MARK_COMBINED = "72aef2ad99a9d35561fa5c8df352b123acac5e62aef0c6e5994f44cea1fd6dba";
@@ -2994,10 +2995,10 @@ describe("what making the watermark once moved: the base fixture against the one
 // ---------------------------------------------------------------------------------------------------------------------
 
 /** How many keys of each section differ between the two fixtures: the plans (A) and the submitted commands (C) of streamed exports the processor
- *  encodes at its normal setting whose delivered picture is at most DCI 4K; and, because a measurement made at one thread count never estimates
- *  another, the encoder choice's answers (B, D) and the export calls (C) whose expected time a measurement of this PC at the old count spoke for.
- *  A later change of the rule shows up as a change of these numbers. */
-const MOVED_BY_THE_THREADS: Record<SectionName, number> = { A: 209, B: 322, C: 519, D: 24 };
+ *  encodes at its normal setting whose delivered picture is at most DCI 4K, and nothing else: until this PC has measured four threads for an
+ *  export, its run of the same export at the old count speaks for their time and sizes (four threads were never slower), so no answer of the
+ *  encoder choice (B, D) moves. A later change of the rule shows up as a change of these numbers. */
+const MOVED_BY_THE_THREADS: Record<SectionName, number> = { A: 209, B: 0, C: 447, D: 0 };
 
 /** The plans of section A that moved, by the count their final x264 ran before (one up to 1920 x 1080, two above), and how many of them were asked
  *  for a gentler rung (whose cap never lowered those counts); and the streamed plans x264 encodes that did not move: at the faster setting, which
@@ -3011,19 +3012,13 @@ const THREADS_BY_KIND = {
   fasterKept: 105,
 };
 
-/** The export calls of section C that moved: those whose command runs a streamed final x264 on four threads (`command`: the processor's normal
- *  setting), and those that run none but whose choice carries the Full quality time of the same picture, which the processor's streamed export
- *  would make and this PC measured only at the old count (`measured`). `faster` counts the calls that stream such a picture at the faster setting,
- *  whose command keeps its counts: one of them moved only if it is also of the second kind. */
-const THREADS_C_BY_REACH = { command: 465, faster: 27, measured: 54 };
-
-/** The answers of sections B and D that moved whose choice moved too (what the tags of an answer name: the encoder, its reason, the mode, the chip,
- *  the faster setting or the chip lookups), not only a time: what the first export after the update may choose otherwise until this PC has
- *  measured the new count. Two, both a 15-minute export on a PC with no chip: without a measurement at four threads its time is a guess, and a
- *  guess picks the faster setting only beyond twice the promise line (exportEncoder.ts `chooseEncoder`), as on a PC that never exported. A
- *  3840 x 2160 one at 60 frames a second on a slow PC now takes the faster setting its measurement did not ask for, and a 1080p one with six layers
- *  on a very slow PC no longer takes the one its measurement asked for. */
-const CHOICES_MOVED_BY_THE_THREADS = { B: 2, D: 0 };
+/** The export calls of section C: those whose command runs a streamed final x264 on four threads (`command`: the processor's normal setting),
+ *  the only ones that moved; those that stream such a picture at the faster setting, whose command keeps its counts (`faster`); and those that
+ *  run no four-thread x264 but whose choice carries the Full quality time of the same picture, which the processor's streamed export would make
+ *  and this PC measured only at the old count (`measured`): that run speaks for four threads, so none of them moved. Eighteen calls are in both
+ *  of the last two: 3840 x 2160 at 60 frames a second with no chip, whose measured time is past the promise line, so they take the faster
+ *  setting as they did before. */
+const THREADS_C_BY_REACH = { command: 447, faster: 45, measured: 72 };
 
 /** The largest picture the streamed final x264 runs four threads for: DCI 4K. */
 const DCI_4K_PIXELS = 4096 * 2160;
@@ -3124,33 +3119,18 @@ describe("what the final x264's threads moved: the mark fixture against the one 
     expect(movedIn(moved, "A")).toEqual(reach.sort());
   });
 
-  it("moved only answers of the encoder choice (B, D) a measurement of this PC speaks for; with the old counts' runs recorded under the new id as well, every answer is the mark fixture's, byte for byte", async () => {
+  it("moved no answer of the encoder choice (B, D): until this PC has measured four threads, its run of the same export at the old count speaks for them; with the old counts' runs recorded under the new id as well, every answer is still the mark fixture's, byte for byte", async () => {
     const { before, moved } = both();
-    const choices = { B: 0, D: 0 };
-    const changed: string[] = [];
-    for (const name of ["B", "D"] as const) {
-      const shifted = new Set(movedIn(moved, name));
-      for (const row of bRows(name)) {
-        const remeasured = await runB(row, alsoUnderThreads4);
+    expect([...movedIn(moved, "B"), ...movedIn(moved, "D")], "the answers that moved").toEqual([]);
+    for (const name of ["B", "D"] as const)
+      for (const row of bRows(name))
         expect(
-          remeasured.hash,
+          (await runB(row, alsoUnderThreads4)).hash,
           `${row.key}: with the old counts' runs under the new id as well`,
         ).toBe(before.hashes[row.key]);
-        if (!shifted.has(row.key)) continue;
-        expect(row.opt.history, `${row.key}: moved with nothing measured`).not.toBe("none");
-        const today = await runB(row);
-        if (today.tags.join(" ") === remeasured.tags.join(" ")) continue;
-        choices[name]++;
-        changed.push(`${row.key}: ${remeasured.tags.join(" ")} -> ${today.tags.join(" ")}`);
-      }
-    }
-    console.log(
-      `[threads] ${changed.length} answers whose choice moved:\n${changed.slice(0, 60).join("\n")}`,
-    );
-    expect(choices, "the answers whose choice moved").toEqual(CHOICES_MOVED_BY_THE_THREADS);
   }, 1_500_000);
 
-  it("moved every export call of section C that streams a picture of at most DCI 4K the processor encodes at its normal setting, and every call whose choice carries a Full quality time this PC measured for that picture at the old count only, and no other; with the old count's runs recorded under the new id as well, every call of the second kind is the mark fixture's", async () => {
+  it("moved every export call of section C that streams a picture of at most DCI 4K the processor encodes at its normal setting, and no other: a call whose choice carries a Full quality time this PC measured for that picture at the old count only is the mark fixture's, with the old count's runs recorded under the new id as well and without", async () => {
     const { before, now, moved } = both();
     const rows = new Map(cRows().map((row) => [row.key, row]));
     const command: string[] = [];
@@ -3200,12 +3180,14 @@ describe("what the final x264's threads moved: the mark fixture against the one 
       faster: faster.length,
       measured: measured.length,
     }).toEqual(THREADS_C_BY_REACH);
-    expect(movedIn(moved, "C")).toEqual([...command, ...measured].sort());
-    for (const key of measured)
+    expect(movedIn(moved, "C")).toEqual([...command].sort());
+    for (const key of measured) {
+      expect(now.hashes[key], `${key}: today`).toBe(before.hashes[key]);
       expect(
         (await runC(rows.get(key)!, alsoUnderThreads4)).hash,
         `${key}: with the old count's runs under the new id as well`,
       ).toBe(before.hashes[key]);
+    }
   }, 1_500_000);
 });
 

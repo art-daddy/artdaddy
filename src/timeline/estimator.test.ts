@@ -223,6 +223,53 @@ describe("estimate: where the number comes from", () => {
     }
   });
 
+  it("the streamed engine's four threads read this PC's run of the same export on the threads it had before, until they have run here (art-daddy/backlog#596)", () => {
+    // A run on one thread is never faster than one on four, so its time stands for them: never a guess where the PC measured the export.
+    const streamed = { engine: "partition-pipes-v1" } as const;
+    const before = sample({ engine: "partition-pipes-v1", elapsedSeconds: 500 });
+    for (const flags of [V2, { estimate_v2: false, pc_check: false }]) {
+      expect(
+        estimate(request({ ...streamed, history: [before], flags })),
+        flags.estimate_v2 ? "v2" : "legacy",
+      ).toMatchObject({
+        basis: "history",
+        seconds: 500,
+      });
+    }
+    const own = sample({
+      engine: "partition-pipes-v1",
+      encoder: "x264-crf-threads4",
+      elapsedSeconds: 310,
+    });
+    expect(estimate(request({ ...streamed, history: [before, own] }))).toMatchObject({
+      basis: "history",
+      seconds: 310,
+    });
+  });
+
+  it("the faster setting and the chip on the streamed engine are derived from the processor's run on the threads it had before, never from its four-thread run, which is faster (art-daddy/backlog#596)", () => {
+    const streamed = { engine: "partition-pipes-v1" } as const;
+    const faster = { family: "processor", faster: true, chipMaker: null, quick: false } as const;
+    const amd = { family: "chip", faster: false, chipMaker: "amd", quick: false } as const;
+    const one = sample({ engine: "partition-pipes-v1", elapsedSeconds: 500 });
+    const four = sample({
+      engine: "partition-pipes-v1",
+      encoder: "x264-crf-threads4",
+      elapsedSeconds: 310,
+    });
+    for (const route of [faster, amd]) {
+      const fromOne = estimate(request({ ...streamed, route, history: [one] }))!;
+      expect(fromOne.basis, route.family).toBe("history");
+      expect(estimate(request({ ...streamed, route, history: [one, four] })), route.family).toEqual(
+        fromOne,
+      );
+      expect(
+        estimate(request({ ...streamed, route, history: [four] }))!.basis,
+        route.family,
+      ).not.toBe("history");
+    }
+  });
+
   it("an export of another shape is not matched and does not throw the estimate off", () => {
     const other = sample({ workload: workload({ peakVisualLayers: 3, peakMediaLayers: 3 }) });
     const result = estimate(request({ history: [other] }))!;

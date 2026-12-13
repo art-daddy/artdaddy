@@ -458,6 +458,20 @@ function processorEquivalent(
   return encoder;
 }
 
+/** The encoder the same export runs built frugal (render.ts ExportOptions `frugal`), where that is another one: the normal setting on
+ *  the streamed engine's STREAMED_X264_THREADS threads runs the threads it had before art-daddy/backlog#596 (one up to 1080p, two above)
+ *  when it is built frugal. Null for every other encoder, the frugal build's own included: a run on fewer threads may speak for more (it
+ *  took 1.06 to 1.65 times as long in every pair measured), never the other way round. */
+function frugalEquivalent(
+  encoder: ExportEncoder,
+  engine: ExportEngine,
+  output: { width: number; height: number },
+): ExportEncoder | null {
+  if (finalEncoderPolicy(output, engine).encoder !== encoder) return null;
+  const frugal = finalEncoderPolicy(output, engine, "quality", { frugal: true }).encoder;
+  return frugal === encoder ? null : frugal;
+}
+
 /** A rough time for an export no measurement on this device matches, from its size alone. */
 export function guessExportSeconds(
   workload: RenderWorkload,
@@ -496,7 +510,10 @@ export function guessExportSeconds(
 /** What the history says, and a guess at the time where it says nothing. An encoder nothing was measured for yet (the
  *  graphics chip, the faster setting) is estimated from the processor's measurement of the same export when this PC has
  *  one, divided by the cautious gain: a ten-minute export is never "eight seconds" on a chip that has not run here. Only
- *  the time is inferred; sizes and memory are not claimed for an encoder that has not run on this PC. */
+ *  the time is inferred; sizes and memory are not claimed for an encoder that has not run on this PC. The normal setting on
+ *  the streamed engine's four threads (art-daddy/backlog#596), before they ran here, says what the same export built frugal
+ *  measured ({@link frugalEquivalent}): its time, which they never took longer than, and its sizes, which the thread count
+ *  does not move, never its memory. */
 export function estimateExport(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
@@ -507,6 +524,19 @@ export function estimateExport(
 ): ExportEstimates {
   const measured = estimateExportFromHistory(workload, output, quality, engine, history, encoder);
   if (measured.seconds !== null) return measured;
+  const frugal = frugalEquivalent(encoder, engine, output);
+  if (frugal !== null) {
+    const before = estimateExportFromHistory(workload, output, quality, engine, history, frugal);
+    // The file moved by under 0.05 % with the thread count where it was measured, and the parts do not depend on it. Four threads
+    // hold more frames than one or two, so the memory stays the one their own runs measured, if any.
+    if (before.seconds !== null)
+      return {
+        ...measured,
+        seconds: before.seconds,
+        finalBytes: measured.finalBytes ?? before.finalBytes,
+        temporaryBytes: measured.temporaryBytes ?? before.temporaryBytes,
+      };
+  }
   const gain = encoderGain(encoder);
   if (gain > 1) {
     const processor = estimateExportFromHistory(

@@ -938,6 +938,76 @@ describe("the estimate an export gets: measured when there is history, a guess w
       );
     });
   });
+
+  // Found by a journey (13 Dec 2026): since art-daddy/backlog#596 the normal setting's streamed final runs four threads and is remembered under
+  // its own id, so the first such export on a PC that had exported the same project before read nothing and was told a guess from the size
+  // ("about 25 min (a rough guess ...)") where it had been told what the PC measured.
+  describe("for the normal setting on the streamed engine's four threads, before they ran on this PC (art-daddy/backlog#596)", () => {
+    const fourThreads = (picture: { width: number; height: number }) =>
+      finalEncoderPolicy(picture, "partition-pipes-v1").encoder;
+    // The same export built frugal: the threads the final had before #596, one up to 1080p and two above.
+    const before = (picture: { width: number; height: number }) =>
+      finalEncoderPolicy(picture, "partition-pipes-v1", "quality", { frugal: true }).encoder;
+    const run = (
+      encoder: ExportEncoder,
+      over: Partial<ExportCalibration> = {},
+    ): ExportCalibration => ({ ...sample, encoder, temporaryBytes: 3_000_000, ...over });
+
+    it("says what this PC measured for the same export on the threads it had before (four never took longer) and its sizes, never its memory", () => {
+      expect([fourThreads(output), before(output)]).toEqual(["x264-crf-threads4", "x264-crf"]);
+      const history = [run(before(output))];
+      const then = estimate(history, before(output));
+      expect(then.seconds).toBe(1440);
+      expect(then.secondsGuessed).toBeUndefined();
+      // Four threads hold more frames than one: a peak measured on fewer is not claimed for them.
+      expect(estimate(history, fourThreads(output))).toEqual({ ...then, memoryBytes: null });
+    });
+
+    it("reads the two threads the final had at 4K", () => {
+      const big = { ...workload, width: 3840, height: 2160 };
+      const bigOut = { width: 3840, height: 2160, fps: 30 };
+      const at4k = (history: readonly ExportCalibration[], encoder: ExportEncoder) =>
+        estimateExport(big, bigOut, "medium", "partition-pipes-v1", history, encoder);
+      expect([fourThreads(bigOut), before(bigOut)]).toEqual([
+        "x264-crf-threads4",
+        "x264-crf-threads2",
+      ]);
+      const history = [
+        run("x264-crf-threads2", {
+          workload: { ...big, durationSeconds: 100 },
+          output: bigOut,
+          elapsedSeconds: 45,
+        }),
+      ];
+      expect(at4k(history, fourThreads(bigOut)).seconds).toBe(3240); // 45 s for 100 s, scaled to 7200 s
+      expect(at4k(history, fourThreads(bigOut))).toEqual({
+        ...at4k(history, before(bigOut)),
+        memoryBytes: null,
+      });
+    });
+
+    it("says its own measurement once it has one, and the run before only for a time a later export disproved", () => {
+      const own = run(fourThreads(output), { elapsedSeconds: 12, memoryBytes: 1_400_000_000 });
+      const history = [run(before(output)), own];
+      expect(estimate(history, fourThreads(output))).toEqual(estimate([own], fourThreads(output)));
+      expect(estimate(history, fourThreads(output))).toMatchObject({
+        seconds: 864,
+        memoryBytes: 1_400_000_000,
+      });
+      const disproved = estimate(
+        [run(before(output)), { ...own, timing: "disproved" }],
+        fourThreads(output),
+      );
+      expect(disproved).toMatchObject({ seconds: 1440, memoryBytes: 1_400_000_000 });
+      expect(disproved.secondsGuessed).toBeUndefined();
+    });
+
+    it("never the other way: an export built frugal is not estimated from a four-thread run, which was faster", () => {
+      const frugal = estimate([run(fourThreads(output), { elapsedSeconds: 12 })], before(output));
+      expect(frugal.seconds).toBe(guessExportSeconds(workload, output));
+      expect(frugal.secondsGuessed).toBe(true);
+    });
+  });
 });
 
 // The engine rule moved into one function (the planner and the export dialog both read it). The planner's
@@ -1217,11 +1287,14 @@ describe("what the export dialog says before the click", () => {
     expect(
       estimateForDialog(heavy, settings, [{ ...streamed, engine: "file-sequence-v1" }]).guessed,
     ).toBe(true);
-    // Nor is one of the one-thread encoder the streamed engine ran at 1080p before.
-    expect(estimateForDialog(heavy, settings, [{ ...streamed, encoder: "x264-crf" }]).guessed).toBe(
-      true,
-    );
-    // At 4K the streamed engine's encoder is the four-thread one too, and the two-thread one it ran before speaks for it no more.
+    // Until four threads have run here, the one-thread encoder the streamed engine ran at 1080p before speaks for them (it was never faster).
+    expect(estimateForDialog(heavy, settings, [{ ...streamed, encoder: "x264-crf" }])).toEqual({
+      seconds: 400,
+      guessed: false,
+      finalBytes: 48_000_000,
+    });
+    // At 4K the streamed engine's encoder is the four-thread one too, and the two-thread one it ran there before speaks for it the same
+    // way; a one-thread run is none the streamed engine made at 4K.
     const big: RenderWorkload = { ...heavy, width: 3840, height: 2160 };
     const bigSample = measuredSample({
       workload: big,
@@ -1231,10 +1304,12 @@ describe("what the export dialog says before the click", () => {
       elapsedSeconds: 900,
     });
     expect(estimateForDialog(big, settings, [bigSample]).seconds).toBe(900);
-    for (const encoder of ["x264-crf", "x264-crf-threads2"] as const)
-      expect(estimateForDialog(big, settings, [{ ...bigSample, encoder }]).guessed, encoder).toBe(
-        true,
-      );
+    expect(
+      estimateForDialog(big, settings, [{ ...bigSample, encoder: "x264-crf-threads2" }]),
+    ).toMatchObject({ seconds: 900, guessed: false });
+    expect(estimateForDialog(big, settings, [{ ...bigSample, encoder: "x264-crf" }]).guessed).toBe(
+      true,
+    );
   });
 
   it("assumes one pass for a picture above 1440p that the graphics chip encodes, and the streamed engine where the processor does (art-daddy/backlog#474)", () => {
@@ -1790,7 +1865,8 @@ describe("outputFps", () => {
 });
 
 // Phase 3, S4: which encoder an export is estimated and recorded under. Today's exports keep today's ids, except the streamed engine's
-// final x264, whose thread count art-daddy/backlog#596 raised: its id names the count, so no earlier measurement speaks for it.
+// final x264, whose thread count art-daddy/backlog#596 raised: its id names the count, so its own runs are told apart from the slower ones
+// before it (which speak for it only until it has run: the estimate's tests above).
 describe("the encoder an export runs and is remembered under", () => {
   const phone = { width: 1080, height: 1920 };
   const fourK = { width: 3840, height: 2160 };
