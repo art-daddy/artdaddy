@@ -1,9 +1,15 @@
 // Authenticode for the Windows release build (.github/workflows/windows-release.yml).
 //
 // Signing is OFF unless the repository variable WINDOWS_SIGNING_PROVIDER names a provider, so a
-// build without it is unsigned exactly as before. Naming a provider whose secrets are not all set
-// fails the build instead of shipping it unsigned. The QA input authenticode_dry_run signs with a
+// build without it is unsigned exactly as before. Naming a provider that is not fully set up fails
+// the build instead of shipping it unsigned. The QA input authenticode_dry_run signs with a
 // throwaway self-signed certificate made on the runner, and refuses to publish.
+//
+// azure-key-vault keeps the certificate's key in an Azure Key Vault HSM and needs no secret: the
+// build job signs in to Entra ID with its own GitHub (OIDC) token, which the vault's identity
+// trusts only from the windows-signing environment, and the workflow puts the job there only when
+// Key Vault signs. Four repository variables name the vault, the certificate and the identity.
+// esigner is SSL.com's eSigner, with three repository secrets.
 //
 // tauri does the signing: the workflow hands its build a configuration overlay whose
 // bundle.windows.signCommand runs scripts/ci/windowsSigning.ps1 on each file. tauri calls it for the
@@ -20,18 +26,35 @@
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-/** Each provider, by the repository secrets it needs (their names are the contract with the workflow). */
+const GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Each provider, by the repository variables (with the shape each must have) and secrets it needs.
+ * Their names are the contract with the workflow and with whoever sets the provider up.
+ */
 export const PROVIDERS = {
   "azure-key-vault": {
-    secrets: [
-      "AZURE_KEY_VAULT_URL",
-      "AZURE_KEY_VAULT_CERTIFICATE",
-      "AZURE_KEY_VAULT_TENANT_ID",
-      "AZURE_KEY_VAULT_CLIENT_ID",
-      "AZURE_KEY_VAULT_CLIENT_SECRET",
-    ],
+    variables: {
+      AZURE_KEY_VAULT_URL: {
+        shape: /^https:\/\/[a-z][0-9a-z-]{1,22}[0-9a-z]\.vault\.azure\.net\/?$/i,
+        as: "a vault's address in Azure's public cloud, https://<vault name>.vault.azure.net",
+      },
+      AZURE_KEY_VAULT_CERTIFICATE: {
+        shape: /^[0-9a-z-]{1,127}$/i,
+        as: "a certificate's name in the vault (letters, digits and dashes, no version)",
+      },
+      AZURE_KEY_VAULT_TENANT_ID: { shape: GUID, as: "a directory (tenant) ID, which is a GUID" },
+      AZURE_KEY_VAULT_CLIENT_ID: {
+        shape: GUID,
+        as: "an application (client) ID, which is a GUID",
+      },
+    },
+    secrets: [],
   },
-  esigner: { secrets: ["ESIGNER_USERNAME", "ESIGNER_PASSWORD", "ESIGNER_TOTP_SECRET"] },
+  esigner: {
+    variables: {},
+    secrets: ["ESIGNER_USERNAME", "ESIGNER_PASSWORD", "ESIGNER_TOTP_SECRET"],
+  },
 };
 
 /** Repository variables the set-up step reads when they are set; each has a default. */
@@ -45,10 +68,11 @@ export const OPTIONAL_VARIABLES = [
 
 /**
  * Which signer this build uses: "off", "dry-run" or a provider's name. Throws rather than build
- * unsigned when a provider is named but cannot sign, and rather than publish a dry run. `present`
- * says, for each secret the workflow hands to its signing steps, whether it is set.
+ * unsigned when a provider is named but cannot sign, and rather than publish a dry run. `secrets`
+ * says, for each secret the workflow hands to the choosing step, whether it is set; `variables`
+ * holds each repository variable's value, where a missing one counts as not set.
  */
-export function chooseSigning({ provider, dryRun, publish, present }) {
+export function chooseSigning({ provider, dryRun, publish, secrets = {}, variables = {} }) {
   if (dryRun) {
     if (publish)
       throw new Error(
@@ -56,24 +80,33 @@ export function chooseSigning({ provider, dryRun, publish, present }) {
       );
     return "dry-run";
   }
-  const named = String(provider ?? "").trim();
-  if (!named) return "off";
-  const name = named.toLowerCase();
+  const given = String(provider ?? "");
+  if (!given.trim()) return "off";
+  // Either case, as GitHub's == compares the name when it picks the job's environment; nothing else
+  // may differ, since that comparison does not trim.
+  const name = given.replace(/[A-Z]/g, (letter) => letter.toLowerCase());
   if (!Object.hasOwn(PROVIDERS, name))
     throw new Error(
-      `WINDOWS_SIGNING_PROVIDER is "${named}", which is not one of ${Object.keys(PROVIDERS).join(", ")}; leave it empty to build unsigned`,
+      `WINDOWS_SIGNING_PROVIDER is "${given}", which is not one of ${Object.keys(PROVIDERS).join(", ")} (exactly, in either case); leave it empty to build unsigned`,
     );
-  const { secrets } = PROVIDERS[name];
-  const unwired = secrets.filter((secret) => typeof present?.[secret] !== "boolean");
+  const needs = PROVIDERS[name];
+  const unwired = needs.secrets.filter((secret) => typeof secrets[secret] !== "boolean");
   if (unwired.length)
     throw new Error(
-      `WINDOWS_SIGNING_PROVIDER is ${name}, but the workflow does not hand these secrets to its signing steps: ${unwired.join(", ")}`,
+      `WINDOWS_SIGNING_PROVIDER is ${name}, but the workflow does not hand these secrets to the step that chooses the signer: ${unwired.join(", ")}`,
     );
-  const missing = secrets.filter((secret) => present[secret] !== true);
-  if (missing.length)
-    throw new Error(
-      `WINDOWS_SIGNING_PROVIDER is ${name}, but these repository secrets are not set: ${missing.join(", ")}`,
-    );
+  const value = (variable) =>
+    typeof variables[variable] === "string" ? variables[variable].trim() : "";
+  const problems = [];
+  const unset = Object.keys(needs.variables).filter((variable) => !value(variable));
+  if (unset.length) problems.push(`these repository variables are not set: ${unset.join(", ")}`);
+  const missing = needs.secrets.filter((secret) => secrets[secret] !== true);
+  if (missing.length) problems.push(`these repository secrets are not set: ${missing.join(", ")}`);
+  // A value is never repeated: whatever was pasted into the wrong place stays out of the log.
+  for (const [variable, { shape, as }] of Object.entries(needs.variables))
+    if (value(variable) && !shape.test(value(variable))) problems.push(`${variable} is not ${as}`);
+  if (problems.length)
+    throw new Error(`WINDOWS_SIGNING_PROVIDER is ${name}, but ${problems.join("; ")}`);
   return name;
 }
 
@@ -246,15 +279,20 @@ function options(args) {
 }
 
 /**
- * What the workflow reports about the secrets it hands to its signing steps: HAS_<secret> is "true"
- * when the secret is set. A secret it does not hand over has no HAS_ line and is left out here.
+ * What the workflow reports to the step that chooses the signer: each provider's repository
+ * variables by value, and as HAS_<secret> ("true" or "false") whether each of its secrets is set,
+ * never a secret's value. A name the step's environment lacks is left out.
  */
-export function reportedSecrets(env) {
-  const present = {};
-  for (const { secrets } of Object.values(PROVIDERS))
-    for (const secret of secrets)
-      if (env[`HAS_${secret}`] !== undefined) present[secret] = env[`HAS_${secret}`] === "true";
-  return present;
+export function reportedSettings(env) {
+  const secrets = {};
+  const variables = {};
+  for (const needs of Object.values(PROVIDERS)) {
+    for (const secret of needs.secrets)
+      if (env[`HAS_${secret}`] !== undefined) secrets[secret] = env[`HAS_${secret}`] === "true";
+    for (const variable of Object.keys(needs.variables))
+      if (env[variable] !== undefined) variables[variable] = env[variable];
+  }
+  return { secrets, variables };
 }
 
 function main(argv, env) {
@@ -264,7 +302,7 @@ function main(argv, env) {
       provider: env.WINDOWS_SIGNING_PROVIDER,
       dryRun: env.AUTHENTICODE_DRY_RUN === "true",
       publish: env.PUBLISH === "true",
-      present: reportedSecrets(env),
+      ...reportedSettings(env),
     });
     if (env.GITHUB_OUTPUT) appendFileSync(env.GITHUB_OUTPUT, `mode=${mode}\n`);
     console.log(

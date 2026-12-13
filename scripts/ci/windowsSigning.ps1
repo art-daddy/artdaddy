@@ -1,7 +1,7 @@
 <#
 Authenticode for the Windows release build. scripts/ci/windowsSigning.mjs explains the whole, and
 .github/workflows/windows-release.yml calls both. This script does the Windows-only part and never
-prints a secret. It runs under Windows PowerShell 5.1 and PowerShell 7.
+prints a secret or a token. It runs under Windows PowerShell 5.1 and PowerShell 7.
 
   -Action setup   Install and check the signer that ARTDADDY_SIGN_MODE names, sign a canary, and hand
                   the later steps what tauri's sign command needs, through GITHUB_ENV (never a secret).
@@ -9,6 +9,9 @@ prints a secret. It runs under Windows PowerShell 5.1 and PowerShell 7.
                   valid, timestamped signature by the expected certificate, and log it.
   -Action facts   Write every PE file under -Path, with its signature, as JSON to -Out. -WithPlugins
                   also looks inside an NSIS installer at the plugins it unpacks when it runs.
+
+Key Vault needs no stored secret. For each signing, Entra ID trades the job's own GitHub (OIDC) token for
+a token that reaches Key Vault and nothing else, and AzureSignTool signs with it.
 #>
 [CmdletBinding()]
 param(
@@ -30,10 +33,13 @@ $AzureSignToolSha256 = '362687909F6F6773B850A1D1C6728D9FBF59DB48ADB66DE658A6967D
 $EsignerCkaUrl = 'https://www.ssl.com/download/ssl-com-esigner-cka/'
 $EsignerCkaSha256 = 'C279EB0EDA3B78756335B1E31D8610B2DA59A46AEB62BCD2F34FA63DB68F9509'
 $DefaultTimestampUrl = 'http://ts.ssl.com'
-$KeyVaultSecrets = @(
-  'AZURE_KEY_VAULT_URL', 'AZURE_KEY_VAULT_CERTIFICATE', 'AZURE_KEY_VAULT_TENANT_ID',
-  'AZURE_KEY_VAULT_CLIENT_ID', 'AZURE_KEY_VAULT_CLIENT_SECRET'
+# Repository variables that name the vault, the certificate and the identity: none of them is a secret.
+$KeyVaultSettings = @(
+  'AZURE_KEY_VAULT_URL', 'AZURE_KEY_VAULT_CERTIFICATE', 'AZURE_KEY_VAULT_TENANT_ID', 'AZURE_KEY_VAULT_CLIENT_ID'
 )
+$EntraAuthority = 'https://login.microsoftonline.com'
+$KeyVaultScope = 'https://vault.azure.net/.default'
+$FederationAudience = 'api://AzureADTokenExchange'
 $Utf8 = New-Object System.Text.UTF8Encoding $false
 
 function Write-Trace([string]$Message) {
@@ -93,9 +99,77 @@ function Install-AzureSignTool([string]$Work) {
   $exe = Join-Path $Work 'AzureSignTool.exe'
   Save-Verified $AzureSignToolUrl $AzureSignToolSha256 $exe 'AzureSignTool'
   $run = Invoke-Native $exe @('sign', '--help')
-  if ($run.Output -notmatch '--azure-key-vault-url') { throw "AzureSignTool does not start: $($run.Output)" }
+  if ($run.Output -notmatch '--azure-key-vault-accesstoken') {
+    throw "AzureSignTool does not start, or cannot take an access token: $($run.Output)"
+  }
   Write-Trace "AzureSignTool ready: $exe"
   $exe
+}
+
+function Get-GitHubOidcToken {
+  # GitHub hands a job a token only under the permission id-token: write. It is a credential, so it is
+  # never printed or kept; its claims (who GitHub says the job is) are not secret.
+  $url = "$env:ACTIONS_ID_TOKEN_REQUEST_URL"
+  $bearer = "$env:ACTIONS_ID_TOKEN_REQUEST_TOKEN"
+  if (-not $url -or -not $bearer) { throw 'GitHub offers this job no OIDC token: the build job needs the permission id-token: write' }
+  $separator = if ($url.Contains('?')) { '&' } else { '?' }
+  $uri = $url + $separator + 'audience=' + [Uri]::EscapeDataString($FederationAudience)
+  for ($attempt = 1; ; $attempt++) {
+    try {
+      $answer = Invoke-RestMethod -Method Get -Uri $uri -Headers @{ Authorization = "Bearer $bearer" } -UseBasicParsing
+      break
+    } catch {
+      if ($attempt -ge 3) { throw "GitHub did not give this job an OIDC token: $($_.Exception.Message)" }
+      Start-Sleep -Seconds (5 * $attempt)
+    }
+  }
+  $token = if ($answer -and $answer.PSObject.Properties['value']) { "$($answer.value)" } else { '' }
+  if (-not $token) { throw 'GitHub answered without an OIDC token' }
+  $token
+}
+
+function Get-JobIdentity {
+  # Read from a fresh token's claims, so the vault's federated credential can be checked against it.
+  $parts = (Get-GitHubOidcToken).Split('.')
+  if ($parts.Count -ne 3) { throw 'the OIDC token is not a JSON web token' }
+  $payload = $parts[1].Replace('-', '+').Replace('_', '/')
+  $payload += '=' * ((4 - $payload.Length % 4) % 4)
+  $claims = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload)) | ConvertFrom-Json
+  "subject $($claims.sub), audience $($claims.aud)"
+}
+
+function Get-EntraRefusal($Failure) {
+  # Entra ID says why in error_description (an AADSTS code and, for a federated sign-in, the subject it
+  # was shown): never a token.
+  $text = if ($Failure.ErrorDetails) { "$($Failure.ErrorDetails.Message)" } else { '' }
+  if ($text) {
+    try {
+      $described = ($text | ConvertFrom-Json).PSObject.Properties['error_description']
+      if ($described) { return "$($described.Value)" }
+    } catch { }
+  }
+  $Failure.Exception.Message
+}
+
+function Get-KeyVaultAccessToken {
+  # The vault's identity trusts the job's GitHub token (a federated credential) and holds roles on the
+  # vault only; the token Entra ID gives back reaches Key Vault and nothing else.
+  $form = @{
+    client_id             = "$env:AZURE_KEY_VAULT_CLIENT_ID"
+    scope                 = $KeyVaultScope
+    grant_type            = 'client_credentials'
+    client_assertion_type = 'urn:ietf:params:oauth:client-assertion-type:jwt-bearer'
+    client_assertion      = Get-GitHubOidcToken
+  }
+  $uri = '{0}/{1}/oauth2/v2.0/token' -f $EntraAuthority, $env:AZURE_KEY_VAULT_TENANT_ID
+  try {
+    $answer = Invoke-RestMethod -Method Post -Uri $uri -Body $form -ContentType 'application/x-www-form-urlencoded' -UseBasicParsing
+  } catch {
+    throw "Entra ID would not trade this job's GitHub token for a Key Vault token: $(Get-EntraRefusal $_)"
+  }
+  $token = if ($answer -and $answer.PSObject.Properties['access_token']) { "$($answer.access_token)" } else { '' }
+  if (-not $token) { throw 'Entra ID answered without an access token' }
+  $token
 }
 
 function Install-EsignerCka([string]$Work) {
@@ -173,34 +247,39 @@ function Invoke-Sign([string]$File, [string]$Log) {
   $timestamp = "$env:ARTDADDY_SIGN_TIMESTAMP_URL"
   if (-not $timestamp) { throw 'ARTDADDY_SIGN_TIMESTAMP_URL is not set: run -Action setup first' }
   if ($mode -eq 'azure-key-vault') {
-    foreach ($name in $KeyVaultSecrets) {
-      if (-not [Environment]::GetEnvironmentVariable($name)) { throw "$name is not in this step's environment" }
+    foreach ($name in $KeyVaultSettings) {
+      if (-not [Environment]::GetEnvironmentVariable($name)) { throw "$name is not in this step's environment: run -Action setup first" }
     }
     $tool = "$env:ARTDADDY_AZURESIGNTOOL"
-    $arguments = @(
-      'sign', '--azure-key-vault-url', $env:AZURE_KEY_VAULT_URL,
-      '--azure-key-vault-certificate', $env:AZURE_KEY_VAULT_CERTIFICATE,
-      '--azure-key-vault-tenant-id', $env:AZURE_KEY_VAULT_TENANT_ID,
-      '--azure-key-vault-client-id', $env:AZURE_KEY_VAULT_CLIENT_ID,
-      '--azure-key-vault-client-secret', $env:AZURE_KEY_VAULT_CLIENT_SECRET,
-      '--file-digest', 'sha256', '--timestamp-rfc3161', $timestamp, '--timestamp-digest', 'sha256', $target
+    $options = @(
+      '--azure-key-vault-url', $env:AZURE_KEY_VAULT_URL, '--azure-key-vault-certificate', $env:AZURE_KEY_VAULT_CERTIFICATE,
+      '--file-digest', 'sha256', '--timestamp-rfc3161', $timestamp, '--timestamp-digest', 'sha256'
     )
   } elseif ($mode -eq 'dry-run' -or $mode -eq 'esigner') {
     if (-not $expected) { throw 'ARTDADDY_SIGN_THUMBPRINT is not set: run -Action setup first' }
     $tool = "$env:ARTDADDY_SIGNTOOL"
-    $arguments = @('sign', '/fd', 'sha256', '/tr', $timestamp, '/td', 'sha256', '/sha1', $expected, $target)
+    $options = @('/fd', 'sha256', '/tr', $timestamp, '/td', 'sha256', '/sha1', $expected)
   } else {
     throw "ARTDADDY_SIGN_MODE is '$mode': there is nothing to sign with"
   }
   if (-not $tool -or -not (Test-Path -LiteralPath $tool)) { throw "the signing tool '$tool' is missing: run -Action setup first" }
 
-  # A failed attempt is retried (the timestamp server and the signing service are on the network);
-  # a signature that is wrong once signed is not.
+  # A failed attempt is retried (the timestamp server, Entra ID and the signing service are on the
+  # network); a signature that is wrong once signed is not. Key Vault gets a fresh token each attempt.
   for ($attempt = 1; ; $attempt++) {
-    $run = Invoke-Native $tool $arguments
-    Write-Trace "sign attempt $attempt on $target exited $($run.Code): $($run.Output)"
-    if ($run.Code -eq 0) { break }
-    if ($attempt -ge 3) { throw "could not sign $target in 3 attempts (last exit $($run.Code))" }
+    $failure = ''
+    try {
+      $credential = @()
+      if ($mode -eq 'azure-key-vault') { $credential = @('--azure-key-vault-accesstoken', (Get-KeyVaultAccessToken)) }
+      $run = Invoke-Native $tool (@('sign') + $credential + $options + @($target))
+      Write-Trace "sign attempt $attempt on $target exited $($run.Code): $($run.Output)"
+      if ($run.Code -eq 0) { break }
+      $failure = "exit $($run.Code)"
+    } catch {
+      $failure = $_.Exception.Message
+      Write-Trace "sign attempt $attempt on ${target}: $failure"
+    }
+    if ($attempt -ge 3) { throw "could not sign $target in 3 attempts (last: $failure)" }
     Start-Sleep -Seconds (10 * $attempt)
   }
   $signature = Get-AuthenticodeSignature -LiteralPath $target
@@ -239,9 +318,20 @@ function Invoke-Setup {
     # Each real provider's tool still downloads, matches its pin and installs, with no credential.
     $azureSignTool = Install-AzureSignTool $work
     $null = Install-EsignerCka $work
+    # Key Vault's sign-in starts from this job's GitHub token: one is asked for and sent nowhere. A Key Vault
+    # build runs in the windows-signing environment, so its subject names that environment instead.
+    Write-Trace "dry run: GitHub gives this job an OIDC token for $(Get-JobIdentity)"
     if ($pinned) { Write-Trace 'dry run: WINDOWS_SIGNING_CERT_SHA1 is set but the throwaway certificate signs' }
   } elseif ($mode -eq 'azure-key-vault') {
+    # Trimmed and handed on to the build's sign command, as the chooser checked them.
+    foreach ($name in $KeyVaultSettings) {
+      $value = Get-Setting ([Environment]::GetEnvironmentVariable($name)) ''
+      if (-not $value) { throw "$name is not set: it is a repository variable" }
+      Add-StepEnv $name $value
+    }
     $azureSignTool = Install-AzureSignTool $work
+    # Entra ID accepts the job only if the identity's federated credential names exactly this subject.
+    Write-Trace "GitHub signs this job in to Entra ID as $(Get-JobIdentity)"
   } else {
     $thumbprint = Connect-Esigner (Install-EsignerCka $work) $work $pinned
   }
@@ -252,8 +342,9 @@ function Invoke-Setup {
   $env:ARTDADDY_SIGN_THUMBPRINT = $thumbprint
 
   if ($mode -ne 'esigner') {
-    # One signing before the long build proves the certificate, the credentials and the timestamp
-    # server, and tells which certificate Key Vault signs with. eSigner counts each signing, so not there.
+    # One signing before the long build proves the certificate, the sign-in (for Key Vault, the federated
+    # credential and the vault's roles) and the timestamp server, and tells which certificate Key Vault
+    # signs with. eSigner counts each signing, so not there.
     $canary = Join-Path $work 'canary.dll'
     Add-Type -TypeDefinition 'public static class AuthenticodeCanary { }' -OutputAssembly $canary -OutputType Library
     Invoke-Sign $canary (Join-Path $work 'canary.tsv')

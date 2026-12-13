@@ -36,6 +36,14 @@ jobs:
   build:
     if: inputs.artifact_run_id == ''
     runs-on: windows-latest
+    # Key Vault signs in with this job's own GitHub (OIDC) token, which the vault's identity trusts only from
+    # the windows-signing environment (its rules say which branches may sign). The job runs there only when
+    # it signs with Key Vault; the token GitHub gives it anywhere else is of no use to the vault.
+    environment: ${{ vars.WINDOWS_SIGNING_PROVIDER == 'azure-key-vault' && !inputs.authenticode_dry_run && 'windows-signing' || '' }}
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
     env:
       VITE_API_BASE_URL: https://api.artdaddy.app
       VITE_SENTRY_DSN: ${{ secrets.VITE_SENTRY_DSN }}
@@ -48,18 +56,22 @@ jobs:
           cache: npm
 
       # Authenticode (Windows code signing) is OFF unless the repository variable WINDOWS_SIGNING_PROVIDER
-      # names a provider; off, this build is unsigned exactly as before. esigner is SSL.com's eSigner cloud
-      # signing. azure-key-vault (AzureSignTool, with the certificate's key in an Azure Key Vault HSM) is
-      # ready in scripts/ci/windowsSigning.*, but this workflow does not hand its secrets over yet, so naming
-      # it fails here until they are added to the steps that need them (this one, the set-up and the build).
-      # A provider whose secrets are not all set fails here, before anything is built, rather than shipping
-      # unsigned. Secrets, optional variables and the dry run: scripts/ci/windowsSigning.*
+      # names a provider; off, this build is unsigned exactly as before. azure-key-vault signs with AzureSignTool
+      # and a certificate whose key stays in an Azure Key Vault HSM; it needs no secret, only four repository
+      # variables that name the vault, the certificate and the identity the job signs in as. esigner is SSL.com's
+      # eSigner cloud signing, with three repository secrets. A provider that is named but not fully set up fails
+      # here, before anything is built, rather than shipping unsigned. Settings and the dry run:
+      # scripts/ci/windowsSigning.*
       - name: Choose the Authenticode signer
         id: authenticode
         env:
           WINDOWS_SIGNING_PROVIDER: ${{ vars.WINDOWS_SIGNING_PROVIDER }}
           AUTHENTICODE_DRY_RUN: ${{ inputs.authenticode_dry_run }}
           PUBLISH: ${{ inputs.publish }}
+          AZURE_KEY_VAULT_URL: ${{ vars.AZURE_KEY_VAULT_URL }}
+          AZURE_KEY_VAULT_CERTIFICATE: ${{ vars.AZURE_KEY_VAULT_CERTIFICATE }}
+          AZURE_KEY_VAULT_TENANT_ID: ${{ vars.AZURE_KEY_VAULT_TENANT_ID }}
+          AZURE_KEY_VAULT_CLIENT_ID: ${{ vars.AZURE_KEY_VAULT_CLIENT_ID }}
           HAS_ESIGNER_USERNAME: ${{ secrets.ESIGNER_USERNAME != '' }}
           HAS_ESIGNER_PASSWORD: ${{ secrets.ESIGNER_PASSWORD != '' }}
           HAS_ESIGNER_TOTP_SECRET: ${{ secrets.ESIGNER_TOTP_SECRET != '' }}
@@ -89,13 +101,17 @@ jobs:
         run: npx vitest run --config vitest.smoke.config.ts --maxWorkers=2
 
       # Installs and checks the chosen signer, proves it on a canary DLL (not with eSigner, which counts every
-      # signing) and leaves tauri's sign command for the build in ARTDADDY_TAURI_SIGN_CONFIG. A secret reaches
-      # a step only when its provider was chosen.
+      # signing) and leaves tauri's sign command for the build in ARTDADDY_TAURI_SIGN_CONFIG, with the vault's
+      # variables when Key Vault signs. An eSigner secret reaches this step only when eSigner was chosen.
       - name: Set up the Authenticode signer
         if: steps.authenticode.outputs.mode != 'off'
         shell: pwsh
         env:
           ARTDADDY_SIGN_MODE: ${{ steps.authenticode.outputs.mode }}
+          AZURE_KEY_VAULT_URL: ${{ vars.AZURE_KEY_VAULT_URL }}
+          AZURE_KEY_VAULT_CERTIFICATE: ${{ vars.AZURE_KEY_VAULT_CERTIFICATE }}
+          AZURE_KEY_VAULT_TENANT_ID: ${{ vars.AZURE_KEY_VAULT_TENANT_ID }}
+          AZURE_KEY_VAULT_CLIENT_ID: ${{ vars.AZURE_KEY_VAULT_CLIENT_ID }}
           ESIGNER_USERNAME: ${{ steps.authenticode.outputs.mode == 'esigner' && secrets.ESIGNER_USERNAME || '' }}
           ESIGNER_PASSWORD: ${{ steps.authenticode.outputs.mode == 'esigner' && secrets.ESIGNER_PASSWORD || '' }}
           ESIGNER_TOTP_SECRET: ${{ steps.authenticode.outputs.mode == 'esigner' && secrets.ESIGNER_TOTP_SECRET || '' }}
