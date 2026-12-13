@@ -1583,6 +1583,9 @@ async function reportSettledExport(
       visual_layers: spec.meta?.visual_layers,
       owner: spec.owner ?? spec.meta?.owner,
       ...(story ? { trace: story.trace.snapshot() } : {}),
+      // The report has two engines only: an export drawn in segments (its local population `segments-v1`) runs as a plain step sequence on the
+      // one-pass engine's backend and is reported as one pass, as it was before its runs were measured apart. A value of its own would be a
+      // new fact sent to the server.
       ...(engine
         ? { engine: (engine === "partition-pipes-v1" ? "streamed" : "one_pass") as ExportEngine }
         : {}),

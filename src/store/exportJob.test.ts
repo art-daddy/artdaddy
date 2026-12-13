@@ -374,6 +374,24 @@ describe("the cost summary a history record may carry", () => {
     expect("cost" in reopened.getState().calibrations[0]).toBe(false);
   });
 
+  it("reads back a run of a long export drawn in segments as one, and no engine it does not know (review of #170, S4)", async () => {
+    localStorage.clear();
+    const segmented = { ...sample, encoder: "chip-amd" as const, engine: "segments-v1" as const };
+    useExportJob.getState().rememberCalibration(segmented);
+    const unknown = { ...sample, engine: "pipes-v9" };
+    const saved = JSON.parse(localStorage.getItem("artdaddy-export-calibration-v4")!) as unknown[];
+    localStorage.setItem("artdaddy-export-calibration-v4", JSON.stringify([...saved, unknown]));
+    vi.resetModules();
+    const reopened = (await import("./exportJob")).useExportJob;
+    expect(reopened.getState().calibrations).toEqual([segmented]);
+    // Read back, it is still the segmented population's and no other's.
+    const shape = [sample.workload, sample.output, "medium"] as const;
+    const read = reopened.getState().calibrations;
+    expect(estimateExportFromHistory(...shape, "segments-v1", read, "chip-amd").seconds).toBe(16);
+    for (const engine of ["file-sequence-v1", "partition-pipes-v1"] as const)
+      expect(estimateExportFromHistory(...shape, engine, read, "chip-amd").seconds).toBeNull();
+  });
+
   it.each(damaged)(
     "drops a damaged summary (%s) and keeps the measurement, when it is remembered and when it is read back",
     async (_name, junk) => {

@@ -10,7 +10,8 @@
 //     streamed export's, and every sample of the sound.
 //   - The chip's own files, where this PC's AMD chip encodes: the same frame count, frame times, length and sound; the picture measured
 //     against the streamed export's file with ffmpeg's VMAF, PSNR and SSIM, and held to the picture rule (VMAF 98 or higher on average, no frame
-//     below 95). Frames before the first join are the same encode, so they must be identical.
+//     below 95) over the frames from the first join on, the whole file's numbers stated beside them. Frames before the first join are the same
+//     encode, so they must be identical.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/exportSegments.smoke.e2e.ts
 import { existsSync, promises as fsp } from "node:fs";
 import os from "node:os";
@@ -19,6 +20,7 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { ff, nodeRunner } from "../tools/__e2e";
+import { PICTURE_RULE, scoresAcrossJoin } from "../test/pictureRule";
 import { DECODED_FRAME_FIELD } from "./decodedFrames";
 import { chipVideoArgs } from "./exportEncoder";
 import { GIB, ceilingBytes } from "./exportPlan";
@@ -204,36 +206,6 @@ async function duration(file: string): Promise<number> {
   return Number(r.stdout.trim());
 }
 
-/** VMAF, PSNR and SSIM of `distorted` against `reference`, per frame: the mean and the lowest frame of each. */
-async function scores(reference: string, distorted: string, dir: string): Promise<Rec> {
-  const log = path.join(dir, "vmaf.json");
-  const r = await nodeRunner.run(
-    "ffmpeg",
-    [
-      "-v", "error", "-i", distorted, "-i", reference,
-      "-lavfi", `[0:v][1:v]libvmaf=log_fmt=json:log_path=vmaf.json:feature=name=psnr|name=float_ssim:n_threads=4`,
-      "-f", "null", "-",
-    ],
-    undefined,
-    dir,
-  ); // prettier-ignore
-  expect(r.code, r.stderr.slice(-800)).toBe(0);
-  const report = JSON.parse(await fsp.readFile(log, "utf8")) as {
-    frames: { metrics: Record<string, number> }[];
-  };
-  const of = (name: string) => report.frames.map((frame) => frame.metrics[name]);
-  const summary = (values: number[]) => ({
-    mean: values.reduce((sum, value) => sum + value, 0) / values.length,
-    min: Math.min(...values),
-  });
-  return {
-    frames: report.frames.length,
-    vmaf: summary(of("vmaf")),
-    psnr_y: summary(of("psnr_y")),
-    ssim: summary(of("float_ssim")),
-  };
-}
-
 describe("a long export the AMD chip encodes, in segments", () => {
   it("is planned in today's two parts, as a sound step, two segments and a join", () => {
     const plan = buildRenderCommand(timeline(), path.join(ROOT, "plan.mp4"), deliverable(true));
@@ -323,7 +295,9 @@ describe("a long export the AMD chip encodes, in segments", () => {
       expect(pictures.segmented.slice(0, first), "the frames before the first join").toEqual(
         pictures.streamed.slice(0, first),
       );
-      const measured = await scores(b, a, dir);
+      // The picture rule over the frames from the first join on, the whole file's numbers beside them (src/test/pictureRule.ts).
+      const measured = await scoresAcrossJoin(b, a, dir, first);
+      await fsp.copyFile(path.join(dir, "vmaf.json"), path.join(OUT, "chip.vmaf.json"));
       const differ = pictures.segmented.filter(
         (sum, index) => sum !== pictures.streamed[index],
       ).length;
@@ -335,8 +309,14 @@ describe("a long export the AMD chip encodes, in segments", () => {
       };
       console.log(`[segments, AMD] ${JSON.stringify(entry)}`);
       await fsp.writeFile(path.join(OUT, "chip.json"), JSON.stringify(entry, null, 2));
-      expect((measured.vmaf as Rec).mean, "VMAF on average").toBeGreaterThanOrEqual(98);
-      expect((measured.vmaf as Rec).min, "VMAF at the lowest frame").toBeGreaterThanOrEqual(95);
+      const after = measured.afterFirstJoin;
+      expect(after.vmaf.mean, "VMAF on average, from the first join on").toBeGreaterThanOrEqual(
+        PICTURE_RULE.vmafMean,
+      );
+      expect(
+        after.vmaf.min,
+        "VMAF at the lowest frame, from the first join on",
+      ).toBeGreaterThanOrEqual(PICTURE_RULE.vmafMin);
       expect(existsSync(a)).toBe(true);
     },
     900_000,

@@ -71,11 +71,12 @@ app: the app's own preview, its export and what `inspect_timeline` shows, in the
 
 ## Which engine
 
-Tests of what the person sees and clicks (the captions on the timeline and one Undo, the status bar's
-chip and Cancel, a failed transcription and Retry, the model download's card, the Inspector, the
-Delete key) run in Chromium and WebKit. Tests of tool logic that runs the same in every engine (what
-the app asks the speech engine, the times it computes, what it tells the model) call
-`chromiumCovers()` and run in Chromium only, to spare CI's shared macOS runners.
+Tests of what the person sees and clicks (the captions on the timeline, one Restore Checkpoint and
+Undo restore, the status bar's chip and Cancel, a failed transcription and Retry, the model
+download's card, the Inspector, the Delete key) run in Chromium and WebKit. Tests of tool logic that
+runs the same in every engine (what the app asks the speech engine, the times it computes, what it
+tells the model) call `chromiumCovers()` and run in Chromium only, to spare CI's shared macOS
+runners.
 
 ## Waits
 

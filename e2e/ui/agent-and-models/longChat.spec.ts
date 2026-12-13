@@ -1,6 +1,6 @@
 // A long conversation: every turn stays on screen and in the saved chat, every round carries the
-// whole history while it fits, and once the chat is long enough to slow every step the app offers
-// a new chat, which puts the old one away intact.
+// whole history while it fits, the ring under the message box shows how much of the model's window
+// the chat fills, and its details offer a new chat, which puts the old one away intact.
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 
@@ -9,7 +9,8 @@ import { expect, test } from "./lib/qa";
 import { inBrowser, record, startTimer } from "./lib/waits";
 
 const TURNS = 24;
-/** What each answer reports as the conversation's size: past 100K the app offers a new chat. */
+/** What each answer reports the round read (`usage.input_tokens`), with no account of the window
+ *  from the server: the ring estimates from it. */
 const contextAfter = (n: number) => n * 5000;
 const answer = (n: number) =>
   `Answer ${n}: ` +
@@ -51,10 +52,16 @@ test("a 24-turn conversation keeps everything, sends the whole history, then off
     .poll(async () => (await qa.savedTranscript(id))?.requests?.length ?? 0, { timeout: 10_000 })
     .toBe(TURNS);
 
-  // 120K of context: the meter says so and offers a fresh chat.
-  await expect(qa.pane.getByText(/120K\/400K · 30%/)).toBeVisible();
-  const fresh = qa.pane.getByRole("button", { name: "Start a new chat" });
-  await expect(fresh).toBeVisible();
+  // 120K read and no account from the server: the ring shows the app's estimate against the GPT
+  // models' 272K window, said with "about", and its details offer a fresh chat.
+  await expect(qa.contextRing).toHaveText("44%");
+  await expect(qa.contextRing).toHaveAccessibleName(
+    "Context window: about 120K of 272K used (44%)",
+  );
+  const details = await qa.openContextRing();
+  await expect(details.getByText("about 120K / 272K · 44%", { exact: true })).toBeVisible();
+  const fresh = details.getByRole("button", { name: "Start a new chat" });
+  await expect(fresh).toBeEnabled();
   const putAway = (await qa.savedTranscript(id)) as { id?: string } | null;
   await fresh.click();
   await expect(qa.pane.getByText("Ask anything, or start with:")).toBeVisible({ timeout: 10_000 });

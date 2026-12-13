@@ -1,5 +1,6 @@
-// The agent changing the project: an edit that lands, survives a restart and is undone; an edit
-// the tools refuse. Judged on the saved project (internals/timeline.json) and on the screen.
+// The agent changing the project: an edit that lands, survives a restart and is taken back from
+// the chat; an edit the tools refuse. Judged on the saved project (internals/timeline.json) and on
+// the screen.
 import path from "node:path";
 
 import { addClips } from "./fixtures/replies/addClips";
@@ -133,13 +134,14 @@ test.describe("the agent edits the project", () => {
     expect(JSON.stringify(await qa.savedTimeline(id))).toBe(before);
   });
 
-  test("Undo takes the agent's edit back off the saved timeline, and Redo puts it back", async ({
+  test("Restore Checkpoint on the message takes the agent's edit back off the saved timeline, and Undo restore puts it back", async ({
     qa,
   }) => {
     qa.server.script(addTitle("Summer in the hills"), plainText("The title is on."));
     const id = await qa.openProject();
     const before = await qa.savedTimeline(id);
-    await qa.send("Put a title at the start");
+    const asked = "Put a title at the start";
+    await qa.send(asked);
     await expect(qa.reply("The title is on.")).toBeVisible({ timeout: 15_000 });
     await qa.idle();
     await expect.poll(async () => clipsOf(await qa.savedTimeline(id)).length).toBe(1);
@@ -147,12 +149,23 @@ test.describe("the agent edits the project", () => {
     const [title] = clipsOf(edited);
     await expect(qa.timelineClip(String(title.id))).toBeVisible();
 
-    await qa.pane.getByRole("button", { name: "Undo", exact: true }).click();
+    // The chat's way back: the message's Restore Checkpoint takes the timeline back to before it,
+    // the exchange leaves the chat, and the message returns to the box to be changed and sent again.
+    await qa.restoreCheckpoint(asked);
     await expect(qa.timelineClip(String(title.id))).toHaveCount(0);
     await expect.poll(async () => (await qa.savedTimeline(id))?.tracks).toEqual(before?.tracks);
+    await expect(qa.reply("The title is on.")).toHaveCount(0);
+    await expect(qa.pane.getByText(`Went back to before “${asked}”.`)).toBeVisible();
+    await expect(qa.composer).toHaveValue(asked);
 
-    await qa.pane.getByRole("button", { name: "Redo", exact: true }).click();
+    // Undo restore, in the bar above the box, brings it all back: the title, the exchange, an empty
+    // box.
+    await qa.undoRestore();
     await expect(qa.timelineClip(String(title.id))).toBeVisible();
     await expect.poll(async () => (await qa.savedTimeline(id))?.tracks).toEqual(edited?.tracks);
+    await expect(qa.reply("The title is on.")).toBeVisible();
+    await expect(qa.composer).toHaveValue("");
+    // Going back and forth asked the model nothing.
+    expect(qa.server.modelRounds()).toHaveLength(2);
   });
 });
