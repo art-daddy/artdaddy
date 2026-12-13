@@ -47,7 +47,7 @@ import {
   type ExportStarter,
   type TraceEvent,
 } from "./exportVocabulary";
-import { EXPORT_REASON_CODES, reasonOfError, type ExportReasonCode } from "./exportReason";
+import { EXPORT_REASON_CODES, causeOf, reasonOfError, type ExportReasonCode } from "./exportReason";
 
 // What happened to an export (the trace, the run facts) is vocabulary shared with the recorder that
 // builds it; it lives in exportVocabulary.ts and is re-exported so a report's callers have one door.
@@ -141,9 +141,10 @@ export function scrubHardwareIdentity(text: string): string {
 }
 
 /** A failure's text within the bound, keeping both ends: the exit code and cause come first, and
- *  ffmpeg's verdict ("Conversion failed!") last. */
+ *  ffmpeg's verdict ("Conversion failed!") last. A text that carries the app process's own account of the
+ *  failure is sent from that account on (`causeOf`): it names the failure that happened first. */
 function boundedError(error: string | undefined): string {
-  const e = error ?? "";
+  const e = causeOf(error ?? "");
   if (e.length <= MAX_EXPORT_ERROR) return e;
   const marker = " ... ";
   const head = Math.floor(((MAX_EXPORT_ERROR - marker.length) * 3) / 5);

@@ -144,6 +144,7 @@ import {
   waitingNoteForAssistant,
 } from "./exportWords";
 import { limitThatFired, mibBand, parseNativeDiagnostics } from "./nativeDiagnostics";
+import { causeOf } from "../api/exportReason";
 import { attempts, type Restarted, type RestartLink } from "./exportAttempts";
 import { checkForExport } from "./exportReads";
 import {
@@ -921,8 +922,14 @@ function recordChoice(story: ExportStory, choice: ChoiceFacts): void {
   }
 }
 
-/** The words a hardware encoder's own errors use: its ffmpeg encoder name, its API, or the library it loads. */
+/** The words a hardware encoder's own errors use: its ffmpeg encoder name, its API, or the library it loads. Read from a
+ *  failure's cause (`causeOf`): an encoder that only logged its name before another worker failed did not fail. */
 const HARDWARE_ENCODER_WORDS = /\bh264_(?:amf|nvenc|qsv)\b|\b(?:amf|nvenc|qsv|mfx|nvcuda|cuda)\b/i;
+
+/** Whether a failure's cause names a hardware encoder ({@link HARDWARE_ENCODER_WORDS}). */
+function namesHardwareEncoder(error: string): boolean {
+  return HARDWARE_ENCODER_WORDS.test(causeOf(error));
+}
 
 /** The maker of the chip an export ran on, when how it failed is something a chip can cause and not the disk's, the
  *  sources', the PC's memory or the person's. A failure that is only "the render failed" is the chip's only when it names
@@ -933,7 +940,7 @@ export function chipFailureOf(choice: ChoiceFacts | undefined, error: string): C
   if (!choice || !isChipEncoder(choice.encoder)) return null;
   const code = failureOf(error).code;
   if (code === "verification_failed" || code === "time_limit") return choice.encoder;
-  if ((code === "render_failed" || code === "unknown") && HARDWARE_ENCODER_WORDS.test(error))
+  if ((code === "render_failed" || code === "unknown") && namesHardwareEncoder(error))
     return choice.encoder;
   return null;
 }
@@ -2947,7 +2954,7 @@ function startRestart(
       guard: limit && limit !== "other" ? limit : null,
       // The app's own stop for standing still, told apart by its length: an idle limit is under the busy ceilings.
       ...stopFactsOf(x.story?.stalledOut, BUSY_RUN_CEILING_SECONDS),
-      namesChip: HARDWARE_ENCODER_WORDS.test(error),
+      namesChip: namesHardwareEncoder(error),
     },
     attempt: {
       number: attempts.attemptNumber(x.jobId),

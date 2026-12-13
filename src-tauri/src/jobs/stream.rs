@@ -138,9 +138,11 @@ fn first_cause(results: impl IntoIterator<Item = Result<(), Failure>>) -> Result
   earliest(results).map_err(|failure| failure.text)
 }
 
-const TAIL_LINES: usize = 6;
+// ffmpeg follows the line that says what went wrong with a line from each of its tasks as it ends, seven in all when a muxer
+// fails (a_workers_last_words_keep_the_line_that_says_what_went_wrong), and the page reads the reason from these lines.
+const TAIL_LINES: usize = 10;
 const TAIL_LINE_CHARS: usize = 180;
-const TAIL_CHARS: usize = 520;
+const TAIL_CHARS: usize = 900;
 const TAIL_PARTIAL_BYTES: usize = 1024;
 
 /// The last lines a worker wrote to its error stream, its `-progress` lines left out: what is told with its failure.
@@ -2094,6 +2096,23 @@ mod tests {
       "Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height", "a = b", "=1"] {
       assert!(!is_progress(said), "{said}");
     }
+  }
+
+  // The end of a real artdaddy-ffmpeg that failed (7.1, writing NUT to a pipe whose reader went away; captured 13 Dec 2026): the
+  // line that says what went wrong comes first, and the page reads the reason from it (src/api/exportReason.ts).
+  #[test]
+  fn a_workers_last_words_keep_the_line_that_says_what_went_wrong() {
+    let mut tail = Tail::default();
+    tail.push("[aost#0:1/aac @ 0000029bc4fe3b00] Error submitting a packet to the muxer: Invalid argument\n\
+          Last message repeated 1 times\n\
+      [out#0/nut @ 0000029bc3285140] Error muxing a packet\n\
+      [out#0/nut @ 0000029bc3285140] Task finished with error: Invalid argument\n\
+      [out#0/nut @ 0000029bc3285140] Terminating thread with error: Invalid argument\n\
+      [out#0/nut @ 0000029bc3285140] Error writing trailer: Invalid argument\n\
+      [out#0/nut @ 0000029bc3285140] Error closing file: Invalid argument\n", true);
+    let summary = tail.summary();
+    assert!(summary.starts_with("[aost#0:1/aac @ 0000029bc4fe3b00] Error submitting a packet to the muxer: Invalid argument | "), "{summary}");
+    assert!(summary.ends_with("Error closing file: Invalid argument"), "{summary}");
   }
 
   #[test]
