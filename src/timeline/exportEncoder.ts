@@ -5,11 +5,12 @@
 //
 // The graphics chip is the FINAL ENCODER only: the picture is still decoded and composed on the processor.
 
-export const CHIP_MAKERS = ["amd", "nvidia", "intel"] as const;
+export const CHIP_MAKERS = ["amd", "nvidia", "intel", "apple"] as const;
 export type ChipMaker = (typeof CHIP_MAKERS)[number];
 
-/** Which maker's chip is tried first when a PC has more than one (a laptop with an Intel chip and an NVIDIA card). */
-export const CHIP_PREFERENCE: readonly ChipMaker[] = ["nvidia", "amd", "intel"];
+/** Which maker's chip is tried first when a PC has more than one (a laptop with an Intel chip and an NVIDIA card). A Mac
+ *  reports only its own Apple chip, so where "apple" sits never decides between two. */
+export const CHIP_PREFERENCE: readonly ChipMaker[] = ["nvidia", "amd", "intel", "apple"];
 
 export type Tier = "high" | "medium" | "low";
 
@@ -23,6 +24,7 @@ export const ENCODER_IDS = [
   "chip-amd",
   "chip-nvidia",
   "chip-intel",
+  "chip-apple",
 ] as const;
 export type ExportEncoder = (typeof ENCODER_IDS)[number];
 
@@ -37,10 +39,15 @@ export function encoderIdFor(input: { kind: EncoderKind; twoThreads: boolean }):
 /** What each tier stands for on each maker's chip. AMD was measured against x264 CRF 18, 23 and 28 on real footage
  *  (VMAF within one point, files 40 to 46% larger; exporter document 19.7). The other makers could not be measured
  *  here: their numbers err towards higher quality, and the chip's own test refuses a chip that is worse than the
- *  processor by more than a small margin. */
+ *  processor by more than a small margin. Apple's (VideoToolbox's quality, 0 to 100, higher is better) were measured
+ *  the same way on GitHub's Apple silicon macOS runner, on six public test sequences upright at 1080 by 1920: each is
+ *  the lowest step of the scale that keeps every sequence within one VMAF point of x264, files 0.8, 1.4 and 1.7 times
+ *  x264's on average. The scale moved in steps of two there (68 and 69 made the same file), so each is the top of its
+ *  step (art-daddy/backlog#597). */
 const AMD_QP: Record<Tier, number> = { high: 18, medium: 24, low: 30 };
 const NVENC_CQ: Record<Tier, number> = { high: 17, medium: 21, low: 26 };
 const QSV_QUALITY: Record<Tier, number> = { high: 17, medium: 21, low: 26 };
+const VT_QUALITY: Record<Tier, number> = { high: 69, medium: 63, low: 54 };
 
 interface ChipSpec {
   readonly codec: string;
@@ -91,6 +98,14 @@ const CHIPS: Record<ChipMaker, ChipSpec> = {
     codec: "h264_qsv",
     pixFmt: "nv12",
     rate: (tier) => ["-global_quality", String(QSV_QUALITY[tier])],
+  },
+  // A key frame every 250 frames, as x264 and the other chips (ffmpeg leaves VideoToolbox at one every 12, which made
+  // files up to 80% larger at the same setting). No `-allow_sw`: a Mac without the media engine fails the encode, so
+  // its chip test refuses it and the processor encodes, rather than Apple's slower software encoder.
+  apple: {
+    codec: "h264_videotoolbox",
+    pixFmt: "nv12",
+    rate: (tier) => ["-q:v", String(VT_QUALITY[tier]), "-g", "250"],
   },
 };
 

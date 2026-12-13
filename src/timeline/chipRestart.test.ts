@@ -170,8 +170,8 @@ describe("which failures the chip answers for", () => {
             const word = chipMaker !== null && code === "time_limit" ? "no_route" : "not_memory";
             expect(decision, label).toEqual({ restart: false, why: word });
           }
-    // a failed check (6 spellings of the rest), an idle hang (2), a named render failure of either code (3 + 3): on each of the 3 makers
-    expect(restarted).toBe((6 + 2 + 3 + 3) * 3);
+    // a failed check (6 spellings of the rest), an idle hang (2), a named render failure of either code (3 + 3): on each of the 4 makers
+    expect(restarted).toBe((6 + 2 + 3 + 3) * 4);
   });
 
   it("does not restart a stop at the busy ceiling, or a time limit the no-progress rule did not give", () => {

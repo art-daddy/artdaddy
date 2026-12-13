@@ -897,7 +897,7 @@ describe("the graphics chip, from the export tool to the card", () => {
 
   // The number is what the server is told of a chip test: the maker and the class in one whole number. Written out, so that a class
   // added later without a number of its own, or a number two classes share, is a failure here and not a report nobody can read.
-  it("numbers every test by maker and class: 1 to 3 at 1080p, 11 to 13 at 4K, 21 to 23 at 4K 60, and no two the same", () => {
+  it("numbers every test by maker and class: 1 to 4 at 1080p, 11 to 14 at 4K, 21 to 24 at 4K 60, and no two the same", () => {
     const numbers = Object.fromEntries(
       CHIP_MAKERS.flatMap((maker) =>
         SIZE_CLASSES.map((sizeClass) => [`${maker}/${sizeClass}`, makerCode(maker, sizeClass)]),
@@ -913,6 +913,9 @@ describe("the graphics chip, from the export tool to the card", () => {
       "intel/hd": 3,
       "intel/uhd": 13,
       "intel/uhd60": 23,
+      "apple/hd": 4,
+      "apple/uhd": 14,
+      "apple/uhd60": 24,
     });
     expect(new Set(Object.values(numbers)).size).toBe(Object.values(numbers).length);
   });
@@ -1012,6 +1015,95 @@ describe("the graphics chip, from the export tool to the card", () => {
     expect(reported.at(-1)).toMatchObject({ status: "done", encoder: "x264" });
     expect(story(reported.at(-1)!)).toEqual(expect.arrayContaining(["retry:try_again"]));
     expect(await t.fs.exists("C:/Users/test/Downloads/long.mp4")).toBe(true);
+  });
+
+  describe("a Mac's own chip (art-daddy/backlog#597)", () => {
+    const appleChip = (): ChipVerdict => ({
+      maker: "apple",
+      adapter: { maker: "apple", device: "1b588bb3", driver: "15.7.3" },
+      sizeClass: "hd",
+      ok: true,
+      result: "passed",
+      ssimMilli: 905,
+      ms: 1400,
+    });
+    // VideoToolbox's own words when the Mac cannot give it the encoder (read from a GitHub Intel Mac runner, which has none).
+    const NO_SESSION =
+      "native render failed: [h264_videotoolbox @ 0x7fee3df0b640] Cannot create compression session: -12908\n";
+
+    it("runs a long export on the Mac's encoder, and its report leaves out the encoder and chip the server does not list yet", async () => {
+      const t = await longProject();
+      vi.mocked(findChip).mockResolvedValue({
+        chip: appleChip(),
+        events: [{ maker: "apple", sizeClass: "hd", result: "passed", ms: 1400, ssimMilli: 905 }],
+      });
+      const started = await t.exportNow("long");
+      await flush();
+      const spec = t.jobs.submitted.at(-1)!;
+      expect(started.ok, JSON.stringify(started)).toBe(true);
+      expect(codec(spec)).toBe("h264_videotoolbox");
+      expect(spec.args).not.toContain("libx264");
+      // The media engine or nothing: a Mac without it fails, and Try again uses the processor (the next journey).
+      expect(spec.args).not.toContain("-allow_sw");
+      expect((spec.meta.telemetry as Any).calibration.encoder).toBe("chip-apple");
+      expect((spec.meta.telemetry as Any).choice).toMatchObject({
+        encoder: "apple",
+        chip: "apple",
+        reason: "chip_default",
+        shown: "fast",
+      });
+      t.jobs.exit(started.job_id, 0);
+      expect((await whenExportEnds(started.job_id))?.state).toBe("done");
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+      const report = reported.at(-1)!;
+      expect(report).toMatchObject({ status: "done", mode_reason: "chip_default" });
+      // The server's list of encoders and chips has no Mac yet, and a value outside it is dropped on the way; the report
+      // leaves the two out itself, so what it sends is what is kept.
+      expect(report).not.toHaveProperty("encoder");
+      expect(report).not.toHaveProperty("chip");
+      expect((report.trace as Any[]).find((e) => e.e === "chip_test")).toMatchObject({
+        v: "passed",
+        n: 4,
+        m: 1400,
+      });
+    });
+
+    it("replays the journey: the encoder cannot start, the chip is set aside, and one click runs the same export on the processor", async () => {
+      const t = await longProject();
+      const chip = appleChip();
+      vi.mocked(findChip).mockResolvedValue({ chip, events: [] });
+      const started = await t.exportNow("long");
+      await flush();
+      expect(codec(t.jobs.submitted.at(-1)!)).toBe("h264_videotoolbox");
+      t.jobs.exit(started.job_id, -1, NO_SESSION);
+      expect(await whenExportEnds(started.job_id)).toMatchObject({
+        state: "failed",
+        canRetry: true,
+        chipFailed: true,
+      });
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+      expect(markChipSuspect).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(markChipSuspect).mock.calls[0][0]).toEqual(chip.adapter);
+      expect(reported.at(-1)).toMatchObject({ status: "failed" });
+      expect(reported.at(-1)).not.toHaveProperty("encoder");
+      expect(story(reported.at(-1)!)).toEqual(expect.arrayContaining(["chip_failed:chip"]));
+      expect((reported.at(-1)!.trace as Any[]).find((e) => e.e === "chip_failed")).toMatchObject({
+        n: 4,
+      });
+
+      await retryExport(started.job_id);
+      await flush();
+      expect(codec(t.jobs.submitted.at(-1)!)).toBe("libx264");
+      const second = listExportRecords().at(-1)!;
+      t.jobs.exit(second.job_id, 0);
+      expect((await whenExportEnds(second.job_id))?.state).toBe("done");
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+      expect(reported.at(-1)).toMatchObject({ status: "done", encoder: "x264" });
+      expect(await t.fs.exists("C:/Users/test/Downloads/long.mp4")).toBe(true);
+    });
   });
 
   // Found by review: any "the render failed" used to be the chip's fault. A broken source file fails an export the same way on

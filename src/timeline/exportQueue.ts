@@ -65,7 +65,13 @@ import {
 import type { HonestEstimate, PcClass, RouteKind } from "./exportTypes3c";
 import type { ChoiceFacts } from "./exportChoice";
 import type { LeanRecord } from "./leanRecord";
-import { CHIP_MAKERS, type ChipMaker, type ModeReason, type SizeClass } from "./exportEncoder";
+import {
+  CHIP_MAKERS,
+  type ChipMaker,
+  type EncoderKind,
+  type ModeReason,
+  type SizeClass,
+} from "./exportEncoder";
 import { askQuestion, hostMounted, type QuestionOutcome } from "../store/exportQuestionHost";
 import {
   AWAITING_STATE,
@@ -113,12 +119,15 @@ import {
 } from "./exportQuestions";
 import type { RenderWorkload } from "./renderPlan";
 import { runProjectMutation } from "../tools/coordinator";
-import type {
-  ExportEncoderKind,
-  ExportEngine,
-  ExportLimit,
-  ExportStarter,
-  ExportTraceValue,
+import {
+  EXPORT_CHIPS,
+  EXPORT_ENCODERS,
+  type ExportChip,
+  type ExportEncoderKind,
+  type ExportEngine,
+  type ExportLimit,
+  type ExportStarter,
+  type ExportTraceValue,
 } from "../api/exportVocabulary";
 import {
   ANSWERER_CODE,
@@ -471,7 +480,7 @@ export interface ExportRecord {
   ladder?: readonly Rung[];
   /** How the encoder was chosen (exportChoice.ts), kept when it is not the processor's normal setting so the card can
    *  say what the export runs on. */
-  encoder?: ExportEncoderKind;
+  encoder?: EncoderKind;
   reason?: ModeReason;
   /** Set only for an export that runs as Fast (the person's choice in the Export dialog); absent is Quality, so the record of a Quality export is what it always was. */
   route?: RouteKind;
@@ -888,9 +897,9 @@ export function exportVia(
   return ctx?.surface === "mcp" ? "mcp" : "menu";
 }
 
-/** A chip's maker as the trace says it: 1 AMD, 2 NVIDIA, 3 Intel, and 10 more for the 4K size class at 30 frames a second and 20 more for the one at 60
+/** A chip's maker as the trace says it: 1 AMD, 2 NVIDIA, 3 Intel, 4 Apple, and 10 more for the 4K size class at 30 frames a second and 20 more for the one at 60
  *  (the server keeps any whole number, so a class costs nothing there). */
-const MAKER_CODES: Record<ChipMaker, number> = { amd: 1, nvidia: 2, intel: 3 };
+const MAKER_CODES: Record<ChipMaker, number> = { amd: 1, nvidia: 2, intel: 3, apple: 4 };
 const CLASS_CODES: Record<SizeClass, number> = { hd: 0, uhd: 10, uhd60: 20 };
 export function makerCode(maker: ChipMaker, sizeClass?: SizeClass): number {
   return MAKER_CODES[maker] + (sizeClass ? CLASS_CODES[sizeClass] : 0);
@@ -898,6 +907,13 @@ export function makerCode(maker: ChipMaker, sizeClass?: SizeClass): number {
 
 const isChipEncoder = (encoder: string): encoder is ChipMaker =>
   (CHIP_MAKERS as readonly string[]).includes(encoder);
+
+/** The encoders and chips the server's report lists (api/exportVocabulary.ts). The report leaves out one it does not list
+ *  yet (a Mac's chip, until the server learns it first): the export still says the rest. */
+const isReportedEncoder = (encoder: string): encoder is ExportEncoderKind =>
+  (EXPORT_ENCODERS as readonly string[]).includes(encoder);
+const isReportedChip = (chip: string): chip is ExportChip =>
+  (EXPORT_CHIPS as readonly string[]).includes(chip);
 
 /** The graphics chip's part of an export's story (exportChoice.ts): its tests, the Mode row the person was shown, and the
  *  mode the export ran in. A PC with no chip has nothing to tell. */
@@ -922,7 +938,8 @@ function recordChoice(story: ExportStory, choice: ChoiceFacts): void {
 }
 
 /** The words a hardware encoder's own errors use: its ffmpeg encoder name, its API, or the library it loads. */
-const HARDWARE_ENCODER_WORDS = /\bh264_(?:amf|nvenc|qsv)\b|\b(?:amf|nvenc|qsv|mfx|nvcuda|cuda)\b/i;
+const HARDWARE_ENCODER_WORDS =
+  /\bh264_(?:amf|nvenc|qsv|videotoolbox)\b|\b(?:amf|nvenc|qsv|mfx|nvcuda|cuda|videotoolbox)\b/i;
 
 /** The maker of the chip an export ran on, when how it failed is something a chip can cause and not the disk's, the
  *  sources', the PC's memory or the person's. A failure that is only "the render failed" is the chip's only when it names
@@ -1589,8 +1606,8 @@ async function reportSettledExport(
       ...(limit ? { limit } : {}),
       ...(choice
         ? {
-            encoder: choice.encoder,
-            ...(choice.chip ? { chip: choice.chip } : {}),
+            ...(isReportedEncoder(choice.encoder) ? { encoder: choice.encoder } : {}),
+            ...(choice.chip && isReportedChip(choice.chip) ? { chip: choice.chip } : {}),
             mode_reason: choice.reason,
           }
         : {}),
