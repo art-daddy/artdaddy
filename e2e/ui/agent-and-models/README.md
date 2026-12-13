@@ -1,9 +1,10 @@
 # Agent and models: browser tests on scripted replies
 
 These tests drive the assistant pane the way a person does (type, Send, Stop, Continue, Try again,
-the model picker, Allow or Deny) and judge what the person gets: the screen, the saved project
-(`internals/timeline.json`, `transcript.json`, `library.json`) and what the app sent to the server.
-No test reaches a real model or any paid service.
+the model and effort menus, Allow or Deny, the context ring, Restore Checkpoint) and judge what the
+person gets: the screen, the saved project (`internals/timeline.json`, `transcript.json`,
+`library.json`) and what the app sent to the server. No test reaches a real model or any paid
+service.
 
 Run them like the rest of the browser lane:
 
@@ -57,13 +58,17 @@ export function askForMusic(prompt = "calm piano, 30 seconds"): Reply {
 }
 ```
 
-The helpers: `say(text, { gapMs, firstTokenMs, usage, refusedFrames })` streams words then the
-result; `callTools(calls, prose)` asks for tool calls; `httpAnswer(status, detail)` answers an HTTP
-error the way the server does (`{"detail": ...}`); `stream(note, ...steps)` writes any sequence of
-`{ delta }`, `{ wait }`, `{ ping }`, `{ result }`, `{ cut }` (the connection drops), `{ hold }` (the
-line stays open, carrying only keepalive comments, until the test calls `qa.server.release()`) and
-`{ hang }` (the same, never released: open until Stop). The result shape is the app's own
-`RoundResultDTO` (`src/agent/types.ts`), so a reply cannot drift from what the app reads.
+The helpers: `say(text, { gapMs, firstTokenMs, usage, context, refusedFrames })` streams words then
+the result (`usage.credits` is what the round was charged, left out when the charge is not known;
+`context` is the server's account of the chat's window after the round, which the context ring
+reads: with none, the ring estimates from `usage.input_tokens`; `fixtures/replies/windowAccount.ts`
+builds both); `callTools(calls, prose)` asks for tool calls; `httpAnswer(status, detail)` answers
+an HTTP error the way the server does (`{"detail": ...}`); `stream(note, ...steps)` writes any
+sequence of `{ delta }`, `{ wait }`, `{ ping }`, `{ result }`, `{ cut }` (the connection drops),
+`{ hold }` (the line stays open, carrying only keepalive comments, until the test calls
+`qa.server.release()`) and `{ hang }` (the same, never released: open until Stop). The result shape
+is the app's own `RoundResultDTO` (`src/agent/types.ts`), so a reply cannot drift from what the app
+reads.
 
 In a test, queue the replies in the order the rounds will come. A reply can also be a function of
 the round it answers, to read the tool results the app sent back:
@@ -73,6 +78,17 @@ qa.server.script(addTrack("video"), (round) =>
   addClips(ref, 90, String(round.toolResults[0].result.track_id)),
 );
 ```
+
+## The message box's controls
+
+The model, the effort and the permission mode are menus and a panel, driven as a person does with
+the rig's helpers: `qa.pickModel("GPT-6.1 Sol")`, `qa.pickEffort("High")`, `qa.pickMode("Auto")`
+(`openModelMenu()`, `openEffortPanel()` and `effortChoice(label)` to look inside first). The context
+ring is `qa.contextRing`; `qa.openContextRing()` opens its details (`qa.chatCredits` reads the
+credits in them). The chat's way back is a message's Restore Checkpoint,
+`qa.restoreCheckpoint(text)`, and its way forward again is `qa.undoRestore()`. An open menu or panel
+covers part of the box, Send included, so close what you open (`closeEffortPanel()`,
+`closeContextRing()`) before sending.
 
 ## Wait for events, never for a time
 
