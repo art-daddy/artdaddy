@@ -26,6 +26,7 @@ import type { ExportResolution } from "../timeline/exportOptions";
 import type { ProjectFacts } from "../timeline/exportRoute";
 import type { RenderWorkload } from "../timeline/renderPlan";
 import AdvancedSettings from "./AdvancedSettings";
+import BrandingSwitches from "./BrandingSwitches";
 import ChoiceRow from "./ChoiceRow";
 import type { ExportSettings } from "./ExportDialog";
 import ExportQueuePane from "./ExportQueuePane";
@@ -156,6 +157,7 @@ export default function ExportSettingsView({
               : null
           }
         />
+        <BrandingSwitches />
       </div>
 
       <ExportQueuePane />
