@@ -112,6 +112,7 @@ import {
   type PreflightPicture,
 } from "./exportQuestions";
 import type { RenderWorkload } from "./renderPlan";
+import { ACTIVITY_STALE_SECONDS, parsePauseMarks } from "./exportActivity";
 import { runProjectMutation } from "../tools/coordinator";
 import type {
   ExportEncoderKind,
@@ -1504,8 +1505,8 @@ async function reportSettledExport(
     // of the matching samples, so one run whose time was not the export working would make every later estimate for that
     // kind of project read as hours or days (art-daddy/backlog#366). Only a run this page watched from its start to its end,
     // and saw working all along, teaches it (`timed`): not one that stood still long enough to be asked about or waited (a
-    // shorter standstill with its processes idle), one past the four-hour question or one the PC slept through (the check and
-    // the saving included), and not one a later launch finished (`recovered`: its elapsed time spans however long the app was
+    // shorter standstill with its processes idle), one past the four-hour question, one the app held while the PC was short
+    // of memory, or one the PC slept through (the check and the saving included), and not one a later launch finished (`recovered`: its elapsed time spans however long the app was
     // closed) or a reloaded page took over (no watch saw its run). What it learns says so (`timing`), with its longest
     // standstill, when it had one the watch could not call waiting: a later export of its kind can disprove the time that explains.
     if (
@@ -2481,6 +2482,8 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
     watchTimer = setInterval(() => {
       story.watch?.tick();
       noteWatchTick3c(jobId);
+      // Whether the app holds it (the PC short of memory), which a hold no longer said ends by the clock alone.
+      useExportJob.getState().setLivePaused(jobId, story.watch?.paused() ?? false);
       // What the processors are doing, and what of them is busy, for the card's line.
       useExportJob
         .getState()
@@ -2499,6 +2502,8 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
     watchTimer = undefined;
     if (renderEndedAt === undefined) renderEndedAt = Date.now();
     endHelp3c(jobId);
+    // The render's processes are over: nothing holds them any more.
+    useExportJob.getState().setLivePaused(jobId, false);
     if (story?.watch && story.longestGapS === undefined) {
       story.longestGapS = story.watch.finish();
       // What the estimate may learn from this run, as far as the render: the check and the saving that follow are part of the
@@ -2535,7 +2540,11 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
           }
         },
         (id, chunk) => {
-          if (id === jobId) story?.watch?.chunk(chunk);
+          if (id !== jobId || !story?.watch) return;
+          story.watch.chunk(chunk);
+          // The card says a hold as soon as the app says it, while the render runs.
+          if (watchTimer !== undefined)
+            useExportJob.getState().setLivePaused(jobId, story.watch.paused());
         },
       );
     else {
@@ -3141,19 +3150,35 @@ export async function joinedProgressReader(
 }
 
 /** Follow a running export's progress into the export dialog's job, the way the page that started
- *  it did. */
+ *  it did, and whether the app holds it while the PC is short of memory (the page that started it reads that through its
+ *  run watch, which an adopted export has none of). The app says a hold again every few seconds, so one it has not said for
+ *  ACTIVITY_STALE_SECONDS is over, as the run watch reads it. */
 async function followProgress(
   sup: JobSupervisor,
   v: JobView,
   plan: import("./render").ExportJobPlan,
 ): Promise<() => void> {
   const read = await joinedProgressReader(plan, v);
-  return sup.subscribe(
+  let stale: ReturnType<typeof setTimeout> | undefined;
+  const held = (paused: boolean): void => {
+    if (stale !== undefined) clearTimeout(stale);
+    stale = paused ? setTimeout(() => held(false), ACTIVITY_STALE_SECONDS * 1000) : undefined;
+    useExportJob.getState().setLivePaused(v.id, paused);
+  };
+  const unsubscribe = sup.subscribe(
     () => {},
     (id, chunk) => {
-      if (id === v.id) read(chunk);
+      if (id !== v.id) return;
+      const said = parsePauseMarks(chunk).at(-1);
+      if (said !== undefined) held(said === "paused");
+      read(chunk);
     },
   );
+  return () => {
+    unsubscribe();
+    // The process is over: nothing holds it any more.
+    held(false);
+  };
 }
 
 /** After a reload or a crash of the page: take over the exports the app process still holds.

@@ -53,6 +53,40 @@ export interface LiveFacts {
   /** The four-hour question is up for this export (exportTrace.ts RunWatch, LONG_RUN_SECONDS): the card asks the person
    *  whether to keep going or stop it. Absent or false when it is not. Never up beside `asking`. */
   readonly askingLong?: boolean;
+  /** The app holds this export still because the PC is short of memory (exportTrace.ts RunWatch `paused`): it makes
+   *  nothing, and it goes on by itself. Absent or false when it is not held. */
+  readonly paused?: boolean;
+  /** When the current hold began (ms since the epoch), while `paused`. */
+  readonly pausedAt?: number;
+  /** How long the app held this export before the current hold, in ms: the time-left rule's clock leaves it out
+   *  ({@link runningAt}). */
+  readonly heldMs?: number;
+}
+
+/** The time `now` on a clock that stops while the app holds the export (`heldMs`, and the current hold since `pausedAt`):
+ *  the clock the time-left rule is fed (store/exportJob.ts), so a hold is never read as the render slowing down. */
+export function runningAt(
+  live: Pick<LiveFacts, "paused" | "pausedAt" | "heldMs">,
+  now: number,
+): number {
+  const before =
+    live.heldMs !== undefined && Number.isFinite(live.heldMs) && live.heldMs > 0 ? live.heldMs : 0;
+  const current =
+    live.paused === true && live.pausedAt !== undefined && Number.isFinite(live.pausedAt)
+      ? Math.max(0, now - live.pausedAt)
+      : 0;
+  return now - before - current;
+}
+
+/** What the card and the Export dialog say while the app holds an export because the PC is short of memory (the design's
+ *  words, art-daddy/backlog#600). No figure, no speed and no time left: nothing is being made. */
+export const PAUSED_WORDS =
+  "Paused: your PC is short of memory. The export continues by itself when memory frees up. Closing other programs helps.";
+
+/** The app holds the export while it is preparing or rendering: what is said of it is {@link PAUSED_WORDS}, and nothing
+ *  that reads the clock as the render's pace (the time left, a silence, the slow banner) is said of it. */
+export function isHeld(live: LiveFacts): boolean {
+  return live.paused === true && (live.stage === "preparing" || live.stage === "rendering");
 }
 
 /** A render that has not moved for this long is said to have made no progress (the same silence the
@@ -71,9 +105,11 @@ const whole = (value: number): number =>
   Number.isFinite(value) ? Math.max(0, Math.round(value)) : 0;
 
 /** Seconds since the render last moved, while it is preparing or rendering; zero in any other stage
- *  (checking the file and saving are not the render standing still). */
+ *  (checking the file and saving are not the render standing still), and while the app holds it (it is not standing
+ *  still: it is held, and the time held is not counted). */
 export function quietSeconds(live: LiveFacts, now: number): number {
   if (live.stage !== "preparing" && live.stage !== "rendering") return 0;
+  if (isHeld(live)) return 0;
   return whole((now - live.lastMoveAt) / 1000);
 }
 
@@ -139,9 +175,11 @@ function plausibleEta(eta: number | null): number | null {
 /** How long a render thinks is left, in seconds, or null when that is not worth saying: the render is not
  *  under way, it has stopped moving, or the number cannot be a time left. This is the render's own raw pace (ffmpeg's speed, start-up
  *  counted), unrounded and ungated: the slow banner and the assistant's `projected_total_s` read it. What a person is TOLD is
- *  {@link timeLeftNow}. */
+ *  {@link timeLeftNow}. None while the app holds the export or once it has held it: ffmpeg's speed is its output over the whole
+ *  run, the time held included, so after a hold it reads the hold as the render being slow. */
 export function timeLeftSeconds(live: LiveFacts, now: number): number | null {
   if (live.stage !== "rendering" || quietSeconds(live, now) >= QUIET_SECONDS) return null;
+  if (isHeld(live) || (live.heldMs !== undefined && live.heldMs > 0)) return null;
   return plausibleEta(live.etaSec);
 }
 
@@ -187,12 +225,13 @@ function inEarlierPart(live: Pick<LiveFacts, "step" | "steps">): boolean {
  *  run's own feed), kept to the things only a clock and the stage can know. It is said only while the render is under way (not while the file
  *  is checked or saved), not once the render has made no new picture for a minute (a figure from before the silence is no longer news), and not
  *  while a render made in parts is at a part before the last; and a figure is "Estimating time" once nothing new has been made for the rule's
- *  window, even when no report has come since to say so. The one answer the status line, the Export dialog and the assistant's export list share. */
+ *  window, even when no report has come since to say so. Nothing while the app holds the export, and the rule's window is counted on the clock
+ *  that stops while it is held ({@link runningAt}). The one answer the status line, the Export dialog and the assistant's export list share. */
 export function timeLeftNow(live: LiveFacts, now: number): TimeLeft {
   if (live.stage !== "rendering" || quietSeconds(live, now) >= QUIET_SECONDS) return NO_TIME_LEFT;
-  if (inEarlierPart(live)) return NO_TIME_LEFT;
+  if (isHeld(live) || inEarlierPart(live)) return NO_TIME_LEFT;
   const said = readTimeLeft(live.timeLeft);
-  return said.kind === "left" && live.pace !== undefined && nothingMadeFor(live.pace, now)
+  return said.kind === "left" && live.pace !== undefined && nothingMadeFor(live.pace, runningAt(live, now))
     ? { kind: "estimating" }
     : said;
 }
@@ -211,6 +250,8 @@ export function shownTimeLeftSeconds(live: LiveFacts, now: number): number | nul
  *  the assistant's list, worked out at the call, does. */
 export function nextWordsChangeAt(live: LiveFacts, now: number): number | null {
   if (live.stage !== "preparing" && live.stage !== "rendering") return null;
+  // Held, nothing is said by the clock: the hold's end is a change of the feed, which redraws by itself.
+  if (isHeld(live)) return null;
   // `quietSeconds` rounds to the nearest second: a quiet of N s begins half a second before N whole seconds have passed.
   const quietReaches = (seconds: number): number => live.lastMoveAt + seconds * 1000 - 500;
   const due = [quietReaches(QUIET_SECONDS), quietReaches(QUIET_BUSY_NOTE_SECONDS)];
@@ -219,8 +260,9 @@ export function nextWordsChangeAt(live: LiveFacts, now: number): number | null {
     live.pace !== undefined &&
     readTimeLeft(live.timeLeft).kind === "left"
   ) {
+    // On the rule's clock, which left out the holds before now ({@link runningAt}).
     const withdrawn = figureWithdrawnAt(live.pace);
-    if (withdrawn !== null) due.push(withdrawn);
+    if (withdrawn !== null) due.push(withdrawn + (now - runningAt(live, now)));
   }
   const next = due.filter((at) => Number.isFinite(at) && at > now);
   return next.length > 0 ? Math.min(...next) : null;
@@ -250,6 +292,7 @@ export function describeTimeLeft(timeLeft: TimeLeft): string {
  *  matters most. */
 export function describeStageLine(live: LiveFacts, now: number): string {
   if (live.stage === "queued") return describeStage(live);
+  if (isHeld(live)) return PAUSED_WORDS;
   const quiet = quietSeconds(live, now);
   const parts: string[] = [];
   if (quiet >= QUIET_SECONDS) {
@@ -444,7 +487,11 @@ export function describeDialogProgress(
     return {
       status: describeStageLine(own, now),
       fraction: unitOrNull(own.fraction),
-      speed: own.stage === "rendering" ? rateOrNull(own.speed) : null,
+      // ffmpeg's speed is its output over its whole run's time, a hold included: after one it reads slower than the render goes.
+      speed:
+        own.stage === "rendering" && own.paused !== true && !((own.heldMs ?? 0) > 0)
+          ? rateOrNull(own.speed)
+          : null,
       timeLeft: describeTimeLeft(timeLeftNow(own, now)),
     };
   if (view.place !== null)

@@ -22,7 +22,7 @@ import {
   type TimeLeft,
 } from "../timeline/exportTimeLeft";
 import type { BusyPart } from "../timeline/exportActivity";
-import type { LiveFacts, LiveStageName } from "../timeline/exportWords";
+import { runningAt, type LiveFacts, type LiveStageName } from "../timeline/exportWords";
 
 const ENGINE_KEY = "artdaddy-export-routing-v2";
 // Not per release: a measurement stays usable until EXPORT_SPEED_REVISION says the pipeline changed.
@@ -290,6 +290,11 @@ interface ExportState extends ExportJob {
   /** Whether the four-hour question is up for this export (exportTrace.ts RunWatch, through the queue): the card and the
    *  Export dialog ask the person, Keep going or Stop. Only a change is a change. */
   setLiveAskingLong: (jobId: string, askingLong: boolean) => void;
+  /** Whether the app holds this export still because the PC is short of memory (exportTrace.ts RunWatch `paused`, through
+   *  the queue): the card and the Export dialog say so, and say no time left. Only a change is a change. When the hold
+   *  ends, its length is added to `heldMs` (the time-left rule's clock leaves it out) and the quiet counts on from where
+   *  it was before the hold. */
+  setLivePaused: (jobId: string, paused: boolean) => void;
   endLive: (jobId: string) => void;
 }
 
@@ -437,6 +442,32 @@ export const useExportJob = create<ExportState>((set, get) => ({
         ? { finishing: { ...s.finishing, [jobId]: { ...other, askingLong } } }
         : s;
     }),
+  setLivePaused: (jobId, paused) =>
+    set((s) => {
+      const now = Date.now();
+      const turned = (feed: ExportLive): ExportLive | null => {
+        if ((feed.paused === true) === paused) return null;
+        if (paused) return { ...feed, paused: true, pausedAt: now };
+        const held =
+          feed.pausedAt !== undefined && Number.isFinite(feed.pausedAt)
+            ? Math.max(0, now - feed.pausedAt)
+            : 0;
+        return {
+          ...feed,
+          paused: false,
+          pausedAt: undefined,
+          heldMs: (feed.heldMs ?? 0) + held,
+          lastMoveAt: Math.min(now, feed.lastMoveAt + held),
+        };
+      };
+      if (s.live && s.live.jobId === jobId) {
+        const next = turned(s.live);
+        return next ? { live: next } : s;
+      }
+      const other = s.finishing[jobId];
+      const next = other ? turned(other) : null;
+      return next ? { finishing: { ...s.finishing, [jobId]: next } } : s;
+    }),
 }));
 
 /** What is known about an export's run: the feed of the one rendering, or of one that is finishing. The id may be any attempt's of
@@ -455,7 +486,8 @@ export function liveFeedOf(
  *  the same numbers, so a block arriving is not a sign of life, a block that differs is. The share shown (the bar) never
  *  goes back within an attempt: a report of less is the share already made, as the time-left rule reads it.
  *  The time-left rule (exportTimeLeft.ts) takes every report, moved or not, at the moment it landed: a report that
- *  says nothing new is the rule's evidence that the pace has dropped. */
+ *  says nothing new is the rule's evidence that the pace has dropped. The moment is on a clock that stops while the app
+ *  holds the export (exportWords.ts `runningAt`): a hold is not the pace dropping. */
 function advanced(live: ExportLive, patch: ProgressPatch, now: number): ExportLive {
   const bytes = patch.bytes !== undefined && patch.bytes > 0 ? patch.bytes : live.bytes;
   const position =
@@ -480,7 +512,7 @@ function advanced(live: ExportLive, patch: ProgressPatch, now: number): ExportLi
     next.bytes !== live.bytes ||
     next.position !== live.position;
   const pace = notePace(live.pace ?? startPace(), {
-    at: now,
+    at: runningAt(live, now),
     fraction: next.fraction ?? Number.NaN,
     step: next.step,
     steps: next.steps,

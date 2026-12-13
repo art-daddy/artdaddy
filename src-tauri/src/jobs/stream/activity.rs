@@ -609,7 +609,7 @@ mod tests {
     let _input = tracked.child().take_stdin().unwrap();
     let _output = tracked.child().take_stdout().unwrap();
     let _errors = tracked.child().take_stderr().unwrap();
-    control.watch();
+    control.watch(Arc::new(|_| {}));
     let (release, held) = mpsc::channel::<()>();
     let sampler = {
       let control = control.clone();
@@ -677,7 +677,7 @@ mod tests {
     let lines = production.lines().collect::<Vec<_>>();
     let mut watches = 0;
     for (index, line) in lines.iter().enumerate() {
-      if line.trim() != "control.watch();" { continue; }
+      if !line.trim().starts_with("control.watch(") { continue; }
       watches += 1;
       let next = lines[index + 1..].iter().find(|line| !line.trim().is_empty()).copied().unwrap_or("");
       assert!(next.contains("activity::start("), "line {}: the memory watch is not followed by the sampler: {next:?}", index + 1);

@@ -1,6 +1,7 @@
 use std::process::Command;
 use shared_child::SharedChild;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub(super) const RENDER_COMMIT_LIMIT: usize = 4 * 1024 * 1024 * 1024;
 pub(super) const RENDER_RESIDENT_LIMIT: u64 = 7 * 1024 * 1024 * 1024 / 2;
@@ -47,28 +48,112 @@ pub(super) fn pc_floor(total: u64, free_at_start: u64) -> u64 {
   (total / 100 * 6).max(PC_FLOOR_MIN).min(free_at_start / 4)
 }
 
+/// How an export held still at the floor waits for the PC to have room again (art-daddy/backlog#600; the owner's
+/// delegate chose the numbers, Q2 of the export-resume design): it goes on once the PC has kept 256 MiB more than its
+/// floor for 10 s, so an export let go at the floor's edge is not held again at once. One dip is waited out for 10
+/// minutes: past that, the first look that finds the PC still short stops the export, as it was stopped before exports
+/// were held.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Hold {
+  /// What the PC must have above its floor for the export to go on.
+  pub margin: u64,
+  /// How long every look must find that much before the export goes on.
+  pub settle: Duration,
+  /// How long one dip is waited out.
+  pub limit: Duration,
+}
+
+impl Hold {
+  pub(super) const EXPORT: Self = Self {
+    margin: 256 * 1024 * 1024, settle: Duration::from_secs(10), limit: Duration::from_secs(10 * 60),
+  };
+}
+
+/// What the watch says after one look.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Look {
+  /// Nothing to do.
+  Run,
+  /// The PC has stayed under its floor: hold the export still. The words are the stop's, for an export that cannot be
+  /// held.
+  Pause(String),
+  /// Held, and the PC has not had room for long enough yet.
+  Wait,
+  /// The PC has had room for long enough: let the export go.
+  Resume,
+  /// Stop the export with these words, which the page reads as a memory limit (src/api/exportReason.ts).
+  Stop(String),
+}
+
+struct Held {
+  since: Instant,
+  /// Since when every look has found room enough to go on, while the last one did.
+  room_since: Option<Instant>,
+  /// The last reading, for the words should the export be stopped.
+  last: u64,
+}
+
 /// A watch over the memory the PC has available, one look at a time.
 pub(super) struct FloorWatch {
   floor: u64,
   under: u32,
+  /// How an export is held at the floor. Absent: the job is stopped there, as every job was before.
+  hold: Option<Hold>,
+  held: Option<Held>,
 }
 
 impl FloorWatch {
-  pub(super) fn new(floor: u64) -> Self { Self { floor, under: 0 } }
+  /// A watch that stops the job once the PC has stayed under `floor`.
+  pub(super) fn new(floor: u64) -> Self { Self { floor, under: 0, hold: None, held: None } }
+
+  /// A watch that holds the export still once the PC has stayed under `floor`, lets it go once the PC has room again,
+  /// and stops it once one dip has outlasted `hold.limit`.
+  pub(super) fn holding(floor: u64, hold: Hold) -> Self { Self { hold: Some(hold), ..Self::new(floor) } }
 
   #[cfg(test)]
   pub(super) fn floor(&self) -> u64 { self.floor }
 
-  /// A PC that does not say how much memory it has is not stopped for it: the run of looks starts again.
-  pub(super) fn unknown(&mut self) { self.under = 0; }
+  #[cfg(test)]
+  pub(super) fn holds(&self) -> bool { self.hold.is_some() }
 
-  /// One look at the memory the PC has available. Once it has been under the floor on `PC_FLOOR_LOOKS` looks in a
-  /// row, the words to stop the export with. The page reads them as a memory limit (src/api/exportReason.ts).
-  pub(super) fn look(&mut self, available: u64) -> Option<String> {
-    if available >= self.floor { self.under = 0; return None; }
+  fn words(&self, available: u64) -> String {
+    format!("render memory floor crossed: the PC has {} MiB left and keeps {} MiB for itself", available >> 20, self.floor >> 20)
+  }
+
+  /// One look, taken at `now`, at the memory the PC has available (`None`: the PC does not say). Not held, the PC must be
+  /// under the floor on `PC_FLOOR_LOOKS` looks in a row to stop or hold the export: a PC that does not say is not stopped
+  /// for it, and the run of looks starts again. Held, a PC that does not say is not taken to have room, and once the dip
+  /// has lasted the limit the first look that finds the PC without room stops the export: a dip that ended before the
+  /// limit (the room was found and is being waited out) is let go when its wait is over.
+  pub(super) fn look(&mut self, available: Option<u64>, now: Instant) -> Look {
+    if let (Some(hold), Some(held)) = (self.hold, self.held.as_mut()) {
+      match available {
+        Some(available) if available >= self.floor.saturating_add(hold.margin) => {
+          held.last = available;
+          held.room_since.get_or_insert(now);
+        }
+        Some(available) => { held.last = available; held.room_since = None; }
+        None => held.room_since = None,
+      }
+      if let Some(since) = held.room_since {
+        if now.saturating_duration_since(since) < hold.settle { return Look::Wait; }
+        self.held = None;
+        return Look::Resume;
+      }
+      if now.saturating_duration_since(held.since) < hold.limit { return Look::Wait; }
+      let last = held.last;
+      self.held = None;
+      return Look::Stop(self.words(last));
+    }
+    let Some(available) = available else { self.under = 0; return Look::Run };
+    if available >= self.floor { self.under = 0; return Look::Run; }
     self.under = self.under.saturating_add(1);
-    (self.under >= PC_FLOOR_LOOKS).then(|| format!(
-      "render memory floor crossed: the PC has {} MiB left and keeps {} MiB for itself", available >> 20, self.floor >> 20))
+    if self.under < PC_FLOOR_LOOKS { return Look::Run; }
+    let words = self.words(available);
+    if self.hold.is_none() { return Look::Stop(words); }
+    self.under = 0;
+    self.held = Some(Held { since: now, room_since: None, last: available });
+    Look::Pause(words)
   }
 }
 
@@ -576,37 +661,221 @@ mod floor_tests {
     assert_eq!(pc_floor(8 * GIB, 0), 0);
   }
 
+  fn secs(seconds: u64) -> Duration { Duration::from_secs(seconds) }
+
   #[test]
   fn the_pc_must_stay_under_its_floor_for_every_one_of_the_looks_in_a_row() {
     let floor = GIB;
+    let origin = Instant::now();
     for pattern in 0u32..(1 << 12) {
-      let mut watch = FloorWatch::new(floor);
       let under = |index: usize| pattern >> index & 1 == 1;
       let first_run = (0..12 - (PC_FLOOR_LOOKS as usize - 1))
         .find(|start| (*start..*start + PC_FLOOR_LOOKS as usize).all(under));
-      let mut tripped_at = None;
+      // A job stopped at the floor and an export held there are moved on the very same look, and on no look before it.
+      let mut stopping = FloorWatch::new(floor);
+      let mut holding = FloorWatch::holding(floor, Hold::EXPORT);
+      let (mut stopped_at, mut held_at) = (None, None);
       for index in 0..12 {
-        let available = if under(index) { floor - 1 } else { floor };
-        if watch.look(available).is_some() { tripped_at = Some(index); break; }
+        let (available, at) = (Some(if under(index) { floor - 1 } else { floor }), origin + secs(index as u64));
+        if stopped_at.is_none() {
+          match stopping.look(available, at) { Look::Run => {} Look::Stop(_) => stopped_at = Some(index), other => panic!("{other:?}") }
+        }
+        if held_at.is_none() {
+          match holding.look(available, at) { Look::Run => {} Look::Pause(_) => held_at = Some(index), other => panic!("{other:?}") }
+        }
       }
-      assert_eq!(tripped_at, first_run.map(|start| start + PC_FLOOR_LOOKS as usize - 1), "pattern {pattern:012b}");
+      let expected = first_run.map(|start| start + PC_FLOOR_LOOKS as usize - 1);
+      assert_eq!(stopped_at, expected, "pattern {pattern:012b}");
+      assert_eq!(held_at, expected, "pattern {pattern:012b}");
     }
   }
 
   #[test]
   fn exactly_the_floor_is_not_under_it() {
-    let mut watch = FloorWatch::new(GIB);
-    for _ in 0..50 { assert!(watch.look(GIB).is_none()); }
+    let origin = Instant::now();
+    for mut watch in [FloorWatch::new(GIB), FloorWatch::holding(GIB, Hold::EXPORT)] {
+      for second in 0..50 { assert_eq!(watch.look(Some(GIB), origin + secs(second)), Look::Run); }
+    }
+  }
+
+  #[test]
+  fn a_look_the_pc_does_not_answer_starts_the_run_of_looks_again() {
+    let origin = Instant::now();
+    for mut watch in [FloorWatch::new(GIB), FloorWatch::holding(GIB, Hold::EXPORT)] {
+      let readings = [Some(GIB - 1), Some(GIB - 1), None, Some(GIB - 1), Some(GIB - 1), None, Some(0), Some(0)];
+      for (second, available) in readings.into_iter().enumerate() {
+        assert_eq!(watch.look(available, origin + secs(second as u64)), Look::Run, "look {second}");
+      }
+    }
   }
 
   #[test]
   fn the_message_says_what_the_pc_has_and_what_it_keeps_in_words_the_page_reads_as_a_memory_limit() {
+    let origin = Instant::now();
     let mut watch = FloorWatch::new(768 * MIB);
-    let message = (0..PC_FLOOR_LOOKS).filter_map(|_| watch.look(410 * MIB)).last().unwrap();
+    let message = (0..PC_FLOOR_LOOKS).filter_map(|look| match watch.look(Some(410 * MIB), origin + secs(look.into())) {
+      Look::Stop(words) => Some(words),
+      _ => None,
+    }).last().unwrap();
     assert_eq!(message, "render memory floor crossed: the PC has 410 MiB left and keeps 768 MiB for itself");
     let lowered = message.to_lowercase();
     assert!(lowered.contains("memory floor crossed"), "the page names this stop by these words");
     assert!(!lowered.contains("resident memory budget"), "and never mistakes it for the job's own limit");
+    // An export held at the floor carries the same words, for when it cannot be held, and is stopped with them, the PC's
+    // last reading in them, once the dip has outlasted the limit.
+    let mut holding = FloorWatch::holding(768 * MIB, Hold::EXPORT);
+    let paused = (0..PC_FLOOR_LOOKS).map(|look| holding.look(Some(410 * MIB), origin + secs(look.into()))).last().unwrap();
+    assert_eq!(paused, Look::Pause(message));
+    let held_at = origin + secs(u64::from(PC_FLOOR_LOOKS) - 1);
+    assert_eq!(holding.look(Some(300 * MIB), held_at + secs(1)), Look::Wait);
+    assert_eq!(holding.look(Some(900 * MIB), held_at + Hold::EXPORT.limit),
+      Look::Stop("render memory floor crossed: the PC has 900 MiB left and keeps 768 MiB for itself".into()),
+      "900 MiB is over the floor but short of the room to go on");
+  }
+
+  /// A deterministic spread of what a PC says of its memory through an export, one look after another: stretches short of
+  /// memory and stretches with room, long or short as the seed has it; readings it does not give; readings on every edge
+  /// of the floor and of the room to go on; looks a little early or late; and the PC asleep for up to an hour.
+  fn trace(seed: u64, floor: u64, margin: u64) -> Vec<(Duration, Option<u64>)> {
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut below = move |bound: u64| {
+      state ^= state << 13;
+      state ^= state >> 7;
+      state ^= state << 17;
+      state % bound
+    };
+    let readings = [None, Some(0), Some(floor / 2), Some(floor - 1), Some(floor), Some(floor + margin / 2),
+      Some(floor + margin - 1), Some(floor + margin), Some(4 * floor + margin)];
+    let stretch = [4, 12, 60, 400][(seed % 4) as usize];
+    let mut reading = readings[below(readings.len() as u64) as usize];
+    (0..=below(1500)).map(|_| {
+      if below(stretch) == 0 { reading = readings[below(readings.len() as u64) as usize]; }
+      let step = match below(40) {
+        0 => secs(45 + below(3600)),
+        1 => Duration::from_millis(below(1000)),
+        2..=4 => secs(2),
+        _ => secs(1),
+      };
+      (step, reading)
+    }).collect()
+  }
+
+  /// The export-resume design's property test of the pause (art-daddy/backlog#600, its section 10, Rust 7): over every trace
+  /// of the spread, the watch holds the export only after `PC_FLOOR_LOOKS` looks in a row under the floor, lets it go only
+  /// once every look for the whole wait found the floor plus the margin, never stops it before the dip has lasted the limit,
+  /// and stops it at the first look past the limit that finds the PC without that room.
+  #[test]
+  fn a_held_export_goes_on_only_after_the_wait_with_room_and_is_stopped_only_once_a_dip_outlasts_the_limit() {
+    let (floor, hold) = (GIB, Hold::EXPORT);
+    let room = |available: Option<u64>| available.is_some_and(|available| available >= floor + hold.margin);
+    let short = |available: Option<u64>| available.is_some_and(|available| available < floor);
+    let mut seen = std::collections::BTreeMap::<&str, usize>::new();
+    for seed in 0..3000u64 {
+      let mut watch = FloorWatch::holding(floor, hold);
+      let mut now = Instant::now();
+      let mut held_since = None::<Instant>;
+      // Read from the trace alone, since the watch last held or let go: the looks in a row under the floor, and since when
+      // every look in a row had room.
+      let (mut short_run, mut room_from) = (0usize, None::<Instant>);
+      for (step, available) in trace(seed, floor, hold.margin) {
+        now += step;
+        short_run = if short(available) { short_run + 1 } else { 0 };
+        room_from = if room(available) { room_from.or(Some(now)) } else { None };
+        let look = watch.look(available, now);
+        let name = match (&look, held_since) {
+          (Look::Run, None) => {
+            assert!(short_run < PC_FLOOR_LOOKS as usize, "seed {seed}: not held after {short_run} looks under the floor");
+            "run"
+          }
+          (Look::Pause(_), None) => {
+            assert!(short_run >= PC_FLOOR_LOOKS as usize, "seed {seed}: held after {short_run} looks under the floor");
+            held_since = Some(now);
+            (short_run, room_from) = (0, None);
+            "pause"
+          }
+          (Look::Wait, Some(since)) => {
+            assert!(room_from.map_or(true, |from| now - from < hold.settle), "seed {seed}: still held after the wait with room");
+            if now - since < hold.limit { "wait" } else {
+              assert!(room(available), "seed {seed}: still held past the limit with the PC short of room");
+              "wait past the limit, the room back"
+            }
+          }
+          (Look::Resume, Some(_)) => {
+            let from = room_from.unwrap_or_else(|| panic!("seed {seed}: let go with the PC short of room"));
+            assert!(now - from >= hold.settle, "seed {seed}: let go after {:?} with room", now - from);
+            held_since = None;
+            (short_run, room_from) = (0, None);
+            "resume"
+          }
+          (Look::Stop(words), Some(since)) => {
+            assert!(now - since >= hold.limit, "seed {seed}: stopped after {:?} held", now - since);
+            assert!(!room(available), "seed {seed}: stopped with the PC back at its room");
+            assert!(words.starts_with("render memory floor crossed: the PC has "), "{words}");
+            "stop"
+          }
+          (look, held) => panic!("seed {seed}: {look:?} while held since {held:?}"),
+        };
+        *seen.entry(name).or_default() += 1;
+        if matches!(look, Look::Stop(_)) { break; }
+      }
+    }
+    assert_eq!(seen.len(), 6, "the spread reaches every outcome: {seen:?}");
+  }
+
+  #[test]
+  fn a_pc_that_stops_saying_how_much_memory_it_has_keeps_a_held_export_held_until_the_limit() {
+    let (origin, hold) = (Instant::now(), Hold::EXPORT);
+    let mut watch = FloorWatch::holding(GIB, hold);
+    assert_eq!((0..3).map(|second| watch.look(Some(GIB / 2), origin + secs(second))).last(),
+      Some(Look::Pause("render memory floor crossed: the PC has 512 MiB left and keeps 1024 MiB for itself".into())));
+    let held_at = origin + secs(2);
+    for second in 1..hold.limit.as_secs() { assert_eq!(watch.look(None, held_at + secs(second)), Look::Wait, "{second} s held"); }
+    assert_eq!(watch.look(None, held_at + hold.limit),
+      Look::Stop("render memory floor crossed: the PC has 512 MiB left and keeps 1024 MiB for itself".into()));
+  }
+
+  #[test]
+  fn a_dip_that_ends_before_the_limit_is_let_go_after_its_wait_and_one_that_comes_back_is_stopped() {
+    let (origin, hold) = (Instant::now(), Hold::EXPORT);
+    let enough = Some(GIB + hold.margin);
+    for comes_back in [false, true] {
+      let mut watch = FloorWatch::holding(GIB, hold);
+      for second in 0..3 { watch.look(Some(0), origin + secs(second)); }
+      let held_at = origin + secs(2);
+      // The room is back 5 s before the limit: the export is still held at the limit, and let go 10 s after the room came.
+      for second in 1..hold.limit.as_secs() - 5 { assert_eq!(watch.look(Some(GIB), held_at + secs(second)), Look::Wait); }
+      for second in hold.limit.as_secs() - 5..=hold.limit.as_secs() + 1 {
+        assert_eq!(watch.look(enough, held_at + secs(second)), Look::Wait, "{second} s held");
+      }
+      if comes_back {
+        assert!(matches!(watch.look(Some(GIB), held_at + hold.limit + secs(2)), Look::Stop(_)), "short again past the limit");
+      } else {
+        for second in hold.limit.as_secs() + 2..hold.limit.as_secs() + 5 {
+          assert_eq!(watch.look(enough, held_at + secs(second)), Look::Wait);
+        }
+        assert_eq!(watch.look(enough, held_at + hold.limit + secs(5)), Look::Resume);
+        // Let go, the export is held again only after a whole run of looks under the floor.
+        assert_eq!(watch.look(Some(0), held_at + hold.limit + secs(6)), Look::Run);
+        assert_eq!(watch.look(Some(0), held_at + hold.limit + secs(7)), Look::Run);
+        assert!(matches!(watch.look(Some(0), held_at + hold.limit + secs(8)), Look::Pause(_)));
+      }
+    }
+  }
+
+  #[test]
+  fn a_pc_asleep_through_the_limit_is_stopped_when_it_wakes_only_if_it_is_still_short() {
+    let (origin, hold) = (Instant::now(), Hold::EXPORT);
+    for wakes_with_room in [false, true] {
+      let mut watch = FloorWatch::holding(GIB, hold);
+      for second in 0..3 { watch.look(Some(0), origin + secs(second)); }
+      let woke = origin + secs(2) + Duration::from_secs(3 * 3600);
+      if wakes_with_room {
+        assert_eq!(watch.look(Some(4 * GIB), woke), Look::Wait);
+        assert_eq!(watch.look(Some(4 * GIB), woke + hold.settle), Look::Resume);
+      } else {
+        assert!(matches!(watch.look(Some(GIB - 1), woke), Look::Stop(_)));
+      }
+    }
   }
 }
 

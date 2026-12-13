@@ -338,7 +338,26 @@ struct State {
   resident_workers: Vec<ResidentWorker>,
   children: HashMap<u32, RegisteredWorker>,
   final_output: Option<FinalOutput>,
+  /// The workers held still while the PC is short of memory. Absent: not held.
+  held: Option<Held>,
 }
+
+/// An export held still at the PC's memory floor (art-daddy/backlog#600): each of its workers, frozen with its memory, its
+/// pipes and its encoder session kept, and the words the export is stopped with should a worker not be held. A worker
+/// that starts while the export is held is held as it starts. Dropping a hold lets its worker go on from where it stopped.
+struct Held {
+  workers: HashMap<u32, super::budget::Frozen>,
+  words: String,
+  /// Whether a worker that could not be held again has been told of in the log yet, once a pause.
+  warned: bool,
+}
+
+/// What the page reads on the job's output (src/timeline/exportTrace.ts): the export is held still because the PC is
+/// short of memory, printed when it is held and again every `activity::MARK_EVERY` while it stays held, so the page
+/// never takes the wait for a stall...
+const PAUSED_MARK: &str = "artdaddy_paused=memory\n";
+/// ...and the export goes on.
+const RESUMED_MARK: &str = "artdaddy_resumed\n";
 
 pub(super) struct Control {
   state: Mutex<State>,
@@ -361,19 +380,20 @@ struct PcFloor {
 }
 
 impl PcFloor {
-  /// One look when one is due: the words to stop the export with, once the PC has stayed under its floor.
-  fn look(&mut self) -> Option<String> {
+  /// One look when one is due, and what the watch makes of it.
+  fn look(&mut self) -> Option<super::budget::Look> {
     let now = Instant::now();
     if now < self.next { return None; }
     self.next = now + self.every;
-    match (self.sample)() {
-      Some(available) => self.watch.look(available),
-      None => { self.watch.unknown(); None }
-    }
+    let available = (self.sample)();
+    Some(self.watch.look(available, now))
   }
 
   #[cfg(test)]
   fn floor(&self) -> u64 { self.watch.floor() }
+
+  #[cfg(test)]
+  fn holds(&self) -> bool { self.watch.holds() }
 }
 
 fn admitted_deadline(deadline_ms: Option<u64>) -> Result<Option<Instant>, String> {
@@ -389,6 +409,11 @@ fn pc_floor_enabled(spec: &JobSpec) -> bool {
   spec.meta.get("pcFloor").and_then(|value| value.as_bool()).unwrap_or(true)
 }
 
+/// Whether the work is held still at the PC's floor rather than stopped (art-daddy/backlog#600): an export is, as the page
+/// tells the person it is held and a stopped export starts over from nothing. Any other ffmpeg job is short, has an
+/// execution deadline the hold would spend, and nothing on the page that says it is held: it stops as before.
+fn holds_at_floor(spec: &JobSpec) -> bool { spec.lane == super::EXPORT_LANE }
+
 impl Control {
   /// The limits come from the memory the PC can give right now (`budget::render_limits`): never below the fixed
   /// ones, higher on a PC with room.
@@ -403,18 +428,35 @@ impl Control {
       resident_limit: limits.resident, floor: None })
   }
 
-  /// Hold the export to a floor of `floor` bytes of available memory, looked at every `every` through `sample`.
-  fn with_floor_every(mut self, floor: u64, every: Duration, sample: impl Fn() -> Option<u64> + Send + 'static) -> Self {
-    self.floor = Some(Mutex::new(PcFloor { watch: super::budget::FloorWatch::new(floor), sample: Box::new(sample), every, next: Instant::now() + every }));
+  /// Watch the PC's memory with `watch`, looked at every `every` through `sample`.
+  pub(super) fn with_floor_watch(mut self, watch: super::budget::FloorWatch, every: Duration, sample: impl Fn() -> Option<u64> + Send + 'static) -> Self {
+    self.floor = Some(Mutex::new(PcFloor { watch, sample: Box::new(sample), every, next: Instant::now() + every }));
     self
   }
 
-  /// Hold the export to the PC's own floor, read from the PC as it is now (`budget::pc_floor`). Not when the page
-  /// switched it off, and not for a PC that does not say how much memory it has: nothing is invented.
-  fn with_pc_floor(self, enabled: bool) -> Self {
+  /// Stop the work once the PC has stayed under a floor of `floor` bytes of available memory, looked at every `every`
+  /// through `sample`.
+  #[cfg(test)]
+  fn with_floor_every(self, floor: u64, every: Duration, sample: impl Fn() -> Option<u64> + Send + 'static) -> Self {
+    self.with_floor_watch(super::budget::FloorWatch::new(floor), every, sample)
+  }
+
+  /// Hold the work to the PC's own floor, read from the PC as it is now (`budget::pc_floor`): held still there when it
+  /// `holds` (`holds_at_floor`), stopped otherwise. Not when the page switched it off, and not for a PC that does not say
+  /// how much memory it has: nothing is invented.
+  fn with_pc_floor(self, enabled: bool, holds: bool) -> Self {
     if !enabled { return self; }
     let (Some(total), Some(free)) = super::resources::memory_figures() else { return self };
-    self.with_floor_every(super::budget::pc_floor(total, free), Duration::from_secs(1), || super::resources::memory_figures().1)
+    let floor = super::budget::pc_floor(total, free);
+    let watch = if holds { super::budget::FloorWatch::holding(floor, super::budget::Hold::EXPORT) }
+      else { super::budget::FloorWatch::new(floor) };
+    self.with_floor_watch(watch, Duration::from_secs(1), || super::resources::memory_figures().1)
+  }
+
+  /// Every worker of the work, held still. Called with the state locked, so that no worker starts between the hold and
+  /// the state saying the work is held. An error lets go of the workers held so far.
+  fn hold(state: &State) -> Result<HashMap<u32, super::budget::Frozen>, String> {
+    state.children.iter().map(|(pid, worker)| super::budget::Frozen::hold(&worker.child).map(|frozen| (*pid, frozen))).collect()
   }
 
   fn spawn(self: &Arc<Self>, executable: &Path, args: &[String], cwd: Option<&str>,
@@ -439,6 +481,18 @@ impl Control {
     }
     let child = Arc::new(self.budget.spawn(&mut command)?);
     state.children.insert(child.id(), RegisteredWorker { child: child.clone(), role });
+    // A worker that starts while the work is held is held as it starts. One that cannot be held stops the work, as the
+    // floor stopped it before work was held: the watch sees the failure on its next look.
+    if let Some(held) = state.held.as_mut() {
+      match super::budget::Frozen::hold(&child) {
+        Ok(frozen) => { held.workers.insert(child.id(), frozen); }
+        Err(error) => {
+          log::warn!("a render worker that started while the export was held could not be held, so the export stops: {error}");
+          let words = held.words.clone();
+          if state.resource_failure.is_none() { state.resource_failure = Some(Self::failure_in(&state, Weight::Cause, words)); }
+        }
+      }
+    }
     Ok(TrackedChild { child: Some(child), control: self.clone() })
   }
 
@@ -450,14 +504,16 @@ impl Control {
   fn stop_for(&self, cause: &str) { self.stop_with(Some(cause)); }
 
   fn stop_with(&self, cause: Option<&str>) {
-    let children = {
+    let (children, held) = {
       let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
       if state.cancelled { return; }
       if let Some(cause) = cause { state.stop_cause = Some(Failure::new(Weight::Cause, cause)); }
       state.cancelled = true;
-      state.children.values().map(|worker| worker.child.clone()).collect::<Vec<_>>()
+      (state.children.values().map(|worker| worker.child.clone()).collect::<Vec<_>>(), state.held.take())
     };
     for child in children { self.end(&child); }
+    // Held workers are ended before they are let go, so none runs on in between.
+    drop(held);
     {
       let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
       if let Some(limit) = state.final_output.as_ref().and_then(|output| output.output_limit.as_ref()) { limit.cancel(); }
@@ -504,9 +560,14 @@ impl Control {
       .and_then(|output| output.output_limit.as_ref()).map(output::OutputLimit::redactor).unwrap_or_default()
   }
 
-  fn watch(self: &Arc<Self>) {
+  /// The memory guard, the PC floor and the execution deadline, on a thread of their own until the work settles. At the PC's
+  /// floor an export is held still (`holds_at_floor`), and `observer` is told so on the job's output, again every
+  /// `activity::MARK_EVERY` while it stays held, and told when it goes on; it is never called with the state locked.
+  fn watch(self: &Arc<Self>, observer: Observer) {
     let control = self.clone();
     std::thread::spawn(move || {
+      // When the page was last told the work is held.
+      let mut marked: Option<Instant> = None;
       let mut state = control.state.lock().unwrap_or_else(|error| error.into_inner());
       while !state.settled {
         let remaining = control.deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
@@ -522,7 +583,7 @@ impl Control {
         drop(state);
         let resident = super::budget::resident_samples(&children);
         // The PC's own memory, looked at on its own schedule and, like the samples above, with no lock held.
-        let squeezed = control.floor.as_ref().and_then(|floor| floor.lock().unwrap_or_else(|error| error.into_inner()).look());
+        let look = control.floor.as_ref().and_then(|floor| floor.lock().unwrap_or_else(|error| error.into_inner()).look());
         state = control.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.settled { return; }
         match resident {
@@ -545,14 +606,66 @@ impl Control {
             state.resource_failure = Some(failure);
           }
         }
-        // The export's own limits speak first; the PC's floor stops an export that kept to them.
-        if let Some(message) = squeezed {
-          if state.resource_failure.is_none() { state.resource_failure = Some(Self::failure_in(&state, Weight::Cause, message)); }
+        // The export's own limits speak first; the PC's floor holds or stops an export that kept to them.
+        let mut say = None;
+        let mut let_go = None;
+        // A held worker that failed while it was held: something else ended it (the PC, the person).
+        let mut ended = false;
+        match look {
+          Some(super::budget::Look::Stop(words)) => {
+            if state.resource_failure.is_none() { state.resource_failure = Some(Self::failure_in(&state, Weight::Cause, words)); }
+          }
+          Some(super::budget::Look::Pause(words)) if state.resource_failure.is_none() && !state.cancelled => {
+            match Self::hold(&state) {
+              Ok(workers) => {
+                state.held = Some(Held { workers, words, warned: false });
+                say = Some(PAUSED_MARK);
+              }
+              Err(error) => {
+                log::warn!("render workers could not be held at the PC's memory floor, so the export stops: {error}");
+                state.resource_failure = Some(Self::failure_in(&state, Weight::Cause, words));
+              }
+            }
+          }
+          // Held again on every look: a thread a worker started since is held too.
+          Some(super::budget::Look::Wait) => {
+            let State { held, children, .. } = &mut *state;
+            if let Some(held) = held.as_mut() {
+              let missed = held.workers.values_mut().filter_map(|frozen| frozen.again().err()).last();
+              if let Some(error) = missed.filter(|_| !held.warned) {
+                held.warned = true;
+                log::warn!("a held render worker could not be held again: {error}");
+              }
+              // Nothing else may see it: the app's copy into a held encoder waits on the encoder, not on the worker it
+              // copies from.
+              ended = held.workers.keys().any(|pid| children.get(pid)
+                .is_some_and(|worker| matches!(worker.child.try_wait(), Ok(Some(status)) if !status.success())));
+            }
+          }
+          Some(super::budget::Look::Resume) => {
+            let_go = state.held.take();
+            if let_go.is_some() { say = Some(RESUMED_MARK); }
+          }
+          Some(super::budget::Look::Pause(_) | super::budget::Look::Run) | None => {}
         }
-        if state.resource_failure.is_some() {
+        // A held export whose worker failed cannot go on: it is stopped now rather than held to the limit, and with no words
+        // of its own, so what it reports is the worker's own end.
+        if state.resource_failure.is_some() || ended {
           drop(state);
           control.stop();
+          drop(let_go);
           return;
+        }
+        if say.is_none() && state.held.is_some() && marked.is_none_or(|at| at.elapsed() >= activity::MARK_EVERY) {
+          say = Some(PAUSED_MARK);
+        }
+        if let Some(mark) = say {
+          drop(state);
+          drop(let_go);
+          observer(ProcEvent::Stdout(mark.into()));
+          marked = (mark == PAUSED_MARK).then(Instant::now);
+          state = control.state.lock().unwrap_or_else(|error| error.into_inner());
+          if state.settled { return; }
         }
         let poll = Duration::from_millis(100);
         state = control.settled.wait_timeout(state, remaining.map_or(poll, |remaining| remaining.min(poll)))
@@ -601,12 +714,16 @@ impl Control {
   fn settled(&self) -> Result<(), Failure> {
     let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
     state.settled = true;
+    let held = state.held.take();
     if state.expiry.is_none() && self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
       let expiry = Self::failure_in(&state, Weight::Cause, "render execution deadline expired; worker group stopped");
       state.expiry = Some(expiry);
     }
     self.settled.notify_all();
-    earliest([state.resource_failure.clone(), state.expiry.clone(), state.stop_cause.clone()].into_iter().flatten().map(Err))
+    let result = earliest([state.resource_failure.clone(), state.expiry.clone(), state.stop_cause.clone()].into_iter().flatten().map(Err));
+    drop(state);
+    drop(held);
+    result
   }
 
   #[cfg(test)]
@@ -660,11 +777,13 @@ impl TrackedChild {
   fn wait(mut self) -> Result<(), Failure> {
     let status = self.child().wait().map_err(|error| Failure::new(Weight::Cause, error.to_string()))?;
     let pid = self.child().id();
-    let marked = {
+    let (marked, let_go) = {
       let mut state = self.control.state.lock().unwrap_or_else(|error| error.into_inner());
       state.children.remove(&pid);
-      state.stopped.contains(&pid)
+      let let_go = state.held.as_mut().and_then(|held| held.workers.remove(&pid));
+      (state.stopped.contains(&pid), let_go)
     };
+    drop(let_go);
     self.child.take();
     if status.success() { Ok(()) }
     else if marked && ended_by_app(&status) { Err(Failure::new(Weight::KnockOn, format!("worker stopped by the app ({status})"))) }
@@ -677,7 +796,12 @@ impl Drop for TrackedChild {
     if let Some(child) = self.child.take() {
       let _ = child.kill();
       if child.wait().is_ok() {
-        self.control.state.lock().unwrap_or_else(|error| error.into_inner()).children.remove(&child.id());
+        let let_go = {
+          let mut state = self.control.state.lock().unwrap_or_else(|error| error.into_inner());
+          state.children.remove(&child.id());
+          state.held.as_mut().and_then(|held| held.workers.remove(&child.id()))
+        };
+        drop(let_go);
       }
     }
   }
@@ -782,7 +906,7 @@ pub(super) fn spawn_single(executable: &Path, spec: &JobSpec, observer: Observer
   let captured = capture.is_some();
   let started = (|| -> Result<_, String> {
     let final_output = FinalOutput::open(spec, &mut args, workspace.clone())?;
-    let control = Arc::new(Control::new(deadline, final_output)?.with_pc_floor(pc_floor_enabled(spec)));
+    let control = Arc::new(Control::new(deadline, final_output)?.with_pc_floor(pc_floor_enabled(spec), holds_at_floor(spec)));
     let guard: StartGuard = Arc::new(|| Ok(()));
     let worker = control.spawn(executable, &args, spec.cwd.as_deref(), false, WorkerRole::Single, &guard)?;
     let output = worker.child().take_stdout().ok_or("native worker has no output stream")?;
@@ -796,7 +920,7 @@ pub(super) fn spawn_single(executable: &Path, spec: &JobSpec, observer: Observer
   let pid = worker.child().id();
   let key = (spec.id.clone(), pid);
   registry.lock().unwrap_or_else(|error| error.into_inner()).insert(key.clone(), control.clone());
-  control.watch();
+  control.watch(observer.clone());
   if activity::wanted(spec) { activity::start(&control, observer.clone()); }
   std::thread::spawn(move || {
     let tail = SharedTail::default();
@@ -861,6 +985,14 @@ pub(super) fn spawn_single(executable: &Path, spec: &JobSpec, observer: Observer
 
 pub(super) fn spawn(executable: &Path, spec: &JobSpec, observer: Observer,
   guard: StartGuard, registry: Registry, workspace: Arc<super::Workspace>) -> Result<u32, String> {
+  let (enabled, holds) = (pc_floor_enabled(spec), holds_at_floor(spec));
+  spawn_with(executable, spec, observer, guard, registry, workspace, move |control| control.with_pc_floor(enabled, holds))
+}
+
+/// `spawn`, with the PC's memory watched as `floor` sets it up: the app's own watch (`Control::with_pc_floor`), or one whose
+/// readings a test or the exporter's QA harness scripts.
+pub(super) fn spawn_with(executable: &Path, spec: &JobSpec, observer: Observer, guard: StartGuard, registry: Registry,
+  workspace: Arc<super::Workspace>, floor: impl FnOnce(Control) -> Control) -> Result<u32, String> {
   let (final_args, remaining) = spec.steps.split_last().ok_or("streaming render needs producers and a final command")?;
   let audio = audio_producer(spec)?;
   let deadline = execution_deadline(spec)?;
@@ -894,7 +1026,7 @@ pub(super) fn spawn(executable: &Path, spec: &JobSpec, observer: Observer,
     scratch_guard.admit_manifest(manifest_content.len() as u64)?;
     std::fs::write(&manifest, manifest_content).map_err(|error| error.to_string())?;
     let final_budget = FinalOutput::open(spec, &mut final_args, workspace.clone())?;
-    let control = Arc::new(Control::new(deadline, final_budget)?.with_pc_floor(pc_floor_enabled(spec)));
+    let control = Arc::new(floor(Control::new(deadline, final_budget)?));
     let consumer = control.spawn(executable, &final_args, spec.cwd.as_deref(), false, WorkerRole::FinalEncoder, &guard)?;
     let output = consumer.child().take_stdout().ok_or("streaming consumer has no progress stream")?;
     let errors = consumer.child().take_stderr().ok_or("streaming consumer has no error stream")?;
@@ -907,7 +1039,7 @@ pub(super) fn spawn(executable: &Path, spec: &JobSpec, observer: Observer,
   let pid = consumer.child().id();
   let child_key = (spec.id.clone(), pid);
   registry.lock().unwrap_or_else(|error| error.into_inner()).insert(child_key.clone(), control.clone());
-  control.watch();
+  control.watch(observer.clone());
   if activity::wanted(spec) { activity::start(&control, observer.clone()); }
   let executable = executable.to_path_buf();
   let cwd = spec.cwd.clone();
@@ -1624,7 +1756,7 @@ mod tests {
     let mut input = worker.child().take_stdin().unwrap();
     let output = worker.child().take_stdout().unwrap();
     let _errors = worker.child().take_stderr().unwrap();
-    control.watch();
+    control.watch(Arc::new(|_| {}));
     let mut output = std::io::BufReader::new(output);
     let mut line = String::new();
     loop {
@@ -1704,17 +1836,18 @@ mod tests {
 
   #[test]
   fn an_export_started_the_way_the_app_starts_one_is_held_to_the_floor_the_pc_gives_it() {
-    let control = Control::new(Some(super::super::now_ms() + 10_000), None).unwrap().with_pc_floor(true);
+    let control = Control::new(Some(super::super::now_ms() + 10_000), None).unwrap().with_pc_floor(true, true);
     let (total, free) = super::super::resources::memory_figures();
     match (total, free) {
       (Some(total), Some(_)) => {
         let floor = control.floor.as_ref().expect("a PC that reports its memory gets a floor").lock().unwrap();
         assert!(floor.floor() <= total / 2, "a floor is a share of the PC, never most of it");
         assert!(floor.floor() <= (total / 100 * 6).max(3 * 1024 * 1024 * 1024 / 4), "and never more than the PC asked to keep");
+        assert!(floor.holds(), "an export is held still at its floor");
       }
       _ => assert!(control.floor.is_none(), "nothing is invented for a PC that does not say"),
     }
-    assert!(Control::new(Some(super::super::now_ms() + 10_000), None).unwrap().with_pc_floor(false).floor.is_none());
+    assert!(Control::new(Some(super::super::now_ms() + 10_000), None).unwrap().with_pc_floor(false, true).floor.is_none());
   }
 
   fn registered_control(spec: &JobSpec, single: bool) -> Arc<Control> {
@@ -1729,20 +1862,451 @@ mod tests {
     control
   }
 
+  // The lane decides what the floor does: an export is held still there, any other job the supervisor starts (a
+  // thumbnail, a waveform) is stopped there as before. Both engines, as the app starts them.
   #[test]
   fn both_engines_hold_an_export_to_the_floor_unless_the_page_switched_it_off() {
     let (total, free) = super::super::resources::memory_figures();
     if total.is_none() || free.is_none() { return; }
     for single in [true, false] {
-      for (meta, held) in [(None, true), (Some(serde_json::json!(true)), true), (Some(serde_json::json!(false)), false)] {
+      for (lane, meta, watched, holds) in [("export", None, true, true), ("export", Some(serde_json::json!(true)), true, true),
+        ("export", Some(serde_json::json!(false)), false, false), ("media", None, true, false)] {
         let root = tempfile::tempdir().unwrap();
         let mut admitted = spec(root.path());
         if single { admitted.steps.clear(); }
+        admitted.lane = lane.into();
         if let Some(value) = meta.clone() { admitted.meta["pcFloor"] = value; }
         let control = registered_control(&admitted, single);
-        assert_eq!(control.floor.is_some(), held, "single={single}, meta={meta:?}");
+        assert_eq!(control.floor.is_some(), watched, "single={single}, lane={lane}, meta={meta:?}");
+        let held = control.floor.as_ref().is_some_and(|floor| floor.lock().unwrap().holds());
+        assert_eq!(held, holds, "single={single}, lane={lane}, meta={meta:?}");
       }
     }
+  }
+
+  // Held at the PC's floor (art-daddy/backlog#600): an export's workers are frozen there rather than stopped, so an export
+  // that would have started over from nothing goes on from where it was. The PC's memory is scripted; the workers are real
+  // processes (`resident_allocator_child`, which keeps 64 MiB until it is told to finish), held by a real watch.
+  use std::sync::atomic::{AtomicU32, AtomicU64};
+
+  const MIB: u64 = 1024 * 1024;
+  const FLOOR: u64 = 1024 * MIB;
+  /// Under the floor.
+  const SHORT: u64 = 100 * MIB;
+  /// Well over the floor and its margin.
+  const PLENTY: u64 = 8 * 1024 * MIB;
+  /// How long a test waits for what must come soon.
+  const PATIENCE: Duration = Duration::from_secs(10);
+
+  /// The export's hold, made quick: room is waited out for 300 ms rather than 10 s.
+  fn quick_hold(limit: Duration) -> super::super::budget::Hold {
+    super::super::budget::Hold { margin: 256 * MIB, settle: Duration::from_millis(300), limit }
+  }
+
+  /// A control that holds its work still at `FLOOR`, looking at the PC's memory through `sample`.
+  fn held_at_floor(hold: super::super::budget::Hold, sample: impl Fn() -> Option<u64> + Send + 'static) -> Arc<Control> {
+    Arc::new(Control::new(Some(super::super::now_ms() + 120_000), None).unwrap()
+      .with_floor_watch(super::super::budget::FloorWatch::holding(FLOOR, hold), Duration::from_millis(10), sample))
+  }
+
+  /// The PC's memory, as the test sets it.
+  fn reading(memory: &Arc<AtomicU64>) -> impl Fn() -> Option<u64> + Send + 'static {
+    let memory = memory.clone();
+    move || Some(memory.load(Ordering::SeqCst))
+  }
+
+  /// What the page is told on the job's output.
+  fn recorder() -> (Observer, mpsc::Receiver<String>) {
+    let (sender, receiver) = mpsc::channel();
+    (Arc::new(move |event: ProcEvent| if let ProcEvent::Stdout(text) = event { let _ = sender.send(text); }), receiver)
+  }
+
+  fn held_pids(control: &Control) -> Vec<u32> {
+    let state = control.state.lock().unwrap();
+    let mut pids = state.held.as_ref().map(|held| held.workers.keys().copied().collect::<Vec<_>>()).unwrap_or_default();
+    pids.sort_unstable();
+    pids
+  }
+
+  /// Marks until `mark`, which must come within `PATIENCE`; every other mark must be `other`.
+  fn until_mark(marks: &mpsc::Receiver<String>, mark: &str, other: &str) {
+    let until = Instant::now() + PATIENCE;
+    loop {
+      let seen = marks.recv_timeout(until.saturating_duration_since(Instant::now()))
+        .unwrap_or_else(|_| panic!("no {mark:?} within {PATIENCE:?}"));
+      if seen == mark { return; }
+      assert_eq!(seen, other);
+    }
+  }
+
+  /// One worker of a held export.
+  struct Allocator {
+    // Dropped first, so that the worker is gone before its pipes close and its folder is removed.
+    worker: TrackedChild,
+    input: Option<std::process::ChildStdin>,
+    // Kept open until the worker has gone: the test harness in it prints its result as it ends.
+    _output: std::process::ChildStdout,
+    _errors: std::process::ChildStderr,
+    dir: tempfile::TempDir,
+  }
+
+  impl Allocator {
+    /// Started by `control` as the app starts a worker; `ready` waits until it holds its memory.
+    fn start(control: &Arc<Control>, ready: bool) -> Self {
+      use std::io::BufRead;
+      let dir = tempfile::Builder::new().prefix("artdaddy-memory-qa-").tempdir().unwrap();
+      let args = strings(&["--exact", "jobs::stream::tests::resident_allocator_child", "--ignored", "--nocapture"]);
+      let guard: StartGuard = Arc::new(|| Ok(()));
+      let worker = control.spawn(&std::env::current_exe().unwrap(), &args, dir.path().to_str(), true, WorkerRole::PartitionProducer, &guard)
+        .unwrap();
+      let input = worker.child().take_stdin();
+      let mut output = worker.child().take_stdout().unwrap();
+      let errors = worker.child().take_stderr().unwrap();
+      if ready {
+        let mut lines = std::io::BufReader::new(&mut output);
+        let mut line = String::new();
+        loop {
+          line.clear();
+          assert_ne!(lines.read_line(&mut line).unwrap(), 0, "the worker ended before it was ready");
+          if line.contains("resident-child-ready") { break; }
+        }
+      }
+      Self { worker, input, _output: output, _errors: errors, dir }
+    }
+
+    fn pid(&self) -> u32 { self.worker.child().id() }
+
+    /// Told to finish: it writes `completed.bin` and ends, once it can run.
+    fn tell(&mut self) {
+      use std::io::Write;
+      self.input.as_mut().expect("the worker's input").write_all(&[1]).unwrap();
+    }
+
+    fn running(&self) -> bool { matches!(self.worker.child().try_wait(), Ok(None)) }
+
+    fn completed(&self) -> Option<Vec<u8>> { std::fs::read(self.dir.path().join("completed.bin")).ok() }
+
+    /// Whether it ended within `PATIENCE`. One that did not is stopped, so that the test fails rather than hangs.
+    fn ends(&self, control: &Control) -> bool {
+      let until = Instant::now() + PATIENCE;
+      while self.running() && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
+      if !self.running() { return true; }
+      control.stop_for("the test stopped waiting");
+      false
+    }
+
+    /// Its end, as the app reads it.
+    fn wait(self) -> Result<(), Failure> {
+      let Self { worker, .. } = self;
+      worker.wait()
+    }
+  }
+
+  // At the floor an export is held still, not stopped: its worker keeps its memory and does nothing while the PC is short,
+  // the page is told so at once and again while it lasts, and the export goes on from where it was once the PC has had room
+  // for long enough. Room over the floor but inside its margin is not enough.
+  #[test]
+  fn an_export_held_at_the_floor_goes_on_once_the_pc_has_room_again() {
+    let memory = Arc::new(AtomicU64::new(PLENTY));
+    let control = held_at_floor(quick_hold(Duration::from_secs(60)), reading(&memory));
+    let mut worker = Allocator::start(&control, true);
+    let (observer, marks) = recorder();
+    control.watch(observer);
+    memory.store(SHORT, Ordering::SeqCst);
+    assert_eq!(marks.recv_timeout(PATIENCE).as_deref(), Ok(PAUSED_MARK), "the export was not held");
+    let first = Instant::now();
+    assert_eq!(held_pids(&control), [worker.pid()]);
+    worker.tell();
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(worker.running() && worker.completed().is_none(), "a held worker went on");
+    memory.store(FLOOR + 100 * MIB, Ordering::SeqCst);
+    assert_eq!(marks.recv_timeout(activity::MARK_EVERY + PATIENCE).as_deref(), Ok(PAUSED_MARK), "the page was not told again");
+    assert!(first.elapsed() >= activity::MARK_EVERY / 2, "the page was told again at once: {:?}", first.elapsed());
+    assert!(worker.running() && worker.completed().is_none(), "room inside the floor's margin let the export go");
+    memory.store(PLENTY, Ordering::SeqCst);
+    until_mark(&marks, RESUMED_MARK, PAUSED_MARK);
+    assert!(worker.ends(&control), "the worker did not go on once let go");
+    assert_eq!(worker.completed(), Some(vec![37; 32]));
+    assert!(worker.wait().is_ok());
+    assert_eq!(control.settle(), Ok(()));
+    assert!(control.state.lock().unwrap().held.is_none());
+  }
+
+  // A dip that outlasts its limit stops the export as the floor stopped it before exports were held, with the same words and
+  // what the PC had at the last look. The held worker is ended without ever going on.
+  #[test]
+  fn an_export_held_past_its_limit_is_stopped_as_before() {
+    let limit = Duration::from_secs(1);
+    let control = held_at_floor(quick_hold(limit), || Some(SHORT));
+    let mut worker = Allocator::start(&control, true);
+    let (observer, marks) = recorder();
+    control.watch(observer);
+    assert_eq!(marks.recv_timeout(PATIENCE).as_deref(), Ok(PAUSED_MARK), "the export was not held");
+    let held = Instant::now();
+    worker.tell();
+    assert!(worker.ends(&control), "the export was held past its limit");
+    assert!(held.elapsed() >= limit / 2, "the export was stopped before its limit: {:?}", held.elapsed());
+    assert_eq!(worker.completed(), None, "a stopped export's worker went on");
+    let ended = worker.wait().unwrap_err();
+    assert_eq!(ended.weight, Weight::KnockOn, "{}", ended.text);
+    let error = control.settle().unwrap_err();
+    assert!(error.contains("memory floor crossed") && error.contains("100 MiB"), "{error}");
+    assert!(marks.try_iter().all(|mark| mark == PAUSED_MARK), "a stopped export was said to go on");
+  }
+
+  // The opposite order: the PC is short on fewer looks in a row than a hold takes, then has room. Nothing is held, and the
+  // page is told nothing.
+  #[test]
+  fn a_squeeze_shorter_than_the_looks_a_hold_takes_holds_nothing() {
+    let looks = Arc::new(AtomicU32::new(0));
+    let counted = looks.clone();
+    let control = held_at_floor(super::super::budget::Hold::EXPORT, move || {
+      Some(if counted.fetch_add(1, Ordering::SeqCst) < super::super::budget::PC_FLOOR_LOOKS - 1 { SHORT } else { PLENTY })
+    });
+    let mut worker = Allocator::start(&control, true);
+    let (observer, marks) = recorder();
+    control.watch(observer);
+    // Counted before the watch reads the answer: once a look past `PC_FLOOR_LOOKS` is taken, the ones before it are decided.
+    let until = Instant::now() + PATIENCE;
+    while looks.load(Ordering::SeqCst) <= super::super::budget::PC_FLOOR_LOOKS && Instant::now() < until {
+      std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(looks.load(Ordering::SeqCst) > super::super::budget::PC_FLOOR_LOOKS, "the watch stopped looking");
+    assert!(control.state.lock().unwrap().held.is_none(), "a blip held the export");
+    worker.tell();
+    assert!(worker.ends(&control), "the worker did not finish");
+    assert_eq!(worker.completed(), Some(vec![37; 32]));
+    assert!(worker.wait().is_ok());
+    assert_eq!(control.settle(), Ok(()));
+    assert_eq!(marks.try_iter().collect::<Vec<_>>(), Vec::<String>::new(), "the page was told of a hold that never was");
+  }
+
+  // The person cancels while the export is held: its frozen worker is ended without going on, the report says cancelled, and
+  // nothing is left held. The page hears of the hold on the watch's own thread, and a cancel made from there goes through.
+  #[test]
+  fn a_cancel_while_held_ends_the_held_workers_and_says_cancelled() {
+    use std::io::Write;
+    let control = held_at_floor(quick_hold(Duration::from_secs(60)), || Some(SHORT));
+    let mut worker = Allocator::start(&control, true);
+    let pid = worker.pid();
+    let registry: Registry = Arc::default();
+    registry.lock().unwrap().insert(("held-export".into(), pid), control.clone());
+    let input = Mutex::new(worker.input.take());
+    let once = AtomicBool::new(false);
+    let (sender, cancelled) = mpsc::channel();
+    let observer: Observer = Arc::new(move |event: ProcEvent| {
+      if !matches!(&event, ProcEvent::Stdout(text) if text == PAUSED_MARK) || once.swap(true, Ordering::SeqCst) { return; }
+      // Told to finish first, so that a worker let go rather than ended would show it.
+      let _ = input.lock().unwrap().as_mut().unwrap().write_all(&[1]);
+      let registry = registry.clone();
+      let (done, result) = mpsc::channel();
+      std::thread::spawn(move || { let _ = done.send(cancel(&registry, "held-export", pid)); });
+      let _ = sender.send(result.recv_timeout(PATIENCE));
+    });
+    control.watch(observer);
+    assert_eq!(cancelled.recv_timeout(PATIENCE * 2), Ok(Ok(true)), "the cancel did not go through");
+    assert!(worker.ends(&control), "a cancelled held worker was left running");
+    assert_eq!(worker.completed(), None, "a cancelled held worker went on");
+    let ended = worker.wait().unwrap_err();
+    assert_eq!(ended.weight, Weight::KnockOn, "{}", ended.text);
+    let error = control.settle().unwrap_err();
+    assert!(error.contains("cancelled") && !error.contains("memory floor"), "{error}");
+    let state = control.state.lock().unwrap();
+    assert!(state.held.is_none() && state.children.is_empty());
+  }
+
+  // A worker that starts while the export is held (the next partition's producer) is held as it starts, and goes on with the
+  // rest once the PC has room.
+  #[test]
+  fn a_worker_started_while_the_export_is_held_is_held_too() {
+    let memory = Arc::new(AtomicU64::new(SHORT));
+    let control = held_at_floor(quick_hold(Duration::from_secs(60)), reading(&memory));
+    let mut first = Allocator::start(&control, true);
+    let (observer, marks) = recorder();
+    control.watch(observer);
+    assert_eq!(marks.recv_timeout(PATIENCE).as_deref(), Ok(PAUSED_MARK), "the export was not held");
+    let mut second = Allocator::start(&control, false);
+    first.tell();
+    second.tell();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(first.completed().is_none() && second.completed().is_none(), "a worker of a held export went on");
+    let held = held_pids(&control);
+    assert!(held.contains(&first.pid()) && held.contains(&second.pid()), "{held:?}");
+    memory.store(PLENTY, Ordering::SeqCst);
+    until_mark(&marks, RESUMED_MARK, PAUSED_MARK);
+    assert!(first.ends(&control) && second.ends(&control), "the held workers did not go on");
+    assert_eq!(first.completed(), Some(vec![37; 32]));
+    assert_eq!(second.completed(), Some(vec![37; 32]));
+    assert!(first.wait().is_ok() && second.wait().is_ok());
+    assert_eq!(control.settle(), Ok(()));
+  }
+
+  // A held worker that something else ends (the person, from the PC's task manager; the PC itself, out of memory): the export
+  // cannot go on without it, so it is stopped at once rather than held to its limit, and what it reports is the worker's own
+  // end, not the floor.
+  #[test]
+  fn a_held_worker_that_something_else_ends_stops_the_export_at_once() {
+    let control = held_at_floor(quick_hold(Duration::from_secs(60)), || Some(SHORT));
+    let worker = Allocator::start(&control, true);
+    let (observer, marks) = recorder();
+    control.watch(observer);
+    assert_eq!(marks.recv_timeout(PATIENCE).as_deref(), Ok(PAUSED_MARK), "the export was not held");
+    worker.worker.child().kill().unwrap();
+    let stopped = || control.state.lock().unwrap().cancelled;
+    let until = Instant::now() + PATIENCE;
+    while !stopped() && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
+    assert!(stopped(), "an export whose held worker was ended stayed held");
+    assert!(held_pids(&control).is_empty());
+    assert!(worker.ends(&control));
+    let ended = worker.wait().unwrap_err();
+    assert_eq!(ended.weight, Weight::Cause, "{}", ended.text);
+    assert!(ended.text.contains("worker exited with"), "{}", ended.text);
+    assert_eq!(control.settle(), Ok(()), "the export's end is its worker's, not the floor's");
+  }
+
+  /// The app's streaming spawner with the PC's memory scripted: an export is held at `FLOOR` as the app holds one, on readings
+  /// the test sets.
+  struct HeldStreamSpawner { registry: Registry, memory: Arc<AtomicU64> }
+
+  impl Spawner for HeldStreamSpawner {
+    fn identity(&self, _: &str) -> Result<ArtifactIdentity, String> { super::super::artifact_identity(&ffmpeg()) }
+    fn spawn(&self, _: &JobSpec, _: Observer, _: Arc<super::super::Workspace>) -> Result<u32, String> {
+      Err("streaming export must not replay through the retained-file transport".into())
+    }
+    fn spawn_stream(&self, spec: &JobSpec, observer: Observer, guard: StartGuard, workspace: Arc<super::super::Workspace>) -> Result<u32, String> {
+      let sample = reading(&self.memory);
+      spawn_with(&ffmpeg(), spec, observer, guard, self.registry.clone(), workspace, move |control| control.with_floor_watch(
+        super::super::budget::FloorWatch::holding(FLOOR, quick_hold(Duration::from_secs(60))), Duration::from_millis(10), sample))
+    }
+    fn kill(&self, id: &str, pid: u32) { let _ = cancel(&self.registry, id, pid); }
+  }
+
+  /// The supervisor's notices until one whose output `wanted` picks; the export must not end first.
+  fn until_output(notices: &mpsc::Receiver<Result<String, super::super::JobView>>, wanted: impl Fn(&str) -> bool, what: &str) {
+    loop {
+      match notices.recv_timeout(PATIENCE).unwrap_or_else(|_| panic!("no {what} within {PATIENCE:?}")) {
+        Ok(chunk) if wanted(&chunk) => return,
+        Ok(_) => {},
+        Err(job) => panic!("the export ended before {what}: {}{}", job.stderr_head, job.stderr_tail),
+      }
+    }
+  }
+
+  // Quit while an export is held: the app stops every job as it exits (`Supervisor::kill_all`), and a held export stops as a
+  // running one does (the owner's rule of 5 Oct: the app asks first, then stops it). Its frozen workers are ended, nothing is
+  // left held or registered, the delivery is cancelled and the file already at the destination is untouched.
+  #[test]
+  #[ignore = "requires the real bundled ffmpeg"]
+  fn quitting_while_an_export_is_held_stops_it_as_quitting_stops_a_running_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let memory = Arc::new(AtomicU64::new(PLENTY));
+    let registry: Registry = Arc::default();
+    let worker = Arc::new(HeldStreamSpawner { registry: registry.clone(), memory: memory.clone() });
+    let (sender, notices) = mpsc::channel();
+    let owner = Supervisor::new(worker, Arc::new(move |notice| match notice {
+      Notice::Stdout { chunk, .. } => { let _ = sender.send(Ok(chunk)); },
+      Notice::Changed(job) if job.state == JobState::Exited => { let _ = sender.send(Err(job)); },
+      Notice::Changed(_) => {},
+    })).with_export_work_root(dir.path().join("work")).unwrap().with_export_root(dir.path().join("journal")).unwrap();
+    let mut spec = spec(dir.path());
+    spec.args.splice(0..0, strings(&["-re", "-progress", "pipe:1"]));
+    let input = spec.args.iter().position(|arg| arg == "testsrc2=s=320x180:r=30:d=1").unwrap();
+    spec.args[input] = "testsrc2=s=320x180:r=30:d=60".into();
+    let duration = spec.args.iter().rposition(|arg| arg == "-t").unwrap();
+    spec.args[duration + 1] = "60".into();
+    let final_args = spec.steps.last_mut().unwrap();
+    let duration = final_args.iter().rposition(|arg| arg == "-t").unwrap();
+    final_args[duration + 1] = "61".into();
+    spec.meta = serde_json::json!({ "kind": "export", "renderTransport": "partition-pipes-v1" });
+    let stage = dir.path().join("delivered.partial");
+    let destination = dir.path().join("delivered.nut");
+    *spec.steps.last_mut().unwrap().last_mut().unwrap() = stage.to_string_lossy().into_owned();
+    std::fs::write(&destination, b"prior output").unwrap();
+    owner.prepare_delivery(spec.id.clone(), "isolated-project".into(), stage.to_string_lossy().into(), destination.to_string_lossy().into(),
+      DeliverySource::Render { paths: Vec::new() }).unwrap();
+    let scratch = std::path::PathBuf::from(owner.stage_render_scratch(&spec.id, vec![super::super::RenderScratchFile {
+      name: "segments.ffconcat".into(), content: "ffconcat version 1.0\nfile 'part0.nut'\nduration 60\nfile 'part1.nut'\nduration 1\n".into(),
+    }], vec![]).unwrap());
+    spec.cwd = Some(scratch.to_string_lossy().into());
+    owner.submit(spec).unwrap();
+    until_output(&notices, |chunk| chunk.contains("frame="), "progress");
+    memory.store(SHORT, Ordering::SeqCst);
+    until_output(&notices, |chunk| chunk == PAUSED_MARK, "hold");
+    let control = registry.lock().unwrap().values().next().cloned().expect("a held export is registered");
+    assert!(!held_pids(&control).is_empty(), "the export was said to be held and was not");
+    owner.kill_all();
+    let job = loop {
+      match notices.recv_timeout(PATIENCE).expect("a held export did not stop when the app quit") {
+        Err(job) => break job,
+        Ok(_) => {},
+      }
+    };
+    assert!(job.killed);
+    assert_ne!(job.code, Some(0), "{}{}", job.stderr_head, job.stderr_tail);
+    assert!(registry.lock().unwrap().is_empty());
+    let state = control.state.lock().unwrap();
+    assert!(state.children.is_empty() && state.held.is_none(), "a worker of the stopped export was left");
+    drop(state);
+    assert_eq!(std::fs::read(&destination).unwrap(), b"prior output");
+    assert_eq!(owner.delivery_list()[0].state, "cancelled");
+  }
+
+  // A real export held still part of the way through, its producer frozen mid-partition, and let go writes the same file byte
+  // for byte as the same export never held; while held it writes nothing.
+  #[test]
+  #[ignore = "requires the real bundled ffmpeg"]
+  fn an_export_held_and_let_go_writes_the_same_file_as_one_never_held() {
+    use sha2::Digest;
+    let export = |held: bool| -> String {
+      let dir = tempfile::tempdir().unwrap();
+      let mut spec = spec(dir.path());
+      spec.args.splice(0..0, strings(&["-re", "-progress", "pipe:1"]));
+      let input = spec.args.iter().position(|arg| arg == "testsrc2=s=320x180:r=30:d=1").unwrap();
+      spec.args[input] = "testsrc2=s=320x180:r=30:d=3".into();
+      let duration = spec.args.iter().rposition(|arg| arg == "-t").unwrap();
+      spec.args[duration + 1] = "3".into();
+      let final_args = spec.steps.last_mut().unwrap();
+      let duration = final_args.iter().rposition(|arg| arg == "-t").unwrap();
+      final_args[duration + 1] = "4".into();
+      let memory = Arc::new(AtomicU64::new(PLENTY));
+      let sample = reading(&memory);
+      let registry: Registry = Arc::default();
+      let (sender, events) = mpsc::channel();
+      let observer: Observer = Arc::new(move |event: ProcEvent| { let _ = sender.send(event); });
+      let pid = spawn_with(&ffmpeg(), &spec, observer, Arc::new(|| Ok(())), registry.clone(), super::super::Workspace::new(20_000_000_000),
+        move |control| control.with_floor_watch(super::super::budget::FloorWatch::holding(FLOOR, quick_hold(Duration::from_secs(60))),
+          Duration::from_millis(10), sample)).unwrap();
+      let control = registry.lock().unwrap().get(&(spec.id.clone(), pid)).cloned().expect("a started export is registered");
+      let output = dir.path().join("delivered.nut");
+      let next = || match events.recv_timeout(PATIENCE).expect("the export went quiet") {
+        ProcEvent::Exit(code) => Err(code),
+        ProcEvent::Stdout(text) => Ok(text),
+        ProcEvent::Stderr(_) => Ok(String::new()),
+      };
+      if held {
+        while !next().expect("the export ended before it made progress").contains("frame=") {}
+        memory.store(SHORT, Ordering::SeqCst);
+        while next().expect("the export ended before it was held") != PAUSED_MARK {}
+        let producing = control.state.lock().unwrap().children.values()
+          .filter(|worker| matches!(worker.role, WorkerRole::PartitionProducer)).map(|worker| worker.child.id()).collect::<Vec<_>>();
+        let held_now = held_pids(&control);
+        assert!(!producing.is_empty() && producing.iter().all(|pid| held_now.contains(pid)), "held between partitions: {held_now:?}");
+        let size = || std::fs::metadata(&output).map_or(0, |metadata| metadata.len());
+        std::thread::sleep(Duration::from_millis(500));
+        let before = size();
+        assert!(before > 0, "the export had written nothing when it was held, so a held export writing nothing shows nothing");
+        std::thread::sleep(Duration::from_secs(2));
+        assert_eq!(size(), before, "a held export went on writing");
+        memory.store(PLENTY, Ordering::SeqCst);
+        while next().expect("the export ended while held") != RESUMED_MARK {}
+      }
+      let code = loop { if let Err(code) = next() { break code; } };
+      assert_eq!(code, Some(0), "held={held}");
+      format!("{:x}", sha2::Sha256::digest(std::fs::read(&output).unwrap()))
+    };
+    let never = export(false);
+    let held = export(true);
+    assert_eq!(held, never, "an export held and let go wrote a different file");
   }
 
   #[test]
@@ -1775,7 +2339,7 @@ mod tests {
       let mut input = worker.child().take_stdin().unwrap();
       let output = worker.child().take_stdout().unwrap();
       let _errors = worker.child().take_stderr().unwrap();
-      control.watch();
+      control.watch(Arc::new(|_| {}));
       if !refused {
         let mut output = std::io::BufReader::new(output);
         let mut line = String::new();
@@ -1852,7 +2416,7 @@ mod tests {
       let mut stderr = worker.child().take_stderr().unwrap();
       let drain_out = std::thread::spawn(move || { let mut sink = Vec::new(); let _ = stdout.read_to_end(&mut sink); });
       let drain_err = std::thread::spawn(move || { let mut text = String::new(); let _ = stderr.read_to_string(&mut text); text });
-      control.watch();
+      control.watch(Arc::new(|_| {}));
       let started = std::time::Instant::now();
       let waited = worker.wait();
       let settled = control.settle();
@@ -2196,7 +2760,7 @@ mod tests {
         move || Some(if squeezing.load(Ordering::SeqCst) { 100 * 1024 * 1024 } else { 8 * 1024 * 1024 * 1024 })));
     let registry: Registry = Arc::default();
     registry.lock().unwrap().insert(("cancelled".into(), 1), control.clone());
-    control.watch();
+    control.watch(Arc::new(|_| {}));
     assert!(cancel(&registry, "cancelled", 1));
     squeezed.store(true, Ordering::SeqCst);
     let until = Instant::now() + Duration::from_secs(30);

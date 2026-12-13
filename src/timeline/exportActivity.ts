@@ -119,6 +119,29 @@ export function stripActivityMarks(text: string): string {
   return text.replace(MARK_LINE, "");
 }
 
+/** The app process holds an export still while the PC is short of memory, and says so on the job's output:
+ *  `artdaddy_paused=memory` when it holds it and again every few seconds while it stays held, `artdaddy_resumed` when it
+ *  lets it go (src-tauri/src/jobs/stream.rs `PAUSED_MARK`, `RESUMED_MARK`). Each is a line of its own printed between two
+ *  reads of ffmpeg's stream, so like the activity mark it can land in the middle of one of ffmpeg's lines, and it is taken
+ *  out the same way. A held export's processes use nothing, so its activity marks say idle: a reader of them asks first
+ *  whether the export is held. */
+const PAUSE_LINE = /artdaddy_(paused=memory|resumed)\r?\n/g;
+
+/** What a pause mark says: the export is held (or still held), or it goes on. */
+export type PauseMark = "paused" | "resumed";
+
+/** Every pause mark in a chunk of the job's output, in order. */
+export function parsePauseMarks(text: string): PauseMark[] {
+  return [...text.matchAll(PAUSE_LINE)].map((match) =>
+    match[1] === "resumed" ? "resumed" : "paused",
+  );
+}
+
+/** The text with every pause mark taken out and nothing else changed. */
+export function stripPauseMarks(text: string): string {
+  return text.replace(PAUSE_LINE, "");
+}
+
 interface Reading extends ActivityMark {
   t: number;
 }

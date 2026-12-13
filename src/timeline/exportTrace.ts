@@ -14,10 +14,13 @@ import {
   type TraceEvent,
 } from "../api/exportVocabulary";
 import {
+  ACTIVITY_STALE_SECONDS,
   ActivityRing,
   BUSY_WINDOW_SECONDS,
   parseActivityMarks,
+  parsePauseMarks,
   type BusyPart,
+  type PauseMark,
 } from "./exportActivity";
 import { createProgressReader, type RenderProgress } from "./ffmpegProgress";
 
@@ -216,7 +219,7 @@ export const BUSY_START_CEILING_SECONDS = 1800;
 export const BUSY_RUN_CEILING_SECONDS = 900;
 /** An export that has been running this long is asked about once: "Still exporting after 4 hours: Keep going / Stop" (the
  *  owner, 2 Dec 2026). Its running only, as the no-progress rule counts it: never its time in the queue, nor a time the PC
- *  slept. It keeps running whatever the answer: until 2 Dec 2026 the native runner stopped every export 8 hours after it
+ *  slept, nor a time the app held it while the PC was short of memory. It keeps running whatever the answer: until 2 Dec 2026 the native runner stopped every export 8 hours after it
  *  started (src-tauri/src/jobs.rs), and nothing stops one for running long any more. */
 export const LONG_RUN_SECONDS = 4 * 3600;
 /** Four-hour questions recorded in one story. It is asked once, but a no-progress question takes its place while that one is
@@ -331,7 +334,14 @@ export class SleepWatch {
  *  With a four-hour policy it also asks, once, about an export that has been running for {@link LONG_RUN_SECONDS}
  *  (Still exporting after 4 hours: Keep going / Stop), counting its running as the rule above counts silence: the PC
  *  asleep is not running. Only one question is up at a time; the no-progress one takes the four-hour one's place, which
- *  comes back once it has gone, until the person says Keep going. */
+ *  comes back once it has gone, until the person says Keep going.
+ *
+ *  The app process holds an export still while the PC is short of memory and says so in the same stream
+ *  (`artdaddy_paused=memory`, again every few seconds while held; `artdaddy_resumed` when it lets go: exportActivity.ts
+ *  `parsePauseMarks`). A held export is not standing still and not running: the time it is held counts toward neither
+ *  question nor the run's longest gap, the no-progress question that was up goes, nothing is asked while it is held, its
+ *  activity (its processes use nothing) is not read, and it says neither working nor idle. A hold that stops being said
+ *  for {@link ACTIVITY_STALE_SECONDS} is over: the app process may be gone. */
 export class RunWatch {
   private lastFrame = -1;
   private lastOutMs = -1;
@@ -370,6 +380,13 @@ export class RunWatch {
   /** The run waited: it stood still for {@link STANDSTILL_SECONDS} while its processes were idle, however short of the
    *  no-progress rule's limits. Seen with or without a policy. See {@link timedWork}. */
   private waited = false;
+  /** While the app holds the export (the PC short of memory): the moment up to which the hold has been taken out of the
+   *  clocks above (`lastMove`, `keptWaitingAt`, `runStart`). Null when it is not held. */
+  private pauseFrom: number | null = null;
+  /** When the app last said the export is held. */
+  private pauseSeenAt = Number.NEGATIVE_INFINITY;
+  /** The app held this run at least once. See {@link timedWork}. */
+  private heldOnce = false;
   private readonly marks: { verify?: number; step?: number } = {};
   private readonly ring = new ActivityRing();
   private readonly reader: (chunk: string) => void;
@@ -393,6 +410,8 @@ export class RunWatch {
 
   /** The process's own progress output, as it arrives. */
   chunk(text: string): void {
+    this.holdUntil(this.clock());
+    for (const mark of parsePauseMarks(text)) this.notePause(mark);
     // The app process says it is still working when ffmpeg prints nothing: it checks every source before a job
     // starts and at every step, which can take minutes on a big project. A beat or a step that differs from the
     // last is life, as a progress block that differs is; the render itself is not moving yet, so only the clock
@@ -407,10 +426,12 @@ export class RunWatch {
     }
     // What the processors and the disk have done is not life: it is kept for the one question of whether a silent
     // export is idle. What the app wrote to the output file for the export is: ffmpeg made those bytes, even when its
-    // own progress lines stand still because the file cannot be written as fast as it is made.
+    // own progress lines stand still because the file cannot be written as fast as it is made. A held export's
+    // processes use nothing by design, so what they did while held says nothing about whether they are hung.
     const seconds = this.clock() / 1000;
+    const held = this.paused();
     for (const reading of parseActivityMarks(text)) {
-      this.ring.push(seconds, reading);
+      if (!held) this.ring.push(seconds, reading);
       if (reading.outBytes === undefined) continue;
       if (this.lastWritten >= 0 && reading.outBytes > this.lastWritten) this.alive();
       this.lastWritten = Math.max(this.lastWritten, reading.outBytes);
@@ -418,8 +439,62 @@ export class RunWatch {
     this.reader(text);
   }
 
+  /** Whether the app holds the export now (the PC short of memory): it said so within the last
+   *  {@link ACTIVITY_STALE_SECONDS} and has not said it lets go. */
+  paused(): boolean {
+    return (
+      this.pauseFrom !== null && this.clock() - this.pauseSeenAt <= ACTIVITY_STALE_SECONDS * 1000
+    );
+  }
+
+  /** `at` moved on by the part of the current hold that came after it, up to `now`: a time on a clock that stops while the
+   *  export is held. A hold no longer said counts until it went stale. Changes nothing. */
+  private pastHold(at: number, now: number): number {
+    const from = this.pauseFrom;
+    if (from === null) return at;
+    const until = Math.max(from, Math.min(now, this.pauseSeenAt + ACTIVITY_STALE_SECONDS * 1000));
+    return at + Math.max(0, until - Math.max(from, at));
+  }
+
+  /** Takes the hold so far out of the clocks; a hold that went stale is over. Not while the ticks have stopped for longer
+   *  than their rhythm: the next tick takes that whole stretch out as the PC asleep, and the hold in it is not taken out
+   *  twice. */
+  private holdUntil(now: number): void {
+    const from = this.pauseFrom;
+    if (from === null) return;
+    if (this.policy && now - this.lastTick > SLEEP_GAP_SECONDS * 1000) return;
+    this.lastMove = this.pastHold(this.lastMove, now);
+    this.keptWaitingAt = this.pastHold(this.keptWaitingAt, now);
+    this.runStart = this.pastHold(this.runStart, now);
+    const until = Math.max(from, Math.min(now, this.pauseSeenAt + ACTIVITY_STALE_SECONDS * 1000));
+    if (until < now) {
+      this.pauseFrom = null;
+      this.ring.clear();
+    } else this.pauseFrom = until;
+  }
+
+  private notePause(mark: PauseMark): void {
+    const now = this.clock();
+    this.holdUntil(now);
+    if (mark === "resumed") {
+      if (this.pauseFrom === null) return;
+      // What the processes did while held is not what they do now.
+      this.pauseFrom = null;
+      this.ring.clear();
+      return;
+    }
+    this.pauseSeenAt = now;
+    if (this.pauseFrom !== null) return;
+    this.pauseFrom = now;
+    this.heldOnce = true;
+    this.ring.clear();
+    // The export is not standing still: the app holds it. The four-hour question stays: the person may still answer it.
+    this.withdraw();
+  }
+
   private alive(): void {
     const now = this.clock();
+    this.holdUntil(now);
     this.longestGapMs = Math.max(this.longestGapMs, now - this.lastMove);
     this.lastMove = now;
     this.loggedThisGap = false;
@@ -428,6 +503,7 @@ export class RunWatch {
 
   progress(record: Pick<RenderProgress, "frame" | "outMs"> & { bytes?: number }): void {
     const now = this.clock();
+    this.holdUntil(now);
     // The output time can move with no picture made (an audio stream, an extra output), so only a counted frame ends
     // the wait for a first picture.
     if (record.frame >= 1) this.pictured = true;
@@ -461,9 +537,10 @@ export class RunWatch {
 
   /** Whether the export's processes are working now (the last BUSY_WINDOW_SECONDS): true when they used the processor,
    *  read, paged or wrote, false when they were idle for all of it, null when that cannot be told (no reading, a
-   *  reading too old, a window not yet covered). The card says "Still working" on true and "No progress" only on false;
-   *  the assistant is told `working` on true and `stalled_for_s` only on false. */
+   *  reading too old, a window not yet covered, or the app holds the export). The card says "Still working" on true and
+   *  "No progress" only on false; the assistant is told `working` on true and `stalled_for_s` only on false. */
   busy(): boolean | null {
+    if (this.paused()) return null;
     const verdict = this.ring.verdict(this.clock() / 1000, BUSY_WINDOW_SECONDS);
     return verdict === "busy" ? true : verdict === "idle" ? false : null;
   }
@@ -471,6 +548,7 @@ export class RunWatch {
   /** What made the export busy over the same window as {@link busy} (the processor, its file reads, its memory, the bytes
    *  written to its output file): the words name it. Empty when it was not busy or that cannot be told. */
   busyParts(): BusyPart[] {
+    if (this.paused()) return [];
     return this.ring.busyParts(this.clock() / 1000, BUSY_WINDOW_SECONDS) ?? [];
   }
 
@@ -479,7 +557,8 @@ export class RunWatch {
     // A gap between two ticks far longer than the ticks' own rhythm is the PC asleep or the page frozen, not the export
     // standing still, and the watch did not see what the export did in it ({@link timedWork}). With a policy the watch counts
     // only the time it was watching. What was read before it says nothing about what happened after, so an idle question
-    // needs a fresh window.
+    // needs a fresh window. A hold is not ended by a sleep (the app process slept too), and the time asleep is not taken
+    // out twice.
     const slept = now - this.lastTick;
     if (slept > SLEEP_GAP_SECONDS * 1000) {
       this.unwatched = true;
@@ -489,9 +568,12 @@ export class RunWatch {
         this.runStart += slept;
         this.loggedThisGap = false;
         this.ring.clear();
+        if (this.pauseFrom !== null) this.pauseFrom = now;
       }
+      if (this.pauseFrom !== null) this.pauseSeenAt = Math.max(this.pauseSeenAt, now);
     }
     this.lastTick = now;
+    this.holdUntil(now);
     const gap = now - this.lastMove;
     this.longestGapMs = Math.max(this.longestGapMs, gap);
     // A standstill while the processes did nothing is the export waiting ({@link timedWork}): read over the standstill's last
@@ -516,7 +598,7 @@ export class RunWatch {
         this.trace.record("stall_detected", "", Math.round(gap / 1000), this.percent);
       }
     }
-    if (mayAsk) {
+    if (mayAsk && !this.paused()) {
       this.askIfStalled();
       this.askIfLong();
     }
@@ -604,18 +686,20 @@ export class RunWatch {
   }
 
   /** How long this run has been running, in ms, as the four-hour question counts it: from its start, without the time the
-   *  PC slept (a sleep is counted once a tick has come after it). */
+   *  PC slept (a sleep is counted once a tick has come after it) and without the time the app held it. */
   ranMs(): number {
-    return Math.max(0, this.clock() - this.runStart);
+    const now = this.clock();
+    return Math.max(0, now - this.pastHold(this.runStart, now));
   }
 
   /** Whether this run's time, from its start until now, was the export working: what the estimate may learn as this PC's pace
    *  (art-daddy/backlog#366). It was not when the run stood still long enough for the no-progress rule (asked or not), waited
    *  (a standstill while its processes were idle, shorter than the rule), reached the four-hour mark (with its earlier
-   *  attempts, as the question counts it, asked or not), or went on while the watch could not see it (the PC asleep, the page
-   *  not running). Read when the run has ended. */
+   *  attempts, as the question counts it, asked or not), went on while the watch could not see it (the PC asleep, the page
+   *  not running), or was held by the app while the PC was short of memory (its time is not this PC's pace for the project).
+   *  Read when the run has ended. */
   timedWork(): boolean {
-    if (this.stood || this.waited || this.unwatched) return false;
+    if (this.stood || this.waited || this.unwatched || this.heldOnce) return false;
     const before = Math.max(0, this.policy?.longRun?.ranBeforeMs ?? 0);
     return this.ranMs() + before < LONG_RUN_SECONDS * 1000;
   }

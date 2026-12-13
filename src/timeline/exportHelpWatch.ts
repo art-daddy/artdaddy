@@ -16,7 +16,7 @@ import {
 } from "./exportHelp";
 import { producedFraction } from "./exportRestart";
 import type { EstimateBasis } from "./exportTypes3c";
-import { timeLeftSeconds, type LiveFacts } from "./exportWords";
+import { isHeld, runningAt, timeLeftSeconds, type LiveFacts } from "./exportWords";
 import { describeLower } from "./lowerWords";
 import { noProgressQuestionOn } from "./noProgressQuestion";
 import { quickAvailable } from "./quickAvailable";
@@ -76,6 +76,9 @@ interface Entry {
   signature: string;
   cache: { flag: boolean; state: HelpState } | null;
   picture: PictureWatch;
+  /** The app holds the export while the PC is short of memory (exportWords.ts `isHeld`): it is said to be paused, and no
+   *  banner says it is slow or has stopped moving, as with the switch off. */
+  held: boolean;
 }
 
 /** What the watch has seen of the run's first picture. It counts only where it saw the picture ARRIVE, a look that found none and a later one that found one, so the time it
@@ -180,7 +183,8 @@ function inputOf(facts: HelpTickFacts, nowMs: number): Entry["input"] | null {
   const manySteps = typeof feed.steps === "number" && feed.steps > 1;
   const { seconds, basis } = expectationOf(facts.record);
   return {
-    elapsedSeconds: (nowMs - feed.startedAt) / 1000,
+    // On the clock that stops while the app holds the export: a hold is not the render's pace.
+    elapsedSeconds: (runningAt(feed, nowMs) - feed.startedAt) / 1000,
     producedFraction: rendering ? producedFraction(feed) : 1,
     renderEtaSeconds: rendering && !manySteps ? timeLeftSeconds(feed, nowMs) : null,
     expectedSeconds: seconds,
@@ -196,12 +200,13 @@ function inputOf(facts: HelpTickFacts, nowMs: number): Entry["input"] | null {
 /** The state for the switch as it is now. Cached by the switch's value so that a look that finds nothing changed gets the very same object. */
 function stateOf(entry: Entry, flag: boolean): HelpState {
   if (entry.cache && entry.cache.flag === flag) return entry.cache.state;
-  const input = { ...entry.input, flagOn: flag };
+  const on = flag && !entry.held;
+  const input = { ...entry.input, flagOn: on };
   const view = exportHelp({ ...input, shown: entry.shown });
   const open = exportHelp({ ...input, shown: NOTHING_SHOWN });
   const state: HelpState = {
     view,
-    keptGoing: flag && entry.answered && view.kind === "none",
+    keptGoing: on && entry.answered && view.kind === "none",
     mayWarnAgain: entry.shown.slowShown < MAX_SLOW_BANNERS,
     slow: open.kind === "slow" ? open : null,
   };
@@ -259,15 +264,17 @@ export function noteHelpTick3c(
       signature: NOTHING_ON_SCREEN,
       cache: null,
       picture: newPictureWatch(),
+      held: false,
     };
     notePicture(
       entry.picture,
       feed.startedAt,
       feed.stage === "preparing" || feed.stage === "rendering",
       input.producedFraction,
-      nowMs,
+      runningAt(feed, nowMs),
     );
     entry.input = { ...input, firstPicture: firstPictureOf(entry.picture, feed.startedAt) };
+    entry.held = isHeld(feed);
     entry.cache = null;
     entries.set(jobId, entry);
     while (entries.size > MAX_ENTRIES) entries.delete(entries.keys().next().value as string);
