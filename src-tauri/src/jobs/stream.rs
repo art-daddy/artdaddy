@@ -210,7 +210,10 @@ enum EncoderEnd {
   Unknown,
 }
 
-/// The end of a crash: a status no supervisor here gives a worker. It kills with SIGKILL (Unix) and exit code 1 (Windows).
+/// The end of a crash: a status no supervisor here gives a worker. It kills with SIGKILL (Unix) and exit code 1 (Windows). On
+/// Windows a crash is an exception status (`0xC000xxxx`: an access violation, a stack overrun, an illegal instruction); ffmpeg's own
+/// error exits are its error codes, negative numbers that are never of that form (`AVERROR(EINVAL)` is 0xFFFFFFEA, a missing filter
+/// 0xB3B6B908), so they are never taken for one.
 fn faulted(status: &std::process::ExitStatus) -> bool {
   #[cfg(unix)]
   {
@@ -219,7 +222,7 @@ fn faulted(status: &std::process::ExitStatus) -> bool {
       [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGABRT, libc::SIGFPE, libc::SIGTRAP, libc::SIGSYS].contains(&signal))
   }
   #[cfg(windows)]
-  { status.code().is_some_and(|code| code as u32 >= 0xC000_0000) }
+  { status.code().is_some_and(|code| code as u32 & 0xFFFF_0000 == 0xC000_0000) }
   #[cfg(not(any(unix, windows)))]
   { let _ = status; false }
 }
@@ -249,7 +252,7 @@ fn status_words(status: Option<&std::process::ExitStatus>) -> String {
     if let Some(signal) = status.signal() { return format!("signal {signal}"); }
   }
   match status.code() {
-    Some(code) if cfg!(windows) && code as u32 >= 0xC000_0000 => format!("exit 0x{:08x}", code as u32),
+    Some(code) if cfg!(windows) && code < 0 => format!("exit 0x{:08x}", code as u32),
     Some(code) => format!("exit {code}"),
     None => "unknown".into(),
   }
@@ -2013,6 +2016,8 @@ mod tests {
       for signal in [libc::SIGKILL, libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGPIPE] {
         assert_eq!(encoder_end(Some(&signalled_by(signal)), true, None), EncoderEnd::Killed, "signal {signal}");
       }
+      // ffmpeg exits with its own error code, cut to its low byte here (AVERROR(EINVAL) is 234): its own failure, never a crash.
+      assert_eq!(encoder_end(Some(&exited(234)), true, None), EncoderEnd::Failed);
     }
     #[cfg(windows)]
     {
@@ -2020,6 +2025,11 @@ mod tests {
         assert_eq!(encoder_end(Some(&exited(code)), true, Some(StopCause::Part)), EncoderEnd::Faulted, "{code:#x}");
       }
       assert_eq!(encoder_end(Some(&exited(1)), true, None), EncoderEnd::Failed, "ffmpeg's own error exit, nothing stopped first");
+      // ffmpeg exits with its own error code, a negative number: AVERROR(EINVAL), AVERROR(ENOMEM), a filter or an encoder it does not
+      // have (the last two read from the real ffmpeg 9 here). Its own failure, never a crash.
+      for code in [0xFFFF_FFEAu32, 0xFFFF_FFF4, 0xB3B6_B908, 0xBCB1_BA08] {
+        assert_eq!(encoder_end(Some(&exited(code)), true, None), EncoderEnd::Failed, "{code:#x}");
+      }
     }
   }
 
