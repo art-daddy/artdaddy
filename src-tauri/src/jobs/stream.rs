@@ -412,7 +412,10 @@ fn pc_floor_enabled(spec: &JobSpec) -> bool {
 /// Whether the work is held still at the PC's floor rather than stopped (art-daddy/backlog#600): an export is, as the page
 /// tells the person it is held and a stopped export starts over from nothing. Any other ffmpeg job is short, has an
 /// execution deadline the hold would spend, and nothing on the page that says it is held: it stops as before.
-fn holds_at_floor(spec: &JobSpec) -> bool { spec.lane == super::EXPORT_LANE }
+fn holds_at_floor(spec: &JobSpec) -> bool { holds_at_floor_on(spec, std::env::consts::OS) }
+
+/// `holds_at_floor` on the system `os` names (`std::env::consts::OS`).
+fn holds_at_floor_on(spec: &JobSpec, _os: &str) -> bool { spec.lane == super::EXPORT_LANE }
 
 impl Control {
   /// The limits come from the memory the PC can give right now (`budget::render_limits`): never below the fixed
@@ -1863,7 +1866,8 @@ mod tests {
   }
 
   // The lane decides what the floor does: an export is held still there, any other job the supervisor starts (a
-  // thumbnail, a waveform) is stopped there as before. Both engines, as the app starts them.
+  // thumbnail, a waveform) is stopped there as before. Both engines, as the app starts them. On a system that holds no export
+  // (`budget::holds_on`: a Mac) the export is watched and stopped at its floor, as every export was before.
   #[test]
   fn both_engines_hold_an_export_to_the_floor_unless_the_page_switched_it_off() {
     let (total, free) = super::super::resources::memory_figures();
@@ -1879,9 +1883,28 @@ mod tests {
         let control = registered_control(&admitted, single);
         assert_eq!(control.floor.is_some(), watched, "single={single}, lane={lane}, meta={meta:?}");
         let held = control.floor.as_ref().is_some_and(|floor| floor.lock().unwrap().holds());
-        assert_eq!(held, holds, "single={single}, lane={lane}, meta={meta:?}");
+        assert_eq!(held, holds && cfg!(any(windows, target_os = "linux")), "single={single}, lane={lane}, meta={meta:?}");
       }
     }
+  }
+
+  // The system decides too: an export is held still at the floor on Windows and Linux, and on a Mac it is stopped there
+  // exactly as before exports were held, as on any system the hold was never proven on (`budget::holds_on`). Each system is
+  // given, not read from the PC the test runs on, so every runner checks them all.
+  #[test]
+  fn an_export_is_held_at_the_floor_on_windows_and_linux_and_stopped_there_on_a_mac_as_before() {
+    let root = tempfile::tempdir().unwrap();
+    let on_lane = |lane: &str| { let mut admitted = spec(root.path()); admitted.lane = lane.into(); admitted };
+    let (export, media) = (on_lane(super::super::EXPORT_LANE), on_lane("media"));
+    for (os, holds) in [("windows", true), ("linux", true), ("macos", false), ("ios", false), ("freebsd", false), ("android", false)] {
+      assert_eq!(holds_at_floor_on(&export, os), holds, "an export on {os}");
+      assert!(!holds_at_floor_on(&media, os), "a job that is not an export, on {os}");
+    }
+    // The app asks about the system it runs on; and the hold's own tests, which freeze real processes, run on exactly the
+    // systems that hold an export (`where_exports_are_held!` here, `freeze_tests` beside the freeze).
+    assert_eq!(holds_at_floor(&export), holds_at_floor_on(&export, std::env::consts::OS));
+    assert_eq!(super::super::budget::holds_on(std::env::consts::OS), cfg!(any(windows, target_os = "linux")),
+      "the hold's tests must run where exports are held, and only there");
   }
 
   // Held at the PC's floor (art-daddy/backlog#600): an export's workers are frozen there rather than stopped, so an export

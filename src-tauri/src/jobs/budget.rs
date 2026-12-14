@@ -69,6 +69,14 @@ impl Hold {
   };
 }
 
+/// Whether an export is held still at the floor on the system `os` names (`std::env::consts::OS`), rather than stopped there
+/// as before (art-daddy/backlog#600). Windows and Linux hold: their CI proves that a held export goes on, and that Cancel, Quit
+/// and a failure end it. macOS does not: in CI there a held export did not go on and Quit while it was held hung (run
+/// 49138822744), likely because a worker's blocking wait also returns on macOS for a worker that is only stopped and then
+/// keeps the lock that every signal and every kill needs. So a Mac export stops at the floor exactly as it did before exports
+/// were held, until a fix is proven on a Mac. No other system has proven the hold, so none holds.
+pub(super) fn holds_on(os: &str) -> bool { matches!(os, "windows" | "linux") }
+
 /// What the watch says after one look.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Look {
