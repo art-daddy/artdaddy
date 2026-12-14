@@ -174,9 +174,34 @@ async function project(t) {
   const first = path.join(media, "first part.mp4");
   const second = path.join(media, "second part.mp4");
   copyFileSync(clip, first);
-  copyFileSync(clip, second);
+  // The second file is the same pictures in other bytes (a stream copy with its own title): the library keeps byte-identical files
+  // as ONE source (import_media de-duplicates them), and the second part must read a file of its own.
+  if (!existsSync(second)) {
+    const r = spawnSync(
+      ffmpeg(),
+      [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-i",
+        clip,
+        "-map",
+        "0",
+        "-c",
+        "copy",
+        "-metadata",
+        "title=second part",
+        second,
+      ],
+      { windowsHide: true },
+    );
+    if (r.status !== 0)
+      throw new Error(`the second part's file was not made: ${String(r.stderr).slice(-300)}`);
+  }
   const a = await importLinked(client, first);
   const b = await importLinked(client, second);
+  t.check("the two parts' files are two sources in the library", a !== b, `${a} and ${b}`);
   const music = await importLinked(client, tone(fixtureDir(t), SECONDS));
   await addClips(client, [
     { media_ref: a, timeline_in: 0, source_span: [0, 20], with_audio: false },
