@@ -513,13 +513,14 @@ mod platform {
       Ok(Self)
     }
     pub fn spawn(&self, command: &mut Command) -> Result<SharedChild, String> {
-      // Each worker leads a process group of its own (art-daddy/backlog#600). A worker held still (`Frozen`) does not end
-      // when the app dies, as nothing is left to let it go or end it. A group is orphaned when no member's parent is in
-      // another group of the same session, and when a group with a stopped member becomes orphaned the kernel sends the
-      // group SIGHUP and then SIGCONT (POSIX `_exit`), which ends ffmpeg. A worker in the app's own group is never in a
-      // newly orphaned group of its own when the app dies; a worker in its own group, whose parent is the app, is.
+      // Where an export is held still (`holds_on`), each worker leads a process group of its own (art-daddy/backlog#600). A
+      // worker held still (`Frozen`) does not end when the app dies, as nothing is left to let it go or end it. A group is
+      // orphaned when no member's parent is in another group of the same session, and when a group with a stopped member
+      // becomes orphaned the kernel sends the group SIGHUP and then SIGCONT (POSIX `_exit`), which ends ffmpeg. A worker in
+      // the app's own group is never in a newly orphaned group of its own when the app dies; a worker in its own group, whose
+      // parent is the app, is. Where nothing is held (macOS), a worker stays in the app's group, as every worker did before.
       #[cfg(unix)]
-      std::os::unix::process::CommandExt::process_group(command, 0);
+      if holds_on(std::env::consts::OS) { std::os::unix::process::CommandExt::process_group(command, 0); }
       SharedChild::spawn(command).map_err(|error| error.to_string())
     }
     pub fn commit_accounting(&self) -> Result<(usize, usize), String> {
@@ -1100,7 +1101,8 @@ mod resident_tests {
 
 // A worker held still must do nothing at all, run on from where it stopped once let go, and end with the app if the app dies
 // while it is held (art-daddy/backlog#600). Each is shown on a real process of this test binary whose threads count out loud.
-#[cfg(all(test, any(windows, unix)))]
+// Only on the systems that hold an export (`holds_on`): nothing may freeze a process on a Mac.
+#[cfg(all(test, any(windows, target_os = "linux")))]
 mod freeze_tests {
   use super::*;
   use std::collections::HashMap;

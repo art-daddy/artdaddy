@@ -30,14 +30,15 @@ export const IGNORED_IN_CI = [
     test: "jobs::resources::tests::actual_kernel_snapshot_retains_its_process_and_directory_identity",
     systems: ["linux"],
   },
-  // An export held still at the PC's memory floor (art-daddy/backlog#600): quit while it is held, and held then let go.
+  // An export held still at the PC's memory floor (art-daddy/backlog#600): quit while it is held, and held then let go. Not on
+  // macOS, where an export is not held (budget.rs `holds_on`) and these tests do not exist.
   {
     test: "jobs::stream::tests::quitting_while_an_export_is_held_stops_it_as_quitting_stops_a_running_one",
-    systems: ["linux", "darwin", "win32"],
+    systems: ["linux", "win32"],
   },
   {
     test: "jobs::stream::tests::an_export_held_and_let_go_writes_the_same_file_as_one_never_held",
-    systems: ["linux", "darwin", "win32"],
+    systems: ["linux", "win32"],
   },
 ];
 

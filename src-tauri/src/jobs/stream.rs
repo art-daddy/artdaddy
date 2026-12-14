@@ -410,12 +410,13 @@ fn pc_floor_enabled(spec: &JobSpec) -> bool {
 }
 
 /// Whether the work is held still at the PC's floor rather than stopped (art-daddy/backlog#600): an export is, as the page
-/// tells the person it is held and a stopped export starts over from nothing. Any other ffmpeg job is short, has an
-/// execution deadline the hold would spend, and nothing on the page that says it is held: it stops as before.
+/// tells the person it is held and a stopped export starts over from nothing, on a system that holds one (`budget::holds_on`:
+/// Windows and Linux; a Mac export stops at its floor as before). Any other ffmpeg job is short, has an execution deadline the
+/// hold would spend, and nothing on the page that says it is held: it stops as before.
 fn holds_at_floor(spec: &JobSpec) -> bool { holds_at_floor_on(spec, std::env::consts::OS) }
 
 /// `holds_at_floor` on the system `os` names (`std::env::consts::OS`).
-fn holds_at_floor_on(spec: &JobSpec, _os: &str) -> bool { spec.lane == super::EXPORT_LANE }
+fn holds_at_floor_on(spec: &JobSpec, os: &str) -> bool { spec.lane == super::EXPORT_LANE && super::budget::holds_on(os) }
 
 impl Control {
   /// The limits come from the memory the PC can give right now (`budget::render_limits`): never below the fixed
@@ -1910,6 +1911,12 @@ mod tests {
   // Held at the PC's floor (art-daddy/backlog#600): an export's workers are frozen there rather than stopped, so an export
   // that would have started over from nothing goes on from where it was. The PC's memory is scripted; the workers are real
   // processes (`resident_allocator_child`, which keeps 64 MiB until it is told to finish), held by a real watch.
+  //
+  // Everything up to the end of `where_exports_are_held!` exists only on the systems that hold an export
+  // (`budget::holds_on`): these tests freeze real processes, which nothing may do on a Mac.
+  macro_rules! where_exports_are_held { ($($item:item)*) => { $(#[cfg(any(windows, target_os = "linux"))] $item)* }; }
+
+  where_exports_are_held! {
   use std::sync::atomic::{AtomicU32, AtomicU64};
 
   const MIB: u64 = 1024 * 1024;
@@ -2331,6 +2338,7 @@ mod tests {
     let held = export(true);
     assert_eq!(held, never, "an export held and let go wrote a different file");
   }
+  } // where_exports_are_held!
 
   #[test]
   #[ignore = "controlled allocation child; invoked by its ownership test"]
