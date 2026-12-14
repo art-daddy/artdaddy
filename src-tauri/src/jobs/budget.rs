@@ -570,9 +570,30 @@ mod platform {
   #[cfg(target_os = "linux")]
   pub const STOP_WAIT: Duration = Duration::from_secs(2);
 
-  /// Waits, for at most `within`, until worker `pid` has stopped or ended.
+  /// Waits, for at most `within`, until worker `pid` has stopped or ended. `kill` returns as soon as SIGSTOP is queued: the
+  /// kernel then wakes one thread of the worker, which stops the others, and until it has, a thread that is running, or that
+  /// its input wakes, runs on. The kernel reports the stop to the worker's parent once its last thread has stopped. WNOWAIT
+  /// leaves the worker's state to its own waiter; a worker that has ended, or has already been waited on, needs no holding.
   #[cfg(target_os = "linux")]
-  pub fn stopped(_pid: u32, _within: Duration) -> Result<(), String> { Ok(()) }
+  pub fn stopped(pid: u32, within: Duration) -> Result<(), String> {
+    let until = Instant::now() + within;
+    loop {
+      // Zeroed, so that a worker with nothing to report reads as a pid of 0 (waitid(2)).
+      let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+      let options = libc::WSTOPPED | libc::WEXITED | libc::WNOWAIT | libc::WNOHANG;
+      if unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, options) } != 0 {
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+          Some(libc::EINTR) => continue,
+          Some(libc::ECHILD) => return Ok(()),
+          _ => return Err(format!("cannot tell whether render worker {pid} has stopped: {error}")),
+        }
+      }
+      if unsafe { info.si_pid() } != 0 { return Ok(()); }
+      if Instant::now() >= until { return Err(format!("render worker {pid} had not stopped {within:?} after it was told to")); }
+      std::thread::sleep(Duration::from_millis(1));
+    }
+  }
 
   /// Where an export is not held (`holds_on`: a Mac, and any system the hold was not proven on), no worker is held still:
   /// the export stops at the floor as it did before exports were held.
@@ -1217,15 +1238,25 @@ mod freeze_tests {
     child.wait().unwrap();
   }
 
-  /// The state of each thread of process `pid` (`/proc/<pid>/task/*/stat`): `T` for one stopped by a signal.
+  /// The state of each thread of process `pid` that has not begun to exit (`/proc/<pid>/task/*/stat`): `T` for one stopped by
+  /// a signal. A thread that has begun to exit (PF_EXITING in its flags) runs no more of the program, and a stop does not wait
+  /// for it: the counting worker starts and ends a thread before each line it prints.
   #[cfg(target_os = "linux")]
   fn thread_states(pid: u32) -> Vec<char> {
+    const PF_EXITING: u64 = 0x4;
     let mut states = Vec::new();
     for entry in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap().flatten() {
       // A thread that ended between the listing and the read has no state left to read.
       let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else { continue };
-      // The name in brackets can hold spaces and brackets of its own: the state is the field after the last bracket.
-      if let Some(state) = stat.rfind(')').and_then(|end| stat[end + 1..].trim_start().chars().next()) { states.push(state); }
+      // The name in brackets can hold spaces and brackets of its own: the fields start after the last bracket, with the
+      // state first and the flags seventh.
+      let Some(end) = stat.rfind(')') else { continue };
+      let fields = stat[end + 1..].split_whitespace().collect::<Vec<_>>();
+      let state = fields.first().and_then(|field| field.chars().next());
+      let flags = fields.get(6).and_then(|field| field.parse::<u64>().ok());
+      if let (Some(state), Some(flags)) = (state, flags) {
+        if flags & PF_EXITING == 0 { states.push(state); }
+      }
     }
     states
   }
