@@ -23,6 +23,10 @@
 //                        the floor, says the PC ran short of memory, and files memory_limit at the pc_floor limit. On a bigger PC
 //                        the floor (6% of its memory) is reached only by taking tens of GiB from everything else running, so the
 //                        scenario is not run there.
+//   - fc-disk-full:      (group first-cause-disk, only with ARTDADDY_QA_FC_SMALL_DRIVE naming a folder on a spare drive: a USB stick,
+//                        a small partition) the drive the export writes to fills up part-way. The app says a drive ran out of space,
+//                        offers Save somewhere else and files storage_full. The lane fills that drive with a file of its own and
+//                        removes it after; never the system drive or the lane's own.
 //
 // The project: a 4K canvas of 80 s in four cuts from two linked files (one per part: the streamed engine draws at most 60 s a part, so
 // this export is streamed on the processor and on the graphics chip alike, in two parts of 40 s) and 80 s of music on its own track.
@@ -44,8 +48,11 @@ import {
   mkdirSync,
   readFileSync,
   renameSync,
+  rmSync,
+  statfsSync,
   writeFileSync,
 } from "node:fs";
+import fsp from "node:fs/promises";
 import { spawn, spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
@@ -95,6 +102,7 @@ const SAYS = {
     "Some clips couldn't be read. They may have been moved or renamed, or are on a drive that is disconnected.",
   failed: "Something went wrong while exporting. Your project was not changed.",
   memory: "Your PC ran short of memory. Close other programs and try again.",
+  storageFull: "A drive ran out of space. Free up some space and try again.",
 };
 const CHIP_SET_ASIDE = "set aside for a day";
 const MiB = 2 ** 20;
@@ -990,6 +998,101 @@ export const scenarios = [
         JSON.stringify(after.assistant ?? null).slice(0, 300),
       );
       keep(t, "memory-floor", { ...run, after, squeeze: held });
+      await tidy(t, run, after);
+    },
+  },
+  {
+    name: "fc-disk-full",
+    group: "first-cause-disk",
+    named: true,
+    needsMcp: true,
+    async run(t) {
+      // A drive that fills up while the export writes to it. Only on a spare drive named for it (a USB stick, a small partition):
+      // the lane fills that drive with a file of its own, then removes it. Never the system drive, never the drive of this lane.
+      const dir = process.env.ARTDADDY_QA_FC_SMALL_DRIVE;
+      if (!dir || !existsSync(dir))
+        return t.notRun(
+          "no spare drive is named (ARTDADDY_QA_FC_SMALL_DRIVE: a folder on a drive the lane may fill)",
+        );
+      const root = path.parse(path.resolve(dir)).root.toLowerCase();
+      const system = `${process.env.SystemDrive ?? "C:"}\\`.toLowerCase();
+      if (root === system || path.parse(path.resolve(t.dir)).root.toLowerCase() === root)
+        return t.notRun(
+          `${dir} is on the system drive or on the lane's own drive: the lane fills only a spare drive`,
+        );
+      const freeOf = () => {
+        const s = statfsSync(dir);
+        return Number(s.bavail) * Number(s.bsize);
+      };
+      if (freeOf() > 64 * GiB)
+        return t.notRun(`${dir} has more than 64 GiB free: too long to fill`);
+      await project(t);
+      const filler = path.join(dir, "qa-first-cause-filler.bin");
+      const file = path.join(dir, "disk full.mp4");
+      rmSync(file, { force: true });
+      const fill = async (leave) => {
+        const handle = await fsp.open(filler, "a");
+        const chunk = Buffer.alloc(8 * MiB, 0x5a);
+        try {
+          for (;;) {
+            const room = freeOf() - leave;
+            if (room <= 0) return "left";
+            await handle.write(room >= chunk.length ? chunk : chunk.subarray(0, room));
+          }
+        } catch (e) {
+          return String(e?.code ?? e?.message ?? e);
+        } finally {
+          await handle.close();
+        }
+      };
+      let run;
+      let filled = null;
+      try {
+        // The export starts with room for it (the app asks before an export it sees no room for), then the drive fills up part-way.
+        const before = await fill(900 * MiB);
+        t.note(
+          `before the export, the drive was filled to ${Math.round(freeOf() / MiB)} MiB free (${before})`,
+        );
+        run = await watchedExport(t, file, {
+          when: partWay(["final", "sound"]),
+          act: async () => {
+            filled = fill(0);
+            return {
+              did: "filled the drive the export writes to",
+              freeMiB: Math.round(freeOf() / MiB),
+            };
+          },
+        });
+        filled = filled ? await filled : null;
+      } finally {
+        rmSync(filler, { force: true });
+      }
+      t.note(`the drive filled: ${filled}; the filler is removed (${!existsSync(filler)})`);
+      t.time("export.first-cause.disk-full.to-failed", run.acted?.msBeforeEnd ?? 0);
+      const after = await afterwards(t, run);
+      failedLikeThis(t, "the drive filled up", run, after);
+      t.check(
+        "the reason is the plain sentence about a drive that ran out of space",
+        run.error === SAYS.storageFull,
+        run.error ?? "",
+      );
+      t.check(
+        "the card offers Save somewhere else",
+        !!after.card?.elsewhere?.includes(`save ${path.basename(file)} somewhere else`),
+        after.card?.text ?? "no card",
+      );
+      judgeNoKnockOn(t, "the app's account", run.account);
+      t.check(
+        "the report's reason is storage_full",
+        after.report?.reason_code === "storage_full",
+        after.report?.reason_code ?? "none",
+      );
+      t.check(
+        "nothing half-made is left on the full drive",
+        !existsSync(file) && partialsIn(dir).length === 0,
+        partialsIn(dir).join(", "),
+      );
+      keep(t, "disk-full", { ...run, after, filled });
       await tidy(t, run, after);
     },
   },
