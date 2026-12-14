@@ -3,7 +3,9 @@
 // nothing downstream may change the command afterwards.
 import { resolveExportResources, type ExportResources } from "../platform/host";
 import {
+  executionEngineOf,
   peakSamples,
+  type CalibrationEngine,
   type ExportCalibration,
   type ExportEncoder,
   type ExportEngine,
@@ -47,7 +49,9 @@ export async function decideRung(input: {
   workload: RenderWorkload;
   output: { width: number; height: number; fps: number };
   quality: string;
-  engine: ExportEngine;
+  /** The population its measurements are kept under (exportOptions.ts `CalibrationEngine`): the engine that runs it, or `segments-v1`, whose
+   *  steps run on the one-pass engine's backend. Its peaks are read from that population; its rungs and the shape's prior follow the engine. */
+  engine: CalibrationEngine;
   encoder: ExportEncoder;
   history: readonly ExportCalibration[];
   destPath: string;
@@ -69,7 +73,8 @@ export async function decideRung(input: {
   /** What the prior must pass to start at a gentler rung (absent: the app's picture gate and the code's own arguments). */
   gate?: ShapeGate;
 }): Promise<RungDecision> {
-  const engineLast = lastRungOf(input.engine);
+  const engine = executionEngineOf(input.engine);
+  const engineLast = lastRungOf(engine);
   const bounded = input.ladder
     ? cleanLadder(input.ladder).filter((rung) => rung <= engineLast)
     : denseLadder(Math.min(engineLast, input.maxRung ?? 2));
@@ -108,7 +113,7 @@ export async function decideRung(input: {
     : await shapeStart({
         baseline,
         workload: input.workload,
-        engine: input.engine,
+        engine,
         ladder,
         freeBytes,
         minRung: input.minRung,

@@ -41,11 +41,16 @@ import {
 } from "./costTable";
 import { CHIP_MAKERS, FASTER_X264_GAIN, type ChipMaker, type ExportEncoder } from "./exportEncoder";
 import {
+  CALIBRATION_ENGINES,
+  dialogCalibrationEngine,
   estimateExport,
   estimateExportFromHistory,
   exceedsOnePass,
+  executionEngineOf,
   finalEncoderKind,
   finalEncoderPolicy,
+  processorPopulationOf,
+  type CalibrationEngine,
   type ExportCalibration,
   type ExportEngine,
   type ExportQuality,
@@ -91,9 +96,10 @@ export interface EstimateRequest {
   recipeOf?: (clipId: string) => Recipe;
   flags: Pick<Flags3c, "estimate_v2" | "pc_check">;
   nowMs?: number;
-  /** The engine the export will run, when the caller knows it (the admission door: the plan sees triggers the dialog cannot). Absent = the one
-   *  the Automatic policy picks from the workload, as the dialog does. */
-  engine?: ExportEngine;
+  /** The population the export's measurements are kept under, when the caller knows it (the admission door: the plan sees triggers the dialog
+   *  cannot, and whether it is drawn in segments). Absent = the one the dialog reads from the workload (exportOptions.ts
+   *  `dialogCalibrationEngine`). The engine it runs on, which the price reads, follows from it. */
+  engine?: CalibrationEngine;
   /** The rung the export will run at (a gentler one is slower). Absent = the normal one. */
   rung?: Rung;
 }
@@ -140,7 +146,10 @@ interface Base {
   workload: RenderWorkload;
   picture: { width: number; height: number; fps: number };
   quality: ExportQuality;
+  /** The engine the export runs on: what the price and the encoder's threads read. */
   engine: ExportEngine;
+  /** The population its measurements are read from (exportOptions.ts `CalibrationEngine`). */
+  population: CalibrationEngine;
   encoder: ExportEncoder;
   history: ExportCalibration[];
 }
@@ -162,9 +171,15 @@ function readBase(req: EstimateRequest): Base | null {
       ? (route.chipMaker as ChipMaker)
       : null;
   const mode = maker ? "fast" : "quality";
+  // The population the history is read from (a segmented export's own runs), and the engine the price reads: the plan's where the caller
+  // knows it, else the dialog's readings of the project, the engine as before segments were measured apart.
+  const known =
+    req.engine !== undefined && CALIBRATION_ENGINES.includes(req.engine) ? req.engine : null;
+  const population: CalibrationEngine =
+    known ?? dialogCalibrationEngine(workload, picture, mode, { chip: maker });
   const engine: ExportEngine =
-    req.engine === "file-sequence-v1" || req.engine === "partition-pipes-v1"
-      ? req.engine
+    known !== null
+      ? executionEngineOf(known)
       : exceedsOnePass(workload, workload, finalEncoderKind(picture, mode, { chip: maker }))
         ? "partition-pipes-v1"
         : "file-sequence-v1";
@@ -173,7 +188,7 @@ function readBase(req: EstimateRequest): Base | null {
     faster: route.faster === true,
   });
   const history = Array.isArray(req.history) ? req.history.filter(isCalibration) : [];
-  return { workload, picture, quality, engine, encoder, history };
+  return { workload, picture, quality, engine, population, encoder, history };
 }
 
 const finiteBytes = (value: number | null): number | null =>
@@ -187,7 +202,7 @@ function legacy(req: EstimateRequest): HonestEstimate | null {
     base.workload,
     base.picture,
     base.quality,
-    base.engine,
+    base.population,
     base.history,
     base.encoder,
   );
@@ -397,13 +412,18 @@ interface Measured {
   bytes: number | null;
 }
 
-/** What earlier exports on this PC say for one encoder, by the one rule 0.27.0 uses: the maximum of the matches. The minimum gives the range. */
-function measuredFor(base: Base, encoder: ExportEncoder): Measured | null {
+/** What earlier exports on this PC say for one encoder, by the one rule 0.27.0 uses: the maximum of the matches. The minimum gives the range.
+ *  Read from the export's own population, or from `population` (where the processor's run of it is kept). */
+function measuredFor(
+  base: Base,
+  encoder: ExportEncoder,
+  population: CalibrationEngine = base.population,
+): Measured | null {
   const all = estimateExportFromHistory(
     base.workload,
     base.picture,
     base.quality,
-    base.engine,
+    population,
     base.history,
     encoder,
   );
@@ -415,7 +435,7 @@ function measuredFor(base: Base, encoder: ExportEncoder): Measured | null {
           base.workload,
           base.picture,
           base.quality,
-          base.engine,
+          population,
           [sample],
           encoder,
         ).seconds,
@@ -427,7 +447,12 @@ function measuredFor(base: Base, encoder: ExportEncoder): Measured | null {
 function fromHistory(context: Context, route: Route): HonestEstimate | null {
   const { base } = context;
   const family = familyOf(base.encoder);
-  const own = measuredFor(base, base.encoder);
+  // A segmented export this PC has not run yet reads the streamed export it replaces, as 0.27.0's reading does (exportOptions.ts).
+  const own =
+    measuredFor(base, base.encoder) ??
+    (base.population === "segments-v1"
+      ? measuredFor(base, base.encoder, "partition-pipes-v1")
+      : null);
   if (own) {
     const high = RANGE.history.high * own.max;
     const low = Math.min(own.min, RANGE.history.low * own.max);
@@ -439,13 +464,15 @@ function fromHistory(context: Context, route: Route): HonestEstimate | null {
     });
   }
   // Nothing measured for this encoder, but the processor's normal setting has run this export: keep its level and move only what the route
-  // changes, the encode term. The bytes are not claimed for an encoder that has not run here.
-  const normal = finalEncoderPolicy(base.picture, base.engine, "quality", {
+  // changes, the encode term. The bytes are not claimed for an encoder that has not run here. The processor never draws an export in segments:
+  // its run of one the chip segments is a streamed one.
+  const onProcessor = processorPopulationOf(base.population);
+  const normal = finalEncoderPolicy(base.picture, executionEngineOf(onProcessor), "quality", {
     chip: null,
     faster: false,
   }).encoder;
   if (normal === base.encoder) return null;
-  const processor = measuredFor(base, normal);
+  const processor = measuredFor(base, normal, onProcessor);
   if (!processor) return null;
   const reference = priceProject(context, { gain: 1, processor: true });
   const requested = priceProject(context, route);
