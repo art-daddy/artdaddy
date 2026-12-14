@@ -32,6 +32,7 @@ import {
   promiseLineOf,
   promiseMultipleOf,
   resolutionChoices,
+  runsExtraThreads,
   totalExpectation,
   usableCanvas,
   type ExportCalibration,
@@ -40,7 +41,7 @@ import {
   type ExportPreflightReason,
   type ExportResolution,
 } from "./exportOptions";
-import { CHIP_CAUTIOUS_GAIN, FASTER_X264_GAIN, sizeClassOf } from "./exportEncoder";
+import { CHIP_CAUTIOUS_GAIN, ENCODER_IDS, FASTER_X264_GAIN, sizeClassOf } from "./exportEncoder";
 import { UNMEASURED_RESERVE_BYTES, planRung } from "./exportPlan";
 import type { RenderWorkload } from "./renderPlan";
 
@@ -2032,5 +2033,35 @@ describe("the streamed engine's final x264 thread count (art-daddy/backlog#596)"
       ),
       { numRuns: 500 },
     );
+  });
+
+  it("says a run's id is the four threads exactly where its final x264 runs more threads than its frugal build, which a memory stop starts again on (property)", () => {
+    let more = 0;
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 8192 }),
+        fc.integer({ min: 1, max: 8192 }),
+        fc.constantFrom("quality" as const, "fast" as const),
+        fc.constantFrom(null, "amd" as const, "nvidia" as const, "intel" as const),
+        fc.boolean(),
+        fc.constantFrom("file-sequence-v1" as const, streamed),
+        (width, height, mode, chip, faster, engine) => {
+          const picture = { width, height };
+          const normal = finalEncoderPolicy(picture, engine, mode, { chip, faster });
+          const frugal = finalEncoderPolicy(picture, engine, mode, { chip, faster, frugal: true });
+          const extra = (normal.threads ?? 0) > (frugal.threads ?? 0);
+          if (extra) more++;
+          expect(runsExtraThreads(normal.encoder), `${width}x${height}`).toBe(extra);
+          // a frugal build is never the four threads: its stop has nothing leaner to start again on
+          expect(runsExtraThreads(frugal.encoder)).toBe(false);
+        },
+      ),
+      { numRuns: 800 },
+    );
+    expect(more, "runs on more threads than their frugal build were drawn").toBeGreaterThan(50);
+    for (const encoder of ENCODER_IDS)
+      expect(runsExtraThreads(encoder), encoder).toBe(encoder === "x264-crf-threads4");
+    expect(runsExtraThreads(undefined)).toBe(false);
+    expect(runsExtraThreads(null)).toBe(false);
   });
 });

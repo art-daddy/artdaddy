@@ -35,9 +35,10 @@ import { __resetJobSupervisor, __setJobSupervisor } from "../tools/jobSupervisor
 import { joinPath, ProjectStoreAccess } from "../tools/store";
 import { findChip } from "./chipTest";
 import { __resetDecodedFrames } from "./decodedFrames";
-import { ctxApplyOp, ensureTimeline } from "./engine";
+import { ctxApplyOp, ensureTimeline, loadTimeline } from "./engine";
 import { chipVideoArgs } from "./exportEncoder";
 import { attempts, ID_ENTRY_POINTS } from "./exportAttempts";
+import { exportTool } from "./exportItems";
 import {
   __resetExportQueue,
   cancelExport,
@@ -60,6 +61,7 @@ import {
   whenExportsSettle,
 } from "./exportQueue";
 import { LEAN_FLAG_NAMES } from "./leanOptions";
+import { setCanvasTool } from "./ops";
 import { addClipsTool } from "./placement";
 import { exportTimelineTool } from "./render";
 
@@ -1554,6 +1556,219 @@ describe("an export whose command spent extra memory for speed", () => {
     expect(restartDecisions().at(-1)?.record).toBe("eligible");
     expectLean(t.jobs.submitted[3], "the early stop's restart");
     t.jobs.exit(t.jobs.submitted[3].id, 0);
+    await whenExportsSettle();
+  });
+});
+
+// art-daddy/backlog#596 (review of art-daddy/artdaddy#190, B1): the streamed final's x264 on four threads holds more memory than on the threads it had
+// before, and the plan cannot see that on a PC that never ran them. The review's boundary: a 2-core PC with 8 GiB and 3,200 MiB available at the
+// start; at 4K two threads peaked at 2,397 MiB on the Windows runner and four at 2,555, so the PC keeps 803 MiB with the old count and 645 with four,
+// under the 768 MiB it keeps for itself (budget.rs). The thread count is pinned, so the PC's two cores change nothing here; the memory does. An export
+// that finishes on the old count must not fail because of the four threads: a stop they cause is started again on the old count wherever it comes,
+// an export the app cannot start again runs the old count from the start, and a PC whose run of the same export at the old count says four would not
+// fit runs the old count at once. The app process is played here: what is checked is the command each attempt hands it and how the export ends.
+describe("an export whose final x264 runs four threads (art-daddy/backlog#596)", () => {
+  const MIB = 1024 ** 2;
+  /** The final's own x264: the thread count after its `-c:v libx264`, and the encoder id the export is remembered under. */
+  const finalX264 = (spec: {
+    args: string[];
+    steps?: string[][];
+    meta: Record<string, unknown>;
+  }) => {
+    const commands = [spec.args, ...(spec.steps ?? [])];
+    const final = commands[commands.length - 1];
+    const codec = final.lastIndexOf("-c:v");
+    expect(final[codec + 1], "the final runs x264").toBe("libx264");
+    return {
+      threads: final[final.indexOf("-threads:v", codec) + 1],
+      encoder: (spec.meta.telemetry as Any).calibration.encoder as string,
+    };
+  };
+  const FOUR = { threads: "4", encoder: "x264-crf-threads4" };
+  /** The count the 4K final ran before art-daddy/backlog#596. */
+  const OLD = { threads: "2", encoder: "x264-crf-threads2" };
+  /** The slices every producer of a command cuts its intermediate into. */
+  const slicesOf = (spec: { args: string[]; steps?: string[][] }) =>
+    [spec.args, ...(spec.steps ?? [])]
+      .slice(0, -1)
+      .filter((command) => command.includes("-slices"))
+      .map((command) => command[command.indexOf("-slices") + 1]);
+  /** The project at 4K on the streamed engine, on a PC with no usable chip. The app process writes the export's staged file, which is where a
+   *  streamed export's final writes it. */
+  async function uhd() {
+    const t = await setup();
+    t.jobs.onStart = (spec) => t.fs.writeTextFile(String(spec.meta.stagePath), "a whole video");
+    const set = await setCanvasTool(
+      { width: 3840, height: 2160, fps: 30 },
+      { store: t.store, runner: t.nextPage().runner },
+    );
+    expect(set.ok, JSON.stringify(set)).not.toBe(false);
+    useExportJob.getState().setEngine("partition-pipes-v1");
+    return t;
+  }
+  afterEach(() => useExportJob.getState().setEngine("auto"));
+  /** What the app process says when the PC's floor stopped the review's four-thread run: 2,555 MiB in use, 645 MiB left of the 3,200. */
+  const FLOOR_AT_FOUR =
+    resident(2555 * MIB) +
+    "native render failed: render memory floor crossed: the PC has 645 MiB left and keeps 768 MiB for itself\n";
+
+  it("stopped by the PC's floor after a quarter, on a PC that never ran four threads (the review's boundary), starts again by itself on the old count and delivers the file", async () => {
+    pc.available = 3200 * MIB;
+    const t = await uhd();
+    const first = await t.exportNow();
+    await flush();
+    expect(first.ok, JSON.stringify(first)).not.toBe(false);
+    expect(finalX264(t.jobs.submitted[0]), "nothing measured: the four threads run").toEqual(FOUR);
+    // 60% of the picture made (the parts' share of the bar), well past a quarter
+    useExportJob.getState().update({ fraction: 0.3, step: 0, steps: 2 });
+    t.jobs.exit(first.job_id, -1, FLOOR_AT_FOUR);
+    await flush(40);
+
+    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+    expect(t.jobs.submitted).toHaveLength(2);
+    const second = t.jobs.submitted[1];
+    expect(finalX264(second), "the restart runs the count the export had before").toEqual(OLD);
+    expect(listExportRecords()[0]).toMatchObject({
+      state: "running",
+      attempt: 2,
+      restarted: "gentler_setting",
+      restartReason: "extra_memory",
+    });
+    t.jobs.exit(second.id, 0);
+    expect(await whenExportEnds(first.job_id)).toMatchObject({ job_id: second.id, state: "done" });
+    await whenExportsSettle();
+    await whenExportTelemetrySettles();
+    expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
+
+    // The stop is kept under the four threads' own id, so the next export of its kind on this PC, with as little room, runs the old count at once.
+    const next = await t.exportNow("again");
+    await flush();
+    expect(t.jobs.submitted).toHaveLength(3);
+    expect(finalX264(t.jobs.submitted[2])).toEqual(OLD);
+    t.jobs.exit(next.job_id, 0);
+    await whenExportsSettle();
+  });
+
+  it("is started again the same way when its own ceiling stops it late, and a late stop of a run on the old count is still refused", async () => {
+    const t = await uhd();
+    const first = await t.exportNow();
+    await flush();
+    expect(finalX264(t.jobs.submitted[0])).toEqual(FOUR);
+    useExportJob.getState().update({ fraction: 0.45, step: 0, steps: 2 });
+    const peak = 3_865_470_566;
+    t.jobs.exit(
+      first.job_id,
+      -1,
+      `${resident(peak)}native render failed: render resident memory budget exceeded: sampled=${peak}, limit=3758096384\n`,
+    );
+    await flush(40);
+    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+    expect(finalX264(t.jobs.submitted[1])).toEqual(OLD);
+    // the restart on the old count stops late as well: a second memory stop, final, as the old count's own stop always was
+    useExportJob.getState().update({ fraction: 0.45, step: 0, steps: 2 });
+    t.jobs.exit(t.jobs.submitted[1].id, -1, FLOOR_AT_FOUR);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(2);
+    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible", "second"]);
+    expect(listExportRecords()[0]).toMatchObject({ state: "failed", attempt: 2 });
+  });
+
+  it.each(["auto_restart", "memory_restart"] as const)(
+    "runs the old count from the start while %s is off: nothing could start it again",
+    async (flag) => {
+      __setExportFlag(flag, false);
+      const t = await uhd();
+      const first = await t.exportNow();
+      await flush();
+      expect(finalX264(t.jobs.submitted[0])).toEqual(OLD);
+      // the command before art-daddy/backlog#596 in all else: its producers still cut this build's slices
+      expect(new Set(slicesOf(t.jobs.submitted[0]))).toEqual(new Set(["8"]));
+      t.jobs.exit(first.job_id, 0);
+      await whenExportsSettle();
+    },
+  );
+
+  it("runs the old count for a clip exported on its own, which has no Try again for the app to start it again through", async () => {
+    const t = await uhd();
+    const clip = (await loadTimeline(t.store)).tracks.flatMap((track) => track.clips ?? [])[0];
+    const reply = (await exportTool(
+      { clip_ids: [String(clip.id)] },
+      agentToolContext(
+        { store: t.store, runner: t.nextPage().runner },
+        new AbortController().signal,
+      ),
+    )) as Any;
+    expect(reply.ok, JSON.stringify(reply)).not.toBe(false);
+    await flush();
+    expect(t.jobs.submitted).toHaveLength(1);
+    expect(finalX264(t.jobs.submitted[0])).toEqual(OLD);
+    t.jobs.exit(t.jobs.submitted[0].id, 0);
+    await whenExportsSettle();
+    // the whole timeline, which the app can start again, runs four
+    const whole = await t.exportNow();
+    await flush();
+    expect(finalX264(t.jobs.submitted[1])).toEqual(FOUR);
+    t.jobs.exit(whole.job_id, 0);
+    await whenExportsSettle();
+  });
+
+  it("runs the old count at once where this PC's run of the same export at the old count, with what four threads may add, does not fit; four where it does; and frugal at once where that run stopped", async () => {
+    const t = await uhd();
+    const first = await t.exportNow();
+    await flush();
+    const descriptor = (t.jobs.submitted[0].meta.telemetry as Any).calibration;
+    expect(descriptor.encoder).toBe(FOUR.encoder);
+    t.jobs.exit(first.job_id, 0);
+    await whenExportsSettle();
+    await whenExportTelemetrySettles();
+    // What every PC that exported this before the update has: a run of it at the old count, which peaked at 2,397 MiB (the review's figure),
+    // in twice the video's length (well inside the 4K promise, so the normal setting stays the choice).
+    useExportJob.setState({ calibrations: [] });
+    useExportJob.getState().rememberCalibration({
+      ...descriptor,
+      encoder: OLD.encoder,
+      settings: "extra_memory",
+      elapsedSeconds: 2 * descriptor.workload.durationSeconds,
+      finalBytes: 6_000_000,
+      memoryBytes: 2397 * MIB,
+      temporaryBytes: 1_000_000,
+    });
+    // 3,200 MiB free: the old count fits its three quarters (2,400 MiB), four threads would not
+    pc.available = 3200 * MIB;
+    const tight = await t.exportNow("tight");
+    await flush();
+    expect(t.jobs.submitted).toHaveLength(2);
+    expect(finalX264(t.jobs.submitted[1])).toEqual(OLD);
+    expect(new Set(slicesOf(t.jobs.submitted[1])), "the command before #596").toEqual(
+      new Set(["8"]),
+    );
+    t.jobs.exit(tight.job_id, 0);
+    await whenExportsSettle();
+    // 8 GiB free: room for them
+    pc.available = 8 * 1024 * MIB;
+    const roomy = await t.exportNow("roomy");
+    await flush();
+    expect(finalX264(t.jobs.submitted[2])).toEqual(FOUR);
+    t.jobs.exit(roomy.job_id, 0);
+    await whenExportsSettle();
+    // A stop this PC kept of the old count's run (#474's own memory, under the old id): frugal at once, as before the update
+    useExportJob.setState({ calibrations: [] });
+    useExportJob.getState().rememberCalibration({
+      ...descriptor,
+      encoder: OLD.encoder,
+      settings: "extra_memory",
+      stopped: true,
+      elapsedSeconds: 0,
+      finalBytes: 0,
+      memoryBytes: 3.3 * 1024 * MIB,
+      temporaryBytes: null,
+    });
+    pc.available = 3200 * MIB;
+    const stopped = await t.exportNow("stopped before");
+    await flush();
+    expect(finalX264(t.jobs.submitted[3])).toEqual(OLD);
+    expect(new Set(slicesOf(t.jobs.submitted[3])), "today's lean command").toEqual(new Set(["4"]));
+    t.jobs.exit(stopped.job_id, 0);
     await whenExportsSettle();
   });
 });

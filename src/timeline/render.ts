@@ -47,7 +47,10 @@ import {
   finalEncoderPolicy,
   outputFps,
   outputSize,
+  runsExtraThreads,
   STREAMED_PART_SECONDS,
+  STREAMED_X264_EXTRA_BYTES,
+  type ExportCalibration,
   type ExportEncoder,
   type ExportEngine,
   type ExportMode,
@@ -1129,6 +1132,18 @@ export function rebuildFrugal(plan: RenderPlan): RenderPlan | null {
   return rebuilders.get(plan)?.({ frugal: true }) ?? null;
 }
 
+/** Whether a build runs the streamed final's x264 on the threads before art-daddy/backlog#596: built frugal, or asked for those threads alone
+ *  (ExportOptions `threadsBefore`). The ONE reading, for the plan's encoder id and the final's `-threads:v` both, so the two cannot disagree. */
+function onThreadsBefore(options: Pick<ExportOptions, "frugal" | "threadsBefore">): boolean {
+  return options.frugal === true || options.threadsBefore === true;
+}
+
+/** The same export with the streamed final's x264 on the threads it ran before art-daddy/backlog#596 and everything else as it was (ExportOptions
+ *  `threadsBefore`): the command before #596. Null for a plan not made by `buildRenderCommand`. */
+export function rebuildThreadsBefore(plan: RenderPlan): RenderPlan | null {
+  return rebuilders.get(plan)?.({ threadsBefore: true }) ?? null;
+}
+
 /** Whether an export's command spends extra memory for speed: its frugal build is a different command. Worked out, never
  *  declared (as `ladderOf` finds the rungs that are real), so a setting is covered by the restart and the plan
  *  (exportRestart.ts, the row `extra_memory`) the moment the builder leaves it out of a frugal build. False for a plan
@@ -1395,7 +1410,7 @@ function planRenderCommand(
   const encoder = finalEncoderPolicy(plan.output, selection.backend, options.mode, {
     chip: options.chip,
     faster: options.faster,
-    frugal: options.frugal,
+    frugal: onThreadsBefore(options),
   }).encoder;
   if (window) return { ...plan, selection, workload };
   if (stream)
@@ -2796,10 +2811,10 @@ function buildSingleRenderCommand(
     String(outFps),
   );
   if (options.engine === "partition-pipes-v1") {
-    // The final x264's threads are the policy's (at the normal setting four up to DCI 4K, two above; built frugal, and at the faster setting,
-    // one up to 1080p and two above), whatever the rung: the streamed engine has only the normal rung (`ladderOf`), and its gentler command is
-    // its frugal build (art-daddy/backlog#596). A producer (not composed) encodes its part's lossless intermediate, whose threads
-    // `sliceIntermediate` sets.
+    // The final x264's threads are the policy's (at the normal setting four up to DCI 4K, two above; built frugal or on the threads before, and
+    // at the faster setting, one up to 1080p and two above), whatever the rung: the streamed engine has only the normal rung (`ladderOf`), and its
+    // gentler command is its frugal build (art-daddy/backlog#596). A producer (not composed) encodes its part's lossless intermediate, whose
+    // threads `sliceIntermediate` sets.
     if (!chip)
       cmd.push(
         "-threads:v",
@@ -2807,7 +2822,7 @@ function buildSingleRenderCommand(
           composed
             ? finalEncoderPolicy({ width: ow, height: oh }, options.engine, options.mode, {
                 faster: options.faster,
-                frugal: options.frugal,
+                frugal: onThreadsBefore(options),
               }).threads
             : 1,
         ),
@@ -5063,6 +5078,8 @@ export async function exportTimelineTool(
     {
       // This request owns where its file goes, so the question about its room can offer another folder.
       movable: true,
+      // It is offered the retry below, which the app's own restart runs through (render.ts `planned`).
+      restartable: true,
       ...(moved?.story ? { story: moved.story } : {}),
       ...(moved?.waived?.length ? { waived: moved.waived } : {}),
       ...(moved && retrying ? { moved: true as const } : {}),
@@ -5216,6 +5233,11 @@ export async function queueRenderJob(
 
 /** What a request carries to the queue beside the command: not part of the render and not fingerprinted with it. */
 export interface Carried {
+  /** The request's producer offers the retry the app's own restart runs through (the export tool does, render.ts `offerExportRetry` after it
+   *  queues; a clip exported on its own has none). Only such an export may run the streamed final's x264 on STREAMED_X264_THREADS, which a
+   *  memory stop starts again on the old count wherever it comes (render.ts `planned`); absent, the final runs the threads before
+   *  art-daddy/backlog#596, so a producer that does not say so is never given threads only a restart makes safe. */
+  restartable?: true;
   /** The request owns where its file goes (see {@link ExportSpec.movable}). */
   movable?: true;
   /** What happened to the request before it started again at another folder (the one story of both). */
@@ -5240,20 +5262,27 @@ export interface Carried {
  *  frugal (today's proven command, ExportOptions `frugal`) when its settings that spend extra memory for speed are known
  *  not to fit: a peak they reached on this shape on this PC, a stop at a memory limit included, is over what the PC can
  *  give the export now on that same reading (exportPlan.ts `extraMemoryFits`). Nothing measured with them: they run, and a
- *  stop is started again frugal. */
+ *  stop is started again frugal. The streamed final's x264 keeps STREAMED_X264_THREADS (art-daddy/backlog#596) only where they
+ *  cannot cost the export its delivery ({@link fourThreadsKept}); elsewhere it runs the threads before #596 and nothing else
+ *  changes (ExportOptions `threadsBefore`). Every deliverable is planned here: the export tool's and a clip exported on its own. */
 async function planned(
   ctx: ClientToolContext,
   job: Parameters<typeof queueRenderJob>[1],
+  restartable: boolean,
 ): Promise<{ job: Parameters<typeof queueRenderJob>[1]; decision: RungDecision }> {
   const resources = await resourcesNow(job.destPath, ctx.signal);
   const raw = resources?.available_memory_bytes;
   const free = typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : null;
-  const built = (free !== null ? rebuildWithin(job.plan, ceilingBytes(free)) : null) ?? job.plan;
+  const within = (free !== null ? rebuildWithin(job.plan, ceilingBytes(free)) : null) ?? job.plan;
   const history = useExportJob.getState().calibrations;
+  const quality = job.quality || "medium";
+  const built = fourThreadsKept(within, { quality, history, free, restartable })
+    ? within
+    : (rebuildThreadsBefore(within) ?? within);
   const shape = {
     workload: built.workload,
     output: built.output,
-    quality: job.quality || "medium",
+    quality,
     engine: built.selection?.backend ?? "file-sequence-v1",
     encoder: built.encoder ?? ("x264-crf" as const),
   };
@@ -5287,6 +5316,38 @@ async function planned(
       : null;
   const chosen = frugal ?? plan;
   return { job: chosen === job.plan ? job : { ...job, plan: chosen }, decision };
+}
+
+/** Whether an export keeps the streamed final's x264 on STREAMED_X264_THREADS (art-daddy/backlog#596): only where they cannot cost it its
+ *  delivery. They hold more memory than the threads before #596, and the plan cannot see that on a PC that never ran them, so:
+ *  - only an export the app can start again by itself (`restartable`: its producer offers the retry the app's own restart runs through, it
+ *    is not an attempt the app started again, which has used the one restart an export has, and the switches for restarts are on), whose
+ *    memory stop is then started again on the old count wherever it comes (exportRestart.ts, the row `extra_memory`);
+ *  - and, where this PC ran the same export at the old count and never at four, only while those runs' peaks with what the four threads may
+ *    add (STREAMED_X264_EXTRA_BYTES) fit what the PC can give it now, the reading of `extraMemoryFits`. Runs at four threads speak for
+ *    themselves (the frugal choice of `planned` reads them), and with nothing measured the four threads run, the restart their net.
+ *  True for every plan that does not run them. Pure but for the plan's rebuild. */
+function fourThreadsKept(
+  plan: RenderPlan,
+  on: {
+    quality: string;
+    history: readonly ExportCalibration[];
+    free: number | null;
+    restartable: boolean;
+  },
+): boolean {
+  if (!runsExtraThreads(plan.encoder)) return true;
+  if (!on.restartable) return false;
+  const engine = plan.selection?.backend ?? "file-sequence-v1";
+  const peaksOf = (encoder: ExportEncoder) =>
+    extraMemoryPeaks(plan.workload, plan.output, on.quality, engine, on.history, encoder);
+  if (on.free === null || peaksOf(plan.encoder ?? "x264-crf").length > 0) return true;
+  const before = rebuildThreadsBefore(plan);
+  if (!before) return true;
+  const withFour = peaksOf(before.encoder ?? "x264-crf").map((sample) =>
+    sample.bytes === null ? sample : { ...sample, bytes: sample.bytes + STREAMED_X264_EXTRA_BYTES },
+  );
+  return extraMemoryFits(withFour, on.free, rungOf(plan.rung));
 }
 
 /** What the PC has for an export now, or null when it cannot be read; never throws. */
@@ -5329,7 +5390,18 @@ export async function prepareRenderSubmission(
   original: Parameters<typeof queueRenderJob>[1],
   carry?: Carried,
 ): Promise<Parameters<typeof submitExport>[0]> {
-  const { job, decision } = await planned(ctx, await onProvenEncoder(ctx, original));
+  const { job, decision } = await planned(
+    ctx,
+    await onProvenEncoder(ctx, original),
+    // Whether the app can start this export again by itself after a memory stop (exportRestart.ts): its producer offers the retry the
+    // restart runs through, the chain it joins has not used its one automatic restart (this attempt is not that restart, and a switch
+    // does not reset it, exportAttempts.ts), and the switches for restarts are on now.
+    carry?.restartable === true &&
+      carry.restart?.kind !== "auto" &&
+      !(carry.restart && attempts.autoRestartsUsed(carry.restart.from) > 0) &&
+      exportFlag("auto_restart") &&
+      exportFlag("memory_restart"),
+  );
   // Worked out on the plan as it was built (its rebuilds are known only by it, not by a copy): the queue keeps it beside the
   // export, never in the job the app process is handed, for the restart and the plan to read (exportRestart.ts).
   const extraMemory = spendsExtraMemory(job.plan);

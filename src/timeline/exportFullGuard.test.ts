@@ -153,6 +153,7 @@ import {
   encoderOptions,
   intermediateSlices,
   rebuildFrugal,
+  rebuildThreadsBefore,
   rebuildWithin,
   spendsExtraMemory,
   type RenderPlan,
@@ -3088,6 +3089,12 @@ describe("what the final x264's threads moved: the mark fixture against the one 
       expect(
         hashOf(withThreadsBefore(plan)),
         `${row.key}: the plan with the final x264 on the threads it ran on before`,
+      ).toBe(before.hashes[row.key]);
+      // And so does the builder's own build on those threads (ExportOptions `threadsBefore`, render.ts `rebuildThreadsBefore`): what the plan of an
+      // export the app could not start again by itself runs is the command before art-daddy/backlog#596, byte for byte (review of #190, B1).
+      expect(
+        hashOf(rebuildThreadsBefore(plan)),
+        `${row.key}: the plan built on the threads before`,
       ).toBe(before.hashes[row.key]);
       const codec = plan.args.lastIndexOf("-c:v");
       if (plan.transport !== "partition-pipes-v1" || plan.args[codec + 1] !== "libx264") continue;

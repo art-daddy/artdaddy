@@ -12,7 +12,10 @@
 // that is all a new setting has to do to be covered. An export whose frugal build is a different command spends extra
 // memory (render.ts `spendsExtraMemory`, worked out like `ladderOf`, never declared), and when such an export stops for
 // memory before a quarter of it is made, the row `extra_memory` below starts it again once, frugal: today's proven
-// command from the same builder, with the words a memory restart has always had. Its stop is kept as a peak measured
+// command from the same builder, with the words a memory restart has always had. A run whose final x264 ran four threads
+// (art-daddy/backlog#596) is started again wherever its stop comes, because the plan gives four threads only to an export
+// this row can start again (render.ts `planned`), and so they never cost an export that would have finished on the old
+// count its delivery. Its stop is kept as a peak measured
 // with those settings (exportOptions.ts `ExportCalibration.settings`), so the next export of its kind on that PC is built
 // frugal at once while the stop is over what the PC can give it (render.ts `planned`).
 import type { ExportReasonCode } from "../api/exportReason";
@@ -20,6 +23,7 @@ import type { ExportLimit } from "../api/exportVocabulary";
 import type { ChipMaker, ExportEncoder } from "./exportEncoder";
 import { CHIP_RESTART_ROW } from "./chipRestart";
 import { ceilingBytes, cleanLadder, planRung, type Ladder, type Rung } from "./exportPlan";
+import { runsExtraThreads } from "./exportOptions";
 
 /** The report carries the restart facts (`retry` with the value `app` on the restarted export, and the percent done in
  *  `outcome`) only when this is true. HELD: the owner has not yet approved the one privacy text that covers them (14 Nov);
@@ -27,7 +31,8 @@ import { ceilingBytes, cleanLadder, planRung, type Ladder, type Rung } from "./e
 export const SEND_RESTART_FACTS = false;
 
 /** A stop with this share of the project (or more) already produced is too late to start again: the lost work would
- *  be most of what the restart saves. */
+ *  be most of what the restart saves. Every memory restart keeps it but one: a run whose final x264 ran four threads
+ *  (the row `extra_memory`), started again on the threads the export ran before art-daddy/backlog#596 wherever it stopped. */
 export const FIRST_QUARTER = 0.25;
 /** Half of the two ceilings of the no-progress rule (30 minutes to the first report, 15 between pictures): a route
  *  whose own start-up or longest silence measured longer would be stopped, or nearly, by that rule. */
@@ -610,9 +615,12 @@ function memoryCeiling(facts: RestartFacts, { table }: RestartContext): RowVerdi
  *  ceiling (the resident or commit guard) or with the PC itself short (on a PC with less than about 4.3 GiB free the PC's
  *  floor stops an export before its own ceiling does, budget.rs). It starts again on today's command, built frugal by the
  *  same builder: the one setting changed is the one that spent the memory, so no export that finishes on today's command
- *  is lost to the faster one. Before a quarter of it is made, as every memory restart. Nothing is predicted: today's
- *  command is what the export would have run before, and a PC that is short with it too stops it again, with the words of
- *  a second memory stop. */
+ *  is lost to the faster one. Before a quarter of it is made, as every memory restart, except a run whose final x264 ran
+ *  four threads (art-daddy/backlog#596, exportOptions.ts `runsExtraThreads`): that stop is started again wherever it comes,
+ *  because the export it ends would have finished on the threads before #596 where it fit, and the restart is that command
+ *  (fewer threads, and no more memory than the command before #596 spends); the plan gives four threads only to an export
+ *  this row can start again (render.ts `planned`). Nothing is predicted: today's command is what the export would have run
+ *  before, and a PC that is short with it too stops it again, with the words of a second memory stop. */
 function extraMemoryStop(facts: RestartFacts): RowVerdict {
   const { failure, attempt } = facts;
   const guard = failure.guard;
@@ -622,7 +630,7 @@ function extraMemoryStop(facts: RestartFacts): RowVerdict {
     !(ownsGuard(OWN_CEILING_GUARDS, guard) || ownsGuard(PC_SHORT_GUARDS, guard))
   )
     return refuse("not_memory");
-  if (!early(facts)) return refuse("late");
+  if (!early(facts) && !runsExtraThreads(attempt.encoder)) return refuse("late");
   return { eligible: true, override: { frugal: true } };
 }
 

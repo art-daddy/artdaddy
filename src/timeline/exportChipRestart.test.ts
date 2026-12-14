@@ -392,8 +392,10 @@ describe("a 4K export the chip runs in one pass, when the chip stops it", () => 
       expect(second.meta.renderTransport, "on the streamed engine").toBe("partition-pipes-v1");
       const final = second.steps![second.steps!.length - 1];
       expect(final[final.lastIndexOf("-c:v") + 1]).toBe("libx264");
-      // x264 up to DCI 4K on the streamed engine: its encoder pinned to four threads (art-daddy/backlog#596).
-      expect(final[final.lastIndexOf("-threads:v") + 1]).toBe("4");
+      // x264 above 1080p on the streamed engine: the two threads it had before art-daddy/backlog#596. The four threads the normal setting runs
+      // since are safe only where a memory stop of them can be started again on the old count, and this attempt is the app's own restart: the one
+      // an export has is used (review of art-daddy/artdaddy#190, B1).
+      expect(final[final.lastIndexOf("-threads:v") + 1]).toBe("2");
       expect(listExportRecords()[0]).toMatchObject({
         state: "running",
         attempt: 2,
@@ -436,6 +438,10 @@ describe("a 4K export the chip runs in one pass, when the chip stops it", () => 
     const again = t.jobs.submitted.at(-1)!;
     expect(encoderOf(again)).toBe("x264");
     expect(again.meta.renderTransport).toBe("partition-pipes-v1");
+    // A person's Try again is an export of its own, which the app can still start again by itself after a memory stop: its x264 runs the four
+    // threads the normal setting runs up to DCI 4K (art-daddy/backlog#596), where the app's own restart above runs the two it had before.
+    const final = again.steps![again.steps!.length - 1];
+    expect(final[final.lastIndexOf("-threads:v") + 1]).toBe("4");
     t.jobs.exit(again.id, 0);
     await whenExportsSettle();
   });

@@ -452,7 +452,9 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
                 return { warnings: [] };
               },
             }
-          : await prepareRenderSubmission(ctx, {
+          : // Nothing carried: a clip on its own has no Try again for the app's own restart to run through, so its final x264 runs the
+            // threads it ran before art-daddy/backlog#596 (render.ts `planned`).
+            await prepareRenderSubmission(ctx, {
               plan: p.plan,
               admission: loaded!.admission,
               destPath: p.path,

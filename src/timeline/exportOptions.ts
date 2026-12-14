@@ -46,12 +46,26 @@ export const STREAMED_X264_MAX_PIXELS = 4096 * 2160;
  *  the counts it had. */
 export const STREAMED_X264_THREADS = 4;
 
+/** What the STREAMED_X264_THREADS threads may add to an export's memory peak over the threads it ran before art-daddy/backlog#596, for the plan
+ *  that reads this PC's runs of the same export at the old count where it has none of its own at four (render.ts `planned`). The largest rise
+ *  any measured pair showed, rounded up: +699 MiB on the Mac runner at 720 x 1280 (13 Dec 2026, the peak of every ffmpeg of the export sampled
+ *  every 2 s); most pairs rose 50 to 410 MiB (Windows: +405 at 1080 x 1920, +158 at 4K). A prediction, never a guarantee: a stop the
+ *  four threads cause is started again on the old count wherever it comes (exportRestart.ts, the row `extra_memory`). */
+export const STREAMED_X264_EXTRA_BYTES = 768 * 1024 * 1024;
+
+/** Whether an encoder id is the streamed final's x264 on STREAMED_X264_THREADS: a count no frugal build runs (`finalEncoderPolicy` gives a
+ *  frugal build the threads before art-daddy/backlog#596), so a memory stop of it can always start again on fewer. The id names the count. */
+export function runsExtraThreads(encoder: ExportEncoder | null | undefined): boolean {
+  return encoder === encoderIdFor({ kind: "x264", threads: STREAMED_X264_THREADS });
+}
+
 /** The encoder an export runs and is remembered under. The chip is used only when Fast was chosen AND a chip is named
  *  (exportEncoder.ts `chooseEncoder` decides that); the faster setting only for Full quality's processor path. The one-pass engine's
  *  x264 is today's encoder, id for id. The streamed engine pins its final x264's threads, and the id names the count: at the normal
- *  setting four up to STREAMED_X264_MAX_PIXELS and two above. Built frugal (render.ts ExportOptions `frugal`), it keeps the counts it had
- *  before art-daddy/backlog#596, one up to 1080p and two above, so a stop for memory starts again on the command that ran before; the
- *  faster setting keeps them too (STREAMED_X264_THREADS). */
+ *  setting four up to STREAMED_X264_MAX_PIXELS and two above. Built frugal (render.ts ExportOptions `frugal`), or on the threads before
+ *  (ExportOptions `threadsBefore`, which render.ts passes here as `frugal`), it keeps the counts it had before art-daddy/backlog#596, one up
+ *  to 1080p and two above, so a stop for memory starts again on the command that ran before; the faster setting keeps them too
+ *  (STREAMED_X264_THREADS). */
 export function finalEncoderPolicy(
   output: { width: number; height: number },
   engine: ExportEngine,
@@ -926,6 +940,14 @@ export interface ExportOptions {
    *  A frugal build always draws it this way. In the app only render.ts `spendsExtraMemory` sets it, to compare a plan with its frugal build on the
    *  same mark: the mark made once holds one picture where this decodes one for every frame, so it is not a setting that spends extra memory. */
   markEachFrame?: boolean;
+  /** Build the streamed final's x264 on the threads it ran before art-daddy/backlog#596 (one up to 1080p, two above: a frugal build's count,
+   *  `finalEncoderPolicy`), and nothing else of a frugal build: the command before #596, byte for byte, its other settings that spend extra
+   *  memory for speed kept. Set by one place, the export's planner (render.ts `planned`): for an export the app could not start again by
+   *  itself after a memory stop (a clip exported on its own has no Try again to start it again through, an attempt the app started again has
+   *  used the one restart an export has, and the switches for restarts may be off), because the four threads are safe only where such a stop
+   *  is started again on the old count (exportRestart.ts, the row `extra_memory`, at whatever point it comes); and for one whose runs at the
+   *  old count on this PC say the four threads will not fit (STREAMED_X264_EXTRA_BYTES). Absent: the policy's count. */
+  threadsBefore?: boolean;
   resolution?: ExportResolution;
   quality?: ExportQuality;
   fps?: number;
