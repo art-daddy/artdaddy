@@ -534,11 +534,11 @@ mod platform {
   /// A render worker held still while the PC is short of memory (art-daddy/backlog#600): stopped by SIGSTOP, its memory,
   /// pipes and connections kept, and let go (dropping this) by SIGCONT, so it runs on from where it stopped. A stopped
   /// worker is ended like any other: SIGKILL ends a stopped process. Signals to a worker already waited on are not sent,
-  /// so its id cannot reach another process.
-  #[cfg(unix)]
+  /// so its id cannot reach another process. Linux only: the one Unix that holds an export (`holds_on`).
+  #[cfg(target_os = "linux")]
   pub struct Frozen { child: Arc<SharedChild> }
 
-  #[cfg(unix)]
+  #[cfg(target_os = "linux")]
   impl Frozen {
     pub fn hold(child: &Arc<SharedChild>) -> Result<Self, String> {
       let mut frozen = Self { child: Arc::clone(child) };
@@ -546,15 +546,16 @@ mod platform {
       Ok(frozen)
     }
 
-    /// Stops the worker again, should anything outside the app have let it go.
+    /// Stops the worker again, should anything outside the app have let it go, and returns once it has stopped.
     pub fn again(&mut self) -> Result<(), String> {
       use shared_child::unix::SharedChildExt;
       self.child.send_signal(libc::SIGSTOP)
-        .map_err(|error| format!("cannot hold render worker {}: {error}", self.child.id()))
+        .map_err(|error| format!("cannot hold render worker {}: {error}", self.child.id()))?;
+      stopped(self.child.id(), STOP_WAIT)
     }
   }
 
-  #[cfg(unix)]
+  #[cfg(target_os = "linux")]
   impl Drop for Frozen {
     fn drop(&mut self) {
       use shared_child::unix::SharedChildExt;
@@ -564,14 +565,24 @@ mod platform {
     }
   }
 
-  /// A PC with neither Windows' threads nor signals cannot hold a worker still: the export stops at the floor as before.
-  #[cfg(not(unix))]
+  /// How long a worker may take to stop once it has been sent SIGSTOP. A stop normally takes well under a millisecond; a
+  /// worker that takes longer is not held, so the export stops at the floor as it did before exports were held.
+  #[cfg(target_os = "linux")]
+  pub const STOP_WAIT: Duration = Duration::from_secs(2);
+
+  /// Waits, for at most `within`, until worker `pid` has stopped or ended.
+  #[cfg(target_os = "linux")]
+  pub fn stopped(_pid: u32, _within: Duration) -> Result<(), String> { Ok(()) }
+
+  /// Where an export is not held (`holds_on`: a Mac, and any system the hold was not proven on), no worker is held still:
+  /// the export stops at the floor as it did before exports were held.
+  #[cfg(not(target_os = "linux"))]
   pub struct Frozen;
 
-  #[cfg(not(unix))]
+  #[cfg(not(target_os = "linux"))]
   impl Frozen {
     pub fn hold(_child: &Arc<SharedChild>) -> Result<Self, String> {
-      Err("render workers cannot be held on this platform".into())
+      Err("render workers are not held still on this system".into())
     }
     pub fn again(&mut self) -> Result<(), String> { Ok(()) }
   }
@@ -1204,6 +1215,60 @@ mod freeze_tests {
     }
     child.kill().unwrap();
     child.wait().unwrap();
+  }
+
+  /// The state of each thread of process `pid` (`/proc/<pid>/task/*/stat`): `T` for one stopped by a signal.
+  #[cfg(target_os = "linux")]
+  fn thread_states(pid: u32) -> Vec<char> {
+    let mut states = Vec::new();
+    for entry in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap().flatten() {
+      // A thread that ended between the listing and the read has no state left to read.
+      let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else { continue };
+      // The name in brackets can hold spaces and brackets of its own: the state is the field after the last bracket.
+      if let Some(state) = stat.rfind(')').and_then(|end| stat[end + 1..].trim_start().chars().next()) { states.push(state); }
+    }
+    states
+  }
+
+  // Linux: `kill` returns as soon as SIGSTOP is queued. The kernel then wakes one thread of the worker, which stops the others,
+  // and until it has, a thread that is running, or that its input wakes, runs on: in CI a worker held that way read its input
+  // and began writing a file (art-daddy/artdaddy#197 at 5242e359). So a hold returns only once every thread has stopped.
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn a_hold_returns_only_once_every_thread_of_the_worker_has_stopped() {
+    let budget = Budget::new(1 << 30).unwrap();
+    let (child, counts) = counting(&budget);
+    running(&counts);
+    for round in 0..20 {
+      let frozen = Frozen::hold(&child).unwrap();
+      let states = thread_states(child.id());
+      assert!(!states.is_empty() && states.iter().all(|state| *state == 'T'), "round {round}: held, but its threads were {states:?}");
+      drop(frozen);
+    }
+    child.kill().unwrap();
+    child.wait().unwrap();
+  }
+
+  // Linux: what the hold reads. A worker that runs has not stopped, however long it is waited for; one sent SIGSTOP has, once
+  // all its threads have; one let go has not; one that has ended needs no holding; and the read leaves the worker's end to its
+  // own waiter.
+  #[cfg(target_os = "linux")]
+  #[test]
+  fn a_stop_is_read_from_the_kernel_and_the_workers_end_is_left_to_its_waiter() {
+    use shared_child::unix::SharedChildExt;
+    let budget = Budget::new(1 << 30).unwrap();
+    let (child, counts) = counting(&budget);
+    running(&counts);
+    let (pid, short) = (child.id(), Duration::from_millis(200));
+    assert!(platform::stopped(pid, short).is_err(), "a running worker was taken for stopped");
+    child.send_signal(libc::SIGSTOP).unwrap();
+    assert_eq!(platform::stopped(pid, Duration::from_secs(10)), Ok(()));
+    assert!(thread_states(pid).iter().all(|state| *state == 'T'), "{:?}", thread_states(pid));
+    child.send_signal(libc::SIGCONT).unwrap();
+    assert!(platform::stopped(pid, short).is_err(), "a worker let go was taken for stopped");
+    child.kill().unwrap();
+    assert_eq!(platform::stopped(pid, Duration::from_secs(10)), Ok(()), "an ended worker needs no holding");
+    assert!(!child.wait().unwrap().success(), "the worker's end was taken from its own waiter");
   }
 
   /// Plays the app: starts a counting worker as an export's workers are started, holds it once it counts, says its id, and
