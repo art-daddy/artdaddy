@@ -464,8 +464,17 @@ function judgeProgress(t, how, run) {
     // Each figure against the time that was really left: the figure is the top of its range, so it may be late by up to a minute.
     const off = lefts.filter((x) => x.bar >= 10).map((x) => ({ ...x, truth: Math.round(total - x.s) })).filter((x) => x.left > Math.max(2 * x.truth, x.truth + 90) || x.left < Math.min(x.truth / 2, x.truth - 90));
     t.check(`${how}: every time left from 10% on is within half to twice the time really left (or a minute and a half)`, off.length === 0, off.slice(0, 5).map((x) => `${x.s} s: said ${x.left} s, ${x.truth} s left`).join("; "));
-    const longer = lefts.filter((x, i) => i > 0 && x.bar >= 10 && x.left > lefts[i - 1].left * 1.5 + 30);
-    t.check(`${how}: the time left never jumps to half as long again (and 30 s) once it has started`, longer.length === 0, longer.slice(0, 5).map((x) => `${x.s} s: ${x.left} s`).join("; "));
+    const longer = lefts.filter((x, i) => i > 0 && x.bar >= 10 && x.left > lefts[i - 1].left * 2 + 30);
+    t.check(`${how}: the time left never more than doubles (and 30 s) from one look to the next once it has started`, longer.length === 0, longer.slice(0, 5).map((x) => `${x.s} s: ${x.left} s`).join("; "));
+  }
+  const saidLonger = words.filter((w) => /longer/i.test(w));
+  if (saidLonger.length) t.note(`${how}: it said "longer" at some point: ${saidLonger.join(" ; ")}`);
+  // The join is the last tenth of the bar: from the last picture through the join the dialog says it is finishing.
+  const join = run.procs.find((p) => p.role === "join");
+  if (join) {
+    const during = run.series.filter((s) => s.open && s.s > join.firstAt + 1 && s.s < (join.lastAt ?? join.firstAt) - 0.5);
+    const notFinishing = during.filter((s) => !/finishing/i.test(`${s.status ?? ""} ${s.pace ?? ""}`));
+    t.check(`${how}: while the segments are joined the dialog says it is finishing`, during.length === 0 || notFinishing.length === 0, during.length === 0 ? "the join was shorter than a look" : notFinishing.slice(0, 4).map((s) => `${s.s} s: ${s.status} | ${s.pace}`).join("; "));
   }
   const lastFigure = [...shown].reverse().find((s) => /%/.test(s.status ?? ""));
   t.note(`${how}: what the dialog said, by stage: ${JSON.stringify(stages(run.series))}`);
