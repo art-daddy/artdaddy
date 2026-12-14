@@ -2,7 +2,7 @@
 // of 10 Dec 2026, "all long videos faster, tiny invisible difference"): the frames, their count and their times, the length and the sound are
 // the one-piece export's; before the first join every picture is the one-piece export's exactly; from the first join on each picture is the
 // chip's encode of the same picture, held to the picture rule of 14 Nov 2026 (VMAF 98 or more on average against the one-piece file, no frame
-// under 95). The export lane (scenarios/17-segments.mjs) makes the two files in the real app; this reads them, with the ffmpeg the app ships.
+// under 95). The export lane (scenarios/18-segments.mjs) makes the two files in the real app; this reads them, with the ffmpeg the app ships.
 //
 //   node e2e/desktop/export/segmentsCompare.mjs <segmented.mp4> <one-piece.mp4> --joins 1170,2340,3510 [--out <report.json>]
 //

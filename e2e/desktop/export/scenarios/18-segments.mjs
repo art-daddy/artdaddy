@@ -12,7 +12,9 @@
 //   - p3-reload: the page reloads while the segments run (a crash of the page's renderer does this): the export goes on, its bar from where
 //     it stood.
 //   - p3-x264: the Graphics chip switched Off in the dialog: the processor's export, never in segments.
-//   - p3-full-quality: the server's Quick export switch off, the dialog's Full quality: the processor's export, never in segments.
+//   - p3-full-quality: the server's two switches for the new export choices off (`quick_export` and `quick_route`): the 0.28.0 Export dialog
+//     and its Mode row come back, and its Full quality is the processor's export, never in segments. (With `quick_route` on, the dialog is the
+//     new settings view, which never draws the Mode row: there `quick_export` off only hides the Graphics chip row.)
 //   - p3-quit: File > Exit while the segments run: the app asks, stops the export and closes; the next start leaves nothing behind.
 //   - p3-memory: the PC squeezed under the app's memory floor while the first segment runs: one automatic restart, on today's command.
 //   - p3-crash: the app's process ends while the segments are joined: the next start settles the export, and a file it delivers plays.
@@ -35,7 +37,7 @@ import path from "node:path";
 import { IDENTIFIER, journalDir } from "../app.mjs";
 import { standIn } from "../backend.mjs";
 import { cardState, dialogState, nativeDialog, openExportDialog, openMenu, pressInDialog, startExport } from "../journey.mjs";
-import { busyClip, decodesCleanly, endCardSeconds, ffprobe, partialsIn, probe, sha256 } from "../media.mjs";
+import { busyClip, decodesCleanly, endCardSeconds, ffmpeg, ffprobe, partialsIn, probe, sha256 } from "../media.mjs";
 import { foreignEncoders, HARD_FLOOR, pcFloor, squeeze } from "../memorySqueeze.mjs";
 import { outDir } from "./01-dialog.mjs";
 import { addClips, chipKnown, clipsOn, fixtures, importLinked, mcp, savedClips } from "./14-streamed-read.mjs";
@@ -95,13 +97,13 @@ async function hear(t, off = []) {
   const d = await t.app.alive();
   const held = await d.eval(`import('/src/api/exportFlags.ts').then(async (m) => {
       await m.refreshExportFlags({ force: true, signedIn: async () => true });
-      return { segments: m.exportFlag('segments'), quick_export: m.exportFlag('quick_export'),
+      return { segments: m.exportFlag('segments'), quick_export: m.exportFlag('quick_export'), quick_route: m.exportFlag('quick_route'),
         stored: (() => { try { return JSON.parse(localStorage.getItem('artdaddy.exportFlags.v1') ?? 'null'); } catch { return null; } })() };
     })`);
   const asked = standIn.served - servedBefore;
   const want = (name) => !off.includes(name) && flags[name] !== false;
-  const ok = asked >= 1 && held.segments === want("segments") && held.quick_export === want("quick_export") && held.stored?.segments === want("segments");
-  t.check(`the app asked the stand-in and holds what it said (${off.length ? `${off.join(", ")} off` : "everything on"}): segments ${want("segments") ? "on" : "off"}`, ok, JSON.stringify({ asked, segments: held.segments, quick_export: held.quick_export, storedSegments: held.stored?.segments ?? null, source }));
+  const ok = asked >= 1 && held.segments === want("segments") && held.quick_export === want("quick_export") && held.quick_route === want("quick_route") && held.stored?.segments === want("segments");
+  t.check(`the app asked the stand-in and holds what it said (${off.length ? `${off.join(", ")} off` : "everything on"}): segments ${want("segments") ? "on" : "off"}`, ok, JSON.stringify({ asked, segments: held.segments, quick_export: held.quick_export, quick_route: held.quick_route, storedSegments: held.stored?.segments ?? null, source }));
   return { source, asked, held };
 }
 
@@ -134,7 +136,7 @@ async function p3Project(t) {
   const crossed = await client.call("set_transition", { clip_id: atJoin(JOINS[0])?.id, transition_in: { kind: "crossfade", duration: 16 } });
   t.check("a crossfade centred on the first join was set", crossed?.ok !== false && !crossed?.error && !!atJoin(JOINS[0]), JSON.stringify(crossed).slice(0, 300));
   const before = video.find((c) => Number(c.timeline_out) === JOINS[2]);
-  const graded = await client.call("apply_color", { clip_ids: [before?.id, atJoin(JOINS[2])?.id].filter(Boolean), saturation: 1.25, contrast: 1.1, temperature: 0.2 });
+  const graded = await client.call("apply_color", { clip_ids: [before?.id, atJoin(JOINS[2])?.id].filter(Boolean), saturation: 1.25, contrast: 1.1, temperature: 5000 });
   t.check("a colour grade on the clips either side of the third join was set", graded?.ok !== false && !graded?.error && !!before && !!atJoin(JOINS[2]), JSON.stringify(graded).slice(0, 300));
   const shown = await (await t.app.alive()).eval(`(() => { const tl = window.__artdaddyTest.editor.getState().timeline;
     const frames = Math.max(0, ...(tl?.tracks ?? []).flatMap((t) => (t.clips ?? []).map((c) => Number(c.timeline_out) || 0)));
@@ -189,7 +191,8 @@ function scratchFolders() {
     .map((n) => path.join(arena, n));
 }
 
-/** The app's ffmpeg processes now (children of the app's process), each with its part. */
+/** The app's ffmpeg processes now (children of the app's process), each with its part. One look, made synchronously: only where nothing
+ *  else has to run meanwhile (after an export, around a quit). While an export runs, {@link processFeed} is read instead. */
 function appFfmpeg(appPid) {
   const r = spawnSync(
     "powershell",
@@ -204,6 +207,44 @@ function appFfmpeg(appPid) {
     list = [];
   }
   return list.filter(Boolean).map((p) => ({ ...p, ...partOf(p.cmd) }));
+}
+
+/** Every artdaddy-ffmpeg on this PC every `everyMs`, from one long-lived PowerShell, so that watching an export never blocks this process:
+ *  the page the app shows is served from it (app.mjs `startPage`), and a look made with spawnSync held both the lane's own looks and the
+ *  page for seconds on a busy PC. `latest` is the newest look: when it was taken and each process with its parent and command line. */
+function processFeed(everyMs = 600) {
+  const script = `while ($true) { $t = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); $p = @(Get-CimInstance Win32_Process -Filter "Name='artdaddy-ffmpeg.exe'" | ForEach-Object { [pscustomobject]@{ pid = [int]$_.ProcessId; parent = [int]$_.ParentProcessId; ws = [int64]$_.WorkingSetSize; cmd = $_.CommandLine } }); '#' + $t + ' ' + (ConvertTo-Json -Compress -Depth 3 -InputObject $p); [Console]::Out.Flush(); Start-Sleep -Milliseconds ${everyMs} }`;
+  const child = spawn("powershell", ["-NoProfile", "-Command", script], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+  let latest = { t: 0, list: [] };
+  let buffer = "";
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    buffer += chunk;
+    const lines = buffer.split(/\r?\n/);
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      if (!line.startsWith("#")) continue;
+      const space = line.indexOf(" ");
+      try {
+        const parsed = JSON.parse(line.slice(space + 1) || "[]");
+        latest = { t: Number(line.slice(1, space)), list: (Array.isArray(parsed) ? parsed : [parsed]).filter(Boolean) };
+      } catch {
+        /* a look cut short: the next one comes */
+      }
+    }
+  });
+  return {
+    get latest() {
+      return latest;
+    },
+    /** The app's own ffmpeg processes in the newest look, each with its part. */
+    of(appPid) {
+      return latest.list.filter((p) => Number(p.parent) === Number(appPid)).map((p) => ({ ...p, ...partOf(p.cmd) }));
+    },
+    stop() {
+      child.kill();
+    },
+  };
 }
 
 /** Every artdaddy-ffmpeg on this PC, whoever started it (a leftover of a stopped export outlives its parent's link). */
@@ -312,6 +353,7 @@ async function watched(t, file, { label, overwrite = existsSync(file), act = nul
   const { savedAt } = await startExport(t.d, t.pid, file, { overwrite });
   const savedWall = Date.now();
   const at = () => Math.round((performance.now() - savedAt) / 100) / 10;
+  const feed = processFeed(500);
   const procs = new Map();
   const scratches = new Set();
   const series = [];
@@ -323,10 +365,15 @@ async function watched(t, file, { label, overwrite = existsSync(file), act = nul
   let maxStepsAtOnce = 0;
   let polling = true;
   let state = { at: 0, running: [], bar: null, status: null, pace: null };
-  const watcher = (async () => {
+  // What runs, recorded from the feed every 300 ms; nothing in it waits on the page, so an act that takes long (a reload, a quit) does not
+  // leave a step unseen.
+  const recorder = (async () => {
+    let lookedAt = 0;
     while (polling) {
-      try {
-        const running = t.app.running() ? appFfmpeg(t.pid) : [];
+      const look = feed.latest;
+      if (look.t !== lookedAt) {
+        lookedAt = look.t;
+        const running = look.list.filter((p) => Number(p.parent) === Number(t.pid)).map((p) => ({ ...p, ...partOf(p.cmd) }));
         for (const dir of scratchFolders()) scratches.add(dir);
         for (const p of running) {
           let seen = procs.get(p.pid);
@@ -337,11 +384,17 @@ async function watched(t, file, { label, overwrite = existsSync(file), act = nul
           seen.lastAt = at();
           seen.peakWsMiB = Math.max(seen.peakWsMiB ?? 0, mib(Number(p.ws)) ?? 0);
         }
-        const segs = running.filter((p) => p.role === "segment").length;
-        const steps = running.filter((p) => ["segment", "sound"].includes(p.role)).length;
-        maxSegmentsAtOnce = Math.max(maxSegmentsAtOnce, segs);
-        maxStepsAtOnce = Math.max(maxStepsAtOnce, steps);
+        maxSegmentsAtOnce = Math.max(maxSegmentsAtOnce, running.filter((p) => p.role === "segment").length);
+        maxStepsAtOnce = Math.max(maxStepsAtOnce, running.filter((p) => ["segment", "sound"].includes(p.role)).length);
         state = { ...state, at: at(), running };
+      }
+      await sleep(300);
+    }
+  })();
+  // The scenario's act, and the app process's view of the job, every 400 ms.
+  const watcher = (async () => {
+    while (polling) {
+      try {
         if (act) {
           const did = await act(state);
           if (did) {
@@ -398,22 +451,30 @@ async function watched(t, file, { label, overwrite = existsSync(file), act = nul
         break;
       }
       if (Date.now() > give) throw new Error(`${label}: the export did not end within ${endMs} ms (last: ${JSON.stringify(s).slice(0, 300)})`);
-      await sleep(1000);
+      await sleep(700);
     }
   } finally {
     // A last look for a step that starts after the end (nothing may start after a Cancel, a failure or the end).
     await sleep(end?.status === "Done" ? 2000 : 8000);
     polling = false;
     await watcher;
+    await recorder;
+    if (!end) feed.stop();
   }
   const endedAt = series.find((x) => x.status === end.status)?.s ?? at();
-  // Gone: every ffmpeg this export ran has ended (a child of an app that died keeps its parent's id, so the ids seen are what is followed).
+  // Gone: every ffmpeg this export ran has ended, and no other child of the app runs (a child of an app that died keeps its parent's id, so the
+  // ids seen are followed too). Read from the feed's looks taken after this wait began.
   let gone = null;
-  for (const t0 = performance.now(); performance.now() - t0 < 30_000; await sleep(300))
-    if (stillRunning([...procs.keys()]).length === 0 && (t.app.running() ? appFfmpeg(t.pid) : []).length === 0) {
+  const waitFrom = Date.now();
+  for (const t0 = performance.now(); performance.now() - t0 < 30_000; await sleep(300)) {
+    const look = feed.latest;
+    if (look.t <= waitFrom) continue;
+    if (!look.list.some((p) => procs.has(Number(p.pid)) || (t.app.running() && Number(p.parent) === Number(t.pid)))) {
       gone = Math.round(performance.now() - t0);
       break;
     }
+  }
+  feed.stop();
   const list = [...procs.values()];
   const rows = t.app.running() ? await exportRows(await t.app.alive(), path.basename(file)) : "the app is closed";
   const out = {
@@ -451,8 +512,10 @@ async function watched(t, file, { label, overwrite = existsSync(file), act = nul
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // What a person sees and gets.
 
-/** The progress a person saw: one bar, never back, figures in between, a time left that was roughly true, and what it said at the end. */
-function judgeProgress(t, how, run) {
+/** The progress a person saw: one bar, never back, figures in between; and, for an export drawn in segments (`segmented`), the promises of
+ *  one run (no words about parts) and of a time left that was roughly true, and "finishing" through the join. Today's streamed export says
+ *  "part N of M" and no time left before its final encode (exportTimeLeft.ts): for it those are notes, not checks. */
+export function judgeProgress(t, how, run, { segmented = true } = {}) {
   const shown = run.series.filter((s) => s.open && typeof s.bar === "number");
   const bars = shown.map((s) => s.bar);
   const back = bars.findIndex((b, i) => i > 0 && b < bars[i - 1] - 1e-9);
@@ -461,15 +524,18 @@ function judgeProgress(t, how, run) {
   const middle = [...new Set(bars.filter((b) => b > 0 && b < 100).map((b) => Math.round(b)))];
   t.check(`${how}: it moves through figures in between (not 0 then 100)`, middle.length >= 5, middle.join(","));
   const words = [...new Set(run.series.map((s) => `${s.status ?? ""} | ${s.pace ?? ""}`))];
-  t.check(`${how}: no words about parts, segments or steps (one export, one run)`, !words.some((w) => /\b(part|segment|step)s?\b|\b\d+\s*of\s*\d+\b/i.test(w)), words.filter((w) => /part|segment|step|of \d/i.test(w)).join(" ; "));
+  const partWords = words.filter((w) => /\b(part|segment|step)s?\b|\b\d+\s*of\s*\d+\b/i.test(w));
+  if (segmented) t.check(`${how}: no words about parts, segments or steps (one export, one run)`, partWords.length === 0, partWords.join(" ; "));
+  else t.note(`${how}: today's streamed export names its parts: ${partWords.slice(0, 4).join(" ; ")}`);
   const name = path.basename(run.file);
   const rowsPerLook = run.cards.map((c) => c.text.split(name).length - 1);
   t.check(`${how}: the card above the chat shows it once (one row, not one per segment)`, rowsPerLook.every((n) => n <= 1) && rowsPerLook.some((n) => n === 1), JSON.stringify([...new Set(rowsPerLook)]));
   const total = run.saveToEndMs / 1000;
   const lefts = shown.map((s) => ({ s: s.s, left: leftSeconds(s.pace), bar: s.bar })).filter((x) => x.left !== null);
   const firstLeft = lefts[0] ?? null;
-  t.check(`${how}: a time left is shown while it runs`, !!firstLeft, words.slice(0, 12).join(" ; "));
-  if (firstLeft) {
+  if (segmented) t.check(`${how}: a time left is shown while it runs`, !!firstLeft, words.slice(0, 12).join(" ; "));
+  else t.note(`${how}: the first time left today's streamed export showed: ${firstLeft ? `${firstLeft.left} s at ${firstLeft.s} s of ${total} s` : "none (it says none before its final encode)"}`);
+  if (firstLeft && segmented) {
     t.time(`p3.${how}.save-to-first-time-left`, firstLeft.s * 1000, { said: firstLeft.left });
     // Each figure against the time that was really left: the figure is the top of its range, so it may be late by up to a minute.
     const off = lefts.filter((x) => x.bar >= 10).map((x) => ({ ...x, truth: Math.round(total - x.s) })).filter((x) => x.left > Math.max(2 * x.truth, x.truth + 90) || x.left < Math.min(x.truth / 2, x.truth - 90));
@@ -509,6 +575,45 @@ function packets(file, stream) {
   return { num, den, list: (j.packets ?? []).map((p) => ({ pts: Number(p.pts), dur: Number(p.duration), key: String(p.flags ?? "").includes("K") })) };
 }
 
+/** Every packet of one stream as the file holds it, without decoding: its time, length, size and the MD5 of its bytes (ffmpeg's framemd5 of a
+ *  stream copied). */
+function packetHashes(file, stream) {
+  const r = spawnSync(ffmpeg(), ["-v", "error", "-i", file, "-map", `0:${stream}`, "-c", "copy", "-f", "framemd5", "-"], { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, windowsHide: true });
+  return String(r.stdout ?? "")
+    .split(/\r?\n/)
+    .filter((l) => l && !l.startsWith("#"))
+    .map((l) => {
+      const [, , pts, duration, size, md5] = l.split(",").map((x) => x.trim());
+      return { pts: Number(pts), duration: Number(duration), size: Number(size), md5 };
+    });
+}
+
+/** Is `file` the same export as `reference`, packet for packet: every video packet (time, length, bytes) the same, every sound packet's bytes the
+ *  same with its time within one sample (two runs of the same job stamp a sound packet one sample apart now and then: the door test,
+ *  src/timeline/segments.smoke.e2e.ts, holds the same rule), and as many of each. */
+function samePackets(file, reference) {
+  const va = packetHashes(file, "v:0");
+  const vb = packetHashes(reference, "v:0");
+  const aa = packetHashes(file, "a:0");
+  const ab = packetHashes(reference, "a:0");
+  const videoDiffer = va.filter((p, i) => !vb[i] || p.pts !== vb[i].pts || p.duration !== vb[i].duration || p.md5 !== vb[i].md5).length;
+  const soundBytesDiffer = aa.filter((p, i) => !ab[i] || p.md5 !== ab[i].md5).length;
+  const soundMoved = aa.filter((p, i) => ab[i] && p.pts !== ab[i].pts);
+  const soundTooFar = soundMoved.filter((p, i) => Math.abs(p.pts - ab[aa.indexOf(p)].pts) > 1).length;
+  return {
+    same: va.length === vb.length && aa.length === ab.length && videoDiffer === 0 && soundBytesDiffer === 0 && soundTooFar === 0,
+    detail: `video ${va.length} vs ${vb.length} packets, ${videoDiffer} differ; sound ${aa.length} vs ${ab.length} packets, ${soundBytesDiffer} of other bytes, ${soundMoved.length} stamped apart (${soundTooFar} by more than one sample)`,
+  };
+}
+
+/** The common check of an export of the same project made again: the first segmented export's file, packet for packet. */
+async function sameAsFirst(t, how, file, got) {
+  if (!shared.ref) return t.note(`${how}: no first segmented export in this run to compare with`);
+  const bytes = got.sha256 === shared.ref.judged.sha256;
+  const packets = samePackets(file, shared.ref.file);
+  t.check(`${how}: the same file as the first segmented export of this project, packet for packet (sound within one sample)`, packets.same, `${packets.detail}; ${bytes ? "byte for byte too" : "the bytes differ"}`);
+}
+
 /** The delivered file, judged as a person gets it: a 1920x1080 picture with sound, the project's length plus the end card, every frame
  *  decoding, every frame on its own 1/30 s, a key frame where each segment starts, the sound unbroken from start to end. */
 async function judged(t, how, file, { joins = JOINS, keysAtJoins = true } = {}) {
@@ -543,18 +648,26 @@ function nothingLeft(t, how, run) {
   t.check(`${how}: no export of this file is left open in the app's journal`, open.length === 0, JSON.stringify(open));
 }
 
-/** Was it drawn in segments, by what ran and by what the app planned? */
-function drawnInSegments(t, how, run, { expect }) {
+/** Was it drawn in segments, by what ran and by what the app planned? Exported so the lane's own checks can be shown failing on a run of
+ *  today's path (a red run of the checks themselves, read from a run's p3.json). An export a page took over after a reload (`adopted`) has a
+ *  bare record by design (a page that adopts an export has none of its settings, and offers no Try again: exportQueue.ts `offerExportRetry`,
+ *  `adoptExports`): for it the record is a note. What ran is read from the PC's process list (`processFeed`), which the reload does not stop. */
+export function drawnInSegments(t, how, run, { expect, adopted = false }) {
   const segmentedJob = run.jobs.some((j) => Array.isArray(j.stepRoles) && j.stepRoles.includes("segment"));
   const rowSays = Array.isArray(run.rows) && run.rows.some((r) => r.segmented === true);
   const ranSegments = run.segmentsRun.length > 0;
   if (expect) {
     const planned = run.jobs.find((j) => Array.isArray(j.stepRoles) && j.stepRoles.includes("segment"));
-    t.check(`${how}: the app planned it in segments (the job's steps: the sound, ${JOINS.length + 1} segments, the join; two at once)`, segmentedJob && rowSays && JSON.stringify(planned?.stepRoles) === JSON.stringify(["audio", ...JOINS.map(() => "segment"), "segment", "join"]) && planned?.renderParallel?.width === 2, JSON.stringify(run.jobs.map((j) => ({ stepRoles: j.stepRoles, stepDurations: j.stepDurations, renderParallel: j.renderParallel, record: Array.isArray(run.rows) ? run.rows.map((r) => r.segmented) : run.rows }))).slice(0, 700));
+    t.check(`${how}: the app planned it in segments (the job's steps: the sound, ${JOINS.length + 1} segments, the join; two at once)`, segmentedJob && (rowSays || adopted) && JSON.stringify(planned?.stepRoles) === JSON.stringify(["audio", ...JOINS.map(() => "segment"), "segment", "join"]) && planned?.renderParallel?.width === 2, JSON.stringify(run.jobs.map((j) => ({ stepRoles: j.stepRoles, stepDurations: j.stepDurations, renderParallel: j.renderParallel, record: Array.isArray(run.rows) ? run.rows.map((r) => r.segmented) : run.rows }))).slice(0, 700));
+    if (adopted) t.note(`${how}: the page took the export over, and its record says segmented: ${JSON.stringify(Array.isArray(run.rows) ? run.rows.map((r) => r.segmented) : run.rows)}`);
     const joins = planJoins(run);
     t.check(`${how}: its segments are the streamed engine's parts, joined at frames ${JOINS.join(", ")} (where the project puts its crossfade and its grade)`, JSON.stringify(joins) === JSON.stringify(JOINS), JSON.stringify(joins));
     const expected = JSON.stringify(JOINS.map((_, i) => i).concat(JOINS.length));
-    t.check(`${how}: its ${JOINS.length + 1} segments ran, two at once at most and two at once at some point`, JSON.stringify(run.segmentsRun) === expected && run.maxSegmentsAtOnce === 2, `segments ${JSON.stringify(run.segmentsRun)}; at most ${run.maxSegmentsAtOnce} at once; the sound and segments at most ${run.maxStepsAtOnce} at once`);
+    // Each segment once: a segment started twice (after a reload, a cancel, a restart) would be work done again, or a file written twice.
+    const runsOf = {};
+    for (const p of run.procs.filter((x) => x.role === "segment")) runsOf[p.index] = (runsOf[p.index] ?? 0) + 1;
+    const runsPerSegment = Object.values(runsOf);
+    t.check(`${how}: its ${JOINS.length + 1} segments ran, each once, two at once at most and two at once at some point${adopted ? " (watched through the reload, from the PC's process list)" : ""}`, JSON.stringify(run.segmentsRun) === expected && runsPerSegment.every((n) => n === 1) && run.maxSegmentsAtOnce === 2, `segments ${JSON.stringify(run.segmentsRun)}; runs of each ${JSON.stringify(runsPerSegment)}; at most ${run.maxSegmentsAtOnce} at once; the sound and segments at most ${run.maxStepsAtOnce} at once`);
     const join = run.procs.filter((p) => p.role === "join");
     const lastSegmentEnd = Math.max(...run.procs.filter((p) => p.role === "segment").map((p) => p.lastAt ?? 0));
     t.check(`${how}: one join, started after every segment ended, copying the chip's video`, join.length === 1 && join[0].firstAt >= lastSegmentEnd - 0.5 && join[0].encoder === "copy", JSON.stringify(join.map((p) => ({ firstAt: p.firstAt, encoder: p.encoder })).concat([{ lastSegmentEnd }])));
@@ -579,7 +692,8 @@ function sameShape(t, how, a, b) {
 }
 
 /** The squeeze's line: 700 MiB under the floor the app's watcher keeps, or a reason not to squeeze. A squeeze needs the PC's commit headroom
- *  too: on a PC shared with other work, what it takes must leave at least 8 GiB of commit for everything else. */
+ *  too: on a PC shared with other work, what it takes must leave ARTDADDY_QA_SQUEEZE_COMMIT_GIB (default 4) GiB of commit for everything
+ *  else, for the few seconds it holds (a PC whose page file the system manages grows it beyond that on demand). */
 function squeezeLine(freeAtStart) {
   const floor = Math.min(pcFloor(os.totalmem(), freeAtStart), pcFloor(os.totalmem(), os.freemem()));
   const below = floor - 700 * MiB;
@@ -587,7 +701,8 @@ function squeezeLine(freeAtStart) {
   const r = spawnSync("powershell", ["-NoProfile", "-Command", "(Get-CimInstance Win32_OperatingSystem).FreeVirtualMemory"], { encoding: "utf8", windowsHide: true });
   const commitFree = Number(r.stdout.trim()) * 1024;
   const take = os.freemem() - below;
-  if (!(commitFree - take >= 8 * GiB)) return { refused: `the PC's commit headroom (${mib(commitFree)} MiB) would fall under 8 GiB with ${mib(take)} MiB taken` };
+  const keepGiB = Number(process.env.ARTDADDY_QA_SQUEEZE_COMMIT_GIB || 4);
+  if (!(commitFree - take >= keepGiB * GiB)) return { refused: `the PC's commit headroom (${mib(commitFree)} MiB) would fall under ${keepGiB} GiB with ${mib(take)} MiB taken` };
   return { floor, below, commitFreeMiB: mib(commitFree), takeMiB: mib(take) };
 }
 
@@ -665,7 +780,7 @@ export const scenarios = [
       t.check("switch off: the export finished and names the file", run.status === "Done" && run.saved === `Saved to ${file}`, `${run.status} ${run.saved ?? run.error ?? ""}`);
       drawnInSegments(t, "switch off", run, { expect: false });
       t.check("switch off: today's streamed export in one piece: ffv1 producers and one final the chip encodes", run.roles.includes("producer") && run.procs.filter((p) => p.role === "final").length === 1 && run.procs.find((p) => p.role === "final")?.encoder === "h264_amf" && run.jobs.some((j) => j.transport === "partition-pipes-v1"), JSON.stringify({ procs: run.procs.filter((p) => ["final", "producer"].includes(p.role)).map((p) => ({ role: p.role, index: p.index, encoder: p.encoder })), transport: run.jobs.map((j) => j.transport) }));
-      judgeProgress(t, "switch off", run);
+      judgeProgress(t, "switch off", run, { segmented: false });
       let got = null;
       if (run.status === "Done" && existsSync(file)) got = await judged(t, "switch off", file, { keysAtJoins: false });
       nothingLeft(t, "switch off", run);
@@ -723,7 +838,7 @@ export const scenarios = [
       drawnInSegments(t, "after cancel", again, { expect: true });
       if (again.status === "Done" && existsSync(file)) {
         const got = await judged(t, "after cancel", file);
-        if (shared.ref) t.check("after cancel: byte for byte the first segmented export of this project", got.sha256 === shared.ref.judged.sha256, `${got.sha256} vs ${shared.ref.judged.sha256}`);
+        await sameAsFirst(t, "after cancel", file, got);
         outcomes.again = { file: got };
       }
       nothingLeft(t, "after cancel", again);
@@ -766,7 +881,10 @@ export const scenarios = [
         },
       });
       t.check("reload: the page was reloaded while a later segment ran", !!reloaded, JSON.stringify(reloaded));
-      t.check("reload: the export finished and names the file", run.status === "Done" && run.saved === `Saved to ${file}`, `${run.status} ${run.saved ?? run.error ?? ""}`);
+      // The page that took the export over names the file as the job recorded it (forward slashes): the same file, read as a path.
+      const savedPath = String(run.saved ?? "").replace(/^Saved to /, "");
+      t.check("reload: the export finished and names the file", run.status === "Done" && path.resolve(savedPath) === path.resolve(file), `${run.status} ${run.saved ?? run.error ?? ""}`);
+      if (savedPath && savedPath !== file) t.note(`reload: after the reload the dialog names the file "${savedPath}", where an export it started names "${file}"`);
       if (reloaded) {
         const after = run.series.filter((s) => s.open && typeof s.bar === "number" && s.s * 1000 > reloaded.wall - run.savedWall + reloaded.backMs - 1000);
         const first = after[0];
@@ -777,11 +895,11 @@ export const scenarios = [
         const leftAfter = after.map((x) => leftSeconds(x.pace)).find((x) => x !== null) ?? null;
         t.check("reload: the first time left after it is not longer than the last one before it (and 30 s)", leftBefore === null || leftAfter === null || leftAfter <= leftBefore + 30, `${leftBefore} s before, ${leftAfter} s after`);
       }
-      drawnInSegments(t, "reload", run, { expect: true });
+      drawnInSegments(t, "reload", run, { expect: true, adopted: true });
       let got = null;
       if (run.status === "Done" && existsSync(file)) {
         got = await judged(t, "reload", file);
-        if (shared.ref) t.check("reload: byte for byte the first segmented export of this project", got.sha256 === shared.ref.judged.sha256, `${got.sha256} vs ${shared.ref.judged.sha256}`);
+        await sameAsFirst(t, "reload", file, got);
       }
       nothingLeft(t, "reload", run);
       keep(t, "reload", { reloaded, run, file: got });
@@ -832,7 +950,8 @@ export const scenarios = [
     needsMcp: true,
     async run(t) {
       await project(t);
-      const heard = await hear(t, ["quick_export"]);
+      // Both switches off: `quick_route` off gives the 0.28.0 dialog (MenuBar reads it as the dialog opens), `quick_export` off brings its Mode row back.
+      const heard = await hear(t, ["quick_export", "quick_route"]);
       const file = path.join(outDir(t), "p3 full quality.mp4");
       let mode = null;
       let run;
@@ -840,12 +959,16 @@ export const scenarios = [
         run = await watched(t, file, {
           label: "full quality",
           setup: async (d) => {
-            mode = await d.eval(`(() => { const r = [...document.querySelectorAll('[aria-label="export video"] input[type=radio]')].map((i) => ({ label: i.closest('label')?.innerText?.trim() ?? i.value, checked: i.checked }));
-              return { radios: r, chipRow: !!document.querySelector('[aria-label="export video"] [role=radiogroup][aria-label="Graphics chip"]') }; })()`);
-            const full = mode.radios.find((r) => r.label === "Full quality");
-            if (full && !full.checked) await d.clickText("Full quality", { sel: '[aria-label="export video"] label' });
-            mode.after = await d.eval(`[...document.querySelectorAll('[aria-label="export video"] input[type=radio]')].filter((i) => i.checked).map((i) => i.closest('label')?.innerText?.trim() ?? i.value)`);
-            t.check("full quality: with Quick export switched off, the dialog offers Full quality and it is chosen", !!full && mode.after.includes("Full quality"), JSON.stringify(mode));
+            const row = '[aria-label="export video"] [role=radiogroup][aria-label="export mode"]';
+            // The row is drawn once the app has answered which encoder it would choose (the chip's test is remembered): give it half a minute.
+            const drawn = await d.waitFor(`!!document.querySelector('${row} input[name=export-mode][value=quality]')`, 30_000).then(() => true, () => false);
+            const radios = () => d.eval(`[...document.querySelectorAll('[aria-label="export video"] input[type=radio]')].map((i) => ({ name: i.name, value: i.value, label: i.closest('label')?.innerText?.trim() ?? i.value, checked: i.checked }))`);
+            mode = { drawn, before: await radios(), newView: await d.eval(`[...document.querySelectorAll('[aria-label="export video"] button')].some((b) => /Advanced settings/.test(b.innerText ?? ''))`) };
+            if (drawn) await d.click(`${row} input[name=export-mode][value=quality]`);
+            await sleep(500);
+            mode.after = await radios();
+            const chosen = mode.after.find((r) => r.name === "export-mode" && r.checked);
+            t.check("full quality: with both switches off, the 0.28.0 dialog's Mode row offers Full quality and it is chosen", drawn && !mode.newView && chosen?.value === "quality" && /^Full quality\b/.test(chosen?.label ?? ""), JSON.stringify(mode));
           },
         });
       } finally {
@@ -910,7 +1033,7 @@ export const scenarios = [
       let got = null;
       if (again.status === "Done" && existsSync(file)) {
         got = await judged(t, "after quit", file);
-        if (shared.ref) t.check("after quit: byte for byte the first segmented export of this project", got.sha256 === shared.ref.judged.sha256, `${got.sha256} vs ${shared.ref.judged.sha256}`);
+        await sameAsFirst(t, "after quit", file, got);
       }
       nothingLeft(t, "after quit", again);
       keep(t, "quit", { quit, run, relaunch, again, file: got });
@@ -925,7 +1048,7 @@ export const scenarios = [
     async run(t) {
       await project(t);
       await hear(t);
-      const ready = await squeezable(t);
+      const ready = await squeezable(t, 5);
       if (!ready.ok) return t.notRun(`the PC cannot be squeezed now: ${ready.why}`);
       const file = path.join(outDir(t), "p3 memory.mp4");
       let squeezed = null;

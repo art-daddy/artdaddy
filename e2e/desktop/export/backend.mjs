@@ -9,7 +9,7 @@
 // It records the method and path of every request (no bodies), so the run's report shows what the app
 // asked for.
 //
-// The export switches can be served too, for a scenario about one of them (17-segments.mjs: the server's `segments` switch):
+// The export switches can be served too, for a scenario about one of them (18-segments.mjs: the server's `segments` switch):
 // `standIn.exportFlags` is the answer to GET /client/export-flags while it is set, and ARTDADDY_QA_EXPORT_FLAGS names a JSON
 // file to start from (the server's own answer, written by the server's code). Unset, that route is refused like the rest.
 import http from "node:http";
