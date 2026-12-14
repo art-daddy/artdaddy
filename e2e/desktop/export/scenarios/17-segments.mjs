@@ -32,7 +32,7 @@ import { copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } fr
 import os from "node:os";
 import path from "node:path";
 
-import { journalDir } from "../app.mjs";
+import { IDENTIFIER, journalDir } from "../app.mjs";
 import { standIn } from "../backend.mjs";
 import { cardState, dialogState, nativeDialog, openExportDialog, openMenu, pressInDialog, startExport } from "../journey.mjs";
 import { busyClip, decodesCleanly, endCardSeconds, ffprobe, partialsIn, probe, sha256 } from "../media.mjs";
@@ -159,15 +159,18 @@ async function project(t) {
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // What runs: the app's ffmpeg processes, each with its part in the export.
 
-/** A command line's part in an export: a segment (it writes segK.nut), the sound (audio.nut), the join (it copies the segments' video), today's
- *  final (it reads the parts' list and encodes), today's producer (ffv1), or other (the chip test, a probe). */
+/** A command line's part in an export, as the app process runs it (each step writes its file through the app's own capture, `pipe:1`, and
+ *  names its graph after its file): a segment (its graph is `segK_graph`), the sound (`audio_graph`), the join (it copies the segments'
+ *  video from the list), today's final (it reads the parts' list and encodes), today's producer (`partK_graph`, ffv1), or other (the chip
+ *  test, a poster, a loudness read). */
 export function partOf(cmd) {
   const c = String(cmd ?? "").trim();
   if (/segments\.ffconcat/.test(c)) return /-c:v\s+"?copy\b/.test(c) ? { role: "join" } : { role: "final" };
-  const seg = /[\\/ "']seg(\d+)\.nut"?$/.exec(c);
+  const seg = /\bseg(\d+)_graph\.ffgraph/.exec(c);
   if (seg) return { role: "segment", index: Number(seg[1]) };
-  if (/-c:v\s+"?ffv1/.test(c)) return { role: "producer" };
-  if (/audio\.nut"?$/.test(c)) return { role: "sound" };
+  const part = /\bpart(\d+)_graph\.ffgraph/.exec(c);
+  if (part || /-c:v\s+"?ffv1/.test(c)) return { role: "producer", index: part ? Number(part[1]) : null };
+  if (/\baudio_graph\.ffgraph/.test(c)) return { role: "sound" };
   return { role: "other" };
 }
 
@@ -177,11 +180,13 @@ function encoderIn(cmd) {
   return all.at(-1) ?? null;
 }
 
-/** The scratch folder a step writes into or reads from, from its command line (the app names its files there by full path). */
-function scratchOf(cmd) {
-  const c = String(cmd ?? "");
-  const m = /"?([A-Za-z]:\\[^"\s]*?)\\(?:seg\d+\.nut|audio\.nut|segments\.ffconcat)"?/.exec(c);
-  return m ? m[1] : null;
+/** The export scratch folders of this identity now (the app process's arena: one `render-<export>-<request>` folder per render). */
+function scratchFolders() {
+  const arena = path.join(process.env.LOCALAPPDATA ?? "", IDENTIFIER, "work", "exports");
+  if (!process.env.LOCALAPPDATA || !existsSync(arena)) return [];
+  return readdirSync(arena)
+    .filter((n) => /^render-/.test(n))
+    .map((n) => path.join(arena, n));
 }
 
 /** The app's ffmpeg processes now (children of the app's process), each with its part. */
@@ -213,13 +218,15 @@ function stillRunning(pids) {
   return pids.filter((pid) => now.has(pid));
 }
 
-/** The joins of a segmented export as the app planned it: where each of its job's segments ends, but the last. */
+/** The joins of a segmented export as the app planned it: where each of its job's segments ends, but the last (the job's step durations,
+ *  read by the steps' roles; the last segment's duration includes the end card). */
 function planJoins(run) {
-  const frames = run.jobs.map((j) => j.segments?.frames).find((f) => Array.isArray(f) && f.length > 1);
-  if (!frames) return null;
+  const job = run.jobs.find((j) => Array.isArray(j.stepRoles) && j.stepRoles.includes("segment") && Array.isArray(j.stepDurations));
+  if (!job) return null;
+  const segments = job.stepRoles.map((role, i) => (role === "segment" ? Number(job.stepDurations[i]) : null)).filter((d) => d !== null);
   const joins = [];
   let at = 0;
-  for (const f of frames.slice(0, -1)) joins.push((at += Number(f)));
+  for (const d of segments.slice(0, -1)) joins.push(Math.round((at += d) * FPS));
   return joins;
 }
 
@@ -229,9 +236,9 @@ function exportJobs(d) {
     .eval(
       `window.__TAURI_INTERNALS__.invoke('jobs_list').then((v) => v.filter((j) => j.lane === 'export').map((j) => ({ id: j.id, state: j.state, code: j.code ?? null,
         killed: j.killed ?? null, step: j.step ?? null, stepsDone: j.meta?._native_steps_done ?? null, renderParallel: j.meta?.renderParallel ?? null,
-        stepRoles: j.meta?.plan?.stepRoles ?? null, segmented: j.meta?.plan?.lean?.segmented ?? null, segments: j.meta?.plan?.segments ?? null,
-        engine: j.meta?.telemetry?.calibration?.engine ?? null, encoder: j.meta?.telemetry?.calibration?.encoder ?? null,
-        tail: String(j.stderr_tail ?? '').slice(-1500) })), (e) => 'threw: ' + String(e))`,
+        stepRoles: j.meta?.plan?.stepRoles ?? null, stepDurations: j.meta?.plan?.stepDurations ?? null, backend: j.meta?.plan?.selection?.backend ?? null,
+        transport: j.meta?.plan?.transport ?? j.meta?.renderTransport ?? null, engine: j.meta?.telemetry?.calibration?.engine ?? null,
+        encoder: j.meta?.telemetry?.calibration?.encoder ?? null, tail: String(j.stderr_tail ?? '').slice(-1500) })), (e) => 'threw: ' + String(e))`,
     )
     .catch((e) => `threw: ${e.message}`);
 }
@@ -306,6 +313,7 @@ async function watched(t, file, { label, overwrite = existsSync(file), act = nul
   const savedWall = Date.now();
   const at = () => Math.round((performance.now() - savedAt) / 100) / 10;
   const procs = new Map();
+  const scratches = new Set();
   const series = [];
   const cards = [];
   const questions = [];
@@ -319,10 +327,11 @@ async function watched(t, file, { label, overwrite = existsSync(file), act = nul
     while (polling) {
       try {
         const running = t.app.running() ? appFfmpeg(t.pid) : [];
+        for (const dir of scratchFolders()) scratches.add(dir);
         for (const p of running) {
           let seen = procs.get(p.pid);
           if (!seen) {
-            seen = { pid: p.pid, role: p.role, index: p.index ?? null, encoder: encoderIn(p.cmd), scratch: scratchOf(p.cmd), firstAt: at(), cmd: String(p.cmd) };
+            seen = { pid: p.pid, role: p.role, index: p.index ?? null, encoder: encoderIn(p.cmd), firstAt: at(), cmd: String(p.cmd) };
             procs.set(p.pid, seen);
           }
           seen.lastAt = at();
@@ -419,7 +428,8 @@ async function watched(t, file, { label, overwrite = existsSync(file), act = nul
     savedWall,
     estimateBefore: estimate,
     dialogBefore: String(dialogBefore.all ?? "").slice(0, 900),
-    procs: list.map((p) => ({ ...p, cmd: p.cmd.length > 1400 ? `${p.cmd.slice(0, 900)} … ${p.cmd.slice(-400)}` : p.cmd, scratchGone: p.scratch ? !existsSync(p.scratch) : null })),
+    procs: list.map((p) => ({ ...p, cmd: p.cmd.length > 1400 ? `${p.cmd.slice(0, 900)} … ${p.cmd.slice(-400)}` : p.cmd })),
+    scratches: [...scratches].map((dir) => ({ dir, gone: !existsSync(dir) })),
     roles: [...new Set(list.map((p) => p.role))],
     segmentsRun: [...new Set(list.filter((p) => p.role === "segment").map((p) => p.index))].sort((a, b) => a - b),
     maxSegmentsAtOnce,
@@ -526,9 +536,8 @@ async function judged(t, how, file, { joins = JOINS, keysAtJoins = true } = {}) 
 /** Nothing left behind once an export has ended: no ffmpeg of the app, no partial, no scratch, nothing open in the journal. */
 function nothingLeft(t, how, run) {
   t.check(`${how}: no ffmpeg of the app is left within 30 s of the end`, run.encodersGoneMs !== null, `${run.encodersGoneMs} ms`);
-  const scratches = [...new Set(run.procs.filter((p) => p.scratch).map((p) => p.scratch))];
-  const left = scratches.filter((s) => existsSync(s));
-  t.check(`${how}: its scratch folder is gone`, left.length === 0, left.join(", ") || `${scratches.length} folder(s) seen, none left`);
+  const left = run.scratches.filter((s) => existsSync(s.dir)).map((s) => s.dir);
+  t.check(`${how}: its scratch folder is gone`, run.scratches.length > 0 && left.length === 0, left.join(", ") || `${run.scratches.length} folder(s) seen while it ran, none left`);
   t.check(`${how}: no partial is left beside the destination`, run.partials.length === 0, run.partials.join(", "));
   const open = run.journal.filter((j) => j.dest === path.basename(run.file) && !["published", "failed", "cancelled"].includes(j.state));
   t.check(`${how}: no export of this file is left open in the app's journal`, open.length === 0, JSON.stringify(open));
@@ -536,12 +545,12 @@ function nothingLeft(t, how, run) {
 
 /** Was it drawn in segments, by what ran and by what the app planned? */
 function drawnInSegments(t, how, run, { expect }) {
-  const segmentedJob = run.jobs.some((j) => j.segmented === true || (Array.isArray(j.stepRoles) && j.stepRoles.includes("segment")));
+  const segmentedJob = run.jobs.some((j) => Array.isArray(j.stepRoles) && j.stepRoles.includes("segment"));
   const rowSays = Array.isArray(run.rows) && run.rows.some((r) => r.segmented === true);
   const ranSegments = run.segmentsRun.length > 0;
   if (expect) {
     const planned = run.jobs.find((j) => Array.isArray(j.stepRoles) && j.stepRoles.includes("segment"));
-    t.check(`${how}: the app planned it in segments (the job's steps: the sound, ${JOINS.length + 1} segments, the join; two at once)`, segmentedJob && rowSays && JSON.stringify(planned?.stepRoles) === JSON.stringify(["audio", ...JOINS.map(() => "segment"), "segment", "join"]) && planned?.renderParallel?.width === 2, JSON.stringify(run.jobs.map((j) => ({ stepRoles: j.stepRoles, segmented: j.segmented, renderParallel: j.renderParallel, segments: j.segments }))).slice(0, 700));
+    t.check(`${how}: the app planned it in segments (the job's steps: the sound, ${JOINS.length + 1} segments, the join; two at once)`, segmentedJob && rowSays && JSON.stringify(planned?.stepRoles) === JSON.stringify(["audio", ...JOINS.map(() => "segment"), "segment", "join"]) && planned?.renderParallel?.width === 2, JSON.stringify(run.jobs.map((j) => ({ stepRoles: j.stepRoles, stepDurations: j.stepDurations, renderParallel: j.renderParallel, record: Array.isArray(run.rows) ? run.rows.map((r) => r.segmented) : run.rows }))).slice(0, 700));
     const joins = planJoins(run);
     t.check(`${how}: its segments are the streamed engine's parts, joined at frames ${JOINS.join(", ")} (where the project puts its crossfade and its grade)`, JSON.stringify(joins) === JSON.stringify(JOINS), JSON.stringify(joins));
     const expected = JSON.stringify(JOINS.map((_, i) => i).concat(JOINS.length));
@@ -552,7 +561,7 @@ function drawnInSegments(t, how, run, { expect }) {
     t.check(`${how}: every segment encoded on the AMD chip`, run.procs.filter((p) => p.role === "segment").every((p) => p.encoder === "h264_amf"), JSON.stringify([...new Set(run.procs.filter((p) => p.role === "segment").map((p) => p.encoder))]));
     t.check(`${how}: none of today's one-piece steps ran (no ffv1 producer, no final that encodes)`, !run.roles.includes("producer") && !run.roles.includes("final"), JSON.stringify(run.roles));
   } else {
-    t.check(`${how}: not planned in segments`, !segmentedJob && !rowSays, JSON.stringify(run.jobs.map((j) => ({ stepRoles: j.stepRoles, segmented: j.segmented, engine: j.engine }))).slice(0, 600));
+    t.check(`${how}: not planned in segments`, !segmentedJob && !rowSays, JSON.stringify(run.jobs.map((j) => ({ stepRoles: j.stepRoles, backend: j.backend, transport: j.transport, engine: j.engine }))).slice(0, 600));
     t.check(`${how}: no segment and no join ran`, !ranSegments && !run.roles.includes("join"), JSON.stringify(run.roles));
   }
 }
@@ -655,7 +664,7 @@ export const scenarios = [
       t.time("p3.switch-off.save-to-done", run.saveToEndMs, { busyPc: "a correctness run on a shared PC, not a timing" });
       t.check("switch off: the export finished and names the file", run.status === "Done" && run.saved === `Saved to ${file}`, `${run.status} ${run.saved ?? run.error ?? ""}`);
       drawnInSegments(t, "switch off", run, { expect: false });
-      t.check("switch off: today's streamed export in one piece: ffv1 producers and one final the chip encodes", run.roles.includes("producer") && run.procs.filter((p) => p.role === "final").length === 1 && run.procs.find((p) => p.role === "final")?.encoder === "h264_amf", JSON.stringify(run.procs.filter((p) => ["final", "producer"].includes(p.role)).map((p) => ({ role: p.role, encoder: p.encoder }))));
+      t.check("switch off: today's streamed export in one piece: ffv1 producers and one final the chip encodes", run.roles.includes("producer") && run.procs.filter((p) => p.role === "final").length === 1 && run.procs.find((p) => p.role === "final")?.encoder === "h264_amf" && run.jobs.some((j) => j.transport === "partition-pipes-v1"), JSON.stringify({ procs: run.procs.filter((p) => ["final", "producer"].includes(p.role)).map((p) => ({ role: p.role, index: p.index, encoder: p.encoder })), transport: run.jobs.map((j) => j.transport) }));
       judgeProgress(t, "switch off", run);
       let got = null;
       if (run.status === "Done" && existsSync(file)) got = await judged(t, "switch off", file, { keysAtJoins: false });
@@ -881,7 +890,7 @@ export const scenarios = [
       t.check("quit: the app closed within 30 s of OK", exited && !!quit, quit ? `${Date.now() - quit.at} ms after File > Exit` : "no quit");
       t.check("quit: no ffmpeg of the app is left within 30 s", run.encodersGoneMs !== null, `${run.encodersGoneMs} ms`);
       t.check("quit: no file was delivered", !existsSync(file));
-      const scratches = [...new Set(run.procs.filter((p) => p.scratch).map((p) => p.scratch))];
+      const scratches = run.scratches.map((s) => s.dir);
       const relaunch = await t.app.launch("after quit");
       t.time("p3.quit.relaunch-to-menu", relaunch.ms);
       await sleep(5000);
