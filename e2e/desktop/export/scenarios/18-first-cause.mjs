@@ -18,9 +18,11 @@
 //   - fc-cancel:         Cancel part-way. The dialog says Cancelled and the report files a cancel, not a knock-on of it.
 //   - fc-quit:           File > Exit part-way, OK, then the app started again: nothing half-made is left, and the report says how it ended.
 //   - fc-memory-floor:   (group first-cause-small-pc, a PC of 16 GiB or less: the QA machine) other programs take the PC's memory
-//                        under the floor the app keeps for it while the export runs. The app names the floor, says the PC ran short of
-//                        memory, and files memory_limit at the pc_floor limit. On a bigger PC the floor (6% of its memory) is reached
-//                        only by taking tens of GiB from everything else running, so the scenario is not run there.
+//                        under the floor the app keeps for it, after the first quarter of the export (as the field's floor stops
+//                        came; an earlier stop makes the app start the export again by itself on a gentler setting). The app names
+//                        the floor, says the PC ran short of memory, and files memory_limit at the pc_floor limit. On a bigger PC
+//                        the floor (6% of its memory) is reached only by taking tens of GiB from everything else running, so the
+//                        scenario is not run there.
 //
 // The project: a 4K canvas of 80 s in four cuts from two linked files (one per part: the streamed engine draws at most 60 s a part, so
 // this export is streamed on the processor and on the graphics chip alike, in two parts of 40 s) and 80 s of music on its own track.
@@ -310,6 +312,8 @@ async function watchedExport(
   const sinceS = Math.floor(Date.now() / 1000) - 1;
   await openExportDialog(t.d);
   await t.sleep(1500);
+  // What the PC has free as the export starts: the app keeps its floor from it (budget.rs `pc_floor`).
+  const freeAtStart = os.freemem();
   const { savedAt } = await startExport(t.d, t.pid, file, { overwrite: existsSync(file) });
   const seen = { finals: new Map(), producers: new Set(), sound: null, final: null };
   let acted = null;
@@ -357,7 +361,7 @@ async function watchedExport(
         acted = {
           at: performance.now(),
           percent,
-          ...(await act({ percent, procs, status: s?.status ?? "" })),
+          ...(await act({ percent, procs, status: s?.status ?? "", freeAtStart })),
         };
         t.note(`at ${percent}%: ${JSON.stringify({ ...acted, at: undefined }).slice(0, 400)}`);
       }
@@ -922,19 +926,23 @@ export const scenarios = [
       const file = path.join(outDir(t), "memory floor.mp4");
       let squeezed = null;
       const run = await watchedExport(t, file, {
+        // After the first quarter, as the field's floor stops came (part 19 of 64 on the QA machine, 13 Dec): an earlier memory
+        // stop makes the app start the export again by itself on a gentler setting, and that restart is not what this looks at.
+        endMs: 2_400_000,
         when: ({ percent, procs }) =>
-          percent >= 1 &&
+          percent >= 27 &&
           ["final", "producer", "sound"].every((role) => procs.some((x) => x.role === role)),
-        act: async ({ procs }) => {
-          // The floor the app keeps for this PC (budget.rs `pc_floor`), from what is free now and from a little less (the app reads the
-          // free memory as the export starts, with its own processes already taking some): the squeeze goes under the lower of the two.
+        act: async ({ procs, freeAtStart }) => {
+          // The floor the app keeps for this PC (budget.rs `pc_floor`): from what was free as the export started, less a tenth
+          // (the app reads it as its final starts, with its own processes already taking some); the squeeze goes under it.
           const free = os.freemem();
-          const floor = Math.min(pcFloor(total, free), pcFloor(total, Math.floor(free * 0.8)));
-          const below = Math.max(floor - 160 * MiB, 256 * MiB);
+          const floor = pcFloor(total, Math.floor(freeAtStart * 0.9));
+          const below = Math.max(floor - 128 * MiB, 256 * MiB);
           const final = procs.find((x) => x.role === "final");
           squeezed = holdUnder({ targetPid: final.pid, below, maxMs: 90_000 });
           return {
             did: "took the PC's free memory under the floor while the final encoder ran",
+            freeAtStartMiB: Math.round(freeAtStart / MiB),
             freeMiB: Math.round(free / MiB),
             floorMiB: Math.round(floor / MiB),
             belowMiB: Math.round(below / MiB),
