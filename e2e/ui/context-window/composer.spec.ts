@@ -225,6 +225,7 @@ test("A11: @ opens the editor context from its new place, and so does typing @",
 
 test("A12: keys: Enter sends once, Shift+Enter breaks the line, Tab walks the controls in order", async ({
   qa,
+  browserName,
 }) => {
   await qa.openProject(PROJECT);
   await qa.composer.click();
@@ -237,10 +238,14 @@ test("A12: keys: Enter sends once, Shift+Enter breaks the line, Tab walks the co
   await expect(qa.reply("Got both lines.")).toBeVisible();
   expect(qa.server.modelRounds()).toHaveLength(1);
   // The order a keyboard user meets: the text, the model, the effort, Send, the mode, the chip, the ring.
+  // On macOS, WebKit's Tab moves only between text fields and lists unless the system's Keyboard navigation
+  // is on, which it is not by default; Option+Tab is the key a Mac user presses to reach every control
+  // (art-daddy/backlog#638). The order is the same.
+  const next = browserName === "webkit" && process.platform === "darwin" ? "Alt+Tab" : "Tab";
   await qa.composer.focus();
   const order: string[] = [];
   for (let i = 0; i < 6; i++) {
-    await qa.page.keyboard.press("Tab");
+    await qa.page.keyboard.press(next);
     order.push(
       await qa.page.evaluate(() =>
         (
