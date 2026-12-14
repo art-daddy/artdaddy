@@ -590,6 +590,11 @@ would cancel the newer one. A pull request's macOS jobs are never re-queued (the
 run): re-run them by hand. To see what it would do for a run: Actions, "CI macOS requeue", Run
 workflow with the run's number (a dry run unless you untick it).
 
+**The browser step's time.** The suite only grows: on 13 Dec 2026 the macOS 26 browser job was stopped at the
+step's limit of 120 minutes with no test failed. The limit is 180 minutes now, inside the job's 200, and the
+report after the step (`scripts/ci/browserFlakeReport.mjs`, told the limit by `ARTDADDY_BROWSER_STEP_MINUTES` in
+`ci.yml`) says how much of it each run used, in the log and the job summary, and warns past three quarters.
+
 ---
 
 ## 15. Build & run
