@@ -77,6 +77,25 @@ export const MEMORY_SHORT =
   resident(1.2 * GIB) +
   "native render failed: render memory floor crossed: the PC has 410 MiB left and keeps 768 MiB for itself\n";
 
+/** The app process's own word on how the worker that writes the file ended (src-tauri/src/jobs/stream.rs `encoder_diagnostics`),
+ *  printed after every worker of the run has gone: what the one rule for a chip's failure reads when the encoder said nothing. */
+export const encoderEnd = (ended: string, final = true, status = "signal 11"): string =>
+  `native render encoder: ${JSON.stringify({ ended, final, status })}\n`;
+
+/** A final encoder that dies printing nothing (a graphics chip's encoder can), as the app process reports the run on each engine:
+ *  the one worker's own exit, or on the streamed engine the part whose pipe found the encoder gone. Neither names the encoder; only
+ *  the app process's own word says that it faulted. */
+export const SILENT_CRASH: Readonly<Record<"file-sequence-v1" | "partition-pipes-v1", string>> = {
+  "file-sequence-v1":
+    resident(640 * 1024 * 1024) +
+    encoderEnd("faulted") +
+    "native render failed: worker exited with signal: 11 (SIGSEGV)\n",
+  "partition-pipes-v1":
+    resident(640 * 1024 * 1024) +
+    encoderEnd("faulted") +
+    "native streaming render failed: producer 1 failed: streaming pipe cancelled\n",
+};
+
 /** What ffmpeg prints as it goes: `frame` frames made, `ms` milliseconds of the project in. */
 export const progressBlock = (frame: number, ms: number): string =>
   `frame=${frame}\nfps=30\nout_time_us=${ms * 1000}\nspeed=1.0x\nprogress=continue\n`;

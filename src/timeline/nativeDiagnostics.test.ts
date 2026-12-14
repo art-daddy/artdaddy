@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { reasonOfError } from "../api/exportReason";
 import { limitThatFired, mibBand, parseNativeDiagnostics } from "./nativeDiagnostics";
 
 const GIB = 1024 ** 3;
@@ -55,10 +56,65 @@ describe("parseNativeDiagnostics", () => {
     for (const text of [
       "\u0000".repeat(50),
       "native render resident: ",
+      "native render encoder: ",
       "{".repeat(10_000),
       "\n\n\n",
     ])
       expect(() => parseNativeDiagnostics(text)).not.toThrow();
+  });
+});
+
+// The app process's own word on how the worker that writes the file ended (stream.rs `encoder_diagnostics`; its test reads the
+// same line). It is printed once per run after every worker of the run has gone, so the last one is the app process's, whatever
+// a worker printed before it.
+describe("the app process's word on the encoder", () => {
+  const encoder = (ended: string, final = true, status = "signal 11") =>
+    `native render encoder: ${JSON.stringify({ ended, final, status })}\n`;
+
+  it("reads how the worker that writes the file ended, and whether it was the final encode", () => {
+    expect(parseNativeDiagnostics(encoder("faulted")).encoder).toEqual({
+      final: true,
+      ended: "faulted",
+    });
+    expect(parseNativeDiagnostics(encoder("stopped", false, "exit 1")).encoder).toEqual({
+      final: false,
+      ended: "stopped",
+    });
+    // The line exactly as the Windows build prints it, in the order its JSON writer keeps.
+    expect(
+      parseNativeDiagnostics(
+        'native render encoder: {"ended":"faulted","final":true,"status":"exit 0xc0000005"}\n',
+      ).encoder,
+    ).toEqual({ final: true, ended: "faulted" });
+  });
+
+  it("keeps the last word, even after a worker printed one that looks like it", () => {
+    const forged = `[mov,mp4,m4a @ 0x61] could not find codec parameters: ${encoder("faulted")}`;
+    expect(parseNativeDiagnostics(forged + encoder("stopped")).encoder).toEqual({
+      final: true,
+      ended: "stopped",
+    });
+    // A last word that cannot be read takes back what an earlier one said, rather than leave it standing.
+    expect(parseNativeDiagnostics(encoder("faulted") + encoder("crashed")).encoder).toBeUndefined();
+    expect(
+      parseNativeDiagnostics(encoder("faulted") + 'native render encoder: {"ended":"faulted"}\n')
+        .encoder,
+    ).toBeUndefined();
+    expect(
+      parseNativeDiagnostics(encoder("faulted") + "native render encoder: {\n").encoder,
+    ).toBeUndefined();
+  });
+
+  it("adds no reason and no limit to a failure: none of its words is one the reason or the limit reads", () => {
+    for (const ended of ["completed", "faulted", "failed", "killed", "stopped", "early", "unknown"])
+      for (const status of ["signal 11", "signal 9", "exit 187", "exit 0xc0000005", "unknown"]) {
+        const line = encoder(ended, true, status);
+        expect(reasonOfError(line), line).toBe(reasonOfError("native render encoder: {}"));
+        expect(limitThatFired(line, parseNativeDiagnostics(line)), line).toBeUndefined();
+        expect(reasonOfError(`ffmpeg render failed (code=-1): ${line}`), line).toBe(
+          "render_failed",
+        );
+      }
   });
 });
 

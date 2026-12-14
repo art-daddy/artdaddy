@@ -45,6 +45,7 @@ import { findChip, markChipSuspect, type ChipVerdict } from "./chipTest";
 import oldTable from "./__fixtures__/chooseEncoder.golden.json";
 import { combinations, readTable, type Table } from "./__fixtures__/chooseEncoderTable";
 import { amd, harness, nvidia, type Behaviour } from "../test/chipHarness";
+import { encoderEnd, SILENT_CRASH } from "../test/chipExportKit";
 import { CHIP_MAKERS, SIZE_CLASSES } from "./exportEncoder";
 import { EXPORT_CHIPS } from "../api/exportVocabulary";
 import { setCanvasTool } from "./ops";
@@ -1117,6 +1118,114 @@ describe("the graphics chip, from the export tool to the card", () => {
       await whenExportTelemetrySettles();
       expect(reported.at(-1)).toMatchObject({ status: "done", encoder: "x264" });
       expect(await t.fs.exists("C:/Users/test/Downloads/long.mp4")).toBe(true);
+    });
+
+    // Review 187 (B2): the Mac's encoder can die printing nothing. What the run then reports names no encoder (the one worker's
+    // exit, or on the streamed engine a part whose pipe found the encoder gone): the app process's own word on how the encoder
+    // ended is what tells the chip's failure from any other. These are the journeys the person sees when the app does not start
+    // the export again by itself (this block's switch is off): the card's one click, on the processor.
+    it.each([
+      ["in one pass", "file-sequence-v1", SILENT_CRASH["file-sequence-v1"]],
+      ["on the streamed engine", "partition-pipes-v1", SILENT_CRASH["partition-pipes-v1"]],
+      [
+        "on the streamed engine, where it ended with an error before anything else was stopped",
+        "partition-pipes-v1",
+        encoderEnd("failed", true, "exit 187") +
+          "native streaming render failed: producer 3 failed: The pipe is being closed. (os error 232)\n",
+      ],
+    ] as const)(
+      "sets the chip aside when its encoder dies printing nothing %s, and one click runs the same export on the processor",
+      async (_where, engine, stderr) => {
+        const t = await longProject();
+        // The process writes its file where the export's stage is, on either engine.
+        t.jobs.onStart = (spec) => t.fs.writeTextFile(String(spec.meta.stagePath), "a whole video");
+        useExportJob.getState().setEngine(engine);
+        const chip = appleChip();
+        vi.mocked(findChip).mockResolvedValue({ chip, events: [] });
+        const started = await t.exportNow("long");
+        await flush();
+        expect((t.jobs.submitted.at(-1)!.meta.telemetry as Any).choice.encoder).toBe("apple");
+        t.jobs.exit(started.job_id, -1, stderr);
+        expect(await whenExportEnds(started.job_id)).toMatchObject({
+          state: "failed",
+          canRetry: true,
+          chipFailed: true,
+        });
+        await whenExportsSettle();
+        await whenExportTelemetrySettles();
+        expect(markChipSuspect).toHaveBeenCalledTimes(1);
+        expect(vi.mocked(markChipSuspect).mock.calls[0][0]).toEqual(chip.adapter);
+        expect(story(reported.at(-1)!)).toEqual(expect.arrayContaining(["chip_failed:chip"]));
+
+        // The lookup still says the chip is fine (a cached pass): Try again must not choose it again.
+        await retryExport(started.job_id);
+        await flush();
+        const again = t.jobs.submitted.at(-1)!;
+        expect((again.meta.telemetry as Any).choice).toMatchObject({ encoder: "x264" });
+        expect(JSON.stringify([again.args, again.steps ?? []])).not.toContain("h264_videotoolbox");
+        const second = listExportRecords().at(-1)!;
+        t.jobs.exit(second.job_id, 0);
+        expect((await whenExportEnds(second.job_id))?.state).toBe("done");
+        await whenExportsSettle();
+        expect(await t.fs.exists("C:/Users/test/Downloads/long.mp4")).toBe(true);
+      },
+    );
+
+    it("reads the encoder's own words wherever they are in what the app process kept, not only in the excerpt a failure carries", async () => {
+      const t = await longProject();
+      const chip = appleChip();
+      vi.mocked(findChip).mockResolvedValue({ chip, events: [] });
+      const started = await t.exportNow("long");
+      await flush();
+      // A run whose sources warned a lot before and after the encoder's own error: the failure's words keep the start and the end.
+      const warnings = (n: number) =>
+        Array.from(
+          { length: n },
+          (_, i) => `[mov,mp4,m4a @ 0x61] stream 0, packet ${i}: non-monotonic DTS\n`,
+        ).join("");
+      const stderr =
+        warnings(40) +
+        "[h264_videotoolbox @ 0x7fee3df0b640] Error encoding frame: -12902\n" +
+        warnings(40) +
+        encoderEnd("failed", true, "exit 1") +
+        "native render failed: worker exited with exit status: 1\n";
+      t.jobs.exit(started.job_id, -1, stderr);
+      const failed = await whenExportEnds(started.job_id);
+      expect(failed?.error, "the excerpt leaves the encoder's line out").not.toMatch(
+        /videotoolbox/i,
+      );
+      expect(failed).toMatchObject({ state: "failed", chipFailed: true });
+      await whenExportsSettle();
+      expect(markChipSuspect).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      [
+        "a part that failed first, the encoder stopped for it",
+        encoderEnd("stopped", true, "signal 9") +
+          "native streaming render failed: producer 2 failed: worker exited with exit status: 1\n",
+      ],
+      [
+        "an earlier line a worker printed that looks like the app process's own (the app process's last word is what counts)",
+        "[mov,mp4,m4a @ 0x61] could not find codec parameters: " +
+          encoderEnd("faulted") +
+          encoderEnd("stopped", true, "signal 9") +
+          "native streaming render failed: producer 2 failed: worker exited with exit status: 1\n",
+      ],
+    ])("does not blame the chip for %s", async (_name, stderr) => {
+      const t = await longProject();
+      useExportJob.getState().setEngine("partition-pipes-v1");
+      vi.mocked(findChip).mockResolvedValue({ chip: appleChip(), events: [] });
+      const started = await t.exportNow("long");
+      await flush();
+      t.jobs.exit(started.job_id, -1, stderr);
+      const failed = await whenExportEnds(started.job_id);
+      expect(failed?.state).toBe("failed");
+      expect(failed?.chipFailed).toBeUndefined();
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+      expect(markChipSuspect).not.toHaveBeenCalled();
+      expect(story(reported.at(-1)!)).not.toContain("chip_failed:chip");
     });
   });
 

@@ -422,7 +422,7 @@ describe("the app starts an export again by itself when the PC ran short of memo
       guard: "pc_floor",
       stopKind: null,
       stopSeconds: null,
-      namesChip: false,
+      chipCaused: false,
     });
 
     // The assistant holds the first id and sees one export, running, on its second attempt: not a failure and not two.

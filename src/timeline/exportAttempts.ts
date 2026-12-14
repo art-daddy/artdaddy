@@ -52,6 +52,9 @@ export interface RestartLink {
    *  as the bits of the question's own band (`CONFIRM_REASON_BITS`): an automatic restart is not asked about what the person
    *  was already told, and is refused when its pre-start check has anything else to ask. */
   noticesAnswered?: number;
+  /** The export call the attempt it continues was one file of, when that call delivers several (exportQueue.ts, a batch): an
+   *  automatic restart keeps that file's place in the call's one wake, so the call is told once, by the attempt that ends it. */
+  batch?: string;
   meta: LinkMeta;
 }
 

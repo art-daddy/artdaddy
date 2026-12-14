@@ -4,14 +4,32 @@
 // stream.rs): the resident-memory peak and the limit it ran under, the temporary-space peak, and the
 // commit limit and peak. They already feed the export-time estimate; here they also say how much
 // memory an export really used and which limit stopped it, so the limits can be set from evidence.
+// An export's run also says how the worker that writes its file ended: the one rule for a failure the
+// graphics chip can cause reads it (exportQueue.ts `chipFailureOf`), because a crash prints nothing.
 //
 // The formats are the Rust formats, word for word:
 //   native render resident: {"limit":N,"sampled_peak":N,"workers_at_peak":[...]}
 //   native render temporary: {"accounted_peak_payload_bytes":N}
 //   native render budget: configured_commit=N, reported_peak=N; peak is accounting, not ...
+//   native render encoder: {"ended":"faulted","final":true,"status":"signal 11"}
 //   native render failed: <why>
 import type { ExportLimit } from "../api/exportVocabulary";
 import { MEMORY_REFUSED } from "../api/exportReason";
+
+/** How the worker that writes the export's file ended, as the app process that owns it saw it (stream.rs `EncoderEnd`):
+ *  `faulted` a crash of its own, `failed` an error before anything else was stopped, `stopped` the app process stopped it for
+ *  something else first (a Cancel, a limit, a part that failed), `killed` a signal nothing in the app sent, `early` a clean exit
+ *  before all of its input, `unknown` its end could not be read. */
+export const ENCODER_ENDS = [
+  "completed",
+  "faulted",
+  "failed",
+  "killed",
+  "stopped",
+  "early",
+  "unknown",
+] as const;
+export type EncoderEnd = (typeof ENCODER_ENDS)[number];
 
 export interface NativeRunFacts {
   residentPeakBytes?: number;
@@ -19,6 +37,10 @@ export interface NativeRunFacts {
   commitLimitBytes?: number;
   commitPeakBytes?: number;
   temporaryPeakBytes?: number;
+  /** The app process's own word on the worker that writes the file: whether it was the final encode (the one a graphics chip
+   *  runs) and how it ended. The app process prints it once per run after every worker of the run has gone, so the last one
+   *  is always its own whatever a worker printed; one that cannot be read leaves this out. */
+  encoder?: { readonly final: boolean; readonly ended: EncoderEnd };
 }
 
 const MIB = 1024 * 1024;
@@ -63,6 +85,15 @@ export function parseNativeDiagnostics(stderr: string): NativeRunFacts {
         if (limit !== undefined && limit > 0) facts.commitLimitBytes = limit;
         if (peak !== undefined && peak > 0) facts.commitPeakBytes = peak;
       }
+    } else if (line.includes("native render encoder: ")) {
+      // The last one is the app process's own: a line that cannot be read takes back what an earlier one said.
+      const parsed = jsonAfter(line, "native render encoder: ");
+      const ended = (ENCODER_ENDS as readonly unknown[]).includes(parsed?.ended)
+        ? (parsed?.ended as EncoderEnd)
+        : null;
+      if (ended !== null && typeof parsed?.final === "boolean")
+        facts.encoder = { final: parsed.final, ended };
+      else delete facts.encoder;
     }
   }
   return facts;

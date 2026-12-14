@@ -10,6 +10,7 @@ import { useExportJob } from "../store/exportJob";
 import {
   DEST_LONG,
   DRIVER_ERROR,
+  encoderEnd,
   GIB,
   MEMORY_SHORT,
   amdChip,
@@ -22,6 +23,7 @@ import {
   progressBlock,
   rungOf,
   setupExport,
+  SILENT_CRASH,
   story,
   type Any,
   type ExportRig,
@@ -132,7 +134,32 @@ const outcomes = async (jobId?: string): Promise<Any[]> =>
 const until = (check: () => void) => vi.waitFor(check, { timeout: 5_000, interval: 20 });
 
 const ENGINES = ["file-sequence-v1", "partition-pipes-v1"] as const;
-const FAULTS = ["after some frames", "at the check of the finished file"] as const;
+const FAULTS = [
+  "after some frames",
+  "at the check of the finished file",
+  "when its encoder dies printing nothing",
+] as const;
+
+/** Fails a started chip export the way the chip fails it: some frames in, with the encoder's own words; at the check of the file it
+ *  made; or some frames in, its encoder dying with nothing printed, so that only the app process's own word says it did (review 187,
+ *  B2). `engine` is the one the attempt ran on: it decides how the app process reports the run. */
+async function failOnChip(
+  t: ExportRig,
+  jobId: string,
+  when: (typeof FAULTS)[number],
+  engine: (typeof ENGINES)[number],
+  error = DRIVER_ERROR,
+  progress = progressBlock(30, 1000),
+): Promise<void> {
+  if (when === "at the check of the finished file") {
+    failTheCheckOf(t, jobId);
+    t.jobs.exit(jobId, 0);
+    return;
+  }
+  t.jobs.stdout(jobId, progress);
+  await flush(5);
+  t.jobs.exit(jobId, -1, when === "after some frames" ? error : SILENT_CRASH[engine]);
+}
 
 /** A long project on the chip, started, and failed the way the chip fails: some frames in, or at the check of the file it made. */
 async function chipFails(
@@ -148,14 +175,7 @@ async function chipFails(
   expect(started.ok, JSON.stringify(started)).toBe(true);
   expect(encoderOf(first), "the first attempt runs on the chip").toBe("amd");
   const jobsBefore = t.jobs.submitted.length;
-  if (when === "after some frames") {
-    t.jobs.stdout(started.job_id, progressBlock(30, 1000));
-    await flush(5);
-    t.jobs.exit(started.job_id, -1, error);
-  } else {
-    failTheCheckOf(t, started.job_id);
-    t.jobs.exit(started.job_id, 0);
-  }
+  await failOnChip(t, started.job_id, when, engine, error);
   return { t, firstId: started.job_id as string, jobsBefore };
 }
 
@@ -290,14 +310,7 @@ describe("a chip the app chose for a short export, with nothing measured, ends i
           reason: "chip_default",
         });
         const jobsBefore = t.jobs.submitted.length;
-        if (when === "after some frames") {
-          t.jobs.stdout(started.job_id, progressBlock(30, 1000));
-          await flush(5);
-          t.jobs.exit(started.job_id, -1, DRIVER_ERROR);
-        } else {
-          failTheCheckOf(t, started.job_id);
-          t.jobs.exit(started.job_id, 0);
-        }
+        await failOnChip(t, started.job_id, when, engine);
 
         await until(() => expect(t.jobs.submitted.length).toBe(jobsBefore + 1));
         await flush(40);
@@ -375,14 +388,15 @@ describe("a 4K export the chip runs in one pass, when the chip stops it", () => 
         "-filter_complex_threads",
       );
       const jobsBefore = t.jobs.submitted.length;
-      if (when === "after some frames") {
-        t.jobs.stdout(started.job_id, progressBlock(15, 500));
-        await flush(5);
-        t.jobs.exit(started.job_id, -1, DRIVER_ERROR);
-      } else {
-        failTheCheckOf(t, started.job_id);
-        t.jobs.exit(started.job_id, 0);
-      }
+      // The first attempt ran in one pass: the app process reports it as the one worker's.
+      await failOnChip(
+        t,
+        started.job_id,
+        when,
+        "file-sequence-v1",
+        DRIVER_ERROR,
+        progressBlock(15, 500),
+      );
 
       await until(() => expect(t.jobs.submitted.length).toBe(jobsBefore + 1));
       await flush(40);
@@ -691,6 +705,27 @@ describe("a failure the chip does not explain is not restarted", () => {
     [
       "a broken source file",
       "native render failed: ffmpeg: Invalid data found when processing input\n",
+      "render_failed",
+    ],
+    // What the app process says of the encoder keeps every failure that is not the encoder's apart from one that is (review 187, B2):
+    // a part that failed first, the encoder stopped for it; a part of a sequence (no chip in it) that crashed; and the system's own
+    // kill, which is not a fault of the encoder's.
+    [
+      "a part that failed first, the encoder stopped for it",
+      encoderEnd("stopped", true, "signal 9") +
+        "native streaming render failed: producer 2 failed: worker exited with exit status: 1\n",
+      "render_failed",
+    ],
+    [
+      "a part of a sequence that crashed",
+      encoderEnd("faulted", false) +
+        "native render failed: worker exited with signal: 11 (SIGSEGV)\nrender step 1 of 3 failed\n",
+      "render_failed",
+    ],
+    [
+      "the system killing the encoder",
+      encoderEnd("killed", true, "signal 9") +
+        "native render failed: worker exited with signal: 9 (SIGKILL)\n",
       "render_failed",
     ],
   ])("%s", async (_name, error, code) => {

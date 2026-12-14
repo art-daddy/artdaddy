@@ -147,12 +147,12 @@ import {
   ExportRunError,
   exportVia,
   isDestinationReserved,
-  offerExportRetry,
   submitExport,
   type ExportRetry,
   type ExportSubmission,
   type MovedTo,
 } from "./exportQueue";
+import type { ClipAgain } from "./exportItems";
 import { attempts, type RestartLink } from "./exportAttempts";
 import type { ExportStory } from "./exportTrace";
 import { describeExpectedForAssistant } from "./exportWords";
@@ -5066,10 +5066,11 @@ export async function exportTimelineTool(
       ...(retrying?.restart ? { restart: retrying.restart } : {}),
       // Only a Fast export says so: the record of a Quality export is what it always was.
       ...(prepared.route?.quick ? { route: "quick" as const } : {}),
+      // If it fails, one click on the chat card starts it again, and the app's own restart starts it the same way: given with the
+      // request, so the export has it from the moment it is admitted, however soon it fails.
+      startAgain: retryOf(callArgs, ctx, moved, retrying?.plain),
     },
   );
-  // If it fails, one click on the chat card starts it again.
-  offerExportRetry(sub.job_id, retryOf(callArgs, ctx, moved, retrying?.plain));
 
   // Don't leak the OS Downloads path to the model — return only the filename. When the caller
   // NAMED the destination it already knows the path, so there is nothing to disclose either way.
@@ -5124,12 +5125,14 @@ export async function exportTimelineTool(
  *  was made, and `placed` the folder the person had chosen for it, if any: a Try again starts in that folder, and the
  *  card's Save somewhere else replaces it for this and every later try. `staysPlain` says this export was itself started
  *  plain (a Try again of one that ran a lean render path): it has no lean path of its own on its record, so every Try again
- *  after it stays plain, as the folder does. */
-function retryOf(
+ *  after it stays plain, as the folder does. `clip` says the export is one clip of a call that delivered several files
+ *  (exportItems.ts): that clip alone is started again, to the file it was to be, never the call's other files. */
+export function retryOf(
   args: Args,
   ctx: ClientToolContext,
   placed?: MovedTo,
   staysPlain?: true,
+  clip?: ClipAgain,
 ): ExportRetry {
   const request = { ...args };
   const later = ctx.detach?.() ?? ctx;
@@ -5162,6 +5165,7 @@ function retryOf(
         ...(options.restart ? { restart: options.restart } : {}),
         ...(options.plain || staysPlain ? { plain: true as const } : {}),
         ...(options.frugal ? { frugal: true as const } : {}),
+        ...(clip ? { clip } : {}),
       },
       folder ? { dir: folder } : undefined,
     );
@@ -5226,6 +5230,8 @@ export interface Carried {
   restart?: RestartLink;
   /** Set only for an export that runs as Fast; absent is Quality. Kept on the record and the spec. */
   route?: RouteKind;
+  /** How to start the export again (the card's Try again, the app's own restart): the queue registers it as the export is admitted. */
+  startAgain?: ExportRetry;
 }
 
 /** The command of an export at the rung the plan chooses for this PC right now (exportPlan.ts): the gentlest
@@ -5450,6 +5456,7 @@ export async function prepareRenderSubmission(
     ...(carry?.waived?.length ? { waived: carry.waived } : {}),
     ...(carry?.restart ? { restart: carry.restart } : {}),
     ...(carry?.route ? { route: carry.route } : {}),
+    ...(carry?.startAgain ? { startAgain: carry.startAgain } : {}),
     ...(extraMemory ? { extraMemory: true as const } : {}),
     submissionSignal: ctx.signal,
     workload: renderPlan.workload,
