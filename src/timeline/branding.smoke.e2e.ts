@@ -23,6 +23,7 @@ import { shippedSidecar } from "../test/sidecars";
 import { meanVolumeDb, mkCtx, nodeFs } from "../tools/__e2e";
 import { setClerkTokenProvider } from "../api/auth";
 import { useAuth } from "../store/auth";
+import { useBrandingSwitches } from "../store/brandingSwitches";
 
 vi.mock("@tauri-apps/api/path", () => ({
   resolveResource: async (resource: string) => path.resolve(process.cwd(), "src-tauri", resource),
@@ -1020,3 +1021,204 @@ describe.skipIf(!FF || !FP)(
     );
   },
 );
+
+describe.skipIf(!FF || !FP)("branding on a paid plan (real ffmpeg, art-daddy/backlog#12)", () => {
+  // The account's export policy comes from a stubbed server and goes through the app's own exportBranding and command builder, with the
+  // person's switches in the app's own store. Every export is lossless (x264 at crf 0), so a decoded frame is the picture the graph made and
+  // two exports compare frame for frame.
+  const USER = "user_plan";
+  const FREE = {
+    user_id: USER,
+    watermark: true,
+    end_card: true,
+    watermark_scale: 1,
+    watermark_optional: false,
+    end_card_optional: false,
+  };
+  const PAID = { ...FREE, watermark_scale: 0.5, watermark_optional: true, end_card_optional: true };
+  /** The answer of a server that predates plans. */
+  const OLD_SERVER = { user_id: USER, watermark: true, end_card: true };
+  /** A frame of the footage, 1 s in at 30 fps, before any end card. */
+  const FRAME = 30;
+  const CANVASES = [
+    { width: 640, height: 360 },
+    { width: 480, height: 480 },
+    { width: 360, height: 640 },
+  ];
+
+  afterEach(() => useBrandingSwitches.setState({ saved: {} }));
+
+  type Canvas = { width: number; height: number };
+  type Mark = { count: number; x0: number; y0: number; x1: number; y1: number };
+  const references = new Map<
+    string,
+    Promise<{ cwd: string; src: string; today: string; plain: Buffer; full: Mark }>
+  >();
+
+  /** The pixels of FRAME that differ from the unbranded export by more than the two graphs' rounding: how many, and their box. */
+  async function markIn(file: string, plain: Buffer, { width: w, height: h }: Canvas) {
+    const frame = (await lumaPlanes(file, w, h))[FRAME];
+    const mark: Mark = { count: 0, x0: w, y0: h, x1: -1, y1: -1 };
+    for (let y = 0; y < h; y++)
+      for (let x = 0; x < w; x++)
+        if (Math.abs(frame[y * w + x] - plain[y * w + x]) > 16) {
+          mark.count++;
+          mark.x0 = Math.min(mark.x0, x);
+          mark.y0 = Math.min(mark.y0, y);
+          mark.x1 = Math.max(mark.x1, x);
+          mark.y1 = Math.max(mark.y1, y);
+        }
+    return mark;
+  }
+
+  /** Today's export of the grey footage (the full mark and the end card for the canvas's shape, as every export before plans) and the
+   *  unbranded one, made once per canvas. */
+  function reference(canvas: Canvas) {
+    const key = `${canvas.width}x${canvas.height}`;
+    if (!references.has(key))
+      references.set(
+        key,
+        (async () => {
+          const cwd = await scratch();
+          const src = await source(cwd);
+          const ratio = brandRatio(canvas.width, canvas.height);
+          const card = path.join(BRAND_DIR, endcardFile(ratio));
+          const today = await render(cwd, src, true, "today", {
+            branding: {
+              watermark: path.join(BRAND_DIR, watermarkFile(ratio)),
+              endcard: card,
+              endcardDuration: await durationOf(card),
+            },
+            canvas,
+            lossless: true,
+          });
+          const unbranded = await render(cwd, src, false, "plain", { canvas, lossless: true });
+          const plain = (await lumaPlanes(unbranded, canvas.width, canvas.height))[FRAME];
+          return { cwd, src, today, plain, full: await markIn(today, plain, canvas) };
+        })(),
+      );
+    return references.get(key)!;
+  }
+
+  /** Signs the account in and returns an export made the app's way while the server answers `policy`. */
+  async function signedIn(canvas: Canvas) {
+    const ref = await reference(canvas);
+    setClerkTokenProvider(async () => "account-token");
+    useAuth.setState({
+      status: "unlocked",
+      profile: { user_id: USER, email: "", display_name: "", image_url: "", metered: true },
+    });
+    let answer: object = FREE;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        expect(new URL(url).pathname).toBe("/exports/policy");
+        return new Response(JSON.stringify(answer), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+    const assets = { exists: async (file: string) => existsSync(file) };
+    const runner = {
+      run: async (program: string, args: string[]) => run(program === "ffprobe" ? FP! : FF!, args),
+    };
+    const exportWith = async (tag: string, policy: object): Promise<string> => {
+      answer = policy;
+      const { branding, warning } = await exportBranding(assets, runner, canvas, undefined);
+      expect(warning, tag).toBeUndefined();
+      return branding
+        ? render(ref.cwd, ref.src, true, tag, { branding, canvas, lossless: true })
+        : render(ref.cwd, ref.src, false, tag, { canvas, lossless: true });
+    };
+    return { ...ref, exportWith };
+  }
+
+  const size = (m: Mark) => ({ w: m.x1 - m.x0 + 1, h: m.y1 - m.y0 + 1 });
+
+  it.each(CANVASES)(
+    "draws the mark at half its width and height, a quarter of its pixels, in the same corner, at $width x $height",
+    async (canvas) => {
+      const { exportWith, today, plain, full } = await signedIn(canvas);
+      const paid = await exportWith("paid", PAID);
+      const half = await markIn(paid, plain, canvas);
+      const facts = JSON.stringify({ full, half });
+      expect(full.count, facts).toBeGreaterThan(0.001 * canvas.width * canvas.height);
+      // A quarter of the pixels, give or take: thin strokes lose pixels under the threshold at half size (0.23 to 0.28 measured).
+      expect(half.count / full.count, facts).toBeGreaterThan(0.2);
+      expect(half.count / full.count, facts).toBeLessThan(0.3);
+      expect(size(half).w / size(full).w, facts).toBeGreaterThan(0.4);
+      expect(size(half).w / size(full).w, facts).toBeLessThan(0.6);
+      expect(size(half).h / size(full).h, facts).toBeGreaterThan(0.4);
+      expect(size(half).h / size(full).h, facts).toBeLessThan(0.6);
+      // The same corner: the bug's right and bottom edges stay where the full mark has them, within 4 pixels: up to 2 from placing the
+      // smaller mark on even pixels and up to 2 from the artwork's soft edge, which the smaller mark has less of (3 at most measured).
+      expect(Math.abs(half.x1 - full.x1), facts).toBeLessThanOrEqual(4);
+      expect(Math.abs(half.y1 - full.y1), facts).toBeLessThanOrEqual(4);
+      expect(await durationOf(paid), "the end card stays").toBeCloseTo(await durationOf(today), 1);
+    },
+    180_000,
+  );
+
+  it.each(CANVASES)(
+    "takes out the mark, the end card or both when the person turns them off, at $width x $height",
+    async (canvas) => {
+      const { exportWith, today, plain, full } = await signedIn(canvas);
+      const long = await durationOf(today);
+      expect(long - DUR, "today's export carries an end card").toBeGreaterThan(1);
+      const { set } = useBrandingSwitches.getState();
+
+      set(USER, { watermark: false });
+      const noMark = await exportWith("no-mark", PAID);
+      expect(
+        (await markIn(noMark, plain, canvas)).count,
+        "mark pixels with the watermark off",
+      ).toBe(0);
+      expect(await durationOf(noMark), "the end card stays").toBeCloseTo(long, 1);
+
+      set(USER, { watermark: true, endCard: false });
+      const noCard = await exportWith("no-card", PAID);
+      expect(await durationOf(noCard), "shorter by the end card").toBeCloseTo(DUR, 1);
+      const half = await markIn(noCard, plain, canvas);
+      expect(half.count / full.count, "the half mark stays").toBeGreaterThan(0.2);
+      expect(half.count / full.count, "the half mark stays").toBeLessThan(0.3);
+
+      set(USER, { watermark: false, endCard: false });
+      const neither = await exportWith("neither", PAID);
+      expect(await durationOf(neither)).toBeCloseTo(DUR, 1);
+      expect((await markIn(neither, plain, canvas)).count).toBe(0);
+    },
+    180_000,
+  );
+
+  it.each(CANVASES)(
+    "gives a free account today's export, frame for frame, from a server that knows plans and from one that does not, at $width x $height",
+    async (canvas) => {
+      const { exportWith, today } = await signedIn(canvas);
+      const expected = await frameHashes(today);
+      expect(await frameHashes(await exportWith("free", FREE))).toEqual(expected);
+      expect(await frameHashes(await exportWith("old-server", OLD_SERVER))).toEqual(expected);
+    },
+    180_000,
+  );
+
+  it.each(CANVASES)(
+    "brings back today's full mark and end card when the plan ends, whatever the switches say, at $width x $height",
+    async (canvas) => {
+      const { exportWith, today, plain } = await signedIn(canvas);
+      useBrandingSwitches.getState().set(USER, { watermark: false, endCard: false });
+      // While the plan runs, the person's switches apply: neither part is drawn.
+      const onPlan = await exportWith("on-plan", PAID);
+      expect(await durationOf(onPlan)).toBeCloseTo(DUR, 1);
+      expect((await markIn(onPlan, plain, canvas)).count).toBe(0);
+      // The plan ends: the server's next answer is a free account's, and the switches kept here no longer count.
+      const ended = await exportWith("ended", FREE);
+      expect(await frameHashes(ended)).toEqual(await frameHashes(today));
+      expect(useBrandingSwitches.getState().saved[USER]).toEqual({
+        watermark: false,
+        endCard: false,
+      });
+    },
+    180_000,
+  );
+});

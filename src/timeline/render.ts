@@ -9,6 +9,7 @@ import type { ClientToolContext } from "../tools/context";
 import {
   exportRunner,
   stderrExcerpt,
+  untilAborted,
   type CommandResult,
   type CommandStep,
 } from "../tools/command";
@@ -26,6 +27,8 @@ import { fetchExportPolicy } from "../api/auth";
 import { isSignedOutGate, useAuth } from "../store/auth";
 import { compileAnim, sampleAnim } from "./anim";
 import { brandRatio, endcardFile, watermarkFile, type Branding } from "./branding";
+import { brandingChoice, MARK_CORNER, markPlacement } from "./brandingChoice";
+import { brandingSwitchesFor } from "../store/brandingSwitches";
 import { recoverBrandAsset } from "./brandRecovery";
 import { loadTimeline } from "./engine";
 import { timelineUnreadable } from "./errors";
@@ -766,6 +769,21 @@ export async function exportBranding(
   cancel: AbortSignal | undefined,
 ): Promise<{ branding: Branding | null; warning?: string }> {
   const account = useAuth.getState().profile;
+  // The account's export policy is asked first, because it decides what the export carries (art-daddy/backlog#12): a part the person turned
+  // off on a paid plan is neither looked for nor waited on. No answer, an answer that comes after the account changed, or a sign-out on the
+  // way is the full branding.
+  const policy =
+    account?.user_id && !isSignedOutGate()
+      ? await untilAborted(fetchExportPolicy(account.user_id), cancel)
+      : null;
+  // A cancelled export is not branded: nothing more is read or fetched for it.
+  if (cancel?.aborted) return { branding: null };
+  const current = policy !== null && useAuth.getState().profile === account && !isSignedOutGate();
+  const choice = brandingChoice(
+    current ? policy : null,
+    current && account ? brandingSwitchesFor(account.user_id) : null,
+  );
+  if (!choice.watermark && !choice.endCard) return { branding: null };
   const dir = await bundledBrandDir();
   const ratio = brandRatio(canvas.width, canvas.height);
   // Every look at the brand's files is a read of the export's preparation (exportReads.ts `readForExport`): it ends at its deadline or at the
@@ -786,58 +804,69 @@ export async function exportBranding(
     }
     return fetchAgain(name);
   };
-  let endcard = await locate(endcardFile(ratio));
-  if (!endcard)
-    return {
-      branding: null,
-      warning: `brand asset unavailable after backend recovery (${endcardFile(ratio)}) — exported unbranded`,
+  let endcard: string | null = null;
+  let endcardDuration = 0;
+  if (choice.endCard) {
+    endcard = await locate(endcardFile(ratio));
+    if (!endcard)
+      return {
+        branding: null,
+        warning: `brand asset unavailable after backend recovery (${endcardFile(ratio)}) — exported unbranded`,
+      };
+    const measure = async (file: string): Promise<number | null> => {
+      try {
+        const probe = await readWithin(
+          READ_DEADLINE_MS,
+          cancel,
+          (signal) =>
+            runner.run(
+              "ffprobe",
+              ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file],
+              signal,
+            ),
+          { ...STOPPED_COMMAND },
+        );
+        const duration = Number(probe.stdout.trim());
+        return probe.code === 0 && Number.isFinite(duration) && duration > 0 ? duration : null;
+      } catch {
+        return null;
+      }
     };
-  const measure = async (file: string): Promise<number | null> => {
-    try {
-      const probe = await readWithin(
-        READ_DEADLINE_MS,
-        cancel,
-        (signal) =>
-          runner.run(
-            "ffprobe",
-            ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file],
-            signal,
-          ),
-        { ...STOPPED_COMMAND },
-      );
-      const duration = Number(probe.stdout.trim());
-      return probe.code === 0 && Number.isFinite(duration) && duration > 0 ? duration : null;
-    } catch {
-      return null;
+    let measured = await measure(endcard);
+    // A cancelled export is not branded: nothing more is read or fetched for it.
+    if (cancel?.aborted) return { branding: null };
+    if (measured === null) {
+      const recovered = await fetchAgain(endcardFile(ratio));
+      if (recovered) {
+        endcard = recovered;
+        measured = await measure(recovered);
+      }
     }
-  };
-  let endcardDuration = await measure(endcard);
-  // A cancelled export is not branded: nothing more is read or fetched for it.
-  if (cancel?.aborted) return { branding: null };
-  if (endcardDuration === null) {
-    const recovered = await fetchAgain(endcardFile(ratio));
-    if (recovered) {
-      endcard = recovered;
-      endcardDuration = await measure(recovered);
+    if (measured === null) {
+      return {
+        branding: null,
+        warning: "brand end card could not be measured after backend recovery — exported unbranded",
+      };
     }
+    endcardDuration = measured;
   }
-  if (endcardDuration === null) {
-    return {
-      branding: null,
-      warning: "brand end card could not be measured after backend recovery — exported unbranded",
-    };
-  }
-  const policy =
-    account?.user_id && !isSignedOutGate() ? await fetchExportPolicy(account.user_id) : null;
-  const exempt =
-    policy?.watermark === false && useAuth.getState().profile === account && !isSignedOutGate();
-  const watermark = exempt ? null : await locate(watermarkFile(ratio));
-  if (!exempt && !watermark)
+  const watermark = choice.watermark ? await locate(watermarkFile(ratio)) : null;
+  if (choice.watermark && !watermark)
     return {
       branding: null,
       warning: `brand asset unavailable after backend recovery (${watermarkFile(ratio)}) — exported unbranded`,
     };
-  return { branding: { watermark, endcard, endcardDuration } };
+  return {
+    branding: {
+      watermark,
+      endcard,
+      endcardDuration,
+      // Only a mark drawn smaller carries a size: the full mark's plan stays what it always was.
+      ...(watermark && choice.scale < 1
+        ? { watermarkSize: { scale: choice.scale, corner: MARK_CORNER[ratio] } }
+        : {}),
+    },
+  };
 }
 
 export const RENDER_CONTRACT_VERSION = 2;
@@ -2791,17 +2820,22 @@ function buildSingleRenderCommand(
   let totalDuration = outDuration;
   let brandedFrames: number | undefined;
   if (brand?.watermark) {
+    // A paid plan's mark is the same full-frame asset drawn smaller, placed so its bug keeps the full mark's corner (art-daddy/backlog#12);
+    // without a size it is drawn full size at 0:0, as it always was.
+    const small = markPlacement(ow, oh, brand.watermarkSize);
     // Keep the TV-range delivery picture out of an RGB round-trip outside the mark. Made once, its one frame is repeated with the tail a held
     // picture uses (leanStills.ts) and cut where the read for every frame stops: the same frames, the same clock.
     chains.push(
-      `[${wmIdx}:v]scale=${ow}:${oh}:out_range=tv,format=yuva420p${markRepeat ? `,${markRepeat.graph},trim=duration=${markLength}` : ""}[wm]`,
+      `[${wmIdx}:v]scale=${small ? `${small.w}:${small.h}` : `${ow}:${oh}`}:out_range=tv,format=yuva420p${markRepeat ? `,${markRepeat.graph},trim=duration=${markLength}` : ""}[wm]`,
     );
     // `eof_action=pass`: the video alone says where the branded picture ends. With the overlay's default (`repeat`) the mark kept a say in the
     // sync, so the input that ended LAST set the end, and when that was the mark the end card's `fps` dropped the video's last frame and the
     // card began a frame early (in every such run ffmpeg's framesync logged "Sync level 1": the video had ended first). Which input ended last
     // came down to timing, so the file changed from run to run; the four-thread read made the mark end last almost every time
     // (art-daddy/backlog#484).
-    chains.push(`[${last}][wm]overlay=0:0:format=yuv420:eof_action=pass[branded]`);
+    chains.push(
+      `[${last}][wm]overlay=${small ? `${small.x}:${small.y}` : "0:0"}:format=yuv420:eof_action=pass[branded]`,
+    );
     last = "branded";
   }
   if (brand?.endcard) {
@@ -5665,11 +5699,14 @@ export async function exportTimelineTool(
   const round3 = (s: number) => Math.round(s * 1000) / 1000;
   const total = prepared.plan.duration;
   const card = prepared.branding?.endcardDuration ?? 0;
-  // Without this an agent reads the end card's extra seconds as a broken export.
-  const brandNote = prepared.branding
-    ? `${prepared.branding.watermark ? "The ArtDaddy watermark and end card are added" : "The ArtDaddy end card is added; the corner watermark is disabled for this account"}: this file runs ` +
-      `${total.toFixed(1)} s, ${(total - card).toFixed(1)} s of timeline plus a ${card.toFixed(1)} s end card.`
-    : "";
+  // Without this an agent reads the end card's extra seconds as a broken export. A paid plan can leave either part out (art-daddy/backlog#12),
+  // and the note then claims only what the file carries.
+  const brandNote = !prepared.branding
+    ? ""
+    : prepared.branding.endcard === null
+      ? `The ArtDaddy watermark is added; the end card is disabled for this account: this file runs ${total.toFixed(1)} s, the timeline's length.`
+      : `${prepared.branding.watermark ? "The ArtDaddy watermark and end card are added" : "The ArtDaddy end card is added; the corner watermark is disabled for this account"}: this file runs ` +
+        `${total.toFixed(1)} s, ${(total - card).toFixed(1)} s of timeline plus a ${card.toFixed(1)} s end card.`;
   // When the caller NAMED the destination it already knows the path, so there is nothing to disclose either way;
   // a folder the person chose in the app is theirs, not the assistant's, and so is its name.
   const where = moved
