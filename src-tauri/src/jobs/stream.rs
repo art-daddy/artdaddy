@@ -2063,19 +2063,26 @@ mod tests {
   }
 
   // A dip that outlasts its limit stops the export as the floor stopped it before exports were held, with the same words and
-  // what the PC had at the last look. The held worker is ended without ever going on.
+  // what the PC had at the last look. The held worker is ended without ever going on. The limit is counted from the hold, which
+  // comes after the dip's first look: so from that look the stop comes no sooner than the limit, however late this test hears of
+  // the hold (on a busy PC it heard of it 0.87 s late and took the stop for an early one).
   #[test]
   fn an_export_held_past_its_limit_is_stopped_as_before() {
     let limit = Duration::from_secs(1);
-    let control = held_at_floor(quick_hold(limit), || Some(SHORT));
+    let dip = Arc::new(Mutex::new(None::<Instant>));
+    let first_look = dip.clone();
+    let control = held_at_floor(quick_hold(limit), move || {
+      first_look.lock().unwrap().get_or_insert_with(Instant::now);
+      Some(SHORT)
+    });
     let mut worker = Allocator::start(&control, true);
     let (observer, marks) = recorder();
     control.watch(observer);
     assert_eq!(marks.recv_timeout(PATIENCE).as_deref(), Ok(PAUSED_MARK), "the export was not held");
-    let held = Instant::now();
     worker.tell();
     assert!(worker.ends(&control), "the export was held past its limit");
-    assert!(held.elapsed() >= limit / 2, "the export was stopped before its limit: {:?}", held.elapsed());
+    let dipped = dip.lock().unwrap().expect("the watch looked at the PC");
+    assert!(dipped.elapsed() >= limit, "the export was stopped before its limit: {:?} after the dip began", dipped.elapsed());
     assert_eq!(worker.completed(), None, "a stopped export's worker went on");
     let ended = worker.wait().unwrap_err();
     assert_eq!(ended.weight, Weight::KnockOn, "{}", ended.text);
