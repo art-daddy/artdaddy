@@ -142,6 +142,42 @@ describe("the model's message survives a save and a reload", () => {
     expect(requestsForHistory([t])[0].message?.text).toBe("hi");
   });
 
+  // art-daddy/backlog#80: a chat an earlier version saved named a linked file by its full path. It is read, saved again
+  // and sent with the file's ref or own name only, and its message rebuilds the same words at every step.
+  it("a file's full path from an earlier version is read, saved and sent as its name only", () => {
+    const old = [
+      {
+        id: "x",
+        message: {
+          text: "make a reel",
+          attachments: [
+            {
+              path: "C:\\Users\\Asha Verma\\Private\\beach day.mp4",
+              kind: "video",
+              caption: "beach day.mp4",
+            },
+            { path: "/Users/asha/Movies/Private/song.mp3", kind: "audio" },
+            { path: "media_5e2b8c1f9a07", kind: "video", caption: "take 2.mov" },
+            { path: "doc_0123456789ab", kind: "document", caption: "brief.pdf" },
+          ],
+        },
+      },
+    ] as Any;
+    const loaded = mapRequests(old);
+    const saved = JSON.parse(JSON.stringify(buildRequests(loaded))) as Any[];
+    const sent = requestsForHistory(mapRequests(saved)) as Any[];
+    expect(saved[0].message.attachments.map((a: Any) => a.path)).toEqual([
+      "beach day.mp4",
+      "song.mp3",
+      "media_5e2b8c1f9a07",
+      "doc_0123456789ab",
+    ]);
+    expect(sent[0].message.text).toBe((requestsForHistory(loaded) as Any[])[0].message.text);
+    for (const what of [loaded, saved, sent].map((v) => JSON.stringify(v)))
+      for (const folder of ["Users", "Asha Verma", "asha", "Movies", "Private"])
+        expect(what).not.toContain(folder);
+  });
+
   describe("the project state the app read for the model", () => {
     const withState = turn({
       userText: "make it punchy",

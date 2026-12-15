@@ -8,7 +8,7 @@ import { LONG_REPLY_LAST_LINE, longReply } from "./fixtures/replies/longReply";
 import { plainText } from "./fixtures/replies/plainText";
 import { slowFirstToken } from "./fixtures/replies/slowFirstToken";
 import { say } from "./lib/reply";
-import { expect, knownBug, test } from "./lib/qa";
+import { expect, test } from "./lib/qa";
 import { inBrowser, startTimer } from "./lib/waits";
 
 const STILL = path.resolve("e2e/ui/agent-and-models/fixtures/media/still.png");
@@ -186,10 +186,6 @@ test.describe("starting a turn", () => {
   test("an attached picture is named to the agent by its library ref, never its path on disk", async ({
     qa,
   }) => {
-    knownBug(
-      "art-daddy/backlog#80: a file attached in the desktop app reaches the agent as its full path on disk, not its media ref",
-      /image \(still\.png\): \/qa-home\/media\/still\.png/,
-    );
     qa.server.script(plainText("It is a test card with colour bars."));
     const id = await qa.openProject();
     await qa.attach(STILL);
@@ -201,9 +197,9 @@ test.describe("starting a turn", () => {
     );
     expect(ref).toMatch(/^media_/);
     const text = bodyOf(qa.server.modelRounds()[0].body).round_input?.user_text ?? "";
-    // The manifest line says "Reference each by its ref in tools ... never a filesystem path", and
-    // tool results already have absolute paths scrubbed (src/agent/scrubPaths.ts): the message
-    // must hold to the same rule. A real user's line would carry C:/Users/<name>/... instead.
+    // The manifest tells the agent to use each file's ref as the media_ref, never a filesystem path, and
+    // tool results already have absolute paths scrubbed (src/agent/scrubPaths.ts): the message holds to
+    // the same rule (art-daddy/backlog#80). A real user's line carried C:/Users/<name>/... before it did.
     const line = text.split("\n").find((l) => l.includes("image (still.png)")) ?? "";
     expect(line).toContain(ref);
     expect(text).not.toContain("/qa-home/");

@@ -339,7 +339,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   };
 
   const addAttachments = useCallback(
-    (uploaded: { rel: string; name: string }[]) =>
+    (uploaded: { id: string; name: string }[]) =>
       setAttachments((prev) => [...prev, ...attachmentsFromUploads(uploaded)]),
     [],
   );
