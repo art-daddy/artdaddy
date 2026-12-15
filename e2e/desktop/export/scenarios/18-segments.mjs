@@ -553,7 +553,7 @@ async function watched(t, file, { label, overwrite = existsSync(file), act = nul
     partials: partialsIn(path.dirname(file)),
     journal: journalStates(),
   };
-  t.note(`${label}: ${end.status} in ${endedAt} s; roles ${JSON.stringify(out.roles)}; segments ${JSON.stringify(out.segmentsRun)}, at most ${maxSegmentsAtOnce} at once; estimate before: ${estimate ?? "none"}; the dialog's chip look answered ${dialogReadyMs === null ? "not within 30 s" : `${dialogReadyMs} ms after it opened`}; the encoder chosen ${JSON.stringify([...jobs.values()].map((j) => j.choice ?? null))}`);
+  t.note(`${label}: ${end.status} in ${endedAt} s; roles ${JSON.stringify(out.roles)}; segments ${JSON.stringify(out.segmentsRun)}, at most ${maxSegmentsAtOnce} at once; estimate before: ${estimate ?? "none"}; the dialog's chip look settled ${dialogReadyMs === null ? "not within 60 s" : `${dialogReadyMs} ms after it opened`}; the encoder chosen ${JSON.stringify([...jobs.values()].map((j) => j.choice ?? null))}`);
   return out;
 }
 
@@ -1230,7 +1230,7 @@ export const scenarios = [
       // And the export again works: drawn in segments again, the same file as the first segmented export.
       const again = await watched(t, file, { label: "after quit" });
       t.check("quit: the export again finishes", again.status === "Done" && existsSync(file), `${again.status} ${again.error ?? ""}`);
-      t.note(`quit: the first Export dialog after the next start looked at the graphics chip in ${again.dialogReadyMs ?? "more than 30000"} ms`);
+      t.note(`quit: the first Export dialog after the next start settled its look at the graphics chip in ${again.dialogReadyMs ?? "more than 60000"} ms`);
       drawnInSegments(t, "after quit", again, { expect: true });
       let got = null;
       if (again.status === "Done" && existsSync(file)) {
