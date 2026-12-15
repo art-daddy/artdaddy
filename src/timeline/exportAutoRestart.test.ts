@@ -34,7 +34,7 @@ import type { ClientToolContext } from "../tools/context";
 import { __resetProjectJobs } from "../tools/genJobs";
 import { __resetJobSupervisor, __setJobSupervisor } from "../tools/jobSupervisor";
 import { joinPath, ProjectStoreAccess } from "../tools/store";
-import { findChip } from "./chipTest";
+import { findChip, markChipSuspect } from "./chipTest";
 import { __resetDecodedFrames } from "./decodedFrames";
 import { ctxApplyOp, ensureTimeline } from "./engine";
 import { chipVideoArgs } from "./exportEncoder";
@@ -2095,6 +2095,52 @@ describe("a long export drawn in segments, when it stops", () => {
     });
     t.jobs.exit(again.id, 0);
     expect(await whenExportEnds(first)).toMatchObject({ state: "done" });
+    await whenExportsSettle();
+  });
+
+  // The same chip failing a segment by crashing, which prints nothing (art-daddy/artdaddy#187, review 187-b at the merge of staging): the app
+  // process's own word on the segment's end (stream/group.rs) says it ran the chip's encoder and faulted, and the export starts again on the
+  // processor as for the chip's loud failure. The join only copies the segments: its crash is not the chip's, and the chip is not set aside.
+  const encoderWord = (ended: string, final: boolean, chip: boolean) =>
+    `native render encoder: ${JSON.stringify({ chip, ended, final, status: "signal 11" })}\n`;
+  const CRASH = "native render failed: worker exited with signal: 11 (SIGSEGV)\n";
+
+  it("stopped by a crash of the graphics chip in a segment, which prints nothing, it starts again once by itself on the processor, as for the chip's own words", async () => {
+    const { t, first } = await longEdit();
+    early(t, first);
+    vi.mocked(markChipSuspect).mockClear();
+    t.jobs.exit(first, -1, encoderWord("faulted", false, true) + CRASH);
+    await flush(40);
+    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+    expect(t.jobs.submitted).toHaveLength(2);
+    const again = t.jobs.submitted[1];
+    expect((again.meta.telemetry as Any).choice?.encoder ?? "x264", "on the processor").toBe(
+      "x264",
+    );
+    expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+    expect(handed(t, again)).toBe(STAGING_PROCESSOR);
+    expect(listExportRecords()[0]).toMatchObject({
+      attempt: 2,
+      restarted: "processor",
+      restartReason: "chip_failed",
+    });
+    expect(markChipSuspect).toHaveBeenCalledTimes(1);
+    t.jobs.exit(again.id, 0);
+    expect(await whenExportEnds(first)).toMatchObject({ state: "done" });
+    await whenExportsSettle();
+  });
+
+  it("failed by a crash of its join, which copies the segments on no chip, the chip is not set aside", async () => {
+    const { t, first } = await longEdit();
+    inTheJoin(t, first);
+    vi.mocked(markChipSuspect).mockClear();
+    t.jobs.exit(first, -1, encoderWord("faulted", true, false) + CRASH);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(1);
+    const ended = await whenExportEnds(first);
+    expect(ended).toMatchObject({ state: "failed" });
+    expect(ended?.chipFailed).toBeUndefined();
+    expect(markChipSuspect).not.toHaveBeenCalled();
     await whenExportsSettle();
   });
 
