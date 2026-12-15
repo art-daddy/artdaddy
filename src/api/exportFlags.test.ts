@@ -66,6 +66,7 @@ const LATER_FLAG_NAMES = [
   "speech_word_times",
   "quick_route",
   "speech_voice_filter",
+  "segments",
   "chip_apple",
 ];
 

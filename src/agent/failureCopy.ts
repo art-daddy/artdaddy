@@ -49,6 +49,10 @@ export const ROUND_SERVER_CODES: Readonly<Record<string, Described>> = {
       "The AI model you picked isn't available right now. Choose another one in the model menu and send your message again.",
     retryable: false,
   },
+  model_requires_paid_plan: {
+    message: "This model isn't available on your account. Pick another model from the model menu.",
+    retryable: false,
+  },
   invalid_request: {
     message: `The app sent a request the service couldn't read. Update ArtDaddy, and if you are up to date ${REPORT}.`,
     retryable: false,

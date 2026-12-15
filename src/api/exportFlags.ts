@@ -108,6 +108,11 @@
 //               voice are never transcribed or guessed as a language, and a file with no voice is kept as no speech
 //               (speechVoiceFilter.ts) (off: as in 0.29.1: every transcription runs without the voice filter, and
 //               transcripts made with it are no longer read)
+//   segments
+//               a long export that the graphics chip encodes is drawn and encoded in segments, each into a file of
+//               its own, and the segments are joined into the file without encoding again, a key frame at each join
+//               (exportSegments.ts decides which exports: this switch only takes it away) (off: as in 0.31.0: a long
+//               export is drawn in parts and encoded once, into one file)
 //   chip_apple
 //               a Mac's own graphics chip (Apple's VideoToolbox encoder) may be tested, offered and chosen (off: never;
 //               the processor encodes, as before)
@@ -174,6 +179,7 @@ export const EXPORT_FLAG_NAMES = [
   "speech_word_times",
   "quick_route",
   "speech_voice_filter",
+  "segments",
   "chip_apple",
 ] as const;
 export type ExportFlagName = (typeof EXPORT_FLAG_NAMES)[number];
@@ -214,6 +220,7 @@ export const COMPILED_FLAG_DEFAULTS: Readonly<Record<ExportFlagName, boolean>> =
   speech_word_times: true,
   quick_route: true,
   speech_voice_filter: true,
+  segments: true,
   chip_apple: true,
 };
 

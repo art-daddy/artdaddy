@@ -64,34 +64,53 @@ describe("parseNativeDiagnostics", () => {
   });
 });
 
-// The app process's own word on how the worker that writes the file ended (stream.rs `encoder_diagnostics`; its test reads the
-// same line). It is printed once per run after every worker of the run has gone, so the last one is the app process's, whatever
-// a worker printed before it.
+// The app process's own word on how an export's worker ended (stream.rs `encoder_diagnostics`; its test reads the same line). It is
+// printed once that worker has gone, so the last one is the app process's, whatever a worker printed before it.
 describe("the app process's word on the encoder", () => {
-  const encoder = (ended: string, final = true, status = "signal 11") =>
-    `native render encoder: ${JSON.stringify({ ended, final, status })}\n`;
+  const encoder = (ended: string, final = true, status = "signal 11", chip = final) =>
+    `native render encoder: ${JSON.stringify({ ended, final, chip, status })}\n`;
 
-  it("reads how the worker that writes the file ended, and whether it was the final encode", () => {
+  it("reads how the worker ended, whether it wrote the file and whether it ran a graphics chip's encoder", () => {
     expect(parseNativeDiagnostics(encoder("faulted")).encoder).toEqual({
       final: true,
+      chip: true,
       ended: "faulted",
     });
     expect(parseNativeDiagnostics(encoder("stopped", false, "exit 1")).encoder).toEqual({
       final: false,
+      chip: false,
       ended: "stopped",
+    });
+    // A segment runs the chip's encoder but does not write the file; the join that copies the segments writes it on no chip.
+    expect(parseNativeDiagnostics(encoder("faulted", false, "signal 11", true)).encoder).toEqual({
+      final: false,
+      chip: true,
+      ended: "faulted",
+    });
+    expect(parseNativeDiagnostics(encoder("failed", true, "exit 1", false)).encoder).toEqual({
+      final: true,
+      chip: false,
+      ended: "failed",
     });
     // The line exactly as the Windows build prints it, in the order its JSON writer keeps.
     expect(
       parseNativeDiagnostics(
+        'native render encoder: {"chip":true,"ended":"faulted","final":true,"status":"exit 0xc0000005"}\n',
+      ).encoder,
+    ).toEqual({ final: true, chip: true, ended: "faulted" });
+    // A line that does not say whether a chip ran is not read: who ran the chip's encoder is never guessed.
+    expect(
+      parseNativeDiagnostics(
         'native render encoder: {"ended":"faulted","final":true,"status":"exit 0xc0000005"}\n',
       ).encoder,
-    ).toEqual({ final: true, ended: "faulted" });
+    ).toBeUndefined();
   });
 
   it("keeps the last word, even after a worker printed one that looks like it", () => {
     const forged = `[mov,mp4,m4a @ 0x61] could not find codec parameters: ${encoder("faulted")}`;
     expect(parseNativeDiagnostics(forged + encoder("stopped")).encoder).toEqual({
       final: true,
+      chip: true,
       ended: "stopped",
     });
     // A last word that cannot be read takes back what an earlier one said, rather than leave it standing.
@@ -217,5 +236,32 @@ describe("limitThatFired", () => {
     const error =
       "Cannot allocate memory\nnative render failed: render resident memory budget exceeded: sampled=1, limit=0";
     expect(limitThatFired(error, none)).toBe("resident");
+  });
+
+  // art-daddy/backlog#591: the app process ends a native render's text with its own account of the failure that came first, and
+  // the limit is read from that account. A decoder that is refused memory drops a packet and goes on, so a worker can say it and
+  // keep working while another worker's failure stops the export.
+  it("reads the limit from the app's own account of the failure that came first, not from a worker that carried on", () => {
+    const carriedOn =
+      "[vist#0:0/h264 @ 0000021] [dec:h264 @ 0000022] Error while decoding stream #0:0: Cannot allocate memory\n" +
+      resident(1_300_000_000, 3.5 * GIB) +
+      budget(4 * GIB, 1 * GIB);
+    const encoderFailed =
+      carriedOn +
+      "native streaming render failed: final encoder failed: worker exited with exit code: 0xffffffea; stderr: " +
+      "[h264_amf @ 0000028f] Error submitting video frame to the encoder | Conversion failed!\n";
+    expect(limitThatFired(encoderFailed, parseNativeDiagnostics(encoderFailed))).toBeUndefined();
+    // A limit the account names is read, whatever came before it.
+    const floor =
+      carriedOn +
+      "native streaming render failed: render memory floor crossed: the PC has 410 MiB left and keeps 768 MiB for itself\n";
+    expect(limitThatFired(floor, parseNativeDiagnostics(floor))).toBe("pc_floor");
+    // So is a refusal in the failing worker's own words, which travel inside the account, with the facts of the whole run.
+    const refused =
+      resident(1_300_000_000, 3.5 * GIB) +
+      budget(4 * GIB, 4 * GIB - 1000) +
+      "native streaming render failed: producer 1 failed: worker exited with exit code: 0xfffffff4; stderr: " +
+      "[fc#0 @ 0000021] Error while filtering: Cannot allocate memory | Conversion failed!\n";
+    expect(limitThatFired(refused, parseNativeDiagnostics(refused))).toBe("commit");
   });
 });

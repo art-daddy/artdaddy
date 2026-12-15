@@ -4,22 +4,23 @@
 // stream.rs): the resident-memory peak and the limit it ran under, the temporary-space peak, and the
 // commit limit and peak. They already feed the export-time estimate; here they also say how much
 // memory an export really used and which limit stopped it, so the limits can be set from evidence.
-// An export's run also says how the worker that writes its file ended: the one rule for a failure the
-// graphics chip can cause reads it (exportQueue.ts `chipFailureOf`), because a crash prints nothing.
+// An export's run also says how each of its workers ended, and whether it ran a graphics chip's
+// encoder: the one rule for a failure the graphics chip can cause reads it (exportQueue.ts
+// `chipFailureOf`), because a crash prints nothing.
 //
 // The formats are the Rust formats, word for word:
 //   native render resident: {"limit":N,"sampled_peak":N,"workers_at_peak":[...]}
 //   native render temporary: {"accounted_peak_payload_bytes":N}
 //   native render budget: configured_commit=N, reported_peak=N; peak is accounting, not ...
-//   native render encoder: {"ended":"faulted","final":true,"status":"signal 11"}
+//   native render encoder: {"chip":true,"ended":"faulted","final":true,"status":"signal 11"}
 //   native render failed: <why>
 import type { ExportLimit } from "../api/exportVocabulary";
-import { MEMORY_REFUSED } from "../api/exportReason";
+import { MEMORY_REFUSED, causeOf } from "../api/exportReason";
 
-/** How the worker that writes the export's file ended, as the app process that owns it saw it (stream.rs `EncoderEnd`):
- *  `faulted` a crash of its own, `failed` an error before anything else was stopped, `stopped` the app process stopped it for
- *  something else first (a Cancel, a limit, a part that failed), `killed` a signal nothing in the app sent, `early` a clean exit
- *  before all of its input, `unknown` its end could not be read. */
+/** How an export's worker ended, as the app process that owns it saw it (stream.rs `EncoderEnd`): `faulted` a crash of its own,
+ *  `failed` an error before anything else was stopped (or the app process ended it after the run was stopped for its own end),
+ *  `stopped` the app process stopped it for something else first (a Cancel, a limit, a part that failed), `killed` a signal the
+ *  app process did not send, `early` a clean exit before all of its input, `unknown` its end could not be read. */
 export const ENCODER_ENDS = [
   "completed",
   "faulted",
@@ -37,10 +38,11 @@ export interface NativeRunFacts {
   commitLimitBytes?: number;
   commitPeakBytes?: number;
   temporaryPeakBytes?: number;
-  /** The app process's own word on the worker that writes the file: whether it was the final encode (the one a graphics chip
-   *  runs) and how it ended. The app process prints it once per run after every worker of the run has gone, so the last one
-   *  is always its own whatever a worker printed; one that cannot be read leaves this out. */
-  encoder?: { readonly final: boolean; readonly ended: EncoderEnd };
+  /** The app process's own word on the last export worker to end: whether it wrote the export's file (`final`), whether it ran a
+   *  graphics chip's encoder (`chip`: the final encode of an export on a chip, or a segment of one) and how it ended. The app
+   *  process prints it once that worker has gone, so the last one is always its own whatever a worker printed; one that cannot be
+   *  read leaves this out. */
+  encoder?: { readonly final: boolean; readonly chip: boolean; readonly ended: EncoderEnd };
 }
 
 const MIB = 1024 * 1024;
@@ -91,8 +93,8 @@ export function parseNativeDiagnostics(stderr: string): NativeRunFacts {
       const ended = (ENCODER_ENDS as readonly unknown[]).includes(parsed?.ended)
         ? (parsed?.ended as EncoderEnd)
         : null;
-      if (ended !== null && typeof parsed?.final === "boolean")
-        facts.encoder = { final: parsed.final, ended };
+      if (ended !== null && typeof parsed?.final === "boolean" && typeof parsed?.chip === "boolean")
+        facts.encoder = { final: parsed.final, chip: parsed.chip, ended };
       else delete facts.encoder;
     }
   }
@@ -106,11 +108,12 @@ export function mibBand(bytes: number | undefined): number | undefined {
   return Math.max(MIB_STEP, steps * MIB_STEP);
 }
 
-/** Which limit ended an export, read from the failure text. Only the explicit words of a limit count:
- *  the resident summary line and the "output write boundary refused completion" line are printed for
- *  EVERY failed run (they are consequences, not causes), so neither says anything here. */
+/** Which limit ended an export, read from the failure text's cause (`causeOf`: the app process's own account of the
+ *  failure that happened first, when the text has one). Only the explicit words of a limit count: the resident summary line
+ *  and the "output write boundary refused completion" line are printed for EVERY failed run (they are consequences, not
+ *  causes), so neither says anything here. */
 export function limitThatFired(error: string, facts: NativeRunFacts): ExportLimit | undefined {
-  const text = error.toLowerCase();
+  const text = causeOf(error).toLowerCase();
   if (!text) return undefined;
   // The app's own stop for keeping the PC usable names itself; nothing else in the text outranks it.
   if (/memory floor crossed/.test(text)) return "pc_floor";

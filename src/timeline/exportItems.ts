@@ -258,13 +258,15 @@ export interface ClipAgain {
 }
 
 /** How a failed export is started again (render.ts retryOf): the rung it failed at and the one to start at, the processor
- *  after the graphics chip failed it, 0.27.0's recipe, the frugal command, the attempt it continues, and for one clip of a
- *  call, that clip. Never a tool argument. */
+ *  after the graphics chip failed it, 0.27.0's recipe, without segments (an export that was drawn in them, exportQueue.ts
+ *  `startsUnsegmented`), the frugal command, the attempt it continues, and for one clip of a call, that clip. Never a tool
+ *  argument. */
 export interface Retrying {
   from: Rung;
   minRung: Rung;
   processor?: true;
   plain?: true;
+  unsegmented?: true;
   frugal?: true;
   restart?: RestartLink;
   clip?: ClipAgain;
@@ -386,7 +388,7 @@ async function exportClipAgain(
       ...(again.restart ? { restart: again.restart } : {}),
       ...(moved ? { moved: true as const } : {}),
       // Its own way to start again, to the file it is now: a Try again of this attempt starts the same clip again.
-      startAgain: retryOf(args, ctx, undefined, again.plain, {
+      startAgain: retryOf(args, ctx, undefined, again.plain, undefined, {
         clipId: again.clip.clipId,
         dir,
         filename,
@@ -603,7 +605,7 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
         // app itself when the graphics chip fails it (the clip alone, on the processor, to the same file).
         ...(p.kind === "clip"
           ? {
-              startAgain: retryOf(args, ctx, undefined, undefined, {
+              startAgain: retryOf(args, ctx, undefined, undefined, undefined, {
                 clipId: p.clipId,
                 dir: folder.dir,
                 filename: p.filename,

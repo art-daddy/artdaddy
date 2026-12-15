@@ -728,6 +728,38 @@ describe("a failure the chip does not explain is not restarted", () => {
         "native render failed: worker exited with signal: 9 (SIGKILL)\n",
       "render_failed",
     ],
+    // art-daddy/backlog#591: a streamed render's text holds every worker's lines before the app's own account of the failure
+    // that came first. AMD's encoder prints this warning at the start of every export the app sends it (artdaddy-ffmpeg 7.1,
+    // h264_amf with the app's cqp settings at -loglevel warning, captured 13 Dec 2026), so the encoder's name in a worker's
+    // line is not the chip failing: here a source file broke.
+    [
+      "a source file that broke while the chip's encoder ran",
+      "[h264_amf @ 0000028ecfad03c0] VBAQ is not supported by cqp Rate Control Method, automatically disabled\n" +
+        "native streaming render failed: producer 2 failed: worker exited with exit code: 0xbebbb1b7; stderr: " +
+        "[in#0 @ 0000026a1c2be880] Error opening input: Invalid data found when processing input | Error opening input " +
+        "file C:/media/b.mp4. | Error opening input files: Invalid data found when processing input\n",
+      "render_failed",
+    ],
+    // The same on the merged app process, which says how the encoder ended (stopped for the part), and on the one-pass engine,
+    // where the one worker that reads the sources also runs the chip's encoder and ends with its own error: the warning AMD's
+    // encoder prints at its start says nothing of a failure (review 187-b, step-11 merge with art-daddy/backlog#591).
+    [
+      "a source file that broke while the chip's encoder ran, the encoder stopped for it",
+      "[h264_amf @ 0000028ecfad03c0] VBAQ is not supported by cqp Rate Control Method, automatically disabled\n" +
+        encoderEnd("stopped", true, "exit 0x53544f50") +
+        "native streaming render failed: producer 2 failed: worker exited with exit code: 0xbebbb1b7; stderr: " +
+        "[in#0 @ 0000026a1c2be880] Error opening input: Invalid data found when processing input\n",
+      "render_failed",
+    ],
+    [
+      "a source file that broke in the one worker that also ran the chip's encoder",
+      "[h264_amf @ 0000028ecfad03c0] VBAQ is not supported by cqp Rate Control Method, automatically disabled\n" +
+        "[mov,mp4,m4a @ 000001] stream 0, offset 0x30: partial file\n".repeat(12) +
+        encoderEnd("failed", true, "exit 0xbebbb1b7") +
+        "native render failed: worker exited with exit code: 0xbebbb1b7; stderr: " +
+        "[in#0 @ 0000026a1c2be880] Error during demuxing: Invalid data found when processing input | Conversion failed!\n",
+      "render_failed",
+    ],
   ])("%s", async (_name, error, code) => {
     const t = await longProject();
     const started = await t.exportNow("long");

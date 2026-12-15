@@ -26,10 +26,32 @@ export type ExportReasonCode = (typeof EXPORT_REASON_CODES)[number];
 export const MEMORY_REFUSED =
   /cannot allocate memory|out of memory|not enough memory|\bmalloc of size \d+ failed|failed to allocate|could not allocate|\benomem\b/;
 
-/** The reason a failure's text points at. Only the first 32 KiB is read, so a runaway log cannot make
- *  the rule slow; the order is the order of confidence (a full disk is named before a render failed). */
+/** How the app process starts its own account of why a native render failed (src-tauri/src/jobs/stream.rs). It prints it
+ *  last, after every worker's log, and it names the failure that happened first, with that worker's last lines. */
+const NATIVE_CAUSE_MARKERS = [
+  "native streaming render failed: ",
+  "native render failed: ",
+] as const;
+
+/** Where the app process's own account of a failure starts in `text` (the last one, when the text holds several), or -1. */
+export function causeAt(text: string): number {
+  const all = String(text ?? "");
+  return Math.max(...NATIVE_CAUSE_MARKERS.map((marker) => all.lastIndexOf(marker)));
+}
+
+/** The part of a failure's text that says why it failed: from the app process's own account on, or the whole text when it
+ *  has none. What the workers printed before it includes what the app's own stop did to the others (a closed pipe, a cut
+ *  stream), and the first of those in the text is not the first to happen (art-daddy/backlog#591). */
+export function causeOf(text: string): string {
+  const all = String(text ?? "");
+  const at = causeAt(all);
+  return at < 0 ? all : all.slice(at);
+}
+
+/** The reason a failure's text points at, read from its cause ({@link causeOf}). Only the first 32 KiB is read, so a runaway
+ *  log cannot make the rule slow; the order is the order of confidence (a full disk is named before a render failed). */
 export function reasonOfError(text: string): ExportReasonCode {
-  const error = String(text ?? "")
+  const error = causeOf(String(text ?? ""))
     .slice(0, 32_768)
     .toLowerCase();
   if (/no space left|enospc|disk.*full/.test(error)) return "storage_full";

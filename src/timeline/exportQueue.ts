@@ -158,6 +158,7 @@ import {
   parseNativeDiagnostics,
   type NativeRunFacts,
 } from "./nativeDiagnostics";
+import { causeOf } from "../api/exportReason";
 import { attempts, type Restarted, type RestartLink } from "./exportAttempts";
 import { checkForExport } from "./exportReads";
 import {
@@ -491,9 +492,13 @@ export interface ExportRecord {
   route?: RouteKind;
   /** The export failed in a way a chip can cause, and it ran on one: Try again runs it on the processor. */
   chipFailed?: true;
-  /** Its plan ran a lean render path (leanRecord.ts, Phase 3a) or joined spans (fix 4, `LeanRecord.joined`): when it fails, Try again builds 0.27.0's
-   *  recipe (`plain` of {@link ExportRetry}), so a lean path cannot make the same project fail twice; not after a failure no recipe can cause (ENVIRONMENT_FAILURES). */
+  /** Its plan ran a lean render path (leanRecord.ts, Phase 3a) or joined spans (fix 4, `LeanRecord.joined`): when it fails, Try again builds 0.27.0's recipe
+   *  (`plain` of {@link ExportRetry}), so a lean path cannot make the same project fail twice; not after a failure no recipe can cause (ENVIRONMENT_FAILURES). */
   lean?: true;
+  /** It was drawn in segments (`LeanRecord.segmented`, exportSegments.ts): whatever it failed of, a full drive included, it is never started again in
+   *  segments (`unsegmented` of {@link ExportRetry}), and neither is any later attempt of it. Segments write files of their own that today's streamed
+   *  command does not, so a retry in segments could fail the same way. */
+  segmented?: true;
   /** A way to start this export again is offered (see {@link offerExportRetry}): the card shows Try again on it
    *  once it has failed. */
   canRetry?: true;
@@ -615,6 +620,9 @@ export type ExportRetry = (
     processor?: true;
     /** The export that failed ran a lean render path (Phase 3a): the new export is built with 0.27.0's recipe. */
     plain?: true;
+    /** The export that failed was drawn in segments (exportSegments.ts): the new export, and every one started again after it, is built without them,
+     *  on today's command, whatever the failure was. */
+    unsegmented?: true;
     /** The export that failed spent extra memory for speed and stopped for memory: the new export is built frugal, today's proven
      *  command (ExportOptions `frugal`). Only the app's own restart asks it; a person's Try again is planned as any export is. */
     frugal?: true;
@@ -650,6 +658,14 @@ function startsPlain(
   error: string | undefined,
 ): boolean {
   return record?.lean === true && !ENVIRONMENT_FAILURES.has(failureOf(error).code);
+}
+
+/** Whether starting a failed export again builds it without segments (`unsegmented` of {@link ExportRetry}): it was drawn in segments. Whatever the
+ *  failure, those no recipe can cause included: unlike 0.27.0's recipe, today's command is not slower, and segments write files of their own. The ONE rule
+ *  beside {@link startsPlain}: the person's Try again and every restart the app starts by itself read it, and the attempt started from it carries it on
+ *  (render.ts `retryOf`), so no later attempt of the export is drawn in segments either. */
+function startsUnsegmented(record: Pick<ExportRecord, "segmented"> | undefined): boolean {
+  return record?.segmented === true;
 }
 
 /** The rungs Try again may step through on this export: the ones its command really has, and only the normal one
@@ -700,6 +716,8 @@ export async function retryExport(
       // A lean render path ran: the person's click builds 0.27.0's recipe. Not after a failure no recipe can cause (a full or unwritable drive, a source file
       // that is gone): 0.27.0's recipe would only be slower there, and a retry in another folder keeps the speed.
       ...(startsPlain(record, record.error) ? { plain: true as const } : {}),
+      // Drawn in segments: never again in segments, whatever the failure (a full drive included).
+      ...(startsUnsegmented(record) ? { unsegmented: true as const } : {}),
       ...(options.saveTo ? { saveTo: options.saveTo } : {}),
     });
   } catch (error) {
@@ -949,8 +967,33 @@ function recordChoice(story: ExportStory, choice: ChoiceFacts): void {
 const HARDWARE_ENCODER_WORDS =
   /\bh264_(?:amf|nvenc|qsv|videotoolbox)\b|\b(?:amf|nvenc|qsv|mfx|nvcuda|cuda|videotoolbox)\b/i;
 
+/** Whether a failure's cause names a hardware encoder ({@link HARDWARE_ENCODER_WORDS}), read from the app process's account of the
+ *  failure that came first (`causeOf`): an encoder that only logged its name before another worker failed did not fail. */
+function namesHardwareEncoder(error: string): boolean {
+  return HARDWARE_ENCODER_WORDS.test(causeOf(error));
+}
+
+/** Words that say something failed. A hardware encoder that names itself with them says it failed; without them it only says
+ *  something at its start: AMD's encoder warns at every export the app sends it ("VBAQ is not supported by cqp Rate Control
+ *  Method, automatically disabled", art-daddy/backlog#591), and that is not the chip failing. */
+const FAILURE_WORDS = /\b(?:errors?|fail(?:s|ed|ure)?|cannot|can't|could not|unable)\b/i;
+
+/** How the app process starts its own account of a failure (exportReason.ts `causeOf` reads it): not a worker's line. */
+const ACCOUNT_LINE = /native (?:streaming )?render failed: /;
+
+/** Whether a worker said, anywhere in what the app process kept of the run, that a hardware encoder failed: a line that names one
+ *  with words of a failure. The app process's own account is read by {@link namesHardwareEncoder}, not here. */
+function hardwareEncoderFailedIn(stderr: string): boolean {
+  return stderr
+    .split(/\r?\n/)
+    .some(
+      (line) =>
+        !ACCOUNT_LINE.test(line) && HARDWARE_ENCODER_WORDS.test(line) && FAILURE_WORDS.test(line),
+    );
+}
+
 /** What the app process kept of a failed run, for the rule below: all it printed (the failure's own words carry an excerpt of
- *  it, which can leave out the line that names the encoder), its own word on how the worker that wrote the file ended, and the
+ *  it, which can leave out the line that names the encoder), its own word on how the last export worker to end ended, and the
  *  engine the run was on. An export with no app process (the page ran it) has its excerpt alone. */
 export interface FailedRunEvidence {
   readonly stderr?: string;
@@ -958,23 +1001,26 @@ export interface FailedRunEvidence {
   readonly engine?: string;
 }
 
-/** The final encoder gave out by itself, as the app process saw it (it prints nothing of its own when it crashes): it crashed,
- *  or, on the streamed engine where it only encodes what the parts hand it, it ended with an error before anything else was
- *  stopped. On the one-pass engine the worker also reads the sources, so an error of its own is told by its words alone. */
+/** The chip's encoder gave out by itself, as the app process saw the worker that ran it (it prints nothing of its own when it
+ *  crashes): that worker crashed, or, on the streamed engine where the final encoder only encodes what the parts hand it, it
+ *  ended with an error before anything else was stopped. A worker that also reads the sources (one pass, a segment) and ended
+ *  with an error is told by its words alone. A worker that did not run the chip's encoder (a part of a sequence, the sound, the
+ *  join that copies the segments) is never the chip's. */
 function encoderGaveOut(run: FailedRunEvidence): boolean {
   const end = run.encoder;
-  if (!end?.final) return false;
+  if (!end?.chip) return false;
   return end.ended === "faulted" || (end.ended === "failed" && run.engine === "partition-pipes-v1");
 }
 
 /** THE rule for a failure the graphics chip can cause, which everything that answers for one reads: the chip set aside, the
  *  export's story, Try again on the processor and the app's own restart on it (the restart's facts carry this answer). It names
  *  the maker of the chip the export ran on when the failure is something a chip can cause and not the disk's, the sources', the
- *  PC's memory, a Cancel or the person's. A failure that is only "the render failed" is the chip's when the chip's encoder is
- *  named in anything the app process kept of the run, or when the final encoder gave out by itself (a crash prints nothing): a
- *  broken source file or a filter that cannot be made fails the same way on any encoder and names neither. A file that did not
- *  pass its check, or a hang, cannot be told apart from the chip's fault and is taken as one: the processor is the encode that
- *  is known to work. */
+ *  PC's memory, a Cancel or the person's. A failure that is only "the render failed" is the chip's when its cause names the
+ *  chip's encoder; when a worker said the chip's encoder failed anywhere in what the app process kept of the run, unless the app
+ *  process says the encoder was stopped for something else first (a part, a limit, a Cancel); or when the chip's encoder gave
+ *  out by itself (a crash prints nothing). A broken source file or a filter that cannot be made fails the same way on any encoder
+ *  and names neither. A file that did not pass its check, or a hang, cannot be told apart from the chip's fault and is taken as
+ *  one: the processor is the encode that is known to work. */
 export function chipFailureOf(
   choice: ChoiceFacts | undefined,
   error: string,
@@ -984,7 +1030,8 @@ export function chipFailureOf(
   const code = failureOf(error).code;
   if (code === "verification_failed" || code === "time_limit") return choice.encoder;
   if (code !== "render_failed" && code !== "unknown") return null;
-  if (HARDWARE_ENCODER_WORDS.test(error) || HARDWARE_ENCODER_WORDS.test(run.stderr ?? ""))
+  if (namesHardwareEncoder(error)) return choice.encoder;
+  if (run.encoder?.ended !== "stopped" && hardwareEncoderFailedIn(run.stderr ?? ""))
     return choice.encoder;
   return encoderGaveOut(run) ? choice.encoder : null;
 }
@@ -1425,6 +1472,12 @@ export interface ExportSpec {
   /** What happened to this export so far (see exportTrace.ts). Set by the queue when the request
    *  arrives; a caller leaves it out. */
   story?: ExportStory;
+  /** The same export as the server's switches allow it now, or null while they still allow it as it was built (render.ts: a long export drawn
+   *  in segments, once the `segments` switch is off, is built again on the same snapshot as today's command and fingerprinted afresh). Asked at
+   *  the queue's door ({@link confirmExportRequest}), before the export is measured and again before it is admitted: an export is handed to the
+   *  app process as the switches stand then. One the app process holds already (queued there behind another export, or running) runs as it was
+   *  handed over, as with every switch that shapes a command. */
+  replan?: () => Promise<ExportSpec | null>;
   /** Runs the encode. Rejects with a message on failure. `jobId` names the job everywhere: the
    *  ledger, this queue and the supervisor. */
   run: (
@@ -1637,6 +1690,9 @@ async function reportSettledExport(
       visual_layers: spec.meta?.visual_layers,
       owner: spec.owner ?? spec.meta?.owner,
       ...(story ? { trace: story.trace.snapshot() } : {}),
+      // The report has two engines only: an export drawn in segments (its local population `segments-v1`) runs as a plain step sequence on the
+      // one-pass engine's backend and is reported as one pass, as it was before its runs were measured apart. A value of its own would be a
+      // new fact sent to the server.
       ...(engine
         ? { engine: (engine === "partition-pipes-v1" ? "streamed" : "one_pass") as ExportEngine }
         : {}),
@@ -2017,8 +2073,14 @@ async function askNatively(
  *  space really counts and a repeat is the same question with the new numbers. Resolves with whether the
  *  room for the files is established; throws {@link ExportRequestError} when nothing may start. A request asked over
  *  MCP (`lane`) has its caller answered the moment it first asks the person, and goes on waiting without the call
- *  (exportAwaiting.ts). */
-async function confirmExportRequest(specs: readonly ExportSpec[], lane?: Lane): Promise<boolean> {
+ *  (exportAwaiting.ts).
+ *
+ *  It is also the queue's door for the server's switches that shape a command (ExportSpec `replan`): every export, from the menu, the chat,
+ *  MCP, Try again or the app's own restart, is admitted through here and handed to the app process at once after it, so a plan a switch took
+ *  away since it was built (planned, or held by a question here) is built again on the same snapshot before the PC is measured for it, and
+ *  once more as the request is let through; one built again is measured again before it is admitted, and a heads-up the person already
+ *  continued past is not put again about it. `specs` is replaced in place. */
+async function confirmExportRequest(specs: ExportSpec[], lane?: Lane): Promise<boolean> {
   const refuse = async (status: "cancelled" | "declined" | "blocked"): Promise<never> => {
     throw new ExportRequestError(
       status === "blocked"
@@ -2032,6 +2094,35 @@ async function confirmExportRequest(specs: readonly ExportSpec[], lane?: Lane): 
   };
   const stopped = () =>
     specs.some((spec) => spec.submissionSignal?.aborted || !spec.store.sessionLive());
+  // Whether a plan of the request was built again for the switches: from then on, a heads-up the person already continued past says nothing new.
+  let replanned = false;
+  /** Builds again, in place, every plan of the request a switch no longer allows as it was built (ExportSpec `replan`), keeping what the queue
+   *  gave the request (its owner and its story). True when one was. */
+  const replan = async (): Promise<boolean> => {
+    let any = false;
+    for (let index = 0; index < specs.length; index++) {
+      const spec = specs[index];
+      if (!spec.replan) continue;
+      let next: ExportSpec | null;
+      try {
+        next = await spec.replan();
+      } catch {
+        return refuse(stopped() ? "cancelled" : "blocked");
+      }
+      if (!next) continue;
+      specs[index] = {
+        ...next,
+        ...(spec.owner ? { owner: spec.owner } : {}),
+        dependencies: [...next.dependencies],
+        ...(next.meta ? { meta: structuredClone(next.meta) } : {}),
+        ...(next.workload ? { workload: structuredClone(next.workload) } : {}),
+        story: spec.story,
+      };
+      any = true;
+    }
+    if (any) replanned = true;
+    return any;
+  };
   // Over MCP, the person is about to be asked: the caller is answered now with the ids its files will be admitted under,
   // and from here the request no longer follows the call, so the question stays until the person answers it.
   const waitOnPerson = (question: ExportQuestion): void => {
@@ -2061,9 +2152,18 @@ async function confirmExportRequest(specs: readonly ExportSpec[], lane?: Lane): 
   // starts again at a folder they chose (a restart carries what was waived before the move).
   const waived = new Set<ExportQuestionKind>(specs[0].waived ?? []);
   for (let round = 0; round < MAX_QUESTION_ROUNDS; round++) {
+    await replan();
     const { picture, storageReady } = await measurePreflight(specs, refuse);
-    const questions = planQuestions(picture, waived);
-    if (questions.length === 0) return storageReady;
+    const continued = specs[0].story ? (noticesContinued.get(specs[0].story) ?? 0) : 0;
+    const questions = planQuestions(picture, waived).filter(
+      (question) =>
+        !(replanned && question.kind === "notice" && (question.bands.m & ~continued) === 0),
+    );
+    // The request is let through as the switches stand now; a plan built again is measured again first.
+    if (questions.length === 0) {
+      if (await replan()) continue;
+      return storageReady;
+    }
     // An export the app starts again by itself asks nobody anything: no one may be there (an assistant started it), and a
     // question means the room it bet on is not there. It is a refusal, and the first attempt's plain failure stands. The one
     // exception is a heads-up whose every reason the person already continued past in the first attempt: it is not a
@@ -2073,7 +2173,9 @@ async function confirmExportRequest(specs: readonly ExportSpec[], lane?: Lane): 
       const nothingNew = questions.every(
         (question) => question.kind === "notice" && (question.bands.m & ~seen) === 0,
       );
-      return nothingNew ? storageReady : refuse("declined");
+      if (!nothingNew) return refuse("declined");
+      if (await replan()) continue;
+      return storageReady;
     }
     if (!hostMounted()) {
       for (const question of questions) {
@@ -2084,6 +2186,7 @@ async function confirmExportRequest(specs: readonly ExportSpec[], lane?: Lane): 
         if (decision === "unavailable") return refuse("blocked");
         noteNoticeContinued(specs, question);
       }
+      if (await replan()) continue;
       return storageReady;
     }
     const question = questions[0];
@@ -2101,9 +2204,10 @@ async function confirmExportRequest(specs: readonly ExportSpec[], lane?: Lane): 
         waived.add(question.kind);
         break;
       case "continue":
-        // A notice is a heads-up, not a shortage: nothing to measure again.
+        // A notice is a heads-up, not a shortage: nothing to measure again, unless a plan was built again while it was up.
         if (question.kind === "notice") {
           noteNoticeContinued(specs, question);
+          if (await replan()) continue;
           return storageReady;
         }
         // The person chose another folder for the video: this request ends here and the caller starts it
@@ -2388,6 +2492,7 @@ async function admitExport(
     ...(spec.meta?.plan?.lean?.ran?.length || spec.meta?.plan?.lean?.joined
       ? { lean: true as const }
       : {}),
+    ...(spec.meta?.plan?.lean?.segmented ? { segmented: true as const } : {}),
     ...(spec.meta?.choice && spec.meta.choice.encoder !== "x264"
       ? { encoder: spec.meta.choice.encoder, reason: spec.meta.choice.reason }
       : {}),
@@ -2531,6 +2636,8 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
       Date.now,
       () => story.enter("rendering"),
       stallPolicy,
+      // A long export drawn in segments may run its steps side by side (render.ts `renderParallel`): each is watched for its own silence.
+      spec.meta?.plan?.lean?.segmented === true,
     );
     // A sleep is a gap between two marks of the same clock, so the first mark is the run's start.
     noteWatchTick3c(jobId);
@@ -3131,6 +3238,10 @@ async function continueRestart(
                   : {}),
               }
             : {}),
+          // Drawn in segments: the restart is not, whatever its row (the frugal and the processor's builds never are), and neither is any Try again after it.
+          ...(startsUnsegmented(records.find((r) => r.job_id === x.jobId))
+            ? { unsegmented: true as const }
+            : {}),
           restart: {
             kind: "auto",
             from: x.jobId,
@@ -3209,18 +3320,41 @@ function exportMeta(v: JobView): ExportJobMeta | null {
   return m as ExportJobMeta;
 }
 
+/** The steps of a job the app process says have ended well while its steps run side by side (src-tauri/src/jobs.rs, art-daddy/artdaddy#172: the
+ *  job's view carries `_native_steps_done` in its meta, the job's command numbers in ascending order, every step below `JobView.step` among them;
+ *  absent outside such a range, and written by the app process alone). Anything else is not read at all: a value that is not a list of whole
+ *  numbers, none below 0, in ascending order says nothing a page may count on, and the page counts what it would without it. */
+function stepsDoneOf(meta: JobView["meta"] | undefined): number[] {
+  const told = meta?._native_steps_done;
+  if (!Array.isArray(told)) return [];
+  const steps: number[] = [];
+  for (const step of told) {
+    if (typeof step !== "number" || !Number.isSafeInteger(step) || step < 0) return [];
+    if (steps.length > 0 && step <= steps[steps.length - 1]) return [];
+    steps.push(step);
+  }
+  return steps;
+}
+
 /** The reader of a render's progress for a page that joins the render where it is: the way the page that started it read it, from the newest block of what the app process kept of its output
  *  (a step marker first for a render made in parts, so that block is read as the part it belongs to). Not the whole of that output: it holds minutes of a long render, and read in one instant it
- *  would look like progress made in no time (ffmpegProgress.ts, `newestProgressBlock`). */
+ *  would look like progress made in no time (ffmpegProgress.ts, `newestProgressBlock`). A long export made in segments is told, once, every step the app process says is over (each one before
+ *  the step it is at, and each it names done while its steps run side by side) and each other step's newest report in that output (render.ts `joinedSegmentsReporter`), so its one bar counts
+ *  them all from the start and nothing it made before the page came is taken for progress made since. */
 export async function joinedProgressReader(
-  plan: Pick<import("./render").ExportJobPlan, "duration" | "stepDurations"> & {
-    output?: Pick<import("./render").ExportJobPlan["output"], "fps">;
-  },
-  v: Pick<JobView, "stdout_tail" | "step">,
+  plan: Parameters<(typeof import("./render"))["exportProgressReporter"]>[0],
+  v: Pick<JobView, "stdout_tail" | "step"> & { meta?: JobView["meta"] },
 ): Promise<(chunk: string) => void> {
-  const { exportProgressReporter } = await import("./render");
+  const { exportProgressReporter, joinedSegmentsReporter } = await import("./render");
+  const step = v.step ?? 0;
+  const segmented = joinedSegmentsReporter(plan, {
+    step,
+    done: stepsDoneOf(v.meta),
+    tail: v.stdout_tail,
+  });
+  if (segmented) return segmented;
   const read = exportProgressReporter(plan);
-  if (plan.stepDurations) read(`artdaddy_step=${v.step ?? 0}\n`);
+  if (plan.stepDurations) read(`artdaddy_step=${step}\n`);
   read(newestProgressBlock(v.stdout_tail));
   return read;
 }

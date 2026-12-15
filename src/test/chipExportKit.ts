@@ -77,10 +77,16 @@ export const MEMORY_SHORT =
   resident(1.2 * GIB) +
   "native render failed: render memory floor crossed: the PC has 410 MiB left and keeps 768 MiB for itself\n";
 
-/** The app process's own word on how the worker that writes the file ended (src-tauri/src/jobs/stream.rs `encoder_diagnostics`),
- *  printed after every worker of the run has gone: what the one rule for a chip's failure reads when the encoder said nothing. */
-export const encoderEnd = (ended: string, final = true, status = "signal 11"): string =>
-  `native render encoder: ${JSON.stringify({ ended, final, status })}\n`;
+/** The app process's own word on how an export's worker ended (src-tauri/src/jobs/stream.rs `encoder_diagnostics`), printed once
+ *  that worker has gone: what the one rule for a chip's failure reads when the encoder said nothing. `chip` says whether the worker
+ *  ran a graphics chip's encoder: on an export that runs on a chip, the worker that writes the file does (the default), a part of a
+ *  sequence does not, a segment does although it does not write the file, and the join that copies the segments does not. */
+export const encoderEnd = (
+  ended: string,
+  final = true,
+  status = "signal 11",
+  chip = final,
+): string => `native render encoder: ${JSON.stringify({ ended, final, chip, status })}\n`;
 
 /** A final encoder that dies printing nothing (a graphics chip's encoder can), as the app process reports the run on each engine:
  *  the one worker's own exit, or on the streamed engine the part whose pipe found the encoder gone. Neither names the encoder; only

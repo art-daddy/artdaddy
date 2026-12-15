@@ -8,9 +8,26 @@
 //
 // It records the method and path of every request (no bodies), so the run's report shows what the app
 // asked for.
+//
+// The export switches can be served too, for a scenario about one of them (18-segments.mjs: the server's `segments` switch):
+// `standIn.exportFlags` is the answer to GET /client/export-flags while it is set, and ARTDADDY_QA_EXPORT_FLAGS names a JSON
+// file to start from (the server's own answer, written by the server's code). Unset, that route is refused like the rest.
 import http from "node:http";
+import { readFileSync } from "node:fs";
 
 export const BACKEND_PORT = Number(process.env.ARTDADDY_QA_EXPORT_API_PORT || 8287);
+
+/** What the stand-in serves beyond the compatibility answer: the export switches' answer (an object of the server's shape,
+ *  `{ v: 1, flags: {...} }`), or null to refuse that route. A scenario sets it; it holds no secret and no account. `served`
+ *  counts the answers given, so a scenario can tell that the app asked. */
+export const standIn = { exportFlags: loadFlags(process.env.ARTDADDY_QA_EXPORT_FLAGS), served: 0 };
+
+function loadFlags(file) {
+  if (!file) return null;
+  const answer = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+  if (answer?.v !== 1 || typeof answer.flags !== "object") throw new Error(`${file} is not an export switches answer`);
+  return answer;
+}
 
 export async function startBackend(port = BACKEND_PORT) {
   const seen = [];
@@ -42,6 +59,12 @@ export async function startBackend(port = BACKEND_PORT) {
         const supported = typeof catalog === "string" && catalog.length > 0;
         res.writeHead(200, { ...cors, "Content-Type": "application/json" });
         res.end(JSON.stringify({ catalog_id: catalog, supported, required_update: !supported }));
+        return;
+      }
+      if (req.method === "GET" && url.pathname === "/client/export-flags" && standIn.exportFlags) {
+        standIn.served += 1;
+        res.writeHead(200, { ...cors, "Content-Type": "application/json" });
+        res.end(JSON.stringify(standIn.exportFlags));
         return;
       }
       res.writeHead(503, { ...cors, "Content-Type": "application/json" });

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { UsageState } from "../api/usage";
@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => {
     markLocked: vi.fn(),
     verify: vi.fn(),
     refreshUsage: vi.fn(),
+    fetchExportPolicy: vi.fn(async (): Promise<unknown> => null),
     usage,
     auth: {
       status: "unlocked" as "unlocked" | "offline",
@@ -25,6 +26,10 @@ const mocks = vi.hoisted(() => {
 });
 
 vi.mock("../api/desktopAuth", () => ({ signOutDesktop: mocks.signOutDesktop }));
+vi.mock("../api/auth", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/auth")>()),
+  fetchExportPolicy: mocks.fetchExportPolicy,
+}));
 vi.mock("../api/usage", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/usage")>()),
   getUsage: () => mocks.usage,
@@ -52,9 +57,46 @@ afterEach(() => {
   mocks.auth.status = "unlocked";
   mocks.usage = { metered: true, used: 40, limit: 100, remaining: 60, over: false };
   vi.clearAllMocks();
+  mocks.fetchExportPolicy.mockResolvedValue(null);
 });
 
 describe("ProfilePage", () => {
+  it("offers a paid plan's two branding switches, both on, and none to a free account", async () => {
+    mocks.usage = { ...mocks.usage, billing: "live" };
+    const policy = { user_id: "user_abc", watermark: true, end_card: true };
+    mocks.fetchExportPolicy.mockResolvedValue({
+      ...policy,
+      watermark_scale: 0.5,
+      watermark_optional: true,
+      end_card_optional: true,
+    });
+    const paid = renderPage();
+    const section = await screen.findByRole("region", { name: "Export branding" });
+    expect(mocks.fetchExportPolicy).toHaveBeenCalledWith("user_abc");
+    expect(
+      within(section)
+        .getAllByRole("checkbox")
+        .map((box) => [box.closest("label")?.textContent, (box as HTMLInputElement).checked]),
+    ).toEqual([
+      ["Watermark", true],
+      ["End card", true],
+    ]);
+    paid.unmount();
+    mocks.fetchExportPolicy.mockResolvedValue({
+      ...policy,
+      watermark_scale: 1,
+      watermark_optional: false,
+      end_card_optional: false,
+    });
+    renderPage();
+    await waitFor(() => expect(mocks.fetchExportPolicy).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      await mocks.fetchExportPolicy.mock.results[1]?.value;
+    });
+    expect(screen.queryByRole("region", { name: "Export branding" })).toBeNull();
+    expect(screen.queryAllByRole("checkbox")).toEqual([]);
+  });
+
   it("shows who is signed in", () => {
     renderPage();
     expect(screen.getByText("Alice Example")).toBeInTheDocument();

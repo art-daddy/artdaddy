@@ -1,5 +1,5 @@
 use super::{JobSpec, ProcEvent};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -12,6 +12,7 @@ use shared_child::SharedChild;
 mod pipe;
 mod output;
 mod activity;
+pub(super) mod group;
 
 pub(super) type StartGuard = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 pub(super) type Registry = Arc<Mutex<HashMap<(String, u32), Arc<Control>>>>;
@@ -19,6 +20,8 @@ type Observer = Arc<dyn Fn(ProcEvent) + Send + Sync>;
 
 struct ManifestScratch {
   owned: Option<(tempfile::TempDir, super::workspace::Charge)>,
+  /// The export's record that the folder is its own (`super::TRANSIENTS`), dropped with this, once the folder has settled.
+  _transient: super::TransientEntry,
 }
 
 impl ManifestScratch {
@@ -27,7 +30,8 @@ impl ManifestScratch {
     workspace.account_allocated(key, usage)?;
     let charge = workspace.reserve_in(key, 0, entries, usage.volume)?;
     let directory = tempfile::Builder::new().prefix("native-stream-").tempdir_in(cwd).map_err(|error| error.to_string())?;
-    let scratch = Self { owned: Some((directory, charge)) };
+    let transient = super::TransientEntry::own(directory.path());
+    let scratch = Self { owned: Some((directory, charge)), _transient: transient };
     #[cfg(unix)]
     {
       use std::os::unix::fs::PermissionsExt;
@@ -86,6 +90,154 @@ fn with_cleanup(primary: Result<(), String>, cleanup: Result<(), String>) -> Res
     (Ok(()), cleanup) => cleanup,
   }
 }
+
+/// What a failure says about why a streamed render stopped (art-daddy/backlog#591). A worker's own end, a limit or the
+/// deadline is a cause; what the app's own copying and reading saw of a failure elsewhere (a closed pipe, a read error) is a
+/// symptom; what the app's stop did to the other workers is a knock-on. The failure reported is the earliest of the strongest
+/// kind, never the first in the order the results happen to be read.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Weight { Cause, Symptom, KnockOn }
+
+#[derive(Clone, Debug)]
+struct Failure {
+  weight: Weight,
+  /// When the app saw it: for a worker, when its end was observed.
+  at: Instant,
+  text: String,
+}
+
+impl Failure {
+  fn new(weight: Weight, text: impl Into<String>) -> Self { Self { weight, at: Instant::now(), text: text.into() } }
+
+  fn prefixed(mut self, prefix: &str) -> Self {
+    self.text.insert_str(0, prefix);
+    self
+  }
+
+  /// The worker's own last words, so the failure says what the worker said when it ended.
+  fn with_tail(mut self, tail: &SharedTail) -> Self {
+    let summary = tail.lock().unwrap_or_else(|error| error.into_inner()).summary();
+    if !summary.is_empty() {
+      self.text.push_str("; stderr: ");
+      self.text.push_str(&summary);
+    }
+    self
+  }
+}
+
+/// A thread that panicked: the app's own failure, so a cause.
+impl From<&str> for Failure {
+  fn from(text: &str) -> Self { Self::new(Weight::Cause, text) }
+}
+
+/// The failure of several to report: the strongest kind first, then the earliest; of two the same, the first listed.
+fn earliest(results: impl IntoIterator<Item = Result<(), Failure>>) -> Result<(), Failure> {
+  match results.into_iter().filter_map(Result::err).min_by_key(|failure| (failure.weight, failure.at)) {
+    Some(failure) => Err(failure),
+    None => Ok(()),
+  }
+}
+
+fn first_cause(results: impl IntoIterator<Item = Result<(), Failure>>) -> Result<(), String> {
+  earliest(results).map_err(|failure| failure.text)
+}
+
+// ffmpeg follows the line that says what went wrong with a line from each of its tasks as it ends, seven in all when a muxer
+// fails (a_workers_last_words_keep_the_line_that_says_what_went_wrong), and the page reads the reason from these lines.
+const TAIL_LINES: usize = 10;
+const TAIL_LINE_CHARS: usize = 180;
+const TAIL_CHARS: usize = 900;
+const TAIL_PARTIAL_BYTES: usize = 1024;
+
+/// The last lines a worker wrote to its error stream, its `-progress` lines left out: what is told with its failure.
+#[derive(Default)]
+struct Tail {
+  lines: VecDeque<String>,
+  partial: String,
+}
+
+type SharedTail = Arc<Mutex<Tail>>;
+
+impl Tail {
+  fn push(&mut self, text: &str, end: bool) {
+    let mut rest = text;
+    while let Some(index) = rest.find(|character: char| character == '\n' || character == '\r') {
+      self.append(&rest[..index]);
+      let line = std::mem::take(&mut self.partial);
+      self.keep(&line);
+      rest = &rest[index + 1..];
+    }
+    self.append(rest);
+    if end {
+      let line = std::mem::take(&mut self.partial);
+      self.keep(&line);
+    }
+  }
+
+  /// A line is told by its start, so of a very long one only the start is held.
+  fn append(&mut self, text: &str) {
+    let mut room = TAIL_PARTIAL_BYTES.saturating_sub(self.partial.len()).min(text.len());
+    while !text.is_char_boundary(room) { room -= 1; }
+    self.partial.push_str(&text[..room]);
+  }
+
+  fn keep(&mut self, line: &str) {
+    let line = line.trim();
+    if line.is_empty() || is_progress(line) { return; }
+    let mut kept = line.chars().take(TAIL_LINE_CHARS).collect::<String>();
+    if kept.len() < line.len() { kept.push_str("..."); }
+    if self.lines.len() == TAIL_LINES { self.lines.pop_front(); }
+    self.lines.push_back(kept);
+  }
+
+  fn summary(&self) -> String {
+    let joined = self.lines.iter().map(String::as_str).collect::<Vec<_>>().join(" | ");
+    let count = joined.chars().count();
+    if count <= TAIL_CHARS { return joined; }
+    format!("...{}", joined.chars().skip(count - (TAIL_CHARS - 3)).collect::<String>())
+  }
+}
+
+/// A line of ffmpeg's `-progress` report (`key=value`: a one-word key, a value with no space but the padding ffmpeg puts
+/// before some numbers, as in `bitrate=  12.3kbits/s`), not something the worker said.
+fn is_progress(line: &str) -> bool {
+  line.split_once('=').is_some_and(|(key, value)| !key.is_empty() &&
+    key.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_') && !value.trim().chars().any(char::is_whitespace))
+}
+
+/// The exit code the app ends a Windows worker with ("STOP"), so its end is told apart from the worker's own.
+#[cfg(windows)]
+const STOPPED_BY_APP: u32 = 0x5354_4F50;
+
+/// Whether a worker the app set out to end ended the way the app ends it; a worker that ended by itself first keeps its own
+/// end (on Unix a SIGKILL from elsewhere in that moment reads as the app's).
+fn ended_by_app(status: &std::process::ExitStatus) -> bool {
+  #[cfg(windows)]
+  { status.code() == Some(STOPPED_BY_APP as i32) }
+  #[cfg(unix)]
+  { use std::os::unix::process::ExitStatusExt; status.signal() == Some(libc::SIGKILL) }
+  #[cfg(not(any(windows, unix)))]
+  { let _ = status; false }
+}
+
+#[cfg(windows)]
+fn end_marked(child: &SharedChild) -> std::io::Result<()> {
+  use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+  use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+  // The worker's own handle is still open here, so its id names it and no other process.
+  let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, child.id()) };
+  if process.is_null() { return child.kill(); }
+  let process = unsafe { OwnedHandle::from_raw_handle(process) };
+  if unsafe { TerminateProcess(process.as_raw_handle(), STOPPED_BY_APP) } == 0 {
+    let error = std::io::Error::last_os_error();
+    // A worker that has already ended refuses, and its own end stands.
+    return if matches!(child.try_wait(), Ok(Some(_))) { Ok(()) } else { Err(error) };
+  }
+  Ok(())
+}
+
+#[cfg(not(windows))]
+fn end_marked(child: &SharedChild) -> std::io::Result<()> { child.kill() }
 
 struct FinalOutput {
   path: std::path::PathBuf,
@@ -188,9 +340,9 @@ enum StopCause {
   Final,
 }
 
-/// How the worker that writes the export's file ended, as the supervisor that owns it saw it: never from the worker's own
-/// words, so a worker that dies printing nothing is still told apart from one the supervisor stopped. The page reads it to
-/// tell a failure of the graphics chip, which encodes that file, from every other (exportQueue.ts `chipFailureOf`).
+/// How an export's worker ended, as the supervisor that owns it saw it: never from the worker's own words, so a worker that dies
+/// printing nothing is still told apart from one the supervisor stopped. The page reads it to tell a failure of the graphics chip,
+/// which encodes in the worker its line says ran it (`EncoderWorker`), from every other (exportQueue.ts `chipFailureOf`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 enum EncoderEnd {
@@ -198,9 +350,10 @@ enum EncoderEnd {
   Completed,
   /// A fault of its own ended it (a crash's signal, or an exception code on Windows): nothing here ever ends a worker so.
   Faulted,
-  /// It exited with an error before the supervisor stopped anything for another reason.
+  /// It exited with an error before the supervisor stopped anything for another reason, or the supervisor ended it after the
+  /// group was stopped for its own end.
   Failed,
-  /// A signal ended it that nothing here sent (the system's, for one).
+  /// A signal ended it that the supervisor did not send (the system's, for one).
   Killed,
   /// The supervisor stopped it for something else first: a Cancel, a limit, a part that failed.
   Stopped,
@@ -210,10 +363,10 @@ enum EncoderEnd {
   Unknown,
 }
 
-/// The end of a crash: a status no supervisor here gives a worker. It kills with SIGKILL (Unix) and exit code 1 (Windows). On
-/// Windows a crash is an exception status (`0xC000xxxx`: an access violation, a stack overrun, an illegal instruction); ffmpeg's own
-/// error exits are its error codes, negative numbers that are never of that form (`AVERROR(EINVAL)` is 0xFFFFFFEA, a missing filter
-/// 0xB3B6B908), so they are never taken for one.
+/// The end of a crash: a status no supervisor here gives a worker. It ends a worker with SIGKILL (Unix) and with the exit code
+/// `STOPPED_BY_APP` (Windows; exit code 1 when it cannot open the process). On Windows a crash is an exception status (`0xC000xxxx`:
+/// an access violation, a stack overrun, an illegal instruction); ffmpeg's own error exits are its error codes, negative numbers
+/// that are never of that form (`AVERROR(EINVAL)` is 0xFFFFFFEA, a missing filter 0xB3B6B908), so they are never taken for one.
 fn faulted(status: &std::process::ExitStatus) -> bool {
   #[cfg(unix)]
   {
@@ -234,14 +387,16 @@ fn signalled(status: &std::process::ExitStatus) -> bool {
   { let _ = status; false }
 }
 
-/// How the worker that writes the file ended, from its exit status, whether all of its input had come, and the first reason
-/// the supervisor stopped the group for, if it did.
-fn encoder_end(status: Option<&std::process::ExitStatus>, input_complete: bool, first_stop: Option<StopCause>) -> EncoderEnd {
-  let Some(status) = status else { return EncoderEnd::Unknown };
+/// How an export's worker ended, from how it exited (`WorkerExit`: its status, and whether the app itself ended it), whether all of
+/// its input had come, and the first reason the supervisor stopped the group for, if it did. A worker the app ended after the
+/// group was stopped for its own end (it closed its input while a part still wrote to it, and had not exited by itself in the
+/// moment it was given, `Control::stop_after_copy`) failed on its own.
+fn encoder_end(exit: Option<WorkerExit>, input_complete: bool, first_stop: Option<StopCause>) -> EncoderEnd {
+  let Some(WorkerExit { status, by_app }) = exit else { return EncoderEnd::Unknown };
   if status.success() { return if input_complete { EncoderEnd::Completed } else { EncoderEnd::Early }; }
-  if faulted(status) { return EncoderEnd::Faulted; }
+  if faulted(&status) { return EncoderEnd::Faulted; }
   if !matches!(first_stop, None | Some(StopCause::Final)) { return EncoderEnd::Stopped; }
-  if signalled(status) { EncoderEnd::Killed } else { EncoderEnd::Failed }
+  if !by_app && signalled(&status) { EncoderEnd::Killed } else { EncoderEnd::Failed }
 }
 
 fn status_words(status: Option<&std::process::ExitStatus>) -> String {
@@ -258,12 +413,40 @@ fn status_words(status: Option<&std::process::ExitStatus>) -> String {
   }
 }
 
-/// The supervisor's own account of how the worker that writes the export's file ended (`final`: the final encode, the one a
-/// graphics chip runs; otherwise a part of a sequence). Printed once per run, after every worker of the run has gone and every
-/// pipe from them has been read, so the last such line in a job's output is always the supervisor's, whatever a worker printed.
-/// No word of it is one the page's reason for a failure reads (exportReason.ts): it adds no reason, it only tells the end.
-fn encoder_diagnostics(writes_file: bool, end: EncoderEnd, status: Option<&std::process::ExitStatus>) -> String {
-  format!("native render encoder: {}\n", serde_json::json!({ "final": writes_file, "ended": end, "status": status_words(status) }))
+/// The endings of the names of the graphics chips' own video encoders (ffmpeg's `<codec>_<api>`): AMD's AMF, NVIDIA's NVENC,
+/// Intel's Quick Sync and Apple's VideoToolbox, the makers the exporter has an encoder for (src/timeline/exportEncoder.ts
+/// `CHIPS`, which `every_chip_encoder_the_page_names_is_told_as_one` reads).
+const CHIP_ENCODER_ENDINGS: [&str; 4] = ["_amf", "_nvenc", "_qsv", "_videotoolbox"];
+
+/// Whether a worker's command runs a graphics chip's video encoder: the encoder named after its last `-c:v`, where the export's
+/// builder names it (render.ts). A lossless part (`ffv1`), the join that copies the segments (`copy`), the sound (none) and the
+/// processor (`libx264`) do not.
+fn runs_chip_encoder(args: &[String]) -> bool {
+  args.iter().rposition(|arg| arg == "-c:v").and_then(|at| args.get(at + 1))
+    .is_some_and(|codec| CHIP_ENCODER_ENDINGS.iter().any(|ending| codec.ends_with(ending)))
+}
+
+/// Which export worker the supervisor's account (`encoder_diagnostics`) is of: whether it writes the export's file (`final`; a
+/// part of a sequence, a segment and the sound write into the scratch) and whether its command runs a graphics chip's encoder
+/// (`chip`: the final encode of a streamed or one-pass export on a chip, and each segment).
+#[derive(Clone, Copy, Debug)]
+struct EncoderWorker {
+  writes_file: bool,
+  chip: bool,
+}
+
+impl EncoderWorker {
+  fn new(writes_file: bool, args: &[String]) -> Self { Self { writes_file, chip: runs_chip_encoder(args) } }
+}
+
+/// The supervisor's own account of how an export's worker ended: whether it wrote the export's file, whether it ran a graphics
+/// chip's encoder (a yes or no only: the line can reach a failure's report, so it never names the encoder), and how it ended.
+/// Printed once a worker has gone and every pipe from it has been read (the streamed engine's once all of its workers have), so
+/// the last such line of a step in a job's output is always the supervisor's, whatever a worker printed. No word of it is one
+/// the page's reason for a failure reads (exportReason.ts): it adds no reason, it only tells the end.
+fn encoder_diagnostics(worker: EncoderWorker, end: EncoderEnd, status: Option<&std::process::ExitStatus>) -> String {
+  format!("native render encoder: {}\n", serde_json::json!({ "final": worker.writes_file, "chip": worker.chip, "ended": end,
+    "status": status_words(status) }))
 }
 
 #[derive(Default)]
@@ -275,8 +458,13 @@ struct State {
   last_producer_started: bool,
   consumer_completed: bool,
   settled: bool,
-  expired: bool,
-  resource_failure: Option<String>,
+  /// Why the deadline stopped the work, once it has.
+  expiry: Option<Failure>,
+  resource_failure: Option<Failure>,
+  /// Why the app was asked to stop the work (a cancel), when the asking stopped it.
+  stop_cause: Option<Failure>,
+  /// The workers the app itself set out to end: an end like the app's is then the app's doing, not the worker's.
+  stopped: HashSet<u32>,
   resident_peak: u64,
   resident_workers: Vec<ResidentWorker>,
   children: HashMap<u32, RegisteredWorker>,
@@ -385,22 +573,66 @@ impl Control {
     Ok(TrackedChild { child: Some(child), control: self.clone() })
   }
 
-  fn stop(&self) { self.stop_for(StopCause::Cancel); }
+  /// Stop every worker, for a Cancel. The ones still running are ended by the app, and marked so that their end is not taken
+  /// for their own; only then is the output refused and every copy woken, so that no worker sees a closed pipe before it is ended.
+  fn stop(&self) { self.stop_with(StopCause::Cancel, None); }
 
-  /// Stop every worker of the group, for `cause`. The first stop's cause is the one kept.
-  fn stop_for(&self, cause: StopCause) {
+  /// Stop every worker of the group, for `cause`. The first stop's cause is the one kept (`first_stop`).
+  fn stop_for(&self, cause: StopCause) { self.stop_with(cause, None); }
+
+  /// Stop for a Cancel asked of the work, with `words`: the failure to report if this is what stops the work.
+  fn cancel_with(&self, words: &str) { self.stop_with(StopCause::Cancel, Some(words)); }
+
+  fn stop_with(&self, cause: StopCause, words: Option<&str>) {
     let children = {
       let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
       if state.cancelled { return; }
+      if let Some(words) = words { state.stop_cause = Some(Failure::new(Weight::Cause, words)); }
       state.cancelled = true;
       state.first_stop = Some(cause);
-      if let Some(limit) = state.final_output.as_ref().and_then(|output| output.output_limit.as_ref()) { limit.cancel(); }
       state.children.values().map(|worker| worker.child.clone()).collect::<Vec<_>>()
     };
-    self.wake.signal();
-    for child in children {
-      if let Err(error) = child.kill() { log::warn!("could not stop owned streaming worker: {error}"); }
+    for child in children { self.end(&child); }
+    {
+      let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+      if let Some(limit) = state.final_output.as_ref().and_then(|output| output.output_limit.as_ref()) { limit.cancel(); }
     }
+    self.wake.signal();
+  }
+
+  /// End one worker the app is stopping, unless it has already ended by itself.
+  fn end(&self, child: &SharedChild) {
+    if matches!(child.try_wait(), Ok(Some(_))) { return; }
+    self.state.lock().unwrap_or_else(|error| error.into_inner()).stopped.insert(child.id());
+    if let Err(error) = end_marked(child) { log::warn!("could not stop owned streaming worker: {error}"); }
+  }
+
+  /// Stop for `cause` after a copy into the final encoder failed. The encoder is first given up to 2 s to end by itself: one
+  /// that fails closes its inputs while it cleans up, before it exits, and ending it then would hide its own failure behind the
+  /// copy's (and its own end, which it then tells first, is the stop's cause: `first_stop`).
+  fn stop_after_copy(&self, cause: StopCause) {
+    let encoder = {
+      let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+      if state.cancelled { return; }
+      state.children.values().find(|worker| matches!(worker.role, WorkerRole::FinalEncoder)).map(|worker| worker.child.clone())
+    };
+    if let Some(encoder) = encoder {
+      let until = Instant::now() + Duration::from_secs(2);
+      while Instant::now() < until && matches!(encoder.try_wait(), Ok(None)) &&
+        !self.state.lock().unwrap_or_else(|error| error.into_inner()).cancelled {
+        std::thread::sleep(Duration::from_millis(10));
+      }
+    }
+    self.stop_for(cause);
+  }
+
+  /// A failure seen now: of `weight`, unless the app had already stopped the work, when it is what the stop did.
+  fn failure(&self, weight: Weight, text: impl Into<String>) -> Failure {
+    Self::failure_in(&self.state.lock().unwrap_or_else(|error| error.into_inner()), weight, text)
+  }
+
+  fn failure_in(state: &State, weight: Weight, text: impl Into<String>) -> Failure {
+    Failure::new(if state.cancelled { Weight::KnockOn } else { weight }, text)
   }
 
   fn first_stop(&self) -> Option<StopCause> {
@@ -419,7 +651,8 @@ impl Control {
       while !state.settled {
         let remaining = control.deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         if remaining.is_some_and(|remaining| remaining.is_zero()) {
-          state.expired = true;
+          let expiry = Self::failure_in(&state, Weight::Cause, "render execution deadline expired; worker group stopped");
+          state.expiry = Some(expiry);
           drop(state);
           control.stop_for(StopCause::Limit);
           return;
@@ -442,13 +675,20 @@ impl Control {
               state.resident_workers.sort_by_key(|worker| worker.pid);
             }
             if bytes > control.resident_limit {
-              state.resource_failure = Some(format!("render resident memory budget exceeded: sampled={bytes}, limit={}", control.resident_limit));
+              let failure = Self::failure_in(&state, Weight::Cause,
+                format!("render resident memory budget exceeded: sampled={bytes}, limit={}", control.resident_limit));
+              state.resource_failure = Some(failure);
             }
           }
-          Err(error) => { state.resource_failure = Some(format!("render resident memory accounting failed: {error}")); }
+          Err(error) => {
+            let failure = Self::failure_in(&state, Weight::Cause, format!("render resident memory accounting failed: {error}"));
+            state.resource_failure = Some(failure);
+          }
         }
         // The export's own limits speak first; the PC's floor stops an export that kept to them.
-        if let Some(message) = squeezed { if state.resource_failure.is_none() { state.resource_failure = Some(message); } }
+        if let Some(message) = squeezed {
+          if state.resource_failure.is_none() { state.resource_failure = Some(Self::failure_in(&state, Weight::Cause, message)); }
+        }
         if state.resource_failure.is_some() {
           drop(state);
           control.stop_for(StopCause::Limit);
@@ -497,14 +737,20 @@ impl Control {
     scratch.close()
   }
 
-  fn settle(&self) -> Result<(), String> {
+  /// Settle the work: the watch ends. The failure the watch, the deadline or a stop recorded, if any.
+  fn settled(&self) -> Result<(), Failure> {
     let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
     state.settled = true;
-    state.expired |= self.deadline.is_some_and(|deadline| Instant::now() >= deadline);
+    if state.expiry.is_none() && self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+      let expiry = Self::failure_in(&state, Weight::Cause, "render execution deadline expired; worker group stopped");
+      state.expiry = Some(expiry);
+    }
     self.settled.notify_all();
-    if let Some(error) = &state.resource_failure { return Err(error.clone()); }
-    if state.expired { Err("render execution deadline expired; worker group stopped".into()) } else { Ok(()) }
+    earliest([state.resource_failure.clone(), state.expiry.clone(), state.stop_cause.clone()].into_iter().flatten().map(Err))
   }
+
+  #[cfg(test)]
+  fn settle(&self) -> Result<(), String> { self.settled().map_err(|failure| failure.text) }
 }
 
 /// When the supervisor says the job must be stopped for running long (`_native_execution_deadline`, ms since the epoch), or
@@ -547,22 +793,40 @@ struct TrackedChild {
   control: Arc<Control>,
 }
 
+/// How a worker ended, as the app saw it: its exit status, and whether the app itself ended it while stopping the work (it set out
+/// to end it, and it ended the way the app ends a worker).
+#[derive(Clone, Copy, Debug)]
+struct WorkerExit {
+  status: std::process::ExitStatus,
+  by_app: bool,
+}
+
 impl TrackedChild {
   fn child(&self) -> &SharedChild { self.child.as_ref().expect("tracked worker exists") }
 
-  /// Wait for the worker to end: its exit status, or why it could not be read.
-  fn wait_status(mut self) -> Result<std::process::ExitStatus, String> {
-    let status = self.child().wait().map_err(|error| error.to_string())?;
+  /// Wait for the worker to end: how it ended, when that could be read, and its end told when it is observed: its own failure is
+  /// a cause, an end the app gave it while stopping the work is a knock-on.
+  fn wait_exit(mut self) -> (Option<WorkerExit>, Result<(), Failure>) {
+    let status = match self.child().wait() {
+      Ok(status) => status,
+      Err(error) => return (None, Err(Failure::new(Weight::Cause, error.to_string()))),
+    };
     let pid = self.child().id();
-    self.control.state.lock().unwrap_or_else(|error| error.into_inner()).children.remove(&pid);
+    let marked = {
+      let mut state = self.control.state.lock().unwrap_or_else(|error| error.into_inner());
+      state.children.remove(&pid);
+      state.stopped.contains(&pid)
+    };
     self.child.take();
-    Ok(status)
+    let by_app = marked && ended_by_app(&status);
+    let ended = if status.success() { Ok(()) }
+      else if by_app { Err(Failure::new(Weight::KnockOn, format!("worker stopped by the app ({status})"))) }
+      else { Err(Failure::new(Weight::Cause, format!("worker exited with {status}"))) };
+    (Some(WorkerExit { status, by_app }), ended)
   }
 
-  fn wait(self) -> Result<(), String> {
-    let status = self.wait_status()?;
-    if status.success() { Ok(()) } else { Err(format!("worker exited with {status}")) }
-  }
+  /// The worker's end: its own failure is a cause, an end the app gave it while stopping the work is a knock-on.
+  fn wait(self) -> Result<(), Failure> { self.wait_exit().1 }
 }
 
 impl Drop for TrackedChild {
@@ -590,16 +854,18 @@ fn consumer_args(args: &[String], manifest: &Path, audio: Option<&str>) -> Resul
 }
 
 fn pump_audio(executable: &Path, cwd: Option<&str>, audio: AudioProducer, mut pipe: pipe::Pipe,
-  control: Arc<Control>, observer: Observer, guard: StartGuard) -> JoinHandle<Result<(), String>> {
+  control: Arc<Control>, observer: Observer, guard: StartGuard) -> JoinHandle<Result<(), Failure>> {
   let executable = executable.to_path_buf();
   let cwd = cwd.map(str::to_owned);
   std::thread::spawn(move || {
-    let result = (|| -> Result<(), String> {
-      let args = super::captured_output_args(&audio.args)?;
-      let producer = control.spawn(&executable, &args, cwd.as_deref(), false, WorkerRole::ContinuousAudio, &guard)?;
-      let mut bytes = producer.child().take_stdout().ok_or("continuous audio producer has no output")?;
-      let errors = producer.child().take_stderr().ok_or("continuous audio producer has no diagnostics")?;
-      let diagnostics = reader(errors, observer, control.clone(), None, true);
+    let result = (|| -> Result<(), Failure> {
+      let args = super::captured_output_args(&audio.args).map_err(|error| control.failure(Weight::Cause, error))?;
+      let producer = control.spawn(&executable, &args, cwd.as_deref(), false, WorkerRole::ContinuousAudio, &guard)
+        .map_err(|error| control.failure(Weight::Cause, error))?;
+      let mut bytes = producer.child().take_stdout().ok_or_else(|| control.failure(Weight::Cause, "continuous audio producer has no output"))?;
+      let errors = producer.child().take_stderr().ok_or_else(|| control.failure(Weight::Cause, "continuous audio producer has no diagnostics"))?;
+      let tail = SharedTail::default();
+      let diagnostics = reader_with_tail(errors, observer, control.clone(), None, true, Some(tail.clone()));
       let copied = match pipe.copy(&mut bytes, &control.wake) {
         Err(error) if matches!(error.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::Interrupted) &&
           control.state.lock().unwrap_or_else(|error| error.into_inner()).consumer_completed =>
@@ -607,29 +873,36 @@ fn pump_audio(executable: &Path, cwd: Option<&str>, audio: AudioProducer, mut pi
         result => result,
       };
       // A pipe the final encoder no longer reads is the final encoder's end, not the sound's.
-      if let Err(error) = &copied {
-        control.stop_for(if error.kind() == std::io::ErrorKind::BrokenPipe { StopCause::Final } else { StopCause::Part });
-      }
-      let copied = copied.map_err(|error| error.to_string());
+      let copied = copied.map_err(|error| {
+        let failure = control.failure(Weight::Symptom, error.to_string());
+        control.stop_after_copy(if error.kind() == std::io::ErrorKind::BrokenPipe { StopCause::Final } else { StopCause::Part });
+        failure
+      });
       let ended = producer.wait();
       let errors = join(diagnostics);
-      copied.and(ended).and(errors)
+      earliest([copied, ended.map_err(|failure| failure.with_tail(&tail)), errors])
     })();
     // The sound's own failure is told before the final encoder can hear of it: its pipe closes only once the group was stopped
     // for it, so the final encoder, which would find its sound cut short and could end with an error first, is never taken to
     // have failed by itself.
     if result.is_err() { control.stop_for(StopCause::Part); }
     drop(pipe);
-    result.map_err(|error| format!("continuous audio producer failed: {error}"))
+    result.map_err(|failure| failure.prefixed("continuous audio producer failed: "))
   })
 }
 
-fn join(reader: JoinHandle<Result<(), String>>) -> Result<(), String> {
-  reader.join().map_err(|_| "streaming worker thread panicked".to_string())?
+fn join<E: From<&'static str>>(reader: JoinHandle<Result<(), E>>) -> Result<(), E> {
+  reader.join().map_err(|_| E::from("streaming worker thread panicked"))?
 }
 
 fn reader(input: impl Read + Send + 'static, observer: Observer, control: Arc<Control>,
-  progress: Option<(Option<usize>, Arc<AtomicBool>)>, diagnostic: bool) -> JoinHandle<Result<(), String>> {
+  progress: Option<(Option<usize>, Arc<AtomicBool>)>, diagnostic: bool) -> JoinHandle<Result<(), Failure>> {
+  reader_with_tail(input, observer, control, progress, diagnostic, None)
+}
+
+/// A reader that also keeps the worker's last words in `tail`, for its failure to tell.
+fn reader_with_tail(input: impl Read + Send + 'static, observer: Observer, control: Arc<Control>,
+  progress: Option<(Option<usize>, Arc<AtomicBool>)>, diagnostic: bool, tail: Option<SharedTail>) -> JoinHandle<Result<(), Failure>> {
   std::thread::spawn(move || {
     let mut input = input;
     let mut buffer = [0u8; 8192];
@@ -637,10 +910,15 @@ fn reader(input: impl Read + Send + 'static, observer: Observer, control: Arc<Co
     loop {
       let (count, failure) = match input.read(&mut buffer) {
         Ok(count) => (count, None),
-        Err(error) => { control.stop_for(StopCause::Reader); (0, Some(error)) }
+        Err(error) => {
+          let failure = control.failure(Weight::Symptom, error.to_string());
+          control.stop_for(StopCause::Reader);
+          (0, Some(failure))
+        }
       };
       let filtered = redactor.push(&buffer[..count], count == 0);
       let text = String::from_utf8_lossy(&filtered).into_owned();
+      if let Some(tail) = &tail { tail.lock().unwrap_or_else(|error| error.into_inner()).push(&text, count == 0); }
       if !text.is_empty() {
         if let Some((step, enabled)) = &progress {
           if enabled.load(Ordering::Acquire) {
@@ -649,7 +927,7 @@ fn reader(input: impl Read + Send + 'static, observer: Observer, control: Arc<Co
         }
         if diagnostic { observer(ProcEvent::Stderr(text)); }
       }
-      if let Some(error) = failure { return Err(error.to_string()); }
+      if let Some(failure) = failure { return Err(failure); }
       if count == 0 { return Ok(()); }
     }
   })
@@ -657,7 +935,7 @@ fn reader(input: impl Read + Send + 'static, observer: Observer, control: Arc<Co
 
 pub(super) fn cancel(registry: &Registry, id: &str, pid: u32) -> bool {
   let control = registry.lock().unwrap_or_else(|error| error.into_inner()).get(&(id.to_owned(), pid)).cloned();
-  if let Some(control) = control { control.stop(); true } else { false }
+  if let Some(control) = control { control.cancel_with("streaming render was cancelled"); true } else { false }
 }
 
 pub(super) fn spawn_single(executable: &Path, spec: &JobSpec, observer: Observer, registry: Registry, workspace: Arc<super::Workspace>) -> Result<u32, String> {
@@ -670,9 +948,9 @@ pub(super) fn spawn_single(executable: &Path, spec: &JobSpec, observer: Observer
   let captured = capture.is_some();
   let started = (|| -> Result<_, String> {
     let final_output = FinalOutput::open(spec, &mut args, workspace.clone())?;
-    // Whether this worker writes the export's file (the final encode, which a graphics chip may run) or a part of a sequence:
-    // either is an export's worker, and says how it ended (`encoder_diagnostics`).
-    let writes = final_output.as_ref().map(|_| true).or(captured.then_some(false));
+    // Whether this worker writes the export's file (the final encode) or a step whose output is captured (a part of a sequence):
+    // either is an export's worker, and says how it ended and whether it ran a graphics chip's encoder (`encoder_diagnostics`).
+    let writes = final_output.as_ref().map(|_| true).or(captured.then_some(false)).map(|writes| EncoderWorker::new(writes, &args));
     let control = Arc::new(Control::new(deadline, final_output)?.with_pc_floor(pc_floor_enabled(spec)));
     let guard: StartGuard = Arc::new(|| Ok(()));
     let worker = control.spawn(executable, &args, spec.cwd.as_deref(), false, WorkerRole::Single, &guard)?;
@@ -690,18 +968,19 @@ pub(super) fn spawn_single(executable: &Path, spec: &JobSpec, observer: Observer
   control.watch();
   if activity::wanted(spec) { activity::start(&control, observer.clone()); }
   std::thread::spawn(move || {
-    let stderr = reader(errors, observer.clone(), control.clone(),
-      captured.then(|| (None, Arc::new(AtomicBool::new(true)))), true);
+    let tail = SharedTail::default();
+    let stderr = reader_with_tail(errors, observer.clone(), control.clone(),
+      captured.then(|| (None, Arc::new(AtomicBool::new(true)))), true, Some(tail.clone()));
     let output_observer = observer.clone();
     let output_control = control.clone();
     let stdout = std::thread::spawn(move || {
       let mut redactor = output_control.redactor();
-      let read = (|| -> Result<(), String> {
+      let read = (|| -> Result<(), Failure> {
         let mut buffer = [0u8; 65536];
         loop {
-          let count = output.read(&mut buffer).map_err(|error| error.to_string())?;
+          let count = output.read(&mut buffer).map_err(|error| output_control.failure(Weight::Symptom, error.to_string()))?;
           if let Some(writer) = capture.as_mut() {
-            if count != 0 { writer.write(&buffer[..count])?; }
+            if count != 0 { writer.write(&buffer[..count]).map_err(|error| output_control.failure(Weight::Cause, error))?; }
           }
           else {
             let filtered = redactor.push(&buffer[..count], count == 0);
@@ -720,12 +999,12 @@ pub(super) fn spawn_single(executable: &Path, spec: &JobSpec, observer: Observer
       }
       (read, capture)
     });
-    let status = worker.wait_status();
-    let end = writes.map(|writes| (writes, encoder_end(status.as_ref().ok(), true, control.first_stop()), status.as_ref().ok().copied()));
-    let ended = status.and_then(|status| if status.success() { Ok(()) } else { Err(format!("worker exited with {status}")) });
-    let (read, capture) = stdout.join().unwrap_or_else(|_| (Err("native output reader panicked".into()), None));
+    let (exit, ended) = worker.wait_exit();
+    let end = writes.map(|writes| (writes, encoder_end(exit, true, control.first_stop()), exit.map(|exit| exit.status)));
+    let (read, capture) = stdout.join().unwrap_or_else(|_| (Err(Failure::from("native output reader panicked")), None));
     let diagnostics = join(stderr);
-    let mut result = control.settle().and(read).and(diagnostics).and(ended);
+    let ended = ended.map_err(|failure| failure.with_tail(&tail));
+    let mut result = first_cause([control.settled(), read, diagnostics, ended]);
     if let Some(capture) = capture {
       result = match result {
         Ok(()) => capture.finish(Some(0)),
@@ -755,6 +1034,8 @@ pub(super) fn spawn_single(executable: &Path, spec: &JobSpec, observer: Observer
 pub(super) fn spawn(executable: &Path, spec: &JobSpec, observer: Observer,
   guard: StartGuard, registry: Registry, workspace: Arc<super::Workspace>) -> Result<u32, String> {
   let (final_args, remaining) = spec.steps.split_last().ok_or("streaming render needs producers and a final command")?;
+  // The final encoder writes the export's file, and runs a graphics chip's encoder when the export does.
+  let encoder = EncoderWorker::new(true, final_args);
   let audio = audio_producer(spec)?;
   let deadline = execution_deadline(spec)?;
   let mut producers = Vec::new();
@@ -809,56 +1090,59 @@ pub(super) fn spawn(executable: &Path, spec: &JobSpec, observer: Observer,
       pump_audio(&executable, cwd.as_deref(), audio, pipe, control.clone(), observer.clone(), guard.clone()));
     let final_phase = Arc::new(AtomicBool::new(false));
     let final_output = reader(output, observer.clone(), control.clone(), Some((Some(producers.len()), final_phase.clone())), false);
-    let final_errors = reader(errors, observer.clone(), control.clone(), None, true);
+    let final_tail = SharedTail::default();
+    let final_errors = reader_with_tail(errors, observer.clone(), control.clone(), None, true, Some(final_tail.clone()));
     let waiting_control = control.clone();
     let waiter = std::thread::spawn(move || {
-      let status = consumer.wait_status();
-      let result = status.as_ref().map_err(|error| error.clone())
-        .and_then(|status| if status.success() { Ok(()) } else { Err(format!("worker exited with {status}")) });
+      let (exit, result) = consumer.wait_exit();
       let expected_end = {
         let mut state = waiting_control.state.lock().unwrap_or_else(|error| error.into_inner());
         state.consumer_completed = result.is_ok();
         state.input_closed || state.last_producer_started
       };
-      if result.is_err() || !expected_end { waiting_control.stop_for(StopCause::Final); }
+      let result = result.and_then(|()| if expected_end { Ok(()) }
+        else { Err(waiting_control.failure(Weight::Cause, "worker exited before its producer input completed")) });
+      if result.is_err() { waiting_control.stop_for(StopCause::Final); }
       else { waiting_control.wake.signal(); }
-      let end = encoder_end(status.as_ref().ok(), expected_end, waiting_control.first_stop());
-      (result.and_then(|_| if expected_end { Ok(()) } else { Err("final worker exited before its producer input completed".into()) }),
-        end, status.ok())
+      let end = encoder_end(exit, expected_end, waiting_control.first_stop());
+      (result, end, exit.map(|exit| exit.status))
     });
     // Each part's pipe is held here until the part has ended well (then it closes, and the final encoder reads its end) or the group
     // was stopped for it: a part that fails on its own is told before the final encoder can hear of it, so the final encoder, which
     // would find its input cut short and could end with an error first, is never taken to have failed by itself.
     let mut pipes = pipes.into_iter().map(Some).collect::<Vec<_>>();
-    let produced = (|| -> Result<(), String> {
+    let produced = (|| -> Result<(), Failure> {
       for (step, (args, held)) in producers.iter().zip(pipes.iter_mut()).enumerate() {
         let last = step + 1 == producers.len();
         if last { control.state.lock().unwrap_or_else(|error| error.into_inner()).last_producer_started = true; }
         observer(ProcEvent::Stdout(format!("artdaddy_step={step}\n")));
-        let pipe = held.as_mut().ok_or_else(|| format!("producer {} has no pipe", step + 1))?;
+        let pipe = held.as_mut().ok_or_else(|| control.failure(Weight::Cause, format!("producer {} has no pipe", step + 1)))?;
         let producer = control.spawn(&executable, args, cwd.as_deref(), false, WorkerRole::PartitionProducer, &guard)
-          .map_err(|error| format!("producer {} could not start: {error}", step + 1))?;
-        let mut bytes = producer.child().take_stdout().ok_or("streaming producer has no media output")?;
-        let errors = producer.child().take_stderr().ok_or("streaming producer has no error output")?;
-        let progress = reader(errors, observer.clone(), control.clone(), Some((Some(step), Arc::new(AtomicBool::new(true)))), true);
+          .map_err(|error| control.failure(Weight::Cause, format!("producer {} could not start: {error}", step + 1)))?;
+        let mut bytes = producer.child().take_stdout().ok_or_else(|| control.failure(Weight::Cause, "streaming producer has no media output"))?;
+        let errors = producer.child().take_stderr().ok_or_else(|| control.failure(Weight::Cause, "streaming producer has no error output"))?;
+        let tail = SharedTail::default();
+        let progress = reader_with_tail(errors, observer.clone(), control.clone(), Some((Some(step), Arc::new(AtomicBool::new(true)))), true,
+          Some(tail.clone()));
+        let drained = |bytes: &mut std::process::ChildStdout| std::io::copy(bytes, &mut std::io::sink()).map(|_| ());
         let copied = match pipe.copy(&mut bytes, &control.wake) {
-          Err(error) if last && error.kind() == std::io::ErrorKind::BrokenPipe =>
-            std::io::copy(&mut bytes, &mut std::io::sink()).map(|_| ()),
+          Err(error) if last && error.kind() == std::io::ErrorKind::BrokenPipe => drained(&mut bytes),
           Err(error) if last && error.kind() == std::io::ErrorKind::Interrupted &&
-              control.state.lock().unwrap_or_else(|error| error.into_inner()).consumer_completed =>
-            std::io::copy(&mut bytes, &mut std::io::sink()).map(|_| ()),
+              control.state.lock().unwrap_or_else(|error| error.into_inner()).consumer_completed => drained(&mut bytes),
           result => result,
         };
         // A pipe the final encoder no longer reads (it ended, or closed its input) is the final encoder's end: a part that
         // finds it gone has not failed on its own, whichever of the two the supervisor hears about first.
-        if let Err(error) = &copied {
+        let copied = copied.map_err(|error| {
+          let failure = control.failure(Weight::Symptom, error.to_string());
           let closed = matches!(error.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::NotConnected);
-          control.stop_for(if closed { StopCause::Final } else { StopCause::Part });
-        }
-        let copied = copied.map_err(|error| error.to_string());
+          control.stop_after_copy(if closed { StopCause::Final } else { StopCause::Part });
+          failure
+        });
         let ended = producer.wait();
         let read = join(progress);
-        copied.and(ended).and(read).map_err(|error| format!("producer {} failed: {error}", step + 1))?;
+        earliest([copied, ended.map_err(|failure| failure.with_tail(&tail)), read])
+          .map_err(|failure| failure.prefixed(&format!("producer {} failed: ", step + 1)))?;
         // The part ended well: its pipe closes, and the final encoder reads its end.
         *held = None;
       }
@@ -871,10 +1155,11 @@ pub(super) fn spawn(executable: &Path, spec: &JobSpec, observer: Observer,
     drop(pipes);
     let audio_result = audio_worker.map(join).unwrap_or(Ok(()));
     let (consumed, end, status) = waiter.join()
-      .unwrap_or_else(|_| (Err("streaming worker thread panicked".to_string()), EncoderEnd::Unknown, None));
+      .unwrap_or_else(|_| (Err(Failure::from("streaming worker thread panicked")), EncoderEnd::Unknown, None));
     let output_read = join(final_output);
     let errors_read = join(final_errors);
-    let mut result = control.settle().and(audio_result).and(produced).and(consumed).and(output_read).and(errors_read);
+    let consumed = consumed.map_err(|failure| failure.with_tail(&final_tail).prefixed("final encoder failed: "));
+    let mut result = first_cause([control.settled(), audio_result, produced, consumed, output_read, errors_read]);
     result = control.finish_output(result);
     observer(ProcEvent::Stderr(control.memory_diagnostics()));
     observer(ProcEvent::Stderr(temporary_diagnostics(&workspace, &key)));
@@ -883,7 +1168,7 @@ pub(super) fn spawn(executable: &Path, spec: &JobSpec, observer: Observer,
     }
     // After every worker of the group has gone and every pipe from them has been read: nothing a worker printed can come
     // after this line.
-    observer(ProcEvent::Stderr(encoder_diagnostics(true, end, status.as_ref())));
+    observer(ProcEvent::Stderr(encoder_diagnostics(encoder, end, status.as_ref())));
     result = with_cleanup(result, control.finish_scratch(scratch_guard));
     registry.lock().unwrap_or_else(|error| error.into_inner()).remove(&child_key);
     match result {
@@ -935,6 +1220,31 @@ mod tests {
     assert_eq!(workspace.available_bytes(), cap);
   }
 
+  // art-daddy/backlog#474 P3, review round 3: a streamed render's folder is one of the export's own transient entries by the
+  // export's records, from when it is made until it has been removed. A walk of its scratch that lists it and then finds it
+  // removed (its render ended in between) measures the scratch as it is now, as a walk after the removal does.
+  #[test]
+  fn a_walk_measures_through_a_streamed_renders_folder_being_removed() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(directory.path().join("segments.ffconcat"), [b'c'; 100]).unwrap();
+    let workspace = super::super::Workspace::new(1024 * 1024);
+    let key = Supervisor::workspace_key(directory.path());
+    let scratch = ManifestScratch::open(directory.path(), &workspace, &key, 2).unwrap();
+    let folder = scratch.path().to_path_buf();
+    std::fs::write(folder.join("producers.ffconcat"), [b'm'; 50]).unwrap();
+    let owner = Arc::new(Mutex::new(Some(scratch)));
+    let ending = owner.clone();
+    let listed_folder = folder.clone();
+    let _hook = super::super::ScratchWalkHookGuard::install(Arc::new(move |listed: &Path| {
+      if listed == listed_folder { if let Some(scratch) = ending.lock().unwrap().take() { scratch.close().unwrap(); } }
+    }));
+    let walked = super::super::measured_scratch_usage(directory.path(), Path::new(""))
+      .unwrap_or_else(|error| panic!("the walk failed: {error}"));
+    assert!(owner.lock().unwrap().is_none() && !folder.exists(), "the walk never listed the folder");
+    let after = super::super::measured_scratch_usage(directory.path(), Path::new("")).unwrap();
+    assert_eq!((walked.bytes, walked.allocated, walked.entries), (after.bytes, after.allocated, after.entries));
+  }
+
   fn ffmpeg() -> std::path::PathBuf {
     let target = if cfg!(target_os = "windows") { "x86_64-pc-windows-msvc.exe" }
       else if cfg!(target_os = "macos") { "aarch64-apple-darwin" } else { "x86_64-unknown-linux-gnu" };
@@ -971,7 +1281,7 @@ mod tests {
     let observer: Observer = Arc::new(move |event| {
       if let ProcEvent::Stderr(text) = event { observed.lock().unwrap().push_str(&text); }
     });
-    let result = join(reader(FailsAfterText(false), observer, control.clone(), None, true));
+    let result = join(reader(FailsAfterText(false), observer, control.clone(), None, true)).map_err(|failure| failure.text);
     assert!(result.as_ref().unwrap_err().contains("diagnostic source failed"));
     assert_eq!(messages.lock().unwrap().as_str(), "provider diagnostic tail\n");
     assert!(control.finish_output(result).is_err());
@@ -1935,6 +2245,195 @@ mod tests {
     assert_eq!(encoder_end_said(&errors)["final"], true, "{errors}");
   }
 
+  // art-daddy/backlog#591: what an export reports is the failure that came first, never the first in the order the results
+  // happen to be read (the continuous audio before the producers, the producers before the final encoder). Read from the
+  // last line the render writes, the one the page reports: a worker's own words also reach the diagnostics before it.
+  fn reported(diagnostics: &str) -> &str {
+    diagnostics.lines().rev().find(|line| line.starts_with("native streaming render failed: ")).unwrap_or_default()
+  }
+
+  #[test]
+  #[ignore = "requires the real bundled ffmpeg"]
+  fn a_producer_that_fails_first_is_reported_rather_than_the_audio_its_stop_cut_short() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = continuous_spec(dir.path());
+    let input = spec.steps[0].iter().position(|arg| arg == "-i").unwrap();
+    spec.steps[0][input + 1] = "nonexistent_stream_source".into();
+    let (code, diagnostics) = run(&spec, Arc::new(|| Ok(())));
+    assert_ne!(code, 0);
+    let reported = reported(&diagnostics);
+    println!("reported: {reported}");
+    assert!(reported.contains("producer 2 failed"), "{diagnostics}");
+    assert!(reported.contains("nonexistent_stream_source"), "the producer's own words travel with its failure: {diagnostics}");
+  }
+
+  #[test]
+  #[ignore = "requires the real bundled ffmpeg"]
+  fn a_final_encoder_that_fails_first_is_reported_rather_than_the_producer_its_end_cut_short() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = spec(dir.path());
+    let final_args = spec.steps.last_mut().unwrap();
+    let encoder = final_args.iter().position(|arg| arg == "-c:v").unwrap();
+    final_args[encoder + 1] = "nonexistent_stream_encoder".into();
+    let (code, diagnostics) = run(&spec, Arc::new(|| Ok(())));
+    assert_ne!(code, 0);
+    let reported = reported(&diagnostics);
+    println!("reported: {reported}");
+    assert!(reported.contains("final encoder failed"), "{diagnostics}");
+    assert!(reported.contains("nonexistent_stream_encoder"), "the encoder's own words travel with its failure: {diagnostics}");
+    assert!(!reported.contains("producer 1 failed"), "{diagnostics}");
+  }
+
+  // Every order the results can be read in reports the same failure: a cause before a symptom before a knock-on whatever
+  // their times, and of two of a kind the earlier.
+  #[test]
+  fn the_failure_reported_does_not_depend_on_the_order_the_results_are_read_in() {
+    fn orders<T: Clone>(items: &[T]) -> Vec<Vec<T>> {
+      if items.len() <= 1 { return vec![items.to_vec()]; }
+      (0..items.len()).flat_map(|index| {
+        let mut rest = items.to_vec();
+        let first = rest.remove(index);
+        orders(&rest).into_iter().map(move |mut order| { order.insert(0, first.clone()); order })
+      }).collect()
+    }
+    let start = Instant::now();
+    let failure = |weight, after: u64, text: &str| Err(Failure { weight, at: start + Duration::from_millis(after), text: text.into() });
+    let cases: [(Vec<Result<(), Failure>>, Result<(), String>); 5] = [
+      (vec![failure(Weight::KnockOn, 0, "stopped by the app"), failure(Weight::Symptom, 1, "pipe closed"),
+        failure(Weight::Cause, 3, "later cause"), failure(Weight::Cause, 2, "first cause"), Ok(())], Err("first cause".into())),
+      (vec![failure(Weight::KnockOn, 0, "stopped by the app"), failure(Weight::Symptom, 5, "pipe closed"), Ok(())], Err("pipe closed".into())),
+      (vec![failure(Weight::KnockOn, 9, "later knock-on"), failure(Weight::KnockOn, 4, "first knock-on"), Ok(())], Err("first knock-on".into())),
+      (vec![Ok(()), Ok(()), Ok(())], Ok(())),
+      (vec![failure(Weight::Cause, 7, "the only cause"), Ok(())], Err("the only cause".into())),
+    ];
+    for (results, expected) in cases {
+      for order in orders(&results) { assert_eq!(first_cause(order), expected); }
+    }
+  }
+
+  #[test]
+  fn a_workers_last_words_are_kept_without_its_progress_report() {
+    let mut tail = Tail::default();
+    tail.push("frame=12\nfps=0.0\nbitrate=  12.3kbits/s\nspeed=   1x\nprogress=continue\n", false);
+    tail.push("[in#0 @ 0000021] Error opening input: No such file or direc", false);
+    tail.push("tory\r\nError opening input file nonexistent_stream_source.\n\n", false);
+    tail.push("Conversion failed!", true);
+    assert_eq!(tail.summary(), "[in#0 @ 0000021] Error opening input: No such file or directory | \
+      Error opening input file nonexistent_stream_source. | Conversion failed!");
+    for said in ["[h264_amf @ 000001] AMF failed: result=AMF_FAIL", "Unknown encoder 'nonexistent_stream_encoder'",
+      "Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height", "a = b", "=1"] {
+      assert!(!is_progress(said), "{said}");
+    }
+  }
+
+  // The end of a real artdaddy-ffmpeg that failed (7.1, writing NUT to a pipe whose reader went away; captured 13 Dec 2026): the
+  // line that says what went wrong comes first, and the page reads the reason from it (src/api/exportReason.ts).
+  #[test]
+  fn a_workers_last_words_keep_the_line_that_says_what_went_wrong() {
+    let mut tail = Tail::default();
+    tail.push("[aost#0:1/aac @ 0000029bc4fe3b00] Error submitting a packet to the muxer: Invalid argument\n\
+          Last message repeated 1 times\n\
+      [out#0/nut @ 0000029bc3285140] Error muxing a packet\n\
+      [out#0/nut @ 0000029bc3285140] Task finished with error: Invalid argument\n\
+      [out#0/nut @ 0000029bc3285140] Terminating thread with error: Invalid argument\n\
+      [out#0/nut @ 0000029bc3285140] Error writing trailer: Invalid argument\n\
+      [out#0/nut @ 0000029bc3285140] Error closing file: Invalid argument\n", true);
+    let summary = tail.summary();
+    assert!(summary.starts_with("[aost#0:1/aac @ 0000029bc4fe3b00] Error submitting a packet to the muxer: Invalid argument | "), "{summary}");
+    assert!(summary.ends_with("Error closing file: Invalid argument"), "{summary}");
+  }
+
+  #[test]
+  fn a_workers_last_words_stay_short_and_keep_their_end() {
+    let mut tail = Tail::default();
+    for line in 0..100 { tail.push(&format!("line {line} {}\n", "é".repeat(400)), false); }
+    // A line longer than the tail holds, cut inside a character.
+    tail.push(&format!("x{}", "é".repeat(600)), false);
+    tail.push("\nthe last words", true);
+    let summary = tail.summary();
+    assert!(summary.chars().count() <= TAIL_CHARS, "{} characters", summary.chars().count());
+    assert!(summary.ends_with("the last words"), "{summary}");
+    assert!(summary.contains("x\u{e9}") && summary.contains("..."), "{summary}");
+    assert!(!summary.contains("line 0 "), "{summary}");
+    let mut short = Tail::default();
+    short.push("", true);
+    assert_eq!(short.summary(), "");
+  }
+
+  #[test]
+  #[ignore = "controlled worker; invoked by its stop test"]
+  fn stop_marking_child() {
+    let root = std::env::current_dir().unwrap();
+    if !root.file_name().unwrap_or_default().to_string_lossy().starts_with("artdaddy-stop-qa-") { return; }
+    let mut told = [0u8; 1];
+    if std::io::stdin().read_exact(&mut told).is_ok() {
+      match told[0] {
+        b'x' => std::process::exit(3),
+        // An end that looks like the app's, from elsewhere: Windows' code the app ends a worker with, a SIGKILL on Unix (as the
+        // kernel's out-of-memory killer sends).
+        #[cfg(windows)]
+        b's' => std::process::exit(STOPPED_BY_APP as i32),
+        #[cfg(unix)]
+        b's' => unsafe { libc::kill(libc::getpid(), libc::SIGKILL); },
+        _ => {}
+      }
+    }
+    std::thread::sleep(Duration::from_secs(60));
+    std::process::exit(4);
+  }
+
+  // A worker the app ends while stopping the work is a knock-on of whatever stopped it; one that ended by itself keeps its
+  // own end, even when the stop came after it and its end looks like the app's.
+  #[test]
+  fn a_worker_the_app_ended_is_told_apart_from_one_that_ended_by_itself() {
+    use std::io::Write;
+    let dir = tempfile::Builder::new().prefix("artdaddy-stop-qa-").tempdir().unwrap();
+    let start = |control: &Arc<Control>| {
+      let args = strings(&["--exact", "jobs::stream::tests::stop_marking_child", "--ignored", "--nocapture"]);
+      let guard: StartGuard = Arc::new(|| Ok(()));
+      control.spawn(&std::env::current_exe().unwrap(), &args, dir.path().to_str(), true, WorkerRole::PartitionProducer, &guard).unwrap()
+    };
+    let control = || Arc::new(Control::new(Some(super::super::now_ms() + 60_000), None).unwrap());
+    let stopped = control();
+    let worker = start(&stopped);
+    let _input = worker.child().take_stdin().unwrap();
+    stopped.stop();
+    let ended = worker.wait().unwrap_err();
+    assert_eq!(ended.weight, Weight::KnockOn, "{}", ended.text);
+    for told in [b"x", b"s"] {
+      let control = control();
+      let worker = start(&control);
+      worker.child().take_stdin().unwrap().write_all(told).unwrap();
+      let until = Instant::now() + Duration::from_secs(30);
+      while matches!(worker.child().try_wait(), Ok(None)) && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
+      control.stop();
+      let ended = worker.wait().unwrap_err();
+      assert_eq!(ended.weight, Weight::Cause, "told {:?}: {}", told[0] as char, ended.text);
+      assert!(ended.text.contains("worker exited with"), "{}", ended.text);
+    }
+  }
+
+  // The person cancels, and the workers' memory still squeezes the PC a moment after: the report says cancelled.
+  #[test]
+  fn a_cancel_is_reported_rather_than_what_the_watch_saw_after_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let squeezed = Arc::new(AtomicBool::new(false));
+    let squeezing = squeezed.clone();
+    let control = Arc::new(Control::new(Some(super::super::now_ms() + 120_000), None).unwrap()
+      .with_floor_every(1024 * 1024 * 1024, Duration::from_millis(10),
+        move || Some(if squeezing.load(Ordering::SeqCst) { 100 * 1024 * 1024 } else { 8 * 1024 * 1024 * 1024 })));
+    let registry: Registry = Arc::default();
+    registry.lock().unwrap().insert(("cancelled".into(), 1), control.clone());
+    control.watch();
+    assert!(cancel(&registry, "cancelled", 1));
+    squeezed.store(true, Ordering::SeqCst);
+    let until = Instant::now() + Duration::from_secs(30);
+    while control.state.lock().unwrap().resource_failure.is_none() && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
+    assert!(control.state.lock().unwrap().resource_failure.is_some(), "the watch never saw the squeeze after the cancel");
+    let error = control.settle().unwrap_err();
+    assert!(error.contains("cancelled") && !error.contains("memory floor"), "{error}");
+  }
+
   #[test]
   #[ignore = "requires the real bundled ffmpeg"]
   fn cancellation_reaps_every_worker_before_reporting_exit() {
@@ -1994,7 +2493,7 @@ mod tests {
   #[cfg(windows)]
   fn exited(code: u32) -> std::process::ExitStatus { use std::os::windows::process::ExitStatusExt; std::process::ExitStatus::from_raw(code) }
 
-  /// What a crash leaves on this system, and what the supervisor's own kill leaves (`SharedChild::kill`).
+  /// What a crash leaves on this system, and what the supervisor's own end of a worker leaves (`end_marked`).
   fn crashed_status() -> std::process::ExitStatus {
     #[cfg(unix)]
     { signalled_by(libc::SIGSEGV) }
@@ -2005,52 +2504,67 @@ mod tests {
     #[cfg(unix)]
     { signalled_by(libc::SIGKILL) }
     #[cfg(windows)]
-    { exited(1) }
+    { exited(STOPPED_BY_APP) }
   }
+
+  /// A worker's exit as the supervisor saw it: one it ended by itself, and one the supervisor ended while stopping the group.
+  fn own(status: std::process::ExitStatus) -> Option<WorkerExit> { Some(WorkerExit { status, by_app: false }) }
+  fn ended_by_us(status: std::process::ExitStatus) -> Option<WorkerExit> { Some(WorkerExit { status, by_app: true }) }
 
   // The worker that writes the file is said to have FAULTED only by a crash's own status, whatever stopped the group (nothing here
   // ends a worker so), and to have FAILED only when it ended with an error before the supervisor stopped the group for anything
-  // else: a worker the supervisor killed for a Cancel, a limit or a part that failed did not fail on its own.
+  // else: a worker the supervisor killed for a Cancel, a limit or a part that failed did not fail on its own. One the supervisor
+  // ended after the group was stopped for its own end (it closed its input while a part still wrote to it, and had not exited in
+  // the moment it was given) failed on its own, on every system: the supervisor's own end of it is never a signal from elsewhere.
   #[test]
   fn the_file_writer_is_faulted_only_by_a_crash_and_failed_only_when_nothing_stopped_it_first() {
     let causes = [None, Some(StopCause::Final), Some(StopCause::Part), Some(StopCause::Cancel), Some(StopCause::Limit), Some(StopCause::Reader)];
     for cause in causes {
-      let own = matches!(cause, None | Some(StopCause::Final));
-      assert_eq!(encoder_end(Some(&crashed_status()), true, cause), EncoderEnd::Faulted, "{cause:?}");
-      assert_eq!(encoder_end(Some(&exited(0)), true, cause), EncoderEnd::Completed, "{cause:?}");
-      assert_eq!(encoder_end(Some(&exited(0)), false, cause), EncoderEnd::Early, "{cause:?}");
+      let own_end = matches!(cause, None | Some(StopCause::Final));
+      assert_eq!(encoder_end(own(crashed_status()), true, cause), EncoderEnd::Faulted, "{cause:?}");
+      assert_eq!(encoder_end(own(exited(0)), true, cause), EncoderEnd::Completed, "{cause:?}");
+      assert_eq!(encoder_end(own(exited(0)), false, cause), EncoderEnd::Early, "{cause:?}");
       assert_eq!(encoder_end(None, true, cause), EncoderEnd::Unknown, "{cause:?}");
-      assert_eq!(encoder_end(Some(&exited(187)), true, cause), if own { EncoderEnd::Failed } else { EncoderEnd::Stopped }, "{cause:?}");
-      if !own { assert_eq!(encoder_end(Some(&killed_status()), true, cause), EncoderEnd::Stopped, "{cause:?}"); }
+      assert_eq!(encoder_end(own(exited(187)), true, cause), if own_end { EncoderEnd::Failed } else { EncoderEnd::Stopped }, "{cause:?}");
+      // The supervisor ends a worker only once the group is stopped.
+      if cause.is_some() {
+        assert_eq!(encoder_end(ended_by_us(killed_status()), true, cause), if own_end { EncoderEnd::Failed } else { EncoderEnd::Stopped },
+          "{cause:?}");
+      }
     }
     #[cfg(unix)]
     {
       for signal in [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGABRT, libc::SIGFPE, libc::SIGTRAP, libc::SIGSYS] {
-        assert_eq!(encoder_end(Some(&signalled_by(signal)), true, Some(StopCause::Part)), EncoderEnd::Faulted, "signal {signal}");
+        assert_eq!(encoder_end(own(signalled_by(signal)), true, Some(StopCause::Part)), EncoderEnd::Faulted, "signal {signal}");
       }
-      // A signal nothing here sent first that is not a crash's (the system's kill, an end asked from outside): never a fault.
+      // A signal the supervisor did not send that is not a crash's (the system's kill, an end asked from outside): never a fault,
+      // and never the worker's own failure, whether or not the group was stopped for the worker's own end first.
       for signal in [libc::SIGKILL, libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGPIPE] {
-        assert_eq!(encoder_end(Some(&signalled_by(signal)), true, None), EncoderEnd::Killed, "signal {signal}");
+        for cause in [None, Some(StopCause::Final)] {
+          assert_eq!(encoder_end(own(signalled_by(signal)), true, cause), EncoderEnd::Killed, "signal {signal}, {cause:?}");
+        }
       }
       // ffmpeg exits with its own error code, cut to its low byte here (AVERROR(EINVAL) is 234): its own failure, never a crash.
-      assert_eq!(encoder_end(Some(&exited(234)), true, None), EncoderEnd::Failed);
+      assert_eq!(encoder_end(own(exited(234)), true, None), EncoderEnd::Failed);
     }
     #[cfg(windows)]
     {
       for code in [0xC000_0005u32, 0xC000_0409, 0xC000_001D, 0xC000_00FD, 0xC000_0094] {
-        assert_eq!(encoder_end(Some(&exited(code)), true, Some(StopCause::Part)), EncoderEnd::Faulted, "{code:#x}");
+        assert_eq!(encoder_end(own(exited(code)), true, Some(StopCause::Part)), EncoderEnd::Faulted, "{code:#x}");
       }
-      assert_eq!(encoder_end(Some(&exited(1)), true, None), EncoderEnd::Failed, "ffmpeg's own error exit, nothing stopped first");
+      assert_eq!(encoder_end(own(exited(1)), true, None), EncoderEnd::Failed, "ffmpeg's own error exit, nothing stopped first");
       // ffmpeg exits with its own error code, a negative number: AVERROR(EINVAL), AVERROR(ENOMEM), a filter or an encoder it does not
-      // have (the last two read from the real ffmpeg 9 here). Its own failure, never a crash.
-      for code in [0xFFFF_FFEAu32, 0xFFFF_FFF4, 0xB3B6_B908, 0xBCB1_BA08] {
-        assert_eq!(encoder_end(Some(&exited(code)), true, None), EncoderEnd::Failed, "{code:#x}");
+      // have (the last two read from the real ffmpeg 9 here). Its own failure, never a crash; so is an end that only looks like the
+      // supervisor's (its exit code) when the supervisor did not end it.
+      for code in [0xFFFF_FFEAu32, 0xFFFF_FFF4, 0xB3B6_B908, 0xBCB1_BA08, STOPPED_BY_APP] {
+        assert_eq!(encoder_end(own(exited(code)), true, None), EncoderEnd::Failed, "{code:#x}");
       }
     }
   }
 
   // The words the page reads (src/timeline/nativeDiagnostics.ts, whose test reads this same line): one line, the prefix, a JSON
-  // object with whether it was the file's final encode, how it ended and the exit status in words.
+  // object with whether it was the file's final encode, whether it ran a graphics chip's encoder (never which one), how it ended
+  // and the exit status in words.
   #[test]
   fn the_encoder_line_is_the_one_the_page_reads() {
     let said = |line: String| -> serde_json::Value {
@@ -2058,14 +2572,66 @@ mod tests {
       serde_json::from_str(line.trim_end().strip_prefix("native render encoder: ").expect("prefix")).unwrap()
     };
     let status = if cfg!(windows) { "exit 0xc0000005".to_string() } else { format!("signal {}", 11) };
-    assert_eq!(said(encoder_diagnostics(true, EncoderEnd::Faulted, Some(&crashed_status()))),
-      serde_json::json!({ "final": true, "ended": "faulted", "status": status }));
-    assert_eq!(said(encoder_diagnostics(false, EncoderEnd::Stopped, None)),
-      serde_json::json!({ "final": false, "ended": "stopped", "status": "unknown" }));
-    assert_eq!(said(encoder_diagnostics(true, EncoderEnd::Failed, Some(&exited(187))))["status"], "exit 187");
+    let final_on_chip = EncoderWorker { writes_file: true, chip: true };
+    assert_eq!(said(encoder_diagnostics(final_on_chip, EncoderEnd::Faulted, Some(&crashed_status()))),
+      serde_json::json!({ "final": true, "chip": true, "ended": "faulted", "status": status }));
+    assert_eq!(said(encoder_diagnostics(EncoderWorker { writes_file: false, chip: false }, EncoderEnd::Stopped, None)),
+      serde_json::json!({ "final": false, "chip": false, "ended": "stopped", "status": "unknown" }));
+    assert_eq!(said(encoder_diagnostics(final_on_chip, EncoderEnd::Failed, Some(&exited(187))))["status"], "exit 187");
     for (end, word) in [(EncoderEnd::Completed, "completed"), (EncoderEnd::Faulted, "faulted"), (EncoderEnd::Failed, "failed"),
       (EncoderEnd::Killed, "killed"), (EncoderEnd::Stopped, "stopped"), (EncoderEnd::Early, "early"), (EncoderEnd::Unknown, "unknown")] {
-      assert_eq!(said(encoder_diagnostics(true, end, None))["ended"], word);
+      assert_eq!(said(encoder_diagnostics(final_on_chip, end, None))["ended"], word);
+    }
+  }
+
+  // Which of an export's workers ran a graphics chip's encoder, read from the command it ran: the chip's encode (the final of a
+  // streamed or one-pass export, a segment), never a lossless part, the join that copies the segments, the sound or the processor.
+  // And the line says only yes or no: the encoder's name is not in it.
+  #[test]
+  fn a_worker_runs_a_chip_encoder_only_when_its_command_names_one() {
+    let command = |video: Option<&str>| {
+      let mut args = strings(&["-y", "-i", "in.nut", "-map", "0:v"]);
+      if let Some(video) = video { args.extend(strings(&["-c:v", video])); }
+      args.extend(strings(&["-c:a", "aac", "-f", "mp4", "out.mp4"]));
+      args
+    };
+    for chip in ["h264_amf", "h264_nvenc", "h264_qsv", "h264_videotoolbox", "hevc_videotoolbox", "av1_nvenc"] {
+      let worker = EncoderWorker::new(false, &command(Some(chip)));
+      assert!(worker.chip, "{chip}");
+      let line = encoder_diagnostics(worker, EncoderEnd::Faulted, None);
+      assert!(!line.contains(chip) && !line.contains("videotoolbox") && !line.contains("amf"), "{line}");
+    }
+    for other in [Some("libx264"), Some("ffv1"), Some("copy"), Some("rawvideo"), None] {
+      assert!(!EncoderWorker::new(true, &command(other)).chip, "{other:?}");
+    }
+    // The last `-c:v` is the one the encoder runs (a later one overrides an earlier one).
+    let mut overridden = command(Some("h264_amf"));
+    overridden.splice(0..0, strings(&["-c:v", "libx264"]));
+    assert!(EncoderWorker::new(true, &overridden).chip);
+    let mut then_copy = command(Some("h264_amf"));
+    then_copy.extend(strings(&["-c:v", "copy"]));
+    assert!(!EncoderWorker::new(true, &then_copy).chip);
+  }
+
+  // The page names each maker's encoder in one table (src/timeline/exportEncoder.ts `CHIPS`), and the supervisor tells a chip's
+  // worker by those names (`CHIP_ENCODER_ENDINGS`). The two live in two languages: were the page to name an encoder the
+  // supervisor does not know, a crash of that chip would never be the chip's, and the export would not start again on the
+  // processor. This reads the page's own table.
+  #[test]
+  fn every_chip_encoder_the_page_names_is_told_as_one() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("src").join("timeline").join("exportEncoder.ts");
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let table = &text[text.find("const CHIPS: Record<ChipMaker, ChipSpec> = {").expect("the page's CHIPS table")..];
+    let table = &table[..table.find("\n};").expect("the end of the CHIPS table")];
+    let codecs = table.match_indices("codec: \"").map(|(at, found)| {
+      let rest = &table[at + found.len()..];
+      rest[..rest.find('"').expect("a closed codec name")].to_string()
+    }).collect::<Vec<_>>();
+    println!("the page's chip encoders: {codecs:?}");
+    assert_eq!(codecs.len(), table.matches("codec:").count(), "every codec in the table is a plain string");
+    assert!(codecs.len() >= 4, "{codecs:?}");
+    for codec in &codecs {
+      assert!(EncoderWorker::new(true, &strings(&["-c:v", codec, "out.mp4"])).chip, "{codec} is not told as a chip's encoder");
     }
   }
 

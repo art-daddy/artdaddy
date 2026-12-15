@@ -386,14 +386,20 @@ function readFacts(raw: unknown): RestartFacts {
 
 /** How much of the PROJECT a run had produced, 0 to 1, from what the card knows. A single-step export: the card's
  *  fraction. A sequence or streamed export: the card's bar is scaled over twice the project (the parts, then the final
- *  encode of the same length), so the parts' share is twice the bar and, once the final encode has begun, all of it.
+ *  encode of the same length), so the parts' share is twice the bar and, once the final encode has begun, all of it. A
+ *  long export made in segments: the share of its pictures made, which its reporter says beside the bar (`made`,
+ *  render.ts `segmentedProgress`), because its bar keeps the last tenth for the join, which makes no picture: a quarter
+ *  of its pictures is a quarter, and all of them once the last picture is made, through the join.
  *  A fraction that is not a number counts as 0 (the stops that matter are at the start); a step that cannot be read is
  *  not taken for the last one. */
 export function producedFraction(live: {
   readonly fraction: number | null;
   readonly step: number | null;
   readonly steps: number | null;
+  readonly made?: number | null;
 }): number {
+  if (typeof live.made === "number" && Number.isFinite(live.made))
+    return Math.min(1, Math.max(0, live.made));
   const known = typeof live.fraction === "number" && !Number.isNaN(live.fraction);
   const fraction = Math.min(1, Math.max(0, known ? (live.fraction as number) : 0));
   const { step, steps } = live;

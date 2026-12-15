@@ -10,6 +10,7 @@
 // (e2e/desktop/export/scenarios/17-chip-notice.mjs).
 import type { Locator } from "@playwright/test";
 
+import { nextControlKey } from "../../lib/keys";
 import { startTimer } from "../../lib/timing";
 import { expect, test } from "../agent-and-models/lib/qa";
 import {
@@ -173,6 +174,7 @@ test.describe("the graphics-chip line under the closed Advanced settings door (#
   test("Turn it back on by keyboard: Tab from the door reaches it, Enter saves Auto and leaves focus on the door, which Enter then opens on Auto", async ({
     qa,
     page,
+    browserName,
   }) => {
     const pc = new StandInPc(qa.shell);
     pc.adapters = [AMD];
@@ -182,8 +184,9 @@ test.describe("the graphics-chip line under the closed Advanced settings door (#
     const dialog = await openExportDialog(page);
     await expect(notice(dialog)).toHaveText(OFF_LINE_SLOWER_SHOWN);
     await door(dialog).focus();
-    // The closed region is out of the tab order: the next stop is the line's button.
-    await page.keyboard.press("Tab");
+    // The closed region is out of the tab order: the next stop is the line's button (in WebKit on macOS by Option+Tab,
+    // the key a Mac user presses to reach a button: e2e/lib/keys.ts).
+    await page.keyboard.press(nextControlKey(browserName));
     await expect(turnOnButton(dialog)).toBeFocused();
     await page.keyboard.press("Enter");
     await expect(notice(dialog)).toHaveCount(0);
@@ -244,6 +247,7 @@ test.describe("the graphics-chip line under the closed Advanced settings door (#
   test("Off wins over the driver hint: one line, the Off line; Turn it back on by Space brings the driver hint in its place", async ({
     qa,
     page,
+    browserName,
   }) => {
     const pc = new StandInPc(qa.shell);
     pc.adapters = [NVIDIA_OLD];
@@ -259,7 +263,7 @@ test.describe("the graphics-chip line under the closed Advanced settings door (#
     await expect(notice(dialog)).toHaveText(OFF_LINE_SHOWN);
     await expect(notice(dialog)).toHaveCount(1);
     await door(dialog).focus();
-    await page.keyboard.press("Tab");
+    await page.keyboard.press(nextControlKey(browserName));
     await expect(turnOnButton(dialog)).toBeFocused();
     await page.keyboard.press("Space");
     await expect(notice(dialog)).toHaveText(NVIDIA_HINT);

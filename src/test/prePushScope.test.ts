@@ -7,9 +7,11 @@
  * command they were given and do nothing else, except one: `npx vitest list`, the hook's question to vitest about which
  * test files are its own, goes to the real vitest with this repository's real vitest.config.ts, rooted in the sandbox.
  * So the routing is checked against the config that decides it, not against a copy of the rule. What is asserted is
- * what the push ran, and whether it was stopped.
+ * what the push ran, and whether it was stopped. And a push lands only when the hook passes, even when nobody reads its
+ * output any more or its shell is sent a signal: those tests go through a real `git push` into a bare repository and
+ * read what the remote holds afterwards.
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   cpSync,
@@ -67,13 +69,31 @@ function posixShell(): string | null {
 
 const SHELL = posixShell();
 
-// Writes "<name>\t<arguments>\t<ARTDADDY_SPEND_KEYS or unset>" and fails when the call matches HOOK_TEST_FAIL. The npx
-// stand-in hands `vitest list` to the real vitest, with the real config and the sandbox as its root.
+// Writes "<name>\t<arguments>\t<ARTDADDY_SPEND_KEYS or unset>" and fails when the call matches HOOK_TEST_FAIL. A call that
+// matches HOOK_TEST_WAIT first sends HOOK_TEST_SIGNAL, if set, to its parent (the hook's own shell), then waits until the
+// test releases it and exits with HOOK_TEST_EXIT. The npx stand-in hands `vitest list` to the real vitest, with the real
+// config and the sandbox as its root.
 const standIn = (name: string): string => `#!/bin/sh
 printf '%s\\t%s\\t%s\\n' "${name}" "$*" "\${ARTDADDY_SPEND_KEYS-unset}" >> "$HOOK_TEST_LOG"
 if [ -n "$HOOK_TEST_FAIL" ]; then
   case "${name} $*" in
     $HOOK_TEST_FAIL) exit 1 ;;
+  esac
+fi
+if [ -n "$HOOK_TEST_WAIT" ]; then
+  case "${name} $*" in
+    $HOOK_TEST_WAIT)
+      if [ -n "$HOOK_TEST_SIGNAL" ]; then
+        kill -s "$HOOK_TEST_SIGNAL" "$PPID"
+      fi
+      : > "$HOOK_TEST_BOX/started"
+      waited=0
+      while [ ! -f "$HOOK_TEST_BOX/release" ] && [ "$waited" -lt 1200 ]; do
+        sleep 0.1
+        waited=$((waited + 1))
+      done
+      exit "$HOOK_TEST_EXIT"
+      ;;
   esac
 fi
 ${
@@ -212,7 +232,8 @@ class Sandbox {
     return git(this.repo, "rev-parse", "HEAD");
   }
 
-  push(lines: string[], environment: Record<string, string> = {}): Pushed {
+  // The environment of a shell that pushes, with the stand-ins first on PATH.
+  env(environment: Record<string, string> = {}): Record<string, string> {
     const env: Record<string, string> = {};
     for (const [name, value] of Object.entries(isolated(this.top))) {
       // what this test runner sets for itself (VITEST*, TEST, NODE_ENV) is not in a shell that pushes
@@ -232,7 +253,11 @@ class Sandbox {
     env.HOOK_TEST_ROOT = posix(this.repo);
     env.ARTDADDY_WIKI_DIR = posix(this.wiki);
     env.ARTDADDY_SERVER_DIR = posix(this.server);
-    Object.assign(env, environment);
+    return Object.assign(env, environment);
+  }
+
+  push(lines: string[], environment: Record<string, string> = {}): Pushed {
+    const env = this.env(environment);
     rmSync(this.log, { force: true });
     const done = spawnSync(SHELL as string, [posix(HOOK)], {
       cwd: this.repo,
@@ -251,6 +276,77 @@ class Sandbox {
           })
       : [];
     return { status: done.status, output: `${done.stdout}${done.stderr}`, calls };
+  }
+
+  // A real `git push` of this sandbox into a bare repository beside it, through the real hook. The stand-in call that
+  // matches `wait` holds the hook until the test releases it; meanwhile, with `cutOff`, the test closes its ends of git's
+  // stdout and stderr, which is what stopping the shell that ran `git push` does to the hook: its next write goes to a
+  // closed pipe. Answers what the remote's ref holds afterwards (null: the push did not land).
+  async pushThroughGit(
+    remoteRef: string,
+    options: { wait: string; checksPass: boolean; cutOff?: boolean; signal?: string },
+  ): Promise<{ landed: string | null; output: string }> {
+    const remote = join(this.top, "remote.git");
+    const box = join(this.top, "box");
+    mkdirSync(box, { recursive: true });
+    git(this.top, "init", "-q", "--bare", remote);
+    const env = this.env({
+      HOOK_TEST_WAIT: options.wait,
+      HOOK_TEST_EXIT: options.checksPass ? "0" : "1",
+      HOOK_TEST_SIGNAL: options.signal ?? "",
+      HOOK_TEST_BOX: posix(box),
+    });
+    const child = spawn(
+      "git",
+      ["-c", `core.hooksPath=${posix(dirname(HOOK))}`, "push", posix(remote), `HEAD:${remoteRef}`],
+      { cwd: this.repo, env, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let output = "";
+    child.stdout.on("data", (chunk) => (output += String(chunk)));
+    child.stderr.on("data", (chunk) => (output += String(chunk)));
+    const ended = new Promise<void>((done) => child.once("exit", () => done()));
+    try {
+      const deadline = Date.now() + 60_000;
+      while (!existsSync(join(box, "started")) && child.exitCode === null && Date.now() < deadline)
+        await sleep(50);
+      if (!existsSync(join(box, "started")))
+        throw new Error(`the hook never reached the call that waits (${options.wait}):\n${output}`);
+      if (options.cutOff) {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        output += "\n(output cut off here)";
+      }
+      // the signal is on its way from the stand-in to the hook's shell
+      if (options.signal) await sleep(1000);
+      writeFileSync(join(box, "release"), "");
+      await within(ended, SLOW - 30_000, `git push did not end:\n${output}`);
+    } finally {
+      writeFileSync(join(box, "release"), "");
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+    }
+    const held = spawnSync(
+      "git",
+      [`--git-dir=${remote}`, "rev-parse", "--verify", "-q", remoteRef],
+      {
+        env: isolated(this.top),
+        encoding: "utf8",
+      },
+    );
+    return { landed: held.stdout.trim() || null, output };
+  }
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
+
+async function within(promise: Promise<void>, ms: number, failure: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(failure)), ms);
+  });
+  try {
+    await Promise.race([promise, late]);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -622,5 +718,73 @@ describe.skipIf(SHELL === null)(
       },
       SLOW,
     );
+
+    // Two pushes once reached origin with no passing hook, each at the moment the shell running `git push` was stopped:
+    // the hook's next write went to a closed pipe, its shell died of SIGPIPE, and Git for Windows took that death for a
+    // pass, because it reads a death by signal N (exit code N*256) as 0. The hook's own verdict must decide.
+    describe("a push lands only when the hook passes", () => {
+      // the first step of each path: the spend check of the quick check, the build of the whole gate
+      const QUICK = "python3 */spend_guard.py*";
+      const WHOLE = "npm run build";
+
+      it.each([
+        ["a failing check refuses it", "refs/heads/work/x", QUICK, false, false],
+        ["passing checks push it", "refs/heads/work/x", QUICK, true, false],
+        [
+          "a failing check refuses it with the output cut off",
+          "refs/heads/work/x",
+          QUICK,
+          false,
+          true,
+        ],
+        [
+          "a failing check of the whole gate refuses it with the output cut off",
+          "refs/heads/main",
+          WHOLE,
+          false,
+          true,
+        ],
+        ["passing checks push it with the output cut off", "refs/heads/work/x", QUICK, true, true],
+      ])(
+        "%s",
+        async (_case, remoteRef, wait, checksPass, cutOff) => {
+          const box = sandbox();
+          const tip = box.change("notes", { "docs/notes.md": "more notes\n" });
+
+          const pushed = await box.pushThroughGit(remoteRef, { wait, checksPass, cutOff });
+
+          if (checksPass)
+            expect(pushed.landed, `a passing hook did not push:\n${pushed.output}`).toBe(tip);
+          else
+            expect(
+              pushed.landed,
+              `the push landed although a check failed:\n${pushed.output}`,
+            ).toBeNull();
+        },
+        SLOW,
+      );
+
+      // A hang-up (a closed terminal), Ctrl+C, Ctrl+\ or a termination. Untrapped, a hang-up or a termination killed the
+      // hook's shell and the push landed; Ctrl+C and Ctrl+\ reached a shell that let its check finish and passed.
+      it.each(["HUP", "INT", "QUIT", "TERM"])(
+        "SIG%s to the hook's shell stops it, even when every check passes",
+        async (signal) => {
+          const box = sandbox();
+          box.change("notes", { "docs/notes.md": "more notes\n" });
+
+          const pushed = await box.pushThroughGit("refs/heads/work/x", {
+            wait: QUICK,
+            checksPass: true,
+            signal,
+          });
+
+          expect(
+            pushed.landed,
+            `SIG${signal} reached the hook's shell and the push still landed:\n${pushed.output}`,
+          ).toBeNull();
+        },
+        SLOW,
+      );
+    });
   },
 );

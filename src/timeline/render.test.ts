@@ -4658,6 +4658,42 @@ describe("renderTimelineTool", () => {
     expect(String(r.error)).not.toMatch(/Read stderr_tail/i);
   });
 
+  // art-daddy/backlog#591: a streamed render's text ends with the app process's own account of the failure that happened first
+  // (src-tauri/src/jobs/stream.rs), whose start says which worker failed and how, and which carries that worker's last ten
+  // lines. What every worker printed before it can be long, and the account can be longer than the end a plain cut keeps.
+  it("keeps the app's own account of a failed render whole, after however much the workers printed", async () => {
+    const workers = "[h264 @ 000001f9078079c0] mmco: unref short failure\n".repeat(60);
+    // A worker whose output pipe went away, as artdaddy-ffmpeg 7.1 says it (captured 13 Dec 2026), after three warnings.
+    const account =
+      "native streaming render failed: producer 1 failed: worker exited with exit code: 0xffffffea; stderr: " +
+      [
+        "[h264 @ 000001f9078079c0] mmco: unref short failure",
+        "[h264 @ 000001f9078079c0] mmco: unref short failure",
+        "[h264 @ 000001f9078079c0] mmco: unref short failure",
+        "[aost#0:1/aac @ 0000029bc4fe3b00] Error submitting a packet to the muxer: Invalid argument",
+        "Last message repeated 1 times",
+        "[out#0/nut @ 0000029bc3285140] Error muxing a packet",
+        "[out#0/nut @ 0000029bc3285140] Task finished with error: Invalid argument",
+        "[out#0/nut @ 0000029bc3285140] Terminating thread with error: Invalid argument",
+        "[out#0/nut @ 0000029bc3285140] Error writing trailer: Invalid argument",
+        "[out#0/nut @ 0000029bc3285140] Error closing file: Invalid argument",
+      ].join(" | ");
+    expect(account.length).toBeGreaterThan(600);
+    const { ctx } = await renderCtx(() => ({ code: 1, stderr: `${workers}${account}\n` }));
+    await addClipsTool(
+      { entries: [{ media_ref: "a.mp4", timeline_in: 0, timeline_out: 60 }] },
+      ctx,
+    );
+    const r = (await renderTimelineTool({}, ctx)) as Any;
+    expect(r.ok).toBe(false);
+    const error = String(r.error);
+    expect(error).toContain(account);
+    expect(error.startsWith("ffmpeg render failed (code=1): [h264 @ 000001f9078079c0] mmco")).toBe(
+      true,
+    );
+    expect(error.length).toBeLessThan(1_700);
+  });
+
   // ffmpeg's account of a missing input is "code=-2" and a path. A user whose source sat in iCloud
   // got exactly that from a look, naming neither the clip nor what to do (UJ-012, 2026-10-02).
   // runRenderPlan is the boundary every render goes through, so it is where the clip gets named.
