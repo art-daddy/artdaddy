@@ -473,9 +473,17 @@ export async function unlockAi(d) {
     `import('/src/store/auth.ts').then(({ useAuth }) => { const s = useAuth.getState().status; return s === 'checking' ? null : s; })`,
     90_000,
   );
-  return d.eval(
+  const status = await d.eval(
     `import('/src/store/auth.ts').then(({ useAuth }) => { useAuth.setState({ status: 'unlocked' }); return useAuth.getState().status; })`,
   );
+  // The AI switched on makes the app check its build with the service again; until that answers, every tool call is
+  // refused ("ArtDaddy must verify this build..."), as it would be for a person at that moment.
+  await d.waitFor(
+    `import('/src/update/compatibility.ts').then((m) => m.compatibilityAllowsWork() === true)`,
+    60_000,
+    250,
+  );
+  return status;
 }
 
 export async function sendChat(d, text) {
