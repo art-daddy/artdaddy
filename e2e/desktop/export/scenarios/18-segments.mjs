@@ -1299,7 +1299,7 @@ export const scenarios = [
       if (!ready.ok) return t.notRun(`the PC cannot be squeezed now: ${ready.why}`);
       const file = path.join(outDir(t), "p3 memory.mp4");
       let squeezed = null;
-      // The segments that run when the squeeze starts are held still until it ends. On a PC with much free memory the squeeze takes seconds to
+      // Every segment that runs while the squeeze runs is held still until it ends. On a PC with much free memory the squeeze takes seconds to
       // reach the floor, longer than a segment of this project lasts (15 Dec: the first segment ended while the PC still had 9 GB free), and a
       // stop once a quarter of the pictures is made is final by design. Held, the export stands where it was when the PC ran short.
       const held = [];
@@ -1308,13 +1308,29 @@ export const scenarios = [
         for (const pid of held.splice(0)) out.push({ pid, ...(await holdProcess(pid, false)) });
         return out;
       };
+      const hold = async (list) => {
+        for (const p of list) {
+          if ((await holdProcess(p.pid, true)).said !== "0") continue;
+          // The squeeze ended while this one was being held: let it go at once.
+          if (squeezed?.over) await holdProcess(p.pid, false);
+          else held.push(p.pid);
+        }
+      };
       let run;
       try {
         run = await watched(t, file, {
           label: "memory",
           act: async (s) => {
-            if (squeezed) return null;
-            const seg0 = s.running.find((p) => p.role === "segment" && p.index === 0);
+            if (squeezed?.refused || squeezed?.over) return null;
+            const segments = s.running.filter((p) => p.role === "segment");
+            if (squeezed) {
+              const fresh = segments.filter((p) => !squeezed.seen.has(p.pid));
+              if (!fresh.length) return null;
+              for (const p of fresh) squeezed.seen.add(p.pid);
+              await hold(fresh);
+              return `held segment(s) ${fresh.map((p) => p.index).join(", ")} still too, as they started during the squeeze`;
+            }
+            const seg0 = segments.find((p) => p.index === 0);
             // Before a quarter of the pictures is made: the stop must start it again.
             if (!seg0 || !(typeof s.bar === "number" && s.bar > 0 && s.bar < 12)) return null;
             const line = squeezeLine(os.freemem());
@@ -1322,15 +1338,20 @@ export const scenarios = [
               squeezed = { refused: line.refused };
               return `no squeeze: ${line.refused}`;
             }
-            const segments = s.running.filter((p) => p.role === "segment");
-            for (const p of segments) if ((await holdProcess(p.pid, true)).said === "0") held.push(p.pid);
+            squeezed = { at: s.at, bar: s.bar, line, seen: new Set(segments.map((p) => p.pid)), over: false };
+            await hold(segments);
             const sq = squeeze({ targetPid: seg0.pid, below: line.below, maxMs: 45_000 });
-            squeezed = { at: s.at, bar: s.bar, line, pid: sq.pid, held: [...held], done: sq.done };
-            squeezed.letGo = sq.done.then(() => letGo());
+            squeezed.pid = sq.pid;
+            squeezed.done = sq.done;
+            squeezed.letGo = sq.done.then(() => {
+              squeezed.over = true;
+              return letGo();
+            });
             return `held segment(s) ${segments.map((p) => p.index).join(", ")} still and squeezed the PC under ${mib(line.below)} MiB available while segment 0 (pid ${seg0.pid}) stood at ${s.bar}%`;
           },
         });
       } finally {
+        if (squeezed && !squeezed.refused) squeezed.over = true;
         if (held.length) await letGo();
       }
       const result = squeezed?.done ? await squeezed.done : null;
@@ -1338,13 +1359,15 @@ export const scenarios = [
       if (squeezed?.refused) return t.notRun(`no squeeze: ${squeezed.refused}`);
       if (result && result.underAtMs === null)
         return t.notRun(`the squeeze never took the PC under ${mib(result.below)} MiB (${JSON.stringify(result.end)}): the app's floor was not reached, so the run says nothing about the app`);
-      t.note(`memory: held ${JSON.stringify(squeezed?.held ?? [])}, let go after the squeeze ${JSON.stringify(letGone)}`);
+      t.note(`memory: held ${JSON.stringify([...(squeezed?.seen ?? [])])}, let go after the squeeze ${JSON.stringify(letGone)}`);
       t.check("memory: the PC was squeezed while the first segment ran, before a quarter was made", !!squeezed && !!result, JSON.stringify({ at: squeezed?.at, bar: squeezed?.bar, end: result?.end, underAtMs: result?.underAtMs }));
-      const firstJob = run.procs.filter((p) => p.role === "segment");
-      const afterSqueeze = run.procs.filter((p) => squeezed && p.firstAt > squeezed.at + 1);
+      // The stop is when the first segment, the squeeze's target, was last seen: what started after it is the restart's.
+      const stopAt = run.procs.find((p) => p.role === "segment" && p.index === 0)?.lastAt ?? Infinity;
+      const firstJob = run.procs.filter((p) => p.firstAt <= stopAt);
+      const afterSqueeze = run.procs.filter((p) => p.firstAt > stopAt);
       const restartRoles = [...new Set(afterSqueeze.map((p) => p.role))];
       t.check("memory: the export finished and names the file", run.status === "Done" && run.saved === `Saved to ${file}`, `${run.status} ${run.saved ?? run.error ?? ""}`);
-      t.check("memory: it was drawn in segments until the stop", firstJob.length >= 1, JSON.stringify(firstJob.map((p) => ({ index: p.index, from: p.firstAt, to: p.lastAt }))));
+      t.check("memory: it was drawn in segments until the stop, and stopped before its join", firstJob.some((p) => p.role === "segment") && !firstJob.some((p) => p.role === "join"), JSON.stringify(firstJob.map((p) => ({ role: p.role, index: p.index, from: p.firstAt, to: p.lastAt }))));
       t.check("memory: started again once, on today's streamed command (ffv1 producers and one final), never in segments", restartRoles.includes("final") && restartRoles.includes("producer") && !restartRoles.includes("segment") && !restartRoles.includes("join") && run.procs.filter((p) => p.role === "final").length === 1, JSON.stringify(afterSqueeze.map((p) => ({ role: p.role, index: p.index, at: p.firstAt, encoder: p.encoder }))));
       const words = [...new Set(run.series.map((s) => s.restarted).filter(Boolean))];
       t.check("memory: the dialog says it started again on a gentler setting because the PC ran short of memory", words.some((w) => /Started again on a gentler setting because your PC ran short of memory/.test(w)), JSON.stringify(words));
@@ -1358,7 +1381,7 @@ export const scenarios = [
       if (run.status === "Done" && existsSync(file)) got = await judged(t, "memory", file, { keysAtJoins: false });
       if (got && shared.onePiece) sameShape(t, "memory", { label: "memory", file, judged: got }, shared.onePiece);
       nothingLeft(t, "memory", run);
-      keep(t, "memory", { squeeze: squeezed && { ...squeezed, done: undefined, letGo: undefined, result, letGone }, run, file: got });
+      keep(t, "memory", { squeeze: squeezed && { ...squeezed, seen: [...(squeezed.seen ?? [])], done: undefined, letGo: undefined, result, letGone }, run, file: got });
       await closeDialog(t);
     },
   },
