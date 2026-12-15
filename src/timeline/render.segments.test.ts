@@ -5,6 +5,7 @@
 // today's plans. The frames themselves are compared on real ffmpeg in exportSegments.smoke.e2e.ts; the whole table of exports in the guard.
 import { describe, expect, it } from "vitest";
 
+import { __setExportFlag, exportFlag } from "../api/exportFlags";
 import { DECODED_FRAME_FIELD } from "./decodedFrames";
 import { DECODER_SHARE, FFMPEG_AUTO_THREADS, FRAMES_PER_THREAD } from "./decoderBudget";
 import type { ChipMaker } from "./exportEncoder";
@@ -14,6 +15,7 @@ import { SEGMENTS_AT_ONCE } from "./exportSegments";
 import type { Timeline } from "./model";
 import {
   buildRenderCommand,
+  calibrationEngineOf,
   ladderOf,
   rebuildAtRung,
   rebuildFrugal,
@@ -676,5 +678,58 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
       "4K, two clips of 31 s at 1, AMD, to 480p (a slideshow)",
     ])
       expect(of(name).read("amd"), name).toBe(of(name).plan.selection?.backend);
+  });
+
+  it("reads the streamed export the door builds while the server switches segments off, for every project drawn in segments while the switch is on", () => {
+    // The door adds `segments: false` to an export's options while the switch is off (render.ts `exportTimelineTool`), so the plan it builds is
+    // today's streamed one (`streamedOf`; exportQueue.segmentJobs.test.ts holds the job it hands over byte for byte), and the dialog reads the
+    // same switch (exportOptions.ts `dialogCalibrationEngine`).
+    const read = (timeline: Timeline, options: Any, chip: ChipMaker = options.chip) => {
+      const plan = build(timeline, options);
+      const output = deliveredPicture(plan.workload, {
+        resolution: options.resolution,
+        fps: options.fps ?? null,
+      });
+      return dialogCalibrationEngine(plan.workload, output, options.mode, { chip });
+    };
+    // The rows drawn in segments while the switch is on, by why the planner streams them: their picture, which the dialog sees, or only their
+    // many sources, which it counts for the segments alone and otherwise reads as one pass, as before phase 3.
+    const byPicture = [
+      "4K, 11 sources, 80 s, AMD",
+      "4K, 11 sources, 80 s, AMD, to 480p",
+      "4K, 10 sources, 20 min without sound, AMD (within the scratch)",
+      "4K, two clips of 31 s at 4, AMD, to 480p",
+    ];
+    const bySources = [
+      "HD, 41 sources, 80 s, AMD",
+      "HD, 33 sources, 64 s, AMD",
+      "HD, 30 cuts and 3 songs, 90 s, AMD",
+      "HD, 41 sources, 80 s at 4, AMD",
+    ];
+    const segmented = rows.filter(([, timeline, options]) => build(timeline, options).segments);
+    expect(segmented.map(([name]) => name).sort()).toEqual([...byPicture, ...bySources].sort());
+    for (const [name, timeline, options] of segmented)
+      expect(read(timeline, options), `${name}: switch on`).toBe("segments-v1");
+    const was = exportFlag("segments");
+    try {
+      __setExportFlag("segments", false);
+      // Soft, so that a failure tells every row it reaches, of both kinds.
+      for (const [name, timeline, options] of segmented) {
+        const door = streamedOf(timeline, options);
+        expect(door.segments, `${name}: the door's plan`).toBeUndefined();
+        expect(door.transport, `${name}: today's streamed export`).toBe("partition-pipes-v1");
+        // Where the dialog sees why the door streams the export, its picture: the streamed job's own population.
+        if (byPicture.includes(name))
+          expect
+            .soft(read(timeline, options), `${name}: the door's plan's own population`)
+            .toBe(calibrationEngineOf(door));
+        // Read as any export outside the rule is: as the same project on a maker segments are not drawn for.
+        expect
+          .soft(read(timeline, options), `${name}: as outside the rule`)
+          .toBe(read(timeline, options, "nvidia"));
+      }
+    } finally {
+      __setExportFlag("segments", was);
+    }
   });
 });

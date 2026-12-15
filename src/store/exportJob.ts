@@ -233,6 +233,10 @@ export interface ExportLive extends LiveFacts {
   /** How much of the output ffmpeg has written, in ms of its time (`out_time`), when it has said: it moves with the sound
    *  before the first picture, so it is movement, and it is never the share made (the pictures are). */
   readonly position?: number;
+  /** The share of the export's pictures made, where its reporter says it apart from the bar (a long export made in segments, whose bar keeps
+   *  the join's last tenth: render.ts `segmentedProgress`): what the restart's quarter rule reads (exportRestart.ts `producedFraction`). It never
+   *  goes back within an attempt. Absent for every other render, whose bar is that share. */
+  readonly made?: number | null;
   /** What may be said about the time left of THIS attempt: the rule's answer after the last report (exportTimeLeft.ts). */
   readonly timeLeft: TimeLeft;
   /** The rule's memory of this attempt. A new attempt is a new object (`beginLive`), so nothing of an earlier one's latches is carried into it. */
@@ -249,6 +253,8 @@ type ProgressPatch = JobPatch & {
   steps?: number | null;
   bytes?: number;
   position?: number;
+  /** The share of the pictures made, where the bar is not that share (see {@link ExportLive.made}). */
+  made?: number | null;
 };
 
 interface ExportState extends ExportJob {
@@ -328,7 +334,7 @@ export const useExportJob = create<ExportState>((set, get) => ({
   // after the process exits, and a bar that jumps back to 90% after saying "done" reads as a bug.
   update: (patch) =>
     set((s) => {
-      const { step, steps, bytes, position, ...job } = patch;
+      const { step, steps, bytes, position, made, ...job } = patch;
       const now = Date.now();
       const live = s.live ? advanced(s.live, patch, now) : null;
       // The dialog's job follows the export that is rendering: its bar is that feed's, which never goes back.
@@ -464,6 +470,8 @@ function advanced(live: ExportLive, patch: ProgressPatch, now: number): ExportLi
     patch.position !== undefined && Number.isFinite(patch.position)
       ? patch.position
       : live.position;
+  // The pictures' share, like the bar, never goes back within an attempt.
+  const made = patch.made !== undefined ? forward(live.made ?? null, patch.made) : live.made;
   const next: ExportLive = {
     ...live,
     fraction: patch.fraction !== undefined ? forward(live.fraction, patch.fraction) : live.fraction,
@@ -474,6 +482,7 @@ function advanced(live: ExportLive, patch: ProgressPatch, now: number): ExportLi
     steps: patch.steps !== undefined ? patch.steps : live.steps,
     ...(bytes !== undefined ? { bytes } : {}),
     ...(position !== undefined ? { position } : {}),
+    ...(made !== undefined ? { made } : {}),
   };
   const moved =
     next.frame !== live.frame ||
