@@ -15,6 +15,7 @@ import { estimateExportFromHistory, type ExportCalibration } from "../../src/tim
 import { __setExportConfirmationForTests } from "../../src/lib/confirm";
 import { useExportJob } from "../../src/store/exportJob";
 import { coldStartFailure } from "./exporterColdStart.mjs";
+import { CONFORMANCE_ENGINES, conformanceEncoderThreads, conformancePlan, conformanceTimeline } from "./exporterConformance";
 
 const params = new URLSearchParams(location.search);
 const root = params.get("root") ?? "";
@@ -136,29 +137,19 @@ async function exercise(): Promise<void> {
   await mkdir(joinPath(projectDir, "internals"), { recursive: true });
   const store = new ProjectStoreAccess(projectDir, new TauriFs());
   const context = { store, runner: new TauriCommandRunner() };
-  const timeline = emptyTimeline(320, 180, 30);
-  timeline.tracks = [{ id: "video", kind: "video", z: 0, clips: Array.from({ length: 98 }, (_, index) => ({
-    id: `compiled_${index}`, kind: "video", media_ref: armed.source, source_in: 0, source_out: 1,
-    timeline_in: index, timeline_out: index + 1,
-    transform: { position: { x: index % 2 ? 0.35 : 0.65, y: 0.5 }, scale: 0.6 },
-  })) }, { id: "audio", kind: "audio", z: 0, clips: [{ id: "compiled_stereo", kind: "audio", media_ref: armed.source,
-    source_in: 0, source_out: 30, timeline_in: 0, timeline_out: 98, loop: true }] }];
-  timeline.tracks.push({ id: "native-caption", kind: "text", z: 2, clips: [{ id: "native-caption-clip", kind: "text", text: "Export test",
-    timeline_in: 0, timeline_out: 98, transform: { position: { x: 0.5, y: 0.88 } },
-    style: { font: "Poppins", fontsize: 18, color: "white" } }] });
+  const timeline = conformanceTimeline(armed.source);
   await ensureTimeline(store);
   const snapshot = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(timeline))));
   const admission = { version: 1 as const, projectDir, projectId: "isolated-compiled-project", documentSessionId: null,
     projectRevision: null, snapshotSha256: Array.from(snapshot, (byte) => byte.toString(16).padStart(2, "0")).join("") };
-  const encoderControl = buildRenderCommand(timeline, joinPath(root, ".encoder-control.partial"), { engine: "partition-pipes-v1" });
-  const encoderThreads = encoderControl.args[encoderControl.args.lastIndexOf("-threads:v") + 1];
+  const encoderThreads = conformanceEncoderThreads(timeline, joinPath(root, ".encoder-control.partial"));
   check(/^\d+$/.test(encoderThreads), "Experimental fixture has no explicit encoder-thread policy");
   const compiled: Array<{ engine: string; delivered: string; jobId: string; partitions: number; selection: unknown; continuousAudio: boolean; encoderThreads: string }> = [];
-  for (const engine of ["file-sequence-v1", "partition-pipes-v1", "auto"] as const) {
+  for (const engine of CONFORMANCE_ENGINES) {
     const delivered = joinPath(root, `compiled-${engine}.mp4`);
     const stage = joinPath(root, `.compiled-${engine}.partial`);
-    const plan = buildRenderCommand(timeline, stage, { engine });
-    plan.args.splice(plan.args.lastIndexOf("-c:v") + 2, 0, "-threads:v", encoderThreads);
+    // The product's plan, cloned, with the one thread count for its final encode: the queue runs exactly this (exporterConformance.ts).
+    const plan = conformancePlan(timeline, stage, engine, encoderThreads);
     if (engine !== "file-sequence-v1") {
       check((plan.steps?.length ?? 0) >= 2 && !!plan.audio, "Compiled fixture did not use partitions and a continuous audio producer");
       check(plan.selection?.backend === "partition-pipes-v1", "Planner chose the wrong backend for the high-input fixture");
