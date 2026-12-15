@@ -3063,8 +3063,9 @@ impl Supervisor {
 
   /// The app is exiting: nothing may keep running without it. Every job's workers are ended first, with nothing but the job table
   /// and the spawner, so that no disk read and no lock that one can hold keeps a worker alive or the app from quitting
-  /// (art-daddy/artdaddy#197's review, round 2); then each job is cancelled as Cancel cancels it (its intent recorded in the
-  /// journal), for `QUIT_WAIT` at most: what is not recorded by then is left as it was, and the app quits anyway.
+  /// (art-daddy/artdaddy#197's review, round 2); then each job's cancel is recorded as Cancel records it (a queued one leaves its
+  /// lane, an export's intent is marked cancelled in the journal), for `QUIT_WAIT` at most: what is not recorded by then is left
+  /// as it was, and the app quits anyway.
   pub fn kill_all(&self) {
     // Queued and running alike are marked first, so an exiting running job cannot start the next one on its way out.
     let (ids, running) = {
@@ -3083,9 +3084,16 @@ impl Supervisor {
     let record = {
       let owner = self.clone();
       move || {
-        // Queued first, as before: a queued job leaves its lane without ever starting.
-        let queued = ids.iter().filter(|id| owner.lock().jobs.get(*id).is_some_and(|job| job.state == JobState::Queued)).cloned().collect::<Vec<_>>();
-        for id in queued.iter().chain(ids.iter().filter(|id| !queued.contains(id))) { owner.kill(id); }
+        // A queued job is cancelled as Cancel cancels it, and leaves its lane without ever starting; a running one, already
+        // told to end, has only its intent recorded.
+        let (queued, started): (Vec<&String>, Vec<&String>) =
+          ids.iter().partition(|id| owner.lock().jobs.get(*id).is_some_and(|job| job.state == JobState::Queued));
+        for id in queued { owner.kill(id); }
+        for id in started {
+          if owner.delivery_list().iter().any(|delivery| delivery.id == *id) {
+            if let Err(error) = owner.cancel_delivery(id) { log::warn!("jobs: the cancel of {id} was not recorded as the app quit: {error}"); }
+          }
+        }
       }
     };
     let (done, recorded) = std::sync::mpsc::channel();
@@ -8710,6 +8718,39 @@ mod tests {
     fake.emit("a", ProcEvent::Exit(Some(255)));
     assert_eq!(fake.spawned_ids(), ["a"]);
     assert!(s.list().iter().all(|j| j.state == JobState::Exited && j.killed));
+  }
+
+  // Quit while the export journal's lock is held by something waiting on a disk that has stopped answering (an export's write
+  // to its destination): every running worker is still told to end at once, nothing queued starts, and the app waits for the
+  // journal no longer than `QUIT_WAIT` (art-daddy/artdaddy#197's review, round 2: Quit waited for that lock before it ended
+  // anything).
+  #[test]
+  fn quitting_ends_every_worker_at_once_and_waits_for_the_journal_no_longer_than_its_bound() {
+    use std::time::{Duration, Instant};
+    let (s, fake) = sup();
+    s.submit(spec("a")).unwrap();
+    s.submit(spec("b")).unwrap();
+    let journal = s.deliveries.clone();
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+      let _journal = journal.lock().unwrap();
+      held.send(()).unwrap();
+      let _ = released.recv_timeout(Duration::from_secs(30));
+    });
+    holding.recv().unwrap();
+    let quitting = { let s = s.clone(); std::thread::spawn(move || s.kill_all()) };
+    let until = Instant::now() + QUIT_WAIT + Duration::from_secs(5);
+    while !quitting.is_finished() && Instant::now() < until { std::thread::sleep(Duration::from_millis(10)); }
+    let quit = quitting.is_finished();
+    let killed = fake.killed.lock().unwrap().clone();
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(quit, "quitting waited for the journal's lock");
+    assert_eq!(killed, [fake.pid_of("a")], "a running worker was not told to end while the journal's lock was held");
+    quitting.join().unwrap();
+    fake.emit("a", ProcEvent::Exit(Some(255)));
+    assert_eq!(fake.spawned_ids(), ["a"], "a queued job started after the app quit");
   }
 
   #[test]
