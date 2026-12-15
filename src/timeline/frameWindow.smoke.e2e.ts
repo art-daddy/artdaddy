@@ -666,6 +666,21 @@ describe("a frame window is the export's frame at that instant", () => {
     await expectSameAsExport("denoise", tl, [12, 150, 290], { tolerance: 3 });
   });
 
+  // Review of art-daddy/artdaddy#206, later item 1: a temporal effect reads the clip's own frames before the one shown,
+  // and in slow motion each of them stays on screen for several project frames (four at 0.25x). A window keeps as many of
+  // the clip's frames before the one shown as the export gives the effect, at any speed: in its seek and in its trim.
+  it("slow motion with motion blur, near its start and deep in", async () => {
+    const blur = (frames: number) => [{ type: "motion", params: { frames } }];
+    const tl = timeline([
+      track("v", 0, [
+        vclip(src.a, 0, 60, 0),
+        vclip(src.b, 60, 420, 30, { speed: 0.25, effects: blur(6) }),
+        vclip(src.a, 420, 600, 100, { speed: 0.5, effects: blur(4) }),
+      ]),
+    ]);
+    await expectSameAsExport("slowblur", tl, [61, 150, 151, 300, 301, 419, 420, 500, 599]);
+  });
+
   // art-daddy/backlog#273: a look asks for a one-second seek margin for a source whose probe says its frames come at one
   // constant rate, and two for any other. With one second, every constant-rate case above still gives the export's frame.
   it("a one-second margin still gives the export's frame for constant-rate sources: cuts, transitions, 60 fps, speed", async () => {

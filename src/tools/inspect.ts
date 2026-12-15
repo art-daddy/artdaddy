@@ -33,7 +33,7 @@ import { reportAppError } from "../api/appEvents";
 import { STOPPED_ERROR, stoppedAnswer } from "../lib/stopped";
 import { displaySize, mediaFrameDims, sampleFrames, stillWithGrid } from "./mediaFrames";
 import { lookDecoder, type LookDecoder } from "./lookDecode";
-import { copyStandsFor, LOOK_LEAN_OFF, lookLean, type LookLean } from "./lookLean";
+import { copyStandsFor, lookLean, lookLeanTag, type LookLean } from "./lookLean";
 import { beginLook, lookRunner } from "./lookPool";
 import {
   heavierSource,
@@ -907,9 +907,10 @@ export function planTimelineLook(
 
 /** What a timeline look needs to know about each source it opens: may the GPU decode it, and how far before a frame
  *  must a seek into it land? A source's stream is probed once per look (a picture, which ffmpeg opens as a still, is not:
- *  nothing there to decode or seek). The decoder answers from this PC's verdicts (proving a new shape once); where the OS
- *  has no hardware decoder it is never asked. The probe's rounded facts ride along for the look's own report. With the
- *  switch's `copy` on (lookLean.ts), a source whose preview copy exists and can stand for it is read from the copy. */
+ *  nothing there to decode or seek), and the probe ends with the look's Stop. The decoder answers from this PC's verdicts
+ *  (proving a new shape once); where the OS has no hardware decoder it is never asked. The probe's rounded facts ride
+ *  along for the look's own report. With the switch's `copy` on (lookLean.ts, on as it ships), a source whose preview copy
+ *  exists and can stand for it is read from the copy. */
 type SourceShape = {
   flags: string[];
   video: Record<string, unknown> | null;
@@ -921,7 +922,7 @@ type SourceShape = {
 };
 function lookDecodeFor(
   ctx: ClientToolContext,
-  lean: LookLean = LOOK_LEAN_OFF,
+  lean: LookLean,
 ): {
   decoder: LookDecoder;
   shapeOf: (path: string) => Promise<SourceShape>;
@@ -939,7 +940,10 @@ function lookDecodeFor(
       known = (async () => {
         if (kindOf(path) === "image")
           return { flags: [], video: null, margin: seekMarginFor(null) };
-        const probe = await probePath(ctx.runner, path, lean.copy ? { decodeFacts: true } : {});
+        const probe = await probePath(ctx.runner, path, {
+          ...(lean.copy ? { decodeFacts: true } : {}),
+          signal: ctx.signal,
+        });
         const video = (probe.ok && probe.video ? probe.video : null) as Record<
           string,
           unknown
@@ -970,8 +974,11 @@ function lookDecodeFor(
  *  window): only the clips on canvas near that frame are opened, each seeked close to it, so a look
  *  costs a few frames of work wherever it lands. It used to render the timeline from frame 0 up to
  *  the deepest frame asked for, which made a look at minute 14 cost 14 minutes of encode (UJ-012).
- *  The frame is the export's frame at that instant, then fitted to 768 px with the inspect grid and
- *  an \"f<frame>\" label drawn on. */
+ *  The frame shows what the export shows at that instant, with the inspect grid and an \"f<frame>\"
+ *  label drawn on at 768 px. As it ships (the look switch, lookLean.ts) the graph composites at those
+ *  768 px and reads each 8-bit SDR layer from its preview copy where one exists, so fine lines and
+ *  small text come out a little softer than the export's frame fitted to 768 px; with the switch off
+ *  it is exactly that frame. */
 export async function inspectTimelineTool(
   args: Record<string, unknown>,
   ctx: ClientToolContext | null,
@@ -1006,8 +1013,8 @@ async function inspectTimeline(
   // open a path.
   const warnings = new Set(await resolveClipSources(ctx, seconds, { stillTiming: true }));
   const renderPlan = resolveRenderPlan(seconds);
-  // Each file is named for the timeline STATE it shows (plus the size and overlay it was drawn
-  // with), never just its frame number: the conversation keeps re-sending the frames an earlier
+  // Each file is named for the timeline STATE it shows (plus the size, overlay and look-switch mode it was
+  // drawn with), never just its frame number: the conversation keeps re-sending the frames an earlier
   // round saw, so a later look at the same frame number must not overwrite one. No key (the
   // platform cannot size a file) gets a one-off name, and is rendered every time: a stale frame is
   // a wrong answer.
@@ -1015,9 +1022,11 @@ async function inspectTimeline(
   const state = key ?? nextCallToken();
   const canvas = canvasPx(seconds);
   const dims = fitDims(canvas.w, canvas.h, TIMELINE_FRAME_EDGE);
-  // The switch for the owner's open choice (lookLean.ts, off unless set): composite at the look's own size, and read a
-  // layer from its preview copy. The renderer is the export's either way.
+  // The look switch (lookLean.ts, both on as it ships): composite at the look's own size, and read a layer from its
+  // preview copy. The renderer is the export's either way. Read once a look; its mode is in each frame's name, so a frame
+  // drawn in one mode never answers a look in another.
   const lean = lookLean();
+  const mode = lookLeanTag(lean);
   const gpu = lookDecodeFor(ctx, lean);
   // The look's place in the app's one pool of look processes (lookPool.ts): its frames wait there for a slot with every
   // other look's, at most four timeline frames at once, and share the PC's decoder threads with them.
@@ -1026,7 +1035,7 @@ async function inspectTimeline(
   const renderFrame = async (frame: number): Promise<FrameShot> => {
     const began = Date.now();
     const final = await ctx.store.prepareArtifact(
-      `inspect/tl_${state}_${frame}_${TIMELINE_FRAME_EDGE}g${OVERLAY_REV}.jpg`,
+      `inspect/tl_${state}_${frame}_${TIMELINE_FRAME_EDGE}g${OVERLAY_REV}${mode ? `_${mode}` : ""}.jpg`,
     );
     if (key && (await ctx.store.exists(final))) {
       look.frame({ mode: "cached", ms: Date.now() - began });

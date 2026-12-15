@@ -7,33 +7,37 @@ const storing = (value: string | null) => ({
   getItem: (key: string) => (key === LOOK_LEAN_KEY ? value : null),
 });
 
-describe("the look switch (art-daddy/backlog#273), off unless set", () => {
-  it("is off as it ships: no storage, nothing stored, or anything but its three words", () => {
-    expect(lookLean(null)).toEqual(LOOK_LEAN_OFF);
-    expect(lookLean(storing(null))).toEqual({ size: false, copy: false });
+describe("the look switch (art-daddy/backlog#273): both speed-ups on as it ships, and switchable off", () => {
+  const BOTH = { size: true, copy: true };
+
+  it("is both on as it ships: no storage, nothing stored, or anything but its four words", () => {
+    expect(lookLean(null)).toEqual(BOTH);
+    expect(lookLean(storing(null))).toEqual(BOTH);
     fc.assert(
       fc.property(fc.string(), (value) => {
-        fc.pre(!["size", "copy", "both"].includes(value));
-        expect(lookLean(storing(value))).toEqual(LOOK_LEAN_OFF);
+        fc.pre(!["off", "size", "copy", "both"].includes(value));
+        expect(lookLean(storing(value))).toEqual(BOTH);
       }),
     );
-    for (const value of ["SIZE", " size", "true", "1", "on", "size,copy"])
-      expect(lookLean(storing(value)), value).toEqual(LOOK_LEAN_OFF);
+    for (const value of ["", "OFF", " off", "Off", "false", "0", "none", "SIZE", "size,copy"])
+      expect(lookLean(storing(value)), JSON.stringify(value)).toEqual(BOTH);
   });
 
-  it("turns on what its word names, and only that", () => {
+  it("is off when its word is off, and turns on what its other words name, and only that", () => {
+    expect(lookLean(storing("off"))).toEqual({ size: false, copy: false });
+    expect(lookLean(storing("off"))).toEqual(LOOK_LEAN_OFF);
     expect(lookLean(storing("size"))).toEqual({ size: true, copy: false });
     expect(lookLean(storing("copy"))).toEqual({ size: false, copy: true });
-    expect(lookLean(storing("both"))).toEqual({ size: true, copy: true });
+    expect(lookLean(storing("both"))).toEqual(BOTH);
   });
 
-  it("is off when the storage cannot be read", () => {
+  it("is both on when the storage cannot be read: what it ships with", () => {
     const refusing = {
       getItem: () => {
         throw new Error("SecurityError");
       },
     };
-    expect(lookLean(refusing)).toEqual(LOOK_LEAN_OFF);
+    expect(lookLean(refusing)).toEqual(BOTH);
   });
 });
 

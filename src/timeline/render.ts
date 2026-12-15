@@ -971,7 +971,7 @@ export interface FrameWindow {
   /** The decoder threads each video input of this one command may use, at most (tools/lookPool.ts): a look's share of
    *  the PC, never above today's count. Absent: today's count. */
   threads?: number;
-  /** Composite this window at a look's own size instead of the canvas's (tools/lookLean.ts, off unless switched on): the
+  /** Composite this window at a look's own size instead of the canvas's (tools/lookLean.ts, on as it ships; never an export): the
    *  canvas and every box shrink by the same factor, and so does every parameter that is a size in pixels: the blur and
    *  glow radii, the sharpen and clarity kernels, denoise's spatial strengths. Text keeps the canvas as its script's
    *  coordinates (PlayRes), so libass scales its size, outline, shadow, box padding, letter spacing, wrap width and
@@ -1145,6 +1145,13 @@ function smallerComposite(
  *  stamped at it: one at speed 1 or faster, the gap between stamps in slow motion; and one more for the rounding. */
 function stampGap(speed: number): number {
   return (speed >= 1 || !(speed > 0) ? 1 : Math.ceil(1 / speed)) + 1;
+}
+
+/** Project frames that hold `preroll` of a clip's own frames (a temporal effect's, counted after the fps filter): as many
+ *  at speed 1 or faster; in slow motion each of the clip's frames stays 1/speed project frames, so the span is that much
+ *  longer (review of art-daddy/artdaddy#206: a 0.25x clip's motion blur kept only a quarter of the frames it averages). */
+function prerollSpan(preroll: number, speed: number): number {
+  return speed > 0 && speed < 1 ? Math.ceil(preroll / speed) : preroll;
 }
 
 /** Frames a temporal effect needs BEFORE the one shown, counted after the fps filter (the margin's
@@ -1885,8 +1892,10 @@ function buildSingleRenderCommand(
         delete input.loop;
       }
       const clones = lead > 0 ? tpadFrames(lead * speed, fps) : 0;
+      // The frames a temporal effect reads before the window's are the clip's own: in slow motion they lie further back.
       const skip = Math.floor(
-        (win.frame - temporalPreroll(clip.effects) - (tin - lead) * fps) * speed,
+        (win.frame - prerollSpan(temporalPreroll(clip.effects), speed) - (tin - lead) * fps) *
+          speed,
       );
       if (skip > clones) {
         const step = seekStep(fps);
@@ -2369,7 +2378,7 @@ function buildSingleRenderCommand(
     // project frames here.
     if (windowVideo && win)
       parts.push(
-        `trim=start_pts=${Math.max(0, win.frame - r.preroll - stampGap(r.speed))}`,
+        `trim=start_pts=${Math.max(0, win.frame - prerollSpan(r.preroll, r.speed) - stampGap(r.speed))}`,
         ...pixels,
       );
     // Colour grade + ordered effects act on the opaque, scaled clip (a picture held once already ran them, before its repeat).

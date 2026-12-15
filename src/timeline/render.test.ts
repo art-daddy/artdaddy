@@ -65,6 +65,9 @@ import { estimate } from "./estimator";
 import { summarizeRenderWorkload } from "./renderPlan";
 import * as host from "../platform/host";
 import type { ClientToolContext } from "../tools/context";
+import { inspectTimelineTool } from "../tools/inspect";
+import { createLookDecoder } from "../tools/lookDecode";
+import { proxyRel } from "../preview/proxyPaths";
 import { BUNDLED_FACES } from "./fontMetrics.data";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -619,7 +622,7 @@ describe("buildRenderCommand — one frame (UJ-012)", () => {
       expect(seekMarginFor(video as Any), JSON.stringify(video)).toBe(2);
   });
 
-  // art-daddy/backlog#273, the switch for the owner's open choice (tools/lookLean.ts): a look may composite at its own size.
+  // art-daddy/backlog#273, the look switch (tools/lookLean.ts, on as it ships): a look may composite at its own size.
   // The renderer stays the export's; the canvas, every box and every size in pixels shrink by one factor, and text keeps
   // the canvas as its script's coordinates so libass scales it with the picture.
   describe("composited at the look's own size", () => {
@@ -5082,6 +5085,88 @@ describe("exportTimelineTool", () => {
     expect(String(bad.error)).toContain("unsupported");
     const mp4 = (await exportTimelineTool({ format: "mp4" }, ctx)) as Any;
     expect(mp4.ok).toBe(false); // empty timeline -> render error
+  });
+
+  // art-daddy/backlog#273: a timeline look takes both speed-ups as it ships (tools/lookLean.ts): it reads a layer from the
+  // file's preview copy and draws the frame at the look's own size. An export never does, whatever the switch says. The
+  // look beside it, in the same project with the same copy on disk, shows the switch really is on.
+  it("never reads a look's preview copy or draws at a look's size, with the look switch as it ships or set to both", async () => {
+    const { ctx, fs } = await renderCtx(() => ({ code: 0, stderr: "" }));
+    const ran: string[][] = [];
+    const runner: ClientToolContext["runner"] = {
+      run: async (program, args, signal, cwd, onStdout) => {
+        if (program === "ffmpeg") ran.push(args);
+        // The source as a probe reads it: an 8-bit SDR picture, whose copy may stand for it in a look.
+        if (
+          program === "ffprobe" &&
+          args.includes("-show_streams") &&
+          /a\.mp4$/.test(args[args.length - 1])
+        )
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              format: { format_name: "mov,mp4", duration: "10", size: "20" },
+              streams: [
+                {
+                  codec_type: "video",
+                  codec_name: "h264",
+                  width: 1080,
+                  height: 1920,
+                  pix_fmt: "yuv420p",
+                  r_frame_rate: "30/1",
+                  avg_frame_rate: "30/1",
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        return ctx.runner.run(program, args, signal, cwd, onStdout);
+      },
+    };
+    const project: ClientToolContext = {
+      ...ctx,
+      runner,
+      lookDecode: createLookDecoder({ os: () => "linux", storage: null, now: () => 1 }),
+    };
+    await addClipsTool(
+      { entries: [{ media_ref: "a.mp4", timeline_in: 0, timeline_out: 60 }] },
+      project,
+    );
+    const original = "C:/proj/a.mp4";
+    const copy = joinPath("C:/proj", proxyRel(original));
+    await fs.writeTextFile(copy, "the preview copy");
+    const inputsOf = (args: string[]): string[] => args.filter((_, i) => args[i - 1] === "-i");
+    const graphOf = (args: string[]): string => args[args.indexOf("-filter_complex") + 1] ?? "";
+    try {
+      for (const word of [null, "both"]) {
+        if (word === null) localStorage.removeItem("artdaddy-look-lean-v1");
+        else localStorage.setItem("artdaddy-look-lean-v1", word);
+        ran.length = 0;
+        const look = (await inspectTimelineTool({ start_frame: 30 }, project)) as Any;
+        expect(look.ok, JSON.stringify(look).slice(0, 400)).toBe(true);
+        const frames = ran.filter((args) => args.includes("-filter_complex"));
+        expect(frames, `look, switch ${String(word)}`).toHaveLength(1);
+        expect(inputsOf(frames[0]), `the look reads the copy, switch ${String(word)}`).toEqual([
+          copy,
+        ]);
+        expect(graphOf(frames[0])).toContain("s=432x768");
+
+        ran.length = 0;
+        const r = (await exportTimelineTool({}, project)) as Any;
+        expect(r.ok, JSON.stringify(r).slice(0, 400)).toBe(true);
+        await whenExportsSettle();
+        const renders = ran.filter((args) => args.includes("-filter_complex"));
+        expect(renders.length, `export, switch ${String(word)}`).toBeGreaterThan(0);
+        for (const args of renders) {
+          expect(inputsOf(args), "an export read the look's copy").not.toContain(copy);
+          expect(inputsOf(args)).toContain(original);
+          expect(graphOf(args)).toMatch(/1080[x:]1920/);
+          expect(graphOf(args), "an export drew at the look's size").not.toMatch(/432[x:]768/);
+        }
+      }
+    } finally {
+      localStorage.removeItem("artdaddy-look-lean-v1");
+    }
   });
 
   it("renders the deliverable into the OS Downloads dir, not the project", async () => {

@@ -1936,8 +1936,9 @@ describe("inspectTimelineTool", () => {
     }
   });
 
-  // art-daddy/backlog#273: the switch for the owner's open choice (lookLean.ts). Off as it ships; on, a layer whose preview
-  // copy exists and can stand for it is read from the copy (in software), and the frame is composited at the look's size.
+  // art-daddy/backlog#273: the look switch (lookLean.ts), both speed-ups on as it ships (decided 15 Dec 2026): a layer whose
+  // preview copy exists and can stand for it is read from the copy (in software), and the frame is composited at the look's
+  // size. "off" switches both off. An export never reads the switch (timeline/render.test.ts).
   describe("the look switch", () => {
     const LEAN = "artdaddy-look-lean-v1";
     const wide = {
@@ -1963,16 +1964,19 @@ describe("inspectTimelineTool", () => {
       ],
       failures: [],
     };
-    /** A runner whose probe says `pix_fmt`, and which puts a preview copy where the app keeps one, if `copy`. */
-    const setup = (pix_fmt: string, copy: boolean) => {
+    /** A runner whose probe says `facts` of the picture (its pixel format, and its colour where given), and which puts a
+     *  preview copy where the app keeps one, if `copy`. */
+    const setup = (facts: string | Record<string, string>, copy: boolean) => {
       const fs = new MockFs();
       seedTimeline(fs, wide);
       const inner = gpu(frameRunner(fs));
       const copies: string[] = [];
+      const probed: string[] = [];
       const runner: CommandRunner = {
         run: async (...a: Parameters<CommandRunner["run"]>) => {
           if (a[0] === "ffprobe" && a[1].includes("-show_streams")) {
             const source = a[1][a[1].length - 1];
+            probed.push(source);
             if (copy) {
               const at = joinPath(DIR, proxyRel(source));
               fs.touch(at);
@@ -1988,7 +1992,7 @@ describe("inspectTimelineTool", () => {
                     width: 1920,
                     height: 1080,
                     codec_name: "h264",
-                    pix_fmt,
+                    ...(typeof facts === "string" ? { pix_fmt: facts } : facts),
                     r_frame_rate: "30/1",
                     avg_frame_rate: "30/1",
                   },
@@ -2000,7 +2004,7 @@ describe("inspectTimelineTool", () => {
           return inner.run(...a);
         },
       };
-      return { fs, inner, runner, copies };
+      return { fs, inner, runner, copies, probed };
     };
     const look = async (s: ReturnType<typeof setup>): Promise<string[]> => {
       const r = (await inspectTimelineTool(
@@ -2012,37 +2016,167 @@ describe("inspectTimelineTool", () => {
     };
     const inputs = (args: string[]): string[] => args.filter((_, i) => args[i - 1] === "-i");
     const graph = (args: string[]): string => args[args.indexOf("-filter_complex") + 1];
+    /** The switch as stored, or nothing stored (null). */
+    const switchTo = (word: string | null): void =>
+      word === null ? localStorage.removeItem(LEAN) : localStorage.setItem(LEAN, word);
     afterEach(() => localStorage.removeItem(LEAN));
 
-    it("is off as it ships: the original, at the canvas's size, even where a copy is kept", async () => {
+    it("is both on as it ships: with nothing set, an 8-bit SDR layer is read from its copy in software, composited at the look's size", async () => {
+      for (const word of [null, "both"]) {
+        switchTo(word);
+        const s = setup("yuv420p", true);
+        const args = await look(s);
+        expect(s.copies, String(word)).toHaveLength(1);
+        expect(inputs(args), String(word)).toEqual([s.copies[0]]);
+        expect(args, String(word)).not.toContain("-hwaccel");
+        expect(graph(args), String(word)).toContain("s=768x432");
+        expect(graph(args), String(word)).not.toContain("1920x1080");
+      }
+    });
+
+    it("switched off, reads the original at the canvas's size, on the GPU where it may, even where a copy is kept", async () => {
+      switchTo("off");
       const s = setup("yuv420p", true);
       const args = await look(s);
       expect(s.copies).toHaveLength(1);
       expect(inputs(args)).not.toContain(s.copies[0]);
+      expect(inputs(args)).toEqual([s.probed[0]]);
       expect(graph(args)).toContain("s=1920x1080");
+      expect(graph(args)).not.toContain("768x432");
       expect(args).toContain("-hwaccel");
     });
 
-    it("on, reads an 8-bit SDR layer from its copy in software and composites at the look's size", async () => {
-      localStorage.setItem(LEAN, "both");
-      const s = setup("yuv420p", true);
-      const args = await look(s);
-      expect(s.copies).toHaveLength(1);
-      expect(inputs(args)).toEqual([s.copies[0]]);
-      expect(args).not.toContain("-hwaccel");
-      expect(graph(args)).toContain("s=768x432");
-      expect(graph(args)).not.toContain("1920x1080");
+    it("keeps the original for a 10-bit, an HDR or a wide-gamut layer, and for a layer with no copy, whatever the switch says", async () => {
+      const kept: Array<[string, Record<string, string>, boolean]> = [
+        ["10-bit", { pix_fmt: "yuv420p10le" }, true],
+        [
+          "HDR10",
+          { pix_fmt: "yuv420p10le", color_transfer: "smpte2084", color_primaries: "bt2020" },
+          true,
+        ],
+        ["PQ at 8 bits", { pix_fmt: "yuv420p", color_transfer: "smpte2084" }, true],
+        ["HLG at 8 bits", { pix_fmt: "yuv420p", color_transfer: "arib-std-b67" }, true],
+        ["wide gamut", { pix_fmt: "yuv420p", color_primaries: "bt2020" }, true],
+        ["no copy", { pix_fmt: "yuv420p" }, false],
+      ];
+      for (const word of [null, "both", "copy"])
+        for (const [what, facts, copy] of kept) {
+          switchTo(word);
+          const s = setup(facts, copy);
+          const args = await look(s);
+          const label = `${what}, switch ${String(word)}`;
+          expect(inputs(args), label).toEqual([s.probed[0]]);
+          expect(
+            inputs(args).some((p) => p.includes("proxies")),
+            label,
+          ).toBe(false);
+          // the size follows the switch alone: "copy" keeps the canvas's
+          expect(graph(args), label).toContain(word === "copy" ? "s=1920x1080" : "s=768x432");
+        }
     });
 
-    it("on, keeps the original for a 10-bit layer, and for a layer with no copy", async () => {
-      localStorage.setItem(LEAN, "copy");
-      for (const s of [setup("yuv420p10le", true), setup("yuv420p", false)]) {
-        const args = await look(s);
-        expect(inputs(args).some((p) => p.includes("proxies"))).toBe(false);
-        // "copy" alone keeps the canvas's size
-        expect(graph(args)).toContain("s=1920x1080");
-      }
+    // Review of art-daddy/artdaddy#206, later item 2: the mode is on by default and can be switched, so a frame drawn in one
+    // mode must never answer a look in another. Each mode's frame keeps its own name in the project's cache.
+    it("never serves a frame drawn in one mode for a look in another, in either order", async () => {
+      const cached = () => {
+        const fs = new StatFs();
+        seedTimeline(fs, wide);
+        fs.touch("/a.mp4");
+        fs.sizes.set(joinPath("/a.mp4"), 1000);
+        return { fs, runner: frameRunner(fs) };
+      };
+      const lookIn = async (
+        c: ReturnType<typeof cached>,
+        word: string | null,
+      ): Promise<{ path: string; ran: string[][] }> => {
+        switchTo(word);
+        const before = c.runner.calls.length;
+        const r = (await inspectTimelineTool({ start_frame: 12 }, ctxWith(c.runner, c.fs))) as Any;
+        expect(r.ok, JSON.stringify(r).slice(0, 400)).toBe(true);
+        return {
+          path: (r._attachments as Any[])[0].path,
+          ran: c.runner.calls.slice(before).map((call) => call.args),
+        };
+      };
+      const one = cached();
+      const off = await lookIn(one, "off");
+      expect(off.ran).toHaveLength(1);
+      expect(graph(off.ran[0])).toContain("s=1920x1080");
+      // switched on: drawn again, in its own mode, under a name of its own
+      const both = await lookIn(one, "both");
+      expect(both.ran, "a frame drawn off answered a look with both on").toHaveLength(1);
+      expect(graph(both.ran[0])).toContain("s=768x432");
+      expect(both.path).not.toBe(off.path);
+      // each mode's frame answers its own mode again, never the other's; nothing set is both
+      const offAgain = await lookIn(one, "off");
+      expect(offAgain.ran, "a frame drawn with both on answered a look switched off").toHaveLength(
+        0,
+      );
+      expect(offAgain.path).toBe(off.path);
+      const asShipped = await lookIn(one, null);
+      expect(asShipped.ran).toHaveLength(0);
+      expect(asShipped.path).toBe(both.path);
+      // the size or the copy alone is a mode of its own
+      const size = await lookIn(one, "size");
+      const copy = await lookIn(one, "copy");
+      expect(size.ran).toHaveLength(1);
+      expect(copy.ran).toHaveLength(1);
+      expect(new Set([off.path, both.path, size.path, copy.path]).size).toBe(4);
+      // the opposite order: both first, then off on a fresh cache
+      const two = cached();
+      const first = await lookIn(two, null);
+      const then = await lookIn(two, "off");
+      expect(first.ran).toHaveLength(1);
+      expect(then.ran, "a frame drawn with both on answered a look switched off").toHaveLength(1);
+      expect(graph(then.ran[0])).toContain("s=1920x1080");
     });
+
+    // Review of art-daddy/artdaddy#206, later item 3: every source is probed (its seek margin, and whether its copy may stand
+    // for it), so a probe that hangs on a slow disk must end with the look's Stop, as its frames' processes do.
+    it("ends a source's probe with the look's Stop: a probe that hangs never holds the look", async () => {
+      const fs = new MockFs();
+      seedTimeline(fs, wide);
+      const inner = frameRunner(fs);
+      const stop = new AbortController();
+      let probing: () => void = () => undefined;
+      const asked = new Promise<void>((resolve) => (probing = resolve));
+      let answeredLate = false;
+      const late: ReturnType<typeof setTimeout>[] = [];
+      const runner: CommandRunner = {
+        run: (...a: Parameters<CommandRunner["run"]>) => {
+          if (a[0] === "ffprobe" && a[1].includes("-show_streams")) {
+            probing();
+            // answers when its process is stopped, or, much later, on its own
+            return new Promise((resolve) => {
+              const done = (): void => resolve({ code: 1, stdout: "", stderr: "stopped" });
+              late.push(
+                setTimeout(() => {
+                  answeredLate = true;
+                  done();
+                }, 4000),
+              );
+              a[2]?.addEventListener("abort", done, { once: true });
+            });
+          }
+          return inner.run(...a);
+        },
+      };
+      try {
+        const looking = inspectTimelineTool(
+          { start_frame: 600 },
+          { ...ctxWith(runner, fs), signal: stop.signal, lookDecode: windows() },
+        );
+        await asked;
+        stop.abort();
+        const r = (await looking) as Any;
+        expect(answeredLate, "the look waited for the probe to end on its own").toBe(false);
+        expect(r.ok).toBe(false);
+        expect(String(r.error)).toMatch(/cancel/i);
+        expect(inner.calls, "a frame was rendered after the Stop").toHaveLength(0);
+      } finally {
+        for (const t of late) clearTimeout(t);
+      }
+    }, 15_000);
   });
 });
 

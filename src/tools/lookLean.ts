@@ -1,14 +1,16 @@
-// A switch, off unless set, for a choice the owner has not made (art-daddy/backlog#273): may a timeline look draw its
-// frame at the size the model is sent (768 px on its long side, tools/inspect.ts) instead of the canvas's, and read a
-// layer from the preview copy the app keeps of its file (720p, a keyframe every 15 frames: preview/mediaProxy.ts)
-// instead of the original? Either one makes a look cheaper, and either one can make its picture differ from the export's.
+// The look switch (art-daddy/backlog#273), both speed-ups ON as it ships (decided 15 Dec 2026): a timeline look draws its
+// frame at the size the model is sent (768 px on its long side, tools/inspect.ts) instead of the canvas's, and reads a
+// layer from the preview copy the app keeps of its file (720p, a keyframe every 15 frames: preview/mediaProxy.ts) instead of
+// the original. Either one makes a look cheaper, and either one makes the look's picture differ a little from the export's
+// (fine lines and small text come out softer); what is on screen, and where, does not change.
 //
-// What never changes: the renderer is the export's own graph (timeline/render.ts) in every case. The switch changes only
-// the files that graph reads and the size it composites at; the preview's renderer (preview/scene.ts) is never used.
-// A layer whose copy cannot stand for its original (more than 8 bits, an HDR transfer, a wide gamut, or no copy at all)
-// keeps the original even with the switch on.
+// What never changes: the renderer is the export's own graph (timeline/render.ts) in every case, and an export never reads
+// this switch. The switch changes only the files that graph reads and the size it composites at; the preview's renderer
+// (preview/scene.ts) is never used. A layer whose copy cannot stand for its original (more than 8 bits, an HDR transfer, a
+// wide gamut, or no copy at all) keeps the original whatever the switch says.
 //
-// Set in the webview's storage under `artdaddy-look-lean-v1`: "size", "copy" or "both". Anything else, or nothing, is off.
+// Kept in the webview's storage under `artdaddy-look-lean-v1`: "off" switches both off, "size" or "copy" keeps one of
+// them. Anything else, nothing, or a storage that cannot be read: both, as it ships.
 
 /** Where the switch is kept. */
 export const LOOK_LEAN_KEY = "artdaddy-look-lean-v1";
@@ -20,8 +22,10 @@ export interface LookLean {
   readonly copy: boolean;
 }
 
-/** The switch as it ships: off. */
+/** The switch off: the frame drawn at the canvas's size from the originals, as an export draws it. */
 export const LOOK_LEAN_OFF: LookLean = Object.freeze({ size: false, copy: false });
+/** The switch as it ships: both on. */
+export const LOOK_LEAN_BOTH: LookLean = Object.freeze({ size: true, copy: true });
 
 type Store = Pick<Storage, "getItem">;
 
@@ -33,24 +37,32 @@ function appStorage(): Store | null {
   }
 }
 
-/** The switch as this PC has it. A storage that cannot be read, or holds anything but the three words, is off. */
+/** The switch as this PC has it: its word, or both on as it ships. */
 export function lookLean(storage: Store | null = appStorage()): LookLean {
   let value: string | null = null;
   try {
     value = storage?.getItem(LOOK_LEAN_KEY) ?? null;
   } catch {
-    return LOOK_LEAN_OFF;
+    return LOOK_LEAN_BOTH;
   }
   switch (value) {
+    case "off":
+      return LOOK_LEAN_OFF;
     case "size":
       return { size: true, copy: false };
     case "copy":
       return { size: false, copy: true };
     case "both":
-      return { size: true, copy: true };
     default:
-      return LOOK_LEAN_OFF;
+      return LOOK_LEAN_BOTH;
   }
+}
+
+/** The mode a frame was drawn in, for the name it is kept under (tools/inspect.ts): nothing for off, whose frames are the
+ *  ones every look drew before the switch existed, and a word of its own for each other mode, so that a frame drawn in
+ *  one mode never answers a look in another. */
+export function lookLeanTag(lean: LookLean): string {
+  return lean.size && lean.copy ? "both" : lean.size ? "size" : lean.copy ? "copy" : "";
 }
 
 /** The 8-bit pixel formats a copy (8-bit 4:2:0, made without tone mapping) can stand for. Any other is kept original. */

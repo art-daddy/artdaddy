@@ -215,8 +215,9 @@ Every tool the model can call that executes locally.
   `crop_image`), `inspect.ts` (`inspect_media` / `inspect_timeline` / `inspect_color`
   → colour **scopes**), `lookPool.ts` (the app's one pool of look processes: how many
   run at once, their share of decoder threads, started at full speed on Windows),
-  `lookLean.ts` (a switch, off unless set: a timeline look composited at its own size
-  and read from the preview copy, on the export's renderer), `decode.ts`,
+  `lookLean.ts` (the look switch, both on as it ships and switchable off: a timeline look
+  composited at its own size and read from the preview copy, on the export's renderer;
+  exports never read it), `decode.ts`,
   `geminiEncode.ts` (low-res proxy for the model).
 - **Net / library**: `net.ts` (yt-dlp `download_video` / `youtube_search` /
   `video_get_metadata`), `import.ts` (`import_media`), `library.ts` (`library_op`),
