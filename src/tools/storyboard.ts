@@ -6,6 +6,9 @@
 //
 // Candidates are seeked, not decoded in one pass: on an 80-minute 1080p60 OBS recording a
 // keyframe-only pass took 33.8 s, while 120 keyframe seeks batched 30 to a process took ~3-4 s.
+// A shorter span spreads its seeks over the same four processes (`seekBatches`): batched 30 to a
+// process, any span under half a minute was one process's work, so the overview of a short 4K
+// phone clip decoded its keyframes one after another on one core (art-daddy/backlog#273).
 import type { ClientToolContext } from "./context";
 import { stderrExcerpt } from "./command";
 import { shortHash } from "./media";
@@ -19,9 +22,21 @@ export const OVERVIEW = {
   longEdge: 160,
   /** Mean absolute difference of two 8x8 luma grids (0-255) above which a tile is new. */
   promoteDiff: 12,
-  /** Seeks per ffmpeg process; four processes run at once. */
+  /** The most seeks one ffmpeg process makes. */
   batch: 30,
+  /** ffmpeg processes at once. */
+  lanes: 4,
 } as const;
+
+/** The candidates in the order they come, cut into runs of one ffmpeg process each: as many runs as there are lanes,
+ *  each at most `OVERVIEW.batch` seeks, so every lane has work and none has more than its share. Which batch a
+ *  candidate falls in changes how fast the sheet is made, never what is on it: each seek is its own input. */
+export function seekBatches(times: readonly number[]): number[][] {
+  const size = Math.max(1, Math.min(OVERVIEW.batch, Math.ceil(times.length / OVERVIEW.lanes)));
+  const out: number[][] = [];
+  for (let i = 0; i < times.length; i += size) out.push(times.slice(i, i + size));
+  return out;
+}
 
 /** The candidate times: one per interval of max(1 s, span/120), at each interval's middle. */
 export function candidateTimes(start: number, end: number): number[] {
@@ -208,15 +223,13 @@ export async function makeStoryboard(
   const work = list.slice(0, list.lastIndexOf("/"));
   try {
     const times = candidateTimes(start, end);
-    const batches: number[][] = [];
-    for (let i = 0; i < times.length; i += OVERVIEW.batch)
-      batches.push(times.slice(i, i + OVERVIEW.batch));
+    const batches = seekBatches(times);
     const results: Array<Array<{ t: number; grid: Uint8Array; file: string }>> = new Array(
       batches.length,
     );
     let next = 0;
     await Promise.all(
-      Array.from({ length: Math.min(4, batches.length) }, async () => {
+      Array.from({ length: Math.min(OVERVIEW.lanes, batches.length) }, async () => {
         for (let b = next++; b < batches.length; b = next++)
           results[b] = await runBatch(ctx, path, batches[b], tile, work, `b${b}`);
       }),

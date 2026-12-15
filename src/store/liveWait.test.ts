@@ -108,6 +108,62 @@ describe("the live record of what a turn is waiting on", () => {
   });
 });
 
+describe("how far a running call says it is", () => {
+  const frames = (done: number, total: number) => ({ done, total, unit: "frames" as const });
+  const progressOf = (id: string) => live().calls.find((c) => c.id === id)?.progress;
+
+  it("is kept on that call, and only that call, while it runs", () => {
+    live().callStarted("a", "inspect_media", 1);
+    live().callStarted("b", "inspect_timeline", 2);
+    live().callProgress("a", frames(1, 4));
+    live().callProgress("a", frames(3, 4));
+    expect(progressOf("a")).toEqual(frames(3, 4));
+    expect(progressOf("b")).toBeUndefined();
+    expect(live().calls.map((c) => c.startedAt)).toEqual([1, 2]); // the clock does not restart
+  });
+
+  it("is never written for a call that is not running: ended, never seen, or of a turn that is over", () => {
+    live().callStarted("a", "inspect_media", 1);
+    live().callEnded("a");
+    live().callProgress("a", frames(4, 4)); // a look that went on after its answer
+    live().callProgress("outside", frames(1, 2)); // an outside agent's call has no row
+    expect(live().calls).toEqual([]);
+    live().callStarted("b", "inspect_media", 1);
+    live().clear(); // Stop, or the turn was superseded
+    live().callProgress("b", frames(1, 2));
+    expect(live().calls).toEqual([]);
+  });
+
+  it("is gone with its call: the same id announced again starts with none", () => {
+    live().callStarted("a", "inspect_media", 1);
+    live().callProgress("a", frames(2, 4));
+    live().callStarted("a", "inspect_media", 5);
+    expect(progressOf("a")).toBeUndefined();
+  });
+
+  it("refuses a count that cannot be a count, and keeps the last good one", () => {
+    live().callStarted("a", "inspect_media", 1);
+    live().callProgress("a", frames(1, 4));
+    for (const bad of [
+      frames(5, 4),
+      frames(-1, 4),
+      frames(0, 0),
+      frames(Number.NaN, 4),
+      frames(1, Number.POSITIVE_INFINITY),
+    ])
+      live().callProgress("a", bad);
+    expect(progressOf("a")).toEqual(frames(1, 4));
+  });
+
+  it("tells nobody anything changed when the count is the same", () => {
+    live().callStarted("a", "inspect_media", 1);
+    live().callProgress("a", frames(1, 4));
+    const before = live().calls;
+    live().callProgress("a", frames(1, 4));
+    expect(live().calls).toBe(before);
+  });
+});
+
 describe("the tools waiting for speech", () => {
   const tools = (): string[] => live().speechWaits.map((w) => w.tool);
 
