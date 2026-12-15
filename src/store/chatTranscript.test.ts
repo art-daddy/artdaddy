@@ -152,11 +152,11 @@ describe("the model's message survives a save and a reload", () => {
           text: "make a reel",
           attachments: [
             {
-              path: "C:\\Users\\Asha Verma\\Private\\beach day.mp4",
+              path: "C:\\Users\\user\\Asha Verma\\Private\\beach day.mp4",
               kind: "video",
               caption: "beach day.mp4",
             },
-            { path: "/Users/asha/Movies/Private/song.mp3", kind: "audio" },
+            { path: "/Users/user/Movies/Private/song.mp3", kind: "audio" },
             { path: "media_5e2b8c1f9a07", kind: "video", caption: "take 2.mov" },
             { path: "doc_0123456789ab", kind: "document", caption: "brief.pdf" },
           ],
@@ -174,7 +174,7 @@ describe("the model's message survives a save and a reload", () => {
     ]);
     expect(sent[0].message.text).toBe((requestsForHistory(loaded) as Any[])[0].message.text);
     for (const what of [loaded, saved, sent].map((v) => JSON.stringify(v)))
-      for (const folder of ["Users", "Asha Verma", "asha", "Movies", "Private"])
+      for (const folder of ["Users", "Asha Verma", "Movies", "Private"])
         expect(what).not.toContain(folder);
   });
 

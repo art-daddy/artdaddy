@@ -69,22 +69,24 @@ const PROJECT = "C:/ArtDaddy/projects/p-attach";
 const chat = () => getChatStore(PID).getState();
 const tick = () => new Promise((r) => setTimeout(r, 0));
 
-/** Where a person keeps their files, on each system: every folder holds something of theirs. */
+/** Where a person keeps their files, on each system: every folder holds something of theirs. (The account folder is the
+ *  placeholder `user`, so that no name of one is written in this public repository; the folders under it stand for the
+ *  person's own.) */
 const PLACES = [
   {
     system: "Windows",
-    dir: "C:\\Users\\Asha Verma\\OneDrive - Contoso\\Private\\",
-    folders: ["Users", "Asha Verma", "OneDrive", "Contoso", "Private"],
+    dir: "C:\\Users\\user\\OneDrive - Contoso\\Asha Verma\\Private\\",
+    folders: ["Users", "OneDrive", "Contoso", "Asha Verma", "Private"],
   },
   {
     system: "macOS",
-    dir: "/Users/ashaverma/Library/CloudStorage/OneDrive-Contoso/Private/",
-    folders: ["Users", "ashaverma", "Library", "CloudStorage", "OneDrive", "Contoso", "Private"],
+    dir: "/Users/user/Library/CloudStorage/OneDrive-Contoso/Asha Verma/Private/",
+    folders: ["Users", "Library", "CloudStorage", "OneDrive", "Contoso", "Asha Verma", "Private"],
   },
   {
     system: "Linux",
-    dir: "/home/ashaverma/Videos/Private Shoot/",
-    folders: ["home", "ashaverma", "Videos", "Private Shoot"],
+    dir: "/home/user/Videos/Asha Verma/Private Shoot/",
+    folders: ["home", "Videos", "Asha Verma", "Private Shoot"],
   },
 ];
 
@@ -185,7 +187,7 @@ describe.each(PLACES)("files attached from a $system folder", ({ dir, folders })
 });
 
 describe("a chat an earlier version saved, with a linked file's full path", () => {
-  const OLD = "C:/Users/Asha Verma/OneDrive - Contoso/Private/beach day.mp4";
+  const OLD = "C:/Users/user/OneDrive - Contoso/Asha Verma/Private/beach day.mp4";
   beforeEach(async () => {
     disposeChatStore(PID);
     (loadClientSession as Any).mockResolvedValue({
@@ -240,7 +242,7 @@ describe("a chat an earlier version saved, with a linked file's full path", () =
 
 describe("a file still importing when the message goes", () => {
   it("is said to be still importing, by its own name, with no folder of its place", async () => {
-    const abs = "C:/Users/Asha Verma/Private/big take.mp4";
+    const abs = "C:/Users/user/Asha Verma/Private/big take.mp4";
     disk.put(abs, new Uint8Array([5, 4, 3]));
     let land!: () => void;
     disk.held.set(

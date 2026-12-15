@@ -166,7 +166,7 @@ describe("read_file on the chat: the whole conversation, the compacted part incl
           attachments: [
             { path: "media_5e2b8c1f9a07", kind: "video", caption: "take 2.mov" },
             {
-              path: "C:/Users/Asha Verma/Private/beach day.mp4",
+              path: "C:/Users/user/Asha Verma/Private/beach day.mp4",
               kind: "video",
               caption: "beach day.mp4",
             },

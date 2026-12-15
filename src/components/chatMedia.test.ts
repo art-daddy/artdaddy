@@ -45,8 +45,8 @@ describe("attachmentsFromUploads", () => {
       {
         id: "media_c3c3c3c3c3c3",
         name: "song.mp3",
-        path: "/Users/asha/Music/song.mp3",
-        rel: "/Users/asha/Music/song.mp3",
+        path: "/Users/user/Music/song.mp3",
+        rel: "/Users/user/Music/song.mp3",
       },
       {
         id: "media_d4d4d4d4d4d4",
@@ -80,7 +80,7 @@ describe("attachmentsFromUploads", () => {
       .record({ stem: fc.stringMatching(/^[a-z0-9_]{1,8}$/), ext, n: fc.nat(99) })
       .map(({ stem, ext: e, n }) => ({
         id: `media_${stem}_${n}`,
-        rel: `D:/Users/${stem}/${stem}.${e}`,
+        rel: `D:/Shoots/${stem}/${stem}.${e}`,
         name: `${stem}.${e}`,
       }));
     fc.assert(
@@ -90,7 +90,7 @@ describe("attachmentsFromUploads", () => {
         expect(out.map((a) => a.path)).toEqual(kept.map((u) => u.id));
         expect(out.map((a) => a.caption)).toEqual(kept.map((u) => u.name));
         for (const a of out) expect(["video", "audio", "image"]).toContain(a.kind);
-        expect(JSON.stringify(out)).not.toContain("D:/Users");
+        expect(JSON.stringify(out)).not.toContain("D:/Shoots");
       }),
     );
   });

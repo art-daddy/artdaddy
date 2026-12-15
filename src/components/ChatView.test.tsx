@@ -392,13 +392,13 @@ describe("ChatView", () => {
   // On macOS a file input never opens its dialog while the window keeps native drag-drop, so the
   // desktop path must go through the OS dialog and must NOT fall back to clicking the input.
   it("attaches through the OS dialog on desktop, without touching the file input", async () => {
-    attachDialog.pickAttachPaths.mockResolvedValue(["/Users/asha/Shoot/shot.mp4"]);
+    attachDialog.pickAttachPaths.mockResolvedValue(["/Users/user/Shoot/shot.mp4"]);
     // Linked where it is: the library keeps its path on disk (lib/upload.ts importFileByReference).
     vi.mocked(importPaths).mockResolvedValue([
       {
-        path: "/Users/asha/Shoot/shot.mp4",
+        path: "/Users/user/Shoot/shot.mp4",
         name: "shot.mp4",
-        rel: "/Users/asha/Shoot/shot.mp4",
+        rel: "/Users/user/Shoot/shot.mp4",
         id: "media_5a5a5a5a5a5a",
       },
     ]);
@@ -409,7 +409,7 @@ describe("ChatView", () => {
     fireEvent.click(screen.getByTitle("Attach"));
 
     expect(await screen.findByText("shot.mp4")).toBeInTheDocument();
-    expect(importPaths).toHaveBeenCalledWith("p1", ["/Users/asha/Shoot/shot.mp4"]);
+    expect(importPaths).toHaveBeenCalledWith("p1", ["/Users/user/Shoot/shot.mp4"]);
     expect(clicked).not.toHaveBeenCalled();
     // The message carries the file's library ref and its own name, never where it is (art-daddy/backlog#80).
     fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
@@ -419,7 +419,7 @@ describe("ChatView", () => {
     expect(state.send).toHaveBeenCalledWith("use this", [
       { path: "media_5a5a5a5a5a5a", kind: "video", caption: "shot.mp4" },
     ]);
-    expect(JSON.stringify(state.send.mock.calls)).not.toContain("/Users/asha");
+    expect(JSON.stringify(state.send.mock.calls)).not.toContain("/Users/");
   });
 
   it("still falls back to the file input on web", async () => {
@@ -1123,16 +1123,16 @@ describe("ChatView drop", () => {
     // Linked where it is: the library keeps its path on disk (lib/upload.ts importFileByReference).
     vi.mocked(importPaths).mockResolvedValue([
       {
-        path: "/Users/me/clip.mov",
+        path: "/Users/user/clip.mov",
         name: "clip.mov",
-        rel: "/Users/me/clip.mov",
+        rel: "/Users/user/clip.mov",
         id: "media_c0c0c0c0c0c0",
       },
     ]);
     render(<ChatView />);
-    osDrop({ paths: ["/Users/me/clip.mov"], target: "chat" });
+    osDrop({ paths: ["/Users/user/clip.mov"], target: "chat" });
     expect(await screen.findByText("clip.mov")).toBeInTheDocument();
-    expect(importPaths).toHaveBeenCalledWith("p1", ["/Users/me/clip.mov"]);
+    expect(importPaths).toHaveBeenCalledWith("p1", ["/Users/user/clip.mov"]);
     // The message carries the file's library ref and its own name, never where it is (art-daddy/backlog#80).
     fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
       target: { value: "add it" },

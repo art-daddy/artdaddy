@@ -89,15 +89,19 @@ describe("composeModelText", () => {
       expect(out).not.toMatch(/: big take\.mp4$/m);
     });
 
+    // The account folder is the placeholder `user`; the folders under it stand for the person's own.
     it.each([
-      ["Windows", "C:\\Users\\Asha Verma\\OneDrive - Contoso\\Private\\beach day.mp4"],
+      ["Windows", "C:\\Users\\user\\OneDrive - Contoso\\Asha Verma\\Private\\beach day.mp4"],
       [
         "Windows, as the library keeps it",
-        "C:/Users/Asha Verma/OneDrive - Contoso/Private/beach day.mp4",
+        "C:/Users/user/OneDrive - Contoso/Asha Verma/Private/beach day.mp4",
       ],
       ["a network share", "\\\\nas-asha\\Asha Verma\\Private\\beach day.mp4"],
-      ["macOS", "/Users/Asha Verma/Library/CloudStorage/OneDrive-Contoso/Private/beach day.mp4"],
-      ["Linux", "/home/Asha Verma/Private/beach day.mp4"],
+      [
+        "macOS",
+        "/Users/user/Library/CloudStorage/OneDrive-Contoso/Asha Verma/Private/beach day.mp4",
+      ],
+      ["Linux", "/home/user/Asha Verma/Private/beach day.mp4"],
     ])(
       "a file an earlier version attached by its %s path is named by its own name only",
       (_, path) => {
@@ -126,7 +130,8 @@ describe("composeModelText", () => {
         "D：Footage.mp4",
         "OneDrive - Contoso (Private).mov",
       ];
-      const typed = "These came from C:\\Users\\Asha Verma\\Private and /home/asha: use them all.";
+      const typed =
+        "These came from C:\\Users\\user\\Asha Verma\\Private and /home/user/clips: use them all.";
       const out = composeModelText(
         typed,
         names.map((caption, i) => ({ path: `media_00000000000${i}`, kind: "video", caption })),

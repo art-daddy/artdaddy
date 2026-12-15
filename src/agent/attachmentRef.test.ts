@@ -102,17 +102,17 @@ describe("attachmentRef", () => {
   });
 
   it("does not take a folder of the person's called library for the project's own copy", () => {
-    expect(attachmentRef("/home/asha/library/clip.mp4")).toBe("clip.mp4");
+    expect(attachmentRef("/home/user/library/clip.mp4")).toBe("clip.mp4");
     expect(attachmentRef("D:/Shoot/library/clip.mp4")).toBe("clip.mp4");
     expect(
       attachmentRef(
-        "C:/Users/Asha/AppData/Roaming/ArtDaddy/projects/p1/library/media_5e2b8c1f9a07.mp4",
+        "C:/Users/user/AppData/Roaming/ArtDaddy/projects/p1/library/media_5e2b8c1f9a07.mp4",
       ),
     ).toBe("media_5e2b8c1f9a07.mp4");
   });
 
   it("has no ref for nothing, for a folder with no file, or for a step out", () => {
-    for (const none of [null, undefined, "", "   ", ".", "..", "library/..", "C:/Users/Asha/", "/"])
+    for (const none of [null, undefined, "", "   ", ".", "..", "library/..", "C:/Users/user/", "/"])
       expect(attachmentRef(none), String(none)).toBeNull();
     // Deeper than the library copy is not the library copy: only the name is left.
     expect(attachmentRef("library/Asha/clip.mp4")).toBe("clip.mp4");
