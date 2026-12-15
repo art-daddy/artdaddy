@@ -2039,4 +2039,27 @@ describe("a long export drawn in segments reads its own runs (review of #170, S4
       estimateExport(workload, output, "medium", "segments-v1", [], "chip-amd").secondsGuessed,
     ).toBe(true);
   });
+
+  it("until it has one, with only the processor's streamed run of it, the chip's first time is inferred as the streamed export's is: from the two-thread final's run (art-daddy/backlog#599)", () => {
+    // The processor (x264) has run this 4K export streamed, its final on two threads; nothing has run on the chip.
+    const processor = run("partition-pipes-v1", {
+      encoder: "x264-crf-threads2",
+      elapsedSeconds: 300,
+    });
+    const segmented = estimateExport(
+      workload,
+      output,
+      "medium",
+      "segments-v1",
+      [processor],
+      "chip-amd",
+    );
+    expect(segmented).toEqual(
+      estimateExport(workload, output, "medium", "partition-pipes-v1", [processor], "chip-amd"),
+    );
+    expect(segmented).toMatchObject({
+      seconds: Math.ceil(300 / CHIP_CAUTIOUS_GAIN),
+      secondsGuessed: true,
+    });
+  });
 });
