@@ -595,6 +595,13 @@ step's limit of 120 minutes with no test failed. The limit is 180 minutes now, i
 report after the step (`scripts/ci/browserFlakeReport.mjs`, told the limit by `ARTDADDY_BROWSER_STEP_MINUTES` in
 `ci.yml`) says how much of it each run used, in the log and the job summary, and warns past three quarters.
 
+**Walking the controls with the keyboard.** On macOS, WebKit's Tab moves only between text fields and lists unless
+the system's Keyboard navigation setting is on, which it is not on a runner, nor on a Mac by default; Option+Tab
+reaches every control, as in Safari. A browser test that walks the controls takes its key from `e2e/lib/keys.ts`
+(`nextControlKey`: Option+Tab in WebKit on macOS, Tab everywhere else), and `scripts/ci/browserKeys.test.mjs` fails,
+on every runner, on a Tab key written anywhere else in `e2e/ui` or `e2e/lib`, so such a test cannot pass the Windows
+and Linux jobs and fail only the macOS ones.
+
 ---
 
 ## 15. Build & run
