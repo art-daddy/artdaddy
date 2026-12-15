@@ -143,6 +143,12 @@ export interface ExportPolicy {
   user_id: string;
   watermark: boolean;
   end_card: true;
+  /** The mark's size against the full mark; absent, full size. Only on a paid plan is it below 1. */
+  watermark_scale?: number;
+  /** Whether the person's own switch may leave the watermark out. */
+  watermark_optional?: boolean;
+  /** Whether the person's own switch may leave the end card out. */
+  end_card_optional?: boolean;
 }
 
 export async function fetchExportPolicy(userId: string): Promise<ExportPolicy | null> {
@@ -173,7 +179,22 @@ export async function fetchExportPolicy(userId: string): Promise<ExportPolicy | 
     const currentToken = await getAccessToken();
     if (!sentToken || sentToken !== currentToken || revision !== authRevision || base !== apiBase())
       return null;
-    return { user_id: userId, watermark: policy.watermark, end_card: true };
+    // A paid plan's fields are each kept only when they can be read; one that cannot is left out, and what is left out is the full branding
+    // (brandingChoice.ts decides what a size or a switch means).
+    return {
+      user_id: userId,
+      watermark: policy.watermark,
+      end_card: true,
+      ...(typeof policy.watermark_scale === "number" && Number.isFinite(policy.watermark_scale)
+        ? { watermark_scale: policy.watermark_scale }
+        : {}),
+      ...(typeof policy.watermark_optional === "boolean"
+        ? { watermark_optional: policy.watermark_optional }
+        : {}),
+      ...(typeof policy.end_card_optional === "boolean"
+        ? { end_card_optional: policy.end_card_optional }
+        : {}),
+    };
   })();
   try {
     return await settledWithin(request, 3000, controller.signal);

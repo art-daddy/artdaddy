@@ -24,11 +24,14 @@ import {
   ONE_PASS_ON_CHIP_CASES,
   ONE_PASS_ON_CHIP_CHANGED,
   ONE_PASS_ON_CHIP_WITHOUT_LENGTH,
+  SEGMENTS_ON_CHIP_CASES,
+  SEGMENTS_ON_CHIP_CHANGED,
   THREADS4_CASES,
   THREADS4_CHANGED,
   encoderNow,
   engineNow,
   onePassOnChip,
+  segmentsOnChip,
 } from "./__fixtures__/estimateLegacyMoves";
 
 const GOLDEN = "src/timeline/__fixtures__/estimateLegacy.golden.json";
@@ -112,8 +115,8 @@ const outputOf = (entry: GoldenCase) => ({
 });
 
 /** What a case says now: the golden's own numbers, or, for a case a later change of the engine or encoder rule reaches (art-daddy/backlog#474,
- *  fix 2, a dialog case on the chip; art-daddy/backlog#596, the processor's four threads on the streamed engine:
- *  __fixtures__/estimateLegacyMoves.ts), 0.27.0's own function read for the engine and encoder the estimate assumes now. */
+ *  fix 2, a dialog case on the chip, and the segments' own population of phase 3; art-daddy/backlog#596, the processor's four threads on the
+ *  streamed engine: __fixtures__/estimateLegacyMoves.ts), 0.27.0's own function read for the population and encoder the estimate assumes now. */
 function wantedOf(entry: GoldenCase): GoldenCase["expected"] {
   const workload = golden.workloads[entry.workload];
   const engine = engineNow(entry, workload, outputOf(entry));
@@ -244,9 +247,13 @@ describe("the legacy estimate golden (0.27.0's numbers)", () => {
       (entry) => JSON.stringify(wantedOf(entry)) !== JSON.stringify(entry.expected),
     );
     expect(changed).toHaveLength(ONE_PASS_ON_CHIP_CHANGED);
-    // Nothing the rule does not reach moves (a case #596's rule reaches is the next test's).
+    // Nothing the rule does not reach moves (the cases #596's rule and the segments' population reach are the next tests').
     for (const entry of golden.cases)
-      if (!reached.includes(entry) && !reachesThreads4(entry))
+      if (
+        !reached.includes(entry) &&
+        !reachesThreads4(entry) &&
+        !segmentsOnChip(entry, golden.workloads[entry.workload], outputOf(entry))
+      )
         expect(wantedOf(entry), entry.id).toBe(entry.expected);
   });
 
@@ -282,6 +289,58 @@ describe("the legacy estimate golden (0.27.0's numbers)", () => {
     for (const entry of golden.cases)
       if (
         !reached.includes(entry) &&
+        !onePassOnChip(entry, golden.workloads[entry.workload], outputOf(entry)) &&
+        !segmentsOnChip(entry, golden.workloads[entry.workload], outputOf(entry))
+      )
+        expect(wantedOf(entry), entry.id).toBe(entry.expected);
+  });
+
+  it("is moved by the segments' own population (art-daddy/backlog#474 phase 3, review of #170 S4) in exactly the dialog cases of a long export the AMD chip draws in segments, read from segmented runs, and nowhere else", () => {
+    const reached = golden.cases.filter((entry) =>
+      segmentsOnChip(entry, golden.workloads[entry.workload], outputOf(entry)),
+    );
+    expect(reached).toHaveLength(SEGMENTS_ON_CHIP_CASES);
+    for (const entry of reached) {
+      expect(entry.call, entry.id).toBe("dialog");
+      expect(entry.encoder, entry.id).toBe("chip-amd");
+      expect(golden.workloads[entry.workload].durationSeconds, entry.id).toBeGreaterThan(60);
+    }
+    // The golden has no segmented run: such a case says what 0.27.0's own function says of the streamed export it replaces.
+    for (const entry of reached) {
+      const workload = golden.workloads[entry.workload];
+      const streamed = estimateExport(
+        workload,
+        outputOf(entry),
+        entry.settings.quality,
+        "partition-pipes-v1",
+        historyOf(entry),
+        entry.encoder,
+      );
+      expect(wantedOf(entry), entry.id).toEqual({
+        seconds: streamed.seconds,
+        guessed: streamed.secondsGuessed === true,
+        finalBytes: streamed.finalBytes,
+        memoryBytes: null,
+        temporaryBytes: null,
+      });
+    }
+    // What the dialog says (its time, whether it is a guess, its file) moves only where the golden read another engine than the streamed one; the
+    // memory a segmented export is expected to need is nobody's until it has run (exportOptions.ts `estimateExport`).
+    const changed = reached.filter((entry) => {
+      const wanted = wantedOf(entry);
+      return (
+        wanted.seconds !== entry.expected.seconds ||
+        wanted.guessed !== entry.expected.guessed ||
+        wanted.finalBytes !== entry.expected.finalBytes
+      );
+    });
+    expect(changed).toHaveLength(SEGMENTS_ON_CHIP_CHANGED);
+    for (const entry of changed) expect(entry.engine, entry.id).not.toBe("partition-pipes-v1");
+    // Nothing the rules do not reach moves.
+    for (const entry of golden.cases)
+      if (
+        !reached.includes(entry) &&
+        !reachesThreads4(entry) &&
         !onePassOnChip(entry, golden.workloads[entry.workload], outputOf(entry))
       )
         expect(wantedOf(entry), entry.id).toBe(entry.expected);

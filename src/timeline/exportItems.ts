@@ -183,6 +183,7 @@ export async function exportTool(
     minRung: Rung;
     processor?: true;
     plain?: true;
+    unsegmented?: true;
     frugal?: true;
     restart?: RestartLink;
   },

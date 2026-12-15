@@ -108,6 +108,11 @@
 //               voice are never transcribed or guessed as a language, and a file with no voice is kept as no speech
 //               (speechVoiceFilter.ts) (off: as in 0.29.1: every transcription runs without the voice filter, and
 //               transcripts made with it are no longer read)
+//   segments
+//               a long export that the graphics chip encodes is drawn and encoded in segments, each into a file of
+//               its own, and the segments are joined into the file without encoding again, a key frame at each join
+//               (exportSegments.ts decides which exports: this switch only takes it away) (off: as in 0.31.0: a long
+//               export is drawn in parts and encoded once, into one file)
 //
 // `quick_export` and `quick_route` are independent. In this build `quick_export` only decides whether the Graphics chip row is drawn (ChipRow.tsx, chipRow.ts) and whether the chat card's chip line says that the person switched
 // the chip off in the dialog (ChipLine.tsx; the card has no switch of its own); nothing reads it for a Fast export, which is `quick_route`. A name that has shipped is never renamed or dropped, so its entry above is kept as it was.
@@ -171,6 +176,7 @@ export const EXPORT_FLAG_NAMES = [
   "speech_word_times",
   "quick_route",
   "speech_voice_filter",
+  "segments",
 ] as const;
 export type ExportFlagName = (typeof EXPORT_FLAG_NAMES)[number];
 
@@ -210,6 +216,7 @@ export const COMPILED_FLAG_DEFAULTS: Readonly<Record<ExportFlagName, boolean>> =
   speech_word_times: true,
   quick_route: true,
   speech_voice_filter: true,
+  segments: true,
 };
 
 /** Behaviours that are in this build and NOT shipped: they stay off whatever the server says, whatever the compiled default says and whatever a stored answer holds, because the proof they were
