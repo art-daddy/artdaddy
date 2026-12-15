@@ -14,7 +14,9 @@
 //   - s8-chip-over-cap, s8-x264-over-cap, s8-unsliced-over-cap: the app's own watcher stops attempt 1 (memorySqueeze.mjs, as
 //     15-memory-retry.mjs does): a chip export starts again once on the lean command (4 slices, the read on one thread) and delivers the
 //     same file; an x264 export does the same where this build cuts more than 4 slices (it has nothing leaner where it cuts 4); a 6K
-//     export, whose intermediate is not sliced, is not started again into the same command.
+//     export, whose intermediate is not sliced, is not started again into the same command. The 6K export runs on the streamed engine
+//     chosen by hand: under Automatic a picture above 4096 x 4096 that x264 delivers with one producer is drawn in one command, with no
+//     intermediate (art-daddy/backlog#599).
 //   - s8-smallpc (named): the 4K chip export with the app, and every ffmpeg it starts, held to 4 logical processors (process affinity).
 //   - s8-l10, s8-long (named, long): ten minutes of vertical video in 180 cuts with music (b474-l10-timed's project), and a project folder
 //     ARTDADDY_QA_S8_LONG names (internals/timeline.json and library.json, its media found by file name in ARTDADDY_QA_STREAMED_MEDIA), on
@@ -150,6 +152,12 @@ export function checkCommands(t, label, run, { chip, sliced = true, branded = nu
 
 function chipPref(t, off) {
   return t.d.eval(off ? `localStorage.setItem('${CHIP_PREF}', 'off'), localStorage.getItem('${CHIP_PREF}')` : `localStorage.removeItem('${CHIP_PREF}'), localStorage.getItem('${CHIP_PREF}')`);
+}
+
+/** The engine the Export dialog's exports run under, chosen as Advanced chooses it (src/store/exportJob.ts `setEngine`, which the page
+ *  keeps): "partition-pipes-v1" is the streamed engine chosen by hand, "auto" Automatic. Returns the engine the page then holds. */
+function engineBy(t, engine) {
+  return t.d.eval(`(() => { const ex = window.__artdaddyTest.exportJob; ex.getState().setEngine(${JSON.stringify(engine)}); return ex.getState().engine; })()`);
 }
 
 /** One export of the open project through the Export dialog, on the processor (`chip` false: the Graphics chip switch Off for it) or on
@@ -328,7 +336,8 @@ export function affinityGuard(appPid, mask) {
 }
 
 /** A 6K canvas (6144x3456, the "6k-unsliced" shape of src/timeline/intermediateReadShapes.smoke.e2e.ts): one 10 s cut of the 4K clip.
- *  Its intermediate is not sliced (over 4096x4096 pixels), so its lean command is its normal one. */
+ *  Its intermediate is not sliced (over 4096x4096 pixels), so its lean command is its normal one. Under Automatic it has no intermediate
+ *  at all: x264 delivers it in one command (art-daddy/backlog#599), so its export chooses the streamed engine by hand (`overCap`'s `engine`). */
 async function sixKProject(t, label) {
   const p = await t.project(label);
   const client = await mcp(t);
@@ -349,17 +358,21 @@ async function sixKProject(t, label) {
  *  - `expectRestart`: it starts again once by itself on today's lean command (producers on STAGING_LEAN_SLICES slices and as many ffv1
  *    threads, the final's read on one thread, the same encoder), delivers, and the file is byte for byte `refKey`'s file of this run;
  *  - otherwise: it is not started again into the same command (one final), it ends Failed with the memory sentence, and nothing is left.
- *  `chip` false runs it on the processor (the Graphics chip switch Off). `sliced` false: an intermediate the producers do not slice. */
-async function overCap(t, { label, file, chip, expectRestart, refKey, sliced = true, dims = { width: 3840, height: 2160, seconds: 30 } }) {
+ *  `chip` false runs it on the processor (the Graphics chip switch Off). `sliced` false: an intermediate the producers do not slice.
+ *  `engine`: the engine chosen by hand for it (`engineBy`), put back as it was after. */
+async function overCap(t, { label, file, chip, expectRestart, refKey, sliced = true, engine = null, dims = { width: 3840, height: 2160, seconds: 30 } }) {
   if (!(await noForeignEncoders(t))) return t.notRun("an export of another ArtDaddy process kept running: no squeeze");
   const declared = declaredSlices();
   t.note(`${label}: this build declares ${declared} slices; it should ${expectRestart ? "start again once on today's lean command" : "not start again (no leaner command)"}`);
   if (!chip) t.note(`${label}: Graphics chip Off (${CHIP_PREF} = ${await chipPref(t, true)})`);
+  const engineBefore = engine ? await t.d.eval("window.__artdaddyTest.exportJob.getState().engine") : null;
+  if (engine) t.note(`${label}: the engine chosen by hand: ${await engineBy(t, engine)} (it was ${engineBefore})`);
   let run;
   try {
     run = await watchedRetry(t, file, { label, squeezeIf: (f) => f.n === 1 });
   } finally {
     if (!chip) await chipPref(t, false);
+    if (engine) await engineBy(t, engineBefore ?? "auto");
   }
   t.time(`s8.${label.replaceAll(" ", "-")}.save-to-done`, run.saveToEndMs, { finals: run.finals.length });
   const [a1, a2] = run.finals;
@@ -598,9 +611,9 @@ export const scenarios = [
     needsMcp: true,
     async run(t) {
       // Last of a run: it opens a project of its own. A 6K export's intermediate is not sliced, so its lean command is its normal one: a
-      // memory stop must not start it again into the same command.
+      // memory stop must not start it again into the same command. On the streamed engine chosen by hand (sixKProject says why).
       await sixKProject(t, "s8 6k");
-      await overCap(t, { label: "6k over-cap", file: path.join(outDir(t), "s8 6k over cap.mp4"), chip: false, expectRestart: false, sliced: false, dims: { width: 6144, height: 3456, seconds: 10 } });
+      await overCap(t, { label: "6k over-cap", file: path.join(outDir(t), "s8 6k over cap.mp4"), chip: false, expectRestart: false, sliced: false, engine: "partition-pipes-v1", dims: { width: 6144, height: 3456, seconds: 10 } });
     },
   },
   {
