@@ -75,6 +75,10 @@ jobs:
           # that no client could ever be offered as an update.
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # The build runs `npm run build` first, whose type check peaks at 2,192 MB of heap (measured 13 Dec 2026 at
+          # ec7149ac; it ran out of memory on the 2 GB macOS runners, art-daddy/backlog#618). This runner's default is
+          # already about 4 GB; the same 4 GB as ci.yml and the macOS release, set so a smaller runner cannot lower it.
+          NODE_OPTIONS: --max-old-space-size=4096
         run: |
           if ("${{ inputs.enable_auto_update }}" -eq "true" -and -not $env:TAURI_SIGNING_PRIVATE_KEY) {
             Write-Host "::error::auto-update needs the TAURI_SIGNING_PRIVATE_KEY repository secret"
