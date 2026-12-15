@@ -236,6 +236,8 @@ pub struct Supervisor {
   fingerprints: Arc<fingerprints::Fingerprints>,
   #[cfg(test)]
   initial_entry_hook: Option<InitialEntryHook>,
+  #[cfg(test)]
+  lease_hook: Option<LeaseHook>,
 }
 
 fn canonical_export_path(path: &Path) -> Result<PathBuf, String> {
@@ -656,6 +658,11 @@ enum InitialEntryPoint {
 
 #[cfg(test)]
 type InitialEntryHook = Arc<dyn Fn(InitialEntryKind, InitialEntryPoint, &Path) -> Result<(), String> + Send + Sync>;
+
+/// Told of each file an active export leases as the check that no export needs a path reads it (`require_unleased_path`): a
+/// test stands in there for a disk that stops answering.
+#[cfg(test)]
+type LeaseHook = Arc<dyn Fn(&Path) + Send + Sync>;
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -1305,8 +1312,14 @@ impl Supervisor {
       fingerprints: Arc::default(),
       #[cfg(test)]
       initial_entry_hook: None,
+      #[cfg(test)]
+      lease_hook: None,
     }
   }
+
+  /// `hook` told of each file an active export leases as a lease check reads it.
+  #[cfg(test)]
+  fn with_lease_hook(mut self, hook: LeaseHook) -> Self { self.lease_hook = Some(hook); self }
 
   pub fn with_export_root(mut self, root: PathBuf) -> Result<Self, String> {
     self.infrastructure.configure_journal(root.clone())?;
@@ -1988,6 +2001,8 @@ impl Supervisor {
         .chain(staged.iter().map(String::as_str)).chain(delivery.copy_scratch.as_deref())
         .chain(stage_owned.then_some(delivery.stage_path.as_str()))
         .chain((stage_owned && destination_owner != Some(delivery.id.as_str())).then_some(delivery.dest_path.as_str())) {
+        #[cfg(test)]
+        if let Some(hook) = &self.lease_hook { hook(Path::new(dependency)); }
         let dependency = dependency_path(Path::new(dependency))?;
         if let Some(target_file) = &target_file {
           match same_file::Handle::from_path(&dependency) {

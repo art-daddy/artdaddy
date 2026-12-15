@@ -4,7 +4,7 @@ use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use shared_child::SharedChild;
@@ -370,9 +370,14 @@ pub(super) struct Control {
   settled: Condvar,
   /// Told when the work stops being held, and when it is stopped or settled: a worker's start that waits for a hold to end.
   released: Condvar,
-  resident_limit: u64,
+  /// The memory the export's workers may keep resident between them (`budget::render_limits`); a test may lower it while the
+  /// watch runs.
+  resident_limit: AtomicU64,
   /// The memory the PC keeps for itself, looked at beside the export's own limits. Absent: not watched.
   floor: Option<Mutex<PcFloor>>,
+  /// Run once the watch has let a held export go on: a test makes that moment last.
+  #[cfg(test)]
+  let_go: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 /// One export's watch over the PC's own memory.
@@ -433,7 +438,7 @@ impl Control {
     let deadline = admitted_deadline(deadline_ms)?;
     Ok(Self { state: Mutex::new(State { final_output, ..State::default() }), wake: pipe::Wake::new().map_err(|error| error.to_string())?,
       budget: super::budget::Budget::new(limits.commit)?, deadline, settled: Condvar::new(), released: Condvar::new(),
-      resident_limit: limits.resident, floor: None })
+      resident_limit: AtomicU64::new(limits.resident), floor: None, #[cfg(test)] let_go: Mutex::new(None) })
   }
 
   /// Watch the PC's memory with `watch`, looked at every `every` through `sample`.
@@ -619,9 +624,10 @@ impl Control {
                   ResidentWorker { pid: *pid, role: worker.role, bytes: *bytes })).collect();
               state.resident_workers.sort_by_key(|worker| worker.pid);
             }
-            if bytes > control.resident_limit {
+            let limit = control.resident_limit.load(Ordering::Acquire);
+            if bytes > limit {
               let failure = Self::failure_in(&state, Weight::Cause,
-                format!("render resident memory budget exceeded: sampled={bytes}, limit={}", control.resident_limit));
+                format!("render resident memory budget exceeded: sampled={bytes}, limit={limit}"));
               state.resource_failure = Some(failure);
             }
           }
@@ -669,6 +675,8 @@ impl Control {
             if !ended && state.held.take().is_some() {
               say = Some(RESUMED_MARK);
               control.released.notify_all();
+              #[cfg(test)]
+              if let Some(let_go) = control.let_go.lock().unwrap_or_else(|error| error.into_inner()).as_ref() { let_go(); }
             }
           }
           Some(super::budget::Look::Pause(_) | super::budget::Look::Run) | None => {}
@@ -707,7 +715,7 @@ impl Control {
   fn memory_diagnostics(&self) -> String {
     let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
     format!("native render resident: {}\n", serde_json::json!({ "sampled_peak": state.resident_peak,
-      "limit": self.resident_limit, "workers_at_peak": state.resident_workers }))
+      "limit": self.resident_limit.load(Ordering::Acquire), "workers_at_peak": state.resident_workers }))
   }
 
   /// The bytes written so far to the export's own output file, for the activity sampler: what ffmpeg has really made,
@@ -2221,7 +2229,7 @@ mod tests {
   }
 
   // The person cancels while the export is held: its frozen worker is ended without going on, the report says cancelled, and
-  // nothing is left held. The page hears of the hold on the watch's own thread, and a cancel made from there goes through.
+  // nothing is left held. The page hears of the hold on a thread of the watch's own, and a cancel made from there goes through.
   #[test]
   fn a_cancel_while_held_ends_the_held_workers_and_says_cancelled() {
     use std::io::Write;
@@ -2507,28 +2515,135 @@ mod tests {
     assert_eq!(control.settle(), Ok(()), "the export's end is its worker's, not the floor's");
   }
 
+  /// A control held at `FLOOR` whose PC readings the test gives one look at a time (`readings`), room waited out for no time at
+  /// all: what the watch decides on one look is decided on that look alone.
+  fn held_look_by_look() -> (Arc<Control>, mpsc::Sender<u64>) {
+    let (readings, looks) = mpsc::channel::<u64>();
+    let hold = super::super::budget::Hold { margin: 256 * MIB, settle: Duration::ZERO, limit: Duration::from_secs(60) };
+    let control = Arc::new(Control::new(Some(super::super::now_ms() + 120_000), None).unwrap()
+      .with_floor_watch(super::super::budget::FloorWatch::holding(FLOOR, hold), Duration::from_millis(10), move || looks.recv().ok()));
+    (control, readings)
+  }
+
+  /// Until `control` has been stopped, within `PATIENCE`; whether it was.
+  fn stopped_within_patience(control: &Control) -> bool {
+    let stopped = || control.state.lock().unwrap().cancelled;
+    let until = Instant::now() + PATIENCE;
+    while !stopped() && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
+    stopped()
+  }
+
+  // The export's own memory guard refuses it on the very look at which the PC has room again (art-daddy/artdaddy#197's review,
+  // round 2: the hold was let go, and a worker waiting to start was told it could, before the stop). The refusal wins: the held
+  // worker, with work ready, is ended still held and never runs again; the worker waiting to start never starts; the page is
+  // never told the export goes on; and the end reported is the memory guard's. The guard's limit is read on the look it decides
+  // on, so lowering it while the watch waits for that look puts both on one look; and letting a hold go is made to last a
+  // second (`let_go`), so that a worker let go has the time to show it ran.
+  #[test]
+  fn a_memory_guard_refusal_on_the_look_the_pc_has_room_stops_the_export_with_its_workers_still_held() {
+    let (control, readings) = held_look_by_look();
+    *control.let_go.lock().unwrap() = Some(Box::new(|| std::thread::sleep(Duration::from_secs(1))));
+    let mut held = Allocator::start(&control, true);
+    let (observer, marks) = recorder();
+    control.watch(observer);
+    for _ in 0..super::super::budget::PC_FLOOR_LOOKS { readings.send(SHORT).unwrap(); }
+    assert_eq!(marks.recv_timeout(PATIENCE).as_deref(), Ok(PAUSED_MARK), "the export was not held");
+    held.tell();
+    let dir = qa_dir();
+    let late = dir.path().to_owned();
+    let others = counted(&control);
+    let waiting = { let control = control.clone(); std::thread::spawn(move || Allocator::try_start_in(&control, dir, no_check(), false).map(|_| ())) };
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!waiting.is_finished(), "a worker started while the export was held");
+    control.resident_limit.store(0, Ordering::SeqCst);
+    readings.send(PLENTY).unwrap();
+    assert!(stopped_within_patience(&control), "an export its memory guard refused was not stopped");
+    assert!(held.ends(&control), "a held worker of an export its memory guard refused was left running");
+    assert_eq!(held.completed(), None, "a held worker of an export its memory guard refused went on");
+    assert!(waiting.join().unwrap().is_err(), "a worker started after the memory guard refused the export");
+    assert!(!started_in(&control, &late, others) && !late.join("started.bin").exists(), "a worker started after the memory guard refused the export");
+    assert!(marks.try_iter().all(|mark| mark == PAUSED_MARK), "an export its memory guard refused was said to go on");
+    assert_eq!(held.wait().unwrap_err().weight, Weight::KnockOn);
+    drop(readings);
+    let error = control.settle().unwrap_err();
+    assert!(error.contains("render resident memory budget exceeded"), "{error}");
+  }
+
+  // A held worker that something else ends, already taken off the export's books by its own reaper (the app's wait on it,
+  // `TrackedChild::wait`), just before the PC has room again (the review's later item: the look that let the export go found no
+  // trace of it). The export is stopped with that worker's own end: its other held worker, with work ready, is ended without
+  // running again, and the page is never told the export goes on.
+  #[test]
+  fn a_held_worker_reaped_just_before_the_pc_has_room_stops_the_export_without_letting_the_others_go() {
+    let (control, readings) = held_look_by_look();
+    let ended = Allocator::start(&control, true);
+    let mut other = Allocator::start(&control, true);
+    let (observer, marks) = recorder();
+    control.watch(observer);
+    for _ in 0..super::super::budget::PC_FLOOR_LOOKS { readings.send(SHORT).unwrap(); }
+    assert_eq!(marks.recv_timeout(PATIENCE).as_deref(), Ok(PAUSED_MARK), "the export was not held");
+    assert_eq!(held_pids(&control).len(), 2, "both workers were not held");
+    other.tell();
+    ended.worker.child().kill().unwrap();
+    let reaped = ended.wait().unwrap_err();
+    readings.send(PLENTY).unwrap();
+    let stopped = stopped_within_patience(&control);
+    assert!(marks.try_iter().all(|mark| mark == PAUSED_MARK), "an export whose held worker had been ended and reaped was said to go on");
+    assert!(stopped, "an export whose held worker had been ended and reaped went on without it");
+    assert!(other.ends(&control), "a held worker of a stopped export was left running");
+    assert_eq!(other.completed(), None, "a held worker went on after another held worker of its export had been ended");
+    assert_eq!(reaped.weight, Weight::Cause, "{}", reaped.text);
+    assert_eq!(other.wait().unwrap_err().weight, Weight::KnockOn);
+    drop(readings);
+    assert_eq!(control.settle(), Ok(()), "the export's end is its worker's, not the floor's");
+  }
+
+  /// A file on a disk that stops answering, once armed: every read of `path` through it waits until the test opens it (30 s at
+  /// most, so that a failing test cannot hang), says it has begun, and is counted. Reads of other files, and every read before
+  /// it is armed, go through.
+  struct Stall { path: std::path::PathBuf, armed: AtomicBool, open: (Mutex<bool>, Condvar), began: Mutex<mpsc::Sender<()>>, reads: AtomicU32 }
+
+  impl Stall {
+    fn new(path: &Path) -> (Arc<Self>, mpsc::Receiver<()>) {
+      let (began, begun) = mpsc::channel();
+      (Arc::new(Self { path: path.to_owned(), armed: AtomicBool::new(false), open: (Mutex::new(false), Condvar::new()),
+        began: Mutex::new(began), reads: AtomicU32::new(0) }), begun)
+    }
+
+    fn read(&self, path: &Path) {
+      if path != self.path || !self.armed.load(Ordering::SeqCst) { return; }
+      self.reads.fetch_add(1, Ordering::SeqCst);
+      let _ = self.began.lock().unwrap().send(());
+      let (lock, opened) = &self.open;
+      drop(opened.wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(30), |open| !*open).unwrap());
+    }
+
+    fn arm(&self) { self.armed.store(true, Ordering::SeqCst); }
+
+    fn open(&self) {
+      *self.open.0.lock().unwrap() = true;
+      self.open.1.notify_all();
+    }
+
+    fn reads(&self) -> u32 { self.reads.load(Ordering::SeqCst) }
+  }
+
   /// The app's streaming spawner with the PC's memory scripted: an export is held at `FLOOR` as the app holds one, on readings
-  /// the test sets. With `blocking` (`n`, a check), the export's own source check is made from its `n`th call on only once that
-  /// check has come back (one that blocks, `Gate`).
-  struct HeldStreamSpawner { registry: Registry, memory: Arc<AtomicU64>, blocking: Option<(u32, StartGuard)> }
+  /// the test sets. With `reads`, its full reads of a source (`Spawner::dependency_identity`, the read that fingerprints one) go
+  /// through that stall.
+  struct HeldStreamSpawner { registry: Registry, memory: Arc<AtomicU64>, reads: Option<Arc<Stall>> }
 
   impl Spawner for HeldStreamSpawner {
     fn identity(&self, _: &str) -> Result<ArtifactIdentity, String> { super::super::artifact_identity(&ffmpeg()) }
+    fn dependency_identity(&self, path: &Path, check: &dyn Fn() -> Result<(), String>) -> Result<ArtifactIdentity, String> {
+      if let Some(stall) = &self.reads { stall.read(path); }
+      super::super::artifact_identity_checked(path, check)
+    }
     fn spawn(&self, _: &JobSpec, _: Observer, _: Arc<super::super::Workspace>) -> Result<u32, String> {
       Err("streaming export must not replay through the retained-file transport".into())
     }
     fn spawn_stream(&self, spec: &JobSpec, observer: Observer, guard: StartGuard, workspace: Arc<super::super::Workspace>) -> Result<u32, String> {
       let sample = reading(&self.memory);
-      let guard: StartGuard = match self.blocking.clone() {
-        None => guard,
-        Some((from, blocking)) => {
-          let checks = AtomicU32::new(0);
-          Arc::new(move || {
-            if checks.fetch_add(1, Ordering::SeqCst) + 1 >= from { blocking()?; }
-            guard()
-          })
-        }
-      };
       spawn_with(&ffmpeg(), spec, observer, guard, self.registry.clone(), workspace, move |control| control.with_floor_watch(
         super::super::budget::FloorWatch::holding(FLOOR, quick_hold(Duration::from_secs(60))), Duration::from_millis(10), sample))
     }
@@ -2546,22 +2661,32 @@ mod tests {
     }
   }
 
-  /// A real streamed export submitted to a supervisor as the app submits one (`HeldStreamSpawner`, with `blocking`), with a file
-  /// already at its destination: its first producer runs `first` seconds in real time, the second one second. The supervisor,
-  /// what it tells, the registry of the export's control, the PC's memory as the test sets it, and the destination.
+  /// A supervisor as the app makes one, its exports streamed through `HeldStreamSpawner` (`reads`: their full reads of a source
+  /// go through that stall) and, with `leases`, its check that no export needs a file (`require_unleased_path`) reading each
+  /// file an active export leases through that stall. The supervisor, what it tells, the registry of its exports' controls,
+  /// and the PC's memory as the test sets it.
   #[allow(clippy::type_complexity)]
-  fn a_held_export(dir: &Path, first: u32, blocking: Option<(u32, StartGuard)>)
-    -> (Supervisor, mpsc::Receiver<Result<String, super::super::JobView>>, Registry, Arc<AtomicU64>, std::path::PathBuf) {
+  fn held_supervisor(dir: &Path, reads: Option<Arc<Stall>>, leases: Option<Arc<Stall>>)
+    -> (Supervisor, mpsc::Receiver<Result<String, super::super::JobView>>, Registry, Arc<AtomicU64>) {
     let memory = Arc::new(AtomicU64::new(PLENTY));
     let registry: Registry = Arc::default();
-    let worker = Arc::new(HeldStreamSpawner { registry: registry.clone(), memory: memory.clone(), blocking });
+    let worker = Arc::new(HeldStreamSpawner { registry: registry.clone(), memory: memory.clone(), reads });
     let (sender, notices) = mpsc::channel();
-    let owner = Supervisor::new(worker, Arc::new(move |notice| match notice {
+    let mut owner = Supervisor::new(worker, Arc::new(move |notice| match notice {
       Notice::Stdout { chunk, .. } => { let _ = sender.send(Ok(chunk)); },
       Notice::Changed(job) if job.state == JobState::Exited => { let _ = sender.send(Err(job)); },
       Notice::Changed(_) => {},
-    })).with_export_work_root(dir.join("work")).unwrap().with_export_root(dir.join("journal")).unwrap();
+    }));
+    if let Some(stall) = leases { owner = owner.with_lease_hook(Arc::new(move |path: &Path| stall.read(path))); }
+    let owner = owner.with_export_work_root(dir.join("work")).unwrap().with_export_root(dir.join("journal")).unwrap();
+    (owner, notices, registry, memory)
+  }
+
+  /// A real streamed export `name` submitted to `owner` as the app submits one, reading `source` as its own, with a file already
+  /// at its destination: its first producer runs `first` seconds in real time, the second one second. Its destination.
+  fn submit_export(owner: &Supervisor, dir: &Path, name: &str, first: u32, source: &Path) -> std::path::PathBuf {
     let mut spec = spec(dir);
+    spec.id = name.into();
     spec.args.splice(0..0, strings(&["-re", "-progress", "pipe:1"]));
     let input = spec.args.iter().position(|arg| arg == "testsrc2=s=320x180:r=30:d=1").unwrap();
     spec.args[input] = format!("testsrc2=s=320x180:r=30:d={first}");
@@ -2571,18 +2696,30 @@ mod tests {
     let duration = final_args.iter().rposition(|arg| arg == "-t").unwrap();
     final_args[duration + 1] = (first + 1).to_string();
     spec.meta = serde_json::json!({ "kind": "export", "renderTransport": "partition-pipes-v1" });
-    let stage = dir.join("delivered.partial");
-    let destination = dir.join("delivered.nut");
+    let stage = dir.join(format!("{name}.partial"));
+    let destination = dir.join(format!("{name}.nut"));
     *spec.steps.last_mut().unwrap().last_mut().unwrap() = stage.to_string_lossy().into_owned();
     std::fs::write(&destination, b"prior output").unwrap();
     owner.prepare_delivery(spec.id.clone(), "isolated-project".into(), stage.to_string_lossy().into(), destination.to_string_lossy().into(),
-      DeliverySource::Render { paths: Vec::new() }).unwrap();
+      DeliverySource::Render { paths: vec![source.to_string_lossy().into_owned()] }).unwrap();
     let scratch = std::path::PathBuf::from(owner.stage_render_scratch(&spec.id, vec![super::super::RenderScratchFile {
       name: "segments.ffconcat".into(),
       content: format!("ffconcat version 1.0\nfile 'part0.nut'\nduration {first}\nfile 'part1.nut'\nduration 1\n"),
     }], vec![]).unwrap());
     spec.cwd = Some(scratch.to_string_lossy().into());
     owner.submit(spec).unwrap();
+    destination
+  }
+
+  /// One real streamed export (`submit_export`), on a supervisor of its own: the supervisor, what it tells, the registry of the
+  /// export's control, the PC's memory as the test sets it, and the destination.
+  #[allow(clippy::type_complexity)]
+  fn a_held_export(dir: &Path, first: u32)
+    -> (Supervisor, mpsc::Receiver<Result<String, super::super::JobView>>, Registry, Arc<AtomicU64>, std::path::PathBuf) {
+    let source = dir.join("source.bin");
+    std::fs::write(&source, b"the export's own source").unwrap();
+    let (owner, notices, registry, memory) = held_supervisor(dir, None, None);
+    let destination = submit_export(&owner, dir, "pipe", first, &source);
     (owner, notices, registry, memory, destination)
   }
 
@@ -2596,6 +2733,17 @@ mod tests {
     }
   }
 
+  /// The next export end the supervisor tells, before `until` however much else it tells meanwhile.
+  fn ended_by(notices: &mpsc::Receiver<Result<String, super::super::JobView>>, until: Instant, what: &str) -> super::super::JobView {
+    loop {
+      match notices.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        Ok(Err(job)) => return job,
+        Ok(Ok(_)) => {},
+        Err(_) => panic!("{what}"),
+      }
+    }
+  }
+
   // Quit while an export is held: the app stops every job as it exits (`Supervisor::kill_all`), and a held export stops as a
   // running one does (the owner's rule of 5 Oct: the app asks first, then stops it). Its frozen workers are ended, nothing is
   // left held or registered, the delivery is cancelled and the file already at the destination is untouched.
@@ -2603,7 +2751,7 @@ mod tests {
   #[ignore = "requires the real bundled ffmpeg"]
   fn quitting_while_an_export_is_held_stops_it_as_quitting_stops_a_running_one() {
     let dir = tempfile::tempdir().unwrap();
-    let (owner, notices, registry, memory, destination) = a_held_export(dir.path(), 60, None);
+    let (owner, notices, registry, memory, destination) = a_held_export(dir.path(), 60);
     until_output(&notices, |chunk| chunk.contains("frame="), "progress");
     memory.store(SHORT, Ordering::SeqCst);
     until_output(&notices, |chunk| chunk == PAUSED_MARK, "hold");
@@ -2621,36 +2769,126 @@ mod tests {
     assert_eq!(owner.delivery_list()[0].state, "cancelled");
   }
 
-  // Quit while an export is held and its next producer's source check blocks (a disk that stopped answering): the app's stop
-  // goes through at once and ends the held worker. The producer whose check blocked never starts; once the check comes back,
-  // the export ends as a quit one does.
+  /// The state of `owner`'s delivery `id`.
+  fn delivery_state(owner: &Supervisor, id: &str) -> String {
+    owner.delivery_list().into_iter().find(|delivery| delivery.id == id).expect("the delivery is kept").state
+  }
+
+  /// Until `began` says a read of the stalled file has begun, within `PATIENCE`; no export may end first. What the supervisor
+  /// told meanwhile is read here, and said if no read began.
+  fn until_stalled(began: &mpsc::Receiver<()>, notices: &mpsc::Receiver<Result<String, super::super::JobView>>, what: &str) {
+    let until = Instant::now() + PATIENCE;
+    let mut told = String::new();
+    while Instant::now() < until {
+      if began.recv_timeout(Duration::from_millis(20)).is_ok() { return; }
+      while let Ok(notice) = notices.try_recv() {
+        match notice {
+          Ok(chunk) => if told.len() < 8000 { told.push_str(&chunk); },
+          Err(job) => panic!("{what}: export {} ended before a check reached the stalled file: {}{}", job.id, job.stderr_head, job.stderr_tail),
+        }
+      }
+    }
+    panic!("{what}: no check reached the stalled file within {PATIENCE:?}; told meanwhile: {told}");
+  }
+
+  // Quit, or Cancel, while the export's next producer's start is checked and the check blocks inside the app's own check that
+  // no other export needs the file the export will write (`require_unleased_path`, which reads every file an active export
+  // leases, here the export's own source, on a disk that has stopped answering). The export's workers are ended and the export
+  // ends at once, held or not, with the check still blocked (art-daddy/artdaddy#197's review, round 2: that check read the disk
+  // holding the locks Quit, Cancel and the hold's marks wait on; and its end is required here before the check is let go). Once
+  // the check comes back it starts nothing and writes nothing, the delivery stays cancelled and the file at the destination is
+  // untouched.
   #[test]
   #[ignore = "requires the real bundled ffmpeg"]
-  fn quitting_while_an_export_is_held_and_a_source_check_blocks_stops_it_at_once() {
+  fn quitting_or_cancelling_while_a_source_check_blocks_inside_the_lease_check_ends_the_export_before_the_check_comes_back() {
+    for (quit, held) in [(true, false), (true, true), (false, true)] {
+      let what = if quit { "quitting" } else { "cancelling" };
+      let what = format!("{what} {}", if held { "while held" } else { "while running" });
+      let dir = tempfile::tempdir().unwrap();
+      let source = dir.path().join("source.bin");
+      std::fs::write(&source, b"a source on a disk that is about to stop answering").unwrap();
+      let (stall, began) = Stall::new(&source);
+      let (owner, notices, registry, memory) = held_supervisor(dir.path(), None, Some(stall.clone()));
+      let destination = submit_export(&owner, dir.path(), "stalled", 2, &source);
+      until_output(&notices, |chunk| chunk.contains("frame="), &format!("{what}: progress"));
+      stall.arm();
+      until_stalled(&began, &notices, &what);
+      let control = registry.lock().unwrap().values().next().cloned().expect("a running export is registered");
+      if held {
+        memory.store(SHORT, Ordering::SeqCst);
+        until_output(&notices, |chunk| chunk == PAUSED_MARK, &format!("{what}: hold while a source check blocked"));
+        assert!(!held_pids(&control).is_empty(), "{what}: the export was said to be held and was not");
+      }
+      let stopping = { let owner = owner.clone(); within_patience(move || if quit { owner.kill_all(); true } else { owner.kill("stalled") }) };
+      assert_eq!(stopping, Some(true), "{what}: the app's stop waited for a source check");
+      let job = ended_by(&notices, Instant::now() + PATIENCE, &format!("{what}: the export did not end while its source check blocked"));
+      assert!(job.killed, "{what}");
+      assert_ne!(job.code, Some(0), "{what}: {}{}", job.stderr_head, job.stderr_tail);
+      let state = control.state.lock().unwrap();
+      assert!(state.children.is_empty() && state.held.is_none(), "{what}: a worker of the stopped export was left");
+      drop(state);
+      assert!(registry.lock().unwrap().is_empty(), "{what}: the stopped export was left registered");
+      let journal = dir.path().join("journal").join("stalled.json");
+      let recorded = std::fs::read(&journal).unwrap();
+      stall.open();
+      std::thread::sleep(Duration::from_secs(1));
+      assert_eq!(stall.reads(), 1, "{what}: the source was checked again after the export ended");
+      assert!(registry.lock().unwrap().is_empty(), "{what}: a worker started after the export ended");
+      assert_eq!(std::fs::read(&journal).unwrap(), recorded, "{what}: a check that came back after the export ended wrote its intent");
+      assert_eq!(std::fs::read(&destination).unwrap(), b"prior output", "{what}");
+      assert_eq!(delivery_state(&owner, "stalled"), "cancelled", "{what}");
+    }
+  }
+
+  // An export whose source check blocks (its disk stopped answering) is cancelled: it ends at once, with the check still
+  // blocked, and the export queued behind it (admitted at once, then waiting for the running export's output) starts and runs to
+  // its end (art-daddy/artdaddy#197's review, round 2: the blocked check kept the cancelled export from ending, and with it the
+  // export lane and the output the next export waits for). The check that blocks is the full read of the source whose record
+  // moved, made with no lock held. When it comes back it starts no worker, writes nothing and publishes nothing.
+  #[test]
+  #[ignore = "requires the real bundled ffmpeg"]
+  fn a_cancelled_export_whose_source_check_blocks_leaves_the_queue_to_the_next_export_at_once() {
     let dir = tempfile::tempdir().unwrap();
-    let (gate, blocking) = Gate::new();
-    // The export's checks: the final encoder's, the first producer's, then the second producer's, which blocks.
-    let (owner, notices, registry, memory, destination) = a_held_export(dir.path(), 1, Some((3, blocking)));
-    gate.begun();
-    let control = registry.lock().unwrap().values().next().cloned().expect("a running export is registered");
-    memory.store(SHORT, Ordering::SeqCst);
-    until_output(&notices, |chunk| chunk == PAUSED_MARK, "hold while a source check blocked");
-    assert!(!held_pids(&control).is_empty(), "the export was said to be held and was not");
-    let quitting = { let owner = owner.clone(); within_patience(move || owner.kill_all()) };
-    assert!(quitting.is_some(), "quitting waited for a source check");
-    let until = Instant::now() + PATIENCE;
-    while !control.state.lock().unwrap().children.is_empty() && Instant::now() < until { std::thread::sleep(Duration::from_millis(10)); }
-    let state = control.state.lock().unwrap();
-    assert!(state.children.is_empty() && state.held.is_none(), "a worker of the export was left after the app quit");
-    drop(state);
-    gate.open();
-    let job = the_end(&notices, "a quit export did not end once its source check came back");
-    assert!(job.killed);
-    assert_ne!(job.code, Some(0), "{}{}", job.stderr_head, job.stderr_tail);
-    assert_eq!(gate.calls(), 1, "a producer's check was made again after the app quit");
-    assert!(registry.lock().unwrap().is_empty());
-    assert_eq!(std::fs::read(&destination).unwrap(), b"prior output");
-    assert_eq!(owner.delivery_list()[0].state, "cancelled");
+    let stalled = dir.path().join("stalled-source.bin");
+    let healthy = dir.path().join("healthy-source.bin");
+    std::fs::write(&stalled, b"a source on a disk that is about to stop answering").unwrap();
+    std::fs::write(&healthy, b"a source on a disk that answers").unwrap();
+    let (stall, began) = Stall::new(&stalled);
+    let (owner, notices, registry, _memory) = held_supervisor(dir.path(), Some(stall.clone()), None);
+    let first = submit_export(&owner, dir.path(), "stalled", 3, &stalled);
+    // The next export is queued as the page queues one: admitted at once, then waiting for the running export's output.
+    let queued = {
+      let (owner, dir, healthy) = (owner.clone(), dir.path().to_owned(), healthy.clone());
+      std::thread::spawn(move || submit_export(&owner, &dir, "healthy", 1, &healthy))
+    };
+    until_output(&notices, |chunk| chunk.contains("frame="), "progress");
+    stall.arm();
+    // Its record moves, so the next check of it reads it in full.
+    std::fs::File::options().write(true).open(&stalled).unwrap()
+      .set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+    until_stalled(&began, &notices, "the export whose source stalls");
+    let cancelled = { let owner = owner.clone(); within_patience(move || owner.kill("stalled")) };
+    assert_eq!(cancelled, Some(true), "the cancel waited for a source check");
+    let stopped = ended_by(&notices, Instant::now() + PATIENCE, "the cancelled export did not end while its source check blocked");
+    assert_eq!(stopped.id, "stalled");
+    assert!(stopped.killed);
+    let ran = ended_by(&notices, Instant::now() + PATIENCE * 2, "the next export did not run while a cancelled export's source check blocked");
+    assert_eq!(ran.id, "healthy");
+    assert!(!ran.killed);
+    assert_eq!(ran.code, Some(0), "{}{}", ran.stderr_head, ran.stderr_tail);
+    assert_eq!(stall.reads(), 1, "the stalled source's check came back before the next export ended");
+    let next = queued.join().unwrap();
+    assert!(std::fs::metadata(dir.path().join("healthy.partial")).unwrap().len() > 0, "the next export wrote nothing");
+    let journal = dir.path().join("journal").join("stalled.json");
+    let recorded = std::fs::read(&journal).unwrap();
+    stall.open();
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(stall.reads(), 1, "the stalled source was read again after its export ended");
+    assert!(registry.lock().unwrap().is_empty(), "a worker started after its export ended");
+    assert_eq!(std::fs::read(&journal).unwrap(), recorded, "a check that came back after its export ended wrote its intent");
+    assert_eq!(std::fs::read(&first).unwrap(), b"prior output", "a cancelled export published");
+    assert_eq!(std::fs::read(&next).unwrap(), b"prior output", "the next export published without being asked to");
+    assert_eq!(delivery_state(&owner, "stalled"), "cancelled");
   }
 
   // A real export held still part of the way through, its producer frozen mid-partition, and let go writes the same file byte
@@ -2735,7 +2973,7 @@ mod tests {
     for (limit, refused) in [(512 * 1024 * 1024, false), (32 * 1024 * 1024, true)] {
       let dir = tempfile::Builder::new().prefix("artdaddy-memory-qa-").tempdir().unwrap();
       let mut control = Control::new(Some(super::super::now_ms() + 10_000), None).unwrap();
-      control.resident_limit = limit;
+      *control.resident_limit.get_mut() = limit;
       let control = Arc::new(control);
       let args = strings(&["--exact", "jobs::stream::tests::resident_allocator_child", "--ignored", "--nocapture"]);
       let guard: StartGuard = Arc::new(|| Ok(()));
@@ -2782,7 +3020,7 @@ mod tests {
   fn a_control_installs_exactly_the_limits_it_is_given() {
     let limits = super::super::budget::RenderLimits { resident: 6 * 1024 * 1024 * 1024, commit: 7 * 1024 * 1024 * 1024 };
     let control = Control::with_limits(Some(super::super::now_ms() + 10_000), None, limits).unwrap();
-    assert_eq!(control.resident_limit, limits.resident);
+    assert_eq!(control.resident_limit.load(Ordering::Acquire), limits.resident);
     if let Ok((configured, _)) = control.budget.commit_accounting() { assert_eq!(configured, limits.commit); }
     assert!(control.memory_diagnostics().contains(&format!("\"limit\":{}", limits.resident)), "{}", control.memory_diagnostics());
   }
@@ -2790,8 +3028,8 @@ mod tests {
   #[test]
   fn a_control_built_the_way_the_app_builds_it_never_runs_under_less_than_the_fixed_limits() {
     let control = Control::new(Some(super::super::now_ms() + 10_000), None).unwrap();
-    assert!(control.resident_limit >= super::super::budget::RENDER_RESIDENT_LIMIT);
-    assert!(control.resident_limit <= super::super::budget::RENDER_RESIDENT_CEILING);
+    assert!(control.resident_limit.load(Ordering::Acquire) >= super::super::budget::RENDER_RESIDENT_LIMIT);
+    assert!(control.resident_limit.load(Ordering::Acquire) <= super::super::budget::RENDER_RESIDENT_CEILING);
     if let Ok((configured, _)) = control.budget.commit_accounting() { assert!(configured >= super::super::budget::RENDER_COMMIT_LIMIT); }
   }
 

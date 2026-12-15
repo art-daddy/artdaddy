@@ -30,14 +30,19 @@ export const IGNORED_IN_CI = [
     test: "jobs::resources::tests::actual_kernel_snapshot_retains_its_process_and_directory_identity",
     systems: ["linux"],
   },
-  // An export held still at the PC's memory floor (art-daddy/backlog#600): quit while it is held, and held then let go. Not on
-  // macOS, where an export is not held (budget.rs `holds_on`) and these tests do not exist.
+  // An export held still at the PC's memory floor (art-daddy/backlog#600): quit while it is held, quit or cancel while a source
+  // check blocks inside the app's lease check, the queue after an export cancelled while a source check blocks, and held then
+  // let go. Not on macOS, where an export is not held (budget.rs `holds_on`) and these tests do not exist.
   {
     test: "jobs::stream::tests::quitting_while_an_export_is_held_stops_it_as_quitting_stops_a_running_one",
     systems: ["linux", "win32"],
   },
   {
-    test: "jobs::stream::tests::quitting_while_an_export_is_held_and_a_source_check_blocks_stops_it_at_once",
+    test: "jobs::stream::tests::quitting_or_cancelling_while_a_source_check_blocks_inside_the_lease_check_ends_the_export_before_the_check_comes_back",
+    systems: ["linux", "win32"],
+  },
+  {
+    test: "jobs::stream::tests::a_cancelled_export_whose_source_check_blocks_leaves_the_queue_to_the_next_export_at_once",
     systems: ["linux", "win32"],
   },
   {

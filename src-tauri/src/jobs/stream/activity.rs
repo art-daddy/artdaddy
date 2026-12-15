@@ -601,7 +601,7 @@ mod tests {
   fn a_sampler_that_never_returns_cannot_hold_back_the_memory_guard() {
     let dir = tempfile::Builder::new().prefix("artdaddy-memory-qa-").tempdir().unwrap();
     let mut control = Control::new(Some(deadline()), None).unwrap();
-    control.resident_limit = 32 * 1024 * 1024;
+    *control.resident_limit.get_mut() = 32 * 1024 * 1024;
     let control = Arc::new(control);
     let args = ["--exact", "jobs::stream::tests::resident_allocator_child", "--ignored", "--nocapture"].iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
     let guard: StartGuard = Arc::new(|| Ok(()));
