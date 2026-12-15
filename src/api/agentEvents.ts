@@ -17,9 +17,9 @@ import type { ExportLimit, ExportStarter, TraceEvent } from "./exportVocabulary"
 import { authedFetch, hasSession } from "./auth";
 import type { TurnSummary } from "../agent/turnTiming";
 import {
-  LOOK_PATHS,
+  LOOK_METHODS,
   SEEK_INDEX_WORDS,
-  type LookPath,
+  type LookMethod,
   type LookReport,
   type SeekIndexWord,
 } from "../tools/lookReport";
@@ -226,7 +226,7 @@ export interface AgentEvent extends Partial<
   /** A look: its source's container, one short label as ffprobe names it first ("matroska", "mov"). */
   container?: string;
   /** A look: how it read its frames, and whether a seek in its source reads only near where it lands. */
-  path?: LookPath;
+  method?: LookMethod;
   index?: SeekIndexWord;
   /** An undo event: where the person undid or brought back the agent's edit. A context ring event: how its details
    *  opened. */
@@ -599,7 +599,7 @@ export function recordLook(
         ? { seek_mb: clampTo(source.seek_mb, MAX_LOOK_SEEK_MB) }
         : {}),
       ...(source?.container ? { container: legalText(source.container, 20) } : {}),
-      ...(report.path && LOOK_PATHS.includes(report.path) ? { path: report.path } : {}),
+      ...(report.method && LOOK_METHODS.includes(report.method) ? { method: report.method } : {}),
       ...(source?.index && SEEK_INDEX_WORDS.includes(source.index) ? { index: source.index } : {}),
     },
     labels,

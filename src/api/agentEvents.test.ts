@@ -36,8 +36,10 @@ import {
   LOOK_OUTCOMES,
   MAX_CALL_MS,
   MAX_LOOK_DIM,
+  MAX_LOOK_FPS,
   MAX_LOOK_KBPS,
   MAX_LOOK_SECONDS,
+  MAX_LOOK_SEEK_MB,
   MAX_TURN_COUNT,
   MAX_TURN_MS,
   parseServerTiming,
@@ -766,6 +768,88 @@ describe("a look, as the server receives it", () => {
       "look",
       "tool_call",
     ]);
+  });
+
+  // art-daddy/backlog#273: why a look took its time.
+  it("carries how the look read its frames, its source's index and keyframe gap, and its slowest frame's phases", async () => {
+    recordLook(
+      report({
+        method: "keyframes",
+        together: 3,
+        gpu_seen: 1,
+        wait_ms: 5,
+        prep_ms: 10,
+        run_ms: 880,
+        write_ms: 4,
+        source: {
+          codec: "vp9",
+          width: 2560,
+          height: 1440,
+          dur_s: 4870,
+          kbps: 6658,
+          fps: 59.94,
+          gop_ms: 5000,
+          seek_mb: 1041,
+          container: "matroska",
+          index: "missing",
+        },
+      }),
+      "c",
+    );
+    expect(await sentEvent()).toMatchObject({
+      method: "keyframes",
+      together: 3,
+      gpu_seen: 1,
+      wait_ms: 5,
+      prep_ms: 10,
+      run_ms: 880,
+      write_ms: 4,
+      fps: 60,
+      gop_ms: 5000,
+      seek_mb: 1041,
+      container: "matroska",
+      index: "missing",
+    });
+  });
+
+  it("says none of those for a look that did not know them, and clamps them, and keeps only known words", async () => {
+    recordLook(report(), "a");
+    recordLook(
+      report({
+        method: "sideways" as never,
+        together: 1e9,
+        run_ms: 1e15,
+        source: { codec: "h264", fps: 5000, seek_mb: 1e12, gop_ms: -3, index: "maybe" as never },
+      }),
+      "b",
+    );
+    await flushAgentEvents();
+    const [plain, wild] = (posted[0] as { events: Record<string, unknown>[] }).events;
+    for (const key of [
+      "method",
+      "together",
+      "gpu_seen",
+      "wait_ms",
+      "prep_ms",
+      "run_ms",
+      "decode_ms",
+      "write_ms",
+      "fps",
+      "gop_ms",
+      "seek_mb",
+      "container",
+      "index",
+    ])
+      expect(plain, key).not.toHaveProperty(key);
+    expect(wild).toMatchObject({
+      together: MAX_TURN_COUNT,
+      run_ms: MAX_CALL_MS,
+      fps: MAX_LOOK_FPS,
+      seek_mb: MAX_LOOK_SEEK_MB,
+      gop_ms: 0,
+    });
+    expect(wild).not.toHaveProperty("method");
+    expect(wild).not.toHaveProperty("index");
   });
 
   it("has a word and a bound for every field the server reads (the lists the conformance test compares)", () => {

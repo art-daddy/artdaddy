@@ -3189,7 +3189,7 @@ describe("inspect_media reads a file the way its seek index allows (art-daddy/ba
       asked.map((t) => Number(t.toFixed(3))),
     );
     expect(reports[0]).toMatchObject({
-      path: "frames",
+      method: "frames",
       source: { index: "present", seek_mb: 2, gop_ms: 5000, fps: 60, container: "matroska" },
     });
   });
@@ -3212,7 +3212,7 @@ describe("inspect_media reads a file the way its seek index allows (art-daddy/ba
     expect(reports[0]).toMatchObject({
       outcome: "done",
       frames: 12,
-      path: "keyframes",
+      method: "keyframes",
       source: { index: "missing", seek_mb: 1250, gop_ms: 5000 },
     });
   });
@@ -3232,7 +3232,7 @@ describe("inspect_media reads a file the way its seek index allows (art-daddy/ba
         lookCtx(runner, fs, reports),
       );
       expect(vi.mocked(makeStoryboard).mock.calls[0][5]).toEqual({ onePass });
-      expect(reports[0].path).toBe(onePass ? "keyframes" : "frames");
+      expect(reports[0].method).toBe(onePass ? "keyframes" : "frames");
     }
   });
 
@@ -3252,7 +3252,7 @@ describe("inspect_media reads a file the way its seek index allows (art-daddy/ba
     expect(runs).toHaveLength(12);
     for (const c of runs) expect(c.args[c.args.indexOf("-i") + 1]).toBe(copy);
     expect(r.frames.map((f: Any) => f.t)).toEqual(asked);
-    expect(reports[1].path).toBe("preview");
+    expect(reports[1].method).toBe("preview");
     // A light file (1080p30) is read from its original even with a copy beside it.
     const light = big();
     light.touch(copy);

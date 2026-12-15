@@ -51,8 +51,8 @@ export const SEEK_INDEX_WORDS: readonly SeekIndexWord[] = ["present", "missing"]
  *  `keyframes` one pass that decodes only keyframes near the times asked, each frame then at its own keyframe's time (a
  *  file with no seek index, a wide span); `exact` one pass that decodes the whole span and keeps the frames at the times
  *  asked (no seek index, a short span); `preview` the frames of the app's preview copy of the file (720p). */
-export type LookPath = "frames" | "keyframes" | "exact" | "preview";
-export const LOOK_PATHS: readonly LookPath[] = ["frames", "keyframes", "exact", "preview"];
+export type LookMethod = "frames" | "keyframes" | "exact" | "preview";
+export const LOOK_METHODS: readonly LookMethod[] = ["frames", "keyframes", "exact", "preview"];
 
 /** Where one frame's time went, in milliseconds, each part measured where it happens: `wait_ms` waiting for a turn to
  *  run (a look pool), `prep_ms` before its process started (the command, files to stage), `run_ms` the process itself,
@@ -104,8 +104,8 @@ export interface LookReport {
   gpu_seen?: number;
   /** The most OTHER looks that ran at the same time as this one, at any moment of it. Absent when nobody counted. */
   together?: number;
-  /** How the frames were read (see {@link LookPath}). Absent when the look did not say. */
-  path?: LookPath;
+  /** How the frames were read (see {@link LookMethod}). Absent when the look did not say. */
+  method?: LookMethod;
   /** Where the slowest made frame's time went (see {@link LookPhases}), each absent when not measured. */
   wait_ms?: number;
   prep_ms?: number;
@@ -183,7 +183,7 @@ export class LookStats {
   private fallback: SourceFacts | undefined;
   private extraFacts: SourceFacts = {};
   private alongside = -1;
-  private how: LookPath | undefined;
+  private how: LookMethod | undefined;
   private report: LookReport | null = null;
 
   constructor(
@@ -244,9 +244,9 @@ export class LookStats {
     this.alongside = Math.max(this.alongside, Math.max(0, Math.round(n)));
   }
 
-  /** How this look reads its frames (see {@link LookPath}). The last said wins. */
-  path(how: LookPath): void {
-    if (!this.report && LOOK_PATHS.includes(how)) this.how = how;
+  /** How this look reads its frames (see {@link LookMethod}). The last said wins. */
+  method(how: LookMethod): void {
+    if (!this.report && LOOK_METHODS.includes(how)) this.how = how;
   }
 
   /** Frame making begins (the first call counts; lanes start together). */
@@ -335,7 +335,7 @@ export class LookStats {
       ...(source ? { source } : {}),
       ...(seen.length ? { gpu_seen: seen.filter((s) => s.chip).length } : {}),
       ...(this.alongside >= 0 ? { together: this.alongside } : {}),
-      ...(this.how ? { path: this.how } : {}),
+      ...(this.how ? { method: this.how } : {}),
       ...(slowestMade?.phases ?? {}),
     };
     return this.report;

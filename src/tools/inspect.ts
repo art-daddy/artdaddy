@@ -774,7 +774,7 @@ async function inspectMedia(
     if (args.overview === true) {
       look.plan(1);
       look.source(sourceFacts(probe));
-      look.path(from.copy ? "preview" : from.onePass ? "keyframes" : "frames");
+      look.method(from.copy ? "preview" : from.onePass ? "keyframes" : "frames");
       look.framesBegin();
       const sheetStarted = Date.now();
       let sheetCounted = false;
@@ -823,7 +823,7 @@ async function inspectMedia(
     const times = mediaLookTimes(span[0], span[1], args.max_frames);
     look.plan(times.length);
     look.source(sourceFacts(probe));
-    if (from.copy) look.path("preview");
+    if (from.copy) look.method("preview");
     look.framesBegin();
     const shots = await sampleFrames(
       ctx,
@@ -835,7 +835,7 @@ async function inspectMedia(
       look,
       from.onePass ? { span, fps: frameRate(video) } : undefined,
       (f: FramesFacts) => {
-        if (!from.copy) look.path(f.path);
+        if (!from.copy) look.method(f.method);
         look.sourceMore({
           ...(f.gop_ms ? { gop_ms: f.gop_ms } : {}),
         });
