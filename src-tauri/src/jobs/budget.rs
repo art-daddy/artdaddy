@@ -77,6 +77,12 @@ impl Hold {
 /// were held, until a fix is proven on a Mac. No other system has proven the hold, so none holds.
 pub(super) fn holds_on(os: &str) -> bool { matches!(os, "windows" | "linux") }
 
+/// How long a held worker may take to stop once it has been told to (`Frozen`). A stop normally takes well under a millisecond;
+/// a thread inside a call into the kernel stops only on its way out. A worker that takes longer is not held, so the export stops
+/// at the floor as it did before exports were held.
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) const STOP_WAIT: Duration = Duration::from_secs(2);
+
 /// What the watch says after one look.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Look {
@@ -261,7 +267,8 @@ mod platform {
   use super::*;
   use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
   use std::os::windows::process::CommandExt;
-  use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE, STILL_ACTIVE};
+  use windows_sys::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
+  use windows_sys::Win32::Foundation::{ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE, STATUS_INFO_LENGTH_MISMATCH, STILL_ACTIVE};
   use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, THREADENTRY32, TH32CS_SNAPTHREAD};
   use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW,
     QueryInformationJobObject, SetInformationJobObject, JobObjectBasicAndIoAccountingInformation, JobObjectExtendedLimitInformation,
@@ -271,6 +278,7 @@ mod platform {
     SetProcessInformation, SuspendThread, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
     PROCESS_TERMINATE, ProcessPowerThrottling, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME};
+  use windows_sys::Win32::System::WindowsProgramming::{SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION};
 
   /// Asks Windows to run `process` at full speed whatever the app's window does (art-daddy/backlog#474; the owner, 9 Dec 2026:
   /// "Full speed always", on mains and on battery alike).
@@ -381,9 +389,9 @@ mod platform {
       Ok(Self { job })
     }
 
-    pub fn spawn(&self, command: &mut Command) -> Result<SharedChild, String> {
+    pub fn spawn(&self, mut command: Command) -> Result<SharedChild, String> {
       command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-      let child = SharedChild::spawn(command).map_err(|error| error.to_string())?;
+      let child = SharedChild::spawn(&mut command).map_err(|error| error.to_string())?;
       if let Err(error) = admit(&child, &self.job, "could not enforce render commit budget", "render worker") {
         let _ = child.kill();
         let _ = child.wait();
@@ -429,10 +437,11 @@ mod platform {
   /// memory, pipes and connections kept. Letting it go (dropping this) resumes each thread once, so the worker runs on from
   /// where it stopped. A held worker is ended like any other: Windows ends a process whatever its threads are doing.
   ///
-  /// Windows has no call that stops a whole process, so each thread is suspended on its own, and a thread the worker starts
-  /// while it is being held is missed by the look that came before it. So a hold looks again until a look finds no thread
-  /// it has not held, and the watch holds again on every look while the export waits (`again`). A suspend takes effect
-  /// when the thread next enters the kernel, a few instructions later at most.
+  /// Windows has no call that stops a whole process, and `SuspendThread` only asks: a running thread stops when the kernel next
+  /// gets to it, and a thread inside a call into the kernel only on its way out (art-daddy/artdaddy#197's review). So a hold reads
+  /// the worker's threads from the kernel (`threads`), holds each one it has not held yet, and returns only once the kernel
+  /// reports every one of them suspended or ended. A thread the worker starts while it is being held is in a later report and
+  /// is held in turn; the watch also holds again on every look while the export waits (`again`).
   pub struct Frozen { child: Arc<SharedChild>, threads: std::collections::HashMap<u32, OwnedHandle> }
 
   impl Frozen {
@@ -442,34 +451,69 @@ mod platform {
       Ok(frozen)
     }
 
-    /// Holds every thread of the worker that is not held yet. An error leaves the threads held so far held, until this is
-    /// dropped.
+    /// Holds every thread of the worker not held yet, and returns once the kernel reports each thread of the worker suspended or
+    /// ended, at most `STOP_WAIT` after it began. An error leaves the threads held so far held, until this is dropped.
     pub fn again(&mut self) -> Result<(), String> {
-      for _ in 0..16 {
-        if !self.look()? { return Ok(()); }
-      }
-      Err(format!("render worker {} kept starting threads while it was being held", self.child.id()))
-    }
-
-    /// One look at the PC's threads, holding each of the worker's not held yet. Whether it held one.
-    fn look(&mut self) -> Result<bool, String> {
       let pid = self.child.id();
-      let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-      if snapshot == INVALID_HANDLE_VALUE { return Err(std::io::Error::last_os_error().to_string()); }
-      let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
-      let mut entry = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
-      let mut present = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
-      let mut held = false;
-      while present {
-        if entry.th32OwnerProcessID == pid && !self.threads.contains_key(&entry.th32ThreadID) {
-          if let Some(thread) = hold_thread(pid, entry.th32ThreadID)? {
-            self.threads.insert(entry.th32ThreadID, thread);
-            held = true;
-          }
+      let until = Instant::now() + STOP_WAIT;
+      let mut report = Vec::new();
+      loop {
+        let mut running = None;
+        for (id, stopped) in threads(pid, &mut report)? {
+          if !self.threads.contains_key(&id) {
+            // Told to stop now, so read again: the hold returns only once the report says it has.
+            if let Some(thread) = hold_thread(pid, id)? {
+              self.threads.insert(id, thread);
+              running = Some(id);
+            }
+          } else if !stopped { running = Some(id); }
         }
-        present = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
+        let Some(id) = running else { return Ok(()) };
+        if Instant::now() >= until {
+          return Err(format!("render worker {pid} thread {id} had not stopped {STOP_WAIT:?} after it was told to"));
+        }
+        std::thread::sleep(Duration::from_millis(1));
       }
-      Ok(held)
+    }
+  }
+
+  /// The threads of process `pid` as the kernel reports them (`NtQuerySystemInformation`, what the PC's task manager reads), each
+  /// by id with whether it is stopped: suspended, or ended. No thread for a process that has ended. `buffer` is kept between reads.
+  fn threads(pid: u32, buffer: &mut Vec<u64>) -> Result<Vec<(u32, bool)>, String> {
+    // The kernel's KTHREAD_STATE and KWAIT_REASON values (wdm.h, ntddk.h), which windows-sys does not carry.
+    const TERMINATED: u32 = 4;
+    const WAITING: u32 = 5;
+    const SUSPENDED: u32 = 5;
+    const WR_SUSPENDED: u32 = 12;
+    if buffer.is_empty() { buffer.resize(1 << 17, 0); }
+    loop {
+      let mut needed = 0u32;
+      let bytes = u32::try_from(buffer.len() * 8).unwrap_or(u32::MAX);
+      let status = unsafe { NtQuerySystemInformation(SystemProcessInformation, buffer.as_mut_ptr().cast(), bytes, &mut needed) };
+      if status == STATUS_INFO_LENGTH_MISMATCH {
+        // Processes and threads can start between two reads: some room to spare.
+        buffer.resize((needed as usize).div_ceil(8) + (1 << 14), 0);
+        continue;
+      }
+      if status < 0 { return Err(format!("cannot read the threads of render worker {pid}: NTSTATUS {status:#010x}")); }
+      break;
+    }
+    // One entry per process, each followed by its threads, every entry 8-byte aligned (the buffer is of u64s).
+    let base = buffer.as_ptr().cast::<u8>();
+    let mut offset = 0usize;
+    loop {
+      let process = unsafe { &*base.add(offset).cast::<SYSTEM_PROCESS_INFORMATION>() };
+      if process.UniqueProcessId as usize == pid as usize {
+        let first = unsafe { base.add(offset + std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>()).cast::<SYSTEM_THREAD_INFORMATION>() };
+        return Ok((0..process.NumberOfThreads as usize).map(|index| {
+          let thread = unsafe { &*first.add(index) };
+          let stopped = thread.ThreadState == TERMINATED ||
+            (thread.ThreadState == WAITING && matches!(thread.WaitReason, SUSPENDED | WR_SUSPENDED));
+          (thread.ClientId.UniqueThread as usize as u32, stopped)
+        }).collect());
+      }
+      if process.NextEntryOffset == 0 { return Ok(Vec::new()); }
+      offset += process.NextEntryOffset as usize;
     }
   }
 
@@ -521,22 +565,68 @@ mod platform {
       if limit == 0 { return Err("render commit limit must be positive".into()); }
       Ok(Self)
     }
-    pub fn spawn(&self, command: &mut Command) -> Result<SharedChild, String> {
-      // Where an export is held still (`holds_on`), each worker leads a process group of its own (art-daddy/backlog#600). A
-      // worker held still (`Frozen`) does not end when the app dies, as nothing is left to let it go or end it. A group is
-      // orphaned when no member's parent is in another group of the same session, and when a group with a stopped member
-      // becomes orphaned the kernel sends the group SIGHUP and then SIGCONT (POSIX `_exit`), which ends ffmpeg. A worker in
-      // the app's own group is never in a newly orphaned group of its own when the app dies; a worker in its own group, whose
-      // parent is the app, is. Where nothing is held (macOS), a worker stays in the app's group, as every worker did before.
-      #[cfg(unix)]
-      if holds_on(std::env::consts::OS) { std::os::unix::process::CommandExt::process_group(command, 0); }
-      SharedChild::spawn(command).map_err(|error| error.to_string())
+
+    /// Linux, where an export is held still (`holds_on`): a worker that ends with the app however the app ends (`owned`).
+    #[cfg(target_os = "linux")]
+    pub fn spawn(&self, command: Command) -> Result<SharedChild, String> { owned::spawn(command) }
+
+    /// Anywhere else (macOS): as every worker was started before exports were held.
+    #[cfg(not(target_os = "linux"))]
+    pub fn spawn(&self, mut command: Command) -> Result<SharedChild, String> {
+      SharedChild::spawn(&mut command).map_err(|error| error.to_string())
     }
+
     pub fn commit_accounting(&self) -> Result<(usize, usize), String> {
       Err("aggregate commit accounting is not available on this platform".into())
     }
     pub fn accounting(&self) -> Result<(u64, u64, u64), String> {
       Err("aggregate processor accounting is not available on this platform".into())
+    }
+  }
+
+  /// Linux: every render worker ends with the app, however the app ends (art-daddy/backlog#600). A worker held still (`Frozen`)
+  /// would otherwise be left stopped for good when the app dies: nothing would be left to let it go or end it, whatever process
+  /// takes it in, and the stop the app asked for may complete only after the app is gone. A process group of its own is no guard
+  /// (art-daddy/artdaddy#197's review): the kernel sends a group SIGHUP and SIGCONT only if the app's death orphans it, and only
+  /// if the stop had completed by then. So the kernel is told to send each worker SIGKILL when what started it ends
+  /// (`PR_SET_PDEATHSIG`), which ends a stopped worker too, and one whose stop is still on its way. What started it is a thread,
+  /// not the app: every worker is started by one thread that lives as long as the app does.
+  #[cfg(target_os = "linux")]
+  mod owned {
+    use super::*;
+    use std::sync::mpsc;
+
+    /// A worker to start, and where its start is told.
+    struct Start { command: Command, started: mpsc::Sender<std::io::Result<SharedChild>> }
+
+    /// The thread that starts every render worker: it ends only with the app.
+    fn starter() -> Result<&'static mpsc::Sender<Start>, String> {
+      static STARTER: std::sync::OnceLock<Result<mpsc::Sender<Start>, String>> = std::sync::OnceLock::new();
+      STARTER.get_or_init(|| {
+        let (starts, requests) = mpsc::channel::<Start>();
+        std::thread::Builder::new().name("render-worker-starter".into()).spawn(move || {
+          for Start { mut command, started } in requests { let _ = started.send(SharedChild::spawn(&mut command)); }
+        }).map_err(|error| format!("cannot start the render workers' starter: {error}"))?;
+        Ok(starts)
+      }).as_ref().map_err(Clone::clone)
+    }
+
+    pub(super) fn spawn(mut command: Command) -> Result<SharedChild, String> {
+      use std::os::unix::process::CommandExt;
+      let app = std::process::id();
+      // In the worker, between fork and exec: only calls that are safe there.
+      unsafe {
+        command.pre_exec(move || {
+          if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) != 0 { return Err(std::io::Error::last_os_error()); }
+          // The app died before the line above took effect: the kernel would never end this worker.
+          if libc::getppid() as u32 != app { return Err(std::io::ErrorKind::Other.into()); }
+          Ok(())
+        });
+      }
+      let gone = || "the render workers' starter has ended".to_string();
+      let (started, start) = mpsc::channel();
+      starter()?.send(Start { command, started }).map_err(|_| gone())?;
+      start.recv().map_err(|_| gone())?.map_err(|error| error.to_string())
     }
   }
 
@@ -573,11 +663,6 @@ mod platform {
       }
     }
   }
-
-  /// How long a worker may take to stop once it has been sent SIGSTOP. A stop normally takes well under a millisecond; a
-  /// worker that takes longer is not held, so the export stops at the floor as it did before exports were held.
-  #[cfg(target_os = "linux")]
-  pub const STOP_WAIT: Duration = Duration::from_secs(2);
 
   /// Waits, for at most `within`, until worker `pid` has stopped or ended. `kill` returns as soon as SIGSTOP is queued: the
   /// kernel then wakes one thread of the worker, which stops the others, and until it has, a thread that is running, or that
@@ -1236,7 +1321,7 @@ mod freeze_tests {
     command.args(["--exact", "jobs::budget::freeze_tests::freeze_counting_child", "--ignored", "--nocapture", "--test-threads=1"])
       .env(CHILD, "count").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     for (name, value) in variables { command.env(name, value); }
-    let child = Arc::new(budget.spawn(&mut command).unwrap());
+    let child = Arc::new(budget.spawn(command).unwrap());
     let stdout = child.take_stdout().unwrap();
     let (send, counts) = mpsc::channel();
     std::thread::spawn(move || {
@@ -1515,7 +1600,8 @@ mod freeze_tests {
   }
 
   /// The app dies (killed: no exit handler, no destructor) while it holds its worker: the worker must end with it, not wait
-  /// held for ever. On Windows the job the app held ends it; on Linux the kernel ends it, as the app's death signal says.
+  /// held for ever. On Windows the job the app held ends it; on Linux the kernel sends it SIGKILL as the thread that started it
+  /// ends with the app (`platform::owned`).
   #[test]
   fn a_held_worker_ends_with_an_app_that_dies() {
     assert!(a_worker_ends_with_its_app("app"), "a held worker outlived the app that held it");
@@ -1537,7 +1623,7 @@ mod freeze_tests {
   #[ignore = "a subreaper in the app's session; started by a_held_worker_ends_with_an_app_that_dies_even_when_a_process_of_its_session_takes_it_in"]
   fn freeze_reaper_child() {
     if std::env::var(CHILD).as_deref() != Ok("reaper") { return; }
-    assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1) }, 0, "{}", std::io::Error::last_os_error());
+    assert_eq!(unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1 as libc::c_ulong) }, 0, "{}", std::io::Error::last_os_error());
     let ended = a_worker_ends_with_its_app("app");
     let mut out = std::io::stdout().lock();
     writeln!(out, "worker {}", if ended { "ended" } else { "outlived its app" }).unwrap();
@@ -1639,7 +1725,7 @@ pub(crate) mod tests {
       let mut command = Command::new(std::env::current_exe().unwrap());
       command.args(["--exact", "jobs::budget::tests::allocation_child", "--ignored", "--nocapture"])
         .env("ARTDADDY_BUDGET_ALLOCATION", expected).stdout(Stdio::piped()).stderr(Stdio::piped());
-      let child = budget.spawn(&mut command).unwrap();
+      let child = budget.spawn(command).unwrap();
       let mut output = String::new();
       child.take_stdout().unwrap().read_to_string(&mut output).unwrap();
       let result = child.wait().unwrap();
@@ -1663,7 +1749,7 @@ pub(crate) mod tests {
     command.args(["--exact", "jobs::budget::tests::allocation_child", "--ignored", "--nocapture"])
       .env("ARTDADDY_BUDGET_ALLOCATION", "hold").env("ARTDADDY_BUDGET_SURVIVAL", &survived)
       .stdin(Stdio::piped()).stdout(Stdio::piped());
-    let child = budget.spawn(&mut command).unwrap();
+    let child = budget.spawn(command).unwrap();
     let _input = child.take_stdin().unwrap();
     let mut output = std::io::BufReader::new(child.take_stdout().unwrap());
     let mut line = String::new();
@@ -1715,7 +1801,7 @@ pub(crate) mod tests {
   fn every_render_worker_runs_at_full_speed_whatever_the_window_does() {
     let dir = tempfile::tempdir().unwrap();
     let budget = Budget::new(128 * 1024 * 1024).unwrap();
-    let child = budget.spawn(&mut holding_worker(&dir.path().join("survived.txt"))).unwrap();
+    let child = budget.spawn(holding_worker(&dir.path().join("survived.txt"))).unwrap();
     let _input = child.take_stdin().unwrap();
     assert_eq!(execution_speed_throttling(child.id()), (true, false),
       "(controls its speed, throttled): Windows still sets the worker's speed from the app's window");

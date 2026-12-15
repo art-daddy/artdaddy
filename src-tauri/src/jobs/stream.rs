@@ -340,14 +340,16 @@ struct State {
   final_output: Option<FinalOutput>,
   /// The workers held still while the PC is short of memory. Absent: not held.
   held: Option<Held>,
+  /// How many times the work has been held so far: a worker's start knows from it that a hold came and went while its
+  /// sources were checked (`Control::spawn`).
+  holds: u64,
 }
 
 /// An export held still at the PC's memory floor (art-daddy/backlog#600): each of its workers, frozen with its memory, its
-/// pipes and its encoder session kept, and the words the export is stopped with should a worker not be held. A worker
-/// that starts while the export is held is held as it starts. Dropping a hold lets its worker go on from where it stopped.
+/// pipes and its encoder session kept. No worker starts while the export is held (`Control::spawn` waits for it to go on).
+/// Dropping a hold lets its worker go on from where it stopped.
 struct Held {
   workers: HashMap<u32, super::budget::Frozen>,
-  words: String,
   /// Whether a worker that could not be held again has been told of in the log yet, once a pause.
   warned: bool,
 }
@@ -366,6 +368,8 @@ pub(super) struct Control {
   /// When the job is stopped for running long, if ever: never for an export (see `execution_deadline`).
   deadline: Option<Instant>,
   settled: Condvar,
+  /// Told when the work stops being held, and when it is stopped or settled: a worker's start that waits for a hold to end.
+  released: Condvar,
   resident_limit: u64,
   /// The memory the PC keeps for itself, looked at beside the export's own limits. Absent: not watched.
   floor: Option<Mutex<PcFloor>>,
@@ -428,7 +432,7 @@ impl Control {
   fn with_limits(deadline_ms: Option<u64>, final_output: Option<FinalOutput>, limits: super::budget::RenderLimits) -> Result<Self, String> {
     let deadline = admitted_deadline(deadline_ms)?;
     Ok(Self { state: Mutex::new(State { final_output, ..State::default() }), wake: pipe::Wake::new().map_err(|error| error.to_string())?,
-      budget: super::budget::Budget::new(limits.commit)?, deadline, settled: Condvar::new(),
+      budget: super::budget::Budget::new(limits.commit)?, deadline, settled: Condvar::new(), released: Condvar::new(),
       resident_limit: limits.resident, floor: None })
   }
 
@@ -463,41 +467,55 @@ impl Control {
     state.children.iter().map(|(pid, worker)| super::budget::Frozen::hold(&worker.child).map(|frozen| (*pid, frozen))).collect()
   }
 
+  /// Start a worker of the work. Never while the work is held (art-daddy/backlog#600): the start waits for the work to go on,
+  /// so no part of a held export runs, a worker's first step included. And `guard` (the export's source checks, which can block
+  /// on a disk that stopped answering) runs with no lock held, so Cancel, Quit, the hold's watch and a worker's end never wait
+  /// for it; the work is checked again once it has passed, under the same lock the worker is started and registered with, and a
+  /// hold that came and went while the sources were checked is waited out and the sources checked again.
   fn spawn(self: &Arc<Self>, executable: &Path, args: &[String], cwd: Option<&str>,
     input: bool, role: WorkerRole, guard: &StartGuard) -> Result<TrackedChild, String> {
+    loop {
+      let holds = self.unheld()?;
+      guard()?;
+      let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+      self.startable(&state)?;
+      if state.holds != holds { continue; }
+      let mut command = Command::new(executable);
+      command.args(args).stdin(if input { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped()).stderr(Stdio::piped());
+      if let Some(cwd) = cwd { command.current_dir(cwd); }
+      if let Some(output) = state.final_output.as_ref() {
+        output.output_limit.as_ref().ok_or("native output write limit is missing")?.configure(&mut command);
+      }
+      #[cfg(windows)]
+      {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+      }
+      let child = Arc::new(self.budget.spawn(command)?);
+      state.children.insert(child.id(), RegisteredWorker { child: child.clone(), role });
+      return Ok(TrackedChild { child: Some(child), control: self.clone() });
+    }
+  }
+
+  /// Waits until the work is not held, and says how many times it has been held so far. An error once no worker may start.
+  fn unheld(&self) -> Result<u64, String> {
     let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    loop {
+      self.startable(&state)?;
+      if state.held.is_none() { return Ok(state.holds); }
+      state = self.released.wait_timeout(state, Duration::from_millis(100)).unwrap_or_else(|error| error.into_inner()).0;
+    }
+  }
+
+  /// Whether a worker may still start: not once the work is stopped or settled, or its deadline has passed.
+  fn startable(&self, state: &State) -> Result<(), String> {
     if state.cancelled { return Err("streaming render was cancelled before worker start".into()); }
+    if state.settled { return Err("streaming render had settled before worker start".into()); }
     if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
       return Err("render execution deadline expired before worker start".into());
     }
-    guard()?;
-    let mut command = Command::new(executable);
-    command.args(args).stdin(if input { Stdio::piped() } else { Stdio::null() })
-      .stdout(Stdio::piped()).stderr(Stdio::piped());
-    if let Some(cwd) = cwd { command.current_dir(cwd); }
-    if let Some(output) = state.final_output.as_ref() {
-      output.output_limit.as_ref().ok_or("native output write limit is missing")?.configure(&mut command);
-    }
-    #[cfg(windows)]
-    {
-      use std::os::windows::process::CommandExt;
-      command.creation_flags(0x08000000);
-    }
-    let child = Arc::new(self.budget.spawn(&mut command)?);
-    state.children.insert(child.id(), RegisteredWorker { child: child.clone(), role });
-    // A worker that starts while the work is held is held as it starts. One that cannot be held stops the work, as the
-    // floor stopped it before work was held: the watch sees the failure on its next look.
-    if let Some(held) = state.held.as_mut() {
-      match super::budget::Frozen::hold(&child) {
-        Ok(frozen) => { held.workers.insert(child.id(), frozen); }
-        Err(error) => {
-          log::warn!("a render worker that started while the export was held could not be held, so the export stops: {error}");
-          let words = held.words.clone();
-          if state.resource_failure.is_none() { state.resource_failure = Some(Self::failure_in(&state, Weight::Cause, words)); }
-        }
-      }
-    }
-    Ok(TrackedChild { child: Some(child), control: self.clone() })
+    Ok(())
   }
 
   /// Stop every worker. The ones still running are ended by the app, and marked so that their end is not taken for their
@@ -515,6 +533,8 @@ impl Control {
       state.cancelled = true;
       (state.children.values().map(|worker| worker.child.clone()).collect::<Vec<_>>(), state.held.take())
     };
+    // A worker's start that waits for the hold to end gives up now (`Control::spawn`).
+    self.released.notify_all();
     for child in children { self.end(&child); }
     // Held workers are ended before they are let go, so none runs on in between.
     drop(held);
@@ -612,7 +632,6 @@ impl Control {
         }
         // The export's own limits speak first; the PC's floor holds or stops an export that kept to them.
         let mut say = None;
-        let mut let_go = None;
         // A held worker that failed while it was held: something else ended it (the PC, the person).
         let mut ended = false;
         match look {
@@ -622,7 +641,8 @@ impl Control {
           Some(super::budget::Look::Pause(words)) if state.resource_failure.is_none() && !state.cancelled => {
             match Self::hold(&state) {
               Ok(workers) => {
-                state.held = Some(Held { workers, words, warned: false });
+                state.held = Some(Held { workers, warned: false });
+                state.holds += 1;
                 say = Some(PAUSED_MARK);
               }
               Err(error) => {
@@ -633,22 +653,23 @@ impl Control {
           }
           // Held again on every look: a thread a worker started since is held too.
           Some(super::budget::Look::Wait) => {
-            let State { held, children, .. } = &mut *state;
-            if let Some(held) = held.as_mut() {
+            if let Some(held) = state.held.as_mut() {
               let missed = held.workers.values_mut().filter_map(|frozen| frozen.again().err()).last();
               if let Some(error) = missed.filter(|_| !held.warned) {
                 held.warned = true;
                 log::warn!("a held render worker could not be held again: {error}");
               }
-              // Nothing else may see it: the app's copy into a held encoder waits on the encoder, not on the worker it
-              // copies from.
-              ended = held.workers.keys().any(|pid| children.get(pid)
-                .is_some_and(|worker| matches!(worker.child.try_wait(), Ok(Some(status)) if !status.success())));
             }
+            ended = Self::a_held_worker_failed(&state);
           }
+          // Not if a held worker has ended meanwhile: the export cannot go on without it. Let go with the state locked, so that no
+          // stop comes between the hold's end and its workers going on: a stop takes the hold first, or ends the workers after.
           Some(super::budget::Look::Resume) => {
-            let_go = state.held.take();
-            if let_go.is_some() { say = Some(RESUMED_MARK); }
+            ended = Self::a_held_worker_failed(&state);
+            if !ended && state.held.take().is_some() {
+              say = Some(RESUMED_MARK);
+              control.released.notify_all();
+            }
           }
           Some(super::budget::Look::Pause(_) | super::budget::Look::Run) | None => {}
         }
@@ -657,7 +678,6 @@ impl Control {
         if state.resource_failure.is_some() || ended {
           drop(state);
           control.stop();
-          drop(let_go);
           return;
         }
         if say.is_none() && state.held.is_some() && marked.is_none_or(|at| at.elapsed() >= activity::MARK_EVERY) {
@@ -665,7 +685,6 @@ impl Control {
         }
         if let Some(mark) = say {
           drop(state);
-          drop(let_go);
           observer(ProcEvent::Stdout(mark.into()));
           marked = (mark == PAUSED_MARK).then(Instant::now);
           state = control.state.lock().unwrap_or_else(|error| error.into_inner());
@@ -676,6 +695,13 @@ impl Control {
           .unwrap_or_else(|error| error.into_inner()).0;
       }
     });
+  }
+
+  /// Whether something else has ended a held worker (the person, from the PC's task manager; the PC itself, out of memory).
+  /// Nothing else may see it: the app's copy into a held encoder waits on the encoder, not on the worker it copies from.
+  fn a_held_worker_failed(state: &State) -> bool {
+    state.held.as_ref().is_some_and(|held| held.workers.keys().any(|pid| state.children.get(pid)
+      .is_some_and(|worker| matches!(worker.child.try_wait(), Ok(Some(status)) if !status.success()))))
   }
 
   fn memory_diagnostics(&self) -> String {
@@ -719,6 +745,7 @@ impl Control {
     let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
     state.settled = true;
     let held = state.held.take();
+    self.released.notify_all();
     if state.expiry.is_none() && self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
       let expiry = Self::failure_in(&state, Weight::Cause, "render execution deadline expired; worker group stopped");
       state.expiry = Some(expiry);
@@ -2434,6 +2461,35 @@ mod tests {
     let ended = worker.wait().unwrap_err();
     assert_eq!(ended.weight, Weight::Cause, "{}", ended.text);
     assert!(ended.text.contains("worker exited with"), "{}", ended.text);
+    assert_eq!(control.settle(), Ok(()), "the export's end is its worker's, not the floor's");
+  }
+
+  // The same, when the worker is ended just before the PC has room again: the look that would let the export go finds it gone,
+  // so the export is stopped with the worker's own end and is never said to go on (a later item of art-daddy/artdaddy#197's
+  // review). The PC's memory is given one look at a time, so no other look comes between the end and the room.
+  #[test]
+  fn a_held_worker_ended_just_before_the_pc_has_room_stops_the_export_rather_than_letting_it_go() {
+    let (readings, looks) = mpsc::channel::<u64>();
+    let hold = super::super::budget::Hold { margin: 256 * MIB, settle: Duration::ZERO, limit: Duration::from_secs(60) };
+    let control = Arc::new(Control::new(Some(super::super::now_ms() + 120_000), None).unwrap()
+      .with_floor_watch(super::super::budget::FloorWatch::holding(FLOOR, hold), Duration::from_millis(10), move || looks.recv().ok()));
+    let worker = Allocator::start(&control, true);
+    let (observer, marks) = recorder();
+    control.watch(observer);
+    for _ in 0..super::super::budget::PC_FLOOR_LOOKS { readings.send(SHORT).unwrap(); }
+    assert_eq!(marks.recv_timeout(PATIENCE).as_deref(), Ok(PAUSED_MARK), "the export was not held");
+    worker.worker.child().kill().unwrap();
+    let until = Instant::now() + PATIENCE;
+    while worker.running() && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
+    readings.send(PLENTY).unwrap();
+    let stopped = || control.state.lock().unwrap().cancelled;
+    let until = Instant::now() + PATIENCE;
+    while !stopped() && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
+    assert!(marks.try_iter().all(|mark| mark == PAUSED_MARK), "an export whose held worker had been ended was said to go on");
+    assert!(stopped(), "an export whose held worker had been ended went on without it");
+    drop(readings);
+    let ended = worker.wait().unwrap_err();
+    assert_eq!(ended.weight, Weight::Cause, "{}", ended.text);
     assert_eq!(control.settle(), Ok(()), "the export's end is its worker's, not the floor's");
   }
 
