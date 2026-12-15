@@ -3194,9 +3194,13 @@ impl<R: Runtime> Spawner for ShellSpawner<R> {
   ) -> Result<u32, String> {
     let file = sidecar_file(&spec.program)
       .ok_or_else(|| format!("'{}' is not a bundled program", spec.program))?;
+    // Work nobody waits on (the index's speech runs: the page puts `background` in their meta) runs below normal priority.
+    let background = crate::background::is_background(&spec.meta);
     if spec.program == "ffmpeg" {
       let command: std::process::Command = self.app.shell().sidecar(file).map_err(|error| error.to_string())?.into();
-      return stream::spawn_single(Path::new(command.get_program()), spec, on_event, self.streams.clone(), workspace);
+      let pid = stream::spawn_single(Path::new(command.get_program()), spec, on_event, self.streams.clone(), workspace)?;
+      crate::background::lower_if(background, pid, &spec.program);
+      return Ok(pid);
     }
     if spec.meta.get("_native_scratch_capture").is_some() {
       return Err("native scratch capture requires the owned FFmpeg worker boundary".into());
@@ -3213,6 +3217,7 @@ impl<R: Runtime> Spawner for ShellSpawner<R> {
     }
     let (mut rx, child) = cmd.spawn().map_err(|e| e.to_string())?;
     let pid = child.pid();
+    crate::background::lower_if(background, pid, &spec.program);
     let child_key = (spec.id.clone(), pid);
     self.children.lock().unwrap_or_else(|e| e.into_inner()).insert(child_key.clone(), child);
     let children = self.children.clone();

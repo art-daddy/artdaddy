@@ -17,6 +17,7 @@ import { downloadDir, resolveResource } from "@tauri-apps/api/path";
 import { Channel, invoke } from "@tauri-apps/api/core";
 
 import {
+  startedForBackground,
   startedForExport,
   startedForLook,
   type CommandResult,
@@ -69,10 +70,12 @@ export class TauriCommandRunner implements CommandRunner {
     const exportWork = startedForExport();
     // A look's frame process (command.ts `launchForLook`) is started the same way: owned and at full speed.
     const lookWork = !exportWork && startedForLook();
+    // Work nobody waits on (command.ts `launchForBackground`) runs below normal priority (background.rs).
+    const backgroundWork = !exportWork && !lookWork && startedForBackground();
     if (signal?.aborted) return { code: -1, stdout: "", stderr: "cancelled" };
     try {
       const spec = await this.build(program, args, cwd);
-      return await runInApp(spec, program, signal, onStdout, exportWork, lookWork);
+      return await runInApp(spec, program, signal, onStdout, exportWork, lookWork, backgroundWork);
     } catch (e) {
       // Never throw: surface a spawn failure as a structured result so the tool
       // returns a readable error instead of rejecting with a raw exception.
@@ -163,6 +166,7 @@ function runInApp(
   onStdout?: (chunk: string) => void,
   exportWork = false,
   lookWork = false,
+  backgroundWork = false,
 ): Promise<CommandResult> {
   const runId = newRunId();
   return new Promise<CommandResult>((resolve) => {
@@ -208,6 +212,8 @@ function runInApp(
       ...(exportWork ? { exportWork: true } : {}),
       // And a look's frame process (lookPool.ts), which the app starts the same way.
       ...(lookWork ? { lookWork: true } : {}),
+      // And work nobody waits on, which the app runs below normal priority.
+      ...(backgroundWork ? { backgroundWork: true } : {}),
     })
       .then((o) => {
         // The process has ended: from here a Stop has nothing left to stop.
