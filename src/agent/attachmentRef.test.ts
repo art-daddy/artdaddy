@@ -40,6 +40,9 @@ const placeOnDisk = fc.oneof(
   fc
     .tuple(drive, folders, fileName)
     .map(([d, f, n]) => `${d}:${f.map((x, i) => (i % 2 ? `/${x}` : `\\${x}`)).join("")}\\${n}`),
+  // A folder of the person's own called library is still one of their folders.
+  fc.tuple(drive, folders, fileName).map(([d, f, n]) => `${d}:/${f.join("/")}/library/${n}`),
+  fc.tuple(folders, fileName).map(([f, n]) => `/${f.join("/")}/library/${n}`),
 );
 
 describe("attachmentRef", () => {
@@ -96,6 +99,16 @@ describe("attachmentRef", () => {
     expect(attachmentRef("media_5e2b8c1f9a07")).toBe("media_5e2b8c1f9a07");
     expect(attachmentRef("doc_0123456789ab")).toBe("doc_0123456789ab");
     expect(attachmentRef("library/media_5e2b8c1f9a07.mp4")).toBe("library/media_5e2b8c1f9a07.mp4");
+  });
+
+  it("does not take a folder of the person's called library for the project's own copy", () => {
+    expect(attachmentRef("/home/asha/library/clip.mp4")).toBe("clip.mp4");
+    expect(attachmentRef("D:/Shoot/library/clip.mp4")).toBe("clip.mp4");
+    expect(
+      attachmentRef(
+        "C:/Users/Asha/AppData/Roaming/ArtDaddy/projects/p1/library/media_5e2b8c1f9a07.mp4",
+      ),
+    ).toBe("media_5e2b8c1f9a07.mp4");
   });
 
   it("has no ref for nothing, for a folder with no file, or for a step out", () => {

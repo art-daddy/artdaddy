@@ -19,11 +19,11 @@ const noName = (s: string): boolean => s === "" || s === "." || s === "..";
  *  - A ref (media_..., doc_...) or a file name is itself.
  *  - library/<file>, the project's own copy, is itself.
  *  - Anything else that holds a folder (a disk path an earlier version attached a linked file by, on Windows, macOS or
- *    Linux) is only its file name: the library knows a file by its name too, and the folders stay on this computer.
+ *    Linux; a folder of the person's called library included) is only its file name: the library knows a file by its
+ *    name too, and the folders stay on this computer.
  *  Applying it twice changes nothing more than applying it once. */
 export function attachmentRef(value: string | null | undefined): string | null {
   const s = (value ?? "").trim();
-  if (!SEPARATOR.test(s)) return noName(s) ? null : s;
   if (LIBRARY_COPY.test(s)) return noName(s.slice("library/".length)) ? null : s;
   const file = s.split(SEPARATOR).pop()!.trim();
   return noName(file) ? null : file;
