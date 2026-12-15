@@ -1,8 +1,8 @@
 ARTDADDY PRIVACY POLICY
 
-Last reviewed 2 December 2026. The current version is always at https://artdaddy.app/privacy
+Last reviewed [PUBLISHING DATE]. The current version is always at https://artdaddy.app/privacy
 
-ArtDaddy is a desktop application. Your footage, your projects and your edits stay on your computer. The only things that leave are the AI requests you explicitly make, plus the usage data described in full below.
+ArtDaddy is a desktop application. Your footage, your projects and your edits stay on your computer. The only things that leave are the AI requests you explicitly make, plus the data described in full below.
 
 
 WHAT NEVER LEAVES YOUR MACHINE
@@ -12,7 +12,7 @@ WHAT NEVER LEAVES YOUR MACHINE
 - Transcription. Speech-to-text runs on your own machine using Whisper. Audio is not sent anywhere for captioning or search. The Whisper speech model itself, about 465 MB (about 252 MB when the app already knows the PC transcribes on its processor), is downloaded once, the first time you start the app; on a PC that starts with the 252 MB file, a second download of the full-size model can follow later, for some languages or if the smaller model does not run on the PC (see "The speech model" below).
 - Your projects. A project is an ordinary folder on your disk.
 
-The application is open source under GPL-3.0, so the code that touches your files is public: https://github.com/art-daddy/artdaddy
+The application is open source under GPL-3.0, so none of the above has to be taken on trust - the code that touches your files is public: https://github.com/art-daddy/artdaddy
 
 
 WHAT IS SENT, AND WHEN
@@ -23,7 +23,7 @@ Asking the agent to do something, generating a shot, or asking a question about 
 
 - the text of your prompt;
 - a description of your current timeline and media, so the agent knows what it is editing;
-- for questions about footage specifically, frames or audio from the clip you asked about.
+- for questions about footage specifically (for example "find the moment where she laughs"), frames or audio from the clip you asked about.
 
 When you generate an image, video, voiceover or music bed, our hosted service keeps the finished file in private storage (Google Cloud Storage, in the United States) so your app can collect it even if you closed the app, lost your connection or our service restarted while it was being made. It is deleted as soon as your app confirms it has it, and in any case after 7 days. It is not used for anything else.
 
@@ -41,9 +41,27 @@ Signing in stores your email address and display name, handled by Clerk. We use 
 
 To keep you signed in, the app saves a sign-in token on your computer, in your system's credential store (Keychain on macOS, Credential Manager on Windows, the Secret Service keyring on Linux). On Linux with no keyring service, it is saved instead in a file only your user account can read, in the app's settings folder. Signing out deletes it.
 
+This computer
+
+New accounts get their free credits once per computer, so that they cannot be collected again and again by making new accounts. To tell computers apart, the app reads the ID your operating system keeps for the computer (MachineGuid on Windows, the hardware UUID on macOS, /etc/machine-id on Linux) and turns it into a fingerprint: a one-way code from which the ID cannot be worked out. The ID itself never leaves the app. While you are signed in, the app sends the fingerprint with its requests to our service, and to no one else. If the app cannot read an ID, it sends nothing.
+
+Our service never stores the fingerprint itself. When it decides whether an account gets the free credits, it keeps a second one-way code, made from the fingerprint with a secret key only we have, together with the account that received that computer's free credits, the date and how it was recorded. It keeps no IP address and no email address with it, and nothing else about the computer. An account made before this rule keeps its credits; its computer is recorded the first time the app sends the fingerprint, so that a new account on the same computer does not get the free credits again.
+
+So a computer that several people share gets one set of free credits, and a new account on a computer without a readable ID gets its free credits only if you ask us. The fingerprint is used for nothing else: not for advertising, not to follow you around, and it is not shared with anyone.
+
+Paying for a plan or a top-up
+
+Plans and top-ups are sold by Dodo Payments, our Merchant of Record: Dodo takes the payment, works out and collects any tax, sends your receipt and runs the billing portal where you manage your subscription. Checkout and the portal are Dodo's own pages, opened in your browser. What you enter there, such as your card or UPI details and your billing address, goes to Dodo; your full card number and its security code never reach us.
+
+To set up your customer record at Dodo, we send it the email address and the name on your ArtDaddy account and a coded reference to your account (not your account ID itself), so that Dodo can send your receipts and tell us which account a payment belongs to.
+
+Dodo then tells us about each step of your payments and subscription: a payment that succeeded, failed or was refunded, a renewal, a cancellation, a change of plan or a dispute, and our service also asks Dodo when it needs to check. We keep what we need to run your plan and your credits and to answer questions about a payment: the amounts, tax, currency and dates, what you bought, the status of each payment and subscription, Dodo's references for them and for your customer record, and which payment added which credits to your account.
+
+We keep payment records with no end date: they are our record of what was paid and what it bought, which tax, accounting and dispute rules require us to keep. They are not sold, and they are shared only with Dodo and where the law requires it. Each step of a payment is also written to our service's logs with its references and amounts, never your name, email address, postal address or card details. Dodo's own privacy policy covers what Dodo collects and keeps.
+
 Features we can switch off
 
-While you are signed in, the app asks our service which of its features should be switched off, when it starts, before an export or a transcription, and about every ten minutes while its window is open; this request carries only your sign-in and the app's version, never your media, your projects or anything you type.
+While you are signed in, the app asks our service which of its features should be switched off, when it starts, before an export or a transcription, and about every ten minutes while its window is open; this request carries only your sign-in, the app's version and the computer's fingerprint described under "This computer", never your media, your projects or anything you type.
 
 Usage records
 
@@ -52,7 +70,7 @@ We record the following so we can tell a product that is working from one that i
 - credits consumed, and the AI model each request used;
 - the text of prompts you send to the agent, stored against your account;
 - each tool the agent calls: its name, what it sent and what came back (each cut to the first 2,000 characters), whether it worked and how long it took; and the text of the agent's replies (up to 20,000 characters each). The same is recorded for each tool another program calls over MCP (see below), and for the export tool when you export from the File menu, including the folder and file name you chose. Unlike the records below that are words and numbers only, these can contain file names, folder paths on your computer, words spoken in your footage, what an AI model said about it, and text written by you, the agent or the other program. They are stored with your account ID and email address and kept for 400 days;
-- application events (launch, with how long the app took to start in three numbers (the app starting, the page loading, the sign-in settling); project opened, media imported, export finished or failed, and a sample of how fast speech transcription ran, on which kind of processor and over how many clips, never what was said) and error messages, which can include file paths on your machine;
+- application events - launch, with how long the app took to start in three numbers (the app starting, the page loading, the sign-in settling); project opened, media imported, export finished or failed, and a sample of how fast speech transcription ran, on which kind of processor and over how many clips (never what was said) - and error messages, which can include file paths on your machine;
 - when the last session of the app ended without a clean exit: that it did, how long it had run, what it was doing, and one short word for what ended it. On Windows that word comes from your operating system's own log (power loss, a restart for an update, a crash of ArtDaddy with its exception code, and the like); only the word is taken from the log and sent, never the log itself, your user name, a computer name or a path. On macOS and Linux there is no such log for ArtDaddy to read, so the word comes from a small mark ArtDaddy leaves on your disk when a signal ends it (a crash, or a request to end such as the PC shutting down), from whether the PC has restarted since, and, on macOS, from the kind of crash named in the system's crash report. The mark holds one word from a fixed list and only that word is sent, never the crash report, your user name, a computer name or a path;
 - what happened to an export: the steps it went through (which question was shown, such as not enough memory, not enough room on a drive or a heads-up about a long export, what you chose (including whether you picked another folder to save the video in, never which one), where you answered it (the dialog or the chat) and how long it waited; which stage the export reached; whether it was stopped, by whom and where), the longest time it stood still, whether a memory or space limit ended it, how much memory it used, and how much memory your computer has and had free when it started, in rounded figures; which setting it ran at (the usual one or a gentler one that needs less memory), whether it was stopped for making no progress, and whether it was a second try (and whether you chose another folder for it); and which encoder made the video: your processor, light compression on your processor, or your graphics chip, with the chip's maker (AMD, NVIDIA or Intel), whether ArtDaddy's short test of the chip passed (or why not) and how long it took, which mode was offered and which was chosen, and whether the chip failed an export. Words and numbers only, never file names, folder paths, the name or driver version of your hardware or the media itself;
 - when an AI request fails and ends your turn: a short error code (for example "content_policy" or "provider_timeout") and the request's ID, never your prompt or the message you were shown;
@@ -76,7 +94,7 @@ Rating a reply or choosing "Report this problem" uploads that conversation, your
 
 The website
 
-artdaddy.app sets no cookies and stores no IP addresses. A visitor is counted as a salted hash that is regenerated every day, so visits cannot be linked to a person or followed across days.
+artdaddy.app sets no cookies and stores no IP addresses. A visitor is counted as a salted hash that is regenerated every day, so visits cannot be linked to a person or followed across days. We record the page, the referring site, and coarse browser and operating-system buckets. The page that returns you to the app after a payment is not counted, and it never reads the payment details the payment page adds to its address.
 
 
 WHO ELSE PROCESSES YOUR DATA
@@ -84,9 +102,10 @@ WHO ELSE PROCESSES YOUR DATA
 - Google (Gemini / Vertex AI, Cloud Storage): video, image, music and voiceover generation; keeping a finished generation for up to 7 days until your app collects it; briefly holding a compact copy of footage you ask about, until the question is answered (and in any case for no more than 2 days); questions about footage; the agent when a Gemini model is selected.
 - Microsoft Azure OpenAI: the agent when a GPT model is selected; GPT-Image generation.
 - Microsoft (MAI): MAI image generation.
-- Microsoft Azure: hosting and the usage database.
+- Microsoft Azure: hosting, the usage database and our payment records.
 - Clerk: sign-in, email address and display name.
-- Sentry: crash and error reports.
+- Dodo Payments: selling plans and top-ups as our Merchant of Record: checkout, tax, receipts and the billing portal; it receives your email address and name from us, and the payment and billing details you enter at checkout.
+- Sentry: crash and error reports, including alerts about payments that need our attention.
 - Cloudflare: serving the artdaddy.app website, and serving the speech-recognition model download from models.artdaddy.app when Hugging Face is unavailable.
 - Hugging Face: serving the one-time download of the speech-recognition model.
 - GitHub: hosting the source code and the release downloads.
@@ -96,13 +115,18 @@ AI providers process the content of requests you make under their own terms. We 
 
 WHAT WE HAVE NOT DONE YET
 
+Being straight about the gaps rather than implying a maturity we do not have:
+
 - There is no switch to turn off usage reporting yet. Usage events are only sent while you are signed in, apart from the anonymous steps of signing in described above; crash reports are sent whenever the app hits an error, signed in or not.
+- This policy is shown during installation on Windows. The macOS and Linux downloads have no installer to show it in, so there it is linked from the artdaddy.app website only.
 - There is no self-service data export or deletion. Email us and we will do it by hand.
+
+This page will be updated when any of these change, not before.
 
 
 DELETING YOUR DATA
 
-Email support@artdaddy.app and we will delete your account, your credit records and your stored prompts. Your projects and media are on your own disk and were never ours to delete.
+Email support@artdaddy.app and we will delete your account, your credit balance and its history, and your stored prompts. Two records stay: our records of your payments, which we must keep for tax and accounting (they include which payment added which credits), and the record that your computer has had its free credits, with the account that received them, so that the computer cannot collect them again. Dodo Payments keeps its own records of your payments under its privacy policy. Your projects and media are on your own disk and were never ours to delete.
 
 
 CHANGES
@@ -113,4 +137,5 @@ If this policy changes in a way that affects what is sent off your machine, the 
 CONTACT
 
 support@artdaddy.app
+Code signing policy: https://artdaddy.app/code-signing-policy
 https://artdaddy.app/privacy
