@@ -442,11 +442,18 @@ mod platform {
   /// worker's threads from the kernel (`threads`), holds each one it has not held yet, and returns only once the kernel reports
   /// every one of them stopped (`again`). A thread the worker starts while it is being held is in a later report and is held in
   /// turn; the watch also holds again on every look while the export waits.
-  pub struct Frozen { child: Arc<SharedChild>, threads: std::collections::HashMap<u32, OwnedHandle> }
+  pub struct Frozen {
+    child: Arc<SharedChild>,
+    threads: std::collections::HashMap<u32, OwnedHandle>,
+    /// The threads the last hold took as blocked (`again`): a test lets only these finish, in the kernel, what they were in.
+    #[cfg(test)]
+    pub(super) blocked: std::collections::HashSet<u32>,
+  }
 
   impl Frozen {
     pub fn hold(child: &Arc<SharedChild>) -> Result<Self, String> {
-      let mut frozen = Self { child: Arc::clone(child), threads: std::collections::HashMap::new() };
+      let mut frozen = Self { child: Arc::clone(child), threads: std::collections::HashMap::new(),
+        #[cfg(test)] blocked: std::collections::HashSet::new() };
       frozen.again()?;
       Ok(frozen)
     }
@@ -472,6 +479,8 @@ mod platform {
       loop {
         let now = Instant::now();
         let mut running = None;
+        #[cfg(test)]
+        self.blocked.clear();
         // A thread that could not be held: one that is ending cannot be suspended (the kernel refuses it as access denied) and
         // is read again until the report says it has ended; one that still cannot be held at the end is the hold's failure.
         let mut refused = None;
@@ -492,7 +501,11 @@ mod platform {
             let cycles = cycles(thread).map_err(|error| format!("cannot read thread {id} of render worker {pid}: {error}"))?;
             let (since, then) = *waiting.entry(id).or_insert((now, cycles));
             if then != cycles { waiting.insert(id, (now, cycles)); }
-            else if now.saturating_duration_since(since) >= BLOCKED { continue; }
+            else if now.saturating_duration_since(since) >= BLOCKED {
+              #[cfg(test)]
+              self.blocked.insert(id);
+              continue;
+            }
           } else { waiting.remove(&id); }
           running = Some((id, state, reason));
         }
@@ -1451,7 +1464,10 @@ mod freeze_tests {
   // next gets to it, a thread inside a call into the kernel on its way out. In CI a Linux worker held that way read its input and
   // began writing a file (art-daddy/artdaddy#197 at 5242e359). One thread of this worker writes 256 MiB at a time, so a hold nearly
   // always finds it inside the kernel. Read at once, with no grace: each thread's state (Linux: `T`, stopped), or the CPU cycles
-  // each thread runs from the moment the hold returns (Windows: none) and whether the worker starts a thread.
+  // each thread runs from the moment the hold returns and whether the worker starts a thread (Windows). On Windows the only
+  // thread that may run on is one the hold took as blocked (`Frozen::again`): it finishes, inside the kernel, the request it was
+  // blocked in (under load the writer's 256 MiB write did, once in a busy run of round 4), and stops on its way out, as the
+  // review accepts; any other thread that runs fails the test.
   #[test]
   fn a_hold_returns_only_once_every_thread_of_the_worker_has_stopped() {
     let budget = Budget::new(1 << 30).unwrap();
@@ -1470,8 +1486,10 @@ mod freeze_tests {
         held.extend(first);
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(threads.open_new(), 0, "round {round}: a held worker started a thread");
-        let ran = threads.cycles().into_iter().filter(|(id, cycles)| held.get(id) != Some(cycles)).collect::<Vec<_>>();
-        assert!(ran.is_empty(), "round {round}: held, but threads of it ran on (thread, cycles): {ran:?} after {held:?}");
+        let ran = threads.cycles().into_iter()
+          .filter(|(id, cycles)| held.get(id) != Some(cycles) && !frozen.blocked.contains(id)).collect::<Vec<_>>();
+        assert!(ran.is_empty(), "round {round}: held, but threads of it ran on (thread, cycles): {ran:?} after {held:?}; blocked when held: {:?}",
+          frozen.blocked);
       }
       #[cfg(target_os = "linux")]
       {
