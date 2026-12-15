@@ -270,25 +270,32 @@ impl Started {
 /// Start a run's process. An export's own command (`export_work`, which the page sets only inside an export's launch: command.ts
 /// `launchForExport`) is started on Windows by the app's door: owned by a job that dies with the app however the app ends, and
 /// at full speed whatever the window does, from before its first instruction (art-daddy/backlog#474, round 2 of #160's review:
-/// the export's preparation and its finished-file check are the page's runs, not jobs). Every other run is started as it always
-/// was, and so is an export's when the door is refused: it is never let run at full speed unowned. Elsewhere there is nothing
-/// to change: macOS keeps the app out of App Nap while export work runs (jobs/awake.rs).
+/// the export's preparation and its finished-file check are the page's runs, not jobs). A look's frame process (`look_work`:
+/// command.ts `launchForLook`, art-daddy/backlog#273) goes through the same door: a person waits on a look as on an export.
+/// Every other run is started as it always was, and so is an export's or a look's when the door is refused: it is never let run
+/// at full speed unowned. Elsewhere there is nothing to change: macOS keeps the app out of App Nap while export work runs
+/// (jobs/awake.rs).
 fn start(
   make: impl Fn() -> Result<tauri_plugin_shell::process::Command, String>,
-  export_work: bool,
+  owned_work: bool,
   program: &str,
 ) -> Result<(Receiver<CommandEvent>, Started), String> {
   #[cfg(windows)]
-  if export_work {
+  if owned_work {
     match owned::start(make()?.into()) {
       Ok((rx, child)) => return Ok((rx, Started::Owned(child))),
-      Err(e) => log::warn!("an export's {program} runs as an ordinary run, at the window's speed: {e}"),
+      Err(e) => log::warn!("an export's or a look's {program} runs as an ordinary run, at the window's speed: {e}"),
     }
   }
   #[cfg(not(windows))]
-  let _ = (export_work, program);
+  let _ = (owned_work, program);
   let (rx, child) = make()?.spawn().map_err(|e| e.to_string())?;
   Ok((rx, Started::Shell(child)))
+}
+
+/// Whether a run is started by the app's door (`start`): an export's own command or a look's frame process, as the page said.
+fn runs_owned(export_work: Option<bool>, look_work: Option<bool>) -> bool {
+  export_work == Some(true) || look_work == Some(true)
 }
 
 /// A process started by the app's door, reported as the shell plugin reports one: its stdout and stderr as raw chunks while
@@ -369,8 +376,8 @@ mod owned {
 
 /// Run a bundled sidecar to its end and return what it wrote. `run_id` is the page's handle
 /// for Stop (`sidecar_kill`); `progress` sends stdout to `on_stdout` as it arrives, coalesced;
-/// `export_work` says the command is an export's own (see `start`). A page that does not send it
-/// runs every command as before.
+/// `export_work` says the command is an export's own and `look_work` that it is a look's frame process (see `start`). A page
+/// that sends neither runs every command as before.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn sidecar_run<R: Runtime>(
@@ -382,6 +389,7 @@ pub async fn sidecar_run<R: Runtime>(
   progress: bool,
   on_stdout: Channel<String>,
   export_work: Option<bool>,
+  look_work: Option<bool>,
 ) -> Result<RunOutput, String> {
   let bundled = app.config().bundle.external_bin.clone().unwrap_or_default();
   if !is_bundled(&bundled, &program) {
@@ -411,7 +419,7 @@ pub async fn sidecar_run<R: Runtime>(
     }
     Ok(cmd)
   };
-  let (rx, child) = match start(make, export_work == Some(true), &program) {
+  let (rx, child) = match start(make, runs_owned(export_work, look_work), &program) {
     Ok(x) => x,
     Err(e) => {
       runs.end(&run_id);
@@ -628,6 +636,18 @@ mod tests {
       "C:\\Windows\\System32\\cmd.exe",
     ] {
       assert!(!is_bundled(&bins, bad), "{bad}");
+    }
+  }
+
+  /// art-daddy/backlog#273: a look's frame process goes through the export's door (owned, full speed); a run the page marks
+  /// as neither, or marks false, is started as it always was.
+  #[test]
+  fn a_looks_frame_process_is_started_by_the_door_an_exports_is() {
+    assert!(runs_owned(None, Some(true)), "a look's frame process keeps the window's speed");
+    assert!(runs_owned(Some(true), None));
+    assert!(runs_owned(Some(true), Some(true)));
+    for (export_work, look_work) in [(None, None), (Some(false), None), (None, Some(false)), (Some(false), Some(false))] {
+      assert!(!runs_owned(export_work, look_work), "{export_work:?} {look_work:?} must run as before");
     }
   }
 

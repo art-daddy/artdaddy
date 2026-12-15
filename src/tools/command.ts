@@ -99,6 +99,27 @@ export function exportRunner(runner: CommandRunner): CommandRunner {
   return forExport;
 }
 
+/** How many starts of a look's frame processes are under way at this moment (see {@link launchForLook}). */
+let lookStarts = 0;
+
+/** Whether the command a runner is asked to start now is a look's frame process (lookPool.ts). Asked as `startedForExport` is,
+ *  before the runner's first await: the app then starts it as it starts an export's, owned by the app and at full speed
+ *  (art-daddy/backlog#273: a look's frames ran at the window's speed while exports ran at full speed). */
+export function startedForLook(): boolean {
+  return lookStarts > 0;
+}
+
+/** THE way a look starts a frame process (lookPool.ts `LookPool.runner`): every command a runner is asked to start before
+ *  `start` returns is the look's. */
+export function launchForLook<T>(start: () => T): T {
+  lookStarts++;
+  try {
+    return start();
+  } finally {
+    lookStarts--;
+  }
+}
+
 /** What `work` resolves to, or null as soon as `signal` aborts: a caller that must not wait past a deadline or a Cancel stops
  *  waiting even when the runner its command went through does not stop the process. What `work` gives after that is dropped. */
 export function untilAborted<T>(
