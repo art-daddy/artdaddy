@@ -2267,27 +2267,27 @@ mod tests {
       let starting = { let control = control.clone(); std::thread::spawn(move || Allocator::start_in(&control, dir, no_check(), false)) };
       assert_eq!(marks.recv_timeout(PATIENCE).as_deref(), Ok(PAUSED_MARK), "round {round}: the export was not held");
       first.tell();
-      let mut second = if started_in(&control, &late, 1) {
+      let (starting, before) = if started_in(&control, &late, 1) {
         // Started before the hold: held with the rest.
         let mut second = starting.join().unwrap();
         assert!(held_pids(&control).contains(&second.pid()), "round {round}: a worker started before the hold was not held");
         second.tell();
         std::thread::sleep(Duration::from_secs(1));
         assert!(second.completed().is_none(), "round {round}: a held worker went on");
-        Some(second)
+        (None, Some(second))
       } else {
         let until = Instant::now() + Duration::from_secs(1);
         while Instant::now() < until {
           assert!(!started_in(&control, &late, 1), "round {round}: a worker of the export started while it was held");
           std::thread::sleep(Duration::from_millis(20));
         }
-        None
+        (Some(starting), None)
       };
       assert!(first.completed().is_none(), "round {round}: a held worker went on");
       memory.store(PLENTY, Ordering::SeqCst);
       until_mark(&marks, RESUMED_MARK, PAUSED_MARK);
-      let mut second = second.take().unwrap_or_else(|| {
-        let mut second = starting.join().unwrap();
+      let second = before.unwrap_or_else(|| {
+        let mut second = starting.expect("the start").join().unwrap();
         second.tell();
         second
       });
