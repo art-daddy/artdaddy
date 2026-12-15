@@ -101,7 +101,8 @@ export function overviewPass(start: number, end: number, candidates = 120): Over
   const ss = Math.max(0, start);
   const span = Math.max(end - ss, 0.001);
   const interval = Math.max(1, span / candidates);
-  const iv = s3(interval);
+  // To the microsecond: the candidates' bounds drift from storyboard.ts's by at most 120 of these.
+  const iv = interval.toFixed(6);
   const slot = `floor(pts*tb/${iv}-0.5)+1`;
   const stop = s3(span);
   const c = BSF_COMMA;
