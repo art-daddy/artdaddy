@@ -1154,8 +1154,9 @@ mod freeze_tests {
 
   const CHILD: &str = "ARTDADDY_FREEZE_CHILD";
   const COUNTERS: [&str; 4] = ["main", "a", "b", "c"];
-  /// A file: one more thread of the counting worker writes it over and over, 64 MiB at a time, so that it is nearly always
-  /// inside a call into the kernel, where a stop takes longest to reach a thread.
+  /// A file: one more thread of the counting worker writes it over and over, 256 MiB at a time, so that it is nearly always
+  /// inside a call into the kernel, where a stop takes longest to reach a thread, and stays there longer than a hold takes. On
+  /// Windows the file is a temporary one, which the system keeps in memory rather than writing to the disk.
   const WRITES: &str = "ARTDADDY_FREEZE_WRITES";
   /// Seconds (Linux): one more thread of the counting worker says `count slow 0`, then waits that long on a child that shares
   /// its memory until the child ends (vfork), a wait no stop signal ends; so the worker stops only once that wait is over.
@@ -1174,8 +1175,16 @@ mod freeze_tests {
     if let Some(path) = std::env::var_os(WRITES) {
       std::thread::spawn(move || {
         use std::io::{Seek, SeekFrom};
-        let mut file = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(path).unwrap();
-        let block = vec![7u8; 64 << 20];
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(windows)]
+        {
+          use std::os::windows::fs::OpenOptionsExt;
+          // FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE.
+          options.attributes(0x100).custom_flags(0x0400_0000);
+        }
+        let mut file = options.open(path).unwrap();
+        let block = vec![7u8; 256 << 20];
         loop {
           file.seek(SeekFrom::Start(0)).unwrap();
           file.write_all(&block).unwrap();
@@ -1321,7 +1330,7 @@ mod freeze_tests {
   // Neither system stops a thread at once: on Linux `kill` returns as soon as SIGSTOP is queued, and the kernel then wakes one
   // thread of the worker, which stops the others; on Windows `SuspendThread` only asks, and a running thread stops when the kernel
   // next gets to it, a thread inside a call into the kernel on its way out. In CI a Linux worker held that way read its input and
-  // began writing a file (art-daddy/artdaddy#197 at 5242e359). One thread of this worker writes 64 MiB at a time, so a hold nearly
+  // began writing a file (art-daddy/artdaddy#197 at 5242e359). One thread of this worker writes 256 MiB at a time, so a hold nearly
   // always finds it inside the kernel. Read at once, with no grace: each thread's state (Linux: `T`, stopped), or the CPU cycles
   // each thread runs from the moment the hold returns (Windows: none) and whether the worker starts a thread.
   #[test]
