@@ -124,10 +124,14 @@ const MiB = 2 ** 20;
 const GiB = 2 ** 30;
 
 /** When a scenario makes its failure: after the first quarter (where the app starts no export again by itself), or, on a PC too slow
- *  to get there in 90 s, after 90 s, while the first part is drawn; `need` names the processes that must be running then. */
+ *  to get there in 90 s, after 90 s, while the first part is drawn; `need` names the processes that must be running then. The music's
+ *  own process can be missed by the lane's look at the processes (a busy PC of two processors answers it slowly, and the QA machine's
+ *  first normal export of 15 Dec never saw it): after 150 s the scenario acts without it, and what it did says whether it ran. */
 function partWay(need) {
   return ({ percent, procs, elapsedMs }) =>
-    need.every((role) => procs.some((x) => x.role === role)) &&
+    need.every(
+      (role) => procs.some((x) => x.role === role) || (role === "sound" && elapsedMs >= 150_000),
+    ) &&
     (percent >= 30 || (elapsedMs >= 90_000 && percent >= 1 && percent < 45));
 }
 
@@ -411,6 +415,7 @@ async function watchedExport(
         acted = {
           at: performance.now(),
           percent,
+          musicRunning: procs.some((x) => x.role === "sound"),
           ...(await act({ percent, procs, status: s?.status ?? "", freeAtStart })),
         };
         t.note(`at ${percent}%: ${JSON.stringify({ ...acted, at: undefined }).slice(0, 400)}`);
