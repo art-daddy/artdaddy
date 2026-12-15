@@ -465,6 +465,34 @@ function reportTranscriptFailure(path: string, reason: TranscriptFailureReason):
  *  time, and a look at 512 px loses nothing it can show. */
 const HEAVY_PIXEL_RATE = 2560 * 1440 * 48;
 
+/** The pixel formats (ffmpeg's names) of a picture of 8 bits or fewer a component: the ones a preview copy, 8-bit 4:2:0,
+ *  can stand for. */
+const EIGHT_BIT = new Set(
+  (
+    "yuv420p yuvj420p yuv422p yuvj422p yuv444p yuvj444p yuv440p yuvj440p yuv411p yuv410p yuva420p yuva422p " +
+    "yuva444p nv12 nv21 nv16 gray pal8 rgb24 bgr24 rgba bgra argb abgr 0rgb rgb0 0bgr bgr0 gbrp gbrap"
+  ).split(" "),
+);
+/** The transfers of an HDR picture: PQ (HDR10, Dolby Vision) and HLG (a phone's HDR video). */
+const HDR_TRANSFERS = new Set(["smpte2084", "arib-std-b67"]);
+
+/** Whether a source's preview copy shows a look what the source shows, from its probe with the decode facts (media.ts
+ *  `decodeFacts`): an 8-bit picture, neither PQ nor HLG, not in BT.2020. The copy is 8-bit 4:2:0 made without tone
+ *  mapping (mediaProxy.ts): a source of more bits, an HDR transfer or the wide gamut would come out banded or in other
+ *  colours, so it is read from its original, as is one whose pixel format the probe did not say. A transfer and primaries
+ *  not said are SDR's: most SDR files say none. */
+function copyShowsSource(video: Result | null | undefined): boolean {
+  const said = (key: string): string => {
+    const v = video?.[key];
+    return typeof v === "string" ? v.trim().toLowerCase() : "";
+  };
+  return (
+    EIGHT_BIT.has(said("pix_fmt")) &&
+    !HDR_TRANSFERS.has(said("color_transfer")) &&
+    said("color_primaries") !== "bt2020"
+  );
+}
+
 /** Where a look reads its frames from. */
 interface LookFrom {
   /** The file: the original, or its preview copy. */
@@ -484,7 +512,8 @@ function frameRate(video: Result | null | undefined): number | null {
 
 /** Where a look at `original` reads its frames from. Its seek index is asked once per file (seekIndex.ts) and goes into
  *  the look's report with the keyframe gap the probe met. A file with no index, or one heavy to decode, is read from its
- *  preview copy when the app has made one; a file with no index and no copy is read once for all its frames. */
+ *  preview copy when the app has made one and the copy shows what the original shows (copyShowsSource: never a source of
+ *  more than 8 bits, HDR or BT.2020); a file with no index and no such copy is read once for all its frames. */
 async function lookSource(
   ctx: ClientToolContext,
   original: string,
@@ -506,12 +535,26 @@ async function lookSource(
     });
   const pixels = (Number(video?.width) || 0) * (Number(video?.height) || 0);
   const heavy = pixels * (frameRate(video) ?? 30) >= HEAVY_PIXEL_RATE;
-  if (index?.index === "missing" || heavy) {
+  // The look's probe says the pixel format; the transfer and primaries are asked of the original only when its copy
+  // would be read, so the probe the tool answers with stays as the catalog documents it.
+  if ((index?.index === "missing" || heavy) && copyShowsSource(video)) {
     const copy = joinPath(ctx.store.projectDir, proxyRel(original));
-    if (await ctx.store.exists(copy).catch(() => false))
+    if (
+      (await ctx.store.exists(copy).catch(() => false)) &&
+      copyShowsSource(await decodeFactsOf(ctx, original))
+    )
       return { file: copy, copy: true, onePass: false };
   }
   return { file: original, copy: false, onePass: index?.index === "missing" };
+}
+
+/** The picture of `path` with its decode facts (media.ts `decodeFacts`: the transfer and primaries among them). Null when
+ *  the probe fails or is stopped. */
+async function decodeFactsOf(ctx: ClientToolContext, path: string): Promise<Result | null> {
+  const probe = await probePath(ctx.runner, path, { decodeFacts: true, signal: ctx.signal }).catch(
+    () => null,
+  );
+  return probe?.ok ? ((probe.video ?? null) as Result | null) : null;
 }
 
 export async function inspectMediaTool(

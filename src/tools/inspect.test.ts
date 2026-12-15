@@ -3101,7 +3101,12 @@ describe("a look says how far it is while it runs", () => {
 
 describe("inspect_media reads a file the way its seek index allows (art-daddy/backlog#273)", () => {
   // An 81-minute 1440p60 Matroska file of 4 GB, a keyframe every 5 s: the shape of a file a look stalled on in the field (9 Dec 2026).
-  const bigProbe = (o: { w: number; h: number; codec: string }): string =>
+  const bigProbe = (o: {
+    w: number;
+    h: number;
+    codec: string;
+    facts?: Record<string, string | undefined>;
+  }): string =>
     JSON.stringify({
       format: { format_name: "matroska,webm", duration: "4870.0", size: "4053000000" },
       streams: [
@@ -3113,6 +3118,7 @@ describe("inspect_media reads a file the way its seek index allows (art-daddy/ba
           avg_frame_rate: "60/1",
           codec_name: o.codec,
           pix_fmt: "yuv420p",
+          ...o.facts,
         },
         { codec_type: "audio", codec_name: "opus", sample_rate: "48000", channels: 2 },
       ],
@@ -3263,6 +3269,81 @@ describe("inspect_media reads a file the way its seek index allows (art-daddy/ba
     await inspectMediaTool(FIELD, lookCtx(lr, light, reports));
     for (const c of seekRuns(lr.calls))
       expect(c.args[c.args.indexOf("-i") + 1]).toBe(joinPath(DIR, "big.mkv"));
+  });
+
+  // The preview copy is 8-bit 4:2:0 made without tone mapping (mediaProxy.ts): banded or in other colours for these.
+  const UHD = (facts: Record<string, string | undefined>): string =>
+    bigProbe({ w: 3840, h: 2160, codec: "hevc", facts });
+  /** Where a look's frames were read from: every frame's own run, or its one pass. */
+  const inputsOf = (calls: MediaCall[]): string[] =>
+    [...seekRuns(calls), ...calls.filter(isPass)].map((c) => c.args[c.args.indexOf("-i") + 1]);
+  const lookWithCopy = async (probe: string, readBytes: number, args: Record<string, unknown>) => {
+    const fs = big();
+    const copy = joinPath(DIR, proxyRel(joinPath(DIR, "big.mkv")));
+    fs.touch(copy);
+    const runner = indexRunner(fs, { probe, readBytes });
+    const reports: LookReport[] = [];
+    const r = (await inspectMediaTool(args, lookCtx(runner, fs, reports))) as Any;
+    return { r, inputs: inputsOf(runner.calls), copy, method: reports[0].method };
+  };
+
+  it("reads a 10-bit source from its original, never its 8-bit copy, heavy or without a seek index", async () => {
+    const tenBit = UHD({
+      pix_fmt: "yuv420p10le",
+      color_transfer: "bt709",
+      color_primaries: "bt709",
+    });
+    const heavy = await lookWithCopy(tenBit, WITH_INDEX, FIELD);
+    expect(heavy.inputs).toHaveLength(12);
+    expect(new Set(heavy.inputs)).toEqual(new Set([joinPath(DIR, "big.mkv")]));
+    expect(heavy.method).toBe("frames");
+    __resetSeekIndex();
+    const noIndex = await lookWithCopy(tenBit, WITHOUT, FIELD);
+    expect(noIndex.inputs).toEqual([joinPath(DIR, "big.mkv")]);
+    expect(noIndex.method).toBe("keyframes");
+    expect(noIndex.r.frames_attached).toBe(12);
+  });
+
+  it("reads an 8-bit HDR source (PQ or HLG), or one in BT.2020, from its original", async () => {
+    for (const facts of [
+      { pix_fmt: "yuv420p", color_transfer: "smpte2084", color_primaries: "bt2020" },
+      { pix_fmt: "yuv420p", color_transfer: "arib-std-b67", color_primaries: "bt2020" },
+      { pix_fmt: "yuvj420p", color_transfer: "arib-std-b67" },
+      { pix_fmt: "yuv420p", color_transfer: "bt709", color_primaries: "bt2020" },
+    ]) {
+      __resetSeekIndex();
+      const look = await lookWithCopy(UHD(facts), WITH_INDEX, FIELD);
+      expect(look.inputs, JSON.stringify(facts)).toHaveLength(12);
+      for (const input of look.inputs) expect(input, JSON.stringify(facts)).not.toBe(look.copy);
+      expect(look.method, JSON.stringify(facts)).toBe("frames");
+    }
+  });
+
+  it("still reads an 8-bit SDR source's copy, its transfer and primaries said or not, and answers with the probe as before", async () => {
+    for (const facts of [
+      { pix_fmt: "yuv420p", color_transfer: "bt709", color_primaries: "bt709" },
+      { pix_fmt: "yuvj420p", color_transfer: undefined, color_primaries: undefined },
+      { pix_fmt: "nv12", color_transfer: "smpte170m", color_primaries: "smpte170m" },
+    ]) {
+      __resetSeekIndex();
+      const look = await lookWithCopy(UHD(facts), WITH_INDEX, FIELD);
+      expect(look.inputs, JSON.stringify(facts)).toHaveLength(12);
+      for (const input of look.inputs) expect(input, JSON.stringify(facts)).toBe(look.copy);
+      expect(look.method, JSON.stringify(facts)).toBe("preview");
+      expect(look.r.frames_attached).toBe(12);
+      // The transfer and primaries were asked for the choice only: the tool's answer is the probe it always gave.
+      expect(Object.keys(look.r.metadata.video)).not.toContain("color_transfer");
+    }
+  });
+
+  it("reads the original when the pixel format is not said, or not one of 8 bits", async () => {
+    for (const pix of [undefined, "", "p010le", "yuv422p10le", "gbrp12le", "rgb48le", "y210le"]) {
+      __resetSeekIndex();
+      const look = await lookWithCopy(UHD({ pix_fmt: pix }), WITH_INDEX, FIELD);
+      expect(look.inputs, String(pix)).toHaveLength(12);
+      for (const input of look.inputs) expect(input, String(pix)).not.toBe(look.copy);
+      expect(look.method, String(pix)).toBe("frames");
+    }
   });
 
   it("never probes a small file: it is read from its start quickly enough", async () => {
