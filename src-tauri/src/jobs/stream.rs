@@ -2042,16 +2042,17 @@ mod tests {
     let mut worker = Allocator::start(&control, true);
     let (observer, marks) = recorder();
     control.watch(observer);
+    // Before the PC is short, so before the first mark: a test that hears of a mark late cannot take a later one for an early one.
+    let short = Instant::now();
     memory.store(SHORT, Ordering::SeqCst);
     assert_eq!(marks.recv_timeout(PATIENCE).as_deref(), Ok(PAUSED_MARK), "the export was not held");
-    let first = Instant::now();
     assert_eq!(held_pids(&control), [worker.pid()]);
     worker.tell();
     std::thread::sleep(Duration::from_secs(1));
     assert!(worker.running() && worker.completed().is_none(), "a held worker went on");
     memory.store(FLOOR + 100 * MIB, Ordering::SeqCst);
     assert_eq!(marks.recv_timeout(activity::MARK_EVERY + PATIENCE).as_deref(), Ok(PAUSED_MARK), "the page was not told again");
-    assert!(first.elapsed() >= activity::MARK_EVERY / 2, "the page was told again at once: {:?}", first.elapsed());
+    assert!(short.elapsed() >= activity::MARK_EVERY / 2, "the page was told again at once: {:?} after the PC was short", short.elapsed());
     assert!(worker.running() && worker.completed().is_none(), "room inside the floor's margin let the export go");
     memory.store(PLENTY, Ordering::SeqCst);
     until_mark(&marks, RESUMED_MARK, PAUSED_MARK);
