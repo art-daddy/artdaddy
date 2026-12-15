@@ -589,7 +589,7 @@ fn consumer_args(args: &[String], manifest: &Path, audio: Option<&str>) -> Resul
   Ok(args)
 }
 
-fn pump_audio(executable: &Path, cwd: Option<&str>, audio: AudioProducer, pipe: pipe::Pipe,
+fn pump_audio(executable: &Path, cwd: Option<&str>, audio: AudioProducer, mut pipe: pipe::Pipe,
   control: Arc<Control>, observer: Observer, guard: StartGuard) -> JoinHandle<Result<(), String>> {
   let executable = executable.to_path_buf();
   let cwd = cwd.map(str::to_owned);
@@ -615,7 +615,11 @@ fn pump_audio(executable: &Path, cwd: Option<&str>, audio: AudioProducer, pipe: 
       let errors = join(diagnostics);
       copied.and(ended).and(errors)
     })();
+    // The sound's own failure is told before the final encoder can hear of it: its pipe closes only once the group was stopped
+    // for it, so the final encoder, which would find its sound cut short and could end with an error first, is never taken to
+    // have failed by itself.
     if result.is_err() { control.stop_for(StopCause::Part); }
+    drop(pipe);
     result.map_err(|error| format!("continuous audio producer failed: {error}"))
   })
 }
@@ -822,11 +826,16 @@ pub(super) fn spawn(executable: &Path, spec: &JobSpec, observer: Observer,
       (result.and_then(|_| if expected_end { Ok(()) } else { Err("final worker exited before its producer input completed".into()) }),
         end, status.ok())
     });
+    // Each part's pipe is held here until the part has ended well (then it closes, and the final encoder reads its end) or the group
+    // was stopped for it: a part that fails on its own is told before the final encoder can hear of it, so the final encoder, which
+    // would find its input cut short and could end with an error first, is never taken to have failed by itself.
+    let mut pipes = pipes.into_iter().map(Some).collect::<Vec<_>>();
     let produced = (|| -> Result<(), String> {
-      for (step, (args, pipe)) in producers.iter().zip(pipes).enumerate() {
+      for (step, (args, held)) in producers.iter().zip(pipes.iter_mut()).enumerate() {
         let last = step + 1 == producers.len();
         if last { control.state.lock().unwrap_or_else(|error| error.into_inner()).last_producer_started = true; }
         observer(ProcEvent::Stdout(format!("artdaddy_step={step}\n")));
+        let pipe = held.as_mut().ok_or_else(|| format!("producer {} has no pipe", step + 1))?;
         let producer = control.spawn(&executable, args, cwd.as_deref(), false, WorkerRole::PartitionProducer, &guard)
           .map_err(|error| format!("producer {} could not start: {error}", step + 1))?;
         let mut bytes = producer.child().take_stdout().ok_or("streaming producer has no media output")?;
@@ -850,6 +859,8 @@ pub(super) fn spawn(executable: &Path, spec: &JobSpec, observer: Observer,
         let ended = producer.wait();
         let read = join(progress);
         copied.and(ended).and(read).map_err(|error| format!("producer {} failed: {error}", step + 1))?;
+        // The part ended well: its pipe closes, and the final encoder reads its end.
+        *held = None;
       }
       control.state.lock().unwrap_or_else(|error| error.into_inner()).input_closed = true;
       final_phase.store(true, Ordering::Release);
@@ -857,6 +868,7 @@ pub(super) fn spawn(executable: &Path, spec: &JobSpec, observer: Observer,
       Ok(())
     })();
     if produced.is_err() { control.stop_for(StopCause::Part); }
+    drop(pipes);
     let audio_result = audio_worker.map(join).unwrap_or(Ok(()));
     let (consumed, end, status) = waiter.join()
       .unwrap_or_else(|_| (Err("streaming worker thread panicked".to_string()), EncoderEnd::Unknown, None));
@@ -1283,6 +1295,9 @@ mod tests {
     assert!(diagnostics.contains("nonexistent_continuous_audio_source"), "{diagnostics}");
     assert!(registry.lock().unwrap().is_empty());
     assert!(!dir.path().join("audio.nut").exists());
+    // The sound failed first: the final encoder was stopped for it before its sound could end. Never its own failure.
+    let said = encoder_end_said(&diagnostics);
+    assert_eq!((said["final"].clone(), said["ended"].clone()), (serde_json::json!(true), serde_json::json!("stopped")), "{diagnostics}");
   }
 
   #[test]
@@ -1897,9 +1912,10 @@ mod tests {
     assert!(errors.contains("nonexistent_stream_source"), "{errors}");
     assert!(!dir.path().join("part0.nut").exists());
     assert!(!dir.path().join("part1.nut").exists());
-    // A part failed first: the final encoder was stopped for it, or had already finished what it was given. Never its own failure.
-    let ended = encoder_end_said(&errors)["ended"].clone();
-    assert!(ended == "stopped" || ended == "completed", "{ended}: {errors}");
+    // A part failed first: the final encoder was stopped for it before its input could end. Never its own failure, whatever the
+    // timing of the threads that heard of each end.
+    let said = encoder_end_said(&errors);
+    assert_eq!((said["final"].clone(), said["ended"].clone()), (serde_json::json!(true), serde_json::json!("stopped")), "{errors}");
   }
 
   #[test]
@@ -2059,24 +2075,8 @@ mod tests {
   #[test]
   fn a_final_encoder_that_crashes_mid_stream_is_told_as_faulted_though_a_part_reports_the_failure() {
     let dir = tempfile::tempdir().unwrap();
-    let mut spec = spec(dir.path());
-    spec.args.splice(0..0, strings(&["-re", "-progress", "pipe:1"]));
-    let source = spec.args.iter().position(|arg| arg == "testsrc2=s=320x180:r=30:d=1").unwrap();
-    spec.args[source] = "testsrc2=s=320x180:r=30:d=60".into();
-    let length = spec.args.iter().rposition(|arg| arg == "-t").unwrap();
-    spec.args[length + 1] = "60".into();
-    let final_args = spec.steps.last_mut().unwrap();
-    let total = final_args.iter().rposition(|arg| arg == "-t").unwrap();
-    final_args[total + 1] = "61".into();
-    let (armed, progress) = mpsc::channel();
-    let (ended, completion) = mpsc::channel();
-    let output = Arc::new(Mutex::new(String::new()));
-    let saved = output.clone();
-    let observer: Observer = Arc::new(move |event| match event {
-      ProcEvent::Stdout(text) => { if text.contains("frame=") { let _ = armed.send(()); } },
-      ProcEvent::Stderr(text) => saved.lock().unwrap().push_str(&text),
-      ProcEvent::Exit(code) => { let _ = ended.send(code); },
-    });
+    let spec = minute_long_spec(dir.path());
+    let (observer, progress, completion, output) = watched();
     let pid = spawn(&ffmpeg(), &spec, observer, Arc::new(|| Ok(())), Arc::default(), super::super::Workspace::new(20_000_000_000)).unwrap();
     progress.recv_timeout(Duration::from_secs(20)).expect("the parts never made progress");
     crash(pid);
@@ -2087,6 +2087,60 @@ mod tests {
     let said = encoder_end_said(&errors);
     assert_eq!((said["final"].clone(), said["ended"].clone()), (serde_json::json!(true), serde_json::json!("faulted")), "{errors}");
     assert!(!dir.path().join("part0.nut").exists());
+  }
+
+  // The opposite order: a part dies mid-stream (a broken source can crash its decoder) and cuts the final encoder's input short. The
+  // final encoder is stopped for the part before its input can end, so it is never taken to have failed by itself, whatever the
+  // timing of the threads that hear of each end; the run's failure names the part. The part is the real ffmpeg, ended the way a
+  // crash ends it.
+  #[test]
+  fn a_part_that_crashes_mid_stream_is_never_taken_for_a_failure_of_the_final_encoder() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = minute_long_spec(dir.path());
+    let (observer, progress, completion, output) = watched();
+    let registry: Registry = Arc::default();
+    let pid = spawn(&ffmpeg(), &spec, observer, Arc::new(|| Ok(())), registry.clone(), super::super::Workspace::new(20_000_000_000)).unwrap();
+    let control = registry.lock().unwrap().get(&(spec.id.clone(), pid)).unwrap().clone();
+    progress.recv_timeout(Duration::from_secs(20)).expect("the part never made progress");
+    let part = control.state.lock().unwrap().children.iter()
+      .find(|(_, worker)| matches!(worker.role, WorkerRole::PartitionProducer)).map(|(part, _)| *part).expect("the part is running");
+    crash(part);
+    assert_ne!(completion.recv_timeout(Duration::from_secs(30)).expect("the group did not settle"), Some(0));
+    let errors = output.lock().unwrap().clone();
+    let failed = errors.lines().find(|line| line.starts_with("native streaming render failed: ")).unwrap_or_else(|| panic!("{errors}"));
+    assert!(failed.contains("producer 1 failed"), "the run's failure names the part: {failed}");
+    let said = encoder_end_said(&errors);
+    assert_eq!((said["final"].clone(), said["ended"].clone()), (serde_json::json!(true), serde_json::json!("stopped")), "{errors}");
+    assert!(registry.lock().unwrap().is_empty());
+    assert!(!dir.path().join("part0.nut").exists());
+  }
+
+  /// A streamed run whose first part takes a minute at real speed and says how far it is: long enough to end a worker mid-stream.
+  fn minute_long_spec(root: &Path) -> JobSpec {
+    let mut spec = spec(root);
+    spec.args.splice(0..0, strings(&["-re", "-progress", "pipe:1"]));
+    let source = spec.args.iter().position(|arg| arg == "testsrc2=s=320x180:r=30:d=1").unwrap();
+    spec.args[source] = "testsrc2=s=320x180:r=30:d=60".into();
+    let length = spec.args.iter().rposition(|arg| arg == "-t").unwrap();
+    spec.args[length + 1] = "60".into();
+    let final_args = spec.steps.last_mut().unwrap();
+    let total = final_args.iter().rposition(|arg| arg == "-t").unwrap();
+    final_args[total + 1] = "61".into();
+    spec
+  }
+
+  /// An observer that tells when a worker first made progress and when the run settled, and keeps every diagnostic line.
+  fn watched() -> (Observer, mpsc::Receiver<()>, mpsc::Receiver<Option<i32>>, Arc<Mutex<String>>) {
+    let (armed, progress) = mpsc::channel();
+    let (ended, completion) = mpsc::channel();
+    let output = Arc::new(Mutex::new(String::new()));
+    let saved = output.clone();
+    let observer: Observer = Arc::new(move |event| match event {
+      ProcEvent::Stdout(text) => { if text.contains("frame=") { let _ = armed.send(()); } },
+      ProcEvent::Stderr(text) => saved.lock().unwrap().push_str(&text),
+      ProcEvent::Exit(code) => { let _ = ended.send(code); },
+    });
+    (observer, progress, completion, output)
   }
 
   // The same for an export the one worker makes on its own (one pass, or the last step of a sequence): a crash while it writes the
