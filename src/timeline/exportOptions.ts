@@ -66,7 +66,9 @@ export function finalEncoderPolicy(
  *  one the app picks for a long export) the file was the same quality (PSNR 43.9474 and SSIM 0.98988 against its source, before and after) and
  *  the export took 0.44 to 0.88 times as long; at the normal setting the file was 0.65% smaller and 0.22 dB lower in PSNR (SSIM 0.9934 against
  *  0.9941) and the export took 0.93 to 1.34 times as long (two windows of a busy 16-thread PC each). The same settings on every PC and in a
- *  frugal build (ExportOptions `frugal`), so what is made never depends on the PC (art-daddy/backlog#599). */
+ *  frugal build (ExportOptions `frugal`), so what is made never depends on the PC (art-daddy/backlog#599). With the end card, the watermark and
+ *  sound that still peaked over the least resident limit, so where the streamed engine would draw the export with one producer the Automatic
+ *  policy draws it in one command, with the same settings and the same file (`finalEncoderKind`'s `processor-large`). */
 export const LARGE_PICTURE_PIXELS = 4096 * 4096;
 
 /** Whether the streamed engine's processor encode of a delivered `output` runs on two threads: above HD, up to LARGE_PICTURE_PIXELS. */
@@ -104,7 +106,8 @@ export function decoderThreads(engine: ExportEngine, videoInputs: number): numbe
 // outright on a 16-processor Windows machine (the 4 GiB job limit, x264 could not allocate a frame) and finished at 74 % of the resident cutoff on
 // 8; eight clips failed on 4, 8 and 16. The streamed engine, whose final encoder is pinned to two threads, finished the same projects at 2.1-2.7
 // GiB on 4, 8 and 16 processors. Pictures above this size therefore leave the one-pass engine under the Automatic policy when the processor (x264)
-// encodes. The graphics chip keeps no such buffers on the processor, so a picture the chip encodes stays in one pass (`exceedsOnePass`) where the
+// encodes, up to LARGE_PICTURE_PIXELS: above that x264 runs on one thread with a short lookahead on either engine, and such a picture is drawn as the
+// chip's is (`exceedsOnePass`). The graphics chip keeps no such buffers on the processor, so a picture the chip encodes stays in one pass (`exceedsOnePass`) where the
 // project has few clips (CHIP_ONE_PASS_MAX_CLIPS). The size is the one the render composites at (the authored canvas made even), and a delivery
 // preset never exceeds it because presets never upscale.
 export const FILE_SEQUENCE_MAX_PIXELS = 2560 * 1440;
@@ -515,12 +518,16 @@ export function estimateExport(
   return guess === null ? measured : { ...measured, seconds: guess, secondsGuessed: true };
 }
 
-/** Which encoder makes the delivered file, as the engine rule reads it: the graphics chip, or the processor's x264. */
-export type FinalEncoderKind = "chip" | "processor";
+/** Which encoder makes the delivered file, as the engine rule reads it: the graphics chip; the processor's x264 delivering a picture
+ *  above LARGE_PICTURE_PIXELS (`processor-large`); or the processor's x264 at any other size. */
+export type FinalEncoderKind = "chip" | "processor-large" | "processor";
 
 /** Whether the graphics chip is the final encoder of an export with these settings: Fast with a chip named, read as
  *  `finalEncoderPolicy` reads it (exportEncoder.ts `chooseEncoder` names only a chip that passed its test for the delivered
- *  picture's size class), and a delivered picture one of the chip's size classes stands for. Anything else is the processor.
+ *  picture's size class), and a delivered picture one of the chip's size classes stands for. Anything else is the processor:
+ *  `processor-large` for a delivered picture above LARGE_PICTURE_PIXELS, where x264 runs on one thread and looks at most 10
+ *  frames ahead on either engine (`finalEncoderPolicy`, render.ts `LARGE_PICTURE_LOOKAHEAD`), so its frame and lookahead
+ *  memory is the same in one command as in the streamed final (`exceedsOnePass` says what follows from that).
  *  The ONE reading of the encoder for the engine rule: the planner, the export dialog's estimate and the held estimator ask it. */
 export function finalEncoderKind(
   output: { width: number; height: number; fps: number },
@@ -528,9 +535,8 @@ export function finalEncoderKind(
   route: { chip?: ChipMaker | null } = {},
 ): FinalEncoderKind {
   const chip = mode === "fast" ? (route.chip ?? null) : null;
-  return chip !== null && sizeClassOf(output.width, output.height, output.fps) !== null
-    ? "chip"
-    : "processor";
+  if (chip !== null && sizeClassOf(output.width, output.height, output.fps) !== null) return "chip";
+  return output.width * output.height > LARGE_PICTURE_PIXELS ? "processor-large" : "processor";
 }
 
 /** Whether a project's picture or layers are too much for one pass, so that the Automatic policy uses the
@@ -540,10 +546,16 @@ export function finalEncoderKind(
  *  The layers decide for every encoder. The picture decides for the processor: the streamed engine exists
  *  to bound x264's frame and lookahead memory above 2560 x 1440 (FILE_SEQUENCE_MAX_PIXELS), and a file the
  *  graphics chip encodes has no such buffers, so a picture the chip encodes is drawn and encoded in one command
- *  (render.ts builds that command with the streamed engine's thread limits). One command opens all of its inputs
- *  at once, and draws what the streamed engine's producers draw part by part, so for the chip the picture decides past
- *  CHIP_ONE_PASS_MAX_CLIPS clips, for an export the streamed engine draws in more than one part (`streamedInOnePart`), and at a
- *  frame rate that is not whole, where the streamed engine's frame window is not the canvas's (`streamedOnCanvasFrames`). */
+ *  (render.ts builds that command with the streamed engine's thread limits). So is a picture x264 delivers above
+ *  LARGE_PICTURE_PIXELS (`processor-large`): there x264 holds the frames of one thread and a 10-frame lookahead on either
+ *  engine, and the streamed engine only adds its producer and the raw frames queued on both sides of the pipe between it and
+ *  the final, about 600 MiB at 8K (art-daddy/backlog#599: 2 s of 8192 x 4096 with the end card, the watermark and sound peaked
+ *  at 3,721 MiB resident streamed, 81 to 119 MiB over the least limits, and at 3,111 MiB in one command, the same file byte for
+ *  byte). One command opens all of its inputs at once, and draws what the streamed engine's producers draw part by part, so for
+ *  both the picture decides past CHIP_ONE_PASS_MAX_CLIPS clips, for an export the streamed engine draws in more than one part
+ *  (`streamedInOnePart`), and at a frame rate that is not whole, where the streamed engine's frame window is not the canvas's
+ *  (`streamedOnCanvasFrames`). A delivered picture is never larger than the composite (no resolution preset upscales), so
+ *  `processor-large` is read so only for a composite above LARGE_PICTURE_PIXELS too, and as `processor` for any other. */
 export function exceedsOnePass(
   workload: Pick<
     RenderWorkload,
@@ -558,11 +570,14 @@ export function exceedsOnePass(
   composite: { width: number; height: number },
   encoder: FinalEncoderKind,
 ): boolean {
+  const asTheChip =
+    encoder === "chip" ||
+    (encoder === "processor-large" && composite.width * composite.height > LARGE_PICTURE_PIXELS);
   return (
     workload.peakVisualLayers > 4 ||
     (workload.width * workload.height > 1920 * 1080 && workload.peakMediaLayers > 1) ||
     (exceedsFileSequencePicture(composite) &&
-      (encoder === "processor" ||
+      (!asTheChip ||
         workload.visualClips > CHIP_ONE_PASS_MAX_CLIPS ||
         !streamedInOnePart(workload) ||
         !streamedOnCanvasFrames(workload)))

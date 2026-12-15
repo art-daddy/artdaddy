@@ -1340,17 +1340,19 @@ function planRenderCommand(
   // `frugal`: today's proven command, so its frugal build is the streamed one and a stop at the memory cap starts it again streamed), never
   // for a look at one frame, and the one-pass command must fit the command budget. Everywhere else the plan is today's, byte for byte: the
   // same build, the same selection.
+  // A picture x264 delivers above LARGE_PICTURE_PIXELS takes the same one pass (exportOptions.ts `finalEncoderKind`, `processor-large`): x264 on
+  // one thread looking at most LARGE_PICTURE_LOOKAHEAD frames ahead, as in the streamed final, so the same file, without the producer and the raw
+  // frames queued between it and the final (art-daddy/backlog#599). There the one pass is the leaner command, so a frugal build takes it too: a
+  // frugal build that streamed would be the hungrier one, which a restart after a memory stop and a start the plan knows is short of memory must
+  // never pick (and `spendsExtraMemory` would read the one pass as spending extra memory).
+  const kind = finalEncoderKind(built.output, options.mode, { chip: options.chip });
   const candidate =
     !window &&
-    !options.frugal &&
+    (!options.frugal || kind === "processor-large") &&
     policy === "auto" &&
     built.sources.length <= 32 &&
     exceedsOnePass(workload, picture, "processor") &&
-    !exceedsOnePass(
-      workload,
-      picture,
-      finalEncoderKind(built.output, options.mode, { chip: options.chip }),
-    );
+    !exceedsOnePass(workload, picture, kind);
   let onePass: CompiledRenderPlan | null = null;
   if (candidate && streamedByOneProducer(raw, outPath, options, built)) {
     if (budget && unspent) Object.assign(budget, unspent);
@@ -2822,9 +2824,10 @@ function buildSingleRenderCommand(
     if (preset) cmd.push("-preset", preset);
     const crf = crfFor(options.quality);
     if (crf !== null) cmd.push("-crf", String(crf));
-    // A streamed final above LARGE_PICTURE_PIXELS (exportOptions.ts says why) looks at most LARGE_PICTURE_LOOKAHEAD frames ahead.
+    // A streamed final above LARGE_PICTURE_PIXELS (exportOptions.ts says why) looks at most LARGE_PICTURE_LOOKAHEAD frames ahead, and so does the
+    // one command that draws such an export as the streamed engine draws it (planRenderCommand's one pass): the same encoder, the same file.
     if (
-      composed &&
+      (composed || (!win && filePrefix === "")) &&
       options.engine === "partition-pipes-v1" &&
       ow * oh > LARGE_PICTURE_PIXELS &&
       (X264_PRESET_LOOKAHEAD[preset ?? "medium"] ?? Infinity) > LARGE_PICTURE_LOOKAHEAD

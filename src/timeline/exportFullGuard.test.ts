@@ -53,13 +53,17 @@
 // made once per export: read, decoded and scaled once and that frame repeated, where it was read, decoded and scaled again for every frame (a
 // frugal build still reads it for every frame), so only the plans that draw the watermark move (section A), some of them plans the two changes
 // above had moved already. `exportFullGuard.mark.sha256.json` was printed from the tree after that change, derived from the base fixture (MARK_COMBINED),
-// also kept untouched. Last (13 Dec 2026, art-daddy/backlog#599), a streamed export of a canvas above 4096 x 4096 is drawn within the memory a
+// also kept untouched. Then (13 Dec 2026, art-daddy/backlog#599), a streamed export of a canvas above 4096 x 4096 is drawn within the memory a
 // 16 GB PC gives an export: its producers hand their frames to the final raw instead of in lossless ffv1, and when it also delivers such a picture,
 // the final's x264 runs on one thread instead of two and looks at most 10 frames ahead, so only the plans and the submitted commands of such
-// exports move (sections A and C).
-// `exportFullGuard.large.sha256.json` was printed from the tree after that change, derived from the mark fixture: it is the one the four sections
-// below compare with.
-// Eleven describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
+// exports move (sections A and C). `exportFullGuard.large.sha256.json` was printed from the tree after that change, derived from the mark fixture
+// (LARGE_COMBINED), also kept untouched. Last (14 Dec 2026, finding 1 of the QA of art-daddy/artdaddy#186): with the end card, the watermark and
+// sound such an export still peaked over the least resident limit, so the Automatic engine draws a picture above 4096 x 4096 that x264 delivers in
+// one command where the streamed engine would draw it with one producer, x264 with the streamed final's options (the same file, without the
+// producer and the raw frames between it and the final), so only the export door's calls of that kind move (section C).
+// `exportFullGuard.largepass.sha256.json` was printed from the tree after that change, derived from the large fixture: it is the one the four
+// sections below compare with.
+// Twelve describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
 //
 // THE FRUGAL FIXTURES. `exportFullGuard.frugal.sha256.json` holds every plan of section A built frugal (render.ts `rebuildFrugal`, ExportOptions
@@ -165,7 +169,8 @@ import {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.large.sha256.json";
+const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.largepass.sha256.json";
+const LARGE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.large.sha256.json";
 const MARK_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.mark.sha256.json";
 const BASE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.base.sha256.json";
 const ONEPASS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.onepass.sha256.json";
@@ -180,9 +185,12 @@ const ALWAYS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.always.sha256.
 const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
+/** The combined hash of the fixture printed after a picture above 4096 x 4096 that x264 delivers began to be drawn in one command where the streamed
+ *  engine would draw it with one producer (art-daddy/backlog#599, finding 1 of its QA; set once, when the fixture was made; see the header). */
+const PINNED_COMBINED = "1282d0bcd7c902587a5ebee845769b7ef91c6942c60b6495703ccf6a6fc6cbe3";
 /** The combined hash of the fixture printed after a streamed canvas above 4096 x 4096 began to be drawn within the memory a 16 GB PC gives an
- *  export (art-daddy/backlog#599; set once, when the fixture was made; see the header). */
-const PINNED_COMBINED = "13c1055f40aefa4686cbfcff17f8e4e13962f66199f72d39515d60743d26b6cb";
+ *  export, before such a picture was drawn in one command (art-daddy/backlog#599; kept as the record; see the header). */
+const LARGE_COMBINED = "13c1055f40aefa4686cbfcff17f8e4e13962f66199f72d39515d60743d26b6cb";
 /** The combined hash of the fixture printed after the watermark began to be made once per export, before the bound on large pictures (kept as the
  *  record; see the header). */
 const MARK_COMBINED = "72aef2ad99a9d35561fa5c8df352b123acac5e62aef0c6e5994f44cea1fd6dba";
@@ -1990,9 +1998,9 @@ describe("the full-quality guard", () => {
     expect(fixture.combined, "the fixture is not the one pinned in this file").toBe(
       PINNED_COMBINED,
     );
-    expect(fixture.derivedFrom, "the fixture is made from the mark fixture").toEqual({
-      file: "exportFullGuard.mark.sha256.json",
-      combined: MARK_COMBINED,
+    expect(fixture.derivedFrom, "the fixture is made from the large fixture").toEqual({
+      file: "exportFullGuard.large.sha256.json",
+      combined: LARGE_COMBINED,
     });
     // The base fixture is the tree with the two changes made side by side from the slices fixture, printed: the two fixtures' hashes, as
     // `currentFixture` puts them together, key for key.
@@ -3041,7 +3049,7 @@ function expectWithinTheBound(plan: RenderPlan, key: string): void {
 describe("what the bound on large pictures moved: the mark fixture against the one printed after it", () => {
   const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
     const before = readFixture(MARK_FIXTURE);
-    const now = readFixture(FIXTURE);
+    const now = readFixture(LARGE_FIXTURE);
     const moved = Object.keys(now.hashes)
       .filter((key) => now.hashes[key] !== before.hashes[key])
       .sort();
@@ -3053,6 +3061,8 @@ describe("what the bound on large pictures moved: the mark fixture against the o
     expect(combinedOf(before.hashes), "the mark fixture's own lines").toBe(MARK_COMBINED);
     expect(before.combined).toBe(MARK_COMBINED);
     expect(before.derivedFrom?.file).toBe("exportFullGuard.base.sha256.json");
+    expect(combinedOf(now.hashes), "the large fixture's own lines").toBe(LARGE_COMBINED);
+    expect(now.combined).toBe(LARGE_COMBINED);
     expect(now.derivedFrom).toEqual({
       file: "exportFullGuard.mark.sha256.json",
       combined: MARK_COMBINED,
@@ -3137,6 +3147,86 @@ describe("what the bound on large pictures moved: the mark fixture against the o
     expect(reach.length).toBeGreaterThan(0);
     expect(movedIn(moved, "C")).toEqual(reach);
   });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What drawing a large x264 picture in one command moved (art-daddy/backlog#599, finding 1 of its QA, 14 Dec 2026): the large fixture against the
+// one printed after it (both read from disk), and the calls that moved built again
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures: the export door's calls (section C) under the Automatic engine on the 8K canvas
+ *  that deliver it at its own size, which x264 encodes (no size class of the graphics chip stands for 8K). Section A's 8K rows keep the streamed
+ *  engine for their layers or an engine chosen by hand, or never streamed, so none moves, and the encoder choice (B, D) cannot. A later change of
+ *  the rule shows up as a change of these numbers. */
+const MOVED_BY_THE_LARGE_PASS: Record<SectionName, number> = { A: 0, B: 0, C: 80, D: 0 };
+
+describe("what drawing a large x264 picture in one command moved: the large fixture against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(LARGE_FIXTURE);
+    const now = readFixture(FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+  /** The calls of section C the rule reaches: the Automatic engine, a canvas above 4096 x 4096 delivered at a size above it too (the door's
+   *  project is one clip of a few seconds, at a whole rate: one part of the streamed engine, one picture at a time). */
+  const reached = (keys: readonly string[]): string[] =>
+    keys
+      .filter((key) => key.startsWith("C|") && field(key, "eng") === "auto")
+      .filter((key) => {
+        const [size, rate] = key.split("|")[1].split("@");
+        const [w, h] = size.split("x").map(Number);
+        const delivered = deliveredPicture(
+          { width: w, height: h, fps: Number(rate) },
+          C_SETTINGS[field(key, "args") as CArgs],
+        );
+        return w * h > LARGE_PICTURE && delivered.width * delivered.height > LARGE_PICTURE;
+      })
+      .sort();
+
+  it("keeps the large fixture as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the large fixture's own lines").toBe(LARGE_COMBINED);
+    expect(before.combined).toBe(LARGE_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.large.sha256.json",
+      combined: LARGE_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /above 4096 x 4096 .* in one command/,
+    );
+  });
+
+  it("has the same keys in both, and only the submitted commands (C) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["A", "B", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_LARGE_PASS,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every export call of section C that the Automatic engine now draws in one command because x264 delivers a picture above 4096 x 4096, and no other; each one command now, the same calls on the other engines unmoved", async () => {
+    const { before, now, moved } = both();
+    const reach = reached(Object.keys(now.hashes));
+    expect(reach.length).toBeGreaterThan(0);
+    expect(movedIn(moved, "C")).toEqual(reach);
+    // Built again: each reached call hands the app process one command with no producer steps, on the 8K canvas the streamed engine drew
+    // before; the same call with the streamed engine chosen by hand is the large fixture's, byte for byte.
+    const rows = cRows();
+    for (const key of reach) {
+      const row = rows.find((one) => one.key === key)!;
+      const one = await runC(row);
+      expect(one.hash, `${key}: the new fixture's`).toBe(now.hashes[key]);
+      expect(one.tags, `${key}: one command`).toContain("backend:file-sequence-v1");
+      expect(one.tags, `${key}: no producers`).not.toContain("steps");
+      const streamedKey = key.replace("|eng=auto|", "|eng=partition-pipes-v1|");
+      expect(now.hashes[streamedKey], `${streamedKey}: unmoved`).toBe(before.hashes[streamedKey]);
+    }
+  }, 1_500_000);
 });
 
 // ---------------------------------------------------------------------------------------------------------------------

@@ -20,6 +20,13 @@
 //     clips of one track only, so across two tracks the crossfade is the upper clip's fade in), and a title on top of both.
 //   - qa186-8k-portrait: eight seconds of a 4320 x 7680 canvas (over the 4096 x 4096 gate) with the 8K clip fitted into it (contain).
 //   For these two the app's own choice of x264 setting is taken as it comes (the dialog says which) and checked against the command line.
+// Since #186's second round (finding 1 of this QA: 2 s of 8K with the end card, the watermark and sound peaked over the floor's resident
+// memory, streamed), a build whose exportOptions.ts reads such a picture as `processor-large` draws a picture above 4096 x 4096 that x264
+// delivers in one command where the streamed engine would draw it with one producer: then every 8K scenario but the layers one is checked
+// as one command with no producer (x264 on one thread, lookahead 10 at medium), and the layers one as streamed.
+// AT THE FLOOR: run with ARTDADDY_QA_RENDER_FREE_BYTES=4831838208 (4.5 GiB) in the environment and a debug app built with #186's second
+// round works out every export's limits for that much free memory, the 16 GB floor's 4,096 MiB committed and 3,584 MiB resident, on this
+// PC (a shipped build never reads it). Each export then checks that the app's own job reported those limits.
 // Each export is watched from Save to its end: the dialog before Export, the live command line of every ffmpeg of the app, every
 // process's memory every 200 ms (with its own peaks), the native job's own peaks (stderr `native render ...`), the scratch folder's
 // files and size, and afterwards the file (size, length, frames, a full decode, SHA-256), the journal and what is left on disk.
@@ -46,6 +53,9 @@ const LARGE_PICTURE_PIXELS = 4096 * 4096;
 const BIG_FILE = 40 * MiB;
 const FLAGS_KEY = "artdaddy.exportFlags.v1";
 const COMPARE_RUN = process.env.ARTDADDY_QA186_COMPARE_RUN || "";
+/** Set, a debug app (not the shipped one) works out an export's limits for this much free memory (src-tauri/src/jobs/stream.rs
+ *  `export_memory`): 4831838208 (4.5 GiB) gives the 16 GB floor's, FLOOR. The app inherits it from this run's environment. */
+const FLOOR_FREE = process.env.ARTDADDY_QA_RENDER_FREE_BYTES || "";
 const mib = (b) => (b === null || b === undefined || !Number.isFinite(Number(b)) ? null : Math.round((Number(b) / MiB) * 10) / 10);
 const round1 = (n) => Math.round(n * 10) / 10;
 const total = (list, key) => list.reduce((s, x) => s + (Number(x[key]) || 0), 0);
@@ -467,6 +477,16 @@ function hasChange(d) {
   return d.eval(`import('/src/timeline/exportOptions.ts').then((m) => typeof m.LARGE_PICTURE_PIXELS === 'number', () => null)`).catch(() => null);
 }
 
+/** Whether the page draws a picture above 4096 x 4096 that x264 delivers in one command where the streamed engine would draw it with one
+ *  producer (#186's second round: its exportOptions.ts reads such a picture as `processor-large`). */
+function hasOnePass(d) {
+  return d
+    .eval(
+      `import('/src/timeline/exportOptions.ts').then((m) => typeof m.finalEncoderKind === 'function' && m.finalEncoderKind({ width: 8192, height: 4096, fps: 30 }, 'quality') === 'processor-large', () => null)`,
+    )
+    .catch(() => null);
+}
+
 async function reload(t) {
   await t.d.eval("setTimeout(() => location.reload(), 50), 'ok'").catch(() => null);
   await t.sleep(4000);
@@ -527,7 +547,7 @@ async function dialogBefore(t, { waitForLight = false } = {}) {
 /** One export through the Export dialog to `file`, watched from Save to its end (Cancel pressed at `cancelAt` percent once the final runs),
  *  and what is left once it ended. */
 async function watchedExport(t, { label, file, width, height, seconds, cancelAt = null, waitForLight = false, endMs = 45 * 60_000 }) {
-  const facts = { label, path: file, file: path.basename(file), width, height, seconds, change: await hasChange(t.d) };
+  const facts = { label, path: file, file: path.basename(file), width, height, seconds, change: await hasChange(t.d), onePass: await hasOnePass(t.d), floorFree: FLOOR_FREE || null };
   facts.idleBefore = await appIdle(t);
   if (!facts.idleBefore.idle) t.note(`${label}: the app still ran ${JSON.stringify(facts.idleBefore.running)} after 4 min; exporting anyway`);
   const arenaDir = path.join(process.env.LOCALAPPDATA ?? "", IDENTIFIER, "work", "exports");
@@ -697,30 +717,47 @@ function peaksNote(t, f) {
 }
 
 /** The checks of one export. `veryfast`: the app was expected to pick the faster setting; "dialog": the app's own choice, as its dialog
- *  said it before Export, is what the command line must carry. */
-async function judge(t, f, { veryfast = false, bytes = false } = {}) {
+ *  said it before Export, is what the command line must carry. `streamed`: the export keeps the streamed engine on a build that draws
+ *  a large x264 picture in one command (several layers at once). */
+async function judge(t, f, { veryfast = false, bytes = false, streamed: keepsStreamed = false } = {}) {
   const { label } = f;
   const large = f.width * f.height > LARGE_PICTURE_PIXELS;
   const change = f.change === true;
+  const onePassBuild = change && f.onePass === true;
   const fromDialog = veryfast === "dialog";
   const fast = fromDialog ? f.dialog.light === true : veryfast === true;
   const m = f.memory;
   t.note(
-    `${label}: build has #186: ${f.change}; Save to ${f.end?.status ?? "no end"} ${round1((f.saveToEndMs ?? 0) / 1000)} s; memory of the export's processes: ` +
+    `${label}: build has #186: ${f.change}, its one command above 4096 x 4096: ${f.onePass}; Save to ${f.end?.status ?? "no end"} ${round1((f.saveToEndMs ?? 0) / 1000)} s; memory of the export's processes: ` +
       `sampled sum ${m.sumCommitMiB} MiB committed / ${m.sumResidentMiB} MiB resident (bound from each process's own peak: ${m.boundCommitMiB} / ` +
       `${m.boundResidentMiB}); native: ${JSON.stringify(f.native)}; least free memory ${m.minFreeMiB} MiB; scratch at most ${f.scratch.maxTotalMiB} MiB in ` +
       `${f.scratch.maxFiles} files`,
   );
+  if (f.floorFree)
+    t.check(
+      `${label}: the app worked out the export's limits for ${f.floorFree} bytes free: the 16 GB floor's 4,096 MiB committed and 3,584 MiB resident`,
+      f.native?.budget?.configuredCommit === FLOOR.commit * MiB && f.native?.resident?.limit === FLOOR.resident * MiB,
+      JSON.stringify({ budget: f.native?.budget ?? null, resident: f.native?.resident ?? null }),
+    );
   const fin = f.finals.at(-1) ?? null;
   t.check(`${label}: the export's final command was read while it ran`, fin !== null, `${f.finals.length} final(s), ${f.producers.length} producer(s), ${f.sound.length} sound`);
   if (fin) {
     const streamed = fin.streamed;
+    if (large && onePassBuild && fin.codec === "libx264")
+      t.check(
+        keepsStreamed
+          ? `${label}: streamed, with producers (its layers keep the streamed engine)`
+          : `${label}: drawn in one command with no producer (a picture above 4096 x 4096 that x264 delivers, where the streamed engine would use one producer)`,
+        keepsStreamed ? streamed && f.producers.length > 0 : !streamed && f.producers.length === 0,
+        JSON.stringify({ streamed, producers: f.producers.length }),
+      );
     if (f.chipOff) t.check(`${label}: with the Graphics chip switch Off the final encodes with x264`, fin.codec === "libx264", `${fin.codec}`);
     if (/_(amf|nvenc|qsv)$/.test(fin.codec ?? "")) {
       // Graphics chip Auto picks the chip on this PC up to its own size: x264's threads, preset and lookahead are not this export's.
       t.note(`${label}: the graphics chip encoded (${fin.codec}), as Graphics chip Auto picks on this PC; x264 did not run`);
     } else {
-      const wantThreads = !streamed ? null : large && change ? 1 : f.width * f.height > 1920 * 1080 ? 2 : 1;
+      // Above 4096 x 4096 x264 runs on one thread on either engine; below it, one command leaves the count to x264.
+      const wantThreads = large && change && (streamed || onePassBuild) ? 1 : !streamed ? null : f.width * f.height > 1920 * 1080 ? 2 : 1;
       t.check(`${label}: x264 encodes on ${wantThreads ?? "its own count of"} thread(s)`, fin.codec === "libx264" && fin.threads === wantThreads, JSON.stringify({ codec: fin.codec, threads: fin.threads }));
       const wantPreset = fast ? "veryfast" : null;
       t.check(`${label}: x264's preset is ${wantPreset ?? "its default (medium)"}`, fin.preset === wantPreset, `preset ${fin.preset}`);
@@ -1011,7 +1048,8 @@ const eightKs = [
       t.check("the dialog says Cancelled and names no saved file", f.end?.status === "Cancelled" && !f.end?.saved, f.end?.all?.slice(0, 300));
       t.check("every ffmpeg of the app ended within 10 s of Cancel", f.cancel?.toProcessesGoneMs !== null && f.cancel?.toProcessesGoneMs < 10_000, `${f.cancel?.toProcessesGoneMs} ms (dialog Cancelled after ${f.cancel?.toCancelledMs} ms)`);
       t.check("no file is left where it was to be saved", !existsSync(file), file);
-      t.check("the scratch folder of the export, named at Cancel, is gone", f.cancel?.scratch ? !existsSync(f.cancel.scratch) : false, f.cancel?.scratch ?? "no scratch named");
+      // One command names no folder of parts; what it made in the app's export scratch is checked below.
+      t.check("the scratch folder of the export, named at Cancel, is gone", f.cancel?.scratch ? !existsSync(f.cancel.scratch) : f.onePass === true, f.cancel?.scratch ?? "no scratch named");
       const leftNew = f.arenaAfter.filter((name) => !f.arenaBefore.includes(name));
       if (leftNew.length < f.arenaAfter.length) t.note(`8k-cancel: already in the export scratch before this export: ${f.arenaBefore.join(", ")}`);
       t.check("nothing this export made is left in the app's export scratch", leftNew.length === 0, leftNew.join(", "));
@@ -1044,7 +1082,7 @@ const eightKs = [
       await fasterSetting(t, null);
       const refs = await layersProject(t);
       const f = await watchedExport(t, { label: "8k-layers", file: path.join(outDir(t), "qa186 8k layers.mp4"), width: 8192, height: 4096, seconds: 8, waitForLight: true });
-      await judge(t, f, { veryfast: "dialog" });
+      await judge(t, f, { veryfast: "dialog", streamed: true });
       // A producer's inputs: the app's own copy of an imported file (library/media_<hash>.<ext>) or, for media linked in place, the file itself.
       const inputsOf = (cmd) => [...new Set([...String(cmd).matchAll(/\s-i\s+("[^"]+"|\S+)/g)].map((m) => path.basename(m[1].replace(/"/g, ""))))];
       const readers = f.memory.processes.filter((p) => p.role === "producer").map((p) => ({ pid: p.pid, inputs: inputsOf(p.cmd) }));

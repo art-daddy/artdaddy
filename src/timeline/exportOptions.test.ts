@@ -32,6 +32,7 @@ import {
   promiseLineOf,
   promiseMultipleOf,
   resolutionChoices,
+  STREAMED_PART_SECONDS,
   totalExpectation,
   usableCanvas,
   type ExportCalibration,
@@ -1084,14 +1085,57 @@ describe("the encoder the engine rule is decided for", () => {
     expect(finalEncoderKind(uhd30, "fast", {})).toBe("processor");
     expect(finalEncoderKind(uhd30, "fast", { chip: null })).toBe("processor");
     expect(finalEncoderKind(uhd30, undefined, { chip: "amd" })).toBe("processor");
-    // A picture no size class stands for (8K, 4K at 120 frames, a broken size) is never the chip's.
+    // A picture no size class stands for (8K, 4K at 120 frames, a broken size) is never the chip's: the processor's, and above 4096 x 4096
+    // the processor's large picture, which x264 encodes on one thread looking at most 10 frames ahead on either engine.
     expect(finalEncoderKind({ width: 7680, height: 4320, fps: 30 }, "fast", { chip: "amd" })).toBe(
-      "processor",
+      "processor-large",
     );
     expect(finalEncoderKind({ ...uhd30, fps: 120 }, "fast", { chip: "amd" })).toBe("processor");
     expect(finalEncoderKind({ ...uhd30, fps: Number.NaN }, "fast", { chip: "amd" })).toBe(
       "processor",
     );
+  });
+
+  it("is the processor's large picture exactly above 4096 x 4096 wherever the chip does not encode, and the engine rule reads it as the chip's only for a composite that large (art-daddy/backlog#599)", () => {
+    for (const mode of ["quality", "fast", undefined] as const) {
+      expect(finalEncoderKind({ width: 4096, height: 4096, fps: 30 }, mode)).toBe("processor");
+      expect(finalEncoderKind({ width: 4098, height: 4096, fps: 30 }, mode)).toBe(
+        "processor-large",
+      );
+      expect(finalEncoderKind({ width: 4096, height: 4098, fps: 30 }, mode)).toBe(
+        "processor-large",
+      );
+      expect(finalEncoderKind({ width: 8192, height: 4096, fps: 60 }, mode)).toBe(
+        "processor-large",
+      );
+    }
+    // One minute of one 8K clip at 30 frames a second: one part, a whole rate, one picture at a time.
+    const eightK: RenderWorkload = {
+      width: 7680,
+      height: 4320,
+      fps: 30,
+      durationSeconds: 60,
+      visualClips: 1,
+      captionClips: 0,
+      audioClips: 1,
+      peakVisualLayers: 1,
+      peakMediaLayers: 1,
+    };
+    const composite = { width: 7680, height: 4320 };
+    expect(exceedsOnePass(eightK, composite, "processor-large")).toBe(false);
+    expect(exceedsOnePass(eightK, composite, "processor")).toBe(true);
+    // Never delivered larger than it is drawn, so a composite at or below the bound reads it as the processor's.
+    expect(exceedsOnePass(eightK, { width: 4096, height: 4096 }, "processor-large")).toBe(true);
+    expect(exceedsOnePass(eightK, { width: 3840, height: 2160 }, "processor-large")).toBe(true);
+    // The chip's limits: more clips than one command opens at once, two parts, a rate that is not whole, two pictures at once, five layers.
+    for (const [why, workload] of [
+      ["nine clips", { ...eightK, visualClips: CHIP_ONE_PASS_MAX_CLIPS + 1 }],
+      ["two parts", { ...eightK, durationSeconds: STREAMED_PART_SECONDS + 1 }],
+      ["29.97 frames a second", { ...eightK, fps: 29.97 }],
+      ["two pictures at once", { ...eightK, peakMediaLayers: 2, peakVisualLayers: 2 }],
+      ["five layers", { ...eightK, peakVisualLayers: 5 }],
+    ] as const)
+      expect(exceedsOnePass(workload, composite, "processor-large"), why).toBe(true);
   });
 
   it("says the chip exactly where the encoder policy runs the chip, inside the size classes", () => {
@@ -1108,7 +1152,8 @@ describe("the encoder the engine rule is decided for", () => {
           const policy = finalEncoderPolicy(output, engine as never, mode as never, { chip });
           const kind = finalEncoderKind(output, mode as never, { chip });
           if (kind === "chip") expect(policy.encoder.startsWith("chip-")).toBe(true);
-          if (!policy.encoder.startsWith("chip-")) expect(kind).toBe("processor");
+          if (!policy.encoder.startsWith("chip-"))
+            expect(kind).toBe(width * height > 4096 * 4096 ? "processor-large" : "processor");
           if (sizeClassOf(width, height, fps) !== null)
             expect(kind === "chip").toBe(policy.encoder.startsWith("chip-"));
         },
@@ -1257,28 +1302,43 @@ describe("what the export dialog says before the click", () => {
     expect(
       estimateForDialog(fade, fast, [{ ...streamed, workload: fade }], { chip: "amd" }),
     ).toMatchObject({ seconds: 110, guessed: false });
-    // A chip named for a picture none of its size classes stands for is the processor's engine: the streamed one, whose processor
-    // measurement the chip's first estimate is inferred from.
-    // Above 4096x4096 that engine's final encoder runs on one thread (art-daddy/backlog#599): its measurement is the one read.
+    // A chip named for a picture none of its size classes stands for is the processor's. Above 4096x4096 x264 runs on one thread looking at
+    // most 10 frames ahead on either engine (art-daddy/backlog#599), so an export the streamed engine would draw in one part is drawn in one
+    // command: its measurement is the one read, the chip's first estimate inferred from it.
     const big: RenderWorkload = { ...cut, width: 7680, height: 4320 };
     const bigOut = { width: 7680, height: 4320, fps: 30 };
     const bigX264 = {
-      ...x264,
+      ...x264OnePass,
       workload: big,
       output: bigOut,
-      encoder: "x264-crf" as const,
       elapsedSeconds: 700,
     };
     expect(estimateForDialog(big, fast, [bigX264], { chip: "amd" })).toMatchObject({
       seconds: Math.ceil(700 / CHIP_CAUTIOUS_GAIN),
       guessed: true,
     });
-    // A measurement of the two-thread final it had before says nothing about it: the estimate is the one with no history.
+    // A measurement of the streamed engine says nothing about it any more, nor one of the two-thread final it had before that: the estimate
+    // is the one with no history.
+    for (const other of [
+      { ...bigX264, engine: "partition-pipes-v1" as const },
+      { ...bigX264, engine: "partition-pipes-v1" as const, encoder: "x264-crf-threads2" as const },
+    ])
+      expect(estimateForDialog(big, fast, [other], { chip: "amd" })).toEqual(
+        estimateForDialog(big, fast, [], { chip: "amd" }),
+      );
+    // Two minutes of it: the streamed engine draws it in two parts, so it keeps the streamed engine, and its one-thread final's measurement.
+    const bigLong: RenderWorkload = { ...big, durationSeconds: 120 };
     expect(
-      estimateForDialog(big, fast, [{ ...bigX264, encoder: "x264-crf-threads2" as const }], {
-        chip: "amd",
-      }),
-    ).toEqual(estimateForDialog(big, fast, [], { chip: "amd" }));
+      estimateForDialog(
+        bigLong,
+        fast,
+        [
+          { ...bigX264, workload: bigLong, elapsedSeconds: 300 },
+          { ...bigX264, workload: bigLong, engine: "partition-pipes-v1", elapsedSeconds: 1500 },
+        ],
+        { chip: "amd" },
+      ),
+    ).toMatchObject({ seconds: Math.ceil(1500 / CHIP_CAUTIOUS_GAIN), guessed: true });
     // Two minutes: the streamed engine draws it in two parts, so the chip keeps the streamed engine (one command drawing two parts' sources is
     // not always their pictures): its measurement, not one pass's.
     const long: RenderWorkload = { ...cut, durationSeconds: 120 };

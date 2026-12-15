@@ -1,10 +1,13 @@
 // art-daddy/backlog#599: an 8K export finishes inside the memory the app allows itself on a 16 GB PC. In the 0.31.0 export study every
 // 8K export stopped on a 16 GB laptop (an encoder's allocation failed at the committed-memory limit, "producer 1 failed") and on an
 // 8 GB PC (at that PC's floor). This case exports one second of an 8192x4096 timeline through the app's export door and the native
-// render program, with the program's limits worked out for 4.5 GiB of free memory (ARTDADDY_QA_RENDER_FREE_BYTES, a test-only seam):
-// 3,584 MiB resident and 4,096 MiB committed, the least the app plans with and what that laptop had. The export must finish, and the
-// file must be the whole 8K picture of the source. The normal setting is the hungrier one (more reference frames than the faster
-// setting a long export gets), so it is the one exported. Windows only: the committed-memory limit is a Windows job object.
+// render program, with the program's limits worked out for 4.5 GiB of free memory (ARTDADDY_QA_RENDER_FREE_BYTES, a seam a shipped
+// build does not read): 3,584 MiB resident and 4,096 MiB committed, the least the app plans with and what that laptop had. The export
+// must finish, and the file must be the whole 8K picture of the source. The normal setting is the hungrier one (more reference frames
+// than the faster setting a long export gets), so it is the one exported. The streamed engine is chosen by hand: the Automatic engine
+// draws this export in one command (export8kMemoryBranded.smoke.e2e.ts), and the streamed engine still draws an 8K export that one
+// command does not take (longer than a part, more clips or layers, a frame rate that is not whole) and one whose engine is chosen.
+// Windows only: the committed-memory limit is a Windows job object.
 // Run: npx vitest run --config vitest.smoke.config.ts src/timeline/export8kMemory.smoke.e2e.ts
 import { existsSync, promises as fsp } from "node:fs";
 import os from "node:os";
@@ -22,6 +25,7 @@ import {
   resetE2EDocuments,
   runNativeRenderSequence,
 } from "../tools/__e2e";
+import { useExportJob } from "../store/exportJob";
 import { __resetJobSupervisor, __setJobSupervisor } from "../tools/jobSupervisor";
 import { FakeJobs } from "../test/fakeJobs";
 import { shippedSidecar } from "../test/sidecars";
@@ -75,12 +79,13 @@ beforeAll(() => installE2EDocuments());
 afterAll(async () => {
   await whenExportsSettle();
   __resetJobSupervisor();
+  useExportJob.setState({ engine: "auto" });
   await resetE2EDocuments();
   await fsp.rm(ROOT, { recursive: true, force: true }).catch(() => undefined);
 });
 
 describe.skipIf(!FF || process.platform !== "win32")(
-  "an 8K export within a 16 GB PC's memory",
+  "an 8K export within a 16 GB PC's memory, on the streamed engine",
   () => {
     it("finishes, and the file is the whole 8K picture", async () => {
       await nodeFs.mkdir(ROOT);
@@ -130,6 +135,7 @@ describe.skipIf(!FF || process.platform !== "win32")(
         }
       };
       __setJobSupervisor(jobs);
+      useExportJob.setState({ engine: "partition-pipes-v1" });
       await ensureTimeline(ctx.store);
       expect(((await setCanvasTool({ width: W, height: H, fps: FPS }, ctx)) as Rec).ok).toBe(true);
       const placed = (await addClipsTool(
@@ -158,7 +164,7 @@ describe.skipIf(!FF || process.platform !== "win32")(
         )
         .slice(-20)
         .join("\n");
-      // The streamed engine is the one 8K exports take (and the one the study's exports stopped in).
+      // The streamed engine, chosen by hand (the study's exports stopped in it).
       expect(transport).toBe("partition-pipes-v1");
       expect(ended?.state, `${JSON.stringify(ended).slice(-1500)}\n${memory}`).toBe("done");
       console.log(
