@@ -976,9 +976,9 @@ function lookDecodeFor(
  *  the deepest frame asked for, which made a look at minute 14 cost 14 minutes of encode (UJ-012).
  *  The frame shows what the export shows at that instant, with the inspect grid and an \"f<frame>\"
  *  label drawn on at 768 px. As it ships (the look switch, lookLean.ts) the graph composites at those
- *  768 px and reads each 8-bit SDR layer from its preview copy where one exists, so fine lines and
- *  small text come out a little softer than the export's frame fitted to 768 px; with the switch off
- *  it is exactly that frame. */
+ *  768 px and reads each 8-bit SDR layer from its preview copy where one exists: the same layers in
+ *  the same places, each drawn once at the look's size rather than at the canvas's and then fitted.
+ *  With the switch off it is the export's frame fitted to 768 px, exactly. */
 export async function inspectTimelineTool(
   args: Record<string, unknown>,
   ctx: ClientToolContext | null,

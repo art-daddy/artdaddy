@@ -1,8 +1,9 @@
 // The look switch (art-daddy/backlog#273), both speed-ups ON as it ships (decided 15 Dec 2026): a timeline look draws its
 // frame at the size the model is sent (768 px on its long side, tools/inspect.ts) instead of the canvas's, and reads a
 // layer from the preview copy the app keeps of its file (720p, a keyframe every 15 frames: preview/mediaProxy.ts) instead of
-// the original. Either one makes a look cheaper, and either one makes the look's picture differ a little from the export's
-// (fine lines and small text come out softer); what is on screen, and where, does not change.
+// the original. Either one makes a look cheaper, and neither changes what is on screen, or where: the size draws each layer
+// once at the look's size instead of at the canvas's and then fitting the frame (a line 1 px wide at 1080p is about 0.4 px
+// at 768), and the copy is a 720p encode of the same frames.
 //
 // What never changes: the renderer is the export's own graph (timeline/render.ts) in every case, and an export never reads
 // this switch. The switch changes only the files that graph reads and the size it composites at; the preview's renderer
