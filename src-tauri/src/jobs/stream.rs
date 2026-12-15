@@ -343,6 +343,9 @@ struct State {
   /// How many times the work has been held so far: a worker's start knows from it that a hold came and went while its
   /// sources were checked (`Control::spawn`).
   holds: u64,
+  /// A held worker has ended (something else ended it: a held worker runs nothing): the export cannot go on without it. Set by
+  /// the worker's own reaper under the same lock that takes it off the books, so the hold is never let go for want of seeing it.
+  held_failed: bool,
 }
 
 /// An export held still at the PC's memory floor (art-daddy/backlog#600): each of its workers, frozen with its memory, its
@@ -474,14 +477,15 @@ impl Control {
 
   /// Start a worker of the work. Never while the work is held (art-daddy/backlog#600): the start waits for the work to go on,
   /// so no part of a held export runs, a worker's first step included. And `guard` (the export's source checks, which can block
-  /// on a disk that stopped answering) runs with no lock held, so Cancel, Quit, the hold's watch and a worker's end never wait
-  /// for it; the work is checked again once it has passed, under the same lock the worker is started and registered with, and a
-  /// hold that came and went while the sources were checked is waited out and the sources checked again.
+  /// on a disk that stopped answering) runs on a thread of its own with no lock held (`checked`), so Cancel, Quit, the hold's
+  /// watch and a worker's end never wait for it, and a stopped export ends without it; the work is checked again once it has
+  /// passed, under the same lock the worker is started and registered with, and a hold that came and went while the sources
+  /// were checked is waited out and the sources checked again.
   fn spawn(self: &Arc<Self>, executable: &Path, args: &[String], cwd: Option<&str>,
     input: bool, role: WorkerRole, guard: &StartGuard) -> Result<TrackedChild, String> {
     loop {
       let holds = self.unheld()?;
-      guard()?;
+      self.checked(guard)?;
       let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
       self.startable(&state)?;
       if state.holds != holds { continue; }
@@ -513,13 +517,43 @@ impl Control {
     }
   }
 
-  /// Whether a worker may still start: not once the work is stopped or settled, or its deadline has passed.
+  /// `guard`'s answer, waited for only while a worker may still start: the check runs on a thread of its own, and once the work
+  /// is stopped, settled, past its deadline or refused by its memory guard the start gives up at once, whatever the check is
+  /// doing, so the work (and the export lane it holds) ends without it (art-daddy/artdaddy#197's review, round 2). An answer
+  /// that comes after that is dropped: nothing starts from it.
+  fn checked(self: &Arc<Self>, guard: &StartGuard) -> Result<(), String> {
+    let (answer, answered) = std::sync::mpsc::sync_channel(1);
+    let check = guard.clone();
+    let control = Arc::downgrade(self);
+    std::thread::Builder::new().name("export-source-check".into()).spawn(move || {
+      let _ = answer.send(check());
+      // Told under the lock, so that a start that has just found no answer cannot miss it.
+      if let Some(control) = control.upgrade() {
+        let _state = control.state.lock().unwrap_or_else(|error| error.into_inner());
+        control.released.notify_all();
+      }
+    }).map_err(|error| format!("source check could not start: {error}"))?;
+    let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    loop {
+      match answered.try_recv() {
+        Ok(checked) => return checked,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err("source check ended without an answer".into()),
+        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+      }
+      self.startable(&state)?;
+      state = self.released.wait_timeout(state, Duration::from_millis(100)).unwrap_or_else(|error| error.into_inner()).0;
+    }
+  }
+
+  /// Whether a worker may still start: not once the work is stopped or settled, its deadline has passed or its memory guard has
+  /// refused it (a refusal is recorded before the stop that follows it: nothing may start in between).
   fn startable(&self, state: &State) -> Result<(), String> {
     if state.cancelled { return Err("streaming render was cancelled before worker start".into()); }
     if state.settled { return Err("streaming render had settled before worker start".into()); }
     if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
       return Err("render execution deadline expired before worker start".into());
     }
+    if state.resource_failure.is_some() { return Err("render memory guard stopped the work before worker start".into()); }
     Ok(())
   }
 
@@ -591,9 +625,13 @@ impl Control {
 
   /// The memory guard, the PC floor and the execution deadline, on a thread of their own until the work settles. At the PC's
   /// floor an export is held still (`holds_at_floor`), and `observer` is told so on the job's output, again every
-  /// `activity::MARK_EVERY` while it stays held, and told when it goes on; it is never called with the state locked.
+  /// `activity::MARK_EVERY` while it stays held, and told when it goes on. It is told on a thread of its own, so that the watch
+  /// waits for nothing but its own looks: an observer slow to take a mark (the supervisor, the page) never holds up a hold's
+  /// end, its limit or a stop (art-daddy/artdaddy#197's review, round 2).
   fn watch(self: &Arc<Self>, observer: Observer) {
     let control = self.clone();
+    let (marks, told) = std::sync::mpsc::channel::<&'static str>();
+    std::thread::spawn(move || for mark in told { observer(ProcEvent::Stdout(mark.into())); });
     std::thread::spawn(move || {
       // When the page was last told the work is held.
       let mut marked: Option<Instant> = None;
@@ -668,11 +706,13 @@ impl Control {
             }
             ended = Self::a_held_worker_failed(&state);
           }
-          // Not if a held worker has ended meanwhile: the export cannot go on without it. Let go with the state locked, so that no
-          // stop comes between the hold's end and its workers going on: a stop takes the hold first, or ends the workers after.
+          // Not if a held worker has ended meanwhile: the export cannot go on without it. Nor while a failure stands (the export's
+          // own memory guard, on this very look): a failed export is stopped with its workers still held, so none of them runs
+          // again and no worker waiting to start does. Let go with the state locked, so that no stop comes between the hold's end
+          // and its workers going on: a stop takes the hold first, or ends the workers after.
           Some(super::budget::Look::Resume) => {
             ended = Self::a_held_worker_failed(&state);
-            if !ended && state.held.take().is_some() {
+            if !ended && state.resource_failure.is_none() && state.held.take().is_some() {
               say = Some(RESUMED_MARK);
               control.released.notify_all();
               #[cfg(test)]
@@ -692,11 +732,8 @@ impl Control {
           say = Some(PAUSED_MARK);
         }
         if let Some(mark) = say {
-          drop(state);
-          observer(ProcEvent::Stdout(mark.into()));
+          let _ = marks.send(mark);
           marked = (mark == PAUSED_MARK).then(Instant::now);
-          state = control.state.lock().unwrap_or_else(|error| error.into_inner());
-          if state.settled { return; }
         }
         let poll = Duration::from_millis(100);
         state = control.settled.wait_timeout(state, remaining.map_or(poll, |remaining| remaining.min(poll)))
@@ -705,10 +742,11 @@ impl Control {
     });
   }
 
-  /// Whether something else has ended a held worker (the person, from the PC's task manager; the PC itself, out of memory).
-  /// Nothing else may see it: the app's copy into a held encoder waits on the encoder, not on the worker it copies from.
+  /// Whether something else has ended a held worker (the person, from the PC's task manager; the PC itself, out of memory),
+  /// whether it is still on the books or its reaper has already taken it off (`State::held_failed`). Nothing else may see it:
+  /// the app's copy into a held encoder waits on the encoder, not on the worker it copies from.
   fn a_held_worker_failed(state: &State) -> bool {
-    state.held.as_ref().is_some_and(|held| held.workers.keys().any(|pid| state.children.get(pid)
+    state.held_failed || state.held.as_ref().is_some_and(|held| held.workers.keys().any(|pid| state.children.get(pid)
       .is_some_and(|worker| matches!(worker.child.try_wait(), Ok(Some(status)) if !status.success()))))
   }
 
@@ -731,10 +769,14 @@ impl Control {
   }
 
   fn finish_output(&self, producer: Result<(), String>) -> Result<(), String> {
-    let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-    let cleanup = if !state.children.is_empty() { Err("native output still has unsettled writers".into()) }
-      else if let Some(output) = state.final_output.as_mut() { output.finish(producer.is_ok()) }
-      else { Ok(()) };
+    // Taken from under the lock before it is settled: settling reads the export's file on its destination's disk (and may remove
+    // it), and nothing that takes this lock (a stop, Quit) may wait for that disk.
+    let output = {
+      let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+      if !state.children.is_empty() { return with_cleanup(producer, Err("native output still has unsettled writers".into())); }
+      state.final_output.take()
+    };
+    let cleanup = match output { Some(mut output) => output.finish(producer.is_ok()), None => Ok(()) };
     with_cleanup(producer, cleanup)
   }
 
@@ -812,7 +854,8 @@ struct TrackedChild {
 impl TrackedChild {
   fn child(&self) -> &SharedChild { self.child.as_ref().expect("tracked worker exists") }
 
-  /// The worker's end: its own failure is a cause, an end the app gave it while stopping the work is a knock-on.
+  /// The worker's end: its own failure is a cause, an end the app gave it while stopping the work is a knock-on. A held worker's
+  /// failure is recorded under the same lock that takes it off the books (`State::held_failed`).
   fn wait(mut self) -> Result<(), Failure> {
     let status = self.child().wait().map_err(|error| Failure::new(Weight::Cause, error.to_string()))?;
     let pid = self.child().id();
@@ -820,6 +863,7 @@ impl TrackedChild {
       let mut state = self.control.state.lock().unwrap_or_else(|error| error.into_inner());
       state.children.remove(&pid);
       let let_go = state.held.as_mut().and_then(|held| held.workers.remove(&pid));
+      if let_go.is_some() && !status.success() { state.held_failed = true; }
       (state.stopped.contains(&pid), let_go)
     };
     drop(let_go);
@@ -838,7 +882,10 @@ impl Drop for TrackedChild {
         let let_go = {
           let mut state = self.control.state.lock().unwrap_or_else(|error| error.into_inner());
           state.children.remove(&child.id());
-          state.held.as_mut().and_then(|held| held.workers.remove(&child.id()))
+          let let_go = state.held.as_mut().and_then(|held| held.workers.remove(&child.id()));
+          // A held worker given up on: the export cannot go on without it either.
+          if let_go.is_some() { state.held_failed = true; }
+          let_go
         };
         drop(let_go);
       }

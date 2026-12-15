@@ -649,6 +649,23 @@ enum PathLeaseOperation<'a> {
   RenderScratch(&'a ExportDelivery),
 }
 
+/// What a lease check reads from disk, read with no lock held (`Supervisor::lease_reads`; art-daddy/artdaddy#197's review, round
+/// 2: the check read every file an active export leases while holding the journal's and the job table's locks, so one disk that
+/// stopped answering held up Cancel, Quit, the hold's marks and every export after it). Each leased path as written: where it
+/// resolves now and, when the check compares files, which file it is; and each export's private folder, resolved. A check that
+/// needs a path with no reading here (an export admitted or bound since) refuses with `LEASES_CHANGED`, and its caller reads
+/// again.
+#[derive(Default)]
+struct LeaseReads {
+  files: bool,
+  paths: HashMap<String, (Result<PathBuf, String>, Option<Result<same_file::Handle, (std::io::ErrorKind, String)>>)>,
+  folders: HashMap<String, Option<PathBuf>>,
+}
+
+/// A lease check met a path it had not read (`LeaseReads`): the caller reads again, `LEASE_READS` times at most.
+const LEASES_CHANGED: &str = "export leases changed while they were read; try again";
+const LEASE_READS: usize = 3;
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InitialEntryPoint {
@@ -1062,6 +1079,9 @@ const EXPORT_EXECUTION_LIMIT_MS: u64 = 8 * 60 * 60 * 1000;
 /// a slow drive can take minutes. The app process says it is still checking this often, so the page's watch for an export
 /// that stood still does not take the quiet for a stall (`artdaddy_verify=N` on the job's output, N always growing).
 const VERIFY_BEAT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the app, quitting, waits for each job's cancel to be recorded once every worker has been told to end. A journal on a
+/// disk that stops answering keeps the app from quitting for no longer than this.
+const QUIT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
 // A persisted plan may have created its entry even when confirmation failed.
 struct InitialEntryCharge(Option<workspace::Charge>);
@@ -1478,7 +1498,7 @@ impl Supervisor {
   }
 
   fn create_initial_entry(&self, entries: &mut HashMap<String, ExportDelivery>, planned: ExportDelivery,
-    kind: InitialEntryKind) -> Result<ExportDelivery, String> {
+    kind: InitialEntryKind, reads: &LeaseReads) -> Result<ExportDelivery, String> {
     if planned.version != 3 { return Err("new export entries require versioned ownership evidence".into()); }
     planned.validate_initial_ownership()?;
     let previous = entries.get(&planned.id).cloned();
@@ -1506,7 +1526,7 @@ impl Supervisor {
       InitialEntryKind::Stage => PathLeaseOperation::Mutation,
       InitialEntryKind::RenderScratch => PathLeaseOperation::RenderScratch(&planned),
     };
-    self.require_unleased_path(&path, entries.values(), operation)?;
+    self.require_unleased_path(&path, entries.values(), operation, reads)?;
     self.account_workspace(entries)?;
     let parent = path.parent().ok_or("initial export entry has no parent")?;
     if kind == InitialEntryKind::RenderScratch {
@@ -1604,44 +1624,51 @@ impl Supervisor {
     let _capacity = self.claim_export_output(id)?;
     let request_sha256 = format!("{:x}", Sha256::digest(serde_json::to_vec(&(&files, &fonts)).map_err(|error| error.to_string())?));
     let root = self.journal()?;
-    let mut entries = self.deliveries.lock().map_err(|error| error.to_string())?;
-    self.account_workspace(&entries)?;
-    let current = entries.get_mut(id).ok_or("render staging has no admitted delivery intent")?;
-    if !matches!(current.source, DeliverySource::Render { .. }) || current.state != "prepared" || current.producer_complete {
-      return Err("render staging intent is no longer eligible".into());
-    }
-    if let Some(scratch) = &current.render_scratch {
-      if scratch.ready && scratch.request_sha256 == request_sha256 {
-        self.validate_render_scratch(current, Some(&scratch.path))?;
-        return Ok(scratch.path.clone());
+    let mut reads_left = LEASE_READS;
+    let (mut entries, path, reserved_bytes) = loop {
+      let reads = self.lease_reads(&[], &[])?;
+      let mut entries = self.deliveries.lock().map_err(|error| error.to_string())?;
+      self.account_workspace(&entries)?;
+      let current = entries.get_mut(id).ok_or("render staging has no admitted delivery intent")?;
+      if !matches!(current.source, DeliverySource::Render { .. }) || current.state != "prepared" || current.producer_complete {
+        return Err("render staging intent is no longer eligible".into());
       }
-      return Err("render staging request changed or its previous write did not complete".into());
-    }
-    if current.render_job.is_some() { return Err("render staging cannot replace an admitted worker's inputs".into()); }
-    self.record_execution_clock(current, false)?;
-    let work = self.infrastructure.scratch_arena()?;
-    {
-      let _journal = lock_export_journal(root)?;
-      root.ensure_directory(work)?;
-    }
-    let path = work.join(format!("render-{id}-{}", &request_sha256[..16])).to_string_lossy().into_owned();
-    let font_bytes = fonts.iter().try_fold(0u64, |total, font| {
-      let bytes = self.export_font_root.as_ref().and_then(|root| std::fs::metadata(root.join(font)).ok())
-        .map(|metadata| metadata.len()).unwrap_or(32 * 1024 * 1024);
-      total.checked_add(bytes).ok_or("render font workspace size overflow")
-    })?;
-    let reserved_bytes = (bytes as u64).checked_add(font_bytes).ok_or("render staging workspace size overflow")?;
-    let reserved_entries = (files.len() + fonts.len() + usize::from(!fonts.is_empty()) + 1) as u64;
-    let mut reserved = current.clone();
-    if reserved.version == 2 {
-      let stage = std::fs::symlink_metadata(&reserved.stage_path).map_err(|error| error.to_string())?;
-      if !stage.is_file() || stage.file_type().is_symlink() { return Err("legacy staging ownership cannot be upgraded from an unavailable regular file".into()); }
-      reserved.version = 3;
-      reserved.stage_ownership = Some(InitialEntryOwnership::Created);
-    }
-    reserved.render_scratch = Some(RenderScratch { path: path.clone(), request_sha256, ready: false, files: Vec::new(), reserved_bytes, reserved_entries,
-      ownership: Some(InitialEntryOwnership::Planned) });
-    self.create_initial_entry(&mut entries, reserved, InitialEntryKind::RenderScratch)?;
+      if let Some(scratch) = &current.render_scratch {
+        if scratch.ready && scratch.request_sha256 == request_sha256 {
+          self.validate_render_scratch(current, Some(&scratch.path))?;
+          return Ok(scratch.path.clone());
+        }
+        return Err("render staging request changed or its previous write did not complete".into());
+      }
+      if current.render_job.is_some() { return Err("render staging cannot replace an admitted worker's inputs".into()); }
+      self.record_execution_clock(current, false)?;
+      let work = self.infrastructure.scratch_arena()?;
+      {
+        let _journal = lock_export_journal(root)?;
+        root.ensure_directory(work)?;
+      }
+      let path = work.join(format!("render-{id}-{}", &request_sha256[..16])).to_string_lossy().into_owned();
+      let font_bytes = fonts.iter().try_fold(0u64, |total, font| {
+        let bytes = self.export_font_root.as_ref().and_then(|root| std::fs::metadata(root.join(font)).ok())
+          .map(|metadata| metadata.len()).unwrap_or(32 * 1024 * 1024);
+        total.checked_add(bytes).ok_or("render font workspace size overflow")
+      })?;
+      let reserved_bytes = (bytes as u64).checked_add(font_bytes).ok_or("render staging workspace size overflow")?;
+      let reserved_entries = (files.len() + fonts.len() + usize::from(!fonts.is_empty()) + 1) as u64;
+      let mut reserved = current.clone();
+      if reserved.version == 2 {
+        let stage = std::fs::symlink_metadata(&reserved.stage_path).map_err(|error| error.to_string())?;
+        if !stage.is_file() || stage.file_type().is_symlink() { return Err("legacy staging ownership cannot be upgraded from an unavailable regular file".into()); }
+        reserved.version = 3;
+        reserved.stage_ownership = Some(InitialEntryOwnership::Created);
+      }
+      reserved.render_scratch = Some(RenderScratch { path: path.clone(), request_sha256: request_sha256.clone(), ready: false, files: Vec::new(),
+        reserved_bytes, reserved_entries, ownership: Some(InitialEntryOwnership::Planned) });
+      match self.create_initial_entry(&mut entries, reserved, InitialEntryKind::RenderScratch, &reads) {
+        Err(error) if error == LEASES_CHANGED && reads_left > 1 => reads_left -= 1,
+        created => { created?; break (entries, path, reserved_bytes); }
+      }
+    };
     let current = entries.get_mut(id).ok_or("initial render intent disappeared")?;
     let owned = PathBuf::from(&path);
     let mut written_bytes = 0u64;
@@ -1744,37 +1771,48 @@ impl Supervisor {
     let dest_path = parent.join(dest.file_name().ok_or("export destination has no filename")?).to_string_lossy().into_owned();
     let destination_key = |path: &str| if cfg!(target_os = "windows") { path.to_lowercase() } else { path.to_string() };
     if destination_key(&stage_path) == destination_key(&dest_path) { return Err("staging aliases the destination".into()); }
-    let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
-    if deliveries.len() >= EXPORT_JOURNAL_ENTRY_LIMIT { return Err("export recovery-intent budget is full; finish pending follow-ups before exporting".into()); }
-    if deliveries.values().any(|entry| destination_key(&entry.dest_path) == destination_key(&dest_path) && entry.state != "published" && entry.state != "cancelled" && entry.state != "failed") {
-      return Err("export destination is already reserved".into());
-    }
-    if deliveries.contains_key(&id) { return Err("export intent already exists".into()); }
+    // The sources are read before the journal's lock is taken: a source on a disk that stops answering holds up this admission
+    // alone (art-daddy/artdaddy#197's review, round 2). What the journal refuses is still said first.
     let sources = match &source {
       DeliverySource::Render { paths } => {
-        if paths.len() > 16384 { return Err("export dependency count exceeds admission budget".into()); }
-        for path in paths {
-          if !Path::new(path).is_absolute() || !Path::new(path).is_file() { return Err("export dependency is unavailable at admission".into()); }
-        }
-        Vec::new()
+        if paths.len() > 16384 { Err("export dependency count exceeds admission budget".to_string()) }
+        else if paths.iter().any(|path| !Path::new(path).is_absolute() || !Path::new(path).is_file()) {
+          Err("export dependency is unavailable at admission".to_string())
+        } else { Ok(Vec::new()) }
       }
       DeliverySource::Copy { path, media_ref } => {
-        if media_ref.is_empty() || !Path::new(path).is_absolute() { return Err("copy export needs an imported source identity".into()); }
-        vec![(path.clone(), artifact_identity(Path::new(path))?)]
+        if media_ref.is_empty() || !Path::new(path).is_absolute() { Err("copy export needs an imported source identity".to_string()) }
+        else { artifact_identity(Path::new(path)).map(|identity| vec![(path.clone(), identity)]) }
       }
     };
-    let execution_queued_at_ms = Some(now_ms());
-    let delivery = ExportDelivery { version: 3, id: id.clone(), project_dir, stage_path, dest_path,
-      state: "failed".into(), identity: None, created_at: admitted_at, render_job: None, sources, recovery_attempts: 0, source, followups_done: false,
-      command_sha256: None, worker_identity: None, producer_complete: false, execution_queued_at_ms, execution_queued_ms: 0,
-      render_scratch: None, copy_scratch: None, stage_ownership: Some(InitialEntryOwnership::Planned),
-      admitted_launch: Some(self.launch_id.to_string()) };
-    self.require_unleased_path(Path::new(&delivery.dest_path), deliveries.values().chain(std::iter::once(&delivery)), PathLeaseOperation::Mutation)?;
-    let delivery = self.create_initial_entry(&mut deliveries, delivery, InitialEntryKind::Stage)?;
-    let queued = if matches!(delivery.source, DeliverySource::Copy { .. }) { Some(self.retain_copy_job(&delivery, JobState::Queued)?) } else { None };
-    drop(deliveries);
-    if let Some(view) = queued { (self.notify)(Notice::Changed(view)); }
-    Ok(delivery)
+    let mut reads_left = LEASE_READS;
+    loop {
+      let execution_queued_at_ms = Some(now_ms());
+      let delivery = ExportDelivery { version: 3, id: id.clone(), project_dir: project_dir.clone(), stage_path: stage_path.clone(),
+        dest_path: dest_path.clone(), state: "failed".into(), identity: None, created_at: admitted_at, render_job: None,
+        sources: sources.clone().unwrap_or_default(), recovery_attempts: 0, source: source.clone(), followups_done: false,
+        command_sha256: None, worker_identity: None, producer_complete: false, execution_queued_at_ms, execution_queued_ms: 0,
+        render_scratch: None, copy_scratch: None, stage_ownership: Some(InitialEntryOwnership::Planned),
+        admitted_launch: Some(self.launch_id.to_string()) };
+      let reads = self.lease_reads(&[Path::new(&dest_path), Path::new(&stage_path)], &[&delivery])?;
+      let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
+      if deliveries.len() >= EXPORT_JOURNAL_ENTRY_LIMIT { return Err("export recovery-intent budget is full; finish pending follow-ups before exporting".into()); }
+      if deliveries.values().any(|entry| destination_key(&entry.dest_path) == destination_key(&dest_path) && entry.state != "published" && entry.state != "cancelled" && entry.state != "failed") {
+        return Err("export destination is already reserved".into());
+      }
+      if deliveries.contains_key(&id) { return Err("export intent already exists".into()); }
+      sources.as_ref().map_err(Clone::clone)?;
+      let admitted = self.require_unleased_path(Path::new(&delivery.dest_path), deliveries.values().chain(std::iter::once(&delivery)),
+        PathLeaseOperation::Mutation, &reads).and_then(|()| self.create_initial_entry(&mut deliveries, delivery, InitialEntryKind::Stage, &reads));
+      let delivery = match admitted {
+        Err(error) if error == LEASES_CHANGED && reads_left > 1 => { reads_left -= 1; continue; }
+        admitted => admitted?,
+      };
+      let queued = if matches!(delivery.source, DeliverySource::Copy { .. }) { Some(self.retain_copy_job(&delivery, JobState::Queued)?) } else { None };
+      drop(deliveries);
+      if let Some(view) = queued { (self.notify)(Notice::Changed(view)); }
+      return Ok(delivery);
+    }
   }
 
   fn require_completed_producer(&self, delivery: &ExportDelivery) -> Result<(), String> {
@@ -1874,21 +1912,28 @@ impl Supervisor {
     })?;
     let expected = captured.identity.as_ref().ok_or("export has no verified identity")?;
     if actual.sha256 != expected.sha256 || actual.size != expected.size { return Err("export artifact identity differs at publication".into()); }
-    let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
     // Where the file goes: its destination, or, for a recovery that finds anything there, a free name beside it (decided
-    // here, under the lock, before anything is moved).
-    let mut beside = None;
-    if checked_stage {
-      let owner = deliveries.get(id).ok_or("unknown export intent")?;
-      // The admitted destination stays held to every rule it always was, whether or not the file then goes beside it.
-      self.require_unleased_path(Path::new(&owner.dest_path), deliveries.values(), PathLeaseOperation::ExportDestination(owner))?;
-      if let Some(path) = self.recovered_publication_target(owner, deliveries.values())? {
+    // here, under the lock, before anything is moved). The paths other exports lease are read first, with no lock held.
+    let mut reads_left = LEASE_READS;
+    let (mut deliveries, beside) = loop {
+      let reads = self.lease_reads(&[Path::new(&captured.dest_path)], &[])?;
+      let deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
+      let checked = (|| -> Result<Option<String>, String> {
+        if !checked_stage { return Ok(None); }
+        let owner = deliveries.get(id).ok_or("unknown export intent")?;
+        // The admitted destination stays held to every rule it always was, whether or not the file then goes beside it.
+        self.require_unleased_path(Path::new(&owner.dest_path), deliveries.values(), PathLeaseOperation::ExportDestination(owner), &reads)?;
+        let Some(path) = self.recovered_publication_target(owner, deliveries.values())? else { return Ok(None) };
         let mut moved = owner.clone();
         moved.dest_path = path;
-        self.require_unleased_path(Path::new(&moved.dest_path), deliveries.values(), PathLeaseOperation::ExportDestination(&moved))?;
-        beside = Some(moved.dest_path);
+        self.require_unleased_path(Path::new(&moved.dest_path), deliveries.values(), PathLeaseOperation::ExportDestination(&moved), &reads)?;
+        Ok(Some(moved.dest_path))
+      })();
+      match checked {
+        Err(error) if error == LEASES_CHANGED && reads_left > 1 => reads_left -= 1,
+        checked => break (deliveries, checked?),
       }
-    }
+    };
     let delivery = deliveries.get_mut(id).ok_or("unknown export intent")?;
     self.require_completed_producer(delivery)?;
     if delivery.state != "published" && Path::new(&delivery.stage_path).exists() != checked_stage {
@@ -1960,13 +2005,89 @@ impl Supervisor {
   pub fn with_unleased_paths<T>(&self, paths: &[&Path], operation: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     self.infrastructure.validate_namespaces()?;
     if paths.is_empty() { return Err("filesystem mutation has no admitted paths".into()); }
-    let deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
-    for path in paths { self.require_unleased_path(path, deliveries.values(), PathLeaseOperation::Mutation)?; }
-    operation()
+    let mut reads_left = LEASE_READS;
+    loop {
+      let reads = self.lease_reads(paths, &[])?;
+      let deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
+      match paths.iter().try_for_each(|path| self.require_unleased_path(path, deliveries.values(), PathLeaseOperation::Mutation, &reads)) {
+        Err(error) if error == LEASES_CHANGED && reads_left > 1 => reads_left -= 1,
+        Err(error) => return Err(error),
+        Ok(()) => return operation(),
+      }
+    }
   }
 
+  /// The jobs that have not ended, read at once: the job table is never held while anything else is read.
+  fn running(&self) -> HashSet<String> {
+    self.lock().jobs.iter().filter(|(_, job)| job.state != JobState::Exited).map(|(id, _)| id.clone()).collect()
+  }
+
+  /// The paths `delivery` leases, in the order a lease check compares them: what it reads (its declared files, its sources,
+  /// its staged inputs, its copy's temporary) and, while it owns them, its stage and (unless it is the check's own `owner`) its
+  /// destination.
+  fn leased_paths(delivery: &ExportDelivery, stage_owned: bool, owner: Option<&str>) -> Vec<String> {
+    let mut paths = match &delivery.source {
+      DeliverySource::Render { paths } => paths.clone(),
+      DeliverySource::Copy { path, .. } => vec![path.clone()],
+    };
+    paths.extend(delivery.sources.iter().map(|(path, _)| path.clone()));
+    if let Some(scratch) = &delivery.render_scratch {
+      paths.extend(scratch.files.iter().map(|(relative, _)| Path::new(&scratch.path).join(relative).to_string_lossy().into_owned()));
+    }
+    paths.extend(delivery.copy_scratch.clone());
+    if stage_owned { paths.push(delivery.stage_path.clone()); }
+    if stage_owned && owner != Some(delivery.id.as_str()) { paths.push(delivery.dest_path.clone()); }
+    paths
+  }
+
+  /// The private folder `delivery` renders in, if any.
+  fn leased_folder(delivery: &ExportDelivery) -> Option<&str> {
+    delivery.render_scratch.as_ref().map(|scratch| scratch.path.as_str())
+      .or_else(|| delivery.render_job.as_ref().and_then(|job| job.cwd.as_deref()))
+  }
+
+  /// Reads, with no lock held, every path a lease check of `targets` may compare (`LeaseReads`): the paths of each export that
+  /// leases now, and of `extra` (one about to be admitted or bound). A path on a disk that has stopped answering holds up this
+  /// read only, never anything waiting on the journal's or the job table's lock. Files are opened only when a target is an
+  /// existing file.
+  fn lease_reads(&self, targets: &[&Path], extra: &[&ExportDelivery]) -> Result<LeaseReads, String> {
+    let files = targets.iter().any(|target| canonical_export_path(target).is_ok_and(|target| target.is_file()));
+    let running = self.running();
+    let (paths, folders) = {
+      let deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
+      let mut paths = HashSet::new();
+      let mut folders = HashSet::new();
+      for delivery in deliveries.values().chain(extra.iter().copied()) {
+        if delivery.state == "published" || delivery.followups_done {
+          if !running.contains(&delivery.id) { continue; }
+        }
+        paths.extend(Self::leased_paths(delivery, true, None));
+        if let Some(folder) = Self::leased_folder(delivery) { folders.insert(folder.to_owned()); }
+      }
+      (paths, folders)
+    };
+    let mut reads = LeaseReads { files, ..LeaseReads::default() };
+    for path in paths {
+      #[cfg(test)]
+      if let Some(hook) = &self.lease_hook { hook(Path::new(&path)); }
+      let resolved = canonical_export_path(Path::new(&path));
+      let file = match &resolved {
+        Ok(resolved) if files => Some(same_file::Handle::from_path(resolved).map_err(|error| (error.kind(), error.to_string()))),
+        _ => None,
+      };
+      reads.paths.insert(path, (resolved, file));
+    }
+    for folder in folders {
+      let resolved = Path::new(&folder).canonicalize().ok();
+      reads.folders.insert(folder, resolved);
+    }
+    Ok(reads)
+  }
+
+  /// Refuses `path` while an active export leases it, comparing what `reads` read of every leased path with the path itself
+  /// (read here: it is the caller's own). Nothing else is read here, and the job table is not held while anything is.
   fn require_unleased_path<'a>(&self, path: &Path, deliveries: impl Iterator<Item = &'a ExportDelivery>,
-    operation: PathLeaseOperation<'_>) -> Result<(), String> {
+    operation: PathLeaseOperation<'_>, reads: &LeaseReads) -> Result<(), String> {
     let key = export_path_key;
     let dependency_path = canonical_export_path;
     let canonical = self.infrastructure.authorize_path(path, operation)?;
@@ -1982,43 +2103,36 @@ impl Supervisor {
     };
     let prefix = format!("{}/", target.trim_end_matches('/'));
     let target_file = if canonical.is_file() {
+      // The leased files were opened only if a target was a file when they were read: one that has become one since reads again.
+      if !reads.files { return Err(LEASES_CHANGED.into()); }
       Some(same_file::Handle::from_path(&canonical).map_err(|error| error.to_string())?)
     } else { None };
-    let state = self.lock();
+    let running = self.running();
     for delivery in deliveries {
-      let running = state.jobs.get(&delivery.id).is_some_and(|job| job.state != JobState::Exited);
+      let running = running.contains(&delivery.id);
       let pending = delivery.state != "published" && !delivery.followups_done;
       if !pending && !running { continue; }
       let stage_owned = matches!(delivery.state.as_str(), "prepared" | "verified" | "publishing") || running ||
         self.copying.lock().map_err(|error| error.to_string())?.contains(&delivery.id);
-      let declared: Vec<&str> = match &delivery.source {
-        DeliverySource::Render { paths } => paths.iter().map(String::as_str).collect(),
-        DeliverySource::Copy { path, .. } => vec![path.as_str()],
-      };
-      let staged = delivery.render_scratch.as_ref().map(|scratch| scratch.files.iter()
-        .map(|(relative, _)| Path::new(&scratch.path).join(relative).to_string_lossy().into_owned()).collect::<Vec<_>>()).unwrap_or_default();
-      for dependency in declared.into_iter().chain(delivery.sources.iter().map(|(path, _)| path.as_str()))
-        .chain(staged.iter().map(String::as_str)).chain(delivery.copy_scratch.as_deref())
-        .chain(stage_owned.then_some(delivery.stage_path.as_str()))
-        .chain((stage_owned && destination_owner != Some(delivery.id.as_str())).then_some(delivery.dest_path.as_str())) {
-        #[cfg(test)]
-        if let Some(hook) = &self.lease_hook { hook(Path::new(dependency)); }
-        let dependency = dependency_path(Path::new(dependency))?;
+      for dependency in Self::leased_paths(delivery, stage_owned, destination_owner) {
+        let Some((resolved, file)) = reads.paths.get(&dependency) else { return Err(LEASES_CHANGED.into()) };
+        let resolved = resolved.clone()?;
         if let Some(target_file) = &target_file {
-          match same_file::Handle::from_path(&dependency) {
-            Ok(source_file) if *target_file == source_file => return Err("file is leased by an active export through another path".into()),
-            Ok(_) => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.to_string()),
+          match file {
+            Some(Ok(source_file)) if target_file == source_file => return Err("file is leased by an active export through another path".into()),
+            Some(Ok(_)) => continue,
+            Some(Err((kind, _))) if *kind == std::io::ErrorKind::NotFound => {}
+            Some(Err((_, error))) => return Err(error.clone()),
+            None => return Err(LEASES_CHANGED.into()),
           }
         }
-        let dependency = key(&dependency);
+        let dependency = key(&resolved);
         if dependency == target || dependency.starts_with(&prefix) { return Err("path is leased by an active export".into()); }
       }
-      if let Some(cwd) = delivery.render_scratch.as_ref().map(|scratch| &scratch.path)
-        .or_else(|| delivery.render_job.as_ref().and_then(|job| job.cwd.as_ref())) {
-        if let Ok(cwd) = Path::new(cwd).canonicalize() {
-          let cwd = key(&cwd);
+      if let Some(cwd) = Self::leased_folder(delivery) {
+        let Some(resolved) = reads.folders.get(cwd) else { return Err(LEASES_CHANGED.into()) };
+        if let Some(cwd) = resolved {
+          let cwd = key(cwd);
           if cwd == target || cwd.starts_with(&prefix) || target.starts_with(&format!("{}/", cwd.trim_end_matches('/'))) {
             return Err("scratch is leased by an active export".into());
           }
@@ -2139,19 +2253,28 @@ impl Supervisor {
       }
     }
     check()?;
-    let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
-    let current = deliveries.get(&spec.id).ok_or("export intent disappeared before dependency binding")?;
-    if serde_json::to_vec(current).map_err(|error| error.to_string())? != before {
-      return Err("export intent changed before dependency binding; retry refused".into());
+    // Every path another export leases is read before the journal's lock is taken (`lease_reads`); under the lock only this
+    // export's own destination is read.
+    let mut reads_left = LEASE_READS;
+    loop {
+      let reads = self.lease_reads(&[Path::new(&next.dest_path)], &[&next])?;
+      let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
+      let current = deliveries.get(&spec.id).ok_or("export intent disappeared before dependency binding")?;
+      if serde_json::to_vec(current).map_err(|error| error.to_string())? != before {
+        return Err("export intent changed before dependency binding; retry refused".into());
+      }
+      current.check_execution_clock(now_ms())?;
+      match self.require_unleased_path(Path::new(&next.dest_path), deliveries.values().chain(std::iter::once(&next)),
+        PathLeaseOperation::ExportDestination(&next), &reads) {
+        Err(error) if error == LEASES_CHANGED && reads_left > 1 => { reads_left -= 1; continue; }
+        checked => checked?,
+      }
+      if first_binding {
+        persist_delivery(root, &next)?;
+        deliveries.insert(spec.id.clone(), next);
+      }
+      return Ok(());
     }
-    current.check_execution_clock(now_ms())?;
-    self.require_unleased_path(Path::new(&next.dest_path), deliveries.values().chain(std::iter::once(&next)),
-      PathLeaseOperation::ExportDestination(&next))?;
-    if first_binding {
-      persist_delivery(root, &next)?;
-      deliveries.insert(spec.id.clone(), next);
-    }
-    Ok(())
   }
 
   pub fn recover_exports(&self) -> Vec<(String, String)> {
@@ -2595,6 +2718,27 @@ impl Supervisor {
     self.start_step(&spec.id);
   }
 
+  /// `check`'s answer (an export's source checks for job `id`'s step `step`, which can block on a disk that stopped answering),
+  /// waited for only while the job still wants it: the check runs on a thread of its own, and once the job is cancelled (Cancel,
+  /// Quit) or has moved on the wait ends at once, so the job, and the lane it holds, end without the check
+  /// (art-daddy/artdaddy#197's review, round 2). An answer that comes after that is dropped, and the check itself records
+  /// nothing for an export that has been cancelled (`retain_render_job` binds only an intent unchanged since it began).
+  fn checked(&self, id: &str, step: usize, check: impl FnOnce() -> Result<(), String> + Send + 'static) -> Result<(), String> {
+    let (answer, answered) = std::sync::mpsc::channel();
+    std::thread::Builder::new().name("export-source-check".into()).spawn(move || { let _ = answer.send(check()); })
+      .map_err(|error| format!("source check could not start: {error}"))?;
+    loop {
+      match answered.recv_timeout(std::time::Duration::from_millis(50)) {
+        Ok(checked) => return checked,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("source check ended without an answer".into()),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+      }
+      if self.lock().jobs.get(id).is_none_or(|job| job.kill_requested || job.state != JobState::Running || job.step != step) {
+        return Err("export was cancelled while its sources were checked".into());
+      }
+    }
+  }
+
   fn start_step(&self, job_id: &str) {
     let (mut spec, step, cancelled) = {
       let st = self.lock();
@@ -2633,7 +2777,8 @@ impl Supervisor {
         Err(error) => { self.finish(&spec.id, step, Some(-1), Some(error)); return; }
       }
     } else { None };
-    if let Err(error) = self.retain_render_job(&dependency_spec) {
+    let checking = (self.clone(), dependency_spec.clone());
+    if let Err(error) = self.checked(&spec.id, step, move || checking.0.retain_render_job(&checking.1)) {
       self.finish(&spec.id, step, Some(-1), Some(error));
       return;
     }
@@ -2693,7 +2838,8 @@ impl Supervisor {
       let owner = self.clone();
       let retained = dependency_spec;
       let guard: stream::StartGuard = Arc::new(move || {
-        owner.retain_render_job(&retained)?;
+        let checking = (owner.clone(), retained.clone());
+        owner.checked(&retained.id, step, move || checking.0.retain_render_job(&checking.1))?;
         let state = owner.lock();
         if state.jobs.get(&retained.id).is_none_or(|job| job.kill_requested || job.state != JobState::Running || job.step != step) {
           return Err("streaming export was cancelled or superseded".into());
@@ -2752,12 +2898,20 @@ impl Supervisor {
   fn finish(&self, id: &str, step: usize, mut code: Option<i32>, mut error: Option<String>) {
     let (lane, view) = {
       let mut deliveries = self.deliveries.lock().unwrap_or_else(|error| error.into_inner());
-      let mut st = self.lock();
-      let Some(job) = st.jobs.get_mut(id) else { return };
-      if job.state != JobState::Running || job.step != step {
-        return;
-      }
-      if code == Some(0) && error.is_none() && !job.kill_requested && step < job.spec.steps.len() && !is_streamed(&job.spec) {
+      // The job as it stands, read with the job table held only for that: the completion record below is written to disk with
+      // the table free, so that nothing that needs it (Quit, Cancel, a job's output) waits for that disk.
+      let (killed, steps, streamed) = {
+        let st = self.lock();
+        let Some(job) = st.jobs.get(id) else { return };
+        if job.state != JobState::Running || job.step != step {
+          return;
+        }
+        (job.kill_requested, job.spec.steps.len(), is_streamed(&job.spec))
+      };
+      if code == Some(0) && error.is_none() && !killed && step < steps && !streamed {
+        let mut st = self.lock();
+        let Some(job) = st.jobs.get_mut(id) else { return };
+        if job.state != JobState::Running || job.step != step { return; }
         job.step += 1;
         job.pid = None;
         job.stdout.clear();
@@ -2766,7 +2920,7 @@ impl Supervisor {
         self.start_step(id);
         return;
       }
-      if code == Some(0) && error.is_none() && !job.kill_requested {
+      if code == Some(0) && error.is_none() && !killed {
         if let Some(delivery) = deliveries.get_mut(id) {
           let completed = (|| -> Result<(), String> {
             if delivery.state != "prepared" || !matches!(delivery.source, DeliverySource::Render { .. }) {
@@ -2782,6 +2936,11 @@ impl Supervisor {
           })();
           if let Err(reason) = completed { code = Some(-1); error = Some(format!("export completion was not recorded: {reason}")); }
         }
+      }
+      let mut st = self.lock();
+      let Some(job) = st.jobs.get_mut(id) else { return };
+      if job.state != JobState::Running || job.step != step {
+        return;
       }
       job.state = JobState::Exited;
       job.code = code;
@@ -2902,25 +3061,44 @@ impl Supervisor {
     }
   }
 
-  /// The app is exiting: nothing may keep running without it.
+  /// The app is exiting: nothing may keep running without it. Every job's workers are ended first, with nothing but the job table
+  /// and the spawner, so that no disk read and no lock that one can hold keeps a worker alive or the app from quitting
+  /// (art-daddy/artdaddy#197's review, round 2); then each job is cancelled as Cancel cancels it (its intent recorded in the
+  /// journal), for `QUIT_WAIT` at most: what is not recorded by then is left as it was, and the app quits anyway.
   pub fn kill_all(&self) {
-    let ids: Vec<String> = {
-      let st = self.lock();
-      st.order
-        .iter()
-        .filter(|id| st.jobs.get(*id).is_some_and(|j| j.state != JobState::Exited))
-        .cloned()
-        .collect()
+    // Queued and running alike are marked first, so an exiting running job cannot start the next one on its way out.
+    let (ids, running) = {
+      let mut st = self.lock();
+      let ids: Vec<String> = st.order.iter().filter(|id| st.jobs.get(*id).is_some_and(|j| j.state != JobState::Exited)).cloned().collect();
+      let mut running = Vec::new();
+      for id in &ids {
+        if let Some(job) = st.jobs.get_mut(id) {
+          job.kill_requested = true;
+          if let (JobState::Running, Some(pid)) = (job.state, job.pid) { running.push((id.clone(), pid)); }
+        }
+      }
+      (ids, running)
     };
-    // Queued first, so an exiting running job cannot start the next one on its way out.
-    let (queued, running): (Vec<String>, Vec<String>) = {
-      let st = self.lock();
-      ids
-        .into_iter()
-        .partition(|id| st.jobs.get(id).is_some_and(|j| j.state == JobState::Queued))
+    for (id, pid) in &running { self.spawner.kill(id, *pid); }
+    let record = {
+      let owner = self.clone();
+      move || {
+        // Queued first, as before: a queued job leaves its lane without ever starting.
+        let queued = ids.iter().filter(|id| owner.lock().jobs.get(*id).is_some_and(|job| job.state == JobState::Queued)).cloned().collect::<Vec<_>>();
+        for id in queued.iter().chain(ids.iter().filter(|id| !queued.contains(id))) { owner.kill(id); }
+      }
     };
-    for id in queued.iter().chain(running.iter()) {
-      self.kill(id);
+    let (done, recorded) = std::sync::mpsc::channel();
+    let record = Arc::new(Mutex::new(Some(record)));
+    let recording = record.clone();
+    let started = std::thread::Builder::new().name("quit-records".into()).spawn(move || {
+      if let Some(record) = recording.lock().unwrap_or_else(|error| error.into_inner()).take() { record(); }
+      let _ = done.send(());
+    });
+    match started {
+      Ok(_) => if recorded.recv_timeout(QUIT_WAIT).is_err() { log::warn!("jobs: the app quits before every job's cancel was recorded"); },
+      // No thread to record them on: they are recorded here, as they always were.
+      Err(_) => if let Some(record) = record.lock().unwrap_or_else(|error| error.into_inner()).take() { record(); },
     }
   }
 }
