@@ -9,7 +9,9 @@
 // to an assistant, the export report the app keeps for sending, and the PC (no process or partial file left):
 //
 //   - fc-normal:         nothing fails. The file is whole, and byte for byte the file another build of the app made of the same project
-//                        when ARTDADDY_QA_FC_REFERENCE names that run's first-cause.json (a normal export is unchanged).
+//                        when ARTDADDY_QA_FC_REFERENCE names that run's first-cause.json (a normal export is unchanged). A long export on
+//                        a PC of two processors can end by itself part-way (the field's failure of art-daddy/backlog#591): the scenario
+//                        then fails, and says whether the app named what came first or a knock-on of its own stop.
 //   - fc-kill-producer:  a producer ends while the music is carried (Task Manager's End task, or a crash). The app names that producer.
 //   - fc-kill-final:     the final encoder ends first. The app names the final encoder. On the processor (x264) the export fails. On a
 //                        graphics chip, an encoder that ends is something the chip can cause: the app may set the chip aside and start
@@ -114,8 +116,8 @@ const CHIP_ENCODER = /^h264_(?:amf|nvenc|qsv)\b/;
 /** Reported today when a clip's file goes missing part-way, on Windows: the reason and the person's words do not say that a clip could
  *  not be read. The app's account says "producer 2 could not start: The system cannot find the file specified. (os error 2)", and
  *  neither that nor the line the page adds after it ("media offline: clip ... is not on disk") is what exportReason.ts reads as a
- *  missing source. Seen on art-daddy/artdaddy#188 (2a48c374, 14 Dec); the QA of art-daddy/backlog#591 runs client staging without
- *  that change for the same check. */
+ *  missing source. Seen with art-daddy/artdaddy#188 (2a48c374, 14 Dec) and without it (client staging 089060f9 on the QA machine,
+ *  15 Dec: the same words and reason while the file was missing, and Show details naming it), so it is older than that change. */
 const SOURCE_GONE_BUG =
   "Exports: a clip whose file goes missing during an export is reported as 'Something went wrong', not as clips that couldn't be read";
 const MiB = 2 ** 20;
@@ -355,12 +357,18 @@ async function watchedExport(
   let restart = null;
   let last = null;
   let lookedAt = 0;
+  let lastPercent = -1;
+  let lastStatus = null;
   const deadline = Date.now() + endMs;
   for (;;) {
     if (quit && acted && !t.app.running()) break;
     const s = await dialogState(t.d).catch(() => null);
     if (s) last = s;
     const percent = Number(/(\d+)%/.exec(s?.status ?? "")?.[1] ?? -1);
+    if (percent >= 0) {
+      lastPercent = percent;
+      lastStatus = s.status;
+    }
     if (performance.now() - lookedAt > 1000) {
       lookedAt = performance.now();
       const freeMiB = Math.round(os.freemem() / MiB);
@@ -446,6 +454,8 @@ async function watchedExport(
     finalEncoder: encoderOf(seen.final),
     acted: acted ? { ...acted, at: undefined, msBeforeEnd: Math.round(endedAt - acted.at) } : null,
     saveToEndMs: Math.round(endedAt - savedAt),
+    lastPercent,
+    lastStatus,
     pcFree,
     project: p.id,
     sinceS,
@@ -557,7 +567,8 @@ export const scenarios = [
       shared.chip = await chipKnown(t, "uhd");
       t.note(`chip test for uhd: ${JSON.stringify(shared.chip)}`);
       const file = path.join(outDir(t), "first cause.mp4");
-      const run = await watchedExport(t, file);
+      // A whole 4K export: about 2 minutes on the lab PC, over half an hour on the QA machine's two processors.
+      const run = await watchedExport(t, file, { endMs: 3_600_000 });
       t.time("export.first-cause.normal.save-to-done", run.saveToEndMs, {
         timelineSeconds: SECONDS,
         encoder: run.finalEncoder,
@@ -567,6 +578,14 @@ export const scenarios = [
         run.status === "Done" && run.saved === `Saved to ${file}`,
         run.saved ?? run.status,
       );
+      if (run.status === "Failed") {
+        // A long export on a PC of two processors can end by itself part-way (art-daddy/backlog#591, the field's failure). Then
+        // the app must name what came first, never a knock-on of its own stop.
+        t.note(
+          `the export ended by itself after ${Math.round(run.saveToEndMs / 1000)} s: ${run.account ?? run.error ?? "no account"}; the PC's free memory: ${JSON.stringify(run.pcFree)}`,
+        );
+        judgeNoKnockOn(t, "the account of the export that ended by itself", run.account);
+      }
       t.check(
         "it ran on the streamed engine: producers, the music on its own, and a final",
         !!run.finalEncoder && run.producers >= 2 && run.sound,
@@ -831,7 +850,8 @@ export const scenarios = [
           JSON.stringify(run.acted),
         );
       const after = await afterwards(t, run);
-      // The export goes on until the part that reads the missing file starts, which is half-way on a slow PC: no 60 s limit here.
+      // The export goes on until the part that reads the missing file starts (a quarter of the way on the QA machine, where the
+      // first part takes longest): no 60 s limit here.
       failedLikeThis(t, "a clip's file went missing", run, after, { withinMs: null });
       t.knownBug(
         SOURCE_GONE_BUG,
@@ -926,14 +946,20 @@ export const scenarios = [
         again.ms = Math.round(performance.now() - r0);
         again.finals = [...finals.values()];
         again.slow = slow;
+        again.secondPartAtMs = readingSince === null ? null : Math.round(readingSince - r0);
         if (again.state === "done")
           t.time("export.first-cause.source-back.try-again-to-done", again.ms, {
             encoder: again.finals.at(-1)?.encoder ?? null,
           });
         else
           t.note(
-            `Try again on a slow PC: ${again.state} after ${Math.round(again.ms / 1000)} s (a producer read '${path.basename(second)}' from ${readingSince === null ? "never" : `${Math.round((readingSince - r0) / 1000)} s`})`,
+            `Try again on a slow PC: ${again.state} after ${Math.round(again.ms / 1000)} s (a producer read '${path.basename(second)}' from ${again.secondPartAtMs === null ? "never" : `${Math.round(again.secondPartAtMs / 1000)} s`})`,
           );
+        // When the part that reads the file begins, against when the first export ended: about the same moment when its end was the
+        // missing file's, and not when something else ended it first.
+        t.note(
+          `the first export ended ${Math.round(run.saveToEndMs / 1000)} s in ("${run.lastStatus ?? ""}"); Try again began the part that reads '${path.basename(second)}' ${again.secondPartAtMs === null ? "never (no producer of it seen)" : `${Math.round(again.secondPartAtMs / 1000)} s in`}`,
+        );
       }
       if (slow)
         t.check(
