@@ -11,9 +11,8 @@
 // other steps end at once. And its progress reaches the page in whole lines, each piece led by `artdaddy_step=<its step>`: the
 // steps write to the job's one output, and a piece cut inside a line would splice two steps' lines together.
 
-use super::{activity, execution_deadline, join, pc_floor_enabled, temporary_diagnostics, Control, JobSpec, Observer, ProcEvent,
-  Registry, StartGuard, WorkerRole};
-use super::output::Redactor;
+use super::{activity, earliest, execution_deadline, first_cause, join, pc_floor_enabled, temporary_diagnostics, Control, Failure,
+  JobSpec, Observer, ProcEvent, Registry, StartGuard, Weight, WorkerRole};
 use super::super::{ScratchOutput, ScratchTally, Supervisor, Workspace};
 use std::io::Read;
 use std::path::Path;
@@ -55,7 +54,7 @@ impl Group {
   pub fn spawn(self: &Arc<Self>, executable: &Path, spec: &JobSpec, step: usize, observer: Observer, registry: Registry,
     workspace: Arc<Workspace>) -> Result<u32, String> {
     // A group stopped for memory or for the PC's floor starts nothing more, and says why: that is the job's failure.
-    self.outcome()?;
+    self.outcome().map_err(|failure| failure.text)?;
     // The export's own file is written by its last step alone (`spawn_single`'s final-output contract), never beside others.
     if spec.meta.get("_native_final_stage").is_some() { return Err("the step that writes the export's file cannot run beside others".into()); }
     let workspace_key = spec.cwd.as_deref().map(|cwd| Supervisor::workspace_key(Path::new(cwd)));
@@ -86,28 +85,31 @@ impl Group {
       // A step whose output cannot be read or kept stops its own process; the others are stopped once its end is heard.
       let stop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || { let _ = process.kill(); });
       // With the output captured, ffmpeg's progress is on its error stream (`captured_output_args`).
-      let errors = forward(errors, observer.clone(), control.redactor(), stop.clone(), step, captured, true);
-      let (redactor, said, stopping) = (control.redactor(), observer.clone(), stop.clone());
+      let errors = forward(errors, observer.clone(), control.clone(), stop.clone(), step, captured, true);
+      let (reading, said, stopping) = (control.clone(), observer.clone(), stop.clone());
       let stdout = std::thread::spawn(move || {
         let mut capture = capture;
+        // Each failure is told when it happens, so the step reports the one that came first (`first_cause`).
         let read = match capture.as_mut() {
-          Some(writer) => (|| -> Result<(), String> {
+          Some(writer) => (|| -> Result<(), Failure> {
             let mut buffer = [0u8; 65536];
             loop {
-              let count = output.read(&mut buffer).map_err(|error| error.to_string())?;
+              let count = output.read(&mut buffer).map_err(|error| reading.failure(Weight::Symptom, error.to_string()))?;
               if count == 0 { return Ok(()); }
-              writer.write(&buffer[..count])?;
+              writer.write(&buffer[..count]).map_err(|error| reading.failure(Weight::Cause, error))?;
             }
           })(),
-          None => join(forward(output, said, redactor, stopping.clone(), step, true, false)),
+          None => join(forward(output, said, reading, stopping.clone(), step, true, false)),
         };
         if read.is_err() { stopping(); }
         (read, capture)
       });
       let ended = worker.wait();
-      let (read, capture) = stdout.join().unwrap_or_else(|_| (Err("native output reader panicked".into()), None));
+      let (read, capture) = stdout.join().unwrap_or_else(|_| (Err(Failure::from("native output reader panicked")), None));
       let diagnostics = join(errors);
-      let mut result = group.outcome().and(read).and(diagnostics).and(ended);
+      // The group's verdict is read last but weighed by when it happened: a step that failed on its own before the group was
+      // stopped reports its own failure (art-daddy/backlog#591).
+      let mut result = first_cause([group.outcome(), read, diagnostics, ended]);
       if let Some(capture) = capture {
         result = match result {
           Ok(()) => capture.finish(Some(0)),
@@ -131,35 +133,39 @@ impl Group {
     });
     Ok(pid)
   }
-  /// The group's own verdict so far, without ending it: a stop for memory or for the PC's floor, or a deadline passed, fails
-  /// every step (`Control::settle` gives the same verdict when the group ends).
-  fn outcome(&self) -> Result<(), String> {
+  /// The group's own verdict so far, without ending it: a stop for memory or for the PC's floor, a deadline passed, or a
+  /// cancel fails every step, the one that came first named (`Control::settled` gives the same verdict when the group ends).
+  fn outcome(&self) -> Result<(), Failure> {
     let state = self.control.state.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(error) = &state.resource_failure { return Err(error.clone()); }
-    if state.expired || self.control.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-      return Err("render execution deadline expired; worker group stopped".into());
-    }
-    Ok(())
+    let expiry = state.expiry.clone().or_else(|| self.control.deadline.is_some_and(|deadline| Instant::now() >= deadline)
+      .then(|| Control::failure_in(&state, Weight::Cause, "render execution deadline expired; worker group stopped")));
+    earliest([state.resource_failure.clone(), expiry, state.stop_cause.clone()].into_iter().flatten().map(Err))
   }
 }
 
 impl Drop for Group {
   /// The last step out, once the supervisor has let go: the watch and the sampler stop.
-  fn drop(&mut self) { let _ = self.control.settle(); }
+  fn drop(&mut self) { let _ = self.control.settled(); }
 }
 
 /// Forward what a step writes on `input` in whole lines (see the top of this file): as the job's output, led by
-/// `artdaddy_step=<step>`, when `progress`; as its diagnostics when `diagnostic`. A read that fails calls `stop`.
-fn forward(input: impl Read + Send + 'static, observer: Observer, mut redactor: Redactor, stop: Arc<dyn Fn() + Send + Sync>,
-  step: usize, progress: bool, diagnostic: bool) -> JoinHandle<Result<(), String>> {
+/// `artdaddy_step=<step>`, when `progress`; as its diagnostics when `diagnostic`. A read that fails calls `stop`, and is told
+/// as it happens: a symptom, or a knock-on once the group has been stopped.
+fn forward(input: impl Read + Send + 'static, observer: Observer, control: Arc<Control>, stop: Arc<dyn Fn() + Send + Sync>,
+  step: usize, progress: bool, diagnostic: bool) -> JoinHandle<Result<(), Failure>> {
   std::thread::spawn(move || {
     let mut input = input;
+    let mut redactor = control.redactor();
     let mut buffer = [0u8; 8192];
     let mut pending = Vec::new();
     loop {
       let (count, failure) = match input.read(&mut buffer) {
         Ok(count) => (count, None),
-        Err(error) => { stop(); (0, Some(error)) }
+        Err(error) => {
+          let failure = control.failure(Weight::Symptom, error.to_string());
+          stop();
+          (0, Some(failure))
+        }
       };
       pending.extend(redactor.push(&buffer[..count], count == 0));
       let whole = if count == 0 { pending.len() } else {
@@ -173,7 +179,7 @@ fn forward(input: impl Read + Send + 'static, observer: Observer, mut redactor: 
         if progress { observer(ProcEvent::Stdout(format!("artdaddy_step={step}\n{text}"))); }
         if diagnostic { observer(ProcEvent::Stderr(text)); }
       }
-      if let Some(error) = failure { return Err(error.to_string()); }
+      if let Some(failure) = failure { return Err(failure); }
       if count == 0 { return Ok(()); }
     }
   })
@@ -238,6 +244,14 @@ mod tests {
       }
       ["hold"] => { say("holding"); hold(); }
       ["fail"] => { eprintln!("this step failed on purpose"); std::process::exit(3); }
+      // Fails at once, its output still open: a process it starts (plan `hold`, in its folder `artdaddy-group-qa-pipes`)
+      // keeps the step's own output and diagnostics until the test releases it, so the step's end is read later.
+      ["fail-held-open"] => {
+        std::process::Command::new(std::env::current_exe().unwrap()).args(CHILD).current_dir(root.join("artdaddy-group-qa-pipes"))
+          .spawn().unwrap();
+        eprintln!("this step failed on its own");
+        std::process::exit(3);
+      }
       _ => panic!("unknown plan {plan}"),
     }
   }
@@ -438,6 +452,44 @@ mod tests {
     assert!(registry.lock().unwrap().is_empty());
   }
 
+  // A step that failed on its own before the group was stopped for memory reports its own failure, not the group's stop: a step's
+  // result is read once its output is, and the group's verdict read then is weighed by when it happened (art-daddy/backlog#591).
+  // The failing step's output is held open past the memory stop by a process it started, so its result is read after it.
+  #[test]
+  fn a_step_that_failed_before_the_group_was_stopped_reports_its_own_failure() {
+    let (failing, touching) = (folder("fail-held-open"), folder("touch 400"));
+    let pipes = failing.path().join("artdaddy-group-qa-pipes");
+    std::fs::create_dir(&pipes).unwrap();
+    std::fs::write(pipes.join("plan.txt"), "hold").unwrap();
+    let shared = group(&member("first-cause", failing.path(), None), RenderLimits { resident: 300 * MIB, commit: 8 * 1024 * MIB as usize });
+    let heard = Arc::new(Heard::default());
+    let (exits, ended) = mpsc::channel();
+    let registry: Registry = Arc::default();
+    let workspace = Workspace::new(20_000_000_000);
+    shared.spawn(&std::env::current_exe().unwrap(), &member("first-cause", failing.path(), None), 1, heard.observer(1, exits.clone()),
+      registry.clone(), workspace.clone()).unwrap();
+    let first = Watched::of(&shared, 1);
+    let until = Instant::now() + Duration::from_secs(20);
+    while first.alive() {
+      assert!(Instant::now() < until, "the failing step never ended");
+      std::thread::sleep(Duration::from_millis(10));
+    }
+    heard.wait_for(1, "holding");
+    assert_eq!(heard.code(1), None, "the failing step was reported before its output was read");
+    // Then a step that alone passes the group's limit: the group is stopped for memory.
+    shared.spawn(&std::env::current_exe().unwrap(), &member("first-cause", touching.path(), None), 2, heard.observer(2, exits),
+      registry.clone(), workspace).unwrap();
+    assert_eq!(ended.recv_timeout(Duration::from_secs(20)).expect("the group was never stopped for memory"), 2);
+    assert!(heard.said(2).contains("native render failed: render resident memory budget exceeded"), "{}", heard.said(2));
+    std::fs::write(pipes.join("release"), b"").unwrap();
+    assert_eq!(ended.recv_timeout(Duration::from_secs(25)).expect("the failing step was never reported"), 1);
+    assert_eq!(heard.code(1), Some(-1));
+    let said = heard.said(1);
+    let reported = said.lines().find(|line| line.starts_with("native render failed: ")).unwrap_or_default();
+    assert!(reported.starts_with("native render failed: worker exited with"),
+      "the group's later stop was reported instead of the step's own failure: {reported:?}");
+  }
+
   // Cancel reaches every step of the group through any one of them (the supervisor kills each by its process), and leaves
   // nothing: no process, no capture, no part.
   #[test]
@@ -463,6 +515,10 @@ mod tests {
     ended_steps.sort();
     assert_eq!(ended_steps, [1, 2]);
     assert!(!watched.iter().any(Watched::alive), "a step outlived the cancel");
+    // Each step reports the cancel that ended it, not the kill the cancel gave it (art-daddy/backlog#591).
+    for step in [1, 2] {
+      assert!(heard.said(step).contains("native render failed: streaming render was cancelled"), "step {step}: {}", heard.said(step));
+    }
     let left = std::fs::read_dir(scratch.path()).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
     assert_eq!(left, ["plan.txt"], "the cancelled steps left files behind");
     assert!(registry.lock().unwrap().is_empty());
@@ -507,7 +563,8 @@ mod tests {
       ProcEvent::Exit(_) => {}
     });
     let stream = Pieces(vec![b"frame=1", b"2\nout_time_us=40", b"0000\nprogress=continue\nfr", b"ame=13\n", b"out_time_us=4"]);
-    join(forward(stream, observer, Redactor::default(), Arc::new(|| panic!("nothing failed")), 3, true, true)).unwrap();
+    let control = Arc::new(Control::with_limits(None, None, RenderLimits { resident: 8 * 1024 * MIB, commit: 8 * 1024 * MIB as usize }).unwrap());
+    join(forward(stream, observer, control, Arc::new(|| panic!("nothing failed")), 3, true, true)).unwrap();
     let pieces = said.lock().unwrap().clone();
     assert_eq!(pieces, ["artdaddy_step=3\nframe=12\n", "artdaddy_step=3\nout_time_us=400000\nprogress=continue\n",
       "artdaddy_step=3\nframe=13\n", "artdaddy_step=3\nout_time_us=4\n"]);

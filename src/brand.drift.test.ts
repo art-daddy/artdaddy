@@ -9,7 +9,8 @@ import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { BRAND, IDENTITY } from "./brand";
 import { PRODUCTION_HOSTS } from "./test/networkGuard";
-import { brandRatio, endcardFile, watermarkFile } from "./timeline/branding";
+import { brandRatio, endcardFile, watermarkFile, type BrandRatio } from "./timeline/branding";
+import { MARK_CORNER } from "./timeline/brandingChoice";
 
 const root = resolve(__dirname, "..");
 const read = (p: string): string => readFileSync(resolve(root, p), "utf8");
@@ -603,6 +604,24 @@ describe("the app's names have one source of truth", () => {
       expect(() =>
         readFileSync(resolve(root, "src-tauri/resources/brand", endcardFile(r))),
       ).not.toThrow();
+    }
+  });
+
+  it("a mark drawn smaller keeps the corner the artwork puts the bug in, for every ratio", () => {
+    // A paid plan's mark is the same artwork drawn smaller (art-daddy/backlog#12), placed so that the bug's right and bottom edges stay
+    // where brand-video.mjs draws them. The app holds that point in a table of its own: an artwork whose inset or edge moved would take
+    // the smaller mark out of its corner while every full-size export still looked right.
+    const gen = read("scripts/brand-video.mjs");
+    const inset = Number(/^const INSET = ([\d.]+);$/m.exec(gen)?.[1]);
+    expect(gen).toContain("const x = w * (1 - INSET) - (lw + gap + tw);");
+    expect(gen).toContain("const yMid = h * (1 - s.edgePct) - H / 2;");
+    const edges = [...gen.matchAll(/\{ id: "(\w+)", w: \d+, h: \d+, edgePct: ([\d.]+),/g)].map(
+      (m) => ({ ratio: m[1] as BrandRatio, edge: Number(m[2]) }),
+    );
+    expect(edges.map((e) => e.ratio).sort()).toEqual(Object.keys(MARK_CORNER).sort());
+    for (const { ratio, edge } of edges) {
+      expect(MARK_CORNER[ratio].x, ratio).toBeCloseTo(1 - inset, 12);
+      expect(MARK_CORNER[ratio].y, ratio).toBeCloseTo(1 - edge, 12);
     }
   });
 });

@@ -46,6 +46,14 @@ export function brandRatio(width: number, height: number): BrandRatio {
 export const watermarkFile = (r: BrandRatio): string => `watermark-${r}.png`;
 export const endcardFile = (r: BrandRatio): string => `endcard-${r}.mp4`;
 
+/** A corner mark drawn smaller than the full frame it is authored at (a paid plan's, art-daddy/backlog#12): the whole transparent frame is
+ *  scaled by `scale` (below 1) and placed so that the bug's right and bottom edges stay where the full-size mark has them, `corner` being
+ *  that point as fractions of the frame's width and height (brandingChoice.ts `MARK_CORNER`, read from brand-video.mjs). */
+export interface MarkSize {
+  scale: number;
+  corner: { x: number; y: number };
+}
+
 /** Absolute paths to the assets a branded render feeds ffmpeg. */
 export interface Branding {
   watermark: string | null;
@@ -53,4 +61,6 @@ export interface Branding {
   endcard: string | null;
   /** Probed from the bundled artifact before planning; never a stale authored constant. 0 with no card. */
   endcardDuration: number;
+  /** Present only for a mark drawn smaller than full size; absent, the mark is drawn full size as it always was. */
+  watermarkSize?: MarkSize;
 }

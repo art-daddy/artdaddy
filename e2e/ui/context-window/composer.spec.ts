@@ -2,6 +2,7 @@
 // window, Attach and @ inside the box; "Ask" or "Auto" and "Connect your own agent/MCP" under it on the left, the
 // ring on the right; no Undo or Redo in the composer. Judged on what the person sees and on what the next round ASKS
 // for (the model, the effort), never on a component's props.
+import { nextControlKey } from "../../lib/keys";
 import { record } from "../../lib/timing";
 import { callTools, say } from "../agent-and-models/lib/reply";
 import { sayAt } from "./fixtures/replies/context";
@@ -225,6 +226,7 @@ test("A11: @ opens the editor context from its new place, and so does typing @",
 
 test("A12: keys: Enter sends once, Shift+Enter breaks the line, Tab walks the controls in order", async ({
   qa,
+  browserName,
 }) => {
   await qa.openProject(PROJECT);
   await qa.composer.click();
@@ -236,11 +238,14 @@ test("A12: keys: Enter sends once, Shift+Enter breaks the line, Tab walks the co
   await qa.page.keyboard.press("Enter");
   await expect(qa.reply("Got both lines.")).toBeVisible();
   expect(qa.server.modelRounds()).toHaveLength(1);
-  // The order a keyboard user meets: the text, the model, the effort, Send, the mode, the chip, the ring.
+  // The order a keyboard user meets: the text, the model, the effort, Send, the mode, the chip, the ring. In WebKit
+  // on macOS the key is Option+Tab, the one a Mac user presses to reach every control (e2e/lib/keys.ts,
+  // art-daddy/backlog#638); the order is the same.
+  const next = nextControlKey(browserName);
   await qa.composer.focus();
   const order: string[] = [];
   for (let i = 0; i < 6; i++) {
-    await qa.page.keyboard.press("Tab");
+    await qa.page.keyboard.press(next);
     order.push(
       await qa.page.evaluate(() =>
         (

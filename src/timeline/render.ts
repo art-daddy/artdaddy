@@ -9,9 +9,11 @@ import type { ClientToolContext } from "../tools/context";
 import {
   exportRunner,
   stderrExcerpt,
+  untilAborted,
   type CommandResult,
   type CommandStep,
 } from "../tools/command";
+import { causeAt } from "../api/exportReason";
 import {
   INTERNAL_DIR,
   isAbsolutePath,
@@ -26,12 +28,15 @@ import { fetchExportPolicy } from "../api/auth";
 import { isSignedOutGate, useAuth } from "../store/auth";
 import { compileAnim, sampleAnim } from "./anim";
 import { brandRatio, endcardFile, watermarkFile, type Branding } from "./branding";
+import { brandingChoice, MARK_CORNER, markPlacement } from "./brandingChoice";
+import { brandingSwitchesFor } from "../store/brandingSwitches";
 import { recoverBrandAsset } from "./brandRecovery";
 import { loadTimeline } from "./engine";
 import { timelineUnreadable } from "./errors";
 import {
   createProgressReader,
   createSequenceProgressReader,
+  createSteppedReader,
   etaSeconds,
   progressFraction,
   type RenderProgress,
@@ -765,6 +770,21 @@ export async function exportBranding(
   cancel: AbortSignal | undefined,
 ): Promise<{ branding: Branding | null; warning?: string }> {
   const account = useAuth.getState().profile;
+  // The account's export policy is asked first, because it decides what the export carries (art-daddy/backlog#12): a part the person turned
+  // off on a paid plan is neither looked for nor waited on. No answer, an answer that comes after the account changed, or a sign-out on the
+  // way is the full branding.
+  const policy =
+    account?.user_id && !isSignedOutGate()
+      ? await untilAborted(fetchExportPolicy(account.user_id), cancel)
+      : null;
+  // A cancelled export is not branded: nothing more is read or fetched for it.
+  if (cancel?.aborted) return { branding: null };
+  const current = policy !== null && useAuth.getState().profile === account && !isSignedOutGate();
+  const choice = brandingChoice(
+    current ? policy : null,
+    current && account ? brandingSwitchesFor(account.user_id) : null,
+  );
+  if (!choice.watermark && !choice.endCard) return { branding: null };
   const dir = await bundledBrandDir();
   const ratio = brandRatio(canvas.width, canvas.height);
   // Every look at the brand's files is a read of the export's preparation (exportReads.ts `readForExport`): it ends at its deadline or at the
@@ -785,58 +805,69 @@ export async function exportBranding(
     }
     return fetchAgain(name);
   };
-  let endcard = await locate(endcardFile(ratio));
-  if (!endcard)
-    return {
-      branding: null,
-      warning: `brand asset unavailable after backend recovery (${endcardFile(ratio)}) — exported unbranded`,
+  let endcard: string | null = null;
+  let endcardDuration = 0;
+  if (choice.endCard) {
+    endcard = await locate(endcardFile(ratio));
+    if (!endcard)
+      return {
+        branding: null,
+        warning: `brand asset unavailable after backend recovery (${endcardFile(ratio)}) — exported unbranded`,
+      };
+    const measure = async (file: string): Promise<number | null> => {
+      try {
+        const probe = await readWithin(
+          READ_DEADLINE_MS,
+          cancel,
+          (signal) =>
+            runner.run(
+              "ffprobe",
+              ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file],
+              signal,
+            ),
+          { ...STOPPED_COMMAND },
+        );
+        const duration = Number(probe.stdout.trim());
+        return probe.code === 0 && Number.isFinite(duration) && duration > 0 ? duration : null;
+      } catch {
+        return null;
+      }
     };
-  const measure = async (file: string): Promise<number | null> => {
-    try {
-      const probe = await readWithin(
-        READ_DEADLINE_MS,
-        cancel,
-        (signal) =>
-          runner.run(
-            "ffprobe",
-            ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file],
-            signal,
-          ),
-        { ...STOPPED_COMMAND },
-      );
-      const duration = Number(probe.stdout.trim());
-      return probe.code === 0 && Number.isFinite(duration) && duration > 0 ? duration : null;
-    } catch {
-      return null;
+    let measured = await measure(endcard);
+    // A cancelled export is not branded: nothing more is read or fetched for it.
+    if (cancel?.aborted) return { branding: null };
+    if (measured === null) {
+      const recovered = await fetchAgain(endcardFile(ratio));
+      if (recovered) {
+        endcard = recovered;
+        measured = await measure(recovered);
+      }
     }
-  };
-  let endcardDuration = await measure(endcard);
-  // A cancelled export is not branded: nothing more is read or fetched for it.
-  if (cancel?.aborted) return { branding: null };
-  if (endcardDuration === null) {
-    const recovered = await fetchAgain(endcardFile(ratio));
-    if (recovered) {
-      endcard = recovered;
-      endcardDuration = await measure(recovered);
+    if (measured === null) {
+      return {
+        branding: null,
+        warning: "brand end card could not be measured after backend recovery — exported unbranded",
+      };
     }
+    endcardDuration = measured;
   }
-  if (endcardDuration === null) {
-    return {
-      branding: null,
-      warning: "brand end card could not be measured after backend recovery — exported unbranded",
-    };
-  }
-  const policy =
-    account?.user_id && !isSignedOutGate() ? await fetchExportPolicy(account.user_id) : null;
-  const exempt =
-    policy?.watermark === false && useAuth.getState().profile === account && !isSignedOutGate();
-  const watermark = exempt ? null : await locate(watermarkFile(ratio));
-  if (!exempt && !watermark)
+  const watermark = choice.watermark ? await locate(watermarkFile(ratio)) : null;
+  if (choice.watermark && !watermark)
     return {
       branding: null,
       warning: `brand asset unavailable after backend recovery (${watermarkFile(ratio)}) — exported unbranded`,
     };
-  return { branding: { watermark, endcard, endcardDuration } };
+  return {
+    branding: {
+      watermark,
+      endcard,
+      endcardDuration,
+      // Only a mark drawn smaller carries a size: the full mark's plan stays what it always was.
+      ...(watermark && choice.scale < 1
+        ? { watermarkSize: { scale: choice.scale, corner: MARK_CORNER[ratio] } }
+        : {}),
+    },
+  };
 }
 
 export const RENDER_CONTRACT_VERSION = 2;
@@ -2790,17 +2821,22 @@ function buildSingleRenderCommand(
   let totalDuration = outDuration;
   let brandedFrames: number | undefined;
   if (brand?.watermark) {
+    // A paid plan's mark is the same full-frame asset drawn smaller, placed so its bug keeps the full mark's corner (art-daddy/backlog#12);
+    // without a size it is drawn full size at 0:0, as it always was.
+    const small = markPlacement(ow, oh, brand.watermarkSize);
     // Keep the TV-range delivery picture out of an RGB round-trip outside the mark. Made once, its one frame is repeated with the tail a held
     // picture uses (leanStills.ts) and cut where the read for every frame stops: the same frames, the same clock.
     chains.push(
-      `[${wmIdx}:v]scale=${ow}:${oh}:out_range=tv,format=yuva420p${markRepeat ? `,${markRepeat.graph},trim=duration=${markLength}` : ""}[wm]`,
+      `[${wmIdx}:v]scale=${small ? `${small.w}:${small.h}` : `${ow}:${oh}`}:out_range=tv,format=yuva420p${markRepeat ? `,${markRepeat.graph},trim=duration=${markLength}` : ""}[wm]`,
     );
     // `eof_action=pass`: the video alone says where the branded picture ends. With the overlay's default (`repeat`) the mark kept a say in the
     // sync, so the input that ended LAST set the end, and when that was the mark the end card's `fps` dropped the video's last frame and the
     // card began a frame early (in every such run ffmpeg's framesync logged "Sync level 1": the video had ended first). Which input ended last
     // came down to timing, so the file changed from run to run; the four-thread read made the mark end last almost every time
     // (art-daddy/backlog#484).
-    chains.push(`[${last}][wm]overlay=0:0:format=yuv420:eof_action=pass[branded]`);
+    chains.push(
+      `[${last}][wm]overlay=${small ? `${small.x}:${small.y}` : "0:0"}:format=yuv420:eof_action=pass[branded]`,
+    );
     last = "branded";
   }
   if (brand?.endcard) {
@@ -3921,16 +3957,18 @@ export async function runRenderPlan(
   const res = await withAssScratch(ctx, files, plan.fonts, async (cwd) => {
     if (plan.steps) {
       const steps = [...plan.steps, { args, duration: plan.duration }];
+      // A segmented export's steps say what each makes (tools/command.ts `CommandStep.role`), and the last, the join, is named by progressStepsOf.
+      const progressSteps = progressStepsOf(steps);
       if (ctx.runner.runSequence)
         return ctx.runner.runSequence(
           steps,
           ctx.signal,
           cwd,
-          sequenceProgressReporter(steps.map((step) => step.duration)),
+          sequenceProgressReporter(progressSteps, plan.output.fps),
           plan.audio,
         );
       let result: CommandResult = { code: -1, stdout: "", stderr: "cancelled" };
-      const progress = sequenceProgressReporter(steps.map((step) => step.duration));
+      const progress = sequenceProgressReporter(progressSteps, plan.output.fps);
       for (let index = 0; index < steps.length; index++) {
         if (ctx.signal?.aborted) return { code: -1, stdout: "", stderr: "cancelled" };
         progress(`artdaddy_step=${index}\n`);
@@ -4087,7 +4125,17 @@ function progressReporter(durationSec: number, fps?: number): (chunk: string) =>
   });
 }
 
-function sequenceProgressReporter(durations: readonly number[]): (chunk: string) => void {
+function sequenceProgressReporter(
+  steps: readonly ProgressStep[],
+  fps?: number,
+): (chunk: string) => void {
+  if (segmentedProgress(steps, fps, new Map()) !== null)
+    // A long export made in segments is one run with one bar: no step of it is reported as a part (exportTimeLeft.ts reads the segments'
+    // pace from its first picture, and the card says what a render in one go says).
+    return segmentedReader(steps.length, new Map(), (said, report) =>
+      publishSegmented(steps, fps, said, report),
+    );
+  const durations = steps.map((step) => step.duration);
   const totalMs = durations.reduce((total, duration) => total + duration * 1000, 0);
   return createSequenceProgressReader(durations, (report) => {
     useExportJob.getState().update({
@@ -4104,14 +4152,278 @@ function sequenceProgressReporter(durations: readonly number[]): (chunk: string)
   });
 }
 
-export function exportProgressReporter(
-  plan: Pick<ExportJobPlan, "duration" | "stepDurations"> & {
-    output?: Pick<ExportJobPlan["output"], "fps">;
-  },
+/** What one step of a render made in steps makes, as its bar reads it: a long export made in segments (exportSegments.ts) has the export's
+ *  continuous sound (`audio`), its segments (`segment`) and, last, the join that copies the segments into the file and encodes the sound
+ *  (`join`). The steps of every other render carry none, and their bar is read as it always was. */
+export type StepRole = "audio" | "segment" | "join";
+
+const STEP_ROLES: readonly StepRole[] = ["audio", "segment", "join"];
+
+/** One step of a render made in steps as its bar reads it: the length of what it makes, in seconds, and what it makes. */
+export interface ProgressStep {
+  readonly duration: number;
+  readonly role?: StepRole;
+}
+
+/** What one step of a segmented export has said of itself so far: the most pictures and output time its reports gave, its pace in its latest
+ *  report, and whether it is over (its last block said so, or the app process told a page that joined the export late). A step that started
+ *  and has said nothing yet has made nothing. */
+export interface StepProgress {
+  readonly frame: number;
+  readonly outMs: number;
+  readonly speed: number;
+  readonly over: boolean;
+}
+
+/** The share of a segmented export's bar its join takes, after the last segment's last picture: the join copies the pictures into the file and
+ *  encodes the sound. It is the share of the export's time, from its first picture, the join took in the 10-minute replays through the app
+ *  process with two segments at a time (art-daddy/backlog#474, 10 Dec 2026, the lab PC's AMD chip on a busy PC: 0.108 and 0.089), so the bar
+ *  moves at one pace from the first picture to the file and the time left read from it counts the join for as long as it lasts. One segment
+ *  at a time the join took 0.074, and the time left comes out a little long, not short. With it the last picture starts "Finishing"
+ *  (exportTimeLeft.ts `FINISHING_FROM`). */
+export const JOIN_SHARE = 0.1;
+
+/** The steps of a render made in steps as its bar reads them: each one's length and what it makes. A segmented export's join is its `args`, run
+ *  after its steps with no role of its own (the page that runs the plan) or named `join` (the job's record, ExportJobPlan `stepRoles`): the last
+ *  step of a list that has segments is the join. A role this build does not know is none. */
+export function progressStepsOf(
+  steps: readonly { readonly duration: number; readonly role?: unknown }[],
+): ProgressStep[] {
+  const known = (role: unknown): StepRole | undefined => STEP_ROLES.find((one) => one === role);
+  const segmented = steps.some((step) => known(step.role) === "segment");
+  return steps.map((step, index) => {
+    const role = known(step.role) ?? (segmented && index === steps.length - 1 ? "join" : undefined);
+    return role ? { duration: step.duration, role } : { duration: step.duration };
+  });
+}
+
+/** Where a segmented export stands, from what each of its steps has said so far (`said`, by the step's index), or null for steps that are not a
+ *  segmented export's (no segment, or segments of no length). Pure.
+ *
+ *  One bar over all the steps: the segments carry it, all but the join's share, each by the pictures it makes (its frames against the frames of
+ *  all the segments, or its seconds where the rate is not known); the last segment's pictures include the end card's, which the join's length
+ *  counts. The join takes the rest. The sound makes no picture and moves the bar nothing, as a one-pass render's sound moves nothing before its
+ *  first picture (`workFraction`): the share a person is shown is the pictures made, and the pace the time left is read from (exportTimeLeft.ts)
+ *  is the segments' own. A step that is over counts in full, and so does every step before a join that started (the app process starts the join
+ *  only once all of them ended well). The steps may run one after another or side by side.
+ *
+ *  `pictures` is how many the segments have made, where the rate is known, and `made` their share of all the segments' pictures, unweighted:
+ *  what the export has produced, as the restart's quarter rule reads it (exportRestart.ts `producedFraction`), 1 from the last picture on and
+ *  through the join, which makes none; the bar is not that share, since it keeps the join's. `etaSec` is the time left at the pace the running
+ *  steps report (the render's own raw pace, which the slow banner reads): the rest of the bar at the running segments' speeds together, or the
+ *  rest of the join at its own; none while no segment and no join runs. */
+export function segmentedProgress(
+  steps: readonly ProgressStep[],
+  fps: number | undefined,
+  said: ReadonlyMap<number, StepProgress>,
+): { fraction: number; made: number; pictures: number | null; etaSec: number | null } | null {
+  const seconds = (i: number): number => {
+    const duration = steps[i].duration;
+    return Number.isFinite(duration) && duration > 0 ? duration : 0;
+  };
+  const indices = steps.map((_, i) => i);
+  const segments = indices.filter((i) => steps[i].role === "segment");
+  const joins = indices.filter((i) => steps[i].role === "join");
+  const segmentSeconds = segments.reduce((total, i) => total + seconds(i), 0);
+  if (!(segmentSeconds > 0)) return null;
+  // The last segment draws the end card: the join's length counts it, and the segments' lengths may not.
+  const endCard = joins.length ? Math.max(0, seconds(joins[joins.length - 1]) - segmentSeconds) : 0;
+  const lastSegment = segments[segments.length - 1];
+  const lengthOf = (i: number): number => seconds(i) + (i === lastSegment ? endCard : 0);
+  const byFrame = fps !== undefined && Number.isFinite(fps) && fps > 0;
+  const sizeOf = (i: number): number =>
+    byFrame ? Math.round(lengthOf(i) * (fps as number)) : lengthOf(i) * 1000;
+  const all = segments.reduce((total, i) => total + sizeOf(i), 0);
+  if (!(all > 0)) return null;
+  const carried = joins.length ? 1 - JOIN_SHARE : 1;
+  const started = joins.filter((i) => said.has(i));
+  const overBefore = started.length ? Math.min(...started) : 0;
+  let pictures = 0;
+  let joined = 0;
+  let speed = 0;
+  let joining: StepProgress | null = null;
+  let joinMs = 0;
+  for (const i of indices) {
+    const step = said.get(i);
+    const over = i < overBefore || step?.over === true;
+    const frame = step && Number.isFinite(step.frame) ? Math.max(0, step.frame) : 0;
+    const outMs = step && Number.isFinite(step.outMs) ? Math.max(0, step.outMs) : 0;
+    if (steps[i].role === "segment") {
+      const size = sizeOf(i);
+      pictures += over ? size : Math.min(size, byFrame ? frame : outMs);
+      if (step && !over && Number.isFinite(step.speed) && step.speed > 0) speed += step.speed;
+    } else if (steps[i].role === "join") {
+      const total = seconds(i) * 1000;
+      joined += over ? 1 : total > 0 ? Math.min(1, outMs / total) : 0;
+      if (step && !over) {
+        joining = step;
+        joinMs = total;
+      }
+    }
+  }
+  // Summed whole, so that every picture made and the join ended give a full bar, not one short of it by a rounding.
+  const fraction = Math.min(
+    1,
+    Math.max(
+      0,
+      carried * (pictures / all) + (joins.length ? JOIN_SHARE * (joined / joins.length) : 0),
+    ),
+  );
+  // The whole bar in seconds at the segments' pace: their own seconds, with the join's share counted at it.
+  const totalMs = ((segmentSeconds + endCard) * 1000) / carried;
+  const etaSec = joining
+    ? etaSeconds(joining.outMs, joinMs, joining.speed)
+    : speed > 0
+      ? etaSeconds(fraction * totalMs, totalMs, speed)
+      : null;
+  return {
+    fraction,
+    made: Math.min(1, pictures / all),
+    pictures: byFrame ? pictures : null,
+    etaSec,
+  };
+}
+
+/** What the card, the Export dialog and the assistant's list are told of a segmented export, from what its steps have said: its one bar, the
+ *  share of its pictures made beside it (the restart reads that one), the pace and the time left `segmentedProgress` reads, and no part. */
+function publishSegmented(
+  steps: readonly ProgressStep[],
+  fps: number | undefined,
+  said: ReadonlyMap<number, StepProgress>,
+  report: Pick<RenderProgress, "speed" | "frame" | "bytes">,
+): void {
+  const at = segmentedProgress(steps, fps, said);
+  if (!at) return;
+  useExportJob.getState().update({
+    phase: "rendering",
+    fraction: at.fraction,
+    made: at.made,
+    etaSec: at.etaSec,
+    speed: report.speed,
+    frame: at.pictures ?? report.frame,
+    bytes: report.bytes,
+    position: [...said.values()].reduce((total, step) => total + step.outMs, 0),
+    step: null,
+    steps: null,
+  });
+}
+
+/** The reader of a segmented export's output, which may be several steps' at once (ffmpegProgress.ts `createSteppedReader`): each step's
+ *  `-progress` blocks go to that step's own parser (which takes out the app process's own beats), a step's mark says it started, and what every
+ *  step has said so far goes to `onSaid` after each block. `seeds` are what a page that joined the export late was told each step had said
+ *  (`joinedSegmentsReporter`; none for the page that started it): a step's later reports move it on from there. A step past the plan's is no
+ *  step of it. */
+function segmentedReader(
+  count: number,
+  seeds: ReadonlyMap<number, StepProgress>,
+  onSaid: (said: ReadonlyMap<number, StepProgress>, report: RenderProgress) => void,
 ): (chunk: string) => void {
+  const said = new Map<number, StepProgress>();
+  for (const [step, seed] of seeds)
+    if (Number.isInteger(step) && step >= 0 && step < count) said.set(step, { ...seed });
+  return createSteppedReader(
+    (step) =>
+      step < count
+        ? createProgressReader((report) => {
+            const before = said.get(step);
+            said.set(step, {
+              frame: Math.max(before?.frame ?? 0, report.frame),
+              outMs: Math.max(before?.outMs ?? 0, report.outMs),
+              speed: report.speed,
+              over: before?.over === true || report.done,
+            });
+            onSaid(said, report);
+          })
+        : () => {},
+    (step) => {
+      if (step < count && !said.has(step))
+        said.set(step, { frame: 0, outMs: 0, speed: 0, over: false });
+    },
+  );
+}
+
+/** What a reporter of a job's progress reads of its plan (ExportJobPlan, as the job keeps it). */
+type ProgressPlan = Pick<ExportJobPlan, "duration" | "stepDurations"> & {
+  /** What each of `stepDurations` makes (ExportJobPlan `stepRoles`): a segmented export's. */
+  stepRoles?: readonly unknown[];
+  output?: Pick<ExportJobPlan["output"], "fps">;
+};
+
+const progressStepsOfPlan = (plan: ProgressPlan): ProgressStep[] =>
+  progressStepsOf(
+    (plan.stepDurations ?? []).map((duration, index) => ({
+      duration,
+      role: plan.stepRoles?.[index],
+    })),
+  );
+
+export function exportProgressReporter(plan: ProgressPlan): (chunk: string) => void {
   return plan.stepDurations
-    ? sequenceProgressReporter(plan.stepDurations)
+    ? sequenceProgressReporter(progressStepsOfPlan(plan), plan.output?.fps)
     : progressReporter(plan.duration, plan.output?.fps);
+}
+
+/** A step mark at the start of a line, as the app process prints it (ffmpegProgress.ts `createSteppedReader` reads the same). */
+const FIRST_STEP_MARK = /(?:^|\n)artdaddy_step=\d+\r?\n/;
+
+/** The reporter of a long export made in segments for a page that takes it over while it runs (exportQueue.ts `joinedProgressReader`), already
+ *  told where the export stands, or null for a plan that is not a segmented export's. The page is told once, as one report, and reads on from
+ *  there: every step the app process says is over counts in full (each step below the one it is at, `step`, and each it names done while steps
+ *  run side by side, `done`), and each other step its newest report in what the app process kept of the job's output (`tail`), read by the
+ *  mark the app process prints before each step's text. Not the reports as they came: read in one instant they would be minutes of progress
+ *  made in no time, and a step left uncounted until its next report would jump by everything it made before the page came; either is old
+ *  progress taken for new, which the time left (exportTimeLeft.ts) would be read from. Text before the first mark is no step's when there is a
+ *  mark (steps side by side mark every chunk, and one after another it is an earlier step's, which is over); with none, it is the step the app
+ *  process is at. */
+export function joinedSegmentsReporter(
+  plan: ProgressPlan,
+  joined: { readonly step: number; readonly done: readonly number[]; readonly tail: string },
+): ((chunk: string) => void) | null {
+  if (!plan.stepDurations) return null;
+  const steps = progressStepsOfPlan(plan);
+  const fps = plan.output?.fps;
+  if (segmentedProgress(steps, fps, new Map()) === null) return null;
+  const latest = new Map<number, RenderProgress>();
+  const kept: { newest: RenderProgress | null } = { newest: null };
+  const first = FIRST_STEP_MARK.exec(joined.tail);
+  createSteppedReader((step) =>
+    createProgressReader((report) => {
+      latest.set(step, report);
+      kept.newest = report;
+    }),
+  )(
+    first
+      ? joined.tail.slice(first[0].startsWith("\n") ? first.index + 1 : first.index)
+      : `artdaddy_step=${joined.step}\n${joined.tail}`,
+  );
+  const over = new Set(joined.done);
+  const seeds = new Map<number, StepProgress>();
+  steps.forEach((_, index) => {
+    const report = latest.get(index);
+    const ended = index < joined.step || over.has(index) || report?.done === true;
+    if (!report && !ended) return;
+    seeds.set(index, {
+      frame: report?.frame ?? 0,
+      outMs: report?.outMs ?? 0,
+      speed: report?.speed ?? 0,
+      over: ended,
+    });
+  });
+  const publish = (
+    said: ReadonlyMap<number, StepProgress>,
+    report: Pick<RenderProgress, "speed" | "frame" | "bytes">,
+  ) => publishSegmented(steps, fps, said, report);
+  if (seeds.size > 0) publish(seeds, kept.newest ?? { speed: 0, frame: 0, bytes: 0 });
+  const read = segmentedReader(steps.length, seeds, publish);
+  // The output goes on where the kept output stops: in the step that printed its last whole block (one step after another, and in the join, a
+  // step's text carries its mark only once, at its start), with whatever it holds of a block not yet whole. No whole block is read again here.
+  const ends = [...joined.tail.matchAll(/^progress=[^\r\n]*\r?\n/gm)];
+  const lastEnd = ends.length > 0 ? ends[ends.length - 1] : null;
+  const cut = lastEnd ? (lastEnd.index ?? 0) + lastEnd[0].length : 0;
+  const marks = [...joined.tail.slice(0, cut).matchAll(/(?:^|\n)artdaddy_step=(\d+)\r?\n/g)];
+  const goingOn = marks.length ? Number(marks[marks.length - 1][1]) : joined.step;
+  read(`artdaddy_step=${goingOn}\n${joined.tail.slice(cut)}`);
+  return read;
 }
 
 /** Clips whose media is still being generated, or whose generation failed. A render cannot
@@ -4579,6 +4891,23 @@ export async function finishRenderJob(
 const VALIDATION_DECODE_THREADS = ["-threads", "0"] as const;
 const OPTION_NOT_FOUND = /option not found|unrecognized option|unknown option/i;
 
+/** About the most of a failed render's text its record keeps. */
+const FAILURE_TEXT_CHARS = 1500;
+
+/** A failed render's text for its record: the whole text when it fits in {@link FAILURE_TEXT_CHARS}, as before. A longer
+ *  one that carries the app process's own account of the failure (`causeAt`: the failure that happened first, with that
+ *  worker's last lines; art-daddy/backlog#591) keeps the account whole, cut only when it alone is longer than the bound,
+ *  and cuts what the workers printed before it to the room left. The plain cut keeps the text's start and its last 600
+ *  characters, and an account longer than those lost its own start, which says which worker failed and how. */
+function failureText(stderr: string): string {
+  const text = stderr.trim();
+  const at = causeAt(text);
+  if (at <= 0 || text.length <= FAILURE_TEXT_CHARS) return stderrExcerpt(text, FAILURE_TEXT_CHARS);
+  const cause = stderrExcerpt(text.slice(at), FAILURE_TEXT_CHARS);
+  const before = stderrExcerpt(text.slice(0, at), Math.max(300, FAILURE_TEXT_CHARS - cause.length));
+  return `${before}\n${cause}`;
+}
+
 /** Did ffmpeg produce a file the caller may commit? */
 async function validateRendered(
   ctx: ClientToolContext,
@@ -4614,7 +4943,7 @@ async function validateRendered(
       error:
         `ffmpeg render failed (code=${r.code})` +
         (tail
-          ? `: ${tail}`
+          ? `: ${failureText(r.stderr)}`
           : produced === false
             ? ": it exited without writing the file and printed nothing."
             : ": it printed nothing."),
@@ -5235,6 +5564,8 @@ export async function exportTimelineTool(
     minRung: Rung;
     processor?: true;
     plain?: true;
+    /** A Try again, or the app's own restart, of an export drawn in segments (exportQueue.ts `startsUnsegmented`): built without them. */
+    unsegmented?: true;
     /** The app's own restart of an export that spent extra memory for speed and stopped for memory: built frugal (ExportOptions `frugal`). */
     frugal?: true;
     restart?: RestartLink;
@@ -5330,6 +5661,9 @@ export async function exportTimelineTool(
       ...(retrying?.plain ? { lean: { plain: true } } : {}),
       // The app's own restart after a memory stop of an export that spent extra memory for speed: today's proven command.
       ...(retrying?.frugal ? { frugal: true } : {}),
+      // Long exports in segments (exportSegments.ts): the server's switch takes them away, and so does a start again of one that was drawn in them, and
+      // today's streamed plan is built. On, nothing is added. The switch is read again as the export is handed over (`prepareRenderSubmission`, `replan`).
+      ...(exportFlag("segments") && !retrying?.unsegmented ? {} : { segments: false }),
     },
     { args, processor: retrying?.processor === true },
   );
@@ -5373,18 +5707,24 @@ export async function exportTimelineTool(
     },
   );
   // If it fails, one click on the chat card starts it again.
-  offerExportRetry(sub.job_id, retryOf(callArgs, ctx, moved, retrying?.plain));
+  offerExportRetry(
+    sub.job_id,
+    retryOf(callArgs, ctx, moved, retrying?.plain, retrying?.unsegmented),
+  );
 
   // Don't leak the OS Downloads path to the model — return only the filename. When the caller
   // NAMED the destination it already knows the path, so there is nothing to disclose either way.
   const round3 = (s: number) => Math.round(s * 1000) / 1000;
   const total = prepared.plan.duration;
   const card = prepared.branding?.endcardDuration ?? 0;
-  // Without this an agent reads the end card's extra seconds as a broken export.
-  const brandNote = prepared.branding
-    ? `${prepared.branding.watermark ? "The ArtDaddy watermark and end card are added" : "The ArtDaddy end card is added; the corner watermark is disabled for this account"}: this file runs ` +
-      `${total.toFixed(1)} s, ${(total - card).toFixed(1)} s of timeline plus a ${card.toFixed(1)} s end card.`
-    : "";
+  // Without this an agent reads the end card's extra seconds as a broken export. A paid plan can leave either part out (art-daddy/backlog#12),
+  // and the note then claims only what the file carries.
+  const brandNote = !prepared.branding
+    ? ""
+    : prepared.branding.endcard === null
+      ? `The ArtDaddy watermark is added; the end card is disabled for this account: this file runs ${total.toFixed(1)} s, the timeline's length.`
+      : `${prepared.branding.watermark ? "The ArtDaddy watermark and end card are added" : "The ArtDaddy end card is added; the corner watermark is disabled for this account"}: this file runs ` +
+        `${total.toFixed(1)} s, ${(total - card).toFixed(1)} s of timeline plus a ${card.toFixed(1)} s end card.`;
   // When the caller NAMED the destination it already knows the path, so there is nothing to disclose either way;
   // a folder the person chose in the app is theirs, not the assistant's, and so is its name.
   const where = moved
@@ -5428,12 +5768,14 @@ export async function exportTimelineTool(
  *  was made, and `placed` the folder the person had chosen for it, if any: a Try again starts in that folder, and the
  *  card's Save somewhere else replaces it for this and every later try. `staysPlain` says this export was itself started
  *  plain (a Try again of one that ran a lean render path): it has no lean path of its own on its record, so every Try again
- *  after it stays plain, as the folder does. */
+ *  after it stays plain, as the folder does. `staysUnsegmented` says the same of an export started again without segments
+ *  (exportQueue.ts `startsUnsegmented`): its own plan is not segmented, so its record cannot say so, and no later attempt is drawn in them. */
 function retryOf(
   args: Args,
   ctx: ClientToolContext,
   placed?: MovedTo,
   staysPlain?: true,
+  staysUnsegmented?: true,
 ): ExportRetry {
   const request = { ...args };
   const later = ctx.detach?.() ?? ctx;
@@ -5465,6 +5807,7 @@ function retryOf(
         ...(options.processor ? { processor: true as const } : {}),
         ...(options.restart ? { restart: options.restart } : {}),
         ...(options.plain || staysPlain ? { plain: true as const } : {}),
+        ...(options.unsegmented || staysUnsegmented ? { unsegmented: true as const } : {}),
         ...(options.frugal ? { frugal: true as const } : {}),
       },
       folder ? { dir: folder } : undefined,
@@ -5536,7 +5879,7 @@ export interface Carried {
  *  selection's backend, except a long export drawn in segments (`segmentedChipPlan`), which runs on the one-pass engine's backend as a plain
  *  step sequence but is measured apart, as `segments-v1`. The ONE reading for a plan: what its run is learned under (`prepareRenderSubmission`)
  *  and what its rung, its frugal build and its estimate read (`planned`, the queue through the recorded descriptor). */
-function calibrationEngineOf(plan: RenderPlan): CalibrationEngine {
+export function calibrationEngineOf(plan: RenderPlan): CalibrationEngine {
   return plan.segments ? "segments-v1" : (plan.selection?.backend ?? "file-sequence-v1");
 }
 
@@ -5633,6 +5976,19 @@ async function onProvenEncoder(
   return { ...job, plan: back };
 }
 
+/** The submission of an export built in segments, built again without them from the same snapshot (the plan's own builder, everything else as
+ *  it was: `segments: false` is today's command, byte for byte), as the queue asks for it once the server's switch is off (`replan`). Throws
+ *  when the plan cannot be built again: the switch is not passed over. */
+async function unsegmentedSubmission(
+  ctx: ClientToolContext,
+  original: Parameters<typeof queueRenderJob>[1],
+  carry?: Carried,
+): Promise<Parameters<typeof submitExport>[0]> {
+  const plan = rebuilders.get(original.plan)?.({ segments: false });
+  if (!plan) throw new Error("the export could not be built without segments; export it again");
+  return prepareRenderSubmission(ctx, { ...original, plan }, carry);
+}
+
 export async function prepareRenderSubmission(
   ctx: ClientToolContext,
   original: Parameters<typeof queueRenderJob>[1],
@@ -5721,7 +6077,7 @@ export async function prepareRenderSubmission(
               kept: [...renderPlan.lean.kept],
               ...(renderPlan.lean.joined ? { joined: true as const } : {}),
               // Drawn in segments and joined by copying (exportSegments.ts): read only by the queue, as `joined` is: a failure of such an
-              // export is started again plain, and a plain build never segments.
+              // export is never started again in segments (exportQueue.ts `startsUnsegmented`).
               ...(renderPlan.lean.segmented ? { segmented: true as const } : {}),
             },
           }
@@ -5774,6 +6130,16 @@ export async function prepareRenderSubmission(
     ...(carry?.restart ? { restart: carry.restart } : {}),
     ...(carry?.route ? { route: carry.route } : {}),
     ...(extraMemory ? { extraMemory: true as const } : {}),
+    // A long export drawn in segments is handed to the app process only while the server's switch allows them. Read here, at the queue's door
+    // (exportQueue.ts `confirmExportRequest`): once it is off, the same export is built again from the same snapshot without them, today's
+    // command, and goes through this function again (planned, its request fingerprinted afresh, its job described anew). An export the app
+    // process already holds, queued there behind another or running, runs as it was handed over: that guarantee is for exports not handed over.
+    ...(renderPlan.segments
+      ? {
+          replan: async () =>
+            exportFlag("segments") ? null : unsegmentedSubmission(ctx, original, carry),
+        }
+      : {}),
     submissionSignal: ctx.signal,
     workload: renderPlan.workload,
     ...(request.outputDirectory ? { outputDirectory: request.outputDirectory } : {}),

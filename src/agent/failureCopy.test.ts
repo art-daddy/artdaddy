@@ -25,7 +25,7 @@ import {
 import { turnErrorCode } from "./turnError";
 
 const NEXT_STEP =
-  /try again|update artdaddy|start a new chat|remove some attachments|choose another|wait a moment|report this problem/i;
+  /try again|update artdaddy|start a new chat|remove some attachments|choose another|pick another|wait a moment|report this problem/i;
 // Words a person should never be shown: a protocol, a status number, a stack, or an empty value.
 const TECHNICAL =
   /\bhttp\b|\b[45]\d\d\b|exception|traceback|undefined|\bnull\b|\[object|status code|ECONN/i;
@@ -335,6 +335,32 @@ describe("the round sender, against the answers production gives", () => {
     expect(described.retryable).toBe(retryable);
     expect(described.message).toBe(describeHttpFailure(status, serverCode).message);
     expect(described.message).not.toMatch(/something went wrong/i);
+  });
+
+  // A model the person's account cannot use: the server refuses the round before sending anything, with a 403 and its
+  // own code. Without words of its own the person was told to update the app, and the refusal was reported as a crash.
+  it("points a person refused the model they picked to the model menu, and does not report a crash", async () => {
+    const reason = "model 'some-model' is available on paid plans only";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        answer(
+          403,
+          JSON.stringify({
+            detail: { error: "model_requires_paid_plan", reason, model: "some-model" },
+          }),
+        ),
+      ),
+    );
+    const caught = await inferRoundStreaming(body, () => undefined).catch((e: unknown) => e);
+    expect(caught).toBeInstanceOf(RoundHttpError);
+    const described = describeTurnFailure(caught);
+    expect(described.message).not.toMatch(/update artdaddy|report this problem/i);
+    expect(described.message).toMatch(/model menu/);
+    expect(described.message).not.toContain(reason);
+    expect(described.retryable).toBe(false);
+    expect(turnErrorCode(caught)).toBe("model_requires_paid_plan");
+    expect(isExpected(caught)).toBe(true);
   });
 
   it("tells a stream that stops sending data apart from a refusal, and says how long it was quiet", async () => {

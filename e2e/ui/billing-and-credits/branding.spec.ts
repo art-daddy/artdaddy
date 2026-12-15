@@ -1,0 +1,756 @@
+// A paid plan's two export switches, the watermark and the end card (art-daddy/backlog#12), the way a person meets them in the
+// real bundle: a "Branding" row at the end of the export dialog's settings, in its quick view and in its classic (0.28.0) view, and
+// an "Export branding" section on the profile page. Driven by clicks (the menu bar's Export button, File > Export Video, the account
+// menu, the boxes), judged on the screen, on what the app keeps on this computer and on what it asks the server.
+//
+// The account is always the fake server's `qa_user`. What kind of account it is comes from two answers: /usage (paid plans open for
+// it or not, `qa.server.usage`) and GET /exports/policy (free, paid, let off the watermark, an older server, another account's
+// answer, a failure), answered here with `page.route`, as is /client/export-flags, which decides which view the dialog draws. Every
+// policy request is noted with when it came and whether it carried a session (never the token). Nothing here reaches a vendor or a
+// payment provider, and nothing is exported: the exported frames are the real-app lane's.
+//
+// Each test that expects no switches also shows, in the same test, that this lane sees them when they are there (a paid answer, or
+// billing opening), so it cannot pass by seeing nothing.
+import { readFileSync } from "node:fs";
+import { performance } from "node:perf_hooks";
+
+import type { Locator, Page, Route } from "@playwright/test";
+
+import { measure } from "../../lib/timing";
+import { expect, test as qaTest, type AgentRig } from "../agent-and-models/lib/qa";
+
+/** The account the fake server signs the app in as (its /me). */
+const ACCOUNT = "qa_user";
+/** Where the app keeps each account's switches on this computer (src/store/brandingSwitches.ts). */
+const SAVED_KEY = "artdaddy:export-branding";
+/** Where the app keeps the server's last answer about the export behaviours (src/api/exportFlags.ts). */
+const FLAGS_KEY = "artdaddy.exportFlags.v1";
+/** The profile section's line, word for word. */
+const SECTION_LINE =
+  "What your exported videos carry while your plan is active. The full branding returns when it ends.";
+/** How long a view is watched after the server's answer reached the app before "nothing was drawn" is believed. A paid answer is
+ *  drawn within a few hundred milliseconds in this lane (the paid steps below wait for it the same way). */
+const SETTLE_MS = 1_000;
+/** How many times one opening of the dialog or the profile asks for the policy. The page here is the development bundle, and with
+ *  React's StrictMode on (src/main.tsx) it mounts each component twice on purpose: an opening asks twice, at once, and keeps the
+ *  second answer. The shipped build mounts once, so there an opening asks once. Read from the checkout, so a change there is a
+ *  change here. */
+const ASKS_PER_OPENING = readFileSync("src/main.tsx", "utf8").includes("<React.StrictMode>")
+  ? 2
+  : 1;
+/** The asks of one opening are made as it opens: within this long of each other. */
+const BURST_MS = 500;
+
+/** A metered account's /usage reply from a server that says nothing about paid plans: billing is off. */
+const BALANCE = { metered: true, used: 12, limit: 500, remaining: 488, over: false };
+/** The same reply from a server that says paid plans are open for this account. */
+const BILLING_OPEN = { ...BALANCE, billing: "live" };
+/** Every way a /usage reply leaves billing off. */
+const BILLING_OFF: Record<string, Record<string, unknown>> = {
+  "the reply says nothing about billing": BALANCE,
+  'billing: "off"': { ...BALANCE, billing: "off" },
+  "billing: null": { ...BALANCE, billing: null },
+  'an account that is not metered, though the reply says "live"': {
+    ...BILLING_OPEN,
+    metered: false,
+  },
+};
+
+type Policy = Record<string, unknown>;
+/** GET /exports/policy for each kind of account. */
+const FREE: Policy = {
+  user_id: ACCOUNT,
+  watermark: true,
+  end_card: true,
+  watermark_scale: 1,
+  watermark_optional: false,
+  end_card_optional: false,
+};
+const PAID: Policy = {
+  user_id: ACCOUNT,
+  watermark: true,
+  end_card: true,
+  watermark_scale: 0.5,
+  watermark_optional: true,
+  end_card_optional: true,
+};
+/** An account on a plan that was let off the watermark by hand: only the end card is its to switch. */
+const EXEMPT: Policy = {
+  user_id: ACCOUNT,
+  watermark: false,
+  end_card: true,
+  watermark_scale: 0.5,
+  watermark_optional: false,
+  end_card_optional: true,
+};
+/** A server from before the switches: it names none. */
+const OLDER: Policy = { user_id: ACCOUNT, watermark: true, end_card: true };
+/** A paid answer for another account. */
+const SOMEONE_ELSE: Policy = { ...PAID, user_id: "someone_else" };
+
+type View = "quick" | "classic";
+type Way = "button" | "menu";
+interface Switches {
+  watermark: boolean;
+  endCard: boolean;
+}
+
+const JSON_HEADERS = { "Access-Control-Allow-Origin": "*", "Content-Type": "application/json" };
+
+/** The browser's permission question before a request that carries a session. */
+function preflight(route: Route): Promise<void> {
+  return route.fulfill({
+    status: 204,
+    headers: {
+      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Methods": "GET, OPTIONS",
+      "Access-Control-Allow-Headers":
+        route.request().headers()["access-control-request-headers"] ?? "*",
+    },
+  });
+}
+
+/** One GET /exports/policy: when it came (milliseconds since the test's desk was set up), and whether it carried a session (yes or
+ *  no, never the token). */
+interface PolicyAsk {
+  at: number;
+  signedIn: boolean;
+}
+
+/** The two routes the fake server does not know, answered for one test. */
+class PolicyDesk {
+  /** What GET /exports/policy answers: a policy, or an HTTP status that carries none. */
+  policy: Policy | number = FREE;
+  /** Whether GET /client/export-flags turns the quick view off, so the dialog draws its classic view. */
+  classicView = false;
+  /** Each GET /exports/policy, in order. */
+  readonly policyAsks: PolicyAsk[] = [];
+  /** How many of them have been answered. */
+  policyAnswered = 0;
+  private readonly since = performance.now();
+
+  static async install(qa: AgentRig): Promise<PolicyDesk> {
+    const desk = new PolicyDesk();
+    const origin = qa.server.origin;
+    await qa.page.route(
+      (url) => url.origin === origin && url.pathname === "/exports/policy",
+      (route) => desk.answerPolicy(route),
+    );
+    await qa.page.route(
+      (url) => url.origin === origin && url.pathname === "/client/export-flags",
+      (route) => desk.answerFlags(route),
+    );
+    await watchBranding(qa.page);
+    return desk;
+  }
+
+  /** Whether each ask carried a session, in order. */
+  sessions(): boolean[] {
+    return this.policyAsks.map((ask) => ask.signedIn);
+  }
+
+  private async answerPolicy(route: Route): Promise<void> {
+    const request = route.request();
+    if (request.method() === "OPTIONS") return preflight(route);
+    this.policyAsks.push({
+      at: Math.round(performance.now() - this.since),
+      signedIn: (await request.headerValue("authorization")) !== null,
+    });
+    const answer = this.policy;
+    await route.fulfill(
+      typeof answer === "number"
+        ? { status: answer, headers: JSON_HEADERS, body: JSON.stringify({ detail: "unavailable" }) }
+        : { status: 200, headers: JSON_HEADERS, body: JSON.stringify(answer) },
+    );
+    this.policyAnswered += 1;
+  }
+
+  private async answerFlags(route: Route): Promise<void> {
+    if (route.request().method() === "OPTIONS") return preflight(route);
+    await route.fulfill({
+      status: 200,
+      headers: JSON_HEADERS,
+      body: JSON.stringify({ v: 1, flags: { quick_route: !this.classicView } }),
+    });
+  }
+}
+
+const test = qaTest.extend<{ desk: PolicyDesk }>({
+  desk: async ({ qa }, use, info) => {
+    const desk = await PolicyDesk.install(qa);
+    await use(desk);
+    await info.attach("exports-policy-requests.json", {
+      body: JSON.stringify(desk.policyAsks, null, 2),
+      contentType: "application/json",
+    });
+  },
+});
+
+// What the page drew ------------------------------------------------------------------------------------------------------------
+
+/** From the app's first line on, note each Branding row and Export branding section the page draws, with its boxes' labels, so a
+ *  row that came and went between two looks of a test is still seen. Every page load starts a new list. */
+async function watchBranding(page: Page): Promise<void> {
+  await page.addInitScript(() => {
+    const seen: string[] = [];
+    (window as unknown as { __qaBrandingSeen?: string[] }).__qaBrandingSeen = seen;
+    const look = (): void => {
+      for (const el of document.querySelectorAll(
+        '[role="group"][aria-label="Branding"], section[aria-label="Export branding"]',
+      )) {
+        const labels = Array.from(el.querySelectorAll("label"), (l) =>
+          (l.textContent ?? "").trim(),
+        );
+        const drawn = `${el.getAttribute("aria-label") ?? ""}: ${labels.join(", ")}`;
+        if (seen[seen.length - 1] !== drawn) seen.push(drawn);
+      }
+    };
+    new MutationObserver(look).observe(document, { childList: true, subtree: true });
+  });
+}
+
+function brandingSeen(page: Page): Promise<string[]> {
+  return page.evaluate(() => [
+    ...((window as unknown as { __qaBrandingSeen?: string[] }).__qaBrandingSeen ?? []),
+  ]);
+}
+
+function forgetBrandingSeen(page: Page): Promise<void> {
+  return page.evaluate(() => {
+    const seen = (window as unknown as { __qaBrandingSeen?: string[] }).__qaBrandingSeen;
+    if (seen) seen.length = 0;
+  });
+}
+
+/** Put `value` under `key` in the app's storage before its first line runs, once: a restart finds what the app left there. */
+async function seedBeforeStart(page: Page, key: string, value: string): Promise<void> {
+  await page.addInitScript(
+    ([k, v]) => {
+      try {
+        if (localStorage.getItem("qa_wm.seeded") === "1") return;
+        localStorage.setItem(k, v);
+        localStorage.setItem("qa_wm.seeded", "1");
+      } catch {
+        /* no storage: the test fails on what it reads */
+      }
+    },
+    [key, value] as const,
+  );
+}
+
+/** What the app keeps of the switches on this computer, parsed. */
+function savedChoice(qa: AgentRig): Promise<unknown> {
+  return qa.page.evaluate((key) => {
+    const raw = localStorage.getItem(key);
+    return raw === null ? null : (JSON.parse(raw) as unknown);
+  }, SAVED_KEY);
+}
+
+// The places a person looks -----------------------------------------------------------------------------------------------------
+
+const dialogOf = (qa: AgentRig): Locator =>
+  qa.page.getByRole("dialog", { name: "export video", exact: true });
+const rowOf = (qa: AgentRig): Locator =>
+  dialogOf(qa).getByRole("group", { name: "Branding", exact: true });
+const sectionOf = (qa: AgentRig): Locator =>
+  qa.page.getByRole("region", { name: "Export branding", exact: true });
+const box = (where: Locator, name: "Watermark" | "End card"): Locator =>
+  where.getByRole("checkbox", { name, exact: true });
+const exportButton = (qa: AgentRig): Locator =>
+  qa.page.getByRole("button", { name: "Export video", exact: true });
+
+/** The scenario name of the timed wait, with the browser in it (e2e/lib/timing.ts). */
+const drawnForPaid = (): string =>
+  `branding: the export dialog's Branding switches drawn for a paid account [${test.info().project.name}]`;
+
+/** The dialog draws `view`: the quick view has the Advanced settings door, the classic one its Quality list on the front. */
+async function expectView(dialog: Locator, view: View): Promise<void> {
+  const door = dialog.locator('button[aria-controls="export-advanced"]');
+  const quality = dialog.getByRole("combobox", { name: "quality", exact: true });
+  if (view === "quick") {
+    await expect(door).toBeVisible();
+    await expect(quality).toHaveCount(0);
+  } else {
+    await expect(quality).toBeVisible();
+    await expect(door).toHaveCount(0);
+  }
+}
+
+/** Open the export dialog as a person does (the menu bar's Export button, or File > Export Video), in `view`. */
+async function openDialog(qa: AgentRig, view: View, way: Way = "button"): Promise<Locator> {
+  await forgetBrandingSeen(qa.page);
+  if (way === "menu") {
+    await qa.page.getByRole("button", { name: "File", exact: true }).click();
+    await qa.page.getByRole("button", { name: "Export Video (.mp4)…", exact: true }).click();
+  } else {
+    await exportButton(qa).click();
+  }
+  const dialog = dialogOf(qa);
+  await expect(dialog).toBeVisible();
+  await expectView(dialog, view);
+  return dialog;
+}
+
+async function closeDialog(qa: AgentRig): Promise<void> {
+  await dialogOf(qa).getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(dialogOf(qa)).toHaveCount(0);
+}
+
+/** Account menu > Profile. */
+async function openProfile(qa: AgentRig): Promise<void> {
+  await forgetBrandingSeen(qa.page);
+  await qa.page.locator('button[aria-haspopup="menu"]', { hasText: "QA" }).click();
+  await qa.page.getByRole("menuitem", { name: "Profile", exact: true }).click();
+  await expect(qa.page.getByRole("heading", { name: "Credits", exact: true })).toBeVisible({
+    timeout: 10_000,
+  });
+}
+
+/** The profile's Go back, to the open project. */
+async function leaveProfile(qa: AgentRig): Promise<void> {
+  await qa.page.getByRole("button", { name: "Go back", exact: true }).click();
+  await expect(qa.composer).toBeEnabled({ timeout: 30_000 });
+}
+
+/** The boxes `where` offers, in order, and whether each is ticked. */
+async function expectSwitches(where: Locator, on: Partial<Switches>): Promise<void> {
+  const offered = (["Watermark", "End card"] as const).filter(
+    (name) => on[name === "Watermark" ? "watermark" : "endCard"] !== undefined,
+  );
+  await expect(where).toBeVisible();
+  await expect(where.locator("label")).toHaveText([...offered]);
+  for (const name of offered) {
+    const ticked = on[name === "Watermark" ? "watermark" : "endCard"];
+    if (ticked) await expect(box(where, name)).toBeChecked();
+    else await expect(box(where, name)).not.toBeChecked();
+  }
+}
+
+/** The policy has been asked for `openings` openings in all and every answer has reached the app, and nothing of the switches is
+ *  drawn: not now, and not at any moment since the view was opened. */
+async function expectNoSwitches(qa: AgentRig, desk: PolicyDesk, openings: number): Promise<void> {
+  const asks = openings * ASKS_PER_OPENING;
+  await expect
+    .poll(() => desk.policyAnswered, { message: "the app asked for the export policy" })
+    .toBe(asks);
+  await qa.page.waitForTimeout(SETTLE_MS);
+  expect(desk.policyAsks).toHaveLength(asks);
+  await expectNothingDrawn(qa);
+}
+
+async function expectNothingDrawn(qa: AgentRig): Promise<void> {
+  await expect(qa.page.getByRole("group", { name: "Branding", exact: true })).toHaveCount(0);
+  await expect(sectionOf(qa)).toHaveCount(0);
+  await expect(qa.page.getByRole("checkbox", { name: /^(Watermark|End card)$/ })).toHaveCount(0);
+  expect(await brandingSeen(qa.page)).toEqual([]);
+}
+
+/** The app has taken the server's answer for the view this test wants. It asks a few seconds after it starts and keeps the answer
+ *  in its storage, which it writes only after taking it, so the next opening of the dialog draws that view. */
+async function viewTaken(qa: AgentRig, desk: PolicyDesk): Promise<void> {
+  await expect
+    .poll(
+      () =>
+        qa.page.evaluate((key) => {
+          try {
+            const raw = localStorage.getItem(key);
+            return raw
+              ? ((JSON.parse(raw) as { quick_route?: unknown }).quick_route ?? null)
+              : null;
+          } catch {
+            return null;
+          }
+        }, FLAGS_KEY),
+      { timeout: 20_000, message: "the app took the server's answer about the dialog's view" },
+    )
+    .toBe(!desk.classicView);
+}
+
+/** Quit and start the app again (a new page load: what it keeps on this computer stays), reopen the project, and wait until the
+ *  dialog will draw `view`. */
+async function restart(qa: AgentRig, desk: PolicyDesk, name: string, view: View): Promise<void> {
+  desk.classicView = view === "classic";
+  await qa.reopen(name);
+  await viewTaken(qa, desk);
+}
+
+/** The server has answered one more /usage request of the app since `before` of them were answered. */
+async function usageRead(qa: AgentRig, before: number): Promise<void> {
+  await expect
+    .poll(() => qa.server.requests("/usage").filter((s) => s.status === 200).length, {
+      message: "the server answered the app's balance request",
+    })
+    .toBeGreaterThan(before);
+}
+
+const usageAnswered = (qa: AgentRig): number =>
+  qa.server.requests("/usage").filter((s) => s.status === 200).length;
+
+// The scenarios -----------------------------------------------------------------------------------------------------------------
+
+test.describe("export branding switches (art-daddy/backlog#12)", () => {
+  test("a free account, billing open: no switches in either view of the export dialog or on the profile, though the app asks", async ({
+    qa,
+    desk,
+  }) => {
+    test.setTimeout(180_000);
+    const name = "sweep_qa_wm_free";
+    qa.server.usage = BILLING_OPEN;
+    desk.policy = FREE;
+    desk.classicView = true;
+    await qa.openProject(name);
+    await viewTaken(qa, desk);
+
+    await openDialog(qa, "classic");
+    await expectNoSwitches(qa, desk, 1);
+    await closeDialog(qa);
+
+    await openProfile(qa);
+    await expectNoSwitches(qa, desk, 2);
+    await leaveProfile(qa);
+
+    await restart(qa, desk, name, "quick");
+    await openDialog(qa, "quick", "menu");
+    await expectNoSwitches(qa, desk, 3);
+    await closeDialog(qa);
+    expect(desk.sessions()).toEqual(Array.from({ length: 3 * ASKS_PER_OPENING }, () => true));
+    expect(await savedChoice(qa)).toBeNull();
+
+    // Control: the same account on a paid plan, in the same app, gets them.
+    desk.policy = PAID;
+    await openDialog(qa, "quick");
+    await expectSwitches(rowOf(qa), { watermark: true, endCard: true });
+    await closeDialog(qa);
+  });
+
+  test("a paid plan: both switches ticked in both views and on the profile; one turned off stays off everywhere and after a restart", async ({
+    qa,
+    desk,
+  }) => {
+    test.setTimeout(240_000);
+    const name = "sweep_qa_wm_paid";
+    // Another account that signed in on this computer before turned both off: that is its choice, not this account's.
+    const other = { someone_else: { watermark: false, endCard: false } };
+    await seedBeforeStart(qa.page, SAVED_KEY, JSON.stringify(other));
+    qa.server.usage = BILLING_OPEN;
+    desk.policy = PAID;
+    desk.classicView = true;
+    await qa.openProject(name);
+    await viewTaken(qa, desk);
+
+    await test.step("the classic view and the profile: both offered, both ticked", async () => {
+      await openDialog(qa, "classic");
+      await expectSwitches(rowOf(qa), { watermark: true, endCard: true });
+      await closeDialog(qa);
+      await openProfile(qa);
+      const section = sectionOf(qa);
+      await expect(section.getByRole("heading", { name: "Exports", exact: true })).toBeVisible();
+      await expect(section.getByText(SECTION_LINE, { exact: true })).toBeVisible();
+      await expectSwitches(section, { watermark: true, endCard: true });
+      await leaveProfile(qa);
+      expect(await savedChoice(qa)).toEqual(other);
+    });
+
+    await test.step("the quick view: drawn, and the watermark turned off there is saved and shown on the profile", async () => {
+      await restart(qa, desk, name, "quick");
+      await forgetBrandingSeen(qa.page);
+      await measure(drawnForPaid(), async () => {
+        await exportButton(qa).click();
+        await expect(rowOf(qa)).toBeVisible();
+      });
+      await expectView(dialogOf(qa), "quick");
+      await expectSwitches(rowOf(qa), { watermark: true, endCard: true });
+      await box(rowOf(qa), "Watermark").click();
+      await expectSwitches(rowOf(qa), { watermark: false, endCard: true });
+      expect(await savedChoice(qa)).toEqual({
+        ...other,
+        [ACCOUNT]: { watermark: false, endCard: true },
+      });
+      await closeDialog(qa);
+      await openProfile(qa);
+      await expectSwitches(sectionOf(qa), { watermark: false, endCard: true });
+      await leaveProfile(qa);
+    });
+
+    await test.step("after a restart: still off in the dialog and on the profile; the end card turned off on the profile is off in the dialog", async () => {
+      await restart(qa, desk, name, "quick");
+      await openDialog(qa, "quick", "menu");
+      await expectSwitches(rowOf(qa), { watermark: false, endCard: true });
+      await closeDialog(qa);
+      await openProfile(qa);
+      await expectSwitches(sectionOf(qa), { watermark: false, endCard: true });
+      await box(sectionOf(qa), "End card").click();
+      await expectSwitches(sectionOf(qa), { watermark: false, endCard: false });
+      expect(await savedChoice(qa)).toEqual({
+        ...other,
+        [ACCOUNT]: { watermark: false, endCard: false },
+      });
+      await leaveProfile(qa);
+      await openDialog(qa, "quick");
+      await expectSwitches(rowOf(qa), { watermark: false, endCard: false });
+      await closeDialog(qa);
+    });
+
+    await test.step("the classic view after another restart: both off; the watermark turned back on there with the keyboard is on everywhere", async () => {
+      await restart(qa, desk, name, "classic");
+      await openDialog(qa, "classic", "menu");
+      await expectSwitches(rowOf(qa), { watermark: false, endCard: false });
+      await box(rowOf(qa), "Watermark").focus();
+      await qa.page.keyboard.press("Space");
+      await expectSwitches(rowOf(qa), { watermark: true, endCard: false });
+      expect(await savedChoice(qa)).toEqual({
+        ...other,
+        [ACCOUNT]: { watermark: true, endCard: false },
+      });
+      await closeDialog(qa);
+      await openProfile(qa);
+      await expectSwitches(sectionOf(qa), { watermark: true, endCard: false });
+      await leaveProfile(qa);
+    });
+
+    expect(desk.policyAsks.every((ask) => ask.signedIn)).toBe(true);
+  });
+
+  test("billing off, every way: nothing asked and nothing drawn in either view or on the profile, though a paid answer and a saved choice wait; the switches come once billing opens", async ({
+    qa,
+    desk,
+  }) => {
+    test.setTimeout(420_000);
+    const name = "sweep_qa_wm_billing_off";
+    const saved = { [ACCOUNT]: { watermark: false, endCard: false } };
+    await seedBeforeStart(qa.page, SAVED_KEY, JSON.stringify(saved));
+    desk.policy = PAID;
+    let started = false;
+    for (const [how, usage] of Object.entries(BILLING_OFF)) {
+      await test.step(how, async () => {
+        qa.server.usage = usage;
+        let read = usageAnswered(qa);
+        if (started) await restart(qa, desk, name, "quick");
+        else {
+          desk.classicView = false;
+          await qa.openProject(name);
+          await viewTaken(qa, desk);
+          started = true;
+        }
+        await usageRead(qa, read);
+        if (usage.metered)
+          await expect(
+            qa.page.getByTestId("status-bar").getByText("488 cr left", { exact: true }),
+          ).toBeVisible({ timeout: 15_000 });
+
+        await openDialog(qa, "quick");
+        await qa.page.waitForTimeout(SETTLE_MS);
+        await expectNothingDrawn(qa);
+        await closeDialog(qa);
+
+        read = usageAnswered(qa);
+        await openProfile(qa);
+        await usageRead(qa, read);
+        await expect(
+          qa.page.getByText(
+            usage.metered ? "Remaining" : "This account is not metered.",
+            usage.metered ? { exact: true } : undefined,
+          ),
+        ).toBeVisible();
+        await qa.page.waitForTimeout(SETTLE_MS);
+        await expectNothingDrawn(qa);
+        await leaveProfile(qa);
+
+        read = usageAnswered(qa);
+        await restart(qa, desk, name, "classic");
+        await usageRead(qa, read);
+        await openDialog(qa, "classic", "menu");
+        await qa.page.waitForTimeout(SETTLE_MS);
+        await expectNothingDrawn(qa);
+        await closeDialog(qa);
+
+        expect(desk.policyAsks).toEqual([]);
+        expect(await savedChoice(qa)).toEqual(saved);
+      });
+    }
+
+    await test.step("control: the server opens billing, and the profile opened again shows the switches as saved", async () => {
+      qa.server.usage = BILLING_OPEN;
+      await openProfile(qa);
+      await expectSwitches(sectionOf(qa), { watermark: false, endCard: false });
+      await leaveProfile(qa);
+      expect(desk.sessions()).toEqual(Array.from({ length: ASKS_PER_OPENING }, () => true));
+      await openDialog(qa, "classic");
+      await expectSwitches(rowOf(qa), { watermark: false, endCard: false });
+      await closeDialog(qa);
+      expect(desk.sessions()).toEqual(Array.from({ length: 2 * ASKS_PER_OPENING }, () => true));
+    });
+  });
+
+  test("a plan that ends takes the switches away and keeps the choice; a plan that starts again brings it back as it was", async ({
+    qa,
+    desk,
+  }) => {
+    test.setTimeout(150_000);
+    qa.server.usage = BILLING_OPEN;
+    desk.policy = PAID;
+    await qa.openProject("sweep_qa_wm_plan_ended");
+    const kept = { [ACCOUNT]: { watermark: false, endCard: true } };
+
+    await openDialog(qa, "quick");
+    await expectSwitches(rowOf(qa), { watermark: true, endCard: true });
+    await box(rowOf(qa), "Watermark").click();
+    await expectSwitches(rowOf(qa), { watermark: false, endCard: true });
+    await closeDialog(qa);
+    expect(await savedChoice(qa)).toEqual(kept);
+
+    await test.step("the plan ends: the server answers as for a free account", async () => {
+      desk.policy = FREE;
+      await openDialog(qa, "quick");
+      await expectNoSwitches(qa, desk, 2);
+      await closeDialog(qa);
+      await openProfile(qa);
+      await expectNoSwitches(qa, desk, 3);
+      await leaveProfile(qa);
+      expect(await savedChoice(qa)).toEqual(kept);
+    });
+
+    await test.step("a plan starts again: the watermark is still off", async () => {
+      desk.policy = PAID;
+      await openDialog(qa, "quick", "menu");
+      await expectSwitches(rowOf(qa), { watermark: false, endCard: true });
+      await closeDialog(qa);
+      await openProfile(qa);
+      await expectSwitches(sectionOf(qa), { watermark: false, endCard: true });
+      await leaveProfile(qa);
+    });
+  });
+
+  test("edge answers: an account let off the watermark gets only the end card; an older server, another account's answer and a failing policy route draw nothing and break nothing", async ({
+    qa,
+    desk,
+  }) => {
+    test.setTimeout(240_000);
+    const name = "sweep_qa_wm_edges";
+    qa.server.usage = BILLING_OPEN;
+    desk.policy = EXEMPT;
+    await qa.openProject(name);
+
+    await test.step("let off the watermark: the end card alone, in the dialog and on the profile", async () => {
+      await openDialog(qa, "quick");
+      await expectSwitches(rowOf(qa), { endCard: true });
+      await closeDialog(qa);
+      await openProfile(qa);
+      await expectSwitches(sectionOf(qa), { endCard: true });
+      await leaveProfile(qa);
+    });
+
+    let openings = 2;
+    const nothing: Array<[string, Policy | number]> = [
+      ["an older server's answer, which names no switch", OLDER],
+      ["a paid answer for another account", SOMEONE_ELSE],
+      ["the policy route failing (503)", 503],
+    ];
+    for (const [what, answer] of nothing) {
+      await test.step(what, async () => {
+        desk.policy = answer;
+        const dialog = await openDialog(qa, "quick");
+        await expectNoSwitches(qa, desk, ++openings);
+        await expect(dialog.getByRole("button", { name: "Export", exact: true })).toBeEnabled();
+        await closeDialog(qa);
+        await openProfile(qa);
+        await expectNoSwitches(qa, desk, ++openings);
+        await expect(qa.page.getByRole("heading", { name: "About", exact: true })).toBeVisible();
+        await leaveProfile(qa);
+      });
+    }
+
+    await test.step("control: a paid answer in the same app draws both", async () => {
+      desk.policy = PAID;
+      await openDialog(qa, "quick");
+      await expectSwitches(rowOf(qa), { watermark: true, endCard: true });
+      await closeDialog(qa);
+    });
+
+    await test.step("let off the watermark, in the classic view after a restart: the end card alone", async () => {
+      desk.policy = EXEMPT;
+      await restart(qa, desk, name, "classic");
+      await openDialog(qa, "classic");
+      await expectSwitches(rowOf(qa), { endCard: true });
+      await closeDialog(qa);
+    });
+    expect(desk.policyAsks.every((ask) => ask.signedIn)).toBe(true);
+  });
+
+  test("while billing is open each opening of the dialog or the profile asks for the policy as it opens, with the session, and no more while it stays open; with billing off, never", async ({
+    qa,
+    desk,
+  }) => {
+    test.setTimeout(240_000);
+    const name = "sweep_qa_wm_asks";
+    qa.server.usage = BILLING_OPEN;
+    desk.policy = PAID;
+    await qa.openProject(name);
+    await expect(
+      qa.page.getByTestId("status-bar").getByText("488 cr left", { exact: true }),
+    ).toBeVisible({ timeout: 15_000 });
+    await qa.page.waitForTimeout(SETTLE_MS);
+    expect(desk.policyAsks, "nothing is asked before the dialog or the profile is opened").toEqual(
+      [],
+    );
+
+    /** One opening of a view: drawn, held open a moment, closed. Its asks are one mount's, each with the session, made as it opened. */
+    const once = async (
+      open: () => Promise<unknown>,
+      drawn: Locator,
+      close: () => Promise<void>,
+    ): Promise<void> => {
+      const before = desk.policyAsks.length;
+      await open();
+      await expect(drawn).toBeVisible();
+      await qa.page.waitForTimeout(SETTLE_MS);
+      await close();
+      const asks = desk.policyAsks.slice(before);
+      expect(
+        asks.map((ask) => ask.signedIn),
+        "the asks of this opening",
+      ).toEqual(Array.from({ length: ASKS_PER_OPENING }, () => true));
+      expect(asks[asks.length - 1].at - asks[0].at, "made as it opened").toBeLessThan(BURST_MS);
+    };
+
+    for (const way of ["button", "menu", "button"] as const)
+      await once(
+        () => openDialog(qa, "quick", way),
+        rowOf(qa),
+        () => closeDialog(qa),
+      );
+    for (let i = 0; i < 2; i++)
+      await once(
+        () => openProfile(qa),
+        sectionOf(qa),
+        () => leaveProfile(qa),
+      );
+    const beforeRestart = desk.policyAsks.length;
+    await restart(qa, desk, name, "classic");
+    expect(desk.policyAsks, "a restart asks nothing by itself").toHaveLength(beforeRestart);
+    for (const way of ["menu", "button"] as const)
+      await once(
+        () => openDialog(qa, "classic", way),
+        rowOf(qa),
+        () => closeDialog(qa),
+      );
+    const opened = 7 * ASKS_PER_OPENING;
+    expect(desk.policyAsks).toHaveLength(opened);
+
+    await test.step("billing off: the same openings ask nothing", async () => {
+      qa.server.usage = BALANCE;
+      const read = usageAnswered(qa);
+      await restart(qa, desk, name, "quick");
+      await usageRead(qa, read);
+      await openDialog(qa, "quick");
+      await qa.page.waitForTimeout(SETTLE_MS);
+      await expectNothingDrawn(qa);
+      await closeDialog(qa);
+      await openProfile(qa);
+      await qa.page.waitForTimeout(SETTLE_MS);
+      await expectNothingDrawn(qa);
+      await leaveProfile(qa);
+      expect(desk.policyAsks).toHaveLength(opened);
+    });
+  });
+});

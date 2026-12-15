@@ -11,6 +11,7 @@ export type ExportEngine = "file-sequence-v1" | "partition-pipes-v1" | "auto";
 export type ExportMode = "quality" | "fast";
 export type { ExportEncoder } from "./exportEncoder";
 
+import { exportFlag } from "../api/exportFlags";
 import type { Branding } from "./branding";
 import type { FeatureLoads } from "./costShape";
 import type { ChoiceFacts } from "./exportChoice";
@@ -618,9 +619,11 @@ export function deliveredPicture(
  *  counted in where sound clips play, as the planner counts it where the export has a sound mix, which only they make: confirm review of #178,
  *  N1), else the one-pass engine. The planner also streams an export for its many sources, and for those the segments are told by the
  *  same count of sources the planner reads (its clips' inputs: STREAMED_SOURCE_INPUTS); outside the rule nothing here moves (the
- *  dialog still reads such an export as one pass, as before). What the dialog cannot see keeps the plan's own population apart from this one: a
- *  frugal build, a plain Try again, a command too long, or, at the edge of the limit, a sound clip whose file proves to have no sound stream,
- *  which the render drops. */
+ *  dialog still reads such an export as one pass, as before). The server's switch is read here as the export's door reads it
+ *  (`exportFlag("segments")`, exportFlags.ts): off, no export is drawn in segments, so the dialog reads the streamed export or one pass the
+ *  door then builds. What the dialog cannot see keeps the plan's own population apart from this one: a frugal build, a plain Try again, a
+ *  start again of a segmented export (which the door builds without segments), a command too long, the switch turning between the dialog
+ *  and the hand-over, or, at the edge of the limit, a sound clip whose file proves to have no sound stream, which the render drops. */
 export function dialogCalibrationEngine(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
@@ -641,7 +644,7 @@ export function dialogCalibrationEngine(
       look: false,
       lean: "on",
       capped: false,
-      switchedOff: false,
+      switchedOff: !exportFlag("segments"),
       encoder,
       maker: route.chip ?? null,
       fps,

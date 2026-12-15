@@ -60,7 +60,16 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run format:check
+      # The type check outgrew the heap node gives itself on the macOS runners. Node sizes its default heap by the
+      # machine's memory: 2 GB on the 7 GB macOS runners, 4 GB on the 16 GB Windows and Linux ones. Measured on 13 Dec
+      # 2026 (node 20, TypeScript 5.9.3), tsc --noEmit peaks at 2,192 MB and keeps 2,047 MB live at ec7149ac, where
+      # both macOS jobs ran out of memory; 7426a0fe, the last commit that fitted, kept 1,974 MB live
+      # (art-daddy/backlog#618). The code grew, no one type did, so the build gets the same 4 GB on every runner, in
+      # this step only. The desktop job's tauri build and the three release workflows' builds run `npm run build`
+      # first and carry the same raise.
       - run: npm run build # tsc --noEmit && vite build
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
       - run: npm test -- --maxWorkers=2 --reporter=default --reporter=json --outputFile=reports/qa/signoff/unit.json
       - uses: actions/upload-artifact@v4
         if: always()
@@ -71,6 +80,9 @@ jobs:
 
   browser:
     name: real-browser UI + compositor pixels (${{ matrix.os }})
+    # The browser step's own limit (below) and room for the setup before it and the uploads after it, so that no
+    # step of this job can hold a runner for GitHub's six hours.
+    timeout-minutes: 200
     strategy:
       fail-fast: false
       matrix:
@@ -84,6 +96,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       ARTDADDY_E2E_SKIP_SIDECARS: "whisper-cli,yt-dlp,artdaddy-browser"
+      # The browser step's timeout-minutes, for the report that says how much of it a run used
+      # (scripts/ci/browserFlakeReport.mjs). browserHangWatch.test.mjs holds that the two agree.
+      ARTDADDY_BROWSER_STEP_MINUTES: "180"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -105,14 +120,17 @@ jobs:
         run: |
           node -e "require('node:fs').mkdirSync('reports/qa/browser', { recursive: true })"
       - name: Real browser UI and compositor pixels
-        # A hang must not hold the runner for the job's six hours (art-daddy/backlog#380): a sidecar run that
-        # never returned held its Playwright worker, so the test's own timeout never fired and nothing more
-        # was printed, 13 times on macOS between 29 Nov and 6 Dec. From 20 Nov to 7 Dec this step took at
-        # most 82 minutes when it passed (macOS; Windows 63, Ubuntu 67) and 95 when a macOS run failed with
-        # its retries, so 120 leaves room for a slow failing run and for the suite to grow. Before that, the
-        # hang watch names a test that has been quiet for 10 minutes and stops the run at 20, the way
-        # Ctrl+C does, so Playwright still writes its reports (scripts/ci/browserHangWatch.mjs).
-        timeout-minutes: 120
+        # A hang must not hold the runner for hours (art-daddy/backlog#380): a sidecar run that never returned
+        # held its Playwright worker, so the test's own timeout never fired and nothing more was printed, 13 times
+        # on macOS between 29 Nov and 6 Dec. The hang watch names a test that has been quiet for 10 minutes and
+        # stops the run at 20, the way Ctrl+C does, so Playwright still writes its reports
+        # (scripts/ci/browserHangWatch.mjs); this limit is for what the watch cannot see. It must fit the whole
+        # suite with room to spare: on 13 Dec 2026 (1,204 tests) this step took 90 minutes on Ubuntu, 95 on
+        # Windows and 102 on macOS 15, and macOS 26 was stopped at the old limit of 120 with about 60 tests left,
+        # about 128 minutes in all (art-daddy/backlog#637). 180 leaves room for a slow failing macOS run with its
+        # retries and for the suite to grow; the report after this step says how much of it each run used and
+        # warns past three quarters, so the next growth is seen before it stops a run.
+        timeout-minutes: 180
         env:
           PLAYWRIGHT_JSON_OUTPUT_NAME: reports/qa/browser/results.json
           # The waits the specs time with e2e/lib/timing (uploaded below with the rest of reports/qa/browser).
@@ -127,7 +145,8 @@ jobs:
           node scripts/qa/timingBudgets.mjs compare reports/qa/browser/timing.jsonl --report reports/qa/browser/timing-report.txt
           { echo '```'; cat reports/qa/browser/timing-report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       # macOS CI runs a failed test again on a fresh page (src/test/browserRunPolicy.ts). A green run
-      # that needed one is only honest if it says so: this lists those tests as warnings on the run.
+      # that needed one is only honest if it says so: this lists those tests as warnings on the run, and
+      # says how much of the browser step's time limit the run used (a warning past three quarters).
       # Advisory: a bug in the report must not turn a lane red.
       - name: Report browser tests that passed only on a retry
         if: always()
@@ -394,6 +413,9 @@ jobs:
         # without the private key (never given to a PR build) tauri wrote both installers and then exited 1 on
         # "A public key has been found, but no private key" - the job was red on every run.
         shell: bash
+        # It runs `npm run build` first: the same heap as the build step of the test job above (art-daddy/backlog#618).
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
         run: npx tauri build --config src-tauri/tauri.dev.conf.json
 
   # The tool contract, read-only. `codegen --check` fails when the authored catalog

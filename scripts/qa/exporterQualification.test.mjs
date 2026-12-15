@@ -676,7 +676,7 @@ test("the harness page refuses a cold pass that is not cold before it queues the
 
 test("the native proof's source set names every harness module a run depends on", async () => {
   const source = await readFile(new URL("./exporterNative.mjs", import.meta.url), "utf8");
-  for (const name of ["exporterVite.mjs", "exporterColdStart.mjs", "exporterQualification.mjs"])
+  for (const name of ["exporterVite.mjs", "exporterColdStart.mjs", "exporterQualification.mjs", "exporterConformance.ts"])
     assert.ok(source.includes(`"scripts/qa/${name}"`), `${name} is missing from the proof's source set`);
 });
 

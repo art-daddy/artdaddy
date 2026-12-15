@@ -156,6 +156,41 @@ export function createSequenceProgressReader(
   };
 }
 
+/** A step mark the app process prints on a job's output (src-tauri/src/jobs.rs `start_step`, jobs/stream.rs): a line of its own that says
+ *  which command of the job the text after it comes from. */
+const STEP_MARK = /(?:^|\n)artdaddy_step=(\d+)\r?\n/;
+
+/** Reads the output of a job whose steps run one after another or side by side: the text after a step mark is that step's, up to the next
+ *  mark, forward or back (the app process marks each step as it starts, and every chunk of steps that run side by side), and each step's text
+ *  goes to its own reader, which `readerOf` makes once per step (so a line cut between two of that step's chunks is kept, whatever another
+ *  step printed between them). `onMark` hears each mark as it is read. Text before any mark is step 0's. */
+export function createSteppedReader(
+  readerOf: (step: number) => (chunk: string) => void,
+  onMark: (step: number) => void = () => {},
+): (chunk: string) => void {
+  const readers = new Map<number, (chunk: string) => void>();
+  let step = 0;
+  const feed = (text: string): void => {
+    if (!text) return;
+    let reader = readers.get(step);
+    if (!reader) {
+      reader = readerOf(step);
+      readers.set(step, reader);
+    }
+    reader(text);
+  };
+  return (chunk) => {
+    let rest = chunk;
+    for (let mark = STEP_MARK.exec(rest); mark; mark = STEP_MARK.exec(rest)) {
+      feed(rest.slice(0, mark[0].startsWith("\n") ? mark.index + 1 : mark.index));
+      step = Number(mark[1]);
+      onMark(step);
+      rest = rest.slice(mark.index + mark[0].length);
+    }
+    feed(rest);
+  };
+}
+
 /** How far through, 0..1. Unknown total (a live/streamed input) reports 0 rather than guessing. */
 export function progressFraction(outMs: number, totalMs: number): number {
   if (!(totalMs > 0) || !(outMs > 0)) return 0;

@@ -15,6 +15,7 @@ import { exportTimelineTool } from "./render";
 import { ProjectStoreAccess } from "../tools/store";
 import { setClerkTokenProvider } from "../api/auth";
 import { useAuth } from "../store/auth";
+import { useBrandingSwitches } from "../store/brandingSwitches";
 import { useExportJob } from "../store/exportJob";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -37,6 +38,8 @@ const EARLIER_EXPORT_TAKES_MS = 30;
  *  the app keeps no measurement of it (`calibration()` in src/store/exportJob.ts drops an `elapsedSeconds` of 0), so an export that is to be an earlier one takes some. */
 async function exportNineSeconds(o: {
   brandAssets: boolean;
+  /** False: the file carries no end card (the person turned it off on a paid plan). */
+  card?: boolean;
   outputPath?: string;
   door?: "menu" | "chat" | "mcp";
   takesMs?: number;
@@ -72,7 +75,7 @@ async function exportNineSeconds(o: {
           stderr: "",
         };
       if (program === "ffprobe") {
-        const frames = o.brandAssets ? 331 : 270;
+        const frames = o.brandAssets && o.card !== false ? 331 : 270;
         return {
           code: 0,
           stdout: JSON.stringify({
@@ -174,6 +177,82 @@ describe("the export reply", () => {
     expect(String(r.note ?? "")).not.toMatch(/end card|watermark/i);
     expect((r.warnings as string[]).join(" ")).toMatch(/unbranded/);
     expect(r.duration_s).toBeCloseTo(9, 3);
+  });
+
+  // A paid plan (art-daddy/backlog#12): the person may turn the watermark or the end card off. The reply says what the file carries and
+  // how long it runs, and never claims a part that is not in it.
+  describe("on a paid plan", () => {
+    beforeEach(() => {
+      setClerkTokenProvider(async () => "account-token");
+      useAuth.setState({
+        status: "unlocked",
+        profile: {
+          user_id: "user_paid",
+          email: "",
+          display_name: "",
+          image_url: "",
+          metered: true,
+        },
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                user_id: "user_paid",
+                watermark: true,
+                end_card: true,
+                watermark_scale: 0.5,
+                watermark_optional: true,
+                end_card_optional: true,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+        ),
+      );
+    });
+    afterEach(() => useBrandingSwitches.setState({ saved: {} }));
+
+    it("says the watermark and end card are added while both switches are on", async () => {
+      const r = await exportNineSeconds({ brandAssets: true });
+      expect(r.ok, JSON.stringify(r)).toBe(true);
+      expect(r.branding).toEqual({ watermark: true, end_card_s: 2.033, timeline_s: 9 });
+      expect(String(r.note)).toMatch(/watermark and end card are added/i);
+    });
+
+    it("says the end card is off and the file runs the timeline's length, with the end card turned off", async () => {
+      useBrandingSwitches.getState().set("user_paid", { endCard: false });
+      const r = await exportNineSeconds({ brandAssets: true, card: false });
+      expect(r.ok, JSON.stringify(r)).toBe(true);
+      expect(r.duration_s).toBeCloseTo(9, 3);
+      expect(r.branding).toEqual({ watermark: true, end_card_s: 0, timeline_s: 9 });
+      const note = String(r.note);
+      expect(note).toContain(
+        "The ArtDaddy watermark is added; the end card is disabled for this account",
+      );
+      expect(note).toContain("9.0 s");
+      expect(note).not.toMatch(/s end card|end card (is|are) added/);
+      expect((r.warnings as string[]).join(" ")).not.toMatch(/unbranded/);
+    });
+
+    it("says the watermark is off, with the watermark turned off", async () => {
+      useBrandingSwitches.getState().set("user_paid", { watermark: false });
+      const r = await exportNineSeconds({ brandAssets: true });
+      expect(r.ok, JSON.stringify(r)).toBe(true);
+      expect(r.branding).toEqual({ watermark: false, end_card_s: 2.033, timeline_s: 9 });
+      expect(String(r.note)).toContain("corner watermark is disabled for this account");
+    });
+
+    it("claims no branding and warns of nothing, with both turned off", async () => {
+      useBrandingSwitches.getState().set("user_paid", { watermark: false, endCard: false });
+      const r = await exportNineSeconds({ brandAssets: true, card: false });
+      expect(r.ok, JSON.stringify(r)).toBe(true);
+      expect(r.duration_s).toBeCloseTo(9, 3);
+      expect(r).not.toHaveProperty("branding");
+      expect(String(r.note ?? "")).not.toMatch(/end card|watermark/i);
+      expect((r.warnings as string[]).join(" ")).not.toMatch(/unbranded|brand/i);
+    });
   });
 
   // An assistant that started an export used to be told nothing about how long it would take, so it could not tell
