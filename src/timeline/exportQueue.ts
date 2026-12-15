@@ -978,18 +978,12 @@ function namesHardwareEncoder(error: string): boolean {
  *  Method, automatically disabled", art-daddy/backlog#591), and that is not the chip failing. */
 const FAILURE_WORDS = /\b(?:errors?|fail(?:s|ed|ure)?|cannot|can't|could not|unable)\b/i;
 
-/** How the app process starts its own account of a failure (exportReason.ts `causeOf` reads it): not a worker's line. */
-const ACCOUNT_LINE = /native (?:streaming )?render failed: /;
-
 /** Whether a worker said, anywhere in what the app process kept of the run, that a hardware encoder failed: a line that names one
- *  with words of a failure. The app process's own account is read by {@link namesHardwareEncoder}, not here. */
+ *  with words of a failure. */
 function hardwareEncoderFailedIn(stderr: string): boolean {
   return stderr
     .split(/\r?\n/)
-    .some(
-      (line) =>
-        !ACCOUNT_LINE.test(line) && HARDWARE_ENCODER_WORDS.test(line) && FAILURE_WORDS.test(line),
-    );
+    .some((line) => HARDWARE_ENCODER_WORDS.test(line) && FAILURE_WORDS.test(line));
 }
 
 /** What the app process kept of a failed run, for the rule below: all it printed (the failure's own words carry an excerpt of

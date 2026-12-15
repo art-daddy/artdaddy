@@ -633,6 +633,12 @@ mod tests {
   }
 
   fn real_segments(name: &str, segments: &[(&str, &str)], parallel: bool) -> RealRun {
+    let coded = segments.iter().map(|(seconds, filter)| (*seconds, *filter, "ffv1")).collect::<Vec<_>>();
+    real_coded_segments(name, &coded, parallel)
+  }
+
+  /// `real_segments`, each segment encoded by the video encoder named with it.
+  fn real_coded_segments(name: &str, segments: &[(&str, &str, &str)], parallel: bool) -> RealRun {
     let dir = tempfile::tempdir().unwrap();
     let spawner = Arc::new(Bundled::default());
     let notices = Arc::new(Mutex::new(Vec::new()));
@@ -647,15 +653,16 @@ mod tests {
     let destination = dir.path().join(format!("{name}.nut"));
     jobs.prepare_delivery(name.into(), "real-project".into(), stage.to_string_lossy().into(), destination.to_string_lossy().into(),
       DeliverySource::Render { paths: Vec::new() }).unwrap();
-    let parts = segments.iter().enumerate().map(|(index, (seconds, _))| format!("file 'seg{index}.nut'\nduration {seconds}\n"))
+    let parts = segments.iter().enumerate().map(|(index, (seconds, _, _))| format!("file 'seg{index}.nut'\nduration {seconds}\n"))
       .collect::<String>();
     let scratch = std::path::PathBuf::from(jobs.stage_render_scratch(name, vec![RenderScratchFile { name: "segments.ffconcat".into(),
       content: format!("ffconcat version 1.0\n{parts}") }], vec![]).unwrap());
-    let segment = |index: usize, seconds: &str, filter: &str| strings(&["-y", "-nostdin", "-v", "error", "-progress", "pipe:1", "-re",
-      "-f", "lavfi", "-i", &format!("{}=s=320x180:r=30:d={seconds}", PATTERNS[index]), "-vf", filter, "-c:v", "ffv1", "-pix_fmt",
-      "yuv420p", "-f", "nut", &format!("seg{index}.nut")]);
+    let segment = |index: usize, seconds: &str, filter: &str, video: &str| strings(&["-y", "-nostdin", "-v", "error", "-progress",
+      "pipe:1", "-re", "-f", "lavfi", "-i", &format!("{}=s=320x180:r=30:d={seconds}", PATTERNS[index]), "-vf", filter, "-c:v", video,
+      "-pix_fmt", "yuv420p", "-f", "nut", &format!("seg{index}.nut")]);
     let staged = stage.to_string_lossy().into_owned();
-    let mut commands = segments.iter().enumerate().map(|(index, (seconds, filter))| segment(index, seconds, filter)).collect::<Vec<_>>();
+    let mut commands = segments.iter().enumerate().map(|(index, (seconds, filter, video))| segment(index, seconds, filter, video))
+      .collect::<Vec<_>>();
     commands.push(strings(&["-y", "-nostdin", "-v", "error", "-f", "concat", "-safe", "1", "-i", "segments.ffconcat", "-map", "0:v:0",
       "-c", "copy", "-f", "nut", &staged]));
     let args = commands.remove(0);
@@ -757,6 +764,41 @@ mod tests {
     assert!(!run.stage.exists() || std::fs::metadata(&run.stage).unwrap().len() == 0, "the join ran");
     let left = std::fs::read_dir(&run.scratch).unwrap().map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
     assert_eq!(left, ["segments.ffconcat"]);
+  }
+
+  /// The app process's last word on how an export worker ended in a job's output, as the page reads it (nativeDiagnostics.ts).
+  fn last_encoder_word(stderr: &str) -> serde_json::Value {
+    let said = stderr.lines().filter_map(|line| line.split_once("native render encoder: ").map(|(_, json)| json)).last()
+      .unwrap_or_else(|| panic!("no encoder line in: {stderr}"));
+    serde_json::from_str(said).unwrap_or_else(|error| panic!("{error}: {said}"))
+  }
+
+  // A segment encodes on the graphics chip, so a segment that fails on the chip's encoder is the chip's failure: its step says how it
+  // ended and that it ran a chip's encoder (never which: the line can reach the failure's report), and its word is the last the page
+  // reads, the other segment's being stopped for it. The join that copies the segments ran no chip's encoder. The segment's encoder
+  // here is one ffmpeg does not have, named as a chip's is, so it fails at once on any PC (review 187-b, the step-11 merge).
+  #[test]
+  fn a_segment_that_fails_on_a_chips_encoder_says_so_and_its_word_is_the_last() {
+    let run = real_coded_segments("real-chip-segment", &[("10", "null", "ffv1"), ("10", "null", "nonexistent_videotoolbox")], true);
+    let job = run.ended.recv_timeout(Duration::from_secs(20)).expect("the failed export ended");
+    assert_ne!(job.code, Some(0));
+    let stderr = format!("{}{}", job.stderr_head, job.stderr_tail);
+    assert!(stderr.contains("render step 2 of 3 failed") && stderr.contains("nonexistent_videotoolbox"), "{stderr}");
+    let said = last_encoder_word(&stderr);
+    assert_eq!((said["final"].clone(), said["chip"].clone(), said["ended"].clone()),
+      (serde_json::json!(false), serde_json::json!(true), serde_json::json!("failed")), "{stderr}");
+    for line in stderr.lines().filter(|line| line.contains("native render encoder: ")) {
+      assert!(!line.contains("videotoolbox") && !line.contains("ffv1"), "the line names an encoder: {line}");
+    }
+
+    // The same export whose segments pass: every segment says it ran no chip's encoder here (ffv1), and the join's word is the last.
+    let passed = real_segments("real-plain-segments", &[("1", "null"), ("1", "null")], true);
+    let job = passed.ended.recv_timeout(Duration::from_secs(60)).expect("the export ended");
+    let stderr = format!("{}{}", job.stderr_head, job.stderr_tail);
+    assert_eq!(job.code, Some(0), "{stderr}");
+    let said = last_encoder_word(&stderr);
+    assert_eq!((said["final"].clone(), said["chip"].clone(), said["ended"].clone()),
+      (serde_json::json!(true), serde_json::json!(false), serde_json::json!("completed")), "{stderr}");
   }
 
   /// What the walk held by `a_capture_installed_while_the_next_segment_is_admitted_does_not_fail_the_export` saw.

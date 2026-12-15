@@ -2635,11 +2635,12 @@ mod tests {
     }
   }
 
-  // A final encoder that dies mid-stream printing nothing, as a graphics chip's encoder can: the run's own failure then names a part
-  // (its pipe found the encoder gone, or was stopped for it), and nothing in it names the encoder. The supervisor's own word says how
-  // the encoder ended. The worker is the real ffmpeg, ended from outside the way a crash ends it.
+  // A final encoder that dies mid-stream printing nothing, as a graphics chip's encoder can. Since art-daddy/backlog#591 the run's own
+  // failure names the worker whose end came first, the final encoder, by its exit status alone: nothing in it names the encoder it
+  // ran (before, it named a part whose pipe found the encoder gone). The supervisor's own word says how the encoder ended. The worker
+  // is the real ffmpeg, ended from outside the way a crash ends it.
   #[test]
-  fn a_final_encoder_that_crashes_mid_stream_is_told_as_faulted_though_a_part_reports_the_failure() {
+  fn a_final_encoder_that_crashes_mid_stream_is_told_as_faulted() {
     let dir = tempfile::tempdir().unwrap();
     let spec = minute_long_spec(dir.path());
     let (observer, progress, completion, output) = watched();
@@ -2649,7 +2650,9 @@ mod tests {
     assert_ne!(completion.recv_timeout(Duration::from_secs(30)).expect("the group did not settle"), Some(0));
     let errors = output.lock().unwrap().clone();
     let failed = errors.lines().find(|line| line.starts_with("native streaming render failed: ")).unwrap_or_else(|| panic!("{errors}"));
-    assert!(failed.contains("producer 1 failed"), "the run's failure names the part, as the review's witness: {failed}");
+    assert!(failed.starts_with("native streaming render failed: final encoder failed: worker exited with"),
+      "the run's failure names the final encoder's own end: {failed}");
+    assert!(!failed.contains("ffv1") && !failed.contains("libx264"), "the failure names no encoder: {failed}");
     let said = encoder_end_said(&errors);
     assert_eq!((said["final"].clone(), said["ended"].clone()), (serde_json::json!(true), serde_json::json!("faulted")), "{errors}");
     assert!(!dir.path().join("part0.nut").exists());
