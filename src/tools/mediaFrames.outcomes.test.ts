@@ -604,7 +604,7 @@ const isPass = (args: string[]): boolean => args.includes("image2");
 const seekOf = (args: string[]): number => Number(args[args.indexOf("-ss") + 1]);
 
 describe("sampleFrames over a file with no seek index: ONE ffmpeg reads it once for every frame", () => {
-  // User 3NF3Zj's look of 9 Dec: 12 frames in 2350-2500 s of an 81-minute file, a keyframe every 5 s.
+  // A field look of 9 Dec: 12 frames in 2350-2500 s of an 81-minute file, a keyframe every 5 s.
   const FIELD = Array.from({ length: 12 }, (_, i) => 2350 + (150 * (i + 0.5)) / 12);
   const FILE: PacketFile = { duration: 4870, fps: 10, keyEvery: 5 };
 

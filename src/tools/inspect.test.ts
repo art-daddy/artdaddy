@@ -3100,7 +3100,7 @@ describe("a look says how far it is while it runs", () => {
 });
 
 describe("inspect_media reads a file the way its seek index allows (art-daddy/backlog#273)", () => {
-  // An 81-minute 1440p60 Matroska file of 4 GB, a keyframe every 5 s: user 3NF3Zj's shape of 9 Dec 2026.
+  // An 81-minute 1440p60 Matroska file of 4 GB, a keyframe every 5 s: the shape of a file a look stalled on in the field (9 Dec 2026).
   const bigProbe = (o: { w: number; h: number; codec: string }): string =>
     JSON.stringify({
       format: { format_name: "matroska,webm", duration: "4870.0", size: "4053000000" },

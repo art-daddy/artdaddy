@@ -1,11 +1,11 @@
 // Whether a seek in a file is cheap. A look seeks once per frame (mediaFrames.ts) and its overview once per tile
 // (storyboard.ts), each in a process of its own that opens the file afresh. With a seek index (an MP4's sample tables, a
 // Matroska file's Cues) a seek reads a few megabytes near where it lands; without one, ffmpeg reads the file from its start
-// up to there, every time. On user 3NF3Zj's 81-minute 1440p60 VP9 file (9 Dec 2026) that is 2 GB a frame and 247 GB an
-// overview: 14 to 36 s a look and minutes an overview, where the same file with its index takes 3 to 5 s (looks-repro,
-// 15 Dec 2026). Whether a file has one, ffprobe does not say; so this asks the file itself, once: one probe seeks a quarter
-// of the way in and reads ten seconds of packets, ffmpeg says how many bytes it read, and a probe that read most of the
-// file before that point found no index. The same packets give the gap between keyframes.
+// up to there, every time. On an 81-minute 1440p60 VP9 file a look stalled on in the field (9 Dec 2026) that is 2 GB a
+// frame and 247 GB an overview: 14 to 36 s a look and minutes an overview, where the same file with its index takes 3 to 5
+// s (looks-repro, 15 Dec 2026). Whether a file has one, ffprobe does not say; so this asks the file itself, once: one probe
+// seeks a quarter of the way in and reads ten seconds of packets, ffmpeg says how many bytes it read, and a probe that read
+// most of the file before that point found no index. The same packets give the gap between keyframes.
 import type { ClientToolContext } from "./context";
 import { shortHash } from "./media";
 import type { SeekIndexWord } from "./lookReport";

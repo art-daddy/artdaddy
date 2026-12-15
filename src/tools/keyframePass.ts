@@ -1,6 +1,7 @@
 // One ffmpeg pass for a look at a file whose seeks are slow (seekIndex.ts: no seek index). Such a file is read from its
 // start for every seek, so a look of twelve frames read it twelve times and an overview of 120 tiles 120 times (24.7 GB
-// and 247 GB on user 3NF3Zj's 4 GB file of 9 Dec 2026). One process instead reads it once, up to the last frame wanted:
+// and 247 GB on an 81-minute 4 GB file a look stalled on in the field, 9 Dec 2026). One process instead reads it once,
+// up to the last frame wanted:
 // - frames over a wide span: only the keyframes near the times asked are decoded (a bitstream filter drops every other
 //   packet before the decoder sees it), and each time gets the keyframe nearest it; its own time is what the look reports.
 //   12 frames of that file: 2.4 s instead of 14 s (looks-repro, 15 Dec 2026).
