@@ -1982,13 +1982,17 @@ mod tests {
 
   impl Allocator {
     /// Started by `control` as the app starts a worker; `ready` waits until it holds its memory.
-    fn start(control: &Arc<Control>, ready: bool) -> Self {
+    fn start(control: &Arc<Control>, ready: bool) -> Self { Self::start_in(control, qa_dir(), no_check(), ready) }
+
+    /// `start`, in `dir`, the start checked by `guard` (the export's source checks).
+    fn start_in(control: &Arc<Control>, dir: tempfile::TempDir, guard: StartGuard, ready: bool) -> Self {
+      Self::try_start_in(control, dir, guard, ready).unwrap()
+    }
+
+    fn try_start_in(control: &Arc<Control>, dir: tempfile::TempDir, guard: StartGuard, ready: bool) -> Result<Self, String> {
       use std::io::BufRead;
-      let dir = tempfile::Builder::new().prefix("artdaddy-memory-qa-").tempdir().unwrap();
       let args = strings(&["--exact", "jobs::stream::tests::resident_allocator_child", "--ignored", "--nocapture"]);
-      let guard: StartGuard = Arc::new(|| Ok(()));
-      let worker = control.spawn(&std::env::current_exe().unwrap(), &args, dir.path().to_str(), true, WorkerRole::PartitionProducer, &guard)
-        .unwrap();
+      let worker = control.spawn(&std::env::current_exe().unwrap(), &args, dir.path().to_str(), true, WorkerRole::PartitionProducer, &guard)?;
       let input = worker.child().take_stdin();
       let mut output = worker.child().take_stdout().unwrap();
       let errors = worker.child().take_stderr().unwrap();
@@ -2001,7 +2005,7 @@ mod tests {
           if line.contains("resident-child-ready") { break; }
         }
       }
-      Self { worker, input, _output: output, _errors: errors, dir }
+      Ok(Self { worker, input, _output: output, _errors: errors, dir })
     }
 
     fn pid(&self) -> u32 { self.worker.child().id() }
@@ -2030,6 +2034,65 @@ mod tests {
       let Self { worker, .. } = self;
       worker.wait()
     }
+  }
+
+  /// A folder of its own for one test worker (`resident_allocator_child` runs only in one).
+  fn qa_dir() -> tempfile::TempDir { tempfile::Builder::new().prefix("artdaddy-memory-qa-").tempdir().unwrap() }
+
+  /// A source check that passes at once.
+  fn no_check() -> StartGuard { Arc::new(|| Ok(())) }
+
+  /// Whether `control` has started a worker in `dir`, as the system tells: on Windows the processes the export's own job has had,
+  /// `others` of which were started elsewhere; on Linux the processes whose folder is `dir`.
+  fn started_in(control: &Control, dir: &Path, others: u32) -> bool {
+    #[cfg(windows)]
+    { let _ = dir; control.budget.processes().unwrap() > others }
+    #[cfg(target_os = "linux")]
+    {
+      let _ = (control, others);
+      let dir = dir.canonicalize().unwrap();
+      std::fs::read_dir("/proc").unwrap().flatten().filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .any(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd == dir))
+    }
+  }
+
+  /// A source check that does not come back, as one reading a disk that has stopped answering does, until the test opens it. It
+  /// says when a check has begun, and counts the checks; after 30 s it gives up, so that a failing test cannot hang.
+  struct Gate { open: Arc<(Mutex<bool>, Condvar)>, begun: mpsc::Receiver<()>, calls: Arc<AtomicU32> }
+
+  impl Gate {
+    fn new() -> (Self, StartGuard) {
+      let open = Arc::new((Mutex::new(false), Condvar::new()));
+      let calls = Arc::new(AtomicU32::new(0));
+      let (began, begun) = mpsc::channel();
+      let (gate, counted) = (open.clone(), calls.clone());
+      let guard: StartGuard = Arc::new(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        let _ = began.send(());
+        let (lock, opened) = &*gate;
+        let open = opened.wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(30), |open| !*open).unwrap().0;
+        if *open { Ok(()) } else { Err("the source check was never let through".into()) }
+      });
+      (Self { open, begun, calls }, guard)
+    }
+
+    /// Until a check has begun.
+    fn begun(&self) { self.begun.recv_timeout(PATIENCE).expect("no source check began"); }
+
+    /// Lets every check through, now and from now on.
+    fn open(&self) {
+      *self.open.0.lock().unwrap() = true;
+      self.open.1.notify_all();
+    }
+
+    fn calls(&self) -> u32 { self.calls.load(Ordering::SeqCst) }
+  }
+
+  /// Runs `work` on a thread of its own: its result within `PATIENCE`, or `None` when it is still running then.
+  fn within_patience<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (done, result) = mpsc::channel();
+    std::thread::spawn(move || { let _ = done.send(work()); });
+    result.recv_timeout(PATIENCE).ok()
   }
 
   // At the floor an export is held still, not stopped: its worker keeps its memory and does nothing while the PC is short,
@@ -2153,29 +2216,201 @@ mod tests {
     assert!(state.held.is_none() && state.children.is_empty());
   }
 
-  // A worker that starts while the export is held (the next partition's producer) is held as it starts, and goes on with the
-  // rest once the PC has room.
+  // A worker the export starts while it is held (the next partition's producer, the audio) does not start until the export goes
+  // on: no process of it exists while the export is held, so not even its first step can run (art-daddy/artdaddy#197's review:
+  // one started and then held could decode and allocate first). It starts, and finishes, once the PC has room.
   #[test]
-  fn a_worker_started_while_the_export_is_held_is_held_too() {
+  fn a_worker_started_while_the_export_is_held_starts_only_once_it_goes_on() {
     let memory = Arc::new(AtomicU64::new(SHORT));
     let control = held_at_floor(quick_hold(Duration::from_secs(60)), reading(&memory));
     let mut first = Allocator::start(&control, true);
     let (observer, marks) = recorder();
     control.watch(observer);
     assert_eq!(marks.recv_timeout(PATIENCE).as_deref(), Ok(PAUSED_MARK), "the export was not held");
-    let mut second = Allocator::start(&control, false);
-    first.tell();
-    second.tell();
-    std::thread::sleep(Duration::from_secs(2));
-    assert!(first.completed().is_none() && second.completed().is_none(), "a worker of a held export went on");
-    let held = held_pids(&control);
-    assert!(held.contains(&first.pid()) && held.contains(&second.pid()), "{held:?}");
+    let dir = qa_dir();
+    let late = dir.path().to_owned();
+    let starting = { let control = control.clone(); std::thread::spawn(move || Allocator::start_in(&control, dir, no_check(), false)) };
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until {
+      assert!(!started_in(&control, &late, 1), "a worker of the export started while the export was held");
+      assert!(!late.join("started.bin").exists(), "a worker of the export took its first step while the export was held");
+      std::thread::sleep(Duration::from_millis(20));
+    }
     memory.store(PLENTY, Ordering::SeqCst);
     until_mark(&marks, RESUMED_MARK, PAUSED_MARK);
-    assert!(first.ends(&control) && second.ends(&control), "the held workers did not go on");
+    let mut second = starting.join().unwrap();
+    first.tell();
+    second.tell();
+    assert!(first.ends(&control) && second.ends(&control), "the workers did not go on");
     assert_eq!(first.completed(), Some(vec![37; 32]));
     assert_eq!(second.completed(), Some(vec![37; 32]));
+    assert!(late.join("started.bin").exists());
     assert!(first.wait().is_ok() && second.wait().is_ok());
+    assert_eq!(control.settle(), Ok(()));
+  }
+
+  // The opposite order, and the orders between: the next worker is started just as the export is held. Whichever comes first,
+  // from the moment the page is told the export is held, every worker of it is held and none starts until it goes on.
+  #[test]
+  fn a_worker_started_just_as_the_export_is_held_is_held_with_it_or_starts_once_it_goes_on() {
+    for round in 0..4u64 {
+      let memory = Arc::new(AtomicU64::new(PLENTY));
+      let control = held_at_floor(quick_hold(Duration::from_secs(60)), reading(&memory));
+      let mut first = Allocator::start(&control, true);
+      let (observer, marks) = recorder();
+      control.watch(observer);
+      let dir = qa_dir();
+      let late = dir.path().to_owned();
+      memory.store(SHORT, Ordering::SeqCst);
+      // A hold comes `PC_FLOOR_LOOKS` looks after the PC is short, 10 ms apart: the start comes before it, about with it, or after it.
+      std::thread::sleep(Duration::from_millis(round * 12));
+      let starting = { let control = control.clone(); std::thread::spawn(move || Allocator::start_in(&control, dir, no_check(), false)) };
+      assert_eq!(marks.recv_timeout(PATIENCE).as_deref(), Ok(PAUSED_MARK), "round {round}: the export was not held");
+      first.tell();
+      let mut second = if started_in(&control, &late, 1) {
+        // Started before the hold: held with the rest.
+        let mut second = starting.join().unwrap();
+        assert!(held_pids(&control).contains(&second.pid()), "round {round}: a worker started before the hold was not held");
+        second.tell();
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(second.completed().is_none(), "round {round}: a held worker went on");
+        Some(second)
+      } else {
+        let until = Instant::now() + Duration::from_secs(1);
+        while Instant::now() < until {
+          assert!(!started_in(&control, &late, 1), "round {round}: a worker of the export started while it was held");
+          std::thread::sleep(Duration::from_millis(20));
+        }
+        None
+      };
+      assert!(first.completed().is_none(), "round {round}: a held worker went on");
+      memory.store(PLENTY, Ordering::SeqCst);
+      until_mark(&marks, RESUMED_MARK, PAUSED_MARK);
+      let mut second = second.take().unwrap_or_else(|| {
+        let mut second = starting.join().unwrap();
+        second.tell();
+        second
+      });
+      assert!(first.ends(&control) && second.ends(&control), "round {round}: the workers did not go on");
+      assert_eq!(first.completed(), Some(vec![37; 32]));
+      assert_eq!(second.completed(), Some(vec![37; 32]));
+      assert!(first.wait().is_ok() && second.wait().is_ok());
+      assert_eq!(control.settle(), Ok(()));
+    }
+  }
+
+  // A worker's start checks the export's sources first, and that check can block (a disk that stopped answering). While it does,
+  // the export is held and goes on as ever; and since the sources were checked before the hold, they are checked again after it
+  // before the worker starts.
+  #[test]
+  fn a_worker_whose_source_check_blocks_holds_up_neither_the_hold_nor_its_end_and_is_checked_again_after_it() {
+    let memory = Arc::new(AtomicU64::new(PLENTY));
+    let control = held_at_floor(quick_hold(Duration::from_secs(60)), reading(&memory));
+    let mut first = Allocator::start(&control, true);
+    let (observer, marks) = recorder();
+    control.watch(observer);
+    let (gate, check) = Gate::new();
+    let dir = qa_dir();
+    let starting = { let control = control.clone(); std::thread::spawn(move || Allocator::start_in(&control, dir, check, false)) };
+    gate.begun();
+    memory.store(SHORT, Ordering::SeqCst);
+    assert_eq!(marks.recv_timeout(PATIENCE).as_deref(), Ok(PAUSED_MARK), "the export was not held while a worker's source check blocked");
+    memory.store(PLENTY, Ordering::SeqCst);
+    until_mark(&marks, RESUMED_MARK, PAUSED_MARK);
+    gate.open();
+    let mut second = starting.join().unwrap();
+    assert_eq!(gate.calls(), 2, "the sources checked before the hold were taken as still good after it");
+    first.tell();
+    second.tell();
+    assert!(first.ends(&control) && second.ends(&control), "the workers did not finish");
+    assert_eq!(second.completed(), Some(vec![37; 32]));
+    assert!(first.wait().is_ok() && second.wait().is_ok());
+    assert_eq!(control.settle(), Ok(()));
+  }
+
+  // Cancel while the export is held and a worker's source check blocks: it goes through at once, ends the held worker without
+  // letting it go on, and the worker whose check blocked never starts.
+  #[test]
+  fn a_cancel_goes_through_while_the_export_is_held_and_a_source_check_blocks() {
+    let memory = Arc::new(AtomicU64::new(PLENTY));
+    let control = held_at_floor(quick_hold(Duration::from_secs(60)), reading(&memory));
+    let mut first = Allocator::start(&control, true);
+    let registry: Registry = Arc::default();
+    registry.lock().unwrap().insert(("held-export".into(), first.pid()), control.clone());
+    let (observer, marks) = recorder();
+    control.watch(observer);
+    let (gate, check) = Gate::new();
+    let dir = qa_dir();
+    let late = dir.path().to_owned();
+    let starting = { let control = control.clone(); std::thread::spawn(move || Allocator::try_start_in(&control, dir, check, false).map(|_| ())) };
+    gate.begun();
+    memory.store(SHORT, Ordering::SeqCst);
+    let held = marks.recv_timeout(PATIENCE);
+    first.tell();
+    let pid = first.pid();
+    let cancelled = { let registry = registry.clone(); within_patience(move || cancel(&registry, "held-export", pid)) };
+    assert_eq!(cancelled, Some(true), "the cancel waited for a worker's source check");
+    assert_eq!(held.as_deref(), Ok(PAUSED_MARK), "the export was not held while a worker's source check blocked");
+    assert!(first.ends(&control), "a cancelled held worker was left running");
+    assert_eq!(first.completed(), None, "a cancelled held worker went on");
+    gate.open();
+    assert!(starting.join().unwrap().is_err(), "a worker started after the cancel");
+    assert_eq!(gate.calls(), 1);
+    assert!(!started_in(&control, &late, 1) && !late.join("started.bin").exists(), "a worker started after the cancel");
+    assert_eq!(first.wait().unwrap_err().weight, Weight::KnockOn);
+    let error = control.settle().unwrap_err();
+    assert!(error.contains("cancelled") && !error.contains("memory floor"), "{error}");
+    let state = control.state.lock().unwrap();
+    assert!(state.held.is_none() && state.children.is_empty());
+  }
+
+  // The hold's limit stops the export as before while a worker's source check blocks.
+  #[test]
+  fn an_export_held_past_its_limit_is_stopped_while_a_source_check_blocks() {
+    let memory = Arc::new(AtomicU64::new(PLENTY));
+    let control = held_at_floor(quick_hold(Duration::from_secs(1)), reading(&memory));
+    let mut first = Allocator::start(&control, true);
+    let (observer, marks) = recorder();
+    control.watch(observer);
+    let (gate, check) = Gate::new();
+    let dir = qa_dir();
+    let starting = { let control = control.clone(); std::thread::spawn(move || Allocator::try_start_in(&control, dir, check, false).map(|_| ())) };
+    gate.begun();
+    memory.store(SHORT, Ordering::SeqCst);
+    let held = marks.recv_timeout(PATIENCE);
+    first.tell();
+    assert!(first.ends(&control), "the hold's limit did not stop the export while a worker's source check blocked");
+    assert_eq!(held.as_deref(), Ok(PAUSED_MARK), "the export was not held while a worker's source check blocked");
+    assert_eq!(first.completed(), None, "a stopped export's worker went on");
+    gate.open();
+    assert!(starting.join().unwrap().is_err(), "a worker of a stopped export started");
+    assert_eq!(first.wait().unwrap_err().weight, Weight::KnockOn);
+    let error = control.settle().unwrap_err();
+    assert!(error.contains("memory floor crossed"), "{error}");
+  }
+
+  // A worker that ends while another's source check blocks is seen at once: its end is not kept waiting for the check.
+  #[test]
+  fn a_worker_that_ends_while_a_source_check_blocks_is_seen_at_once() {
+    let control = held_at_floor(quick_hold(Duration::from_secs(60)), || Some(PLENTY));
+    let mut first = Allocator::start(&control, true);
+    control.watch(Arc::new(|_| {}));
+    let (gate, check) = Gate::new();
+    let dir = qa_dir();
+    let starting = { let control = control.clone(); std::thread::spawn(move || Allocator::start_in(&control, dir, check, false)) };
+    gate.begun();
+    first.tell();
+    assert!(first.ends(&control), "the worker did not finish");
+    assert_eq!(first.completed(), Some(vec![37; 32]));
+    let ended = within_patience(move || first.wait().is_ok());
+    let seen = control.state.lock().map(|state| state.children.len()).ok();
+    gate.open();
+    assert_eq!(ended, Some(true), "a worker's end waited for another worker's source check");
+    assert_eq!(seen, Some(0), "an ended worker was still counted while another's source check blocked");
+    let mut second = starting.join().unwrap();
+    second.tell();
+    assert!(second.ends(&control));
+    assert!(second.wait().is_ok());
     assert_eq!(control.settle(), Ok(()));
   }
 
@@ -2203,8 +2438,9 @@ mod tests {
   }
 
   /// The app's streaming spawner with the PC's memory scripted: an export is held at `FLOOR` as the app holds one, on readings
-  /// the test sets.
-  struct HeldStreamSpawner { registry: Registry, memory: Arc<AtomicU64> }
+  /// the test sets. With `blocking` (`n`, a check), the export's own source check is made from its `n`th call on only once that
+  /// check has come back (one that blocks, `Gate`).
+  struct HeldStreamSpawner { registry: Registry, memory: Arc<AtomicU64>, blocking: Option<(u32, StartGuard)> }
 
   impl Spawner for HeldStreamSpawner {
     fn identity(&self, _: &str) -> Result<ArtifactIdentity, String> { super::super::artifact_identity(&ffmpeg()) }
@@ -2213,6 +2449,16 @@ mod tests {
     }
     fn spawn_stream(&self, spec: &JobSpec, observer: Observer, guard: StartGuard, workspace: Arc<super::super::Workspace>) -> Result<u32, String> {
       let sample = reading(&self.memory);
+      let guard: StartGuard = match self.blocking.clone() {
+        None => guard,
+        Some((from, blocking)) => {
+          let checks = AtomicU32::new(0);
+          Arc::new(move || {
+            if checks.fetch_add(1, Ordering::SeqCst) + 1 >= from { blocking()?; }
+            guard()
+          })
+        }
+      };
       spawn_with(&ffmpeg(), spec, observer, guard, self.registry.clone(), workspace, move |control| control.with_floor_watch(
         super::super::budget::FloorWatch::holding(FLOOR, quick_hold(Duration::from_secs(60))), Duration::from_millis(10), sample))
     }
@@ -2230,6 +2476,56 @@ mod tests {
     }
   }
 
+  /// A real streamed export submitted to a supervisor as the app submits one (`HeldStreamSpawner`, with `blocking`), with a file
+  /// already at its destination: its first producer runs `first` seconds in real time, the second one second. The supervisor,
+  /// what it tells, the registry of the export's control, the PC's memory as the test sets it, and the destination.
+  #[allow(clippy::type_complexity)]
+  fn a_held_export(dir: &Path, first: u32, blocking: Option<(u32, StartGuard)>)
+    -> (Supervisor, mpsc::Receiver<Result<String, super::super::JobView>>, Registry, Arc<AtomicU64>, std::path::PathBuf) {
+    let memory = Arc::new(AtomicU64::new(PLENTY));
+    let registry: Registry = Arc::default();
+    let worker = Arc::new(HeldStreamSpawner { registry: registry.clone(), memory: memory.clone(), blocking });
+    let (sender, notices) = mpsc::channel();
+    let owner = Supervisor::new(worker, Arc::new(move |notice| match notice {
+      Notice::Stdout { chunk, .. } => { let _ = sender.send(Ok(chunk)); },
+      Notice::Changed(job) if job.state == JobState::Exited => { let _ = sender.send(Err(job)); },
+      Notice::Changed(_) => {},
+    })).with_export_work_root(dir.join("work")).unwrap().with_export_root(dir.join("journal")).unwrap();
+    let mut spec = spec(dir);
+    spec.args.splice(0..0, strings(&["-re", "-progress", "pipe:1"]));
+    let input = spec.args.iter().position(|arg| arg == "testsrc2=s=320x180:r=30:d=1").unwrap();
+    spec.args[input] = format!("testsrc2=s=320x180:r=30:d={first}");
+    let duration = spec.args.iter().rposition(|arg| arg == "-t").unwrap();
+    spec.args[duration + 1] = first.to_string();
+    let final_args = spec.steps.last_mut().unwrap();
+    let duration = final_args.iter().rposition(|arg| arg == "-t").unwrap();
+    final_args[duration + 1] = (first + 1).to_string();
+    spec.meta = serde_json::json!({ "kind": "export", "renderTransport": "partition-pipes-v1" });
+    let stage = dir.join("delivered.partial");
+    let destination = dir.join("delivered.nut");
+    *spec.steps.last_mut().unwrap().last_mut().unwrap() = stage.to_string_lossy().into_owned();
+    std::fs::write(&destination, b"prior output").unwrap();
+    owner.prepare_delivery(spec.id.clone(), "isolated-project".into(), stage.to_string_lossy().into(), destination.to_string_lossy().into(),
+      DeliverySource::Render { paths: Vec::new() }).unwrap();
+    let scratch = std::path::PathBuf::from(owner.stage_render_scratch(&spec.id, vec![super::super::RenderScratchFile {
+      name: "segments.ffconcat".into(),
+      content: format!("ffconcat version 1.0\nfile 'part0.nut'\nduration {first}\nfile 'part1.nut'\nduration 1\n"),
+    }], vec![]).unwrap());
+    spec.cwd = Some(scratch.to_string_lossy().into());
+    owner.submit(spec).unwrap();
+    (owner, notices, registry, memory, destination)
+  }
+
+  /// The export's end, as the supervisor tells it, within `PATIENCE`.
+  fn the_end(notices: &mpsc::Receiver<Result<String, super::super::JobView>>, what: &str) -> super::super::JobView {
+    loop {
+      match notices.recv_timeout(PATIENCE).unwrap_or_else(|_| panic!("{what}")) {
+        Err(job) => return job,
+        Ok(_) => {},
+      }
+    }
+  }
+
   // Quit while an export is held: the app stops every job as it exits (`Supervisor::kill_all`), and a held export stops as a
   // running one does (the owner's rule of 5 Oct: the app asks first, then stops it). Its frozen workers are ended, nothing is
   // left held or registered, the delivery is cancelled and the file already at the destination is untouched.
@@ -2237,54 +2533,52 @@ mod tests {
   #[ignore = "requires the real bundled ffmpeg"]
   fn quitting_while_an_export_is_held_stops_it_as_quitting_stops_a_running_one() {
     let dir = tempfile::tempdir().unwrap();
-    let memory = Arc::new(AtomicU64::new(PLENTY));
-    let registry: Registry = Arc::default();
-    let worker = Arc::new(HeldStreamSpawner { registry: registry.clone(), memory: memory.clone() });
-    let (sender, notices) = mpsc::channel();
-    let owner = Supervisor::new(worker, Arc::new(move |notice| match notice {
-      Notice::Stdout { chunk, .. } => { let _ = sender.send(Ok(chunk)); },
-      Notice::Changed(job) if job.state == JobState::Exited => { let _ = sender.send(Err(job)); },
-      Notice::Changed(_) => {},
-    })).with_export_work_root(dir.path().join("work")).unwrap().with_export_root(dir.path().join("journal")).unwrap();
-    let mut spec = spec(dir.path());
-    spec.args.splice(0..0, strings(&["-re", "-progress", "pipe:1"]));
-    let input = spec.args.iter().position(|arg| arg == "testsrc2=s=320x180:r=30:d=1").unwrap();
-    spec.args[input] = "testsrc2=s=320x180:r=30:d=60".into();
-    let duration = spec.args.iter().rposition(|arg| arg == "-t").unwrap();
-    spec.args[duration + 1] = "60".into();
-    let final_args = spec.steps.last_mut().unwrap();
-    let duration = final_args.iter().rposition(|arg| arg == "-t").unwrap();
-    final_args[duration + 1] = "61".into();
-    spec.meta = serde_json::json!({ "kind": "export", "renderTransport": "partition-pipes-v1" });
-    let stage = dir.path().join("delivered.partial");
-    let destination = dir.path().join("delivered.nut");
-    *spec.steps.last_mut().unwrap().last_mut().unwrap() = stage.to_string_lossy().into_owned();
-    std::fs::write(&destination, b"prior output").unwrap();
-    owner.prepare_delivery(spec.id.clone(), "isolated-project".into(), stage.to_string_lossy().into(), destination.to_string_lossy().into(),
-      DeliverySource::Render { paths: Vec::new() }).unwrap();
-    let scratch = std::path::PathBuf::from(owner.stage_render_scratch(&spec.id, vec![super::super::RenderScratchFile {
-      name: "segments.ffconcat".into(), content: "ffconcat version 1.0\nfile 'part0.nut'\nduration 60\nfile 'part1.nut'\nduration 1\n".into(),
-    }], vec![]).unwrap());
-    spec.cwd = Some(scratch.to_string_lossy().into());
-    owner.submit(spec).unwrap();
+    let (owner, notices, registry, memory, destination) = a_held_export(dir.path(), 60, None);
     until_output(&notices, |chunk| chunk.contains("frame="), "progress");
     memory.store(SHORT, Ordering::SeqCst);
     until_output(&notices, |chunk| chunk == PAUSED_MARK, "hold");
     let control = registry.lock().unwrap().values().next().cloned().expect("a held export is registered");
     assert!(!held_pids(&control).is_empty(), "the export was said to be held and was not");
     owner.kill_all();
-    let job = loop {
-      match notices.recv_timeout(PATIENCE).expect("a held export did not stop when the app quit") {
-        Err(job) => break job,
-        Ok(_) => {},
-      }
-    };
+    let job = the_end(&notices, "a held export did not stop when the app quit");
     assert!(job.killed);
     assert_ne!(job.code, Some(0), "{}{}", job.stderr_head, job.stderr_tail);
     assert!(registry.lock().unwrap().is_empty());
     let state = control.state.lock().unwrap();
     assert!(state.children.is_empty() && state.held.is_none(), "a worker of the stopped export was left");
     drop(state);
+    assert_eq!(std::fs::read(&destination).unwrap(), b"prior output");
+    assert_eq!(owner.delivery_list()[0].state, "cancelled");
+  }
+
+  // Quit while an export is held and its next producer's source check blocks (a disk that stopped answering): the app's stop
+  // goes through at once and ends the held worker. The producer whose check blocked never starts; once the check comes back,
+  // the export ends as a quit one does.
+  #[test]
+  #[ignore = "requires the real bundled ffmpeg"]
+  fn quitting_while_an_export_is_held_and_a_source_check_blocks_stops_it_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gate, blocking) = Gate::new();
+    // The export's checks: the final encoder's, the first producer's, then the second producer's, which blocks.
+    let (owner, notices, registry, memory, destination) = a_held_export(dir.path(), 1, Some((3, blocking)));
+    gate.begun();
+    let control = registry.lock().unwrap().values().next().cloned().expect("a running export is registered");
+    memory.store(SHORT, Ordering::SeqCst);
+    until_output(&notices, |chunk| chunk == PAUSED_MARK, "hold while a source check blocked");
+    assert!(!held_pids(&control).is_empty(), "the export was said to be held and was not");
+    let quitting = { let owner = owner.clone(); within_patience(move || owner.kill_all()) };
+    assert!(quitting.is_some(), "quitting waited for a source check");
+    let until = Instant::now() + PATIENCE;
+    while !control.state.lock().unwrap().children.is_empty() && Instant::now() < until { std::thread::sleep(Duration::from_millis(10)); }
+    let state = control.state.lock().unwrap();
+    assert!(state.children.is_empty() && state.held.is_none(), "a worker of the export was left after the app quit");
+    drop(state);
+    gate.open();
+    let job = the_end(&notices, "a quit export did not end once its source check came back");
+    assert!(job.killed);
+    assert_ne!(job.code, Some(0), "{}{}", job.stderr_head, job.stderr_tail);
+    assert_eq!(gate.calls(), 1, "a producer's check was made again after the app quit");
+    assert!(registry.lock().unwrap().is_empty());
     assert_eq!(std::fs::read(&destination).unwrap(), b"prior output");
     assert_eq!(owner.delivery_list()[0].state, "cancelled");
   }
@@ -2354,6 +2648,8 @@ mod tests {
     use std::io::Write;
     let root = std::env::current_dir().unwrap();
     if !root.file_name().unwrap_or_default().to_string_lossy().starts_with("artdaddy-memory-qa-") { return; }
+    // Its first step, before anything else: a worker that runs at all leaves this behind.
+    std::fs::write(root.join("started.bin"), std::process::id().to_string()).unwrap();
     let bytes = vec![37u8; 64 * 1024 * 1024];
     println!("resident-child-ready");
     std::io::stdout().flush().unwrap();

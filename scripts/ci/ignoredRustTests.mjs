@@ -37,6 +37,10 @@ export const IGNORED_IN_CI = [
     systems: ["linux", "win32"],
   },
   {
+    test: "jobs::stream::tests::quitting_while_an_export_is_held_and_a_source_check_blocks_stops_it_at_once",
+    systems: ["linux", "win32"],
+  },
+  {
     test: "jobs::stream::tests::an_export_held_and_let_go_writes_the_same_file_as_one_never_held",
     systems: ["linux", "win32"],
   },
