@@ -472,16 +472,22 @@ mod platform {
       loop {
         let now = Instant::now();
         let mut running = None;
+        // A thread that could not be held: one that is ending cannot be suspended (the kernel refuses it as access denied) and
+        // is read again until the report says it has ended; one that still cannot be held at the end is the hold's failure.
+        let mut refused = None;
         for (id, state, reason) in threads(pid, &mut report)? {
+          if state == TERMINATED { continue; }
           let Some(thread) = self.threads.get(&id) else {
             // Told to stop now, so read again: the hold returns only once the report says it has.
-            if let Some(thread) = hold_thread(pid, id)? {
-              self.threads.insert(id, thread);
-              running = Some((id, state, reason));
+            match hold_thread(pid, id) {
+              Ok(Some(thread)) => { self.threads.insert(id, thread); }
+              Ok(None) => continue,
+              Err(error) => refused = Some(error),
             }
+            running = Some((id, state, reason));
             continue;
           };
-          if state == TERMINATED || (state == WAITING && matches!(reason, SUSPENDED | WR_SUSPENDED)) { continue; }
+          if state == WAITING && matches!(reason, SUSPENDED | WR_SUSPENDED) { continue; }
           if state == WAITING {
             let cycles = cycles(thread).map_err(|error| format!("cannot read thread {id} of render worker {pid}: {error}"))?;
             let (since, then) = *waiting.entry(id).or_insert((now, cycles));
@@ -492,7 +498,8 @@ mod platform {
         }
         let Some((id, state, reason)) = running else { return Ok(()) };
         if Instant::now() >= until {
-          return Err(format!("render worker {pid} thread {id} had not stopped {STOP_WAIT:?} after it was told to (state {state}, wait reason {reason})"));
+          return Err(refused.unwrap_or_else(|| format!(
+            "render worker {pid} thread {id} had not stopped {STOP_WAIT:?} after it was told to (state {state}, wait reason {reason})")));
         }
         std::thread::sleep(Duration::from_millis(1));
       }
