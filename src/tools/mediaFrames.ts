@@ -12,7 +12,7 @@ import { fitDims, gridAss, gridFilter, OVERLAY_FONT_FILE, OVERLAY_REV } from "./
 import { framesPass, PASS_LOGLEVEL, passFrameTimes, pickFrames } from "./keyframePass";
 import { lookDecoder } from "./lookDecode";
 import { beginLook, lookRunner } from "./lookPool";
-import type { FrameMode, LookPhases, LookStats } from "./lookReport";
+import type { FrameMode, LookStats } from "./lookReport";
 import { quarterTurn, shortHash } from "./media";
 import { gopMs } from "./seekIndex";
 import { STOPPED_ERROR } from "../lib/stopped";
@@ -467,7 +467,7 @@ async function onePassFrames(
       frames.push(f);
     }
     const missed = times.filter(
-      (t, i) => pick[i] !== null && !frames.some((f) => f.t === made[pick[i]!]),
+      (_, i) => pick[i] !== null && !frames.some((f) => f.t === made[pick[i]!]),
     );
     const gop = plan.mode === "keyframes" ? gopMs(made) : undefined;
     const record: PassRecord = {
