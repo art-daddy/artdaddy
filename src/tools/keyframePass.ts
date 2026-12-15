@@ -1,0 +1,150 @@
+// One ffmpeg pass for a look at a file whose seeks are slow (seekIndex.ts: no seek index). Such a file is read from its
+// start for every seek, so a look of twelve frames read it twelve times and an overview of 120 tiles 120 times (24.7 GB
+// and 247 GB on user 3NF3Zj's 4 GB file of 9 Dec 2026). One process instead reads it once, up to the last frame wanted:
+// - frames over a wide span: only the keyframes near the times asked are decoded (a bitstream filter drops every other
+//   packet before the decoder sees it), and each time gets the keyframe nearest it; its own time is what the look reports.
+//   12 frames of that file: 2.4 s instead of 14 s (looks-repro, 15 Dec 2026).
+// - frames over a short span: the whole span is decoded and each time gets its exact frame, as a seek would give it.
+// - an overview: the first keyframe at or after each of its candidates, as a seek would land near it.
+// Pure: times in, ffmpeg expressions out; ffmpeg's lines in, frames out. The runs are mediaFrames.ts's and storyboard.ts's.
+
+/** Keyframes within this many seconds of a time asked are decoded, and the nearest is its frame: a file whose keyframes
+ *  are further apart than twice this leaves a time without one, which is then seeked to as before. */
+export const NEAR_S = 10;
+/** A span whose every frame takes no more than this many decodes is read whole, and each time gets its exact frame. */
+export const EXACT_MAX_FRAMES = 1200;
+/** How far before the first time an exact pass starts, so that time's frame is never the pass's first. */
+const EXACT_LEAD_S = 0.5;
+
+export type PassMode = "keyframes" | "exact";
+
+export interface FramesPass {
+  mode: PassMode;
+  /** Where the pass seeks to (`-ss`), seconds of the source: every time ffmpeg reports is counted from here. */
+  ss: number;
+  /** Where the pass stops, seconds after `ss` (the trim filter's end, which also ends the read). */
+  end: number;
+  /** keyframes: what the input's bitstream filter drops (`-bsf:v noise=drop=<this>`). */
+  drop?: string;
+  /** exact: what the select filter keeps (`select=<this>`, already quoted for a filter graph). */
+  select?: string;
+}
+
+const s3 = (n: number): string => (Math.round(n * 1000) / 1000).toFixed(3);
+/** A comma inside a bitstream filter's option is escaped: the filter list is split on bare commas. */
+const BSF_COMMA = "\\,";
+
+/** Ranges that touch or overlap, joined; in order. */
+function merged(ranges: Array<[number, number]>): Array<[number, number]> {
+  const out: Array<[number, number]> = [];
+  for (const [a, b] of [...ranges].sort((x, y) => x[0] - y[0])) {
+    const last = out[out.length - 1];
+    if (last && a <= last[1]) last[1] = Math.max(last[1], b);
+    else out.push([a, b]);
+  }
+  return out;
+}
+
+/** The pass that makes the frames of `times` (source seconds, inside `span`) for a file with no seek index. `fps` is the
+ *  source's frame rate (null when not known: a span is then never assumed short). */
+export function framesPass(
+  times: readonly number[],
+  span: readonly [number, number],
+  fps: number | null,
+): FramesPass {
+  const lo = Math.max(0, span[0]);
+  const hi = Math.max(lo, span[1]);
+  const inside = times.map((t) => Math.min(Math.max(t, lo), hi));
+  const first = Math.min(...inside);
+  const last = Math.max(...inside);
+  const rate = fps && Number.isFinite(fps) && fps > 0 ? fps : 0;
+  if (rate && (last - first + EXACT_LEAD_S) * rate <= EXACT_MAX_FRAMES) {
+    const ss = Math.max(0, first - EXACT_LEAD_S);
+    const rel = [...new Set(inside.map((t) => s3(t - ss)))];
+    // The first frame at or after each time: a frame is kept when a time falls after the frame before it (or it is the
+    // pass's first) and at or before it. Frames reach the filter in display order, so `prev_t` is the frame shown before.
+    const keep = rel.map((r) => `gte(t,${r})*(lt(prev_t,${r})+isnan(prev_t))`).join("+");
+    return { mode: "exact", ss, end: Number(s3(last - ss + 2 / rate)), select: `'${keep}'` };
+  }
+  const ss = Math.max(lo, first - NEAR_S);
+  const stop = Math.min(hi, last + NEAR_S);
+  const windows = merged(
+    inside.map((t) => [Math.max(ss, t - NEAR_S) - ss, Math.min(stop, t + NEAR_S) - ss]),
+  );
+  const near = windows
+    .map(([a, b]) => `between(pts*tb${BSF_COMMA}${s3(a)}${BSF_COMMA}${s3(b)})`)
+    .join("+");
+  const end = Number(s3(stop - ss));
+  // A keyframe past the end is let through too: the trim filter sees it and ends the pass. A pass whose last packets were
+  // all dropped would otherwise read on to the end of the file.
+  return {
+    mode: "keyframes",
+    ss,
+    end,
+    drop: `not(key)+not(${near}+gte(pts*tb${BSF_COMMA}${s3(end)}))`,
+  };
+}
+
+export interface OverviewPass {
+  ss: number;
+  end: number;
+  drop: string;
+  /** The interval between the overview's candidates, seconds. */
+  interval: number;
+}
+
+/** The pass that makes an overview's tiles over [start, end) for a file with no seek index: of the keyframes it reads,
+ *  only the first at or after each candidate (storyboard.ts `candidateTimes`: one per interval of max(1 s, span/120), at
+ *  its middle) is decoded, so at most one per candidate. The choice is kept in the filter's own memory (`st`/`ld`): the
+ *  candidate the last kept keyframe served, plus one. */
+export function overviewPass(start: number, end: number, candidates = 120): OverviewPass {
+  const ss = Math.max(0, start);
+  const span = Math.max(end - ss, 0.001);
+  const interval = Math.max(1, span / candidates);
+  const iv = s3(interval);
+  const slot = `floor(pts*tb/${iv}-0.5)+1`;
+  const stop = s3(span);
+  const c = BSF_COMMA;
+  return {
+    ss,
+    end: Number(stop),
+    interval,
+    drop: `if(not(key)${c}1${c}if(gte(pts*tb${c}${stop})${c}0${c}if(gte(ld(0)${c}${slot})${c}1${c}st(0${c}${slot})*0)))`,
+  };
+}
+
+/** The frames a pass made, in the order it wrote them: each one's time in source seconds (`ss` plus the time showinfo
+ *  printed). */
+export function passFrameTimes(stderr: string, ss: number): number[] {
+  const out: number[] = [];
+  for (const m of stderr.matchAll(
+    /Parsed_showinfo_\d+[^\n]*?\bn:\s*(\d+)[^\n]*?pts_time:\s*(-?[\d.]+)/g,
+  )) {
+    const n = Number(m[1]);
+    const t = Number(m[2]);
+    if (Number.isInteger(n) && n === out.length && Number.isFinite(t)) out.push(Number(s3(ss + t)));
+  }
+  return out;
+}
+
+/** Which of the pass's frames (their times, in order) each time asked gets: the nearest keyframe within {@link NEAR_S}
+ *  (an earlier one on a tie), or for an exact pass the first frame at or after it. Null where none qualifies. */
+export function pickFrames(
+  frames: readonly number[],
+  times: readonly number[],
+  mode: PassMode,
+): Array<number | null> {
+  return times.map((t) => {
+    let best: number | null = null;
+    frames.forEach((f, i) => {
+      if (mode === "exact") {
+        if (f >= t - 1e-3 && (best === null || f < frames[best])) best = i;
+        return;
+      }
+      const d = Math.abs(f - t);
+      if (d > NEAR_S + 1e-3) return;
+      if (best === null || d < Math.abs(frames[best] - t) - 1e-9) best = i;
+    });
+    return best;
+  });
+}

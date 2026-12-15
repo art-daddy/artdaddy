@@ -898,6 +898,8 @@ describe("inspectMediaTool looks at what it returns (UJ-012)", () => {
       0,
       12.5,
       { w: 1080, h: 1920 },
+      // A small file is seeked as it always was: no probe of its index, no single pass.
+      { onePass: false },
     ]);
     // For a clip, the tiles' times come back as project frames (none for a time the clip skips).
     linked(fs, 1);

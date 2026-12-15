@@ -247,7 +247,13 @@ describe("sampleFrames: the frames inspect_media hands the agent", () => {
     // Nothing temporary is left beside it, and the run wrote under names the agent is never handed.
     expect([...store.files.keys()].filter((k) => k.includes(".tmp"))).toEqual([]);
     expect(runs[0].args).not.toContain(shot.path);
-    expect(look.frame).toHaveBeenCalledWith({ mode: "software", ms: expect.any(Number) });
+    expect(look.frame).toHaveBeenCalledWith(
+      expect.objectContaining({ mode: "software", ms: expect.any(Number) }),
+    );
+    // Where the frame's time went: before its process, the process, after it.
+    const { phases } = look.frame.mock.calls[0][0];
+    expect(Object.keys(phases).sort()).toEqual(["prep_ms", "run_ms", "write_ms"]);
+    for (const v of Object.values(phases) as number[]) expect(v).toBeGreaterThanOrEqual(0);
   });
 
   it("gives no measures for a grey copy of another size, and still hands the frame", async () => {

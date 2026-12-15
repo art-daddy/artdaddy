@@ -10,7 +10,7 @@ import { type Attachment, audioAttachment, imageAttachment, videoAttachment } fr
 import { stderrExcerpt } from "./command";
 import type { ClientToolContext } from "./context";
 import { missingClipMessage } from "../contract/params";
-import { clipAbs, isUnsafeAgentRef } from "./store";
+import { clipAbs, isUnsafeAgentRef, joinPath } from "./store";
 import { probePath, shortHash } from "./media";
 import { encodeImageForGemini, encodeVideoForGemini } from "./geminiEncode";
 import type { ClientToolRegistry } from "./registry";
@@ -30,7 +30,13 @@ import { CAP_S } from "./speechPlan";
 import { lookLoudness, type Loudness } from "./loudness";
 import { reportAppError } from "../api/appEvents";
 import { STOPPED_ERROR, stoppedAnswer } from "../lib/stopped";
-import { displaySize, mediaFrameDims, sampleFrames, stillWithGrid } from "./mediaFrames";
+import {
+  displaySize,
+  mediaFrameDims,
+  sampleFrames,
+  stillWithGrid,
+  type FramesFacts,
+} from "./mediaFrames";
 import { lookDecoder, type LookDecoder } from "./lookDecode";
 import {
   heavierSource,
@@ -41,6 +47,8 @@ import {
   type SourceFacts,
 } from "./lookReport";
 import { makeStoryboard } from "./storyboard";
+import { seekIndexOf } from "./seekIndex";
+import { proxyRel } from "../preview/proxyPaths";
 import { loadTimeline } from "../timeline/engine";
 import { timelineUnreadable } from "../timeline/errors";
 import { clipSourceSpanSeconds, clipSpanToFrames, findClip } from "../timeline/helpers";
@@ -451,6 +459,60 @@ function reportTranscriptFailure(path: string, reason: TranscriptFailureReason):
   reportAppError(`transcript_failed: ${reason}`);
 }
 
+/** A source at least this heavy to decode (pixels a second: 2560x1440 at 48 fps and up, 3840x2160 at 24) is read from the
+ *  app's 720p preview copy of it when there is one: on four 4K60 looks at once its frames decode in a fraction of the
+ *  time, and a look at 512 px loses nothing it can show. */
+const HEAVY_PIXEL_RATE = 2560 * 1440 * 48;
+
+/** Where a look reads its frames from. */
+interface LookFrom {
+  /** The file: the original, or its preview copy. */
+  file: string;
+  /** The preview copy is read (mediaProxy.ts: 720p H.264, a keyframe every 15 frames, made after import). */
+  copy: boolean;
+  /** The original has no seek index: it is read once for all the frames (keyframePass.ts), never seeked per frame. */
+  onePass: boolean;
+}
+
+/** The source's frame rate from its probe: the average, else the declared one. Null when it says neither. */
+function frameRate(video: Result | null | undefined): number | null {
+  for (const r of [video?.avg_fps, video?.fps])
+    if (typeof r === "number" && Number.isFinite(r) && r > 0 && r < 1000) return r;
+  return null;
+}
+
+/** Where a look at `original` reads its frames from. Its seek index is asked once per file (seekIndex.ts) and goes into
+ *  the look's report with the keyframe gap the probe met. A file with no index, or one heavy to decode, is read from its
+ *  preview copy when the app has made one; a file with no index and no copy is read once for all its frames. */
+async function lookSource(
+  ctx: ClientToolContext,
+  original: string,
+  probe: Result,
+  look: LookStats,
+): Promise<LookFrom> {
+  const video = (probe.video ?? null) as Result | null;
+  const index = await seekIndexOf(
+    ctx,
+    original,
+    Number(probe.size_bytes) || 0,
+    Number(probe.duration_s) || 0,
+  ).catch(() => null);
+  if (index)
+    look.sourceMore({
+      index: index.index,
+      seek_mb: index.seek_mb,
+      ...(index.gop_ms ? { gop_ms: index.gop_ms } : {}),
+    });
+  const pixels = (Number(video?.width) || 0) * (Number(video?.height) || 0);
+  const heavy = pixels * (frameRate(video) ?? 30) >= HEAVY_PIXEL_RATE;
+  if (index?.index === "missing" || heavy) {
+    const copy = joinPath(ctx.store.projectDir, proxyRel(original));
+    if (await ctx.store.exists(copy).catch(() => false))
+      return { file: copy, copy: true, onePass: false };
+  }
+  return { file: original, copy: false, onePass: index?.index === "missing" };
+}
+
 export async function inspectMediaTool(
   args: Record<string, unknown>,
   ctx: ClientToolContext | null,
@@ -704,15 +766,21 @@ async function inspectMedia(
       window_s: [round3(span[0]), round3(span[1])],
       timing,
     };
+    // Where the frames are read from, and how (lookSource): the original seeked frame by frame, the original read once
+    // (a file with no seek index), or the app's 720p preview copy of a file that is slow to read.
+    const from = await lookSource(ctx, resolved, probe, look);
     // Coarse first: ONE storyboard of the span's visual flow, instead of frames.
     if (args.overview === true) {
       look.plan(1);
       look.source(sourceFacts(probe));
+      look.path(from.copy ? "preview" : from.onePass ? "keyframes" : "frames");
       look.framesBegin();
       const sheetStarted = Date.now();
       let sheetCounted = false;
       try {
-        const sb = await makeStoryboard(ctx, path, span[0], span[1], display);
+        const sb = await makeStoryboard(ctx, from.file, span[0], span[1], display, {
+          onePass: from.onePass,
+        });
         look.frame({ mode: "software", ms: Date.now() - sheetStarted });
         sheetCounted = true;
         look.framesEnd();
@@ -746,15 +814,23 @@ async function inspectMedia(
     const times = mediaLookTimes(span[0], span[1], args.max_frames);
     look.plan(times.length);
     look.source(sourceFacts(probe));
+    if (from.copy) look.path("preview");
     look.framesBegin();
     const shots = await sampleFrames(
       ctx,
-      path,
+      from.file,
       times,
       mediaFrameDims(display),
       sizeKey,
-      video,
+      from.copy ? null : video,
       look,
+      from.onePass ? { span, fps: frameRate(video) } : undefined,
+      (f: FramesFacts) => {
+        if (!from.copy) look.path(f.path);
+        look.sourceMore({
+          ...(f.gop_ms ? { gop_ms: f.gop_ms } : {}),
+        });
+      },
     );
     look.framesEnd();
     // Rebuilt in request order: the lanes finish out of order and the model reads a sequence.
