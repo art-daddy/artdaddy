@@ -11,6 +11,8 @@
 //   - p3-cancel: Cancel while two segments run, Cancel in the join; then the export again gives p3-segmented's file.
 //   - p3-reload: the page reloads while the segments run (a crash of the page's renderer does this): the export goes on, its bar from where
 //     it stood.
+//   - p3-slow-first: the first segment held still (as a very slow one stands) while the later ones run and end, then the page reloads: the
+//     page that takes the export over counts every segment the app process says is done (#171's S3), its bar neither drops nor jumps.
 //   - p3-x264: the Graphics chip switched Off in the dialog: the processor's export, never in segments.
 //   - p3-full-quality: the server's two switches for the new export choices off (`quick_export` and `quick_route`): the 0.28.0 Export dialog
 //     and its Mode row come back, and its Full quality is the processor's export, never in segments. (With `quick_route` on, the dialog is the
@@ -21,6 +23,9 @@
 //
 //   node --experimental-websocket e2e/desktop/export/run.mjs p3-segmented,p3-switch-off,p3-cancel,p3-reload
 //   node --experimental-websocket e2e/desktop/export/run.mjs p3        (every scenario of the group)
+//
+// The bar of an export drawn in segments is held to what ran (`truthBand`): at every look it counts each segment that had ended and no
+// picture of a segment that had not started.
 //
 // The switch: the stand-in (backend.mjs) serves the export switches' answer. ARTDADDY_QA_EXPORT_FLAGS names the server's own answer (a JSON
 // file the server's code wrote); without it the answer is the app's compiled defaults, said so in the report. The app asks the server for its
@@ -257,6 +262,24 @@ function anyAppFfmpeg() {
 function stillRunning(pids) {
   const now = new Set(anyAppFfmpeg());
   return pids.filter((pid) => now.has(pid));
+}
+
+/** Hold one of the app's ffmpeg processes still (`still`: Windows' own NtSuspendProcess) or let it go on (NtResumeProcess): a step held
+ *  still is a very slow step, to the app and to its page alike. Never blocks this process (the page is served from it). Resolves with
+ *  what the call printed: "0" is done. */
+function holdProcess(pid, still) {
+  const fn = still ? "NtSuspendProcess" : "NtResumeProcess";
+  const script = `Add-Type -Namespace QaSegments -Name Nt -MemberDefinition '[DllImport("ntdll.dll")] public static extern int ${fn}(System.IntPtr process);'; $p = [System.Diagnostics.Process]::GetProcessById(${Number(pid)}); [QaSegments.Nt]::${fn}($p.Handle)`;
+  return new Promise((resolve) => {
+    const child = spawn("powershell", ["-NoProfile", "-Command", script], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    let err = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (c) => (out += c));
+    child.stderr.on("data", (c) => (err += c));
+    child.on("close", (code) => resolve({ code, said: out.trim(), error: err.trim().slice(0, 300) || null }));
+  });
 }
 
 /** The joins of a segmented export as the app planned it: where each of its job's segments ends, but the last (the job's step durations,
@@ -512,10 +535,35 @@ async function watched(t, file, { label, overwrite = existsSync(file), act = nul
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // What a person sees and gets.
 
+/** Where the bar of an export drawn in segments may stand at each look, read from what ran (#171: "the segments carry 90% of it, each by
+ *  its frames against the frames of all segments"; the join the last tenth): at least the share of every segment that ended 2 s before the
+ *  look (the process list is read every half second, and a segment's last block reaches the page as it ends), at most the share of every
+ *  segment started by then (to 100 once the join has started), each within a point. A bar under its band forgot a segment that ended (a
+ *  drop); over it, it counted pictures not yet made (a jump). Each segment's frames are its planned length (the job's step durations); null
+ *  without a plan in segments. */
+export function truthBand(run) {
+  const plan = run.jobs.find((j) => Array.isArray(j.stepRoles) && j.stepRoles.includes("segment") && Array.isArray(j.stepDurations));
+  if (!plan) return null;
+  const lengths = plan.stepRoles.map((role, i) => (role === "segment" ? Number(plan.stepDurations[i]) : null)).filter((d) => d !== null);
+  const all = lengths.reduce((a, b) => a + b, 0);
+  const segments = run.procs.filter((p) => p.role === "segment");
+  const join = run.procs.find((p) => p.role === "join");
+  const share = (list) => (90 * list.reduce((sum, p) => sum + (lengths[p.index] ?? 0), 0)) / all;
+  const looks = run.series.filter((s) => s.open && typeof s.bar === "number");
+  const outside = [];
+  for (const s of looks) {
+    const lo = share(segments.filter((p) => (p.lastAt ?? Infinity) <= s.s - 2)) - 1;
+    const hi = join && join.firstAt <= s.s + 0.6 ? 100 : share(segments.filter((p) => p.firstAt <= s.s + 0.6)) + 1;
+    if (s.bar < lo || s.bar > hi) outside.push({ s: s.s, bar: s.bar, lo: Math.round(lo * 10) / 10, hi: Math.round(hi * 10) / 10 });
+  }
+  return { looks: looks.length, outside };
+}
+
 /** The progress a person saw: one bar, never back, figures in between; and, for an export drawn in segments (`segmented`), the promises of
  *  one run (no words about parts) and of a time left that was roughly true, and "finishing" through the join. Today's streamed export says
- *  "part N of M" and no time left before its final encode (exportTimeLeft.ts): for it those are notes, not checks. */
-export function judgeProgress(t, how, run, { segmented = true } = {}) {
+ *  "part N of M" and no time left before its final encode (exportTimeLeft.ts): for it those are notes, not checks. An export with a step
+ *  the scenario `held` still has no true time left to be held to (no estimate can know of the hold): its figures are notes. */
+export function judgeProgress(t, how, run, { segmented = true, held = false } = {}) {
   const shown = run.series.filter((s) => s.open && typeof s.bar === "number");
   const bars = shown.map((s) => s.bar);
   const back = bars.findIndex((b, i) => i > 0 && b < bars[i - 1] - 1e-9);
@@ -523,6 +571,13 @@ export function judgeProgress(t, how, run, { segmented = true } = {}) {
   t.check(`${how}: the bar never goes back`, back === -1, back === -1 ? `${bars.length} looks` : `${bars[back - 1]} then ${bars[back]} at ${shown[back].s} s`);
   const middle = [...new Set(bars.filter((b) => b > 0 && b < 100).map((b) => Math.round(b)))];
   t.check(`${how}: it moves through figures in between (not 0 then 100)`, middle.length >= 5, middle.join(","));
+  const band = segmented ? truthBand(run) : null;
+  if (segmented)
+    t.check(
+      `${how}: the bar says what was made at every look: each segment ended 2 s before counted in full, no picture of a segment not yet started (the pictures 90% by their frames, the join the last 10%)`,
+      !!band && band.outside.length === 0,
+      band ? (band.outside.length ? band.outside.slice(0, 5).map((x) => `${x.s} s: ${x.bar}% outside ${x.lo} to ${x.hi}`).join("; ") : `${band.looks} looks, each within its band`) : "no plan with segments to read the band from",
+    );
   const words = [...new Set(run.series.map((s) => `${s.status ?? ""} | ${s.pace ?? ""}`))];
   const partWords = words.filter((w) => /\b(part|segment|step)s?\b|\b\d+\s*of\s*\d+\b/i.test(w));
   if (segmented) t.check(`${how}: no words about parts, segments or steps (one export, one run)`, partWords.length === 0, partWords.join(" ; "));
@@ -535,7 +590,8 @@ export function judgeProgress(t, how, run, { segmented = true } = {}) {
   const firstLeft = lefts[0] ?? null;
   if (segmented) t.check(`${how}: a time left is shown while it runs`, !!firstLeft, words.slice(0, 12).join(" ; "));
   else t.note(`${how}: the first time left today's streamed export showed: ${firstLeft ? `${firstLeft.left} s at ${firstLeft.s} s of ${total} s` : "none (it says none before its final encode)"}`);
-  if (firstLeft && segmented) {
+  if (firstLeft && segmented && held) t.note(`${how}: the times left it said, with a step held still: ${lefts.map((x) => `${x.s} s: ${x.left} s`).join("; ").slice(0, 600)}`);
+  if (firstLeft && segmented && !held) {
     t.time(`p3.${how}.save-to-first-time-left`, firstLeft.s * 1000, { said: firstLeft.left });
     // Each figure against the time that was really left: the figure is the top of its range, so it may be late by up to a minute.
     const off = lefts.filter((x) => x.bar >= 10).map((x) => ({ ...x, truth: Math.round(total - x.s) })).filter((x) => x.left > Math.max(2 * x.truth, x.truth + 90) || x.left < Math.min(x.truth / 2, x.truth - 90));
@@ -903,6 +959,124 @@ export const scenarios = [
       }
       nothingLeft(t, "reload", run);
       keep(t, "reload", { reloaded, run, file: got });
+      await closeDialog(t);
+    },
+  },
+  {
+    name: "p3-slow-first",
+    group: "p3",
+    named: true,
+    needsMcp: true,
+    async run(t) {
+      // #171's integration test that waited for P3 (its residuals, 2): a real-app reload mid-range of a segmented export with a slow first
+      // segment and later segments ended. The first segment is held still (as a very slow one stands) once the second runs beside it; the
+      // app starts and ends the later ones meanwhile (a slow step holds `step` while later ones end: src-tauri jobs/parallel.rs); then the
+      // page reloads, and the page that takes the export over must count each segment the app process says is done: no drop, no jump.
+      await project(t);
+      await hear(t);
+      const file = path.join(outDir(t), "p3 slow first.mp4");
+      const later = JOINS.map((_, k) => k + 1);
+      const seen = new Set();
+      let held = null;
+      let reloaded = null;
+      let resumed = null;
+      const letGo = async (why) => {
+        if (!held || resumed) return resumed;
+        resumed = { why, wall: Date.now() };
+        resumed.result = await holdProcess(held.pid, false);
+        return resumed;
+      };
+      let run;
+      try {
+        run = await watched(t, file, {
+          label: "slow first",
+          act: async (s) => {
+            if (resumed) return null;
+            const segs = s.running.filter((p) => p.role === "segment");
+            for (const p of segs) seen.add(p.index);
+            if (!held) {
+              const first = segs.find((p) => p.index === 0);
+              if (!first || !segs.some((p) => p.index === 1) || !(typeof s.bar === "number" && s.bar >= 2)) return null;
+              held = { pid: first.pid, at: s.at, bar: s.bar, wall: Date.now() };
+              held.result = await holdProcess(first.pid, true);
+              return `held segment 0 (pid ${first.pid}) still at ${s.bar}%, segment 1 beside it: a slow first segment (${JSON.stringify(held.result)})`;
+            }
+            if (!reloaded) {
+              if (Date.now() - held.wall > 150_000) {
+                await letGo("the later segments did not all end within 150 s");
+                return `let segment 0 go: the later segments did not all end within 150 s (seen ${JSON.stringify([...seen])})`;
+              }
+              // Every later segment has run and ended, and only the held one is left.
+              if (!later.every((k) => seen.has(k)) || segs.some((p) => p.index !== 0)) return null;
+              held.laterEndedWall ??= Date.now();
+              // The page reads the later segments' last pictures first.
+              if (Date.now() - held.laterEndedWall < 4000 || typeof s.bar !== "number") return null;
+              reloaded = { barBefore: s.bar, paceBefore: s.pace, statusBefore: s.status, wall: Date.now(), heldForS: Math.round((Date.now() - held.wall) / 100) / 10 };
+              reloaded.jobBefore = await exportJobs(t.d);
+              await t.d.eval("setTimeout(() => location.reload(), 50), 'reloading'").catch(() => {});
+              await sleep(4000);
+              const d = await t.app.alive();
+              await d.waitFor(`[...document.querySelectorAll('button')].some((b) => (b.innerText ?? '').trim() === 'File')`, 120_000);
+              await sleep(2000);
+              const open = await d.eval(`decodeURIComponent(location.pathname.slice(3))`).catch(() => null);
+              if (open !== shared.project.id) {
+                await d.clickText(`sweep_qa-export ${LABEL}`, { sel: "button", ms: 30_000 });
+                await d.waitFor("!!document.querySelector('[data-track-id]')", 60_000);
+              }
+              await openExportDialog(d);
+              reloaded.backMs = Date.now() - reloaded.wall;
+              return `reloaded the page at ${reloaded.barBefore}% (${reloaded.statusBefore}; ${reloaded.paceBefore}), segments ${later.join(", ")} ended above the held segment 0; back in the dialog after ${reloaded.backMs} ms`;
+            }
+            // The page that took the export over is looked at for a few seconds while nothing moves; then segment 0 goes on.
+            const back = reloaded.backMs ? Date.now() - reloaded.wall - reloaded.backMs : null;
+            if ((back === null && Date.now() - reloaded.wall < 150_000) || (back !== null && back < 6000)) return null;
+            const r = await letGo(back === null ? "the page did not come back within 150 s" : "after the reload");
+            return `let segment 0 go on at ${s.bar}% (${r?.why}; ${JSON.stringify(r?.result)})`;
+          },
+        });
+      } finally {
+        if (held && !resumed) await letGo("the scenario ended");
+      }
+      t.check(
+        "slow first: segment 0 was held still beside segment 1, the later segments ran and ended meanwhile, and the page reloaded then",
+        held?.result?.said === "0" && !!reloaded?.backMs && later.every((k) => seen.has(k)),
+        JSON.stringify({ held: held && { at: held.at, bar: held.bar, result: held.result }, reloaded: reloaded && { barBefore: reloaded.barBefore, heldForS: reloaded.heldForS, backMs: reloaded.backMs }, seen: [...seen].sort() }),
+      );
+      t.check("slow first: segment 0 was let go on afterwards", resumed?.result?.said === "0", JSON.stringify(resumed));
+      // What the app process said just before the reload: the first step not yet done is the held segment, and the steps that ended are listed.
+      const job = Array.isArray(reloaded?.jobBefore) ? reloaded.jobBefore.find((j) => Array.isArray(j.stepRoles) && j.stepRoles.includes("segment")) : null;
+      const segmentSteps = job ? job.stepRoles.map((role, i) => (role === "segment" ? i : -1)).filter((i) => i >= 0) : [];
+      const endedSteps = job ? [job.stepRoles.indexOf("audio"), ...segmentSteps.slice(1)].filter((i) => i >= 0) : [];
+      t.check(
+        "slow first: before the reload the app process names the held segment as the first step not done, and lists every step that ended (the sound and the later segments)",
+        !!job && job.step === segmentSteps[0] && JSON.stringify(job.stepsDone) === JSON.stringify(endedSteps),
+        JSON.stringify(job ? { step: job.step, stepsDone: job.stepsDone, expected: { step: segmentSteps[0], stepsDone: endedSteps }, stepRoles: job.stepRoles } : reloaded?.jobBefore ?? null),
+      );
+      // The bar of the page that took the export over, while the held segment still stood: it counts the later segments the app process
+      // listed (no drop to the frontier), and nothing that was not made while nothing moved (no jump).
+      const fromS = reloaded?.backMs ? (reloaded.wall + reloaded.backMs - run.savedWall) / 1000 : null;
+      const toS = resumed ? (resumed.wall - run.savedWall) / 1000 : null;
+      const whileHeld = run.series.filter((x) => x.open && typeof x.bar === "number" && fromS !== null && x.s >= fromS - 1 && (toS === null || x.s <= toS - 0.5));
+      const plan = run.jobs.find((j) => Array.isArray(j.stepRoles) && j.stepRoles.includes("segment") && Array.isArray(j.stepDurations));
+      const lengths = plan ? plan.stepRoles.map((role, i) => (role === "segment" ? Number(plan.stepDurations[i]) : null)).filter((d) => d !== null) : [];
+      const laterShare = lengths.length ? (90 * lengths.slice(1).reduce((a, b) => a + b, 0)) / lengths.reduce((a, b) => a + b, 0) : null;
+      t.check(
+        `slow first: after the reload the bar counts the later segments that ended (at least ${laterShare === null ? "?" : laterShare.toFixed(1)}%) and stands where it stood before (${reloaded?.barBefore ?? "?"}%)`,
+        whileHeld.length > 0 && laterShare !== null && whileHeld.every((x) => x.bar >= laterShare - 1 && x.bar >= reloaded.barBefore - 1),
+        JSON.stringify(whileHeld.map((x) => [x.s, x.bar])),
+      );
+      t.check("slow first: while nothing moved after the reload, the bar did not jump (within a point of where it stood)", whileHeld.length > 0 && whileHeld.every((x) => x.bar <= reloaded.barBefore + 1), JSON.stringify(whileHeld.map((x) => [x.s, x.bar, x.pace])));
+      if (run.questions.length) t.note(`slow first: the app asked ${JSON.stringify(run.questions)}`);
+      t.check("slow first: the export finished and names the file", run.status === "Done" && path.resolve(String(run.saved ?? "").replace(/^Saved to /, "")) === path.resolve(file), `${run.status} ${run.saved ?? run.error ?? ""}`);
+      judgeProgress(t, "slow first", run, { held: true });
+      drawnInSegments(t, "slow first", run, { expect: true, adopted: true });
+      let got = null;
+      if (run.status === "Done" && existsSync(file)) {
+        got = await judged(t, "slow first", file);
+        await sameAsFirst(t, "slow first", file, got);
+      }
+      nothingLeft(t, "slow first", run);
+      keep(t, "slow-first", { held, reloaded, resumed, seen: [...seen], run, file: got });
       await closeDialog(t);
     },
   },
