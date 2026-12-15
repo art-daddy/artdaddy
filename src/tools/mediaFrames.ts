@@ -15,6 +15,7 @@ import { beginLook, lookRunner } from "./lookPool";
 import type { FrameMode, LookStats } from "./lookReport";
 import { quarterTurn, shortHash } from "./media";
 import { gopMs } from "./seekIndex";
+import { runScratchDirName } from "./tempNames";
 import { STOPPED_ERROR } from "../lib/stopped";
 import { seenGraph } from "../media/seenBackground";
 import { seenBackgroundOf } from "../media/seenPicture";
@@ -372,8 +373,12 @@ async function onePassFrames(
     };
   }
   if (ctx.signal?.aborted) return { shots: [], leftover: [...times], mode: plan.mode };
-  // ffmpeg's image writer does not create directories: preparing a file in it makes the work dir.
-  const marker = await ctx.store.prepareArtifact(`inspect/kp_${key}_work/frames.txt`);
+  // ffmpeg's image writer does not create directories: preparing a file in it makes the work dir. The dir is this run's
+  // own (tempNames.ts): the same look asked twice at once never writes into, or removes, the other's frames, and a run
+  // the page did not outlive leaves a dir the project's temp sweep clears.
+  const marker = await ctx.store.prepareArtifact(
+    `inspect/${runScratchDirName("kp", key)}/frames.txt`,
+  );
   const work = marker.slice(0, marker.lastIndexOf("/"));
   const decoder = ctx.lookDecode ?? lookDecoder();
   let mode: FrameMode = "software";

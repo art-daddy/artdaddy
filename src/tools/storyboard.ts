@@ -15,6 +15,7 @@ import { shortHash } from "./media";
 import { withAssScratch, type AssFile } from "./assScratch";
 import { OVERLAY_FONT_FILE } from "./inspectOverlay";
 import { overviewPass, PASS_LOGLEVEL, passFrameTimes } from "./keyframePass";
+import { runScratchDirName } from "./tempNames";
 
 export const OVERVIEW = {
   candidates: 120,
@@ -282,8 +283,9 @@ export async function makeStoryboard(
     return { path: out, tile_times: times };
   }
   const tile = tileSize(display.w, display.h);
-  // ffmpeg's image writer does not create directories: preparing the list file makes the work dir.
-  const list = await ctx.store.prepareArtifact(`inspect/ov_${key}_work/tiles.txt`);
+  // ffmpeg's image writer does not create directories: preparing the list file makes the work dir. The dir is this run's
+  // own (tempNames.ts): the same overview asked twice at once never removes the other's tiles.
+  const list = await ctx.store.prepareArtifact(`inspect/${runScratchDirName("ov", key)}/tiles.txt`);
   const work = list.slice(0, list.lastIndexOf("/"));
   try {
     let cands: Array<{ t: number; grid: Uint8Array; file: string }>;

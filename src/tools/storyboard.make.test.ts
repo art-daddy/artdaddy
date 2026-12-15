@@ -176,6 +176,30 @@ describe("makeStoryboard", () => {
     expect(runs.length).toBeGreaterThan(ran);
   });
 
+  it("makes the same overview asked twice at once, the first one done never taking the other's tiles", async () => {
+    const { ctx, fs } = rig();
+    const run = ctx.runner.run.bind(ctx.runner);
+    // The second sheet is composed only once the first overview has finished and cleared up after itself.
+    let firstDone: Promise<void> | null = null;
+    ctx.runner.run = async (cmd, args, signal, cwd) => {
+      if (args.includes("-filter_complex")) return run(cmd, args, signal, cwd);
+      if (!firstDone) {
+        const composed = run(cmd, args, signal, cwd);
+        firstDone = composed.then(() => new Promise<void>((r) => setTimeout(r, 0)));
+        return composed;
+      }
+      await firstDone;
+      return run(cmd, args, signal, cwd);
+    };
+    const [one, two] = await Promise.all([
+      makeStoryboard(ctx, SOURCE, ...SPAN, LANDSCAPE),
+      makeStoryboard(ctx, SOURCE, ...SPAN, LANDSCAPE),
+    ]);
+    expect(two).toEqual(one);
+    expect(one.tile_times).toHaveLength(24);
+    expect(fs.paths().filter((p) => p.includes("_work/"))).toEqual([]);
+  });
+
   it("says why when ffmpeg cannot read the file, leaves no scratch behind and caches nothing", async () => {
     const broken = rig({ failBatch: true });
     await expect(makeStoryboard(broken.ctx, SOURCE, ...SPAN, LANDSCAPE)).rejects.toThrow(

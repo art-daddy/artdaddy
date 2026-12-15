@@ -719,6 +719,38 @@ describe("sampleFrames over a file with no seek index: ONE ffmpeg reads it once 
     expect(look.frame).toHaveBeenCalledWith({ mode: "cached", ms: expect.any(Number) });
   });
 
+  it("makes the same look asked twice at once from two passes, neither losing its frames to the other", async () => {
+    const store = memoryStore();
+    const { runner, runs } = passFfmpeg(store, FILE);
+    // Both passes are under way before either ends, as when the agent asks for the same look twice in one round.
+    let release!: () => void;
+    const both = new Promise<void>((r) => (release = r));
+    let passes = 0;
+    const run = runner.run.getMockImplementation()!;
+    runner.run.mockImplementation(async (cmd: string, args: string[]) => {
+      if (isPass(args)) {
+        if (++passes === 2) release();
+        await both;
+      }
+      return run(cmd, args);
+    });
+    const look = () =>
+      sampleFrames(context(store, runner), SRC, FIELD, DIMS, "k", null, undefined, {
+        span: [2350, 2500],
+        fps: null,
+      });
+    const [a, b] = await Promise.all([look(), look()]);
+    expect(runs.filter(isPass)).toHaveLength(2);
+    // Every frame came from a pass: none had to be seeked on its own.
+    expect(runs.filter((r) => !isPass(r))).toHaveLength(0);
+    for (const shots of [a, b]) {
+      expect(shots).toHaveLength(12);
+      for (const s of shots) expect(store.files.has(s.path!)).toBe(true);
+    }
+    expect(b).toEqual(a);
+    expect([...store.files.keys()].filter((k) => k.includes("_work/"))).toEqual([]);
+  });
+
   it("falls back to a seek per frame when the pass fails, so a look never loses its frames to it", async () => {
     const store = memoryStore();
     const { runner, runs } = passFfmpeg(store, FILE, { failPass: true });
