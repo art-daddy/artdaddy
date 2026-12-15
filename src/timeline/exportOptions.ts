@@ -74,10 +74,11 @@ export function finalEncoderPolicy(
  *  policy draws it in one command, with the same settings and the same file (`finalEncoderKind`'s `processor-large`). */
 export const LARGE_PICTURE_PIXELS = 4096 * 4096;
 
-/** Whether the streamed engine's processor encode of a delivered `output` runs on two threads: above HD, up to LARGE_PICTURE_PIXELS. */
+/** Whether the streamed engine's processor encode of a delivered `output` runs on two threads: above HD, up to LARGE_PICTURE_PIXELS. Any other
+ *  population an export is measured under (one pass, segments) is not the streamed engine's. */
 function streamedOnTwoThreads(
   output: { width: number; height: number },
-  engine: ExportEngine,
+  engine: CalibrationEngine,
 ): boolean {
   const pixels = output.width * output.height;
   return engine === "partition-pipes-v1" && pixels > 1920 * 1080 && pixels <= LARGE_PICTURE_PIXELS;

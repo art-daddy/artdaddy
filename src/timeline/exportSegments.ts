@@ -11,6 +11,7 @@
 // the length and the sound are today's. A slideshow, below 4 frames a second, is never segmented (SEGMENT_MIN_FPS; the choice of 11 Dec 2026).
 
 import type { ChipMaker } from "./exportEncoder";
+import type { FinalEncoderKind } from "./exportOptions";
 import { STREAMED_PART_SECONDS } from "./exportParts";
 
 /** The makers whose chip encodes segments. The picture difference a join makes was measured on AMD only; NVIDIA and Intel encode with other
@@ -59,8 +60,9 @@ export interface SegmentFacts {
   readonly capped: boolean;
   /** The export's door switched segments off (ExportOptions `segments: false`). */
   readonly switchedOff: boolean;
-  /** Who makes the file: the graphics chip or the processor. */
-  readonly encoder: "chip" | "processor";
+  /** Who makes the file: the graphics chip or the processor (above 4096 x 4096 the processor's large picture: exportOptions.ts
+   *  `finalEncoderKind`, the one reading of it). Only the chip's file is segmented. */
+  readonly encoder: FinalEncoderKind;
   /** The chip's maker, when the chip makes it. */
   readonly maker: ChipMaker | null;
   /** The whole frames a second the render counts (the canvas's rate cut to a whole number: 29 at 29.97). The render's clock: the export's
