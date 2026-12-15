@@ -14,7 +14,7 @@ import { stderrExcerpt } from "./command";
 import { shortHash } from "./media";
 import { withAssScratch, type AssFile } from "./assScratch";
 import { OVERLAY_FONT_FILE } from "./inspectOverlay";
-import { overviewPass, passFrameTimes } from "./keyframePass";
+import { overviewPass, PASS_LOGLEVEL, passFrameTimes } from "./keyframePass";
 
 export const OVERVIEW = {
   candidates: 120,
@@ -181,7 +181,7 @@ async function runPass(
       "-y",
       "-hide_banner",
       "-loglevel",
-      "level+verbose",
+      PASS_LOGLEVEL,
       "-nostats",
       "-ss",
       plan.ss.toFixed(3),

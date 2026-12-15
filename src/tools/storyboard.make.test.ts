@@ -10,6 +10,7 @@ import type { CommandRunner } from "./command";
 import type { ClientToolContext } from "./context";
 import { makeStoryboard, OVERVIEW, showinfoIndex, timeLabel } from "./storyboard";
 import { ProjectStoreAccess, joinPath, type FsLike } from "./store";
+import { emulatePass, type PacketFile } from "../test/lookPassEmulator";
 
 class MemFs implements FsLike {
   text = new Map<string, string>();
@@ -190,5 +191,39 @@ describe("makeStoryboard", () => {
       /composing the overview failed: Error opening output/,
     );
     expect(broken.fs.paths().filter((p) => p.includes("/inspect/ov_"))).toEqual([]);
+  });
+
+  it("over a file with no seek index, reads it once in one process and labels each tile with its keyframe's time", async () => {
+    // An 81-minute file whose seeks read it from its start: 120 seeks read it 120 times (247 GB, looks-repro 15 Dec).
+    const file: PacketFile = { duration: 4870, fps: 5, keyEvery: 5 };
+    const fs = new MemFs();
+    const store = new ProjectStoreAccess(DIR, fs);
+    const runs: string[][] = [];
+    const runner: CommandRunner = {
+      run: async (_cmd, args) => {
+        runs.push([...args]);
+        if (args.includes("-bsf:v")) {
+          const { rel, stderr } = emulatePass(args, file);
+          // Every tile looks new, so each keyframe the pass made can be a tile.
+          const grids = new Uint8Array(rel.length * 64);
+          rel.forEach((_, i) => grids.set(new Uint8Array(64).fill(i % 2 ? 200 : 20), i * 64));
+          await fs.writeBytes(args[args.length - 1], grids);
+          return { code: 0, stdout: "", stderr };
+        }
+        await fs.writeBytes(args[args.length - 1], new Uint8Array([0xff, 0xd8]));
+        return { code: 0, stdout: "", stderr: "" };
+      },
+    };
+    const ctx = { store, runner } as unknown as ClientToolContext;
+    const board = await makeStoryboard(ctx, SOURCE, 0, 4870, LANDSCAPE, { onePass: true });
+    const passes = runs.filter((a) => a.includes("-bsf:v"));
+    expect(passes).toHaveLength(1);
+    // At verbose the filter that drops packets logs each one it drops: 290,000 lines for an 81-minute 60 fps file.
+    expect(passes[0][passes[0].indexOf("-loglevel") + 1]).not.toMatch(/verbose|debug|trace/);
+    // Up to the sheet's 36, each a keyframe's own time, in order, spread over the whole file.
+    expect(board.tile_times).toHaveLength(36);
+    for (const t of board.tile_times) expect(t % 5).toBeCloseTo(0, 6);
+    expect([...board.tile_times].sort((a, b) => a - b)).toEqual(board.tile_times);
+    expect(board.tile_times.at(-1)!).toBeGreaterThan(4000);
   });
 });

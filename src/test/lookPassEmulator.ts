@@ -18,12 +18,19 @@ export interface Packet {
   key: boolean;
 }
 
-export function packetsOf(f: PacketFile): Packet[] {
+const made = new Map<string, readonly Packet[]>();
+
+/** The file's packets, in order; the same array for the same file (a property test asks for it many times). */
+export function packetsOf(f: PacketFile): readonly Packet[] {
+  const key = `${f.duration}|${f.fps}|${f.keyEvery}`;
+  const known = made.get(key);
+  if (known) return known;
   const out: Packet[] = [];
   const step = 1 / f.fps;
   const perKey = Math.max(1, Math.round(f.keyEvery * f.fps));
   for (let n = 0; n * step < f.duration; n++)
     out.push({ t: Math.round(n * step * 1e6) / 1e6, key: n % perKey === 0 });
+  made.set(key, out);
   return out;
 }
 

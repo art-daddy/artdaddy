@@ -9,12 +9,12 @@ import type { ClientToolContext } from "./context";
 import { withAssScratch } from "./assScratch";
 import { laplacianVariance, noiseSigma } from "./frameMeasures";
 import { fitDims, gridAss, gridFilter, OVERLAY_FONT_FILE, OVERLAY_REV } from "./inspectOverlay";
-import { framesPass, passFrameTimes, pickFrames } from "./keyframePass";
+import { framesPass, PASS_LOGLEVEL, passFrameTimes, pickFrames } from "./keyframePass";
 import { lookDecoder } from "./lookDecode";
 import { beginLook, lookRunner } from "./lookPool";
 import type { FrameMode, LookPhases, LookStats } from "./lookReport";
 import { quarterTurn, shortHash } from "./media";
-import { bytesRead, gopMs } from "./seekIndex";
+import { gopMs } from "./seekIndex";
 import { STOPPED_ERROR } from "../lib/stopped";
 import { seenGraph } from "../media/seenBackground";
 import { seenBackgroundOf } from "../media/seenPicture";
@@ -87,8 +87,8 @@ async function settle(ctx: ClientToolContext, tmp: string, final: string): Promi
   else await ctx.store.rename(tmp, final);
 }
 
-/** The ffmpeg log level of a look's runs: `verbose` so ffmpeg says which decoder really ran and how many bytes its seek
- *  read, `level` so its errors can be told from the rest. */
+/** The ffmpeg log level of a frame's run: `verbose` so ffmpeg says which decoder really ran, `level` so its errors can be
+ *  told from the rest. A pass logs at keyframePass.ts `PASS_LOGLEVEL`. */
 const LOOK_LOGLEVEL = "level+verbose";
 
 /** What ffmpeg last said went wrong: its last line tagged as an error (`[error]`, `[fatal]`, `[panic]`), without the tag,
@@ -107,23 +107,23 @@ export function ffmpegFailure(stderr: string): string | undefined {
 const CHIP_FORMATS =
   /^(nv12|nv21|p010|p012|p016|p210|p410|y210|d3d11|dxva2_vld|videotoolbox_vld|vaapi|cuda|qsv)/;
 
-/** Whether the graphics chip really decoded a run's frames, from what ffmpeg itself said at `verbose` (the pixel format
- *  its filters were handed, and whether the chip's setup failed): ffmpeg falls back to the processor inside the same run
- *  when the chip cannot decode a stream, and the run still succeeds. False for a run that did not ask for the chip.
- *  Undefined when ffmpeg did not say. */
+/** Whether the graphics chip really decoded a run's frames, from what ffmpeg itself said: the pixel format its filters
+ *  were handed (said at `verbose`, or by showinfo for each frame at `info`), and whether the chip's setup failed (a
+ *  warning). ffmpeg falls back to the processor inside the same run when the chip cannot decode a stream, and the run
+ *  still succeeds. False for a run that did not ask for the chip. Undefined when ffmpeg did not say. */
 export function chipSaid(stderr: string, asked: boolean): boolean | undefined {
   if (!asked) return false;
   if (/Failed setup for format|hwaccel initiali[sz]ation returned error/i.test(stderr))
     return false;
-  const m = /input from stream \d+:\d+[^\n]*?\bpixfmt:([\w]+)/.exec(stderr);
+  const m =
+    /input from stream \d+:\d+[^\n]*?\bpixfmt:([\w]+)/.exec(stderr) ??
+    /Parsed_showinfo_\d+[^\n]*?\bfmt:([\w]+)/.exec(stderr);
   return m ? CHIP_FORMATS.test(m[1]) : undefined;
 }
 
 /** How a frame's own ffmpeg went, for its look's report. */
 interface RunFacts {
   chip?: boolean;
-  /** Bytes the run's input read. */
-  read?: number;
 }
 
 /** A pass over a file with no seek index: what the caller knows about the span and the source. */
@@ -134,11 +134,10 @@ export interface OnePass {
   fps: number | null;
 }
 
-/** What one look's frames came to, beside the frames: the keyframe gap a pass met, and the most bytes a run read. */
+/** What one look's frames came to, beside the frames: how they were made, and the keyframe gap a pass met. */
 export interface FramesFacts {
-  path: "frames" | "keyframes" | "exact";
+  method: "frames" | "keyframes" | "exact";
   gop_ms?: number;
-  read_mb?: number;
 }
 
 /** Frames of `src` at `times` (source seconds), each a grid JPEG fitted into `dims` plus its
@@ -171,7 +170,6 @@ export async function sampleFrames(
     const share = pooled.threads();
     return share === null ? laneThreads(n) : ["-threads", String(share)];
   };
-  let mostRead = 0;
   const one = async (t: number, cwd: string | undefined): Promise<MediaFrame> => {
     const began = Date.now();
     // How this frame came to exist, for the look's own report: reused unless the run below says otherwise.
@@ -237,10 +235,7 @@ export async function sampleFrames(
             ctx.signal,
             cwd,
           );
-          ran = {
-            chip: chipSaid(res.stderr, flags.length > 0),
-            read: bytesRead(res.stderr) ?? undefined,
-          };
+          ran = { chip: chipSaid(res.stderr, flags.length > 0) };
           const made =
             res.code === 0 && (await ctx.store.exists(tmpJpg)) && (await ctx.store.exists(tmpGrey));
           return { ok: made, value: res };
@@ -272,7 +267,6 @@ export async function sampleFrames(
       shot.noise = noiseSigma(px, dims.w, dims.h);
     }
     const facts = ran as RunFacts | null;
-    if (facts?.read) mostRead = Math.max(mostRead, facts.read);
     look?.frame({
       mode,
       ms: Date.now() - began,
@@ -307,7 +301,7 @@ export async function sampleFrames(
     return await withAssScratch(ctx, [grid], [OVERLAY_FONT_FILE], async (cwd) => {
       if (!pass || !times.length) {
         const shots = await seekEach(times, cwd);
-        facts?.({ path: "frames", ...(mostRead ? { read_mb: Math.round(mostRead / 1e6) } : {}) });
+        facts?.({ method: "frames" });
         return shots;
       }
       const made = await onePassFrames(
@@ -325,13 +319,7 @@ export async function sampleFrames(
       );
       const rest = made.leftover.length ? await seekEach(made.leftover, cwd) : [];
       look?.plan(made.shots.length + made.leftover.length);
-      facts?.({
-        path: made.mode,
-        ...(made.gop_ms ? { gop_ms: made.gop_ms } : {}),
-        ...(made.read || mostRead
-          ? { read_mb: Math.round(Math.max(made.read ?? 0, mostRead) / 1e6) }
-          : {}),
-      });
+      facts?.({ method: made.mode, ...(made.gop_ms ? { gop_ms: made.gop_ms } : {}) });
       return [...made.shots, ...rest].sort((a, b) => a.t - b.t);
     });
   } finally {
@@ -366,7 +354,6 @@ async function onePassFrames(
   leftover: number[];
   mode: "keyframes" | "exact";
   gop_ms?: number;
-  read?: number;
 }> {
   const began = Date.now();
   const plan = framesPass(times, pass.span, pass.fps);
@@ -414,7 +401,7 @@ async function onePassFrames(
             "-hide_banner",
             "-nostats",
             "-loglevel",
-            LOOK_LOGLEVEL,
+            PASS_LOGLEVEL,
             "-ss",
             plan.ss.toFixed(3),
             ...(plan.drop ? ["-bsf:v", `noise=drop=${plan.drop}`] : []),
@@ -455,7 +442,6 @@ async function onePassFrames(
     );
     const settled = Date.now();
     const made = r.code === 0 ? passFrameTimes(r.stderr, plan.ss) : [];
-    const read = bytesRead(r.stderr) ?? undefined;
     const pick = pickFrames(made, times, plan.mode);
     const leftover = times.filter((_, i) => pick[i] === null);
     const chosen = [...new Set(pick.filter((p): p is number => p !== null))].sort(
@@ -509,7 +495,6 @@ async function onePassFrames(
       leftover: record.leftover,
       mode: plan.mode,
       ...(gop ? { gop_ms: gop } : {}),
-      ...(read ? { read } : {}),
     };
   } finally {
     await ctx.store.remove(work).catch(() => undefined);

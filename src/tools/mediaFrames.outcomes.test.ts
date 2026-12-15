@@ -626,6 +626,8 @@ describe("sampleFrames over a file with no seek index: ONE ffmpeg reads it once 
     );
     expect(runs).toHaveLength(1);
     expect(isPass(runs[0])).toBe(true);
+    // At verbose the filter that drops packets logs each one it drops: 290,000 lines for an 81-minute file.
+    expect(runs[0][runs[0].indexOf("-loglevel") + 1]).not.toMatch(/verbose|debug|trace/);
     expect(shots).toHaveLength(12);
     shots.forEach((s, i) => {
       // A keyframe's own time, never the time asked: the reply says where the frame really is.
@@ -637,7 +639,7 @@ describe("sampleFrames over a file with no seek index: ONE ffmpeg reads it once 
     // Each frame's measures are its own grey copy's, read out of the pass's one file of them.
     expect(new Set(shots.map((s) => s.sharpness)).size).toBeGreaterThan(1);
     expect(facts).toHaveBeenCalledWith(
-      expect.objectContaining({ path: "keyframes", gop_ms: 5000 }),
+      expect.objectContaining({ method: "keyframes", gop_ms: 5000 }),
     );
     expect(look.frame).toHaveBeenCalledTimes(12);
     expect(look.frame.mock.calls[0][0]).toMatchObject({ mode: "software" });
@@ -782,6 +784,15 @@ describe("what ffmpeg itself said about a run", () => {
     ).toBe(false);
     expect(chipSaid(CHIP, false)).toBe(false);
     expect(chipSaid("", true)).toBeUndefined();
+  });
+
+  it("reads a pass's decoder from the format showinfo gives each frame, as a pass logs at info", () => {
+    // The shipped ffmpeg at level+info, 15 Dec 2026: the OBS recording at 100 s with -hwaccel d3d11va, then without.
+    const line = (fmt: string): string =>
+      `[Parsed_showinfo_0 @ 0000016008a06780] [info] n:   0 pts:      0 pts_time:0       duration:     17 duration_time:0.017   fmt:${fmt} cl:left sar:1/1 s:1920x1080 i:P iskey:1 type:I checksum:5559D151\n`;
+    expect(chipSaid(line("nv12"), true)).toBe(true);
+    expect(chipSaid(line("yuv420p"), true)).toBe(false);
+    expect(chipSaid(line("nv12"), false)).toBe(false);
   });
 
   it("names the error ffmpeg gave, not the last of its verbose lines", () => {

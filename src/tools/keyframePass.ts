@@ -15,6 +15,10 @@ export const NEAR_S = 10;
 export const EXACT_MAX_FRAMES = 1200;
 /** How far before the first time an exact pass starts, so that time's frame is never the pass's first. */
 const EXACT_LEAD_S = 0.5;
+/** The ffmpeg log level of a pass. Never `verbose`: there the input filter that drops packets logs every packet it drops,
+ *  290,000 lines (27 MB) for an 81-minute 60 fps file, which doubled the pass (7.8 s against 3.7 s, an overview 10.8 s
+ *  against 4.2 s; looks-media-speed, 15 Dec 2026). `info` still carries showinfo's lines, each frame's time and format. */
+export const PASS_LOGLEVEL = "level+info";
 
 export type PassMode = "keyframes" | "exact";
 

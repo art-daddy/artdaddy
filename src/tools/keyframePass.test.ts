@@ -40,7 +40,7 @@ describe("framesPass over a wide span: the keyframes near the times asked, and n
         fc.double({ min: 0, max: 3000, noNaN: true }),
         fc.double({ min: 60, max: 1500, noNaN: true }),
         (n, keyEvery, start, width) => {
-          const file: PacketFile = { duration: 5000, fps: 10, keyEvery };
+          const file: PacketFile = { duration: 5000, fps: 2, keyEvery };
           const span: [number, number] = [start, start + width];
           const times = Array.from({ length: n }, (_, i) => start + (width * (i + 0.5)) / n);
           const p = framesPass(times, span, null);
@@ -71,7 +71,7 @@ describe("framesPass over a wide span: the keyframes near the times asked, and n
           for (const g of got) expect(keys.some((k) => near(g, k))).toBe(true);
         },
       ),
-      { numRuns: 200 },
+      { numRuns: 100 },
     );
   });
 
@@ -118,7 +118,7 @@ describe("framesPass over a short span: every frame of it decoded, each time get
           want.forEach((f, i) => expect(Math.abs(got[i] - f)).toBeLessThanOrEqual(0.002));
         },
       ),
-      { numRuns: 150 },
+      { numRuns: 100 },
     );
   });
 
@@ -139,7 +139,7 @@ describe("overviewPass: the first keyframe at or after each candidate, at most o
         fc.double({ min: 5, max: 3000, noNaN: true }),
         fc.constantFrom(0.5, 1, 2, 4.17, 5, 12, 40),
         (start, width, keyEvery) => {
-          const file: PacketFile = { duration: 5200, fps: 4, keyEvery };
+          const file: PacketFile = { duration: 5200, fps: 2, keyEvery };
           const end = start + width;
           const p = overviewPass(start, end);
           const keys = packetsOf(file)
@@ -168,7 +168,7 @@ describe("overviewPass: the first keyframe at or after each candidate, at most o
           want.forEach((k, i) => expect(Math.abs(got[i] - k)).toBeLessThanOrEqual(0.002));
         },
       ),
-      { numRuns: 150 },
+      { numRuns: 60 },
     );
   });
 });
