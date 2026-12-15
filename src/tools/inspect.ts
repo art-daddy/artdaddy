@@ -47,6 +47,7 @@ import {
   type SourceFacts,
 } from "./lookReport";
 import { makeStoryboard } from "./storyboard";
+import { beginLook, lookRunner } from "./lookPool";
 import { seekIndexOf } from "./seekIndex";
 import { proxyRel } from "../preview/proxyPaths";
 import { loadTimeline } from "../timeline/engine";
@@ -492,7 +493,7 @@ async function lookSource(
 ): Promise<LookFrom> {
   const video = (probe.video ?? null) as Result | null;
   const index = await seekIndexOf(
-    ctx,
+    { ...ctx, runner: lookRunner(ctx.runner) },
     original,
     Number(probe.size_bytes) || 0,
     Number(probe.duration_s) || 0,
@@ -778,9 +779,17 @@ async function inspectMedia(
       const sheetStarted = Date.now();
       let sheetCounted = false;
       try {
-        const sb = await makeStoryboard(ctx, from.file, span[0], span[1], display, {
-          onePass: from.onePass,
-        });
+        // In the app's pool of look processes (lookPool.ts), as a look of four lanes (the overview's seek batches) or of
+        // one (its single pass).
+        const pooled = beginLook(from.onePass ? 1 : 4, (others) => look.together(others));
+        const sb = await makeStoryboard(
+          { ...ctx, runner: lookRunner(ctx.runner) },
+          from.file,
+          span[0],
+          span[1],
+          display,
+          { onePass: from.onePass },
+        ).finally(() => pooled.end());
         look.frame({ mode: "software", ms: Date.now() - sheetStarted });
         sheetCounted = true;
         look.framesEnd();

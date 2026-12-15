@@ -11,6 +11,7 @@ import { laplacianVariance, noiseSigma } from "./frameMeasures";
 import { fitDims, gridAss, gridFilter, OVERLAY_FONT_FILE, OVERLAY_REV } from "./inspectOverlay";
 import { framesPass, passFrameTimes, pickFrames } from "./keyframePass";
 import { lookDecoder } from "./lookDecode";
+import { beginLook, lookRunner } from "./lookPool";
 import type { FrameMode, LookPhases, LookStats } from "./lookReport";
 import { quarterTurn, shortHash } from "./media";
 import { bytesRead, gopMs } from "./seekIndex";
@@ -123,7 +124,6 @@ interface RunFacts {
   chip?: boolean;
   /** Bytes the run's input read. */
   read?: number;
-  run_ms: number;
 }
 
 /** A pass over a file with no seek index: what the caller knows about the span and the source. */
@@ -163,17 +163,27 @@ export async function sampleFrames(
 ): Promise<MediaFrame[]> {
   const grid = { name: `grid_${dims.w}x${dims.h}.ass`, content: gridAss(dims.w, dims.h) };
   const decoder = ctx.lookDecode ?? lookDecoder();
+  // One look in the app's pool of look processes (lookPool.ts): its processes wait for a slot there, and it hears how
+  // many other looks run beside it. A pass is one process, so it asks for one lane and gets the threads of four.
+  const lanes = pass ? 1 : Math.min(LANES, Math.max(1, times.length));
+  const pooled = beginLook(lanes, (others) => look?.together(others));
+  const threadsNow = (n: number): string[] => {
+    const share = pooled.threads();
+    return share === null ? laneThreads(n) : ["-threads", String(share)];
+  };
   let mostRead = 0;
-  const one = async (
-    t: number,
-    cwd: string | undefined,
-    threads: readonly string[],
-  ): Promise<MediaFrame> => {
+  const one = async (t: number, cwd: string | undefined): Promise<MediaFrame> => {
     const began = Date.now();
     // How this frame came to exist, for the look's own report: reused unless the run below says otherwise.
     let mode: FrameMode = "cached";
     let ran: RunFacts | null = null;
     let ranAt = 0;
+    let waited = 0;
+    let ranFor = 0;
+    const runner = lookRunner(ctx.runner, (x) => {
+      waited += x.wait_ms;
+      ranFor += x.run_ms;
+    });
     const key = shortHash(`${src}|${sizeKey}|${t.toFixed(3)}|${dims.w}x${dims.h}|g${OVERLAY_REV}`);
     const jpg = await ctx.store.prepareArtifact(`inspect/mf_${key}.jpg`);
     const grey = jpg.replace(/\.jpg$/, ".gray");
@@ -187,14 +197,13 @@ export async function sampleFrames(
       // The GPU may decode this frame when this PC has proved it identical; a run that does not succeed is
       // redone in software, so a driver can cost time and never a failed look.
       const r = await decoder.run(
-        ctx.runner,
+        runner,
         src,
         video,
         ctx.signal,
         async (flags) => {
-          const at = Date.now();
-          ranAt ||= at;
-          const res = await ctx.runner.run(
+          ranAt ||= Date.now();
+          const res = await runner.run(
             "ffmpeg",
             [
               "-y",
@@ -205,7 +214,7 @@ export async function sampleFrames(
               "-ss",
               Math.max(0, t).toFixed(3),
               ...flags,
-              ...threads,
+              ...threadsNow(lanes),
               "-i",
               src,
               "-filter_complex",
@@ -231,7 +240,6 @@ export async function sampleFrames(
           ran = {
             chip: chipSaid(res.stderr, flags.length > 0),
             read: bytesRead(res.stderr) ?? undefined,
-            run_ms: Date.now() - at,
           };
           const made =
             res.code === 0 && (await ctx.store.exists(tmpJpg)) && (await ctx.store.exists(tmpGrey));
@@ -272,7 +280,8 @@ export async function sampleFrames(
         ? {
             phases: {
               prep_ms: Math.max(0, ranAt - began),
-              run_ms: facts.run_ms,
+              wait_ms: waited,
+              run_ms: ranFor,
               write_ms: Math.max(0, Date.now() - settled),
             },
             ...(facts.chip === undefined ? {} : { chip: facts.chip }),
@@ -285,45 +294,49 @@ export async function sampleFrames(
     ts: readonly number[],
     cwd: string | undefined,
   ): Promise<MediaFrame[]> => {
-    const threads = laneThreads(Math.min(LANES, ts.length));
     const shots: MediaFrame[] = new Array(ts.length);
     let next = 0;
     await Promise.all(
       Array.from({ length: Math.min(LANES, ts.length) }, async () => {
-        for (let i = next++; i < ts.length; i = next++) shots[i] = await one(ts[i], cwd, threads);
+        for (let i = next++; i < ts.length; i = next++) shots[i] = await one(ts[i], cwd);
       }),
     );
     return shots;
   };
-  return withAssScratch(ctx, [grid], [OVERLAY_FONT_FILE], async (cwd) => {
-    if (!pass || !times.length) {
-      const shots = await seekEach(times, cwd);
-      facts?.({ path: "frames", ...(mostRead ? { read_mb: Math.round(mostRead / 1e6) } : {}) });
-      return shots;
-    }
-    const made = await onePassFrames(
-      ctx,
-      src,
-      times,
-      dims,
-      sizeKey,
-      video,
-      pass,
-      grid.name,
-      cwd,
-      look,
-    );
-    const rest = made.leftover.length ? await seekEach(made.leftover, cwd) : [];
-    look?.plan(made.shots.length + made.leftover.length);
-    facts?.({
-      path: made.mode,
-      ...(made.gop_ms ? { gop_ms: made.gop_ms } : {}),
-      ...(made.read || mostRead
-        ? { read_mb: Math.round(Math.max(made.read ?? 0, mostRead) / 1e6) }
-        : {}),
+  try {
+    return await withAssScratch(ctx, [grid], [OVERLAY_FONT_FILE], async (cwd) => {
+      if (!pass || !times.length) {
+        const shots = await seekEach(times, cwd);
+        facts?.({ path: "frames", ...(mostRead ? { read_mb: Math.round(mostRead / 1e6) } : {}) });
+        return shots;
+      }
+      const made = await onePassFrames(
+        ctx,
+        src,
+        times,
+        dims,
+        sizeKey,
+        video,
+        pass,
+        grid.name,
+        cwd,
+        threadsNow(1),
+        look,
+      );
+      const rest = made.leftover.length ? await seekEach(made.leftover, cwd) : [];
+      look?.plan(made.shots.length + made.leftover.length);
+      facts?.({
+        path: made.mode,
+        ...(made.gop_ms ? { gop_ms: made.gop_ms } : {}),
+        ...(made.read || mostRead
+          ? { read_mb: Math.round(Math.max(made.read ?? 0, mostRead) / 1e6) }
+          : {}),
+      });
+      return [...made.shots, ...rest].sort((a, b) => a.t - b.t);
     });
-    return [...made.shots, ...rest].sort((a, b) => a.t - b.t);
-  });
+  } finally {
+    pooled.end();
+  }
 }
 
 /** What a saved pass says: its frames (time, file, measures) and the times it had no frame for. */
@@ -346,6 +359,7 @@ async function onePassFrames(
   pass: OnePass,
   gridName: string,
   cwd: string | undefined,
+  threads: readonly string[],
   look?: LookStats,
 ): Promise<{
   shots: MediaFrame[];
@@ -377,19 +391,23 @@ async function onePassFrames(
   const decoder = ctx.lookDecode ?? lookDecoder();
   let mode: FrameMode = "software";
   let ranAt = 0;
+  let waited = 0;
   let runMs = 0;
   let chip: boolean | undefined;
+  const runner = lookRunner(ctx.runner, (x) => {
+    waited += x.wait_ms;
+    runMs += x.run_ms;
+  });
   try {
     const keep = plan.mode === "exact" ? `select=${plan.select},` : "";
     const r = await decoder.run(
-      ctx.runner,
+      runner,
       src,
       video,
       ctx.signal,
       async (flags) => {
-        const at = Date.now();
-        ranAt ||= at;
-        const res = await ctx.runner.run(
+        ranAt ||= Date.now();
+        const res = await runner.run(
           "ffmpeg",
           [
             "-y",
@@ -401,6 +419,7 @@ async function onePassFrames(
             plan.ss.toFixed(3),
             ...(plan.drop ? ["-bsf:v", `noise=drop=${plan.drop}`] : []),
             ...flags,
+            ...threads,
             "-i",
             src,
             "-filter_complex",
@@ -427,7 +446,6 @@ async function onePassFrames(
           ctx.signal,
           cwd,
         );
-        runMs = Date.now() - at;
         chip = chipSaid(res.stderr, flags.length > 0);
         return { ok: res.code === 0, value: res };
       },
@@ -480,6 +498,7 @@ async function onePassFrames(
         ms: Date.now() - began,
         phases: {
           prep_ms: Math.max(0, ranAt - began),
+          wait_ms: waited,
           run_ms: runMs,
           write_ms: Math.max(0, Date.now() - settled),
         },

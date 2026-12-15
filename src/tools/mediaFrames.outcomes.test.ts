@@ -12,8 +12,11 @@ import type { ClientToolContext } from "./context";
 import { laplacianVariance, noiseSigma } from "./frameMeasures";
 import { OVERLAY_FONT_FILE } from "./inspectOverlay";
 import type { LookDecoder } from "./lookDecode";
+import { emulatePass, type PacketFile } from "../test/lookPassEmulator";
 import {
+  chipSaid,
   displaySize,
+  ffmpegFailure,
   mediaFrameDims,
   laneThreads,
   MEDIA_FRAME_EDGE,
@@ -56,6 +59,11 @@ function memoryStore(canRename = true) {
     },
     writeBytes: async (p: string, bytes: Uint8Array) => void files.set(p, bytes),
     writeText: async (p: string, text: string) => void files.set(p, new TextEncoder().encode(text)),
+    readText: async (p: string) => {
+      const bytes = files.get(p);
+      if (!bytes) throw new Error(`ENOENT ${p}`);
+      return new TextDecoder().decode(bytes);
+    },
   };
 }
 type Store = ReturnType<typeof memoryStore>;
@@ -250,9 +258,9 @@ describe("sampleFrames: the frames inspect_media hands the agent", () => {
     expect(look.frame).toHaveBeenCalledWith(
       expect.objectContaining({ mode: "software", ms: expect.any(Number) }),
     );
-    // Where the frame's time went: before its process, the process, after it.
+    // Where the frame's time went: before its process, waiting for a slot in the app's look pool, the process, after it.
     const { phases } = look.frame.mock.calls[0][0];
-    expect(Object.keys(phases).sort()).toEqual(["prep_ms", "run_ms", "write_ms"]);
+    expect(Object.keys(phases).sort()).toEqual(["prep_ms", "run_ms", "wait_ms", "write_ms"]);
     for (const v of Object.values(phases) as number[]) expect(v).toBeGreaterThanOrEqual(0);
   });
 
@@ -554,5 +562,237 @@ describe("laneThreads: the decoder threads of each frame lane", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+/** An ffmpeg that runs a look's one pass over `file` as ffmpeg would (test/lookPassEmulator.ts: the run's own
+ *  bitstream filter, seek, trim and select) and writes the frames that pass makes; a frame's own run (a seek) writes its
+ *  two files as the stand-in above does. */
+function passFfmpeg(store: Store, file: PacketFile, o: { failPass?: boolean } = {}) {
+  const runs: string[][] = [];
+  const runner = {
+    run: vi.fn(async (_cmd: string, args: string[]) => {
+      runs.push(args);
+      if (args.includes("image2")) {
+        if (o.failPass) return { code: 1, stdout: "", stderr: "[in#0 @ 1] [error] boom" };
+        const { rel, stderr } = emulatePass(args, file);
+        const pattern = args[args.indexOf("image2") + 1];
+        const one = greyPicture(DIMS.w, DIMS.h);
+        const all = new Uint8Array(one.length * rel.length);
+        rel.forEach((_, i) => {
+          store.files.set(
+            pattern.replace("%03d", String(i).padStart(3, "0")),
+            new Uint8Array([0xff, 0xd8]),
+          );
+          all.set(
+            one.map((v) => (v + i) % 256),
+            i * one.length,
+          );
+        });
+        store.files.set(args.at(-1)!, all);
+        return { code: 0, stdout: "", stderr };
+      }
+      store.files.set(args[args.indexOf("-q:v") + 2], new Uint8Array([0xff, 0xd8]));
+      store.files.set(args.at(-1)!, greyPicture(DIMS.w, DIMS.h));
+      return { code: 0, stdout: "", stderr: "" };
+    }),
+  };
+  return { runner, runs };
+}
+
+const isPass = (args: string[]): boolean => args.includes("image2");
+const seekOf = (args: string[]): number => Number(args[args.indexOf("-ss") + 1]);
+
+describe("sampleFrames over a file with no seek index: ONE ffmpeg reads it once for every frame", () => {
+  // User 3NF3Zj's look of 9 Dec: 12 frames in 2350-2500 s of an 81-minute file, a keyframe every 5 s.
+  const FIELD = Array.from({ length: 12 }, (_, i) => 2350 + (150 * (i + 0.5)) / 12);
+  const FILE: PacketFile = { duration: 4870, fps: 10, keyEvery: 5 };
+
+  it("makes twelve frames from one run, each the keyframe nearest its time and reported at its own time", async () => {
+    const store = memoryStore();
+    const { runner, runs } = passFfmpeg(store, FILE);
+    const look = { frame: vi.fn(), plan: vi.fn(), together: vi.fn() };
+    const facts = vi.fn();
+    const shots = await sampleFrames(
+      context(store, runner),
+      SRC,
+      FIELD,
+      DIMS,
+      "k",
+      null,
+      look as Any,
+      { span: [2350, 2500], fps: null },
+      facts,
+    );
+    expect(runs).toHaveLength(1);
+    expect(isPass(runs[0])).toBe(true);
+    expect(shots).toHaveLength(12);
+    shots.forEach((s, i) => {
+      // A keyframe's own time, never the time asked: the reply says where the frame really is.
+      expect(s.t % 5).toBeCloseTo(0, 6);
+      expect(Math.abs(s.t - FIELD[i])).toBeLessThanOrEqual(2.5 + 1e-6);
+      expect(store.files.has(s.path!)).toBe(true);
+      if (i) expect(s.t).toBeGreaterThan(shots[i - 1].t);
+    });
+    // Each frame's measures are its own grey copy's, read out of the pass's one file of them.
+    expect(new Set(shots.map((s) => s.sharpness)).size).toBeGreaterThan(1);
+    expect(facts).toHaveBeenCalledWith(
+      expect.objectContaining({ path: "keyframes", gop_ms: 5000 }),
+    );
+    expect(look.frame).toHaveBeenCalledTimes(12);
+    expect(look.frame.mock.calls[0][0]).toMatchObject({ mode: "software" });
+    expect(Object.keys(look.frame.mock.calls[0][0].phases).sort()).toEqual([
+      "prep_ms",
+      "run_ms",
+      "wait_ms",
+      "write_ms",
+    ]);
+    // Nothing of the pass is left but the frames handed on.
+    expect([...store.files.keys()].filter((k) => k.includes("_work/"))).toEqual([]);
+  });
+
+  it("over a short span decodes every frame once and gives each time its exact frame", async () => {
+    const store = memoryStore();
+    const file: PacketFile = { duration: 600, fps: 30, keyEvery: 5 };
+    const { runner, runs } = passFfmpeg(store, file);
+    const times = [100.25, 101.1, 102.4, 103.95];
+    const shots = await sampleFrames(
+      context(store, runner),
+      SRC,
+      times,
+      DIMS,
+      "k",
+      null,
+      undefined,
+      {
+        span: [100, 104],
+        fps: 30,
+      },
+    );
+    expect(runs).toHaveLength(1);
+    expect(runs[0].join(" ")).toContain("select=");
+    expect(shots.map((s) => s.t)).toEqual(
+      times.map((t) => Math.round((Math.ceil(t * 30 - 1e-9) / 30) * 1000) / 1000),
+    );
+  });
+
+  it("seeks to a time on its own when no keyframe is near it, and takes the rest from the pass", async () => {
+    const store = memoryStore();
+    // A keyframe every 45 s: 150 s and 250 s are 15 and 20 s from the nearest.
+    const { runner, runs } = passFfmpeg(store, { duration: 700, fps: 5, keyEvery: 45 });
+    const times = [50, 150, 250, 350, 450, 550];
+    const shots = await sampleFrames(
+      context(store, runner),
+      SRC,
+      times,
+      DIMS,
+      "k",
+      null,
+      undefined,
+      {
+        span: [0, 600],
+        fps: null,
+      },
+    );
+    expect(runs.filter(isPass)).toHaveLength(1);
+    expect(runs.filter((a) => !isPass(a)).map(seekOf)).toEqual([150, 250]);
+    expect(shots.map((s) => s.t)).toEqual([45, 150, 250, 360, 450, 540]);
+  });
+
+  it("reuses the frames of the same pass, with no run", async () => {
+    const store = memoryStore();
+    const { runner, runs } = passFfmpeg(store, FILE);
+    const ctx = context(store, runner);
+    const first = await sampleFrames(ctx, SRC, FIELD, DIMS, "k", null, undefined, {
+      span: [2350, 2500],
+      fps: null,
+    });
+    const look = { frame: vi.fn(), plan: vi.fn(), together: vi.fn() };
+    const again = await sampleFrames(ctx, SRC, FIELD, DIMS, "k", null, look as Any, {
+      span: [2350, 2500],
+      fps: null,
+    });
+    expect(runs).toHaveLength(1);
+    expect(again).toEqual(first);
+    expect(look.frame).toHaveBeenCalledWith({ mode: "cached", ms: expect.any(Number) });
+  });
+
+  it("falls back to a seek per frame when the pass fails, so a look never loses its frames to it", async () => {
+    const store = memoryStore();
+    const { runner, runs } = passFfmpeg(store, FILE, { failPass: true });
+    const shots = await sampleFrames(
+      context(store, runner),
+      SRC,
+      FIELD,
+      DIMS,
+      "k",
+      null,
+      undefined,
+      {
+        span: [2350, 2500],
+        fps: null,
+      },
+    );
+    expect(runs.filter(isPass)).toHaveLength(1);
+    expect(runs.filter((a) => !isPass(a)).map(seekOf)).toEqual(
+      FIELD.map((t) => Number(t.toFixed(3))),
+    );
+    expect(shots.map((s) => s.t)).toEqual(FIELD);
+  });
+
+  it("runs nothing once Stop was pressed", async () => {
+    const store = memoryStore();
+    const { runner, runs } = passFfmpeg(store, FILE);
+    const stop = new AbortController();
+    stop.abort();
+    const shots = await sampleFrames(
+      context(store, runner, stop.signal),
+      SRC,
+      FIELD,
+      DIMS,
+      "k",
+      null,
+      undefined,
+      {
+        span: [2350, 2500],
+        fps: null,
+      },
+    );
+    expect(runs).toHaveLength(0);
+    for (const s of shots) expect(s.error).toBe(STOPPED_ERROR);
+  });
+});
+
+describe("what ffmpeg itself said about a run", () => {
+  // Lines of the shipped ffmpeg at level+verbose, 15 Dec 2026: the OBS recording with -hwaccel d3d11va, then without.
+  const CHIP =
+    "[h264 @ 000002454f1eaf00] [verbose] Reinit context to 1920x1088, pix_fmt: d3d11\n" +
+    "[graph 0 input from stream 0:0 @ 000002454e7c5fc0] [verbose] w:1920 h:1080 pixfmt:nv12 tb:1/1000 fr:60/1 sar:1/1";
+  const SOFT =
+    "[graph 0 input from stream 0:0 @ 000001bf6c467400] [verbose] w:1920 h:1080 pixfmt:yuv420p tb:1/1000 fr:60/1";
+
+  it("tells a frame the chip decoded from one it was asked to decode and the processor did", () => {
+    expect(chipSaid(CHIP, true)).toBe(true);
+    expect(chipSaid(SOFT, true)).toBe(false);
+    expect(
+      chipSaid(
+        `[h264 @ 1] [warning] Failed setup for format d3d11: hwaccel initialisation returned error.\n${CHIP}`,
+        true,
+      ),
+    ).toBe(false);
+    expect(chipSaid(CHIP, false)).toBe(false);
+    expect(chipSaid("", true)).toBeUndefined();
+  });
+
+  it("names the error ffmpeg gave, not the last of its verbose lines", () => {
+    expect(
+      ffmpegFailure(
+        "[in#0 @ 1] [verbose] Opening a file\n[in#0 @ 1] [error] Error opening input: Invalid data found when processing input\n[AVIOContext @ 2] [verbose] Statistics: 0 bytes read, 0 seeks\n",
+      ),
+    ).toBe("Error opening input: Invalid data found when processing input");
+    expect(ffmpegFailure("first line\nInvalid data found when processing input\n\n")).toBe(
+      "Invalid data found when processing input",
+    );
+    expect(ffmpegFailure("")).toBeUndefined();
   });
 });
