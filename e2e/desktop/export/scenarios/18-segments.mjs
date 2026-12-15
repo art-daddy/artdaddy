@@ -18,8 +18,9 @@
 //     and its Mode row come back, and its Full quality is the processor's export, never in segments. (With `quick_route` on, the dialog is the
 //     new settings view, which never draws the Mode row: there `quick_export` off only hides the Graphics chip row.)
 //   - p3-quit: File > Exit while the segments run: the app asks, stops the export and closes; the next start leaves nothing behind.
-//   - p3-export-early: after a start of the app, Export pressed as the dialog opens (before its look at the graphics chip has answered):
-//     known, it runs as Full quality on the processor, never in segments (the bug's title is beside its check).
+//   - p3-export-early: Export pressed as the dialog opens, before its look at the graphics chip has answered (after a start of the app, and
+//     while the chip's test runs again after an update): known, it runs as Full quality on the processor, never in segments (the bug's title
+//     is beside its checks).
 //   - p3-memory: the PC squeezed under the app's memory floor while the first segment runs (the running segments held still until the
 //     squeeze ends, so the stop comes before a quarter of the pictures is made): one automatic restart, on today's command.
 //   - p3-crash: the app's process ends while the segments are joined: the next start settles the export, and a file it delivers plays.
@@ -376,13 +377,19 @@ export function leftSeconds(pace) {
  *  Done, Failed or Cancelled, or on `endsWhen(state)` (the app closing). */
 async function watched(t, file, { label, overwrite = existsSync(file), act = null, setup = null, endsWhen = null, endMs = 40 * 60_000, early = false } = {}) {
   await openExportDialog(t.d);
-  // The dialog looks at the graphics chip as it opens (ChipRow: what is remembered of the chip's test, then its status), and until that look
-  // has answered its Export sends Full quality, the processor (ExportSettingsView `start`: `look.offered`). A person reads the dialog first;
-  // the lane waits for the look (its row is drawn behind the closed Advanced settings), at most 30 s, and keeps how long it took. `early`:
+  // The dialog looks at the graphics chip as it opens (ChipRow: what is remembered of the chip's test, the test itself when this PC has none
+  // for the size yet, then its status), and until that look has answered its Export sends Full quality, the processor (ExportSettingsView
+  // `start`: `look.offered`). A person reads the dialog first; the lane waits for the look to settle: the chip row (drawn behind the closed
+  // Advanced settings) is there and no longer says "Checking this PC's graphics chip…" (15 Dec: the row is drawn at once, saying Checking,
+  // while a first test runs for 2.6 s, and an Export pressed then ran on the processor). At most 60 s; how long it took is kept. `early`:
   // Export is pressed as the dialog opens (p3-export-early), and the look is timed beside it.
   const opened = performance.now();
   const look = t.d
-    .waitFor(`!!document.querySelector('[aria-label="export video"] [data-testid=chip-row]')`, 30_000)
+    .waitFor(
+      `(() => { const row = document.querySelector('[aria-label="export video"] [data-testid=chip-row]'); if (!row) return false;
+        return !/^Checking/.test((row.querySelector('[data-testid=chip-row-note]')?.textContent ?? '').trim()); })()`,
+      60_000,
+    )
     .then(() => Math.round(performance.now() - opened), () => null);
   let dialogReadyMs = early ? null : await look;
   if (!early) await sleep(1500);
@@ -1241,11 +1248,13 @@ export const scenarios = [
     named: true,
     needsMcp: true,
     async run(t) {
-      // The first Export dialog after a start of the app takes a moment to look at the graphics chip (15 Dec, this PC: 1.4 s; 1 to 4 ms once
-      // warm), and until that look answers its Export is sent as Full quality, the processor (ExportSettingsView `start`: `look.offered`, the
-      // same in 0.30.1 and 0.31.0): not on the chip, never in segments, several times slower, and nothing on screen says so. A person who knows
-      // the dialog presses Export at once. The app is closed and started again as a person does (File > Exit with nothing running), Export is
-      // pressed as the dialog opens, and the export is cancelled once its encoder is chosen.
+      // Until the Export dialog's look at the graphics chip answers, its Export is sent as Full quality, the processor (ExportSettingsView
+      // `start`: `look.offered`, the same in 0.30.1 and 0.31.0): not on the chip, never in segments, several times slower, and nothing on screen
+      // says so. A person who knows the dialog presses Export at once. Two ways in, each pressed as the dialog opens and cancelled once its
+      // encoder is chosen: (1) the first dialog after a start of the app (15 Dec, this PC: the look took 1.4 s; 1 to 7 ms once warm), the app
+      // closed and started again as a person does (File > Exit with nothing running); (2) the first dialog after an update of the app (or a
+      // new driver, or 30 days on): the chip's test runs again (2.6 s here) while its row, behind the closed Advanced settings, says
+      // "Checking"; its memory is cleared as an update makes it stale (the test is remembered per release, chipTest.ts `keyOf`).
       await project(t);
       await hear(t);
       await t.d.key("Escape");
@@ -1256,35 +1265,40 @@ export const scenarios = [
       const relaunch = await t.app.launch("early");
       t.time("p3.early.relaunch-to-menu", relaunch.ms);
       await project(t);
-      const file = path.join(outDir(t), "p3 early.mp4");
-      let chosen = null;
-      const run = await watched(t, file, {
-        label: "early",
-        early: true,
-        act: async () => {
-          if (chosen) return null;
-          const list = await exportJobs(t.d);
-          const job = Array.isArray(list) ? list.find((j) => j.choice) : null;
-          if (!job) return null;
-          chosen = { choice: job.choice, stepRoles: job.stepRoles, encoder: job.encoder };
-          await pressInDialog(t.d, "Cancel render");
-          return `its encoder was chosen (${JSON.stringify(job.choice)}); pressed Cancel render`;
-        },
-      });
-      t.note(`early: Export was pressed as the dialog opened; the dialog's chip look answered ${run.dialogReadyMs === null ? "not before the export started" : `${run.dialogReadyMs} ms after it opened`}`);
-      t.check("early: the export started, its encoder was chosen, and it was cancelled", !!chosen && run.status === "Cancelled", JSON.stringify({ status: run.status, chosen }));
-      t.knownBug(
-        "Exports: An Export pressed before the dialog has looked at the graphics chip runs on the processor, slower and never in segments",
-        "early: an Export pressed as the dialog opens, after a start of the app, runs on the chip in segments, as one pressed a moment later does",
-        chosen?.choice?.encoder === "amd" && Array.isArray(chosen?.stepRoles) && chosen.stepRoles.includes("segment"),
-        JSON.stringify(chosen),
-      );
-      // Cancelled within a moment of its start, so its scratch may never have been seen: none may be left, and nothing else.
-      t.check("early: no ffmpeg of the app is left within 30 s of the end", run.encodersGoneMs !== null, `${run.encodersGoneMs} ms`);
-      const leftScratch = run.scratches.filter((s) => existsSync(s.dir)).map((s) => s.dir);
-      t.check("early: no scratch folder of it is left, and no partial beside the destination", leftScratch.length === 0 && run.partials.length === 0, JSON.stringify({ leftScratch, partials: run.partials }));
-      keep(t, "early", { relaunch, chosen, run });
-      await closeDialog(t);
+      const title = "Exports: An Export pressed before the dialog has looked at the graphics chip runs on the processor, slower and never in segments";
+      const pressedEarly = async (how, name) => {
+        const file = path.join(outDir(t), name);
+        let chosen = null;
+        const run = await watched(t, file, {
+          label: how,
+          early: true,
+          act: async () => {
+            if (chosen) return null;
+            const list = await exportJobs(t.d);
+            const job = Array.isArray(list) ? list.find((j) => j.choice) : null;
+            if (!job) return null;
+            chosen = { choice: job.choice, stepRoles: job.stepRoles, encoder: job.encoder };
+            await pressInDialog(t.d, "Cancel render");
+            return `its encoder was chosen (${JSON.stringify(job.choice)}); pressed Cancel render`;
+          },
+        });
+        t.note(`${how}: Export was pressed as the dialog opened; the dialog's chip look settled ${run.dialogReadyMs === null ? "not within 60 s" : `${run.dialogReadyMs} ms after it opened`}`);
+        t.check(`${how}: the export started, its encoder was chosen, and it was cancelled`, !!chosen && run.status === "Cancelled", JSON.stringify({ status: run.status, chosen }));
+        // Cancelled within a moment of its start, so its scratch may never have been seen: none may be left, and nothing else.
+        t.check(`${how}: no ffmpeg of the app is left within 30 s of the end`, run.encodersGoneMs !== null, `${run.encodersGoneMs} ms`);
+        const leftScratch = run.scratches.filter((s) => existsSync(s.dir)).map((s) => s.dir);
+        t.check(`${how}: no scratch folder of it is left, and no partial beside the destination`, leftScratch.length === 0 && run.partials.length === 0, JSON.stringify({ leftScratch, partials: run.partials }));
+        await closeDialog(t);
+        return { chosen, run };
+      };
+      const onChipInSegments = (chosen) => chosen?.choice?.encoder === "amd" && Array.isArray(chosen?.stepRoles) && chosen.stepRoles.includes("segment");
+      const afterStart = await pressedEarly("early", "p3 early.mp4");
+      t.knownBug(title, "early: an Export pressed as the dialog opens, after a start of the app, runs on the chip in segments, as one pressed a moment later does", onChipInSegments(afterStart.chosen), JSON.stringify(afterStart.chosen));
+      const cleared = await t.d.eval(`(() => { localStorage.removeItem('artdaddy.chipTest.v1'); return localStorage.getItem('artdaddy.chipTest.v1') === null; })()`);
+      t.check("early test: the chip's remembered test is cleared, as an update of the app makes it stale", cleared === true, JSON.stringify(cleared));
+      const firstTest = await pressedEarly("early test", "p3 early test.mp4");
+      t.knownBug(title, "early test: an Export pressed while the dialog's first test of the chip runs (after an update of the app) runs on the chip in segments", onChipInSegments(firstTest.chosen), JSON.stringify(firstTest.chosen));
+      keep(t, "early", { relaunch, afterStart, firstTest });
     },
   },
   {
