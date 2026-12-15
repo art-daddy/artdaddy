@@ -80,8 +80,8 @@ function keep(t, name, value) {
   writeFileSync(file, JSON.stringify(all, null, 2));
 }
 
-/** What an ffmpeg of the app does in an export, from its command line. The lane's other readers (14-streamed-read.mjs `roleOf`) call
- *  only an ffv1 producer a producer; above 4096 x 4096 the producers write rawvideo. */
+/** What an ffmpeg of the app does in an export, from its command line. The lane's other readers (14-streamed-read.mjs `roleOf`) read
+ *  a producer the same way (ffv1, or rawvideo above 4096 x 4096); this one also knows the final by its upload and the sound by its samples. */
 export function roleOf(cmd) {
   const c = String(cmd ?? "");
   if (/segments\.ffconcat/.test(c) || /ftp:\/\/export:/.test(c)) return "final";
