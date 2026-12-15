@@ -226,3 +226,89 @@ describe("seekIndexOf: asked of the file once", () => {
     expect(runs).toHaveLength(2);
   });
 });
+
+/** A context whose index probe runs until `finish()`, or until the signal it was started with stops it, as the app's
+ *  runner then ends the process: where a look's Stop reaches. */
+function slowProbe(stderr: string) {
+  const store = new Map<string, string>();
+  const runs: Array<{ args: string[]; signal?: AbortSignal }> = [];
+  let finish!: () => void;
+  const finished = new Promise<"done">((r) => (finish = () => r("done")));
+  const runner: CommandRunner = {
+    run: vi.fn(async (_program: string, args: string[], signal?: AbortSignal) => {
+      runs.push({ args, signal });
+      const stopped = new Promise<"stopped">((r) => {
+        if (signal?.aborted) r("stopped");
+        signal?.addEventListener("abort", () => r("stopped"), { once: true });
+      });
+      return (await Promise.race([finished, stopped])) === "done"
+        ? { code: 0, stdout: PACKETS, stderr }
+        : { code: -1, stdout: "", stderr: "cancelled" };
+    }),
+  };
+  const ctx = {
+    runner,
+    store: {
+      prepareArtifact: async (rel: string) => `C:/proj/internals/cache/${rel}`,
+      exists: async (p: string) => store.has(p),
+      readText: async (p: string) => store.get(p) ?? "",
+      writeText: async (p: string, t: string) => void store.set(p, t),
+    },
+  } as unknown as ClientToolContext;
+  return { ctx, runs, finish };
+}
+
+/** Whether `p` has settled within a few ticks of the event loop: a wait that ends at once, or one still waiting. */
+const settlesNow = (p: Promise<unknown>): Promise<boolean> =>
+  Promise.race([p.then(() => true), new Promise<boolean>((r) => setTimeout(() => r(false), 30))]);
+
+describe("seekIndexOf: one probe for the looks that ask at once, each stopped on its own", () => {
+  const FILE = "C:/m/obs.mkv";
+  const ANSWER = { index: "missing", seek_mb: 488, gop_ms: 4167 };
+
+  it("a look's Stop ends its own wait at once, and the probe goes on for the look still waiting", async () => {
+    const { ctx, runs, finish } = slowProbe(WITHOUT);
+    const stop = new AbortController();
+    const waiting = seekIndexOf(ctx, FILE, OBS.size, OBS.duration);
+    const stopped = seekIndexOf({ ...ctx, signal: stop.signal }, FILE, OBS.size, OBS.duration);
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    stop.abort();
+    expect(await settlesNow(stopped)).toBe(true);
+    expect(await stopped).toBeNull();
+    expect(runs[0].signal?.aborted).toBe(false);
+    finish();
+    expect(await waiting).toEqual(ANSWER);
+    expect(runs).toHaveLength(1);
+  });
+
+  it("the Stop of the look that started the probe never costs the look beside it its answer", async () => {
+    const { ctx, runs, finish } = slowProbe(WITHOUT);
+    const stop = new AbortController();
+    const first = seekIndexOf({ ...ctx, signal: stop.signal }, FILE, OBS.size, OBS.duration);
+    const beside = seekIndexOf(ctx, FILE, OBS.size, OBS.duration);
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    stop.abort();
+    expect(await first).toBeNull();
+    finish();
+    expect(await beside).toEqual(ANSWER);
+    expect(runs).toHaveLength(1);
+  });
+
+  it("stops the probe once every look waiting for it has stopped, and a look after that asks again", async () => {
+    const { ctx, runs, finish } = slowProbe(WITHOUT);
+    const a = new AbortController();
+    const b = new AbortController();
+    const one = seekIndexOf({ ...ctx, signal: a.signal }, FILE, OBS.size, OBS.duration);
+    const two = seekIndexOf({ ...ctx, signal: b.signal }, FILE, OBS.size, OBS.duration);
+    await vi.waitFor(() => expect(runs).toHaveLength(1));
+    a.abort();
+    expect(runs[0].signal?.aborted).toBe(false); // the other look still waits for it
+    b.abort();
+    expect(await one).toBeNull();
+    expect(await two).toBeNull();
+    expect(runs[0].signal?.aborted).toBe(true); // no process left running for nobody
+    finish();
+    expect(await seekIndexOf(ctx, FILE, OBS.size, OBS.duration)).toEqual(ANSWER);
+    expect(runs).toHaveLength(2);
+  });
+});

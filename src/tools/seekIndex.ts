@@ -87,7 +87,16 @@ export function indexVerdict(o: {
 }
 
 const known = new Map<string, SeekIndex>();
-const probing = new Map<string, Promise<SeekIndex | null>>();
+
+/** A probe under way, shared by every look that asks about its file meanwhile. Each look stops waiting at its own Stop;
+ *  the probe itself is stopped once no look waits for it, so a look's Stop never costs the others their answer, and
+ *  leaves no process behind. */
+interface Probing {
+  answer: Promise<SeekIndex | null>;
+  waiting: number;
+  stop: AbortController;
+}
+const probing = new Map<string, Probing>();
 
 /** Tests only. */
 export function __resetSeekIndex(): void {
@@ -97,7 +106,7 @@ export function __resetSeekIndex(): void {
 
 /** Whether a seek in `path` (`size` bytes, `duration` seconds) reads only near where it lands. Asked of the file once:
  *  the answer is kept for the session and in the project's look cache. Null when it cannot be told (a small file, which
- *  needs no probe; a probe that failed or was stopped): the look then seeks as it always did. */
+ *  needs no probe; a probe that failed or was stopped; this look stopped): the look then seeks as it always did. */
 export async function seekIndexOf(
   ctx: ClientToolContext,
   path: string,
@@ -108,12 +117,48 @@ export async function seekIndexOf(
   const key = `${path}|${size}|r${PROBE_REV}`;
   const have = known.get(key);
   if (have) return have;
-  let pending = probing.get(key);
-  if (!pending) {
-    pending = probe(ctx, path, size, duration, key).finally(() => probing.delete(key));
-    probing.set(key, pending);
+  if (ctx.signal?.aborted) return null;
+  let shared = probing.get(key);
+  if (!shared) {
+    const stop = new AbortController();
+    const entry: Probing = { stop, waiting: 0, answer: Promise.resolve(null) };
+    entry.answer = probe({ ...ctx, signal: stop.signal }, path, size, duration, key)
+      .catch(() => null)
+      .finally(() => {
+        if (probing.get(key) === entry) probing.delete(key);
+      });
+    probing.set(key, entry);
+    shared = entry;
   }
-  return pending;
+  return waitFor(shared, key, ctx.signal);
+}
+
+/** One look's wait for a shared probe: the answer, or null at once when the look is stopped first. The last look to
+ *  stop waiting stops the probe, and a look that asks after that starts a probe of its own. */
+function waitFor(
+  shared: Probing,
+  key: string,
+  signal: AbortSignal | undefined,
+): Promise<SeekIndex | null> {
+  shared.waiting += 1;
+  return new Promise((resolve) => {
+    let left = false;
+    const leave = (answer: SeekIndex | null): void => {
+      if (left) return;
+      left = true;
+      signal?.removeEventListener("abort", onStop);
+      shared.waiting -= 1;
+      resolve(answer);
+    };
+    const onStop = (): void => {
+      leave(null);
+      if (shared.waiting > 0) return;
+      if (probing.get(key) === shared) probing.delete(key);
+      shared.stop.abort();
+    };
+    signal?.addEventListener("abort", onStop, { once: true });
+    void shared.answer.then(leave);
+  });
 }
 
 async function probe(
