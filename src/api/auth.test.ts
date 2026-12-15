@@ -78,6 +78,47 @@ describe("fresh export policy", () => {
     expect(await fetchExportPolicy("user_a")).toBeNull();
   });
 
+  // A paid plan's additions (art-daddy/backlog#12). A field the app does not understand is left out, which is the full branding: an
+  // export never loses part of its branding to a value it cannot read, and the rest of the policy (an exemption) still holds.
+  it("reads a paid plan's mark size and switches, and leaves out any it cannot read", async () => {
+    setClerkTokenProvider(async () => "token-a");
+    let extra: Record<string, unknown> = {};
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        resp(200, { user_id: "user_a", watermark: false, end_card: true, ...extra }),
+      ),
+    );
+    for (const sent of [
+      { watermark_scale: 0.5, watermark_optional: true, end_card_optional: true },
+      { watermark_scale: 1, watermark_optional: false, end_card_optional: false },
+    ]) {
+      extra = sent;
+      expect(await fetchExportPolicy("user_a")).toStrictEqual({
+        user_id: "user_a",
+        watermark: false,
+        end_card: true,
+        ...sent,
+      });
+    }
+    for (const sent of [
+      { watermark_scale: "0.5" },
+      { watermark_scale: null },
+      { watermark_scale: [0.5] },
+      { watermark_optional: "true" },
+      { watermark_optional: 1 },
+      { end_card_optional: "yes" },
+      { end_card_optional: null },
+    ]) {
+      extra = sent;
+      expect(await fetchExportPolicy("user_a"), JSON.stringify(sent)).toStrictEqual({
+        user_id: "user_a",
+        watermark: false,
+        end_card: true,
+      });
+    }
+  });
+
   it("rejects another account's policy even when it is exempt", async () => {
     setClerkTokenProvider(async () => "token-b");
     vi.stubGlobal(
