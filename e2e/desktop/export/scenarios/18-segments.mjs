@@ -19,8 +19,8 @@
 //     new settings view, which never draws the Mode row: there `quick_export` off only hides the Graphics chip row.)
 //   - p3-quit: File > Exit while the segments run: the app asks, stops the export and closes; the next start leaves nothing behind.
 //   - p3-export-early: Export pressed as the dialog opens, before its look at the graphics chip has answered (after a start of the app, and
-//     while the chip's test runs again after an update): known, it runs as Full quality on the processor, never in segments (the bug's title
-//     is beside its checks).
+//     while the chip's test runs again after an update): known, it runs as Full quality on the processor, never in segments
+//     (art-daddy/backlog#750, beside its checks).
 //   - p3-memory: the PC squeezed under the app's memory floor while the first segment runs (the running segments held still until the
 //     squeeze ends, so the stop comes before a quarter of the pictures is made): one automatic restart, on today's command.
 //   - p3-crash: the app's process ends while the segments are joined: the next start settles the export, and a file it delivers plays.
@@ -965,7 +965,7 @@ export const scenarios = [
       // The page that took the export over names the file as the job recorded it (forward slashes): the same file, read as a path.
       const savedPath = String(run.saved ?? "").replace(/^Saved to /, "");
       t.check("reload: the export finished and names the file", run.status === "Done" && path.resolve(savedPath) === path.resolve(file), `${run.status} ${run.saved ?? run.error ?? ""}`);
-      if (savedPath && savedPath !== file) t.note(`reload: after the reload the dialog names the file "${savedPath}", where an export it started names "${file}"`);
+      if (savedPath && savedPath !== file) t.note(`art-daddy/backlog#752: reload: after the reload the dialog names the file "${savedPath}", where an export it started names "${file}"`);
       if (reloaded) {
         const after = run.series.filter((s) => s.open && typeof s.bar === "number" && s.s * 1000 > reloaded.wall - run.savedWall + reloaded.backMs - 1000);
         const first = after[0];
@@ -1265,7 +1265,7 @@ export const scenarios = [
       const relaunch = await t.app.launch("early");
       t.time("p3.early.relaunch-to-menu", relaunch.ms);
       await project(t);
-      const title = "Exports: An Export pressed before the dialog has looked at the graphics chip runs on the processor, slower and never in segments";
+      const title = "art-daddy/backlog#750: Exports: An Export pressed before the dialog has looked at the graphics chip runs on the processor, slower and never in segments";
       const pressedEarly = async (how, name) => {
         const file = path.join(outDir(t), name);
         let chosen = null;
