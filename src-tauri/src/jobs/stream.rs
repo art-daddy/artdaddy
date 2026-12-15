@@ -2069,14 +2069,23 @@ mod tests {
   /// A source check that passes at once.
   fn no_check() -> StartGuard { Arc::new(|| Ok(())) }
 
-  /// Whether `control` has started a worker in `dir`, as the system tells: on Windows the processes the export's own job has had,
-  /// `others` of which were started elsewhere; on Linux the processes whose folder is `dir`.
-  fn started_in(control: &Control, dir: &Path, others: u32) -> bool {
+  /// How many processes `control` has started, as the system counts them: on Windows every process its job has had, the console
+  /// host Windows starts with each worker included; elsewhere none are counted (`started_in` reads the folders instead).
+  fn counted(control: &Control) -> u32 {
     #[cfg(windows)]
-    { let _ = dir; control.budget.processes().unwrap() > others }
+    { control.budget.processes().unwrap() }
+    #[cfg(not(windows))]
+    { let _ = control; 0 }
+  }
+
+  /// Whether `control` has started a worker in `dir`, as the system tells: on Windows, more processes than `before` (`counted`
+  /// before the worker was asked for) in the export's own job; on Linux, a process whose folder is `dir`.
+  fn started_in(control: &Control, dir: &Path, before: u32) -> bool {
+    #[cfg(windows)]
+    { let _ = dir; counted(control) > before }
     #[cfg(target_os = "linux")]
     {
-      let _ = (control, others);
+      let _ = (control, before);
       let dir = dir.canonicalize().unwrap();
       std::fs::read_dir("/proc").unwrap().flatten().filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
         .any(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd == dir))
@@ -2256,10 +2265,11 @@ mod tests {
     assert_eq!(marks.recv_timeout(PATIENCE).as_deref(), Ok(PAUSED_MARK), "the export was not held");
     let dir = qa_dir();
     let late = dir.path().to_owned();
+    let others = counted(&control);
     let starting = { let control = control.clone(); std::thread::spawn(move || Allocator::start_in(&control, dir, no_check(), false)) };
     let until = Instant::now() + Duration::from_secs(2);
     while Instant::now() < until {
-      assert!(!started_in(&control, &late, 1), "a worker of the export started while the export was held");
+      assert!(!started_in(&control, &late, others), "a worker of the export started while the export was held");
       assert!(!late.join("started.bin").exists(), "a worker of the export took its first step while the export was held");
       std::thread::sleep(Duration::from_millis(20));
     }
@@ -2288,13 +2298,14 @@ mod tests {
       control.watch(observer);
       let dir = qa_dir();
       let late = dir.path().to_owned();
+      let others = counted(&control);
       memory.store(SHORT, Ordering::SeqCst);
       // A hold comes `PC_FLOOR_LOOKS` looks after the PC is short, 10 ms apart: the start comes before it, about with it, or after it.
       std::thread::sleep(Duration::from_millis(round * 12));
       let starting = { let control = control.clone(); std::thread::spawn(move || Allocator::start_in(&control, dir, no_check(), false)) };
       assert_eq!(marks.recv_timeout(PATIENCE).as_deref(), Ok(PAUSED_MARK), "round {round}: the export was not held");
       first.tell();
-      let (starting, before) = if started_in(&control, &late, 1) {
+      let (starting, before) = if started_in(&control, &late, others) {
         // Started before the hold: held with the rest.
         let mut second = starting.join().unwrap();
         assert!(held_pids(&control).contains(&second.pid()), "round {round}: a worker started before the hold was not held");
@@ -2305,7 +2316,7 @@ mod tests {
       } else {
         let until = Instant::now() + Duration::from_secs(1);
         while Instant::now() < until {
-          assert!(!started_in(&control, &late, 1), "round {round}: a worker of the export started while it was held");
+          assert!(!started_in(&control, &late, others), "round {round}: a worker of the export started while it was held");
           std::thread::sleep(Duration::from_millis(20));
         }
         (Some(starting), None)
@@ -2369,6 +2380,7 @@ mod tests {
     let (gate, check) = Gate::new();
     let dir = qa_dir();
     let late = dir.path().to_owned();
+    let others = counted(&control);
     let starting = { let control = control.clone(); std::thread::spawn(move || Allocator::try_start_in(&control, dir, check, false).map(|_| ())) };
     gate.begun();
     memory.store(SHORT, Ordering::SeqCst);
@@ -2383,7 +2395,7 @@ mod tests {
     gate.open();
     assert!(starting.join().unwrap().is_err(), "a worker started after the cancel");
     assert_eq!(gate.calls(), 1);
-    assert!(!started_in(&control, &late, 1) && !late.join("started.bin").exists(), "a worker started after the cancel");
+    assert!(!started_in(&control, &late, others) && !late.join("started.bin").exists(), "a worker started after the cancel");
     assert_eq!(first.wait().unwrap_err().weight, Weight::KnockOn);
     let error = control.settle().unwrap_err();
     assert!(error.contains("cancelled") && !error.contains("memory floor"), "{error}");

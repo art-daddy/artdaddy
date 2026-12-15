@@ -278,7 +278,7 @@ mod platform {
     SetProcessInformation, SuspendThread, CREATE_NO_WINDOW, CREATE_SUSPENDED, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA,
     PROCESS_TERMINATE, ProcessPowerThrottling, THREAD_QUERY_LIMITED_INFORMATION, THREAD_SUSPEND_RESUME};
-  use windows_sys::Win32::System::WindowsProgramming::{SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION};
+  use windows_sys::Win32::System::WindowsProgramming::{QueryThreadCycleTime, SYSTEM_PROCESS_INFORMATION, SYSTEM_THREAD_INFORMATION};
 
   /// Asks Windows to run `process` at full speed whatever the app's window does (art-daddy/backlog#474; the owner, 9 Dec 2026:
   /// "Full speed always", on mains and on battery alike).
@@ -438,10 +438,10 @@ mod platform {
   /// where it stopped. A held worker is ended like any other: Windows ends a process whatever its threads are doing.
   ///
   /// Windows has no call that stops a whole process, and `SuspendThread` only asks: a running thread stops when the kernel next
-  /// gets to it, and a thread inside a call into the kernel only on its way out (art-daddy/artdaddy#197's review). So a hold reads
-  /// the worker's threads from the kernel (`threads`), holds each one it has not held yet, and returns only once the kernel
-  /// reports every one of them suspended or ended. A thread the worker starts while it is being held is in a later report and
-  /// is held in turn; the watch also holds again on every look while the export waits (`again`).
+  /// gets to it, a thread inside a call into the kernel only on its way out (art-daddy/artdaddy#197's review). So a hold reads the
+  /// worker's threads from the kernel (`threads`), holds each one it has not held yet, and returns only once the kernel reports
+  /// every one of them stopped (`again`). A thread the worker starts while it is being held is in a later report and is held in
+  /// turn; the watch also holds again on every look while the export waits.
   pub struct Frozen { child: Arc<SharedChild>, threads: std::collections::HashMap<u32, OwnedHandle> }
 
   impl Frozen {
@@ -451,40 +451,69 @@ mod platform {
       Ok(frozen)
     }
 
-    /// Holds every thread of the worker not held yet, and returns once the kernel reports each thread of the worker suspended or
-    /// ended, at most `STOP_WAIT` after it began. An error leaves the threads held so far held, until this is dropped.
+    /// Holds every thread of the worker not held yet, and returns once the kernel reports each thread of the worker stopped, at
+    /// most `STOP_WAIT` after it began: suspended, ended, or blocked. Blocked is a thread in a wait the suspension does not break
+    /// into (a read of a pipe, a call into a driver), seen in that one wait without running a single cycle for `BLOCKED`: it runs
+    /// nothing while it waits, and when the wait ends it stops, on its way out of the kernel, before it runs any more of its
+    /// program; what it was waiting for (its read of a pipe) may still complete while it is held. A thread that only waits a
+    /// moment between bouts of work inside the kernel (a large write) runs cycles in between, so it is waited for until it has
+    /// stopped. An error leaves the threads held so far held, until this is dropped.
     pub fn again(&mut self) -> Result<(), String> {
+      // The kernel's KTHREAD_STATE and KWAIT_REASON values (wdm.h), which windows-sys does not carry.
+      const TERMINATED: u32 = 4;
+      const WAITING: u32 = 5;
+      const SUSPENDED: u32 = 5;
+      const WR_SUSPENDED: u32 = 12;
       let pid = self.child.id();
       let until = Instant::now() + STOP_WAIT;
       let mut report = Vec::new();
+      // Each thread seen waiting in some other wait: since when, and the cycles it had run then.
+      let mut waiting: std::collections::HashMap<u32, (Instant, u64)> = std::collections::HashMap::new();
       loop {
+        let now = Instant::now();
         let mut running = None;
-        for (id, stopped) in threads(pid, &mut report)? {
-          if !self.threads.contains_key(&id) {
+        for (id, state, reason) in threads(pid, &mut report)? {
+          let Some(thread) = self.threads.get(&id) else {
             // Told to stop now, so read again: the hold returns only once the report says it has.
             if let Some(thread) = hold_thread(pid, id)? {
               self.threads.insert(id, thread);
-              running = Some(id);
+              running = Some((id, state, reason));
             }
-          } else if !stopped { running = Some(id); }
+            continue;
+          };
+          if state == TERMINATED || (state == WAITING && matches!(reason, SUSPENDED | WR_SUSPENDED)) { continue; }
+          if state == WAITING {
+            let cycles = cycles(thread).map_err(|error| format!("cannot read thread {id} of render worker {pid}: {error}"))?;
+            let (since, then) = *waiting.entry(id).or_insert((now, cycles));
+            if then != cycles { waiting.insert(id, (now, cycles)); }
+            else if now.saturating_duration_since(since) >= BLOCKED { continue; }
+          } else { waiting.remove(&id); }
+          running = Some((id, state, reason));
         }
-        let Some(id) = running else { return Ok(()) };
+        let Some((id, state, reason)) = running else { return Ok(()) };
         if Instant::now() >= until {
-          return Err(format!("render worker {pid} thread {id} had not stopped {STOP_WAIT:?} after it was told to"));
+          return Err(format!("render worker {pid} thread {id} had not stopped {STOP_WAIT:?} after it was told to (state {state}, wait reason {reason})"));
         }
         std::thread::sleep(Duration::from_millis(1));
       }
     }
   }
 
+  /// How long a held thread that the suspension does not reach must have waited, without running a single cycle, to be taken as
+  /// blocked (`Frozen::again`).
+  const BLOCKED: Duration = Duration::from_millis(20);
+
+  /// The CPU cycles thread `thread` has run so far, in the kernel and in its program.
+  fn cycles(thread: &OwnedHandle) -> Result<u64, std::io::Error> {
+    let mut cycles = 0u64;
+    if unsafe { QueryThreadCycleTime(thread.as_raw_handle(), &mut cycles) } == 0 { return Err(std::io::Error::last_os_error()); }
+    Ok(cycles)
+  }
+
   /// The threads of process `pid` as the kernel reports them (`NtQuerySystemInformation`, what the PC's task manager reads), each
-  /// by id with whether it is stopped: suspended, or ended. No thread for a process that has ended. `buffer` is kept between reads.
-  fn threads(pid: u32, buffer: &mut Vec<u64>) -> Result<Vec<(u32, bool)>, String> {
-    // The kernel's KTHREAD_STATE and KWAIT_REASON values (wdm.h, ntddk.h), which windows-sys does not carry.
-    const TERMINATED: u32 = 4;
-    const WAITING: u32 = 5;
-    const SUSPENDED: u32 = 5;
-    const WR_SUSPENDED: u32 = 12;
+  /// by id with its state and wait reason (KTHREAD_STATE, KWAIT_REASON). No thread for a process that has ended. `buffer` is kept
+  /// between reads.
+  fn threads(pid: u32, buffer: &mut Vec<u64>) -> Result<Vec<(u32, u32, u32)>, String> {
     if buffer.is_empty() { buffer.resize(1 << 17, 0); }
     loop {
       let mut needed = 0u32;
@@ -507,9 +536,7 @@ mod platform {
         let first = unsafe { base.add(offset + std::mem::size_of::<SYSTEM_PROCESS_INFORMATION>()).cast::<SYSTEM_THREAD_INFORMATION>() };
         return Ok((0..process.NumberOfThreads as usize).map(|index| {
           let thread = unsafe { &*first.add(index) };
-          let stopped = thread.ThreadState == TERMINATED ||
-            (thread.ThreadState == WAITING && matches!(thread.WaitReason, SUSPENDED | WR_SUSPENDED));
-          (thread.ClientId.UniqueThread as usize as u32, stopped)
+          (thread.ClientId.UniqueThread as usize as u32, thread.ThreadState, thread.WaitReason)
         }).collect());
       }
       if process.NextEntryOffset == 0 { return Ok(Vec::new()); }
