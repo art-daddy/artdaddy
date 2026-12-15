@@ -55,17 +55,16 @@ export type LookMethod = "frames" | "keyframes" | "exact" | "preview";
 export const LOOK_METHODS: readonly LookMethod[] = ["frames", "keyframes", "exact", "preview"];
 
 /** Where one frame's time went, in milliseconds, each part measured where it happens: `wait_ms` waiting for a turn to
- *  run (a look pool), `prep_ms` before its process started (the command, files to stage), `run_ms` the process itself,
- *  `decode_ms` the part of that run ffmpeg says it spent decoding (only when it says), `write_ms` after it (moving its
- *  files into place, reading what it measured). */
+ *  run (a look pool), `prep_ms` before its process started (the command, files to stage), `run_ms` the process itself
+ *  (its seek, decode and filters, which one ffmpeg does not tell apart), `write_ms` after it (moving its files into place,
+ *  reading what it measured). */
 export interface LookPhases {
   wait_ms?: number;
   prep_ms?: number;
   run_ms?: number;
-  decode_ms?: number;
   write_ms?: number;
 }
-const PHASES = ["wait_ms", "prep_ms", "run_ms", "decode_ms", "write_ms"] as const;
+const PHASES = ["wait_ms", "prep_ms", "run_ms", "write_ms"] as const;
 
 export interface FrameStat {
   mode: FrameMode;
@@ -110,7 +109,6 @@ export interface LookReport {
   wait_ms?: number;
   prep_ms?: number;
   run_ms?: number;
-  decode_ms?: number;
   write_ms?: number;
 }
 

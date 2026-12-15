@@ -832,7 +832,6 @@ describe("a look, as the server receives it", () => {
       "wait_ms",
       "prep_ms",
       "run_ms",
-      "decode_ms",
       "write_ms",
       "fps",
       "gop_ms",

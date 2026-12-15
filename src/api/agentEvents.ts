@@ -97,7 +97,7 @@ export const LOOK_MS_FIELDS = ["frames_ms", "slowest_ms"] as const;
 export const LOOK_FACT_FIELDS = ["width", "height", "dur_s", "kbps"] as const;
 /** Where a look's slowest made frame spent its time, whole milliseconds (tools/lookReport.ts `LookPhases`): waiting for a
  *  turn to run, before its process, the process, the decoding ffmpeg said it did, and after it. Each only when measured. */
-export const LOOK_PHASE_FIELDS = ["wait_ms", "prep_ms", "run_ms", "decode_ms", "write_ms"] as const;
+export const LOOK_PHASE_FIELDS = ["wait_ms", "prep_ms", "run_ms", "write_ms"] as const;
 /** More counts of a look, each only when known: frames ffmpeg itself said the graphics chip decoded (`gpu` counts the frames
  *  it was asked to), and the most other looks that ran beside it at once. */
 export const LOOK_SEEN_FIELDS = ["gpu_seen", "together"] as const;

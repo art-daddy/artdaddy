@@ -472,7 +472,6 @@ describe("what a look says about why it took its time", () => {
         gop_ms: 5000,
       },
     });
-    expect(r).not.toHaveProperty("decode_ms");
   });
 
   it("says nothing it was not told: no zeros for a look that measured none of it", () => {
@@ -488,7 +487,6 @@ describe("what a look says about why it took its time", () => {
       "wait_ms",
       "prep_ms",
       "run_ms",
-      "decode_ms",
       "write_ms",
     ])
       expect(r, key).not.toHaveProperty(key);
