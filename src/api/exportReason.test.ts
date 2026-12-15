@@ -77,4 +77,35 @@ describe("reasonOfError", () => {
     ])
       expect(reasonOfError(text)).not.toBe("memory_limit");
   });
+
+  // art-daddy/backlog#591: a native render's text holds what every worker printed, and last the app process's own account of the
+  // failure that came first (src-tauri/src/jobs/stream.rs). The reason is read from that account: the workers' lines before it
+  // include what the app's stop did to the others, and the strongest word among them is not the reason the export stopped.
+  it("files a native render's failure under the app's own account of it, not under the other workers' words", () => {
+    const stopped = [
+      "[in#0 @ 0000021] Error opening input: No such file or directory",
+      "Error opening input file \\\\.\\pipe\\artdaddy-stream-4242-1.",
+      "Error opening input files: No such file or directory",
+      'native render resident: {"limit":3758096384,"sampled_peak":1288490188,"workers_at_peak":[]}',
+      "native streaming render failed: render memory floor crossed: the PC has 410 MiB left and keeps 768 MiB for itself",
+    ].join("\n");
+    expect(reasonOfError(stopped)).toBe("memory_limit");
+    // What the failing worker said travels inside the account, and still decides.
+    expect(
+      reasonOfError(
+        "[h264 @ 0000021] mmco: unref short failure\nnative streaming render failed: producer 1 failed: worker exited with " +
+          "exit code: 0xfffffffe; stderr: [in#0 @ 0000021] Error opening input: No such file or directory | Error opening " +
+          "input file C:/media/a.mp4. | Error opening input files: No such file or directory",
+      ),
+    ).toBe("source_unavailable");
+  });
+
+  it("reads the account of a long log, which comes after everything the workers printed", () => {
+    const text =
+      "[h264 @ 0000021] mmco: unref short failure\n".repeat(1_000) +
+      "native streaming render failed: final encoder failed: worker exited with exit code: 0xffffffe4; stderr: " +
+      "[out#0/mp4 @ 0000021] Error writing trailer: No space left on device | Conversion failed!";
+    expect(text.length).toBeGreaterThan(32_768);
+    expect(reasonOfError(text)).toBe("storage_full");
+  });
 });

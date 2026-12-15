@@ -693,6 +693,18 @@ describe("a failure the chip does not explain is not restarted", () => {
       "native render failed: ffmpeg: Invalid data found when processing input\n",
       "render_failed",
     ],
+    // art-daddy/backlog#591: a streamed render's text holds every worker's lines before the app's own account of the failure
+    // that came first. AMD's encoder prints this warning at the start of every export the app sends it (artdaddy-ffmpeg 7.1,
+    // h264_amf with the app's cqp settings at -loglevel warning, captured 13 Dec 2026), so the encoder's name in a worker's
+    // line is not the chip failing: here a source file broke.
+    [
+      "a source file that broke while the chip's encoder ran",
+      "[h264_amf @ 0000028ecfad03c0] VBAQ is not supported by cqp Rate Control Method, automatically disabled\n" +
+        "native streaming render failed: producer 2 failed: worker exited with exit code: 0xbebbb1b7; stderr: " +
+        "[in#0 @ 0000026a1c2be880] Error opening input: Invalid data found when processing input | Error opening input " +
+        "file C:/media/b.mp4. | Error opening input files: Invalid data found when processing input\n",
+      "render_failed",
+    ],
   ])("%s", async (_name, error, code) => {
     const t = await longProject();
     const started = await t.exportNow("long");

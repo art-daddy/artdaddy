@@ -13,6 +13,7 @@ import {
   type CommandResult,
   type CommandStep,
 } from "../tools/command";
+import { causeAt } from "../api/exportReason";
 import {
   INTERNAL_DIR,
   isAbsolutePath,
@@ -4890,6 +4891,23 @@ export async function finishRenderJob(
 const VALIDATION_DECODE_THREADS = ["-threads", "0"] as const;
 const OPTION_NOT_FOUND = /option not found|unrecognized option|unknown option/i;
 
+/** About the most of a failed render's text its record keeps. */
+const FAILURE_TEXT_CHARS = 1500;
+
+/** A failed render's text for its record: the whole text when it fits in {@link FAILURE_TEXT_CHARS}, as before. A longer
+ *  one that carries the app process's own account of the failure (`causeAt`: the failure that happened first, with that
+ *  worker's last lines; art-daddy/backlog#591) keeps the account whole, cut only when it alone is longer than the bound,
+ *  and cuts what the workers printed before it to the room left. The plain cut keeps the text's start and its last 600
+ *  characters, and an account longer than those lost its own start, which says which worker failed and how. */
+function failureText(stderr: string): string {
+  const text = stderr.trim();
+  const at = causeAt(text);
+  if (at <= 0 || text.length <= FAILURE_TEXT_CHARS) return stderrExcerpt(text, FAILURE_TEXT_CHARS);
+  const cause = stderrExcerpt(text.slice(at), FAILURE_TEXT_CHARS);
+  const before = stderrExcerpt(text.slice(0, at), Math.max(300, FAILURE_TEXT_CHARS - cause.length));
+  return `${before}\n${cause}`;
+}
+
 /** Did ffmpeg produce a file the caller may commit? */
 async function validateRendered(
   ctx: ClientToolContext,
@@ -4925,7 +4943,7 @@ async function validateRendered(
       error:
         `ffmpeg render failed (code=${r.code})` +
         (tail
-          ? `: ${tail}`
+          ? `: ${failureText(r.stderr)}`
           : produced === false
             ? ": it exited without writing the file and printed nothing."
             : ": it printed nothing."),

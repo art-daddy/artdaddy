@@ -11,7 +11,7 @@
 //   native render budget: configured_commit=N, reported_peak=N; peak is accounting, not ...
 //   native render failed: <why>
 import type { ExportLimit } from "../api/exportVocabulary";
-import { MEMORY_REFUSED } from "../api/exportReason";
+import { MEMORY_REFUSED, causeOf } from "../api/exportReason";
 
 export interface NativeRunFacts {
   residentPeakBytes?: number;
@@ -75,11 +75,12 @@ export function mibBand(bytes: number | undefined): number | undefined {
   return Math.max(MIB_STEP, steps * MIB_STEP);
 }
 
-/** Which limit ended an export, read from the failure text. Only the explicit words of a limit count:
- *  the resident summary line and the "output write boundary refused completion" line are printed for
- *  EVERY failed run (they are consequences, not causes), so neither says anything here. */
+/** Which limit ended an export, read from the failure text's cause (`causeOf`: the app process's own account of the
+ *  failure that happened first, when the text has one). Only the explicit words of a limit count: the resident summary line
+ *  and the "output write boundary refused completion" line are printed for EVERY failed run (they are consequences, not
+ *  causes), so neither says anything here. */
 export function limitThatFired(error: string, facts: NativeRunFacts): ExportLimit | undefined {
-  const text = error.toLowerCase();
+  const text = causeOf(error).toLowerCase();
   if (!text) return undefined;
   // The app's own stop for keeping the PC usable names itself; nothing else in the text outranks it.
   if (/memory floor crossed/.test(text)) return "pc_floor";
