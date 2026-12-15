@@ -18,7 +18,8 @@
 //     and its Mode row come back, and its Full quality is the processor's export, never in segments. (With `quick_route` on, the dialog is the
 //     new settings view, which never draws the Mode row: there `quick_export` off only hides the Graphics chip row.)
 //   - p3-quit: File > Exit while the segments run: the app asks, stops the export and closes; the next start leaves nothing behind.
-//   - p3-memory: the PC squeezed under the app's memory floor while the first segment runs: one automatic restart, on today's command.
+//   - p3-memory: the PC squeezed under the app's memory floor while the first segment runs (the running segments held still until the
+//     squeeze ends, so the stop comes before a quarter of the pictures is made): one automatic restart, on today's command.
 //   - p3-crash: the app's process ends while the segments are joined: the next start settles the export, and a file it delivers plays.
 //
 //   node --experimental-websocket e2e/desktop/export/run.mjs p3-segmented,p3-switch-off,p3-cancel,p3-reload
@@ -294,7 +295,8 @@ function planJoins(run) {
   return joins;
 }
 
-/** The app process's export jobs as the page can list them: what was planned (the steps' roles, the segments switch's trace) and how far it is. */
+/** The app process's export jobs as the page can list them: what was planned (the steps' roles, the segments switch's trace), how far it is,
+ *  and how its encoder was chosen (the export's own record: the encoder, why, and how many chip lookups it was told of). */
 function exportJobs(d) {
   return d
     .eval(
@@ -302,7 +304,10 @@ function exportJobs(d) {
         killed: j.killed ?? null, step: j.step ?? null, stepsDone: j.meta?._native_steps_done ?? null, renderParallel: j.meta?.renderParallel ?? null,
         stepRoles: j.meta?.plan?.stepRoles ?? null, stepDurations: j.meta?.plan?.stepDurations ?? null, backend: j.meta?.plan?.selection?.backend ?? null,
         transport: j.meta?.plan?.transport ?? j.meta?.renderTransport ?? null, engine: j.meta?.telemetry?.calibration?.engine ?? null,
-        encoder: j.meta?.telemetry?.calibration?.encoder ?? null, tail: String(j.stderr_tail ?? '').slice(-1500) })), (e) => 'threw: ' + String(e))`,
+        encoder: j.meta?.telemetry?.calibration?.encoder ?? null,
+        choice: j.meta?.telemetry?.choice ? { encoder: j.meta.telemetry.choice.encoder ?? null, reason: j.meta.telemetry.choice.reason ?? null, chip: j.meta.telemetry.choice.chip ?? null,
+          lookups: Array.isArray(j.meta.telemetry.choice.tests) ? j.meta.telemetry.choice.tests.map((x) => x.result) : null } : null,
+        tail: String(j.stderr_tail ?? '').slice(-1500) })), (e) => 'threw: ' + String(e))`,
     )
     .catch((e) => `threw: ${e.message}`);
 }
@@ -369,6 +374,13 @@ export function leftSeconds(pace) {
  *  Done, Failed or Cancelled, or on `endsWhen(state)` (the app closing). */
 async function watched(t, file, { label, overwrite = existsSync(file), act = null, setup = null, endsWhen = null, endMs = 40 * 60_000 } = {}) {
   await openExportDialog(t.d);
+  // The dialog looks at the graphics chip as it opens (ChipRow: what is remembered of the chip's test, then its status), and until that look
+  // has answered its Export sends Full quality, the processor (ExportSettingsView `start`: `look.offered`). A person reads the dialog first;
+  // the lane waits for the look (its row is drawn behind the closed Advanced settings), at most 30 s, and keeps how long it took.
+  const opened = performance.now();
+  const dialogReadyMs = await t.d
+    .waitFor(`!!document.querySelector('[aria-label="export video"] [data-testid=chip-row]')`, 30_000)
+    .then(() => Math.round(performance.now() - opened), () => null);
   await sleep(1500);
   if (setup) await setup(t.d);
   const estimate = await t.d.eval(`document.querySelector('[aria-label="export estimate"]')?.innerText?.trim() ?? null`).catch(() => null);
@@ -510,6 +522,7 @@ async function watched(t, file, { label, overwrite = existsSync(file), act = nul
     dialogAfter: String(end.all ?? "").slice(0, 900),
     saveToEndMs: Math.round(endedAt * 1000),
     savedWall,
+    dialogReadyMs,
     estimateBefore: estimate,
     dialogBefore: String(dialogBefore.all ?? "").slice(0, 900),
     procs: list.map((p) => ({ ...p, cmd: p.cmd.length > 1400 ? `${p.cmd.slice(0, 900)} … ${p.cmd.slice(-400)}` : p.cmd })),
@@ -528,7 +541,7 @@ async function watched(t, file, { label, overwrite = existsSync(file), act = nul
     partials: partialsIn(path.dirname(file)),
     journal: journalStates(),
   };
-  t.note(`${label}: ${end.status} in ${endedAt} s; roles ${JSON.stringify(out.roles)}; segments ${JSON.stringify(out.segmentsRun)}, at most ${maxSegmentsAtOnce} at once; estimate before: ${estimate ?? "none"}`);
+  t.note(`${label}: ${end.status} in ${endedAt} s; roles ${JSON.stringify(out.roles)}; segments ${JSON.stringify(out.segmentsRun)}, at most ${maxSegmentsAtOnce} at once; estimate before: ${estimate ?? "none"}; the dialog's chip look answered ${dialogReadyMs === null ? "not within 30 s" : `${dialogReadyMs} ms after it opened`}; the encoder chosen ${JSON.stringify([...jobs.values()].map((j) => j.choice ?? null))}`);
   return out;
 }
 
@@ -1201,9 +1214,11 @@ export const scenarios = [
       await project(t);
       const card = await cardState(t.d);
       t.note(`quit: after the next start the card says ${JSON.stringify(card?.text ?? null)}`);
-      // And the export again works.
+      // And the export again works: drawn in segments again, the same file as the first segmented export.
       const again = await watched(t, file, { label: "after quit" });
       t.check("quit: the export again finishes", again.status === "Done" && existsSync(file), `${again.status} ${again.error ?? ""}`);
+      t.note(`quit: the first Export dialog after the next start looked at the graphics chip in ${again.dialogReadyMs ?? "more than 30000"} ms`);
+      drawnInSegments(t, "after quit", again, { expect: true });
       let got = null;
       if (again.status === "Done" && existsSync(file)) {
         got = await judged(t, "after quit", file);
@@ -1226,25 +1241,46 @@ export const scenarios = [
       if (!ready.ok) return t.notRun(`the PC cannot be squeezed now: ${ready.why}`);
       const file = path.join(outDir(t), "p3 memory.mp4");
       let squeezed = null;
-      const run = await watched(t, file, {
-        label: "memory",
-        act: async (s) => {
-          if (squeezed) return null;
-          const seg0 = s.running.find((p) => p.role === "segment" && p.index === 0);
-          // Before a quarter of the pictures is made: the stop must start it again.
-          if (!seg0 || !(typeof s.bar === "number" && s.bar > 0 && s.bar < 12)) return null;
-          const line = squeezeLine(os.freemem());
-          if (line.refused) {
-            squeezed = { refused: line.refused };
-            return `no squeeze: ${line.refused}`;
-          }
-          const sq = squeeze({ targetPid: seg0.pid, below: line.below, maxMs: 30_000 });
-          squeezed = { at: s.at, bar: s.bar, line, pid: sq.pid, done: sq.done };
-          return `squeezed the PC under ${mib(line.below)} MiB available while segment 0 (pid ${seg0.pid}) ran at ${s.bar}%`;
-        },
-      });
+      // The segments that run when the squeeze starts are held still until it ends. On a PC with much free memory the squeeze takes seconds to
+      // reach the floor, longer than a segment of this project lasts (15 Dec: the first segment ended while the PC still had 9 GB free), and a
+      // stop once a quarter of the pictures is made is final by design. Held, the export stands where it was when the PC ran short.
+      const held = [];
+      const letGo = async () => {
+        const out = [];
+        for (const pid of held.splice(0)) out.push({ pid, ...(await holdProcess(pid, false)) });
+        return out;
+      };
+      let run;
+      try {
+        run = await watched(t, file, {
+          label: "memory",
+          act: async (s) => {
+            if (squeezed) return null;
+            const seg0 = s.running.find((p) => p.role === "segment" && p.index === 0);
+            // Before a quarter of the pictures is made: the stop must start it again.
+            if (!seg0 || !(typeof s.bar === "number" && s.bar > 0 && s.bar < 12)) return null;
+            const line = squeezeLine(os.freemem());
+            if (line.refused) {
+              squeezed = { refused: line.refused };
+              return `no squeeze: ${line.refused}`;
+            }
+            const segments = s.running.filter((p) => p.role === "segment");
+            for (const p of segments) if ((await holdProcess(p.pid, true)).said === "0") held.push(p.pid);
+            const sq = squeeze({ targetPid: seg0.pid, below: line.below, maxMs: 45_000 });
+            squeezed = { at: s.at, bar: s.bar, line, pid: sq.pid, held: [...held], done: sq.done };
+            squeezed.letGo = sq.done.then(() => letGo());
+            return `held segment(s) ${segments.map((p) => p.index).join(", ")} still and squeezed the PC under ${mib(line.below)} MiB available while segment 0 (pid ${seg0.pid}) stood at ${s.bar}%`;
+          },
+        });
+      } finally {
+        if (held.length) await letGo();
+      }
       const result = squeezed?.done ? await squeezed.done : null;
+      const letGone = squeezed?.letGo ? await squeezed.letGo : [];
       if (squeezed?.refused) return t.notRun(`no squeeze: ${squeezed.refused}`);
+      if (result && result.underAtMs === null)
+        return t.notRun(`the squeeze never took the PC under ${mib(result.below)} MiB (${JSON.stringify(result.end)}): the app's floor was not reached, so the run says nothing about the app`);
+      t.note(`memory: held ${JSON.stringify(squeezed?.held ?? [])}, let go after the squeeze ${JSON.stringify(letGone)}`);
       t.check("memory: the PC was squeezed while the first segment ran, before a quarter was made", !!squeezed && !!result, JSON.stringify({ at: squeezed?.at, bar: squeezed?.bar, end: result?.end, underAtMs: result?.underAtMs }));
       const firstJob = run.procs.filter((p) => p.role === "segment");
       const afterSqueeze = run.procs.filter((p) => squeezed && p.firstAt > squeezed.at + 1);
@@ -1264,7 +1300,7 @@ export const scenarios = [
       if (run.status === "Done" && existsSync(file)) got = await judged(t, "memory", file, { keysAtJoins: false });
       if (got && shared.onePiece) sameShape(t, "memory", { label: "memory", file, judged: got }, shared.onePiece);
       nothingLeft(t, "memory", run);
-      keep(t, "memory", { squeeze: squeezed && { ...squeezed, done: undefined, result }, run, file: got });
+      keep(t, "memory", { squeeze: squeezed && { ...squeezed, done: undefined, letGo: undefined, result, letGone }, run, file: got });
       await closeDialog(t);
     },
   },
