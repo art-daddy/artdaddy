@@ -1020,8 +1020,8 @@ async function inspectTimeline(
   const lean = lookLean();
   const gpu = lookDecodeFor(ctx, lean);
   // The look's place in the app's one pool of look processes (lookPool.ts): its frames wait there for a slot with every
-  // other look's, and share the PC's decoder threads with them.
-  const pool = beginLook(Math.min(FRAME_LANES, nums.length));
+  // other look's, at most four timeline frames at once, and share the PC's decoder threads with them.
+  const pool = beginLook(Math.min(FRAME_LANES, nums.length), undefined, "timeline");
 
   const renderFrame = async (frame: number): Promise<FrameShot> => {
     const began = Date.now();
@@ -1074,10 +1074,14 @@ async function inspectTimeline(
     const times = { wait_ms: 0, run_ms: 0 };
     const pooled: ClientToolContext = {
       ...ctx,
-      runner: lookRunner(ctx.runner, (t) => {
-        times.wait_ms += t.wait_ms;
-        times.run_ms += t.run_ms;
-      }),
+      runner: lookRunner(
+        ctx.runner,
+        (t) => {
+          times.wait_ms += t.wait_ms;
+          times.run_ms += t.run_ms;
+        },
+        "timeline",
+      ),
     };
     let rr = await runRenderPlan(pooled, plan);
     let rendered = rr.code === 0 && (await ctx.store.exists(out));

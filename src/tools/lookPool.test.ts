@@ -2,7 +2,14 @@ import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 
 import { startedForLook, type CommandResult, type CommandRunner } from "./command";
-import { LOOK_SLOTS, LookPool, type LookRunTimes } from "./lookPool";
+import {
+  LOOK_SLOTS,
+  LookPool,
+  TIMELINE_LOOK_SLOTS,
+  lookSlots,
+  type LookKind,
+  type LookRunTimes,
+} from "./lookPool";
 
 /** A runner whose processes end when the test says, and that records what ran and how many ran at once. */
 function heldRunner() {
@@ -157,22 +164,92 @@ describe("the app's one pool of look processes", () => {
     ]);
   });
 
-  it("is one pool for the whole app: four looks of four lanes run four processes, not sixteen", async () => {
-    const pool = new LookPool();
+  it("is one pool for the whole app: four timeline looks of four lanes run four processes, not sixteen, however wide the pool", async () => {
+    const pool = new LookPool(16);
     const held = heldRunner();
     const looks = Array.from({ length: 4 }, (_, l) =>
       Promise.all(
-        Array.from({ length: 4 }, (_, f) => pool.runner(held.runner).run("ffmpeg", [`l${l}f${f}`])),
+        Array.from({ length: 4 }, (_, f) =>
+          pool.runner(held.runner, undefined, "timeline").run("ffmpeg", [`l${l}f${f}`]),
+        ),
       ),
     );
     await settle();
-    expect(held.live).toHaveLength(LOOK_SLOTS);
+    expect(held.live).toHaveLength(TIMELINE_LOOK_SLOTS);
     while (held.live.length) {
       held.live.shift()!.end();
       await settle();
     }
     await Promise.all(looks);
-    expect(held.most()).toBe(LOOK_SLOTS);
+    expect(held.most()).toBe(TIMELINE_LOOK_SLOTS);
+  });
+
+  it("lets media frames use the slots a timeline frame may not, and keeps the order asked within each kind", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1, max: 8 }),
+        fc.integer({ min: 1, max: 4 }),
+        fc.array(fc.tuple(fc.boolean(), fc.nat(1000)), { minLength: 1, maxLength: 40 }),
+        async (slots, timelineSlots, asks) => {
+          const pool = new LookPool(slots, Date.now, () => 16, timelineSlots);
+          const held = heldRunner();
+          const kindOf = new Map<string, LookKind>();
+          const results = asks.map(([timeline], i) => {
+            const name = `${timeline ? "t" : "m"}${i}`;
+            kindOf.set(name, timeline ? "timeline" : "media");
+            return pool.runner(held.runner, undefined, kindOf.get(name)).run("ffmpeg", [name]);
+          });
+          await settle();
+          for (let step = 0; held.live.length; step += 1) {
+            const running = held.live.map((p) => kindOf.get(p.name));
+            const timelines = running.filter((k) => k === "timeline").length;
+            expect(running.length).toBeLessThanOrEqual(slots);
+            expect(timelines).toBeLessThanOrEqual(Math.min(slots, timelineSlots));
+            // Nothing waits that could run: a free slot is only left while every waiter is a timeline frame at its limit.
+            const waiting = asks.length - held.started.length;
+            if (waiting > 0 && running.length < slots) {
+              const left = [...kindOf.keys()].filter((n) => !held.started.includes(n));
+              expect(left.every((n) => kindOf.get(n) === "timeline")).toBe(true);
+              expect(timelines).toBe(Math.min(slots, timelineSlots));
+            }
+            const pick = asks[step % asks.length][1] % held.live.length;
+            held.live.splice(pick, 1)[0].end();
+            await settle();
+          }
+          await Promise.all(results);
+          for (const kind of ["media", "timeline"] as const) {
+            const asked = [...kindOf.keys()].filter((n) => kindOf.get(n) === kind);
+            expect(held.started.filter((n) => kindOf.get(n) === kind)).toEqual(asked);
+          }
+          expect(pool.state()).toEqual({ running: 0, waiting: 0, looks: 0 });
+        },
+      ),
+      { numRuns: 80 },
+    );
+  });
+});
+
+describe("the pool's size", () => {
+  it("is one slot per logical processor, from 4 to 16, and 4 when the PC does not say", () => {
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.double({ noNaN: false }),
+          fc.integer({ min: -4, max: 256 }),
+          fc.constantFrom(NaN, Infinity, -Infinity, 0),
+        ),
+        (cores) => {
+          const slots = lookSlots(cores);
+          expect(Number.isInteger(slots)).toBe(true);
+          expect(slots).toBeGreaterThanOrEqual(4);
+          expect(slots).toBeLessThanOrEqual(16);
+          if (Number.isFinite(cores) && cores >= 4 && cores < 17)
+            expect(slots).toBe(Math.floor(cores));
+          if (!Number.isFinite(cores) || cores < 5) expect(slots).toBe(4);
+        },
+      ),
+    );
+    expect([2, 8, 12, 16, 64].map(lookSlots)).toEqual([4, 8, 12, 16, 16]);
   });
 });
 
@@ -247,6 +324,18 @@ describe("the decoder threads a look process may use", () => {
     const more = [pool.begin(1), pool.begin(1), pool.begin(1)];
     expect(one.threads()).toBe(4);
     for (const h of [one, ...more]) h.end();
+  });
+
+  it("a timeline frame's decoders share the PC only with the timeline frames that can run beside it", () => {
+    const pool = new LookPool(16, Date.now, () => 16);
+    const timeline = Array.from({ length: 4 }, () => pool.begin(4, undefined, "timeline"));
+    // four looks want sixteen frames, but only four timeline frames run at once
+    for (const h of timeline) expect(h.threads()).toBe(4);
+    const media = Array.from({ length: 4 }, () => pool.begin(4));
+    // sixteen media frames may run at once: one thread each
+    for (const h of media) expect(h.threads()).toBe(1);
+    for (const h of timeline) expect(h.threads()).toBe(4);
+    for (const h of [...timeline, ...media]) h.end();
   });
 
   it("says nothing when the PC does not say how many processors it has (ffmpeg chooses, as before)", () => {

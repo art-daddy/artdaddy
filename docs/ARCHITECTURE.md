@@ -213,7 +213,11 @@ Every tool the model can call that executes locally.
   refs. **`editorContext.ts`** — ambient playhead/selection snapshot for reads.
 - **Media / ffmpeg**: `media.ts` (`probe_media`, `run_ffmpeg`, `clip_video`,
   `crop_image`), `inspect.ts` (`inspect_media` / `inspect_timeline` / `inspect_color`
-  → colour **scopes**), `decode.ts`, `geminiEncode.ts` (low-res proxy for the model).
+  → colour **scopes**), `lookPool.ts` (the app's one pool of look processes: how many
+  run at once, their share of decoder threads, started at full speed on Windows),
+  `lookLean.ts` (a switch, off unless set: a timeline look composited at its own size
+  and read from the preview copy, on the export's renderer), `decode.ts`,
+  `geminiEncode.ts` (low-res proxy for the model).
 - **Net / library**: `net.ts` (yt-dlp `download_video` / `youtube_search` /
   `video_get_metadata`), `import.ts` (`import_media`), `library.ts` (`library_op`),
   `artifacts.ts` (`read_file` / `write_file` / `patch_file`), `attachments.ts`,

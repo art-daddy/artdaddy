@@ -20,7 +20,7 @@ import { paceModel, spanLimitS, SPEECH_PACE_KEY, type SpeechBackend } from "./sp
 import { CAP_S } from "./speechPlan";
 import { ProjectStoreAccess, joinPath, type FsLike } from "./store";
 import { createLookDecoder } from "./lookDecode";
-import { __resetLookPool, LOOK_SLOTS } from "./lookPool";
+import { __resetLookPool, LookPool, TIMELINE_LOOK_SLOTS } from "./lookPool";
 import type { LookReport } from "./lookReport";
 import { proxyRel } from "../preview/proxyPaths";
 import { registerLibraryClip } from "./import";
@@ -1802,9 +1802,10 @@ describe("inspectTimelineTool", () => {
   });
 
   // art-daddy/backlog#273: four looks at once ran sixteen ffmpeg (four lanes each), and in the field one frame of a
-  // 480x272 clip then took two minutes. The app runs at most four look processes at once, whoever asks.
+  // 480x272 clip then took two minutes. The app runs at most four timeline frames at once, whoever asks, however many
+  // processes its pool lets media looks run.
   it("four looks at once run at most four ffmpeg at a time between them, and every frame still comes back", async () => {
-    __resetLookPool();
+    __resetLookPool(new LookPool(16));
     const fs = new MockFs();
     seedTimeline(fs, longTimeline(900));
     let inFlight = 0;
@@ -1833,7 +1834,9 @@ describe("inspectTimelineTool", () => {
     )) as Any[];
     for (const r of looks) expect(r.frames_attached).toBe(12);
     expect(peak, "frames rendered one at a time").toBeGreaterThan(1);
-    expect(peak, "more look processes at once than the app allows").toBeLessThanOrEqual(LOOK_SLOTS);
+    expect(peak, "more timeline frames at once than the app allows").toBeLessThanOrEqual(
+      TIMELINE_LOOK_SLOTS,
+    );
   });
 
   // art-daddy/backlog#273: a look's frames ran at the window's speed on Windows while exports ran at full speed.
