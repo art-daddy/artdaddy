@@ -27,6 +27,9 @@
 // AT THE FLOOR: run with ARTDADDY_QA_RENDER_FREE_BYTES=4831838208 (4.5 GiB) in the environment and a debug app built with #186's second
 // round works out every export's limits for that much free memory, the 16 GB floor's 4,096 MiB committed and 3,584 MiB resident, on this
 // PC (a shipped build never reads it). Each export then checks that the app's own job reported those limits.
+// Each finished export must also have taught the app's estimate (its calibration list grew), unless the page's timers stood still 30 s
+// while it ran (a minimised or covered window): then the export's watch cannot vouch for its time and the estimate learns nothing, by
+// design, which is noted with the page's visibility.
 // Each export is watched from Save to its end: the dialog before Export, the live command line of every ffmpeg of the app, every
 // process's memory every 200 ms (with its own peaks), the native job's own peaks (stderr `native render ...`), the scratch folder's
 // files and size, and afterwards the file (size, length, frames, a full decode, SHA-256), the journal and what is left on disk.
@@ -487,6 +490,38 @@ function hasOnePass(d) {
     .catch(() => null);
 }
 
+/** How many finished exports the page remembers for its estimate (src/store/exportJob.ts). */
+function calibrationCount(d) {
+  return d
+    .eval(`(() => { try { const all = JSON.parse(localStorage.getItem('artdaddy-export-calibration-v4') ?? '[]'); return Array.isArray(all) ? all.length : null; } catch { return null; } })()`)
+    .catch(() => null);
+}
+
+/** A one-second timer in the page and the page's visibility, from Save to the end. The estimate learns only from an export its watch saw
+ *  working all along (exportTrace.ts `timedWork`): a gap of more than 30 s between the watch's ticks reads as the PC asleep, and a page
+ *  hidden for five minutes (the window minimised, or covered) gets its timers run about once a minute (the estimate lane's minimised row),
+ *  so its export teaches nothing. */
+function pageTimerProbe(d) {
+  return d
+    .eval(
+      `(() => { const old = window.__qa186timer; if (old) { clearInterval(old.id); document.removeEventListener('visibilitychange', old.seen); }
+        const t = window.__qa186timer = { last: Date.now(), maxGap: 0, over30: 0, vis: [document.visibilityState] };
+        t.seen = () => t.vis.push(document.visibilityState); document.addEventListener('visibilitychange', t.seen);
+        t.id = setInterval(() => { const n = Date.now(); const g = n - t.last; if (g > t.maxGap) t.maxGap = g; if (g > 30000) t.over30++; t.last = n; }, 1000);
+        return true; })()`,
+    )
+    .catch(() => null);
+}
+
+function pageTimerRead(d) {
+  return d
+    .eval(
+      `(() => { const t = window.__qa186timer; if (!t) return null; clearInterval(t.id); document.removeEventListener('visibilitychange', t.seen); window.__qa186timer = null;
+        return { maxGapMs: Math.max(t.maxGap, Date.now() - t.last), gapsOver30s: t.over30, visibility: t.vis }; })()`,
+    )
+    .catch(() => null);
+}
+
 async function reload(t) {
   await t.d.eval("setTimeout(() => location.reload(), 50), 'ok'").catch(() => null);
   await t.sleep(4000);
@@ -556,6 +591,8 @@ async function watchedExport(t, { label, file, width, height, seconds, cancelAt 
   const endedBefore = new Set(Object.keys((await endedJobs(t.d)) ?? {}));
   facts.machine = await t.machine();
   facts.dialog = await dialogBefore(t, { waitForLight });
+  facts.calibrationsBefore = await calibrationCount(t.d);
+  await pageTimerProbe(t.d);
   const sampler = processSampler(t);
   const scratch = scratchWatcher(path.join(t.dir, "scratch-copy"));
   facts.journalBefore = journalStates();
@@ -690,6 +727,7 @@ async function watchedExport(t, { label, file, width, height, seconds, cancelAt 
   // The job that reported its peaks (the streamed export's native job); the last one when there were several.
   facts.native = [...facts.jobs].reverse().map((j) => j.diagnostics).find((x) => x.budget || x.resident) ?? null;
   facts.rows = await exportRows(t.d, path.basename(file));
+  facts.pageTimer = await pageTimerRead(t.d);
   facts.calibrationLast = await t.d
     .eval(`(() => { try { const all = JSON.parse(localStorage.getItem('artdaddy-export-calibration-v4') ?? '[]'); const c = all[all.length - 1];
       return c ? { count: all.length, encoder: c.encoder ?? null, size: c.output ? c.output.width + 'x' + c.output.height : null, engine: c.engine ?? null,
@@ -810,6 +848,13 @@ async function judge(t, f, { veryfast = false, bytes = false, streamed: keepsStr
   t.check(`${label}: ${wantFrames} frames (30 fps)`, frames !== null && Math.abs(frames - wantFrames) <= 1, `${frames} frames`);
   const decoded = decodesCleanly(f.path);
   t.check(`${label}: every frame decodes without an error`, decoded.ok, decoded.errors);
+  // The export teaches the app's estimate of the next one like it, when its watch could vouch for its time: the page's timers never stood
+  // still 30 s from Save to the end (a hidden page's are run about once a minute, and then nothing is learned, by design).
+  const learned = typeof f.calibrationsBefore === "number" && typeof f.calibrationLast?.count === "number" && f.calibrationLast.count > f.calibrationsBefore;
+  const timer = f.pageTimer ?? null;
+  const memory = JSON.stringify({ before: f.calibrationsBefore, after: f.calibrationLast, pageTimer: timer });
+  if (timer && timer.maxGapMs < 30_000) t.check(`${label}: the export taught the app's estimate (its page's timers never stood still 30 s)`, learned, memory);
+  else t.note(`${label}: the page's timers stood still ${timer ? round1(timer.maxGapMs / 1000) : "?"} s at most (visibility ${JSON.stringify(timer?.visibility ?? null)}), so the export's watch could not vouch for its time; the estimate ${learned ? "learned from it all the same" : "learned nothing, as designed"}: ${memory}`);
   t.note(`${label}: ${f.size} bytes, sha256 ${f.sha256}; encoder remembered as ${JSON.stringify(f.calibrationLast)}`);
   keep(t, `${label}.file`, { info, frames, decoded, size: f.size, sha256: f.sha256 });
   if (bytes && COMPARE_RUN) {
