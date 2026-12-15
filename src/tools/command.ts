@@ -9,6 +9,9 @@ export interface CommandResult {
 export interface CommandStep {
   args: string[];
   duration: number;
+  /** What the step makes in a segmented export (render.ts, exportSegments.ts): the export's continuous sound (`audio`) or one segment of its
+   *  picture (`segment`). Absent on every other plan's steps. */
+  role?: "audio" | "segment";
 }
 
 export interface CommandRunner {

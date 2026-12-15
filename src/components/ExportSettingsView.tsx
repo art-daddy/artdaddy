@@ -26,6 +26,9 @@ import type { ExportResolution } from "../timeline/exportOptions";
 import type { ProjectFacts } from "../timeline/exportRoute";
 import type { RenderWorkload } from "../timeline/renderPlan";
 import AdvancedSettings from "./AdvancedSettings";
+import BrandingSwitches from "./BrandingSwitches";
+import ChipNotice from "./ChipNotice";
+import { ChipRowReporter, type ChipRowReport } from "./chipRowReport";
 import ChoiceRow from "./ChoiceRow";
 import type { ExportSettings } from "./ExportDialog";
 import ExportQueuePane from "./ExportQueuePane";
@@ -64,6 +67,9 @@ export default function ExportSettingsView({
   const [picked, setPicked] = useState<Choice>("quality");
   const [overrides, setOverrides] = useState<Overrides>({});
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  // What the Graphics chip row behind the door knows, so the front can say a saved Off or an old NVIDIA driver while the door is closed (#608).
+  const [chipReport, setChipReport] = useState<ChipRowReport | null>(null);
+  const settingsRef = useRef<HTMLDivElement>(null);
   // Without the row the choice is Quality and nothing can change it.
   const choice: Choice = fastChoice ? picked : "quality";
   const latest = useRef({ choice, overrides });
@@ -107,10 +113,13 @@ export default function ExportSettingsView({
   };
 
   const sizes = sizeEntries(facts);
+  // After the click back to Auto the line and its button go away; focus moves to the door, where the chip's switch now says Auto.
+  const focusDoor = () =>
+    settingsRef.current?.querySelector<HTMLElement>('[aria-controls="export-advanced"]')?.focus();
 
   return (
     <>
-      <div className="mt-3 space-y-3">
+      <div ref={settingsRef} className="mt-3 space-y-3">
         {fastChoice && (
           <ChoiceRow choice={choice} figure={null} onPick={pickChoice} closeTip={tipRef} />
         )}
@@ -130,32 +139,37 @@ export default function ExportSettingsView({
             </select>
           </Field>
         )}
-        <AdvancedSettings
-          open={advancedOpen}
-          onToggle={() => setAdvancedOpen((before) => !before)}
-          summary={fastChoice ? summaryFor(shown, facts) : null}
-          fasterLine={
-            choice === "quality" && look.faster !== null ? D2_WORDS.lightCompressionLine : null
-          }
-          rates={rateEntriesFor(facts, fastChoice)}
-          fps={shown.fps}
-          onFps={(value) => pick({ fps: value })}
-          qualities={qualityEntries()}
-          quality={shown.quality}
-          onQuality={(value) => pick({ quality: value })}
-          fastChosen={choice === "fast"}
-          chip={
-            workload
-              ? {
-                  workload,
-                  resolution: shown.resolution,
-                  fps: shown.fps,
-                  onChange: look.bumpChip,
-                  onDrawn: look.onChipRowDrawn,
-                }
-              : null
-          }
-        />
+        <ChipRowReporter.Provider value={setChipReport}>
+          <AdvancedSettings
+            open={advancedOpen}
+            onToggle={() => setAdvancedOpen((before) => !before)}
+            summary={fastChoice ? summaryFor(shown, facts) : null}
+            fasterLine={
+              choice === "quality" && look.faster !== null ? D2_WORDS.lightCompressionLine : null
+            }
+            rates={rateEntriesFor(facts, fastChoice)}
+            fps={shown.fps}
+            onFps={(value) => pick({ fps: value })}
+            qualities={qualityEntries()}
+            quality={shown.quality}
+            onQuality={(value) => pick({ quality: value })}
+            fastChosen={choice === "fast"}
+            chip={
+              workload
+                ? {
+                    workload,
+                    resolution: shown.resolution,
+                    fps: shown.fps,
+                    onChange: look.bumpChip,
+                    onDrawn: look.onChipRowDrawn,
+                  }
+                : null
+            }
+          />
+        </ChipRowReporter.Provider>
+        {/* Under the door and only while it is closed: open, the chip row behind it says the same. */}
+        {!advancedOpen && <ChipNotice report={chipReport} onTurnedOn={focusDoor} />}
+        <BrandingSwitches />
       </div>
 
       <ExportQueuePane />
