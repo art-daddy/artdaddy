@@ -2086,9 +2086,11 @@ mod tests {
     #[cfg(target_os = "linux")]
     {
       let _ = (control, before);
-      let dir = dir.canonicalize().unwrap();
+      // The folder is gone once a start that failed has dropped it; a process still in it would show as "<folder> (deleted)".
+      let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+      let deleted = std::path::PathBuf::from(format!("{} (deleted)", dir.display()));
       std::fs::read_dir("/proc").unwrap().flatten().filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
-        .any(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd == dir))
+        .any(|pid| std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|cwd| cwd == dir || cwd == deleted))
     }
   }
 
