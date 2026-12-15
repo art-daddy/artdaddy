@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import fc from "fast-check";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
@@ -36,6 +37,7 @@ import {
   renderTimelineTool,
   resolveClipSources,
   runRenderPlan,
+  seekMarginFor,
   spendsExtraMemory,
   type RenderPlan,
 } from "./render";
@@ -428,6 +430,144 @@ describe("buildRenderCommand — one frame (UJ-012)", () => {
     expect(seek).toBeLessThanOrEqual(540);
     // the same clip in an export still starts at its source_in
     expect(seekOf(buildRenderCommand(tenMinutes, "/o.mp4").args, "/long.mp4")).toBe(0);
+  });
+
+  // art-daddy/backlog#273: the two seconds are for a source with gaps in its frames. A source a look's probe says has none
+  // needs only the fps filter's frames before the window, so its seek lands one second early; nothing a look can ask
+  // makes it land later than one second or earlier than two.
+  it("lands one second early for a source the look says has no gaps, two otherwise, and never outside that", () => {
+    const tenMinutes = tl([
+      { media_ref: "/long.mp4", source_in: 0, source_out: 600, timeline_in: 0, timeline_out: 600 },
+    ]);
+    const seek = (margin?: (path: string) => number): number =>
+      seekOf(
+        buildRenderCommand(
+          tenMinutes,
+          "/f.png",
+          {},
+          { frame: 30 * 540, ...(margin ? { seekMargin: margin } : {}) },
+        ).args,
+        "/long.mp4",
+      );
+    expect(seek()).toBe(538);
+    expect(seek(() => 2)).toBe(538);
+    expect(seek(() => 1)).toBe(539);
+    for (const asked of [0, 0.5, -3, Number.NaN, 1.9, 5, 99, Infinity])
+      expect([538, 539], `seekMargin ${asked}`).toContain(seek(() => asked));
+    // the graph moves the clock back by exactly what the seek moved
+    const graph = (margin: number): string => {
+      const args = buildRenderCommand(
+        tenMinutes,
+        "/f.png",
+        {},
+        { frame: 30 * 540, seekMargin: () => margin },
+      ).args;
+      return args[args.indexOf("-filter_complex") + 1];
+    };
+    expect(graph(1)).toContain("setpts=PTS-1/TB");
+    expect(graph(2)).toContain("setpts=PTS-2/TB");
+  });
+
+  // art-daddy/backlog#273: a window that seeked early decoded up to two seconds of frames before its own, and every one
+  // of them was cropped, flipped and scaled to its box (the canvas, for a full-screen layer) before the fps filter threw
+  // it away. The fps filter now runs first on such a layer; the export, which has no margin, keeps its order.
+  it("drops a seeked layer's margin frames before anything works on their pixels; an export keeps its order", () => {
+    const clip = {
+      media_ref: "/long.mp4",
+      source_in: 0,
+      source_out: 600,
+      timeline_in: 0,
+      timeline_out: 600,
+      fit: "cover",
+      crop: { left: 0.1, right: 0.1 },
+      flip: { h: true },
+      transform: { scale: 0.8 },
+    };
+    const chainOf = (args: string[]): string => {
+      const graph = args[args.indexOf("-filter_complex") + 1];
+      return graph.split(";").find((part) => part.startsWith("[0:v]")) ?? "";
+    };
+    const firstAt = (chain: string, filters: string[]): number =>
+      Math.min(
+        ...filters.map((f) => chain.indexOf(f)).filter((i) => i >= 0),
+        Number.POSITIVE_INFINITY,
+      );
+    const pixelWork = ["crop=", "hflip", "vflip", "scale=", "pad="];
+    const look = chainOf(buildRenderCommand(tl([clip]), "/f.png", {}, { frame: 30 * 540 }).args);
+    expect(look).toContain("setpts=PTS-2/TB");
+    expect(look.indexOf("fps=fps=30")).toBeGreaterThan(-1);
+    expect(look.indexOf("fps=fps=30")).toBeLessThan(firstAt(look, pixelWork));
+    // the same filters, the same once each: only the order moved
+    expect(look.match(/fps=fps=/g)).toHaveLength(1);
+    const exported = chainOf(buildRenderCommand(tl([clip]), "/o.mp4").args);
+    expect(exported.indexOf("fps=fps=30")).toBeGreaterThan(firstAt(exported, pixelWork));
+    // a window that did not seek (the frame is under a second into its clip) keeps the export's order too
+    const near = chainOf(buildRenderCommand(tl([clip]), "/f.png", {}, { frame: 12 }).args);
+    expect(near).not.toMatch(/setpts=PTS-\d+\/TB/);
+    expect(near.indexOf("fps=fps=30")).toBeGreaterThan(firstAt(near, pixelWork));
+  });
+
+  // art-daddy/backlog#273: a look's command brings its share of the PC's decoder threads (tools/lookPool.ts) and splits it
+  // between its video inputs; without one it keeps today's count.
+  it("splits a look's thread share between the window's video inputs, and keeps today's count without one", () => {
+    const three = {
+      canvas: { width: 1920, height: 1080, fps: 30 },
+      tracks: ["a", "b", "c"].map((id, z) => ({
+        id,
+        kind: "video",
+        z,
+        clips: [
+          {
+            media_ref: `/${id}.mp4`,
+            source_in: 0,
+            source_out: 60,
+            timeline_in: 0,
+            timeline_out: 60,
+            transform: { scale: 0.5 },
+          },
+        ],
+      })),
+    } as Timeline;
+    const threadsOf = (args: string[]): string[] =>
+      optionsBeforeEachInput(args).map((e) => {
+        const at = e.options.indexOf("-threads:v");
+        return at < 0 ? "default" : e.options[at + 1];
+      });
+    const window = (threads?: number) =>
+      buildRenderCommand(three, "/f.png", {}, { frame: 30, ...(threads ? { threads } : {}) }).args;
+    expect(threadsOf(window(8))).toEqual(["2", "2", "2"]);
+    expect(threadsOf(window(2))).toEqual(["1", "1", "1"]); // one each at the least
+    expect(threadsOf(window(16))).toEqual(["5", "5", "5"]);
+    expect(threadsOf(window())).toEqual(
+      threadsOf(buildRenderCommand(three, "/f.png", {}, { frame: 30 }).args),
+    );
+    expect(threadsOf(window())).toEqual(["8", "8", "8"]); // decoderThreads' own count for three inputs
+  });
+
+  it("asks for the one-second margin only when a probe says the frames come at one constant rate", () => {
+    fc.assert(
+      fc.property(fc.double({ min: 1, max: 240, noNaN: true }), (rate) => {
+        expect(seekMarginFor({ fps: rate, avg_fps: rate })).toBe(1);
+        // an average below the nominal rate means frames are missing somewhere: a gap to bridge
+        expect(seekMarginFor({ fps: rate, avg_fps: rate * 0.99 })).toBe(2);
+        expect(seekMarginFor({ fps: rate, avg_fps: rate * 1.01 })).toBe(2);
+      }),
+    );
+    // 29.97 is one constant rate whichever way it is written
+    expect(seekMarginFor({ fps: 30000 / 1001, avg_fps: 2997 / 100 })).toBe(1);
+    for (const video of [
+      null,
+      undefined,
+      {},
+      { fps: 30 },
+      { avg_fps: 30 },
+      { fps: 0, avg_fps: 0 },
+      { fps: -30, avg_fps: -30 },
+      { fps: Number.NaN, avg_fps: 30 },
+      { fps: "30/1", avg_fps: "30/1" },
+      { fps: Infinity, avg_fps: Infinity },
+    ])
+      expect(seekMarginFor(video as Any), JSON.stringify(video)).toBe(2);
   });
 
   it("gives each VIDEO input the decoder options a look asks for, before its own -i, and nothing else changes", () => {

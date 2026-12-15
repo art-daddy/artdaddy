@@ -945,6 +945,13 @@ export interface FrameWindow {
    *  tools/lookDecode.ts). Only a frame window can ask: an export's command never carries them, so exports
    *  stay byte-identical. A still is never asked about. */
   decode?: (inputPath: string) => readonly string[];
+  /** Whole seconds a seek into this video input may land before the window (see GAP_MARGIN_S): 1 or 2, and 2 (the
+   *  margin a screen recording's gaps need) when not said. A look shortens it for a source with no gaps in its frames
+   *  (tools/inspect.ts `seekMarginFor`): the margin's frames are decoded for nothing there. */
+  seekMargin?: (inputPath: string) => number;
+  /** The decoder threads this one command may use, shared by its video inputs (tools/lookPool.ts): a look's share of
+   *  the PC. Absent: today's count. */
+  threads?: number;
 }
 
 interface Input {
@@ -1067,9 +1074,28 @@ function spanOf(
  *  jumps FORWARD to the next keyframe, so a seek inside it can only show the frame after the gap.
  *  Seeking this far earlier and shifting timestamps back (whole seconds are exact in any time base)
  *  keeps that frame for gaps up to this long. It also hands the fps filter the frames just before
- *  the window's first slot, which it needs to pick the same frame for it the export picks. The
- *  margin's frames are dropped by the fps filter before anything but the scale runs on them. */
+ *  the window's first slot, which it needs to pick the same frame for it the export picks: one
+ *  second is plenty for that, so a source with no gaps may ask for {@link MIN_GAP_MARGIN_S}
+ *  (FrameWindow `seekMargin`). The margin's frames are dropped by the fps filter before anything
+ *  else runs on them: the window's graph runs it first. */
 const GAP_MARGIN_S = 2;
+/** The least a window's seek lands early: the fps filter's frames before the window's first slot. */
+const MIN_GAP_MARGIN_S = 1;
+
+/** The seek margin a look asks for one video source (FrameWindow `seekMargin`), from its probe (tools/media.ts `probePath`
+ *  `video`): {@link MIN_GAP_MARGIN_S} when its frames come at one constant rate (its nominal and average rates agree within
+ *  0.05 %, so there is no gap in its frames to bridge), else {@link GAP_MARGIN_S}: a screen recording, any variable rate, or
+ *  a probe that could not say. Trusts the container's average rate: a gap of 1 to 2 s in an otherwise constant file long
+ *  enough to keep its average within 0.05 % (about an hour at 30 fps) is not seen. */
+export function seekMarginFor(
+  video: { fps?: unknown; avg_fps?: unknown } | null | undefined,
+): number {
+  const nominal = Number(video?.fps);
+  const average = Number(video?.avg_fps);
+  if (!Number.isFinite(nominal) || !Number.isFinite(average) || nominal <= 0 || average <= 0)
+    return GAP_MARGIN_S;
+  return Math.abs(nominal - average) <= nominal * 5e-4 ? MIN_GAP_MARGIN_S : GAP_MARGIN_S;
+}
 
 /** Frames a temporal effect needs BEFORE the one shown, counted after the fps filter (the margin's
  *  frames are dropped before effects run): motion blur averages `frames`, denoise accumulates. */
@@ -1539,6 +1565,11 @@ function buildSingleRenderCommand(
         frame: Math.max(0, Math.trunc(window.frame)),
         t: Math.max(0, Math.trunc(window.frame)) / fps,
         decode: window.decode,
+        seekMargin: window.seekMargin,
+        threads:
+          window.threads !== undefined && Number.isFinite(window.threads) && window.threads >= 1
+            ? Math.trunc(window.threads)
+            : undefined,
       }
     : null;
   // A span (a clip exported on its own): the whole graph with the canvas running only over the
@@ -1815,7 +1846,9 @@ function buildSingleRenderCommand(
           shift = { k: clones + m, m };
           if (isImg) input.lengthArg = fmtUs(usOf(so - si) - deltaUs);
           else {
-            input.marginS = Math.min(GAP_MARGIN_S, Math.floor(deltaUs / 1e6));
+            const asked = Math.floor(win.seekMargin?.(input.path) ?? GAP_MARGIN_S);
+            const margin = Math.min(GAP_MARGIN_S, Math.max(MIN_GAP_MARGIN_S, asked || 0));
+            input.marginS = Math.min(margin, Math.floor(deltaUs / 1e6));
             input.seekArg = fmtUs(usOf(si) + deltaUs - input.marginS * 1e6);
           }
         }
@@ -1924,18 +1957,23 @@ function buildSingleRenderCommand(
     vrecs.filter((rec) => !inputs[rec.inputIdx].isImage).map((rec) => rec.inputIdx),
   );
   // Today's count (exportOptions.ts `decoderThreads`), raised to what a share of the ceiling holds for these inputs' decoded frames
-  // (decoderBudget.ts), then capped by the rung.
+  // (decoderBudget.ts), then capped by the rung. A look's frame window brings its own share of the PC instead (tools/lookPool.ts), split
+  // between its video inputs: the looks that run at once then never ask for more of the PC than it has.
   const videoThreads =
     pass === "audio"
       ? null
-      : capThreads(
-          withinBudget(
-            decoderThreads(options.engine ?? "file-sequence-v1", videoInputIndices.size),
-            [...videoInputIndices].map((index) => inputs[index].frameBytes ?? UNKNOWN_FRAME_BYTES),
-            memoryCeiling,
-          ),
-          RUNG_THREAD_CAPS[rungOf(options.rung)].decoder,
-        );
+      : win?.threads !== undefined && videoInputIndices.size > 0
+        ? Math.max(1, Math.floor(win.threads / videoInputIndices.size))
+        : capThreads(
+            withinBudget(
+              decoderThreads(options.engine ?? "file-sequence-v1", videoInputIndices.size),
+              [...videoInputIndices].map(
+                (index) => inputs[index].frameBytes ?? UNKNOWN_FRAME_BYTES,
+              ),
+              memoryCeiling,
+            ),
+            RUNG_THREAD_CAPS[rungOf(options.rung)].decoder,
+          );
   const videoDecoder = videoThreads === null ? [] : ["-threads:v", String(videoThreads)];
   // Fix 5 (leanDecoders.ts): on the one-pass engine one decoder thread for a picture that fix 3 reads once; null leaves today's options.
   const decoderCap = (readOnce: boolean): string[] | null =>
@@ -2118,8 +2156,18 @@ function buildSingleRenderCommand(
     const decoded = askFirst?.[i]
       ? `[${r.inputIdx}:v]split=2[jin${i}][jpf${i}];[jin${i}]`
       : `[${r.inputIdx}:v]`;
+    // Screen recorders (especially macOS) may advertise 120 fps while emitting no samples for
+    // hundreds of milliseconds when the screen is static. CFR-normalize each occupied clip here,
+    // in the renderer, so ffmpeg repeats the previous picture through source PTS gaps instead of
+    // exposing the black canvas below it. `start_time=0` also anchors the first project frame after
+    // input seeking; real empty TIMELINE spans remain black because no clip overlay is enabled there.
+    const fpsFilter = `fps=fps=${fps}:start_time=0:round=near:eof_action=round`;
+    // A window that seeked early runs it first: the margin's frames (before the window's first slot) are then dropped
+    // before the crop, flip and scale to the box, which made each of them a picture the size of its box for nothing (a
+    // full-screen layer's box is the canvas; art-daddy/backlog#273). Those filters work on each frame alone, so the
+    // frames the fps filter keeps come out the same pixels in either order. An export (no margin) keeps its order.
     const parts = [
-      margin > 0 ? `${decoded}setpts=PTS-${margin}/TB,setsar=1` : `${decoded}setsar=1`,
+      margin > 0 ? `${decoded}setpts=PTS-${margin}/TB,setsar=1,${fpsFilter}` : `${decoded}setsar=1`,
     ];
     // An animated still in a frame window: the one frame the export shows there, repeated at the
     // project rate for as long as a picture's input would run.
@@ -2182,12 +2230,8 @@ function buildSingleRenderCommand(
       if (gradeOnce) parts.push(...r.preAlpha);
       parts.push(...loopParts);
     }
-    // Screen recorders (especially macOS) may advertise 120 fps while emitting no samples for
-    // hundreds of milliseconds when the screen is static. CFR-normalize each occupied clip here,
-    // in the renderer, so ffmpeg repeats the previous picture through source PTS gaps instead of
-    // exposing the black canvas below it. `start_time=0` also anchors the first project frame after
-    // input seeking; real empty TIMELINE spans remain black because no clip overlay is enabled there.
-    parts.push(`fps=fps=${fps}:start_time=0:round=near:eof_action=round`);
+    // The CFR normalisation (`fpsFilter` above), here unless the window's seek already ran it first.
+    if (margin <= 0) parts.push(fpsFilter);
     // Centered crossfade: freeze a lead-in at the FRONT (leadIn) so this clip's
     // dissolve starts half the window before the cut, and hold the last frame at
     // the BACK (holdDur) so the outgoing clip persists under the next clip's

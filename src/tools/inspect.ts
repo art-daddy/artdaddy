@@ -32,6 +32,7 @@ import { reportAppError } from "../api/appEvents";
 import { STOPPED_ERROR, stoppedAnswer } from "../lib/stopped";
 import { displaySize, mediaFrameDims, sampleFrames, stillWithGrid } from "./mediaFrames";
 import { lookDecoder, type LookDecoder } from "./lookDecode";
+import { beginLook, lookRunner } from "./lookPool";
 import {
   heavierSource,
   LookStats,
@@ -54,6 +55,7 @@ import {
   canvasPx,
   resolveClipSources,
   runRenderPlan,
+  seekMarginFor,
 } from "../timeline/render";
 import { onCanvasFrames, resolveRenderPlan, type SecondsRenderPlan } from "../timeline/renderPlan";
 import { validateTimeline } from "../timeline/validate";
@@ -901,14 +903,15 @@ export function planTimelineLook(
   return { ok: true, seconds, fps, total, nums, outOfRange };
 }
 
-/** What a timeline look needs to know about each source it opens: may the GPU decode it? A source's stream
- *  shape is probed once per look, and the decoder answers from this PC's verdicts (proving a new shape once).
- *  Where the OS has no hardware decoder nothing is probed at all, and a picture (which ffmpeg opens as a still:
- *  nothing there for a GPU to decode) is not probed either. The probe's rounded facts ride along for the
- *  look's own report. */
+/** What a timeline look needs to know about each source it opens: may the GPU decode it, and how far before a frame
+ *  must a seek into it land? A source's stream is probed once per look (a picture, which ffmpeg opens as a still, is not:
+ *  nothing there to decode or seek). The decoder answers from this PC's verdicts (proving a new shape once); where the OS
+ *  has no hardware decoder it is never asked. The probe's rounded facts ride along for the look's own report. */
 type SourceShape = {
   flags: string[];
   video: Record<string, unknown> | null;
+  /** Whole seconds a seek into it lands before the frame (render.ts `seekMarginFor`). */
+  margin: number;
   facts?: SourceFacts;
 };
 function lookDecodeFor(ctx: ClientToolContext): {
@@ -921,7 +924,8 @@ function lookDecodeFor(ctx: ClientToolContext): {
     let known = shapes.get(path);
     if (!known) {
       known = (async () => {
-        if (!decoder.enabled() || kindOf(path) === "image") return { flags: [], video: null };
+        if (kindOf(path) === "image")
+          return { flags: [], video: null, margin: seekMarginFor(null) };
         const probe = await probePath(ctx.runner, path);
         const video = (probe.ok && probe.video ? probe.video : null) as Record<
           string,
@@ -929,8 +933,9 @@ function lookDecodeFor(ctx: ClientToolContext): {
         > | null;
         const facts = sourceFacts(probe);
         return {
-          flags: await decoder.flags(ctx.runner, path, video, ctx.signal),
+          flags: decoder.enabled() ? await decoder.flags(ctx.runner, path, video, ctx.signal) : [],
           video,
+          margin: seekMarginFor(video),
           ...(facts ? { facts } : {}),
         };
       })();
@@ -993,6 +998,9 @@ async function inspectTimeline(
   const canvas = canvasPx(seconds);
   const dims = fitDims(canvas.w, canvas.h, TIMELINE_FRAME_EDGE);
   const gpu = lookDecodeFor(ctx);
+  // The look's place in the app's one pool of look processes (lookPool.ts): its frames wait there for a slot with every
+  // other look's, and share the PC's decoder threads with them.
+  const pool = beginLook(Math.min(FRAME_LANES, nums.length));
 
   const renderFrame = async (frame: number): Promise<FrameShot> => {
     const began = Date.now();
@@ -1011,73 +1019,98 @@ async function inspectTimeline(
       ? final.replace(/\.jpg$/, `.${nextCallToken()}.tmp.jpg`)
       : final;
     const assName = `grid_f${frame}.ass`;
-    const windowOf = (decode?: (path: string) => readonly string[]) => ({
+    const threads = pool.threads();
+    const windowOf = (shapes?: Map<string, SourceShape>, onGpu = false) => ({
       frame,
       post: `${scaleTo(TIMELINE_FRAME_EDGE)},${gridFilter(assName)}`,
       postAss: [{ name: assName, content: gridAss(dims.w, dims.h, `f${frame}`) }],
       postFonts: [OVERLAY_FONT_FILE],
       outputArgs: ["-q:v", FRAME_JPEG_Q],
-      ...(decode ? { decode } : {}),
+      ...(threads !== null ? { threads } : {}),
+      ...(shapes
+        ? { seekMargin: (p: string) => shapes.get(p)?.margin ?? seekMarginFor(null) }
+        : {}),
+      ...(shapes && onGpu ? { decode: (p: string) => shapes.get(p)?.flags ?? [] } : {}),
     });
-    const software = buildRenderCommand(seconds, out, {}, windowOf());
-    for (const w of software.warnings) warnings.add(w);
-    // The GPU may decode a source whose stream shape this PC has proved identical (lookDecode.ts).
-    const onGpu = new Map<string, SourceShape>();
+    // The sources this frame opens, then each one's shape (probed once a look): whether the GPU may decode it (a stream
+    // shape this PC has proved identical, lookDecode.ts) and how far before the frame a seek into it must land.
+    const opened = buildRenderCommand(seconds, out, {}, windowOf());
+    for (const w of opened.warnings) warnings.add(w);
+    const shapes = new Map<string, SourceShape>();
     let heaviest: SourceFacts | undefined;
-    for (const source of software.sources) {
+    for (const source of opened.sources) {
       const shape = await gpu.shapeOf(source.path);
-      if (shape.flags.length) onGpu.set(source.path, shape);
+      shapes.set(source.path, shape);
       heaviest = heavierSource(heaviest, shape.facts);
     }
-    const plan = onGpu.size
-      ? buildRenderCommand(
-          seconds,
-          out,
-          {},
-          windowOf((p) => onGpu.get(p)?.flags ?? []),
-        )
-      : software;
-    let rr = await runRenderPlan(ctx, plan);
+    const onGpu = [...shapes.values()].filter((shape) => shape.flags.length > 0);
+    const plan = buildRenderCommand(seconds, out, {}, windowOf(shapes, onGpu.length > 0));
+    // Each run waits for a slot of the pool; how long it waited and ran is the frame's own account of its time.
+    const times = { wait_ms: 0, run_ms: 0 };
+    const pooled: ClientToolContext = {
+      ...ctx,
+      runner: lookRunner(ctx.runner, (t) => {
+        times.wait_ms += t.wait_ms;
+        times.run_ms += t.run_ms;
+      }),
+    };
+    let rr = await runRenderPlan(pooled, plan);
     let rendered = rr.code === 0 && (await ctx.store.exists(out));
-    let how: FrameMode = onGpu.size ? "gpu" : "software";
-    if (!rendered && onGpu.size && !ctx.signal?.aborted) {
+    let how: FrameMode = onGpu.length ? "gpu" : "software";
+    if (!rendered && onGpu.length && !ctx.signal?.aborted) {
       // A GPU run that did not succeed is redone in software; the shapes are remembered as bad only when
       // software then worked (if it failed too, the file was the problem).
-      rr = await runRenderPlan(ctx, software);
+      rr = await runRenderPlan(pooled, buildRenderCommand(seconds, out, {}, windowOf(shapes)));
       rendered = rr.code === 0 && (await ctx.store.exists(out));
       how = "retried";
-      if (rendered) for (const shape of onGpu.values()) gpu.decoder.demote(shape.video);
+      if (rendered) for (const shape of onGpu) gpu.decoder.demote(shape.video);
     }
     const stat = {
       ms: Date.now() - began,
-      layers: software.sources.length,
+      layers: plan.sources.length,
       ...(heaviest ? { source: heaviest } : {}),
     };
+    // Where the frame's time went (the look event's phases, art-daddy/backlog#273): waiting for a slot, ffmpeg itself,
+    // the commit, and the rest before and around the process (the probe, the command, the scratch folder).
+    const phasesOf = (ms: number, write: number) => ({
+      wait_ms: times.wait_ms,
+      run_ms: times.run_ms,
+      write_ms: write,
+      prep_ms: Math.max(0, ms - times.wait_ms - times.run_ms - write),
+    });
     if (!rendered) {
       // Whatever a failed run left is not a frame: never let the name of one point at it.
       if (out !== final) await ctx.store.remove(out).catch(() => undefined);
-      look.frame({ mode: "failed", ...stat });
+      const failed = { mode: "failed" as const, ...stat, phases: phasesOf(stat.ms, 0) };
+      look.frame(failed);
       return {
         frame,
         error: `frame ${frame} could not be rendered${ffmpegReason(rr.stderr) || " — ffmpeg wrote no image"}`,
       };
     }
+    const writing = Date.now();
     if (out !== final) {
       if (await ctx.store.exists(final)) await ctx.store.remove(out).catch(() => undefined);
       else await ctx.store.rename(out, final);
     }
-    look.frame({ mode: how, ...stat, ms: Date.now() - began });
+    const ms = Date.now() - began;
+    const made = { mode: how, ...stat, ms, phases: phasesOf(ms, Date.now() - writing) };
+    look.frame(made);
     return { frame, path: final };
   };
 
   const shots: FrameShot[] = [];
   let next = 0;
   look.framesBegin();
-  await Promise.all(
-    Array.from({ length: Math.min(FRAME_LANES, nums.length) }, async () => {
-      for (let i = next++; i < nums.length; i = next++) shots[i] = await renderFrame(nums[i]);
-    }),
-  );
+  try {
+    await Promise.all(
+      Array.from({ length: Math.min(FRAME_LANES, nums.length) }, async () => {
+        for (let i = next++; i < nums.length; i = next++) shots[i] = await renderFrame(nums[i]);
+      }),
+    );
+  } finally {
+    pool.end();
+  }
   look.framesEnd();
   if (ctx.signal?.aborted) return stoppedAnswer();
 

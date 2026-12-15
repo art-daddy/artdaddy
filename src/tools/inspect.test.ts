@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
 
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
-import type { CommandRunner } from "./command";
+import { startedForLook, type CommandRunner } from "./command";
 import type { ClientToolContext } from "./context";
 import { laplacianVariance, noiseSigma } from "./frameMeasures";
 import {
@@ -20,6 +20,7 @@ import { paceModel, spanLimitS, SPEECH_PACE_KEY, type SpeechBackend } from "./sp
 import { CAP_S } from "./speechPlan";
 import { ProjectStoreAccess, joinPath, type FsLike } from "./store";
 import { createLookDecoder } from "./lookDecode";
+import { __resetLookPool, LOOK_SLOTS } from "./lookPool";
 import type { LookReport } from "./lookReport";
 import { registerLibraryClip } from "./import";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
@@ -1797,6 +1798,138 @@ describe("inspectTimelineTool", () => {
       Number(/frame (\d+)/.exec(a.caption)?.[1]),
     );
     expect(captions).toEqual(reported);
+  });
+
+  // art-daddy/backlog#273: four looks at once ran sixteen ffmpeg (four lanes each), and in the field one frame of a
+  // 480x272 clip then took two minutes. The app runs at most four look processes at once, whoever asks.
+  it("four looks at once run at most four ffmpeg at a time between them, and every frame still comes back", async () => {
+    __resetLookPool();
+    const fs = new MockFs();
+    seedTimeline(fs, longTimeline(900));
+    let inFlight = 0;
+    let peak = 0;
+    const inner = frameRunner(fs);
+    const runner: CommandRunner = {
+      run: async (...a: Parameters<CommandRunner["run"]>) => {
+        if (a[0] !== "ffmpeg") return inner.run(...a);
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await new Promise((r) => setTimeout(r, 5));
+        try {
+          return await inner.run(...a);
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    };
+    const looks = (await Promise.all(
+      [0, 200, 400, 600].map((start) =>
+        inspectTimelineTool(
+          { start_frame: start, end_frame: start + 200, max_frames: 12 },
+          ctxWith(runner, fs),
+        ),
+      ),
+    )) as Any[];
+    for (const r of looks) expect(r.frames_attached).toBe(12);
+    expect(peak, "frames rendered one at a time").toBeGreaterThan(1);
+    expect(peak, "more look processes at once than the app allows").toBeLessThanOrEqual(LOOK_SLOTS);
+  });
+
+  // art-daddy/backlog#273: a look's frames ran at the window's speed on Windows while exports ran at full speed.
+  it("starts every frame's ffmpeg as a look's, which the app runs at full speed", async () => {
+    const fs = new MockFs();
+    seedTimeline(fs, longTimeline(900));
+    const inner = frameRunner(fs);
+    const asLook: boolean[] = [];
+    const runner: CommandRunner = {
+      run: (...a: Parameters<CommandRunner["run"]>) => {
+        if (a[0] === "ffmpeg") asLook.push(startedForLook());
+        return inner.run(...a);
+      },
+    };
+    const r = (await inspectTimelineTool(
+      { start_frame: 0, end_frame: 900, max_frames: 6 },
+      ctxWith(runner, fs),
+    )) as Any;
+    expect(r.frames_attached).toBe(6);
+    expect(asLook).toEqual([true, true, true, true, true, true]);
+  });
+
+  // art-daddy/backlog#273: the seek of a frame deep in a clip lands early so a screen recording's gaps are filled as the
+  // export fills them. A source whose probe says its frames come at one constant rate has no gap: one second is enough.
+  it.each([
+    { rates: ["30/1", "30/1"], early: 1 },
+    { rates: ["30/1", "1785/71"], early: 2 }, // a screen recording: frames missing, a lower average
+    { rates: null, early: 2 }, // the probe said nothing
+  ])(
+    "seeks a frame deep in a clip $early s early for a source with rates $rates",
+    async ({ rates, early }) => {
+      const fs = new MockFs();
+      seedTimeline(fs, longTimeline(900));
+      const inner = frameRunner(fs);
+      const runner: CommandRunner = {
+        run: async (...a: Parameters<CommandRunner["run"]>) => {
+          if (a[0] === "ffprobe" && a[1].includes("-show_streams"))
+            return {
+              code: rates ? 0 : 1,
+              stdout: rates
+                ? JSON.stringify({
+                    format: { format_name: "mov,mp4", duration: "30", size: "1000" },
+                    streams: [
+                      {
+                        codec_type: "video",
+                        width: 200,
+                        height: 100,
+                        codec_name: "h264",
+                        pix_fmt: "yuv420p",
+                        r_frame_rate: rates[0],
+                        avg_frame_rate: rates[1],
+                      },
+                    ],
+                  })
+                : "",
+              stderr: "",
+            };
+          return inner.run(...a);
+        },
+      };
+      const r = (await inspectTimelineTool(
+        { start_frame: 600 },
+        {
+          ...ctxWith(runner, fs),
+          // no GPU proof runs among the frames counted here
+          lookDecode: createLookDecoder({ os: () => "linux", storage: null, now: () => 1 }),
+        },
+      )) as Any;
+      expect(r.ok, JSON.stringify(r).slice(0, 400)).toBe(true);
+      const args = inner.calls[0].args;
+      // frame 600 is 20 s into the clip
+      expect(Number(args[args.indexOf("-ss") + 1])).toBeCloseTo(20 - early, 6);
+    },
+  );
+
+  // art-daddy/backlog#273: each lane took every decoder thread ffmpeg would give it. A look now asks for its share of the
+  // PC's logical processors, shared by the processes the app runs at once (tools/lookPool.ts).
+  it("gives each frame's decoder its share of the PC's processors", async () => {
+    __resetLookPool();
+    vi.stubGlobal("navigator", { ...globalThis.navigator, hardwareConcurrency: 16 });
+    try {
+      const fs = new MockFs();
+      seedTimeline(fs, longTimeline(900));
+      const runner = frameRunner(fs);
+      const r = (await inspectTimelineTool(
+        { start_frame: 0, end_frame: 900, max_frames: 6 },
+        ctxWith(runner, fs),
+      )) as Any;
+      expect(r.frames_attached).toBe(6);
+      for (const c of runner.calls) expect(c.args[c.args.indexOf("-threads:v") + 1]).toBe("4");
+      const one = frameRunner(fs);
+      await inspectTimelineTool({ start_frame: 450 }, ctxWith(one, fs));
+      // a look of one frame alone may use the whole PC
+      expect(one.calls[0].args[one.calls[0].args.indexOf("-threads:v") + 1]).toBe("16");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 
