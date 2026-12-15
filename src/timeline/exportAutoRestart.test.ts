@@ -11,6 +11,12 @@ import ExportDialog from "../components/ExportDialog";
 import { useAuth } from "../store/auth";
 import { useEditor } from "../store/editor";
 import { liveFeedOf, useExportJob } from "../store/exportJob";
+import {
+  __resetExportQuestions,
+  answerQuestion,
+  mountQuestionHost,
+  useExportQuestions,
+} from "../store/exportQuestionHost";
 import { __setExportConfirmationForTests } from "../lib/confirm";
 import { JobLedger } from "../project/jobLedger";
 import {
@@ -60,6 +66,7 @@ import {
   whenExportTelemetrySettles,
   whenExportsSettle,
 } from "./exportQueue";
+import { UNMEASURED_RESERVE_BYTES } from "./exportPlan";
 import { LEAN_FLAG_NAMES } from "./leanOptions";
 import { setCanvasTool } from "./ops";
 import { addClipsTool } from "./placement";
@@ -846,6 +853,35 @@ describe("the app starts an export again by itself when the PC ran short of memo
       expect(listExportRecords()[0]).toMatchObject({ job_id: first.job_id, state: "failed" });
       await whenExportsSettle();
     });
+
+    it("still refuses for that heads-up after the person continued past another one in the message box: a Continue there on a heads-up is no Start anyway", async () => {
+      const t = await setup();
+      const told: string[] = [];
+      __setExportConfirmationForTests(async (message) => {
+        told.push(message);
+        return "continue";
+      });
+      try {
+        await teachSlow(t);
+        const first = await t.exportFromAssistant();
+        await flush();
+        expect(told).toHaveLength(1);
+        expect(told[0]).toMatch(/more than twice as long as the video/);
+        // A known problem the person was never shown: the longest an export is planned for is now shorter than what this PC measured.
+        pc.executionSeconds = 30;
+        t.jobs.exit(first.job_id, -1, SHORT);
+        await flush(40);
+        expect(told).toHaveLength(1); // the restart did not ask
+        expect(restartDecisions().map((d) => d.record)).toEqual(["eligible", "refused_at_door"]);
+        expect(t.jobs.submitted).toHaveLength(2); // the first export of this test's own project (cancelled) and the failed one
+        expect(listExportRecords().find((r) => r.job_id === first.job_id)).toMatchObject({
+          state: "failed",
+        });
+        await whenExportsSettle();
+      } finally {
+        __setExportConfirmationForTests(null);
+      }
+    });
   });
 
   it("does not take a file another request took in the gap: the restart is refused at the door and the failure stands", async () => {
@@ -1593,19 +1629,21 @@ describe("an export whose final x264 runs four threads (art-daddy/backlog#596)",
       .slice(0, -1)
       .filter((command) => command.includes("-slices"))
       .map((command) => command[command.indexOf("-slices") + 1]);
-  /** The project at 4K on the streamed engine, on a PC with no usable chip. The app process writes the export's staged file, which is where a
-   *  streamed export's final writes it. */
-  async function uhd() {
+  /** The project at `width` x `height` on the streamed engine, on a PC with no usable chip. The app process writes the export's staged file, which
+   *  is where a streamed export's final writes it. */
+  async function streamedAt(width: number, height: number) {
     const t = await setup();
     t.jobs.onStart = (spec) => t.fs.writeTextFile(String(spec.meta.stagePath), "a whole video");
     const set = await setCanvasTool(
-      { width: 3840, height: 2160, fps: 30 },
+      { width, height, fps: 30 },
       { store: t.store, runner: t.nextPage().runner },
     );
     expect(set.ok, JSON.stringify(set)).not.toBe(false);
     useExportJob.getState().setEngine("partition-pipes-v1");
     return t;
   }
+  /** The project at 4K on the streamed engine. */
+  const uhd = () => streamedAt(3840, 2160);
   afterEach(() => useExportJob.getState().setEngine("auto"));
   /** What the app process says when the PC's floor stopped the review's four-thread run: 2,555 MiB in use, 645 MiB left of the 3,200. */
   const FLOOR_AT_FOUR =
@@ -1770,6 +1808,211 @@ describe("an export whose final x264 runs four threads (art-daddy/backlog#596)",
     expect(new Set(slicesOf(t.jobs.submitted[3])), "today's lean command").toEqual(new Set(["4"]));
     t.jobs.exit(stopped.job_id, 0);
     await whenExportsSettle();
+  });
+
+  // Review of art-daddy/artdaddy#190, round 2 (B1 not fixed). An 8 GiB PC with 1,500 MiB available before the first attempt and after it is cleaned
+  // up keeps 375 MiB for itself (a quarter of what was free, budget.rs `pc_floor`); at 1080 x 1920 the Windows runner measured the final's x264 at
+  // 847 MiB on one thread and 1,252 MiB on four, so only the four threads cross that floor. Under the 2 GB the pre-start check asks for an export
+  // nothing was measured for, the person is asked about memory first, and Start anyway is their choice to go on with what there is. The app's restart
+  // after the four threads' late stop is the same export, on the old count: it must not ask that again (for a restart, a question is a refusal) and
+  // so undo the choice. What the person did not choose to go past still refuses it at the door, as before.
+  describe("after the person chose to start it despite too little free memory", () => {
+    /** The count the 1080 x 1920 final ran before art-daddy/backlog#596. */
+    const OLD_PORTRAIT = { threads: "1", encoder: "x264-crf" };
+    const MADE_60_PERCENT = { fraction: 0.3, step: 0, steps: 2 } as const;
+    /** The app process's words when the PC's floor stops the four-thread run of an export that began with `free` available on an 8 GiB PC: the floor
+     *  is 768 MiB, or a quarter of `free` where that is less (budget.rs `pc_floor`), and the run left 127 MiB less than it. At the review's point,
+     *  1,252 MiB in use and 248 left of a 375 MiB floor. */
+    const floorStop = (free: number): string => {
+      const floor = Math.min(768, Math.floor(free / 4 / MIB));
+      const left = floor - 127;
+      return (
+        resident(free - left * MIB) +
+        `native render failed: render memory floor crossed: the PC has ${left} MiB left and keeps ${floor} MiB for itself\n`
+      );
+    };
+    const question = () => useExportQuestions.getState().open?.question;
+    const answer = (choice: "continue" | "start_anyway") =>
+      answerQuestion(useExportQuestions.getState().open!.id, choice, "dialog");
+    afterEach(() => {
+      __resetExportQuestions();
+      __setExportConfirmationForTests(null);
+    });
+
+    it.each([
+      ["1,500 MiB, the review's point", 1500 * MIB, true],
+      ["a byte under the 2 GB the check asks for", UNMEASURED_RESERVE_BYTES - 1, true],
+      ["the 2 GB it asks for, where nothing is asked", UNMEASURED_RESERVE_BYTES, false],
+    ] as const)(
+      "with %s free before and after the first attempt: the four threads stop late, and the app starts it again on the old count, asks nothing and delivers the file",
+      async (_point, free, asks) => {
+        pc.available = free;
+        const t = await streamedAt(1080, 1920);
+        mountQuestionHost();
+        const reply = t.exportNow();
+        if (asks) {
+          await vi.waitFor(() => expect(question()?.kind).toBe("memory"));
+          answer("start_anyway");
+        }
+        const first = await reply;
+        expect(first.ok, JSON.stringify(first)).not.toBe(false);
+        await flush();
+        expect(t.jobs.submitted).toHaveLength(1);
+        expect(finalX264(t.jobs.submitted[0]), "nothing measured: the four threads run").toEqual(
+          FOUR,
+        );
+        useExportJob.getState().update(MADE_60_PERCENT);
+        t.jobs.exit(first.job_id, -1, floorStop(free));
+        await flush(40);
+
+        expect(question(), "the restart asks nobody").toBeUndefined();
+        expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+        expect(t.jobs.submitted).toHaveLength(2);
+        const second = t.jobs.submitted[1];
+        expect(finalX264(second), "the restart runs the old count").toEqual(OLD_PORTRAIT);
+        expect(listExportRecords()[0]).toMatchObject({
+          state: "running",
+          attempt: 2,
+          restartReason: "extra_memory",
+        });
+        t.jobs.exit(second.id, 0);
+        expect(await whenExportEnds(first.job_id)).toMatchObject({
+          job_id: second.id,
+          state: "done",
+        });
+        await whenExportsSettle();
+        expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
+      },
+    );
+
+    it("is the same where no dialog is there to ask: the message box's Continue on the memory question is the person's choice too", async () => {
+      const told: string[] = [];
+      __setExportConfirmationForTests(async (message) => {
+        told.push(message);
+        return "continue";
+      });
+      pc.available = 1500 * MIB;
+      const t = await streamedAt(1080, 1920);
+      const first = await t.exportNow();
+      expect(first.ok, JSON.stringify(first)).not.toBe(false);
+      expect(told).toHaveLength(1);
+      expect(told[0]).toMatch(/Not enough free memory/);
+      await flush();
+      expect(finalX264(t.jobs.submitted[0])).toEqual(FOUR);
+      useExportJob.getState().update(MADE_60_PERCENT);
+      t.jobs.exit(first.job_id, -1, floorStop(1500 * MIB));
+      await flush(40);
+      expect(told, "nobody is asked again").toHaveLength(1);
+      expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+      expect(t.jobs.submitted).toHaveLength(2);
+      expect(finalX264(t.jobs.submitted[1])).toEqual(OLD_PORTRAIT);
+      t.jobs.exit(t.jobs.submitted[1].id, 0);
+      expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "done" });
+      await whenExportsSettle();
+      expect(await t.fs.exists(DEST)).toBe(true);
+    });
+
+    it("honours the choice when it is made after a first retry: the person's Try again is asked about memory and started anyway, and its own late stop is started again by itself and delivered", async () => {
+      pc.available = 3200 * MIB;
+      const t = await streamedAt(1080, 1920);
+      mountQuestionHost();
+      const first = await t.exportNow(); // room enough: nothing is asked
+      expect(first.ok, JSON.stringify(first)).not.toBe(false);
+      await flush();
+      // a failure that is not memory: nothing starts it again, and nothing of its memory is kept
+      t.jobs.exit(first.job_id, -1, "native render failed: ffmpeg exited with code 1\n");
+      expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "failed" });
+      expect(restartDecisions()).toEqual([]);
+      // The PC has 1,500 MiB now. The person's Try again is asked about memory, and they start it anyway.
+      pc.available = 1500 * MIB;
+      const again = retryExport(first.job_id);
+      await vi.waitFor(() => expect(question()?.kind).toBe("memory"));
+      answer("start_anyway");
+      await again;
+      await flush();
+      expect(t.jobs.submitted).toHaveLength(2);
+      const retried = t.jobs.submitted[1];
+      expect(finalX264(retried), "the Try again runs the four threads").toEqual(FOUR);
+      useExportJob.getState().update(MADE_60_PERCENT);
+      t.jobs.exit(retried.id, -1, floorStop(1500 * MIB));
+      await flush(40);
+
+      expect(question(), "the restart asks nobody").toBeUndefined();
+      expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+      expect(t.jobs.submitted).toHaveLength(3);
+      expect(finalX264(t.jobs.submitted[2])).toEqual(OLD_PORTRAIT);
+      t.jobs.exit(t.jobs.submitted[2].id, 0);
+      expect(await whenExportEnds(retried.id)).toMatchObject({ state: "done" });
+      await whenExportsSettle();
+      expect(await t.fs.exists(DEST)).toBe(true);
+    });
+
+    it.each([
+      ["nothing was asked: it started with 3,200 MiB free", "room"],
+      ["the person made room when asked and pressed Continue", "continue"],
+    ] as const)(
+      "still refuses the restart at the door, as before, when %s and the PC has 1,500 MiB when it would start again",
+      async (_how, how) => {
+        pc.available = how === "room" ? 3200 * MIB : 1500 * MIB;
+        const t = await streamedAt(1080, 1920);
+        mountQuestionHost();
+        const reply = t.exportNow();
+        if (how === "continue") {
+          await vi.waitFor(() => expect(question()?.kind).toBe("memory"));
+          pc.available = 3200 * MIB; // they closed their browser
+          answer("continue");
+        }
+        const first = await reply;
+        expect(first.ok, JSON.stringify(first)).not.toBe(false);
+        await flush();
+        expect(finalX264(t.jobs.submitted[0])).toEqual(FOUR);
+        // Something else takes memory while it runs: 1,500 MiB are left when the four threads stop late and are cleaned up.
+        pc.available = 1500 * MIB;
+        useExportJob.getState().update(MADE_60_PERCENT);
+        t.jobs.exit(first.job_id, -1, floorStop(3200 * MIB));
+        await flush(40);
+
+        expect(question(), "nobody is asked").toBeUndefined();
+        expect(restartDecisions().map((d) => d.record)).toEqual(["eligible", "refused_at_door"]);
+        expect(t.jobs.submitted).toHaveLength(1);
+        expect(listExportRecords()[0]).toMatchObject({
+          job_id: first.job_id,
+          state: "failed",
+          canRetry: true,
+        });
+        expect((await outcomes())[0]).toMatchObject({ failure_code: "memory_limit" });
+        await whenExportsSettle();
+      },
+    );
+
+    it("never carries the export past the person's Cancel: one in the gap before the restart is admitted stops it for good", async () => {
+      pc.available = 1500 * MIB;
+      const t = await streamedAt(1080, 1920);
+      mountQuestionHost();
+      const gate = holdTheRestart(t);
+      const reply = t.exportNow();
+      await vi.waitFor(() => expect(question()?.kind).toBe("memory"));
+      answer("start_anyway");
+      const first = await reply;
+      await flush();
+      gate.arm();
+      useExportJob.getState().update(MADE_60_PERCENT);
+      t.jobs.exit(first.job_id, -1, floorStop(1500 * MIB));
+      await flush(40);
+      // the restart went past its pre-start check and waits where its delivery is prepared
+      expect(listExportRecords()[0]).toMatchObject({
+        job_id: first.job_id,
+        state: "running",
+        restarting: expect.any(String),
+      });
+      expect(cancelExport(first.job_id, "person_card")).toBe(true);
+      gate.release();
+      expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "cancelled" });
+      await whenExportsSettle();
+      expect(t.jobs.submitted).toHaveLength(1);
+      expect(await t.fs.exists(DEST)).toBe(false);
+      expect(isDestinationReserved(DEST)).toBe(false);
+    });
   });
 });
 

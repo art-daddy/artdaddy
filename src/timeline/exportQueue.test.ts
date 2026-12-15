@@ -39,6 +39,7 @@ import { formatActivityMark } from "./exportActivity";
 import { EXPORT_SPEED_REVISION, type ExportCalibration } from "./exportOptions";
 import { roundTimeLeft } from "./exportTimeLeft";
 import * as options from "./exportOptions";
+import { attempts } from "./exportAttempts";
 import type { ExportQuestionKind } from "./exportQuestions";
 import { FakeJobs } from "../test/fakeJobs";
 import * as exportFlags from "../api/exportFlags";
@@ -1696,6 +1697,8 @@ describe("the questions an export asks before it starts", () => {
     movable?: boolean;
     /** Kinds of question the person already said Start anyway to, in a request this one is the restart of. */
     waived?: ExportQuestionKind[];
+    /** The app starts this request again by itself, as the next attempt of an export whose last attempt was started despite these. */
+    restartDespite?: ExportQuestionKind[];
   }) {
     const { fs, store } = make();
     await whenExportTelemetrySettles();
@@ -1706,6 +1709,10 @@ describe("the questions an export asks before it starts", () => {
       measured++;
       return pc;
     });
+    if (opts.restartDespite) {
+      attempts.begin("first-attempt", "elsewhere");
+      expect(attempts.registerPending("first-attempt", "auto")).toBe(true);
+    }
     useExportJob.setState({
       calibrations: opts.calibrations ?? [
         {
@@ -1734,6 +1741,16 @@ describe("the questions an export asks before it starts", () => {
         via: opts.via ?? ("chat" as const),
         ...(opts.movable ? { movable: true as const } : {}),
         ...(opts.waived ? { waived: opts.waived } : {}),
+        ...(opts.restartDespite
+          ? {
+              restart: {
+                kind: "auto" as const,
+                from: "first-attempt",
+                ...(opts.restartDespite.length ? { waived: opts.restartDespite } : {}),
+                meta: {},
+              },
+            }
+          : {}),
         ...(opts.signal ? { submissionSignal: opts.signal } : {}),
         meta: {
           duration_s: workload.durationSeconds,
@@ -2132,6 +2149,45 @@ describe("the questions an export asks before it starts", () => {
       await vi.waitFor(() => expect(shown()?.kind).toBe("memory"));
       answer("cancel");
       await again.pending;
+    });
+
+    it("lets the app's own restart past what the attempt it continues was started despite, and past nothing else", async () => {
+      const short = { memoryBytes: 3.2 * GB, finalBytes: 3.4 * GB, temporaryBytes: 0 };
+      // Short of memory, which the attempt it continues was started despite: it asks nothing and starts.
+      const memory = await scene({
+        pc: { available_memory_bytes: 1.9 * GB },
+        history: short,
+        restartDespite: ["memory"],
+      });
+      expect(await memory.pending).toBe("started");
+      await whenExportsSettle();
+      expect(memory.ran()).toBe(1);
+      expect(shown()).toBeUndefined();
+      __resetExportQueue();
+      // Short of room for the file as well, which nobody went past: refused at the door, and nobody is asked.
+      const room = await scene({
+        pc: { available_memory_bytes: 1.9 * GB, destination_free_bytes: 1.2 * GB },
+        history: short,
+        restartDespite: ["memory"],
+      });
+      expect(((await room.pending) as ExportRequestError).status).toBe("declined");
+      expect(room.ran()).toBe(0);
+      expect(shown()).toBeUndefined();
+      leftNothing();
+      __resetExportQueue();
+      // Only the room was gone past: short of memory, it is refused as before, and so is a restart with nothing gone past.
+      for (const despite of [["output_space"], []] as ExportQuestionKind[][]) {
+        const other = await scene({
+          pc: { available_memory_bytes: 1.9 * GB },
+          history: short,
+          restartDespite: despite,
+        });
+        expect(((await other.pending) as ExportRequestError).status).toBe("declined");
+        expect(other.ran()).toBe(0);
+        expect(shown()).toBeUndefined();
+        leftNothing();
+        __resetExportQueue();
+      }
     });
 
     it("measures again and starts when Continue was pressed with no pick, as it always did", async () => {

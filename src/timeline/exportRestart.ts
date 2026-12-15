@@ -15,7 +15,9 @@
 // command from the same builder, with the words a memory restart has always had. A run whose final x264 ran four threads
 // (art-daddy/backlog#596) is started again wherever its stop comes, because the plan gives four threads only to an export
 // this row can start again (render.ts `planned`), and so they never cost an export that would have finished on the old
-// count its delivery. Its stop is kept as a peak measured
+// count its delivery; the restart is not asked what the person started the export despite (Start anyway on too little
+// free memory: exportQueue.ts `startedAnyway`), so a choice the old count's export would have run on is not undone at
+// the restart's door. Its stop is kept as a peak measured
 // with those settings (exportOptions.ts `ExportCalibration.settings`), so the next export of its kind on that PC is built
 // frugal at once while the stop is over what the PC can give it (render.ts `planned`).
 import type { ExportReasonCode } from "../api/exportReason";

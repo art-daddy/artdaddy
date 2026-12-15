@@ -1885,6 +1885,23 @@ function noteNoticeContinued(specs: readonly ExportSpec[], question: ExportQuest
       noticesContinued.set(spec.story, (noticesContinued.get(spec.story) ?? 0) | question.bands.m);
 }
 
+/** The shortages each request was started despite, by the request's story, written as its confirmation lets it in: the kinds of question (memory,
+ *  the file's room, the working space) its person answered with Start anyway, or with the message box's Continue (the box has no Start anyway, and
+ *  its Continue starts the export as it is), and the kinds the request carried in (a move to another folder, the attempt the app started again).
+ *  An export the app starts again by itself carries them (exportAttempts.ts `RestartLink.waived`): it is the same export, so the person's choice
+ *  is not asked again, and undone, by a restart that may ask nobody. */
+const startedAnyway = new WeakMap<ExportStory, readonly ExportQuestionKind[]>();
+function noteStartedAnyway(
+  specs: readonly ExportSpec[],
+  waived: ReadonlySet<ExportQuestionKind>,
+): void {
+  for (const spec of specs) {
+    if (!spec.story) continue;
+    if (waived.size > 0) startedAnyway.set(spec.story, [...waived]);
+    else startedAnyway.delete(spec.story);
+  }
+}
+
 /** One signal for a request of several exports: it aborts when any of theirs does. */
 function requestSignal(specs: readonly ExportSpec[]): AbortSignal | undefined {
   const signals = specs
@@ -2003,23 +2020,33 @@ async function confirmExportRequest(specs: readonly ExportSpec[], lane?: Lane): 
       );
     if (spec.meta?.choice && spec.story) recordChoice(spec.story, spec.meta.choice);
   }
-  // What the person already waived with *Start anyway*: not asked again in this request, nor in the one that
-  // starts again at a folder they chose (a restart carries what was waived before the move).
-  const waived = new Set<ExportQuestionKind>(specs[0].waived ?? []);
+  // What the person already waived with *Start anyway*: not asked again in this request, nor in the one that starts again at a folder they
+  // chose (a move carries what was waived before it), nor in an attempt the app starts again by itself (its link carries what the attempt it
+  // continues was started despite).
+  const waived = new Set<ExportQuestionKind>([
+    ...(specs[0].waived ?? []),
+    ...(specs[0].restart?.waived ?? []),
+  ]);
+  // The request is let in: what it was started despite is kept for an automatic restart of it.
+  const admitted = (ready: boolean): boolean => {
+    noteStartedAnyway(specs, waived);
+    return ready;
+  };
   for (let round = 0; round < MAX_QUESTION_ROUNDS; round++) {
     const { picture, storageReady } = await measurePreflight(specs, refuse);
     const questions = planQuestions(picture, waived);
-    if (questions.length === 0) return storageReady;
+    if (questions.length === 0) return admitted(storageReady);
     // An export the app starts again by itself asks nobody anything: no one may be there (an assistant started it), and a
-    // question means the room it bet on is not there. It is a refusal, and the first attempt's plain failure stands. The one
-    // exception is a heads-up whose every reason the person already continued past in the first attempt: it is not a
-    // shortage and nothing in it is new. (Its time raises none of its own: see raisedFor.)
+    // question means the room it bet on is not there. It is a refusal, and the first attempt's plain failure stands. Not asked,
+    // so no refusal: a shortage the person chose to start the attempt it continues despite (in `waived`, above), and a heads-up
+    // whose every reason the person already continued past in that attempt: it is not a shortage and nothing in it is new.
+    // (Its time raises none of its own: see raisedFor.)
     if (specs[0].restart?.kind === "auto") {
       const seen = specs[0].restart?.noticesAnswered ?? 0;
       const nothingNew = questions.every(
         (question) => question.kind === "notice" && (question.bands.m & ~seen) === 0,
       );
-      return nothingNew ? storageReady : refuse("declined");
+      return nothingNew ? admitted(storageReady) : refuse("declined");
     }
     if (!hostMounted()) {
       for (const question of questions) {
@@ -2029,8 +2056,10 @@ async function confirmExportRequest(specs: readonly ExportSpec[], lane?: Lane): 
         if (decision === "cancel") return refuse("declined");
         if (decision === "unavailable") return refuse("blocked");
         noteNoticeContinued(specs, question);
+        // The box has no Start anyway: its Continue on a shortage starts the export as it is, the same choice.
+        if (question.kind !== "notice") waived.add(question.kind);
       }
-      return storageReady;
+      return admitted(storageReady);
     }
     const question = questions[0];
     waitOnPerson(question);
@@ -2050,7 +2079,7 @@ async function confirmExportRequest(specs: readonly ExportSpec[], lane?: Lane): 
         // A notice is a heads-up, not a shortage: nothing to measure again.
         if (question.kind === "notice") {
           noteNoticeContinued(specs, question);
-          return storageReady;
+          return admitted(storageReady);
         }
         // The person chose another folder for the video: this request ends here and the caller starts it
         // again there. Checked after the request's own stop, above, so a request that was stopped as the
@@ -3004,10 +3033,11 @@ function startRestart(
 
 /** Start the export again, now that the failed attempt is cleaned up and reported: through the retry closure the card's
  *  Try again uses, which prepares the new export and asks the person nothing (an automatic restart's question is a
- *  refusal). The admission links the two attempts and retires the failed row in one synchronous run, so this has
- *  nothing more to do when it works. When it does not (the project changed, the PC has no room, a question would have
- *  been asked, a Cancel arrived), the failure that was held back shows, exactly as it would have without the restart, or
- *  the export ends cancelled. */
+ *  refusal; what the person already chose to start the failed attempt despite, and the heads-ups they continued past,
+ *  travel with it and are not asked). The admission links the two attempts and retires the failed row in one synchronous
+ *  run, so this has nothing more to do when it works. When it does not (the project changed, the PC has no room, a
+ *  question would have been asked, a Cancel arrived), the failure that was held back shows, exactly as it would have
+ *  without the restart, or the export ends cancelled. */
 async function continueRestart(
   x: Settle,
   takeover: Takeover,
@@ -3018,6 +3048,7 @@ async function continueRestart(
   const { decision, gap, publicId } = takeover;
   const retry = retries.get(x.jobId);
   const noticesAnswered = x.story ? (noticesContinued.get(x.story) ?? 0) : 0;
+  const waived = x.story ? (startedAnyway.get(x.story) ?? []) : [];
   let result: Awaited<ReturnType<ExportRetry>> = {
     ok: false,
     error: "there is no way to start this export again",
@@ -3052,6 +3083,7 @@ async function continueRestart(
             from: x.jobId,
             snapshot: x.meta?.snapshot_sha256,
             ...(noticesAnswered ? { noticesAnswered } : {}),
+            ...(waived.length ? { waived: [...waived] } : {}),
             meta: {
               reason: decision.reason,
               restarted: decision.restarted,
