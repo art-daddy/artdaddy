@@ -468,11 +468,14 @@ describe("buildRenderCommand — one frame (UJ-012)", () => {
     expect(graph(2)).toContain("setpts=PTS-2/TB");
   });
 
-  // art-daddy/backlog#273: a window that seeked early decoded up to two seconds of frames before its own, and every one
-  // of them was cropped, flipped and scaled to its box (the canvas, for a full-screen layer) before the fps filter threw
-  // it away. The fps filter now runs first on such a layer; the export, which has no margin, keeps its order.
-  it("drops a seeked layer's margin frames before anything works on their pixels; an export keeps its order", () => {
-    const clip = {
+  // art-daddy/backlog#273: a window that seeked early decoded up to two seconds of frames before its own, and one that did
+  // not (a frame under a second into its clip, the incoming clip of a transition) decoded every frame from the clip's
+  // start; each of them was cropped, flipped and scaled to its box (the canvas, for a full-screen layer), graded and
+  // blurred before the overlay threw it away. In a window, a video layer now runs the fps filter, its pads and its place
+  // on the timeline first, then trims every frame before the window, and only then works on pixels. An export keeps its
+  // order.
+  it("cuts a window's layer to the frames it can show before any work on their pixels; an export keeps its order", () => {
+    const clip = (extra = {}) => ({
       media_ref: "/long.mp4",
       source_in: 0,
       source_out: 600,
@@ -482,7 +485,10 @@ describe("buildRenderCommand — one frame (UJ-012)", () => {
       crop: { left: 0.1, right: 0.1 },
       flip: { h: true },
       transform: { scale: 0.8 },
-    };
+      color: { contrast: 1.2 },
+      effects: [{ type: "blur", params: { radius: 8 } }],
+      ...extra,
+    });
     const chainOf = (args: string[]): string => {
       const graph = args[args.indexOf("-filter_complex") + 1];
       return graph.split(";").find((part) => part.startsWith("[0:v]")) ?? "";
@@ -492,56 +498,99 @@ describe("buildRenderCommand — one frame (UJ-012)", () => {
         ...filters.map((f) => chain.indexOf(f)).filter((i) => i >= 0),
         Number.POSITIVE_INFINITY,
       );
-    const pixelWork = ["crop=", "hflip", "vflip", "scale=", "pad="];
-    const look = chainOf(buildRenderCommand(tl([clip]), "/f.png", {}, { frame: 30 * 540 }).args);
-    expect(look).toContain("setpts=PTS-2/TB");
-    expect(look.indexOf("fps=fps=30")).toBeGreaterThan(-1);
-    expect(look.indexOf("fps=fps=30")).toBeLessThan(firstAt(look, pixelWork));
-    // the same filters, the same once each: only the order moved
-    expect(look.match(/fps=fps=/g)).toHaveLength(1);
-    const exported = chainOf(buildRenderCommand(tl([clip]), "/o.mp4").args);
-    expect(exported.indexOf("fps=fps=30")).toBeGreaterThan(firstAt(exported, pixelWork));
-    // a window that did not seek (the frame is under a second into its clip) keeps the export's order too
-    const near = chainOf(buildRenderCommand(tl([clip]), "/f.png", {}, { frame: 12 }).args);
-    expect(near).not.toMatch(/setpts=PTS-\d+\/TB/);
-    expect(near.indexOf("fps=fps=30")).toBeGreaterThan(firstAt(near, pixelWork));
+    const pixelWork = ["crop=", "hflip", "vflip", "scale=", "pad=", "eq=", "gblur="];
+    const trimOf = (chain: string): number => Number(/trim=start_pts=(\d+)/.exec(chain)?.[1]);
+    for (const [frame, seeked] of [
+      [30 * 540, true], // deep in: seeked, two seconds early
+      [12, false], // under a second in: not seeked
+    ] as const) {
+      const look = chainOf(buildRenderCommand(tl([clip()]), "/f.png", {}, { frame }).args);
+      expect(/setpts=PTS-\d+\/TB/.test(look), `frame ${frame}`).toBe(seeked);
+      const firstPixels = firstAt(look, pixelWork);
+      expect(look.indexOf("fps=fps=30")).toBeGreaterThan(-1);
+      expect(look.indexOf("fps=fps=30")).toBeLessThan(firstPixels);
+      expect(look.indexOf("trim=start_pts=")).toBeLessThan(firstPixels);
+      // every frame before the window goes, but the last one stamped before it (the overlay may draw that one)
+      expect(trimOf(look)).toBe(frame - 2);
+      // the same filters, the same once each: only the order moved
+      expect(look.match(/fps=fps=/g)).toHaveLength(1);
+    }
+    const exported = chainOf(buildRenderCommand(tl([clip()]), "/o.mp4").args);
+    expect(exported.indexOf("fps=fps=30")).toBeGreaterThan(firstAt(exported, ["crop=", "scale="]));
+    expect(exported).not.toContain("trim=start_pts=");
+    // a temporal effect keeps the frames it needs before the one shown, and slow motion the last frame stamped before it
+    const motion = chainOf(
+      buildRenderCommand(
+        tl([clip({ effects: [{ type: "motion", params: { frames: 6 } }] })]),
+        "/f.png",
+        {},
+        { frame: 30 * 540 },
+      ).args,
+    );
+    expect(trimOf(motion)).toBe(30 * 540 - 7 - 2);
+    const slow = chainOf(
+      buildRenderCommand(
+        tl([clip({ speed: 0.25, source_out: 150 })]),
+        "/f.png",
+        {},
+        { frame: 30 * 540 },
+      ).args,
+    );
+    expect(trimOf(slow)).toBe(30 * 540 - 4 - 1);
   });
 
-  // art-daddy/backlog#273: a look's command brings its share of the PC's decoder threads (tools/lookPool.ts) and splits it
-  // between its video inputs; without one it keeps today's count.
-  it("splits a look's thread share between the window's video inputs, and keeps today's count without one", () => {
-    const three = {
-      canvas: { width: 1920, height: 1080, fps: 30 },
-      tracks: ["a", "b", "c"].map((id, z) => ({
-        id,
-        kind: "video",
-        z,
-        clips: [
-          {
-            media_ref: `/${id}.mp4`,
-            source_in: 0,
-            source_out: 60,
-            timeline_in: 0,
-            timeline_out: 60,
-            transform: { scale: 0.5 },
-          },
-        ],
-      })),
-    } as Timeline;
-    const threadsOf = (args: string[]): string[] =>
+  // art-daddy/backlog#273: a look's command brings its share of the PC's decoder threads (tools/lookPool.ts); each of its
+  // video inputs decodes on at most that share and never on more than today's count; without one it keeps today's count.
+  it("caps each of a window's video inputs at the look's thread share, never above today's count, and keeps today's count without one", () => {
+    const layers = (n: number) =>
+      ({
+        canvas: { width: 1920, height: 1080, fps: 30 },
+        tracks: Array.from({ length: n }, (_, z) => ({
+          id: `t${z}`,
+          kind: "video",
+          z,
+          clips: [
+            {
+              media_ref: `/v${z}.mp4`,
+              source_in: 0,
+              source_out: 60,
+              timeline_in: 0,
+              timeline_out: 60,
+              transform: { scale: 0.5 },
+            },
+          ],
+        })),
+      }) as Timeline;
+    const threadsOf = (args: string[]): (number | null)[] =>
       optionsBeforeEachInput(args).map((e) => {
         const at = e.options.indexOf("-threads:v");
-        return at < 0 ? "default" : e.options[at + 1];
+        return at < 0 ? null : Number(e.options[at + 1]);
       });
-    const window = (threads?: number) =>
-      buildRenderCommand(three, "/f.png", {}, { frame: 30, ...(threads ? { threads } : {}) }).args;
-    expect(threadsOf(window(8))).toEqual(["2", "2", "2"]);
-    expect(threadsOf(window(2))).toEqual(["1", "1", "1"]); // one each at the least
-    expect(threadsOf(window(16))).toEqual(["5", "5", "5"]);
-    expect(threadsOf(window())).toEqual(
-      threadsOf(buildRenderCommand(three, "/f.png", {}, { frame: 30 }).args),
+    fc.assert(
+      fc.property(fc.integer({ min: 1, max: 8 }), fc.integer({ min: 1, max: 32 }), (n, share) => {
+        const today = threadsOf(buildRenderCommand(layers(n), "/f.png", {}, { frame: 30 }).args);
+        const look = threadsOf(
+          buildRenderCommand(layers(n), "/f.png", {}, { frame: 30, threads: share }).args,
+        );
+        expect(look).toHaveLength(n);
+        look.forEach((threads, i) => {
+          expect(threads).not.toBeNull();
+          expect(threads!).toBeGreaterThanOrEqual(1);
+          expect(threads!).toBeLessThanOrEqual(share);
+          // the share is each input's, not split between them: a look with room decodes as fast as today
+          expect(threads).toBe(today[i] === null ? share : Math.min(share, today[i]!));
+        });
+      }),
     );
-    expect(threadsOf(window())).toEqual(["8", "8", "8"]); // decoderThreads' own count for three inputs
+    expect(threadsOf(buildRenderCommand(layers(3), "/f.png", {}, { frame: 30 }).args)).toEqual([
+      8, 8, 8,
+    ]); // decoderThreads' own count for three inputs
+    expect(
+      threadsOf(buildRenderCommand(layers(3), "/f.png", {}, { frame: 30, threads: 4 }).args),
+    ).toEqual([4, 4, 4]);
+    expect(
+      threadsOf(buildRenderCommand(layers(2), "/f.png", {}, { frame: 30, threads: 4 }).args),
+    ).toEqual([4, 4]); // ffmpeg's own choice today, the share in a look
   });
 
   it("asks for the one-second margin only when a probe says the frames come at one constant rate", () => {
@@ -568,6 +617,133 @@ describe("buildRenderCommand — one frame (UJ-012)", () => {
       { fps: Infinity, avg_fps: Infinity },
     ])
       expect(seekMarginFor(video as Any), JSON.stringify(video)).toBe(2);
+  });
+
+  // art-daddy/backlog#273, the switch for the owner's open choice (tools/lookLean.ts): a look may composite at its own size.
+  // The renderer stays the export's; the canvas, every box and every size in pixels shrink by one factor, and text keeps
+  // the canvas as its script's coordinates so libass scales it with the picture.
+  describe("composited at the look's own size", () => {
+    const portrait = (): Timeline =>
+      ({
+        canvas: { width: 1080, height: 1920, fps: 30 },
+        tracks: [
+          {
+            id: "v",
+            kind: "video",
+            z: 0,
+            clips: [
+              {
+                media_ref: "/clip.mp4",
+                source_in: 0,
+                source_out: 60,
+                timeline_in: 0,
+                timeline_out: 60,
+                fit: "cover",
+                transform: { position: { x: 0.25, y: 0.5 }, scale: 0.5 },
+                glow: 50,
+                effects: [
+                  { type: "blur", params: { radius: 18 } },
+                  { type: "sharpen", params: { sharpness: 1 } },
+                  { type: "clarity", params: { clarity: 0.5 } },
+                  { type: "denoise", params: { strength: 4 } },
+                ],
+              },
+            ],
+          },
+          {
+            id: "t",
+            kind: "text",
+            z: 1,
+            clips: [{ kind: "text", text: "Caption", timeline_in: 0, timeline_out: 60 }],
+          },
+        ],
+      }) as Timeline;
+    const graphOf = (plan: RenderPlan): string =>
+      plan.args[plan.args.indexOf("-filter_complex") + 1];
+    const look = (composite?: { w: number; h: number }) =>
+      buildRenderCommand(
+        portrait(),
+        "/f.png",
+        {},
+        { frame: 30, ...(composite ? { composite } : {}) },
+      );
+    const number = (graph: string, re: RegExp): number[] =>
+      [...graph.matchAll(re)].map((m) => Number(m[1]));
+
+    it("draws the canvas and every box at the smaller size", () => {
+      const full = graphOf(look());
+      const small = graphOf(look({ w: 432, h: 768 }));
+      expect(full).toContain("s=1080x1920");
+      expect(small).toContain("s=432x768");
+      expect(small).not.toContain("1080x1920");
+      // the half-size box at a quarter of the width: 540x960 at the canvas, 216x384 at 0.4
+      expect(full).toContain("scale=540:960");
+      expect(small).toContain("scale=216:384");
+    });
+
+    it("scales every size in pixels by the same factor: blur, glow, sharpen and clarity kernels, denoise's spatial strengths", () => {
+      const full = graphOf(look());
+      const small = graphOf(look({ w: 432, h: 768 }));
+      const sigmas = (g: string) => number(g, /gblur=sigma=([0-9.]+)/g);
+      // the blur effect's and the glow's
+      expect(sigmas(full)).toEqual([18, 7]);
+      expect(sigmas(small).map((s) => Math.round(s * 1000) / 1000)).toEqual([7.2, 2.8]);
+      expect(number(full, /luma_msize_x=(\d+)/g)).toEqual([5, 7]);
+      for (const k of number(small, /luma_msize_x=(\d+)/g)) {
+        expect(k % 2, "an unsharp kernel is odd").toBe(1);
+        expect(k).toBeGreaterThanOrEqual(3);
+      }
+      expect(full).toContain("hqdn3d=4.0000");
+      expect(small).toContain(
+        "hqdn3d=luma_spatial=1.6000:chroma_spatial=1.2000:luma_tmp=6.0000:chroma_tmp=4.5000",
+      );
+    });
+
+    it("keeps the canvas as the text's script coordinates, so libass scales the text with the picture", () => {
+      const small = look({ w: 432, h: 768 });
+      const script = small.assFiles.find((f) => f.name.includes("cap_band"))!.content;
+      expect(script).toContain("PlayResX: 1080");
+      expect(script).toContain("PlayResY: 1920");
+      expect(script).toEqual(look().assFiles.find((f) => f.name.includes("cap_band"))!.content);
+    });
+
+    it("is the export's window when the size is not smaller, or not asked; an export never has one", () => {
+      for (const composite of [
+        { w: 1080, h: 1920 },
+        { w: 2160, h: 3840 },
+        { w: Number.NaN, h: 768 },
+      ])
+        expect(look(composite).args, JSON.stringify(composite)).toEqual(look().args);
+      expect(graphOf(buildRenderCommand(portrait(), "/o.mp4"))).toContain("s=1080x1920");
+    });
+  });
+
+  // ...and may read a layer from the file's preview copy: the same graph and seek, another file after `-i`.
+  it("reads a video input from the file a look names, and still names the input by its own path", () => {
+    const timeline = tl([
+      { media_ref: "/clip.mp4", source_in: 0, source_out: 600, timeline_in: 0, timeline_out: 600 },
+      { media_ref: "/other.mp4", source_in: 0, source_out: 600, timeline_in: 0, timeline_out: 600 },
+    ]);
+    const window = { frame: 30 * 540 };
+    const plain = buildRenderCommand(timeline, "/f.png", {}, window);
+    const copied = buildRenderCommand(
+      timeline,
+      "/f.png",
+      {},
+      {
+        ...window,
+        input: (p) => (p === "/clip.mp4" ? "C:/proj/internals/cache/proxies/c.r4.mp4" : p),
+      },
+    );
+    expect(inputsOf(copied.args)).toEqual([
+      "C:/proj/internals/cache/proxies/c.r4.mp4",
+      "/other.mp4",
+    ]);
+    // nothing but the file changed: the same seek, the same graph
+    expect(
+      copied.args.map((a) => (a === "C:/proj/internals/cache/proxies/c.r4.mp4" ? "/clip.mp4" : a)),
+    ).toEqual(plain.args);
+    expect(copied.sources.map((s) => s.path)).toEqual(["/clip.mp4", "/other.mp4"]);
   });
 
   it("gives each VIDEO input the decoder options a look asks for, before its own -i, and nothing else changes", () => {

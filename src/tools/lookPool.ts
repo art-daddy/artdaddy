@@ -24,9 +24,9 @@ export interface LookRunTimes {
 
 /** A look that is running: what its processes may use, and its end. */
 export interface LookHandle {
-  /** Decoder threads one of this look's processes may use now, for all its inputs together: the PC's logical processors
-   *  shared by the processes the running looks want, never more than the pool runs at once and never above ffmpeg's own
-   *  16. Null when the PC does not say how many it has (ffmpeg then chooses, as before). */
+  /** Decoder threads each video input of one of this look's processes may use now: the PC's logical processors shared by
+   *  the processes the running looks want, never more than the pool runs at once and never above ffmpeg's own 16. Null
+   *  when the PC does not say how many it has (ffmpeg then chooses, as before). */
   threads(): number | null;
   /** The look is over (answered, failed or stopped). Said twice, it counts once. */
   end(): void;

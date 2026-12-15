@@ -22,6 +22,7 @@ import { ProjectStoreAccess, joinPath, type FsLike } from "./store";
 import { createLookDecoder } from "./lookDecode";
 import { __resetLookPool, LOOK_SLOTS } from "./lookPool";
 import type { LookReport } from "./lookReport";
+import { proxyRel } from "../preview/proxyPaths";
 import { registerLibraryClip } from "./import";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { emptyTimeline } from "../timeline/model";
@@ -1930,6 +1931,115 @@ describe("inspectTimelineTool", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  // art-daddy/backlog#273: the switch for the owner's open choice (lookLean.ts). Off as it ships; on, a layer whose preview
+  // copy exists and can stand for it is read from the copy (in software), and the frame is composited at the look's size.
+  describe("the look switch", () => {
+    const LEAN = "artdaddy-look-lean-v1";
+    const wide = {
+      units: "frames",
+      canvas: { width: 1920, height: 1080, fps: 30 },
+      tracks: [
+        {
+          id: "v1",
+          kind: "video",
+          z: 0,
+          clips: [
+            {
+              id: "c1",
+              kind: "video",
+              media_ref: "/a.mp4",
+              source_in: 0,
+              source_out: 900,
+              timeline_in: 0,
+              timeline_out: 900,
+            },
+          ],
+        },
+      ],
+      failures: [],
+    };
+    /** A runner whose probe says `pix_fmt`, and which puts a preview copy where the app keeps one, if `copy`. */
+    const setup = (pix_fmt: string, copy: boolean) => {
+      const fs = new MockFs();
+      seedTimeline(fs, wide);
+      const inner = gpu(frameRunner(fs));
+      const copies: string[] = [];
+      const runner: CommandRunner = {
+        run: async (...a: Parameters<CommandRunner["run"]>) => {
+          if (a[0] === "ffprobe" && a[1].includes("-show_streams")) {
+            const source = a[1][a[1].length - 1];
+            if (copy) {
+              const at = joinPath(DIR, proxyRel(source));
+              fs.touch(at);
+              copies.push(at);
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                format: { format_name: "mov,mp4", duration: "30", size: "1000" },
+                streams: [
+                  {
+                    codec_type: "video",
+                    width: 1920,
+                    height: 1080,
+                    codec_name: "h264",
+                    pix_fmt,
+                    r_frame_rate: "30/1",
+                    avg_frame_rate: "30/1",
+                  },
+                ],
+              }),
+              stderr: "",
+            };
+          }
+          return inner.run(...a);
+        },
+      };
+      return { fs, inner, runner, copies };
+    };
+    const look = async (s: ReturnType<typeof setup>): Promise<string[]> => {
+      const r = (await inspectTimelineTool(
+        { start_frame: 600 },
+        { ...ctxWith(s.runner, s.fs), lookDecode: windows() },
+      )) as Any;
+      expect(r.ok, JSON.stringify(r).slice(0, 400)).toBe(true);
+      return s.inner.renders[s.inner.renders.length - 1];
+    };
+    const inputs = (args: string[]): string[] => args.filter((_, i) => args[i - 1] === "-i");
+    const graph = (args: string[]): string => args[args.indexOf("-filter_complex") + 1];
+    afterEach(() => localStorage.removeItem(LEAN));
+
+    it("is off as it ships: the original, at the canvas's size, even where a copy is kept", async () => {
+      const s = setup("yuv420p", true);
+      const args = await look(s);
+      expect(s.copies).toHaveLength(1);
+      expect(inputs(args)).not.toContain(s.copies[0]);
+      expect(graph(args)).toContain("s=1920x1080");
+      expect(args).toContain("-hwaccel");
+    });
+
+    it("on, reads an 8-bit SDR layer from its copy in software and composites at the look's size", async () => {
+      localStorage.setItem(LEAN, "both");
+      const s = setup("yuv420p", true);
+      const args = await look(s);
+      expect(s.copies).toHaveLength(1);
+      expect(inputs(args)).toEqual([s.copies[0]]);
+      expect(args).not.toContain("-hwaccel");
+      expect(graph(args)).toContain("s=768x432");
+      expect(graph(args)).not.toContain("1920x1080");
+    });
+
+    it("on, keeps the original for a 10-bit layer, and for a layer with no copy", async () => {
+      localStorage.setItem(LEAN, "copy");
+      for (const s of [setup("yuv420p10le", true), setup("yuv420p", false)]) {
+        const args = await look(s);
+        expect(inputs(args).some((p) => p.includes("proxies"))).toBe(false);
+        // "copy" alone keeps the canvas's size
+        expect(graph(args)).toContain("s=1920x1080");
+      }
+    });
   });
 });
 

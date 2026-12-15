@@ -10,7 +10,8 @@ import { type Attachment, audioAttachment, imageAttachment, videoAttachment } fr
 import { stderrExcerpt } from "./command";
 import type { ClientToolContext } from "./context";
 import { missingClipMessage } from "../contract/params";
-import { clipAbs, isUnsafeAgentRef } from "./store";
+import { clipAbs, isUnsafeAgentRef, joinPath } from "./store";
+import { proxyRel } from "../preview/proxyPaths";
 import { probePath, shortHash } from "./media";
 import { encodeImageForGemini, encodeVideoForGemini } from "./geminiEncode";
 import type { ClientToolRegistry } from "./registry";
@@ -32,6 +33,7 @@ import { reportAppError } from "../api/appEvents";
 import { STOPPED_ERROR, stoppedAnswer } from "../lib/stopped";
 import { displaySize, mediaFrameDims, sampleFrames, stillWithGrid } from "./mediaFrames";
 import { lookDecoder, type LookDecoder } from "./lookDecode";
+import { copyStandsFor, LOOK_LEAN_OFF, lookLean, type LookLean } from "./lookLean";
 import { beginLook, lookRunner } from "./lookPool";
 import {
   heavierSource,
@@ -906,37 +908,53 @@ export function planTimelineLook(
 /** What a timeline look needs to know about each source it opens: may the GPU decode it, and how far before a frame
  *  must a seek into it land? A source's stream is probed once per look (a picture, which ffmpeg opens as a still, is not:
  *  nothing there to decode or seek). The decoder answers from this PC's verdicts (proving a new shape once); where the OS
- *  has no hardware decoder it is never asked. The probe's rounded facts ride along for the look's own report. */
+ *  has no hardware decoder it is never asked. The probe's rounded facts ride along for the look's own report. With the
+ *  switch's `copy` on (lookLean.ts), a source whose preview copy exists and can stand for it is read from the copy. */
 type SourceShape = {
   flags: string[];
   video: Record<string, unknown> | null;
   /** Whole seconds a seek into it lands before the frame (render.ts `seekMarginFor`). */
   margin: number;
   facts?: SourceFacts;
+  /** The preview copy this look reads instead of the source (lookLean.ts), decoded in software. */
+  copy?: string;
 };
-function lookDecodeFor(ctx: ClientToolContext): {
+function lookDecodeFor(
+  ctx: ClientToolContext,
+  lean: LookLean = LOOK_LEAN_OFF,
+): {
   decoder: LookDecoder;
   shapeOf: (path: string) => Promise<SourceShape>;
 } {
   const decoder = ctx.lookDecode ?? lookDecoder();
   const shapes = new Map<string, Promise<SourceShape>>();
+  // The copy the app keeps of a file its web view cannot play (preview/mediaProxy.ts), where the preview finds it.
+  const copyOf = async (path: string): Promise<string | null> => {
+    const copy = joinPath(ctx.store.projectDir, proxyRel(path));
+    return (await ctx.store.exists(copy).catch(() => false)) ? copy : null;
+  };
   const shapeOf = (path: string) => {
     let known = shapes.get(path);
     if (!known) {
       known = (async () => {
         if (kindOf(path) === "image")
           return { flags: [], video: null, margin: seekMarginFor(null) };
-        const probe = await probePath(ctx.runner, path);
+        const probe = await probePath(ctx.runner, path, lean.copy ? { decodeFacts: true } : {});
         const video = (probe.ok && probe.video ? probe.video : null) as Record<
           string,
           unknown
         > | null;
         const facts = sourceFacts(probe);
+        const copy = lean.copy && copyStandsFor(video) ? await copyOf(path) : null;
         return {
-          flags: decoder.enabled() ? await decoder.flags(ctx.runner, path, video, ctx.signal) : [],
+          flags:
+            !copy && decoder.enabled()
+              ? await decoder.flags(ctx.runner, path, video, ctx.signal)
+              : [],
           video,
           margin: seekMarginFor(video),
           ...(facts ? { facts } : {}),
+          ...(copy ? { copy } : {}),
         };
       })();
       shapes.set(path, known);
@@ -997,7 +1015,10 @@ async function inspectTimeline(
   const state = key ?? nextCallToken();
   const canvas = canvasPx(seconds);
   const dims = fitDims(canvas.w, canvas.h, TIMELINE_FRAME_EDGE);
-  const gpu = lookDecodeFor(ctx);
+  // The switch for the owner's open choice (lookLean.ts, off unless set): composite at the look's own size, and read a
+  // layer from its preview copy. The renderer is the export's either way.
+  const lean = lookLean();
+  const gpu = lookDecodeFor(ctx, lean);
   // The look's place in the app's one pool of look processes (lookPool.ts): its frames wait there for a slot with every
   // other look's, and share the PC's decoder threads with them.
   const pool = beginLook(Math.min(FRAME_LANES, nums.length));
@@ -1027,10 +1048,14 @@ async function inspectTimeline(
       postFonts: [OVERLAY_FONT_FILE],
       outputArgs: ["-q:v", FRAME_JPEG_Q],
       ...(threads !== null ? { threads } : {}),
+      ...(lean.size ? { composite: { w: dims.w, h: dims.h } } : {}),
       ...(shapes
         ? { seekMargin: (p: string) => shapes.get(p)?.margin ?? seekMarginFor(null) }
         : {}),
       ...(shapes && onGpu ? { decode: (p: string) => shapes.get(p)?.flags ?? [] } : {}),
+      ...(shapes && [...shapes.values()].some((shape) => shape.copy)
+        ? { input: (p: string) => shapes.get(p)?.copy ?? p }
+        : {}),
     });
     // The sources this frame opens, then each one's shape (probed once a look): whether the GPU may decode it (a stream
     // shape this PC has proved identical, lookDecode.ts) and how far before the frame a seek into it must land.
