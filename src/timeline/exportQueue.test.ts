@@ -1761,6 +1761,23 @@ describe("the questions an export asks before it starts", () => {
     expect(isDestinationReserved(DEST)).toBe(false);
   };
 
+  // The owner, 16 Dec 2026: "dont pause exports on low memory, let the pc handle it". However far the PC is from what an export is
+  // expected to need, the person is asked nothing about memory and the export starts at once (the plan still runs it at the setting
+  // it chose: here its gentlest).
+  it("asks nothing about memory, however little the PC has free, and starts the export at once", async () => {
+    const run = await scene({
+      pc: { available_memory_bytes: 0.3 * GB },
+      history: { memoryBytes: 6 * GB },
+      plan: { rung: 2 },
+    });
+    await vi.waitFor(() => expect(run.ran() > 0 || shown() !== undefined).toBe(true));
+    expect(shown()?.title).toBeUndefined();
+    expect(await run.pending).toBe("started");
+    await whenExportsSettle();
+    expect(run.ran()).toBe(1);
+    expect(measured).toBe(1);
+  });
+
   it("asks about memory in the dialog, with what is needed and what is there, and starts nothing while it waits", async () => {
     // Captured at the gentlest rung (nothing fitted 1.9 GB free): the need is that rung's peak, 3.2 GB
     // measured at the normal rung times 0.5, over the 75% of free memory an export may use.

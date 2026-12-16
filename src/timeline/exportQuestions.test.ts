@@ -6,7 +6,12 @@ import {
   REAL_COLD_MESSAGE,
   REAL_MEASURED_MESSAGE,
 } from "../../scripts/qa/exporterQualification.fixtures.mjs";
-import { isKnownProblem, type ExportPreflightReason as Reason } from "./exportOptions";
+import {
+  assessExport,
+  isKnownProblem,
+  type ExportPreflightReason as Reason,
+} from "./exportOptions";
+import { planRung } from "./exportPlan";
 import {
   answerButtons,
   asksAboutIt,
@@ -78,6 +83,50 @@ function bytesOf(text: string): number {
 }
 
 describe("what asks (today's rule, with one decided exception)", () => {
+  // The owner, 16 Dec 2026: no export waits or is refused before it starts because of memory ("dont pause exports on low memory, let
+  // the pc handle it"). The check still plans how gently an export runs (exportPlan.ts); it asks the person nothing about memory,
+  // however far the PC is from what the export is expected to need, with a plan and without one.
+  describe("memory", () => {
+    const workload = {
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      durationSeconds: 60,
+      visualClips: 10,
+      captionClips: 1,
+      audioClips: 1,
+      peakVisualLayers: 2,
+      peakMediaLayers: 1,
+    };
+    const budgets = { memoryBytes: 0.2 * GB, temporaryBytes: 18 * GB, executionSeconds: 28_800 };
+    const resources = {
+      total_memory_bytes: 8 * GB,
+      available_memory_bytes: 0.3 * GB,
+      scratch_free_bytes: 100 * GB,
+      destination_free_bytes: 100 * GB,
+      local_fast_candidate: false,
+      budgets,
+    };
+    const estimates = {
+      memoryBytes: 6 * GB,
+      temporaryBytes: 1 * GB,
+      finalBytes: 0.1 * GB,
+      seconds: 60,
+    };
+    it.each([
+      ["with no plan", undefined],
+      [
+        "with a plan whose gentlest setting needs 6 GB",
+        planRung({ samples: [{ rung: 2, bytes: 6 * GB }], freeBytes: 0.3 * GB }),
+      ],
+      ["for a first export with nothing measured", planRung({ samples: [], freeBytes: 0.3 * GB })],
+    ])("is asked nothing about it %s, on a PC with 0.3 GB free", (_case, plan) => {
+      const { reasons, severity } = assessExport(workload, resources, estimates, budgets, plan);
+      expect(severity).toBe("none");
+      for (const via of VIAS) expect(planQuestions(picture(reasons, { via })), via).toEqual([]);
+    });
+  });
+
   it("asks exactly when it asked before, for the chat and for an outside assistant", () => {
     for (const reasons of everySubset())
       for (const via of ["chat", "mcp", "other"] as const)

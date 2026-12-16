@@ -717,12 +717,14 @@ describe("the app starts an export again by itself when the PC ran short of memo
     });
   });
 
-  it("does not ask the person anything: a question the pre-start check would put is a refusal, and the failure stands", async () => {
+  // The owner, 16 Dec 2026: "dont pause exports on low memory, let the pc handle it". The restart is asked nothing at its door about
+  // memory, however short of it the PC still is by the check's own measure: it starts, and the PC handles it.
+  it("does not ask the person anything, and is not refused at its door for memory: the restart starts", async () => {
     const t = await setup();
     const first = await t.exportNow();
     await flush();
     // What this PC has learned since: the export needs more memory than the PC has free for the gentler setting, which the
-    // pre-start check of the new export would ask the person about.
+    // pre-start check of the new export asked the person about until 0.32.0 (and so refused the restart).
     const descriptor = (t.jobs.submitted[0].meta.telemetry as Any).calibration;
     useExportJob.getState().rememberCalibration({
       ...descriptor,
@@ -734,12 +736,12 @@ describe("the app starts an export again by itself when the PC ran short of memo
     pc.available = 3 * GIB;
     t.jobs.exit(first.job_id, -1, SHORT);
     await flush(40);
-    expect(t.jobs.submitted).toHaveLength(1);
-    expect(listExportRecords()[0]).toMatchObject({ job_id: first.job_id, state: "failed" });
-    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible", "refused_at_door"]);
+    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+    expect(t.jobs.submitted).toHaveLength(2);
+    expect(rungOf(t.jobs.submitted[1])).toBeGreaterThan(0); // gentler than the setting that failed
+    t.jobs.exit(t.jobs.submitted[1].id, 0);
+    expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "done" });
     await whenExportsSettle();
-    await whenExportTelemetrySettles();
-    expect(reported.map((r) => r.status)).toEqual(["failed"]);
   });
 
   // A heads-up (the export is expected to take a while) is not a shortage: the person was told, continued, and the export ran

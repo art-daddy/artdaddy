@@ -1746,6 +1746,119 @@ mod tests {
     assert!(Control::new(Some(super::super::now_ms() + 10_000), None).unwrap().with_pc_floor(false).floor.is_none());
   }
 
+  // The owner, 16 Dec 2026: an export never stops because the PC is low on memory ("dont pause exports on low memory, let the pc
+  // handle it"). Windows, macOS and Linux page and compress memory and give it back, so a dip makes an export slower, not broken.
+  // The PC's memory is the stand-in `resources::memory_figures` reads in a test process started for it, so the squeeze is the app's
+  // view of the PC and never the machine the tests run on: 16 GiB, 8 GiB available as the export starts, then 100 MiB for the rest
+  // of it. That is under every floor the app kept until 0.32.0 (0.75 GiB or 6% of the PC, here 0.96 GiB), which stopped an export on
+  // its third look, 3 s in; the export runs 8 s.
+  const SHORT_MEMORY: &str = "17179869184,8589934592,104857600";
+
+  /// Runs the test `name` in a process of its own whose PC has the memory of SHORT_MEMORY, and gives back what it said once it passed.
+  fn on_a_pc_short_of_memory(name: &str) -> String {
+    let ran = Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", name, "--ignored", "--nocapture", "--test-threads=1"])
+      .env("ARTDADDY_TEST_PC_MEMORY", SHORT_MEMORY).output().unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    assert!(ran.status.success(), "{name}, on a PC short of memory: {said}");
+    assert!(said.contains("1 passed"), "{name} did not run: {said}");
+    said
+  }
+
+  /// The worker of an export on a PC short of memory: 8 s of work, then its mark. Does nothing outside a folder made for it.
+  #[test]
+  #[ignore = "the worker of an export on a PC short of memory; started by an_export_on_a_pc_short_of_memory"]
+  fn short_memory_worker() {
+    let root = std::env::current_dir().unwrap();
+    if !root.file_name().unwrap_or_default().to_string_lossy().starts_with("artdaddy-short-memory-") { return; }
+    std::thread::sleep(Duration::from_secs(8));
+    std::fs::write(root.join("completed.bin"), b"completed").unwrap();
+  }
+
+  /// An export started the way the app starts one (`spawn_single`), in a test process whose PC is short of memory (SHORT_MEMORY).
+  #[test]
+  #[ignore = "runs in a process of its own; started by an_export_on_a_pc_short_of_memory_runs_to_its_end"]
+  fn an_export_on_a_pc_short_of_memory() {
+    if std::env::var_os("ARTDADDY_TEST_PC_MEMORY").is_none() { return; }
+    let dir = tempfile::Builder::new().prefix("artdaddy-short-memory-").tempdir().unwrap();
+    let spec = JobSpec { id: "short-memory".into(), lane: "export".into(), program: "ffmpeg".into(),
+      args: strings(&["--exact", "jobs::stream::tests::short_memory_worker", "--ignored", "--nocapture"]), steps: vec![],
+      cwd: Some(dir.path().to_string_lossy().into_owned()), meta: serde_json::json!({}) };
+    let started = Instant::now();
+    let (code, said) = observed(|observer, registry|
+      spawn_single(&std::env::current_exe().unwrap(), &spec, observer, registry, super::super::Workspace::new(20_000_000_000)));
+    let took = started.elapsed();
+    // The squeeze was there: the PC said it had 100 MiB once the export had started.
+    assert_eq!(super::super::resources::memory_figures().1, Some(100 * 1024 * 1024));
+    assert_eq!(code, 0, "the export was stopped on a PC short of memory: {said}");
+    assert!(dir.path().join("completed.bin").exists(), "the export's work was not done: {said}");
+    assert!(took >= Duration::from_secs(8), "the worker did not run its 8 s: {took:?}");
+    println!("short-memory export finished after {took:?}");
+  }
+
+  #[test]
+  fn an_export_on_a_pc_short_of_memory_runs_to_its_end() {
+    let said = on_a_pc_short_of_memory("jobs::stream::tests::an_export_on_a_pc_short_of_memory");
+    assert!(said.contains("short-memory export finished"), "{said}");
+  }
+
+  /// A real export of the streamed engine (`spawn`: two producers and the final encode, with the bundled ffmpeg), 8 s of pictures read
+  /// at their own pace, in a test process whose PC is short of memory (SHORT_MEMORY). The delivered file is decoded.
+  #[test]
+  #[ignore = "runs in a process of its own; started by a_real_export_on_a_pc_short_of_memory_runs_to_its_end"]
+  fn a_real_export_on_a_pc_short_of_memory() {
+    if std::env::var_os("ARTDADDY_TEST_PC_MEMORY").is_none() { return; }
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = spec(dir.path());
+    // Each part 4 s long, and read at its own pace (`-re` before each input).
+    let last = spec.steps.len() - 1;
+    for args in std::iter::once(&mut spec.args).chain(spec.steps[..last].iter_mut()) {
+      let mut paced = Vec::new();
+      for arg in args.drain(..) {
+        if arg == "lavfi" && paced.last().is_some_and(|previous: &String| previous == "-f") { paced.insert(paced.len() - 1, "-re".into()); }
+        paced.push(arg.replace(":d=1", ":d=4"));
+      }
+      let duration = paced.iter().rposition(|arg| arg == "-t").unwrap();
+      paced[duration + 1] = "4".into();
+      *args = paced;
+    }
+    let duration = spec.steps[last].iter().rposition(|arg| arg == "-t").unwrap();
+    spec.steps[last][duration + 1] = "8".into();
+    let started = Instant::now();
+    let (code, said) = observed(|observer, registry|
+      spawn(&ffmpeg(), &spec, observer, Arc::new(|| Ok(())), registry, super::super::Workspace::new(20_000_000_000)));
+    let took = started.elapsed();
+    assert_eq!(super::super::resources::memory_figures().1, Some(100 * 1024 * 1024));
+    assert_eq!(code, 0, "the export was stopped on a PC short of memory: {said}");
+    let decoded = Command::new(ffmpeg()).args(["-v", "error", "-i"]).arg(dir.path().join("delivered.nut"))
+      .args(["-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"]).output().unwrap();
+    assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+    let frame = 320 * 180 * 3 / 2;
+    assert_eq!(decoded.stdout.len(), frame * 240, "the delivered file is not 8 s at 30 frames a second");
+    assert_ne!(&decoded.stdout[..frame], &decoded.stdout[frame * 239..], "the first and last pictures are the same");
+    assert!(took >= Duration::from_secs(7), "the export did not take the time of its pictures: {took:?}");
+    println!("short-memory real export finished after {took:?}: 240 frames");
+  }
+
+  #[test]
+  #[ignore = "requires the real bundled ffmpeg"]
+  fn a_real_export_on_a_pc_short_of_memory_runs_to_its_end() {
+    let said = on_a_pc_short_of_memory("jobs::stream::tests::a_real_export_on_a_pc_short_of_memory");
+    assert!(said.contains("short-memory real export finished"), "{said}");
+  }
+
+  // Windows holds every process of an export in one job (it dies with the app and runs at full speed). Until 0.32.0 that job also had
+  // a memory limit of the app's own (three quarters of the memory free as the export started, at least 4 GiB): Windows refused the
+  // export's memory past it and the export failed "Cannot allocate memory" with memory to spare (art-daddy/backlog#329). An export now
+  // gets what Windows gives any program: its job has no memory limit.
+  #[cfg(windows)]
+  #[test]
+  fn windows_holds_an_exports_processes_to_no_memory_limit_of_the_apps_own() {
+    let control = Control::new(None, None).unwrap();
+    let (configured, _) = control.budget.commit_accounting().unwrap();
+    assert_eq!(configured, 0, "the export's job has a memory limit of {configured} bytes");
+  }
+
   fn registered_control(spec: &JobSpec, single: bool) -> Arc<Control> {
     let registry: Registry = Arc::default();
     let observer: Observer = Arc::new(|_| {});
