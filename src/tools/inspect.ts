@@ -1130,8 +1130,13 @@ async function inspectTimeline(
   const mode = lookLeanTag(lean);
   const gpu = lookDecodeFor(ctx, lean);
   // The look's place in the app's one pool of look processes (lookPool.ts): its frames wait there for a slot with every
-  // other look's, at most four timeline frames at once, and share the PC's decoder threads with them.
-  const pool = beginLook(Math.min(FRAME_LANES, nums.length), undefined, "timeline");
+  // other look's, at most four timeline frames at once, and share the PC's decoder threads with them. Its report hears how
+  // many other looks run beside it, as inspect_media's does.
+  const pool = beginLook(
+    Math.min(FRAME_LANES, nums.length),
+    (others) => look.together(others),
+    "timeline",
+  );
 
   const renderFrame = async (frame: number): Promise<FrameShot> => {
     const began = Date.now();

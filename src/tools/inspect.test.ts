@@ -3122,6 +3122,17 @@ describe("a look reports what it did", () => {
       });
     });
 
+    it("says how many other looks ran beside it, as an inspect_media look does", async () => {
+      const fs = setup(new StatFs());
+      const { ctx, reports } = watched({
+        ...ctxWith(slow(frameRunner(fs), 30), fs),
+        lookDecode: createLookDecoder({ os: () => "linux", storage: null, now: () => 1 }),
+      });
+      await Promise.all([inspectTimelineTool(args, ctx), inspectTimelineTool(args, ctx)]);
+      expect(reports).toHaveLength(2);
+      for (const r of reports) expect(r.together).toBe(1);
+    });
+
     it("says software where no GPU is asked, and nothing of the source it never probed", async () => {
       const fs = setup(new StatFs());
       const linux = createLookDecoder({ os: () => "linux", storage: null, now: () => 1 });
