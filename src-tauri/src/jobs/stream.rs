@@ -1595,6 +1595,8 @@ mod tests {
     let spec = JobSpec { id: "short-memory".into(), lane: "export".into(), program: "ffmpeg".into(),
       args: strings(&["--exact", "jobs::stream::tests::short_memory_worker", "--ignored", "--nocapture"]), steps: vec![],
       cwd: Some(dir.path().to_string_lossy().into_owned()), meta: serde_json::json!({}) };
+    // The PC's memory as the export starts: 8 GiB available, then 100 MiB from a second on (the stand-in's clock starts here).
+    assert_eq!(super::super::resources::memory_figures().1, Some(8 * 1024 * 1024 * 1024));
     let started = Instant::now();
     let (code, said) = observed(|observer, registry|
       spawn_single(&std::env::current_exe().unwrap(), &spec, observer, registry, super::super::Workspace::new(20_000_000_000)));
@@ -1635,6 +1637,7 @@ mod tests {
     }
     let duration = spec.steps[last].iter().rposition(|arg| arg == "-t").unwrap();
     spec.steps[last][duration + 1] = "8".into();
+    assert_eq!(super::super::resources::memory_figures().1, Some(8 * 1024 * 1024 * 1024));
     let started = Instant::now();
     let (code, said) = observed(|observer, registry|
       spawn(&ffmpeg(), &spec, observer, Arc::new(|| Ok(())), registry, super::super::Workspace::new(20_000_000_000)));
