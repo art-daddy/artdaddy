@@ -6,7 +6,7 @@
 // input delivered to the app window only — unlike synthetic OS-level mouse events, it cannot
 // land in another application if the app loses focus.
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -39,20 +39,151 @@ export function mcpPortTaken(port = MCP_PORT) {
   return portTaken(port);
 }
 
+/** The executables the app is built as, from the configs that name them: cargo's (`shipped`, which the shipped config
+ *  keeps) and the dev overlay's (`dev`, src-tauri/tauri.dev.conf.json). */
+function binaryNames() {
+  const ext = process.platform === "win32" ? ".exe" : "";
+  const nameIn = (file) => {
+    const conf = JSON.parse(readFileSync(path.join(root, "src-tauri", file), "utf8"));
+    return `${conf.mainBinaryName || conf.productName}${ext}`;
+  };
+  return { shipped: nameIn("tauri.conf.json"), dev: nameIn("tauri.dev.conf.json") };
+}
+
+/** What each file was compiled as, read from the file and never by starting it (art-daddy/backlog#465). On Windows, the
+ *  product name tauri-build writes into an executable's version resource from the config's `productName` (ProductName;
+ *  a rename or a link leaves it as it is). build.rs compiles no other product name under the shipped identifier
+ *  (src-tauri/src/bundle_identity.rs), so a test build's product name comes with a test identifier. In a macOS app, its
+ *  Info.plist's bundle identifier. Null for a file that carries neither: a plain binary elsewhere, or no executable at
+ *  all. */
+export function compiledIdentities(files) {
+  const found = new Map(files.map((file) => [file, null]));
+  if (process.platform === "win32" && files.length) {
+    // `|` cannot appear in a Windows path, so the list needs no parsing that could fold it into one item.
+    const list = Buffer.from(files.join("|"), "utf8").toString("base64");
+    const script = [
+      "[Console]::OutputEncoding = [Text.Encoding]::UTF8",
+      `$files = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${list}')).Split('|')`,
+      "$names = @(foreach ($f in $files) { try { [string][Diagnostics.FileVersionInfo]::GetVersionInfo($f).ProductName } catch { '' } })",
+      "ConvertTo-Json -InputObject $names -Compress",
+    ].join("; ");
+    const r = spawnSync("powershell", ["-NoProfile", "-NonInteractive", "-Command", script], { encoding: "utf8" });
+    let names = [];
+    try {
+      names = r.status === 0 ? [JSON.parse(r.stdout)].flat() : [];
+    } catch {
+      names = [];
+    }
+    files.forEach((file, i) => {
+      if (typeof names[i] === "string" && names[i].trim()) found.set(file, { kind: "product name", value: names[i] });
+    });
+  }
+  if (process.platform === "darwin") {
+    for (const file of files) {
+      const app = /^(.*?\.app)(?:\/|$)/.exec(file)?.[1];
+      const plist = app && path.join(app, "Contents", "Info.plist");
+      const id = plist && existsSync(plist)
+        ? /<key>CFBundleIdentifier<\/key>\s*<string>([^<]+)<\/string>/.exec(readFileSync(plist, "utf8"))?.[1]
+        : undefined;
+      if (id) found.set(file, { kind: "bundle identifier", value: id });
+    }
+  }
+  return found;
+}
+
+/** A test build's compiled identity: the dev overlay's (product name and identifier in src/brand.json
+ *  `identity.devBuild`) or a QA lane's (`<productName>-qa-<lane>`, `com.artdaddy.qa.<lane>`). Never the shipped app's. */
+function isTestIdentity(id) {
+  if (!id) return false;
+  const { brand, identity: names } = JSON.parse(readFileSync(path.join(root, "src", "brand.json"), "utf8"));
+  if (id.kind === "product name") {
+    const qa = `${brand.productName}-qa-`;
+    return id.value === names.devBuild.productName || (id.value.startsWith(qa) && id.value.length > qa.length);
+  }
+  const qa = `${names.bundleIdentifier.split(".").slice(0, 2).join(".")}.qa.`;
+  return id.value === names.devBuild.bundleIdentifier || (id.value.startsWith(qa) && id.value.length > qa.length);
+}
+
+const samePath = (a, b) =>
+  process.platform === "win32" ? path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase() : path.resolve(a) === path.resolve(b);
+
+/** The build in `target` a lane may start without being told which: the newest test build, verified (art-daddy/backlog#465).
+ *  Each candidate is followed through every junction and symbolic link, on its folders and on the file, and judged by
+ *  where it really is and by the identity compiled into it, never by its name. A release build under the shipped name
+ *  can be the shipped app itself, which keeps the installed app's folders and saved sign-in, so it is never started;
+ *  nor is a build whose compiled identity is not a test build's, or cannot be read. Only ARTDADDY_APP_BINARY names a
+ *  build to start regardless. `names` narrows the candidates to `shipped` (cargo's name) and/or `dev` (the overlay's);
+ *  `identities` reads compiled identities (compiledIdentities). Returns the real path picked and every refusal. */
+export function pickTestBuild({
+  target = path.join(root, "src-tauri", "target"),
+  names = ["shipped", "dev"],
+  identities = compiledIdentities,
+} = {}) {
+  const exe = binaryNames();
+  const candidates = [];
+  if (names.includes("dev")) candidates.push(path.join(target, "debug", exe.dev), path.join(target, "release", exe.dev));
+  // A release build under the shipped name is refused below; it is a candidate so that the refusal names it.
+  if (names.includes("shipped")) candidates.push(path.join(target, "debug", exe.shipped), path.join(target, "release", exe.shipped));
+  const refused = [];
+  const found = [];
+  for (const candidate of candidates) {
+    let real;
+    try {
+      real = realpathSync.native(candidate);
+    } catch {
+      continue; // nothing there, or a link to nothing
+    }
+    const via = samePath(real, candidate) ? null : real;
+    if (!statSync(real).isFile()) {
+      refused.push({ candidate, via, why: "it is not a file" });
+    } else if (
+      path.basename(path.dirname(real)).toLowerCase() === "release" &&
+      path.basename(real).toLowerCase() === exe.shipped.toLowerCase()
+    ) {
+      refused.push({ candidate, via, why: "a release build under the shipped name, which can be the shipped app itself" });
+    } else {
+      found.push({ candidate, via, real });
+    }
+  }
+  const read = found.length ? identities(found.map((f) => f.real)) : new Map();
+  const verified = [];
+  for (const f of found) {
+    const id = read.get(f.real) ?? null;
+    if (isTestIdentity(id)) verified.push(f);
+    else
+      refused.push({
+        candidate: f.candidate,
+        via: f.via,
+        why: id
+          ? `its compiled ${id.kind} is "${id.value}", not a test build's`
+          : "it carries no compiled identity to verify (no version resource, or no app bundle around it)",
+      });
+  }
+  verified.sort((a, b) => statSync(b.real).mtimeMs - statSync(a.real).mtimeMs);
+  return { picked: verified[0]?.real ?? null, refused };
+}
+
+/** What to say when no test build was picked: how to make one, how to name one, and each build left out and why. */
+export function noTestBuild(refused = []) {
+  return [
+    "no verified test build of the app to start, so none was started.",
+    "  Build one under the dev identity:  npx tauri dev --config src-tauri/tauri.dev.conf.json  (stop it once the window opens)",
+    "    or a dev bundle:  npx tauri build --debug --config src-tauri/tauri.dev.conf.json",
+    "  Or name a build that runs under an identity of its own:  ARTDADDY_APP_BINARY=<path to it>",
+    ...refused.map((r) => `  Not started: ${r.candidate}${r.via ? ` (really ${r.via})` : ""}: ${r.why}.`),
+  ].join("\n");
+}
+
 export function appBinary() {
   const explicit = process.env.ARTDADDY_APP_BINARY;
   if (explicit) return explicit;
   // Take the name from the config that produced the binary. Hardcoding it meant the product
   // rename left `app.exe` behind in target/debug, and every desktop lane went on driving that
-  // stale build -- passing, against code that was days old.
-  const conf = JSON.parse(readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8"));
-  const name = conf.mainBinaryName || conf.productName;
-  const exe = process.platform === "win32" ? `${name}.exe` : name;
-  for (const profile of ["debug", "release"]) {
-    const p = path.join(root, "src-tauri", "target", profile, exe);
-    if (existsSync(p)) return p;
-  }
-  throw new Error(`no built ${exe} — run \`npx tauri dev\` once, or set ARTDADDY_APP_BINARY`);
+  // stale build -- passing, against code that was days old. The lanes' own process lookups
+  // (appProcessName) expect cargo's name, so the dev overlay's builds are left to wdio.conf.mjs.
+  const { picked, refused } = pickTestBuild({ names: ["shipped"] });
+  if (picked) return picked;
+  throw new Error(noTestBuild(refused));
 }
 
 /** The app's OS process name (no extension) — what Get-Process answers to. The helper scripts
@@ -62,19 +193,124 @@ export function appProcessName() {
   return conf.mainBinaryName || conf.productName;
 }
 
-/** Where the app keeps projects. Read from brand.json for the same reason as the binary name:
- *  every desktop lane had `APPDATA/Akaru/projects` frozen in, which is the LEGACY folder. The
- *  reads got ENOENT and the cleanups deleted nothing, quietly littering the real root. */
-export function projectsRoot() {
-  const brand = JSON.parse(readFileSync(path.join(root, "src", "brand.json"), "utf8"));
-  const folder = brand.identity.dataFolder;
+/** The app's names, from brand.json for the same reason as the binary name: every desktop lane had `APPDATA/Akaru/projects`
+ *  frozen in, which is the LEGACY folder. The reads got ENOENT and the cleanups deleted nothing, quietly littering the real
+ *  root. src-tauri/src/build_profile.rs carries the same names (brand.drift.test.ts holds them together). */
+function identity() {
+  return JSON.parse(readFileSync(path.join(root, "src", "brand.json"), "utf8")).identity;
+}
+
+/** The OS folder apps keep their data in, as Tauri's `dataDir()` finds it: %APPDATA% on Windows, ~/Library/Application
+ *  Support on macOS, $XDG_DATA_HOME or ~/.local/share on Linux. */
+export function appDataBase() {
   const base =
     process.platform === "win32"
       ? process.env.APPDATA
       : process.platform === "darwin"
-        ? path.join(process.env.HOME, "Library", "Application Support")
-        : process.env.XDG_DATA_HOME || path.join(process.env.HOME, ".local", "share");
-  return path.join(base, folder, "projects");
+        ? process.env.HOME && path.join(process.env.HOME, "Library", "Application Support")
+        : process.env.XDG_DATA_HOME || (process.env.HOME && path.join(process.env.HOME, ".local", "share"));
+  if (!base) throw new Error("no app data folder: APPDATA (Windows) or HOME is not set");
+  return base;
+}
+
+/** The same folder for this user's account, whatever the environment says: a test may point APPDATA or HOME elsewhere,
+ *  and on Windows the real app ignores APPDATA and asks the OS. */
+function accountDataBase() {
+  let home;
+  try {
+    home = os.userInfo().homedir;
+  } catch {
+    return null;
+  }
+  if (!home) return null;
+  if (process.platform === "win32") return path.join(home, "AppData", "Roaming");
+  if (process.platform === "darwin") return path.join(home, "Library", "Application Support");
+  return path.join(home, ".local", "share");
+}
+
+/** The shipped app's data folders: the owner's projects, project list and speech model, under its current name and every
+ *  older one. Only a production build uses them (build_profile.rs); a lane may READ them to compare before and after,
+ *  and refuseOwnerData stops anything else. */
+export function ownerDataRoots() {
+  const { dataFolder, legacyDataFolders } = identity();
+  const bases = [...new Set([appDataBase(), accountDataBase()].filter(Boolean))];
+  return bases.flatMap((base) => [dataFolder, ...legacyDataFolders].map((folder) => path.join(base, folder)));
+}
+
+/** `p` resolved, through any symlink or junction as far as it exists, with case folded where the file system ignores it. */
+function comparable(p) {
+  let head = path.resolve(p);
+  const rest = [];
+  for (;;) {
+    try {
+      head = realpathSync.native(head);
+      break;
+    } catch {
+      const parent = path.dirname(head);
+      if (parent === head) break;
+      rest.unshift(path.basename(head));
+      head = parent;
+    }
+  }
+  const full = path.join(head, ...rest);
+  return process.platform === "linux" ? full : full.toLowerCase();
+}
+
+/** Whether `inner` is `outer` or inside it (both comparable). */
+function within(inner, outer) {
+  const rel = path.relative(outer, inner);
+  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+
+/** Throws when `p` is one of the owner's data folders, is inside one, or holds one (a recursive delete of it would reach
+ *  his projects): a lane that would touch them stops before it does (art-daddy/backlog#465). Returns `p`. */
+export function refuseOwnerData(p, what = "a lane's path") {
+  const target = comparable(p);
+  for (const owner of ownerDataRoots()) {
+    const theirs = comparable(owner);
+    if (within(target, theirs) || within(theirs, target))
+      throw new Error(
+        `refused: ${what} ${p} would touch ${owner}, the shipped app's data folder (the owner's projects). A lane runs a ` +
+          `test build, which keeps its data in ${identity().testDataFolder} (art-daddy/backlog#465).`,
+      );
+  }
+  return p;
+}
+
+/** Where every test build keeps its data: a dev build, a QA lane's build, any build but a production build of the shipped
+ *  app (`identity.testDataFolder`; build_profile.rs). */
+export function testDataRoot() {
+  return refuseOwnerData(path.join(appDataBase(), identity().testDataFolder), "the test builds' data folder");
+}
+
+/** A path in the test builds' data folder, checked whole, through every link on the way, so a folder in it that is a
+ *  link or junction into the owner's data cannot carry a lane there (art-daddy/backlog#465). */
+export function testDataPath(...segments) {
+  return refuseOwnerData(path.join(testDataRoot(), ...segments), `the test builds' ${segments.join("/")}`);
+}
+
+/** Where the app under test keeps its projects (the project list `projects.json` sits beside this folder). Every lane
+ *  builds or drives a test build, so this is the test builds' folder, never the owner's, checked whole: a `projects`
+ *  that is a junction into the owner's folder would otherwise hand a lane's sweep his projects. */
+export function projectsRoot() {
+  return testDataPath("projects");
+}
+
+/** The shipped app's projects folder, for a lane that runs a PRODUCTION build (scripts/qa/linuxNative.mjs, the release
+ *  candidate in XDG folders of its own), and only when its data folder is a throwaway one under a temp folder (the OS's,
+ *  /tmp, or the CI runner's): anywhere else it is the owner's, and this throws. */
+export function productionProjectsRoot() {
+  const base = appDataBase();
+  const temps = [os.tmpdir(), process.platform === "win32" ? null : "/tmp", process.env.RUNNER_TEMP]
+    .filter(Boolean)
+    .map(comparable);
+  const here = comparable(base);
+  if (!temps.some((temp) => here !== temp && within(here, temp)))
+    throw new Error(
+      `refused: a production build's projects under ${base} are the owner's; a lane may run one only with its data ` +
+        `folder under a temp folder (art-daddy/backlog#465)`,
+    );
+  return path.join(base, identity().dataFolder, "projects");
 }
 
 async function call(method, url, body, timeoutMs) {

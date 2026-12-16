@@ -164,6 +164,44 @@ async function inkBox(
   });
 }
 
+/** The gray (luma) pixels of the frame at `t`, row by row. */
+async function gray(ff: string, mp4: string, t: number, w: number, h: number): Promise<Buffer> {
+  return trackProbe(async () => {
+    const raw = path.join(await scratch(), "frame.gray");
+    await run(
+      ff,
+      ["-y", "-ss", String(t), "-i", mp4, "-frames:v", "1", "-f", "rawvideo"].concat([
+        "-pix_fmt",
+        "gray",
+        raw,
+      ]),
+    );
+    const px = await fsp.readFile(raw);
+    if (px.length !== w * h)
+      throw new Error(`Incomplete gray frame: expected ${w * h} bytes, received ${px.length}`);
+    return px;
+  });
+}
+
+/** The RGB pixels of the frame at `t`, three bytes a pixel, row by row. */
+async function rgb(ff: string, mp4: string, t: number, w: number, h: number): Promise<Buffer> {
+  return trackProbe(async () => {
+    const raw = path.join(await scratch(), "frame.rgb");
+    await run(
+      ff,
+      ["-y", "-ss", String(t), "-i", mp4, "-frames:v", "1", "-f", "rawvideo"].concat([
+        "-pix_fmt",
+        "rgb24",
+        raw,
+      ]),
+    );
+    const px = await fsp.readFile(raw);
+    if (px.length !== w * h * 3)
+      throw new Error(`Incomplete RGB frame: expected ${w * h * 3} bytes, received ${px.length}`);
+    return px;
+  });
+}
+
 /** Stage the plan's .ass + referenced fonts into `cwd` (mirrors runRenderPlan) and render. The graph
  *  references the .ass by BARE name, so it must run with `cwd` = the scratch dir. */
 async function render(ff: string, cwd: string, timeline: Timeline): Promise<string> {
@@ -644,6 +682,316 @@ describe.skipIf(!FF)("caption pixel smoke (bundled libass)", () => {
     expect(rightEarly, "the first Arabic word should be on the right at 0.2s").toBeGreaterThan(150);
     expect(leftEarly, "words not yet revealed must leave the left half empty").toBeLessThan(60);
     expect(leftLate, "the last words should arrive on the left").toBeGreaterThan(150);
+  });
+
+  // art-daddy/backlog#467: a word-by-word caption written as ONE run ("Like and subscribe" with the word-reveal
+  // preset, as the agent often writes it) was burned in whole for its whole time. Read off the exported frames at
+  // each word's time: the ink reaches further right word by word while the first word stays put (the line does not
+  // reflow), and each frame is the picture the same words written one per run give.
+  it("a word-by-word caption written as one run grows a word at a time", async () => {
+    const [W, H] = [640, 240];
+    const caption = (content: unknown) =>
+      ({
+        canvas: { width: W, height: H, fps: 30 },
+        tracks: [
+          {
+            id: "t",
+            kind: "text",
+            z: 0,
+            clips: [
+              {
+                kind: "text",
+                content,
+                timeline_in: 0,
+                timeline_out: 3,
+                animation: { preset: "word-reveal" },
+                style: { color: "#ffffff", font: "Poppins", size: 40 },
+              },
+            ],
+          },
+        ],
+      }) as unknown as Timeline;
+    const one = await render(FF!, await scratch(), caption([{ text: "Like and subscribe" }]));
+    const perWord = await render(
+      FF!,
+      await scratch(),
+      caption([{ text: "Like" }, { text: "and" }, { text: "subscribe" }]),
+    );
+    const times = [0.5, 1.5, 2.5]; // inside the first, second and third word's third of the caption
+    const ink = [];
+    for (const t of times) ink.push(await inkBox(FF!, one, t, W, H));
+    expect(ink[0].width, "the first word is on screen").toBeGreaterThan(20);
+    expect(ink[1].x1, "the second word arrives to the right").toBeGreaterThan(ink[0].x1 + 20);
+    expect(ink[2].x1, "the third word arrives to the right").toBeGreaterThan(ink[1].x1 + 20);
+    for (const box of ink.slice(1))
+      expect(Math.abs(box.x0 - ink[0].x0), "the first word stays where it was").toBeLessThanOrEqual(
+        2,
+      );
+    for (const [i, t] of times.entries()) {
+      const [a, b] = [await gray(FF!, one, t, W, H), await gray(FF!, perWord, t, W, H)];
+      let worst = 0;
+      for (let p = 0; p < a.length; p++) worst = Math.max(worst, Math.abs(a[p] - b[p]));
+      expect(
+        worst,
+        `at ${t} s against the same words one per run (ink ${JSON.stringify(ink[i])})`,
+      ).toBeLessThanOrEqual(8);
+    }
+  });
+
+  // art-daddy/backlog#467, round 2: a run's words take exactly the run's time. Sixty words written as one run over 441
+  // frames each took a rounded 25 centiseconds, 1,476 of the caption's 1,470, so the last word was never burned in.
+  // Near the end the reveal must be the picture of the same words drawn still: every word, the last one included.
+  it("a long word-by-word caption written as one run shows its last word before it ends", async () => {
+    const [W, H] = [640, 360];
+    const words = Array.from({ length: 60 }, (_, i) => `w${i + 1}`).join(" ");
+    const caption = (animation: unknown) =>
+      ({
+        canvas: { width: W, height: H, fps: 30 },
+        tracks: [
+          {
+            id: "t",
+            kind: "text",
+            z: 0,
+            clips: [
+              {
+                kind: "text",
+                content: [{ text: words }],
+                timeline_in: 0,
+                timeline_out: 14.7,
+                ...(animation ? { animation } : {}),
+                style: { color: "#ffffff", font: "Poppins", size: 16 },
+              },
+            ],
+          },
+        ],
+      }) as unknown as Timeline;
+    const reveal = await render(FF!, await scratch(), caption({ preset: "word-reveal" }));
+    const still = await render(FF!, await scratch(), caption(null));
+    // The two files reach this picture by different paths (one changes every quarter second), so the encoder leaves
+    // them a level or a few apart around the glyphs' edges (41 at one pixel, measured). A word drawn in one and not the
+    // other is ink against black: 100 pixels for the last word at this size, before round 2.
+    const t = 14.6; // frame 438 of 441
+    const [a, b] = [await gray(FF!, reveal, t, W, H), await gray(FF!, still, t, W, H)];
+    let lit = 0;
+    let missing = 0;
+    let extra = 0;
+    for (let p = 0; p < a.length; p++) {
+      if (b[p] > 160) lit++;
+      if (b[p] > 160 && a[p] < 64) missing++;
+      if (a[p] > 160 && b[p] < 64) extra++;
+    }
+    expect(lit, "the still caption is on screen").toBeGreaterThan(500);
+    expect(missing, `at ${t} s: ink of the still caption the reveal has not drawn`).toBe(0);
+    expect(extra, `at ${t} s: ink the reveal draws that the still caption has not`).toBe(0);
+  });
+
+  // art-daddy/backlog#479 and round 2 of art-daddy/artdaddy#145: sixty words written a run per word over 441 frames each
+  // took their own rounded 25 centiseconds, 1,500 of the caption's 1,470, so the last word was never burned in: plain
+  // (before #467 already) and with a hero (since round 1 of #480, which reveals such a caption). The runs now share the
+  // caption's centiseconds exactly. Near the end each reveal must be the picture of the same runs drawn still.
+  it("long captions written a run per word, plain and with a hero, show their last word before they end", async () => {
+    const [W, H] = [640, 360];
+    const words = Array.from({ length: 60 }, (_, i) => `w${i + 1}`);
+    const caption = (hero: boolean, build: string | null) =>
+      ({
+        canvas: { width: W, height: H, fps: 30 },
+        tracks: [
+          {
+            id: "t",
+            kind: "text",
+            z: 0,
+            clips: [
+              {
+                kind: "text",
+                content: words.map((text, i) =>
+                  hero && i === 29 ? { text, emphasis: true } : { text },
+                ),
+                timeline_in: 0,
+                timeline_out: 14.7,
+                animation: {
+                  ...(build ? { build } : {}),
+                  ...(hero ? { emphasis: { kind: "color", color: "#ffd400" } } : {}),
+                },
+                style: { color: "#ffffff", font: "Poppins", size: 16 },
+              },
+            ],
+          },
+        ],
+      }) as unknown as Timeline;
+    const t = 14.6; // frame 438 of 441
+    for (const hero of [false, true]) {
+      const reveal = await render(FF!, await scratch(), caption(hero, "word-by-word"));
+      const still = await render(FF!, await scratch(), caption(hero, null));
+      const [a, b] = [await gray(FF!, reveal, t, W, H), await gray(FF!, still, t, W, H)];
+      let lit = 0;
+      let missing = 0;
+      let extra = 0;
+      for (let p = 0; p < a.length; p++) {
+        if (b[p] > 160) lit++;
+        if (b[p] > 160 && a[p] < 64) missing++;
+        if (a[p] > 160 && b[p] < 64) extra++;
+      }
+      const which = hero ? "with a hero" : "plain";
+      expect(lit, `${which}: the still caption is on screen`).toBeGreaterThan(500);
+      expect(
+        missing,
+        `${which}, at ${t} s: ink of the still caption the reveal has not drawn`,
+      ).toBe(0);
+      expect(
+        extra,
+        `${which}, at ${t} s: ink the reveal draws that the still caption has not`,
+      ).toBe(0);
+    }
+  });
+
+  // Round 3 of art-daddy/artdaddy#145 (the narrow confirm of round 2): a caption that starts on frame 69 at 60 fps, three
+  // words of 20 frames each, timed explicitly. Round 2 cut the caption's start (1.14 s: 69 / 60 * 100 is
+  // 114.99999999999999) and the third word's offset (0.66 s) apart, wrote the word at 1.80 s, and the shipped ffmpeg
+  // burned it on frame 108, a frame before its own, 109 (1.8167 s). Each word's time on the timeline is now cut once:
+  // 1.81 s. Read against the still caption: on frame 108 the third word's ink is still missing; on 109 none is.
+  it("a caption that starts later: an explicitly timed word comes on on its own frame (60 fps, frame 109)", async () => {
+    const [W, H] = [640, 360];
+    const caption = (animation: unknown) =>
+      ({
+        canvas: { width: W, height: H, fps: 60 },
+        tracks: [
+          {
+            id: "t",
+            kind: "text",
+            z: 0,
+            clips: [
+              {
+                kind: "text",
+                content: [
+                  { text: "one", t_in: 0, t_out: 20 / 60 },
+                  { text: "two", t_in: 20 / 60, t_out: 40 / 60 },
+                  { text: "three", t_in: 40 / 60, t_out: 1 },
+                ],
+                timeline_in: 69 / 60,
+                timeline_out: 129 / 60,
+                ...(animation ? { animation } : {}),
+                style: { color: "#ffffff", font: "Poppins", size: 40 },
+              },
+            ],
+          },
+        ],
+      }) as unknown as Timeline;
+    const reveal = await render(
+      FF!,
+      await scratch(),
+      caption({ build: "word-by-word", timing: "explicit" }),
+    );
+    const still = await render(FF!, await scratch(), caption(null));
+    // Seeking to a quarter of a frame before frame f's time reads frame f: the first frame at or after the seek.
+    const inkAt = async (f: number) => {
+      const t = (f - 0.25) / 60;
+      const [a, b] = [await gray(FF!, reveal, t, W, H), await gray(FF!, still, t, W, H)];
+      let lit = 0;
+      let missing = 0;
+      let extra = 0;
+      for (let p = 0; p < a.length; p++) {
+        if (b[p] > 160) lit++;
+        if (b[p] > 160 && a[p] < 64) missing++;
+        if (a[p] > 160 && b[p] < 64) extra++;
+      }
+      return { lit, missing, extra };
+    };
+    const before = await inkAt(108);
+    const on = await inkAt(109);
+    expect(before.lit, "frame 108: the still caption is on screen").toBeGreaterThan(500);
+    expect(before.missing, "frame 108: the third word's ink is not drawn yet").toBeGreaterThan(100);
+    expect(before.extra, "frame 108: no ink beyond the still caption's").toBe(0);
+    expect(on.missing, "frame 109: every word's ink is drawn").toBe(0);
+    expect(on.extra, "frame 109: no ink beyond the still caption's").toBe(0);
+  });
+
+  // art-daddy/backlog#480: a word-by-word caption whose runs carry their own look (a run in its own colour, a hero word)
+  // was burned in whole from its first frame, whatever its build. The owner chose (8 Dec 2026) that the export reveals it
+  // a word at a time, each word in its run's look. Read off the exported frames by colour: two red words (one run), a
+  // plain word in the caption's white and a hero word in the emphasis colour (green) must each come on at its own time,
+  // in its own colour, where the whole line puts it, and leave no ink before.
+  it("a word-by-word caption with a styled run and a hero word shows each word at its time, in its colour", async () => {
+    const [W, H] = [640, 240];
+    const out = await render(FF!, await scratch(), {
+      canvas: { width: W, height: H, fps: 30 },
+      tracks: [
+        {
+          id: "t",
+          kind: "text",
+          z: 0,
+          clips: [
+            {
+              kind: "text",
+              content: [
+                { text: "one two", style: { color: "#ff0000" } },
+                { text: "three" },
+                { text: "four", emphasis: true },
+              ],
+              timeline_in: 0,
+              timeline_out: 3,
+              animation: { build: "word-by-word", emphasis: { kind: "color", color: "#00ff00" } },
+              style: { color: "#ffffff", font: "Poppins", size: 44, bold: true },
+            },
+          ],
+        },
+      ],
+    } as unknown as Timeline);
+    /** The frame at `t` by colour: how many pixels of each, and the leftmost and rightmost column they reach. */
+    const inkAt = async (t: number) => {
+      const px = await rgb(FF!, out, t, W, H);
+      const ink = Object.fromEntries(
+        ["red", "white", "green", "any"].map((k) => [k, { n: 0, x0: W, x1: -1 }]),
+      ) as Record<"red" | "white" | "green" | "any", { n: number; x0: number; x1: number }>;
+      const put = (k: keyof typeof ink, x: number) => {
+        ink[k].n++;
+        ink[k].x0 = Math.min(ink[k].x0, x);
+        ink[k].x1 = Math.max(ink[k].x1, x);
+      };
+      for (let p = 0; p < W * H; p++) {
+        const [r, g, b] = [px[3 * p], px[3 * p + 1], px[3 * p + 2]];
+        if (Math.max(r, g, b) > 60) put("any", p % W);
+        if (r > 160 && g < 90 && b < 90) put("red", p % W);
+        else if (g > 160 && r < 90 && b < 90) put("green", p % W);
+        else if (r > 170 && g > 170 && b > 170) put("white", p % W);
+      }
+      return ink;
+    };
+    // Three runs share the 3 s: "one two" 0 to 1 s (a word each half), "three" 1 to 2 s, "four" 2 to 3 s.
+    const [one, two, three, four] = [
+      await inkAt(0.25),
+      await inkAt(0.75),
+      await inkAt(1.5),
+      await inkAt(2.5),
+    ];
+    const seen = JSON.stringify({ one, two, three, four });
+    expect(one.red.n, `0.25 s: "one" in red (${seen})`).toBeGreaterThan(100);
+    expect(one.white.n + one.green.n, `0.25 s: nothing yet but red (${seen})`).toBeLessThan(10);
+    expect(one.any.x1, `0.25 s: no ink right of "one" (${seen})`).toBeLessThanOrEqual(
+      one.red.x1 + 6,
+    );
+    expect(two.red.x1, `0.75 s: "two" arrives to the right, red (${seen})`).toBeGreaterThan(
+      one.red.x1 + 20,
+    );
+    expect(
+      Math.abs(two.red.x0 - one.red.x0),
+      `"one" stays where it was (${seen})`,
+    ).toBeLessThanOrEqual(2);
+    expect(two.white.n + two.green.n, `0.75 s: nothing yet but red (${seen})`).toBeLessThan(10);
+    expect(two.any.x1, `0.75 s: no ink right of "two" (${seen})`).toBeLessThanOrEqual(
+      two.red.x1 + 6,
+    );
+    expect(three.white.n, `1.5 s: "three" in the caption's white (${seen})`).toBeGreaterThan(100);
+    expect(three.white.x0, `1.5 s: right of the red words (${seen})`).toBeGreaterThan(two.red.x1);
+    expect(three.green.n, `1.5 s: the hero word not yet (${seen})`).toBeLessThan(10);
+    expect(three.any.x1, `1.5 s: no ink right of "three" (${seen})`).toBeLessThanOrEqual(
+      three.white.x1 + 6,
+    );
+    expect(four.green.n, `2.5 s: the hero "four" in green (${seen})`).toBeGreaterThan(100);
+    expect(four.green.x0, `2.5 s: right of "three" (${seen})`).toBeGreaterThan(three.white.x1);
+    expect(
+      Math.abs(four.red.n - two.red.n),
+      `the red words stay as they were (${seen})`,
+    ).toBeLessThan(two.red.n * 0.1);
   });
 
   // UJ-029: a long Japanese caption ran off both edges of the frame, because libass breaks lines only

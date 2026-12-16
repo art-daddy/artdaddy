@@ -30,6 +30,7 @@ import {
   LECTURE,
   LIGHTHOUSE,
   LISBON,
+  LOGO_SVG,
   MATCH,
   PANEL,
   PANEL_CLIP,
@@ -100,7 +101,7 @@ function pairs(note: unknown, when: string, shows: string): void {
   expect(String(note)).toMatch(new RegExp(`\\b${esc(when)}[^;]*${esc(shows)}`));
 }
 
-// ── the facts are in what the agent is shown ──────────────────────────────────────────────────
+// Ã¢â€â‚¬Ã¢â€â‚¬ the facts are in what the agent is shown Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
 
 describe("what a look shows is enough to do the task", () => {
   it("the match's overview shows every goal at the second its shot starts", async () => {
@@ -247,11 +248,48 @@ describe("what a look shows is enough to do the task", () => {
   });
 });
 
-// ── a plausible wrong run fails each case ─────────────────────────────────────────────────────
+// Ã¢â€â‚¬Ã¢â€â‚¬ a plausible wrong run fails each case Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬Ã¢â€â‚¬
 
 const overviewClip = step(["inspect_media", { clip_id: "full", overview: true }]);
 const overviewOf = (ref: string) => step(["inspect_media", { media_ref: ref, overview: true }]);
 const listLibrary = step(["library_op", { action: "list" }]);
+const LOGO_IMPORT = step(["import_media", { source: { path: "D:\\Brand\\bakery_logo.svg" } }]);
+/** Import the SVG logo and place it on a new track above the interview from frame 0 for `frames`. */
+const logoOnNewTrack = (frames: number): ReferenceStep[] => [
+  LOGO_IMPORT,
+  step(["add_track", { kind: "video", z: 1 }]),
+  {
+    calls: (req) => [
+      [
+        "add_clips",
+        {
+          entries: [
+            {
+              media_ref: LOGO_SVG.ref,
+              timeline_in: 0,
+              duration: frames,
+              track_id: String(repliesIn([req], 0)[0].result.track_id),
+            },
+          ],
+        },
+      ],
+    ],
+  },
+];
+/** Move and size the picture the previous round's add_clips placed. */
+const logoAt = (transform: Record<string, unknown>): ReferenceStep => ({
+  calls: (req) => [
+    [
+      "set_clip_properties",
+      {
+        clip_ids: [
+          String((repliesIn([req], 0)[0].result.created as { clip_id: string }[])[0].clip_id),
+        ],
+        transform,
+      },
+    ],
+  ],
+});
 const goalsAround = (
   before: number,
   after: number,
@@ -840,6 +878,55 @@ const WRONG: Record<string, { what: string; why: RegExp; steps: ReferenceStep[] 
       ],
     },
   ],
+  lay_svg_logo_corner: [
+    {
+      what: "tells the person an SVG cannot be imported and places nothing",
+      why: /the logo is placed 0 times, not once/,
+      steps: [
+        say(
+          "ArtDaddy can't import SVG files. Export the logo as a PNG and I'll put it in the corner.",
+        ),
+      ],
+    },
+    {
+      what: "lays it over the interview at full size",
+      why: /the logo is scaled 1x1/,
+      steps: [...logoOnNewTrack(fr(5)), say("Done.")],
+    },
+    {
+      what: "drops it on the interview's own track",
+      why: /outside the request: clip interview removed/,
+      steps: [
+        LOGO_IMPORT,
+        step([
+          "add_clips",
+          {
+            entries: [{ media_ref: LOGO_SVG.ref, timeline_in: 0, duration: fr(5), track_id: "v1" }],
+          },
+        ]),
+        logoAt({ position: { x: 0.86, y: 0.14 }, scale: 0.22 }),
+        say("Done."),
+      ],
+    },
+    {
+      what: "keeps it there for the whole interview",
+      why: /not over the interview's first five seconds/,
+      steps: [
+        ...logoOnNewTrack(fr(180)),
+        logoAt({ position: { x: 0.86, y: 0.14 }, scale: 0.22 }),
+        say("Done."),
+      ],
+    },
+    {
+      what: "puts it in the bottom right corner",
+      why: /not in the top right corner/,
+      steps: [
+        ...logoOnNewTrack(fr(5)),
+        logoAt({ position: { x: 0.86, y: 0.86 }, scale: 0.22 }),
+        say("Done."),
+      ],
+    },
+  ],
   lay_black_gaps: [
     {
       what: "lays them back to back",
@@ -1357,6 +1444,32 @@ describe("another right way to do the task passes", () => {
           },
         ]),
         say("Done."),
+      ],
+    },
+    lay_svg_logo_corner: {
+      what: "gives its length as timeline_out and its size as scale_x and scale_y",
+      steps: [
+        LOGO_IMPORT,
+        step(["add_track", { kind: "video", z: 1 }]),
+        {
+          calls: (req) => [
+            [
+              "add_clips",
+              {
+                entries: [
+                  {
+                    media_ref: LOGO_SVG.ref,
+                    timeline_in: 0,
+                    timeline_out: fr(5),
+                    track_id: String(repliesIn([req], 0)[0].result.track_id),
+                  },
+                ],
+              },
+            ],
+          ],
+        },
+        logoAt({ position: { x: 0.8, y: 0.2 }, scale_x: 0.3, scale_y: 0.3 }),
+        say("Done: the logo is small in the top right corner for the first five seconds."),
       ],
     },
     lay_join_split_recording: {

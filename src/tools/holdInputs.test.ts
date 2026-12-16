@@ -426,6 +426,25 @@ describe("a call that names a retired model is quoted as the model that makes it
       }
     },
   );
+
+  // The voices Google shuts down on 18 Dec 2026 run as the 3.8 voice that replaces each (genModels.ts, RETIRED_TTS_MODELS): the
+  // person is shown the price of the voice the call is sent to, never no price and never the retired one's.
+  it.each([
+    ["gemini-tts-flash", "gemini-3.8-flash-tts"],
+    ["gemini-tts-pro-2.5", "gemini-3.8-flash-tts"],
+    ["Gemini 2.5 Pro TTS", "gemini-3.8-flash-tts"],
+    ["gemini-3.1-flash-tts-preview", "gemini-3.8-flash-tts"],
+    ["gemini-tts-flash-2.5", "gemini-3.8-flash-lite-tts"],
+    ["gemini-2.5-flash-preview-tts", "gemini-3.8-flash-lite-tts"],
+  ])("%j: the quote and the call both name %s", async (model, runs) => {
+    const args = { text: "Welcome back.", style: "calm", model };
+    const sent = await paidCall("generate_voiceover", args);
+    expect(sent?.args.model, "the call is sent to the replacement").toBe(runs);
+    expect(holdInputs("generate_voiceover", args)).toEqual({
+      proxy: "voiceover",
+      args: { model: runs, text: "x".repeat("Welcome back.".length) },
+    });
+  });
 });
 
 describe("the quote follows what the registry does to the arguments before a tool runs", () => {
@@ -516,6 +535,30 @@ describe("the quote carries no content of the user's", () => {
     expect(quoted?.proxy).toBe("voiceover");
     expect(String(quoted?.args.text)).toMatch(/^x+$/);
     expect(JSON.stringify(quoted)).not.toMatch(/secret|launch|Tuesday/);
+  });
+
+  // The 3.8 voices take the delivery note on its own (`style`) and the server holds for the words alone, so a note is priced as
+  // nothing: the quote of a styled call is the quote of the same words with no note, and the note never travels in it.
+  it("prices a voice-over's words alone, whatever delivery note it carries", () => {
+    fc.assert(
+      fc.property(
+        fc.string({ minLength: 1, maxLength: 200 }).filter((s) => s.trim() !== ""),
+        fc.oneof(fc.string({ maxLength: 120 }), fc.constant("calm and reassuring")),
+        fc.constantFrom(undefined, ...TTS_MODELS.map((m) => m.id)),
+        (text, style, model) => {
+          const plain = holdInputs("generate_voiceover", { text, ...(model ? { model } : {}) });
+          const styled = holdInputs("generate_voiceover", {
+            text,
+            style,
+            ...(model ? { model } : {}),
+          });
+          expect(styled).toEqual(plain);
+          expect(styled?.args).not.toHaveProperty("style");
+          expect(codePoints(styled?.args.text)).toBe(codePoints(text.trim()));
+        },
+      ),
+      { numRuns: 200 },
+    );
   });
 
   it("never carries the prompt, a media reference or a name", () => {

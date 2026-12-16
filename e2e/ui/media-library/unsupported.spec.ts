@@ -44,7 +44,7 @@ const R3D = `Couldn't import C001_C003.r3d: REDCODE RAW (.r3d) files are not sup
 const PDF = `Couldn't import shot list.pdf: .pdf files are not supported yet. It is a document, not media; export the pages you need as images. ${TAKES}`;
 const CUBE = `Couldn't import look.cube: .cube files are not supported yet. It is a colour lookup table (LUT), not footage, and LUTs cannot be imported yet. ${TAKES}`;
 const ACCEPTED =
-  "video: mp4, m4v, mov, webm, mkv, avi; images: png, jpg, jpeg, gif, webp, bmp, avif, tif, tiff, heic, heif; " +
+  "video: mp4, m4v, mov, webm, mkv, avi; images: png, jpg, jpeg, gif, webp, bmp, avif, tif, tiff, heic, heif, svg; " +
   "audio: mp3, wav, m4a, aac, flac, ogg, oga, opus, aiff, aif, aifc, caf; subtitles: srt, vtt";
 
 /** The commands that read a media file's bytes (hash, head, range, whole). A refusal "before a byte is read" sends none. */
@@ -301,7 +301,7 @@ test.describe("a file of a type ArtDaddy does not take", () => {
     // The same answer from the chat's paperclip, the other Open dialog in a project.
     await notice(qa.page).getByRole("button", { name: "Dismiss" }).click();
     qa.shell.pickFiles([raw]);
-    await qa.page.getByTitle("Attach images, video, or audio").click();
+    await qa.page.getByTitle("Attach", { exact: true }).click();
     expect(await told(qa.page)).toBe(R3D);
     await expect(qa.pane.getByRole("button", { name: "remove attachment" })).toHaveCount(0);
     expect(reads(qa) - readsBefore, "bytes read of the refused file").toBe(0);

@@ -21,6 +21,57 @@ ways out (ffmpeg failing, a cancel, a close, a catalog another program holds, th
 npm run e2e:ui -- e2e/ui/media-library e2e/ui/preview
 ```
 
+## An SVG, drawn in the browser
+
+`svgDraw.spec.ts` (art-daddy/backlog#338) runs the app's SVG drawer (`src/media/svgDraw.ts`) in the page, in Chromium and
+in WebKit, the engine of the macOS web view: an SVG is drawn at its own size scaled to a 1024-pixel long edge,
+transparent where nothing is drawn; a scripted SVG that names a stylesheet, a font, a DTD, pictures and shapes on a web
+address and a file on this computer draws only its own shapes, runs nothing and asks this file's own web server for
+nothing, with and without what the drawer takes out first; a damaged one and a `<use>` bomb are refused in words, by
+the engine's own parser. It needs no rig: the drawer is a module of the page. Every consumer reading the PNG it makes is
+checked in the Node lanes (`src/media/svgPicture.smoke.e2e.ts`, in the Chromium the app ships).
+
+A drawing cannot be stopped once the browser has started it, so the drawer tells how much drawing an SVG comes to before
+it draws any of it, and how long it will take from small trial drawings (art-daddy/backlog#347). `svgDraw.spec.ts` holds
+it to that with SVGs made to keep the web view drawing, most of which held Chromium, WebKit or both for 10 s to minutes
+with the drawer as it was (a morphology as wide as the picture, noise of 255 and of 100,000 octaves, a kernel of a
+thousand by a thousand, noise over a region 64 times the picture, five thousand blurred shapes, a marker at fifty
+thousand corners, an effect shown through itself twice over twenty times, a filter whose steps read each other twice,
+ninety and a thousand blurs in a row, see-through groups and masks hundreds deep), and with the heaviest it still takes
+(sixteen blurs in a row, three hundred colour steps): each ends within 12 s, refused in words or drawn smaller (on a host
+the drawer reads as slower than the lab PC, within what its second look gives there besides: 5 s for each time slower, up
+to `SVG_MAX_SLOWNESS`). And every trial the drawer's second look draws again must be timed as a drawing, never as a
+picture the browser kept: Chromium keeps what a filter fed by noise made, and hands it back in a millisecond when the
+picture is drawn the same way again (art-daddy/artdaddy#131); the first look draws its trials as it always did. The other
+side: effects as design tools write them (a card with five and with ten shadows, shadows under thin lines, glows:
+`src/test/svgSamples.ts`), and in `svgKinds.spec.ts` every kind, come out exactly as the browser draws them whole, at the
+same size, byte for byte.
+
+The same two sides run again on a computer made slow and busy on purpose (art-daddy/backlog#423): Chromium's CPU slowed
+twelve times over through the DevTools protocol (`Emulation.setCPUThrottlingRate`), which runs the page in bursts and
+stops it 0.1 to 0.65 s at a time, as GitHub's macOS 15 runner did when it refused all five design samples. A host that
+already draws more slowly than the lab PC is slowed less (the test's own yardstick), so every host plays about the same
+computer. There the design samples must still come out byte for byte, and every SVG made to keep the web view drawing
+must end within 33 s: the 12 s of the unslowed run, and what the drawer's second look adds on the slowest computer it
+gives more time to, reading how slow it is (up to 1 s) and its trials and the drawing together (four times 5 s,
+`SVG_MAX_SLOWNESS` in `src/media/svgPicture.ts`, where the plan and its property tests are). While each is drawn the page
+beats, a message it posts itself over and over, and a beat must come between every two drawings, in both engines: the
+drawer lets the page run before each one, so no stretch of trials holds the web view (art-daddy/artdaddy#131). Only
+Chromium can be slowed so; WebKit runs the checks above at its own speed.
+
+Its real-app twin is `e2e/desktop/media-library/svg.mjs`, with its files written by hand in `svgFiles.mjs` (nothing is
+downloaded). `svgKinds.spec.ts` draws those same files with the drawer in both engines: each kind at its size with
+pixels known from its shapes, each hostile one refused in words or drawn without anything run or fetched. The lane covers
+every door an SVG comes in by (the + button, File > Import Media, a drag from the shell onto the library,
+a track, the chat box and the start screen, `import_media` over MCP), each judged on the PNG drawn from it (its size by
+the 1024-to-4096 rule and pixels known from its shapes), its PNG poster and tile, and the stage; kinds of real SVG (a
+logo, a black icon on nothing, text, gradients, a viewBox alone, mm, pt and %, a 16-pixel icon, a photo inside, an
+Inkscape file, `.svgz`); hostile files against a web server on this PC that counts what it is asked (it must be asked
+nothing); the local tools over MCP; other imports; undo and remove; exports through the Export dialog with the
+Automatic and the Standard engine, against the same timeline with PNG twins and against the drawn PNG composited by
+ffmpeg; the drawn PNG deleted; and an SVG told by its content rather than its name. It moves the PC's mouse for its
+drops: run it inside the real-app slot (its header says how).
+
 ## A file of a type ArtDaddy does not take
 
 `unsupported.spec.ts` (art-daddy/backlog#269, art-daddy/artdaddy#64 and #80) brings in what the app refuses: a camera's raw
@@ -73,7 +124,8 @@ its own name or a temporary one), and `tornPreviewSound` lists the reads that me
 One known bug comes and goes with timing, so it cannot be an expected failure:
 
 - A click made just as a phone (HEVC) video's preview copy comes in can leave the first picture on the stage. The HEVC
-  test clicks once the copy is in use, so a click during the copy is not covered.
+  test clicks once the copy is in use, so a click during the copy is not covered. Where the web view passes the HEVC
+  check (a Mac's), that video plays from its original and gets no copy; the test then holds it to that instead.
 
 ## Waits
 

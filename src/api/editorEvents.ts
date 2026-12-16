@@ -3,10 +3,11 @@
 //
 // The agent's tool calls are traced, but nothing else was: a drop that did nothing, a video that never showed a picture, an
 // hour of hand editing and a session that went wrong all left the same record as losing interest. This closes that gap with
-// words and numbers only. No item can carry a file name, a path, what was typed or what the media shows: every text field is
-// a word from a closed list below (written down again on the server, analytics.py, and a test there compares the two from
-// THIS file) or a codec name from ffmpeg's own table. A flush says which project it was in by its id, the same id every
-// other record carries.
+// words and numbers only. No item can carry a path, what was typed or what the media shows, and no item carries a file name
+// but one: the own name and type of a file that did not come in, which a build sends only while IMPORT_NAMES_SHIPPED is on
+// (held until both privacy documents say so). Every other text field is a word from a closed list below (written down again
+// on the server, analytics.py, and a test there compares the two from THIS file) or a codec name from ffmpeg's own table. A
+// flush says which project it was in by its id, the same id every other record carries.
 //
 // Held and sent in a flush of at most a minute, never one request per action: the analytics container shares the credit
 // ledger's single RU pool and that ledger fails CLOSED, so a write per drag would let a busy minute of editing deny somebody
@@ -78,6 +79,21 @@ export const MAX_EDITOR_MB = 10_000_000;
 export const MAX_EDITOR_MS = 86_400_000;
 export const MAX_EDITOR_ITEMS = 50;
 
+/** Whether this build sends the own name and the type of a file that did not come in (art-daddy/backlog#340). The owner said
+ *  yes to recording them on 2 Dec 2026; they stay unsent until both privacy documents (the app's src-tauri/PRIVACY.txt and the
+ *  website's privacy page) say so in the words he approves, the server that keeps them is live, and a later commit turns this
+ *  on together with the test that pins it (editorEvents.importNames.test.ts, "in the build as shipped"). */
+export const IMPORT_NAMES_SHIPPED = false;
+
+/** The most of a refused file's name that is sent: 120 characters, whole ones (an emoji is one, never half of one), and never
+ *  more than 360 bytes once encoded, so that a minute's fifty refusals with the longest names still fit the server's limit on
+ *  one flush (32 KB). A name in Latin, accented, Hindi or Chinese letters keeps all 120; only one made mostly of emoji is cut
+ *  sooner. The server keeps at most the same 120 characters. */
+export const MAX_IMPORT_NAME_CHARS = 120;
+export const MAX_IMPORT_NAME_BYTES = 360;
+/** The longest type that is sent: the letters after the last dot, as in `docx` or `braw`. A longer one is not a type. */
+export const MAX_IMPORT_EXT_CHARS = 12;
+
 export type EditorEventKind = (typeof EDITOR_EVENT_KINDS)[number];
 export type EditKind = (typeof EDIT_KINDS)[number];
 export type ImportReason = (typeof IMPORT_REASONS)[number];
@@ -94,11 +110,14 @@ export interface EditorItem {
   /** edits: how long the window was, and how many of each kind of action it held. */
   window_s?: number;
   counts?: Partial<Record<EditKind, number>>;
-  /** import: whether it worked and, when not, why. */
+  /** import: whether it worked and, when not, why; and for one that did not come in, while IMPORT_NAMES_SHIPPED is on, the
+   *  file's type and its own name (importFileType, importFileName). */
   ok?: boolean;
   reason?: string;
   media?: MediaKind;
   via?: string;
+  ext?: string;
+  name?: string;
   /** preview: which of the three, and (for a failure) the codec family of what could not be shown. */
   what?: PreviewWhat;
   /** media: what became of the file's preview copy. */
@@ -149,6 +168,77 @@ function ladderUp(value: number, ladder: readonly number[]): number {
 }
 export const bandMegabytes = (bytes: number): number => ladderUp(bytes / 1_048_576, MB_LADDER);
 export const bandSeconds = (seconds: number): number => ladderUp(seconds, SECONDS_LADDER);
+
+let importNamesShipped: boolean = IMPORT_NAMES_SHIPPED;
+
+/** Whether this build tells a refused file's name and type right now: the one question recordImport asks. */
+export function importNamesOn(): boolean {
+  return importNamesShipped;
+}
+
+/** Tests only. */
+export function __setImportNamesShipped(value: boolean): void {
+  importNamesShipped = value;
+}
+
+/** What a reader is never shown and a name never needs: the control characters (C0, DEL and C1), the line and paragraph
+ *  separators, the bidi controls that reorder the text around them, and half a character (a lone surrogate). The server takes
+ *  out exactly the same (analytics.py). */
+const UNSHOWN =
+  // eslint-disable-next-line no-control-regex
+  /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ud800-\udfff]/gu;
+const SEPARATOR = /[\\/]/;
+const DRIVE = /^(?:[A-Za-z]:)+/;
+const TYPE = new RegExp(`^[A-Za-z0-9]{1,${MAX_IMPORT_EXT_CHARS}}$`);
+
+/** What is left after the last slash of either kind, with nothing a reader is not shown and no drive letter in front: the part
+ *  of a path, a URL or a name that can only be the file's own name. The controls go first, so none can hide a slash or a drive
+ *  letter from the cuts after them. */
+function ownName(value: string): string {
+  const parts = value.replace(UNSHOWN, "").split(SEPARATOR);
+  return parts[parts.length - 1].replace(DRIVE, "");
+}
+
+const utf8Size = (ch: string): number => {
+  const code = ch.codePointAt(0) ?? 0;
+  return code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+};
+
+/** The own name of a file that did not come in, from its name or its whole path: never a folder, a drive letter or a character
+ *  a reader is not shown, cut to MAX_IMPORT_NAME_CHARS characters and MAX_IMPORT_NAME_BYTES bytes, whole characters only.
+ *  Nothing left is no name. */
+export function importFileName(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  let name = "";
+  let chars = 0;
+  let bytes = 0;
+  for (const ch of ownName(value)) {
+    const size = utf8Size(ch);
+    if (chars + 1 > MAX_IMPORT_NAME_CHARS || bytes + size > MAX_IMPORT_NAME_BYTES) break;
+    name += ch;
+    chars += 1;
+    bytes += size;
+  }
+  return name || undefined;
+}
+
+/** The type of a file that did not come in: the letters after the last dot of its own name, as the file has them, in lower
+ *  case, when they are A-Z and 0-9 only and at most MAX_IMPORT_EXT_CHARS of them. Anything else (no dot, a name whose only dot
+ *  is its first character, a space, a symbol, a letter of another alphabet) is no type, never a cut one or a stand-in. */
+export function importFileType(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const name = ownName(value);
+  const dot = name.lastIndexOf(".");
+  if (dot <= 0) return undefined;
+  const ext = name.slice(dot + 1);
+  return TYPE.test(ext) ? ext.toLowerCase() : undefined;
+}
+
+function refusedFile(value: unknown): Pick<EditorItem, "ext" | "name"> {
+  const ext = importFileType(value);
+  const name = importFileName(value);
+  return { ...(ext ? { ext } : {}), ...(name ? { name } : {}) };
+}
 
 interface Queued {
   item: EditorItem;
@@ -252,6 +342,9 @@ export interface ImportFacts {
   via?: string;
   bytes?: number;
   ms?: number;
+  /** The file's name, or its whole path, as the caller has it. Nothing of it leaves but, for a file that did not come in and
+   *  only while IMPORT_NAMES_SHIPPED is on, its own name and its type (importFileName, importFileType). */
+  name?: string;
 }
 
 /** One file that was brought in, or refused. */
@@ -266,6 +359,7 @@ export function recordImport(facts: ImportFacts, projectId = "", now = Date.now(
       via: word(facts.via, IMPORT_DOORS, "other"),
       size_mb: bandMegabytes(facts.bytes ?? 0),
       ms: whole(facts.ms, MAX_EDITOR_MS),
+      ...(facts.ok === false && importNamesShipped ? refusedFile(facts.name) : {}),
     },
     projectId,
     now,
@@ -461,6 +555,7 @@ export function __resetEditorEvents(): void {
   offAuth = null;
   discardSessionEvents();
   inFlight.clear();
+  importNamesShipped = IMPORT_NAMES_SHIPPED;
 }
 
 /** Tests only: what is held, windows included, as the flush would send it. */

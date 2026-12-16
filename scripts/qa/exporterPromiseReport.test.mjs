@@ -6,7 +6,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import fc from "fast-check";
-import { REAL_CAPTION_SAMPLES, REAL_COLD_MESSAGE, REAL_PHONE_PICTURES, qualifiedEvidence } from "./exporterQualification.fixtures.mjs";
+import { BLACK_TAIL_PHOTO_PICTURES, REAL_CAPTION_SAMPLES, REAL_COLD_MESSAGE, REAL_PHONE_PICTURES, REAL_PHOTO_PICTURES, STILL_PHOTO_PICTURES,
+  qualifiedEvidence } from "./exporterQualification.fixtures.mjs";
 
 const script = fileURLToPath(new URL("./exporterPromiseReport.mjs", import.meta.url));
 const library = JSON.parse(await readFile(new URL("./exporterPromiseCases.json", import.meta.url), "utf8"));
@@ -331,6 +332,34 @@ test("a real-world source needs its recorded picture proof on both exports, and 
   };
   for (const [name, [override, passes]] of Object.entries(cases)) {
     const root = await fixture([phone]);
+    try {
+      await receipt(root);
+      await record(root, name, { ...override, artifactVerified: true });
+      assert.equal(summary(root).overallPassed, passes, name);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  }
+});
+
+// The photo line's photos follow a lead video: an export of the right size, length and sound with no photos, or with photos that never zoom
+// or turn, passed every other picture check (art-daddy/backlog#439). The measurements are the harness's, on the real export and two wrong ones.
+test("a photo line needs its recorded photo proof on both exports, and the library, not the record, says it is a photo line", async () => {
+  const photos = library.cases.find((entry) => entry.source === "generated-photos");
+  assert.ok(photos?.photos);
+  const frames = Math.round(photos.durationSeconds * photos.fps);
+  const attempt = (override = {}) => ({ caseId: photos.id, definition: photos, projectFrames: frames,
+    encodedVideo: { width: photos.width, height: photos.height, fps: `${photos.fps}/1`, frames },
+    photoPictureProof: REAL_PHOTO_PICTURES, coldVerification: { photoPictureProof: REAL_PHOTO_PICTURES }, ...override });
+  const cases = {
+    "no-photo-proof": [attempt({ photoPictureProof: undefined }), 0],
+    "record-claims-it-has-no-photos": [attempt({ photoPictureProof: undefined, definition: { ...photos, photos: undefined } }), 0],
+    "repeated-export-lost-its-photos": [attempt({ photoPictureProof: BLACK_TAIL_PHOTO_PICTURES }), 0],
+    "repeated-export-photos-never-move": [attempt({ photoPictureProof: STILL_PHOTO_PICTURES }), 0],
+    "cold-export-has-no-photo-proof": [attempt({ coldVerification: {} }), 0],
+    "cold-export-lost-its-photos": [attempt({ coldVerification: { photoPictureProof: BLACK_TAIL_PHOTO_PICTURES } }), 0],
+    "both-exports-proven": [attempt(), 1],
+  };
+  for (const [name, [override, passes]] of Object.entries(cases)) {
+    const root = await fixture([photos]);
     try {
       await receipt(root);
       await record(root, name, { ...override, artifactVerified: true });

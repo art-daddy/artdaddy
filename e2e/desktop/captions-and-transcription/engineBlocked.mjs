@@ -10,7 +10,8 @@
 //
 // Phases: A blocked (needs rustc for the stand-in), B Retry with the engine allowed, C a spoken clip transcribed and
 // captioned (timed), D music then a spoken clip (the spoken clip's run must be greedy), E speech the engine is unsure of
-// (only with ARTDADDY_QA_UNSURE). B to E need the speech model in the app's data folder (%APPDATA%\ArtDaddy\models).
+// (only with ARTDADDY_QA_UNSURE). B to E need the speech model in the test builds' data folder (webdriver.mjs
+// testDataRoot(): %APPDATA%\ArtDaddy-test\models on Windows), where this lane's test build looks for it.
 //
 // Not a `*.desktop.mjs` on purpose: it swaps the speech engine staged in the cargo target (target/debug, as
 // `cargo build` left it) for the length of the run, so it runs only inside the PC's real-app slot or lock, never beside
@@ -43,6 +44,7 @@ import {
 import path from "node:path";
 
 import { record } from "../../lib/timing.mjs";
+import { testDataRoot } from "../webdriver.mjs";
 import { App, buildShell, otherAppsRunning, root, startPage, targetDir } from "../export/app.mjs";
 import { startBackend } from "../export/backend.mjs";
 import {
@@ -63,7 +65,7 @@ const runDir = path.join(
   `run-${stamp}`,
 );
 mkdirSync(runDir, { recursive: true });
-const MODEL = path.join(process.env.APPDATA ?? "", "ArtDaddy", "models", "ggml-small.bin");
+const MODEL = path.join(testDataRoot(), "models", "ggml-small.bin");
 const SPOKEN = path.join(
   root,
   "e2e/ui/captions-and-transcription/fixtures/media/spoken_scenes.mp4",

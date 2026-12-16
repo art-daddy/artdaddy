@@ -18,7 +18,9 @@ const SECONDS = 12;
  *  edit exported again; exports are byte-for-byte repeatable) is never marked finished in the app's export journal
  *  (src/timeline/exportQueue.ts: the journal entry is completed only once the library registers the file, and
  *  registering bytes it already holds fails), so every later start takes it over again: the queue lists it, the card
- *  announces it, timed from when it began to that start, and that time is learned as what such an export takes. */
+ *  announces it, timed from when it began to that start, and that time was learned as what such an export takes. Since
+ *  art-daddy/backlog#366 an export no watch of the page saw from its start to its end teaches the estimate nothing, so
+ *  that last part is checked as fixed below; the rest is still the bug. */
 const STALE_EXPORT = "An edit exported again comes back after every restart and teaches the time estimate a time it never took";
 
 const samplesOf = (d) =>
@@ -86,7 +88,7 @@ export const scenarios = [
       // What the app learned at the restart: no new time for this edit, since nothing was exported.
       const learned = (await samplesOf(t.d)).filter((x) => x.seconds === SECONDS);
       const longest = Math.max(one.took, two.took);
-      t.knownBug(STALE_EXPORT, "the restart teaches the time estimate nothing", learned.length === learnedBefore, `${learnedBefore} sample(s) of this edit before the restart, ${learned.length} after: ${learned.map((x) => `${x.elapsed?.toFixed(1)} s`).join(", ")} (the exports took ${one.took.toFixed(1)} s and ${two.took.toFixed(1)} s, longest ${longest.toFixed(1)} s)`);
+      t.check("the restart teaches the time estimate nothing", learned.length === learnedBefore, `${learnedBefore} sample(s) of this edit before the restart, ${learned.length} after: ${learned.map((x) => `${x.elapsed?.toFixed(1)} s`).join(", ")} (the exports took ${one.took.toFixed(1)} s and ${two.took.toFixed(1)} s, longest ${longest.toFixed(1)} s)`);
 
       // The next export of this edit: what it is expected to take, against what it takes.
       const three = await exportTo(t, path.join(out, "third.mp4"));

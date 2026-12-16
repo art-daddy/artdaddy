@@ -11,7 +11,13 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { allTools, paramSchema, type ParamSchema } from "../contract";
+import { SEEN_PROBE_BYTES } from "../media/seenBackground";
+import { _resetSeenBackgrounds } from "../media/seenPicture";
+import { setSvgDrawer } from "../media/stillPicture";
+import { prepareSvg } from "../media/svgDraw";
+import { imageProxyName } from "../preview/proxyPaths";
 import { resetImportBatches, withImportBatch } from "../store/importJobs";
+import { DARK_ON_CLEAR_PROBE, OPAQUE_PROBE } from "../test/seenProbe";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { createToolRegistry } from ".";
 import { agentToolContext } from "./agentStore";
@@ -33,11 +39,25 @@ const SENT = "sentinel-7f3a";
 const CTRL = "control-91c2";
 const ATTACK = `C:/Users/u/Documents/${SENT}.mp4`;
 const DOTDOT = `library/../../../../Documents/${SENT}.mp4`;
+/** A text file the person might name, outside the project: read_file (the one read door) reads it. */
+const PERSON_FILE = `C:/Users/u/Documents/${SENT}.txt`;
 const FILE_URL = `file:///C:/Users/u/Documents/${SENT}.txt`;
 const WEB_URL = `https://example.com/${CTRL}`;
 /** A HEIF-family library still: every read of its pixels must go through media/stillPicture.ts. */
 const HEIC_NAME = "IMG_0001.HEIC";
 const HEIC = `D:/Footage/${HEIC_NAME}`;
+/** An SVG library picture: every read of its pixels must be of the PNG drawn from it (media/stillPicture.ts). */
+const SVG_NAME = "brand-mark.svg";
+const SVG_FILE = `D:/Footage/${SVG_NAME}`;
+const SVG_TEXT =
+  '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32"><rect width="64" height="32" fill="#09f"/></svg>';
+/** A library picture with transparency (a dark logo on nothing): every picture of it a model is shown must be laid on
+ *  its background first (media/seenBackground.ts). The stand-in ffmpeg's probe finds it so; every other picture shows
+ *  wholly. */
+const CLEAR_NAME = "clear-logo.png";
+const CLEAR_FILE = `D:/Footage/${CLEAR_NAME}`;
+/** What the stand-in ffmpeg "writes" for a probe, read back as the probe's answer. */
+const PROBED = "\u0000probe:";
 
 class RecFs implements FsLike {
   files = new Map<string, string>();
@@ -72,6 +92,12 @@ class RecFs implements FsLike {
   async readBytes(p: string): Promise<Uint8Array> {
     this.see(p);
     if (!this.files.has(this.k(p))) throw new Error(`ENOENT ${p}`);
+    // An SVG is the one file whose text is read (the door tells one by it, and the drawer is handed it), whatever its
+    // file is called.
+    const text = this.files.get(this.k(p))!;
+    if (text.startsWith(PROBED))
+      return text === `${PROBED}clear` ? DARK_ON_CLEAR_PROBE : OPAQUE_PROBE;
+    if (text.startsWith("<")) return new TextEncoder().encode(text);
     return new Uint8Array([1, 2, 3]);
   }
   async writeBytes(p: string): Promise<void> {
@@ -80,7 +106,8 @@ class RecFs implements FsLike {
   async stat(p: string): Promise<{ isDirectory: boolean; size: number }> {
     this.see(p);
     if (!this.files.has(this.k(p))) throw new Error(`ENOENT ${p}`);
-    return { isDirectory: false, size: 3 };
+    const probed = this.files.get(this.k(p))!.startsWith(PROBED);
+    return { isDirectory: false, size: probed ? SEEN_PROBE_BYTES : 3 };
   }
   async readDir(): Promise<DirEntry[]> {
     return [];
@@ -101,8 +128,12 @@ function seed(): ProjectStoreAccess {
     joinPath(DIR, "library/media_a.mp4"),
     joinPath(DIR, `notes-${CTRL}.md`),
     HEIC,
+    CLEAR_FILE,
   ])
     fs.put(p);
+  fs.put(SVG_FILE, SVG_TEXT);
+  // Read as text: this stand-in disk hands back the words of a file that starts with "<".
+  fs.put(PERSON_FILE, "<note>the person's words</note>");
   fs.put(`D:/Footage/${CTRL}.srt`, "1\n00:00:00,000 --> 00:00:01,000\nhello\n");
   fs.put(
     joinPath(DIR, "internals/library.json"),
@@ -115,6 +146,8 @@ function seed(): ProjectStoreAccess {
         { id: "media_img", path: `D:/Footage/${CTRL}.png`, external: true, kind: "image" },
         { id: "media_srt", path: `D:/Footage/${CTRL}.srt`, external: true, kind: "subtitle" },
         { id: "media_heic", path: HEIC, external: true, kind: "image" },
+        { id: "media_svg", path: SVG_FILE, external: true, kind: "image" },
+        { id: "media_clear", path: CLEAR_FILE, external: true, kind: "image" },
       ].map((c) => ({ filename: c.path.split("/").pop(), ...c })),
     }),
   );
@@ -164,8 +197,12 @@ const runner: CommandRunner = {
         stdout: JSON.stringify({ streams: [{ index: 0, id: "0x1", disposition: { default: 1 } }] }),
         stderr: "",
       };
-    // ffmpeg "writes" its output, so a tool that checks for it goes on to read it.
-    if (program === "ffmpeg" && args.length) fs.put(String(args[args.length - 1]));
+    // ffmpeg "writes" its output, so a tool that checks for it goes on to read it; a probe for transparency
+    // (media/seenPicture.ts) writes its answer: the clear logo has some, everything else none.
+    if (program === "ffmpeg" && args.some((a) => a.includes("alphaextract"))) {
+      const clear = args.some((a) => a.includes(CLEAR_NAME));
+      fs.put(String(args[args.length - 1]), `${PROBED}${clear ? "clear" : "opaque"}`);
+    } else if (program === "ffmpeg" && args.length) fs.put(String(args[args.length - 1]));
     return { code: 0, stdout: "", stderr: "" };
   },
 };
@@ -190,6 +227,7 @@ type Kind =
   | "library-ref" // must name media the project knows
   | "web-url" // http(s) only
   | "import-door" // the ONE sanctioned way to bring a local path in (it catalogues it)
+  | "read-door" // read_file path: reads a file the person names, wherever it is, and brings nothing in
   | "destination" // where a deliverable is written; never read
   | "project-file" // contained inside the project folder
   | "library-folder" // a folder in the library panel's own tree, not on disk
@@ -290,9 +328,9 @@ const PARAMS: Record<string, { kind: Kind; call?: Call; control?: string }> = {
     call: (x) => ["video_find_moment", { media_ref: x, query: "a dog" }],
     control: "media_ctl",
   },
-  "read_file path_or_key": {
-    kind: "project-file",
-    call: (x) => ["read_file", { path_or_key: x }],
+  "read_file path": {
+    kind: "read-door",
+    call: (x) => ["read_file", { path: x }],
     control: `notes-${CTRL}.md`,
   },
   "download_video url": {
@@ -338,6 +376,7 @@ const RESOURCE_LEAF =
 beforeEach(() => {
   calls = [];
   fetched = [];
+  _resetSeenBackgrounds();
   vi.stubGlobal(
     "fetch",
     vi.fn(async (u: unknown) => {
@@ -363,6 +402,13 @@ describe("agent-typed paths and URLs reach only what the project knows", () => {
     expect(Object.keys(PARAMS).filter((p) => !all.has(p))).toEqual([]);
   });
 
+  // The owner's one exception to "media by reference" (11 Dec 2026, the context-window spec, decision 7):
+  // read_file reads a file the person names, wherever it is, and brings nothing into the project.
+  it("has exactly one read door for a local path: read_file path", () => {
+    expect(Object.keys(PARAMS).filter((p) => PARAMS[p].kind === "read-door")).toEqual([
+      "read_file path",
+    ]);
+  });
   it("has exactly one door for a local path: import_media source.path", () => {
     expect(Object.keys(PARAMS).filter((p) => PARAMS[p].kind === "import-door")).toEqual([
       "import_media source.path",
@@ -396,6 +442,47 @@ describe("agent-typed paths and URLs reach only what the project knows", () => {
       });
     }
 
+    if (spec.kind === "read-door") {
+      it(`${param}: reads a file the person names outside the project, and writes nothing into it`, async () => {
+        const [name, args] = call(PERSON_FILE);
+        const r = await run(name, args);
+        expect(r?.ok, JSON.stringify(r).slice(0, 300)).toBe(true);
+        expect(marks()).toContain(SENT);
+        const project = [...fs.files.keys()].filter((k) => k.startsWith(DIR.toLowerCase())).sort();
+        expect(project).toEqual(
+          [
+            joinPath(DIR, "library/media_a.mp4"),
+            joinPath(DIR, `notes-${CTRL}.md`),
+            joinPath(DIR, "internals/library.json"),
+            joinPath(DIR, "internals/timeline.json"),
+          ]
+            .map((k) => k.toLowerCase())
+            .sort(),
+        );
+      });
+
+      it(`${param}: a '..' escape out of the project is refused, not read`, async () => {
+        const [name, args] = call(DOTDOT);
+        const r = await run(name, args);
+        expect(r?.ok).not.toBe(true);
+        expect(marks()).not.toContain(SENT);
+      });
+
+      it(`${param}: a key file or a network share is never touched`, async () => {
+        for (const x of [`C:/Users/u/.ssh/${SENT}`, `\\\\host\\share\\${SENT}.txt`]) {
+          const [name, args] = call(x);
+          const r = await run(name, args);
+          expect(r?.ok, x).not.toBe(true);
+          expect(marks(), x).not.toContain(SENT);
+        }
+      });
+
+      it(`${param}: control — a project file is read`, async () => {
+        const [name, args] = call(spec.control!);
+        await run(name, args);
+        expect(marks()).toContain(CTRL);
+      });
+    }
     if (spec.kind === "web-url") {
       it(`${param}: a file:// URL is refused before anything runs`, async () => {
         const [name, args] = call(FILE_URL);
@@ -463,6 +550,236 @@ describe("a HEIF still's pixels are read only through its decoded picture", () =
       expect(decoded, calls.map((c) => c.join(" ").slice(0, 140)).join("\n")).toBe(true);
     });
   }
+});
+
+// An SVG is never read as it is: ffmpeg on a Mac cannot read one at all, and anywhere else reading it would be a second
+// drawing of the picture beside the one the preview shows. media/stillPicture.ts draws it once, in the web view, into a
+// PNG; every other reader must read THAT (art-daddy/backlog#338). Walked over every library-ref parameter the served
+// contract has, like the HEIF rule above, so a tool added later is held to it too.
+describe("an SVG's pixels are read only through the PNG drawn from it", () => {
+  const drawn: string[] = [];
+  beforeEach(() => {
+    drawn.length = 0;
+    setSvgDrawer(async (text) => {
+      drawn.push(text);
+      return { png: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), width: 1024, height: 512 };
+    });
+  });
+  afterEach(() => setSvgDrawer(null));
+
+  /** Reads that never look at the picture, and that a still answers correctly anyway. */
+  const blindProbe = (c: string[]): boolean =>
+    c[0] === "ffprobe" && c.some((a) => a === "format=duration" || a === "stream=index");
+  const touchesSvg = (c: string[]): boolean => c.slice(1).some((a) => a.includes(SVG_NAME));
+  /** The PNG drawn from it, where every consumer finds a made picture. */
+  const touchesPicture = (c: string[]): boolean =>
+    c.slice(1).some((a) => a.includes("/internals/cache/proxies/"));
+
+  for (const [param, spec] of Object.entries(PARAMS)) {
+    if (spec.kind !== "library-ref" || !spec.call) continue;
+    const call = spec.call;
+    it(`${param}: never hands the SVG itself to ffmpeg or ffprobe`, async () => {
+      const [name, args] = call("media_svg");
+      await run(name, args);
+      const raw = calls.filter((c) => touchesSvg(c) && !blindProbe(c));
+      expect(raw.map((c) => c.join(" ").slice(0, 200))).toEqual([]);
+    });
+  }
+
+  // The floor that keeps the rule above from passing by never looking: these read the picture, so each must have had
+  // it drawn from the SVG's own text and read that.
+  const PIXEL_READERS = [
+    "crop_image media_ref",
+    "generate_image reference_images[]",
+    "generate_video end_frame",
+    "generate_video reference_images[]",
+    "generate_video start_frame",
+    "inspect_color media_ref",
+    "inspect_color reference",
+    "inspect_media media_ref",
+    "run_ffmpeg inputs[]",
+    "video_ask media_ref",
+    "video_find_moment media_ref",
+  ];
+  for (const param of PIXEL_READERS) {
+    it(`${param}: reads the PNG drawn from the SVG`, async () => {
+      const [name, args] = PARAMS[param].call!("media_svg");
+      await run(name, args);
+      expect(drawn).toContain(SVG_TEXT);
+      const read = calls.some(
+        (c) => (c[0] === "ffmpeg" || c[0] === "ffprobe") && touchesPicture(c),
+      );
+      expect(read, calls.map((c) => c.join(" ").slice(0, 140)).join("\n")).toBe(true);
+    });
+  }
+
+  // The same walk over SVGs brought in by import_media however the agent named or typed them. Whether a file is an SVG
+  // is decided once, at the door, from what is in it, and every reader tells one by the name of the file it reads: each
+  // reader must read the PNG drawn from the very file the library row names, and never the SVG, wherever it is kept.
+  const IMPORTS: [string, string, Record<string, unknown>, string?][] = [
+    [
+      "an .svg path under a name of the agent's own",
+      "D:/Footage/brand-logo.svg",
+      { source: { path: "D:/Footage/brand-logo.svg" }, name: "Logo" },
+    ],
+    [
+      "a path whose name does not end in .svg, named as one",
+      "D:/Footage/brand-mark",
+      { source: { path: "D:/Footage/brand-mark" }, name: "mark.svg" },
+    ],
+    [
+      "a path whose name does not end in .svg, typed as one only",
+      "D:/Footage/brand-badge",
+      { source: { path: "D:/Footage/brand-badge", mimeType: "image/svg+xml" } },
+    ],
+    // art-daddy/backlog#350: a file named only ".svg" (no reader takes that for an SVG's name), and one whose notes run
+    // past the door's first look.
+    [
+      "a path whose file is named only '.svg'",
+      "D:/Footage/.svg",
+      { source: { path: "D:/Footage/.svg" } },
+    ],
+    [
+      "a path with no extension, whose notes run past the door's first look",
+      "D:/Footage/brand-seal",
+      { source: { path: "D:/Footage/brand-seal" } },
+      `<!--${"n".repeat(70 * 1024)}-->${SVG_TEXT}`,
+    ],
+  ];
+  /** Import `args` (the SVG at `original` first, `text` or the usual one), then run the call the import's ref makes, on
+   *  the same project. The calls the import made are not the reader's. Returns where the SVG is now, and where its
+   *  picture is. */
+  async function importThenRun(
+    original: string,
+    args: Record<string, unknown>,
+    call: Call,
+    text = SVG_TEXT,
+  ): Promise<{ svgs: string[]; picture: string }> {
+    const store = seed();
+    fs.put(original, text);
+    registerTestDocument(DIR);
+    const registry = createToolRegistry(() => agentToolContext({ store, runner }));
+    const imported = (await registry.run("import_media", args)) as Any;
+    expect(imported.ok, JSON.stringify(imported)).toBe(true);
+    const catalog = JSON.parse(await fs.readTextFile(joinPath(DIR, "internals/library.json")));
+    const row = catalog.clips.find((c: Any) => c.id === imported.media_ref);
+    const file = row.external ? row.path : joinPath(DIR, row.path);
+    calls = [];
+    const [name, callArgs] = call(imported.media_ref);
+    try {
+      await registry.run(name, callArgs);
+    } catch {
+      /* a refusal is a reader that read nothing */
+    }
+    return {
+      svgs: [original, file].map((p) => p.toLowerCase()),
+      picture: joinPath(DIR, "internals/cache/proxies", imageProxyName(file)).toLowerCase(),
+    };
+  }
+  for (const [what, original, args, text] of IMPORTS) {
+    for (const [param, spec] of Object.entries(PARAMS)) {
+      if (spec.kind !== "library-ref" || !spec.call) continue;
+      const call = spec.call;
+      it(`${what}: ${param} never hands the SVG itself to ffmpeg or ffprobe`, async () => {
+        const { svgs } = await importThenRun(original, args, call, text);
+        const raw = calls.filter(
+          (c) =>
+            !blindProbe(c) && c.slice(1).some((a) => svgs.some((s) => a.toLowerCase().includes(s))),
+        );
+        expect(raw.map((c) => c.join(" ").slice(0, 200))).toEqual([]);
+      });
+    }
+    for (const param of PIXEL_READERS) {
+      it(`${what}: ${param} reads the PNG drawn from it`, async () => {
+        const { picture } = await importThenRun(original, args, PARAMS[param].call!, text);
+        expect(drawn).toContain(text ?? SVG_TEXT);
+        const read = calls.some(
+          (c) =>
+            (c[0] === "ffmpeg" || c[0] === "ffprobe") &&
+            c.slice(1).some((a) => a.toLowerCase().includes(picture)),
+        );
+        expect(read, calls.map((c) => c.join(" ").slice(0, 140)).join("\n")).toBe(true);
+      });
+    }
+  }
+
+  it("a damaged .svg under a name of the agent's own is refused in words, and leaves no row to read", async () => {
+    // The real checks, on the real text: the stand-in drawer above draws anything.
+    setSvgDrawer(async (text) => {
+      const p = prepareSvg(text);
+      if ("why" in p) return p;
+      return { png: new Uint8Array([0x89, 0x50, 0x4e, 0x47]), width: p.width, height: p.height };
+    });
+    const store = seed();
+    fs.put("D:/Footage/broken.svg", `<svg xmlns="http://www.w3.org/2000/svg"><g></svg>`);
+    registerTestDocument(DIR);
+    const registry = createToolRegistry(() => agentToolContext({ store, runner }));
+    const r = (await registry
+      .run("import_media", { source: { path: "D:/Footage/broken.svg" }, name: "Logo" })
+      .catch((e: unknown) => ({ ok: false, error: String((e as Error).message) }))) as Any;
+    expect(r.ok).toBe(false);
+    expect(String(r.error)).toContain(
+      "'Logo' can't be used as a picture: it is damaged or is not really an SVG picture.",
+    );
+    const catalog = JSON.parse(await fs.readTextFile(joinPath(DIR, "internals/library.json")));
+    expect(catalog.clips.map((c: Any) => c.filename)).not.toContain("Logo");
+  });
+});
+
+// A picture with transparency reaches a model laid on its background (art-daddy/backlog#346): a JPEG and a video have
+// none, and its clear parts arrived as whatever its file keeps under them, mostly black, so a dark logo was a black
+// square. Walked over every library-ref parameter the served contract has: whatever makes a JPEG or a video of the
+// picture is either one of the readers that show it to a model, and lays it on its background first, or is named here
+// as making something no model is shown. A parameter added later is held to it until it is put in one or the other.
+// What is sent, decoded, is judged in src/media/seenPicture.smoke.e2e.ts.
+describe("a picture with transparency is shown to a model only laid on its background", () => {
+  /** Readers that show a model the picture. */
+  const MODEL_READERS = [
+    "generate_image reference_images[]",
+    "generate_video end_frame",
+    "generate_video reference_images[]",
+    "generate_video start_frame",
+    "inspect_color media_ref",
+    "inspect_color reference",
+    "inspect_media media_ref",
+    "video_ask media_ref",
+    "video_find_moment media_ref",
+  ];
+  /** Parameters that make a JPEG or a video of the picture that no model is shown, and why. An entry is a decision. */
+  const NOT_SHOWN: Record<string, string> = {
+    "export media_refs[]":
+      "the export draws the picture on the timeline's canvas, as the person placed it",
+    "run_ffmpeg inputs[]": "the agent's own ffmpeg command, whose output is what it asked for",
+  };
+  const readsClear = (c: string[]): boolean => c.slice(1).some((a) => a.includes(CLEAR_NAME));
+  /** A picture with no transparency of its own made of it: a JPEG, or a video. */
+  const makesOpaque = (c: string[]): boolean =>
+    c[0] === "ffmpeg" && /\.(jpe?g|mp4|mov)$/i.test(String(c[c.length - 1]));
+  const laidOn = (c: string[]): string | null =>
+    c.map((a) => /drawbox=c=(white|black):t=fill:replace=1/.exec(a)?.[1]).find(Boolean) ?? null;
+  const show = (c: string[]) => c.join(" ").slice(0, 220);
+
+  for (const [param, spec] of Object.entries(PARAMS)) {
+    if (spec.kind !== "library-ref" || !spec.call) continue;
+    const call = spec.call;
+    it(`${param}: makes no JPEG or video of it that is not laid on its background, unless no model is shown it`, async () => {
+      const [name, args] = call("media_clear");
+      await run(name, args);
+      const made = calls.filter((c) => readsClear(c) && makesOpaque(c));
+      if (MODEL_READERS.includes(param)) {
+        expect(made.length, `${param} shows a model nothing of it`).toBeGreaterThan(0);
+        expect(made.filter((c) => laidOn(c) !== "white").map(show)).toEqual([]);
+      } else if (!(param in NOT_SHOWN)) {
+        expect(made.map(show), `${param}: a model reader, or one in NOT_SHOWN?`).toEqual([]);
+      }
+    });
+  }
+
+  it("names only parameters the contract has, each in one class", () => {
+    const params = Object.keys(PARAMS);
+    for (const p of [...MODEL_READERS, ...Object.keys(NOT_SHOWN)]) expect(params, p).toContain(p);
+    expect(MODEL_READERS.filter((p) => p in NOT_SHOWN)).toEqual([]);
+  });
 });
 
 // A ref to media the project is MAKING (or that failed, or whose linked file is gone) is a ref that

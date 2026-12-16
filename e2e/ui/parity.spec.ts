@@ -21,6 +21,7 @@ import {
   KNOWN_MISMATCH_CASES,
   PARITY_CASES,
   PARITY_DIR,
+  REVEAL_CASES,
   type ParityCase,
   referenceName,
 } from "../../src/preview/__parityCases";
@@ -33,6 +34,7 @@ import {
   within,
 } from "../../src/test/frameParity";
 import { decodePng } from "../../src/test/png";
+import type { Timeline } from "../../src/timeline/model";
 
 /** How close the preview must come to the export, in block means of 4x4 pixels (0-255), in each lane
  *  a picture can be drawn in. Measured on 26 Nov over the cases below:
@@ -203,4 +205,59 @@ test.describe("known mismatches (hub table): expected to fail until the preview 
     console.log(`[parity] preview plain@10 to the level: ${told(d)}`);
     expect(within(d, { mean: 0, max: 0 }), told(d)).toBe(true);
   });
+});
+
+/** The preview's picture of a timeline the test built, at `frame`. */
+async function drawTimeline(timeline: Timeline, frame: number): Promise<ParityShot> {
+  return page.evaluate(
+    ([tl, at]) =>
+      (
+        window as unknown as {
+          __parityDrawTimeline: (t: Timeline, f: number) => Promise<ParityShot>;
+        }
+      ).__parityDrawTimeline(tl, at),
+    [timeline, frame] as const,
+  );
+}
+
+// art-daddy/backlog#467. The reveal and the still caption are both drawn by the preview, so they must come out as the
+// same picture: a level or two apart at most, where a glyph drawn early, or a line revealed that the export draws whole,
+// moves a block by a hundred or more. The still caption must show ink, so that two empty pictures never pass.
+test.describe("a reveal draws what the export's step draws, as the preview draws it still (#467)", () => {
+  for (const c of REVEAL_CASES)
+    for (const [frame, fields] of c.stills)
+      test(`${c.name}@${frame}: ${c.what}`, async () => {
+        const reveal = await drawTimeline(c.timeline(c.reveal), frame);
+        const still = await drawTimeline(c.timeline(fields), frame);
+        for (const [what, shot] of [
+          ["the reveal", reveal],
+          ["the still caption", still],
+        ] as const) {
+          expect(shot.errors, `${what}: what the preview reported`).toEqual([]);
+          expect(shot.renders, `${what}: the preview never drew`).toBeGreaterThan(0);
+        }
+        expect(
+          still.blocks.reduce((m, v) => Math.max(m, v), 0),
+          "the still caption shows ink",
+        ).toBeGreaterThan(100);
+        const d = difference(picture(reveal), picture(still));
+        const how = `${told(d)} against a still caption of ${JSON.stringify(fields)}`;
+        console.log(`[parity] reveal ${c.name}@${frame}: ${how}`);
+        for (const [what, shot] of [
+          ["reveal", reveal],
+          ["still", still],
+        ] as const) {
+          const png = Buffer.from(shot.png.replace(/^data:image\/png;base64,/, ""), "base64");
+          if (KEEP) {
+            mkdirSync(KEEP, { recursive: true });
+            writeFileSync(path.join(KEEP, `${c.name}@${frame}.${what}.png`), png);
+          }
+          if (d.max > 8)
+            await test.info().attach(`${c.name}@${frame}.${what}.png`, {
+              body: png,
+              contentType: "image/png",
+            });
+        }
+        expect(d.max, `the reveal differs from the still caption (${how})`).toBeLessThanOrEqual(8);
+      });
 });

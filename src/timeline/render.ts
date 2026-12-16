@@ -6,7 +6,14 @@
 // grade, effects, transitions, text clips, audio fade/duck/loop/stretch. These
 // grow toward full parity alongside the WebGL preview.
 import type { ClientToolContext } from "../tools/context";
-import { stderrExcerpt, type CommandResult, type CommandStep } from "../tools/command";
+import {
+  exportRunner,
+  stderrExcerpt,
+  untilAborted,
+  type CommandResult,
+  type CommandStep,
+} from "../tools/command";
+import { causeAt } from "../api/exportReason";
 import {
   INTERNAL_DIR,
   isAbsolutePath,
@@ -21,12 +28,15 @@ import { fetchExportPolicy } from "../api/auth";
 import { isSignedOutGate, useAuth } from "../store/auth";
 import { compileAnim, sampleAnim } from "./anim";
 import { brandRatio, endcardFile, watermarkFile, type Branding } from "./branding";
+import { brandingChoice, MARK_CORNER, markPlacement } from "./brandingChoice";
+import { brandingSwitchesFor } from "../store/brandingSwitches";
 import { recoverBrandAsset } from "./brandRecovery";
 import { loadTimeline } from "./engine";
 import { timelineUnreadable } from "./errors";
 import {
   createProgressReader,
   createSequenceProgressReader,
+  createSteppedReader,
   etaSeconds,
   progressFraction,
   type RenderProgress,
@@ -37,15 +47,36 @@ import {
   crfFor,
   decoderThreads,
   exceedsOnePass,
+  extraMemoryPeaks,
+  finalEncoderKind,
   finalEncoderPolicy,
   outputFps,
   outputSize,
+  STREAMED_PART_SECONDS,
+  STREAMED_SOURCE_INPUTS,
+  type CalibrationEngine,
   type ExportEncoder,
   type ExportEngine,
   type ExportMode,
   type ExportOptions,
 } from "./exportOptions";
-import { RUNG_THREAD_CAPS, capThreads, rungOf, type Ladder, type Rung } from "./exportPlan";
+import {
+  RUNG_THREAD_CAPS,
+  capThreads,
+  ceilingBytes,
+  extraMemoryFits,
+  rungOf,
+  type Ladder,
+  type Rung,
+} from "./exportPlan";
+import {
+  UNKNOWN_FRAME_BYTES,
+  decodedFrameBytes,
+  frameFactsOf,
+  withinBudget,
+} from "./decoderBudget";
+import { DECODED_FRAME_FIELD, noteDecodedFrames } from "./decodedFrames";
+import { resolveExportResources, type ExportResources } from "../platform/host";
 import { chipVideoArgs, sizeClassOf, type ChipMaker, type ModeRequest } from "./exportEncoder";
 import { decideExportEncoder, type ChoiceFacts } from "./exportChoice";
 import { quickSettings } from "./exportRoute";
@@ -54,10 +85,20 @@ import { decideRoute, type RouteOutcome } from "./routeDecide";
 import { findChip } from "./chipTest";
 import { refusalReport, type ExportRefusalFacts } from "../api/agentEvents";
 import { decideRung, type RungDecision } from "./exportRung";
+import { decodePlan, sampleSpots } from "./finishedFileSample";
+import {
+  SEGMENTS_AT_ONCE,
+  segmentFile,
+  segmentPrefix,
+  segmentRefusal,
+  segmentsConcat,
+  type SegmentFacts,
+} from "./exportSegments";
 import { exportFlag } from "../api/exportFlags";
 import { clipKind, rendersAsStill } from "./helpers";
 import { extOf, kindOf, REPLAYED_STILL_EXTS } from "../media/formats";
-import { isHeifStill, stillPicture } from "../media/stillPicture";
+import { isHeifStill, isMadeStill, stillPicture } from "../media/stillPicture";
+import { isSvgStill } from "../media/svgPicture";
 import { probeStillFacts, probeStillTiming } from "../media/stillProbe";
 import { stillFrameShown, type StillTiming } from "../media/stillFrames";
 import {
@@ -78,8 +119,25 @@ import {
   transitionEnable,
   type DipLayerPlan,
 } from "./leanFades";
-import { readLeanFlags, type LeanOptions, type LeanProbeRequest } from "./leanOptions";
-import { probeLean } from "./leanProbe";
+import {
+  readLeanFlags,
+  type LeanOptions,
+  type LeanProbed,
+  type LeanProbeRequest,
+} from "./leanOptions";
+import { PROBE_DEADLINE_MS, probeLean } from "./leanProbe";
+import {
+  MAKE_DEADLINE_MS,
+  READ_DEADLINE_MS,
+  STOPPED_COMMAND,
+  checkForExport,
+  ExportCancelled,
+  readDeadline,
+  readForExport,
+  readWithin,
+  runnerForExport,
+  type ReadStop,
+} from "./exportReads";
 import { leanDecoderCap } from "./leanDecoders";
 import { leanGradeOnce } from "./leanGrade";
 import { heldPictureLoop, leanPictureLoop } from "./leanStills";
@@ -95,6 +153,8 @@ import {
   type ResolvedTransition,
 } from "./renderPlan";
 import { buildBandAss, unrenderableFlags, type CaptionSpec } from "./assCaption";
+import { colourSourceFrames, joinedSpans, type JoinedSpan, type SpanCover } from "./joinSpans";
+import { readSourceFacts } from "./sourceFacts";
 import { withAssScratch } from "../tools/assScratch";
 import { jobOwnsScratch, jobSupervisor, supervisedRunner } from "../tools/jobSupervisor";
 import { projectIdOfDir } from "../tools/dataRoot";
@@ -707,65 +767,107 @@ export async function exportBranding(
   store: Pick<ProjectStoreAccess, "exists">,
   runner: ClientToolContext["runner"],
   canvas: { width: number; height: number },
+  cancel: AbortSignal | undefined,
 ): Promise<{ branding: Branding | null; warning?: string }> {
   const account = useAuth.getState().profile;
+  // The account's export policy is asked first, because it decides what the export carries (art-daddy/backlog#12): a part the person turned
+  // off on a paid plan is neither looked for nor waited on. No answer, an answer that comes after the account changed, or a sign-out on the
+  // way is the full branding.
+  const policy =
+    account?.user_id && !isSignedOutGate()
+      ? await untilAborted(fetchExportPolicy(account.user_id), cancel)
+      : null;
+  // A cancelled export is not branded: nothing more is read or fetched for it.
+  if (cancel?.aborted) return { branding: null };
+  const current = policy !== null && useAuth.getState().profile === account && !isSignedOutGate();
+  const choice = brandingChoice(
+    current ? policy : null,
+    current && account ? brandingSwitchesFor(account.user_id) : null,
+  );
+  if (!choice.watermark && !choice.endCard) return { branding: null };
   const dir = await bundledBrandDir();
   const ratio = brandRatio(canvas.width, canvas.height);
+  // Every look at the brand's files is a read of the export's preparation (exportReads.ts `readForExport`): it ends at its deadline or at the
+  // export's Cancel, and one that has not answered by then is one that could not: a file not found, an end card not measured.
+  const fetchAgain = (name: string): Promise<string | null> =>
+    readWithin(MAKE_DEADLINE_MS, cancel, () => recoverBrandAsset(name), null);
   const locate = async (name: string): Promise<string | null> => {
     if (dir) {
       const bundled = joinPath(dir, name);
-      if (await store.exists(bundled).catch(() => true)) return bundled;
+      // A file the platform will not say is there counts as there.
+      const there = await readWithin(
+        READ_DEADLINE_MS,
+        cancel,
+        () => store.exists(bundled).catch(() => true),
+        true,
+      );
+      if (there) return bundled;
     }
-    return recoverBrandAsset(name);
+    return fetchAgain(name);
   };
-  let endcard = await locate(endcardFile(ratio));
-  if (!endcard)
-    return {
-      branding: null,
-      warning: `brand asset unavailable after backend recovery (${endcardFile(ratio)}) — exported unbranded`,
+  let endcard: string | null = null;
+  let endcardDuration = 0;
+  if (choice.endCard) {
+    endcard = await locate(endcardFile(ratio));
+    if (!endcard)
+      return {
+        branding: null,
+        warning: `brand asset unavailable after backend recovery (${endcardFile(ratio)}) — exported unbranded`,
+      };
+    const measure = async (file: string): Promise<number | null> => {
+      try {
+        const probe = await readWithin(
+          READ_DEADLINE_MS,
+          cancel,
+          (signal) =>
+            runner.run(
+              "ffprobe",
+              ["-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", file],
+              signal,
+            ),
+          { ...STOPPED_COMMAND },
+        );
+        const duration = Number(probe.stdout.trim());
+        return probe.code === 0 && Number.isFinite(duration) && duration > 0 ? duration : null;
+      } catch {
+        return null;
+      }
     };
-  const measure = async (file: string): Promise<number | null> => {
-    try {
-      const probe = await runner.run("ffprobe", [
-        "-v",
-        "error",
-        "-show_entries",
-        "format=duration",
-        "-of",
-        "csv=p=0",
-        file,
-      ]);
-      const duration = Number(probe.stdout.trim());
-      return probe.code === 0 && Number.isFinite(duration) && duration > 0 ? duration : null;
-    } catch {
-      return null;
+    let measured = await measure(endcard);
+    // A cancelled export is not branded: nothing more is read or fetched for it.
+    if (cancel?.aborted) return { branding: null };
+    if (measured === null) {
+      const recovered = await fetchAgain(endcardFile(ratio));
+      if (recovered) {
+        endcard = recovered;
+        measured = await measure(recovered);
+      }
     }
-  };
-  let endcardDuration = await measure(endcard);
-  if (endcardDuration === null) {
-    const recovered = await recoverBrandAsset(endcardFile(ratio));
-    if (recovered) {
-      endcard = recovered;
-      endcardDuration = await measure(recovered);
+    if (measured === null) {
+      return {
+        branding: null,
+        warning: "brand end card could not be measured after backend recovery — exported unbranded",
+      };
     }
+    endcardDuration = measured;
   }
-  if (endcardDuration === null) {
-    return {
-      branding: null,
-      warning: "brand end card could not be measured after backend recovery — exported unbranded",
-    };
-  }
-  const policy =
-    account?.user_id && !isSignedOutGate() ? await fetchExportPolicy(account.user_id) : null;
-  const exempt =
-    policy?.watermark === false && useAuth.getState().profile === account && !isSignedOutGate();
-  const watermark = exempt ? null : await locate(watermarkFile(ratio));
-  if (!exempt && !watermark)
+  const watermark = choice.watermark ? await locate(watermarkFile(ratio)) : null;
+  if (choice.watermark && !watermark)
     return {
       branding: null,
       warning: `brand asset unavailable after backend recovery (${watermarkFile(ratio)}) — exported unbranded`,
     };
-  return { branding: { watermark, endcard, endcardDuration } };
+  return {
+    branding: {
+      watermark,
+      endcard,
+      endcardDuration,
+      // Only a mark drawn smaller carries a size: the full mark's plan stays what it always was.
+      ...(watermark && choice.scale < 1
+        ? { watermarkSize: { scale: choice.scale, corner: MARK_CORNER[ratio] } }
+        : {}),
+    },
+  };
 }
 
 export const RENDER_CONTRACT_VERSION = 2;
@@ -826,6 +928,10 @@ export interface RenderPlan {
   /** What the lean render paths did in this export (leanRecord.ts). Absent for a plan built without the `lean` option (a look, a test). Plain data: it
    *  travels with the job to the report, which maps it to the two lean facts. */
   lean?: LeanRecord;
+  /** A long export drawn in segments, each encoded by the graphics chip into a file of its own and joined by copying (exportSegments.ts,
+   *  art-daddy/backlog#474 phase 3): how many, and each one's frames in order (their sum is the export's window). Absent on every other plan.
+   *  Its `steps` are the continuous sound (role `audio`, when it has sound) and the segments (role `segment`), and `args` is the join. */
+  segments?: { count: number; frames: number[] };
 }
 
 type CompiledRenderPlan = Omit<RenderPlan, "workload">;
@@ -846,6 +952,8 @@ interface ComposedRenderInput {
   duration: number;
   audio: boolean;
   audioInput?: number;
+  /** The slices every producer cut its lossless intermediate into (`sliceIntermediate`); 0 or absent when one of them was not sliced. */
+  slices?: number;
 }
 
 /** Render ONE project frame with the export's own graph, cutting away the work around it.
@@ -891,6 +999,8 @@ interface Input {
   lengthArg?: string;
   /** Frame window: whole seconds the seek lands before the window's own start (see GAP_MARGIN_S). */
   marginS?: number;
+  /** A video's decoded frame in bytes (decoderBudget.ts): what each of its decoder's threads is counted at. */
+  frameBytes?: number;
 }
 /** How far a frame window moves one clip's stream: K of its output frames are never produced. */
 interface Shift {
@@ -1035,10 +1145,59 @@ function atempoChain(tempo: number): number[] {
  *  plain record. */
 const rebuilders = new WeakMap<RenderPlan, (patch: Partial<ExportOptions>) => RenderPlan>();
 
+/** The same export with nothing joined (fix 4, joinSpans.ts): built without the answers about its sources, so every frame is drawn
+ *  over the black picture. Kept for a plan built with those answers only. */
+const unjoined = new WeakMap<RenderPlan, () => RenderPlan>();
+
 /** The same export built at another rung (exportPlan.ts), or null for a plan not made by
  *  `buildRenderCommand`. Only thread counts differ. */
 export function rebuildAtRung(plan: RenderPlan, rung: Rung): RenderPlan | null {
   return rebuilders.get(plan)?.({ rung }) ?? null;
+}
+
+/** The command of a plan, as text: its arguments, its steps and the graph and files it reads (a streamed graph travels in a file). */
+const commandOf = (one: RenderPlan): string =>
+  JSON.stringify([one.args, one.steps, one.audio, one.filterComplex, one.assFiles]);
+
+/** The same export built under a memory ceiling (ExportOptions `memoryCeiling`, decoderBudget.ts), or null for a plan not made by
+ *  `buildRenderCommand`. Only the clips' decoder thread counts of a one-pass command the graphics chip encodes, or of the segments of a long
+ *  export (exportSegments.ts), can differ; a plan the ceiling does not change is given back as it was, the same object. */
+export function rebuildWithin(plan: RenderPlan, ceiling: number): RenderPlan | null {
+  const within = rebuilders.get(plan)?.({ memoryCeiling: ceiling }) ?? null;
+  return within !== null && commandOf(within) === commandOf(plan) ? plan : within;
+}
+
+/** The same export built frugal: today's proven command, none of the settings that spend extra memory for speed
+ *  (ExportOptions `frugal`), the watermark drawn for every frame as staging 0a8cffaf drew it, everything else as it was. Null
+ *  for a plan not made by `buildRenderCommand`. */
+export function rebuildFrugal(plan: RenderPlan): RenderPlan | null {
+  return rebuilders.get(plan)?.({ frugal: true }) ?? null;
+}
+
+/** Whether an export's command spends extra memory for speed: its frugal build is a different command. Worked out, never
+ *  declared (as `ladderOf` finds the rungs that are real), so a setting is covered by the restart and the plan
+ *  (exportRestart.ts, the row `extra_memory`) the moment the builder leaves it out of a frugal build. False for a plan
+ *  nothing here made, and for a frugal one. Two exceptions: a frugal build leaves out fix 4's joined spans (joinSpans.ts)
+ *  and draws the watermark for every frame (ExportOptions `markEachFrame`), so that it stays today's command, but the joined
+ *  spans spend less memory than the overlays they replace and the watermark made once holds one picture where the frugal
+ *  build decodes one for every frame, not more. So the export is compared as the frugal build draws those two: a joined or
+ *  watermarked export spends extra memory exactly when the same export drawn that way does, and a memory stop of it takes
+ *  the row that one takes. */
+export function spendsExtraMemory(plan: RenderPlan): boolean {
+  // A frugal build that cannot be made has nothing to start again on: the export is planned and restarted as it always was.
+  let frugal: RenderPlan | null;
+  let drawn: RenderPlan;
+  try {
+    frugal = rebuildFrugal(plan);
+    const flat = unjoined.get(plan)?.() ?? plan;
+    drawn =
+      frugal === null || commandOf(flat) === commandOf(frugal)
+        ? flat
+        : (rebuilders.get(flat)?.({ markEachFrame: true }) ?? flat);
+  } catch {
+    return false;
+  }
+  return frugal !== null && commandOf(drawn) !== commandOf(frugal);
 }
 
 /** The same export on the processor's own encoder, whatever the plan had chosen (the graphics chip, or the faster
@@ -1056,9 +1215,10 @@ export function rebuildOnProcessor(plan: RenderPlan): RenderPlan | null {
 /** The rungs that really are different commands for this export, gentlest last (exportPlan.ts `Ladder`): the streamed
  *  engine has only the normal one, and a rung whose arguments are those of the rung before it saves nothing: with
  *  thirteen or more video clips the decoders already run on one thread each, so the two gentler rungs are one command,
- *  and with a graphics encoder and nine to twelve clips rung 1 is the same command as rung 0 while rung 2 is a real one.
- *  The plan must not count on a saving that is not there, and Try again must not promise one. [0] for a plan nothing
- *  here made. */
+ *  and with a graphics encoder and nine to twelve clips rung 1 is the same command as rung 0 while rung 2 is a real one
+ *  (a one-pass command the graphics chip encodes under a memory ceiling gives its decoders what a share of it holds,
+ *  decoderBudget.ts, so there the gentler rungs are real ones again). The plan must not count on a saving that is not
+ *  there, and Try again must not promise one. [0] for a plan nothing here made. */
 export function ladderOf(plan: RenderPlan): Ladder {
   if (plan.transport) return [0];
   const same = (a: RenderPlan, b: RenderPlan) =>
@@ -1114,7 +1274,78 @@ export function buildRenderCommand(
       if (!again.warnings.includes(warning)) again.warnings.push(warning);
     return again;
   });
+  if (options.lean?.opaque)
+    unjoined.set(plan, () =>
+      buildRenderCommand(
+        raw,
+        outPath,
+        { ...options, lean: { ...options.lean, opaque: undefined } },
+        window,
+      ),
+    );
   return plan;
+}
+
+/** The frames of the timeline the streamed engine draws (`segmentedRenderPlan` reads them here), counted in the whole frames a second the render
+ *  counts (the canvas's rate cut to a whole number): from a section's first frame its own frames, else from the first frame the timeline's
+ *  length rounded to those frames; either cut at a length cap (`maxDurationSec`). `timeline` is in seconds. */
+function streamedWindow(
+  timeline: Timeline,
+  options: Pick<ExportOptions, "range" | "maxDurationSec">,
+): { fps: number; from: number; frames: number } {
+  const fps = Math.trunc(canvasFps(timeline));
+  const from = options.range ? Math.max(0, Math.trunc(options.range.from)) : 0;
+  const available = options.range
+    ? Math.trunc(options.range.to) - from
+    : Math.round(canvasDuration(timeline) * fps);
+  return {
+    fps,
+    from,
+    frames: Math.min(available, Math.ceil((options.maxDurationSec ?? Infinity) * fps)),
+  };
+}
+
+/** The section the one pass is built over so that it draws the streamed engine's window of the timeline (`streamedWindow`), or undefined where
+ *  the one pass drawn as it is draws that window already: a section (its own frames), and the whole timeline where the length it draws, cut at
+ *  a cap, is the streamed final's (the window's frames over the render's count, cut at the cap), to the last bit. An app document's always is,
+ *  its positions being frames. A timeline in seconds can end between two of the render's frames (1.000001 s at one frame a second, 1.02 s at
+ *  25), and the streamed engine draws its length rounded to them; the one pass then draws that window as a section from its first frame, as
+ *  the streamed engine's one producer draws it. No tolerance: one bit apart is another window, and gets the section. */
+function onePassSection(
+  raw: Timeline,
+  options: ExportOptions,
+): { from: number; to: number } | undefined {
+  if (options.range) return undefined;
+  const timeline = toSecondsView(raw);
+  const { fps, from, frames } = streamedWindow(timeline, options);
+  const cap = options.maxDurationSec ?? Infinity;
+  if (Math.min(canvasDuration(timeline), cap) === Math.min(frames / fps, cap)) return undefined;
+  return { from, to: from + frames };
+}
+
+/** Whether the streamed engine draws this export with one producer: its streamed build, made as the plan makes it (`segmentedRenderPlan`),
+ *  has one part. The masks' budget is put back as it was (the count spends nothing), and a build that throws is not one part. */
+function streamedByOneProducer(
+  raw: Timeline,
+  outPath: string,
+  options: ExportOptions,
+  built: CompiledRenderPlan,
+): boolean {
+  const budget = options.lean?.budget;
+  const before = budget ? { ...budget } : null;
+  try {
+    const streamed = segmentedRenderPlan(
+      raw,
+      outPath,
+      { ...options, engine: "partition-pipes-v1" },
+      built,
+    );
+    return (streamed.steps?.length ?? 0) === 1;
+  } catch {
+    return false;
+  } finally {
+    if (budget && before) Object.assign(budget, before);
+  }
 }
 
 function planRenderCommand(
@@ -1123,7 +1354,12 @@ function planRenderCommand(
   options: ExportOptions = {},
   window?: FrameWindow,
 ): RenderPlan {
-  const plan = buildSingleRenderCommand(raw, outPath, options, window);
+  // What the lean masks have spent before this build, so a command built again below spends from the same start (leanOptions.ts `budget`).
+  const budget = options.lean?.budget;
+  const unspent = budget ? { ...budget } : null;
+  const built = buildSingleRenderCommand(raw, outPath, options, window);
+  // What they have spent after it: an export that streams spends its parts' masks from here.
+  const spentByBuilt = budget ? { ...budget } : null;
   const workload = summarizeRenderWorkload(
     raw,
     window ? { from: window.frame, to: window.frame + 1 } : options.range,
@@ -1132,15 +1368,57 @@ function planRenderCommand(
   const policy = options.engine ?? "file-sequence-v1";
   if (!["file-sequence-v1", "partition-pipes-v1", "auto"].includes(policy))
     throw new Error("unsupported exporter planning policy");
-  const commandPressure =
-    commandLength(graphFromFile(plan.args, plan.assFiles).args) > COMMAND_BUDGET;
   // The size the render composites at (the authored canvas made even), not the authored one: 2561 x 1439 composites at 2562 x 1440.
   const composite = canvasPx(raw);
-  const resourcePressure = exceedsOnePass(workload, { width: composite.w, height: composite.h });
+  const picture = { width: composite.w, height: composite.h };
+  // A picture above the one-pass size that the graphics chip encodes stays in one pass only where its frames are today's, exactly. The
+  // chip's reading of the rule (exportOptions.ts `exceedsOnePass`: few layers, at most CHIP_ONE_PASS_MAX_CLIPS clips, a length the streamed
+  // engine draws in one part, a whole frame rate) must allow it, and so must the export itself: the streamed engine draws it with ONE producer,
+  // read on the streamed build itself (`streamedByOneProducer`: each of several producers draws only its own part's sources into its own
+  // intermediate, and one command drawing all of them can make other pictures: two clips of different colour ranges on either side of a
+  // part's end, 31 of 62 frames differed, review of art-daddy/artdaddy#154). Then it is the streamed engine's drawing of the streamed engine's
+  // own window of the timeline (`onePassSection`: a timeline in seconds whose length ends between two frames is drawn over that length rounded
+  // to frames, as the streamed engine draws it; drawn as it is, 1.000001 s at one frame a second put the end card a frame later, narrow check
+  // of #154), with its thread limits (one decoder thread per input, the graph on one thread), straight into the chip's encoder, with no
+  // lossless intermediate written and read back between. Only the Automatic policy decides it, never for a frugal build (ExportOptions
+  // `frugal`: today's proven command, so its frugal build is the streamed one and a stop at the memory cap starts it again streamed), never
+  // for a look at one frame, and the one-pass command must fit the command budget. Everywhere else the plan is today's, byte for byte: the
+  // same build, the same selection.
+  const candidate =
+    !window &&
+    !options.frugal &&
+    policy === "auto" &&
+    built.sources.length <= STREAMED_SOURCE_INPUTS &&
+    exceedsOnePass(workload, picture, "processor") &&
+    !exceedsOnePass(
+      workload,
+      picture,
+      finalEncoderKind(built.output, options.mode, { chip: options.chip }),
+    );
+  let onePass: CompiledRenderPlan | null = null;
+  if (candidate && streamedByOneProducer(raw, outPath, options, built)) {
+    if (budget && unspent) Object.assign(budget, unspent);
+    const section = onePassSection(raw, options);
+    const single = buildSingleRenderCommand(
+      raw,
+      outPath,
+      { ...options, engine: "partition-pipes-v1", ...(section ? { range: section } : {}) },
+      window,
+    );
+    if (commandLength(graphFromFile(single.args, single.assFiles).args) <= COMMAND_BUDGET)
+      onePass = single;
+  }
+  if (onePass === null && budget && spentByBuilt) Object.assign(budget, spentByBuilt);
+  const plan = onePass ?? built;
+  // Wherever the one pass is not kept, the picture and the layers decide as the processor's rule reads them, as before the chip's one pass.
+  const resourcePressure = onePass === null && exceedsOnePass(workload, picture, "processor");
+  const commandPressure =
+    commandLength(graphFromFile(plan.args, plan.assFiles).args) > COMMAND_BUDGET;
   const stream =
     !window &&
     (policy === "partition-pipes-v1" ||
-      (policy === "auto" && (plan.sources.length > 32 || commandPressure || resourcePressure)));
+      (policy === "auto" &&
+        (plan.sources.length > STREAMED_SOURCE_INPUTS || commandPressure || resourcePressure)));
   const selection: BackendSelection = {
     version: 1,
     policy,
@@ -1165,16 +1443,81 @@ function planRenderCommand(
     faster: options.faster,
   }).encoder;
   if (window) return { ...plan, selection, workload };
-  if (stream)
-    return {
-      ...segmentedRenderPlan(raw, outPath, { ...options, engine: "partition-pipes-v1" }, plan),
-      selection,
-      workload,
-      encoder,
-      transport: "partition-pipes-v1",
-    };
+  if (stream) {
+    const streamOptions: ExportOptions = { ...options, engine: "partition-pipes-v1" };
+    const beforeParts = budget ? { ...budget } : null;
+    const streamed = segmentedRenderPlan(raw, outPath, streamOptions, plan);
+    // A long export the graphics chip encodes is drawn in today's parts and each part is encoded into a segment of its own, joined by copying
+    // (exportSegments.ts): only where the rule admits it, and only where every segment's command can be built. Everywhere else the plan is
+    // today's streamed one, byte for byte.
+    const segmented =
+      segmentRefusal(segmentFacts(raw, streamOptions, policy, streamed)) === null
+        ? segmentedOnTheSameBudget(raw, outPath, streamOptions, streamed, beforeParts)
+        : null;
+    if (segmented)
+      return {
+        ...segmented,
+        selection: { ...selection, backend: "file-sequence-v1" },
+        workload,
+        encoder,
+      };
+    return { ...streamed, selection, workload, encoder, transport: "partition-pipes-v1" };
+  }
   if (!commandPressure) return { ...plan, selection, workload, encoder };
   return { ...segmentedRenderPlan(raw, outPath, options, plan), selection, workload, encoder };
+}
+
+/** What the rule of exportSegments.ts reads about an export the planner streams, from its streamed plan. The project's own rate is read as it
+ *  states it (`canvasFps`, never cut): the render's clock (`streamedWindow`) and the delivered rate are counted at its whole part, where a
+ *  rate that is not whole reads as one that is (29.97 as 29, review of #170, S1). */
+function segmentFacts(
+  raw: Timeline,
+  options: ExportOptions,
+  policy: string,
+  streamed: CompiledRenderPlan,
+): SegmentFacts {
+  const timeline = toSecondsView(raw);
+  const { fps, frames } = streamedWindow(timeline, options);
+  return {
+    policy,
+    streamed: true,
+    parts: streamedParts.get(streamed)?.length ?? 0,
+    frugal: options.frugal === true,
+    look: false,
+    lean: !options.lean ? "none" : options.lean.plain === true ? "plain" : "on",
+    capped: options.maxDurationSec !== undefined,
+    switchedOff: options.segments === false,
+    encoder: finalEncoderKind(streamed.output, options.mode, { chip: options.chip }),
+    maker: options.chip ?? null,
+    fps,
+    canvasFps: canvasFps(timeline),
+    outFps: streamed.output.fps,
+    frames,
+    width: streamed.output.width,
+    height: streamed.output.height,
+    sound: streamed.audio !== undefined,
+  };
+}
+
+/** The segmented plan, its segments spending the lean mask budget from where the streamed plan's producers started (`before`), as theirs did,
+ *  and leaving it where they left it: a segment is drawn by the builder its producer is drawn by, so it must decide every mask as that producer
+ *  decided it. Null (with the budget where the producers left it) when it cannot be built or its segments did not spend exactly what the
+ *  producers spent. */
+function segmentedOnTheSameBudget(
+  raw: Timeline,
+  outPath: string,
+  options: ExportOptions,
+  streamed: CompiledRenderPlan,
+  before: LeanMaskBudget | null,
+): CompiledRenderPlan | null {
+  const budget = options.lean?.budget;
+  const after = budget ? { ...budget } : null;
+  if (budget && before) Object.assign(budget, before);
+  const segmented = segmentedChipPlan(raw, outPath, options, streamed);
+  const same = !budget || JSON.stringify(budget) === JSON.stringify(after);
+  if (segmented && same) return segmented;
+  if (budget && after) Object.assign(budget, after);
+  return null;
 }
 
 export function buildAudioRenderCommand(
@@ -1461,7 +1804,7 @@ function buildSingleRenderCommand(
             const fitted = fittedPixels(box, ta.sizeW, ta.sizeH, pc.media.crop, facts);
             return { reader, loop: stillLoop(reader, fps, facts, fitted) };
           })()
-        : {}),
+        : { frameBytes: decodedFrameBytes(frameFactsOf(clip[DECODED_FRAME_FIELD])) }),
     };
     const span = onCanvasSec(pc);
     if (win) {
@@ -1584,19 +1927,44 @@ function buildSingleRenderCommand(
     "-progress",
     "pipe:1",
   ];
-  // The concat input of a segmented plan, sound, stills and branding keep the rule they always had: one decoder thread each on the streamed
-  // engine, ffmpeg's defaults otherwise. Only the clips' video inputs follow the budget below, because that is what was measured.
+  // The graphics chip is the FINAL ENCODER only, and only when the choice (exportEncoder.ts) named one; its arguments
+  // come from the one table the chip's own test also reads. Anything else is the processor's x264, exactly as before.
+  const chip =
+    options.mode === "fast" && options.chip
+      ? chipVideoArgs(options.chip, options.quality ?? "medium")
+      : null;
+  // The ceiling this export was planned under (ExportOptions `memoryCeiling`) reaches only a command the graphics chip encodes and nothing paces
+  // from outside, a one-pass command or a segment of a long export (exportSegments.ts, given its share of the ceiling): there the clips'
+  // decoders set the pace, and more of their threads made a 2-minute HD edit of 14 clips twice as fast. Where x264 encodes, it
+  // is the slowest stage and takes every processor it can, and in a streamed export the final paces its parts: there more decoder threads
+  // only took processor time from them (measured slower, art-daddy/backlog#474), so those keep today's counts, as do a look's frame
+  // window and the sound pass. A streamed part never names the chip, which encodes only its final. The threads beyond today's count spend
+  // memory for speed, so a frugal build (ExportOptions `frugal`: the start again after a stop at the memory cap, or a start the plan knows
+  // will not fit) leaves them out and is today's command (`spendsExtraMemory`). Undefined: today's command.
+  const memoryCeiling =
+    chip !== null && !composed && !win && pass !== "audio" && !options.frugal
+      ? options.memoryCeiling
+      : undefined;
+  // Sound, stills and branding keep the rule they always had: one decoder thread each on the streamed engine, ffmpeg's defaults otherwise.
+  // Only the clips' video inputs follow the budget below, because that is what was measured, and the streamed final's read of its intermediate
+  // follows its slices when the chip encodes (`intermediateDecoder`).
   const decoder =
     options.engine === "partition-pipes-v1" && pass !== "audio" ? ["-threads:v", "1"] : [];
   // A still holds one frame, so only the inputs that decode video count towards the decoder-thread policy, and only they carry its answer.
   const videoInputIndices = new Set(
     vrecs.filter((rec) => !inputs[rec.inputIdx].isImage).map((rec) => rec.inputIdx),
   );
+  // Today's count (exportOptions.ts `decoderThreads`), raised to what a share of the ceiling holds for these inputs' decoded frames
+  // (decoderBudget.ts), then capped by the rung.
   const videoThreads =
     pass === "audio"
       ? null
       : capThreads(
-          decoderThreads(options.engine ?? "file-sequence-v1", videoInputIndices.size),
+          withinBudget(
+            decoderThreads(options.engine ?? "file-sequence-v1", videoInputIndices.size),
+            [...videoInputIndices].map((index) => inputs[index].frameBytes ?? UNKNOWN_FRAME_BYTES),
+            memoryCeiling,
+          ),
           RUNG_THREAD_CAPS[rungOf(options.rung)].decoder,
         );
   const videoDecoder = videoThreads === null ? [] : ["-threads:v", String(videoThreads)];
@@ -1604,7 +1972,17 @@ function buildSingleRenderCommand(
   const decoderCap = (readOnce: boolean): string[] | null =>
     lean ? leanDecoderCap({ lean, tally: leanTally, engine: options.engine, readOnce }) : null;
   if (composed) {
-    cmd.push(...decoder, "-f", "concat", "-safe", "1", "-i", "segments.ffconcat");
+    cmd.push(
+      ...(options.engine === "partition-pipes-v1"
+        ? intermediateDecoder(options.frugal ? 0 : (composed.slices ?? 0), chip !== null)
+        : decoder),
+      "-f",
+      "concat",
+      "-safe",
+      "1",
+      "-i",
+      "segments.ffconcat",
+    );
     if (composed.audioInput !== undefined) cmd.push("-f", "nut", "-i", "audio.nut");
   }
   for (const [index, inp] of inputs.entries()) {
@@ -1640,14 +2018,20 @@ function buildSingleRenderCommand(
   const brand = win || pass === "audio" ? null : (options.branding ?? null);
   const wmIdx = composed ? (composed.audioInput !== undefined ? 2 : 1) : inputs.length;
   const ecIdx = wmIdx + (brand?.watermark ? 1 : 0);
+  // One frame longer than the picture, so the mark covers the video's last frame whatever the rounding of the two clocks; the overlay below
+  // ends with the video, not with the mark (art-daddy/backlog#484).
+  const markLength = (outDuration + 1 / fps).toFixed(6);
+  // The mark is read, decoded and scaled once per export, and that one frame is repeated on the project's clock and cut at the same length
+  // (art-daddy/backlog#474): read again for every frame, its decode and scale cost a 4K export about 34 processor-seconds, for the same pictures.
+  // A frugal build reads it for every frame, as staging 0a8cffaf built it (ExportOptions `markEachFrame`).
+  const markRepeat =
+    brand?.watermark && !options.frugal && !options.markEachFrame ? heldPictureLoop(fps) : null;
   if (brand?.watermark) {
     cmd.push(
-      "-loop",
-      "1",
+      ...(markRepeat ? [] : ["-loop", "1"]),
       "-framerate",
       String(fps),
-      "-t",
-      outDuration.toFixed(6),
+      ...(markRepeat ? [] : ["-t", markLength]),
       ...decoder,
       "-i",
       brand.watermark,
@@ -1664,8 +2048,39 @@ function buildSingleRenderCommand(
       : rng
         ? `color=${spec}:s=${cw}x${ch}:r=${fps}:d=${((rng.to - rng.from - 0.5) / fps).toFixed(6)},setpts=PTS+${rng.from}`
         : `color=${spec}:s=${cw}x${ch}:r=${fps}:d=${duration.toFixed(6)}`;
+  // Fix 4 (joinSpans.ts, art-daddy/backlog#474): the spans of this command that are one layer's own picture, joined end to end with the
+  // spans drawn as before, or null: every frame is drawn over the black picture. Only a command built with the lean render paths asks (a
+  // whole-timeline deliverable and every streamed part of one), never a plain Try again, a look, the sound, a streamed final or a capped render,
+  // and never a frugal build (ExportOptions `frugal`): the app's restart after a memory stop, and a start the plan knows will not fit, run
+  // today's command byte for byte. Joining spends less memory than the overlays, so it makes no export one that spends extra memory
+  // (`spendsExtraMemory` compares the export as it is drawn): a joined export's memory stop takes the row the same export drawn takes.
+  const joining =
+    lean &&
+    lean.plain !== true &&
+    !options.frugal &&
+    !win &&
+    !composed &&
+    pass !== "audio" &&
+    options.maxDurationSec === undefined
+      ? joinPlan({
+          lean,
+          window: rng
+            ? { from: rng.from, to: rng.to }
+            : { from: 0, to: colourSourceFrames(duration, fps) },
+          vrecs,
+          inputs,
+          bands: captionBands,
+          canvas: { w: cw, h: ch },
+          fps,
+        })
+      : null;
+  const joined = joining?.joined ?? null;
+  // Fix 4: the layers a joined command asks for their first picture at the start (`firstPictureLines`), as the overlays did.
+  const askFirst = joined ? picturesAskedFirst(joined.spans, vrecs.length) : null;
   const chains: string[] =
-    pass === "audio" ? [] : [composed ? "[0:v]null[base]" : `${colorSrc("c=black")}[base]`];
+    pass === "audio" || joined
+      ? []
+      : [composed ? "[0:v]null[base]" : `${colorSrc("c=black")}[base]`];
   let last = "base";
   // Caption z-bands interleave with the video overlays by `ord`: each band burns ONE libass `ass` filter
   // straight onto the running `last` (the .ass Dialogue lines carry their own timing, so NO enable= gate).
@@ -1688,8 +2103,20 @@ function buildSingleRenderCommand(
       bandPtr++;
     }
   };
+  // How each layer is drawn over the picture below it (its dip, then its overlay or blend), kept for the drawn spans when fix 4 joins spans.
+  const drawLayer: Array<
+    (
+      below: string,
+      input: string,
+      suffix: string,
+      src: (spec: string) => string,
+    ) => {
+      lines: string[];
+      out: string;
+    }
+  > = [];
   vrecs.forEach((r, i) => {
-    emitBandsBelow(r.ord); // captions strictly BELOW this video's z paint first
+    if (!joined) emitBandsBelow(r.ord); // captions strictly BELOW this video's z paint first
     const { w, h, fit } = r.box;
     // Every transition is CENTRED on the cut: leadIn = half its duration, so the incoming clip
     // renders a frozen lead-in over [tin-leadIn, tin] (tpad below) while the outgoing clip holds
@@ -1718,10 +2145,12 @@ function buildSingleRenderCommand(
       lean !== null && inp.leanStill === true
         ? leanGradeOnce({ lean, tally: leanTally, preAlpha: r.preAlpha, heldOnce: true })
         : false;
+    // The source's decoded pictures, as the decoder gives them; a layer asked for its first picture also feeds one branch that takes it.
+    const decoded = askFirst?.[i]
+      ? `[${r.inputIdx}:v]split=2[jin${i}][jpf${i}];[jin${i}]`
+      : `[${r.inputIdx}:v]`;
     const parts = [
-      margin > 0
-        ? `[${r.inputIdx}:v]setpts=PTS-${margin}/TB,setsar=1`
-        : `[${r.inputIdx}:v]setsar=1`,
+      margin > 0 ? `${decoded}setpts=PTS-${margin}/TB,setsar=1` : `${decoded}setsar=1`,
     ];
     // An animated still in a frame window: the one frame the export shows there, repeated at the
     // project rate for as long as a picture's input would run.
@@ -2076,15 +2505,17 @@ function buildSingleRenderCommand(
     // this incoming clip. Its alpha ramps clip(2p,0,1) — opaque by the midpoint — enable-gated to the
     // transition window so it vanishes after (the preview draws the same solid quad at z=track; a
     // higher-z clip, overlaid later here too, still paints over it). No xfade.
-    if (cross && (cross.kind === "dip-to-black" || cross.kind === "dip-to-white")) {
-      const dipRGB = cross.kind === "dip-to-white" ? "255" : "0";
-      const dipStart = (r.tin - leadIn).toFixed(6);
-      // The preview draws the colour on both ends of its window, tin-leadIn and tin+leadIn, and
-      // only while this clip is on canvas (it is one of the clip's layers there).
-      const gateFirst = Math.max(first, Math.ceil((r.tin - leadIn) * fps - 1e-6));
-      const gateEnd = Math.min(end, Math.floor((r.tin + leadIn) * fps + 1e-6) + 1);
-      // Fix 2 (Phase 3a): the colour layer only has to exist for the frames the overlay's gate opens (plus one on each side), not for the whole timeline.
-      const dip: DipLayerPlan = lean
+    const dipped = cross && (cross.kind === "dip-to-black" || cross.kind === "dip-to-white");
+    const dipRGB = cross?.kind === "dip-to-white" ? "255" : "0";
+    const dipStart = (r.tin - leadIn).toFixed(6);
+    // The preview draws the colour on both ends of its window, tin-leadIn and tin+leadIn, and
+    // only while this clip is on canvas (it is one of the clip's layers there).
+    const gateFirst = Math.max(first, Math.ceil((r.tin - leadIn) * fps - 1e-6));
+    const gateEnd = Math.min(end, Math.floor((r.tin + leadIn) * fps + 1e-6) + 1);
+    // Fix 2 (Phase 3a): the colour layer only has to exist for the frames the overlay's gate opens (plus one on each side), not for the whole timeline.
+    const dip: DipLayerPlan | null = !dipped
+      ? null
+      : lean
         ? dipLayerPlan(
             lean,
             leanTally,
@@ -2094,55 +2525,92 @@ function buildSingleRenderCommand(
             Math.ceil(duration * fps),
           )
         : { kind: "keep" };
-      if (dip.kind !== "skip") {
+    const blendMode = parseBlend(r.blend);
+    /** The lines that draw this layer (`input`) over the picture `below`, labelled with `suffix`, its colour layers made by `src`. */
+    const draw = (
+      below: string,
+      input: string,
+      suffix: string,
+      src: (spec: string) => string,
+    ): { lines: string[]; out: string } => {
+      const lines: string[] = [];
+      let under = below;
+      if (cross && dip && dip.kind !== "skip") {
         const source =
           dip.kind === "layer"
             ? `color=c=black:s=${cw}x${ch}:r=${fps}:d=${((dip.to - dip.from - 0.5) / fps).toFixed(6)},setpts=PTS+${dip.from}`
-            : colorSrc("c=black");
-        chains.push(
+            : src("c=black");
+        lines.push(
           `${source},format=rgba,` +
-            `geq=r='${dipRGB}':g='${dipRGB}':b='${dipRGB}':a='255*clip(2*(T-${dipStart})/${cross.durSec.toFixed(6)},0,1)'[dip${i}]`,
+            `geq=r='${dipRGB}':g='${dipRGB}':b='${dipRGB}':a='255*clip(2*(T-${dipStart})/${cross.durSec.toFixed(6)},0,1)'[dip${i}${suffix}]`,
         );
         const dipGate = frameGate(gateFirst, gateEnd, fps);
-        chains.push(
-          `[${last}][dip${i}]overlay=x=0:y=0:enable='${dipGate}':eof_action=pass[dipov${i}]`,
+        lines.push(
+          `[${under}][dip${i}${suffix}]overlay=x=0:y=0:enable='${dipGate}':eof_action=pass[dipov${i}${suffix}]`,
         );
-        last = `dipov${i}`;
+        under = `dipov${i}${suffix}`;
       }
+      if (blendMode) {
+        // Blend the clip onto the accumulated result using its own alpha as a mask.
+        const p = `bl${i}${suffix}`;
+        lines.push(`[${under}]split=2[${p}ca][${p}cb]`);
+        lines.push(`${src("c=black@0")},format=rgba[${p}ct]`);
+        // One thread: overlaying onto this transparent canvas races between slice threads when the
+        // clip is semi-transparent, so two exports of one project differed in 89 of 90 frames.
+        lines.push(
+          `[${p}ct][${input}]overlay=x=${ovX}:y=${ovY}:enable='${enable}':shortest=0:eof_action=pass:threads=1[${p}top]`,
+        );
+        lines.push(`[${p}top]split=2[${p}ta][${p}tb]`);
+        lines.push(`[${p}ca]format=rgba[${p}caf]`);
+        lines.push(`[${p}caf][${p}ta]blend=all_mode=${blendMode}:shortest=1[${p}blr]`);
+        lines.push(`[${p}tb]alphaextract[${p}bal]`);
+        lines.push(`[${p}blr][${p}bal]alphamerge[${p}brg]`);
+        lines.push(`[${p}cb][${p}brg]overlay=x=0:y=0:eof_action=pass[ov${i}${suffix}]`);
+      } else {
+        lines.push(
+          `[${under}][${input}]overlay=x=${ovX}:y=${ovY}:enable='${enable}':eof_action=pass[ov${i}${suffix}]`,
+        );
+      }
+      return { lines, out: `ov${i}${suffix}` };
+    };
+    if (joined) drawLayer[i] = draw;
+    else {
+      const drawn = draw(last, `v${i}`, "", colorSrc);
+      chains.push(...drawn.lines);
+      last = drawn.out;
     }
-    const blendMode = parseBlend(r.blend);
-    if (blendMode) {
-      // Blend the clip onto the accumulated result using its own alpha as a mask.
-      const p = `bl${i}`;
-      chains.push(`[${last}]split=2[${p}ca][${p}cb]`);
-      chains.push(`${colorSrc("c=black@0")},format=rgba[${p}ct]`);
-      // One thread: overlaying onto this transparent canvas races between slice threads when the
-      // clip is semi-transparent, so two exports of one project differed in 89 of 90 frames.
-      chains.push(
-        `[${p}ct][v${i}]overlay=x=${ovX}:y=${ovY}:enable='${enable}':shortest=0:eof_action=pass:threads=1[${p}top]`,
-      );
-      chains.push(`[${p}top]split=2[${p}ta][${p}tb]`);
-      chains.push(`[${p}ca]format=rgba[${p}caf]`);
-      chains.push(`[${p}caf][${p}ta]blend=all_mode=${blendMode}:shortest=1[${p}blr]`);
-      chains.push(`[${p}tb]alphaextract[${p}bal]`);
-      chains.push(`[${p}blr][${p}bal]alphamerge[${p}brg]`);
-      chains.push(`[${p}cb][${p}brg]overlay=x=0:y=0:eof_action=pass[ov${i}]`);
-    } else {
-      chains.push(
-        `[${last}][v${i}]overlay=x=${ovX}:y=${ovY}:enable='${enable}':eof_action=pass[ov${i}]`,
-      );
-    }
-    last = `ov${i}`;
   });
-  // Any remaining caption bands sit ABOVE all video (highest z) — composite them on top.
-  emitBandsBelow(Infinity);
-  if (rng && pass !== "audio") {
-    chains.push(`[${last}]setpts=PTS-STARTPTS[span]`);
-    last = "span";
+  if (joined) {
+    last = joinSpansInGraph({
+      spans: joined.spans,
+      vrecs,
+      bands: captionBands.map((band, index) => {
+        const name = `${filePrefix}cap_band${index}.ass`;
+        assFiles.push({ name, content: buildBandAss(band.specs, { w: cw, h: ch }) });
+        return { ord: band.ord, name, covers: bandCovers(band.specs, joined.window, fps) };
+      }),
+      drawLayer,
+      chains,
+      canvas: { w: cw, h: ch },
+      fps,
+    });
+    if (askFirst?.some(Boolean)) chains.push(...firstPictureLines(askFirst));
+  } else {
+    // Any remaining caption bands sit ABOVE all video (highest z) — composite them on top.
+    emitBandsBelow(Infinity);
+    if (rng && pass !== "audio") {
+      chains.push(`[${last}]setpts=PTS-STARTPTS[span]`);
+      last = "span";
+    }
   }
+  // The sources fix 4 would like to know about (whether each decodes without see-through areas): the async boundary reads them with the app's
+  // one reader of that (`opaqueSources`, sourceFacts.ts) after the lean paths' own probe, so a slow read never keeps a picture's zoom from its answer.
+  if (lean?.spanAsks)
+    for (const path of joining?.ask ?? [])
+      if (!lean.spanAsks.includes(path)) lean.spanAsks.push(path);
 
   let aout: string | null = composed?.audio ? "acomposed" : null;
-  if (composed?.audio) chains.push(`[${composed.audioInput ?? 0}:a]asetpts=N/SR/TB[acomposed]`);
+  if (composed?.audio) chains.push(composedSound(composed.audioInput ?? 0));
   if (arecs.length) {
     const DECLICK_SEC = 0.005; // 5ms edge micro-fade: declick hard cuts (pops)
     const MIX_FORMAT = "aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo";
@@ -2307,6 +2775,28 @@ function buildSingleRenderCommand(
     };
   }
 
+  // A single command drawn as the streamed engine draws (the graphics chip's one pass above 1440p, `planRenderCommand`) delivers the
+  // streamed engine's picture. Its producer ends where this chain does, at the canvas size in standard range, and writes a lossless FFV1
+  // intermediate that keeps none of the picture's colour tags; its final reads that, scales it to the delivery size and brands it. So the
+  // composite is put in standard range at the canvas size and its tags are dropped as the intermediate drops them (its range is tagged
+  // standard, which the final's conversion of the untagged intermediate to standard range gives it without changing a pixel, so the chain
+  // below does not convert the canvas a second time): the delivery scale, the watermark and the end card are then converted as the final
+  // converts them, and the file is tagged as the streamed engine's. (A 4K clip
+  // tagged BT.709 gave another watermark and end card on every frame; a full-range photo scaled before its range was converted gave other
+  // pixels.) The producers (a part's prefix), the final (composed) and a look at one frame are left as they are. A segment of a long export
+  // (ExportOptions `segmentPart`, exportSegments.ts) is one part drawn as its producer draws it and finished as the final finishes it, under its
+  // own prefix, so it takes the same step.
+  if (
+    options.engine === "partition-pipes-v1" &&
+    !composed &&
+    !win &&
+    (filePrefix === "" || options.segmentPart === true)
+  ) {
+    chains.push(
+      `[${last}]scale=out_range=tv,format=yuv420p,setparams=range=tv:colorspace=unknown:color_primaries=unknown:color_trc=unknown:chroma_location=unspecified[intermediate]`,
+    );
+    last = "intermediate";
+  }
   // Delivery size is applied once, at the END of the composite — as a chain inside the graph,
   // NOT as `-vf`. ffmpeg refuses to attach a simple filtergraph to a stream fed from a complex
   // one ("Simple and complex filtering cannot be used together"), so `-vf` here killed the whole
@@ -2331,9 +2821,22 @@ function buildSingleRenderCommand(
   let totalDuration = outDuration;
   let brandedFrames: number | undefined;
   if (brand?.watermark) {
-    // Keep the TV-range delivery picture out of an RGB round-trip outside the mark.
-    chains.push(`[${wmIdx}:v]scale=${ow}:${oh}:out_range=tv,format=yuva420p[wm]`);
-    chains.push(`[${last}][wm]overlay=0:0:format=yuv420[branded]`);
+    // A paid plan's mark is the same full-frame asset drawn smaller, placed so its bug keeps the full mark's corner (art-daddy/backlog#12);
+    // without a size it is drawn full size at 0:0, as it always was.
+    const small = markPlacement(ow, oh, brand.watermarkSize);
+    // Keep the TV-range delivery picture out of an RGB round-trip outside the mark. Made once, its one frame is repeated with the tail a held
+    // picture uses (leanStills.ts) and cut where the read for every frame stops: the same frames, the same clock.
+    chains.push(
+      `[${wmIdx}:v]scale=${small ? `${small.w}:${small.h}` : `${ow}:${oh}`}:out_range=tv,format=yuva420p${markRepeat ? `,${markRepeat.graph},trim=duration=${markLength}` : ""}[wm]`,
+    );
+    // `eof_action=pass`: the video alone says where the branded picture ends. With the overlay's default (`repeat`) the mark kept a say in the
+    // sync, so the input that ended LAST set the end, and when that was the mark the end card's `fps` dropped the video's last frame and the
+    // card began a frame early (in every such run ffmpeg's framesync logged "Sync level 1": the video had ended first). Which input ended last
+    // came down to timing, so the file changed from run to run; the four-thread read made the mark end last almost every time
+    // (art-daddy/backlog#484).
+    chains.push(
+      `[${last}][wm]overlay=${small ? `${small.x}:${small.y}` : "0:0"}:format=yuv420:eof_action=pass[branded]`,
+    );
     last = "branded";
   }
   if (brand?.endcard) {
@@ -2347,7 +2850,7 @@ function buildSingleRenderCommand(
     chains.push(
       `[${ecIdx}:v]scale=${ow}:${oh}:flags=lanczos,fps=${outFps},format=yuv420p,setsar=1,setpts=PTS-STARTPTS[ecv]`,
     );
-    brandedFrames = Math.ceil((outDuration + brand.endcardDuration) * outFps - 1e-6);
+    brandedFrames = brandedFrameCount(outDuration, brand.endcardDuration, outFps);
     totalDuration = brandedFrames / outFps;
     chains.push(`[mainv][ecv]concat=n=2:v=1:a=0[brandjoined]`);
     chains.push(
@@ -2356,12 +2859,7 @@ function buildSingleRenderCommand(
     last = "outv";
     // The card carries no audio; pad silence to the same frame-aligned video endpoint.
     if (aout) {
-      // Reset timestamps BEFORE padding. ffmpeg 9 can otherwise send INT64_MAX out of apad,
-      // after which every AAC packet is clamped to prev+1 and the delivered track is effectively
-      // one silent frame. Bound both the pad and the output to the video frame budget.
-      chains.push(
-        `[${aout}]asetpts=N/SR/TB${durationCapped ? `,atrim=duration=${outDuration.toFixed(6)}` : ""},apad=whole_dur=${totalDuration.toFixed(9)},atrim=duration=${totalDuration.toFixed(9)}[abrand]`,
-      );
+      chains.push(soundThroughEndCard(aout, durationCapped ? outDuration : null, totalDuration));
       aout = "abrand";
     }
   }
@@ -2407,12 +2905,6 @@ function buildSingleRenderCommand(
     };
   }
   if (aout) cmd.push("-map", `[${aout}]`);
-  // The graphics chip is the FINAL ENCODER only, and only when the choice (exportEncoder.ts) named one; its arguments
-  // come from the one table the chip's own test also reads. Anything else is the processor's x264, exactly as before.
-  const chip =
-    options.mode === "fast" && options.chip
-      ? chipVideoArgs(options.chip, options.quality ?? "medium")
-      : null;
   cmd.push(
     "-c:v",
     chip ? chip.codec : "libx264",
@@ -2473,8 +2965,248 @@ function buildSingleRenderCommand(
     frame: false,
     contractVersion: RENDER_CONTRACT_VERSION,
     sources: inputs.map((i) => ({ clipId: i.clipId, path: i.path })),
-    ...(lean ? { lean: leanTally.record() } : {}),
+    ...(lean
+      ? { lean: joined ? { ...leanTally.record(), joined: true as const } : leanTally.record() }
+      : {}),
   };
+}
+
+/** The frames a caption band may show text on, for fix 4 (joinSpans.ts): each caption's own time, two frames wider on each side than the
+ *  hundredths of a second its Dialogue is written in can move it (assCaption.ts `assTime`); a caption with raw ASS of its own covers the whole
+ *  command, because its text is the author's own. */
+function bandCovers(
+  specs: readonly CaptionSpec[],
+  window: { from: number; to: number },
+  fps: number,
+): SpanCover[] {
+  return specs.map((spec) =>
+    spec.rawAss.trim()
+      ? { first: window.from, end: window.to }
+      : {
+          first: Math.floor(spec.startSec * fps) - 2,
+          end: Math.ceil(Math.max(spec.startSec, spec.endSec) * fps) + 2,
+        },
+  );
+}
+
+/** Fix 4 (joinSpans.ts, art-daddy/backlog#474): the spans of one command's frames (`window`) that can be a layer's own picture, or null: the
+ *  command draws every frame over the black picture as before. A layer may stand alone only when what the overlay would draw is exactly its
+ *  own picture: nothing about it is drawn over the picture below (no transition, fade, crop, opacity, blend, glow, rotation or animation),
+ *  it has no grade and no effect, its box is the whole canvas, it runs at its source's own pace (so its stream holds one frame for every
+ *  frame of the export and cutting the stream at a frame cuts the picture there), and ffmpeg said its source decodes without see-through
+ *  areas (`lean.opaque`, read by `opaqueSources`). A grade or an effect can change what the overlay reads without the picture showing it
+ *  anywhere else: the see-through bars a contain fit pads the picture with (a lift or a blur paints them, the overlay showed black there),
+ *  the see-through plane itself (grain roughens it everywhere), or the formats ffmpeg picks inside the chain (a chain ending in a filter
+ *  that cannot carry that plane, such as a denoise, ran its last filters in 4:4:4 before the overlay). `ask` lists the sources nobody has
+ *  read yet that would make a span by themselves (the caller asks about them, the async boundary answers and builds again); they are drawn
+ *  in this build. Read from the same records the overlays are drawn from, never from a second copy of the rule. */
+function joinPlan(args: {
+  lean: LeanOptions;
+  window: { from: number; to: number };
+  vrecs: readonly VRec[];
+  inputs: readonly Input[];
+  bands: readonly { specs: CaptionSpec[] }[];
+  canvas: { w: number; h: number };
+  fps: number;
+}): {
+  joined: { spans: JoinedSpan[]; window: { from: number; to: number } } | null;
+  ask: string[];
+} {
+  const { lean, window, vrecs, inputs, canvas, fps } = args;
+  const fits = (r: VRec): boolean => {
+    const input = inputs[r.inputIdx];
+    return (
+      r.transition === null &&
+      !(r.fadeIn > 0) &&
+      !(r.fadeOut > 0) &&
+      r.cropExpr === null &&
+      (r.opacity == null || (isNum(r.opacity) && r.opacity >= 1)) &&
+      r.rotate == null &&
+      parseBlend(r.blend) === null &&
+      parseGlow(r.glow) === null &&
+      r.preAlpha.length === 0 &&
+      Math.abs(r.speed - 1) < 1e-6 &&
+      isNum(r.posX) &&
+      isNum(r.posY) &&
+      isNum(r.sizeW) &&
+      isNum(r.sizeH) &&
+      !r.posCenter &&
+      r.box.x === 0 &&
+      r.box.y === 0 &&
+      r.box.w === canvas.w &&
+      r.box.h === canvas.h &&
+      r.shift === null &&
+      input.marginS === undefined &&
+      input.seekArg === undefined &&
+      input.lengthArg === undefined &&
+      input.frozenFrame === undefined
+    );
+  };
+  const opaque = (path: string): boolean | null => lean.opaque?.get(path) ?? null;
+  const covers = args.bands.flatMap((band) => bandCovers(band.specs, window, fps));
+  const fitting = vrecs.map(fits);
+  const known = vrecs.map((r) => opaque(inputs[r.inputIdx].path));
+  const layers = (alone: (index: number) => boolean) =>
+    vrecs.map((r, index) => ({ ...framesOf(r.span, fps), alone: alone(index) }));
+  // The spans as they would be if every source not read yet decoded opaque: only a source that would then be a span by itself is worth asking about.
+  const hoped = joinedSpans(
+    window,
+    layers((index) => fitting[index] && known[index] !== false),
+    covers,
+  );
+  if (!hoped) return { joined: null, ask: [] };
+  const ask = [
+    ...new Set(
+      hoped.flatMap((span) =>
+        span.kind === "clip" && known[span.layer] === null
+          ? [inputs[vrecs[span.layer].inputIdx].path]
+          : [],
+      ),
+    ),
+  ];
+  const spans = joinedSpans(
+    window,
+    layers((index) => fitting[index] && known[index] === true),
+    covers,
+  );
+  if (!spans) return { joined: null, ask };
+  // Every layer feeds some span, or its chain would be left without a reader: such a command is drawn as before.
+  const reached = new Set(
+    spans.flatMap((span) => (span.kind === "clip" ? [span.layer] : span.layers)),
+  );
+  return { joined: vrecs.every((_, index) => reached.has(index)) ? { spans, window } : null, ask };
+}
+
+/** Fix 4: the graph lines that make the command's picture from its spans (joinSpans.ts) instead of laying every layer over one black picture.
+ *  A layer's own span is its stream cut to the span's frames (its stream holds one frame for each project frame from its own first one, so a
+ *  frame's number is its time), black where its source runs out as the overlay showed it there, with nothing drawn over it. Every other span
+ *  is the black picture of just that span with the layers and caption bands on canvas there drawn over it exactly as the whole command draws
+ *  them (`drawLayer`, the same lines). The spans are joined end to end and numbered frame by frame from 0, which is what the black picture's
+ *  frames were. A layer that is its own picture somewhere is read in the pixel format the overlay would read it in (yuva420p, transparent
+ *  where its fit pads it) wherever it is also drawn, and as yuv420p where it never is: the same picture without the see-through plane (its
+ *  chain has no grade and no effect, joinPlan, so only its fit's scale converts and the pad's black is the black below). The
+ *  layers' chains keep the order they always had, so ffmpeg settles the colour range and matrix of the picture from the same first clip.
+ *  Returns the label of the joined picture. */
+function joinSpansInGraph(args: {
+  spans: readonly JoinedSpan[];
+  vrecs: readonly VRec[];
+  bands: readonly { ord: number; name: string; covers: readonly SpanCover[] }[];
+  drawLayer: ReadonlyArray<
+    (
+      below: string,
+      input: string,
+      suffix: string,
+      src: (spec: string) => string,
+    ) => { lines: string[]; out: string }
+  >;
+  chains: string[];
+  canvas: { w: number; h: number };
+  fps: number;
+}): string {
+  const { spans, vrecs, bands, drawLayer, chains, canvas, fps } = args;
+  const uses = vrecs.map(() => [] as { span: number; alone: boolean }[]);
+  spans.forEach((span, k) => {
+    if (span.kind === "clip") uses[span.layer].push({ span: k, alone: true });
+    else for (const layer of span.layers) uses[layer].push({ span: k, alone: false });
+  });
+  const reader = new Map<string, string>();
+  uses.forEach((list, i) => {
+    const alone = list.some((use) => use.alone);
+    const drawn = list.some((use) => !use.alone);
+    const head = [
+      alone ? (drawn ? "format=yuva420p" : "format=yuv420p") : null,
+      list.length > 1 ? `split=${list.length}` : null,
+    ].filter((filter): filter is string => filter !== null);
+    if (head.length === 0) {
+      reader.set(`${i}/${list[0].span}`, `v${i}`);
+      return;
+    }
+    const outs = list.map((use) => `j${i}s${use.span}`);
+    chains.push(`[v${i}]${head.join(",")}${outs.map((out) => `[${out}]`).join("")}`);
+    list.forEach((use, n) => reader.set(`${i}/${use.span}`, outs[n]));
+  });
+  const colour = (spec: string, from: number, to: number): string =>
+    `color=${spec}:s=${canvas.w}x${canvas.h}:r=${fps}:d=${((to - from - 0.5) / fps).toFixed(6)},setpts=PTS+${from}`;
+  spans.forEach((span, k) => {
+    if (span.kind === "clip") {
+      const drawn = uses[span.layer].some((use) => !use.alone);
+      chains.push(
+        `[${reader.get(`${span.layer}/${k}`)}]trim=start_pts=${span.from}:end_pts=${span.to},` +
+          `tpad=stop=-1:color=black,trim=end_frame=${span.to - span.from},` +
+          `${drawn ? "format=yuv420p," : ""}setsar=1[seg${k}]`,
+      );
+      return;
+    }
+    let below = `base${k}`;
+    chains.push(`${colour("c=black", span.from, span.to)}[${below}]`);
+    const shows = bands.map((band) =>
+      band.covers.some((cover) => Math.max(cover.first, span.from) < Math.min(cover.end, span.to)),
+    );
+    let band = 0;
+    const bandsBelow = (ord: number): void => {
+      for (; band < bands.length && bands[band].ord < ord; band++) {
+        if (!shows[band]) continue;
+        chains.push(`[${below}]ass=f=${bands[band].name}:fontsdir=fonts[capov${band}_${k}]`);
+        below = `capov${band}_${k}`;
+      }
+    };
+    for (const i of span.layers) {
+      bandsBelow(vrecs[i].ord);
+      let input = reader.get(`${i}/${k}`)!;
+      // A layer that is also its own picture elsewhere is read once and split: this span takes only its own frames of it.
+      if (uses[i].length > 1) {
+        chains.push(`[${input}]trim=start_pts=${span.from}:end_pts=${span.to}[j${i}t${k}]`);
+        input = `j${i}t${k}`;
+      }
+      const drawn = drawLayer[i](below, input, `_${k}`, (spec) => colour(spec, span.from, span.to));
+      chains.push(...drawn.lines);
+      below = drawn.out;
+    }
+    bandsBelow(Infinity);
+    chains.push(`[${below}]null[seg${k}]`);
+  });
+  // The black picture's frames say nothing about their colour primaries and transfer, and a clip's own frames say what its source says; a
+  // file says what its first frame says (the encoder takes it from there), so the joined picture says nothing about them either, as the
+  // drawn one did: a one-pass export of a source tagged BT.709 said bt709 where the drawn one said unknown (9 Dec 2026, the same pixels).
+  chains.push(
+    `${spans.map((_, k) => `[seg${k}]`).join("")}concat=n=${spans.length}:v=1:a=0,settb=1/${fps},setpts=N,` +
+      "setparams=color_primaries=unknown:color_trc=unknown[joined]",
+  );
+  return "joined";
+}
+
+/** Fix 4: which layers of a joined command are asked for their first picture at the start (`firstPictureLines`): every layer that is only ever
+ *  its own picture (it has a span of its own and is drawn in none), when there are two or more of them; none otherwise. A layer drawn in some
+ *  span is never asked: its first picture would reach that span's overlay, whose framesync then asks for every other input it lacks (the span's
+ *  black picture and the layers below it, whatever the export wants), so the whole drawn span would be composed at the start and held in front
+ *  of concat until the export reached it (a one-pass export with four crossfades, all its layers asked, peaked at 3,685 MiB against 726 drawn,
+ *  8 Dec 2026). A layer that is
+ *  only its own picture feeds nothing but trims, a pad and concat, which keeps what it gets and asks for nothing more. */
+function picturesAskedFirst(spans: readonly JoinedSpan[], layers: number): boolean[] {
+  const drawn = new Set(spans.flatMap((span) => (span.kind === "clip" ? [] : span.layers)));
+  const own = new Set(spans.flatMap((span) => (span.kind === "clip" ? [span.layer] : [])));
+  const asked = Array.from({ length: layers }, (_, i) => own.has(i) && !drawn.has(i));
+  return asked.filter(Boolean).length > 1 ? asked : asked.map(() => false);
+}
+
+/** Fix 4: the lines that ask the layers `asked` (picturesAskedFirst) for their first picture at the start, all in one request, and throw the
+ *  pictures away. Every overlay of the black picture asked its layer for its first picture before the first frame of the export (it must know
+ *  when the layer starts), so ffmpeg decoded each source up to its first shown picture (from the key frame before the cut) on all the decoder
+ *  threads at once. Concat asks only the span it is on, so without these lines each source began that decoding only when the export reached
+ *  its span, one after the other: the two producers of an export of 40 half-second cuts took 1.47 times as long to decode and compose (timed
+ *  with nothing encoded, art-daddy/backlog#474, 8 Dec 2026). One sink per layer would not do: ffmpeg asks one sink at a time (the oldest), so a
+ *  single framesync filter (hstack) asks for all of them together. Each branch ends after its first picture (trim), so nothing is decoded
+ *  ahead of its time after that: a branch that kept asking would make ffmpeg decode the whole clip early and hold it (art-daddy/backlog#276).
+ *  The branch takes the source's pictures as the decoder gives them, before any filter of the layer, so the pictures the layer's own lines
+ *  read are the same frames in the same pixel format as before. */
+function firstPictureLines(asked: readonly boolean[]): string[] {
+  const indices = asked.flatMap((yes, i) => (yes ? [i] : []));
+  return [
+    ...indices.map(
+      (i) => `[jpf${i}]trim=end_frame=1,scale=2:2:flags=neighbor,format=gray[jpg${i}]`,
+    ),
+    `${indices.map((i) => `[jpg${i}]`).join("")}hstack=inputs=${indices.length},nullsink`,
+  ];
 }
 
 function segmentedRenderPlan(
@@ -2484,17 +3216,12 @@ function segmentedRenderPlan(
   original: CompiledRenderPlan,
 ): CompiledRenderPlan {
   const timeline = toSecondsView(raw);
-  const fps = Math.trunc(canvasFps(timeline));
+  const { fps, from, frames } = streamedWindow(timeline, options);
   const videoIds = new Set(
     resolveRenderPlan(timeline)
       .clips.filter((clip) => clip.clipRef.kind !== "audio" && clip.clipRef.kind !== "text")
       .map((clip) => clip.srcClipId),
   );
-  const from = options.range ? Math.max(0, Math.trunc(options.range.from)) : 0;
-  const available = options.range
-    ? Math.trunc(options.range.to) - from
-    : Math.round(canvasDuration(timeline) * fps);
-  const frames = Math.min(available, Math.ceil((options.maxDurationSec ?? Infinity) * fps));
   const files: { name: string; content: string }[] = [];
   const fonts = new Set<string>();
   const parts: { name: string; duration: number }[] = [];
@@ -2506,8 +3233,12 @@ function segmentedRenderPlan(
     ? { ...options.lean, budget: options.lean.budget ?? { chars: 0, boxes: 0 } }
     : undefined;
   const persistentAudio = options.engine === "partition-pipes-v1" && original.audioExpected;
+  // The slices each accepted part cut its lossless intermediate into (0 for a part left unsliced): the final reads the fewest.
+  const partSlices: number[] = [];
+  // The project frames of each accepted part, in order (`streamedParts`).
+  const ranges: { from: number; to: number }[] = [];
   const append = (start: number, end: number): void => {
-    const spanLimit = options.__qaPieceSpanSeconds === 180 ? 180 : 60;
+    const spanLimit = options.__qaPieceSpanSeconds === 180 ? 180 : STREAMED_PART_SECONDS;
     if (options.engine === "partition-pipes-v1" && end - start > fps * spanLimit) {
       const middle = start + Math.floor((end - start) / 2);
       append(start, middle);
@@ -2528,6 +3259,8 @@ function segmentedRenderPlan(
         range: { from: start, to: end },
         ...(leanForParts ? { lean: leanForParts } : {}),
         ...(options.holdPictures ? { holdPictures: true } : {}),
+        // A producer is built frugal with its export, so a setting that spends memory in the producers is left out with it.
+        ...(options.frugal ? { frugal: true } : {}),
       },
       undefined,
       undefined,
@@ -2537,7 +3270,7 @@ function segmentedRenderPlan(
     const args = [...part.args];
     const codec = args.indexOf("-c:v");
     args.splice(codec, 2, "-c:v", "ffv1");
-    sliceIntermediate(args, codec, part.output);
+    const cut = sliceIntermediate(args, codec, part.output, options.frugal === true);
     const audio = args.indexOf("-c:a");
     if (audio >= 0) args.splice(audio, 2, "-c:a", "pcm_f64le");
     const format = args.lastIndexOf("-f");
@@ -2575,6 +3308,8 @@ function segmentedRenderPlan(
     }
     steps.push({ args: staged.args, duration: (end - start) / fps });
     parts.push({ name, duration: (end - start) / fps });
+    ranges.push({ from: start, to: end });
+    partSlices.push(cut);
     leanRecords.push(part.lean);
     files.push(...staged.files);
     for (const font of part.fonts) fonts.add(font);
@@ -2582,17 +3317,9 @@ function segmentedRenderPlan(
   append(from, from + frames);
   let audio: CommandStep | undefined;
   if (persistentAudio) {
-    const mix = buildAudioRenderCommand(timeline, "audio.nut", {
-      range: { from, to: from + frames },
-    });
-    let staged = graphFromFile(mix.args, mix.assFiles, "audio_graph.ffgraph", true);
-    if (commandLength(staged.args) > COMMAND_BUDGET) staged = shortInputPaths(staged, [], "audio_");
-    if (commandLength(staged.args) > COMMAND_BUDGET)
-      throw new Error(
-        "continuous audio mix exceeds the native command budget; active-source audio scheduling is required",
-      );
-    files.push(...staged.files);
-    audio = { args: staged.args, duration: mix.duration };
+    const sound = continuousAudio(timeline, from, frames);
+    files.push(...sound.files);
+    audio = sound.step;
   }
   files.push({
     name: "segments.ffconcat",
@@ -2607,9 +3334,10 @@ function segmentedRenderPlan(
       duration: frames / fps,
       audio: original.args.includes("-c:a"),
       ...(persistentAudio ? { audioInput: 1 } : {}),
+      slices: partSlices.length ? partSlices.reduce((fewest, cut) => Math.min(fewest, cut)) : 0,
     },
   );
-  return {
+  const streamed: CompiledRenderPlan = {
     ...final,
     steps,
     ...(audio ? { audio } : {}),
@@ -2620,6 +3348,229 @@ function segmentedRenderPlan(
     assFiles: [...files, ...final.assFiles],
     fonts: [...fonts, ...final.fonts],
     ...(options.lean ? { lean: mergeLeanRecords(leanRecords) } : {}),
+  };
+  streamedParts.set(streamed, ranges);
+  return streamed;
+}
+
+/** The project frames each part of a streamed plan draws, in order, as `segmentedRenderPlan` accepted them: where a segmented export cuts
+ *  (`segmentedChipPlan`). Kept beside the plan, never in it, so the streamed plan is byte for byte what it was. */
+const streamedParts = new WeakMap<
+  CompiledRenderPlan,
+  ReadonlyArray<{ from: number; to: number }>
+>();
+
+/** An export's continuous sound: one lossless mix of its window, written as `audio.nut` (the streamed engine's sound, and a segmented export's
+ *  sound step). The one builder of that command, so the two engines mix the same samples. */
+function continuousAudio(
+  timeline: Timeline,
+  from: number,
+  frames: number,
+): { step: CommandStep; files: { name: string; content: string }[] } {
+  const mix = buildAudioRenderCommand(timeline, "audio.nut", {
+    range: { from, to: from + frames },
+  });
+  let staged = graphFromFile(mix.args, mix.assFiles, "audio_graph.ffgraph", true);
+  if (commandLength(staged.args) > COMMAND_BUDGET) staged = shortInputPaths(staged, [], "audio_");
+  if (commandLength(staged.args) > COMMAND_BUDGET)
+    throw new Error(
+      "continuous audio mix exceeds the native command budget; active-source audio scheduling is required",
+    );
+  return { step: { args: staged.args, duration: mix.duration }, files: staged.files };
+}
+
+/** How many frames a branded file has: the video's own, then the end card's, the card's last frame counted whole. The ONE reading, for the
+ *  final that draws the card and for the join of a segmented export, whose last segment drew it. */
+function brandedFrameCount(outDuration: number, endcardDuration: number, outFps: number): number {
+  return Math.ceil((outDuration + endcardDuration) * outFps - 1e-6);
+}
+
+/** The continuous sound as a final reads it: its samples renumbered from the first. The ONE chain, for the streamed final and the join. */
+function composedSound(audioInput: number): string {
+  return `[${audioInput}:a]asetpts=N/SR/TB[acomposed]`;
+}
+
+/** The sound of a branded file, padded with silence through the end card to the file's last frame (`totalDuration`), and cut first at a length cap
+ *  (`capped`) when there is one. The ONE chain, for every command that draws or joins an end card. */
+function soundThroughEndCard(aout: string, capped: number | null, totalDuration: number): string {
+  // Reset timestamps BEFORE padding. ffmpeg 9 can otherwise send INT64_MAX out of apad,
+  // after which every AAC packet is clamped to prev+1 and the delivered track is effectively
+  // one silent frame. Bound both the pad and the output to the video frame budget.
+  return `[${aout}]asetpts=N/SR/TB${capped !== null ? `,atrim=duration=${capped.toFixed(6)}` : ""},apad=whole_dur=${totalDuration.toFixed(9)},atrim=duration=${totalDuration.toFixed(9)}[abrand]`;
+}
+
+/** A long export the graphics chip encodes, drawn in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): each of today's parts
+ *  (`streamedParts` of its streamed plan, the same frames in the same order) is drawn by the builder its producer is drawn by, finished as the
+ *  streamed final finishes those frames (the step that drops the colour tags the lossless intermediate drops, the delivery scale, the
+ *  watermark, and the end card on the last segment), and encoded by the chip with the export's own settings into a file of its own; the sound
+ *  is today's continuous mix, written once; the join copies the segments' video in order, each at its exact length (`segments.ffconcat`), and
+ *  finishes and encodes the sound as today's final does. No lossless intermediate is written or read. The lean mask budget is spent part by
+ *  part from where the producers started, as theirs is. Null when a segment's command does not fit the command budget: the export then keeps
+ *  its streamed plan, whose parts are cut at the same frames. */
+function segmentedChipPlan(
+  raw: Timeline,
+  outPath: string,
+  options: ExportOptions,
+  streamed: CompiledRenderPlan,
+): CompiledRenderPlan | null {
+  const ranges = streamedParts.get(streamed);
+  if (!ranges || ranges.length < 2) return null;
+  const timeline = toSecondsView(raw);
+  const { fps, from, frames } = streamedWindow(timeline, options);
+  const sound = streamed.audio !== undefined;
+  const leanForParts: LeanOptions | undefined = options.lean
+    ? { ...options.lean, budget: options.lean.budget ?? { chars: 0, boxes: 0 } }
+    : undefined;
+  const files: { name: string; content: string }[] = [];
+  const fonts = new Set<string>();
+  const steps: CommandStep[] = [];
+  const leanRecords: Array<LeanRecord | undefined> = [];
+  const listed: { name: string; frames: number }[] = [];
+  if (sound) {
+    const mix = continuousAudio(timeline, from, frames);
+    files.push(...mix.files);
+    steps.push({ ...mix.step, role: "audio" });
+  }
+  for (const [index, range] of ranges.entries()) {
+    const name = segmentFile(index);
+    const prefix = segmentPrefix(index);
+    // The end card follows the video's last frame, so only the last segment draws it; every segment carries the watermark over its own frames.
+    // No final paces a segment, so, as in the chip's one pass, its clips' decoders set its pace: they take the threads the decoder budget gives
+    // them (fix 3, decoderBudget.ts) on the export's memory ceiling shared by the segments that may run at once (SEGMENTS_AT_ONCE), so those
+    // segments' decoders together hold no more than one command's may. One segment of the 10-minute vertical edit on this PC's AMD chip took
+    // 40.0 s on one decoder thread a clip and 19.6 s on four, every packet the chip made the same (E-THREADS, 10 Dec 2026). Without a ceiling
+    // (a plan not built for this PC's memory) they keep their producer's one thread a clip.
+    const branding =
+      options.branding && index < ranges.length - 1
+        ? { ...options.branding, endcard: null, endcardDuration: 0 }
+        : options.branding;
+    const segment = buildSingleRenderCommand(
+      timeline,
+      name,
+      {
+        ...options,
+        range: { from: range.from, to: range.to },
+        ...(leanForParts ? { lean: leanForParts } : {}),
+        branding,
+        memoryCeiling:
+          options.memoryCeiling === undefined
+            ? undefined
+            : options.memoryCeiling / SEGMENTS_AT_ONCE,
+        segmentPart: true,
+      },
+      undefined,
+      undefined,
+      prefix,
+      sound ? "video" : "all",
+    );
+    const args = [...segment.args];
+    const format = args.lastIndexOf("-f");
+    args.splice(format, 2, "-f", "nut");
+    let staged = graphFromFile(args, segment.assFiles, `${prefix}${GRAPH_FILE}`, true);
+    if (commandLength(staged.args) > COMMAND_BUDGET)
+      staged = shortInputPaths(staged, segment.stillImages, prefix);
+    if (commandLength(staged.args) > COMMAND_BUDGET) return null;
+    steps.push({ args: staged.args, duration: segment.duration, role: "segment" });
+    listed.push({ name, frames: range.to - range.from });
+    leanRecords.push(segment.lean);
+    files.push(...staged.files);
+    for (const font of segment.fonts) fonts.add(font);
+  }
+  files.push({ name: "segments.ffconcat", content: segmentsConcat(listed, fps) });
+  const join = buildJoinCommand(timeline, outPath, options, { duration: frames / fps, sound });
+  return {
+    ...join,
+    steps,
+    warnings: streamed.warnings,
+    sources: streamed.sources,
+    stillImages: streamed.stillImages,
+    dependencies: streamed.dependencies,
+    assFiles: files,
+    fonts: [...fonts],
+    ...(options.lean
+      ? { lean: { ...mergeLeanRecords(leanRecords), segmented: true as const } }
+      : {}),
+    segments: { count: listed.length, frames: listed.map((segment) => segment.frames) },
+  };
+}
+
+/** The join of a segmented export: the segments' video copied as the chip made it, in the order and at the lengths `segments.ffconcat` lists
+ *  (frame k at k / fps), and the continuous sound (`audio.nut`) finished as the streamed final finishes it (`composedSound`, and
+ *  `soundThroughEndCard` when the last segment drew the end card) and encoded once, as the final encodes it. The file's frames and length are
+ *  the final's: the video's frames, then the card's (`brandedFrameCount`). */
+function buildJoinCommand(
+  timeline: Timeline,
+  outPath: string,
+  options: ExportOptions,
+  composed: { duration: number; sound: boolean },
+): CompiledRenderPlan {
+  const { w: cw, h: ch } = canvasPx(timeline);
+  const fps = Math.trunc(canvasFps(timeline));
+  const outFps = outputFps(fps, options.fps);
+  const size = outputSize(cw, ch, options.resolution);
+  const output = { width: size ? size.w : cw, height: size ? size.h : ch, fps: outFps };
+  const outDuration = composed.duration;
+  const card = options.branding?.endcard ? options.branding : null;
+  const chains: string[] = [];
+  let aout: string | null = null;
+  if (composed.sound) {
+    chains.push(composedSound(1));
+    aout = "acomposed";
+  }
+  let totalDuration = outDuration;
+  let brandedFrames: number | undefined;
+  if (card) {
+    brandedFrames = brandedFrameCount(outDuration, card.endcardDuration, outFps);
+    totalDuration = brandedFrames / outFps;
+    if (aout) {
+      chains.push(soundThroughEndCard(aout, null, totalDuration));
+      aout = "abrand";
+    }
+  }
+  const filterComplex = chains.join(";");
+  const cmd = [
+    "-y",
+    "-hide_banner",
+    "-loglevel",
+    "warning",
+    "-nostats",
+    "-progress",
+    "pipe:1",
+    "-f",
+    "concat",
+    "-safe",
+    "1",
+    "-i",
+    "segments.ffconcat",
+    ...(composed.sound ? ["-f", "nut", "-i", "audio.nut"] : []),
+    ...(filterComplex ? ["-filter_complex", filterComplex] : []),
+    "-map",
+    "0:v",
+    ...(aout ? ["-map", `[${aout}]`] : []),
+    "-c:v",
+    "copy",
+    ...(aout ? ["-c:a", "aac"] : ["-an"]),
+    ...(brandedFrames !== undefined
+      ? ["-frames:v", String(brandedFrames), "-t", totalDuration.toFixed(9)]
+      : ["-t", outDuration.toFixed(6)]),
+    ...(/\.mp4$/i.test(outPath) ? [] : ["-f", "mp4"]),
+    outPath,
+  ];
+  return {
+    contractVersion: RENDER_CONTRACT_VERSION,
+    args: cmd,
+    dependencies: [],
+    filterComplex,
+    duration: totalDuration,
+    warnings: [],
+    assFiles: [],
+    fonts: [],
+    stillImages: [],
+    audioMustSpanVideo: card !== null && aout !== null,
+    audioExpected: aout !== null,
+    output,
+    frame: false,
+    sources: [],
   };
 }
 
@@ -2648,10 +3599,16 @@ function assertSourcesResolved(timeline: Timeline): void {
   }
 }
 
+/** How the resolution waits on a check of the filesystem: a source's ref or a LUT's resolved to its file. */
+type CheckWait = <T>(check: () => Promise<T>) => Promise<T>;
+
 /** Resolve each clip's PORTABLE source ("library/<id>.<ext>") to an absolute
  *  path IN PLACE so ffmpeg can open it. Falls back to the raw ref if it doesn't
  *  resolve (ffmpeg then surfaces the real "No such file"). Absolute paths are
- *  internal-only — never returned to the model. */
+ *  internal-only — never returned to the model.
+ *
+ *  This is the resolution of a look (inspect_timeline, inspect_color's clip): each check is awaited as it comes, and the
+ *  look answers its own Stop. Only an export's start answers a Cancel with ExportCancelled, through {@link resolveExportSources}. */
 export async function resolveClipSources(
   ctx: ClientToolContext,
   timeline: Timeline,
@@ -2660,6 +3617,21 @@ export async function resolveClipSources(
      *  frame directly instead of replaying every pass before it (an export has no use for it). */
     stillTiming?: boolean;
   } = {},
+): Promise<string[]> {
+  return resolveSources(ctx, timeline, options, (check) => check());
+}
+
+/** The export's resolution (loadForRender, where every export's start lands): each check is a check of the export's start
+ *  (exportReads.ts `checkForExport`), which its Cancel ends with no deadline. */
+function resolveExportSources(ctx: ClientToolContext, timeline: Timeline): Promise<string[]> {
+  return resolveSources(ctx, timeline, {}, (check) => checkForExport(ctx.signal, check));
+}
+
+async function resolveSources(
+  ctx: ClientToolContext,
+  timeline: Timeline,
+  options: { stillTiming?: boolean },
+  wait: CheckWait,
 ): Promise<string[]> {
   const warnings: string[] = [];
   // One read per file, however often placed.
@@ -2673,10 +3645,12 @@ export async function resolveClipSources(
       // After this pass a source is ALWAYS a path — resolved, or the path it was expected at.
       // Leaving an unresolvable ref as-is made "nobody resolved this" and "the file is gone" the
       // same string, so neither the guard below nor a reader could tell them apart. ffmpeg still
-      // reports the real "No such file", now naming where it looked.
+      // reports the real "No such file", now naming where it looked. The resolution checks the file is
+      // there: for an export, a check of its start, which its Cancel ends (`wait`).
       if (src)
         clip.media_ref =
-          (await ctx.store.resolveRef(src)) ?? joinPath(ctx.store.projectDir, "library", src);
+          (await wait(() => ctx.store.resolveRef(src))) ??
+          joinPath(ctx.store.projectDir, "library", src);
       // A clip stored as "video" whose file is a still renders as the still it is (helpers.ts
       // rendersAsStill): every HEIC placed before 3g was stored that way. The plan is a copy, so
       // the document is untouched.
@@ -2688,13 +3662,29 @@ export async function resolveClipSources(
         clip.kind = "image";
       // A HEIF-family still renders as its decoded picture (media/stillPicture.ts): opened directly,
       // a tiled iPhone photo is its first tile, and a thumbnail stored first is taken for the photo.
-      // One that cannot be decoded keeps its path, and runRenderPlan refuses it by name.
+      // An SVG renders as the PNG drawn from it: ffmpeg on a Mac cannot read SVG at all.
+      // One that cannot be decoded or drawn keeps its path, and runRenderPlan refuses it by name.
       if (
         clipKind(clip) === "image" &&
         typeof clip.media_ref === "string" &&
-        isHeifStill(clip.media_ref)
+        isMadeStill(clip.media_ref)
       ) {
-        const picture = await stillPicture(ctx.store, ctx.runner, clip.media_ref, ctx.signal);
+        // Making the picture is a read of the preparation: it ends at its deadline (a made file's) or at the Cancel, and a picture not
+        // made by then is refused by name, as one that cannot be decoded or drawn.
+        const source = clip.media_ref;
+        const name = source.split(/[\\/]/).pop() ?? source;
+        const deadline = readDeadline(MAKE_DEADLINE_MS);
+        const stop: ReadStop = { deadline: deadline.signal, cancel: ctx.signal };
+        let picture: Awaited<ReturnType<typeof stillPicture>>;
+        try {
+          picture = await readForExport(
+            stop,
+            (signal) => stillPicture(ctx.store, runnerForExport(ctx.runner, stop), source, signal),
+            { error: `'${name}' could not be made into a picture in time` },
+          );
+        } finally {
+          deadline.done();
+        }
         if ("path" in picture) clip.media_ref = picture.path;
         else warnings.push(`image clip ${clip.id ?? "?"}: ${picture.error}`);
       }
@@ -2705,20 +3695,28 @@ export async function resolveClipSources(
       if (clipKind(clip) === "image" && typeof clip.media_ref === "string") {
         const path = clip.media_ref;
         if (!stills.has(path)) {
+          // Its bytes and its probes are reads of the preparation, under one deadline for the file and the Cancel: a read that does not
+          // come leaves the file's facts unknown, as one that could not be read.
+          const deadline = readDeadline();
+          const stop: ReadStop = { deadline: deadline.signal, cancel: ctx.signal };
+          const runner = runnerForExport(ctx.runner, stop);
           const read = (offset: number, length: number) =>
-            ctx.store.readRange(path, offset, length);
-          const { reader, facts } = await probeStillFacts(read, ctx.runner, path, ctx.signal);
-          // Only a count that was read: the frame a window shows must be the export's.
-          const timed =
-            options.stillTiming &&
-            facts.known &&
-            reader &&
-            reader !== "picture" &&
-            reader !== "mov" &&
-            ctx.runner
-              ? await probeStillTiming(ctx.runner, path, reader, facts, ctx.signal)
-              : null;
-          stills.set(path, { reader, facts, timing: timed?.timing ?? null });
+            readForExport(stop, () => ctx.store.readRange(path, offset, length), null);
+          try {
+            const { reader, facts } = await probeStillFacts(read, runner, path, ctx.signal);
+            // Only a count that was read: the frame a window shows must be the export's.
+            const timed =
+              options.stillTiming &&
+              facts.known &&
+              reader &&
+              reader !== "picture" &&
+              reader !== "mov"
+                ? await probeStillTiming(runner, path, reader, facts, ctx.signal)
+                : null;
+            stills.set(path, { reader, facts, timing: timed?.timing ?? null });
+          } finally {
+            deadline.done();
+          }
         }
         const found = stills.get(path)!;
         if (found.reader) clip.still_reader = found.reader;
@@ -2745,10 +3743,12 @@ export async function resolveClipSources(
       // An agent-supplied LUT is a library .cube asset — resolve it through the NARROW resolver so a
       // raw absolute / `..` path can never reach ffmpeg's `lut3d=file=`. Unsafe or unresolvable -> drop
       // it (the grade still applies without the LUT). Deepest boundary before ffmpeg; like media_ref
-      // above it mutates this render-only copy, never the persisted timeline.
+      // above it mutates this render-only copy, never the persisted timeline. Its resolution checks the
+      // file is there: for an export, a check its Cancel ends (`wait`).
       const color = clip.color;
       if (color && typeof color.lut === "string" && color.lut.trim()) {
-        color.lut = (await ctx.store.resolveMediaRef(color.lut.trim())) ?? "";
+        const lut = color.lut.trim();
+        color.lut = (await wait(() => ctx.store.resolveMediaRef(lut))) ?? "";
       }
     }
   }
@@ -2756,12 +3756,22 @@ export async function resolveClipSources(
 }
 
 /** `sourceHasAudio` THROWS when ffprobe runs and fails; here that must not sink the render, so an
- *  unanswerable probe reads as "assume audio" and leaves ffmpeg to report the real problem. */
+ *  unanswerable probe reads as "assume audio" and leaves ffmpeg to report the real problem. The check is a read of
+ *  the preparation (exportReads.ts `readForExport`): one that has not answered by its deadline, or when the export is
+ *  cancelled, is one that could not answer. */
 async function hasAudioStreamForRender(ctx: ClientToolContext, abs: string): Promise<boolean> {
+  const deadline = readDeadline();
+  const stop: ReadStop = { deadline: deadline.signal, cancel: ctx.signal };
   try {
-    return await sourceHasAudio(ctx, abs);
+    return await readForExport(
+      stop,
+      () => sourceHasAudio({ ...ctx, runner: runnerForExport(ctx.runner, stop) }, abs),
+      true,
+    );
   } catch {
     return true;
+  } finally {
+    deadline.done();
   }
 }
 
@@ -2781,35 +3791,85 @@ const GRAPH_FILE = "graph.ffgraph";
  *  stream decodes to exactly the same pixels, so slicing cannot change a byte of the delivered video; only how long
  *  the producer takes.
  *
- *  ffv1 accepts a slice count only inside a window of frame sizes, and a refusal kills the export, so slicing is
- *  confined to the sizes where it is known to work and every other canvas keeps the single-thread encode it always had:
- *  - too small: 4 slices fail at 2x2 (6 at 4x4), so a shorter side under MIN_SLICED_SIDE is left alone;
- *  - too big: ffv1 refuses a slice over 8<<24 / (3 planes * 9 bits) = 4,971,026 pixels, so 4 slices were accepted up to
- *    19.8 million pixels and refused from 19.9 million (8192x2432), whatever the aspect ratio. MAX_SLICED_PIXELS stays
- *    well inside that (4096x4096, which covers every canvas up to 5K) and 6K and 8K canvases are not sliced. */
-const INTERMEDIATE_SLICES = 4;
+ *  ffv1 accepts a slice count only where it can cut the picture into a grid of that many slices, and a refusal kills the export, so
+ *  slicing is confined to the sizes where the count is known to work and every other canvas keeps the single-thread encode it always
+ *  had. ffv1 (libavcodec/ffv1enc.c of the pinned build) cuts a picture into rows of columns, from two rows of 2 to 4 columns, then three
+ *  rows of 3 to 6, and so on, so the counts it can make are 4, 6 and 8, 9 to 18, 16 to 32 and so on, and it refuses:
+ *  - a grid with more columns than half the width or more rows than half the height (4 slices fail at 2x2, 6 at 4x4), so a shorter side
+ *    under MIN_SLICED_SIDE is left alone;
+ *  - a slice over 8<<24 / (3 planes * 9 bits) = 4,971,026 pixels: 4 slices were accepted up to 19.8 million pixels and refused from
+ *    19.9 million (8192x2432), whatever the aspect ratio. MAX_SLICED_PIXELS stays well inside that for every count from 4 up (4096x4096,
+ *    which covers every canvas up to 5K) and 6K and 8K canvases are not sliced;
+ *  - on an odd side, some cuts (they would need new slice coordinates). The canvas is always made even (`canvasPx`); an odd size is left
+ *    alone all the same.
+ *
+ *  INTERMEDIATE_SLICES is 8 (4 columns by 2 rows), twice the 4 of before. Once the final read on as many threads as there are slices when the
+ *  graphics chip encodes (`intermediateDecoder`), 4 slices capped such an export: its final's four read threads and the producer's four ffv1
+ *  threads all ran at about 100% of a core for most of it (art-daddy/backlog#474, 7 Dec 2026). At 8 they no longer set the pace of a 4K cut on
+ *  a 16-thread laptop: a one-thread stage of the producer (its decode and drawing) takes over, so 12 or 16 slices only held more frames there
+ *  (about 19 MiB per added read thread at 4K) for no speed (8 Dec 2026). The producer's encode runs on as many threads as the slices and the
+ *  chip's read on as many; a final the processor encodes reads on one thread whatever the count. The same pixels whatever the count: a
+ *  lossless stream decodes to them on any number of threads. A frugal export cuts LEAN_INTERMEDIATE_SLICES instead. */
+const INTERMEDIATE_SLICES = 8;
+/** Today's lean command: the slices a frugal export's producers cut (ExportOptions `frugal`: the lean attempt the app starts again after a
+ *  memory stop, and the build its check before a start picks when the memory is short). They are the 4 every streamed export cut before
+ *  INTERMEDIATE_SLICES went to 8 (art-daddy/artdaddy#148), encoded on as many threads. ffv1 keeps buffers for every slice (libavcodec/ffv1.c),
+ *  so more slices hold more memory, and a frugal build is today's lean command byte for byte: its producers never cut more than these. The
+ *  frugal fixture of exportFullGuard.test.ts holds every frugal plan to what staging 0a8cffaf built. */
+const LEAN_INTERMEDIATE_SLICES = 4;
 const MIN_SLICED_SIDE = 64;
 const MAX_SLICED_PIXELS = 4096 * 4096;
 
-/** How many slices a producer's lossless encode of a `width` x `height` frame is cut into; 0 keeps one thread. */
-export function intermediateSlices(width: number, height: number): number {
-  return Math.min(width, height) >= MIN_SLICED_SIDE && width * height <= MAX_SLICED_PIXELS
-    ? INTERMEDIATE_SLICES
+/** How many slices a producer's lossless encode of a `width` x `height` frame is cut into, for an export or for its frugal build (`frugal`:
+ *  today's lean command, LEAN_INTERMEDIATE_SLICES); 0 keeps one thread. The same window decides both. */
+export function intermediateSlices(width: number, height: number, frugal = false): number {
+  return Math.min(width, height) >= MIN_SLICED_SIDE &&
+    width * height <= MAX_SLICED_PIXELS &&
+    width % 2 === 0 &&
+    height % 2 === 0
+    ? frugal
+      ? LEAN_INTERMEDIATE_SLICES
+      : INTERMEDIATE_SLICES
     : 0;
 }
 
-/** Switches a producer's lossless encode to slice threading. `codec` is the index of its `-c:v ffv1`. */
+/** The input options of the streamed final's read of the lossless intermediate its producers wrote, cut into `slices` (0: not sliced), for a final
+ *  that encodes on the graphics chip (`onChip`) or on the processor.
+ *
+ *  That read ran on one decoder thread, and it was the slowest stage of a streamed export the chip encodes: on a 30-second 4K cut its one thread
+ *  ran at 100% of a core for nearly the whole export while the producer and the graphics encoder waited on it (art-daddy/backlog#220, #474).
+ *  ffv1 decodes a slice of a frame as soon as the same slice of the frame before it is done (a key frame waits for nothing), so a sliced
+ *  intermediate decodes on as many threads as it has slices, and a lossless stream decodes to the same pixels on any number of threads: the
+ *  frames handed to the encoder do not change, only how long the read takes and the few frames held while it runs. An intermediate the producers
+ *  did not slice keeps one thread, as it always had: ffv1 still cuts it into slices of its own choosing (about 360x288 pixels each, 325 at 8K,
+ *  read from the files on 8 Dec 2026), but it was written on one thread and its read on several has not been measured. A final the processor
+ *  encodes keeps one thread too: x264 is that export's slowest stage, and reading on four threads made the 4K x264
+ *  export about 6% SLOWER in the real app (QA of art-daddy/artdaddy#140, 8 Dec 2026: 191.8 and 192.8 s on one thread, 202.1 and 206.4 s on four,
+ *  one same-window pair), so its command stays the command it was before #474. The streamed engine has only the normal rung (exportPlan.ts), so
+ *  no rung changes this count. The read on the slices holds a few frames more (a 4K export the chip encodes: +6.4% and +7.1% of its memory
+ *  on 4 threads, measured for #140; on 8, the final +50 to +61 MiB more on the lab's 4K E4 commands, one to two decoded frames per added thread,
+ *  8 Dec 2026), so it is a setting that spends memory for speed: a frugal export (ExportOptions `frugal`) reads on one thread, as every export
+ *  did before #474, and its producers cut today's lean LEAN_INTERMEDIATE_SLICES. */
+function intermediateDecoder(slices: number, onChip: boolean): string[] {
+  return ["-threads:v", String(onChip && Number.isInteger(slices) && slices > 1 ? slices : 1)];
+}
+
+/** Switches a producer's lossless encode to slice threading. `codec` is the index of its `-c:v ffv1`. `frugal`: the producer of a frugal
+ *  export, which cuts today's lean count (required: every producer says which it is). Returns the slices it cut the intermediate into, 0 when
+ *  it left the single-thread encode alone. */
 function sliceIntermediate(
   args: string[],
   codec: number,
   output: { width: number; height: number },
-): void {
-  const slices = intermediateSlices(output.width, output.height);
-  if (slices === 0) return;
+  frugal: boolean,
+): number {
+  const slices = intermediateSlices(output.width, output.height, frugal);
+  if (slices === 0) return 0;
   const threads = args.indexOf("-threads:v", codec);
-  if (threads < 0) return;
+  if (threads < 0) return 0;
   args[threads + 1] = String(slices);
   args.splice(codec + 2, 0, "-slices", String(slices));
+  return slices;
 }
 
 /** Conservative Windows command length, including quotes, escapes and spaces. */
@@ -2897,16 +3957,18 @@ export async function runRenderPlan(
   const res = await withAssScratch(ctx, files, plan.fonts, async (cwd) => {
     if (plan.steps) {
       const steps = [...plan.steps, { args, duration: plan.duration }];
+      // A segmented export's steps say what each makes (tools/command.ts `CommandStep.role`), and the last, the join, is named by progressStepsOf.
+      const progressSteps = progressStepsOf(steps);
       if (ctx.runner.runSequence)
         return ctx.runner.runSequence(
           steps,
           ctx.signal,
           cwd,
-          sequenceProgressReporter(steps.map((step) => step.duration)),
+          sequenceProgressReporter(progressSteps, plan.output.fps),
           plan.audio,
         );
       let result: CommandResult = { code: -1, stdout: "", stderr: "cancelled" };
-      const progress = sequenceProgressReporter(steps.map((step) => step.duration));
+      const progress = sequenceProgressReporter(progressSteps, plan.output.fps);
       for (let index = 0; index < steps.length; index++) {
         if (ctx.signal?.aborted) return { code: -1, stdout: "", stderr: "cancelled" };
         progress(`artdaddy_step=${index}\n`);
@@ -2996,9 +4058,28 @@ export async function undecodableStill(
           `render aborted: '${path.split(/[\\/]/).pop()}' could not be decoded into a picture. It may ` +
           `be damaged or not fully downloaded; replace it, or convert it to JPEG or PNG and import that.`,
       };
+    // ...and the PNG drawn from every SVG it can draw. One named here could not be drawn, and ffmpeg would read the
+    // SVG itself, which the macOS ffmpeg cannot do at all.
+    if (isSvgStill(path))
+      return {
+        code: -1,
+        stdout: "",
+        stderr:
+          `render aborted: '${path.split(/[\\/]/).pop()}' could not be drawn into a picture. It may have ` +
+          `been changed or damaged since it was imported; replace it.`,
+      };
     let reason: string | null = null;
     try {
-      reason = undecodableImageReason(await ctx.store.readBytes(path));
+      // Reading the still is a read of the export's preparation (exportReads.ts `readForExport`): one not read by its deadline, or when the
+      // export is cancelled, is one that could not be read.
+      const bytes = await readWithin(
+        READ_DEADLINE_MS,
+        ctx.signal,
+        () => ctx.store.readBytes(path),
+        null,
+      );
+      if (bytes === null) continue;
+      reason = undecodableImageReason(bytes);
     } catch {
       continue; // unreadable/missing: let ffmpeg report it, it names the file better than we can
     }
@@ -3044,7 +4125,17 @@ function progressReporter(durationSec: number, fps?: number): (chunk: string) =>
   });
 }
 
-function sequenceProgressReporter(durations: readonly number[]): (chunk: string) => void {
+function sequenceProgressReporter(
+  steps: readonly ProgressStep[],
+  fps?: number,
+): (chunk: string) => void {
+  if (segmentedProgress(steps, fps, new Map()) !== null)
+    // A long export made in segments is one run with one bar: no step of it is reported as a part (exportTimeLeft.ts reads the segments'
+    // pace from its first picture, and the card says what a render in one go says).
+    return segmentedReader(steps.length, new Map(), (said, report) =>
+      publishSegmented(steps, fps, said, report),
+    );
+  const durations = steps.map((step) => step.duration);
   const totalMs = durations.reduce((total, duration) => total + duration * 1000, 0);
   return createSequenceProgressReader(durations, (report) => {
     useExportJob.getState().update({
@@ -3061,14 +4152,278 @@ function sequenceProgressReporter(durations: readonly number[]): (chunk: string)
   });
 }
 
-export function exportProgressReporter(
-  plan: Pick<ExportJobPlan, "duration" | "stepDurations"> & {
-    output?: Pick<ExportJobPlan["output"], "fps">;
-  },
+/** What one step of a render made in steps makes, as its bar reads it: a long export made in segments (exportSegments.ts) has the export's
+ *  continuous sound (`audio`), its segments (`segment`) and, last, the join that copies the segments into the file and encodes the sound
+ *  (`join`). The steps of every other render carry none, and their bar is read as it always was. */
+export type StepRole = "audio" | "segment" | "join";
+
+const STEP_ROLES: readonly StepRole[] = ["audio", "segment", "join"];
+
+/** One step of a render made in steps as its bar reads it: the length of what it makes, in seconds, and what it makes. */
+export interface ProgressStep {
+  readonly duration: number;
+  readonly role?: StepRole;
+}
+
+/** What one step of a segmented export has said of itself so far: the most pictures and output time its reports gave, its pace in its latest
+ *  report, and whether it is over (its last block said so, or the app process told a page that joined the export late). A step that started
+ *  and has said nothing yet has made nothing. */
+export interface StepProgress {
+  readonly frame: number;
+  readonly outMs: number;
+  readonly speed: number;
+  readonly over: boolean;
+}
+
+/** The share of a segmented export's bar its join takes, after the last segment's last picture: the join copies the pictures into the file and
+ *  encodes the sound. It is the share of the export's time, from its first picture, the join took in the 10-minute replays through the app
+ *  process with two segments at a time (art-daddy/backlog#474, 10 Dec 2026, the lab PC's AMD chip on a busy PC: 0.108 and 0.089), so the bar
+ *  moves at one pace from the first picture to the file and the time left read from it counts the join for as long as it lasts. One segment
+ *  at a time the join took 0.074, and the time left comes out a little long, not short. With it the last picture starts "Finishing"
+ *  (exportTimeLeft.ts `FINISHING_FROM`). */
+export const JOIN_SHARE = 0.1;
+
+/** The steps of a render made in steps as its bar reads them: each one's length and what it makes. A segmented export's join is its `args`, run
+ *  after its steps with no role of its own (the page that runs the plan) or named `join` (the job's record, ExportJobPlan `stepRoles`): the last
+ *  step of a list that has segments is the join. A role this build does not know is none. */
+export function progressStepsOf(
+  steps: readonly { readonly duration: number; readonly role?: unknown }[],
+): ProgressStep[] {
+  const known = (role: unknown): StepRole | undefined => STEP_ROLES.find((one) => one === role);
+  const segmented = steps.some((step) => known(step.role) === "segment");
+  return steps.map((step, index) => {
+    const role = known(step.role) ?? (segmented && index === steps.length - 1 ? "join" : undefined);
+    return role ? { duration: step.duration, role } : { duration: step.duration };
+  });
+}
+
+/** Where a segmented export stands, from what each of its steps has said so far (`said`, by the step's index), or null for steps that are not a
+ *  segmented export's (no segment, or segments of no length). Pure.
+ *
+ *  One bar over all the steps: the segments carry it, all but the join's share, each by the pictures it makes (its frames against the frames of
+ *  all the segments, or its seconds where the rate is not known); the last segment's pictures include the end card's, which the join's length
+ *  counts. The join takes the rest. The sound makes no picture and moves the bar nothing, as a one-pass render's sound moves nothing before its
+ *  first picture (`workFraction`): the share a person is shown is the pictures made, and the pace the time left is read from (exportTimeLeft.ts)
+ *  is the segments' own. A step that is over counts in full, and so does every step before a join that started (the app process starts the join
+ *  only once all of them ended well). The steps may run one after another or side by side.
+ *
+ *  `pictures` is how many the segments have made, where the rate is known, and `made` their share of all the segments' pictures, unweighted:
+ *  what the export has produced, as the restart's quarter rule reads it (exportRestart.ts `producedFraction`), 1 from the last picture on and
+ *  through the join, which makes none; the bar is not that share, since it keeps the join's. `etaSec` is the time left at the pace the running
+ *  steps report (the render's own raw pace, which the slow banner reads): the rest of the bar at the running segments' speeds together, or the
+ *  rest of the join at its own; none while no segment and no join runs. */
+export function segmentedProgress(
+  steps: readonly ProgressStep[],
+  fps: number | undefined,
+  said: ReadonlyMap<number, StepProgress>,
+): { fraction: number; made: number; pictures: number | null; etaSec: number | null } | null {
+  const seconds = (i: number): number => {
+    const duration = steps[i].duration;
+    return Number.isFinite(duration) && duration > 0 ? duration : 0;
+  };
+  const indices = steps.map((_, i) => i);
+  const segments = indices.filter((i) => steps[i].role === "segment");
+  const joins = indices.filter((i) => steps[i].role === "join");
+  const segmentSeconds = segments.reduce((total, i) => total + seconds(i), 0);
+  if (!(segmentSeconds > 0)) return null;
+  // The last segment draws the end card: the join's length counts it, and the segments' lengths may not.
+  const endCard = joins.length ? Math.max(0, seconds(joins[joins.length - 1]) - segmentSeconds) : 0;
+  const lastSegment = segments[segments.length - 1];
+  const lengthOf = (i: number): number => seconds(i) + (i === lastSegment ? endCard : 0);
+  const byFrame = fps !== undefined && Number.isFinite(fps) && fps > 0;
+  const sizeOf = (i: number): number =>
+    byFrame ? Math.round(lengthOf(i) * (fps as number)) : lengthOf(i) * 1000;
+  const all = segments.reduce((total, i) => total + sizeOf(i), 0);
+  if (!(all > 0)) return null;
+  const carried = joins.length ? 1 - JOIN_SHARE : 1;
+  const started = joins.filter((i) => said.has(i));
+  const overBefore = started.length ? Math.min(...started) : 0;
+  let pictures = 0;
+  let joined = 0;
+  let speed = 0;
+  let joining: StepProgress | null = null;
+  let joinMs = 0;
+  for (const i of indices) {
+    const step = said.get(i);
+    const over = i < overBefore || step?.over === true;
+    const frame = step && Number.isFinite(step.frame) ? Math.max(0, step.frame) : 0;
+    const outMs = step && Number.isFinite(step.outMs) ? Math.max(0, step.outMs) : 0;
+    if (steps[i].role === "segment") {
+      const size = sizeOf(i);
+      pictures += over ? size : Math.min(size, byFrame ? frame : outMs);
+      if (step && !over && Number.isFinite(step.speed) && step.speed > 0) speed += step.speed;
+    } else if (steps[i].role === "join") {
+      const total = seconds(i) * 1000;
+      joined += over ? 1 : total > 0 ? Math.min(1, outMs / total) : 0;
+      if (step && !over) {
+        joining = step;
+        joinMs = total;
+      }
+    }
+  }
+  // Summed whole, so that every picture made and the join ended give a full bar, not one short of it by a rounding.
+  const fraction = Math.min(
+    1,
+    Math.max(
+      0,
+      carried * (pictures / all) + (joins.length ? JOIN_SHARE * (joined / joins.length) : 0),
+    ),
+  );
+  // The whole bar in seconds at the segments' pace: their own seconds, with the join's share counted at it.
+  const totalMs = ((segmentSeconds + endCard) * 1000) / carried;
+  const etaSec = joining
+    ? etaSeconds(joining.outMs, joinMs, joining.speed)
+    : speed > 0
+      ? etaSeconds(fraction * totalMs, totalMs, speed)
+      : null;
+  return {
+    fraction,
+    made: Math.min(1, pictures / all),
+    pictures: byFrame ? pictures : null,
+    etaSec,
+  };
+}
+
+/** What the card, the Export dialog and the assistant's list are told of a segmented export, from what its steps have said: its one bar, the
+ *  share of its pictures made beside it (the restart reads that one), the pace and the time left `segmentedProgress` reads, and no part. */
+function publishSegmented(
+  steps: readonly ProgressStep[],
+  fps: number | undefined,
+  said: ReadonlyMap<number, StepProgress>,
+  report: Pick<RenderProgress, "speed" | "frame" | "bytes">,
+): void {
+  const at = segmentedProgress(steps, fps, said);
+  if (!at) return;
+  useExportJob.getState().update({
+    phase: "rendering",
+    fraction: at.fraction,
+    made: at.made,
+    etaSec: at.etaSec,
+    speed: report.speed,
+    frame: at.pictures ?? report.frame,
+    bytes: report.bytes,
+    position: [...said.values()].reduce((total, step) => total + step.outMs, 0),
+    step: null,
+    steps: null,
+  });
+}
+
+/** The reader of a segmented export's output, which may be several steps' at once (ffmpegProgress.ts `createSteppedReader`): each step's
+ *  `-progress` blocks go to that step's own parser (which takes out the app process's own beats), a step's mark says it started, and what every
+ *  step has said so far goes to `onSaid` after each block. `seeds` are what a page that joined the export late was told each step had said
+ *  (`joinedSegmentsReporter`; none for the page that started it): a step's later reports move it on from there. A step past the plan's is no
+ *  step of it. */
+function segmentedReader(
+  count: number,
+  seeds: ReadonlyMap<number, StepProgress>,
+  onSaid: (said: ReadonlyMap<number, StepProgress>, report: RenderProgress) => void,
 ): (chunk: string) => void {
+  const said = new Map<number, StepProgress>();
+  for (const [step, seed] of seeds)
+    if (Number.isInteger(step) && step >= 0 && step < count) said.set(step, { ...seed });
+  return createSteppedReader(
+    (step) =>
+      step < count
+        ? createProgressReader((report) => {
+            const before = said.get(step);
+            said.set(step, {
+              frame: Math.max(before?.frame ?? 0, report.frame),
+              outMs: Math.max(before?.outMs ?? 0, report.outMs),
+              speed: report.speed,
+              over: before?.over === true || report.done,
+            });
+            onSaid(said, report);
+          })
+        : () => {},
+    (step) => {
+      if (step < count && !said.has(step))
+        said.set(step, { frame: 0, outMs: 0, speed: 0, over: false });
+    },
+  );
+}
+
+/** What a reporter of a job's progress reads of its plan (ExportJobPlan, as the job keeps it). */
+type ProgressPlan = Pick<ExportJobPlan, "duration" | "stepDurations"> & {
+  /** What each of `stepDurations` makes (ExportJobPlan `stepRoles`): a segmented export's. */
+  stepRoles?: readonly unknown[];
+  output?: Pick<ExportJobPlan["output"], "fps">;
+};
+
+const progressStepsOfPlan = (plan: ProgressPlan): ProgressStep[] =>
+  progressStepsOf(
+    (plan.stepDurations ?? []).map((duration, index) => ({
+      duration,
+      role: plan.stepRoles?.[index],
+    })),
+  );
+
+export function exportProgressReporter(plan: ProgressPlan): (chunk: string) => void {
   return plan.stepDurations
-    ? sequenceProgressReporter(plan.stepDurations)
+    ? sequenceProgressReporter(progressStepsOfPlan(plan), plan.output?.fps)
     : progressReporter(plan.duration, plan.output?.fps);
+}
+
+/** A step mark at the start of a line, as the app process prints it (ffmpegProgress.ts `createSteppedReader` reads the same). */
+const FIRST_STEP_MARK = /(?:^|\n)artdaddy_step=\d+\r?\n/;
+
+/** The reporter of a long export made in segments for a page that takes it over while it runs (exportQueue.ts `joinedProgressReader`), already
+ *  told where the export stands, or null for a plan that is not a segmented export's. The page is told once, as one report, and reads on from
+ *  there: every step the app process says is over counts in full (each step below the one it is at, `step`, and each it names done while steps
+ *  run side by side, `done`), and each other step its newest report in what the app process kept of the job's output (`tail`), read by the
+ *  mark the app process prints before each step's text. Not the reports as they came: read in one instant they would be minutes of progress
+ *  made in no time, and a step left uncounted until its next report would jump by everything it made before the page came; either is old
+ *  progress taken for new, which the time left (exportTimeLeft.ts) would be read from. Text before the first mark is no step's when there is a
+ *  mark (steps side by side mark every chunk, and one after another it is an earlier step's, which is over); with none, it is the step the app
+ *  process is at. */
+export function joinedSegmentsReporter(
+  plan: ProgressPlan,
+  joined: { readonly step: number; readonly done: readonly number[]; readonly tail: string },
+): ((chunk: string) => void) | null {
+  if (!plan.stepDurations) return null;
+  const steps = progressStepsOfPlan(plan);
+  const fps = plan.output?.fps;
+  if (segmentedProgress(steps, fps, new Map()) === null) return null;
+  const latest = new Map<number, RenderProgress>();
+  const kept: { newest: RenderProgress | null } = { newest: null };
+  const first = FIRST_STEP_MARK.exec(joined.tail);
+  createSteppedReader((step) =>
+    createProgressReader((report) => {
+      latest.set(step, report);
+      kept.newest = report;
+    }),
+  )(
+    first
+      ? joined.tail.slice(first[0].startsWith("\n") ? first.index + 1 : first.index)
+      : `artdaddy_step=${joined.step}\n${joined.tail}`,
+  );
+  const over = new Set(joined.done);
+  const seeds = new Map<number, StepProgress>();
+  steps.forEach((_, index) => {
+    const report = latest.get(index);
+    const ended = index < joined.step || over.has(index) || report?.done === true;
+    if (!report && !ended) return;
+    seeds.set(index, {
+      frame: report?.frame ?? 0,
+      outMs: report?.outMs ?? 0,
+      speed: report?.speed ?? 0,
+      over: ended,
+    });
+  });
+  const publish = (
+    said: ReadonlyMap<number, StepProgress>,
+    report: Pick<RenderProgress, "speed" | "frame" | "bytes">,
+  ) => publishSegmented(steps, fps, said, report);
+  if (seeds.size > 0) publish(seeds, kept.newest ?? { speed: 0, frame: 0, bytes: 0 });
+  const read = segmentedReader(steps.length, seeds, publish);
+  // The output goes on where the kept output stops: in the step that printed its last whole block (one step after another, and in the join, a
+  // step's text carries its mark only once, at its start), with whatever it holds of a block not yet whole. No whole block is read again here.
+  const ends = [...joined.tail.matchAll(/^progress=[^\r\n]*\r?\n/gm)];
+  const lastEnd = ends.length > 0 ? ends[ends.length - 1] : null;
+  const cut = lastEnd ? (lastEnd.index ?? 0) + lastEnd[0].length : 0;
+  const marks = [...joined.tail.slice(0, cut).matchAll(/(?:^|\n)artdaddy_step=(\d+)\r?\n/g)];
+  const goingOn = marks.length ? Number(marks[marks.length - 1][1]) : joined.step;
+  read(`artdaddy_step=${goingOn}\n${joined.tail.slice(cut)}`);
+  return read;
 }
 
 /** Clips whose media is still being generated, or whose generation failed. A render cannot
@@ -3167,13 +4522,48 @@ export async function buildLeanRenderCommand(
   if (options.lean?.plain)
     return buildRenderCommand(raw, outPath, { ...options, lean: { plain: true } });
   const flags = readLeanFlags();
-  const asked: LeanOptions = { ...flags, requests: [] };
+  const asked: LeanOptions = { ...flags, requests: [], spanAsks: [] };
   const first = buildRenderCommand(raw, outPath, { ...options, lean: asked });
   const requests: LeanProbeRequest[] = asked.requests ?? [];
-  if (requests.length === 0) return first;
-  const probed = await probeLean(ctx.runner, requests, ctx.signal);
-  if (probed.size === 0) return first;
-  return buildRenderCommand(raw, outPath, { ...options, lean: { ...flags, probed } });
+  const asks = asked.spanAsks ?? [];
+  if (requests.length === 0 && asks.length === 0) return first;
+  // The lean paths' own questions first, then fix 4's (joinSpans.ts): each has its own deadline, and a source left unread is drawn as before.
+  // Each read ends at its deadline or at the export's Cancel, whatever its probes are doing (leanProbe.ts, sourceFacts.ts).
+  const probed = requests.length
+    ? await probeLean(ctx.runner, requests, ctx.signal)
+    : new Map<string, LeanProbed>();
+  const opaque = asks.length
+    ? await opaqueSources(ctx.runner, asks, ctx.signal)
+    : new Map<string, boolean>();
+  // A cancelled export is not built again: it is refused as cancelled when it is handed to the queue (exportQueue.ts).
+  if (ctx.signal?.aborted || (probed.size === 0 && opaque.size === 0)) return first;
+  return buildRenderCommand(raw, outPath, {
+    ...options,
+    lean: { ...flags, ...(probed.size ? { probed } : {}), ...(opaque.size ? { opaque } : {}) },
+  });
+}
+
+/** Fix 4 (joinSpans.ts): whether each source decodes without see-through areas, read by the app's one reader of that (sourceFacts.ts, ffprobe's
+ *  pixel format), a few at a time and for at most `deadlineMs` in all: a source it could not read in time is left out, and drawn as before.
+ *  The reads are reads of the export's preparation (exportReads.ts `readForExport`) under one stop, the deadline or the export's Cancel
+ *  (`cancel`, required), whichever comes first: it reaches every probe (the runner stops its process) and ends the read at once; no probe is
+ *  waited for past it, and an answer that comes after it is left out. */
+export async function opaqueSources(
+  runner: ClientToolContext["runner"],
+  paths: readonly string[],
+  cancel: AbortSignal | undefined,
+  deadlineMs: number = PROBE_DEADLINE_MS,
+): Promise<Map<string, boolean>> {
+  const deadline = readDeadline(deadlineMs);
+  try {
+    const facts = await readSourceFacts(runner, paths, { deadline: deadline.signal, cancel });
+    const opaque = new Map<string, boolean>();
+    for (const [path, fact] of facts)
+      if (fact.kind !== "audio" && fact.hasAlpha !== null) opaque.set(path, !fact.hasAlpha);
+    return opaque;
+  } finally {
+    deadline.done();
+  }
 }
 
 /** What the person picked in the Export dialog, as a request: nothing picked is the app's own rule. */
@@ -3278,30 +4668,37 @@ export async function loadForRender(
   let raw: Timeline;
   let admission: RenderAdmission;
   try {
-    const captured = await runProjectMutation(
-      ctx.store.projectDir,
-      "capture export snapshot",
-      async (document, lease) => {
-        if (!ctx.store.sessionLive())
-          throw new Error("project session ended before export snapshot admission");
-        const timeline = await loadTimeline(ctx.store);
-        lease?.assertCanCommit();
-        return {
-          timeline,
-          admission: {
-            version: 1 as const,
-            projectDir: ctx.store.projectDir,
-            projectId: document ? String(document.id) : projectIdOfDir(ctx.store.projectDir),
-            documentSessionId: document ? String(document.sessionId) : null,
-            projectRevision: lease?.baseRevision ?? null,
-          },
-        };
-      },
-      { origin: ctx.origin, signal: ctx.signal },
+    // The snapshot waits on the project's gate, then on the read of its timeline under the gate's lease: waits of the export's start,
+    // which its Cancel ends with no deadline (exportReads.ts `checkForExport`). The read is raced inside the lease too, so a Cancel lets go
+    // of the project's gate at once, whatever the read still waits on. The gate's own fences (the session, the lease's check) stay.
+    const captured = await checkForExport(ctx.signal, () =>
+      runProjectMutation(
+        ctx.store.projectDir,
+        "capture export snapshot",
+        async (document, lease) => {
+          if (!ctx.store.sessionLive())
+            throw new Error("project session ended before export snapshot admission");
+          const timeline = await checkForExport(ctx.signal, () => loadTimeline(ctx.store));
+          lease?.assertCanCommit();
+          return {
+            timeline,
+            admission: {
+              version: 1 as const,
+              projectDir: ctx.store.projectDir,
+              projectId: document ? String(document.id) : projectIdOfDir(ctx.store.projectDir),
+              documentSessionId: document ? String(document.sessionId) : null,
+              projectRevision: lease?.baseRevision ?? null,
+            },
+          };
+        },
+        { origin: ctx.origin, signal: ctx.signal },
+      ),
     );
     raw = captured.timeline;
     admission = { ...captured.admission, snapshotSha256: await renderFingerprint(raw) };
   } catch (e) {
+    // The project's gate refuses a snapshot whose export was cancelled: that is a cancel, never a timeline that could not be read.
+    if (ctx.signal?.aborted) throw new ExportCancelled();
     return {
       ok: false,
       result: { ok: false, error: timelineUnreadable(String(e)) },
@@ -3320,8 +4717,10 @@ export async function loadForRender(
   }
   // Before any work: a clip whose media is still generating has nothing to encode. Refusing here
   // covers the agent's export, the menu's Save As and the working render alike, because all three
-  // land on this function.
-  const unresolved = await unresolvedMediaBlockers(ctx.store, raw);
+  // land on this function. The library's catalog is read for it, a check its Cancel ends.
+  const unresolved = await checkForExport(ctx.signal, () =>
+    unresolvedMediaBlockers(ctx.store, raw),
+  );
   if (unresolved.length) {
     const names = unresolved.map((u) => u.clip_id || u.media_ref).join(", ");
     const stillGoing = unresolved.some((u) => u.status === "generating");
@@ -3344,11 +4743,21 @@ export async function loadForRender(
       result: { ok: false, error: "timeline is empty — add clips before rendering" },
     };
 
-  const extraWarnings: string[] = await resolveClipSources(ctx, seconds);
+  const extraWarnings: string[] = await resolveExportSources(ctx, seconds);
+  // What each video source decodes to, for the decoder budget of the export's command (decodedFrames.ts): a deliverable only, the one build that
+  // is planned under a memory ceiling.
+  if (kind === "deliverable") {
+    const frames = readDeadline();
+    try {
+      await noteDecodedFrames(ctx, seconds, { deadline: frames.signal, cancel: ctx.signal });
+    } finally {
+      frames.done();
+    }
+  }
 
   let branding: Branding | undefined;
   if (kind === "deliverable") {
-    const b = await exportBranding(ctx.store, ctx.runner, seconds.canvas);
+    const b = await exportBranding(ctx.store, ctx.runner, seconds.canvas, ctx.signal);
     branding = b.branding ?? undefined;
     if (b.warning) extraWarnings.push(b.warning);
   }
@@ -3425,6 +4834,9 @@ export interface ExportJobPlan {
   output: RenderPlan["output"];
   frame: boolean;
   stepDurations?: number[];
+  /** What each command of a segmented export makes (exportSegments.ts), in the order of `stepDurations`: its continuous sound, its segments, and
+   *  the join last. Absent on every other export. */
+  stepRoles?: Array<"audio" | "segment" | "join">;
   audioMustSpanVideo: boolean;
   audioExpected: boolean;
   warnings: string[];
@@ -3456,9 +4868,12 @@ export async function finishRenderJob(
   job: { plan: ExportJobPlan; stagePath: string; scratch?: string | null },
   r: CommandResult,
 ): Promise<Result> {
+  // Every command the end of an export starts is the export's own (the finished-file check, the explanation of a failure): the
+  // app starts it owned by the app and at full speed (command.ts `exportRunner`, round 2 of #160's review).
+  const exportCtx: ClientToolContext = { ...ctx, runner: exportRunner(ctx.runner) };
   try {
-    const explained = await explainRenderExit(ctx, job.plan.sources, r, false);
-    return await validateRendered(ctx, job.plan, job.stagePath, explained);
+    const explained = await explainRenderExit(exportCtx, job.plan.sources, r, false);
+    return await validateRendered(exportCtx, job.plan, job.stagePath, explained);
   } finally {
     const { jobSupervisor } = await import("../tools/jobSupervisor");
     if (job.scratch && !(await jobSupervisor())?.delivery)
@@ -3466,14 +4881,32 @@ export async function finishRenderJob(
   }
 }
 
-/** The acceptance check decodes every frame of the finished file, and ffprobe decodes on ONE thread unless told otherwise:
- *  about 56 frames a second at 4K, which is 16 minutes of a 30-minute 4K export (a seventh of the time the export is
- *  allowed) with ten of sixteen processors idle. `-threads 0` lets the decoder use the machine: 7x faster on a 4K clip,
- *  the same frames counted, so the check is exactly as strong and only shorter.
- *  A decoder that does not know the option fails loudly ("Option not found", exit 1). That case, and only that case, is
- *  retried once without it, so an older ffprobe on another platform can never turn a good export into a failed one. */
+/** The finished-file check counts every frame of the file and decodes a sample of it (finishedFileSample.ts: the start, the
+ *  end and three spots between, each from its key frame and through its last frame; the owner's choice of 9 Dec 2026). The
+ *  start is decoded as the check always decoded, without `+showall`, so a file whose first key frame is broken is refused as
+ *  before; the spots and the end, reached by a seek, are decoded with it. ffprobe decodes on ONE thread unless told
+ *  otherwise: `-threads 0` lets the decoder use the machine (7x faster on a 4K clip, the same frames decoded). A decoder
+ *  that does not know the option fails loudly ("Option not found", exit 1). That case, and only that case, is retried once
+ *  without it, so an older ffprobe on another platform can never turn a good export into a failed one. */
 const VALIDATION_DECODE_THREADS = ["-threads", "0"] as const;
 const OPTION_NOT_FOUND = /option not found|unrecognized option|unknown option/i;
+
+/** About the most of a failed render's text its record keeps. */
+const FAILURE_TEXT_CHARS = 1500;
+
+/** A failed render's text for its record: the whole text when it fits in {@link FAILURE_TEXT_CHARS}, as before. A longer
+ *  one that carries the app process's own account of the failure (`causeAt`: the failure that happened first, with that
+ *  worker's last lines; art-daddy/backlog#591) keeps the account whole, cut only when it alone is longer than the bound,
+ *  and cuts what the workers printed before it to the room left. The plain cut keeps the text's start and its last 600
+ *  characters, and an account longer than those lost its own start, which says which worker failed and how. */
+function failureText(stderr: string): string {
+  const text = stderr.trim();
+  const at = causeAt(text);
+  if (at <= 0 || text.length <= FAILURE_TEXT_CHARS) return stderrExcerpt(text, FAILURE_TEXT_CHARS);
+  const cause = stderrExcerpt(text.slice(at), FAILURE_TEXT_CHARS);
+  const before = stderrExcerpt(text.slice(0, at), Math.max(300, FAILURE_TEXT_CHARS - cause.length));
+  return `${before}\n${cause}`;
+}
 
 /** Did ffmpeg produce a file the caller may commit? */
 async function validateRendered(
@@ -3510,7 +4943,7 @@ async function validateRendered(
       error:
         `ffmpeg render failed (code=${r.code})` +
         (tail
-          ? `: ${tail}`
+          ? `: ${failureText(r.stderr)}`
           : produced === false
             ? ": it exited without writing the file and printed nothing."
             : ": it printed nothing."),
@@ -3520,27 +4953,53 @@ async function validateRendered(
   }
   if (plan.frame !== true) {
     let probe: CommandResult;
-    const validationArgs = (threads: readonly string[]): string[] => [
+    const stderrs: string[] = [];
+    const spots = sampleSpots(plan.duration, plan.output.fps);
+    // The count: every packet of the picture is read and none is decoded.
+    const countArgs = [
       "-v",
       "error",
-      ...threads,
-      "-count_frames",
+      "-count_packets",
       "-select_streams",
       "v",
       "-show_entries",
-      "stream=codec_type,width,height,avg_frame_rate,nb_read_frames,duration:format=duration",
+      "stream=codec_type,width,height,avg_frame_rate,nb_read_packets,duration:format=duration",
       "-of",
       "json",
       outPath,
     ];
+    // A decode: every packet it reads must make a picture. The opening is decoded as the check always decoded the file, so a
+    // picture before the file's first real key frame is not shown; the windows a seek reaches add `+showall`, which hands
+    // on a picture whose reference lies before the key frame the seek found (an open group of pictures), as the decode of
+    // every frame did once past the file's first key frame. So a picture short is a packet that does not decode at all.
+    const decodeArgs = (
+      threads: readonly string[],
+      showAll: boolean,
+      intervals: string | null,
+    ): string[] => [
+      "-v",
+      "error",
+      ...threads,
+      ...(showAll ? ["-flags2", "+showall"] : []),
+      "-count_frames",
+      "-count_packets",
+      "-select_streams",
+      "v",
+      ...(intervals ? ["-read_intervals", intervals] : []),
+      "-show_entries",
+      "stream=codec_type,nb_read_frames,nb_read_packets",
+      "-of",
+      "json",
+      outPath,
+    ];
+    const onlyVideo = (stdout: string): Array<Record<string, unknown>> => {
+      const payload = JSON.parse(stdout) as { streams?: Array<Record<string, unknown>> };
+      return Array.isArray(payload.streams)
+        ? payload.streams.filter((stream) => stream?.codec_type === "video")
+        : [];
+    };
     try {
-      probe = await ctx.runner.run(
-        "ffprobe",
-        validationArgs(VALIDATION_DECODE_THREADS),
-        ctx.signal,
-      );
-      if (probe.code !== 0 && OPTION_NOT_FOUND.test(String(probe.stderr ?? "")))
-        probe = await ctx.runner.run("ffprobe", validationArgs([]), ctx.signal);
+      probe = await ctx.runner.run("ffprobe", countArgs, ctx.signal);
     } catch (error) {
       return {
         ok: false,
@@ -3552,13 +5011,8 @@ async function validateRendered(
     let detail = "ffprobe returned no usable video stream";
     if (probe.code === 0) {
       try {
-        const payload = JSON.parse(probe.stdout) as {
-          streams?: Array<Record<string, unknown>>;
-          format?: { duration?: string };
-        };
-        const videos = Array.isArray(payload.streams)
-          ? payload.streams.filter((stream) => stream?.codec_type === "video")
-          : [];
+        const payload = JSON.parse(probe.stdout) as { format?: { duration?: string } };
+        const videos = onlyVideo(probe.stdout);
         const video = videos.length === 1 ? videos[0] : undefined;
         if (videos.length !== 1)
           detail = `ffprobe reported ${videos.length} video streams; expected exactly one`;
@@ -3567,9 +5021,9 @@ async function validateRendered(
             .split("/")
             .map(Number);
           const fps = rate.length === 2 && rate[1] > 0 ? rate[0] / rate[1] : NaN;
-          const frames = Number(video.nb_read_frames);
+          const frames = Number(video.nb_read_packets);
           const duration = Number(video.duration ?? payload.format?.duration);
-          const expectedFrames = Math.ceil(plan.duration * plan.output.fps - 1e-6);
+          const expectedFrames = spots.frames;
           valid =
             Number(video.width) === plan.output.width &&
             Number(video.height) === plan.output.height &&
@@ -3587,11 +5041,108 @@ async function validateRendered(
     } else {
       detail = `ffprobe failed (code=${probe.code}): ${stderrExcerpt(probe.stderr)}`;
     }
+    if (valid) {
+      const unvalidated = (error: unknown): Result => ({
+        ok: false,
+        error: `rendered video could not be validated: ${error instanceof Error ? error.message : String(error)}`,
+        warnings: plan.warnings,
+      });
+      // Where the spots and the end are read from: one packet read after each seek names the key frame it finds. Any
+      // answer that does not name them all leaves the plan to decode the whole file.
+      let landings: number[] | null = null;
+      if (spots.probe) {
+        let found: CommandResult;
+        try {
+          found = await ctx.runner.run(
+            "ffprobe",
+            [
+              "-v",
+              "error",
+              "-select_streams",
+              "v",
+              "-read_intervals",
+              spots.probe,
+              "-show_entries",
+              "packet=pts_time",
+              "-of",
+              "json",
+              outPath,
+            ],
+            ctx.signal,
+          );
+        } catch (error) {
+          return unvalidated(error);
+        }
+        if (found.stderr) stderrs.push(found.stderr);
+        if (found.code === 0) {
+          try {
+            const payload = JSON.parse(found.stdout) as { packets?: Array<{ pts_time?: unknown }> };
+            landings = Array.isArray(payload.packets)
+              ? payload.packets.map((packet) => Number(packet?.pts_time))
+              : null;
+          } catch {
+            landings = null;
+          }
+        }
+      }
+      const sample = decodePlan(plan.duration, plan.output.fps, landings);
+      const decodes = [
+        {
+          run: sample.opening,
+          showAll: false,
+          read: sample.opening.intervals ? "the start" : "the whole file",
+        },
+        ...(sample.seeked
+          ? [{ run: sample.seeked, showAll: true, read: "the spots and the end" }]
+          : []),
+      ];
+      for (const { run, showAll, read } of decodes) {
+        let decoded: CommandResult;
+        try {
+          decoded = await ctx.runner.run(
+            "ffprobe",
+            decodeArgs(VALIDATION_DECODE_THREADS, showAll, run.intervals),
+            ctx.signal,
+          );
+          if (decoded.code !== 0 && OPTION_NOT_FOUND.test(String(decoded.stderr ?? "")))
+            decoded = await ctx.runner.run(
+              "ffprobe",
+              decodeArgs([], showAll, run.intervals),
+              ctx.signal,
+            );
+        } catch (error) {
+          return unvalidated(error);
+        }
+        if (decoded.stderr) stderrs.push(decoded.stderr);
+        valid = false;
+        if (decoded.code === 0) {
+          try {
+            const videos = onlyVideo(decoded.stdout);
+            // ffprobe leaves the pictures out when it made none.
+            const pictures = Number(videos[0]?.nb_read_frames ?? 0);
+            const packets = Number(videos[0]?.nb_read_packets);
+            valid =
+              videos.length === 1 &&
+              Number.isSafeInteger(packets) &&
+              packets >= run.leastPackets &&
+              pictures === packets;
+            detail =
+              `ffprobe decoded ${pictures} pictures of the ${packets} frames it read from ${read}` +
+              (packets < run.leastPackets ? `, which hold at least ${run.leastPackets}` : "");
+          } catch {
+            detail = "ffprobe returned malformed decode counts";
+          }
+        } else {
+          detail = `ffprobe could not decode ${read} (code=${decoded.code}): ${stderrExcerpt(decoded.stderr)}`;
+        }
+        if (!valid) break;
+      }
+    }
     if (!valid)
       return {
         ok: false,
         error: `rendered video failed validation (${detail})`,
-        stderr_tail: stderrExcerpt([r.stderr, probe.stderr].filter(Boolean).join("\n")),
+        stderr_tail: stderrExcerpt([r.stderr, probe.stderr, ...stderrs].filter(Boolean).join("\n")),
         warnings: plan.warnings,
       };
   }
@@ -3787,19 +5338,24 @@ export function safeName(raw: string, fallback: string): string {
 }
 
 /** Where an `output_dir` is: a folder NAME inside Downloads, or an absolute path as given. Nothing
- *  is created here; the caller makes the folder only once everything else about the call is valid. */
+ *  is created here; the caller makes the folder only once everything else about the call is valid.
+ *  Each look at the filesystem is a check of the export's start, which `cancel` (the export's Cancel,
+ *  required) ends with no deadline (exportReads.ts `checkForExport`). */
 export async function exportFolder(
   store: Pick<ProjectStoreAccess, "downloadDir" | "artifactPath" | "exists" | "isDirectory">,
   raw: unknown,
+  cancel: AbortSignal | undefined,
 ): Promise<{ ok: true; dir: string; label: string } | { ok: false; error: string }> {
   const s = typeof raw === "string" ? raw.trim() : "";
-  const root = (await store.downloadDir()) ?? store.artifactPath("exports");
+  const root =
+    (await checkForExport(cancel, () => store.downloadDir())) ?? store.artifactPath("exports");
   if (!s) return { ok: true, dir: root, label: "your Downloads folder" };
   if (isAbsolutePath(s)) {
     const trimmed = s.replace(/\\/g, "/").replace(/(.)\/+$/, "$1");
     // The root of a drive stays a root: "E:" alone means the folder the process happens to be in on drive E.
     const dir = /^[A-Za-z]:$/.test(trimmed) ? `${trimmed}/` : trimmed;
-    if ((await store.exists(dir).catch(() => false)) && !(await store.isDirectory(dir)))
+    const there = await checkForExport(cancel, () => store.exists(dir).catch(() => false));
+    if (there && !(await checkForExport(cancel, () => store.isDirectory(dir))))
       return { ok: false, error: `output_dir '${s}' is a file, not a folder.` };
     return { ok: true, dir, label: dir };
   }
@@ -3814,19 +5370,21 @@ export async function exportFolder(
 }
 
 /** A name in `dir` that no file has and this call has not handed out: "stem.ext", then
- *  "stem 2.ext"... Compared without case, as Windows and macOS compare names. */
+ *  "stem 2.ext"... Compared without case, as Windows and macOS compare names. Each look is a check
+ *  of the export's start, which `cancel` (required) ends with no deadline (exportReads.ts). */
 export async function freeName(
   store: Pick<ProjectStoreAccess, "exists">,
   dir: string,
   stem: string,
   ext: string,
   taken: Set<string>,
+  cancel: AbortSignal | undefined,
 ): Promise<{ filename: string; path: string }> {
   for (let n = 1; n <= 999; n++) {
     const filename = n === 1 ? `${stem}${ext}` : `${stem} ${n}${ext}`;
     const path = joinPath(dir, filename);
     if (taken.has(path.toLowerCase())) continue;
-    if (await store.exists(path).catch(() => false)) continue;
+    if (await checkForExport(cancel, () => store.exists(path).catch(() => false))) continue;
     taken.add(path.toLowerCase());
     return { filename, path };
   }
@@ -3864,30 +5422,41 @@ export async function exportDestination(
   store: Pick<ProjectStoreAccess, "exportPath" | "projectDir" | "isDirectory" | "exists"> &
     Partial<Pick<ProjectStoreAccess, "readJson">>,
   opts: { name?: string; outputPath?: unknown },
+  /** The export's Cancel, required: every look at the filesystem here is a check of the export's start, which it ends with no deadline
+   *  (exportReads.ts `checkForExport`). */
+  cancel: AbortSignal | undefined,
 ): Promise<ExportDest> {
   const raw = typeof opts.outputPath === "string" ? opts.outputPath.trim() : "";
   if (!raw) {
     // Export is the user's DELIVERABLE: render straight into the OS Downloads dir
     // (NLE-style — never inside the project, nothing tracks it). The name is
     // sanitized to a bare basename so it can't traverse out of Downloads.
-    const stem = exportStem(String(opts.name ?? "").trim(), await defaultExportStemOf(store));
+    const stem = exportStem(
+      String(opts.name ?? "").trim(),
+      await checkForExport(cancel, () => defaultExportStemOf(store)),
+    );
     // Bounded: `exists` that always answers true (or a pathological folder) must not spin
     // forever in the render path. A thrown `exists` means "can't tell" — treat the name as
     // free, which is exactly today's behaviour rather than a refusal to export.
     for (let n = 1; n <= 999; n++) {
       const filename = n === 1 ? `${stem}.mp4` : `${stem} ${n}.mp4`;
-      const path = await store.exportPath(filename);
-      if (!(await store.exists(path).catch(() => false)))
+      const path = await checkForExport(cancel, () => store.exportPath(filename));
+      if (!(await checkForExport(cancel, () => store.exists(path).catch(() => false))))
         return { ok: true, path, filename, defaulted: true };
     }
     const filename = `${stem} ${Date.now()}.mp4`;
-    return { ok: true, path: await store.exportPath(filename), filename, defaulted: true };
+    return {
+      ok: true,
+      path: await checkForExport(cancel, () => store.exportPath(filename)),
+      filename,
+      defaulted: true,
+    };
   }
   if (!isAbsolutePath(raw))
     return { ok: false, error: `output_path must be an absolute path (got '${raw}').` };
   // An existing directory would make ffmpeg fail with an unreadable muxer error; and a bare
   // `.../folder` is far likelier to mean "put it in here" than "overwrite this folder".
-  if (await store.isDirectory(raw))
+  if (await checkForExport(cancel, () => store.isDirectory(raw)))
     return {
       ok: false,
       error: `output_path '${raw}' is a folder; include the filename, e.g. '${raw}/video.mp4'.`,
@@ -3925,16 +5494,18 @@ export async function exportDestination(
  *  references blocked every export of every timeline until the user found and deleted it.
  *  Deleting a source you have stopped using is ordinary housekeeping, so this refused a render
  *  it could have completed perfectly. `timeline` null (unreadable) falls back to checking
- *  everything — a preflight that cannot read the timeline should not go quiet. */
+ *  everything — a preflight that cannot read the timeline should not go quiet. Runs before the
+ *  export is prepared: the catalog's read and each linked file's presence are checks of the
+ *  export's start, which its Cancel (`ctx.signal`) ends with no deadline (exportReads.ts). */
 export async function offlineSources(
   ctx: ClientToolContext,
   timeline: Timeline | null,
 ): Promise<string[]> {
   const used = timeline ? usedMediaRefs(timeline) : null;
   const out: string[] = [];
-  for (const clip of await ctx.store.listClips()) {
+  for (const clip of await checkForExport(ctx.signal, () => ctx.store.listClips())) {
     if (used && !referencedBy(clip, used)) continue;
-    if (await ctx.store.isOffline(clip))
+    if (await checkForExport(ctx.signal, () => ctx.store.isOffline(clip)))
       out.push(String(clip.filename || clip.path.split(/[\\/]/).pop() || clip.id));
   }
   return out;
@@ -3993,6 +5564,10 @@ export async function exportTimelineTool(
     minRung: Rung;
     processor?: true;
     plain?: true;
+    /** A Try again, or the app's own restart, of an export drawn in segments (exportQueue.ts `startsUnsegmented`): built without them. */
+    unsegmented?: true;
+    /** The app's own restart of an export that spent extra memory for speed and stopped for memory: built frugal (ExportOptions `frugal`). */
+    frugal?: true;
     restart?: RestartLink;
   },
   moved?: MovedTo,
@@ -4009,10 +5584,14 @@ export async function exportTimelineTool(
       error: `unsupported export format '${fmt}'; the client renders 'mp4'. NLE interchange (fcpxml) is deferred.`,
     };
   }
-  const dest = await exportDestination(ctx.store, {
-    name: String(args.name ?? args.filename ?? ""),
-    outputPath: args.output_path,
-  });
+  const dest = await exportDestination(
+    ctx.store,
+    {
+      name: String(args.name ?? args.filename ?? ""),
+      outputPath: args.output_path,
+    },
+    ctx.signal,
+  );
   if (!dest.ok) return dest;
   // A named folder holds the one file under the default name, numbered past any already there.
   const dirArg = typeof args.output_dir === "string" ? args.output_dir.trim() : "";
@@ -4023,7 +5602,7 @@ export async function exportTimelineTool(
         ok: false,
         error: "pass output_dir for a folder or output_path for one file, not both.",
       };
-    const f = await exportFolder(ctx.store, dirArg);
+    const f = await exportFolder(ctx.store, dirArg, ctx.signal);
     if (!f.ok) return f;
     folder = f;
     // Once moved, the file the person named keeps exactly its name (see verbatimStem); any other file takes the
@@ -4032,16 +5611,20 @@ export async function exportTimelineTool(
       kept ??
       exportStem(
         String(args.name ?? args.filename ?? "").trim(),
-        await defaultExportStemOf(ctx.store),
+        await checkForExport(ctx.signal, () => defaultExportStemOf(ctx.store)),
       );
-    const free = await freeName(ctx.store, f.dir, stem, ".mp4", new Set());
+    const free = await freeName(ctx.store, f.dir, stem, ".mp4", new Set(), ctx.signal);
     Object.assign(dest, { path: free.path, filename: free.filename, defaulted: false });
   }
   // Media linked in place can be moved or deleted between import and export. Premiere renders
   // red "Media Offline" frames; shipping a deliverable with holes in it is worse than being told,
   // so name what is gone. Checked here rather than in runRenderPlan: preview shares that path and
-  // must keep working on a project with one missing file.
-  const offline = await offlineSources(ctx, await loadTimeline(ctx.store).catch(() => null));
+  // must keep working on a project with one missing file. The timeline is read for it as a check
+  // of the export's start, which its Cancel ends (exportReads.ts `checkForExport`).
+  const offline = await offlineSources(
+    ctx,
+    await checkForExport(ctx.signal, () => loadTimeline(ctx.store).catch(() => null)),
+  );
   if (offline.length)
     return {
       ok: false,
@@ -4076,6 +5659,11 @@ export async function exportTimelineTool(
       ...(retrying?.processor ? { mode: "quality" as const } : {}),
       // A Try again after an export that ran a lean render path builds 0.27.0's recipe (leanOptions.ts `plain`).
       ...(retrying?.plain ? { lean: { plain: true } } : {}),
+      // The app's own restart after a memory stop of an export that spent extra memory for speed: today's proven command.
+      ...(retrying?.frugal ? { frugal: true } : {}),
+      // Long exports in segments (exportSegments.ts): the server's switch takes them away, and so does a start again of one that was drawn in them, and
+      // today's streamed plan is built. On, nothing is added. The switch is read again as the export is handed over (`prepareRenderSubmission`, `replan`).
+      ...(exportFlag("segments") && !retrying?.unsegmented ? {} : { segments: false }),
     },
     { args, processor: retrying?.processor === true },
   );
@@ -4119,18 +5707,24 @@ export async function exportTimelineTool(
     },
   );
   // If it fails, one click on the chat card starts it again.
-  offerExportRetry(sub.job_id, retryOf(callArgs, ctx, moved, retrying?.plain));
+  offerExportRetry(
+    sub.job_id,
+    retryOf(callArgs, ctx, moved, retrying?.plain, retrying?.unsegmented),
+  );
 
   // Don't leak the OS Downloads path to the model — return only the filename. When the caller
   // NAMED the destination it already knows the path, so there is nothing to disclose either way.
   const round3 = (s: number) => Math.round(s * 1000) / 1000;
   const total = prepared.plan.duration;
   const card = prepared.branding?.endcardDuration ?? 0;
-  // Without this an agent reads the end card's extra seconds as a broken export.
-  const brandNote = prepared.branding
-    ? `${prepared.branding.watermark ? "The ArtDaddy watermark and end card are added" : "The ArtDaddy end card is added; the corner watermark is disabled for this account"}: this file runs ` +
-      `${total.toFixed(1)} s, ${(total - card).toFixed(1)} s of timeline plus a ${card.toFixed(1)} s end card.`
-    : "";
+  // Without this an agent reads the end card's extra seconds as a broken export. A paid plan can leave either part out (art-daddy/backlog#12),
+  // and the note then claims only what the file carries.
+  const brandNote = !prepared.branding
+    ? ""
+    : prepared.branding.endcard === null
+      ? `The ArtDaddy watermark is added; the end card is disabled for this account: this file runs ${total.toFixed(1)} s, the timeline's length.`
+      : `${prepared.branding.watermark ? "The ArtDaddy watermark and end card are added" : "The ArtDaddy end card is added; the corner watermark is disabled for this account"}: this file runs ` +
+        `${total.toFixed(1)} s, ${(total - card).toFixed(1)} s of timeline plus a ${card.toFixed(1)} s end card.`;
   // When the caller NAMED the destination it already knows the path, so there is nothing to disclose either way;
   // a folder the person chose in the app is theirs, not the assistant's, and so is its name.
   const where = moved
@@ -4174,12 +5768,14 @@ export async function exportTimelineTool(
  *  was made, and `placed` the folder the person had chosen for it, if any: a Try again starts in that folder, and the
  *  card's Save somewhere else replaces it for this and every later try. `staysPlain` says this export was itself started
  *  plain (a Try again of one that ran a lean render path): it has no lean path of its own on its record, so every Try again
- *  after it stays plain, as the folder does. */
+ *  after it stays plain, as the folder does. `staysUnsegmented` says the same of an export started again without segments
+ *  (exportQueue.ts `startsUnsegmented`): its own plan is not segmented, so its record cannot say so, and no later attempt is drawn in them. */
 function retryOf(
   args: Args,
   ctx: ClientToolContext,
   placed?: MovedTo,
   staysPlain?: true,
+  staysUnsegmented?: true,
 ): ExportRetry {
   const request = { ...args };
   const later = ctx.detach?.() ?? ctx;
@@ -4211,6 +5807,8 @@ function retryOf(
         ...(options.processor ? { processor: true as const } : {}),
         ...(options.restart ? { restart: options.restart } : {}),
         ...(options.plain || staysPlain ? { plain: true as const } : {}),
+        ...(options.unsegmented || staysUnsegmented ? { unsegmented: true as const } : {}),
+        ...(options.frugal ? { frugal: true as const } : {}),
       },
       folder ? { dir: folder } : undefined,
     );
@@ -4277,29 +5875,82 @@ export interface Carried {
   route?: RouteKind;
 }
 
+/** The population this PC's measurements of a plan's export are kept under and read from (exportOptions.ts `CalibrationEngine`): its
+ *  selection's backend, except a long export drawn in segments (`segmentedChipPlan`), which runs on the one-pass engine's backend as a plain
+ *  step sequence but is measured apart, as `segments-v1`. The ONE reading for a plan: what its run is learned under (`prepareRenderSubmission`)
+ *  and what its rung, its frugal build and its estimate read (`planned`, the queue through the recorded descriptor). */
+export function calibrationEngineOf(plan: RenderPlan): CalibrationEngine {
+  return plan.segments ? "segments-v1" : (plan.selection?.backend ?? "file-sequence-v1");
+}
+
 /** The command of an export at the rung the plan chooses for this PC right now (exportPlan.ts): the gentlest
  *  rung only when this PC's own history says the normal one will not fit its free memory. Decided here, once,
- *  because the command is captured and fingerprinted from this point on. */
+ *  because the command is captured and fingerprinted from this point on. The free memory is read once, here: the
+ *  command is built under its ceiling (ExportOptions `memoryCeiling`, so in a one-pass export the graphics chip encodes
+ *  the clips' decoders get the threads a share of it holds, decoderBudget.ts), and the rung is chosen on the same
+ *  reading, among the rungs that command really has. A PC whose free memory cannot be read gets today's command. And built
+ *  frugal (today's proven command, ExportOptions `frugal`) when its settings that spend extra memory for speed are known
+ *  not to fit: a peak they reached on this shape on this PC, a stop at a memory limit included, is over what the PC can
+ *  give the export now on that same reading (exportPlan.ts `extraMemoryFits`). Nothing measured with them: they run, and a
+ *  stop is started again frugal. */
 async function planned(
   ctx: ClientToolContext,
   job: Parameters<typeof queueRenderJob>[1],
 ): Promise<{ job: Parameters<typeof queueRenderJob>[1]; decision: RungDecision }> {
-  const built = job.plan;
-  const decision = await decideRung({
+  const resources = await resourcesNow(job.destPath, ctx.signal);
+  const raw = resources?.available_memory_bytes;
+  const free = typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : null;
+  const built = (free !== null ? rebuildWithin(job.plan, ceilingBytes(free)) : null) ?? job.plan;
+  const history = useExportJob.getState().calibrations;
+  const shape = {
     workload: built.workload,
     output: built.output,
     quality: job.quality || "medium",
-    engine: built.selection?.backend ?? "file-sequence-v1",
-    encoder: built.encoder ?? "x264-crf",
-    history: useExportJob.getState().calibrations,
+    engine: calibrationEngineOf(built),
+    encoder: built.encoder ?? ("x264-crf" as const),
+  };
+  const decision = await decideRung({
+    ...shape,
+    history,
     destPath: job.destPath,
     signal: ctx.signal,
     minRung: Math.max(rungOf(job.minRung), rungOf(built.rung)),
     ladder: ladderOf(built),
     enabled: exportFlag("plan_rung"),
+    resolve: async () => resources,
   });
   const rebuilt = decision.rung > rungOf(built.rung) ? rebuildAtRung(built, decision.rung) : null;
-  return { job: rebuilt ? { ...job, plan: rebuilt } : job, decision };
+  const plan = rebuilt ?? built;
+  const peaks = extraMemoryPeaks(
+    shape.workload,
+    shape.output,
+    shape.quality,
+    shape.engine,
+    history,
+    shape.encoder,
+  );
+  // Worked out only for an export of a kind that has run with those settings here: every other export is planned as before.
+  const frugal =
+    peaks.length > 0 &&
+    free !== null &&
+    spendsExtraMemory(plan) &&
+    !extraMemoryFits(peaks, free, rungOf(plan.rung))
+      ? rebuildFrugal(plan)
+      : null;
+  const chosen = frugal ?? plan;
+  return { job: chosen === job.plan ? job : { ...job, plan: chosen }, decision };
+}
+
+/** What the PC has for an export now, or null when it cannot be read; never throws. */
+async function resourcesNow(
+  destPath: string,
+  signal?: AbortSignal,
+): Promise<ExportResources | null> {
+  try {
+    return await resolveExportResources(destPath, signal);
+  } catch {
+    return null;
+  }
 }
 
 /** A chip's plan is checked once more as it is handed over (exportChoice.ts, I-S4-1): the choice was made a moment ago,
@@ -4325,12 +5976,28 @@ async function onProvenEncoder(
   return { ...job, plan: back };
 }
 
+/** The submission of an export built in segments, built again without them from the same snapshot (the plan's own builder, everything else as
+ *  it was: `segments: false` is today's command, byte for byte), as the queue asks for it once the server's switch is off (`replan`). Throws
+ *  when the plan cannot be built again: the switch is not passed over. */
+async function unsegmentedSubmission(
+  ctx: ClientToolContext,
+  original: Parameters<typeof queueRenderJob>[1],
+  carry?: Carried,
+): Promise<Parameters<typeof submitExport>[0]> {
+  const plan = rebuilders.get(original.plan)?.({ segments: false });
+  if (!plan) throw new Error("the export could not be built without segments; export it again");
+  return prepareRenderSubmission(ctx, { ...original, plan }, carry);
+}
+
 export async function prepareRenderSubmission(
   ctx: ClientToolContext,
   original: Parameters<typeof queueRenderJob>[1],
   carry?: Carried,
 ): Promise<Parameters<typeof submitExport>[0]> {
   const { job, decision } = await planned(ctx, await onProvenEncoder(ctx, original));
+  // Worked out on the plan as it was built (its rebuilds are known only by it, not by a copy): the queue keeps it beside the
+  // export, never in the job the app process is handed, for the restart and the plan to read (exportRestart.ts).
+  const extraMemory = spendsExtraMemory(job.plan);
   const request = structuredClone(job);
   const renderPlan = request.plan;
   if (
@@ -4345,20 +6012,24 @@ export async function prepareRenderSubmission(
     throw new Error("captured export has no supported snapshot fingerprint");
   }
   const requestSha256 = await renderFingerprint(request);
-  await runProjectMutation(
-    ctx.store.projectDir,
-    "admit captured export request",
-    async (document, lease) => {
-      if (
-        !ctx.store.sessionLive() ||
-        request.admission.projectDir !== ctx.store.projectDir ||
-        (document && request.admission.documentSessionId !== String(document.sessionId))
-      ) {
-        throw new Error("captured export belongs to a closed or different project session");
-      }
-      lease?.assertCanCommit();
-    },
-    { origin: ctx.origin, signal: ctx.signal },
+  // The request is checked against its project in the project's gate: a wait of the export's start, which its Cancel ends with no deadline
+  // (exportReads.ts `checkForExport`). The check itself is the gate's: the session, and the lease's own check of the Cancel and the origin.
+  await checkForExport(ctx.signal, () =>
+    runProjectMutation(
+      ctx.store.projectDir,
+      "admit captured export request",
+      async (document, lease) => {
+        if (
+          !ctx.store.sessionLive() ||
+          request.admission.projectDir !== ctx.store.projectDir ||
+          (document && request.admission.documentSessionId !== String(document.sessionId))
+        ) {
+          throw new Error("captured export belongs to a closed or different project session");
+        }
+        lease?.assertCanCommit();
+      },
+      { origin: ctx.origin, signal: ctx.signal },
+    ),
   );
   const jobs = await jobSupervisor();
   if (renderPlan.transport && !jobs?.delivery)
@@ -4381,7 +6052,7 @@ export async function prepareRenderSubmission(
       workload: renderPlan.workload,
       output: renderPlan.output,
       quality: request.quality || "medium",
-      engine: renderPlan.selection.backend,
+      engine: calibrationEngineOf(renderPlan),
       encoder: renderPlan.encoder ?? ("x264-crf" as const),
       revision: EXPORT_SPEED_REVISION,
       // Left out at the normal rung, so every measurement made before rungs existed reads the same.
@@ -4397,9 +6068,19 @@ export async function prepareRenderSubmission(
       free_bytes: decision.freeBytes,
       fits: decision.plan.fits,
       needed_free_bytes: decision.plan.neededFreeBytes,
-      // Which of the lean render paths ran for this export and why a clip kept 0.27.0's recipe (leanRecord.ts: two closed lists of words, no counts).
+      // Which of the lean render paths ran for this export and why a clip kept 0.27.0's recipe (leanRecord.ts: two closed lists of words, no counts),
+      // and whether fix 4 joined spans (only the queue reads it: a failure of such an export is started again plain).
       ...(renderPlan.lean
-        ? { lean: { ran: [...renderPlan.lean.ran], kept: [...renderPlan.lean.kept] } }
+        ? {
+            lean: {
+              ran: [...renderPlan.lean.ran],
+              kept: [...renderPlan.lean.kept],
+              ...(renderPlan.lean.joined ? { joined: true as const } : {}),
+              // Drawn in segments and joined by copying (exportSegments.ts): read only by the queue, as `joined` is: a failure of such an
+              // export is never started again in segments (exportQueue.ts `startsUnsegmented`).
+              ...(renderPlan.lean.segmented ? { segmented: true as const } : {}),
+            },
+          }
         : {}),
     },
     // How the encoder was chosen: the story's chip test and mode events and the report's encoder, chip and reason.
@@ -4416,6 +6097,14 @@ export async function prepareRenderSubmission(
     frame: renderPlan.frame,
     ...(renderPlan.steps
       ? { stepDurations: [...renderPlan.steps.map((step) => step.duration), renderPlan.duration] }
+      : {}),
+    ...(renderPlan.segments && renderPlan.steps
+      ? {
+          stepRoles: [
+            ...renderPlan.steps.map((step) => step.role ?? ("segment" as const)),
+            "join" as const,
+          ],
+        }
       : {}),
     audioMustSpanVideo: renderPlan.audioMustSpanVideo,
     audioExpected: renderPlan.audioExpected,
@@ -4440,6 +6129,17 @@ export async function prepareRenderSubmission(
     ...(carry?.waived?.length ? { waived: carry.waived } : {}),
     ...(carry?.restart ? { restart: carry.restart } : {}),
     ...(carry?.route ? { route: carry.route } : {}),
+    ...(extraMemory ? { extraMemory: true as const } : {}),
+    // A long export drawn in segments is handed to the app process only while the server's switch allows them. Read here, at the queue's door
+    // (exportQueue.ts `confirmExportRequest`): once it is off, the same export is built again from the same snapshot without them, today's
+    // command, and goes through this function again (planned, its request fingerprinted afresh, its job described anew). An export the app
+    // process already holds, queued there behind another or running, runs as it was handed over: that guarantee is for exports not handed over.
+    ...(renderPlan.segments
+      ? {
+          replan: async () =>
+            exportFlag("segments") ? null : unsegmentedSubmission(ctx, original, carry),
+        }
+      : {}),
     submissionSignal: ctx.signal,
     workload: renderPlan.workload,
     ...(request.outputDirectory ? { outputDirectory: request.outputDirectory } : {}),
@@ -4452,13 +6152,28 @@ export async function prepareRenderSubmission(
       // Not bound to the turn: it is over by the time ffmpeg runs, and Stop, the next message or a
       // project switch must not kill a render nobody cancelled. Only the queue's signal reaches it.
       const base = ctx.detach?.() ?? ctx;
+      // Every command this export starts through the page (the checks of the finished file, the explanation of a failure) is the
+      // export's own: the app starts it owned by the app and at full speed (command.ts `exportRunner`, round 2 of #160's review).
+      // The render itself is the app's job, started by the app's own door (jobs/budget.rs).
+      const pageRunner = exportRunner(base.runner);
       const runner = jobs
-        ? supervisedRunner(base.runner, jobs, {
+        ? supervisedRunner(pageRunner, jobs, {
             id: jobId,
             lane: "export",
             meta: {
               kind: "export",
               ...(renderPlan.transport ? { renderTransport: renderPlan.transport } : {}),
+              // A segmented export (exportSegments.ts): its sound and its segments depend on nothing but the export's sources, and the join on
+              // all of them, so the app process may run several of them at once (the commands' indices, inclusive, and how many at once). An
+              // app process that does not read it runs them one after another, as every step sequence runs.
+              ...(renderPlan.segments && renderPlan.steps
+                ? {
+                    renderParallel: {
+                      independent: [0, renderPlan.steps.length - 1],
+                      width: SEGMENTS_AT_ONCE,
+                    },
+                  }
+                : {}),
               // Whether the app process stops this job when the PC itself runs short of memory: the server's
               // switch (api/exportFlags.ts), read as the job is handed over. The process treats silence as on.
               pcFloor: exportFlag("pc_floor"),
@@ -4477,7 +6192,7 @@ export async function prepareRenderSubmission(
               telemetry: submittedMeta ?? telemetry,
             },
           })
-        : base.runner;
+        : pageRunner;
       const detached: ClientToolContext = { ...base, runner, signal };
       const res = (await executeRender(detached, renderPlan, request.stagePath)) as {
         ok?: boolean;

@@ -9,7 +9,7 @@
 import { createHash } from "node:crypto";
 
 import { startTimer } from "../../lib/timing";
-import { APP_VERSION, expect, knownBug, Rig, test } from "./lib/rig";
+import { APP_VERSION, expect, Rig, test } from "./lib/rig";
 
 const browserName = () => test.info().project.name;
 
@@ -275,16 +275,13 @@ test.describe("signing out", () => {
 });
 
 test.describe("the test sign-in bypass (CI's real-app lanes)", () => {
+  // art-daddy/backlog#102: with no saved sign-in the session is locked, and under the bypass, where no sign-in screen
+  // shows, that must not hold the build check back. Every test build now has no saved sign-in of its own (#442).
   test("with the bypass and no saved sign-in, the app still opens", async ({ qa }) => {
-    knownBug(
-      'art-daddy/backlog#102: Under the test sign-in bypass with no saved sign-in, the app stays on "Verifying ArtDaddy"',
-      /getByRole\('button', \{ name: 'File', exact: true \}\)/,
-    );
     qa.shell.refreshToken = null;
     await qa.open();
-    await expect(qa.page.getByRole("heading", { name: "Verifying ArtDaddy" })).toBeVisible({
-      timeout: 90_000,
-    });
-    await expect(qa.menu("File")).toBeVisible({ timeout: 20_000 });
+    await expect(qa.menu("File")).toBeVisible({ timeout: 90_000 });
+    expect(qa.requests("/client/compatibility").length).toBeGreaterThan(0);
+    expect(qa.requests("/auth/desktop/refresh")).toHaveLength(0);
   });
 });

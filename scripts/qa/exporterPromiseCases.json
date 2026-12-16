@@ -21,6 +21,7 @@
   },
   "sourceClasses": {
     "generated": { "realWorld": false, "provenance": "Locally generated moving pattern and distinct stereo tones; never labelled real phone footage." },
+    "generated-photos": { "realWorld": false, "provenance": "A locally generated moving-pattern lead video and locally generated 12 MP test-pattern JPEG photos with distinct hues; never labelled real phone photos." },
     "screen-recording": { "realWorld": true, "path": "e2e/ui/fixtures/mac-recording-preview.mp4", "provenance": "Existing local macOS screen-recording regression fixture; record its actual metadata and SHA256 at run time." },
     "phone-vfr-rotation": { "realWorld": true, "path": null, "provenance": "An original phone recording with variable frame rate and rotation is required. Missing input is blocked, never passed or replaced by a synthetic clip." },
     "web-download": { "realWorld": true, "path": null, "provenance": "A real downloaded clip with recorded origin and redistribution permission is required. Missing input is blocked, never counted as passed." }
@@ -33,6 +34,10 @@
     { "id": "4k-four-videos", "line": "4k", "kind": "promise", "source": "generated", "width": 3840, "height": 2160, "fps": 30, "durationSeconds": 1800, "visualClips": 240, "videoLayers": 4, "captions": false, "audio": true, "speedFactor16gb": 4 },
     { "id": "heavy-eight-things", "line": "heavy-hd", "kind": "promise", "source": "generated", "width": 1920, "height": 1080, "fps": 30, "durationSeconds": 600, "visualClips": 140, "videoLayers": 7, "captions": true, "audio": true, "speedFactor16gb": 4 },
     { "id": "heavy-eight-videos", "line": "heavy-hd", "kind": "promise", "source": "generated", "width": 1920, "height": 1080, "fps": 30, "durationSeconds": 600, "visualClips": 160, "videoLayers": 8, "captions": false, "audio": true, "speedFactor16gb": 4 },
+    { "id": "photos-turn-zoom", "line": "photos-turn-zoom", "kind": "promise", "source": "generated-photos", "width": 1080, "height": 1920, "fps": 30, "durationSeconds": 4, "visualClips": 3, "videoLayers": 1, "captions": false, "audio": true, "speedFactor16gb": 2,
+      "photos": { "count": 2, "width": 3024, "height": 4032, "leadSeconds": 2, "zoom": [1.5, 1], "turnDegrees": [0, 20], "plan": "export-dialog-lean" } },
+    { "id": "4k-pilot-twice", "line": "4k-pilot-twice", "kind": "promise", "source": "generated", "width": 3840, "height": 2160, "fps": 30, "durationSeconds": 10, "visualClips": 6, "videoLayers": 3, "captions": true, "audio": true, "speedFactor16gb": 4 },
+    { "id": "youtube-hd-2min", "line": "ordinary-hd-2min", "kind": "promise", "source": "generated", "width": 1920, "height": 1080, "fps": 30, "durationSeconds": 120, "visualClips": 50, "videoLayers": 1, "captions": true, "audio": true, "speedFactor16gb": 2 },
     { "id": "hd60", "line": "hd60", "kind": "promise", "source": "generated", "width": 1920, "height": 1080, "fps": 60, "durationSeconds": 60, "visualClips": 20, "videoLayers": 1, "captions": true, "audio": true, "speedFactor16gb": 2 },
     { "id": "screen-recording", "line": "real-screen-recording", "kind": "promise", "source": "screen-recording", "width": 1920, "height": 1080, "fps": 30, "durationSeconds": 10, "visualClips": 1, "videoLayers": 1, "captions": true, "audio": true, "speedFactor16gb": 2 },
     { "id": "phone-vfr-rotation", "line": "real-phone-vfr-rotation", "kind": "promise", "source": "phone-vfr-rotation", "width": 1080, "height": 1920, "fps": 30, "durationSeconds": 10, "visualClips": 1, "videoLayers": 1, "captions": true, "audio": true, "speedFactor16gb": 2 },

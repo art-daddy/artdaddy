@@ -12,6 +12,7 @@ import {
   IMAGE_MODELS,
   MUSIC_MODELS,
   RETIRED_IMAGE_MODELS,
+  RETIRED_TTS_MODELS,
   TTS_MODELS,
   VIDEO_MODELS,
   imageCount,
@@ -20,7 +21,7 @@ import {
   resolveTtsBackend,
   videoReferences,
   videoSeconds,
-  voiceoverContents,
+  voiceoverScript,
 } from "./genModels";
 
 // What a model can send: any JSON value.
@@ -172,6 +173,69 @@ describe("resolveTtsBackend", () => {
       expect(resolveTtsBackend(other.id), other.id).toBeNull();
     expect(resolveTtsBackend("no-such-model")).toBeNull();
   });
+
+  // The voices Google shuts down on 18 Dec 2026 can still be named, by the app's old id, Google's id or the label, written any way
+  // the server would also read them; each runs its replacement (the mapping itself is held to the owner's choice in
+  // genModels.offer.conformance.test.ts).
+  it("finds the replacement of a retired voice, however its name is written", () => {
+    for (const [name, by] of [
+      ["gemini-tts-pro-2.5", "gemini-3.8-flash-tts"],
+      [" GEMINI_TTS_PRO_2.5 ", "gemini-3.8-flash-tts"],
+      ["Gemini 2.5 Pro TTS", "gemini-3.8-flash-tts"],
+      ["gemini-2.5-pro-preview-tts", "gemini-3.8-flash-tts"],
+      ["Gemini Flash TTS", "gemini-3.8-flash-tts"],
+      ["GEMINI-3.1-FLASH-TTS-PREVIEW", "gemini-3.8-flash-tts"],
+      ["gemini tts flash 2.5", "gemini-3.8-flash-lite-tts"],
+      [
+        "\uFF47\uFF45\uFF4D\uFF49\uFF4E\uFF49\uFF0D\uFF54\uFF54\uFF53\uFF0D\uFF46\uFF4C\uFF41\uFF53\uFF48",
+        "gemini-3.8-flash-tts",
+      ], // full-width
+    ])
+      expect(resolveTtsBackend(name), JSON.stringify(name)).toBe(by);
+  });
+
+  it("finds it for any letter case and any run of spaces, underscores or dashes between the words", () => {
+    const separator = fc
+      .array(fc.constantFrom(" ", "_", "-", "\t"), { minLength: 1, maxLength: 3 })
+      .map((s) => s.join(""));
+    fc.assert(
+      fc.property(
+        fc.constantFrom(...Object.keys(RETIRED_TTS_MODELS)),
+        fc.infiniteStream(fc.boolean()),
+        fc.infiniteStream(separator),
+        (name, upper, gaps) => {
+          const written = name
+            .split("-")
+            .map((word) =>
+              [...word].map((c) => (upper.next().value ? c.toUpperCase() : c)).join(""),
+            )
+            .reduce((acc, word) => `${acc}${gaps.next().value}${word}`);
+          return resolveTtsBackend(written) === RETIRED_TTS_MODELS[name];
+        },
+      ),
+    );
+  });
+
+  it("maps only a retired voice's own name, always to a voice on offer, never one on offer to another", () => {
+    for (const near of [
+      "gemini-tts-flash-2",
+      "gemini-tts-flash-3.8",
+      "gemini-tts",
+      "gemini-tts-pro",
+      "gemini-tts-pro-2.6",
+      "gemini-3.1-flash-tts",
+      "gemini-3.9-flash-tts",
+      "gemini-2.5-flash",
+      "Gemini 3.8 Flash TTS",
+    ])
+      expect(resolveTtsBackend(near), near).toBeNull();
+    const onOffer = TTS_MODELS.map((m) => m.id);
+    for (const [gone, by] of Object.entries(RETIRED_TTS_MODELS)) {
+      expect(onOffer, `${gone} is retired, so it is not offered`).not.toContain(gone);
+      expect(AUDIO_BY_ID[by]?.category, `${gone} is spoken by a voice on offer`).toBe("tts");
+    }
+    for (const m of TTS_MODELS) expect(resolveTtsBackend(m.id), m.id).toBe(m.backend_id);
+  });
 });
 
 describe("resolveMusicModel", () => {
@@ -188,15 +252,41 @@ describe("resolveMusicModel", () => {
   });
 });
 
-describe("voiceoverContents", () => {
-  it("is the text alone with no style, and the style as a prefix with one", () => {
-    expect(voiceoverContents("hi there", "")).toBe("hi there");
-    expect(voiceoverContents("hi there", "calm")).toBe("calm: hi there");
+describe("voiceoverScript", () => {
+  // Whitespace JavaScript trims, in any mix: a note made only of it says nothing.
+  const blank = fc
+    .array(fc.constantFrom(" ", "\t", "\n", "\r", "\u00a0", "\u2003", "\u3000", "\ufeff"), {
+      maxLength: 6,
+    })
+    .map((s) => s.join(""));
+
+  it("sends the words as they were asked, and never the note in front of them", () => {
+    fc.assert(
+      fc.property(fc.string(), fc.oneof(fc.string(), blank, json), (words, note) => {
+        expect(voiceoverScript(words, note).text).toBe(words.trim());
+      }),
+    );
+    expect(voiceoverScript("  hi there ", "calm and reassuring")).toEqual({
+      text: "hi there",
+      style: "calm and reassuring",
+    });
+    expect(voiceoverScript("hi", "calm:")).toEqual({ text: "hi", style: "calm:" });
   });
 
-  it("does not double a trailing colon on the style", () => {
-    expect(voiceoverContents("hi", "calm:")).toBe("calm: hi");
-    expect(voiceoverContents("hi", "calm::")).toBe("calm: hi");
-    expect(voiceoverContents("hi", "a:b")).toBe("a:b: hi");
+  it("sends a note that says something apart, as it was written less the space around it", () => {
+    fc.assert(
+      fc.property(blank, fc.string({ minLength: 1 }), blank, (before, note, after) => {
+        fc.pre(note.trim() !== "");
+        expect(voiceoverScript("hi", `${before}${note}${after}`).style).toBe(note.trim());
+      }),
+    );
+  });
+
+  it("sends no style at all for a note that is missing or blank", () => {
+    fc.assert(
+      fc.property(fc.oneof(blank, fc.constant(undefined), fc.constant(null)), (note) => {
+        expect(Object.keys(voiceoverScript("hi", note))).toEqual(["text"]);
+      }),
+    );
   });
 });

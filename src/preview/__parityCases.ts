@@ -229,6 +229,33 @@ export const PARITY_CASES: readonly ParityCase[] = [
       ),
   },
   {
+    // art-daddy/backlog#467: the agent often writes word-by-word captions as one run. The references are frames of the
+    // export of the same words written one run per word (what add_captions writes), made at client staging a3b4351e
+    // before a run was split into words: one word, two, then all three, a third of the caption each. Before the split
+    // the export and the preview both drew the whole line at frames 10 and 30. (With an outline or a box the export
+    // still equals these words' export, but the painters' outlines and boxes differ beyond the tolerance even with every
+    // word shown, so a styled reveal is not held here.)
+    name: "word-reveal-one-run",
+    what: "a word-by-word caption written as one run (the word-reveal preset), at each of its three words",
+    frames: [10, 30, 50],
+    knownIn: {
+      webkit:
+        'row 18 (art-daddy/backlog#120): WebKit sets canvas text with textBaseline "middle" about 0.1 em lower than Chromium, so the preview draws the caption lower than the export',
+    },
+    timeline: (ref) =>
+      timeline(
+        track("v1", "video", 0, [video("a", "clipA", ref, [0, 60])]),
+        track("captions", "text", 1, [
+          text("cap", [0, 60], {
+            content: [{ text: "like and subscribe" }],
+            animation: { preset: "word-reveal" },
+            style: { size: 44 },
+            transform: { position: { x: 0.5, y: 0.85 } },
+          }),
+        ]),
+      ),
+  },
+  {
     name: "crossfade",
     what: "a crossfade between two clips, a quarter, half and three quarters of the way",
     frames: [40, 45, 50],
@@ -550,3 +577,138 @@ export const KNOWN_MISMATCH_CASES: readonly ParityCase[] = [
 ];
 
 export const ALL_PARITY_CASES: readonly ParityCase[] = [...PARITY_CASES, ...KNOWN_MISMATCH_CASES];
+
+/** art-daddy/backlog#467: a reveal (a word-by-word caption) and, at some of its frames, a still caption of exactly what
+ *  the export's step draws then. Each painter must draw the reveal as it draws that still caption: the export's steps
+ *  are held to the stills' in renderPlan.wordReveal.test.ts, the preview's pictures in the browser lane
+ *  (e2e/ui/parity.spec.ts). There the preview is compared with itself, so the two painters' own differences (the
+ *  hub's rows) do not enter. */
+export interface RevealCase {
+  name: string;
+  what: string;
+  /** The frame, holding one caption with these fields. */
+  timeline(clip: Extra): Timeline;
+  /** The reveal's own fields. */
+  reveal: Extra;
+  /** A frame, and the fields of the still caption the reveal draws as then. */
+  stills: ReadonlyArray<readonly [number, Extra]>;
+}
+
+/** One caption, frames 0 to 180, set left and from the top in a frame of `width` x 480, so a line of a reveal starts
+ *  where the same line of a still caption does. */
+const revealFrame =
+  (width: number, size: number) =>
+  (clip: Extra): Timeline => ({
+    units: "frames",
+    canvas: { width, height: 480, fps: 30 },
+    tracks: [
+      track("captions", "text", 0, [
+        text("cap", [0, 180], {
+          style: { size, align: "left", anchor_v: "top" },
+          transform: { position: { x: 0.5, y: 0.1 } },
+          ...clip,
+        }),
+      ]),
+    ],
+  });
+
+const still = (lines: string[]): Extra => ({ text: lines.join("\n") });
+
+export const REVEAL_CASES: readonly RevealCase[] = [
+  {
+    // Japanese written with spaces, as one run: the frame is narrow enough to wrap it onto four lines, and a space
+    // that ends a line rides on that line's last word. Round 1 of #467 drew each line after the first a character or
+    // two of the next word early in the preview (at frame 75 "京都 横" where the export shows "京都").
+    name: "wrapped-japanese",
+    what: "a word-by-word caption in Japanese written with spaces, wrapped onto four lines, at each of its words",
+    timeline: revealFrame(320, 60),
+    reveal: {
+      content: [{ text: "東京 大阪 京都 横浜 神戸 名古屋" }],
+      animation: { build: "word-by-word" },
+    },
+    stills: [
+      [15, still(["東京"])],
+      [45, still(["東京 大阪"])],
+      [75, still(["東京 大阪", "京都"])],
+      [105, still(["東京 大阪", "京都 横浜"])],
+      [135, still(["東京 大阪", "京都 横浜", "神戸"])],
+      [165, still(["東京 大阪", "京都 横浜", "神戸", "名古屋"])],
+    ],
+  },
+  {
+    // One run in its own colour (art-daddy/backlog#480): the export reveals it a word at a time, each word in the run's
+    // colour, and the preview reveals the same words (it draws them in the caption's colour, the hub's row 11, as it
+    // draws the still captions: the two are compared for which words show). Round 2 of #467 drew it whole in both.
+    name: "styled-one-run",
+    what: "a word-by-word caption written as one run in its own colour, at each of its words",
+    timeline: revealFrame(640, 40),
+    reveal: {
+      content: [{ text: "Like and subscribe", style: { color: "#ff0000" } }],
+      animation: { build: "word-by-word" },
+    },
+    stills: [
+      [15, { content: [{ text: "Like", style: { color: "#ff0000" } }] }],
+      [75, { content: [{ text: "Like and", style: { color: "#ff0000" } }] }],
+      [165, { content: [{ text: "Like and subscribe", style: { color: "#ff0000" } }] }],
+    ],
+  },
+  {
+    // Two runs in looks of their own (#480): each run's words come on one at a time. Before, the preview revealed a run
+    // at a time (both words of the first run at frame 30, where the export's step shows one) and the export drew the
+    // whole line throughout.
+    name: "styled-runs",
+    what: "a word-by-word caption of two runs in their own colours, two words each, at each of its words",
+    timeline: revealFrame(640, 40),
+    reveal: {
+      content: [
+        { text: "Like and", style: { color: "#ff2020" } },
+        { text: "subscribe now", style: { color: "#20ff20", bold: true } },
+      ],
+      animation: { build: "word-by-word" },
+    },
+    stills: [
+      [30, { content: [{ text: "Like", style: { color: "#ff2020" } }] }],
+      [60, { content: [{ text: "Like and", style: { color: "#ff2020" } }] }],
+      [
+        100,
+        {
+          content: [
+            { text: "Like and", style: { color: "#ff2020" } },
+            { text: "subscribe", style: { color: "#20ff20", bold: true } },
+          ],
+        },
+      ],
+      [
+        170,
+        {
+          content: [
+            { text: "Like and", style: { color: "#ff2020" } },
+            { text: "subscribe now", style: { color: "#20ff20", bold: true } },
+          ],
+        },
+      ],
+    ],
+  },
+  {
+    // A hero word, as add_captions writes one (#480): a run per word, one of them the hero. The export now reveals it
+    // at its time in the emphasis colour (it drew the whole line before). The preview draws a reveal's words in the
+    // emphasis colour (row 11), so the stills are drawn in it too: compared for which words show, not for colour.
+    name: "hero-word",
+    what: "a word-by-word caption written a run per word with a hero word, at each of its words",
+    timeline: revealFrame(640, 40),
+    reveal: {
+      content: [{ text: "Like" }, { text: "and", emphasis: true }, { text: "subscribe" }],
+      animation: { build: "word-by-word", emphasis: { kind: "color", color: "#ffd400" } },
+    },
+    stills: (
+      [
+        [15, "Like"],
+        [75, "Like and"],
+        [165, "Like and subscribe"],
+      ] as const
+    ).map(([frame, words]): readonly [number, Extra] => [
+      frame,
+      { text: words, style: { size: 40, align: "left", anchor_v: "top", color: "#ffd400" } },
+    ]),
+  },
+];

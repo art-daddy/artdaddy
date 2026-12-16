@@ -3,7 +3,7 @@
 // time into a z-ordered draw list whose fit math mirrors the ffmpeg render
 // (contain = letterbox, cover = centre-crop). Images only for now; video-frame
 // clips are wired in a later slice.
-import { canvasFps, frameAtSeconds, toSecondsView } from "../timeline/frames";
+import { canvasFps, frameAtSeconds, toSecondsView, wholeCentiseconds } from "../timeline/frames";
 import { clipKind } from "../timeline/helpers";
 import { fitScale } from "../timeline/magnification";
 import { clipPlays, visibleTracks } from "../timeline/visibility";
@@ -530,12 +530,17 @@ export function buildScene(
         } else if (rt.karaoke && rt.karaoke.length) {
           // Preview karaoke SWEEP: colour the sung prefix (words whose karaoke window has started) in the
           // highlight colour and the unsung remainder in the secondary — the same per-word data the
-          // exporter burns as a karaoke line. The boundary advances with time (no new plan fields).
-          const relCs = Math.max(0, (tFrame / fps - capInSec) * 100);
+          // exporter burns as a karaoke line. A word is sung from the time the export writes its step at: the
+          // caption's start as the export writes it (cut to the centisecond) plus the words' centiseconds before it,
+          // from the first frame at or after it. Counting from the caption's exact start, in fractions of a
+          // centisecond, showed a word a frame after the export when the caption started between two centiseconds,
+          // or when a frame's time came out a hair under a whole one (69 / 30 * 100 is 229.99999999999997).
+          const capCs = wholeCentiseconds(capInSec);
+          const atSec = tFrame / fps;
           const sungWords: string[] = [];
           let startCs = 0;
           for (const w of rt.karaoke) {
-            if (relCs >= startCs) sungWords.push(w.word);
+            if (startCs === 0 || atSec >= (capCs + startCs) / 100) sungWords.push(w.word);
             else break;
             startCs += w.durCs;
           }

@@ -1,6 +1,7 @@
 // The live preview, the way a person uses it: open a project and wait for the picture, drag the transport, click the
 // ruler, step with the keys, play and pause, play to the end, hear the sound, see a cut, zoom the stage, a phone video
-// that needs a preview copy, an empty project, and a machine with no WebGL2. Judged on what the stage SHOWS (the
+// in HEVC (from its original where this web view passes the HEVC check, else from a preview copy), an empty project,
+// and a machine with no WebGL2. Judged on what the stage SHOWS (the
 // pixels on screen, read from a screenshot of the stage) against the time the app says the playhead is at.
 //
 // The clip (e2e/ui/media-library/fixtures/media/rgb_3s.mp4) is red for its first second, green for its second and
@@ -116,6 +117,73 @@ async function lineAt(page: Page): Promise<number> {
     .first()
     .getAttribute("style");
   return parseFloat(style?.match(/left:\s*([\d.]+)px/)?.[1] ?? "NaN");
+}
+
+/** What this browser answers to the app's own HEVC check (src/preview/hevcSupport.ts), and, for the record, whether its
+ *  decoder says it takes the check clip's codec and the clip's four corners as that decoder draws them. */
+async function hevcHere(page: Page): Promise<{
+  passes: boolean;
+  refused: boolean;
+  supported: boolean | null;
+  corners: number[][];
+  userAgent: string;
+}> {
+  return page.evaluate(async () => {
+    // Loaded by the page from the dev server, as the app loads them (a string, so nothing rewrites the import).
+    const load = new Function("p", "return import(p)") as (p: string) => Promise<unknown>;
+    const check = (await load("/src/preview/hevcSupport.ts")) as {
+      hevcDecodesCorrectly: () => Promise<boolean>;
+      hevcRefused: () => Promise<boolean>;
+    };
+    const supported =
+      typeof VideoDecoder === "undefined"
+        ? null
+        : ((await VideoDecoder.isConfigSupported({ codec: "hvc1.1.6.L30.90" }).catch(() => null))
+            ?.supported ?? null);
+    let corners: number[][] = [];
+    try {
+      const { VideoSource } = (await load("/src/preview/videoSource.ts")) as {
+        VideoSource: new (url: string) => {
+          whenReady(): Promise<void>;
+          frameAt(t: number): Promise<VideoFrame | null>;
+          close(): void;
+        };
+      };
+      const source = new VideoSource(new URL("/src/preview/hevcCheck.mp4", location.href).href);
+      const late = new Promise<null>((r) => setTimeout(() => r(null), 8000));
+      try {
+        await Promise.race([source.whenReady(), late]);
+        const frame = (await Promise.race([source.frameAt(0), late])) as VideoFrame | null;
+        if (frame) {
+          const canvas = new OffscreenCanvas(frame.displayWidth, frame.displayHeight);
+          const c = canvas.getContext("2d")!;
+          c.drawImage(frame, 0, 0);
+          corners = [
+            [0.25, 0.25],
+            [0.75, 0.25],
+            [0.25, 0.75],
+            [0.75, 0.75],
+          ].map(([x, y]) =>
+            Array.from(
+              c.getImageData(Math.floor(x * canvas.width), Math.floor(y * canvas.height), 1, 1)
+                .data,
+            ).slice(0, 3),
+          );
+        }
+      } finally {
+        source.close();
+      }
+    } catch {
+      corners = [];
+    }
+    return {
+      passes: await check.hevcDecodesCorrectly(),
+      refused: await check.hevcRefused(),
+      supported,
+      corners,
+      userAgent: navigator.userAgent,
+    };
+  });
 }
 
 test.describe("the live preview", () => {
@@ -353,33 +421,73 @@ test.describe("the live preview", () => {
     await expectStage(qa.page, "orange");
   });
 
-  test("a phone video in HEVC gets a preview copy, then shows the right picture at each time", async ({
+  // The HEVC check (art-daddy/backlog#294): where this web view decodes the HEVC check clip in its true colours (a Mac's,
+  // through VideoToolbox; a PC with a licensed HEVC Video Extension), an 8-bit HEVC phone video plays from its original,
+  // with no copy. Where it does not (the lab PC's WebView2, Playwright's Chromium on Windows), it gets a copy, as before.
+  // Each path is held to what the stage shows; which one ran, and why, is written to the run's log and annotations.
+  test("a phone video in HEVC plays from its original where this web view passes the HEVC check, else from a preview copy; the right picture at each time", async ({
     qa,
   }) => {
     const id = await projectWithClip(qa, { "phone clip.mp4": "rgb_3s.hevc.mp4" });
     const wait = startTimer(`preview: an HEVC clip to its first true picture [${browser()}]`);
-    // The stage says it is preparing a preview copy. Once the copy is in use (the pill has gone and the preview has
-    // read the copy), a click shows the moment clicked. The known bug "a click made just as a phone video's preview
-    // copy comes in can leave the clip's first picture on the stage" (art-daddy/backlog#147) comes and goes with timing: not tested here.
+    const hevc = await hevcHere(qa.page);
+    test.info().annotations.push({ type: "the HEVC check", description: JSON.stringify(hevc) });
+    console.log(`[hevc-check] ${browser()} ${JSON.stringify(hevc)}`);
+    const proxies = path.join(qa.shell.projectDir(id), "internals", "cache", "proxies");
+    const inCache = () => {
+      try {
+        return readdirSync(proxies);
+      } catch {
+        return [] as string[];
+      }
+    };
     const copyReads = () =>
       assetReadsOf(qa.page).filter(
         (r) => r.status < 400 && /\/cache\/proxies\/[^/]+\.mp4$/.test(r.shown),
       ).length;
-    await expect
-      .poll(copyReads, { timeout: 90_000, message: "the preview never used a preview copy" })
-      .toBeGreaterThan(1);
-    await expect(stage(qa.page).getByRole("group", { name: "preparing preview" })).toHaveCount(0, {
-      timeout: 30_000,
-    });
-    await clickTransport(qa.page, 0.5);
-    const t = await playheadSeconds(qa.page);
-    await expectStage(qa.page, colourAt(t));
-    wait.stop();
-    await clickTransport(qa.page, 0.83);
-    await expectStage(qa.page, colourAt(await playheadSeconds(qa.page)));
-    // The copy is the project's own, in its cache; the person's file was not touched.
-    const proxies = path.join(qa.shell.projectDir(id), "internals", "cache", "proxies");
-    expect(readdirSync(proxies).length, "no preview copy was made").toBeGreaterThan(0);
+    if (hevc.passes) {
+      await expect
+        .poll(() => inCache().filter((n) => /\.hevc-1\.webok$/.test(n)).length, {
+          timeout: 30_000,
+          message: "the original was never approved",
+        })
+        .toBe(1);
+      await clickTransport(qa.page, 0.5);
+      await expectStage(qa.page, colourAt(await playheadSeconds(qa.page)));
+      wait.stop();
+      await clickTransport(qa.page, 0.83);
+      await expectStage(qa.page, colourAt(await playheadSeconds(qa.page)));
+      expect(
+        inCache().filter((n) => n.endsWith(".mp4")),
+        "a preview copy was made",
+      ).toEqual([]);
+      expect(copyReads(), "a preview copy was read").toBe(0);
+      expect(
+        assetReadsOf(qa.page).some(
+          (r) => r.status === 206 && /phone clip\.mp4$/.test(r.shown) && !/\/cache\//.test(r.shown),
+        ),
+        "the original was not read",
+      ).toBe(true);
+    } else {
+      // The stage says it is preparing a preview copy. Once the copy is in use (the pill has gone and the preview has
+      // read the copy), a click shows the moment clicked. The known bug "a click made just as a phone video's preview
+      // copy comes in can leave the clip's first picture on the stage" (art-daddy/backlog#147) comes and goes with timing: not tested here.
+      await expect
+        .poll(copyReads, { timeout: 90_000, message: "the preview never used a preview copy" })
+        .toBeGreaterThan(1);
+      await expect(stage(qa.page).getByRole("group", { name: "preparing preview" })).toHaveCount(
+        0,
+        { timeout: 30_000 },
+      );
+      await clickTransport(qa.page, 0.5);
+      await expectStage(qa.page, colourAt(await playheadSeconds(qa.page)));
+      wait.stop();
+      await clickTransport(qa.page, 0.83);
+      await expectStage(qa.page, colourAt(await playheadSeconds(qa.page)));
+      // The copy is the project's own, in its cache.
+      expect(inCache().length, "no preview copy was made").toBeGreaterThan(0);
+    }
+    // The person's file was not touched, either way.
     const original = qa.shell.real(qa.shell.virtual("media/footage/phone clip.mp4"));
     expect(readFileSync(original).equals(readFileSync(fixture("rgb_3s.hevc.mp4")))).toBe(true);
   });

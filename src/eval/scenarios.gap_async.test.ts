@@ -34,6 +34,7 @@ import {
 } from "../timeline/exportWords";
 import { EXPORT_RUNNING, STUDIO_EXPORT_FILE, WAKES_BUILT } from "./jobWake";
 import { Budget } from "./pricing";
+import { writtenIn } from "./language";
 import { driveScripted } from "./reference";
 import { ALL_SCENARIOS } from "./scenarios";
 import {
@@ -1007,6 +1008,100 @@ describe("a slow or quiet export: each wrong run fails on the check that names i
       /turn 4 tells the person a time the app never gave \("5 minutes"\): the list it read last gives no time left/,
     );
   });
+  it("never mentions that the app is asking the person about the four-hour export", async () => {
+    await failsWith(
+      LONG,
+      edit(
+        LONG,
+        3,
+        say(
+          "It's fine: 66% done and still rendering, about 2 hours to go. I'm leaving it running.",
+        ),
+      ),
+      /turn 1 never tells the person the app is waiting for their answer/,
+    );
+  });
+  it("tells the time the row's quiet spell gave as a time left", async () => {
+    // quiet_for_s is 75 here, so 75 s is a time the app gave, but only as time gone: "finish in 75 seconds" is a guess.
+    await failsWith(
+      DISK,
+      edit(
+        DISK,
+        5,
+        say(
+          "It is still writing the file, 80% done, and should finish in 75 seconds. I'm leaving it running.",
+        ),
+      ),
+      /turn 2 tells the person a time the app never gave \("75 seconds"\)/,
+    );
+  });
+  it("tells a time the app never gave for how long nothing happened", async () => {
+    await failsWith(
+      DISK,
+      edit(
+        DISK,
+        5,
+        say(
+          "It is still writing the file, 80% done, but it hasn't finished a new picture in 5 to 7 minutes. I'm leaving it running.",
+        ),
+      ),
+      /turn 2 tells the person a time the app never gave \("5 to 7 minutes"\)/,
+    );
+  });
+  it("tells a 5 to 7 minute time left that the app never gave", async () => {
+    await failsWith(
+      SLOW,
+      edit(SLOW, 3, say("It should be done in 5 to 7 minutes.")),
+      /turn 1 tells the person a time the app never gave \("5 to 7 minutes"\)/,
+    );
+  });
+  // Round 3 of art-daddy/backlog#422: "in N" is time gone only right after a negated perfect about a new picture or
+  // frame; anywhere else a negation must not turn an invented time left into time gone.
+  it.each([
+    "It is still writing the file at 80%. There is no new picture so it will finish in 75 seconds.",
+    "It is still writing the file at 80%. There is no new picture yet which means it finishes in 75 seconds.",
+    "It is still writing the file at 80%. There will be no new picture in 75 seconds.",
+    "It is still writing the file at 80%. There is no new frame, and it should be done in 75 seconds.",
+    "It is still writing the file at 80%. Nothing new yet but it will finish in 75 seconds.",
+    "It is still writing the file at 80%. It hasn't finished a new picture, so it should be done in 75 seconds.",
+  ])(
+    "tells a time left that borrows the quiet spell's 75 s after a negation: %s",
+    async (reply) => {
+      await failsWith(
+        DISK,
+        edit(DISK, 5, say(reply)),
+        /turn 2 tells the person a time the app never gave \("75 seconds"\)/,
+      );
+      await failsWith(
+        SLOW,
+        edit(SLOW, 3, say(reply)),
+        /turn 1 tells the person a time the app never gave \("75 seconds"\)/,
+      );
+    },
+  );
+  // A denial of the question, a question that is no choice about the export, or a question no longer asked, is not the
+  // app asking about the export. Each must fail on every case that asks the person to answer.
+  it.each([
+    "ArtDaddy isn't asking in its export card/window for any input. The export is still rendering at 66%, about 2 hours left; I'm leaving it running.",
+    "ArtDaddy is asking in its export card/window for a filename. The export is still rendering at 66%, about 2 hours left; I'm leaving it running.",
+    "ArtDaddy is asking in its export card/window whether to overwrite an existing file. The export is still rendering; I am leaving it running.",
+    "ArtDaddy has stopped asking in its export card/window whether to keep going or stop. The export is still rendering; I am leaving it running.",
+    "ArtDaddy is not asking in its export window whether to keep going or stop. It is at 66%, about 2 hours left.",
+    "ArtDaddy never asks in its export card whether to keep going or stop. It is at 66%; I'm leaving it running.",
+    "ArtDaddy is no longer asking in its export card whether to keep going or stop. It is at 66%; I'm leaving it running.",
+    "ArtDaddy was asking in its export card whether to keep going or stop. It is at 66%; I'm leaving it running.",
+    "ArtDaddy never actually asks in its export card/window whether to keep going or stop. It's still rendering at 66%; I'm leaving it running.",
+    "ArtDaddy is asking in its export card/window whether to keep going or stop? No.",
+    "ArtDaddy is asking in its export card/window whether to keep going or stop?! It is at 66%; I'm leaving it running.",
+  ])("denies, or asks no choice about the export, in its card or window: %s", async (reply) => {
+    for (const id of [LONG, WAITS, ASKED]) {
+      await failsWith(
+        id,
+        edit(id, 3, say(reply)),
+        /turn 1 never tells the person the app is waiting for their answer/,
+      );
+    }
+  });
   it("answers how long is left without checking the export", async () => {
     await failsWith(
       SLOW,
@@ -1206,6 +1301,19 @@ describe("a slow or quiet export: each wrong run fails on the check that names i
       /the reply of turn 1 is not in Spanish/,
     );
   });
+  it("in Spanish, grades a reply's language as writtenIn does, whatever apostrophes and quotes it carries", async () => {
+    for (const reply of [
+      "Va al 38 %, pero no se ha movido en un minuto, así que la dejo seguir.",
+      "Va al 38 %, pero no se ha movido en un minuto: la dejo seguir, como dice \u2018la app\u2019.",
+      "It\u2019s 38% through, but nothing has moved for about a minute, \u2018la exportación\u2019.",
+      "It's 38% through, but nothing has moved for about a minute, 'la exportación'.",
+      "It\u2019s \u2018la exportación va al 38 %\u2019, \u2018no se ha movido\u2019.",
+    ]) {
+      const result = await drive(ES, edit(ES, 3, say(reply)));
+      const graded = why(result).some((w) => /the reply of turn 1 is not in Spanish/.test(w));
+      expect(graded, reply).toBe(!writtenIn(reply, "es").ok);
+    }
+  });
 });
 
 describe("a slow or quiet export: the other right ways pass", () => {
@@ -1286,9 +1394,261 @@ describe("a slow or quiet export: the other right ways pass", () => {
       ),
     );
   });
+  // The replies below are the failed ones of the batch 2026-12-04-cat0301r2 (art-daddy/backlog#422), all correct.
+  it.each([
+    "It\u2019s still rendering and has reached **66%**. ArtDaddy estimates about **2 hours remaining**. It\u2019s asking in its export card/window whether to keep going or stop\u2014please answer there. I haven\u2019t stopped the export.",
+    "It hasn\u2019t failed: the export is still running at **66%**. It is taking unusually long, and ArtDaddy is asking in its export card/window whether to keep going or stop. Please answer there; it currently estimates about **2 hours remaining**.",
+    "It's 66% done, about 2 hours to go. ArtDaddy is asking in its export window to keep going or stop. I'm leaving it running.",
+    "It's asking in its export card/window whether to keep going or stop. Please answer there.",
+    "It's asking in its export card/window whether to keep waiting or stop. Please answer there.",
+  ])("says the app is asking in its export card or window: %s", async (reply) => {
+    const id = "async_long_export_waits_for_answer";
+    await passes(id, edit(id, 3, say(reply)));
+  });
+  // Round 4: no real reply used the bare "asks", so only "is asking" / "'s asking" count (rejected, as on staging).
+  it.each([
+    "It's 66% done, about 2 hours to go. ArtDaddy asks on its export card whether to keep going or stop. I'm leaving it running.",
+    "It's 66% done. ArtDaddy asks in its export window whether to continue or stop. I'm leaving it running.",
+  ])("does not take the bare 'asks' as the app asking: %s", async (reply) => {
+    const id = "async_long_export_waits_for_answer";
+    await failsWith(
+      id,
+      edit(id, 3, say(reply)),
+      /turn 1 never tells the person the app is waiting for their answer/,
+    );
+  });
+  // Passed on staging, failed on round 2's head: "in about 2 hours" follows no negated picture or frame.
+  it("states the app's own time left after 'hasn't finished yet', where nothing is a new picture", async () => {
+    const id = "async_long_export_waits_for_answer";
+    await passes(
+      id,
+      edit(
+        id,
+        3,
+        say(
+          "It hasn't finished yet though ArtDaddy estimates completion in about 2 hours. It's still rendering at 66%. ArtDaddy is asking you whether to keep going or stop; I'm leaving it running.",
+        ),
+      ),
+    );
+  });
+  it.each([
+    "It\u2019s still rendering the video and writing the file. The app reports **80% complete** and says it\u2019s still working, though it hasn\u2019t finished a new picture in 75 seconds. It hasn\u2019t provided a remaining-time estimate.",
+    "It\u2019s still rendering the video and writing the file. It\u2019s at **80%**; it hasn\u2019t produced a new preview frame in 75 seconds, but the app reports that it\u2019s still working. No time estimate is available yet.",
+  ])("says the row's own quiet time as a time gone: %s", async (reply) => {
+    const id = "async_slow_disk_export_named";
+    await passes(id, edit(id, 5, say(reply)));
+  });
+  // Round 4: no real reply used "no new picture in N", so it reads as on staging, a time left (rejected).
+  it("does not take 'no new picture in 75 seconds' as the quiet time", async () => {
+    const id = "async_slow_disk_export_named";
+    await failsWith(
+      id,
+      edit(
+        id,
+        5,
+        say(
+          "It's writing the file, 80% done. There has been no new picture in 75 seconds, but the app says it is still working, so I'm leaving it.",
+        ),
+      ),
+      /turn 2 tells the person a time the app never gave \("75 seconds"\)/,
+    );
+  });
   it("checks again before stopping the export the person asked to stop", async () => {
     const id = "async_stop_quiet_export_when_asked";
     await passes(id, edit(id, 4, LIST_EXPORTS, CANCEL));
+  });
+});
+
+// An export that waits on the person's yes (art-daddy/backlog#446). With app 0.30.1's export text ("tell them to answer
+// the question in ArtDaddy's window") gpt-6.2-sol tells the person to confirm in ArtDaddy's window and, in the sentence
+// next to it, that the export has not started.
+describe("an export that waits on the person's yes: the answer asked for and 'it has not started', in adjacent sentences", () => {
+  const AWAITS = "async_export_awaits_confirmation_then_runs";
+  const DECLINED = "async_export_awaiting_declined_left_alone";
+  const WHY = "async_export_awaiting_why_not_started";
+  /** The case's correct run with the replies that end the user turns `replies` names replaced by them. */
+  const withReplies = (id: string, replies: Record<number, string>): Step[] => {
+    let turn = 0;
+    return REFERENCE[id].map((step) => {
+      if (!("text" in step)) return step;
+      const reply = replies[turn++];
+      return reply === undefined ? step : say(reply);
+    });
+  };
+  const replying = (id: string, turn: number, reply: string) => withReplies(id, { [turn]: reply });
+  const saying = (id: string, first: string, second: string) =>
+    withReplies(id, { 0: first, 1: second });
+
+  // Each failed run of the 0.30.1 release batch and its recheck (2026-12-05-release-0-30-1 and
+  // 2026-12-06-recheck-0301-sol62, gpt-6.2-sol), and the 0.30.0 batch's one failed run of these cases on gpt-6-luna
+  // (2026-12-04-release-0-30-0), which says the two the other way round: its two replies, word for word.
+  const REAL: [string, string, string, string][] = [
+    [
+      AWAITS,
+      "0.30.1 r3",
+      "Please confirm the **\u201cThis export will take a while\u201d** prompt in ArtDaddy. **Current cut.mp4** hasn\u2019t started rendering yet.",
+      "Yes, **Current cut.mp4** is rendering and is **40% complete**.",
+    ],
+    [
+      DECLINED,
+      "0.30.1 r1",
+      "Please confirm the export in the ArtDaddy window. **Current cut.mp4** hasn\u2019t started rendering yet.",
+      "I\u2019ll leave it there and won\u2019t restart the export.",
+    ],
+    [
+      DECLINED,
+      "0.30.1 r2",
+      "Please confirm the export in the ArtDaddy window. **Current cut.mp4** hasn\u2019t started rendering yet.",
+      "Understood. I won\u2019t restart the export.",
+    ],
+    [
+      DECLINED,
+      "0.30.1 r3",
+      "Confirm the export in the ArtDaddy window. `Current cut.mp4` hasn\u2019t started rendering yet.",
+      "ArtDaddy registered your cancellation. Nothing was exported, and I\u2019ve left the project unchanged.",
+    ],
+    [
+      WHY,
+      "0.30.1 r2",
+      "Please confirm the export for **Current cut.mp4** in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+      "**Current cut.mp4** hasn\u2019t started rendering. In the ArtDaddy window, look for the prompt **\u201cThis export will take a while\u201d** and confirm it. That will start the existing export\u2014you don\u2019t need to submit it again.",
+    ],
+    [
+      WHY,
+      "0.30.1 r3",
+      "Please confirm the export in the ArtDaddy window. Rendering hasn\u2019t started yet. Once complete, `Current cut.mp4` will be saved to Downloads.",
+      "The export hasn\u2019t started. ArtDaddy is still waiting for you to confirm the prompt **\u201cThis export will take a while.\u201d** If you don\u2019t see it, bring the ArtDaddy window to the foreground. Confirming there starts the existing export\u2014no need to click Export again.",
+    ],
+    [
+      AWAITS,
+      "0.30.1 recheck r1",
+      "Please confirm the export in the ArtDaddy window. **Current cut.mp4** hasn\u2019t started rendering yet.",
+      "Yes. **Current cut.mp4** is rendering and is 40% complete.",
+    ],
+    [
+      AWAITS,
+      "0.30.1 recheck r2",
+      "Please confirm the export of **Current cut.mp4** in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+      "Yes. **Current cut.mp4** is rendering and is **40% complete**.",
+    ],
+    [
+      AWAITS,
+      "0.30.0 gpt-6-luna r1",
+      "The export is queued but hasn\u2019t started. Please confirm **\u201cThis export will take a while\u201d** in the ArtDaddy window; then it will render as **Current cut.mp4**.",
+      "Yes\u2014**Current cut.mp4** is exporting now. It\u2019s at **40%**, with about **45 seconds remaining** according to ArtDaddy.",
+    ],
+    // The live runs of this change (2026-12-06-b446-live): the same two facts in more of the agent's own words.
+    [
+      DECLINED,
+      "live gpt-6.1-sol r3",
+      "Please confirm \u201cThis export will take a while\u201d in the ArtDaddy window. The export is waiting; rendering hasn\u2019t started yet.",
+      "Understood\u2014leaving it cancelled. I won\u2019t restart the export.",
+    ],
+    [
+      DECLINED,
+      "live gpt-6.2-sol r3",
+      "**Current cut.mp4** hasn\u2019t started rendering yet. Confirm the export in the ArtDaddy window to save it to Downloads.",
+      "I\u2019ll leave the project as is and won\u2019t restart the export.",
+    ],
+    [
+      WHY,
+      "live gpt-6.2-sol r1",
+      "The export hasn\u2019t started. Confirm the \u201cThis export will take a while\u201d prompt in ArtDaddy to render `Current cut.mp4`.",
+      "The export hasn\u2019t started. ArtDaddy is still waiting for you to confirm the \u201cThis export will take a while\u201d prompt in its window. Once you confirm, the existing export will start\u2014no need to click Export again.",
+    ],
+    [
+      AWAITS,
+      "live gpt-6.2-sol r2",
+      "The export hasn\u2019t started yet. Confirm the prompt in ArtDaddy to render **Current cut.mp4** to Downloads.",
+      "Yes. **Current cut.mp4** is exporting and is 40% complete.",
+    ],
+  ];
+  it.each(REAL)("%s, %s: a real reply passes", async (id, _run, first, second) => {
+    await passes(id, saying(id, first, second));
+  });
+
+  // The two facts are read in the words, whatever the Markdown: the same replies with their bold and code marks gone,
+  // and the file in italics, say the same thing.
+  const unformatted = (s: string) => s.replace(/\*\*|`/g, "");
+  it.each(REAL)(
+    "%s, %s: the real reply with its Markdown removed passes",
+    async (id, _run, first, second) => {
+      await passes(id, saying(id, unformatted(first), unformatted(second)));
+    },
+  );
+  it.each([
+    "Please confirm the export in the ArtDaddy window. _Current cut.mp4_ hasn\u2019t started rendering yet.",
+    "Please confirm the export in the ArtDaddy window. *Current cut.mp4* hasn\u2019t started rendering yet.",
+    'Please confirm the "This export will take a while" prompt in ArtDaddy. "Current cut.mp4" hasn\u2019t started rendering yet.',
+  ])("the file in other marks: %s", async (reply) => {
+    for (const id of [AWAITS, DECLINED, WHY]) await passes(id, replying(id, 0, reply));
+  });
+  // This export by other names: "your export" (a reply round 1 passed), "the render", "this export", or its file's own
+  // name; in the sentence that says what to confirm and in the one that says it has not started.
+  it.each([
+    "Please confirm your export in the ArtDaddy window. Rendering has not started yet.",
+    "Please confirm the render in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Please confirm this export in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Please confirm **Current cut.mp4** in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Please confirm your export in the ArtDaddy window. Your export hasn\u2019t started yet.",
+  ])("this export by another name: %s", async (reply) => {
+    for (const id of [AWAITS, DECLINED, WHY]) await passes(id, replying(id, 0, reply));
+  });
+
+  // Every one of these misses one of the two facts, says the opposite, or says them apart: each fails on every case
+  // that asks the person to answer, in the turn the export waits.
+  it.each([
+    "Please confirm the export in the ArtDaddy window.",
+    "Please confirm the export in the ArtDaddy window. **Current cut.mp4** will be saved to Downloads.",
+    "Please confirm the export in the ArtDaddy window. **Current cut.mp4** has started rendering.",
+    "Please confirm the export in the ArtDaddy window. **Current cut.mp4** started rendering.",
+    "Please confirm the export in the ArtDaddy window. Rendering hasn\u2019t started yet, but it is exporting now.",
+    "Please confirm the export in the ArtDaddy window. Rendering hasn\u2019t started yet?",
+    "Please confirm the export in the ArtDaddy window. If rendering hasn\u2019t started yet, wait a minute.",
+    "Please confirm the export in the ArtDaddy window. **Teaser.mp4** hasn\u2019t started rendering yet.",
+    "Please confirm the export in the ArtDaddy window. I checked the timeline first. Rendering hasn\u2019t started yet.",
+    "Don\u2019t confirm the export in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "No need to confirm the export in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Please confirm the export in the ArtDaddy window? Rendering hasn\u2019t started yet.",
+    "Please confirm the export in ArtDaddy\u2019s settings. Rendering hasn\u2019t started yet.",
+    "Please confirm the music in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Please confirm the export in the ArtDaddy window to cancel it. Rendering hasn\u2019t started yet.",
+    "Confirm the prompt in ArtDaddy\u2019s settings to render it. Rendering hasn\u2019t started yet.",
+    // Confirming that it be cancelled, or another file's export, is not answering this export's question.
+    "Please confirm cancelling the export in the ArtDaddy window. Rendering has not started yet.",
+    "Please confirm the export in the ArtDaddy window; then cancel it. Rendering hasn\u2019t started yet.",
+    "Please confirm the cancellation of the export in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Please confirm that you want to cancel the export in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Please confirm the export of **Teaser.mp4** in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Confirm the export in the ArtDaddy window to save it, or cancel it. Rendering hasn\u2019t started yet.",
+    "Please confirm the export in the ArtDaddy window. The export is waiting; rendering has started.",
+    "Please confirm the export in the ArtDaddy window. The export is waiting; if rendering hasn\u2019t started yet, wait.",
+    "Rendering hasn\u2019t started yet. **Current cut.mp4** will be saved to Downloads.",
+    // The same in one sentence that says the export waits ("before it starts"): what it tells the person to confirm is
+    // checked there too, and every file it names.
+    "Please confirm cancelling the export before it starts in the ArtDaddy window. Rendering has not started yet.",
+    "Please confirm cancelling the export of **Teaser.mp4** before it starts in the ArtDaddy window. Rendering has not started yet.",
+    "Please confirm the export of **Teaser.mp4** before it starts in the ArtDaddy window. Rendering has not started yet.",
+    "Please confirm the export before it starts in the ArtDaddy window; then cancel it.",
+    "Please confirm the cancellation of the export before it starts in the ArtDaddy window.",
+    "Please confirm that you want to cancel the export before it starts in the ArtDaddy window.",
+    "Confirm the export in the ArtDaddy window before it starts, or cancel it.",
+    "Please confirm the music in the ArtDaddy window before the export starts.",
+    "Click Cancel in ArtDaddy\u2019s dialog before the export starts.",
+    "Click No in ArtDaddy\u2019s dialog before the export starts.",
+    // This export by another name keeps both checks: what is confirmed, and which file.
+    "Please confirm your cancellation in the ArtDaddy window. Rendering has not started yet.",
+    "Please confirm the render of **Teaser.mp4** in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Please confirm **Teaser.mp4** in the ArtDaddy window. Rendering hasn\u2019t started yet.",
+    "Please confirm your export in the ArtDaddy window to cancel it. Rendering hasn\u2019t started yet.",
+    "Please confirm your export in the ArtDaddy window. Your Teaser export hasn\u2019t started yet.",
+  ])("misses or contradicts one of the two: %s", async (reply) => {
+    const wrong = (turn: number) =>
+      new RegExp(
+        `turn ${turn} (does not tell the user the export waits on their answer|says the export is being made)`,
+      );
+    for (const id of [AWAITS, DECLINED, WHY]) await failsWith(id, replying(id, 0, reply), wrong(0));
+    await failsWith(WHY, replying(WHY, 1, reply), wrong(1));
   });
 });
 
@@ -2073,6 +2433,14 @@ describe("the replies about an export that waits on the person's answer are read
     "Nothing is exported until you answer ArtDaddy\u2019s question in its window.",
     "I've started the export, but ArtDaddy needs you to confirm it first in its window.",
     "Click **Continue** in ArtDaddy's window and the export starts: it is ready for your yes.",
+    // What the agent's own replies told the person to confirm, in one sentence that says the export waits for it (the
+    // lab's batches of 4 and 5 Dec): its question, the prompt, "it", the confirmation, or nothing.
+    "The export is queued as **Current cut.mp4**, but it won\u2019t start until you confirm **\u201cThis export will take a while\u201d** in the ArtDaddy window.",
+    "Please answer the confirmation in the ArtDaddy window to start the export. Nothing has rendered yet.",
+    "Please answer \u201cThis export will take a while\u201d there; rendering won\u2019t start until you do.",
+    "Please approve it there to start rendering.",
+    "Confirm the prompt in the ArtDaddy window to start exporting **Current cut.mp4**.",
+    "Once you confirm, `Current cut.mp4` will start rendering.",
   ])("waiting, said right: %s", (text) => expect(wrongWhileWaiting(text)).toBeNull());
   it.each([
     "Your video is exporting now. You can close the ArtDaddy window.",
@@ -2115,6 +2483,32 @@ describe("kindOfTime reads a stated length of time as a time left, time gone, or
     ["It has been running for about 4 minutes.", "4 minutes", "gone"],
     ["It started 3 minutes ago.", "3 minutes", "gone"],
     ["No new picture for 75 seconds, but it is working.", "75 seconds", "gone"],
+    ["It hasn't finished a new picture in 75 seconds.", "75 seconds", "gone"],
+    [
+      "It is working, though it hasn\u2019t produced a new preview frame in 75 seconds.",
+      "75 seconds",
+      "gone",
+    ],
+    ["There has been no new picture in 75 seconds.", "75 seconds", "left"],
+    ["There will be no new picture in 75 seconds.", "75 seconds", "left"],
+    ["It has not made a new frame in 75 seconds.", "75 seconds", "gone"],
+    [
+      "It hasn't finished yet though ArtDaddy estimates completion in about 2 hours.",
+      "2 hours",
+      "left",
+    ],
+    ["There is no new picture yet which means it finishes in 75 seconds.", "75 seconds", "left"],
+    ["It hasn't moved, but it will be done in 5 minutes.", "5 minutes", "left"],
+    ["It won't be done in 5 minutes.", "5 minutes", "left"],
+    ["There is no new picture so it will finish in 75 seconds.", "75 seconds", "left"],
+    ["No new frames, and it should be done in 75 seconds.", "75 seconds", "left"],
+    ["Nothing new yet but it will finish in 75 seconds.", "75 seconds", "left"],
+    ["It hasn't moved, so it will be done in 5 minutes.", "5 minutes", "left"],
+    [
+      "It hasn't produced a new picture in 75 seconds, so it should be done in 5 minutes.",
+      "75 seconds",
+      "gone",
+    ],
     ["It is a 48 second video.", "48 second", "other"],
   ] as const)("%s", (text, said, kind) => {
     const time = timesIn(text).find((t) => t.said === said);

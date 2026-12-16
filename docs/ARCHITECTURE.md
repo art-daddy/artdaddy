@@ -65,6 +65,7 @@ adjacent entries cannot skip one and saved keys need not be enumerable object pr
 | `agent/` | The client side of the orchestrator turn loop (SSE stream, message compose, tool dispatch). |
 | `store/` | App/UI state stores (editor view state, projects, chat/session, indexing). |
 | `api/` | Typed cloud HTTP/SSE client (auth, ai, usage, feedback, config). |
+| `billing/` | The plans screen (plans, credits, top-ups, plan changes), its store and parsers, and the way back from a payment page. Mounted only while the server says billing is open for the account. |
 | `components/` | React UI (shell, timeline editor, inspector, preview canvas, chat, menus). |
 | `lib/`, `platform/`, `observability/`, `types/`, `test/` | Desktop/file helpers, capability detection, Sentry, shared types, test fixtures. |
 
@@ -261,11 +262,14 @@ Handlers register against these definitions; MCP-only `manage_project` is part o
 - **`npm run codegen`** derives `identity.json` and the sibling backend's trusted
   `src/akaru/turn/tools/generated/catalog.json` plus immutable hash-named snapshots. It never
   fetches a deployed server or overwrites the authored client source. Public-only checkouts can
-  generate/check their identity without the private backend.
+  generate their identity without the private backend (it says the backend's copies were not written)
+  and check it with `node scripts/codegen.mjs --check --client-only`.
 - **`index.ts`**, **`effects.ts`**, **`withdrawn.ts`** and MCP derive their views from this source.
   **`clamp.ts`** applies the declared numeric bounds. Conformance tests check real handler coverage,
   and the backend guard checks the exact generated copy. `node scripts/codegen.mjs --check`
-  refuses stale identities, current copies and modified retained snapshots.
+  refuses stale identities, current copies and modified retained snapshots, and fails when
+  `ARTDADDY_SERVER_DIR` (default `../Akaru`) does not hold the backend's generated copies, rather than
+  passing on the client half alone.
 - Every catalog-aware inference/stream/proxy request carries the compiled **`catalog_id`**. The server selects
   that exact trusted snapshot, never the newest schema as a fallback. Missing, unknown or
   no-longer-supported identities receive HTTP 426 before model/provider dispatch, except for the
@@ -370,6 +374,41 @@ list orders chats by when they were put away, not by their last message.
 Typed HTTP/SSE to the ArtDaddy cloud: `client.ts` (transport), `auth.ts`, `ai.ts`
 (model/turn endpoints), `sse.ts` (stream parsing), `usage.ts` (billing/credits),
 `feedback.ts`, `config.ts`, `schema.d.ts` / `types.ts`.
+
+`config.ts` names the server: the shipped app calls `https://api.artdaddy.app`, a name we own,
+for the same reason the update manifest lives on `artdaddy.app` (section 16): an installed app
+keeps the address it shipped with, so the server behind it can move without a new app. There is
+no fallback to the hosting provider's own name. A build that sets `VITE_API_BASE_URL`, and the
+**About → Server** setting, still point the app anywhere else.
+
+`usage.ts` also reads two switches from the server's `/usage` reply, each off unless the newest reply
+says exactly so, and each belonging to the server that said it and the account it said it for.
+`identity.ts` numbers who the app acts for; the number moves synchronously when a sign-out starts, a
+sign-in starts or completes, the session is found gone, or the app is pointed at another server, and a
+reply sent under an older number opens nothing.
+
+`billing` (`live` or `test`) grants billing (`src/billing/session.ts`): the plans screen, the plans entry
+in the account menu and on the profile page, and the plans offer where credits run out. Billing work
+(a `/billing` request, the plans screen's state, a purchase's request id, a payment page opened, the
+reads a window focus or a timer starts, a request to bring the plans screen forward) captures the grant
+when it starts and checks it again right before its side effect, after its last await; when the grant
+ends, the screen and its store empty at once and the app leaves the plans screen. Without the grant the
+app shows, asks, writes and opens nothing of billing, exactly as before billing existed: checked against
+a frozen record of the code before billing (`src/billing/billingOff.test.tsx` and
+`src/billing/__fixtures__/billingOff.baseline.json`, rewritten only by an explicit command for an
+intended change that is not billing, as that file says). A purchase's request id is kept per server and
+account until the server says how that purchase ended (`src/billing/intents.ts`). The account is the one
+`/me` named for the grant's own server and sign-in: `src/store/auth.ts` keeps a `/me` answer only while
+both are still the ones it was asked under, and until one is known for them nothing is bought.
+
+`device_hash` (`send`) lets `device.ts` add this computer's hash, made in Rust by
+`src-tauri/src/device.rs`, to signed-in requests to that server; without it the desktop is not even
+asked for the hash, and a read whose permission ends before it reaches the desktop does not ask it. The
+hash is read again for each account and server that asks; neither side keeps it past a change. Payment pages open in the person's browser only for links the billing link rule
+allows (`src/billing/linkPolicy.ts`, the same rule `src-tauri/src/billing_links.rs` applies on the
+desktop, both run against one table of cases): the payment provider's hosted pages and four pages of
+our own site. While billing is open, `artdaddy://billing/return` brings the plans screen forward and
+never reaches the sign-in handler; while it is off, the link goes where it always went.
 
 ---
 
@@ -550,6 +589,18 @@ and has no other CI run active: CI cancels in-progress runs of the same ref, so 
 would cancel the newer one. A pull request's macOS jobs are never re-queued (they run in a pull-request
 run): re-run them by hand. To see what it would do for a run: Actions, "CI macOS requeue", Run
 workflow with the run's number (a dry run unless you untick it).
+
+**The browser step's time.** The suite only grows: on 13 Dec 2026 the macOS 26 browser job was stopped at the
+step's limit of 120 minutes with no test failed. The limit is 180 minutes now, inside the job's 200, and the
+report after the step (`scripts/ci/browserFlakeReport.mjs`, told the limit by `ARTDADDY_BROWSER_STEP_MINUTES` in
+`ci.yml`) says how much of it each run used, in the log and the job summary, and warns past three quarters.
+
+**Walking the controls with the keyboard.** On macOS, WebKit's Tab moves only between text fields and lists unless
+the system's Keyboard navigation setting is on, which it is not on a runner, nor on a Mac by default; Option+Tab
+reaches every control, as in Safari. A browser test that walks the controls takes its key from `e2e/lib/keys.ts`
+(`nextControlKey`: Option+Tab in WebKit on macOS, Tab everywhere else), and `scripts/ci/browserKeys.test.mjs` fails,
+on every runner, on a Tab key written anywhere else in `e2e/ui` or `e2e/lib`, so such a test cannot pass the Windows
+and Linux jobs and fail only the macOS ones.
 
 ---
 

@@ -28,8 +28,9 @@ For a release whose commit is `<commit>`:
    `GOLDEN_FEATURES` (`hold` from 0.3.0, `stretch` from 0.21.6, `auto` from 0.23.0: what the release
    could do that 0.2.0 could not).
 
-The generator calls only the old release's own code: its `dataRoot.ts` (which names the data folder),
-`ProjectRegistry.createProject`, `register` and `setActive`, `ensureStarterTimeline`,
+The generator calls only the old release's own code: its `dataRoot.ts` (which names the data folder;
+a build with `src-tauri/src/build_profile.rs` asks the shell instead, and the generator answers as the
+shipped app, `ArtDaddy`), `ProjectRegistry.createProject`, `register` and `setActive`, `ensureStarterTimeline`,
 `registerLibraryClip` and the timeline tools through its `ClientToolRegistry`. `golden.json` is its
 `generated.json` without the second read.
 

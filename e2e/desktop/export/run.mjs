@@ -21,7 +21,8 @@
 // - Its own identity (app.mjs): the shell is built under `com.artdaddy.qa.export` with its own link scheme, its
 //   web view keeps its storage in the run folder, and the page talks to a stand-in server (backend.mjs) that
 //   answers the compatibility check and refuses everything else. No request can reach a model or a vendor.
-//   The projects folder cannot be isolated (the app has no working override for it), so projects are named
+//   Its projects go to the test builds' data folder, never the owner's (a QA identity is a test build:
+//   src-tauri/src/build_profile.rs). Every test build shares that folder, so projects are named
 //   `sweep_qa-export …` and removed at the end through the app's own project removal. What earlier runs left in
 //   this identity's native export journal is set aside into the run folder first, so no earlier export comes back.
 // - Save As is the native Windows dialog, answered by nativeDialog.ps1 (UI Automation and window messages:
@@ -252,7 +253,16 @@ async function main() {
         if (!app.running()) await app.launch(`before ${s.name}`);
         await app.alive();
         if (s.needsMcp) {
-          const holder = mcpPortHolder();
+          // The app opens its MCP door a moment after its page answers; on a slow PC (the QA machine's two processors) the
+          // door can still be shut then, so look again for up to 60 s before giving the scenario up.
+          let holder = mcpPortHolder();
+          const looked = performance.now();
+          while (holder !== app.pid && performance.now() - looked < 60_000) {
+            await sleep(2000);
+            holder = mcpPortHolder();
+          }
+          if (performance.now() - looked >= 2000)
+            t.note(`the MCP door opened ${holder === app.pid ? `after ${Math.round(performance.now() - looked)} ms` : "not within 60 s"}`);
           if (holder !== app.pid) {
             t.notRun(`MCP port 19787 is held by ${holder ?? "nobody"}, not this run's app (pid ${app.pid})`);
             throw new NotRun();

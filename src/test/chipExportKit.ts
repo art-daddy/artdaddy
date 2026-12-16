@@ -130,6 +130,7 @@ export async function setupExport() {
                 height: output.height,
                 avg_frame_rate: `${output.fps}/1`,
                 nb_read_frames: String(Math.ceil(duration * output.fps)),
+                nb_read_packets: String(Math.ceil(duration * output.fps)),
                 duration: String(duration),
               },
               ...(plan?.audioExpected ? [{ codec_type: "audio", duration: String(duration) }] : []),

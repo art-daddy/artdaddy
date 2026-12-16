@@ -1,7 +1,7 @@
 // The invariant: every request goes to the CURRENTLY configured server, read at
 // call time. A stale snapshot is the whole failure mode here — the app would keep
 // talking to the old backend while the UI showed the new one.
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 describe("api base configuration", () => {
   beforeEach(() => {
@@ -72,6 +72,147 @@ describe("api base configuration", () => {
     setApiBase("https://alpha.example.com");
     setApiBase("https://alpha.example.com/"); // normalises to the same origin
     expect(seen).toEqual(["https://alpha.example.com"]);
+  });
+});
+
+// Which server a build talks to when nothing is stored (art-daddy/backlog#442): the production server only in the shipped
+// app, a production-mode page in a shell that says it is the shipped app's production build (src-tauri/src/
+// build_profile.rs tells the page before it runs). A test build's shell (`tauri dev`, `tauri build --debug`, a lane's
+// build, a release build under a QA identifier), a page with no shell, the dev server's pages and every other mode talk
+// to the local one. VITE_API_BASE_URL still wins, so the lanes and the release workflows that set it keep the server
+// they name.
+describe("the server a build talks to by default", () => {
+  // Our own name for the production server, not the hosting provider's, which earlier apps call (src/api/config.ts).
+  const PRODUCTION = "https://api.artdaddy.app";
+  const LOCAL = "http://127.0.0.1:8000";
+  /** What the shell tells the page (build_profile.rs `page_script`), or no shell at all. */
+  const SHELLS = [{ production: true }, { production: false }, undefined] as const;
+
+  beforeEach(() => {
+    localStorage.clear();
+    vi.resetModules();
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  /** A page built in `mode`, with VITE_API_BASE_URL set to `configured` (or not set), in the shell `shell` says. */
+  async function pageBuilt(
+    mode: string,
+    configured: string | undefined,
+    shell: (typeof SHELLS)[number],
+  ) {
+    vi.resetModules();
+    vi.stubEnv("MODE", mode);
+    vi.stubEnv("VITE_API_BASE_URL", configured);
+    vi.stubGlobal("__ARTDADDY_BUILD__", shell);
+    const { apiBase, defaultApiBase } = await import("./config");
+    return { first: apiBase(), shipped: defaultApiBase() };
+  }
+
+  it("is the production server, by our own name, in the shipped app", async () => {
+    // Written out: the release workflows set the same address (brand.drift.test.ts), and only a new app moves an
+    // installed app's server.
+    expect(await pageBuilt("production", undefined, { production: true })).toEqual({
+      first: PRODUCTION,
+      shipped: PRODUCTION,
+    });
+  });
+
+  it("sends the shipped app's requests to our own name, and never tries a failed one again under another", async () => {
+    // The outcome, not the setting: the address a real request leaves with.
+    vi.stubEnv("MODE", "production");
+    vi.stubEnv("VITE_API_BASE_URL", undefined);
+    vi.stubGlobal("__ARTDADDY_BUILD__", { production: true });
+    const { api } = await import("./client");
+    const sent: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        sent.push(url);
+        return new Response('{"ok":true}', { status: 200 });
+      }),
+    );
+    await api.health();
+    expect(sent).toEqual([`${PRODUCTION}/health`]);
+
+    // Our name not answering (no record yet, a bad certificate, an outage) is no reason to try the hosting provider's:
+    // once the server moves, that name reaches the old one.
+    sent.length = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        sent.push(url);
+        throw new TypeError("Failed to fetch");
+      }),
+    );
+    await expect(api.health()).rejects.toThrow("Failed to fetch");
+    expect(sent).toEqual([`${PRODUCTION}/health`]);
+  });
+
+  it("is the local server for the shipped app's page in a test build's shell (a release build under a QA identifier, `tauri build --debug`)", async () => {
+    expect(await pageBuilt("production", undefined, { production: false })).toEqual({
+      first: LOCAL,
+      shipped: LOCAL,
+    });
+  });
+
+  it("is the local server for a production-mode page with no shell to say it is the shipped app", async () => {
+    expect(await pageBuilt("production", undefined, undefined)).toEqual({
+      first: LOCAL,
+      shipped: LOCAL,
+    });
+  });
+
+  it.each(["development", "e2e", "test", "staging", ""])(
+    "is the local server for a bundle built in mode %j, never production, whatever the shell says",
+    async (mode) => {
+      for (const shell of SHELLS)
+        expect(await pageBuilt(mode, undefined, shell), JSON.stringify(shell)).toEqual({
+          first: LOCAL,
+          shipped: LOCAL,
+        });
+    },
+  );
+
+  it("is whatever VITE_API_BASE_URL names, in every mode and every shell", async () => {
+    for (const mode of ["production", "development", "e2e"]) {
+      for (const shell of SHELLS) {
+        for (const configured of [
+          "http://127.0.0.1:8790",
+          `${PRODUCTION}/`,
+          "https://alpha.example.com",
+        ]) {
+          const named = configured.replace(/\/+$/, "");
+          expect(
+            await pageBuilt(mode, configured, shell),
+            `${mode} ${JSON.stringify(shell)} ${configured}`,
+          ).toEqual({ first: named, shipped: named });
+        }
+      }
+    }
+  });
+});
+
+// The production server answers to two names until it moves (src/api/config.ts), and what an earlier app recorded against
+// the earlier one is the same server's.
+describe("which addresses are one server", () => {
+  const OURS = "https://api.artdaddy.app";
+  const EARLIER = "https://akaru-server.ambitioustree-4d826744.centralindia.azurecontainerapps.io";
+
+  it("counts the production server once under either name, and no other server as it", async () => {
+    const { sameServer } = await import("./config");
+    expect(sameServer(EARLIER, OURS)).toBe(true);
+    expect(sameServer(OURS, `${EARLIER}/`)).toBe(true);
+    for (const other of [
+      "http://127.0.0.1:8000",
+      "https://alpha.example.com",
+      "https://artdaddy.app",
+    ]) {
+      expect(sameServer(other, OURS), other).toBe(false);
+      expect(sameServer(other, EARLIER), other).toBe(false);
+      expect(sameServer(other, `${other}/`), other).toBe(true);
+    }
   });
 });
 

@@ -10,14 +10,60 @@ vi.mock("../platform", () => ({ platform: { name: "tauri" } }));
 // Whether the gate calls the person; what that call does is lib/attention.ts's own test.
 const attention = vi.hoisted(() => ({ askForAttention: vi.fn(async () => undefined) }));
 vi.mock("../lib/attention", () => attention);
+// The local/e2e bypass is compiled in from the build's variables; each case says which build it is.
+const build = vi.hoisted(() => ({ bypass: false }));
+vi.mock("../store/auth", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../store/auth")>()),
+  authBypassed: () => build.bypass,
+}));
 
 beforeEach(() => {
+  build.bypass = false;
   useAuth.setState({ status: "offline" });
   useCompatibility.setState({
     status: "checking",
     error: null,
     check: vi.fn(async () => undefined),
   });
+});
+
+// art-daddy/backlog#102: a session with no saved sign-in is locked. A person then sees the sign-in screen and the check waits
+// for them; under the local/e2e bypass there is no such screen, so the check must go out or the app never opens. Every
+// test build has no saved sign-in of its own (art-daddy/backlog#442), so every lane on a PC meets this.
+it.each([
+  { setting: "the bypass, no saved sign-in (locked)", bypass: true, auth: "locked", sent: true },
+  {
+    setting: "the bypass, a saved sign-in out of reach (offline)",
+    bypass: true,
+    auth: "offline",
+    sent: true,
+  },
+  {
+    setting: "the bypass, the session still being read",
+    bypass: true,
+    auth: "checking",
+    sent: false,
+  },
+  { setting: "no bypass, signed out (locked)", bypass: false, auth: "locked", sent: false },
+  {
+    setting: "no bypass, the session still being read",
+    bypass: false,
+    auth: "checking",
+    sent: false,
+  },
+  { setting: "no bypass, offline", bypass: false, auth: "offline", sent: true },
+  { setting: "no bypass, signed in", bypass: false, auth: "unlocked", sent: true },
+] as const)("with $setting, the build check goes out: $sent", ({ bypass, auth, sent }) => {
+  build.bypass = bypass;
+  useAuth.setState({ status: auth });
+  const check = vi.fn(async () => undefined);
+  useCompatibility.setState({ status: "checking", check });
+  render(
+    <CompatibilityGate>
+      <button>Editing surface</button>
+    </CompatibilityGate>,
+  );
+  expect(check).toHaveBeenCalledTimes(sent ? 1 : 0);
 });
 
 it.each(["checking", "unverified", "required"] as const)(

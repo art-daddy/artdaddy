@@ -8,6 +8,7 @@
 #                                                        (rfd 0.16): OK 1, Cancel 2, a button with its own label 1000 (the OK one)
 #                                                        and 1001 (the Cancel one). Waits up to 5 s for the box to close.
 #   -Kind taskbar -Name <text>                           the taskbar buttons whose name contains <text>, and where they are on screen
+#   -Kind echo    -Name <text>                           prints the text back as the line the lane reads (the encoding check, encoding.check.mjs)
 #   -Kind grabs   -Rect x,y,w,h -Count n -EveryMs ms [-OutDir dir]
 #                                                        n pictures of that part of the screen, one every ms: when each was taken, a
 #                                                        hash of its pixels and its mean colour (and the pictures, when -OutDir)
@@ -20,7 +21,7 @@
 #
 # Prints one JSON line. Only what the lane asked about is printed: the other programs' taskbar buttons are never listed.
 param(
-  [Parameter(Mandatory = $true)][ValidateSet('list', 'press', 'taskbar', 'grabs', 'serve')][string]$Kind,
+  [Parameter(Mandatory = $true)][ValidateSet('list', 'press', 'taskbar', 'grabs', 'serve', 'echo')][string]$Kind,
   [int]$ProcessId = 0,
   [long]$Hwnd = 0,
   [int]$Id = 0,
@@ -74,8 +75,14 @@ Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, System.Drawing
 $AE = [System.Windows.Automation.AutomationElement]
 $Scope = [System.Windows.Automation.TreeScope]
 $CT = [System.Windows.Automation.ControlType]
+# ASCII only: a title or a button's name with a bullet or an accent must not depend on the code page of the console
+# that carries the line (the OEM one turns a bullet into 0x07, which no JSON parser accepts in a string).
+function ConvertTo-AsciiJson($value) {
+  $json = $value | ConvertTo-Json -Compress -Depth 5
+  return [regex]::Replace($json, '[^\u0020-\u007e]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
+}
 function Out-Result($result, [int]$code) {
-  $result | ConvertTo-Json -Compress -Depth 5
+  ConvertTo-AsciiJson $result
   exit $code
 }
 function Prop($property, $value) { New-Object System.Windows.Automation.PropertyCondition($property, $value) }
@@ -122,6 +129,8 @@ if ($Kind -eq 'list') {
   Out-Result @{ ok = $true; at = (Now); boxes = $boxes } 0
 }
 
+if ($Kind -eq 'echo') { Out-Result @{ ok = $true; name = $Name } 0 }
+
 if ($Kind -eq 'press') {
   $target = $null
   foreach ($b in Get-Boxes) { if ([long]$b.Current.NativeWindowHandle -eq $Hwnd) { $target = $b } }
@@ -155,7 +164,7 @@ if ($Kind -eq 'serve') {
     } else {
       $r = @{ ok = $false; reason = 'unknown command' }
     }
-    [Console]::Out.WriteLine(($r | ConvertTo-Json -Compress))
+    [Console]::Out.WriteLine((ConvertTo-AsciiJson $r))
     [Console]::Out.Flush()
   }
   exit 0

@@ -154,10 +154,15 @@ export function registerJourneyStubs(
         unmapped: [],
       };
 
-    const dest = await exportDestination(destStore, {
-      name: String(a.name ?? ""),
-      outputPath: a.output_path,
-    });
+    const dest = await exportDestination(
+      destStore,
+      {
+        name: String(a.name ?? ""),
+        outputPath: a.output_path,
+      },
+      // The harness plays the export's door with no Cancel.
+      undefined,
+    );
     if (!dest.ok) return { ok: false, error: dest.error };
 
     // One encode at a time, and nothing in the harness ever finishes one — which is exactly the

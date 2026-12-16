@@ -14,7 +14,8 @@
 //     the start screen to the preview's `preview:first-frame` mark.
 //
 // It makes its own throwaway project over MCP (sweep_coldstart<n>, holding the test clip) and deletes it after:
-// the dev app shares the real projects folder, so it never opens another one. Only one app can hold the MCP port, so
+// the dev app keeps its projects in the test builds' folder, which every test build shares, so it never opens another
+// one. Only one app can hold the MCP port, so
 // it refuses to start while something else listens there (an installed ArtDaddy).
 //
 // PREREQUISITES: tauri-driver + msedgedriver on PATH (or MSEDGEDRIVER=<path>), a debug build under the lanes' own

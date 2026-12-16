@@ -29,6 +29,7 @@ import {
 import path from "node:path";
 
 import { record } from "../../lib/timing.mjs";
+import { projectsRoot } from "../webdriver.mjs";
 
 const argv = process.argv.slice(2);
 const opt = (name, dflt) => {
@@ -207,7 +208,7 @@ async function call(tool, args, timeoutMs = 180_000) {
 }
 
 // ── the project on disk ──
-const projectsRoot = () => path.join(process.env.APPDATA, "ArtDaddy", "projects");
+// The app is a test build (paidHost.mjs: its own identity), so its projects are in the test builds' folder.
 const setupFile = path.join(RUN, "setup.json");
 const assetsFile = path.join(RUN, "assets.json");
 function catalogRow(projectDir, id) {

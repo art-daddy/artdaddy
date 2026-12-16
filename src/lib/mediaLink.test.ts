@@ -242,6 +242,122 @@ describe("relinkMedia", () => {
     expect(fs.files.get(CATALOG)).toBe(before);
   });
 
+  // Whether a file is an SVG is told from what is in it, and every reader tells an SVG by its file's name
+  // (art-daddy/backlog#338): a relink must never point a row at a file whose name and content disagree.
+  describe("an SVG", () => {
+    const SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>`;
+    // The agent gave one a name of its own, which says no kind; the file it came from still does.
+    const brand = () => {
+      const p = project(
+        [
+          linked("media_logo", "D:/brand/logo.svg", "Logo", "image"),
+          linked("media_mark", "D:/brand/mark.svg", "mark.svg", "image"),
+        ],
+        [],
+      );
+      p.fs.files.set(joinPath("E:/moved/logo"), SVG); // an SVG whose name does not say so
+      p.fs.files.set(joinPath("E:/moved/fake.svg"), "<html><body>404</body></html>"); // named as one, and not one
+      p.fs.files.set(joinPath("E:/moved/sting.mp3"), "ID3");
+      return p;
+    };
+
+    it("is refused a file whose name does not end in .svg, or one named as an SVG that is not one, in words", async () => {
+      const { fs, store } = brand();
+      const before = fs.files.get(CATALOG);
+      expect(await relinkMedia(store, "media_logo", "E:/moved/logo")).toEqual({
+        ok: false,
+        error:
+          "'logo' is an SVG picture, but its file name does not end in .svg, so it would not be read as one. Rename it " +
+          "to end in .svg, then relink it.",
+      });
+      expect(await relinkMedia(store, "media_logo", "E:/moved/fake.svg")).toEqual({
+        ok: false,
+        error: "'fake.svg' is named as an SVG picture, but what is in it is not one.",
+      });
+      expect((await relinkMedia(store, "media_logo", "E:/moved/sting.mp3")).ok).toBe(false);
+      expect(fs.files.get(CATALOG)).toBe(before);
+    });
+
+    it("is relinked to an SVG named as one, and the folder sweep passes over a file named otherwise", async () => {
+      const { fs, store } = brand();
+      fs.files.set(joinPath("E:/moved/mark.svg"), SVG);
+      fs.files.set(joinPath("E:/moved/Logo"), SVG); // what the sweep would match for the row named "Logo"
+      expect(await relinkMedia(store, "media_mark", "E:/moved/mark.svg")).toEqual({
+        ok: true,
+        relinked: ["media_mark"],
+        remaining: 1,
+      });
+      expect(row(fs, "media_mark")?.path).toBe("E:/moved/mark.svg");
+      expect(row(fs, "media_logo")?.path).toBe("D:/brand/logo.svg");
+    });
+
+    // A file can start with more notes than the first bytes read hold (art-daddy/backlog#350): what it is is then told
+    // from all of it, at a relink as at the import door, never taken for "not an SVG".
+    describe("whose notes run past the first bytes read", () => {
+      const NOTES = `<!--${"n".repeat(70 * 1024)}-->`;
+
+      it("is refused under a name that does not say SVG, at a relink and in the folder sweep", async () => {
+        const { fs, store } = project(
+          [
+            linked("media_photo", "D:/shoot/photo.png", "photo.png", "image"),
+            linked("media_still", "D:/shoot/still.png", "still.png", "image"),
+          ],
+          [],
+        );
+        fs.files.set(joinPath("E:/moved/photo.png"), NOTES + SVG);
+        fs.files.set(joinPath("E:/moved/still.png"), NOTES + SVG); // what the sweep would match for still.png
+        const before = fs.files.get(CATALOG);
+        expect(await relinkMedia(store, "media_photo", "E:/moved/photo.png")).toEqual({
+          ok: false,
+          error:
+            "'photo.png' is an SVG picture, but its file name does not end in .svg, so it would not be read as one. " +
+            "Rename it to end in .svg, then relink it.",
+        });
+        expect(fs.files.get(CATALOG)).toBe(before);
+        fs.files.set(joinPath("E:/moved/photo.png"), "\x89PNG");
+        expect(await relinkMedia(store, "media_photo", "E:/moved/photo.png")).toEqual({
+          ok: true,
+          relinked: ["media_photo"],
+          remaining: 1,
+        });
+        expect(row(fs, "media_still")?.path).toBe("D:/shoot/still.png");
+      });
+
+      it("is relinked under a name that says SVG", async () => {
+        const { fs, store } = brand();
+        fs.files.set(joinPath("E:/moved/mark.svg"), NOTES + SVG);
+        expect((await relinkMedia(store, "media_mark", "E:/moved/mark.svg")).ok).toBe(true);
+        expect(row(fs, "media_mark")?.path).toBe("E:/moved/mark.svg");
+      });
+
+      it("is refused, in words, when it is no SVG after all or is larger than one may be", async () => {
+        const { fs, store } = project(
+          [linked("media_photo", "D:/shoot/photo.png", "photo.png", "image")],
+          [],
+        );
+        const before = fs.files.get(CATALOG);
+        fs.files.set(joinPath("E:/moved/page.png"), NOTES + "<html><body>404</body></html>");
+        expect(await relinkMedia(store, "media_photo", "E:/moved/page.png")).toEqual({
+          ok: false,
+          error:
+            "'page.png' can't be used: it starts like an SVG picture, but what is in it is not one.",
+        });
+        fs.files.set(joinPath("E:/moved/huge.png"), `<!--${"n".repeat(17 * 1024 * 1024)}-->` + SVG);
+        // The desktop can tell a file's size without reading it.
+        Object.assign(fs, {
+          stat: async (p: string) => ({ isDirectory: false, size: (await fs.readBytes(p)).length }),
+        });
+        expect(await relinkMedia(store, "media_photo", "E:/moved/huge.png")).toEqual({
+          ok: false,
+          error:
+            "'huge.png' can't be used: it starts like an SVG picture, and at 17.0 MB it is larger than an SVG " +
+            "picture can be (at most 16.0 MB).",
+        });
+        expect(fs.files.get(CATALOG)).toBe(before);
+      });
+    });
+  });
+
   // The other library writers commit through the project's gate; a relink beside them must not
   // lose their row, or have its own lost.
   it("keeps an import that lands at the same moment, and the import keeps the relink", async () => {

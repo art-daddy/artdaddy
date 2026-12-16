@@ -37,6 +37,7 @@ vi.mock("@tauri-apps/api/core", async (orig) => ({
   ...(await orig<typeof import("@tauri-apps/api/core")>()),
   invoke: async (cmd: string) => {
     if (cmd === "get_env") return null; // no ARTDADDY_DATA_DIR / _PROJECTS_DIR override
+    if (cmd === "data_folder") return "ArtDaddy"; // the installed app's (src-tauri/src/build_profile.rs)
     throw new Error(`no desktop bridge in this test: ${cmd}`);
   },
 }));

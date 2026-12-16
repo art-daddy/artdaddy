@@ -48,12 +48,28 @@ function expectCaptionsOnTheVoice(
 test.describe("captions from the assistant", () => {
   test.setTimeout(180_000);
 
-  test("a spoken clip gets captions of exactly its words, on the voice, on a captions track; one Undo takes the set away", async ({
+  test("a spoken clip gets captions of exactly its words, on the voice, on a captions track; one Restore Checkpoint takes the set away and Undo restore brings it back", async ({
     qa,
   }) => {
     const speech = await SpeechStandIn.install(qa);
+    // The app transcribes every imported clip in the background, whole, when that work's turn comes. Left to
+    // itself that run may end before the captions are asked for (they then use its words and start nothing), or
+    // start while they are being made, or after them, so a count of every start raced it (art-daddy/backlog#640).
+    // Here it has ended without words before the person asks (it fails at once, as in transcription.spec.ts),
+    // so the captions make their own run, and only the captions' starts count.
+    speech.answerFor("index", {
+      kind: "fail",
+      code: 1,
+      stderr: "whisper-cli: stand-in, not this test",
+    });
     await qa.openProject("sweep_qa_captions");
     const ref = await attachSpoken(qa);
+    await expect
+      .poll(
+        () => speech.launches.filter((l) => l.purpose === "index" && l.state === "exited").length,
+        { timeout: 90_000 },
+      )
+      .toBeGreaterThan(0);
     const { audio, fps } = await placeSpoken(qa, ref);
     const before = await qa.savedTimeline();
 
@@ -69,10 +85,11 @@ test.describe("captions from the assistant", () => {
     await expect(qa.reply("Captions are on.")).toBeVisible({ timeout: 90_000 });
     await qa.idle();
 
-    // The engine was asked once, for the stretch the clip plays (the whole 12 s here), with no
-    // language named: it detects it.
-    expect(speech.launches).toHaveLength(1);
-    const [launch] = speech.launches;
+    // The captions asked the engine once, for the stretch the clip plays (the whole 12 s here), with no
+    // language named: it detects it. The background's run of the whole file is not theirs.
+    const asked = speech.launches.filter((l) => l.purpose !== "index");
+    expect(asked.map((l) => l.purpose)).toEqual(["captions"]);
+    const [launch] = asked;
     expect(launch.window.start).toBe(0);
     expect(launch.window.end).toBeGreaterThanOrEqual(11.5);
     expect(launch.args[launch.args.indexOf("-l") + 1]).toBe("auto");
@@ -99,13 +116,22 @@ test.describe("captions from the assistant", () => {
     // The person sees them on the timeline.
     for (const c of captions) await expect(qa.timelineClip(c.id)).toBeVisible();
 
-    // One Undo takes the whole set away, and the project is as it was before.
-    await qa.pane.getByRole("button", { name: "Undo", exact: true }).click();
+    // The chat's way back takes the whole set away at once: the Restore Checkpoint of the message
+    // that asked for them, and the project is as it was before it.
+    await qa.restoreCheckpoint("Add captions");
     for (const c of captions) await expect(qa.timelineClip(c.id)).toHaveCount(0);
     await expect
       .poll(async () => captionsOf(await qa.savedTimeline()).length, { timeout: 10_000 })
       .toBe(0);
     expect(clipsOf(await qa.savedTimeline())).toEqual(clipsOf(before));
+    await expect(qa.composer).toHaveValue("Add captions");
+
+    // Undo restore brings the same set back, as it was.
+    await qa.undoRestore();
+    await expect
+      .poll(async () => captionsOf(await qa.savedTimeline()), { timeout: 10_000 })
+      .toEqual(captions);
+    for (const c of captions) await expect(qa.timelineClip(c.id)).toBeVisible();
   });
 
   test("captions asked for in the language the background transcription already heard use its words: no second run of the engine", async ({

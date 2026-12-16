@@ -88,6 +88,25 @@ async function decodable(config: VideoDecoderConfig): Promise<boolean> {
   }
 }
 
+/** Bytes [from, to) of a file from the parts of it read so far, or null when they do not hold every one of them. */
+export function bytesOf(
+  parts: ReadonlyArray<{ start: number; bytes: Uint8Array }>,
+  from: number,
+  to: number,
+): Uint8Array | null {
+  if (!(to > from)) return null;
+  const out = new Uint8Array(to - from);
+  const held = new Uint8Array(to - from);
+  for (const { start, bytes } of parts) {
+    const lo = Math.max(from, start);
+    const hi = Math.min(to, start + bytes.length);
+    if (lo >= hi) continue;
+    out.set(bytes.subarray(lo - start, hi - start), lo - from);
+    held.fill(1, lo - from, hi - from);
+  }
+  return held.every(Boolean) ? out : null;
+}
+
 interface Pending {
   ts: number;
   resolve: (frame: VideoFrame | null) => void;
@@ -158,6 +177,8 @@ export class VideoSource {
       // still pending) could be left showing its first frame after a seek.
       let config = null as VideoDecoderConfig | null; // set by onReady, which TypeScript cannot follow
       let samples: Sample[] = [];
+      // The parts of the file read for its index: the decoder description is taken from them as the file has it.
+      const parts: Array<{ start: number; bytes: Uint8Array }> = [];
       const file = MP4Box.createFile();
       file.onError = (e) =>
         reject(new PreviewFailureError("unsupported", `mp4box(${this.url}): ${e}`));
@@ -176,7 +197,7 @@ export class VideoSource {
           codec: track.codec,
           codedWidth: track.video.width,
           codedHeight: track.video.height,
-          description: this.description(file, track.id),
+          description: this.description(file, track.id, parts),
         };
         // The moov alone carries the sample table (mp4box fills offsets/sizes from stco+stsz
         // before onReady), so the index costs a few numbers per frame and NO media bytes.
@@ -193,6 +214,7 @@ export class VideoSource {
             const chunk = await this.readRange(pos, pos + INDEX_CHUNK - 1);
             if (!chunk.bytes.length) break;
             read += chunk.bytes.length;
+            parts.push({ start: chunk.start, bytes: chunk.bytes });
             const buf = chunk.bytes.buffer as MP4ArrayBuffer;
             buf.fileStart = chunk.start;
             const next = file.appendBuffer(buf);
@@ -259,11 +281,21 @@ export class VideoSource {
     return readRange(this.url, start, end);
   }
 
-  private description(file: ReturnType<typeof MP4Box.createFile>, trackId: number): Uint8Array {
+  /** The stream's decoder description: its avcC, hvcC, vpcC or av1C payload, byte for byte as the file has it, taken
+   *  from the `parts` of the file read for its index. mp4box writes an hvcC back without the four reserved bits before
+   *  min_spatial_segmentation_idc (0x0000 where the file has 0xf000), so its own writing is used only where those parts
+   *  do not hold the whole box. */
+  private description(
+    file: ReturnType<typeof MP4Box.createFile>,
+    trackId: number,
+    parts: ReadonlyArray<{ start: number; bytes: Uint8Array }>,
+  ): Uint8Array {
     const trak = file.getTrackById(trackId);
     for (const entry of trak.mdia.minf.stbl.stsd.entries) {
       const box = entry.avcC ?? entry.hvcC ?? entry.vpcC ?? entry.av1C;
       if (box) {
+        const asRead = bytesOf(parts, box.start + box.hdr_size, box.start + box.size);
+        if (asRead) return asRead;
         const stream = new MP4Box.DataStream(undefined, 0, MP4Box.DataStream.BIG_ENDIAN);
         box.write(stream);
         return new Uint8Array(stream.buffer, 8); // skip the 8-byte box header
@@ -407,9 +439,13 @@ export class VideoSource {
     return ti;
   }
 
+  /** The keyframe a run that must show sample `ti` starts from: the last one before it in decode order that is not
+   *  shown after it. In an open GOP (x265's at a scene cut: a CRA keyframe) the pictures decoded just after a keyframe
+   *  but shown before it lead it, and refer to the GOP before; one of those is decoded from the keyframe before. */
   private keyframeBefore(ti: number): number {
+    const cts = this.samples[ti].cts;
     let ki = ti;
-    while (ki > 0 && !this.samples[ki].isSync) ki--;
+    while (ki > 0 && !(this.samples[ki].isSync && this.samples[ki].cts <= cts)) ki--;
     return ki;
   }
 
@@ -459,6 +495,12 @@ export class VideoSource {
     if (from > to) return;
     this.requestedIndex = to;
     const run = this.feedEpoch; // NOT bumped here: sequential feeds append to the same run
+    // The pictures that lead the keyframe this run started from (shown before it, decoded after it: HEVC's RASL after
+    // a CRA) refer to frames before that keyframe, which this decoder never saw. Chrome's decoder drops them; WebKit's
+    // failed on them, and every seek into such a GOP started a decoder that failed again: the picture stood still on a
+    // Mac (art-daddy/backlog#294). They are not needed: they are shown before anything this run was started to show.
+    const key = this.runStart;
+    const keyCts = key >= 0 ? this.samples[key].cts : -Infinity;
     this.feeding = this.feeding
       .then(async () => {
         if (run !== this.feedEpoch) return; // a restart/seek superseded this batch
@@ -482,6 +524,10 @@ export class VideoSource {
             const s = this.samples[k];
             const at = s.offset - start;
             if (at + s.size > buf.length) return; // short read: stop rather than decode garbage
+            if (k > key && s.cts < keyCts) {
+              this.fedIndex = k;
+              continue;
+            }
             this.decoder.decode(
               new EncodedVideoChunk({
                 type: s.isSync ? "key" : "delta",

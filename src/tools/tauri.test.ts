@@ -18,6 +18,7 @@ interface RunArgs {
   cwd: string | null;
   progress: boolean;
   onStdout: FakeChannel<string>;
+  exportWork?: boolean;
 }
 interface RunOutput {
   code: number | null;
@@ -152,6 +153,33 @@ describe("TauriCommandRunner — sidecar wiring", () => {
     const runner = new TauriCommandRunner();
     await Promise.all([runner.run("ffmpeg", []), runner.run("ffprobe", [])]);
     expect(new Set(runs.map((r) => r.args.runId)).size).toBe(2);
+  });
+
+  // art-daddy/backlog#474, round 2 of #160's review: the app starts an export's own command owned by the app and at full
+  // speed, and every other command as it always did. The page says which, as the run is called: a run that asked only after
+  // its first await would find no export's launch on the stack any more.
+  it("says a command is an export's own exactly when an export starts it, and sends nothing new otherwise", async () => {
+    const { launchForExport, exportRunner } = await import("./command");
+    const runner = new TauriCommandRunner();
+    await launchForExport(() => runner.run("ffprobe", ["-v", "error", "prepared.mp4"]));
+    await exportRunner(runner).run("ffprobe", ["-v", "error", "finished.mp4"]);
+    // A thumbnail's or a poster's: no export starts it.
+    await runner.run("ffmpeg", ["-i", "poster.mp4"]);
+    // Started once an export's launch had returned, while the export still waited: not the export's.
+    await launchForExport(() => Promise.resolve()).then(() =>
+      runner.run("ffprobe", ["-v", "error", "after.mp4"]),
+    );
+    expect(
+      runs.map((r) => [
+        r.args.args.find((arg) => arg.endsWith(".mp4")),
+        "exportWork" in r.args ? r.args.exportWork : "absent",
+      ]),
+    ).toEqual([
+      ["prepared.mp4", true],
+      ["finished.mp4", true],
+      ["poster.mp4", "absent"],
+      ["after.mp4", "absent"],
+    ]);
   });
 
   it("runs the browser sidecar through the Node runtime with the bundled script first", async () => {
