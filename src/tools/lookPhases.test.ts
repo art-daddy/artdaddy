@@ -1,4 +1,4 @@
-﻿import { readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 
 import fc from "fast-check";
@@ -55,7 +55,8 @@ describe("where a real look run spent its time", () => {
     const output = stampOf(name, /^\[info\] Output #0,/);
     expect(p.decode_ms).toBe(frame - opened);
     expect(p.composite_ms).toBe(output - frame);
-    expect(p.cpu_ms).toBeGreaterThan(0);
+    // -benchmark's processor time, user and system together: "utime=0.359s stime=0.141s" in this log.
+    expect(p.cpu_ms).toBe(359 + 141);
   });
 
   it("a seek in a file with no index reads more of it than the same seek in the file with its index", () => {
@@ -65,12 +66,25 @@ describe("where a real look run spent its time", () => {
   });
 
   it("a timeline frame of two layers: both inputs are read, decoding and filtering both counted", () => {
-    const p = phasesOf("timeline_frame_2layers");
+    const name = "timeline_frame_2layers";
+    const p = phasesOf(name);
     expect(p.decode_ms).toBeGreaterThan(0);
     expect(p.composite_ms).toBeGreaterThan(0);
     expect(p.encode_ms).toBeGreaterThan(0);
     // Both files' bytes.
     expect(p.read_mb).toBeCloseTo((2268399 + 1343577) / 1e6, 1);
+    // Opening ends when the second file is open, decoding at the first frame past a layer's cut (its graph's 16th
+    // filter, showinfo_15), encoding when the picture's file is written (before the run's summary), closing at the end.
+    const lines = stampedLines(logOf(name));
+    const written = lines.filter((l) => /\] Statistics: \d+ bytes written/.test(l.text));
+    const opened = stampOf(name, /^\[info\] Input #1,/);
+    const frame = stampOf(name, /^\[Parsed_showinfo_\d+ @[^\]]*\] \[info\] n:/);
+    const output = stampOf(name, /^\[info\] Output #0,/);
+    const wrote = written[written.length - 1].at;
+    expect(p.decode_ms).toBe(frame - opened);
+    expect(p.composite_ms).toBe(output - frame);
+    expect(p.encode_ms).toBe(wrote - output);
+    expect(p.close_ms).toBe(lines[lines.length - 1].at - wrote);
   });
 
   it("a pass decodes until its last frame: its frames are made and written as they come", () => {
@@ -98,6 +112,8 @@ describe("where a real look run spent its time", () => {
     const p = phasesOf("open_failed");
     expect(p.open_ms).toBe(manifest.open_failed.run_ms);
     expect(p.decode_ms + p.composite_ms + p.encode_ms + p.close_ms).toBe(0);
+    // It never ran, so -benchmark said no processor time: absent, never a made-up number.
+    expect(p.cpu_ms).toBeUndefined();
   });
 
   it("a log with no stamp says nothing: a process stopped before it wrote, or one not timed", () => {
@@ -113,10 +129,13 @@ describe("where a real look run spent its time", () => {
 const MARKS = {
   first: "[info] Stream mapping:",
   input: (n: number) => `[info] Input #${n}, matroska,webm, from 'a.mkv':`,
-  frame: (n: number) =>
-    `[Parsed_showinfo_0 @ 000001] [info] n:   ${n} pts:     ${n} pts_time:0.0${n} duration: 1 fmt:yuv420p`,
+  frame: (n: number, filter = 0) =>
+    `[Parsed_showinfo_${filter} @ 000001] [info] n:   ${n} pts:     ${n} pts_time:0.0${n} duration: 1 fmt:yuv420p`,
   output: "[info] Output #0, image2, to 'f.jpg':",
   written: "[AVIOContext @ 000002] [verbose] Statistics: 7476 bytes written, 0 seeks, 1 writeouts",
+  summary:
+    "[out#0/image2 @ 000004] [info] video:7KiB audio:0KiB subtitle:0KiB other streams:0KiB global headers:0KiB muxing overhead: unknown",
+  bench: "[info] bench: utime=0.359s stime=0.141s rtime=0.188s",
   noise: "[h264 @ 000003] [verbose] Reinit context to 1920x1088, pix_fmt: yuv420p",
   exit: "[verbose] Exiting with exit code 0",
 };
@@ -211,11 +230,72 @@ describe("the phases of any run", () => {
       ),
     );
   });
+
+  it("end each phase at its mark: the last input open, the first frame of one picture or the last of many, the encoder's first picture, the files written", () => {
+    fc.assert(
+      fc.property(
+        fc.array(fc.integer({ min: 1, max: 4000 }), { minLength: 1, maxLength: 7 }),
+        fc.integer({ min: 1, max: 12 }),
+        fc.integer({ min: 0, max: 14 }),
+        fc.nat(30),
+        fc.boolean(),
+        fc.boolean(),
+        fc.nat(2000),
+        (gaps, inputs, frames, filter, single, verbose, unlogged) => {
+          // As ffmpeg writes it: at `verbose` each written file's statistics come before the summary; at `info`
+          // (a pass) only the summary says the run is ending.
+          const texts = [
+            MARKS.first,
+            ...Array.from({ length: inputs }, (_, n) => MARKS.input(n)),
+            ...Array.from({ length: frames }, (_, n) => MARKS.frame(n, filter)),
+            MARKS.output,
+            ...(verbose ? [MARKS.written] : []),
+            MARKS.summary,
+            MARKS.bench,
+            ...(verbose ? [MARKS.exit] : []),
+          ];
+          let clock = 3_600_000;
+          const at = texts.map((_, i) => (clock += gaps[i % gaps.length]));
+          const log = texts.map((text, i) => `${stamp(at[i])} ${text}`).join("\n");
+          const span = at[at.length - 1] - at[0];
+          // Many pictures with a `1` among their other values: one thread, not one picture.
+          const args = single
+            ? ONE
+            : ["-threads", "1", "-i", "a.mkv", "-frames:v", String(Math.max(2, frames)), "k_%03d.jpg"];
+          const p = lookProcessPhases(log, span + unlogged, args)!;
+          const opened = at[inputs];
+          const output = at[1 + inputs + frames];
+          const decoded = frames ? at[inputs + (single ? 1 : frames)] : output;
+          const wrote = at[texts.indexOf(verbose ? MARKS.written : MARKS.summary)];
+          expect(p.open_ms).toBe(opened - at[0] + unlogged);
+          expect(p.decode_ms).toBe(decoded - opened);
+          expect(p.composite_ms).toBe(output - decoded);
+          expect(p.encode_ms).toBe(wrote - output);
+          expect(p.close_ms).toBe(at[at.length - 1] - wrote);
+          expect(p.cpu_ms).toBe(359 + 141);
+        },
+      ),
+    );
+  });
 });
 
 describe("a look's ffmpeg command, timed", () => {
-  const LEVEL_WORDS = ["quiet", "panic", "fatal", "error", "warning", "info", "verbose", "debug"];
+  // Names and numbers: a look's own commands say `-loglevel error`, `-loglevel level+info` or `-v error` (lookDecode.ts).
+  const LEVEL_WORDS = [
+    "quiet",
+    "panic",
+    "fatal",
+    "error",
+    "warning",
+    "info",
+    "verbose",
+    "debug",
+    "16",
+    "40",
+    "48",
+  ];
   const arb = fc.record({
+    flag: fc.constantFrom("-loglevel", "-v"),
     level: fc.option(
       fc.tuple(
         fc.subarray(["repeat", "level", "time", "datetime"]),
@@ -232,7 +312,7 @@ describe("a look's ffmpeg command, timed", () => {
   type Built = typeof arb extends fc.Arbitrary<infer T> ? T : never;
   const build = (a: Built): string[] => [
     ...(a.bench ? ["-benchmark"] : []),
-    ...(a.level ? ["-loglevel", [...a.level[0], a.level[1]].join("+")] : []),
+    ...(a.level ? [a.flag, [...a.level[0], a.level[1]].join("+")] : []),
     ...(a.progress ? ["-progress", "pipe:1"] : []),
     ...a.rest,
   ];
@@ -245,6 +325,9 @@ describe("a look's ffmpeg command, timed", () => {
     info: 32,
     verbose: 40,
     debug: 48,
+    "16": 16,
+    "40": 40,
+    "48": 48,
   };
 
   it("stamps every line, benchmarks once, never logs less than it asked or below info, and keeps everything else in order", () => {
@@ -267,7 +350,7 @@ describe("a look's ffmpeg command, timed", () => {
         const expected = args.filter(
           (x, i) =>
             x !== "-benchmark" &&
-            !(x === "-loglevel" || args[i - 1] === "-loglevel") &&
+            !(x === a.flag || args[i - 1] === a.flag) &&
             !(!readsStdout && (x === "-progress" || args[i - 1] === "-progress")),
         );
         expect(kept).toEqual(expected);
