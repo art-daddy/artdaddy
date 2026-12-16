@@ -20,6 +20,24 @@ export const MEDIA_FRAME_EDGE = 512;
 const FRAME_JPEG_Q = "4";
 /** Frame decodes at once: each is its own ffmpeg, and a low-core machine must not be thrashed. */
 const LANES = 4;
+/** ffmpeg's own ceiling when it picks a decoder's threads itself. */
+const AUTO_THREADS_MAX = 16;
+
+/** The decoder threads for each of `lanes` frame decodes that run at once: the PC's logical processors shared
+ *  between them, never more than ffmpeg would pick itself. Left to ffmpeg, every lane takes up to 16, and a decoder
+ *  with N threads keeps N frames in flight: decoding forward from a keyframe to the frame a look wants, it also
+ *  decodes frames after it, for nothing, and four lanes ask for four times the machine. Measured on 4K phone clips
+ *  (2 s between keyframes, decoded on the processor), four looks side by side took about a fifth longer that way
+ *  (art-daddy/backlog#273). Decoding is exact at any thread count, in software and on the GPU, so this changes how long
+ *  a frame takes and never its bytes. Empty (ffmpeg's own choice) when the PC does not say how many processors it has. */
+export function laneThreads(
+  lanes: number,
+  cores: number = Number(globalThis.navigator?.hardwareConcurrency),
+): string[] {
+  if (!Number.isFinite(cores) || cores < 1 || !Number.isFinite(lanes) || lanes < 1) return [];
+  const each = Math.min(AUTO_THREADS_MAX, Math.max(1, Math.ceil(cores / Math.floor(lanes))));
+  return ["-threads", String(each)];
+}
 
 function ratio(v: unknown): number {
   const m = /^(\d+)[:/](\d+)$/.exec(String(v ?? "").trim());
@@ -79,6 +97,7 @@ export async function sampleFrames(
 ): Promise<MediaFrame[]> {
   const grid = { name: `grid_${dims.w}x${dims.h}.ass`, content: gridAss(dims.w, dims.h) };
   const decoder = ctx.lookDecode ?? lookDecoder();
+  const threads = laneThreads(Math.min(LANES, times.length));
   const shots: MediaFrame[] = [];
   const one = async (t: number, cwd: string | undefined): Promise<MediaFrame> => {
     const began = Date.now();
@@ -112,6 +131,7 @@ export async function sampleFrames(
               "-ss",
               Math.max(0, t).toFixed(3),
               ...flags,
+              ...threads,
               "-i",
               src,
               "-filter_complex",

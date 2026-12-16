@@ -457,7 +457,8 @@ export async function inspectMediaTool(
 ): Promise<Result> {
   if (!ctx) return NOT_READY;
   // One report for the look, whichever way it ends (answer, error, Stop): the host tells the telemetry what it did.
-  const look = new LookStats("inspect_media");
+  // The call's row in the chat hears how many of its frames are made as they are.
+  const look = new LookStats("inspect_media", undefined, ctx.progress);
   try {
     return await inspectMedia(args, ctx, look);
   } finally {
@@ -955,7 +956,8 @@ export async function inspectTimelineTool(
 ): Promise<Result> {
   if (!ctx) return NOT_READY;
   // One report for the look, whichever way it ends (answer, error, Stop): the host tells the telemetry what it did.
-  const look = new LookStats("inspect_timeline");
+  // The call's row in the chat hears how many of its frames are made as they are.
+  const look = new LookStats("inspect_timeline", undefined, ctx.progress);
   try {
     return await inspectTimeline(args, ctx, look);
   } finally {

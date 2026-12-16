@@ -6,6 +6,7 @@
 // This keeps the facts that tell them apart, all of them numbers or one short label (a codec such as "hevc"), never a
 // file name, a path or what a picture shows.
 import type { LookOutcome } from "../api/agentEvents";
+import type { CallProgress } from "../store/liveWait";
 
 export type LookTool = "inspect_media" | "inspect_timeline";
 
@@ -108,7 +109,8 @@ export function heavierSource(
 
 /** Collects the marks of ONE look and turns them into a report. The clock is injected and read through a monotone
  *  filter, so a clock that jumps back can make a time look short but never negative. Once `finish` has reported, the look
- *  is final: a late frame (a lane that ignored Stop) changes nothing. */
+ *  is final: a late frame (a lane that ignored Stop) changes nothing. `onProgress` hears how many of the frames it means
+ *  to make are finished, each time that changes, for the call's row in the chat; it changes nothing about the look. */
 export class LookStats {
   private last: number;
   private readonly began: number;
@@ -123,6 +125,7 @@ export class LookStats {
   constructor(
     readonly tool: LookTool,
     private readonly clock: () => number = Date.now,
+    private readonly onProgress?: (progress: CallProgress) => void,
   ) {
     this.last = Math.round(clock());
     this.began = this.last;
@@ -134,6 +137,18 @@ export class LookStats {
     return this.last;
   }
 
+  /** Tell the listener how far the look is: every frame ended one way or another counts as done. */
+  private tell(): void {
+    if (!this.onProgress) return;
+    const total = Math.max(this.asked, this.stats.length);
+    if (total <= 0) return;
+    try {
+      this.onProgress({ done: this.stats.length, total, unit: "frames" });
+    } catch {
+      /* a row that cannot be updated must never cost a look its answer */
+    }
+  }
+
   /** Did the look do anything worth a report: ask for a frame, or make one? */
   get touched(): boolean {
     return this.asked > 0 || this.stats.length > 0;
@@ -143,6 +158,7 @@ export class LookStats {
   plan(n: number): void {
     if (this.report) return;
     this.asked = Math.max(0, Math.round(Number.isFinite(n) ? n : 0));
+    this.tell();
   }
 
   /** The source of any frame that does not say its own (a media look reads one file). */
@@ -171,6 +187,7 @@ export class LookStats {
       layers: positive(stat.layers) ?? 1,
       ...(stat.source ? { source: stat.source } : {}),
     });
+    this.tell();
   }
 
   /** The person pressed Stop (or the turn ended) before the look finished. */
