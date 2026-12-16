@@ -238,6 +238,10 @@ pub struct Supervisor {
   initial_entry_hook: Option<InitialEntryHook>,
   #[cfg(test)]
   lease_hook: Option<LeaseHook>,
+  #[cfg(test)]
+  lease_wait: std::time::Duration,
+  #[cfg(test)]
+  quit_recorder_fails: bool,
 }
 
 fn canonical_export_path(path: &Path) -> Result<PathBuf, String> {
@@ -1334,8 +1338,20 @@ impl Supervisor {
       initial_entry_hook: None,
       #[cfg(test)]
       lease_hook: None,
+      #[cfg(test)]
+      lease_wait: std::time::Duration::from_secs(10),
+      #[cfg(test)]
+      quit_recorder_fails: bool::default(),
     }
   }
+
+  /// How long a lease check waits for the next answer from an export's files before it gives up on them.
+  #[cfg(test)]
+  fn with_lease_wait(mut self, wait: std::time::Duration) -> Self { self.lease_wait = wait; self }
+
+  /// A supervisor that can start no thread to record its jobs' cancels on as the app quits.
+  #[cfg(test)]
+  fn with_failing_quit_recorder(mut self) -> Self { self.quit_recorder_fails = true; self }
 
   /// `hook` told of each file an active export leases as a lease check reads it.
   #[cfg(test)]
@@ -3099,10 +3115,16 @@ impl Supervisor {
     let (done, recorded) = std::sync::mpsc::channel();
     let record = Arc::new(Mutex::new(Some(record)));
     let recording = record.clone();
-    let started = std::thread::Builder::new().name("quit-records".into()).spawn(move || {
-      if let Some(record) = recording.lock().unwrap_or_else(|error| error.into_inner()).take() { record(); }
-      let _ = done.send(());
-    });
+    #[cfg(test)]
+    let fails = self.quit_recorder_fails;
+    #[cfg(not(test))]
+    let fails = false;
+    let started = if fails { Err(std::io::Error::other("no thread could be started")) } else {
+      std::thread::Builder::new().name("quit-records".into()).spawn(move || {
+        if let Some(record) = recording.lock().unwrap_or_else(|error| error.into_inner()).take() { record(); }
+        let _ = done.send(());
+      })
+    };
     match started {
       Ok(_) => if recorded.recv_timeout(QUIT_WAIT).is_err() { log::warn!("jobs: the app quits before every job's cancel was recorded"); },
       // No thread to record them on: they are recorded here, as they always were.
@@ -6580,6 +6602,215 @@ mod export_delivery_tests {
     reopened.with_unleased_path(&source, remove).unwrap();
     assert!(!source.exists());
   }
+
+  /// A file on a disk that stops answering, once armed: each read of `path` by a lease check (the supervisor's lease hook) waits
+  /// until the test opens it (20 s at most, so that a failing test cannot hang), and is counted. Reads of other files, and every
+  /// read before it is armed, go through.
+  struct LeaseStall { path: PathBuf, armed: std::sync::atomic::AtomicBool, open: (Mutex<bool>, Condvar), reads: std::sync::atomic::AtomicU32 }
+
+  impl LeaseStall {
+    fn new(path: &Path) -> Arc<Self> {
+      Arc::new(Self { path: path.to_owned(), armed: Default::default(), open: (Mutex::new(false), Condvar::new()), reads: Default::default() })
+    }
+
+    fn read(&self, path: &Path) {
+      use std::sync::atomic::Ordering;
+      if path != self.path || !self.armed.load(Ordering::SeqCst) { return; }
+      self.reads.fetch_add(1, Ordering::SeqCst);
+      let (lock, opened) = &self.open;
+      drop(opened.wait_timeout_while(lock.lock().unwrap(), std::time::Duration::from_secs(20), |open| !*open).unwrap());
+    }
+
+    fn arm(&self) { self.armed.store(true, std::sync::atomic::Ordering::SeqCst); }
+
+    fn open(&self) {
+      *self.open.0.lock().unwrap() = true;
+      self.open.1.notify_all();
+    }
+
+    fn reads(&self) -> u32 { self.reads.load(std::sync::atomic::Ordering::SeqCst) }
+  }
+
+  /// A supervisor whose lease checks read the files active exports lease through `stall`, waiting half a second for a file that
+  /// does not answer.
+  fn stalled_owner(root: &Path, stall: &Arc<LeaseStall>, spawner: Arc<dyn Spawner>) -> Supervisor {
+    let stall = stall.clone();
+    Supervisor::new(spawner, Arc::new(|_| {})).with_lease_hook(Arc::new(move |path: &Path| stall.read(path)))
+      .with_lease_wait(std::time::Duration::from_millis(500)).with_export_root(root.to_path_buf()).unwrap()
+  }
+
+  /// `work`'s answer, if it comes within `limit` (the work goes on, on its thread, if it does not).
+  fn within<T: Send + 'static>(limit: std::time::Duration, work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (answer, answered) = std::sync::mpsc::channel();
+    std::thread::spawn(move || { let _ = answer.send(work()); });
+    answered.recv_timeout(limit).ok()
+  }
+
+  /// The render the page submits for `delivery`, reading `source`.
+  fn render_of(delivery: &ExportDelivery, source: &Path) -> JobSpec {
+    JobSpec { id: delivery.id.clone(), lane: EXPORT_LANE.into(), program: "ffmpeg".into(),
+      args: vec!["-i".into(), source.to_string_lossy().into(), delivery.stage_path.clone()], steps: Vec::new(), cwd: None,
+      meta: serde_json::json!({ "kind": "export", "plan": { "sources": [{ "path": source }] } }) }
+  }
+
+  /// `delivery` admitted in `dir` as the page admits one, reading `source`.
+  fn admit(jobs: &Supervisor, dir: &Path, id: &str, source: &Path) -> Result<ExportDelivery, String> {
+    jobs.prepare_delivery(id.into(), "original-project".into(), dir.join(format!("{id}.partial")).to_string_lossy().into(),
+      dir.join(format!("{id}.mp4")).to_string_lossy().into(), DeliverySource::Render { paths: vec![source.to_string_lossy().into()] })
+  }
+
+  // art-daddy/artdaddy#197's review, round 3, blocker 1. An export that has ended without being published (cancelled, or ended by
+  // a failure its page has not been told of yet) still leases its files until the page retires it, and the next export's checks
+  // of its own paths read them. When one of them is on a disk that has stopped answering, those checks wait for it no longer
+  // than the lease wait and then leave the ended export's files out: nothing that runs needs them. So the next export, whose own
+  // media and destination answer, is admitted and bound while the old file stays stalled, and the file is read once, not again by
+  // each check; once its disk answers, the ended export's lease holds again until the page retires it.
+  #[test]
+  fn the_next_export_is_admitted_and_bound_while_a_file_of_an_ended_export_does_not_answer() {
+    use std::time::{Duration, Instant};
+    let mut failures = Vec::new();
+    for cancelled in [true, false] {
+      let what = if cancelled { "after an export was cancelled" } else { "after an export's worker failed" };
+      let dir = tempfile::tempdir().unwrap();
+      let stalled = dir.path().join("stalled-source.mp4");
+      let healthy = dir.path().join("healthy-source.mp4");
+      std::fs::write(&stalled, b"a source on a disk that is about to stop answering").unwrap();
+      std::fs::write(&healthy, b"a source on a disk that answers").unwrap();
+      let stall = LeaseStall::new(&stalled);
+      let jobs = stalled_owner(&dir.path().join("journal"), &stall, Arc::new(NoSpawn));
+      let ended = admit(&jobs, dir.path(), "ended", &stalled).unwrap();
+      if cancelled {
+        assert!(jobs.cancel_delivery(&ended.id).unwrap());
+      } else {
+        // Its worker cannot start: the job ends failed, and its intent stays prepared until the page records the failure.
+        jobs.submit(render_of(&ended, &stalled)).unwrap();
+        let job = jobs.list().into_iter().find(|job| job.id == "ended").unwrap();
+        assert!(job.state == JobState::Exited && job.code != Some(0), "{what}: {job:?}");
+        assert_eq!(jobs.delivery_list().iter().find(|delivery| delivery.id == "ended").unwrap().state, "prepared");
+      }
+      stall.arm();
+      let admitted = { let (jobs, dir, healthy) = (jobs.clone(), dir.path().to_owned(), healthy.clone());
+        within(Duration::from_secs(5), move || admit(&jobs, &dir, "next", &healthy)) };
+      let Some(admitted) = admitted else {
+        failures.push(format!("{what}: the next export's admission waited for a file of the export that had ended"));
+        stall.open();
+        continue;
+      };
+      let next = match admitted {
+        Ok(next) => next,
+        Err(error) => { failures.push(format!("{what}: the next export was refused: {error}")); stall.open(); continue; }
+      };
+      let bound = { let (jobs, spec) = (jobs.clone(), render_of(&next, &healthy)); within(Duration::from_secs(5), move || jobs.retain_render_job(&spec)) };
+      match bound {
+        None => failures.push(format!("{what}: binding the next export waited for a file of the export that had ended")),
+        Some(Err(error)) => failures.push(format!("{what}: binding the next export was refused: {error}")),
+        Some(Ok(())) => {}
+      }
+      if stall.reads() != 1 { failures.push(format!("{what}: the file that did not answer was read {} times", stall.reads())); }
+      stall.open();
+      // Its disk answers again: the ended export's lease holds as it always did, until the page retires it.
+      let until = Instant::now() + Duration::from_secs(3);
+      let mut leased = false;
+      while !leased && Instant::now() < until {
+        leased = jobs.with_unleased_path(&stalled, || Ok(())).is_err();
+        if !leased { std::thread::sleep(Duration::from_millis(20)); }
+      }
+      if !leased { failures.push(format!("{what}: once its disk answered, the ended export's file was no longer leased")); }
+      assert_eq!(std::fs::read(&stalled).unwrap(), b"a source on a disk that is about to stop answering");
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+  }
+
+  // The same check when the export whose file stops answering is live (here running): its lease protects work that runs, so the
+  // next export is refused, and refused once the lease wait is over rather than left waiting on the disk. Nothing of it is
+  // created; once the disk answers it is admitted.
+  #[test]
+  fn a_file_of_a_live_export_that_does_not_answer_refuses_the_next_export_within_the_lease_wait() {
+    use std::time::{Duration, Instant};
+    struct Runs;
+    impl Spawner for Runs {
+      fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> {
+        Ok(ArtifactIdentity { sha256: format!("{:x}", Sha256::digest(program.as_bytes())), size: program.len() as u64 })
+      }
+      fn spawn(&self, _: &JobSpec, _: Arc<dyn Fn(ProcEvent) + Send + Sync>, _: Arc<Workspace>) -> Result<u32, String> { Ok(4321) }
+      fn kill(&self, _: &str, _: u32) {}
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let stalled = dir.path().join("stalled-source.mp4");
+    let healthy = dir.path().join("healthy-source.mp4");
+    std::fs::write(&stalled, b"a source a running export reads").unwrap();
+    std::fs::write(&healthy, b"a source on a disk that answers").unwrap();
+    let stall = LeaseStall::new(&stalled);
+    let jobs = stalled_owner(&dir.path().join("journal"), &stall, Arc::new(Runs));
+    let live = admit(&jobs, dir.path(), "live", &stalled).unwrap();
+    jobs.submit(render_of(&live, &stalled)).unwrap();
+    assert_eq!(jobs.list().into_iter().find(|job| job.id == "live").unwrap().state, JobState::Running);
+    stall.arm();
+    let refused = { let (jobs, dir, healthy) = (jobs.clone(), dir.path().to_owned(), healthy.clone());
+      within(Duration::from_secs(5), move || admit(&jobs, &dir, "next", &healthy)) };
+    let refused = refused.unwrap_or_else(|| { stall.open(); panic!("the next export's admission waited for a running export's file that did not answer") });
+    stall.open();
+    let error = refused.expect_err("the next export was admitted while a running export's file did not answer");
+    assert!(error.contains("did not answer"), "{error}");
+    assert!(!jobs.delivery_list().iter().any(|delivery| delivery.id == "next"), "a refused export kept its intent");
+    assert!(!dir.path().join("next.partial").exists(), "a refused export created its staging file");
+    // Once the disk answers, the same admission goes through.
+    let until = Instant::now() + Duration::from_secs(3);
+    let mut admitted = admit(&jobs, dir.path(), "next", &healthy);
+    while admitted.is_err() && Instant::now() < until {
+      std::thread::sleep(Duration::from_millis(20));
+      admitted = admit(&jobs, dir.path(), "next", &healthy);
+    }
+    admitted.unwrap();
+  }
+
+  // art-daddy/artdaddy#197's review, round 3, blocker 2. Replacing an existing file with an export of many legal sources: the
+  // check that the destination is not one of the files an active export leases (by path, and by file, through another name) keeps
+  // no file open per leased path, so it cannot run the app out of open files. Run in a process of its own (the limit is the
+  // process's) at a limit of 128 open files, with 400 sources; a hard link and a symbolic link to one of them are still refused.
+  #[cfg(unix)]
+  #[test]
+  fn an_overwrite_with_more_sources_than_the_app_may_open_files_is_admitted_and_an_alias_is_still_refused() {
+    const NAME: &str = "jobs::export_delivery_tests::an_overwrite_with_more_sources_than_the_app_may_open_files_is_admitted_and_an_alias_is_still_refused";
+    if std::env::var_os("ARTDADDY_LEASE_FD_ISOLATED").is_none() {
+      let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", NAME, "--nocapture", "--test-threads=1"]).env("ARTDADDY_LEASE_FD_ISOLATED", "1").output().unwrap();
+      let (stdout, stderr) = (String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+      assert!(result.status.success(), "{stdout}\n{stderr}");
+      assert!(stdout.contains("lease-descriptor-limit-verified"), "the isolated run did not run the test: {stdout}\n{stderr}");
+      return;
+    }
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) }, 0);
+    limit.rlim_cur = 128;
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) }, 0);
+    let dir = tempfile::tempdir().unwrap();
+    let sources = (0..400).map(|index| {
+      let path = dir.path().join(format!("source-{index}.mp4"));
+      std::fs::write(&path, format!("source {index}")).unwrap();
+      path.to_string_lossy().into_owned()
+    }).collect::<Vec<_>>();
+    let destination = dir.path().join("export.mp4");
+    std::fs::write(&destination, b"the export this one replaces").unwrap();
+    let jobs = owner(&dir.path().join("journal"));
+    jobs.prepare_delivery("many".into(), "original-project".into(), dir.path().join("many.partial").to_string_lossy().into(),
+      destination.to_string_lossy().into(), DeliverySource::Render { paths: sources.clone() })
+      .unwrap_or_else(|error| panic!("an overwrite with 400 legal sources was refused at a limit of 128 open files: {error}"));
+    let link = dir.path().join("link.mp4");
+    std::fs::hard_link(&sources[7], &link).unwrap();
+    let symlink = dir.path().join("symlink.mp4");
+    std::os::unix::fs::symlink(&sources[9], &symlink).unwrap();
+    for (id, alias) in [("through-a-link", &link), ("through-a-symlink", &symlink)] {
+      let error = jobs.prepare_delivery(id.into(), "original-project".into(), dir.path().join(format!("{id}.partial")).to_string_lossy().into(),
+        alias.to_string_lossy().into(), DeliverySource::Render { paths: Vec::new() })
+        .expect_err("an export was admitted onto a file another export reads, through another name");
+      assert!(error.contains("leased"), "{id}: {error}");
+    }
+    assert_eq!(std::fs::read(&sources[7]).unwrap(), b"source 7");
+    assert_eq!(std::fs::read(&sources[9]).unwrap(), b"source 9");
+    println!("lease-descriptor-limit-verified");
+  }
+
   #[test]
   fn native_copy_executor_preserves_source_and_delivers_identical_bytes() {
     let dir = tempfile::tempdir().unwrap();
@@ -8751,6 +8982,125 @@ mod tests {
     quitting.join().unwrap();
     fake.emit("a", ProcEvent::Exit(Some(255)));
     assert_eq!(fake.spawned_ids(), ["a"], "a queued job started after the app quit");
+  }
+
+  /// The journal's lock, held by a thread of its own as an export's write to a disk that has stopped answering holds it, until
+  /// the returned sender says or 30 s have passed.
+  fn hold_journal(s: &Supervisor) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let journal = s.deliveries.clone();
+    let (held, holding) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+      let _journal = journal.lock().unwrap();
+      held.send(()).unwrap();
+      let _ = released.recv_timeout(std::time::Duration::from_secs(30));
+    });
+    holding.recv().unwrap();
+    (release, holder)
+  }
+
+  // art-daddy/artdaddy#197's review, round 3, blocker 4. Quit when no thread can be started to record its jobs' cancels on (the
+  // PC out of memory or threads), with the journal's lock held: every running worker is still ended at once, nothing queued
+  // starts, and the app quits at once. Nothing is recorded in Quit's own thread, which could wait for ever on that lock.
+  #[test]
+  fn quitting_with_no_thread_to_record_on_ends_every_worker_and_never_waits_for_the_journal() {
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let fake = Arc::new(Fake::default());
+    let s = Supervisor::new(fake.clone(), Arc::new(|_| {})).with_export_root(dir.path().join("journal")).unwrap()
+      .with_failing_quit_recorder();
+    s.submit(spec("a")).unwrap();
+    s.submit(spec("b")).unwrap();
+    let (release, holder) = hold_journal(&s);
+    let quitting = { let s = s.clone(); std::thread::spawn(move || s.kill_all()) };
+    let until = Instant::now() + Duration::from_secs(2);
+    while !quitting.is_finished() && Instant::now() < until { std::thread::sleep(Duration::from_millis(10)); }
+    let quit = quitting.is_finished();
+    let killed = fake.killed.lock().unwrap().clone();
+    release.send(()).unwrap();
+    holder.join().unwrap();
+    assert!(quit, "quitting waited for the journal's lock when no thread could be started to record its cancels on");
+    assert_eq!(killed, [fake.pid_of("a")], "a running worker was not told to end");
+    quitting.join().unwrap();
+    fake.emit("a", ProcEvent::Exit(Some(255)));
+    assert_eq!(fake.spawned_ids(), ["a"], "a queued job started after the app quit");
+  }
+
+  // art-daddy/artdaddy#197's review, round 3, blocker 3. The person quits and confirms that the running export stops, while the
+  // export journal's lock is held (another export's write to a disk that has stopped answering): its worker is ended at once and
+  // the app quits before the journal could record the cancel. When the app opens next, that export must not run again (it is
+  // what the person stopped, not a crash), and opening the app must not read its sources, which a disk that does not answer would
+  // hold up. Its intent is kept as a real one is: its render retained, its source on disk. Both with its source answering and with
+  // its source not answering when the app opens.
+  #[test]
+  fn an_export_quit_while_the_journal_could_not_record_its_cancel_is_not_run_again_when_the_app_opens() {
+    use std::time::{Duration, Instant};
+    /// The app's spawner as it opens again: what it starts is counted, and its reads of `gated` wait until it is opened.
+    struct Reopened { gated: Option<PathBuf>, open: (Mutex<bool>, Condvar), spawned: Mutex<Vec<String>> }
+    impl Spawner for Reopened {
+      fn identity(&self, program: &str) -> Result<ArtifactIdentity, String> {
+        Ok(ArtifactIdentity { sha256: format!("{:x}", Sha256::digest(program.as_bytes())), size: program.len() as u64 })
+      }
+      fn dependency_identity(&self, path: &Path, check: &dyn Fn() -> Result<(), String>) -> Result<ArtifactIdentity, String> {
+        if self.gated.as_deref() == Some(path) {
+          let (lock, opened) = &self.open;
+          drop(opened.wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(20), |open| !*open).unwrap());
+        }
+        artifact_identity_checked(path, check)
+      }
+      fn spawn(&self, spec: &JobSpec, _: Arc<dyn Fn(ProcEvent) + Send + Sync>, _: Arc<Workspace>) -> Result<u32, String> {
+        self.spawned.lock().unwrap().push(spec.id.clone());
+        Ok(777)
+      }
+      fn kill(&self, _: &str, _: u32) {}
+    }
+    let mut failures = Vec::new();
+    for stalled in [false, true] {
+      let what = if stalled { "its source not answering" } else { "its source answering" };
+      let dir = tempfile::tempdir().unwrap();
+      let root = dir.path().join("journal");
+      let source = dir.path().join("source.mp4");
+      std::fs::write(&source, b"the source of the export the person quit").unwrap();
+      let fake = Arc::new(Fake::default());
+      let first = Supervisor::new(fake.clone(), Arc::new(|_| {})).with_export_root(root.clone()).unwrap();
+      let delivery = first.prepare_delivery("quit".into(), "original-project".into(), dir.path().join("quit.partial").to_string_lossy().into(),
+        dir.path().join("quit.mp4").to_string_lossy().into(), DeliverySource::Render { paths: vec![source.to_string_lossy().into()] }).unwrap();
+      first.submit(JobSpec { id: delivery.id.clone(), lane: EXPORT_LANE.into(), program: "ffmpeg".into(),
+        args: vec!["-i".into(), source.to_string_lossy().into(), delivery.stage_path.clone()], steps: Vec::new(), cwd: None,
+        meta: serde_json::json!({ "kind": "export", "plan": { "sources": [{ "path": source }] } }) }).unwrap();
+      assert_eq!(fake.spawned_ids(), ["quit"]);
+      assert!(first.delivery_list()[0].render_job.is_some(), "the export's render was not retained");
+      let (release, holder) = hold_journal(&first);
+      let quitting = { let first = first.clone(); std::thread::spawn(move || first.kill_all()) };
+      let until = Instant::now() + QUIT_WAIT + Duration::from_secs(5);
+      while !quitting.is_finished() && Instant::now() < until { std::thread::sleep(Duration::from_millis(10)); }
+      assert!(quitting.is_finished(), "{what}: quitting waited for the journal's lock");
+      assert_eq!(*fake.killed.lock().unwrap(), [fake.pid_of("quit")], "{what}: the export's worker was not ended");
+      // The app opens again, the journal on disk as the quit left it.
+      let spawner = Arc::new(Reopened { gated: stalled.then(|| source.clone()), open: (Mutex::new(false), Condvar::new()), spawned: Mutex::default() });
+      let reopened = Supervisor::new(spawner.clone(), Arc::new(|_| {})).with_export_root(root.clone()).unwrap();
+      let recovering = { let reopened = reopened.clone(); std::thread::spawn(move || reopened.recover_exports()) };
+      let until = Instant::now() + Duration::from_secs(5);
+      while !recovering.is_finished() && Instant::now() < until { std::thread::sleep(Duration::from_millis(10)); }
+      let opened = recovering.is_finished();
+      *spawner.open.0.lock().unwrap() = true;
+      spawner.open.1.notify_all();
+      let recovery = recovering.join().unwrap();
+      release.send(()).unwrap();
+      holder.join().unwrap();
+      quitting.join().unwrap();
+      if !opened { failures.push(format!("{what}: opening the app waited for the source of the export the person had quit")); }
+      let started = spawner.spawned.lock().unwrap().clone();
+      if !started.is_empty() { failures.push(format!("{what}: the export the person had quit was started again ({recovery:?})")); }
+      let kept = reopened.delivery_list().into_iter().find(|delivery| delivery.id == "quit");
+      if kept.as_ref().is_some_and(|delivery| delivery.state != "cancelled") {
+        failures.push(format!("{what}: the quit export was left {:?}", kept.map(|delivery| delivery.state)));
+      }
+      // The first launch's own record of the cancel ends once the lock is free: let it end before the folder goes.
+      let until = Instant::now() + Duration::from_secs(5);
+      while first.delivery_list()[0].state != "cancelled" && Instant::now() < until { std::thread::sleep(Duration::from_millis(10)); }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
   }
 
   #[test]

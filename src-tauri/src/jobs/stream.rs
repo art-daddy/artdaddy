@@ -2710,10 +2710,10 @@ mod tests {
 
   /// A supervisor as the app makes one, its exports streamed through `HeldStreamSpawner` (`reads`: their full reads of a source
   /// go through that stall) and, with `leases`, its check that no export needs a file (`require_unleased_path`) reading each
-  /// file an active export leases through that stall. The supervisor, what it tells, the registry of its exports' controls,
-  /// and the PC's memory as the test sets it.
+  /// file an active export leases through that stall, waiting `lease_wait` for one that does not answer. The supervisor, what it
+  /// tells, the registry of its exports' controls, and the PC's memory as the test sets it.
   #[allow(clippy::type_complexity)]
-  fn held_supervisor(dir: &Path, reads: Option<Arc<Stall>>, leases: Option<Arc<Stall>>)
+  fn held_supervisor(dir: &Path, reads: Option<Arc<Stall>>, leases: Option<Arc<Stall>>, lease_wait: Duration)
     -> (Supervisor, mpsc::Receiver<Result<String, super::super::JobView>>, Registry, Arc<AtomicU64>) {
     let memory = Arc::new(AtomicU64::new(PLENTY));
     let registry: Registry = Arc::default();
@@ -2723,7 +2723,7 @@ mod tests {
       Notice::Stdout { chunk, .. } => { let _ = sender.send(Ok(chunk)); },
       Notice::Changed(job) if job.state == JobState::Exited => { let _ = sender.send(Err(job)); },
       Notice::Changed(_) => {},
-    }));
+    })).with_lease_wait(lease_wait);
     if let Some(stall) = leases { owner = owner.with_lease_hook(Arc::new(move |path: &Path| stall.read(path))); }
     let owner = owner.with_export_work_root(dir.join("work")).unwrap().with_export_root(dir.join("journal")).unwrap();
     (owner, notices, registry, memory)
@@ -2765,7 +2765,7 @@ mod tests {
     -> (Supervisor, mpsc::Receiver<Result<String, super::super::JobView>>, Registry, Arc<AtomicU64>, std::path::PathBuf) {
     let source = dir.join("source.bin");
     std::fs::write(&source, b"the export's own source").unwrap();
-    let (owner, notices, registry, memory) = held_supervisor(dir, None, None);
+    let (owner, notices, registry, memory) = held_supervisor(dir, None, None, Duration::from_secs(10));
     let destination = submit_export(&owner, dir, "pipe", first, &source);
     (owner, notices, registry, memory, destination)
   }
@@ -2855,7 +2855,8 @@ mod tests {
       let source = dir.path().join("source.bin");
       std::fs::write(&source, b"a source on a disk that is about to stop answering").unwrap();
       let (stall, began) = Stall::new(&source);
-      let (owner, notices, registry, memory) = held_supervisor(dir.path(), None, Some(stall.clone()));
+      // The check stays blocked through the stop: it waits a minute for the file before it gives up on it.
+      let (owner, notices, registry, memory) = held_supervisor(dir.path(), None, Some(stall.clone()), Duration::from_secs(60));
       let destination = submit_export(&owner, dir.path(), "stalled", 2, &source);
       until_output(&notices, |chunk| chunk.contains("frame="), &format!("{what}: progress"));
       stall.arm();
@@ -2901,7 +2902,7 @@ mod tests {
     std::fs::write(&stalled, b"a source on a disk that is about to stop answering").unwrap();
     std::fs::write(&healthy, b"a source on a disk that answers").unwrap();
     let (stall, began) = Stall::new(&stalled);
-    let (owner, notices, registry, _memory) = held_supervisor(dir.path(), Some(stall.clone()), None);
+    let (owner, notices, registry, _memory) = held_supervisor(dir.path(), Some(stall.clone()), None, Duration::from_secs(10));
     let first = submit_export(&owner, dir.path(), "stalled", 3, &stalled);
     // The next export is queued as the page queues one: admitted at once, then waiting for the running export's output.
     let queued = {
@@ -2936,6 +2937,77 @@ mod tests {
     assert_eq!(std::fs::read(&first).unwrap(), b"prior output", "a cancelled export published");
     assert_eq!(std::fs::read(&next).unwrap(), b"prior output", "the next export published without being asked to");
     assert_eq!(delivery_state(&owner, "stalled"), "cancelled");
+  }
+
+  // art-daddy/artdaddy#197's review, round 3, blocker 1. An export stopped while it still leases its files (nothing has retired
+  // it: its page has not cleaned up), one of them on a disk that has stopped answering: the next export, whose own media and
+  // destination answer, is admitted, runs and ends well while that file stays stalled. Its checks (the read of every file an active
+  // export leases, `require_unleased_path`) wait for the stalled file once, for the lease wait, and leave the stopped export's files
+  // out: nothing that runs needs them. First round: the export is cancelled, then its file stops answering, and the next export is
+  // admitted after. Second round: the next export is queued behind it, and the file that stops answering is read by the export's
+  // own check of its next worker's start: that check gives up after the lease wait, the export fails as one whose source cannot be
+  // read does (its intent still prepared: the page has not been told), and the export queued behind it runs. Nothing of the
+  // stopped export is written or published once its file answers again.
+  #[test]
+  #[ignore = "requires the real bundled ffmpeg"]
+  fn the_next_export_runs_to_its_end_while_a_stopped_exports_lease_path_stays_stalled() {
+    for cancelled in [true, false] {
+      let what = if cancelled { "cancelled, then its file stopped answering" } else { "failed as its file stopped answering" };
+      let dir = tempfile::tempdir().unwrap();
+      let stalled = dir.path().join("stalled-source.bin");
+      let healthy = dir.path().join("healthy-source.bin");
+      std::fs::write(&stalled, b"a source on a disk that is about to stop answering").unwrap();
+      std::fs::write(&healthy, b"a source on a disk that answers").unwrap();
+      let (stall, began) = Stall::new(&stalled);
+      let (owner, notices, registry, _memory) = held_supervisor(dir.path(), None, Some(stall.clone()), Duration::from_millis(500));
+      let first = submit_export(&owner, dir.path(), "stalled", 3, &stalled);
+      let queue = |owner: &Supervisor| {
+        let (owner, dir, healthy) = (owner.clone(), dir.path().to_owned(), healthy.clone());
+        std::thread::spawn(move || submit_export(&owner, &dir, "healthy", 1, &healthy))
+      };
+      until_output(&notices, |chunk| chunk.contains("frame="), &format!("{what}: progress"));
+      let next = if cancelled {
+        let stopping = { let owner = owner.clone(); within_patience(move || owner.kill("stalled")) };
+        assert_eq!(stopping, Some(true), "{what}: the cancel did not go through");
+        let stopped = ended_by(&notices, Instant::now() + PATIENCE, &format!("{what}: the cancelled export did not end"));
+        assert_eq!(stopped.id, "stalled", "{what}");
+        assert!(stopped.killed, "{what}");
+        stall.arm();
+        queue(&owner)
+      } else {
+        // Admitted at once, then waiting for the running export's output.
+        let next = queue(&owner);
+        let until = Instant::now() + PATIENCE;
+        while !owner.delivery_list().iter().any(|delivery| delivery.id == "healthy") {
+          assert!(Instant::now() < until, "{what}: the next export was not admitted");
+          std::thread::sleep(Duration::from_millis(10));
+        }
+        stall.arm();
+        until_stalled(&began, &notices, &what);
+        let stopped = ended_by(&notices, Instant::now() + PATIENCE, &format!("{what}: the export whose file stopped answering did not end"));
+        assert_eq!(stopped.id, "stalled", "{what}");
+        assert!(!stopped.killed, "{what}");
+        assert_ne!(stopped.code, Some(0), "{what}: {}{}", stopped.stderr_head, stopped.stderr_tail);
+        next
+      };
+      let ran = ended_by(&notices, Instant::now() + PATIENCE * 2,
+        &format!("{what}: the next export did not run to its end while the stopped export's file stayed stalled"));
+      assert_eq!(ran.id, "healthy", "{what}");
+      assert!(!ran.killed, "{what}");
+      assert_eq!(ran.code, Some(0), "{what}: {}{}", ran.stderr_head, ran.stderr_tail);
+      assert_eq!(stall.reads(), 1, "{what}: the file that did not answer was read again before it answered");
+      let next = next.join().unwrap();
+      assert!(std::fs::metadata(dir.path().join("healthy.partial")).unwrap().len() > 0, "{what}: the next export wrote nothing");
+      let journal = dir.path().join("journal").join("stalled.json");
+      let recorded = std::fs::read(&journal).unwrap();
+      stall.open();
+      std::thread::sleep(Duration::from_secs(1));
+      assert!(registry.lock().unwrap().is_empty(), "{what}: a worker started once the file answered");
+      assert_eq!(std::fs::read(&journal).unwrap(), recorded, "{what}: the stopped export's intent was written once its file answered");
+      assert_eq!(std::fs::read(&first).unwrap(), b"prior output", "{what}: the stopped export published");
+      assert_eq!(std::fs::read(&next).unwrap(), b"prior output", "{what}: the next export published without being asked to");
+      assert_eq!(delivery_state(&owner, "stalled"), if cancelled { "cancelled" } else { "prepared" }, "{what}");
+    }
   }
 
   // A real export held still part of the way through, its producer frozen mid-partition, and let go writes the same file byte
