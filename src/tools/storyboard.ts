@@ -6,11 +6,16 @@
 //
 // Candidates are seeked, not decoded in one pass: on an 80-minute 1080p60 OBS recording a
 // keyframe-only pass took 33.8 s, while 120 keyframe seeks batched 30 to a process took ~3-4 s.
+// A shorter span spreads its seeks over the same four processes (`seekBatches`): batched 30 to a
+// process, any span under half a minute was one process's work, so the overview of a short 4K
+// phone clip decoded its keyframes one after another on one core (art-daddy/backlog#273).
 import type { ClientToolContext } from "./context";
 import { stderrExcerpt } from "./command";
 import { shortHash } from "./media";
 import { withAssScratch, type AssFile } from "./assScratch";
 import { OVERLAY_FONT_FILE } from "./inspectOverlay";
+import { overviewPass, PASS_LOGLEVEL, passFrameTimes } from "./keyframePass";
+import { runScratchDirName } from "./tempNames";
 
 export const OVERVIEW = {
   candidates: 120,
@@ -19,9 +24,21 @@ export const OVERVIEW = {
   longEdge: 160,
   /** Mean absolute difference of two 8x8 luma grids (0-255) above which a tile is new. */
   promoteDiff: 12,
-  /** Seeks per ffmpeg process; four processes run at once. */
+  /** The most seeks one ffmpeg process makes. */
   batch: 30,
+  /** ffmpeg processes at once. */
+  lanes: 4,
 } as const;
+
+/** The candidates in the order they come, cut into runs of one ffmpeg process each: as many runs as there are lanes,
+ *  each at most `OVERVIEW.batch` seeks, so every lane has work and none has more than its share. Which batch a
+ *  candidate falls in changes how fast the sheet is made, never what is on it: each seek is its own input. */
+export function seekBatches(times: readonly number[]): number[][] {
+  const size = Math.max(1, Math.min(OVERVIEW.batch, Math.ceil(times.length / OVERVIEW.lanes)));
+  const out: number[][] = [];
+  for (let i = 0; i < times.length; i += size) out.push(times.slice(i, i + size));
+  return out;
+}
 
 /** The candidate times: one per interval of max(1 s, span/120), at each interval's middle. */
 export function candidateTimes(start: number, end: number): number[] {
@@ -145,6 +162,67 @@ async function runBatch(
   }));
 }
 
+/** The overview's tiles of a file with no seek index (seekIndex.ts), by ONE ffmpeg that reads it once: the first keyframe
+ *  at or after each candidate (keyframePass.ts `overviewPass`), each reporting where it really sits. Seeking 120 times
+ *  read such a file from its start 120 times: 247 GB and minutes for an 81-minute 4 GB file (looks-repro, 15 Dec 2026). */
+async function runPass(
+  ctx: ClientToolContext,
+  path: string,
+  start: number,
+  end: number,
+  tile: { w: number; h: number },
+  dir: string,
+): Promise<Array<{ t: number; grid: Uint8Array; file: string }>> {
+  const plan = overviewPass(start, end, OVERVIEW.candidates);
+  const tilePattern = `${dir}/p_%03d.png`;
+  const gridFile = `${dir}/p_grids.raw`;
+  const r = await ctx.runner.run(
+    "ffmpeg",
+    [
+      "-y",
+      "-hide_banner",
+      "-loglevel",
+      PASS_LOGLEVEL,
+      "-nostats",
+      "-ss",
+      plan.ss.toFixed(3),
+      "-bsf:v",
+      `noise=drop=${plan.drop}`,
+      "-i",
+      path,
+      "-filter_complex",
+      `[0:v]trim=end=${plan.end},showinfo,scale=${tile.w}:${tile.h},setsar=1,split=2[t][q];[q]scale=8:8:flags=area,format=gray[g]`,
+      "-map",
+      "[t]",
+      "-fps_mode",
+      "passthrough",
+      "-start_number",
+      "0",
+      tilePattern,
+      "-map",
+      "[g]",
+      "-fps_mode",
+      "passthrough",
+      "-f",
+      "rawvideo",
+      "-pix_fmt",
+      "gray",
+      gridFile,
+    ],
+    ctx.signal,
+  );
+  if (r.code !== 0) throw new Error(stderrExcerpt(r.stderr, 300));
+  const times = passFrameTimes(r.stderr, plan.ss);
+  const grids = times.length ? await ctx.store.readBytes(gridFile) : new Uint8Array(0);
+  return times
+    .map((t, i) => ({
+      t: Math.max(0, t),
+      grid: grids.subarray(i * 64, i * 64 + 64),
+      file: tilePattern.replace("%03d", String(i).padStart(3, "0")),
+    }))
+    .filter((c) => c.grid.length === 64);
+}
+
 /** ASS labels for a storyboard: a dark chip with the time at each tile's top-left corner. */
 function labelsAss(
   times: number[],
@@ -186,13 +264,15 @@ export interface Storyboard {
 }
 
 /** Build the storyboard of [start, end) seconds of `path`, whose display size is w x h. Cached by
- *  file, size and window: a second overview of the same span is a file read. */
+ *  file, size and window: a second overview of the same span is a file read. `onePass`: the file has no seek index, so
+ *  its tiles come from one read of it instead of a seek each (same candidates, same choice of tiles). */
 export async function makeStoryboard(
   ctx: ClientToolContext,
   path: string,
   start: number,
   end: number,
   display: { w: number; h: number },
+  opts: { onePass?: boolean } = {},
 ): Promise<Storyboard> {
   const size = (await ctx.store.byteSize(path).catch(() => null)) ?? 0;
   const key = shortHash(`${path}|${size}|${start.toFixed(3)}|${end.toFixed(3)}|ov1`);
@@ -203,25 +283,29 @@ export async function makeStoryboard(
     return { path: out, tile_times: times };
   }
   const tile = tileSize(display.w, display.h);
-  // ffmpeg's image writer does not create directories: preparing the list file makes the work dir.
-  const list = await ctx.store.prepareArtifact(`inspect/ov_${key}_work/tiles.txt`);
+  // ffmpeg's image writer does not create directories: preparing the list file makes the work dir. The dir is this run's
+  // own (tempNames.ts): the same overview asked twice at once never removes the other's tiles.
+  const list = await ctx.store.prepareArtifact(`inspect/${runScratchDirName("ov", key)}/tiles.txt`);
   const work = list.slice(0, list.lastIndexOf("/"));
   try {
-    const times = candidateTimes(start, end);
-    const batches: number[][] = [];
-    for (let i = 0; i < times.length; i += OVERVIEW.batch)
-      batches.push(times.slice(i, i + OVERVIEW.batch));
-    const results: Array<Array<{ t: number; grid: Uint8Array; file: string }>> = new Array(
-      batches.length,
-    );
-    let next = 0;
-    await Promise.all(
-      Array.from({ length: Math.min(4, batches.length) }, async () => {
-        for (let b = next++; b < batches.length; b = next++)
-          results[b] = await runBatch(ctx, path, batches[b], tile, work, `b${b}`);
-      }),
-    );
-    const cands = results.flat().sort((a, b) => a.t - b.t);
+    let cands: Array<{ t: number; grid: Uint8Array; file: string }>;
+    if (opts.onePass) {
+      cands = (await runPass(ctx, path, start, end, tile, work)).sort((a, b) => a.t - b.t);
+    } else {
+      const times = candidateTimes(start, end);
+      const batches = seekBatches(times);
+      const results: Array<Array<{ t: number; grid: Uint8Array; file: string }>> = new Array(
+        batches.length,
+      );
+      let next = 0;
+      await Promise.all(
+        Array.from({ length: Math.min(OVERVIEW.lanes, batches.length) }, async () => {
+          for (let b = next++; b < batches.length; b = next++)
+            results[b] = await runBatch(ctx, path, batches[b], tile, work, `b${b}`);
+        }),
+      );
+      cands = results.flat().sort((a, b) => a.t - b.t);
+    }
     const kept = keepTiles(cands).map((i) => cands[i]);
     if (!kept.length) throw new Error("no frame could be decoded for the overview");
     const cols = Math.min(OVERVIEW.columns, kept.length);

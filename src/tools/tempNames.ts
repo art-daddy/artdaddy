@@ -20,10 +20,24 @@ export function isTempName(name: string): boolean {
 }
 
 /** A scratch folder one run makes and removes when it ends: a caption run's
- *  (`caps-<time>-<random>`, assScratch.ts) and an overview sheet's (`ov_<key>_work`,
- *  storyboard.ts). */
+ *  (`caps-<time>-<random>`, assScratch.ts), and in the look cache an overview sheet's
+ *  (`ov_<key>_<run>_work`, storyboard.ts) and a one-pass look's (`kp_<key>_<run>_work`,
+ *  mediaFrames.ts), named by {@link runScratchDirName}. An overview's was `ov_<key>_work` before it
+ *  carried its run: one an older version left is cleared too. */
 export function isScratchDirName(name: string): boolean {
-  return /^caps-[a-z0-9]+-[a-z0-9]+$/i.test(name) || /^ov_[0-9a-f]+_work$/i.test(name);
+  return (
+    /^caps-[a-z0-9]+-[a-z0-9]+$/i.test(name) || /^(ov|kp)_[0-9a-f]+(_[a-z0-9]+)?_work$/i.test(name)
+  );
+}
+
+let runs = 0;
+/** The scratch folder of one look run in the look cache: what it makes (`ov` an overview sheet, `kp`
+ *  a one-pass look's frames), the key of what it makes, and a mark of this run. Two runs of one key at
+ *  once (the same look asked twice) each get their own, so neither writes into the other's folder or
+ *  removes it, and one a dead run leaves is a name the temp sweep clears ({@link isScratchDirName}). */
+export function runScratchDirName(kind: "ov" | "kp", key: string): string {
+  runs = (runs + 1) % 1_000_000;
+  return `${kind}_${key}_${Date.now().toString(36)}${runs.toString(36)}_work`;
 }
 
 /** Whether the entry `name` directly inside a project's `internals` or `library` folder is the app's

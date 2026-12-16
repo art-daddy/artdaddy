@@ -2,8 +2,9 @@
 //
 // Transient on purpose: none of it is saved with the conversation, and it describes the live turn
 // only. The chat store feeds it at the three places a wait begins and ends (a model round, a tool
-// call, an approval), and a tool that waits for speech says so itself (trackSpeechWait); the status
-// line reads it and works out the words (components/waitStatus.ts).
+// call, an approval), a tool that waits for speech says so itself (trackSpeechWait), and a running
+// call says how far it is through its tool context (tools/host.ts); the status line and the call's
+// row in the chat read it and work out the words (components/waitStatus.ts).
 import { create } from "zustand";
 
 /** Where a model round is: building its request, sent and waiting for the first word, or writing. */
@@ -27,10 +28,19 @@ export interface LiveRequest {
   answered: boolean;
 }
 
+/** How far a running tool call says it is, in its own unit: `done` of `total` frames. Only the call itself says it
+ *  (tools/context.ts `progress`); a tool that says nothing has none. */
+export interface CallProgress {
+  done: number;
+  total: number;
+  unit: "frames";
+}
+
 export interface LiveCall {
   id: string;
   name: string;
   startedAt: number;
+  progress?: CallProgress;
 }
 
 /** A tool call that is waiting for speech to be transcribed, or for the speech model to download. */
@@ -60,6 +70,9 @@ interface LiveWaitState {
   roundNoted: (note: RoundNote | null) => void;
   roundEnded: () => void;
   callStarted: (id: string, name: string, now?: number) => void;
+  /** The running call `id` says how far it is. Ignored for a call that is not running: one that ended (a tool that
+   *  went on after its answer, or after Stop), one of another turn, or one the chat never showed (an outside agent's). */
+  callProgress: (id: string, progress: CallProgress) => void;
   callEnded: (id: string) => void;
   speechWaitStarted: (id: number, tool: string) => void;
   speechWaitEnded: (id: number) => void;
@@ -113,6 +126,25 @@ export const useLiveWait = create<LiveWaitState>((set) => ({
       calls: [...s.calls.filter((c) => c.id !== id), { id, name, startedAt: now }],
       approvalSince: null,
     })),
+  callProgress: (id, progress) =>
+    set((s) => {
+      const done = Math.floor(progress.done);
+      const total = Math.floor(progress.total);
+      if (!(Number.isFinite(total) && total > 0 && done >= 0 && done <= total)) return s;
+      const call = s.calls.find((c) => c.id === id);
+      if (
+        !call ||
+        (call.progress?.done === done &&
+          call.progress.total === total &&
+          call.progress.unit === progress.unit)
+      )
+        return s;
+      return {
+        calls: s.calls.map((c) =>
+          c === call ? { ...c, progress: { done, total, unit: progress.unit } } : c,
+        ),
+      };
+    }),
   callEnded: (id) =>
     set((s) =>
       s.calls.some((c) => c.id === id) ? { calls: s.calls.filter((c) => c.id !== id) } : s,

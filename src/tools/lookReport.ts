@@ -6,6 +6,7 @@
 // This keeps the facts that tell them apart, all of them numbers or one short label (a codec such as "hevc"), never a
 // file name, a path or what a picture shows.
 import type { LookOutcome } from "../api/agentEvents";
+import type { CallProgress } from "../store/liveWait";
 
 export type LookTool = "inspect_media" | "inspect_timeline";
 
@@ -27,7 +28,43 @@ export interface SourceFacts {
   height?: number;
   dur_s?: number;
   kbps?: number;
+  /** Frames a second, to two places. */
+  fps?: number;
+  /** The gap between two keyframes as the look saw it (the median of those it met), in milliseconds. */
+  gop_ms?: number;
+  /** The container as ffprobe names it first ("matroska", "mov"), one short label. */
+  container?: string;
+  /** Whether a seek in the file reads only near where it lands (`present`) or the file from its start (`missing`, a
+   *  Matroska file without its Cues, for one): what decides how the look reads its frames (seekIndex.ts). Absent when the
+   *  look did not ask (a small file, a still). */
+  index?: SeekIndexWord;
+  /** Megabytes the file's seek probe read. */
+  seek_mb?: number;
 }
+
+/** What a seek in a file costs: `present` when it reads only near where it lands, `missing` when it reads the file from
+ *  its start up to there. */
+export type SeekIndexWord = "present" | "missing";
+export const SEEK_INDEX_WORDS: readonly SeekIndexWord[] = ["present", "missing"];
+
+/** How a look read its frames: `frames` one ffmpeg per frame, seeking to each (the way of a file with a seek index);
+ *  `keyframes` one pass that decodes only keyframes near the times asked, each frame then at its own keyframe's time (a
+ *  file with no seek index, a wide span); `exact` one pass that decodes the whole span and keeps the frames at the times
+ *  asked (no seek index, a short span); `preview` the frames of the app's preview copy of the file (720p). */
+export type LookMethod = "frames" | "keyframes" | "exact" | "preview";
+export const LOOK_METHODS: readonly LookMethod[] = ["frames", "keyframes", "exact", "preview"];
+
+/** Where one frame's time went, in milliseconds, each part measured where it happens: `wait_ms` waiting for a turn to
+ *  run (a look pool), `prep_ms` before its process started (the command, files to stage), `run_ms` the process itself
+ *  (its seek, decode and filters, which one ffmpeg does not tell apart), `write_ms` after it (moving its files into place,
+ *  reading what it measured). */
+export interface LookPhases {
+  wait_ms?: number;
+  prep_ms?: number;
+  run_ms?: number;
+  write_ms?: number;
+}
+const PHASES = ["wait_ms", "prep_ms", "run_ms", "write_ms"] as const;
 
 export interface FrameStat {
   mode: FrameMode;
@@ -35,6 +72,11 @@ export interface FrameStat {
   /** Sources this frame opened (a timeline frame composites several). One when not said. */
   layers?: number;
   source?: SourceFacts;
+  phases?: LookPhases;
+  /** What ffmpeg itself said decoded the frame: true the graphics chip, false the processor. Absent when it did not say
+   *  (a frame reused from an earlier look, a run that did not print it). `mode` says only what was ASKED of it: ffmpeg
+   *  falls back to the processor inside the same run when the chip cannot decode a stream, and still succeeds. */
+  chip?: boolean;
 }
 
 export interface LookReport {
@@ -56,6 +98,18 @@ export interface LookReport {
   layers: number;
   /** The source of the slowest frame that has facts (else any frame's, else the look's own). */
   source?: SourceFacts;
+  /** Frames ffmpeg itself said the graphics chip decoded (`gpu` counts the frames the chip was ASKED for). Absent when no
+   *  frame said either way. */
+  gpu_seen?: number;
+  /** The most OTHER looks that ran at the same time as this one, at any moment of it. Absent when nobody counted. */
+  together?: number;
+  /** How the frames were read (see {@link LookMethod}). Absent when the look did not say. */
+  method?: LookMethod;
+  /** Where the slowest made frame's time went (see {@link LookPhases}), each absent when not measured. */
+  wait_ms?: number;
+  prep_ms?: number;
+  run_ms?: number;
+  write_ms?: number;
 }
 
 const wholeMs = (n: unknown): number =>
@@ -92,6 +146,12 @@ export function sourceFacts(probe: unknown): SourceFacts | undefined {
   if (dur) out.dur_s = dur;
   const kbps = rawDur && bytes ? positive((bytes * 8) / 1000 / rawDur) : undefined;
   if (kbps) out.kbps = kbps;
+  const rate = [video?.avg_fps, video?.fps].find(
+    (r): r is number => typeof r === "number" && Number.isFinite(r) && r > 0 && r < 1000,
+  );
+  if (rate) out.fps = Math.round(rate * 100) / 100;
+  const container = codecLabel(typeof p.format === "string" ? p.format.split(",")[0] : undefined);
+  if (container) out.container = container;
   return Object.keys(out).length ? out : undefined;
 }
 
@@ -108,7 +168,8 @@ export function heavierSource(
 
 /** Collects the marks of ONE look and turns them into a report. The clock is injected and read through a monotone
  *  filter, so a clock that jumps back can make a time look short but never negative. Once `finish` has reported, the look
- *  is final: a late frame (a lane that ignored Stop) changes nothing. */
+ *  is final: a late frame (a lane that ignored Stop) changes nothing. `onProgress` hears how many of the frames it means
+ *  to make are finished, each time that changes, for the call's row in the chat; it changes nothing about the look. */
 export class LookStats {
   private last: number;
   private readonly began: number;
@@ -118,11 +179,15 @@ export class LookStats {
   private readonly stats: FrameStat[] = [];
   private halted = false;
   private fallback: SourceFacts | undefined;
+  private extraFacts: SourceFacts = {};
+  private alongside = -1;
+  private how: LookMethod | undefined;
   private report: LookReport | null = null;
 
   constructor(
     readonly tool: LookTool,
     private readonly clock: () => number = Date.now,
+    private readonly onProgress?: (progress: CallProgress) => void,
   ) {
     this.last = Math.round(clock());
     this.began = this.last;
@@ -134,6 +199,18 @@ export class LookStats {
     return this.last;
   }
 
+  /** Tell the listener how far the look is: every frame ended one way or another counts as done. */
+  private tell(): void {
+    if (!this.onProgress) return;
+    const total = Math.max(this.asked, this.stats.length);
+    if (total <= 0) return;
+    try {
+      this.onProgress({ done: this.stats.length, total, unit: "frames" });
+    } catch {
+      /* a row that cannot be updated must never cost a look its answer */
+    }
+  }
+
   /** Did the look do anything worth a report: ask for a frame, or make one? */
   get touched(): boolean {
     return this.asked > 0 || this.stats.length > 0;
@@ -143,11 +220,31 @@ export class LookStats {
   plan(n: number): void {
     if (this.report) return;
     this.asked = Math.max(0, Math.round(Number.isFinite(n) ? n : 0));
+    this.tell();
   }
 
   /** The source of any frame that does not say its own (a media look reads one file). */
   source(facts: SourceFacts | undefined): void {
     if (!this.report) this.fallback = facts;
+  }
+
+  /** More facts about the look's source, learnt while it reads its frames (the seek index, the keyframe gap): added to
+   *  whichever source the report names. A fact said again replaces the earlier one. */
+  sourceMore(facts: SourceFacts): void {
+    if (this.report) return;
+    const clean = Object.fromEntries(Object.entries(facts).filter(([, v]) => v !== undefined));
+    this.extraFacts = { ...this.extraFacts, ...clean };
+  }
+
+  /** `n` other looks are running now. The report keeps the most it was told. */
+  together(n: number): void {
+    if (this.report || !Number.isFinite(n)) return;
+    this.alongside = Math.max(this.alongside, Math.max(0, Math.round(n)));
+  }
+
+  /** How this look reads its frames (see {@link LookMethod}). The last said wins. */
+  method(how: LookMethod): void {
+    if (!this.report && LOOK_METHODS.includes(how)) this.how = how;
   }
 
   /** Frame making begins (the first call counts; lanes start together). */
@@ -165,12 +262,22 @@ export class LookStats {
   frame(stat: FrameStat): void {
     if (this.report) return;
     const mode: FrameMode = MODES.has(stat.mode) ? stat.mode : "failed";
+    const phases: LookPhases = {};
+    for (const key of PHASES) {
+      const v = stat.phases?.[key];
+      if (typeof v === "number" && Number.isFinite(v)) phases[key] = wholeMs(v);
+    }
     this.stats.push({
       mode,
       ms: wholeMs(stat.ms),
       layers: positive(stat.layers) ?? 1,
       ...(stat.source ? { source: stat.source } : {}),
+      ...(Object.keys(phases).length ? { phases } : {}),
+      ...(typeof stat.chip === "boolean" && mode !== "cached" && mode !== "failed"
+        ? { chip: stat.chip }
+        : {}),
     });
+    this.tell();
   }
 
   /** The person pressed Stop (or the turn ended) before the look finished. */
@@ -205,7 +312,11 @@ export class LookStats {
     const withFacts = [...slowFirst, ...this.stats.filter((s) => s.mode === "cached")].find(
       (s) => s.source,
     );
-    const source = withFacts?.source ?? this.fallback;
+    const named = withFacts?.source ?? this.fallback;
+    const source =
+      named || Object.keys(this.extraFacts).length ? { ...named, ...this.extraFacts } : undefined;
+    const seen = this.stats.filter((s) => typeof s.chip === "boolean");
+    const slowestMade = slowFirst.find((s) => s.mode !== "failed") ?? slowFirst[0];
     this.report = {
       tool: this.tool,
       outcome,
@@ -220,6 +331,10 @@ export class LookStats {
       failed,
       layers: this.stats.reduce((most, s) => Math.max(most, s.layers ?? 1), 0),
       ...(source ? { source } : {}),
+      ...(seen.length ? { gpu_seen: seen.filter((s) => s.chip).length } : {}),
+      ...(this.alongside >= 0 ? { together: this.alongside } : {}),
+      ...(this.how ? { method: this.how } : {}),
+      ...(slowestMade?.phases ?? {}),
     };
     return this.report;
   }

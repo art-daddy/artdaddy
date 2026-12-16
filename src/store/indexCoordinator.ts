@@ -26,7 +26,7 @@
 // webview and killed macOS at project open. The download streams to disk and reports progress
 // now, so the warm-up is back — but nothing here may silently download again: the model is
 // visible while it installs, and a transcript that fails says so instead of reading as silence.
-import type { CommandRunner } from "../tools/command";
+import { backgroundRunner, type CommandRunner } from "../tools/command";
 import type { ClientToolContext } from "../tools/context";
 import type { Loudness } from "../tools/loudness";
 import {
@@ -559,7 +559,9 @@ export class IndexCoordinator {
 
   private async resolveModules(): Promise<Ready | null> {
     try {
-      const runner = await this.makeRunner();
+      // Nobody waits on the index's work: every command it starts runs below normal priority (command.ts
+      // `backgroundRunner`), so a look, an export and the window get the processors first (art-daddy/backlog#273).
+      const runner = backgroundRunner(await this.makeRunner());
       // Dynamic so the desktop-only transcode and whisper code stays out of the main bundle.
       const [proxy, transcribe, loudness, placement, resolve] = await Promise.all([
         import("../preview/mediaProxy"),

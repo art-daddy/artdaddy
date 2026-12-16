@@ -64,8 +64,14 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
   "src/tools/assScratch.ts": { calls: 1, why: "a caption run's own scratch folder" },
   "src/tools/geminiEncode.ts": { calls: 2, why: "its own temporary and staged encodes" },
   "src/tools/inspect.ts": { calls: 2, why: "its own frame output, failed or already in place" },
-  "src/tools/mediaFrames.ts": { calls: 4, why: "its own temporary frames" },
-  "src/tools/storyboard.ts": { calls: 1, why: "an overview sheet's own work folder" },
+  "src/tools/mediaFrames.ts": {
+    calls: 5,
+    why: "its own temporary frames, and a one-pass look's own work folder (one per run, tempNames.ts)",
+  },
+  "src/tools/storyboard.ts": {
+    calls: 1,
+    why: "an overview sheet's own work folder (one per run, tempNames.ts)",
+  },
   "src/tools/transcribe.ts": {
     calls: 10,
     why: "transcription's own outputs, markers and scratch (the voice filter's own output among them)",

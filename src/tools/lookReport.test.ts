@@ -365,3 +365,183 @@ describe("reporting a look", () => {
     expect(() => reportLook({}, clocked().stats)).not.toThrow();
   });
 });
+
+describe("how far a look is, as it goes", () => {
+  type Told = { done: number; total: number; unit: string };
+  const watched = () => {
+    const told: Told[] = [];
+    const stats = new LookStats(
+      "inspect_timeline",
+      () => 1_000,
+      (p) => told.push({ ...p }),
+    );
+    return { stats, told };
+  };
+
+  it("says how many of its frames are finished each time that changes, whichever way each ended", () => {
+    const { stats, told } = watched();
+    stats.plan(3);
+    stats.frame(frame("cached", 1));
+    stats.frame(frame("failed", 50));
+    stats.frame(frame("software", 900));
+    expect(told).toEqual([
+      { done: 0, total: 3, unit: "frames" },
+      { done: 1, total: 3, unit: "frames" },
+      { done: 2, total: 3, unit: "frames" },
+      { done: 3, total: 3, unit: "frames" },
+    ]);
+  });
+
+  it("never says more are done than there are", () => {
+    const { stats, told } = watched();
+    stats.plan(1);
+    stats.frame(frame("software"));
+    stats.frame(frame("software")); // a frame the plan did not count
+    expect(told.at(-1)).toEqual({ done: 2, total: 2, unit: "frames" });
+    for (const t of told) expect(t.done).toBeLessThanOrEqual(t.total);
+  });
+
+  it("says nothing once the look has reported, and nothing about a look of no frames", () => {
+    const { stats, told } = watched();
+    stats.plan(0);
+    expect(told).toEqual([]);
+    stats.plan(2);
+    stats.finish();
+    const before = told.length;
+    stats.frame(frame("software")); // a lane that ignored Stop
+    expect(told).toHaveLength(before);
+  });
+
+  it("never lets a listener that throws cost the look its frames or its report", () => {
+    const stats = new LookStats(
+      "inspect_media",
+      () => 1_000,
+      () => {
+        throw new Error("the row is gone");
+      },
+    );
+    expect(() => {
+      stats.plan(2);
+      stats.frame(frame("software"));
+      stats.frame(frame("gpu"));
+    }).not.toThrow();
+    expect(stats.finish()).toMatchObject({ outcome: "done", frames: 2, gpu: 1 });
+  });
+});
+
+// art-daddy/backlog#273: what a look says about WHY it took its time: how it read its frames, the source's seek index
+// and keyframe gap, the looks beside it, where its slowest frame's time went, and what ffmpeg said decoded it.
+describe("what a look says about why it took its time", () => {
+  it("names the slowest MADE frame's phases, the most looks beside it, its method and the chip ffmpeg saw", () => {
+    const { stats, at } = clocked();
+    stats.plan(5);
+    stats.source({ codec: "vp9", width: 2560, height: 1440 });
+    stats.framesBegin();
+    stats.together(1);
+    stats.together(3);
+    stats.together(2);
+    stats.method("keyframes");
+    stats.sourceMore({ index: "missing", seek_mb: 1041, gop_ms: 5000 });
+    stats.frame(frame("cached", 3));
+    stats.frame(
+      frame("software", 900, { phases: { prep_ms: 10, wait_ms: 5, run_ms: 880, write_ms: 5 } }),
+    );
+    stats.frame(frame("gpu", 400, { chip: true, phases: { run_ms: 390 } }));
+    stats.frame(frame("gpu", 450, { chip: false, phases: { run_ms: 440 } }));
+    stats.frame(frame("failed", 12_000, { phases: { run_ms: 11_990 } }));
+    at(13_000);
+    stats.framesEnd();
+    const r = stats.finish();
+    expect(r).toMatchObject({
+      gpu: 2, // asked of the chip
+      gpu_seen: 1, // decoded by it, as ffmpeg said
+      together: 3,
+      method: "keyframes",
+      slowest_ms: 12_000,
+      // The slowest frame that was MADE: a frame that failed has no picture to explain.
+      prep_ms: 10,
+      wait_ms: 5,
+      run_ms: 880,
+      write_ms: 5,
+      source: {
+        codec: "vp9",
+        width: 2560,
+        height: 1440,
+        index: "missing",
+        seek_mb: 1041,
+        gop_ms: 5000,
+      },
+    });
+  });
+
+  it("says nothing it was not told: no zeros for a look that measured none of it", () => {
+    const { stats } = clocked();
+    stats.plan(2);
+    stats.frame(frame("software", 100));
+    stats.frame(frame("cached", 1));
+    const r = stats.finish();
+    for (const key of [
+      "gpu_seen",
+      "together",
+      "method",
+      "wait_ms",
+      "prep_ms",
+      "run_ms",
+      "write_ms",
+    ])
+      expect(r, key).not.toHaveProperty(key);
+  });
+
+  it("counts no chip for a frame reused or not made, whatever it says", () => {
+    const { stats } = clocked();
+    stats.plan(2);
+    stats.frame(frame("cached", 1, { chip: true }));
+    stats.frame(frame("failed", 1, { chip: true }));
+    expect(stats.finish()).not.toHaveProperty("gpu_seen");
+  });
+
+  it("is final once reported: a look that ends later, or a frame of a lane that ignored Stop, changes nothing", () => {
+    const { stats } = clocked();
+    stats.plan(1);
+    stats.together(1);
+    stats.frame(frame("software", 10));
+    const r = stats.finish();
+    stats.together(7);
+    stats.method("preview");
+    stats.sourceMore({ index: "missing" });
+    expect(stats.finish()).toEqual(r);
+    expect(r.together).toBe(1);
+  });
+
+  it("takes only the methods it knows, and the last one said", () => {
+    const { stats } = clocked();
+    stats.plan(1);
+    stats.method("frames");
+    stats.method("bogus" as never);
+    stats.method("preview");
+    stats.frame(frame("software", 10));
+    expect(stats.finish().method).toBe("preview");
+  });
+});
+
+describe("sourceFacts: the frame rate and container a probe says", () => {
+  it("rounds the frame rate to hundredths and names the container by its first name", () => {
+    expect(
+      sourceFacts({
+        format: "matroska,webm",
+        duration_s: 4870,
+        size_bytes: 4_053_000_000,
+        video: { codec: "vp9", width: 2560, height: 1440, fps: 60, avg_fps: 59.940059 },
+      }),
+    ).toMatchObject({ fps: 59.94, container: "matroska" });
+  });
+
+  it("drops a rate it cannot believe and a container that is not a short name", () => {
+    const facts = sourceFacts({
+      format: "C:\\Users\\me\\video.mkv",
+      video: { codec: "h264", width: 10, height: 10, fps: 0, avg_fps: Number.NaN },
+    });
+    expect(facts).not.toHaveProperty("fps");
+    expect(facts).not.toHaveProperty("container");
+  });
+});
