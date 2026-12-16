@@ -3809,7 +3809,6 @@ describe("inspect_media reads a file the way its seek index allows (art-daddy/ba
             { media_ref: "pic.png" },
             asCalled(timed(still, ffmpeg), fs, reports),
           );
-          console.log("DBG", JSON.stringify(ffmpeg), JSON.stringify(r).slice(0, 400));
           expect(ffmpeg.some((args) => args.join(" ").includes("alphaextract"))).toBe(true);
           return r;
         },
