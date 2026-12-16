@@ -7,6 +7,9 @@ const READY = /^- (.+?) (?:is|are) ready/;
 const FAILED = /^- (.+?) FAILED: (.+)$/;
 // A failed export's wake ends with its failure code, for the model: the person's line is the sentence before it.
 const CODE = / \(failure_code: [a-z_]+\)$/;
+// Where the agent is given the words to say (one request that needs more credits than are left), the person reads those
+// words, never the instructions around them.
+const WORDS_TO_SAY = /in these words or close to them: "([^"]+)"/;
 
 /** `plans`: paid plans are open for the account, so a failure for credits is said as the case the agent names: the
  *  credit limit, or free AI paused for everyone when `paused` (pausedWithPlansOpen, which only billing can make true).
@@ -26,7 +29,9 @@ export function jobNoteSummary(
     const f = FAILED.exec(line.trim());
     if (f) {
       const why = f[2].replace(CODE, "");
-      failed.push(`${f[1]} failed — ${isOutOfCredits(why) ? noCredits : why}`);
+      failed.push(
+        `${f[1]} failed — ${isOutOfCredits(why) ? noCredits : (WORDS_TO_SAY.exec(why)?.[1] ?? why)}`,
+      );
       continue;
     }
     const r = READY.exec(line.trim());

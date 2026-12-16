@@ -1,6 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { jobNoteSummary } from "./jobNoteSummary";
-import { CreditLimitError } from "../api/usage";
+import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
 import { jobWakePrompt } from "../store/chat";
 import type { SettledJob } from "../store/jobNotes";
 
@@ -75,6 +75,52 @@ describe("job note summary", () => {
       "a bed ready · an image failed — out of credits · a clip failed — nope",
     );
     expect(jobNoteSummary(wake, { paused: false, plans: false })).toBe(jobNoteSummary(wake));
+  });
+
+  // One request that needs more credits than are left, where paid plans are open (art-daddy/backlog#612): the agent is
+  // told the words to say, and the person reads those words, never the instructions around them. With billing off the
+  // line is what it always was.
+  it("shows a request that needs more credits than are left as the words the agent says, where plans are open", async () => {
+    const refusal = { scope: "user", used: 460, limit: 500, remaining: 40, requested: 200 };
+    const wakeFor = (error: string) =>
+      jobWakePrompt([
+        job({ label: "a video", status: "failed", error, media_refs: undefined }),
+        job({ id: "j2", label: "a bed" }),
+      ]);
+    const offWake = wakeFor(new CreditLimitError(refusal).message);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              metered: true,
+              used: 460,
+              limit: 500,
+              remaining: 40,
+              over: false,
+              billing: "live",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    try {
+      await refreshUsage();
+      const out = jobNoteSummary(wakeFor(new CreditLimitError(refusal).message), { plans: true });
+      expect(out).toBe(
+        "a bed ready · a video failed — You don't have enough credits for this: it needs up to 200 and you have 40 " +
+          "left. You can get more on the Plans & credits screen in ArtDaddy, or see plans and prices at " +
+          "https://artdaddy.app/pricing",
+      );
+      expect(out).not.toMatch(/tell the user|do not retry|credit limit/i);
+    } finally {
+      clearUsage();
+      vi.unstubAllGlobals();
+    }
+    expect(jobNoteSummary(offWake)).toBe(
+      `a bed ready · a video failed — ${new CreditLimitError(refusal).message}`,
+    );
   });
 
   it("shows ready and failed together", () => {
