@@ -368,9 +368,10 @@ describe("ChatView", () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (uploadFiles as any).mockResolvedValue([
       {
-        path: "/proj/library/pic_abc.png",
+        path: "/proj/library/media_0a1b2c3d4e5f.png",
         name: "pic.png",
-        rel: "library/pic_abc.png",
+        rel: "library/media_0a1b2c3d4e5f.png",
+        id: "media_0a1b2c3d4e5f",
       },
     ]);
     const { container } = render(<ChatView />);
@@ -382,17 +383,24 @@ describe("ChatView", () => {
       target: { value: "look" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    // By its library ref, the one the tools take (art-daddy/backlog#80).
     expect(state.send).toHaveBeenCalledWith("look", [
-      { path: "library/pic_abc.png", kind: "image", caption: "pic.png" },
+      { path: "media_0a1b2c3d4e5f", kind: "image", caption: "pic.png" },
     ]);
   });
 
   // On macOS a file input never opens its dialog while the window keeps native drag-drop, so the
   // desktop path must go through the OS dialog and must NOT fall back to clicking the input.
   it("attaches through the OS dialog on desktop, without touching the file input", async () => {
-    attachDialog.pickAttachPaths.mockResolvedValue(["/m/library/shot.mp4"]);
+    attachDialog.pickAttachPaths.mockResolvedValue(["/Users/user/Shoot/shot.mp4"]);
+    // Linked where it is: the library keeps its path on disk (lib/upload.ts importFileByReference).
     vi.mocked(importPaths).mockResolvedValue([
-      { path: "/m/library/shot.mp4", name: "shot.mp4", rel: "library/shot.mp4", id: "media_s" },
+      {
+        path: "/Users/user/Shoot/shot.mp4",
+        name: "shot.mp4",
+        rel: "/Users/user/Shoot/shot.mp4",
+        id: "media_5a5a5a5a5a5a",
+      },
     ]);
     const { container } = render(<ChatView />);
     const input = container.querySelector('input[type="file"]') as HTMLInputElement;
@@ -401,8 +409,17 @@ describe("ChatView", () => {
     fireEvent.click(screen.getByTitle("Attach"));
 
     expect(await screen.findByText("shot.mp4")).toBeInTheDocument();
-    expect(importPaths).toHaveBeenCalledWith("p1", ["/m/library/shot.mp4"]);
+    expect(importPaths).toHaveBeenCalledWith("p1", ["/Users/user/Shoot/shot.mp4"]);
     expect(clicked).not.toHaveBeenCalled();
+    // The message carries the file's library ref and its own name, never where it is (art-daddy/backlog#80).
+    fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
+      target: { value: "use this" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(state.send).toHaveBeenCalledWith("use this", [
+      { path: "media_5a5a5a5a5a5a", kind: "video", caption: "shot.mp4" },
+    ]);
+    expect(JSON.stringify(state.send.mock.calls)).not.toContain("/Users/");
   });
 
   it("still falls back to the file input on web", async () => {
@@ -1177,13 +1194,27 @@ describe("ChatView drop", () => {
 
   it("attaches the PATHS Tauri delivers, linked in place", async () => {
     platformName = "tauri";
+    // Linked where it is: the library keeps its path on disk (lib/upload.ts importFileByReference).
     vi.mocked(importPaths).mockResolvedValue([
-      { path: "/Users/me/clip.mov", name: "clip.mov", rel: "library/clip.mov", id: "media_c" },
+      {
+        path: "/Users/user/clip.mov",
+        name: "clip.mov",
+        rel: "/Users/user/clip.mov",
+        id: "media_c0c0c0c0c0c0",
+      },
     ]);
     render(<ChatView />);
-    osDrop({ paths: ["/Users/me/clip.mov"], target: "chat" });
+    osDrop({ paths: ["/Users/user/clip.mov"], target: "chat" });
     expect(await screen.findByText("clip.mov")).toBeInTheDocument();
-    expect(importPaths).toHaveBeenCalledWith("p1", ["/Users/me/clip.mov"]);
+    expect(importPaths).toHaveBeenCalledWith("p1", ["/Users/user/clip.mov"]);
+    // The message carries the file's library ref and its own name, never where it is (art-daddy/backlog#80).
+    fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
+      target: { value: "add it" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(state.send).toHaveBeenCalledWith("add it", [
+      { path: "media_c0c0c0c0c0c0", kind: "video", caption: "clip.mov" },
+    ]);
   });
 
   it("leaves a drop aimed at another zone alone", async () => {
@@ -1389,7 +1420,12 @@ describe("ChatView drop", () => {
     const pasted = new File(["x"], "clip.mov", { type: "video/quicktime" });
     vi.mocked(filesFromItems).mockReturnValue([pasted]);
     vi.mocked(uploadFiles).mockResolvedValue([
-      { path: "/p/library/clip.mov", name: "clip.mov", rel: "library/clip.mov", id: "media_v" },
+      {
+        path: "/p/library/media_7e7e7e7e7e7e.mov",
+        name: "clip.mov",
+        rel: "library/media_7e7e7e7e7e7e.mov",
+        id: "media_7e7e7e7e7e7e",
+      },
     ]);
     render(<ChatView />);
     fireEvent.paste(screen.getByPlaceholderText(/Message the editor/), {
@@ -1397,6 +1433,14 @@ describe("ChatView drop", () => {
     });
     expect(await screen.findByText("clip.mov")).toBeInTheDocument();
     expect(uploadFiles).toHaveBeenCalledWith("p1", [pasted]);
+    // A pasted file is copied in, and named by its library ref like any other (art-daddy/backlog#80).
+    fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
+      target: { value: "add it" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(state.send).toHaveBeenCalledWith("add it", [
+      { path: "media_7e7e7e7e7e7e", kind: "video", caption: "clip.mov" },
+    ]);
   });
 });
 
@@ -1417,14 +1461,16 @@ describe("ChatView first prompt with start-screen footage", () => {
     { name: "a.mp4", path: "C:/v/a.mp4" },
     { name: "b.mov", path: "C:/v/b.mov" },
   ];
+  // Linked where they are (lib/upload.ts importFootage, through importFileByReference): the library keeps each one's path.
   const pool = [
-    { path: "C:/v/a.mp4", name: "a.mp4", rel: "library/a.mp4", id: "media_a" },
-    { path: "C:/v/b.mov", name: "b.mov", rel: "library/b.mov", id: "media_b" },
-    { path: "C:/v/c.mp3", name: "c.mp3", rel: "library/c.mp3", id: "media_c" },
+    { path: "C:/v/a.mp4", name: "a.mp4", rel: "C:/v/a.mp4", id: "media_aaaaaaaaaaaa" },
+    { path: "C:/v/b.mov", name: "b.mov", rel: "C:/v/b.mov", id: "media_bbbbbbbbbbbb" },
+    { path: "C:/v/c.mp3", name: "c.mp3", rel: "C:/v/c.mp3", id: "media_cccccccccccc" },
   ];
   const kinds: Record<string, string> = { "a.mp4": "video", "b.mov": "video", "c.mp3": "audio" };
+  // Each by its library ref and its own name, never where it is (art-daddy/backlog#80).
   const attachedFor = (landed: typeof pool) =>
-    landed.map((u) => ({ path: u.rel, kind: kinds[u.name], caption: u.name }));
+    landed.map((u) => ({ path: u.id, kind: kinds[u.name], caption: u.name }));
   const openProject = (id = "p1") =>
     act(() => {
       useEditor.setState({ projectId: id, store: {} as never });

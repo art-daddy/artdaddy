@@ -5,6 +5,7 @@
 // on demand via inspect_media (other NLEs: nothing pushed eagerly).
 import type { Attachment } from "../api/types";
 import type { Mention } from "../timeline/mentions";
+import { attachmentRef } from "./attachmentRef";
 import { documentsBlock } from "./documents";
 
 function formatEditorContext(mentions: Mention[]): string {
@@ -47,6 +48,19 @@ export const TIMELINE_CHANGED_NOTE =
   "an undo, or another app). What you remember of it may be out of date: call get_timeline before " +
   "relying on clip ids, positions or durations.";
 
+/** What the list of attached files starts with. Each line under it names a file by its ref (agent/attachmentRef.ts), the
+ *  one the tools' texts call a chat attachment's asset_id. */
+const ATTACHED_FILES_LEAD =
+  "Attached file(s), saved as project library assets: each line gives the kind, the file's name, then its ref " +
+  "(its asset_id). Use that ref as the media_ref in tools (add_clips, insert_clips, inspect_media, get_transcript, ...) " +
+  "- never a filesystem path - and don't ask the user to re-provide them. To SEE or analyze one, call " +
+  "`inspect_media` with its ref:";
+
+/** Said in place of a ref for an attached file that is not in the library yet: it has none until its import lands. */
+export const STILL_IMPORTING =
+  "still importing - not in the library yet, so it has no ref until it lands (library_op action='list' shows what " +
+  "is still importing)";
+
 /** Build the model-facing text: user text + editor context + attachment manifest + what the app read of
  *  the project for it + what it knows is still being imported. A state block IS a fresh look at the timeline, so it replaces the
  *  changed-note; the import note is a different fact (files not in the library yet) and rides beside either. */
@@ -62,16 +76,12 @@ export function composeModelText(
   // Documents are not library assets: they are read where they are, by their ref (agent/documents.ts).
   const media = attachments.filter((a) => a.kind !== "document");
   if (media.length) {
-    const lines = [
-      "Attached file(s), already saved as project library assets. Reference each by " +
-        "its ref in tools (add_clips source, inspect_media, get_transcript, ...) - never " +
-        "a filesystem path - and don't ask the user to re-provide them. To SEE or " +
-        "analyze one, call `inspect_media` with its ref:",
-    ];
+    const lines = [ATTACHED_FILES_LEAD];
     for (const a of media) {
-      const ref = a.path || a.caption || "file";
-      const label = a.caption || "";
-      lines.push(`  - ${a.kind ?? "file"}${label ? ` (${label})` : ""}: ${ref}`);
+      // By its ref and its own name, never where it is on this computer (art-daddy/backlog#80).
+      const ref = attachmentRef(a.path);
+      const name = attachmentRef(a.caption);
+      lines.push(`  - ${a.kind ?? "file"}${name ? ` (${name})` : ""}: ${ref ?? STILL_IMPORTING}`);
     }
     blocks.push(lines.join("\n"));
   }
