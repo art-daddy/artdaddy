@@ -501,6 +501,38 @@ describe("one automatic restart, shared with the memory restart", () => {
     expect(await t.fs.exists(DEST_LONG)).toBe(true);
   });
 
+  // The system's own kill of the encoder is not a fault of the encoder's (review 187, B2). The app stops no export for memory, and when
+  // it ends a worker itself it says so, so a SIGKILL it did not send is Linux's out-of-memory killer or macOS's memory kill: the PC ran
+  // short of memory (exportReason.ts MEMORY_REFUSED). The memory restart starts it again; the chip is neither blamed nor set aside.
+  it("starts the system's kill of the chip's encoder again as the PC short of memory: on the same chip, which is not blamed", async () => {
+    const t = await longProject();
+    const started = await t.exportNow("long");
+    await flush();
+    expect(encoderOf(t.jobs.submitted.at(-1)!)).toBe("amd");
+    const jobsBefore = t.jobs.submitted.length;
+    t.jobs.exit(
+      started.job_id,
+      -1,
+      encoderEnd("killed", true, "signal 9") +
+        "native render failed: worker exited with signal: 9 (SIGKILL)\n",
+    );
+    await until(() => expect(t.jobs.submitted).toHaveLength(jobsBefore + 1));
+    await flush(40);
+    expect(t.jobs.submitted, "one successor, not two").toHaveLength(jobsBefore + 1);
+    expect(encoderOf(t.jobs.submitted.at(-1)!), "a memory restart keeps the chip").toBe("amd");
+    expect(restartDecisions()).toMatchObject([
+      { record: "eligible", failure: { code: "memory_limit", guard: "os" } },
+    ]);
+    expect(restartDecisions()[0].failure?.chipCaused).not.toBe(true);
+    expect(listExportRecords()).toHaveLength(1);
+    expect(listExportRecords()[0]).toMatchObject({ attempt: 2, restarted: "gentler_setting" });
+    expect(listExportRecords()[0].chipFailed).toBeUndefined();
+    expect(markChipSuspect).not.toHaveBeenCalled();
+    t.jobs.exit(t.jobs.submitted.at(-1)!.id, 0);
+    await whenExportsSettle();
+    expect(await t.fs.exists(DEST_LONG)).toBe(true);
+  });
+
   it("does not restart a memory stop of the processor successor after a chip restart: the same count, the other order", async () => {
     const { t, firstId, jobsBefore } = await chipFails("after some frames");
     await until(() => expect(t.jobs.submitted.length).toBe(jobsBefore + 1));
@@ -708,8 +740,9 @@ describe("a failure the chip does not explain is not restarted", () => {
       "render_failed",
     ],
     // What the app process says of the encoder keeps every failure that is not the encoder's apart from one that is (review 187, B2):
-    // a part that failed first, the encoder stopped for it; a part of a sequence (no chip in it) that crashed; and the system's own
-    // kill, which is not a fault of the encoder's.
+    // a part that failed first, the encoder stopped for it; and a part of a sequence (no chip in it) that crashed. The system's own
+    // kill is not a fault of the encoder's either, and it is the PC short of memory, which is started again ("one automatic restart,
+    // shared with the memory restart").
     [
       "a part that failed first, the encoder stopped for it",
       encoderEnd("stopped", true, "signal 9") +
@@ -720,12 +753,6 @@ describe("a failure the chip does not explain is not restarted", () => {
       "a part of a sequence that crashed",
       encoderEnd("faulted", false) +
         "native render failed: worker exited with signal: 11 (SIGSEGV)\nrender step 1 of 3 failed\n",
-      "render_failed",
-    ],
-    [
-      "the system killing the encoder",
-      encoderEnd("killed", true, "signal 9") +
-        "native render failed: worker exited with signal: 9 (SIGKILL)\n",
       "render_failed",
     ],
     // art-daddy/backlog#591: a streamed render's text holds every worker's lines before the app's own account of the failure
