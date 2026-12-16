@@ -122,7 +122,9 @@ const dismissNotice = () =>
     "const n = [...document.querySelectorAll('[role=status]')].find((e) => /Windows blocked/.test(e.innerText)); const b = n && [...n.querySelectorAll('button')].find((e) => (e.getAttribute('aria-label') || e.textContent).trim() === 'Dismiss'); if (b) b.click(); return !!b;",
   );
 const exportCardText = () =>
-  s.exec("return [...document.querySelectorAll('[aria-label=exports]')].map((e) => e.innerText).join('\\n---\\n');");
+  s.exec(
+    "return [...document.querySelectorAll('[aria-label=exports] > *')].map((e) => e.innerText).join('\\n---\\n');",
+  );
 async function shot(label) {
   try {
     const file = path.join(EVIDENCE, `helper-blocked-${label}.png`);
@@ -248,11 +250,10 @@ try {
   const exp = await exportAnswering({ output_path: blocked });
   report.replies.exportFfmpegDenied = exp;
   report.screen.exportAsked = exportAsked;
-  // Only this export's card counts (the 1 s export's "Exported normal.mp4" card may sit in the same list; each card ends
-  // with its close button "✕").
+  // Only this export's card counts (the 1 s export's "Exported normal.mp4" card may sit in the same list).
   const card = await until(async () => {
     const c = (await exportCardText()) ?? "";
-    const mine = c.split("✕").filter((e) => e.includes("blocked.mp4")).join("✕").trim();
+    const mine = c.split("\n---\n").filter((e) => e.includes("blocked.mp4")).join("\n---\n").trim();
     return /Export stopped|Exported|Windows blocked|could not start|failed|went wrong/i.test(mine) ? mine : null;
   }, 60_000);
   report.screen.dialogsAfterExport = await s
