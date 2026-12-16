@@ -347,12 +347,13 @@ afterEach(async () => {
     __setExportFlag(flag, true);
 });
 
-/** What the app process prints when the PC ran short of memory with the export at `peak` bytes. */
+/** What the app process prints of an export whose workers held `peak` bytes at most. */
 const resident = (peak: number): string =>
-  `native render resident: ${JSON.stringify({ limit: 3.5 * GIB, sampled_peak: peak, workers_at_peak: [] })}\n`;
-const FLOOR =
-  "native render failed: render memory floor crossed: the PC has 410 MiB left and keeps 768 MiB for itself\n";
-const SHORT = resident(1.2 * GIB) + FLOOR;
+  `native render resident: ${JSON.stringify({ sampled_peak: peak, workers_at_peak: [] })}\n`;
+/** The PC really ran out: the system ended the export's worker for lack of memory (Linux's out-of-memory killer, macOS's memory
+ *  kill). The app stops no export for memory itself (the owner, 16 Dec 2026). */
+const KILLED = "native render failed: worker exited with signal: 9 (SIGKILL)\n";
+const SHORT = resident(1.2 * GIB) + KILLED;
 /** One block of ffmpeg's `-progress` output: the render has made `frame` pictures, `outMs` of the video. */
 const progressBlock = (frame: number, outMs: number): string =>
   `frame=${frame}\nfps=30\nout_time_us=${outMs * 1000}\nspeed=1.0x\nprogress=continue\n`;
@@ -419,10 +420,10 @@ describe("the app starts an export again by itself when the PC ran short of memo
     });
     expect(listExportRecords()[0].restarting).toBeUndefined();
     expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
-    // What the decision was shown: a memory stop at the PC's floor, and no stop for standing still. Its words do not name the chip.
+    // What the decision was shown: the system ended it for memory, and no stop for standing still. Its words do not name the chip.
     expect(restartDecisions()[0].failure).toEqual({
       code: "memory_limit",
-      guard: "pc_floor",
+      guard: "os",
       stopKind: null,
       stopSeconds: null,
       namesChip: false,
@@ -455,8 +456,8 @@ describe("the app starts an export again by itself when the PC ran short of memo
 
     // Each attempt told the truth about itself; neither carries the restart (the client send is held).
     expect(reported.map((r) => r.status)).toEqual(["failed", "done"]);
-    expect(reported[0]).toMatchObject({ limit: "pc_floor" });
-    expect(story(reported[0])).toContain("guard_tripped:pc_floor");
+    expect(reported[0]).toMatchObject({ limit: "os" });
+    expect(story(reported[0])).toContain("guard_tripped:os_refusal");
     for (const report of reported) {
       expect(story(report)).not.toContain("retry:app");
       expect(story(report)).not.toContain("retry:try_again");
@@ -1040,8 +1041,7 @@ describe("what the reports say of an export the app started again", () => {
 // a second failure attributable. So it asks for the gentler setting and for no change of recipe; if that attempt fails too, the
 // person's Try again is the one that goes to 0.27.0's recipe.
 describe("an export the app starts again after one that ran a lean render path", () => {
-  const FLOOR_ERROR =
-    "native render failed: render memory floor crossed: the PC has 410 MiB left and keeps 768 MiB for itself";
+  const KILLED_ERROR = KILLED.trim();
   async function failsShort(
     lean: { readonly ran: readonly string[]; readonly kept: readonly string[] } | undefined,
   ) {
@@ -1070,7 +1070,7 @@ describe("an export the app starts again after one that ran a lean render path",
         await t.jobs.submit({ id, lane: "export", program: "ffmpeg", args: ["x"], meta: {} });
         await held;
         t.jobs.exit(id, -1, SHORT);
-        throw new Error(FLOOR_ERROR);
+        throw new Error(KILLED_ERROR);
       },
     });
     offerExportRetry(sub.job_id, async (minRung, from, options) => {

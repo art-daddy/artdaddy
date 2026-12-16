@@ -333,7 +333,6 @@ describe("required export preflight", () => {
 
   it.each([
     ["outside the promise", { fps: 120 }],
-    ["memory", { history: { memoryBytes: 6e9 } }],
     ["storage", { history: { temporaryBytes: 400 }, scratch: 300 }],
     ["time limit", { history: { elapsedSeconds: 40_000 } }],
   ] as const)(
@@ -345,6 +344,13 @@ describe("required export preflight", () => {
       expect(shown?.message).toContain("Continue anyway?");
     },
   );
+
+  // Since 16 Dec 2026 memory is not a known problem: an export the history says needs more than the PC has free starts at once.
+  it("starts without asking when the history says the export needs more memory than the PC has free", async () => {
+    const { shown, result } = await submitAsked({ history: { memoryBytes: 6e9 } });
+    expect(shown).toBeUndefined();
+    expect(result).toBe("started");
+  });
 
   describe("with no history to go by, the size of the export decides", () => {
     // 0.27.0's guess and its words; the new estimate's guess for the same project is held in exportQueue.estimate3c.test.ts.
@@ -1630,7 +1636,7 @@ describe("whose export it is reported as", () => {
   });
 });
 
-// The questions an export asks before it starts (Phase 3, S2): not enough free memory, not enough room
+// The questions an export asks before it starts (Phase 3, S2; never about memory since 16 Dec 2026): not enough room
 // on a drive, a heads-up about a very long export. Each test plays what the person does with the dialog
 // (the real question store and the real answer function, as the dialog and the card use them) and checks
 // what happened to the EXPORT: whether it started, what was measured, what was left behind, what the
@@ -1778,162 +1784,37 @@ describe("the questions an export asks before it starts", () => {
     expect(measured).toBe(1);
   });
 
-  it("asks about memory in the dialog, with what is needed and what is there, and starts nothing while it waits", async () => {
-    // Captured at the gentlest rung (nothing fitted 1.9 GB free): the need is that rung's peak, 3.2 GB
-    // measured at the normal rung times 0.5, over the 75% of free memory an export may use.
-    const run = await scene({
-      pc: { available_memory_bytes: 1.9 * GB },
-      history: { memoryBytes: 3.2 * GB },
-      plan: { rung: 2 },
-    });
-    await vi.waitFor(() => expect(shown()?.kind).toBe("memory"));
-    expect(shown()?.facts).toEqual([
-      { label: "Needed", value: "about 2.2 GB" },
-      { label: "Available now", value: "about 1.9 GB" },
-    ]);
-    expect(run.ran()).toBe(0);
-    expect(listExportRecords()).toHaveLength(0);
-    answer("cancel");
-    const refusal = (await run.pending) as ExportRequestError;
-    expect(refusal).toBeInstanceOf(ExportRequestError);
-    expect(refusal.status).toBe("declined");
-    expect(run.ran()).toBe(0);
-    leftNothing();
-  });
-
-  it("measures the PC again after Continue, and starts once the memory is there", async () => {
-    const run = await scene({
-      pc: { available_memory_bytes: 1.9 * GB },
-      history: { memoryBytes: 3.2 * GB },
-    });
-    await vi.waitFor(() => expect(shown()?.kind).toBe("memory"));
-    expect(measured).toBe(1);
-    pc = { ...pc, available_memory_bytes: 6 * GB }; // the person closed their browser
-    answer("continue");
-    expect(await run.pending).toBe("started");
-    await whenExportsSettle();
-    expect(measured).toBe(2);
-    expect(run.ran()).toBe(1);
-    expect(shown()).toBeUndefined();
-  });
-
   it("asks the SAME question again, with the new numbers, when Continue did not make room", async () => {
     const run = await scene({
-      pc: { available_memory_bytes: 1.9 * GB },
-      history: { memoryBytes: 3.2 * GB },
+      pc: { destination_free_bytes: 1.2 * GB },
+      history: { finalBytes: 3.4 * GB, temporaryBytes: 0 },
     });
-    await vi.waitFor(() => expect(shown()?.kind).toBe("memory"));
-    pc = { ...pc, available_memory_bytes: 2.4 * GB }; // some memory freed, not enough
+    await vi.waitFor(() => expect(shown()?.kind).toBe("output_space"));
+    pc = { ...pc, destination_free_bytes: 2.4 * GB }; // some space freed, not enough
     answer("continue");
     await vi.waitFor(() => expect(measured).toBe(2));
     await vi.waitFor(() => expect(shown()?.facts[1].value).toBe("about 2.4 GB"));
-    expect(shown()?.kind).toBe("memory");
+    expect(shown()?.kind).toBe("output_space");
     expect(run.ran()).toBe(0);
     answer("cancel");
     expect(((await run.pending) as ExportRequestError).status).toBe("declined");
     leftNothing();
   });
 
-  describe("the memory question follows the plan (the rung the command was captured at)", () => {
-    // History: this shape peaked at 3.2 GB at the normal rung.
-    const normalPeak = { memoryBytes: 3.2 * GB };
-
-    it("is not asked when the rung the export was captured at fits, though the normal rung would not", async () => {
-      // 2.5 GB free is a 1.875 GB ceiling: the normal rung (3.2) does not fit, the gentlest (about 1.6) does.
-      const run = await scene({
-        pc: { available_memory_bytes: 2.5 * GB },
-        history: normalPeak,
-        plan: { rung: 2 },
-      });
-      expect(await run.pending).toBe("started");
-      await whenExportsSettle();
-      expect(shown()).toBeUndefined();
-      expect(run.ran()).toBe(1);
-    });
-
-    it("is asked when the rung it was captured at does not fit now, with a 'Needed' above what is free", async () => {
-      const run = await scene({
-        pc: { available_memory_bytes: 2.5 * GB },
-        history: normalPeak,
-        plan: { rung: 0 }, // captured at the normal rung: that is what will run
-      });
-      await vi.waitFor(() => expect(shown()?.kind).toBe("memory"));
-      expect(shown()?.facts).toEqual([
-        { label: "Needed", value: "about 4.3 GB" }, // 3.2 GB peak, 75% of free memory may be used
-        { label: "Available now", value: "about 2.5 GB" },
-      ]);
-      answer("cancel");
-      expect(((await run.pending) as ExportRequestError).status).toBe("declined");
-      leftNothing();
-    });
-
-    it("asks a first export on a PC that has never made this shape only when less than the reserve is free", async () => {
-      const first = await scene({ pc: { available_memory_bytes: 1.5 * GB }, calibrations: [] });
-      await vi.waitFor(() => expect(shown()?.kind).toBe("memory"));
-      expect(shown()?.facts).toEqual([
-        { label: "Needed", value: "about 2.0 GB" },
-        { label: "Available now", value: "about 1.5 GB" },
-      ]);
-      answer("cancel");
-      await first.pending;
-      leftNothing();
-      const second = await scene({ pc: { available_memory_bytes: 2.5 * GB }, calibrations: [] });
-      expect(await second.pending).toBe("started");
-      await whenExportsSettle();
-      expect(shown()).toBeUndefined();
-    });
-
-    it("never contradicts itself: whenever it is asked, what is needed is more than what is available", async () => {
-      for (const free of [0.3, 1, 1.9, 2.4]) {
-        const run = await scene({
-          pc: { available_memory_bytes: free * GB },
-          history: { memoryBytes: 6 * GB },
-          plan: { rung: 2 },
-        });
-        await vi.waitFor(() => expect(shown()?.kind).toBe("memory"));
-        const [needed, available] = shown()!.facts.map((fact) => {
-          const [, amount, unit] = /([\d.]+) (MB|GB)/.exec(fact.value)!;
-          return Number(amount) * (unit === "GB" ? 1e9 : 1e6);
-        });
-        expect(needed).toBeGreaterThan(available);
-        answer("cancel");
-        await run.pending;
-      }
-    });
-
-    it("is today's question exactly when the switch is off", async () => {
-      __setExportFlag("plan_rung", false);
-      try {
-        // Today: asked only when the measured peak (3.2) is above the free memory (2.5), whatever the rung.
-        const run = await scene({
-          pc: { available_memory_bytes: 2.5 * GB },
-          history: normalPeak,
-          plan: { rung: 2 },
-        });
-        await vi.waitFor(() => expect(shown()?.kind).toBe("memory"));
-        expect(shown()?.facts[0].value).toBe("about 3.2 GB");
-        answer("cancel");
-        await run.pending;
-      } finally {
-        __setExportFlag("plan_rung", true);
-      }
-    });
-
-    it("tells the story which rung it ran at, and on what", async () => {
-      const run = await scene({ pc: { available_memory_bytes: 12 * GB }, plan: { rung: 1 } });
-      expect(await run.pending).toBe("started");
-      await whenExportsSettle();
-      await whenExportTelemetrySettles();
-      const events = (lastReport().trace as Any[]).filter((e) => e.e === "plan_chosen");
-      expect(events).toHaveLength(1);
-      expect(events[0].v).toBe("gentle");
-    });
+  it("tells the story which rung it ran at, and on what", async () => {
+    const run = await scene({ pc: { available_memory_bytes: 12 * GB }, plan: { rung: 1 } });
+    expect(await run.pending).toBe("started");
+    await whenExportsSettle();
+    await whenExportTelemetrySettles();
+    const events = (lastReport().trace as Any[]).filter((e) => e.e === "plan_chosen");
+    expect(events).toHaveLength(1);
+    expect(events[0].v).toBe("gentle");
   });
 
   it("gives up, instead of looping for ever, on a program that answers Continue to a shortage that never clears", async () => {
     const run = await scene({
-      pc: { available_memory_bytes: 1.9 * GB },
-      history: { memoryBytes: 3.2 * GB },
+      pc: { destination_free_bytes: 1.2 * GB },
+      history: { finalBytes: 3.4 * GB, temporaryBytes: 0 },
     });
     let answers = 0;
     const answerContinue = (id: number) =>
@@ -1961,12 +1842,12 @@ describe("the questions an export asks before it starts", () => {
     leftNothing();
   });
 
-  it("starts anyway when the person says so, and does not ask about memory again", async () => {
+  it("starts anyway when the person says so, and does not ask about the file's room again", async () => {
     const run = await scene({
-      pc: { available_memory_bytes: 1.9 * GB },
-      history: { memoryBytes: 3.2 * GB },
+      pc: { destination_free_bytes: 1.2 * GB },
+      history: { finalBytes: 3.4 * GB, temporaryBytes: 0 },
     });
-    await vi.waitFor(() => expect(shown()?.kind).toBe("memory"));
+    await vi.waitFor(() => expect(shown()?.kind).toBe("output_space"));
     answer("start_anyway");
     expect(await run.pending).toBe("started");
     await whenExportsSettle();
@@ -1998,16 +1879,16 @@ describe("the questions an export asks before it starts", () => {
     await work.pending;
   });
 
-  it("asks memory first, then space, and a Start anyway on memory does not skip the space question", async () => {
+  it("asks the exported file's space first, then the working space, and a Start anyway on the first does not skip the second", async () => {
     const run = await scene({
-      pc: { available_memory_bytes: 1.9 * GB, destination_free_bytes: 1.2 * GB },
-      history: { memoryBytes: 3.2 * GB, finalBytes: 3.4 * GB, temporaryBytes: 0 },
+      pc: { destination_free_bytes: 1.2 * GB, scratch_free_bytes: 2 * GB },
+      history: { finalBytes: 3.4 * GB, temporaryBytes: 0 },
     });
-    await vi.waitFor(() => expect(shown()?.kind).toBe("memory"));
-    answer("start_anyway");
     await vi.waitFor(() => expect(shown()?.kind).toBe("output_space"));
+    answer("start_anyway");
+    await vi.waitFor(() => expect(shown()?.kind).toBe("working_space"));
     expect(run.ran()).toBe(0);
-    pc = { ...pc, destination_free_bytes: 50 * GB }; // the person freed some space
+    pc = { ...pc, scratch_free_bytes: 50 * GB }; // the person freed some space
     answer("continue");
     expect(await run.pending).toBe("started");
     await whenExportsSettle();
@@ -2089,62 +1970,6 @@ describe("the questions an export asks before it starts", () => {
         "dialog_choice:browse",
       ]);
       expect(JSON.stringify(trace)).not.toMatch(/Elsewhere|E:|[\\/]/);
-    });
-
-    it("remembers what the person already said Start anyway to: the restart does not ask it again", async () => {
-      // Short of memory AND of room: Start anyway on the memory question, then another folder for the file.
-      const both = {
-        ...short,
-        pc: { available_memory_bytes: 1.9 * GB, destination_free_bytes: 1.2 * GB },
-        history: { memoryBytes: 3.2 * GB, finalBytes: 3.4 * GB, temporaryBytes: 0 },
-      };
-      const first = await scene({ ...both, movable: true });
-      await vi.waitFor(() => expect(shown()?.kind).toBe("memory"));
-      answer("start_anyway");
-      await vi.waitFor(() => expect(shown()?.kind).toBe("output_space"));
-      pick("E:/Elsewhere");
-      answer("continue");
-      const moved = (await first.pending) as ExportMoveRequest;
-      expect(moved).toBeInstanceOf(ExportMoveRequest);
-      expect(moved.waived).toEqual(["memory"]);
-      __resetExportQueue();
-      // The restart, as the tool makes it: the same request with what was waived. The room is there now.
-      const again = await scene({
-        movable: true,
-        waived: [...moved.waived],
-        pc: { available_memory_bytes: 1.9 * GB },
-        history: both.history,
-      });
-      expect(await again.pending).toBe("started");
-      await whenExportsSettle();
-      expect(shown()).toBeUndefined(); // the memory question was not asked a second time
-      expect(again.ran()).toBe(1);
-    });
-
-    it("carries nothing that was not waived: a Continue on memory, then a move, asks memory again if it is still short", async () => {
-      const both = {
-        pc: { available_memory_bytes: 1.9 * GB, destination_free_bytes: 1.2 * GB },
-        history: { memoryBytes: 3.2 * GB, finalBytes: 3.4 * GB, temporaryBytes: 0 },
-      };
-      const first = await scene({ ...both, movable: true });
-      await vi.waitFor(() => expect(shown()?.kind).toBe("memory"));
-      pc = { ...pc, available_memory_bytes: 6 * GB }; // the person closed their browser
-      answer("continue");
-      await vi.waitFor(() => expect(shown()?.kind).toBe("output_space"));
-      pick("E:/Elsewhere");
-      answer("continue");
-      const moved = (await first.pending) as ExportMoveRequest;
-      expect(moved.waived).toEqual([]);
-      __resetExportQueue();
-      const again = await scene({
-        movable: true,
-        waived: [...moved.waived],
-        pc: { available_memory_bytes: 1.9 * GB },
-        history: both.history,
-      });
-      await vi.waitFor(() => expect(shown()?.kind).toBe("memory"));
-      answer("cancel");
-      await again.pending;
     });
 
     it("measures again and starts when Continue was pressed with no pick, as it always did", async () => {
@@ -2315,11 +2140,11 @@ describe("the questions an export asks before it starts", () => {
   it("closes the question and ends the request as cancelled when the request is stopped", async () => {
     const stop = new AbortController();
     const run = await scene({
-      pc: { available_memory_bytes: 1.9 * GB },
-      history: { memoryBytes: 3.2 * GB },
+      pc: { destination_free_bytes: 1.2 * GB },
+      history: { finalBytes: 3.4 * GB, temporaryBytes: 0 },
       signal: stop.signal,
     });
-    await vi.waitFor(() => expect(shown()?.kind).toBe("memory"));
+    await vi.waitFor(() => expect(shown()?.kind).toBe("output_space"));
     stop.abort();
     const refusal = (await run.pending) as ExportRequestError;
     expect(refusal.status).toBe("cancelled");
@@ -2330,10 +2155,10 @@ describe("the questions an export asks before it starts", () => {
 
   it("refuses the export, instead of hanging, when the dialog goes away with a question open", async () => {
     const run = await scene({
-      pc: { available_memory_bytes: 1.9 * GB },
-      history: { memoryBytes: 3.2 * GB },
+      pc: { destination_free_bytes: 1.2 * GB },
+      history: { finalBytes: 3.4 * GB, temporaryBytes: 0 },
     });
-    await vi.waitFor(() => expect(shown()?.kind).toBe("memory"));
+    await vi.waitFor(() => expect(shown()?.kind).toBe("output_space"));
     unmountHost(); // the dialog is gone: nobody can answer now
     const refusal = (await Promise.race([
       run.pending,
@@ -2346,10 +2171,10 @@ describe("the questions an export asks before it starts", () => {
 
   it("with no dialog mounted, the native box asks the same question once, and Continue starts without looping", async () => {
     const run = await scene({
-      pc: { available_memory_bytes: 1.9 * GB },
-      history: { memoryBytes: 3.2 * GB },
+      pc: { destination_free_bytes: 1.2 * GB },
+      history: { finalBytes: 3.4 * GB, temporaryBytes: 0 },
     });
-    await vi.waitFor(() => expect(shown()?.kind).toBe("memory"));
+    await vi.waitFor(() => expect(shown()?.kind).toBe("output_space"));
     answer("cancel");
     await run.pending;
     __resetExportQueue();
@@ -2359,7 +2184,7 @@ describe("the questions an export asks before it starts", () => {
       message = text;
       return "continue";
     });
-    pc = { ...roomy, available_memory_bytes: 1.9 * GB };
+    pc = { ...roomy, destination_free_bytes: 1.2 * GB };
     const { fs, store } = make();
     let ran = 0;
     const result = await submitExports([
@@ -2392,8 +2217,8 @@ describe("the questions an export asks before it starts", () => {
     await whenExportsSettle();
     expect(result).toBe("started");
     expect(ran).toBe(1);
-    expect(message).toContain("Not enough free memory");
-    expect(message).toContain("Needed: about 4.3 GB"); // no rung was captured: the normal rung's 3.2 GB over 75%
+    expect(message).toContain("Not enough space for the exported file");
+    expect(message).toContain("Needed: about 3.4 GB");
     expect(message.endsWith("Continue anyway?")).toBe(true);
   });
 
@@ -2401,12 +2226,12 @@ describe("the questions an export asks before it starts", () => {
     vi.useFakeTimers({ now: 2_000_000, toFake: ["Date"] });
     try {
       const run = await scene({
-        pc: { available_memory_bytes: 1.9 * GB },
-        history: { memoryBytes: 3.2 * GB },
+        pc: { destination_free_bytes: 1.2 * GB },
+        history: { finalBytes: 3.4 * GB, temporaryBytes: 0 },
       });
-      await vi.waitFor(() => expect(shown()?.kind).toBe("memory"));
+      await vi.waitFor(() => expect(shown()?.kind).toBe("output_space"));
       vi.setSystemTime(2_004_000);
-      pc = { ...pc, available_memory_bytes: 2.4 * GB };
+      pc = { ...pc, destination_free_bytes: 2.4 * GB };
       answer("continue", "dialog");
       await vi.waitFor(() => expect(shown()?.facts[1].value).toBe("about 2.4 GB"));
       vi.setSystemTime(2_011_000);
@@ -2420,9 +2245,9 @@ describe("the questions an export asks before it starts", () => {
     const report = lastReport();
     expect(story(report)).toEqual([
       "requested:chat",
-      "dialog_shown:b1",
+      "dialog_shown:b2",
       "dialog_choice:continue",
-      "dialog_shown:b1",
+      "dialog_shown:b2",
       "dialog_choice:start_anyway",
       "stage:preparing",
       "stage:checking",
@@ -2430,20 +2255,19 @@ describe("the questions an export asks before it starts", () => {
       "outcome:done",
     ]);
     const bands = (gib: number) => Math.floor((gib * GB) / (128 * 1024 ** 2));
-    // No rung was captured, so the question is about the normal rung: its 3.2 GB peak over the 75% of free
-    // memory an export may use is what has to be free.
-    expect(report.trace[1]).toMatchObject({ n: bands(3.2 / 0.75), m: bands(1.9) });
+    // What the file and its temporary data need (3.4 GB), and what the drive had free.
+    expect(report.trace[1]).toMatchObject({ n: bands(3.4), m: bands(1.2) });
     expect(report.trace[2]).toMatchObject({ n: 4, m: 1 }); // 4 s on screen, answered in the dialog
-    expect(report.trace[3]).toMatchObject({ n: bands(3.2 / 0.75), m: bands(2.4) });
+    expect(report.trace[3]).toMatchObject({ n: bands(3.4), m: bands(2.4) });
     expect(report.trace[4]).toMatchObject({ n: 7, m: 2 }); // 7 s on screen, answered on the card
   });
 
   it("records an answer that lost the race, and who won", async () => {
     const run = await scene({
-      pc: { available_memory_bytes: 1.9 * GB },
-      history: { memoryBytes: 3.2 * GB },
+      pc: { destination_free_bytes: 1.2 * GB },
+      history: { finalBytes: 3.4 * GB, temporaryBytes: 0 },
     });
-    await vi.waitFor(() => expect(shown()?.kind).toBe("memory"));
+    await vi.waitFor(() => expect(shown()?.kind).toBe("output_space"));
     const id = useExportQuestions.getState().open!.id;
     answerQuestion(id, "start_anyway", "dialog");
     answerQuestion(id, "cancel", "card"); // the card, a moment later: too late

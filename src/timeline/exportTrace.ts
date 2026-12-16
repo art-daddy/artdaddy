@@ -106,11 +106,11 @@ export class ExportTrace {
   }
 }
 
-/** One bit per reason the pre-start check can raise, so one number says which were on the screen. */
+/** One bit per reason the pre-start check can raise, so one number says which were on the screen. 4 was `memory_shortage`,
+ *  retired on 16 Dec 2026: no export is held for memory. */
 export const CONFIRM_REASON_BITS: Readonly<Record<string, number>> = {
   outside_promise: 1,
   memory_unknown: 2,
-  memory_shortage: 4,
   disk_unknown: 8,
   disk_shortage: 16,
   temporary_limit: 32,

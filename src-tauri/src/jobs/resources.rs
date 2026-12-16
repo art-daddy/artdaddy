@@ -24,10 +24,10 @@ fn memory_limit(text: &str) -> Result<Option<u64>, String> {
   let value = text.trim();
   if value == "max" { return Ok(None); }
   if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-    return Err("cgroup memory limit is malformed".into());
+    return Err("cgroup memory.max is malformed".into());
   }
   value.parse::<u64>().ok().filter(|bytes| *bytes <= 9_007_199_254_740_991)
-    .map(Some).ok_or_else(|| "cgroup memory limit is outside the supported range".into())
+    .map(Some).ok_or_else(|| "cgroup memory.max is outside the supported range".into())
 }
 
 #[cfg(target_os = "linux")]
@@ -153,11 +153,6 @@ pub(super) fn usable_memory(available: Option<u64>, cgroup_max: Option<u64>) -> 
     (Some(free), Some(cap)) => Some(free.min(cap)),
     (free, _) => free,
   }
-}
-
-/// `usable_memory` as it is right now: the figure a starting export derives its limits from.
-pub(super) fn export_memory() -> Option<u64> {
-  usable_memory(memory_figures().1, memory_cgroup().and_then(|group| group.memory_max()))
 }
 
 #[cfg(test)]

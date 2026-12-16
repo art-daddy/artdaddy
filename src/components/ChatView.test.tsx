@@ -1561,13 +1561,11 @@ describe("ChatView: the export card", () => {
       const [question] = planQuestions({
         via: "chat",
         count: 1,
-        reasons: new Set(["memory_shortage"]),
-        memoryNeededBytes: 3.2e9,
-        memoryUsableBytes: 1.9e9,
-        spaceNeededBytes: null,
-        destinationFreeBytes: null,
-        scratchFreeBytes: null,
-        destinationShort: false,
+        reasons: new Set(["disk_shortage"]),
+        spaceNeededBytes: 3.4e9,
+        destinationFreeBytes: 1.2e9,
+        scratchFreeBytes: 90e9,
+        destinationShort: true,
         scratchShort: false,
         drive: null,
         movable: false,
@@ -1584,7 +1582,7 @@ describe("ChatView: the export card", () => {
       expect(screen.queryByRole("group", { name: "export question" })).toBeNull();
       act(() => void setQuestionHidden(useExportQuestions.getState().open!.id, true));
       const box = await screen.findByRole("group", { name: "export question" });
-      expect(within(box).getByText("Not enough free memory")).toBeVisible();
+      expect(within(box).getByText("Not enough space for the exported file")).toBeVisible();
       // It sits with the message box, above it.
       expect(
         box.compareDocumentPosition(screen.getByPlaceholderText(/Message the editor/)) &

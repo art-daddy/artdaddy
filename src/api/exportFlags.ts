@@ -4,7 +4,7 @@
 // which also says how the flags relate):
 //   stall_stop  stop an export that has made no progress (off: it is only logged, as before)
 //   plan_rung   start an export that would not fit with fewer threads (off: it starts as before)
-//   pc_floor    stop an export when the PC itself runs short of memory (off: the job's own limits only)
+//   pc_floor    read by nothing since 16 Dec 2026: no export is stopped for memory, whatever it says (off: the same)
 //   chip_amd, chip_nvidia, chip_intel
 //               that maker's graphics chip may be tested, offered and chosen (off: never; the processor encodes)
 //   chip_default  the graphics chip is chosen for the person whenever it passed its test for the picture's size (off: still offered)

@@ -584,7 +584,9 @@ pub struct ExportResources {
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportResourceBudgets {
-  memory_bytes: u64,
+  /// The memory an export can count on now (`resources::usable_memory`): what a new process can get, and no more than a Linux
+  /// cgroup allows. A figure for the plan, never a limit: no export is held to one (budget.rs).
+  memory_bytes: Option<u64>,
   temporary_bytes: u64,
   execution_seconds: u64,
 }
@@ -621,9 +623,7 @@ fn resource_free_bytes(path: &Path, disks: &sysinfo::Disks) -> Option<u64> {
 fn export_resources(destination: &Path, scratch: Option<&Path>, workspace: &Workspace) -> ExportResources {
   let (total_memory_bytes, available_memory_bytes) = resources::memory_figures();
   let memory_cgroup = resources::memory_cgroup();
-  // The same function an export's own limits come from (`Control::new`), over the figure measured here.
-  let memory_budget = budget::render_limits(resources::usable_memory(
-    available_memory_bytes, memory_cgroup.as_ref().and_then(|group| group.memory_max()))).resident;
+  let memory_budget = resources::usable_memory(available_memory_bytes, memory_cgroup.as_ref().and_then(|group| group.memory_max()));
   let disks = sysinfo::Disks::new_with_refreshed_list();
   ExportResources { total_memory_bytes, available_memory_bytes,
     scratch_free_bytes: scratch.and_then(|path| resource_free_bytes(path, &disks)),
@@ -8453,11 +8453,9 @@ mod tests {
     workspace.account_existing("retained", 123, 1).unwrap();
     let measured = export_resources(&destination, Some(root.path()), &workspace);
     assert_eq!(measured.budgets.temporary_bytes, 9877);
-    // The budget reported is the one an export would install: derived from the free memory measured in
-    // the same call, never below the fixed limit of every earlier release.
-    assert!(measured.budgets.memory_bytes >= budget::RENDER_RESIDENT_LIMIT);
-    assert_eq!(measured.budgets.memory_bytes, budget::render_limits(resources::usable_memory(
-      measured.available_memory_bytes, measured.memory_cgroup.as_ref().and_then(|group| group.memory_max()))).resident);
+    // The memory reported is what an export can count on, measured in the same call: no limit of the app's own.
+    assert_eq!(measured.budgets.memory_bytes, resources::usable_memory(
+      measured.available_memory_bytes, measured.memory_cgroup.as_ref().and_then(|group| group.memory_max())));
     assert_eq!(measured.budgets.execution_seconds * 1000, EXPORT_EXECUTION_LIMIT_MS);
     assert_eq!(measured.temporary_space.payload_bytes, 10_000);
     assert_eq!(measured.temporary_space.total_bytes, 10_000 + measured.temporary_space.infrastructure_bytes);

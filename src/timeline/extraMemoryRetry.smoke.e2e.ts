@@ -1,12 +1,12 @@
-// An export that spent extra memory for speed and stopped at the app's own memory ceiling is started again once, by itself, on today's
-// command, and delivers today's frames (art-daddy/backlog#474, the retry that every later fix of its phase 2 relies on).
+// An export that spent extra memory for speed and ran out of memory (the system ended its worker for memory) is started again once, by
+// itself, on today's command, and delivers today's frames (art-daddy/backlog#474, the retry that every later fix of its phase 2 relies on).
 //
 // When the graphics chip encodes, the streamed engine's final step reads its lossless intermediate on as many threads as the producers cut it
 // into slices: faster, and a few frames hungrier (a 4K chip export: +6.4% and +7.1% of its memory on 4 threads, measured for #140; more on
 // the 8 slices the producers cut since #148). Today's command, the one every export before #474 ran, reads it on one thread. Judged on what
 // the processes did and made, for a real export through the export door,
-// with the shipped ffmpeg; FakeJobs plays the app process and holds the job to a forced low cap of its own (the app's own ceiling is three
-// quarters of the free memory and at least 3.5 GiB, which no export this small reaches). The export runs on the chip (this PC's chip is said
+// with the shipped ffmpeg; FakeJobs plays the app process, and the system as a PC short of memory: it ends a worker over a forced low cap
+// (no export this small runs a PC out of memory). The export runs on the chip (this PC's chip is said
 // to have passed its test); the app process played here encodes every final on x264 instead, one thread, the same settings each time,
 // because no runner has the chip: what this test is about happens before the encoder (the read and its memory, the stop, the restart), and a
 // deterministic encoder turns equal frames into equal files:
@@ -14,7 +14,8 @@
 //     the same intermediate, each with ffmpeg's own peak (-benchmark maxrss: the commit charge on Windows, the resident size elsewhere). The cap
 //     holds the final command, the one the setting changes most; the restart's producers differ from the first attempt's only in their slices
 //     (today's 4 instead of 8, on as many threads) and in drawing the clip the first attempt joined (fix 4), which decode to the same frames.
-//   - THE STOP: the first attempt's final peaks over the cap, and the job ends as the app process ends one its watcher stopped, in its words.
+//   - THE STOP: the first attempt's final peaks over the cap, and the job ends as the app process ends one whose worker the system ended for
+//     memory, in its words (since 16 Dec 2026 the app itself stops no export for memory).
 //   - THE RESTART: the app starts the same export again by itself, once, on today's command (the read on one thread, the producers' 4
 //     slices), which stays under the cap and is delivered.
 //   - TODAY'S FRAMES: every frame of the delivered file is the frame today's command makes, and the file is byte for byte today's.
@@ -230,8 +231,8 @@ describe("an export that spent extra memory for speed and stopped at the memory 
     expect(placed.ok, JSON.stringify(placed).slice(0, 400)).toBe(true);
 
     // The app process, played by this test (every final encoded on x264, see the top). The first attempt measures today's command (its final
-    // with the read on one thread, into a file of its own) and the final as built, sets the cap between them, and ends as the watcher ends a job
-    // over its cap. Every later attempt runs under that cap.
+    // with the read on one thread, into a file of its own) and the final as built, sets the cap between them, and ends a job over it as the app
+    // process ends one whose worker the system ended for memory. Every later attempt runs under that cap.
     const reference = joinPath(ROOT, "today.mp4");
     const seen: { spec: JobSpec; final: string[]; run?: Run }[] = [];
     const caps: { cap?: number; today?: Run } = {};
@@ -258,14 +259,15 @@ describe("an export that spent extra memory for speed and stopped at the memory 
         attempt.run = await measured(onX264(final), cwd);
         if (caps.cap === undefined) caps.cap = (caps.today!.peak + attempt.run.peak) / 2;
         if (attempt.run.code === 0 && attempt.run.peak > caps.cap) {
-          // What the app process prints when its watcher stops a job over its resident limit (stream.rs), in whole bytes.
-          const limit = Math.round(caps.cap * 1024);
+          // What the app process prints when the system ends a worker for memory (stream.rs): Windows ends it with STATUS_NO_MEMORY,
+          // Linux's out-of-memory killer and macOS's memory kill with SIGKILL. Its peak in whole bytes.
           const sampled = Math.round(attempt.run.peak * 1024);
+          const how = process.platform === "win32" ? "exit code: 0xc0000017" : "signal: 9 (SIGKILL)";
           return jobs.exit(
             spec.id,
             -1,
-            `native render resident: ${JSON.stringify({ limit, sampled_peak: sampled, workers_at_peak: [] })}\n` +
-              `native render failed: render resident memory budget exceeded: sampled=${sampled}, limit=${limit}\n`,
+            `native render resident: ${JSON.stringify({ sampled_peak: sampled, workers_at_peak: [] })}\n` +
+              `native streaming render failed: worker exited with ${how}\n`,
           );
         }
         jobs.exit(spec.id, attempt.run.code, attempt.run.stderr);
