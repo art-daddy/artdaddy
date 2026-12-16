@@ -2,7 +2,8 @@ import { useState, useSyncExternalStore } from "react";
 
 import { getUsage, subscribeUsage } from "../api/usage";
 import {
-  CREDITS_PAUSED,
+  CREDIT_LIMIT_REACHED,
+  FREE_AI_PAUSED,
   isOutOfCredits,
   OUT_OF_CREDITS,
   pausedWithPlansOpen,
@@ -16,8 +17,9 @@ import { Spinner } from "./ui";
  *  their own edit history should not have to parse `set_clip_properties`. */
 export default function ToolCalls({ calls, ctx }: { calls: ToolCallView[]; ctx: SummaryContext }) {
   const [open, setOpen] = useState(false);
-  // Where paid plans are open, a call refused for credits while AI is paused for everyone says that pause, as the status
-  // bar does, never that the person's own credits ran out.
+  // Where paid plans are open, a call refused for credits says the case as the chat's plate does: the credit limit, or
+  // while free AI is paused for everyone, that pause, never that the person's own credits ran out.
+  const plansOpen = useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
   const paused = useSyncExternalStore(subscribeUsage, () => pausedWithPlansOpen(getUsage()));
   if (calls.length === 0) return null;
 
@@ -58,13 +60,10 @@ export default function ToolCalls({ calls, ctx }: { calls: ToolCallView[]; ctx: 
       {!open && failed.length > 0 && failed[0].error && (
         <div className="mt-0.5 pl-5 text-red-300/80">
           {isOutOfCredits(failed[0].error) ? (
-            paused ? (
-              CREDITS_PAUSED
-            ) : (
-              <>
-                {OUT_OF_CREDITS} <DiscordCreditsCta />
-              </>
-            )
+            <>
+              {paused ? FREE_AI_PAUSED : plansOpen ? CREDIT_LIMIT_REACHED : OUT_OF_CREDITS}{" "}
+              <DiscordCreditsCta />
+            </>
           ) : (
             failed[0].error
           )}

@@ -677,7 +677,12 @@ describe("CreditLimitError", () => {
         "[credit_limit] ArtDaddy's shared AI budget is used up for now, so no paid call can succeed right now. " +
         "Do NOT retry this or any other paid tool — tell the user AI generation is paused for everyone right " +
         `now, tell them they can join the ArtDaddy Discord (${DISCORD_URL}) and raise a request, and stop.`,
+      reservation:
+        "This request needs up to 200 credits; 40 credits remain. The request was not submitted and you were not " +
+        "charged. Do NOT retry the same request. Ask the user to approve a smaller or cheaper request before " +
+        "substituting anything; other work that fits the remaining credit is not blocked.",
     };
+    const reservation = { used: 460, limit: 500, remaining: 40, requested: 200, scope: "user" };
     for (const said of [
       {},
       { billing: null },
@@ -693,16 +698,29 @@ describe("CreditLimitError", () => {
         ),
       );
       await usage.refreshUsage();
-      expect(new usage.CreditLimitError(null).message, JSON.stringify(said)).toBe(before.user);
-      expect(new usage.CreditLimitError({ scope: "global" }).message, JSON.stringify(said)).toBe(
-        before.global,
+      const why = JSON.stringify(said);
+      expect(new usage.CreditLimitError(null).message, why).toBe(before.user);
+      expect(new usage.CreditLimitError({ scope: "global" }).message, why).toBe(before.global);
+      expect(new usage.CreditLimitError(reservation).message, why).toBe(before.reservation);
+      expect(new usage.CreditLimitError(null).userMessage, why).toBe("Out of credits.");
+      expect(new usage.CreditLimitError({ scope: "global" }).userMessage, why).toBe(
+        "AI generation is paused for everyone right now.",
       );
     }
   });
 
-  // With paid plans open for the account, the agent names the way out every surface shows: the plans screen. Over MCP
-  // this sentence is all a person is told, so it says where that screen is.
+  // With paid plans open for the account, the agent is given the words for each case (art-daddy/backlog#612, the
+  // owner's choices of 16 Dec): the credit limit, one request that needs more than is left, and free AI paused for
+  // everyone. Over MCP these sentences are all a person is told, so each says where to get more.
   describe("with paid plans open for the account", () => {
+    const WHERE =
+      "on the Plans & credits screen in ArtDaddy (Get more credits at the bottom right, or Plans & credits in the " +
+      "account menu at the top right). Plans and prices: https://artdaddy.app/pricing";
+    const EXHAUSTED = `You've reached your credit limit. You can get more credits ${WHERE}`;
+    const PAUSED = `Free AI is paused for everyone right now. Paid plans keep working: you can get more credits ${WHERE}`;
+    const quoted = (words: string) =>
+      `tell the user, in these words or close to them: "${words}", and stop.`;
+
     async function withBilling(reply: Record<string, unknown> = {}): Promise<UsageModule> {
       const usage = await load();
       vi.stubGlobal(
@@ -725,7 +743,7 @@ describe("CreditLimitError", () => {
     }
 
     it.each(["live", "test"])(
-      "sends the person to the plans screen, and never to Discord (billing %s)",
+      "when the credits are used up, says the credit limit and where to get more, and never Discord (billing %s)",
       async (billing) => {
         const { CreditLimitError } = await withBilling({ billing });
         const { isOutOfCredits } = await import("../lib/outOfCredits");
@@ -733,14 +751,15 @@ describe("CreditLimitError", () => {
           new CreditLimitError({ used: 500, limit: 500 }).message,
           new CreditLimitError(null, "The requested image was not submitted").message,
         ]) {
-          expect(told).toContain("Plans & credits");
-          expect(told).toContain("Get more credits");
+          expect(told).toContain(quoted(EXHAUSTED));
           expect(told).not.toMatch(/discord|raise a request/i);
+          // Not the words of the other cases: nothing says one request is too big, or that AI is paused.
+          expect(told).not.toMatch(/don't have enough|paused|they are out of credits/i);
           // Still the wall: the model stops, and every surface still knows it for what it is.
           expect(told).toMatch(/do not retry this or any other paid tool/i);
-          expect(told).toMatch(/they are out of credits/);
           expect(isOutOfCredits(told)).toBe(true);
         }
+        expect(new CreditLimitError(null).userMessage).toBe("Credit limit reached.");
       },
     );
 
@@ -759,23 +778,62 @@ describe("CreditLimitError", () => {
       const refused = creditWallFromBody(
         JSON.stringify(samples.refused_402_no_free_credits_device_claimed.body),
       );
-      expect(refused.message).toContain("Plans & credits");
-      expect(refused.message).not.toMatch(/discord/i);
-      expect(refused.userMessage).toBe("Out of credits.");
+      expect(refused.message).toContain(quoted(EXHAUSTED));
+      expect(refused.message).not.toMatch(/discord|don't have enough/i);
+      expect(refused.userMessage).toBe("Credit limit reached.");
     });
 
-    it("while AI is paused for everyone, names no way out at all: more credits would not help", async () => {
+    // One request that needs more than is left is not the credit limit: other work that fits still runs, so the words
+    // give both numbers and where to get more, and the agent offers something smaller.
+    it("for one request that needs more than is left, gives both numbers and never says the credit limit", async () => {
+      const { CreditLimitError } = await withBilling({ used: 460, remaining: 40, over: false });
+      const { isOutOfCredits } = await import("../lib/outOfCredits");
+      const detail = { used: 460, limit: 500, remaining: 40, requested: 200, scope: "user" };
+      for (const told of [
+        new CreditLimitError(detail).message,
+        new CreditLimitError(detail, "The requested video was not submitted").message,
+      ]) {
+        expect(told).toContain(
+          "Tell the user, in these words or close to them: \"You don't have enough credits for this: it needs up to " +
+            "200 and you have 40 left. You can get more on the Plans & credits screen in ArtDaddy, or see plans and " +
+            'prices at https://artdaddy.app/pricing". Then offer a smaller or cheaper request, and ask the user to ' +
+            "approve it before substituting anything",
+        );
+        expect(told).toMatch(/not submitted/);
+        expect(told).toMatch(/not charged/);
+        expect(told).toContain("Do NOT retry the same request.");
+        expect(told).toContain("other work that fits the remaining credit is not blocked.");
+        expect(told).not.toMatch(/credit limit|discord|paused|no paid call can succeed/i);
+        expect(isOutOfCredits(told)).toBe(false);
+      }
+      expect(new CreditLimitError(detail).userMessage).toBe(
+        "This request needs up to 200 credits; 40 credits remain.",
+      );
+    });
+
+    it("while free AI is paused for everyone, says so, that paid plans keep working, and where", async () => {
       const { CreditLimitError } = await withBilling({
         used: 120,
         remaining: 380,
         pause_scope: "global",
       });
-      const told = new CreditLimitError({ scope: "global", used: 9000, limit: 9000 }).message;
-      expect(told).toMatch(/AI generation is paused for everyone right now/);
-      expect(told).toMatch(/their own credits are not the problem/);
-      expect(told).not.toMatch(/discord|plans|get more credits|buy|raise a request/i);
-      expect(told).not.toMatch(/they are out of credits/i);
-      expect(told).toMatch(/do not retry/i);
+      const { isOutOfCredits } = await import("../lib/outOfCredits");
+      for (const told of [
+        new CreditLimitError({ scope: "global", used: 9000, limit: 9000 }).message,
+        new CreditLimitError(
+          { scope: "global" },
+          "the shared AI budget is paused, so this was not submitted and nothing was charged",
+        ).message,
+      ]) {
+        expect(told).toContain(quoted(PAUSED));
+        expect(told).not.toMatch(/their own credits|discord|raise a request/i);
+        expect(told).not.toMatch(/credit limit|don't have enough|they are out of credits/i);
+        expect(told).toMatch(/do not retry this or any other paid tool/i);
+        expect(isOutOfCredits(told)).toBe(true);
+      }
+      expect(new CreditLimitError({ scope: "global" }).userMessage).toBe(
+        "Free AI is paused for everyone right now.",
+      );
     });
 
     it("goes back to the Discord the moment billing ends for the account", async () => {

@@ -11,7 +11,13 @@ import { freeGrantMessage } from "../billing/messages";
 import { useAuth } from "../store/auth";
 import { BrandingSection } from "./BrandingSwitches";
 import DiscordCreditsCta from "./DiscordCreditsCta";
-import { CREDITS_PAUSED, OUT_OF_CREDITS, PLANS_SCREEN } from "../lib/outOfCredits";
+import {
+  CREDIT_LIMIT_REACHED,
+  CREDITS_PAUSED,
+  FREE_AI_PAUSED,
+  OUT_OF_CREDITS,
+  PLANS_SCREEN,
+} from "../lib/outOfCredits";
 import { Button } from "./ui";
 
 function Row({ label, value }: { label: string; value: string }) {
@@ -88,7 +94,14 @@ export default function ProfilePage() {
               <Row label="Limit" value={formatCredits(usage.limit)} />
               {usage.over && (
                 <p className="mt-2 text-xs text-red-400">
-                  {usage.globalPaused ? (
+                  {usage.billing !== undefined ? (
+                    // Where paid plans are open: the case as the agent says it, and the way to the plans, which also
+                    // keep working while free AI is paused for everyone.
+                    <>
+                      {usage.globalPaused ? FREE_AI_PAUSED : CREDIT_LIMIT_REACHED}{" "}
+                      <DiscordCreditsCta />
+                    </>
+                  ) : usage.globalPaused ? (
                     CREDITS_PAUSED
                   ) : (
                     <>

@@ -8,7 +8,7 @@ import { useEffect, useId, useState, useSyncExternalStore } from "react";
 import { creditsTitle, formatCredits, getUsage, refreshUsage, subscribeUsage } from "../api/usage";
 import { requestBillingScreen } from "../billing/returnLink";
 import { openDiscord } from "../lib/community";
-import { CREDITS_PAUSED, GET_MORE_CREDITS } from "../lib/outOfCredits";
+import { CREDITS_PAUSED, FREE_AI_PAUSED, GET_MORE_CREDITS } from "../lib/outOfCredits";
 import {
   ENGINE_FAILURE_ID,
   retrySpeechFailures,
@@ -167,7 +167,21 @@ function Credits(): JSX.Element | null {
   }, []);
   if (!usage.metered) return null;
   if (usage.globalPaused)
-    return (
+    // Where paid plans are open for the account, the pause is of free AI, and a paid plan keeps working: the way to one.
+    return usage.billing !== undefined ? (
+      <>
+        <span className="whitespace-nowrap tabular-nums text-amber-400" title={FREE_AI_PAUSED}>
+          {`Free AI paused - ${formatCredits(Math.max(0, usage.remaining))} cr left`}
+        </span>
+        <button
+          type="button"
+          onClick={() => requestBillingScreen("open")}
+          className="whitespace-nowrap font-medium text-amber-400 underline underline-offset-2 hover:text-amber-300"
+        >
+          {GET_MORE_CREDITS}
+        </button>
+      </>
+    ) : (
       <span className="tabular-nums text-amber-400" title={CREDITS_PAUSED}>
         AI paused - {formatCredits(Math.max(0, usage.remaining))} cr left
       </span>

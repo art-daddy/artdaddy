@@ -14,11 +14,14 @@ import { identityChanged, identityEpoch, onIdentityChange } from "./identity";
 import { ArtDaddyError } from "../lib/errors";
 import { DISCORD_URL } from "../lib/community";
 import { parseFreeGrant } from "../billing/parse";
+import { RULE_PAGES } from "../billing/openLink";
 import { billingGrant, setBillingGrant, type BillingGrant } from "../billing/session";
 import type { FreeGrant } from "../billing/types";
 import {
   CREDIT_LIMIT,
+  CREDIT_LIMIT_REACHED,
   CREDITS_PAUSED,
+  FREE_AI_PAUSED,
   GET_MORE_CREDITS,
   OUT_OF_CREDITS,
   PLANS_SCREEN,
@@ -289,6 +292,8 @@ export class CreditLimitError extends ArtDaddyError {
   readonly code: string;
   readonly expected = true;
   detail: unknown;
+  /** Whether the server said paid plans were open for the account when the refusal was made: the words are chosen then. */
+  private readonly plansOpen: boolean;
   /** `context` is what the caller knows that a 402 does not, e.g. that nothing was submitted. */
   constructor(detail: unknown, context?: string) {
     // `message` is what a tool result carries to the MODEL, so it has to say STOP. Without that
@@ -297,27 +302,29 @@ export class CreditLimitError extends ArtDaddyError {
     // spelled out (wayOutForTheModel) because over MCP this sentence is all a person is shown.
     const global = isGlobal(detail);
     const reservation = unaffordableReservation(detail);
+    const plansOpen = state.billing !== undefined;
     super(
       reservation
         ? `${context ? `${context}. ` : ""}${reservationMessage(reservation)} ` +
             "The request was not submitted and you were not charged. Do NOT retry the same request. " +
-            "Ask the user to approve a smaller or cheaper request before substituting anything; " +
+            (plansOpen
+              ? `Tell the user, in these words or close to them: "${notEnoughWords(reservation)}". Then offer a ` +
+                "smaller or cheaper request, and ask the user to approve it before substituting anything; "
+              : "Ask the user to approve a smaller or cheaper request before substituting anything; ") +
             "other work that fits the remaining credit is not blocked."
         : markOutOfCredits(
             (context ? `${context}. ` : "") +
               (global
                 ? "ArtDaddy's shared AI budget is used up for now"
                 : "the credit limit is reached") +
-              ", so no paid call can succeed right now. Do NOT retry this or any other paid tool — tell the user " +
-              (global
-                ? "AI generation is paused for everyone right now"
-                : "they are out of credits") +
-              wayOutForTheModel(global),
+              ", so no paid call can succeed right now. Do NOT retry this or any other paid tool — tell the user" +
+              wayOutForTheModel(global, plansOpen),
           ),
     );
     this.code = reservation ? "credit_request_unaffordable" : CREDIT_LIMIT;
     this.name = "CreditLimitError";
     this.detail = detail;
+    this.plansOpen = plansOpen;
   }
 
   /** What a person sees; `message` is aimed at the model. Free credits are one-time, so it
@@ -325,7 +332,8 @@ export class CreditLimitError extends ArtDaddyError {
   get userMessage(): string {
     const reservation = unaffordableReservation(this.detail);
     if (reservation) return reservationMessage(reservation);
-    return isGlobal(this.detail) ? CREDITS_PAUSED : OUT_OF_CREDITS;
+    if (isGlobal(this.detail)) return this.plansOpen ? FREE_AI_PAUSED : CREDITS_PAUSED;
+    return this.plansOpen ? CREDIT_LIMIT_REACHED : OUT_OF_CREDITS;
   }
 }
 
@@ -336,17 +344,36 @@ interface ReservationRefusal {
   requested: number;
 }
 
-/** Where the model is told to send the person, read when the refusal is made. Where the server says paid plans are open
- *  for the account: the plans screen, the one way out every surface offers (over MCP this sentence is all a person is
- *  told, so it says where the screen is), and nowhere while AI is paused for everyone, since more credits would not help.
- *  Otherwise the Discord, exactly as it always was. */
-function wayOutForTheModel(global: boolean): string {
-  if (state.billing === undefined)
-    return `, tell them they can join the ArtDaddy Discord (${DISCORD_URL}) and raise a request, and stop.`;
-  if (global) return " and that their own credits are not the problem, and stop.";
+/** Where the plans screen is, as the window has it: the status bar's button at the bottom right, and the account menu's
+ *  entry at the top right. */
+const WHERE_THE_PLANS_ARE = `${GET_MORE_CREDITS} at the bottom right, or ${PLANS_SCREEN} in the account menu at the top right`;
+
+/** What the model is told to tell the person, chosen when the refusal is made. Where the server says paid plans are open
+ *  for the account, the words to say for each case, in quotes: the credits are used up, or free AI is paused for
+ *  everyone, where a paid plan keeps working. Each names the plans screen, the one way out every surface offers, and
+ *  where it is (over MCP this sentence is all a person is told), and the public page of plans and prices. Otherwise the
+ *  Discord, exactly as it always was. */
+function wayOutForTheModel(global: boolean, plansOpen: boolean): string {
+  if (!plansOpen)
+    return (
+      ` ${global ? "AI generation is paused for everyone right now" : "they are out of credits"}, tell them they can ` +
+      `join the ArtDaddy Discord (${DISCORD_URL}) and raise a request, and stop.`
+    );
+  const words = global
+    ? `${FREE_AI_PAUSED} Paid plans keep working: you can get more credits on the ${PLANS_SCREEN} screen in ArtDaddy ` +
+      `(${WHERE_THE_PLANS_ARE}). Plans and prices: ${RULE_PAGES.pricing}`
+    : `You've reached your credit limit. You can get more credits on the ${PLANS_SCREEN} screen in ArtDaddy ` +
+      `(${WHERE_THE_PLANS_ARE}). Plans and prices: ${RULE_PAGES.pricing}`;
+  return `, in these words or close to them: "${words}", and stop.`;
+}
+
+/** What the model is told to tell the person when one request needs more than is left, where paid plans are open: both
+ *  numbers, and where to get more. Never that the credit limit is reached: other work that fits still runs. */
+function notEnoughWords(refusal: ReservationRefusal): string {
+  const { requested, remaining } = reservationNumbers(refusal);
   return (
-    `, tell them they can get more credits on the ${PLANS_SCREEN} screen in ArtDaddy (${GET_MORE_CREDITS} at ` +
-    `the bottom right of the window, or ${PLANS_SCREEN} in the account menu at the top right), and stop.`
+    `You don't have enough credits for this: it needs up to ${requested} and you have ${remaining} left. You can ` +
+    `get more on the ${PLANS_SCREEN} screen in ArtDaddy, or see plans and prices at ${RULE_PAGES.pricing}`
   );
 }
 
@@ -365,13 +392,17 @@ function unaffordableReservation(detail: unknown): ReservationRefusal | null {
     : null;
 }
 
+/** Both numbers as a person reads them, never rounded into a request that seems to fit. */
+function reservationNumbers(refusal: ReservationRefusal): { requested: string; remaining: string } {
+  const requested = formatCredits(refusal.requested);
+  const remaining = formatCredits(refusal.remaining);
+  return Number(requested) <= Number(remaining)
+    ? { requested: String(refusal.requested), remaining: String(refusal.remaining) }
+    : { requested, remaining };
+}
+
 function reservationMessage(refusal: ReservationRefusal): string {
-  let requested = formatCredits(refusal.requested);
-  let remaining = formatCredits(refusal.remaining);
-  if (Number(requested) <= Number(remaining)) {
-    requested = String(refusal.requested);
-    remaining = String(refusal.remaining);
-  }
+  const { requested, remaining } = reservationNumbers(refusal);
   return (
     `This request needs up to ${requested} credit${requested === "1" ? "" : "s"}; ` +
     `${remaining} credit${remaining === "1" ? " remains" : "s remain"}.`

@@ -3,7 +3,7 @@ import { useSyncExternalStore } from "react";
 import { getUsage, subscribeUsage } from "../api/usage";
 import { requestBillingScreen } from "../billing/returnLink";
 import { openDiscord } from "../lib/community";
-import { GET_MORE_CREDITS, pausedWithPlansOpen } from "../lib/outOfCredits";
+import { GET_MORE_CREDITS } from "../lib/outOfCredits";
 
 /** The out-of-credits offer, worded once. Every surface that says credits ran out shows it
  *  (`isOutOfCredits` decides which do); a second literal is how the offer gets reworded in one
@@ -11,12 +11,10 @@ import { GET_MORE_CREDITS, pausedWithPlansOpen } from "../lib/outOfCredits";
  *  plate and on neutral surfaces alike.
  *
  *  Where the server says paid plans are open for the account, the way out is the plans screen (a navigation REQUEST,
- *  not a router call: this renders in places that have no router), and nothing at all while AI is paused for everyone,
- *  since more credits would not help. Everywhere else it is the Discord, exactly as it always was. */
+ *  not a router call: this renders in places that have no router), also while free AI is paused for everyone, since a
+ *  paid plan keeps working. Everywhere else it is the Discord, exactly as it always was. */
 export default function DiscordCreditsCta({ className }: { className?: string }) {
   const billing = useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
-  const paused = useSyncExternalStore(subscribeUsage, () => pausedWithPlansOpen(getUsage()));
-  if (paused) return null;
   if (billing) {
     return (
       <span className={className}>

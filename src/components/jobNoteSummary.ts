@@ -1,22 +1,27 @@
 // The wake prompt is written for the MODEL: it lists ids and tells the agent how to behave.
 // Showing that verbatim would put instructions in the transcript that the user did not write
 // and does not need. This reduces it to the one line a person wants: what finished.
-import { CREDITS_PAUSED, isOutOfCredits } from "../lib/outOfCredits";
+import { CREDIT_LIMIT_REACHED, FREE_AI_PAUSED, isOutOfCredits } from "../lib/outOfCredits";
 
 const READY = /^- (.+?) (?:is|are) ready/;
 const FAILED = /^- (.+?) FAILED: (.+)$/;
 // A failed export's wake ends with its failure code, for the model: the person's line is the sentence before it.
 const CODE = / \(failure_code: [a-z_]+\)$/;
 
-/** `paused`: AI is paused for everyone on an account with paid plans open (pausedWithPlansOpen), so a failure for credits
- *  is said as that pause, never as the person's own credits running out. */
+/** `plans`: paid plans are open for the account, so a failure for credits is said as the case the agent names: the
+ *  credit limit, or free AI paused for everyone when `paused` (pausedWithPlansOpen, which only billing can make true).
+ *  Where billing is off it stays "out of credits". */
 export function jobNoteSummary(
   prompt: string,
-  { paused = false }: { paused?: boolean } = {},
+  { paused = false, plans = false }: { paused?: boolean; plans?: boolean } = {},
 ): string {
   const ready: string[] = [];
   const failed: string[] = [];
-  const noCredits = paused ? CREDITS_PAUSED.replace(/\.$/, "") : "out of credits";
+  const noCredits = paused
+    ? FREE_AI_PAUSED.replace(/\.$/, "")
+    : plans
+      ? CREDIT_LIMIT_REACHED.replace(/\.$/, "").toLowerCase()
+      : "out of credits";
   for (const line of prompt.split("\n")) {
     const f = FAILED.exec(line.trim());
     if (f) {

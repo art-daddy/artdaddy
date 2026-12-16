@@ -176,8 +176,10 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     cancelRewind,
   } = useChat();
   const aiStatus = useAuth((s) => s.status);
-  // A background job refused for credits while AI is paused for everyone, where paid plans are open, says that pause.
+  // A background job refused for credits, where paid plans are open, says the case: the credit limit, or while free AI is
+  // paused for everyone, that pause.
   const creditsPaused = useSyncExternalStore(subscribeUsage, () => pausedWithPlansOpen(getUsage()));
+  const plansOpen = useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
   // The context window (art-daddy/backlog#229): a compaction running, what to say about one asked for, and its actions.
   const windowChat = useChat();
   const { compacting, compactionNote, undoCompaction, compactAndRetry, roundCredits, setAside } =
@@ -687,7 +689,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                 // reads as if they typed it.
                 <div className="flex justify-center">
                   <div className="max-w-[90%] rounded-md border border-neutral-800 bg-neutral-900/60 px-3 py-1.5 text-center text-[11px] text-neutral-400">
-                    {jobNoteSummary(turn.userText, { paused: creditsPaused })}
+                    {jobNoteSummary(turn.userText, { paused: creditsPaused, plans: plansOpen })}
                     {isOutOfCredits(turn.userText) && <DiscordCreditsCta className="block" />}
                   </div>
                 </div>
