@@ -97,6 +97,7 @@ export class QaShell {
   private readonly picks: Array<string[] | null> = [];
   private readonly answers: boolean[] = [];
   private readonly runs = new Map<string, { child: ChildProcess; run: SidecarRun }>();
+  private readonly refused = new Map<string, string>();
   private fileTurn: Promise<unknown> = Promise.resolve();
 
   private constructor(readonly root: string) {}
@@ -166,6 +167,14 @@ export class QaShell {
   /** The next yes/no dialog (`ask`/`confirm`) answers this. Unqueued ones answer no. */
   answerDialog(yes: boolean): void {
     this.answers.push(yes);
+  }
+
+  /** Every later start of the helper `program` ("ffprobe", "ffmpeg", "yt-dlp"...) is refused the way Windows refuses
+   *  one its app control policy blocks: the app's `sidecar_run` rejects with the system's words (`words`, which name
+   *  the os error). null lets it start again. The run is still listed in `sidecarRuns`, never `running`. */
+  refuseStart(program: string, words: string | null): void {
+    if (words === null) this.refused.delete(program);
+    else this.refused.set(program, words);
   }
 
   /** Wire the bridge into `page`: before navigation, so it exists before the app's first line. */
@@ -467,6 +476,11 @@ export class QaShell {
       killed: false,
     };
     this.sidecarRuns.push(run);
+    const refusal = this.refused.get(program.replace(/^artdaddy-/, ""));
+    if (refusal !== undefined) {
+      run.ended = { at: performance.now(), code: null };
+      throw new Error(refusal);
+    }
     return new Promise((resolve) => {
       const child = spawn(bin, args, { cwd, windowsHide: true });
       const runId = String(a.runId ?? "");
