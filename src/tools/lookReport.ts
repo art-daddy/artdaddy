@@ -346,7 +346,7 @@ export class LookStats {
 
   /** One process of the look ran for `ms`: ffprobe's time is the look probing its sources, ffmpeg's goes where its log
    *  says (lookPhases.ts); a process whose log said nothing (stopped) is in none. A process that ends after the report (one
-   *  that ignored Stop) changes nothing. */
+   *  that ignored Stop) changes nothing: the report is a copy, made once. */
   private ran(program: string, args: readonly string[], stderr: string, ms: number): void {
     if (program === "ffprobe") return this.add({ probe_ms: ms });
     if (program !== "ffmpeg") return;
@@ -355,7 +355,6 @@ export class LookStats {
   }
 
   private add(part: Partial<LookWork>): void {
-    if (this.report) return;
     const work: LookWork = (this.work ??= {
       slot_ms: 0,
       probe_ms: 0,
@@ -375,7 +374,7 @@ export class LookStats {
 
   /** inspect_media waited `ms` for its words and sound after its frames were made. */
   wordsWaited(ms: number): void {
-    if (!this.report && Number.isFinite(ms)) this.wordsWait = wholeMs(ms);
+    if (Number.isFinite(ms)) this.wordsWait = wholeMs(ms);
   }
 
   /** The report. Said once: later calls return the same one. */
