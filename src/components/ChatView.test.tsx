@@ -50,6 +50,7 @@ const usageMock = vi.hoisted(() => ({
   metered: true,
   over: false,
   globalPaused: undefined as true | undefined,
+  billing: undefined as "live" | "test" | undefined,
   used: 10,
   limit: 100,
   remaining: 1_500_000,
@@ -157,6 +158,7 @@ beforeEach(() => {
   useCompatibility.setState({ status: "allowed" });
   usageMock.over = false;
   usageMock.globalPaused = undefined;
+  usageMock.billing = undefined;
   usageMock.remaining = 1_500_000;
   usageMock.used = 10;
   usageMock.limit = 100;
@@ -783,6 +785,42 @@ describe("ChatView", () => {
       expect(open).toHaveBeenCalledWith(DISCORD_URL, "_blank", "noopener,noreferrer"),
     );
     open.mockRestore();
+  });
+
+  // With paid plans open (art-daddy/backlog#612): the note's way out is the plans screen, and while AI is paused for
+  // everyone the note says so and offers nothing, since more credits would not help.
+  it("with paid plans open, a background job's note offers the plans screen, and during a pause for everyone says so and offers nothing", async () => {
+    const { CreditLimitError } =
+      await vi.importActual<typeof import("../api/usage")>("../api/usage");
+    const note = (id: string, error: string) => ({
+      id,
+      system: true,
+      userText: `Background work you started earlier has finished:\n- an image FAILED: ${error}`,
+      attachments: [],
+      parts: [],
+      status: "done" as const,
+    });
+    usageMock.billing = "live";
+    usageMock.over = true;
+    state.turns = [note("t1", new CreditLimitError({ used: 500, limit: 500 }).message)];
+    const view = render(<ChatView />);
+    expect(screen.getByText(/an image failed — out of credits/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
+    view.unmount();
+
+    usageMock.globalPaused = true;
+    state.turns = [
+      note("t2", new CreditLimitError({ scope: "global", used: 9000, limit: 9000 }).message),
+    ];
+    render(<ChatView />);
+    expect(
+      screen.getByText(/an image failed — AI generation is paused for everyone right now/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/out of credits/i)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /get more credits|discord/i }),
+    ).not.toBeInTheDocument();
   });
 
   // The owner, 11 Dec 2026: the composer's undo and redo are dropped; the per-message Restore Checkpoint and Undo

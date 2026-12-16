@@ -8,7 +8,7 @@ import { useEffect, useId, useState, useSyncExternalStore } from "react";
 import { creditsTitle, formatCredits, getUsage, refreshUsage, subscribeUsage } from "../api/usage";
 import { requestBillingScreen } from "../billing/returnLink";
 import { openDiscord } from "../lib/community";
-import { CREDITS_PAUSED } from "../lib/outOfCredits";
+import { CREDITS_PAUSED, GET_MORE_CREDITS } from "../lib/outOfCredits";
 import {
   ENGINE_FAILURE_ID,
   retrySpeechFailures,
@@ -183,7 +183,7 @@ function Credits(): JSX.Element | null {
         title={creditsTitle(usage)}
         className="whitespace-nowrap font-medium text-red-400 underline underline-offset-2 hover:text-red-300"
       >
-        0 cr — Get more credits
+        {`0 cr — ${GET_MORE_CREDITS}`}
       </button>
     ) : (
       <button

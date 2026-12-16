@@ -19,7 +19,9 @@ import type { FreeGrant } from "../billing/types";
 import {
   CREDIT_LIMIT,
   CREDITS_PAUSED,
+  GET_MORE_CREDITS,
   OUT_OF_CREDITS,
+  PLANS_SCREEN,
   markOutOfCredits,
 } from "../lib/outOfCredits";
 
@@ -291,8 +293,8 @@ export class CreditLimitError extends ArtDaddyError {
   constructor(detail: unknown, context?: string) {
     // `message` is what a tool result carries to the MODEL, so it has to say STOP. Without that
     // a model reads "limit reached" as this call failing and tries the next paid tool, which
-    // cannot succeed either -- the same mistake the 401 path already paid for. The invite is
-    // spelled out because over MCP this sentence is the only way out a person is ever shown.
+    // cannot succeed either -- the same mistake the 401 path already paid for. The way out is
+    // spelled out (wayOutForTheModel) because over MCP this sentence is all a person is shown.
     const global = isGlobal(detail);
     const reservation = unaffordableReservation(detail);
     super(
@@ -310,7 +312,7 @@ export class CreditLimitError extends ArtDaddyError {
               (global
                 ? "AI generation is paused for everyone right now"
                 : "they are out of credits") +
-              `, tell them they can join the ArtDaddy Discord (${DISCORD_URL}) and raise a request, and stop.`,
+              wayOutForTheModel(global),
           ),
     );
     this.code = reservation ? "credit_request_unaffordable" : CREDIT_LIMIT;
@@ -332,6 +334,20 @@ interface ReservationRefusal {
   limit: number;
   remaining: number;
   requested: number;
+}
+
+/** Where the model is told to send the person, read when the refusal is made. Where the server says paid plans are open
+ *  for the account: the plans screen, the one way out every surface offers (over MCP this sentence is all a person is
+ *  told, so it says where the screen is), and nowhere while AI is paused for everyone, since more credits would not help.
+ *  Otherwise the Discord, exactly as it always was. */
+function wayOutForTheModel(global: boolean): string {
+  if (state.billing === undefined)
+    return `, tell them they can join the ArtDaddy Discord (${DISCORD_URL}) and raise a request, and stop.`;
+  if (global) return " and that their own credits are not the problem, and stop.";
+  return (
+    `, tell them they can get more credits on the ${PLANS_SCREEN} screen in ArtDaddy (${GET_MORE_CREDITS} at ` +
+    `the bottom right of the window, or ${PLANS_SCREEN} in the account menu at the top right), and stop.`
+  );
 }
 
 function unaffordableReservation(detail: unknown): ReservationRefusal | null {

@@ -52,6 +52,27 @@ describe("job note summary", () => {
     expect(out).toBe("an image failed — out of credits");
   });
 
+  // While AI is paused for everyone on an account with paid plans open (art-daddy/backlog#612), a failure for credits
+  // is that pause, not the person's own credits running out; every other failure reads as it always did.
+  it("says a failure for credits is the pause for everyone while there is one, and nothing else changes", () => {
+    const wake = jobWakePrompt([
+      job({
+        status: "failed",
+        error: new CreditLimitError({ scope: "global", used: 9000, limit: 9000 }).message,
+        media_refs: undefined,
+      }),
+      job({ id: "j2", label: "a clip", status: "failed", error: "nope", media_refs: undefined }),
+      job({ id: "j3", label: "a bed" }),
+    ]);
+    expect(jobNoteSummary(wake, { paused: true })).toBe(
+      "a bed ready · an image failed — AI generation is paused for everyone right now · a clip failed — nope",
+    );
+    expect(jobNoteSummary(wake)).toBe(
+      "a bed ready · an image failed — out of credits · a clip failed — nope",
+    );
+    expect(jobNoteSummary(wake, { paused: false })).toBe(jobNoteSummary(wake));
+  });
+
   it("shows ready and failed together", () => {
     const out = jobNoteSummary(
       jobWakePrompt([

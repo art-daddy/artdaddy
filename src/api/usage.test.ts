@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
 
+import serverFixtures from "../billing/fixtures/server.json";
+
 // usage.ts keeps a module-level singleton (the mirrored credit balance). Reset
 // the module registry before each test so every test sees a fresh, empty store.
 type UsageModule = typeof import("./usage");
@@ -660,6 +662,129 @@ describe("CreditLimitError", () => {
     const { DISCORD_URL } = await import("../lib/community");
     expect(new CreditLimitError(null).message).toContain(DISCORD_URL);
     expect(new CreditLimitError({ scope: "global" }).message).toContain(DISCORD_URL);
+  });
+
+  // With billing off the words are what they always were, to the byte: the agent sends the person to Discord, for either
+  // scope, however the server says billing is off (art-daddy/backlog#612 changes them only where billing is on).
+  it("tells the agent exactly what it always did while billing is off, however a server says so", async () => {
+    const { DISCORD_URL } = await import("../lib/community");
+    const before = {
+      user:
+        "[credit_limit] the credit limit is reached, so no paid call can succeed right now. Do NOT retry this or " +
+        "any other paid tool — tell the user they are out of credits, tell them they can join the ArtDaddy " +
+        `Discord (${DISCORD_URL}) and raise a request, and stop.`,
+      global:
+        "[credit_limit] ArtDaddy's shared AI budget is used up for now, so no paid call can succeed right now. " +
+        "Do NOT retry this or any other paid tool — tell the user AI generation is paused for everyone right " +
+        `now, tell them they can join the ArtDaddy Discord (${DISCORD_URL}) and raise a request, and stop.`,
+    };
+    for (const said of [
+      {},
+      { billing: null },
+      { billing: "off" },
+      { billing: "LIVE" },
+      { billing: 1 },
+    ]) {
+      const usage = await load();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          jsonResponse({ metered: true, used: 500, limit: 500, remaining: 0, over: true, ...said }),
+        ),
+      );
+      await usage.refreshUsage();
+      expect(new usage.CreditLimitError(null).message, JSON.stringify(said)).toBe(before.user);
+      expect(new usage.CreditLimitError({ scope: "global" }).message, JSON.stringify(said)).toBe(
+        before.global,
+      );
+    }
+  });
+
+  // With paid plans open for the account, the agent names the way out every surface shows: the plans screen. Over MCP
+  // this sentence is all a person is told, so it says where that screen is.
+  describe("with paid plans open for the account", () => {
+    async function withBilling(reply: Record<string, unknown> = {}): Promise<UsageModule> {
+      const usage = await load();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          jsonResponse({
+            metered: true,
+            used: 500,
+            limit: 500,
+            remaining: 0,
+            over: true,
+            pause_scope: "user",
+            billing: "live",
+            ...reply,
+          }),
+        ),
+      );
+      await usage.refreshUsage();
+      return usage;
+    }
+
+    it.each(["live", "test"])(
+      "sends the person to the plans screen, and never to Discord (billing %s)",
+      async (billing) => {
+        const { CreditLimitError } = await withBilling({ billing });
+        const { isOutOfCredits } = await import("../lib/outOfCredits");
+        for (const told of [
+          new CreditLimitError({ used: 500, limit: 500 }).message,
+          new CreditLimitError(null, "The requested image was not submitted").message,
+        ]) {
+          expect(told).toContain("Plans & credits");
+          expect(told).toContain("Get more credits");
+          expect(told).not.toMatch(/discord|raise a request/i);
+          // Still the wall: the model stops, and every surface still knows it for what it is.
+          expect(told).toMatch(/do not retry this or any other paid tool/i);
+          expect(told).toMatch(/they are out of credits/);
+          expect(isOutOfCredits(told)).toBe(true);
+        }
+      },
+    );
+
+    // From the payloads the real billing server produced: an account with no credits, refused by a 402, read by the one
+    // reader every paid request uses.
+    it("names the plans screen for a refusal exactly as the real server sends it", async () => {
+      const samples = serverFixtures.samples as unknown as Record<string, { body?: unknown }>;
+      const usage = await load();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => jsonResponse(samples.usage_no_free_credits_device_claimed)),
+      );
+      await usage.refreshUsage();
+      expect(usage.getUsage().billing).toBe("test");
+      const { creditWallFromBody } = await import("./creditWall");
+      const refused = creditWallFromBody(
+        JSON.stringify(samples.refused_402_no_free_credits_device_claimed.body),
+      );
+      expect(refused.message).toContain("Plans & credits");
+      expect(refused.message).not.toMatch(/discord/i);
+      expect(refused.userMessage).toBe("Out of credits.");
+    });
+
+    it("while AI is paused for everyone, names no way out at all: more credits would not help", async () => {
+      const { CreditLimitError } = await withBilling({
+        used: 120,
+        remaining: 380,
+        pause_scope: "global",
+      });
+      const told = new CreditLimitError({ scope: "global", used: 9000, limit: 9000 }).message;
+      expect(told).toMatch(/AI generation is paused for everyone right now/);
+      expect(told).toMatch(/their own credits are not the problem/);
+      expect(told).not.toMatch(/discord|plans|get more credits|buy|raise a request/i);
+      expect(told).not.toMatch(/they are out of credits/i);
+      expect(told).toMatch(/do not retry/i);
+    });
+
+    it("goes back to the Discord the moment billing ends for the account", async () => {
+      const { DISCORD_URL } = await import("../lib/community");
+      const usage = await withBilling();
+      expect(new usage.CreditLimitError(null).message).not.toContain(DISCORD_URL);
+      usage.clearUsage(); // a sign-out
+      expect(new usage.CreditLimitError(null).message).toContain(DISCORD_URL);
+    });
   });
 
   // The kill-switch is everyone's budget. Telling this user THEIR credits are gone would be

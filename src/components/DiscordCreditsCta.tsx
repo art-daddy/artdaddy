@@ -3,6 +3,7 @@ import { useSyncExternalStore } from "react";
 import { getUsage, subscribeUsage } from "../api/usage";
 import { requestBillingScreen } from "../billing/returnLink";
 import { openDiscord } from "../lib/community";
+import { GET_MORE_CREDITS, pausedWithPlansOpen } from "../lib/outOfCredits";
 
 /** The out-of-credits offer, worded once. Every surface that says credits ran out shows it
  *  (`isOutOfCredits` decides which do); a second literal is how the offer gets reworded in one
@@ -14,9 +15,9 @@ import { openDiscord } from "../lib/community";
  *  since more credits would not help. Everywhere else it is the Discord, exactly as it always was. */
 export default function DiscordCreditsCta({ className }: { className?: string }) {
   const billing = useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
-  const paused = useSyncExternalStore(subscribeUsage, () => getUsage().globalPaused === true);
+  const paused = useSyncExternalStore(subscribeUsage, () => pausedWithPlansOpen(getUsage()));
+  if (paused) return null;
   if (billing) {
-    if (paused) return null;
     return (
       <span className={className}>
         <button
@@ -24,7 +25,7 @@ export default function DiscordCreditsCta({ className }: { className?: string })
           onClick={() => requestBillingScreen("open")}
           className="font-medium underline underline-offset-2 hover:opacity-80"
         >
-          Get more credits
+          {GET_MORE_CREDITS}
         </button>{" "}
         to keep going.
       </span>

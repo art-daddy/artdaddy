@@ -10,6 +10,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 
 import { formatCredits, getUsage, refreshUsage, subscribeUsage } from "../api/usage";
 import { Button, Spinner, cn } from "../components/ui";
+import { PLANS_SCREEN } from "../lib/outOfCredits";
 import {
   formatDate,
   formatMoney,
@@ -375,7 +376,7 @@ export default function BillingPage({
           ← Back
         </button>
         <header className="mt-4 flex items-center gap-3">
-          <h1 className="text-xl font-semibold text-ink">Plans &amp; credits</h1>
+          <h1 className="text-xl font-semibold text-ink">{PLANS_SCREEN}</h1>
           {usage.billing === "test" && (
             <span className="rounded bg-amber-500/20 px-2 py-0.5 text-[11px] font-medium text-amber-300">
               Test mode

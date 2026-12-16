@@ -11,7 +11,7 @@ import { freeGrantMessage } from "../billing/messages";
 import { useAuth } from "../store/auth";
 import { BrandingSection } from "./BrandingSwitches";
 import DiscordCreditsCta from "./DiscordCreditsCta";
-import { CREDITS_PAUSED, OUT_OF_CREDITS } from "../lib/outOfCredits";
+import { CREDITS_PAUSED, OUT_OF_CREDITS, PLANS_SCREEN } from "../lib/outOfCredits";
 import { Button } from "./ui";
 
 function Row({ label, value }: { label: string; value: string }) {
@@ -107,7 +107,7 @@ export default function ProfilePage() {
               )}
               {usage.billing && (
                 <Button className="mt-3" onClick={() => navigate("/billing")}>
-                  Plans &amp; credits
+                  {PLANS_SCREEN}
                 </Button>
               )}
             </div>
