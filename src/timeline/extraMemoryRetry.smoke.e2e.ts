@@ -262,7 +262,8 @@ describe("an export that spent extra memory for speed and stopped at the memory 
           // What the app process prints when the system ends a worker for memory (stream.rs): Windows ends it with STATUS_NO_MEMORY,
           // Linux's out-of-memory killer and macOS's memory kill with SIGKILL. Its peak in whole bytes.
           const sampled = Math.round(attempt.run.peak * 1024);
-          const how = process.platform === "win32" ? "exit code: 0xc0000017" : "signal: 9 (SIGKILL)";
+          const how =
+            process.platform === "win32" ? "exit code: 0xc0000017" : "signal: 9 (SIGKILL)";
           return jobs.exit(
             spec.id,
             -1,
