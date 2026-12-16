@@ -146,6 +146,7 @@ const landed = (p) => existsSync(p) && statSync(p).size > 10_000;
 
 // The export reply may come before the question the app asks first ("This export will take a while", status
 // awaiting_confirmation): answer Continue until the reply is in and, when it waits for that answer, until it is given.
+let exportAsked = null;
 async function exportAnswering(args) {
   const reply = call("export", args);
   let answer = null;
@@ -165,8 +166,12 @@ async function exportAnswering(args) {
     await sleep(100);
   }
   if (answer.r?.status === "awaiting_confirmation" && !clicked) {
-    for (let i = 0; i < 150 && !(await clickContinue()); i++) await sleep(100);
+    for (let i = 0; i < 150 && !clicked; i++) {
+      clicked = await clickContinue();
+      if (!clicked) await sleep(100);
+    }
   }
+  exportAsked = { status: answer.r?.status ?? null, continueClicked: clicked };
   return reply;
 }
 
@@ -242,17 +247,23 @@ try {
   t0 = Date.now();
   const exp = await exportAnswering({ output_path: blocked });
   report.replies.exportFfmpegDenied = exp;
+  report.screen.exportAsked = exportAsked;
+  // Only this export's card counts (the 1 s export's "Exported normal.mp4" card may still be on screen).
   const card = await until(async () => {
-    const c = await exportCardText();
-    return /Export stopped|Exported|Windows blocked|could not start|failed|went wrong/i.test(c ?? "") ? c : null;
+    const c = (await exportCardText()) ?? "";
+    const mine = c.split("\n---\n").filter((e) => e.includes("blocked.mp4")).join("\n---\n");
+    return /Export stopped|Exported|Windows blocked|could not start|failed|went wrong/i.test(mine) ? mine : null;
   }, 60_000);
+  report.screen.dialogsAfterExport = await s
+    .exec("return [...document.querySelectorAll('[role=dialog],[role=alertdialog]')].map((e) => e.innerText).join('\\n---\\n');")
+    .catch((e) => `not read: ${e.message}`);
   if (card) time("helper blocked (desktop): export until the card says why", Date.now() - t0);
   report.screen.exportCard = card;
   report.screen.noticeAfterExport = await noticeText();
   report.screen.tryAgainOffered = !!(await s.exec("return !!document.querySelector('[aria-label^=\"try again \"]');").catch(() => null));
   await shot("export-ffmpeg-denied");
   // What an assistant following the export is told (manage_exports list, as the export reply asks it to).
-  const followed = exp?.job_id ? await call("manage_exports", { action: "list", job_id: exp.job_id }) : null;
+  const followed = exp?.job_id ? await call("manage_exports", { action: "list", job_id: exp.job_id, wait_seconds: card ? 5 : 30 }) : null;
   report.replies.manageExportsFfmpegDenied = followed;
   const exportSaid = `${card}\n${report.screen.noticeAfterExport}\n${JSON.stringify(exp)}\n${JSON.stringify(followed)}`;
   check("C: the export stops", /Export stopped/.test(card ?? ""), card ?? "(no ending on the card in 60 s)");
