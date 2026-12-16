@@ -20,6 +20,8 @@ import { paceModel, spanLimitS, SPEECH_PACE_KEY, type SpeechBackend } from "./sp
 import { CAP_S } from "./speechPlan";
 import { ProjectStoreAccess, joinPath, type FsLike } from "./store";
 import { createLookDecoder } from "./lookDecode";
+import { agentToolContext } from "./agentStore";
+import { _resetSeenBackgrounds } from "../media/seenPicture";
 import { __resetLookPool, LookPool, TIMELINE_LOOK_SLOTS } from "./lookPool";
 import type { LookReport } from "./lookReport";
 import { proxyRel } from "../preview/proxyPaths";
@@ -3772,6 +3774,17 @@ describe("inspect_media reads a file the way its seek index allows (art-daddy/ba
       fs.putBytes("C:/res/fonts/Poppins-Regular.ttf", new Uint8Array([1]));
       return fs;
     };
+    // Review of art-daddy/artdaddy#216: each kind is called as a test calls it and as an agent's turn does
+    // (agentStore.ts `agentToolContext`), whose `detach` hands out the runner from before the turn's Stop: work the look
+    // shares with other callers runs there (media/seenPicture.ts), and is still the look's.
+    let called: (ctx: ClientToolContext) => ClientToolContext = (ctx) => ctx;
+    const asCalled = (runner: CommandRunner, fs: MockFs, reports: LookReport[]) =>
+      called(lookCtx(runner, fs, reports));
+    /** A PNG whose header says it carries alpha (colour type 6), so its background is probed before a model sees it. */
+    const TRANSPARENT_PNG = Uint8Array.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0,
+      64, 0, 0, 0, 64, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
     const KINDS: Array<{
       kind: string;
       method?: string;
@@ -3780,10 +3793,11 @@ describe("inspect_media reads a file the way its seek index allows (art-daddy/ba
       look: (ffmpeg: string[][], reports: LookReport[]) => Promise<unknown>;
     }> = [
       {
-        kind: "a still picture",
+        kind: "a still picture (with transparency: its background is probed first)",
         look: async (ffmpeg, reports) => {
           const fs = new MockFs();
           fs.touch(joinPath(DIR, "pic.png"));
+          fs.putBytes(joinPath(DIR, "pic.png"), TRANSPARENT_PNG);
           const still: CommandRunner = {
             run: async (program, args) => {
               if (program !== "ffmpeg") return { code: 0, stdout: IMAGE_PROBE, stderr: "" };
@@ -3791,10 +3805,13 @@ describe("inspect_media reads a file the way its seek index allows (art-daddy/ba
               return { code: 0, stdout: "", stderr: "" };
             },
           };
-          return inspectMediaTool(
+          const r = await inspectMediaTool(
             { media_ref: "pic.png" },
-            lookCtx(timed(still, ffmpeg), fs, reports),
+            asCalled(timed(still, ffmpeg), fs, reports),
           );
+          console.log("DBG", JSON.stringify(ffmpeg), JSON.stringify(r).slice(0, 400));
+          expect(ffmpeg.some((args) => args.join(" ").includes("alphaextract"))).toBe(true);
+          return r;
         },
       },
       {
@@ -3804,7 +3821,7 @@ describe("inspect_media reads a file the way its seek index allows (art-daddy/ba
           const fs = video();
           return inspectMediaTool(
             { media_ref: "vid.mp4", max_frames: 4 },
-            lookCtx(timed(mediaRunner(fs, { probe: VIDEO_PROBE }), ffmpeg), fs, reports),
+            asCalled(timed(mediaRunner(fs, { probe: VIDEO_PROBE }), ffmpeg), fs, reports),
           );
         },
       },
@@ -3814,7 +3831,7 @@ describe("inspect_media reads a file the way its seek index allows (art-daddy/ba
         look: (ffmpeg, reports) => {
           const fs = big();
           const runner = timed(indexRunner(fs, { probe: VP9, readBytes: WITHOUT }), ffmpeg);
-          return inspectMediaTool(FIELD, lookCtx(runner, fs, reports));
+          return inspectMediaTool(FIELD, asCalled(runner, fs, reports));
         },
       },
       {
@@ -3829,7 +3846,7 @@ describe("inspect_media reads a file the way its seek index allows (art-daddy/ba
             end_seconds: 2356,
             max_frames: 4,
           };
-          return inspectMediaTool(short, lookCtx(runner, fs, reports));
+          return inspectMediaTool(short, asCalled(runner, fs, reports));
         },
       },
       {
@@ -3839,7 +3856,7 @@ describe("inspect_media reads a file the way its seek index allows (art-daddy/ba
           const fs = big();
           fs.touch(joinPath(DIR, proxyRel(joinPath(DIR, "big.mkv"))));
           const runner = timed(indexRunner(fs, { probe: VP9, readBytes: WITH_INDEX }), ffmpeg);
-          return inspectMediaTool(FIELD, lookCtx(runner, fs, reports));
+          return inspectMediaTool(FIELD, asCalled(runner, fs, reports));
         },
       },
       {
@@ -3851,7 +3868,7 @@ describe("inspect_media reads a file the way its seek index allows (art-daddy/ba
           vi.mocked(makeStoryboard).mockClear();
           const r = await inspectMediaTool(
             { media_ref: "big.mkv", overview: true },
-            lookCtx(runner, fs, reports),
+            asCalled(runner, fs, reports),
           );
           // This file stands the storyboard in (above), so one ffmpeg is run through the context it was handed, as the
           // storyboard runs each of its own: it reaches the look's runner, timed.
@@ -3875,33 +3892,76 @@ describe("inspect_media reads a file the way its seek index allows (art-daddy/ba
           seedTimeline(fs);
           return inspectTimelineTool(
             { start_frame: 0, end_frame: 60, max_frames: 3 },
-            lookCtx(timed(frameRunner(fs), ffmpeg), fs, reports),
+            asCalled(timed(frameRunner(fs), ffmpeg), fs, reports),
           );
         },
       },
     ];
 
-    it.each(KINDS)("$kind", async ({ method, late = 0, look }) => {
-      __resetSeekIndex();
-      const ffmpeg: string[][] = [];
+    describe.each([
+      { how: "called on its own", wrap: (ctx: ClientToolContext) => ctx },
+      {
+        how: "called in an agent's turn (a detached runner beside the turn's)",
+        wrap: (ctx: ClientToolContext) => agentToolContext(ctx, new AbortController().signal),
+      },
+    ])("$how", ({ wrap }) => {
+      it.each(KINDS)("$kind", async ({ method, late = 0, look }) => {
+        __resetSeekIndex();
+        _resetSeenBackgrounds();
+        called = wrap;
+        const ffmpeg: string[][] = [];
+        const reports: LookReport[] = [];
+        await look(ffmpeg, reports);
+        expect(reports).toHaveLength(1);
+        const report = reports[0];
+        if (method) expect(report.method).toBe(method);
+        // Every ffmpeg it ran was timed as a look's ...
+        expect(ffmpeg.length).toBeGreaterThan(0);
+        for (const args of ffmpeg) {
+          expect(args.slice(0, 2)).toEqual(["-benchmark", "-loglevel"]);
+          expect(args[2]).toMatch(/^level\+time\+(info|verbose)$/);
+        }
+        // ... and the look's report says where their time went: at least the 20 ms each one took.
+        const counted = (["open_ms", "decode_ms", "composite_ms", "encode_ms", "close_ms"] as const)
+          .map((key) => report[key] ?? 0)
+          .reduce((a, b) => a + b, 0);
+        expect(counted).toBeGreaterThanOrEqual(15 * (ffmpeg.length - late));
+        expect(typeof report.probe_ms).toBe("number");
+        expect(typeof report.slot_ms).toBe("number");
+      });
+    });
+
+    // A clip for a model that watches video is no frame look, so it is not reported; its encode is shared between callers
+    // on the detached runner (geminiEncode.ts), and it is still the look's process, logged as a look's are: a failure
+    // names ffmpeg's error, not the head of that log.
+    it("encodes a clip for a model that watches video as the look's, and names the encode's error", async () => {
+      const fs = video();
+      const inner = mediaRunner(fs, { probe: VIDEO_PROBE });
+      const said = [
+        "12:00:00.000 [info] Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'vid.mp4':",
+        "12:00:00.004 [error] Error opening output file encode.mp4.",
+        "12:00:00.005 [verbose] Exiting with exit code 1",
+      ].join("\n");
+      const encodes: string[][] = [];
+      const runner: CommandRunner = {
+        run: async (program, args, signal, cwd, onStdout) => {
+          if (program !== "ffmpeg" || !args.includes("libx264"))
+            return inner.run(program, args, signal, cwd, onStdout);
+          encodes.push(args);
+          return { code: 1, stdout: "", stderr: said };
+        },
+      };
       const reports: LookReport[] = [];
-      await look(ffmpeg, reports);
-      expect(reports).toHaveLength(1);
-      const report = reports[0];
-      if (method) expect(report.method).toBe(method);
-      // Every ffmpeg it ran was timed as a look's ...
-      expect(ffmpeg.length).toBeGreaterThan(0);
-      for (const args of ffmpeg) {
-        expect(args.slice(0, 2)).toEqual(["-benchmark", "-loglevel"]);
-        expect(args[2]).toMatch(/^level\+time\+(info|verbose)$/);
-      }
-      // ... and the look's report says where their time went: at least the 20 ms each one took.
-      const counted = (["open_ms", "decode_ms", "composite_ms", "encode_ms", "close_ms"] as const)
-        .map((key) => report[key] ?? 0)
-        .reduce((a, b) => a + b, 0);
-      expect(counted).toBeGreaterThanOrEqual(15 * (ffmpeg.length - late));
-      expect(typeof report.probe_ms).toBe("number");
-      expect(typeof report.slot_ms).toBe("number");
+      const r = await inspectMediaTool(
+        { media_ref: "vid.mp4", _model_id: "gemini-3-pro" },
+        agentToolContext(lookCtx(runner, fs, reports), new AbortController().signal),
+      );
+      expect(encodes).toHaveLength(1);
+      expect(encodes[0].slice(0, 3)).toEqual(["-benchmark", "-loglevel", "level+time+verbose"]);
+      expect(r.attach_error).toBe(
+        "Error: encode for gemini failed: Error opening output file encode.mp4.",
+      );
+      expect(reports).toEqual([]);
     });
   });
 });

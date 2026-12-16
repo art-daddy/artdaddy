@@ -336,7 +336,11 @@ export class LookStats {
           stderr = result.stderr;
           return result;
         } finally {
-          this.ran(program, command, stderr, this.clock() - began);
+          try {
+            this.ran(program, command, stderr, this.clock() - began);
+          } catch {
+            /* telemetry must never cost a look its process */
+          }
         }
       },
     };

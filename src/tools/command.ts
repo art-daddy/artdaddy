@@ -199,6 +199,24 @@ export function stderrExcerpt(stderr: string | null | undefined, max = 1500): st
   return `${s.slice(0, head)}\n…[${cut} chars elided]…\n${s.slice(-tail)}`;
 }
 
+/** What ffmpeg last said went wrong: its last line tagged as an error (`[error]`, `[fatal]`, `[panic]`), without the tag,
+ *  else the last line it wrote; without the time a look's runs stamp each line with (lookPhases.ts). Undefined when it
+ *  wrote nothing. */
+export function ffmpegFailure(stderr: string): string | undefined {
+  const unstamped = (l: string): string => l.replace(/^\d{2}:\d{2}:\d{2}\.\d{3} /, "");
+  const lines = (stderr ?? "")
+    .split(/\r?\n/)
+    .filter((l) => l.trim())
+    .map(unstamped);
+  const tagged = lines.filter((l) => /\[(error|fatal|panic)\]/.test(l));
+  if (tagged.length)
+    return tagged[tagged.length - 1]
+      .replace(/^(\[[^\]]*@[^\]]*\]\s*)*\[(error|fatal|panic)\]\s*/, "")
+      .trim();
+  const last = stderrExcerpt(stderr, 200).split(/\r?\n/).filter(Boolean).pop();
+  return last === undefined ? undefined : unstamped(last);
+}
+
 /** The END of a failed process's stderr, within `max` characters plus a marker of how much came
  *  before: ffmpeg prints what stopped it last, after the inputs it read. run_ffmpeg used to hand
  *  its agent `stderrExcerpt`'s head-heavy cut, and ffmpeg's head is its banner and the inputs, so

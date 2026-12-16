@@ -533,6 +533,26 @@ async function decodeFactsOf(ctx: ClientToolContext, path: string): Promise<Resu
   return probe?.ok ? ((probe.video ?? null) as Result | null) : null;
 }
 
+/** The context a look runs in: `ctx` with every process counted as the look's (lookReport.ts `LookStats.runner`), those
+ *  run on its detached runner too (agentStore.ts `agentToolContext`: work the look shares with other callers, such as a
+ *  still's background probe, media/seenPicture.ts, and a clip's encode, geminiEncode.ts). Detached keeps its meaning: no
+ *  Stop of this turn ends it. */
+function lookContext(ctx: ClientToolContext, look: LookStats): ClientToolContext {
+  const detach = ctx.detach;
+  return {
+    ...ctx,
+    runner: look.runner(ctx.runner),
+    ...(detach
+      ? {
+          detach: () => {
+            const detached = detach();
+            return { ...detached, runner: look.runner(detached.runner) };
+          },
+        }
+      : {}),
+  };
+}
+
 export async function inspectMediaTool(
   args: Record<string, unknown>,
   ctx: ClientToolContext | null,
@@ -543,7 +563,7 @@ export async function inspectMediaTool(
   // through the look's own runner, which counts where its time went; its words and sound are not the look's processes.
   const look = new LookStats("inspect_media", undefined, ctx.progress);
   try {
-    return await inspectMedia(args, { ...ctx, runner: look.runner(ctx.runner) }, look, ctx);
+    return await inspectMedia(args, lookContext(ctx, look), look, ctx);
   } finally {
     reportLook(ctx, look, ctx.signal);
   }
@@ -1094,7 +1114,7 @@ export async function inspectTimelineTool(
   // through the look's own runner, which counts where its time went.
   const look = new LookStats("inspect_timeline", undefined, ctx.progress);
   try {
-    return await inspectTimeline(args, { ...ctx, runner: look.runner(ctx.runner) }, look);
+    return await inspectTimeline(args, lookContext(ctx, look), look);
   } finally {
     reportLook(ctx, look, ctx.signal);
   }

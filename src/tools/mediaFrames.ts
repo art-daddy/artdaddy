@@ -4,7 +4,7 @@
 // numbers). One ffmpeg per frame decodes it once and writes both. A file whose seeks read it from
 // its start (no seek index: seekIndex.ts) is read once instead, by one ffmpeg for all its frames
 // (keyframePass.ts).
-import { stderrExcerpt } from "./command";
+import { ffmpegFailure } from "./command";
 import type { ClientToolContext } from "./context";
 import { withAssScratch } from "./assScratch";
 import { laplacianVariance, noiseSigma } from "./frameMeasures";
@@ -92,23 +92,7 @@ async function settle(ctx: ClientToolContext, tmp: string, final: string): Promi
  *  told from the rest. A pass logs at keyframePass.ts `PASS_LOGLEVEL`. */
 const LOOK_LOGLEVEL = "level+verbose";
 
-/** What ffmpeg last said went wrong: its last line tagged as an error (`[error]`, `[fatal]`, `[panic]`), without the tag,
- *  else the last line it wrote; without the time a look's runs stamp each line with (lookPhases.ts). Undefined when it
- *  wrote nothing. */
-export function ffmpegFailure(stderr: string): string | undefined {
-  const unstamped = (l: string): string => l.replace(/^\d{2}:\d{2}:\d{2}\.\d{3} /, "");
-  const lines = (stderr ?? "")
-    .split(/\r?\n/)
-    .filter((l) => l.trim())
-    .map(unstamped);
-  const tagged = lines.filter((l) => /\[(error|fatal|panic)\]/.test(l));
-  if (tagged.length)
-    return tagged[tagged.length - 1]
-      .replace(/^(\[[^\]]*@[^\]]*\]\s*)*\[(error|fatal|panic)\]\s*/, "")
-      .trim();
-  const last = stderrExcerpt(stderr, 200).split(/\r?\n/).filter(Boolean).pop();
-  return last === undefined ? undefined : unstamped(last);
-}
+export { ffmpegFailure };
 
 /** Pixel formats a decoder of the graphics chip hands to the filters: the frames it copies back from the chip. */
 const CHIP_FORMATS =
