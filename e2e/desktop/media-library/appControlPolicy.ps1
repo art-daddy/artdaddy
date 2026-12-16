@@ -27,6 +27,8 @@ param(
 )
 Set-StrictMode -Version 2
 $ErrorActionPreference = 'Stop'
+# A deny policy on a person's PC would stop their own programs, so this runs only on the QA machine (the name qa-lane.ps1 records).
+if ($env:COMPUTERNAME -ne 'artdaddy-qawin1') { throw "refused: $env:COMPUTERNAME is not the QA machine artdaddy-qawin1" }
 # powershell -File passes "a,b" as one string.
 $File = @($File | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $PolicyId = '{0D8E5C21-4A1B-4C5E-9F21-2140757A0214}'
