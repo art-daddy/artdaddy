@@ -5,9 +5,10 @@
 //   A  nothing blocked: a file is imported and a 1 s timeline exported (timed), as before
 //   B  ffprobe denied: a new file is imported; the window must say Windows blocked ArtDaddy's video helper, not the
 //      file, and the tool read (inspect_media) must hand back a few words that say not to retry
-//   C  ffmpeg denied: an export; the export card and the reply must say the same, never
-//      "could not start ffmpeg: <Windows' words>", and no file is written
-//   D  allowed again: a new file comes in, inspect_media reads, an export lands, and no notice comes back
+//   C  ffmpeg denied: an export; the window (the notice or the card) and what an assistant following it is told
+//      (manage_exports) must say the same, never "could not start ffmpeg: <Windows' words>", and no file is written
+//   D  allowed again: a new file comes in, inspect_media reads, an export lands, a damaged file is still the file's
+//      failure, and no notice comes back
 // Judged on the window (the notice, the export card, a screenshot), the MCP replies and the exported files.
 //
 //   node --experimental-websocket e2e/desktop/media-library/helperBlocked.mjs
@@ -186,6 +187,8 @@ const media = {
 copyFileSync(path.join(root, "public", "test-clip.mp4"), media.camera);
 copyFileSync(path.join(root, "e2e", "ui", "media-library", "fixtures", "media", "rgb_3s.mp4"), media.later);
 copyFileSync(path.join(root, "e2e", "ui", "media-library", "fixtures", "media", "rgb_3s.hevc.mp4"), media.allowed);
+media.damaged = path.join(WORK, "damaged take.mp4");
+writeFileSync(media.damaged, readFileSync(media.camera).subarray(0, 4096));
 report.build = { binary: appBinary(), helpers: HELPERS, commit: process.env.ARTDADDY_BUILD ?? "" };
 
 const driver = await startDriver();
@@ -241,14 +244,21 @@ try {
   report.replies.exportFfmpegDenied = exp;
   const card = await until(async () => {
     const c = await exportCardText();
-    return /Windows blocked|could not start|failed|error/i.test(c ?? "") ? c : null;
+    return /Export stopped|Exported|Windows blocked|could not start|failed|went wrong/i.test(c ?? "") ? c : null;
   }, 60_000);
   if (card) time("helper blocked (desktop): export until the card says why", Date.now() - t0);
   report.screen.exportCard = card;
   report.screen.noticeAfterExport = await noticeText();
+  report.screen.tryAgainOffered = !!(await s.exec("return !!document.querySelector('[aria-label^=\"try again \"]');").catch(() => null));
   await shot("export-ffmpeg-denied");
-  check("C: the export card says Windows blocked ArtDaddy's video helper", /Windows blocked ArtDaddy's (own )?video helper/.test(card ?? ""), card ?? "(no ending on the card in 60 s)");
-  check("C: neither card nor reply says 'could not start ffmpeg' or Windows' words", !/could not start|spawn failed/i.test(`${card}${JSON.stringify(exp)}`) && !WINDOWS_WORDS.test(`${card}${JSON.stringify(exp)}`), `${card} | ${JSON.stringify(exp)}`);
+  // What an assistant following the export is told (manage_exports list, as the export reply asks it to).
+  const followed = exp?.job_id ? await call("manage_exports", { action: "list", job_id: exp.job_id }) : null;
+  report.replies.manageExportsFfmpegDenied = followed;
+  const exportSaid = `${card}\n${report.screen.noticeAfterExport}\n${JSON.stringify(exp)}\n${JSON.stringify(followed)}`;
+  check("C: the export stops", /Export stopped/.test(card ?? ""), card ?? "(no ending on the card in 60 s)");
+  check("C: the window says Windows blocked ArtDaddy's video helper (notice or card)", NOTICE.test(report.screen.noticeAfterExport ?? "") || /Windows blocked ArtDaddy's (own )?video helper/.test(card ?? ""), `${card} | ${report.screen.noticeAfterExport}`);
+  check("C: the assistant following the export is told Windows blocked ArtDaddy's helper", /Windows blocked ArtDaddy's own video helper/.test(JSON.stringify(followed)), JSON.stringify(followed));
+  check("C: nothing says 'could not start ffmpeg', 'spawn failed' or Windows' words", !/could not start|spawn failed/i.test(exportSaid) && !WINDOWS_WORDS.test(exportSaid), exportSaid);
   check("C: no file is written", !existsSync(blocked), blocked);
   const frames = await call("inspect_media", { media_ref: camera?.media_ref, max_frames: 2 });
   report.replies.inspectFfmpegDenied = frames;
@@ -271,6 +281,12 @@ try {
   const after = path.join(WORK, "after.mp4");
   report.replies.exportAllowed = await exportAnswering({ output_path: after });
   check("D: an export lands again", await until(async () => landed(after), 120_000), after);
+  // A damaged file with nothing blocked is still the file's failure: no notice, no helper words.
+  const damaged = await call("import_media", { source: { path: media.damaged } });
+  const damagedRead = damaged?.media_ref ? await call("inspect_media", { media_ref: damaged.media_ref, max_frames: 1 }) : damaged;
+  report.replies.importDamaged = damaged;
+  report.replies.inspectDamaged = damagedRead;
+  check("D: a damaged file fails as the file's failure, not as Windows' block", damagedRead?.ok !== true && !/Windows blocked/.test(JSON.stringify([damaged, damagedRead])), JSON.stringify([damaged, damagedRead]));
   await sleep(2000);
   check("D: no Windows-blocked notice comes back", !(await noticeText()), (await noticeText()) || "");
 
