@@ -10,6 +10,9 @@
 // of many sources, a project of many layers with titles, captions, a crossfade, effects and music, a project with several sound
 // tracks, a clip exported on its own (the clip door), a canvas whose intermediate is not sliced (6K; the canvas tool refuses a side
 // under 64 px, where slicing also stops) and a one-pass project. The files are unbranded (see the resource mock below).
+// The 6K project is a picture above 4096 x 4096 that x264 delivers with one producer, which the Automatic engine draws in one command
+// (art-daddy/backlog#599): it is exported on the streamed engine chosen by hand, and again under Automatic, which must draw it in one
+// command and deliver the streamed engine's file, byte for byte.
 // For each streamed one the same job is run twice through the supervisor: as the export built it, and with the final's read on ONE
 // thread (the command before #474), and the two delivered files must be byte for byte the same. What each export did (its engine,
 // the producers' slices, the read's threads, the encoder, the files' hashes) is written to a manifest, so the same file run on two
@@ -171,9 +174,13 @@ interface Shape {
   /** Whether the producers can slice this canvas (intermediateSlices). */
   sliced: boolean;
   /** The engine setting the export runs under; absent is Automatic. A 4K picture the chip encodes is one pass under Automatic since
-   *  art-daddy/backlog#474's fix 2 (chipOnePass.smoke.e2e.ts), so those shapes choose the streamed engine by hand, as Advanced can, to keep
-   *  this file about the streamed read on the chip. */
+   *  art-daddy/backlog#474's fix 2 (chipOnePass.smoke.e2e.ts), and so is a picture above 4096 x 4096 that x264 delivers with one producer
+   *  since art-daddy/backlog#599 (exportOptions.ts `processor-large`), so those shapes choose the streamed engine by hand, as Advanced can,
+   *  to keep this file about the streamed read. */
   engine?: "partition-pipes-v1";
+  /** The same project is exported again under Automatic, which must draw it in one command, with no producer and no intermediate, and
+   *  deliver the streamed engine's file, byte for byte (render.ts `planRenderCommand`: a picture above 4096 x 4096 that x264 delivers). */
+  automaticOnePass?: boolean;
 }
 
 const sources: Record<string, string> = {};
@@ -397,6 +404,8 @@ const SHAPES: Shape[] = [
     mode: "quality",
     streamed: true,
     sliced: false,
+    engine: "partition-pipes-v1",
+    automaticOnePass: true,
     build: async (ctx) => {
       const ref = await libRef(ctx, await pattern(6144, 3456, 1), "video");
       await place(ctx, [
@@ -554,11 +563,25 @@ async function judge(
 describe("the streamed final's read of its intermediate, over the shapes the streamed engine serves", () => {
   for (const shape of SHAPES)
     it.skipIf(shape.mode === "fast" && MAKER === null)(
-      `${shape.name}: the same file whatever the read's threads`,
+      `${shape.name}: the same file whatever the read's threads${shape.automaticOnePass ? ", and in one command under Automatic" : ""}`,
       async () => {
         useExportJob.setState({ engine: shape.engine ?? "auto" });
         const got = await exportShape(shape);
         await judge(shape, shape.name, got);
+        if (!shape.automaticOnePass) return;
+        const automatic: Shape = {
+          ...shape,
+          name: `${shape.name}-automatic`,
+          streamed: false,
+          engine: undefined,
+        };
+        useExportJob.setState({ engine: "auto" });
+        const one = await exportShape(automatic);
+        await judge(automatic, automatic.name, one);
+        expect(
+          await sha256(one.delivered),
+          `${automatic.name}: the one command's file against the streamed engine's`,
+        ).toBe(await sha256(got.delivered));
       },
       600_000,
     );

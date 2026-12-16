@@ -393,11 +393,24 @@ fn pc_floor_enabled(spec: &JobSpec) -> bool {
   spec.meta.get("pcFloor").and_then(|value| value.as_bool()).unwrap_or(true)
 }
 
+/// The memory a new export can count on (`resources::export_memory`), which sets its limits. A build that is not the shipped
+/// app (`build_profile::PRODUCTION_BUILD`: `cargo test`, and the debug app the QA lanes build) reads `ARTDADDY_QA_RENDER_FREE_BYTES`
+/// first, so a real export can run under the limits a PC with that much free memory gets: the smoke tests run this program through
+/// `cargo test`, and the QA lanes run the debug app (art-daddy/backlog#599). A shipped build reads only the PC.
+fn export_memory() -> Option<u64> {
+  if !crate::build_profile::PRODUCTION_BUILD {
+    if let Ok(bytes) = std::env::var("ARTDADDY_QA_RENDER_FREE_BYTES") {
+      return Some(bytes.parse().expect("ARTDADDY_QA_RENDER_FREE_BYTES must be a number of bytes"));
+    }
+  }
+  super::resources::export_memory()
+}
+
 impl Control {
   /// The limits come from the memory the PC can give right now (`budget::render_limits`): never below the fixed
   /// ones, higher on a PC with room.
   fn new(deadline_ms: Option<u64>, final_output: Option<FinalOutput>) -> Result<Self, String> {
-    Self::with_limits(deadline_ms, final_output, super::budget::render_limits(super::resources::export_memory()))
+    Self::with_limits(deadline_ms, final_output, super::budget::render_limits(export_memory()))
   }
 
   fn with_limits(deadline_ms: Option<u64>, final_output: Option<FinalOutput>, limits: super::budget::RenderLimits) -> Result<Self, String> {
