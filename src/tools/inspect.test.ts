@@ -2087,7 +2087,12 @@ describe("inspectColorTool", () => {
     const r = (await inspectColorTool({ clip_id: "c1", at_frame: 40 }, ctxWith(runner, fs))) as Any;
     expect(r.ok).toBe(true);
     const calls = ((runner.run as Any).mock.calls as Any[][]).filter((c) => c[0] === "ffmpeg");
-    const renders = calls.filter((c) => (c[1] as string[]).includes("-filter_complex"));
+    // A probe of the frame for transparency (media/seenPicture.ts) reads it, renders nothing.
+    const renders = calls.filter(
+      (c) =>
+        (c[1] as string[]).includes("-filter_complex") &&
+        !(c[1] as string[]).some((a) => a.includes("alphaextract")),
+    );
     expect(renders).toHaveLength(1);
     const args = renders[0][1] as string[];
     expect(args[args.indexOf("-frames:v") + 1]).toBe("1");
@@ -2135,6 +2140,35 @@ describe("inspectColorTool", () => {
     const r = (await inspectColorTool({ clip_id: "nope" }, ctxWith(colorRunner(fs), fs))) as Any;
     expect(r.ok).toBe(false);
     expect(String(r.error)).toContain("nope");
+  });
+
+  // Only an export answers a Cancel as an export (exportReads.ts ExportCancelled, "export cancelled before submission"). A look shares the
+  // resolution of its sources with the export, and resolves them, its LUT too, Stop or not, as it did before (art-daddy/backlog#474).
+  it("measures a graded clip with the Stop already pressed as it does without it: a look never ends as an export", async () => {
+    const fs = new MockFs();
+    fs.touch(joinPath(DIR, "grade.cube"));
+    const clip = { ...SEED_TIMELINE.tracks[0].clips[0], color: { lut: "grade.cube" } };
+    seedTimeline(fs, { ...SEED_TIMELINE, tracks: [{ ...SEED_TIMELINE.tracks[0], clips: [clip] }] });
+    const free = (await inspectColorTool({ clip_id: "c1" }, ctxWith(colorRunner(fs), fs))) as Any;
+    expect(free.ok, JSON.stringify(free)).toBe(true);
+    const stop = new AbortController();
+    stop.abort();
+    const runner = colorRunner(fs);
+    const stopped = (await inspectColorTool(
+      { clip_id: "c1" },
+      { ...ctxWith(runner, fs), signal: stop.signal },
+    )) as Any;
+    expect({ ok: stopped.ok, subject: stopped.subject, scopes: stopped.scopes }).toEqual({
+      ok: free.ok,
+      subject: free.subject,
+      scopes: free.scopes,
+    });
+    // The frame was graded with its LUT, resolved to its file as without the Stop.
+    const graphs = ((runner.run as Any).mock.calls as Any[][])
+      .map((c) => c[1] as string[])
+      .filter((args) => args.includes("-filter_complex"))
+      .map((args) => args[args.indexOf("-filter_complex") + 1]);
+    expect(graphs.some((g) => g.includes("lut3d=file=") && g.includes("grade.cube"))).toBe(true);
   });
 
   // Reads OVERLAP, and this tool wrote its scratch to two FIXED paths (`inspect/color_clip.mp4`

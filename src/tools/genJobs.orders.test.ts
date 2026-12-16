@@ -275,6 +275,70 @@ describe("a generation sent as an order", () => {
   });
 });
 
+// What a generation was charged is kept on its job, saved, for the chat's "Credits used by this chat" (agent/toolCredits.ts):
+// the server's own figure from the order, nothing for what was never charged, and null (not known) when the app was not told.
+describe("what a generation was charged, kept on its job", () => {
+  const charged = async () => (await jobs())[0].charged_credits;
+
+  it("is the order's own figure once it is delivered (the fixture's 96)", async () => {
+    await submitImage();
+    await whenGenerationsSettle();
+    expect((await jobs())[0]).toMatchObject({ status: "done", charged_credits: 96 });
+  });
+
+  it("is not known while the server says the order's bill is not settled", async () => {
+    server.billPending = true;
+    await submitImage();
+    await whenGenerationsSettle();
+    expect((await jobs())[0].status).toBe("done");
+    expect(await charged()).toBeNull();
+  });
+
+  it("is nothing for an order the server failed, as a failed order is never charged", async () => {
+    server.behaviour.outcome = "failed";
+    await submitImage();
+    await whenGenerationsSettle();
+    expect((await jobs())[0].status).toBe("failed");
+    expect(await charged()).toBe(0);
+  });
+
+  it("is not known for a result the server lost after it may have charged it", async () => {
+    server.behaviour.outcome = "failed";
+    server.behaviour.failure = {
+      code: "result_lost",
+      message: "The finished result could not be found any more.",
+    };
+    await submitImage();
+    await whenGenerationsSettle();
+    expect(await charged()).toBeNull();
+  });
+
+  it("is nothing for a call the server refused before any order existed", async () => {
+    server.fault(/^POST \/ai/, 1, 402);
+    await submitImage();
+    await whenGenerationsSettle();
+    expect((await jobs())[0].status).toBe("failed");
+    expect(server.orders.size).toBe(0);
+    expect(await charged()).toBe(0);
+  });
+
+  it("is not known for an answer given inline, which says nothing of what it cost", async () => {
+    server.behaviour.orders = false;
+    await submitImage();
+    await whenGenerationsSettle();
+    expect((await jobs())[0].status).toBe("done");
+    expect(await charged()).toBeNull();
+  });
+
+  it("is the order's figure for a generation taken over after the app was closed", async () => {
+    await closedMidGeneration("generate_image");
+    server.seed(ID, "generate_image", "ready", ANSWERS.generate_image);
+    await openProjectJobs(store);
+    await whenGenerationsSettle();
+    expect((await jobs())[0]).toMatchObject({ status: "done", charged_credits: 96 });
+  });
+});
+
 describe("how long a generation may take", () => {
   const gate = () => {
     let release: () => void = () => undefined;
@@ -781,6 +845,20 @@ describe("whose generation it is", () => {
 
   it("is still written off on a 'no such order' when the account and server are the ones it was sent as", async () => {
     const ids = await stampedClosedOn({ owner: A, api: apiBase() });
+    setSessionUserReader(() => A);
+    await openProjectJobs(store);
+    await whenGenerationsSettle();
+    expect((await jobs())[0]).toMatchObject({ status: "interrupted" });
+    expect(await pendingMediaState(store, ids[0])).toBe("failed");
+  });
+
+  it("is still written off on a 'no such order' sent to the production server by its earlier name, which is the same server", async () => {
+    // An earlier app recorded the hosting provider's own name; this one reaches the same server by ours.
+    expect(apiBase()).toBe("https://api.artdaddy.app");
+    const ids = await stampedClosedOn({
+      owner: A,
+      api: "https://akaru-server.ambitioustree-4d826744.centralindia.azurecontainerapps.io",
+    });
     setSessionUserReader(() => A);
     await openProjectJobs(store);
     await whenGenerationsSettle();

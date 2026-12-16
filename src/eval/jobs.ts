@@ -475,10 +475,15 @@ export function registerJobStubs(
         unresolved_media: unresolved,
       };
     }
-    const dest = await exportDestination(destStore, {
-      name: String(a.name ?? ""),
-      outputPath: a.output_path,
-    });
+    const dest = await exportDestination(
+      destStore,
+      {
+        name: String(a.name ?? ""),
+        outputPath: a.output_path,
+      },
+      // The harness plays the export's door with no Cancel.
+      undefined,
+    );
     if (!dest.ok) return { ok: false, error: dest.error };
     const ahead = exportsOf().filter(open).length;
     const job: Job = {

@@ -24,9 +24,24 @@ import {
   IMAGE_EXTS,
   kindOf as kindOfName,
   SUBTITLE_EXTS,
+  unsupportedMediaMessage,
   unsupportedTypeText,
   VIDEO_EXTS,
 } from "../media/formats";
+import { setSvgDrawer, stillPicture } from "../media/stillPicture";
+import { prepareSvg } from "../media/svgDraw";
+import { SVG_DRAWS_SLOWLY, SVG_MAX_BYTES, SVG_TOO_SLOW } from "../media/svgPicture";
+import { importFileByReference } from "../lib/upload";
+import { imageProxyName, imageProxyRel, posterRel } from "../preview/proxyPaths";
+import {
+  _resetAssetAccess,
+  clearSourceUrlCache,
+  resolvePreviewUrl,
+  setAssetAccessGrant,
+  setAssetUrlConverter,
+} from "../preview/resolve";
+import { encodeImageForGemini } from "./geminiEncode";
+import { decodePng, encodePng } from "../test/png";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -52,6 +67,22 @@ vi.mock("../api/editorEvents", async (orig) => ({
     tele.items.push({ facts, projectId });
   },
 }));
+
+/** What the REAL editor stream would send for the facts a producer handed recordImport: in the build as shipped, and with the
+ *  switch for a refused file's own name and type on (art-daddy/backlog#340). */
+async function sentFor(facts: Record<string, unknown>): Promise<{ shipped: unknown; on: unknown }> {
+  const real = await vi.importActual<typeof import("../api/editorEvents")>("../api/editorEvents");
+  const held = (): unknown => real.__heldEditorItems()[0]?.item;
+  real.__resetEditorEvents();
+  real.recordImport(facts as never, "p1");
+  const shipped = held();
+  real.__resetEditorEvents();
+  real.__setImportNamesShipped(true);
+  real.recordImport(facts as never, "p1");
+  const on = held();
+  real.__resetEditorEvents();
+  return { shipped, on };
+}
 
 const DIR = "C:/data/projects/p1";
 
@@ -169,7 +200,19 @@ describe("how the media got in (media_import.via)", () => {
     expect(tele.calls).toEqual([{ ok: false, via: "copy" }]);
     // ...and what leaves the computer is the word for why. It used to be that message, which names the file.
     expect(tele.full[0].reason).toBe("image_too_large");
-    expect(JSON.stringify([tele.full, tele.items])).not.toContain("shot.png");
+    expect(JSON.stringify(tele.full)).not.toContain("shot.png");
+    // The editor stream is handed the file's name, and sends nothing of it in the build as shipped; once the build tells a
+    // refused file's own name and type, those two and never the message.
+    expect(tele.items[0].facts.name).toBe("shot.png");
+    const { shipped, on } = await sentFor(tele.items[0].facts);
+    expect(JSON.stringify(shipped)).not.toContain("shot");
+    expect(on).toMatchObject({
+      ok: false,
+      reason: "image_too_large",
+      name: "shot.png",
+      ext: "png",
+    });
+    expect(JSON.stringify(on)).not.toMatch(/used as media|pixels/);
   });
 });
 
@@ -234,8 +277,15 @@ describe("what a refused or finished import says about itself (the editor stream
       await registerLibraryClip(store, new Uint8Array([1, 2, 3, 4]), "hero.mp4", "video").catch(
         () => undefined,
       );
-      expect(tele.items.at(-1)?.facts).toMatchObject({ ok: false, reason: word });
-      expect(JSON.stringify(tele.items)).not.toContain("hero");
+      expect(tele.items.at(-1)?.facts).toMatchObject({ ok: false, reason: word, name: "hero.mp4" });
+      // Nothing of the system's words is kept; the file's own name is handed over only as its name, and the real stream sends
+      // nothing of it in the build as shipped.
+      const { name: _name, ...rest } = tele.items.at(-1)!.facts;
+      expect(JSON.stringify(rest)).not.toContain("hero");
+      const { shipped, on } = await sentFor(tele.items.at(-1)!.facts);
+      expect(JSON.stringify(shipped)).not.toContain("hero");
+      expect(on).toMatchObject({ ok: false, reason: word, name: "hero.mp4", ext: "mp4" });
+      expect(JSON.stringify(on)).not.toMatch(/error|denied|space|nobody/);
     },
   );
 
@@ -509,7 +559,7 @@ describe("import_media", () => {
 
   // What an agent that asked for something the app cannot import is told (24 of 98 MCP calls in four weeks: a colour LUT,
   // an SVG, a markdown file, names with no extension, two links). It must say WHY and what IS accepted, and what it
-  // says must be true.
+  // says must be true. (An SVG is taken now, as a picture: art-daddy/backlog#338, below.)
   describe("when it cannot import what it was given", () => {
     const fileAt = (name: string, fs = new MockFs()) => {
       const abs = `D:/stuff/${name}`;
@@ -519,7 +569,7 @@ describe("import_media", () => {
 
     it.each([
       ["grade.cube", /\.cube file.*colour lookup table/],
-      ["logo.svg", /\.svg file.*convert it to PNG/],
+      ["spin.lottie", /\.lottie file.*Lottie animations are not supported/],
       ["README.md", /\.md file.*text document/],
     ])("refuses a linked %s and says why", async (name, why) => {
       const { fs, abs } = fileAt(name);
@@ -625,12 +675,13 @@ describe("import_media", () => {
 
     it("never refuses, as an unsupported type, a name whose extension the app accepts", async () => {
       // The rule that survives a rewrite, over the same lists the message is built from: what the message says is
-      // accepted must not be what the importer refuses.
+      // accepted must not be what the importer refuses. One byte is no SVG, so that one is refused as damaged, by the
+      // door, as a thrown refusal the tool host turns into the reply: still never as a type the app does not take.
       for (const ext of [...VIDEO_EXTS, ...IMAGE_EXTS, ...AUDIO_EXTS, ...SUBTITLE_EXTS]) {
         const r = (await importMediaTool(
           { source: { bytes: btoa("x") }, name: `a.${ext}` },
           ctxWith(),
-        )) as Any;
+        ).catch((e: unknown) => ({ ok: false, error: String(e) }))) as Any;
         expect(String(r.error ?? ""), ext).not.toContain("ArtDaddy imports");
       }
     });
@@ -967,6 +1018,73 @@ describe("import_media", () => {
       for (const [type, ext] of Object.entries(MIME_EXT))
         expect(kindOfName(`x${ext}`), `${type} -> ${ext}`).not.toBeNull();
     });
+
+    // Merged with staging's SVG import (16 Dec): a link that nothing names (no media extension in the name or the link,
+    // no type from the caller or the server) is told by what is in it, as every import is, because an SVG is a picture
+    // whatever it is called. So it is read before it is refused, and the refusal must leave nothing of it behind; one
+    // that says it is larger than an SVG can be is refused before it is read.
+    it("refuses a link that nothing names and that is no SVG, leaving nothing of its download behind", async () => {
+      /** The desktop's disk: a download is spooled to a file in the project's cache, not held in memory. */
+      class DesktopFs extends MockFs {
+        async appendBytes(p: string, b: Uint8Array): Promise<void> {
+          const had = this.bytes.get(joinPath(p)) ?? new Uint8Array(0);
+          const all = new Uint8Array(had.length + b.length);
+          all.set(had);
+          all.set(b, had.length);
+          this.bytes.set(joinPath(p), all);
+        }
+        async probeMedia(p: string, headBytes: number) {
+          const b = await this.readBytes(p);
+          return {
+            id12: "0123456789ab",
+            sha256: "0".repeat(64),
+            size: b.length,
+            head: b.subarray(0, headBytes),
+          };
+        }
+      }
+      const fs = new DesktopFs();
+      answer(jpeg, "application/octet-stream");
+      const r = (await importMediaTool(
+        {
+          source: { url: "https://collections.example.org/api/objects/1001/images/main" },
+          name: "Bronze lamp, front view",
+        },
+        ctxWith(fs),
+      )) as Any;
+      expect([r.ok, r.error]).toEqual([false, unsupportedMediaMessage("Bronze lamp, front view")]);
+      expect(await libraryRows(fs)).toEqual([]);
+      expect([...fs.bytes.keys()]).toEqual([]);
+    });
+
+    it("refuses, before reading it, a link that nothing names and that says it is larger than an SVG can be", async () => {
+      let pulled = false;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              new ReadableStream(
+                {
+                  pull(c) {
+                    pulled = true;
+                    c.enqueue(jpeg);
+                    c.close();
+                  },
+                },
+                { highWaterMark: 0 },
+              ),
+              { headers: { "content-length": String(SVG_MAX_BYTES + 1) } },
+            ),
+        ),
+      );
+      const r = (await importMediaTool(
+        { source: { url: "https://cdn.example.org/v/4471" }, name: "Interview, full take" },
+        ctxWith(),
+      )) as Any;
+      expect([r.ok, r.error]).toEqual([false, unsupportedMediaMessage("Interview, full take")]);
+      expect(pulled).toBe(false);
+    });
   });
 
   // A COPY source has to have a ceiling: the bytes land on the user's disk and in the webview.
@@ -1102,6 +1220,54 @@ describe("pending (still-generating) media", () => {
     await expect(finalizePendingClip(store, id, huge)).rejects.toThrow(/can't be used as media/i);
 
     expect((await rows(fs))[0].status).toBe("generating");
+  });
+
+  // Every reader tells an SVG by its file's name, and this row's is a picture's (art-daddy/backlog#338).
+  it("refuses to finalize a generation that came back as an SVG, and writes nothing under the picture's name", async () => {
+    const fs = new MockFs();
+    const store = new ProjectStoreAccess(DIR, fs);
+    const id = newPendingMediaId();
+    await registerPendingClip(store, { id, filename: "shot.png", kind: "image" });
+    const svg = new TextEncoder().encode(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>`,
+    );
+
+    await expect(finalizePendingClip(store, id, svg)).rejects.toThrow(
+      "the generated image can't be used as media: it came back as an SVG drawing, which ArtDaddy does not take from a generation.",
+    );
+
+    expect((await rows(fs))[0].status).toBe("generating");
+    expect(await fs.exists(joinPath(DIR, `library/${id}.png`))).toBe(false);
+  });
+
+  // A file can start with more notes than a first look holds (art-daddy/backlog#350): what it is is told from all of it.
+  it("tells an SVG whose notes run past the first look, and refuses what starts like one under the picture's name", async () => {
+    const fs = new MockFs();
+    const store = new ProjectStoreAccess(DIR, fs);
+    const notes = `<!--${"n".repeat(70 * 1024)}-->`;
+    const cases: [string, string][] = [
+      [
+        `${notes}<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"/>`,
+        "it came back as an SVG drawing, which ArtDaddy does not take from a generation",
+      ],
+      [
+        `${notes}<html><body>busy</body></html>`,
+        "it starts like an SVG picture, but what is in it is not one",
+      ],
+      [
+        `<!--${"n".repeat(17 * 1024 * 1024)}-->`,
+        "it starts like an SVG picture, and at 17.0 MB it is larger than an SVG picture can be (at most 16.0 MB)",
+      ],
+    ];
+    for (const [text, why] of cases) {
+      const id = newPendingMediaId();
+      await registerPendingClip(store, { id, filename: "shot.png", kind: "image" });
+      await expect(finalizePendingClip(store, id, new TextEncoder().encode(text))).rejects.toThrow(
+        `the generated image can't be used as media: ${why}.`,
+      );
+      expect((await rows(fs)).find((r) => r.id === id)?.status).toBe("generating");
+      expect(await fs.exists(joinPath(DIR, `library/${id}.png`))).toBe(false);
+    }
   });
 
   it("refuses to finalize a generated video that has no index", async () => {
@@ -1384,5 +1550,919 @@ describe("what an agent's import says about the words", () => {
     for (const s of [{ state: "running" }, { state: "queued", ahead: 0 }] as QueueStatus[])
       expect(transcriptionLine([s]), JSON.stringify(s)).toMatch(/has started/);
     expect(transcriptionLine([])).toBeUndefined();
+  });
+});
+
+// An SVG comes in as a picture (art-daddy/backlog#338): the door draws it into a PNG BEFORE its row exists, where every
+// consumer reads pictures from (media/stillPicture.ts), or refuses it with why. The drawing itself needs a browser
+// (src/media/svgPicture.smoke.e2e.ts), so here the drawer is the real one up to the canvas: the real checks on the real
+// text, then a PNG of the size they chose.
+describe("an SVG brought in through any door", () => {
+  const SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="50" height="50" fill="#f00"/></svg>`;
+  const utf8 = (s: string) => new TextEncoder().encode(s);
+  const drawn: string[] = [];
+
+  beforeEach(() => {
+    drawn.length = 0;
+    setSvgDrawer(async (text) => {
+      drawn.push(text);
+      const p = prepareSvg(text);
+      if ("why" in p) return p;
+      const rgb = new Uint8Array(p.width * p.height * 3).fill(200);
+      return { png: encodePng({ w: p.width, h: p.height, rgb }), width: p.width, height: p.height };
+    });
+  });
+  afterEach(() => setSvgDrawer(null));
+
+  /** The size of the PNG on disk at `path`, read from its own header. */
+  const pngSize = (fs: MockFs, path: string): [number, number] | null => {
+    const b = fs.bytes.get(joinPath(path));
+    if (!b) return null;
+    const v = new DataView(b.buffer, b.byteOffset);
+    return [v.getUint32(16), v.getUint32(20)];
+  };
+  /** Where every consumer looks for the picture of the SVG at `abs`. */
+  const pictureOf = (abs: string) => joinPath(DIR, "internals/cache/proxies", imageProxyName(abs));
+  const rows = async (fs: MockFs): Promise<Any[]> =>
+    fs.files.has(joinPath(DIR, "internals/library.json"))
+      ? JSON.parse(await fs.readTextFile(joinPath(DIR, "internals/library.json"))).clips
+      : [];
+
+  it("linked by import_media's path: a picture row, and its PNG drawn at its own size scaled to 1024", async () => {
+    const fs = new MockFs();
+    const abs = "D:/Brand/logo.svg";
+    fs.bytes.set(joinPath(abs), utf8(SVG));
+    const r = (await importMediaTool({ source: { path: abs } }, ctxWith(fs))) as Any;
+    expect(r).toMatchObject({ ok: true, kind: "image", filename: "logo.svg", external: true });
+    expect(pngSize(fs, pictureOf(abs))).toEqual([1024, 512]);
+    expect((await rows(fs)).map((c) => [c.filename, c.kind])).toEqual([["logo.svg", "image"]]);
+    expect(drawn).toEqual([SVG]);
+  });
+
+  it("copied in from bytes, named or typed only: its PNG is where the copy's picture is looked for", async () => {
+    const fs = new MockFs();
+    const named = (await importMediaTool(
+      { source: { bytes: btoa(SVG) }, name: "badge.svg" },
+      ctxWith(fs),
+    )) as Any;
+    expect(named).toMatchObject({ ok: true, kind: "image" });
+    const [row] = await rows(fs);
+    expect(row.path).toMatch(/^library\/media_[0-9a-f]{12}\.svg$/);
+    expect(pngSize(fs, pictureOf(joinPath(DIR, row.path)))).toEqual([1024, 512]);
+    const typed = (await importMediaTool(
+      { source: { bytes: btoa(SVG.replace("#f00", "#0f0")), mimeType: "image/svg+xml" } },
+      ctxWith(fs),
+    )) as Any;
+    expect(typed).toMatchObject({ ok: true, kind: "image" });
+    const copy = (await rows(fs)).find((c) => c.id === typed.media_ref);
+    expect(copy.path).toMatch(/\.svg$/);
+    expect(pngSize(fs, pictureOf(joinPath(DIR, copy.path)))).toEqual([1024, 512]);
+    expect(drawn).toHaveLength(2);
+  });
+
+  it("is a picture whatever kind a caller gave it", async () => {
+    const fs = new MockFs();
+    const r = (await importMediaTool(
+      { source: { bytes: btoa(SVG) }, name: "logo.svg", kind: "video" },
+      ctxWith(fs),
+    )) as Any;
+    expect(r).toMatchObject({ ok: true, kind: "image" });
+    expect((await rows(fs))[0].kind).toBe("image");
+  });
+
+  it("from a folder, beside other media", async () => {
+    const fs = new MockFs();
+    fs.bytes.set(joinPath("D:/Brand/logo.svg"), utf8(SVG));
+    fs.bytes.set(joinPath("D:/Brand/sting.wav"), new Uint8Array([1, 2]));
+    const r = (await importMediaTool({ source: { path: "D:/Brand" } }, ctxWith(fs))) as Any;
+    expect(r.ok).toBe(true);
+    expect(r.imported.map((i: Any) => [i.filename, i.kind]).sort()).toEqual([
+      ["logo.svg", "image"],
+      ["sting.wav", "audio"],
+    ]);
+    expect(pngSize(fs, pictureOf("D:/Brand/logo.svg"))).toEqual([1024, 512]);
+  });
+
+  it("dropped or picked by the person, linked in place: the same door, the same picture", async () => {
+    const fs = new MockFs();
+    const abs = "E:/Art/mark.svg";
+    fs.bytes.set(joinPath(abs), utf8(SVG));
+    const store = new ProjectStoreAccess(DIR, fs);
+    const up = await importFileByReference("p1", abs, store);
+    expect(up.name).toBe("mark.svg");
+    expect(pngSize(fs, pictureOf(abs))).toEqual([1024, 512]);
+    expect((await rows(fs))[0].kind).toBe("image");
+  });
+
+  // Whether a file is an SVG is decided once, at the door, from what is in it: never from its name or its type, which a
+  // caller chooses. Every reader tells an SVG by the name of the file it reads, so the door keeps every SVG under a name
+  // that says so, and refuses a file whose name says SVG while what is in it is not one.
+  describe("is told by what is in it, never by its name or type", () => {
+    const rowOf = async (fs: MockFs, id: string): Promise<Any> =>
+      (await rows(fs)).find((c) => c.id === id);
+    /** import_media, with a refusal (which the tool host turns into a reply) read as one. */
+    const tried = (args: Any, fs: MockFs): Promise<Any> =>
+      importMediaTool(args, ctxWith(fs)).catch((e: unknown) => ({
+        ok: false,
+        error: String((e as Error).message),
+      }));
+
+    it("linked by a path that ends in .svg, under a name of the agent's own: drawn at the door and linked", async () => {
+      const fs = new MockFs();
+      fs.bytes.set(joinPath("D:/Brand/logo.svg"), utf8(SVG));
+      const r = await tried({ source: { path: "D:/Brand/logo.svg" }, name: "Logo" }, fs);
+      expect(r).toMatchObject({ ok: true, kind: "image", filename: "Logo", external: true });
+      expect((await rowOf(fs, r.media_ref)).path).toBe("D:/Brand/logo.svg");
+      expect(pngSize(fs, pictureOf("D:/Brand/logo.svg"))).toEqual([1024, 512]);
+      expect(drawn).toEqual([SVG]);
+    });
+
+    for (const [what, path, args] of [
+      ["named as one", "D:/Brand/mark", { source: { path: "D:/Brand/mark" }, name: "mark.svg" }],
+      [
+        "typed as one only",
+        "D:/Brand/badge",
+        { source: { path: "D:/Brand/badge", mimeType: "image/svg+xml" } },
+      ],
+      ["neither, but one inside", "D:/Brand/seal", { source: { path: "D:/Brand/seal" } }],
+    ] as const)
+      it(`linked by a path whose name does not end in .svg, ${what}: copied in under .svg, the file left where it is`, async () => {
+        const fs = new MockFs();
+        fs.bytes.set(joinPath(path), utf8(SVG));
+        const r = await tried(args, fs);
+        expect(r).toMatchObject({ ok: true, kind: "image", external: false });
+        expect(r.note).toBe(
+          `'${r.filename}' is an SVG picture whose file name does not end in .svg, so it was copied into the ` +
+            `project's library instead of being linked where it is.`,
+        );
+        const copy = await rowOf(fs, r.media_ref);
+        expect(copy.path).toMatch(/^library\/media_[0-9a-f]{12}\.svg$/);
+        expect(copy.external).toBeUndefined();
+        expect(fs.bytes.get(joinPath(DIR, copy.path))).toEqual(utf8(SVG));
+        expect(pngSize(fs, pictureOf(joinPath(DIR, copy.path)))).toEqual([1024, 512]);
+        expect(fs.bytes.get(joinPath(path))).toEqual(utf8(SVG));
+        expect([...fs.bytes.keys()].filter((k) => k.includes("/proxies/"))).toHaveLength(1);
+      });
+
+    it("copied in from bytes under a name of the agent's own, a picture's type, or nothing at all: kept under .svg", async () => {
+      const fs = new MockFs();
+      for (const [args, fill] of [
+        [{ name: "Logo", kind: "image" }, "#f00"],
+        [{ mimeType: "image/png" }, "#0f0"],
+        [{}, "#00f"],
+      ] as const) {
+        const { mimeType, ...rest } = args as Any;
+        const source = {
+          bytes: btoa(SVG.replace("#f00", fill)),
+          ...(mimeType ? { mimeType } : {}),
+        };
+        const r = await tried({ source, ...rest }, fs);
+        expect(r, JSON.stringify(args)).toMatchObject({ ok: true, kind: "image" });
+        const copy = await rowOf(fs, r.media_ref);
+        expect(copy.path, JSON.stringify(args)).toMatch(/^library\/media_[0-9a-f]{12}\.svg$/);
+        expect(pngSize(fs, pictureOf(joinPath(DIR, copy.path)))).toEqual([1024, 512]);
+      }
+    });
+
+    // Merged with art-daddy/artdaddy#113 (16 Dec), which refuses a link unread when its server says it sent something
+    // other than media. An SVG is XML text, and a server that does not know the type says so; and a link that nothing
+    // names is told by what is in it, as every import is.
+    /** A link's answer of `body`, typed `type` (no type at all when null), and whether anyone read past its headers. */
+    const linkAnswers = (body: Uint8Array, type: string | null): { read: () => boolean } => {
+      let pulled = false;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              new ReadableStream(
+                {
+                  pull(c) {
+                    pulled = true;
+                    c.enqueue(body);
+                    c.close();
+                  },
+                },
+                { highWaterMark: 0 },
+              ),
+              type ? { headers: { "content-type": type } } : undefined,
+            ),
+        ),
+      );
+      return { read: () => pulled };
+    };
+
+    it("from a link sent as XML or plain text under an SVG's name, or untyped where nothing names it: a picture, kept under .svg", async () => {
+      for (const [type, args, filename] of [
+        [
+          "text/xml",
+          { source: { url: "https://example.org/brand/logo.svg" }, name: "Company logo" },
+          "Company logo.svg",
+        ],
+        [
+          "application/xml; charset=utf-8",
+          { source: { url: "https://example.org/brand/mark" }, name: "mark.svg" },
+          "mark.svg",
+        ],
+        [
+          "text/plain",
+          {
+            source: { url: "https://example.org/badge", mimeType: "image/svg+xml" },
+            name: "Badge",
+          },
+          "Badge.svg",
+        ],
+        [
+          null,
+          { source: { url: "https://cdn.example.org/api/assets/7f3a" }, name: "Brand mark" },
+          "Brand mark",
+        ],
+        [
+          "application/octet-stream",
+          { source: { url: "https://cdn.example.org/api/assets/7f3b" } },
+          "7f3b",
+        ],
+      ] as const) {
+        const fs = new MockFs();
+        linkAnswers(utf8(SVG), type);
+        const said = JSON.stringify([type, args]);
+        const r = await tried(args, fs);
+        expect(r, said).toMatchObject({ ok: true, kind: "image", filename });
+        const copy = await rowOf(fs, r.media_ref);
+        expect(copy.path, said).toMatch(/^library\/media_[0-9a-f]{12}\.svg$/);
+        expect(fs.bytes.get(joinPath(DIR, copy.path)), said).toEqual(utf8(SVG));
+        expect(pngSize(fs, pictureOf(joinPath(DIR, copy.path))), said).toEqual([1024, 512]);
+      }
+    });
+
+    it("from a link: a page under an SVG's name, XML nothing calls an SVG and plain text under a song's name are refused unread, an XML file that is no SVG by what is in it, and nothing is kept", async () => {
+      const fs = new MockFs();
+      const page = utf8("<!doctype html><html><body><form>Sign in</form></body></html>");
+      for (const [type, args] of [
+        [
+          "text/html; charset=utf-8",
+          { source: { url: "https://example.org/brand/logo.svg" }, name: "Logo" },
+        ],
+        ["text/xml", { source: { url: "https://example.org/brand/feed" }, name: "Brand feed" }],
+        ["text/plain", { source: { url: "https://example.org/brand/logo.svg" }, name: "song.mp3" }],
+      ] as const) {
+        const link = linkAnswers(page, type);
+        const said = JSON.stringify([type, args]);
+        expect(await tried(args, fs), said).toEqual({
+          ok: false,
+          error:
+            `that link sent ${type.split(";")[0]}, not a picture, video, sound or subtitle file, so there is nothing ` +
+            `to import. Use the file's own link; for a video page (YouTube and similar) use download_video.`,
+        });
+        expect(link.read(), said).toBe(false);
+      }
+      linkAnswers(
+        utf8(`<?xml version="1.0"?><Error><Code>NoSuchKey</Code></Error>`),
+        "application/xml",
+      );
+      expect(await tried({ source: { url: "https://example.org/brand/logo.svg" } }, fs)).toEqual({
+        ok: false,
+        error:
+          "'logo.svg' can't be used as a picture: it is named as an SVG picture, but what is in it is not one.",
+      });
+      expect(await rows(fs)).toEqual([]);
+      expect([...fs.bytes.keys()]).toEqual([]);
+      expect(drawn).toEqual([]);
+    });
+
+    it("refuses a damaged SVG and a file named as an SVG that is not one, whatever the agent named it, and keeps nothing", async () => {
+      const fs = new MockFs();
+      fs.bytes.set(
+        joinPath("D:/Brand/broken.svg"),
+        utf8(`<svg xmlns="http://www.w3.org/2000/svg"><g></svg>`),
+      );
+      fs.bytes.set(joinPath("D:/Brand/page.svg"), utf8("<html><body>404 Not Found</body></html>"));
+      fs.bytes.set(joinPath("D:/Brand/photo"), new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]));
+      expect(await tried({ source: { path: "D:/Brand/broken.svg" }, name: "Logo" }, fs)).toEqual({
+        ok: false,
+        error:
+          "'Logo' can't be used as a picture: it is damaged or is not really an SVG picture. Use a complete copy, or " +
+          "save it again from the app that made it.",
+      });
+      for (const args of [
+        { source: { path: "D:/Brand/page.svg" }, name: "Logo" },
+        { source: { path: "D:/Brand/photo" }, name: "photo.svg" },
+        { source: { path: "D:/Brand/photo", mimeType: "image/svg+xml" } },
+      ]) {
+        const r = await tried(args, fs);
+        expect(r.ok, JSON.stringify(args)).toBe(false);
+        expect(r.error, JSON.stringify(args)).toMatch(
+          /^'[^']+' can't be used as a picture: it is named as an SVG picture, but what is in it is not one\.$/,
+        );
+      }
+      expect(await rows(fs)).toEqual([]);
+      expect(
+        [...fs.bytes.keys()].filter((k) => k.includes("/proxies/") || k.includes("/library/")),
+      ).toEqual([]);
+      expect(reasons()).toEqual(["other", "other", "other", "other"]);
+    });
+
+    it("never moves the person's file to copy it in, where the desktop stages a linked file without reading it", async () => {
+      class StagingFs extends MockFs {
+        moved: string[] = [];
+        async appendBytes(): Promise<void> {}
+        async probeMedia(p: string, headBytes: number) {
+          const b = await this.readBytes(p);
+          return {
+            id12: "0123456789ab",
+            sha256: "0".repeat(64),
+            size: b.length,
+            head: b.subarray(0, headBytes),
+          };
+        }
+        async rename(from: string, to: string): Promise<void> {
+          this.moved.push(joinPath(from));
+          this.bytes.set(joinPath(to), await this.readBytes(from));
+          this.bytes.delete(joinPath(from));
+        }
+      }
+      const fs = new StagingFs();
+      fs.bytes.set(joinPath("D:/Brand/mark"), utf8(SVG));
+      const r = await tried({ source: { path: "D:/Brand/mark" }, name: "mark.svg" }, fs);
+      expect(r).toMatchObject({ ok: true, external: false, media_ref: "media_0123456789ab" });
+      expect(fs.moved).not.toContain(joinPath("D:/Brand/mark"));
+      expect(fs.bytes.get(joinPath("D:/Brand/mark"))).toEqual(utf8(SVG));
+      expect(fs.bytes.get(joinPath(DIR, "library/media_0123456789ab.svg"))).toEqual(utf8(SVG));
+    });
+  });
+
+  // A row that is never published leaves no picture behind (art-daddy/backlog#348): the picture is kept once the row is,
+  // for the file the row names, and one the app had no time to keep is drawn on first use.
+  //
+  // KNOWN, art-daddy/backlog#348 (held out of app 0.30.0): the door keeps the picture BEFORE the row, as #102 does, and
+  // draws it again on every import, so each of these fails today: a publish that does not land leaves its picture
+  // behind, a second link to the same drawing keeps one of its own, and a picture that cannot be kept refuses the import.
+  // Remove `.fails` when the change lands.
+  describe("keeps its picture for a published row only", () => {
+    const pictures = (fs: MockFs) => [...fs.bytes.keys()].filter((k) => k.includes("/proxies/"));
+    const LINKED = "D:/Brand/logo.svg";
+
+    for (const [how, linked] of [
+      ["linked", LINKED],
+      ["copied in", undefined],
+    ] as const) {
+      it.fails(`${how}: a publish the closed project abandons leaves no picture`, async () => {
+        const fs = new MockFs();
+        fs.bytes.set(joinPath(LINKED), utf8(SVG));
+        const store = new ProjectStoreAccess(DIR, fs);
+        endProjectSession(DIR);
+        await expect(
+          registerLibraryClip(store, utf8(SVG), "logo.svg", "image", undefined, linked),
+        ).rejects.toBeInstanceOf(ProjectClosingError);
+        expect(drawn).toEqual([SVG]); // drawn at the door, and not kept
+        expect(await rows(fs)).toEqual([]);
+        expect(pictures(fs)).toEqual([]);
+      });
+
+      it.fails(`${how}: a publish a Stop turned back leaves no picture`, async () => {
+        const fs = new MockFs();
+        fs.bytes.set(joinPath(LINKED), utf8(SVG));
+        registerTestDocument(DIR);
+        const stopped = new AbortController();
+        stopped.abort();
+        await expect(
+          registerLibraryClip(
+            new ProjectStoreAccess(DIR, fs),
+            utf8(SVG),
+            "logo.svg",
+            "image",
+            undefined,
+            linked,
+            { signal: stopped.signal },
+          ),
+        ).rejects.toBeInstanceOf(MutationAbortedError);
+        expect(await rows(fs)).toEqual([]);
+        expect(pictures(fs)).toEqual([]);
+      });
+
+      it.fails(`${how}: a catalog the disk will not write leaves no picture`, async () => {
+        class FullDisk extends MockFs {
+          async writeTextFile(p: string, c: string): Promise<void> {
+            if (p.includes("library.json")) throw new Error("ENOSPC: no space left on device");
+            return super.writeTextFile(p, c);
+          }
+        }
+        const fs = new FullDisk();
+        fs.bytes.set(joinPath(LINKED), utf8(SVG));
+        await expect(
+          registerLibraryClip(
+            new ProjectStoreAccess(DIR, fs),
+            utf8(SVG),
+            "logo.svg",
+            "image",
+            undefined,
+            linked,
+          ),
+        ).rejects.toThrow(/ENOSPC/);
+        expect(pictures(fs)).toEqual([]);
+      });
+    }
+
+    it.fails(
+      "a second link to the same drawing makes no picture of its own: the row names the first file",
+      async () => {
+        const fs = new MockFs();
+        fs.bytes.set(joinPath(LINKED), utf8(SVG));
+        fs.bytes.set(joinPath("E:/Copies/logo-2.svg"), utf8(SVG));
+        const first = (await importMediaTool({ source: { path: LINKED } }, ctxWith(fs))) as Any;
+        const again = (await importMediaTool(
+          { source: { path: "E:/Copies/logo-2.svg" } },
+          ctxWith(fs),
+        )) as Any;
+        expect(again).toMatchObject({ ok: true, media_ref: first.media_ref, existed: true });
+        expect(pictures(fs)).toEqual([pictureOf(LINKED)]);
+      },
+    );
+
+    it.fails(
+      "a picture the app had no time to keep once the row was published is drawn on first use",
+      async () => {
+        class StopsAtPictures extends MockFs {
+          stopped = true;
+          async writeBytes(p: string, b: Uint8Array): Promise<void> {
+            if (this.stopped && p.includes("/proxies/")) throw new Error("the app stopped here");
+            return super.writeBytes(p, b);
+          }
+        }
+        const fs = new StopsAtPictures();
+        fs.bytes.set(joinPath(LINKED), utf8(SVG));
+        const r = (await importMediaTool({ source: { path: LINKED } }, ctxWith(fs))) as Any;
+        expect(r).toMatchObject({ ok: true, kind: "image", external: true });
+        expect(pictures(fs)).toEqual([]);
+        // The next launch: the first consumer asks for the picture.
+        fs.stopped = false;
+        const runner = { run: vi.fn() } as Any;
+        expect(await stillPicture(new ProjectStoreAccess(DIR, fs), runner, LINKED)).toEqual({
+          path: pictureOf(LINKED),
+        });
+        expect(pngSize(fs, pictureOf(LINKED))).toEqual([1024, 512]);
+        expect(drawn).toEqual([SVG, SVG]);
+        expect(runner.run).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  // The review of #118: an SVG changed where it lies and brought in again must show its new picture to every consumer of
+  // the media the door returns. The door draws the picture again on every import, under the name of the file the row
+  // links (#102), so the export and the stage show the new one.
+  //
+  // KNOWN, art-daddy/backlog#390 (since #102; the copy design that closes it is for 0.30.1): what else is made from that
+  // picture is named by the same path and made once, so a model's reference (its JPEG) and the tile (its poster) keep the
+  // old picture, and the media brought in first, linked to the same file, shows the new one in the export and on the
+  // stage. Remove `.fails` from each when it holds.
+  describe("changed where it lies and brought in again", () => {
+    const RED = "#ff0000";
+    const BLUE = "#0000ff";
+    const drawingIn = (fill: string) =>
+      `<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><rect width="100" height="50" fill="${fill}"/></svg>`;
+    const rgbOf = (fill: string) => [1, 3, 5].map((i) => parseInt(fill.slice(i, i + 2), 16));
+
+    beforeEach(() => {
+      setClipDrawer();
+      setAssetUrlConverter((p) => `asset://${p}`);
+      setAssetAccessGrant(async () => undefined);
+      clearSourceUrlCache();
+    });
+    afterEach(() => {
+      _resetAssetAccess();
+      clearSourceUrlCache();
+    });
+    /** A drawer that paints the picture in the colour the SVG fills it with, so a picture says what it was drawn from. */
+    function setClipDrawer(): void {
+      setSvgDrawer(async (text) => {
+        drawn.push(text);
+        const p = prepareSvg(text);
+        if ("why" in p) return p;
+        const [r, g, b] = rgbOf(/fill="(#[0-9a-f]{6})"/.exec(text)?.[1] ?? "#000000");
+        const rgb = new Uint8Array(p.width * p.height * 3);
+        for (let i = 0; i < rgb.length; i += 3) rgb.set([r, g, b], i);
+        return {
+          png: encodePng({ w: p.width, h: p.height, rgb }),
+          width: p.width,
+          height: p.height,
+        };
+      });
+    }
+    /** The colour of the picture in the file at `path`. */
+    const colourIn = (fs: MockFs, path: string): string => {
+      const b = fs.bytes.get(joinPath(path));
+      if (!b) return `nothing at ${path}`;
+      const { rgb } = decodePng(b);
+      return `#${[...rgb.subarray(0, 3)].map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+    };
+    /** ffmpeg as the model's encoder runs it, made a copy: what it is handed is what it makes. */
+    const copier = (fs: MockFs) => ({
+      run: vi.fn(async (_program: string, args: string[]) => {
+        const from = fs.bytes.get(joinPath(args[args.indexOf("-i") + 1]));
+        if (from) fs.bytes.set(joinPath(args[args.length - 1]), from);
+        return { code: from ? 0 : 1, stdout: "", stderr: "" };
+      }),
+    });
+
+    /** What each consumer shows of `ref`: the export's still (timeline/render.ts reads stillPicture), a model's
+     *  reference (encodeImageForGemini), the preview's stage (preview/resolve.ts), and the library tile and timeline
+     *  clip (components/ClipThumbnail.tsx: the poster, else the picture). */
+    async function seenAs(fs: MockFs, ref: string): Promise<Record<string, string>> {
+      const store = new ProjectStoreAccess(DIR, fs);
+      const runner = copier(fs);
+      const abs = (await store.resolveRef(ref))!;
+      const still = await stillPicture(store, runner, abs);
+      const model = await encodeImageForGemini({ store, runner } as Any, abs);
+      const url = (await resolvePreviewUrl(store, ref)) ?? "";
+      const poster = joinPath(DIR, posterRel(abs));
+      const tile = fs.bytes.has(poster) ? poster : joinPath(DIR, imageProxyRel(abs));
+      return {
+        export: "path" in still ? colourIn(fs, still.path) : still.error,
+        model: colourIn(fs, model),
+        stage: colourIn(fs, url.replace(/^asset:\/\//, "")),
+        tile: colourIn(fs, tile),
+      };
+    }
+    const all = (fill: string) => ({ export: fill, model: fill, stage: fill, tile: fill });
+
+    type BringIn = (fs: MockFs, path: string) => Promise<string>;
+    /** The drawing in `first` brought in through `bringIn`, its file changed to `then` where it lies, and brought in
+     *  again: what every consumer shows of each. */
+    async function played(bringIn: BringIn, first: string, then: string) {
+      const fs = new MockFs();
+      const path = "D:/Brand/logo.svg";
+      fs.bytes.set(joinPath(path), utf8(drawingIn(first)));
+      const before = await bringIn(fs, path);
+      const firstSeen = await seenAs(fs, before);
+      // The timeline's poster, cut from that picture as the indexer cuts it (preview/mediaProxy.ts).
+      const shown = (await new ProjectStoreAccess(DIR, fs).resolveRef(before))!;
+      fs.bytes.set(
+        joinPath(DIR, posterRel(shown)),
+        fs.bytes.get(joinPath(DIR, imageProxyRel(shown)))!,
+      );
+      fs.bytes.set(joinPath(path), utf8(drawingIn(then)));
+      const after = await bringIn(fs, path);
+      const afterSeen = await seenAs(fs, after);
+      return { before, after, firstSeen, afterSeen, beforeSeenAgain: await seenAs(fs, before) };
+    }
+
+    const doors: [string, BringIn][] = [
+      [
+        "import_media with the file's path",
+        async (fs, path) =>
+          ((await importMediaTool({ source: { path } }, ctxWith(fs))) as Any).media_ref,
+      ],
+      [
+        "import_media with its folder",
+        async (fs, path) =>
+          (
+            (await importMediaTool(
+              { source: { path: path.slice(0, path.lastIndexOf("/")) } },
+              ctxWith(fs),
+            )) as Any
+          ).imported[0].media_ref,
+      ],
+      [
+        "the person's pick or drop",
+        async (fs, path) =>
+          (await importFileByReference("p1", path, new ProjectStoreAccess(DIR, fs))).id,
+      ],
+    ];
+    for (const [door, bringIn] of doors)
+      for (const [first, then] of [
+        [RED, BLUE],
+        [BLUE, RED],
+      ]) {
+        // Played once per case; each check below reads it.
+        let scene: ReturnType<typeof played> | null = null;
+        const seen = () => (scene ??= played(bringIn, first, then));
+        const name = `${door}: ${first} then ${then} at the same path`;
+
+        it(`${name}: what came in again shows its new picture in the export and on the stage`, async () => {
+          const s = await seen();
+          expect(s.firstSeen).toEqual(all(first));
+          expect(s.after).not.toBe(s.before);
+          expect([s.afterSeen.export, s.afterSeen.stage]).toEqual([then, then]);
+        });
+        it.fails(
+          `${name}: a model's reference of what came in again shows its new picture (known: art-daddy/backlog#390)`,
+          async () => {
+            expect((await seen()).afterSeen.model).toBe(then);
+          },
+        );
+        it.fails(
+          `${name}: the tile of what came in again shows its new picture (known: art-daddy/backlog#390)`,
+          async () => {
+            expect((await seen()).afterSeen.tile).toBe(then);
+          },
+        );
+        it.fails(
+          `${name}: what was brought in first still shows what it was brought in with (known: art-daddy/backlog#390)`,
+          async () => {
+            expect((await seen()).beforeSeenAgain).toEqual(all(first));
+          },
+        );
+      }
+  });
+
+  /** A file that cannot be drawn: what the caller is told, and that nothing of it stayed. */
+  async function refused(text: string | Uint8Array): Promise<{ error: string; fs: MockFs }> {
+    const fs = new MockFs();
+    const bytes = typeof text === "string" ? utf8(text) : text;
+    let error = "";
+    try {
+      await registerLibraryClip(new ProjectStoreAccess(DIR, fs), bytes, "logo.svg", "image");
+    } catch (e) {
+      error = String((e as Error).message);
+    }
+    expect(error, "it was not refused").not.toBe("");
+    expect(await rows(fs)).toEqual([]); // no row
+    expect([...fs.bytes.keys()].filter((k) => k.includes("/library/"))).toEqual([]); // no copy
+    expect([...fs.bytes.keys()].filter((k) => k.includes("/proxies/"))).toEqual([]); // no picture
+    return { error, fs };
+  }
+  const reasons = () => tele.items.map((i) => i.facts.reason);
+
+  it("refuses a damaged SVG with why, and keeps nothing", async () => {
+    const { error } = await refused(`<svg xmlns="http://www.w3.org/2000/svg"><g></svg>`);
+    expect(error).toBe(
+      "'logo.svg' can't be used as a picture: it is damaged or is not really an SVG picture. Use a complete copy, " +
+        "or save it again from the app that made it.",
+    );
+    expect(reasons()).toEqual(["other"]);
+  });
+
+  it("refuses an SVG over 16 MB, before it is drawn, as too large", async () => {
+    const huge = new Uint8Array(SVG_MAX_BYTES + 1).fill(0x20);
+    const { error } = await refused(huge);
+    expect(error).toContain(
+      "can't be used as a picture: it is 16.0 MB, and an SVG picture can be at most 16.0 MB",
+    );
+    expect(drawn).toEqual([]);
+    expect(reasons()).toEqual(["image_too_large"]);
+  });
+
+  it("refuses an SVG that would draw at a giant size, or come to billions of shapes, as too large", async () => {
+    const giant = await refused(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="9000000" height="10"/>`,
+    );
+    expect(giant.error).toContain(
+      "it is set to draw at 9,000,000 x 10 pixels, far larger than any picture.",
+    );
+    let levels = `<g id="l0"><rect width="1" height="1"/></g>`;
+    for (let i = 1; i < 12; i++)
+      levels += `<g id="l${i}">${`<use href="#l${i - 1}"/>`.repeat(8)}</g>`;
+    const bomb = await refused(
+      `<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><defs>${levels}</defs><use href="#l11"/></svg>`,
+    );
+    expect(bomb.error).toContain("it would take too long to draw");
+    expect(reasons()).toEqual(["image_too_large", "image_too_large"]);
+  });
+
+  it("refuses, in words and with the word for why, an SVG of too many shapes, one whose entities grow it or read other files, and one with another SVG inside", async () => {
+    const NS = 'xmlns="http://www.w3.org/2000/svg"';
+    const many = await refused(`<svg ${NS}>${"<g/>".repeat(200_001)}</svg>`);
+    expect(many.error).toContain("it has more than 200,000 shapes, too many to draw.");
+    let laughs = `<!ENTITY l0 "lol">`;
+    for (let i = 1; i < 10; i++) laughs += `<!ENTITY l${i} "${`&l${i - 1};`.repeat(10)}">`;
+    const grows = await refused(`<!DOCTYPE svg [${laughs}]><svg ${NS}><text>&l9;</text></svg>`);
+    expect(grows.error).toContain(
+      "it repeats its own text so many times that it would grow too large to draw.",
+    );
+    const reads = await refused(
+      `<!DOCTYPE svg [<!ENTITY x SYSTEM "file:///C:/Windows/win.ini">]><svg ${NS}><text>&x;</text></svg>`,
+    );
+    expect(reads.error).toContain(
+      "it asks to read other files as it is opened, which ArtDaddy does not allow.",
+    );
+    const inner = `data:image/svg+xml;base64,${btoa(`<svg ${NS}/>`)}`;
+    const nested = await refused(`<svg ${NS}><image href="${inner}" width="1" height="1"/></svg>`);
+    expect(nested.error).toContain(
+      "it has another SVG picture or a style sheet written inside it, which ArtDaddy does not draw.",
+    );
+    expect(reasons()).toEqual(["image_too_large", "image_too_large", "other", "other"]);
+  });
+
+  it("refuses an SVG the web view could not draw, and says so", async () => {
+    setSvgDrawer(async () => {
+      throw new Error("the canvas went away");
+    });
+    const { error } = await refused(SVG);
+    expect(error).toBe(
+      "'logo.svg' can't be used as a picture: it could not be drawn as a picture.",
+    );
+  });
+
+  // Drawing an SVG ends within its time (art-daddy/backlog#347): one whose effects or layers come to more than may be
+  // drawn, or that its trial drawings find too slow, is refused in words, and reported as too large.
+  it("refuses, in words and as too large, an SVG whose effects or layers would take too long, or that its trials find too slow", async () => {
+    const NS = 'xmlns="http://www.w3.org/2000/svg"';
+    const blurs = await refused(
+      `<svg ${NS} width="64" height="64"><filter id="f">${'<feGaussianBlur stdDeviation="1"/>'.repeat(17)}</filter>` +
+        `<rect width="64" height="64" filter="url(#f)"/></svg>`,
+    );
+    expect(blurs.error).toBe(
+      "'logo.svg' can't be used as a picture: its effects ask for so much work that it would take too long to draw.",
+    );
+    const deep = await refused(
+      `<svg ${NS} width="64" height="64">${'<g opacity=".5">'.repeat(100)}<rect width="9" height="9"/>${"</g>".repeat(100)}</svg>`,
+    );
+    expect(deep.error).toBe(
+      "'logo.svg' can't be used as a picture: it stacks so many see-through, masked or filtered layers inside one " +
+        "another that it would take too long to draw.",
+    );
+    setSvgDrawer(async () => SVG_TOO_SLOW);
+    const slow = await refused(SVG);
+    expect(slow.error).toBe(
+      "'logo.svg' can't be used as a picture: it would take too long to draw, even at the smallest size a picture " +
+        "is drawn at.",
+    );
+    expect(reasons()).toEqual(["image_too_large", "image_too_large", "image_too_large"]);
+  });
+
+  // A picture the computer is drawing too slowly right now (art-daddy/backlog#423) is refused in words that say it is the
+  // computer, and never reported as a file too large: the PC the times were set on would have drawn it in time.
+  it("refuses an SVG this computer draws too slowly right now in words that say so, not as too large", async () => {
+    setSvgDrawer(async () => SVG_DRAWS_SLOWLY);
+    const { error } = await refused(SVG);
+    expect(error).toBe(
+      "'logo.svg' can't be used as a picture: this computer is drawing too slowly right now to finish it in time. " +
+        "Try again when the computer is less busy.",
+    );
+    expect(reasons()).toEqual(["other"]);
+  });
+
+  // What a file is is told from all of it when its notes run long (art-daddy/backlog#350): one that only starts like an
+  // SVG is refused under a picture's name as what it is, a file ArtDaddy cannot use, not as one too large.
+  it("refuses a file that starts like an SVG and is none, under a picture's name, as unusable rather than too large", async () => {
+    const fs = new MockFs();
+    let error = "";
+    try {
+      await registerLibraryClip(
+        new ProjectStoreAccess(DIR, fs),
+        utf8(`<!--${"n".repeat(70 * 1024)}--><html><body>busy</body></html>`),
+        "page.png",
+        "image",
+      );
+    } catch (e) {
+      error = String((e as Error).message);
+    }
+    expect(error).toBe(
+      "'page.png' can't be used as a picture: it starts like an SVG picture, but what is in it is not one.",
+    );
+    expect(await rows(fs)).toEqual([]);
+    expect(reasons()).toEqual(["other"]);
+  });
+
+  it("judges a staged file by its size before reading it, so an oversized one never enters the web view", async () => {
+    // The desktop describes a linked file by a native probe and reads it only when it is drawn.
+    class StagingFs extends MockFs {
+      reads: string[] = [];
+      async appendBytes(): Promise<void> {}
+      async probeMedia(p: string) {
+        const b = this.bytes.get(joinPath(p)) ?? new Uint8Array();
+        return {
+          id12: "0123456789ab",
+          sha256: "0".repeat(64),
+          size: SVG_MAX_BYTES + 5,
+          head: b.subarray(0, 64),
+        };
+      }
+      async readBytes(p: string): Promise<Uint8Array> {
+        this.reads.push(p);
+        return super.readBytes(p);
+      }
+    }
+    const fs = new StagingFs();
+    fs.bytes.set(joinPath("D:/Maps/world.svg"), utf8(SVG));
+    const r = await importMediaTool({ source: { path: "D:/Maps/world.svg" } }, ctxWith(fs)).catch(
+      (e: unknown) => ({ ok: false, error: String(e) }),
+    );
+    expect((r as Any).ok).toBe(false);
+    expect(String((r as Any).error)).toContain("an SVG picture can be at most 16.0 MB");
+    expect(fs.reads).toEqual([]);
+    expect(drawn).toEqual([]);
+  });
+
+  // art-daddy/backlog#340: every way the door turns a file away hands the editor stream the file's name, so each refusal
+  // above is walked again here for what would leave. In the build as shipped nothing of the name does; once the build tells
+  // a refused file's name and type, its own name and its type leave and nothing more: never the folder it is in, nor the
+  // words of the refusal.
+  describe("what a refused file tells the editor stream", () => {
+    const FOLDER = "D:/Brand Kit/Client Secret";
+    const NS = 'xmlns="http://www.w3.org/2000/svg"';
+    /** The keys an import item may carry once the build tells a refused file's name and type. */
+    const KEYS = ["kind", "at", "ok", "reason", "media", "via", "size_mb", "ms", "ext", "name"];
+    const NOTHING_MORE = /Brand|Client|Secret|D:|picture|damaged|win\.ini|not supported/;
+
+    /** What would leave for the one refusal the editor stream was handed: as shipped, and with the switch on. */
+    async function told(): Promise<{ shipped: Any; on: Any }> {
+      expect(tele.items, "the refusal was handed to the editor stream once").toHaveLength(1);
+      const { shipped, on } = await sentFor(tele.items[0].facts);
+      expect(shipped).toMatchObject({ kind: "import", ok: false });
+      expect(shipped).not.toHaveProperty("name");
+      expect(shipped).not.toHaveProperty("ext");
+      expect(Object.keys(on as object).filter((key) => !KEYS.includes(key))).toEqual([]);
+      expect(JSON.stringify([shipped, on])).not.toMatch(NOTHING_MORE);
+      return { shipped, on };
+    }
+    /** The person brings in `name` from FOLDER (dropped or picked: linked in place), and it is turned away. */
+    async function personBrings(name: string, bytes: Uint8Array, fs = new MockFs()): Promise<void> {
+      const abs = `${FOLDER}/${name}`;
+      fs.bytes.set(joinPath(abs), bytes);
+      await expect(
+        importFileByReference("p1", abs, new ProjectStoreAccess(DIR, fs)),
+      ).rejects.toThrow();
+    }
+
+    it.each([
+      ["a type it does not take", "grade.cube", utf8("LUT_3D_SIZE 2"), "unsupported_type", "cube"],
+      ["a damaged SVG", "broken.svg", utf8(`<svg ${NS}><g></svg>`), "other", "svg"],
+      [
+        "an SVG over 16 MB",
+        "huge.svg",
+        new Uint8Array(SVG_MAX_BYTES + 1).fill(0x20),
+        "image_too_large",
+        "svg",
+      ],
+      [
+        "an SVG set to draw at a giant size",
+        "giant.svg",
+        utf8(`<svg ${NS} width="9000000" height="10"/>`),
+        "image_too_large",
+        "svg",
+      ],
+      [
+        "an SVG that asks to read other files",
+        "reads.svg",
+        utf8(
+          `<!DOCTYPE svg [<!ENTITY x SYSTEM "file:///C:/Windows/win.ini">]><svg ${NS}><text>&x;</text></svg>`,
+        ),
+        "other",
+        "svg",
+      ],
+      [
+        "a file named as an SVG that is not one",
+        "page.svg",
+        utf8("<html><body>404 Not Found</body></html>"),
+        "other",
+        "svg",
+      ],
+    ])(
+      "the person's door, %s: nothing as shipped; its own name and type once told",
+      async (_what, name, bytes, reason, ext) => {
+        await personBrings(name, bytes);
+        const { on } = await told();
+        expect(on).toMatchObject({ ok: false, reason, via: "reference", name, ext });
+      },
+    );
+
+    it("the person's door, an SVG the web view could not draw: the same", async () => {
+      setSvgDrawer(async () => {
+        throw new Error("the canvas went away");
+      });
+      await personBrings("logo.svg", utf8(SVG));
+      const { on } = await told();
+      expect(on).toMatchObject({ ok: false, name: "logo.svg", ext: "svg" });
+    });
+
+    it("the person's door, an SVG whose drawn picture could not be written: the same, with the word for why", async () => {
+      class FullDisk extends MockFs {
+        async writeBytes(p: string, b: Uint8Array): Promise<void> {
+          if (joinPath(p).includes("/proxies/"))
+            throw new Error("There is not enough space on the disk. (os error 112)");
+          return super.writeBytes(p, b);
+        }
+      }
+      const fs = new FullDisk();
+      await personBrings("logo.svg", utf8(SVG), fs);
+      const { on } = await told();
+      expect(on).toMatchObject({ ok: false, reason: "disk_full", name: "logo.svg", ext: "svg" });
+      expect(await rows(fs)).toEqual([]);
+    });
+
+    it("the agent's import_media, whatever it named the file: never the folder, never more than a name and a type", async () => {
+      const cases = [
+        [{ source: { path: `${FOLDER}/broken.svg` } }, { name: "broken.svg", ext: "svg" }],
+        [{ source: { path: `${FOLDER}/broken.svg` }, name: "Logo" }, { name: "Logo" }],
+        [
+          { source: { path: `${FOLDER}/photo` }, name: "photo.svg" },
+          { name: "photo.svg", ext: "svg" },
+        ],
+      ] as const;
+      for (const [args, sent] of cases) {
+        tele.items = [];
+        const fs = new MockFs();
+        fs.bytes.set(joinPath(`${FOLDER}/broken.svg`), utf8(`<svg ${NS}><g></svg>`));
+        fs.bytes.set(
+          joinPath(`${FOLDER}/photo`),
+          new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 0x10]),
+        );
+        await importMediaTool(args as Any, ctxWith(fs)).catch(() => undefined);
+        const { on } = await told();
+        expect(on, JSON.stringify(args)).toMatchObject({ ok: false, reason: "other", ...sent });
+        if (!("ext" in sent)) expect(on, JSON.stringify(args)).not.toHaveProperty("ext");
+      }
+    });
   });
 });

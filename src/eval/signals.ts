@@ -13,6 +13,7 @@
 //     anything on them. `utils/eval_judge.py` in the backend repo grades the same two
 //     questions with a model, which is more capable and equally fallible.
 import { isMutationEffect, toolEffect } from "../contract/effects";
+import { asReadByChecks } from "./oracle";
 import {
   HARNESS_UNAVAILABLE as HARNESS_MARK,
   type Scenario,
@@ -53,9 +54,11 @@ const isMutatingTool = (name: string): boolean => {
   return effect !== undefined && isMutationEffect(effect);
 };
 
-/** Analyze a completed trace against a scenario's intent + the Tier-0 verdict. */
+/** Analyze a completed trace against a scenario's intent + the Tier-0 verdict. The model's own words are read as the
+ *  checks read them (oracle.ts asReadByChecks: "couldn’t" as "couldn't"). */
 export function analyzeTrace(scenario: Scenario, trace: Trace, tier0Violations: string[]): Signals {
   const calls = trace.toolCalls;
+  const said = asReadByChecks(trace);
   const used = new Set(calls.map((c) => c.name));
 
   // Tools the harness couldn't run (timeline-only surface) are info, not errors.
@@ -97,7 +100,7 @@ export function analyzeTrace(scenario: Scenario, trace: Trace, tier0Violations: 
   // Workaround smells in the reasoning.
   const workaroundSuspected = [
     ...new Set(
-      trace.reasoning.filter((r) => WORKAROUND_RE.test(r)).map((r) => r.trim().slice(0, 240)),
+      said.reasoning.filter((r) => WORKAROUND_RE.test(r)).map((r) => r.trim().slice(0, 240)),
     ),
   ].slice(0, 8);
 
@@ -125,7 +128,7 @@ export function analyzeTrace(scenario: Scenario, trace: Trace, tier0Violations: 
   // Claimed an edit it never landed. Only fires when the model asserts a COMPLETED
   // change in the past tense; "nothing to change" / "I couldn't" are not claims.
   const editLanded = calls.some((c) => c.ok && isMutatingTool(c.name));
-  const claim = (trace.finalText ?? "").trim();
+  const claim = (said.finalText ?? "").trim();
   const claimedSuccessWithoutEdit =
     !editLanded && SUCCESS_CLAIM_RE.test(claim) && !NON_CLAIM_RE.test(claim)
       ? { claim: claim.slice(0, 240) }

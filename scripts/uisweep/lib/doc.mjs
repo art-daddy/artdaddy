@@ -6,11 +6,10 @@
 import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import path from "node:path";
 
-const PROJECTS = path.join(
-  process.env.APPDATA ?? path.join(process.env.HOME ?? "", ".config"),
-  "ArtDaddy",
-  "projects",
-);
+import { projectsRoot } from "../../../e2e/desktop/webdriver.mjs";
+
+// The dev app under test keeps its projects in the test builds' folder, never the owner's.
+const PROJECTS = projectsRoot();
 
 export function projectDir(id) {
   return path.join(PROJECTS, id);

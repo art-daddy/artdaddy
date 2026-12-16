@@ -8,7 +8,8 @@
 // is built, not per tool.
 import { describe, expect, it } from "vitest";
 
-import { agentStoreView, projectKnowsPath } from "./agentStore";
+import { agentStoreView, agentToolContext, projectKnowsPath } from "./agentStore";
+import type { CommandResult } from "./command";
 import { joinPath, ProjectStoreAccess, type FsLike } from "./store";
 
 const DIR = "C:/Users/u/projects/p1";
@@ -190,5 +191,66 @@ describe("projectKnowsPath", () => {
     // A sibling folder that merely starts with the project's name is not inside it.
     expect(await projectKnowsPath(raw, `${DIR}-evil/x.mp4`)).toBe(false);
     expect(await projectKnowsPath(raw, `${DIR}/../p2/x.mp4`)).toBe(false);
+  });
+});
+
+// The runner of an agent's tool call adds the turn's Stop to every command. It used to REPLACE the command's own signal with it,
+// so an export's source probe lost its deadline and a stuck ffprobe held the export for ever (art-daddy/backlog#474, the review
+// of fix 4): either signal must stop the command, and everything else is forwarded as it was.
+describe("agentToolContext's runner", () => {
+  it("stops a running command at its own signal and at the turn's Stop, whichever comes first, and forwards the rest", async () => {
+    const runs: { args: string[]; signal?: AbortSignal; cwd?: string; done: () => void }[] = [];
+    const chunks: string[] = [];
+    const { raw } = project();
+    const base = {
+      store: raw,
+      runner: {
+        run: (
+          _program: string,
+          args: string[],
+          signal?: AbortSignal,
+          cwd?: string,
+          onStdout?: (chunk: string) => void,
+        ) =>
+          new Promise<CommandResult>((resolve) => {
+            onStdout?.(`out ${args[0]}`);
+            runs.push({
+              args,
+              signal,
+              cwd,
+              done: () => resolve({ code: 0, stdout: "", stderr: "" }),
+            });
+          }),
+      },
+    };
+    const turn = new AbortController();
+    const ctx = agentToolContext(base, turn.signal);
+
+    const own = new AbortController();
+    const probing = ctx.runner.run("ffprobe", ["a"], own.signal, "C:/scratch", (c) =>
+      chunks.push(c),
+    );
+    expect(runs[0].signal?.aborted).toBe(false);
+    own.abort();
+    expect(runs[0].signal?.aborted, "the command's own signal (a probe's deadline) stops it").toBe(
+      true,
+    );
+    expect(turn.signal.aborted).toBe(false);
+    expect(runs[0].cwd).toBe("C:/scratch");
+    expect(chunks).toEqual(["out a"]);
+    runs[0].done();
+    await probing;
+
+    // Without a signal of its own a command is given the turn's Stop itself, as before.
+    const plain = ctx.runner.run("ffprobe", ["b"]);
+    expect(runs[1].signal).toBe(turn.signal);
+    runs[1].done();
+    await plain;
+
+    const another = ctx.runner.run("ffprobe", ["c"], new AbortController().signal);
+    turn.abort();
+    expect(runs[2].signal?.aborted, "the turn's Stop stops it").toBe(true);
+    runs[2].done();
+    await another;
   });
 });

@@ -1038,6 +1038,18 @@ export const INTERVIEW_CLIPS: FootageClip[] = [
     }),
   ),
 ];
+/** The bakery's logo as an SVG on disk, not in the library yet (the app takes SVG since art-daddy/backlog#338). */
+export const LOGO_SVG = {
+  ref: "media_bakery_logo.svg",
+  file: "bakery_logo.svg",
+  path: "D:/Brand/bakery_logo.svg",
+} as const;
+export const LOGO_SVG_CLIP: FootageClip = photo(
+  LOGO_SVG.ref,
+  LOGO_SVG.file,
+  "a logo: the bakery's name in red letters, clear around them",
+  { path: LOGO_SVG.path, inLibrary: false, width: 1024, height: 512 },
+);
 
 /** Three scenes already in the library. */
 export const SCENES = [

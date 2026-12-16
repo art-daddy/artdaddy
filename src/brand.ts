@@ -19,11 +19,23 @@ export const BRAND = brand.brand;
  *    `com.artdaddy.app` on purpose: changing it strands every install that can
  *    currently auto-update, and they would need a manual reinstall, forever.
  *    It is invisible to users, so there is nothing to gain by touching it.
- *  - `dataFolder` — `<appData>/<dataFolder>` holds every project. Renaming it
- *    hides people's work unless `legacyDataFolders` carries the old name and the
- *    startup migration moves it (src-tauri/src/lib.rs).
+ *  - `dataFolder` — `<appData>/<dataFolder>` holds every project of the shipped
+ *    app. Renaming it hides people's work unless `legacyDataFolders` carries the
+ *    old name and the startup migration moves it (src-tauri/src/lib.rs).
  *  - `legacyDataFolders` — every name this app has ever stored data under, oldest
  *    last. Only ever append; dropping an entry orphans whoever is still on it.
+ *  - `testDataFolder` — `<appData>/<testDataFolder>` holds the projects of every
+ *    other build: dev builds and the QA lanes' builds, under any identifier. Only
+ *    a production build of the shipped app uses `dataFolder`
+ *    (src-tauri/src/build_profile.rs), so a test build never opens, changes or
+ *    signs out of the owner's.
+ *  - `linkScheme` — the sign-in link the browser hands back to the shipped app
+ *    (`artdaddy://auth/callback`, src/api/desktopAuth.ts). Installers register it;
+ *    the sign-in page on artdaddy.app sends every code to it.
+ *  - `devBuild` — the names every other build carries instead: a dev or QA bundle
+ *    is made with them (src-tauri/tauri.dev.conf.json), so its installer never
+ *    installs over, closes or takes the link of the installed app, and a dev
+ *    build signs in through `devBuild.linkScheme` (art-daddy/backlog#465).
  *  - `legacyProductNames` — every `productName` this app has been INSTALLED under.
  *    Windows NSIS keys its uninstall entry and install directory by product name,
  *    not by `bundleIdentifier`, so a rename installs a SECOND copy unless the

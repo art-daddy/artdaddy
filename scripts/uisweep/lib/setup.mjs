@@ -15,8 +15,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  *
  *  The id comes from the ROUTE, not from "newest directory on disk": with a project
  *  already open, a `startsWith('/p/')` wait is satisfied before anything happens, and the
- *  run silently proceeds against the previous project. */
-export async function newProject(d, name, aspect = "9:16") {
+ *  run silently proceeds against the previous project.
+ *
+ *  `onCreated(id)` is called with the app's id the moment the route shows it, before anything
+ *  else can fail: whoever removes the project afterwards removes it by that id (lib/ledger.mjs). */
+export async function newProject(d, name, aspect = "9:16", { onCreated } = {}) {
   // The debugger answers before the app shell renders, so a run started right after
   // launch reports "nothing matching File" and looks like a broken menu.
   await d.waitFor(
@@ -45,12 +48,14 @@ export async function newProject(d, name, aspect = "9:16") {
       } return true; })()`,
   );
   await d.clickText("Create", "button");
-  await d.waitFor(
-    `location.pathname.startsWith('/p/') && location.pathname !== ${JSON.stringify(was)}`,
+  const route = await d.waitFor(
+    `location.pathname.startsWith('/p/') && location.pathname !== ${JSON.stringify(was)} && location.pathname.split('/p/')[1]`,
     30000,
   );
+  const id = decodeURIComponent(String(route));
+  onCreated?.(id);
   await sleep(1500);
-  return String(await d.eval(`location.pathname.split('/p/')[1]`));
+  return id;
 }
 
 /** Import files through the library's hidden file input (the native dialog is undriveable). */

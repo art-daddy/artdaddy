@@ -27,6 +27,10 @@ import type { Page } from "@playwright/test";
 /** Where the app's own folders appear, from the page's side. */
 export const VIRTUAL_ROOT = "/qa-home";
 
+/** What the shell answers when the page asks for this computer's hash (`device_hash`): made up, never read from the
+ *  machine. */
+export const QA_DEVICE_HASH = "0123456789abcdef".repeat(4);
+
 type Args = Record<string, unknown>;
 
 /** The commands that change files. They take turns with the test's reads (`inFileTurn`). */
@@ -368,6 +372,9 @@ export class QaShell {
       // ── a desktop with nothing else running ────────────────────────────────
       case "get_env":
         return null;
+      case "data_folder":
+        // The installed app's folder (src-tauri/src/build_profile.rs), the one this shell's disk has.
+        return "ArtDaddy";
       case "host_platform":
         return hostPlatform();
       case "processor_name":
@@ -417,7 +424,11 @@ export class QaShell {
       case "open_install_link":
       case "open_desktop_auth":
       case "reveal_mcp_bundle":
+      case "open_billing_link":
         return null;
+      case "device_hash":
+        // A made-up hash, never this computer's: the page asks for it only once a server asked it to.
+        return QA_DEVICE_HASH;
       case "plugin:app|version":
         return this.appVersion;
       case "plugin:app|name":

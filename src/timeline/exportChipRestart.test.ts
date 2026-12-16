@@ -47,6 +47,7 @@ import {
   whenExportsSettle,
 } from "./exportQueue";
 import { addClipsTool } from "./placement";
+import { setCanvasTool } from "./ops";
 
 const reported = vi.hoisted(() => [] as Record<string, unknown>[]);
 vi.mock("../api/exportEvents", () => ({
@@ -345,6 +346,101 @@ describe("a chip the app chose for a short export, with nothing measured, ends i
   });
 });
 
+// art-daddy/backlog#474, fix 2: a 4K picture the chip encodes runs in ONE pass under the Automatic engine, because the chip keeps no x264
+// buffers. When the chip then fails, the export starts again on the processor, and x264 at 4K needs the streamed engine again (the reason it
+// exists): the one rule builds the restart on the processor exactly as it builds an export the processor was chosen for.
+describe("a 4K export the chip runs in one pass, when the chip stops it", () => {
+  const DEST_UHD = DEST_LONG.replace("long.mp4", "uhd.mp4");
+
+  it.each(FAULTS)(
+    "fails %s: the same export starts again by itself on the processor, on the streamed engine, and finishes",
+    async (when) => {
+      const t = await setupExport();
+      const set = await setCanvasTool(
+        { width: 3840, height: 2160, fps: 30 },
+        { store: t.store, runner: t.nextPage().runner },
+      );
+      expect(set.ok, JSON.stringify(set)).not.toBe(false);
+      vi.mocked(findChip).mockResolvedValue({ chip: amdChip(), events: [] });
+      useExportJob.getState().setEngine("auto");
+      const started = await t.exportNow("uhd");
+      await flush();
+      expect(started.ok, JSON.stringify(started)).toBe(true);
+      const first = t.jobs.submitted.at(-1)!;
+      expect(encoderOf(first), "the first attempt runs on the chip").toBe("amd");
+      expect(first.meta.renderTransport, "in one pass").toBeUndefined();
+      expect(first.steps ?? [], "one command").toEqual([]);
+      expect(codecOf(first)).toBe("h264_amf");
+      expect(first.args, "with the streamed engine's thread limits").toContain(
+        "-filter_complex_threads",
+      );
+      const jobsBefore = t.jobs.submitted.length;
+      if (when === "after some frames") {
+        t.jobs.stdout(started.job_id, progressBlock(15, 500));
+        await flush(5);
+        t.jobs.exit(started.job_id, -1, DRIVER_ERROR);
+      } else {
+        failTheCheckOf(t, started.job_id);
+        t.jobs.exit(started.job_id, 0);
+      }
+
+      await until(() => expect(t.jobs.submitted.length).toBe(jobsBefore + 1));
+      await flush(40);
+      expect(t.jobs.submitted.length, "one successor, not two").toBe(jobsBefore + 1);
+      const second = t.jobs.submitted.at(-1)!;
+      expect(encoderOf(second), "on the processor").toBe("x264");
+      expect(second.meta.renderTransport, "on the streamed engine").toBe("partition-pipes-v1");
+      const final = second.steps![second.steps!.length - 1];
+      expect(final[final.lastIndexOf("-c:v") + 1]).toBe("libx264");
+      // x264 above 1080p on the streamed engine: its encoder pinned to two threads.
+      expect(final[final.lastIndexOf("-threads:v") + 1]).toBe("2");
+      expect(listExportRecords()[0]).toMatchObject({
+        state: "running",
+        attempt: 2,
+        restarted: "processor",
+        restartReason: "chip_failed",
+      });
+
+      t.jobs.exit(second.id, 0);
+      expect(await whenExportEnds(started.job_id)).toMatchObject({
+        job_id: second.id,
+        state: "done",
+      });
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+      expect(await t.fs.exists(DEST_UHD)).toBe(true);
+      expect(reported.map((r) => r.status)).toEqual(["failed", "done"]);
+      expect(reported[1]).toMatchObject({ encoder: "x264" });
+    },
+  );
+
+  it("is started again by a person's Try again on the processor on the streamed engine too, when the automatic restart is off", async () => {
+    __setExportFlag("chip_restart", false);
+    const t = await setupExport();
+    await setCanvasTool(
+      { width: 3840, height: 2160, fps: 30 },
+      { store: t.store, runner: t.nextPage().runner },
+    );
+    vi.mocked(findChip).mockResolvedValue({ chip: amdChip(), events: [] });
+    useExportJob.getState().setEngine("auto");
+    const started = await t.exportNow("uhd");
+    await flush();
+    expect(t.jobs.submitted.at(-1)!.meta.renderTransport).toBeUndefined();
+    t.jobs.exit(started.job_id, -1, DRIVER_ERROR);
+    await whenExportEnds(started.job_id);
+    await flush(20);
+    expect(listExportRecords()[0]).toMatchObject({ state: "failed", chipFailed: true });
+    const jobsBefore = t.jobs.submitted.length;
+    await retryExport(started.job_id, t.store);
+    await until(() => expect(t.jobs.submitted.length).toBe(jobsBefore + 1));
+    const again = t.jobs.submitted.at(-1)!;
+    expect(encoderOf(again)).toBe("x264");
+    expect(again.meta.renderTransport).toBe("partition-pipes-v1");
+    t.jobs.exit(again.id, 0);
+    await whenExportsSettle();
+  });
+});
+
 describe("one automatic restart, shared with the memory restart", () => {
   it("does not restart a chip that fails again after a memory restart that kept it: the plain failure and Try again stand", async () => {
     const t = await longProject();
@@ -595,6 +691,18 @@ describe("a failure the chip does not explain is not restarted", () => {
     [
       "a broken source file",
       "native render failed: ffmpeg: Invalid data found when processing input\n",
+      "render_failed",
+    ],
+    // art-daddy/backlog#591: a streamed render's text holds every worker's lines before the app's own account of the failure
+    // that came first. AMD's encoder prints this warning at the start of every export the app sends it (artdaddy-ffmpeg 7.1,
+    // h264_amf with the app's cqp settings at -loglevel warning, captured 13 Dec 2026), so the encoder's name in a worker's
+    // line is not the chip failing: here a source file broke.
+    [
+      "a source file that broke while the chip's encoder ran",
+      "[h264_amf @ 0000028ecfad03c0] VBAQ is not supported by cqp Rate Control Method, automatically disabled\n" +
+        "native streaming render failed: producer 2 failed: worker exited with exit code: 0xbebbb1b7; stderr: " +
+        "[in#0 @ 0000026a1c2be880] Error opening input: Invalid data found when processing input | Error opening input " +
+        "file C:/media/b.mp4. | Error opening input files: Invalid data found when processing input\n",
       "render_failed",
     ],
   ])("%s", async (_name, error, code) => {

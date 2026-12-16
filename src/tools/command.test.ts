@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { stderrExcerpt, stderrTail } from "./command";
+import { anySignal, stderrExcerpt, stderrTail, untilAborted } from "./command";
 
 // The rule: a truncated stderr must still contain the line that EXPLAINS the
 // failure. ffmpeg names the cause on one of its first lines and then floods, so
@@ -75,5 +75,51 @@ describe("stderrTail", () => {
     expect(stderrTail(`  ${CAUSE}  `, 400)).toBe(CAUSE);
     expect(stderrTail(null)).toBe("");
     expect(stderrTail(undefined)).toBe("");
+  });
+});
+
+// A command an export waits on (a source probe) must stop at the first of its stops: its own deadline, the export's
+// Cancel, the turn's Stop. A runner wrapper that replaced the caller's signal with its own lost the deadline, and a
+// stuck ffprobe held the export for ever (art-daddy/backlog#474, the review of fix 4).
+describe("a command's stop is the first of its stops", () => {
+  const notYet = <T>(work: Promise<T>): Promise<T | "still waiting"> =>
+    Promise.race([work, new Promise<"still waiting">((r) => setTimeout(r, 200, "still waiting"))]);
+
+  it("anySignal aborts when any of its signals does, passes a single one as it is, and nothing reaches it after off", () => {
+    expect(anySignal([undefined, undefined]).signal).toBeUndefined();
+    const a = new AbortController();
+    expect(anySignal([a.signal, undefined, a.signal]).signal).toBe(a.signal);
+    const b = new AbortController();
+    const either = anySignal([a.signal, b.signal]);
+    expect(either.signal?.aborted).toBe(false);
+    b.abort();
+    expect(either.signal?.aborted, "the second one's abort reaches it").toBe(true);
+    const gone = new AbortController();
+    gone.abort();
+    expect(anySignal([gone.signal, new AbortController().signal]).signal?.aborted).toBe(true);
+    const c = new AbortController();
+    const d = new AbortController();
+    const over = anySignal([c.signal, d.signal]);
+    over.off();
+    c.abort();
+    expect(over.signal?.aborted, "a command that is over holds nothing of its signals").toBe(false);
+  });
+
+  it("untilAborted gives the work's value when it comes first, null at the abort, and drops what the work gives after", async () => {
+    expect(await untilAborted(Promise.resolve(7), new AbortController().signal)).toBe(7);
+    expect(await untilAborted(Promise.resolve(8), undefined)).toBe(8);
+    const stop = new AbortController();
+    let give!: (value: number) => void;
+    const waiting = untilAborted(new Promise<number>((resolve) => (give = resolve)), stop.signal);
+    stop.abort();
+    expect(await notYet(waiting), "the abort ends the wait").toBeNull();
+    give(9);
+    expect(await waiting).toBeNull();
+    const gone = new AbortController();
+    gone.abort();
+    expect(await untilAborted(Promise.reject(new Error("late")), gone.signal)).toBeNull();
+    await expect(
+      untilAborted(Promise.reject(new Error("boom")), new AbortController().signal),
+    ).rejects.toThrow("boom");
   });
 });

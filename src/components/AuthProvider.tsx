@@ -18,6 +18,7 @@ import {
 } from "../api/desktopAuth";
 import { onAuthFailure, setClerkTokenProvider, setSessionRenewer } from "../api/auth";
 import { reportLaunchOnce } from "../api/appEvents";
+import { handleBillingLink } from "../billing/returnLink";
 import { identifyUser } from "../observability/sentry";
 import { platform } from "../platform";
 import { hostInfo } from "../platform/host";
@@ -131,6 +132,11 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
       const handled = new Set<string>();
       const onUrls = async (urls: string[]) => {
         for (const url of urls) {
+          // The way back from a payment page, while billing is open for this account on this server: a nudge to show
+          // the billing screen, never a sign-in (src/billing/returnLink.ts), and not deduplicated, since the same link
+          // comes back after every payment. While billing is off it is not claimed and goes on exactly as before
+          // billing existed.
+          if (handleBillingLink(url)) continue;
           if (handled.has(url)) continue;
           handled.add(url);
           const result = await handleDeepLinkCallback(url);

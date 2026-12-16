@@ -9,6 +9,9 @@ export interface CommandResult {
 export interface CommandStep {
   args: string[];
   duration: number;
+  /** What the step makes in a segmented export (render.ts, exportSegments.ts): the export's continuous sound (`audio`) or one segment of its
+   *  picture (`segment`). Absent on every other plan's steps. */
+  role?: "audio" | "segment";
 }
 
 export interface CommandRunner {
@@ -33,6 +36,94 @@ export interface CommandRunner {
     onStdout?: (chunk: string) => void,
     audio?: CommandStep,
   ): Promise<CommandResult>;
+}
+
+/** One signal that aborts when ANY of `signals` does (a probe's deadline, the export's Cancel, the turn's Stop), for a runner
+ *  that adds a stop of its own to the caller's: replacing the caller's signal instead would lose its deadline. `off` lets go of
+ *  the signals once the command is over. Undefined when none is given. */
+export function anySignal(signals: readonly (AbortSignal | undefined)[]): {
+  signal: AbortSignal | undefined;
+  off: () => void;
+} {
+  const given = [...new Set(signals.filter((one): one is AbortSignal => one !== undefined))];
+  if (given.length <= 1) return { signal: given[0], off: () => undefined };
+  const any = new AbortController();
+  const stop = (): void => any.abort();
+  for (const one of given) {
+    if (one.aborted) any.abort();
+    else one.addEventListener("abort", stop, { once: true });
+  }
+  return {
+    signal: any.signal,
+    off: () => {
+      for (const one of given) one.removeEventListener("abort", stop);
+    },
+  };
+}
+
+/** How many starts of an export's commands are under way at this moment (see {@link launchForExport}). */
+let exportStarts = 0;
+
+/** Whether the command a runner is asked to start now is one of an export's. A runner asks it as it is called, before its first
+ *  await: the app then starts the process owned by the app and at full speed (tauri.ts `exportWork`, sidecar_run.rs), and any
+ *  other command (a thumbnail, a poster frame, an agent's own ffmpeg) as it always did, at the window's speed. */
+export function startedForExport(): boolean {
+  return exportStarts > 0;
+}
+
+/** THE way an export starts a command through the page (art-daddy/backlog#474, round 2 of #160's review): `start` is called at
+ *  once, and every command a runner is asked to start before it returns is the export's. Its preparation's reads start theirs
+ *  through it (exportReads.ts `readForExport`, `checkForExport`), the end of the export through {@link exportRunner}; its renders
+ *  are jobs of the app process, started by the app's own door (jobs/budget.rs). exportLaunch.conformance.test.ts drives every
+ *  kind of export and fails on any command started outside it. */
+export function launchForExport<T>(start: () => T): T {
+  exportStarts++;
+  try {
+    return start();
+  } finally {
+    exportStarts--;
+  }
+}
+
+/** `runner`, with every command it is asked to start started for an export: for a context whose commands are all the export's
+ *  (render.ts: the queue's run of an export, under its supervised runner, and `finishRenderJob`). */
+export function exportRunner(runner: CommandRunner): CommandRunner {
+  const forExport: CommandRunner = {
+    run: (program, args, signal, cwd, onStdout) =>
+      launchForExport(() => runner.run(program, args, signal, cwd, onStdout)),
+  };
+  const sequence = runner.runSequence;
+  if (sequence)
+    forExport.runSequence = (steps, signal, cwd, onStdout, audio) =>
+      launchForExport(() => sequence.call(runner, steps, signal, cwd, onStdout, audio));
+  return forExport;
+}
+
+/** What `work` resolves to, or null as soon as `signal` aborts: a caller that must not wait past a deadline or a Cancel stops
+ *  waiting even when the runner its command went through does not stop the process. What `work` gives after that is dropped. */
+export function untilAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal | undefined,
+): Promise<T | null> {
+  if (!signal) return work;
+  if (signal.aborted) {
+    work.catch(() => undefined);
+    return Promise.resolve(null);
+  }
+  return new Promise<T | null>((resolve, reject) => {
+    const onAbort = (): void => resolve(null);
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 /** Trim a failed process's stderr to `max` chars, keeping BOTH ends.

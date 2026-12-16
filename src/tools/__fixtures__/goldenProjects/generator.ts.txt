@@ -36,6 +36,8 @@ vi.mock("@tauri-apps/api/path", () => ({
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: async (cmd: string) => {
     if (cmd === "get_env") return null;
+    // A build with src-tauri/src/build_profile.rs asks the shell for the data folder's name; the shipped app's answer.
+    if (cmd === "data_folder") return "ArtDaddy";
     throw new Error(`no Tauri in the golden generator: ${cmd}`);
   },
   Channel: class {},

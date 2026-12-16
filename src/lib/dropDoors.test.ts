@@ -15,7 +15,11 @@ vi.mock("../api/appEvents", async (orig) => ({
   },
 }));
 
-import { __heldEditorItems, __resetEditorEvents } from "../api/editorEvents";
+import {
+  __heldEditorItems,
+  __resetEditorEvents,
+  __setImportNamesShipped,
+} from "../api/editorEvents";
 import { useAuth } from "../store/auth";
 import { useProjectNotice } from "../store/projectNotice";
 import { isKnownUnsupported, unsupportedTypeText } from "../media/formats";
@@ -154,6 +158,48 @@ describe("a drop of files (the browser)", () => {
   it("carries no file name", () => {
     acceptDroppedFiles([file("My Holiday Film.docx")], "p1");
     expect(JSON.stringify([held(), marker.calls])).not.toMatch(/Holiday|Film|docx/);
+  });
+});
+
+// art-daddy/backlog#340: the owner's yes of 2 Dec 2026 to recording the type and name of a file that did not come in, held
+// until both privacy documents say so. With the build's switch on, as the commit that turns it on will have it.
+describe("once the build tells a refused file's own name and type", () => {
+  beforeEach(() => __setImportNamesShipped(true));
+
+  it("each refused path says its own name and type, never its folder or drive; the marker still says only the word", () => {
+    const media = acceptDroppedPaths(
+      [
+        "C:\\Users\\me\\Documents\\Tax return 2026.PDF",
+        "C:\\v\\a.mp4",
+        "/home/me/secret project/notes.txt",
+        "D:\\Card\\A001_C001.braw",
+      ],
+      "p1",
+    );
+    expect(media).toEqual(["C:\\v\\a.mp4"]);
+    expect(held().map((h) => [h.name, h.ext])).toEqual([
+      ["Tax return 2026.PDF", "pdf"],
+      ["notes.txt", "txt"],
+      ["A001_C001.braw", "braw"],
+    ]);
+    expect(JSON.stringify(held())).not.toMatch(/Users|Documents|home|secret|Card|C:|D:/);
+    expect(marker.calls).toEqual([[false, "p1", "unsupported_type", "reference"]]);
+  });
+
+  it("a file the browser hands over says its own name and type", () => {
+    acceptDroppedFiles([file("My Holiday Film.docx")], "p1");
+    expect(held()).toMatchObject([
+      { reason: "unsupported_type", via: "copy", name: "My Holiday Film.docx", ext: "docx" },
+    ]);
+  });
+
+  it("a dropped folder is turned away like a file and says its own name, never the folders above it", () => {
+    acceptDroppedPaths(["C:\\Users\\me\\Wedding 2026", "/home/me/Footage/"], "p1");
+    expect(held().map((h) => [h.name, h.ext])).toEqual([
+      ["Wedding 2026", undefined],
+      [undefined, undefined],
+    ]);
+    expect(JSON.stringify(held())).not.toMatch(/Users|\bme\b|home|Footage/);
   });
 });
 

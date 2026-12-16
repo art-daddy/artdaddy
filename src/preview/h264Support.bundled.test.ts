@@ -187,7 +187,11 @@ describe("with the check passing, an H.264 video plays from its original", () =>
     const { ProjectStoreAccess } = await import("../tools/store");
     setAssetUrlConverter((p) => `asset://${p}`);
     setAssetAccessGrant(async () => undefined);
-    const fs = new MemFs();
+    // Each video's boxes read as the check clip's, an ordinary MP4 with its whole index in its moov (mp4Fragments.ts).
+    const fs = Object.assign(new MemFs(), {
+      readRange: async (_p: string, offset: number, maxBytes: number) =>
+        CLIP.subarray(offset, offset + maxBytes),
+    });
     const store = new ProjectStoreAccess("C:/proj", fs);
     for (const name of ["new.mp4", "copied.mp4"])
       await fs.writeTextFile(`C:/proj/library/${name}`, "h264");

@@ -4,6 +4,7 @@
 // (ClipThumbnail) without any of them depending on ffmpeg.
 import { shortHash } from "../tools/hash";
 import { INTERNAL_DIR } from "../tools/store";
+import { isSvgStill } from "../media/svgPicture";
 import type { DecodeAnswers } from "./nativeDecode";
 
 /** Canonical form of a clip source for proxy/poster keying, so the SAME library
@@ -30,11 +31,12 @@ function answersTag(answers: DecodeAnswers): string {
     .join(".");
 }
 
-// Bump when the rule for which originals play changes (decodeKinds.ts), so every marker written under the old rule is
-// looked at again rather than approving under it. m2: an H.264 plays from its original only as the kind its check clip
-// proves; markers without an `m` were written while any H.264 passed under a passing check, a 10-bit one included
-// (art-daddy/backlog#294).
-const MARKER_REV = 2;
+// Bump when the rule for which originals play changes (decodeKinds.ts, mediaProxy.ts), so every marker written under the
+// old rule is looked at again rather than approving under it. m2: an H.264 plays from its original only as the kind its
+// check clip proves; markers without an `m` were written while any H.264 passed under a passing check, a 10-bit one
+// included. m3: a fragmented MP4 plays from its copy, whatever its codec; an m2 marker could approve one, whose picture
+// then stopped after the fragments the reader had read, with no copy behind it (art-daddy/backlog#294).
+const MARKER_REV = 3;
 
 /** Marks a source looked at under `answers` whose original the preview plays as it is: no copy is needed. */
 export function webOkName(source: string, answers: DecodeAnswers): string {
@@ -117,9 +119,11 @@ export function animIndexRel(source: string): string {
 
 /** Versioned poster filename — shared by the generator (mediaProxy) and the
  *  reader (posterRel) so a recipe bump re-generates instead of both sides
- *  silently disagreeing on the path (generator writes X, reader looks for Y). */
+ *  silently disagreeing on the path (generator writes X, reader looks for Y).
+ *  An SVG's is a PNG: it is usually drawn on nothing, and a JPEG would turn the clear parts black, so a black icon's
+ *  thumbnail would be a black square. */
 export function posterName(source: string): string {
-  return `${proxyKey(source)}.r${POSTER_REV}.jpg`;
+  return `${proxyKey(source)}.r${POSTER_REV}.${isSvgStill(source) ? "png" : "jpg"}`;
 }
 
 /** First-frame poster used as the timeline clip thumbnail. */

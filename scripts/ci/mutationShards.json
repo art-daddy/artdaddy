@@ -1,5 +1,5 @@
 {
-  "note": "Hours: what GitHub is planned to take per file or part. src/timeline: from a fit to the files the cut-off run 45652956328 finished (1.8 s per mutant + 0.068 h per hour its tests took in a local first pass); every timeline shard of run 45726348119 took 0.41 to 1.01 of its plan. src/tools: measured per file in run 45726348119 (the time from a file's first mutant to its last), because the count-only tools fit missed files whose tests are slow. Re-plan when a shard's job nears its limit.",
+  "note": "Hours: what GitHub is planned to take per file or part. src/timeline: from a fit to the files the cut-off run 45652956328 finished (1.8 s per mutant + 0.068 h per hour its tests took in a local first pass); every timeline shard of run 45726348119 took 0.41 to 1.01 of its plan. src/tools: measured per file in run 45726348119 (the time from a file's first mutant to its last), because the count-only tools fit missed files whose tests are slow. Re-plan when a shard's job nears its limit. Run 49247598505 (14 Dec) did exactly that: the planned hours had drifted far from the real ones (a shard planned at 3.5 h took 0.9 h, another 5.4 h), timeline-14 (3193 mutants, 2759 tested) and timeline-05 (2822 mutants, 2657 tested) were cut off at 350 min, so both were split into three shards (timeline-14, -16, -17 and timeline-05, -18, -19), each of about 850 to 1070 mutants. Their hours are the mutant count at the 8 s a mutant those two shards really took (7.3 and 7.5 s), not the fit above. The other shards' hours are unchanged.",
   "budgetHours": 4,
   "folders": {
     "src/timeline/": {
@@ -45,15 +45,8 @@
           "src/timeline/sourceDims.ts": 0.03
         },
         "timeline-05": {
-          "src/timeline/assCaption.ts": 0.26,
-          "src/timeline/chipRestart.ts": 0.08,
-          "src/timeline/estimateWords.ts": 0.14,
-          "src/timeline/exportTimeLeft.ts": 0.68,
-          "src/timeline/helpers.ts": 1.72,
-          "src/timeline/leanStills.ts": 0.05,
-          "src/timeline/mentionOptions.ts": 0.04,
-          "src/timeline/pixelFormats.ts": 0.02,
-          "src/timeline/routeEstimates.ts": 0.51
+          "src/timeline/exportTimeLeft.ts": 1.38,
+          "src/timeline/helpers.ts@^": 0.98
         },
         "timeline-06": {
           "src/timeline/canvas.ts": 0.21,
@@ -141,13 +134,8 @@
           "src/timeline/transition.ts": 0.08
         },
         "timeline-14": {
-          "src/timeline/__fixtures__/timeLeftRuns.ts": 0.01,
-          "src/timeline/exportAsk.ts": 0.12,
-          "src/timeline/exportHelp.ts": 0.29,
-          "src/timeline/leanRecord.ts": 0.06,
-          "src/timeline/render.ts@buildSingleRenderCommand/chip": 2.78,
-          "src/timeline/routeEstimatesPort.ts": 0.04,
-          "src/timeline/TimelineSession.ts": 0.2
+          "src/timeline/exportHelp.ts": 0.58,
+          "src/timeline/render.ts@buildSingleRenderCommand/chip": 1.78
         },
         "timeline-15": {
           "src/timeline/costShape.ts": 0.44,
@@ -160,6 +148,29 @@
           "src/timeline/leanOptions.ts": 0.07,
           "src/timeline/renderPlan.ts": 1.42,
           "src/timeline/shapeRung.ts": 0.18
+        },
+        "timeline-16": {
+          "src/timeline/__fixtures__/timeLeftRuns.ts": 0.02,
+          "src/timeline/TimelineSession.ts": 0.41,
+          "src/timeline/exportAsk.ts": 0.11,
+          "src/timeline/leanRecord.ts": 0.06,
+          "src/timeline/render.ts@buildSingleRenderCommand/aout": 1.54,
+          "src/timeline/routeEstimatesPort.ts": 0.21
+        },
+        "timeline-17": {
+          "src/timeline/render.ts@segmentedRenderPlan": 2.38
+        },
+        "timeline-18": {
+          "src/timeline/assCaption.ts": 1.17,
+          "src/timeline/chipRestart.ts": 0.13,
+          "src/timeline/leanStills.ts": 0.08,
+          "src/timeline/mentionOptions.ts": 0.17,
+          "src/timeline/pixelFormats.ts": 0.07,
+          "src/timeline/routeEstimates.ts": 0.4
+        },
+        "timeline-19": {
+          "src/timeline/estimateWords.ts": 0.35,
+          "src/timeline/helpers.ts@resolveTextTrack": 1.54
         }
       }
     },

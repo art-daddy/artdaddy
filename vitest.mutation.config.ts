@@ -55,6 +55,10 @@ export const SKIPPED_TESTS: Record<string, Record<string, string>> = {
     "combined-workload preparation > prepares two hours of 4K60 with5000clips and16simultaneous sources inside native receipt bounds":
       "a qualification run at full scale (5,000 clips, two hours of 4K60): instrumented, it ran past its own 120 s limit, and it would cost minutes for every mutant it covers",
   },
+  "src/tools/mediaGc.deleteSites.conformance.test.ts": {
+    "every delete that relies on 'nothing names this file' > every removal call in src is classified, and each that judges what the project names asks projectReferences and runs below":
+      "counts the `.remove(` calls in the text of every file under src, which the tools shards rewrite (Stryker's rewrite holds every mutant's own copy of a call), so the counts are not ours; its other tests run each delete against a damaged project and are kept",
+  },
   "src/tools/speechModelRun.test.ts": {
     "where the engine is started > is one place, and that place checks the model file's path before it spawns anything":
       "matches the text of the files under src/tools, which the tools shard rewrites, so it finds no engine start there",

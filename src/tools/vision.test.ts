@@ -621,8 +621,11 @@ describe("find_content — downsample & tiling", () => {
     const r2 = await runTool("find_content", { media_ref: "shot.png", prompt: "x" }, ctx);
     expect(r1.ok).toBe(true);
     expect(r2.ok).toBe(true);
-    // call 1: 1 scale + 1 crop; call 2: both cached => 2 ffmpeg runs total
-    const ffmpeg = (ctx.runner.run as Any).mock.calls.filter((c: Any[]) => c[0] === "ffmpeg");
+    // call 1: 1 scale + 1 crop; call 2: both cached => 2 ffmpeg runs total. The transparency probe is not counted: this
+    // fake's probe fails, and a probe that failed is asked again (media/seenPicture.ts).
+    const ffmpeg = (ctx.runner.run as Any).mock.calls.filter(
+      (c: Any[]) => c[0] === "ffmpeg" && !c[1].some((a: string) => a.includes("alphaextract")),
+    );
     expect(ffmpeg).toHaveLength(2);
   });
 

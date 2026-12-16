@@ -1,11 +1,42 @@
 // Helpers of the video-understanding lane: find the pictures the app sent the model, measure their
 // colour with the shipped ffmpeg (no image library), and answer the paid vision proxy with a
 // pre-written reply in the server's own shape (`{result: {ok, text}}`), so no vendor is ever reached.
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
 import type { FakeArtDaddy } from "../../agent-and-models/lib/fakeServer";
+
+/** How long one decode of a picture, or one probe of a short clip, may take. It takes well under a
+ *  second; the limit only matters when the sidecar never finishes. */
+export const SIDECAR_LIMIT_MS = 30_000;
+
+/** Run `program` on `input` to its end, or throw once it has run for `limitMs`. spawnSync holds the
+ *  Playwright worker's event loop while it waits, so the test's own timeout cannot fire: with no limit,
+ *  an ffmpeg that never finished here left five macOS runs of 3 to 5 Dec 2026 silent for 1.4 to 5.6
+ *  hours, until each was cancelled (art-daddy/backlog#380). SIGKILL, because spawnSync waits for the
+ *  child to exit after its kill signal, and a stuck sidecar need not act on the SIGTERM it sends by
+ *  default. */
+export function runSidecar(
+  program: string,
+  args: string[],
+  input: Buffer,
+  limitMs = SIDECAR_LIMIT_MS,
+): SpawnSyncReturns<Buffer> {
+  const r = spawnSync(program, args, {
+    input,
+    maxBuffer: 1 << 20,
+    timeout: limitMs,
+    killSignal: "SIGKILL",
+    windowsHide: true,
+  });
+  if ((r.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT")
+    throw new Error(
+      `${path.basename(program)} did not finish in ${limitMs / 1000} s and was killed: ` +
+        String(r.stderr ?? "").slice(0, 300),
+    );
+  return r;
+}
 
 function triple(): string {
   const arch = process.arch === "arm64" ? "aarch64" : "x86_64";
@@ -36,7 +67,7 @@ export function picturesIn(value: unknown): Buffer[] {
 
 /** The picture's mean colour, as the shipped ffmpeg decodes it. */
 export function meanColour(picture: Buffer): [number, number, number] {
-  const r = spawnSync(
+  const r = runSidecar(
     sidecar("ffmpeg"),
     [
       "-v",
@@ -51,7 +82,7 @@ export function meanColour(picture: Buffer): [number, number, number] {
       "rgb24",
       "pipe:1",
     ],
-    { input: picture, maxBuffer: 1 << 20 },
+    picture,
   );
   if (r.status !== 0 || r.stdout.length < 3)
     throw new Error(`ffmpeg could not decode the picture: ${String(r.stderr).slice(0, 300)}`);
@@ -90,10 +121,10 @@ export function visionAnswers(
 export function sentClip(body: unknown): { duration: number; start: number } {
   const b64 = (body as { media?: { video?: { b64?: string } } } | null)?.media?.video?.b64;
   if (!b64) throw new Error("the vision call carried no inline clip");
-  const r = spawnSync(
+  const r = runSidecar(
     sidecar("ffprobe"),
     ["-v", "error", "-show_entries", "format=duration,start_time", "-of", "json", "pipe:0"],
-    { input: Buffer.from(b64, "base64"), maxBuffer: 1 << 20 },
+    Buffer.from(b64, "base64"),
   );
   const f =
     (JSON.parse(String(r.stdout)) as { format?: { duration?: string; start_time?: string } })

@@ -154,6 +154,16 @@ describe("the models the agent may name are the models the app runs", () => {
     const kinds = [...new Set((reply.models as Any[]).map((m) => m.kind))].sort();
     expect([...offered("list_models", "type")].sort()).toEqual(kinds);
   });
+
+  // The owner's rule (9 Dec 2026, art-daddy/backlog#16): never two choices under one name. Two voice ids once listed as "Gemini
+  // 3.8 Flash TTS", and the agent (and the person it tells) could not say which was which.
+  it("list_models never offers two choices under one name, nor one id twice", async () => {
+    const models = (await run("list_models", {})).models as Any[];
+    const twice = (values: string[]) => values.filter((v, i) => values.indexOf(v) !== i);
+    expect(twice(models.map((m) => String(m.label).trim().toLowerCase()))).toEqual([]);
+    expect(twice(models.map((m) => String(m.id)))).toEqual([]);
+    expect(models.length).toBeGreaterThan(10);
+  });
 });
 
 describe("the defaults the agent is told are the ones the app uses", () => {
@@ -196,6 +206,18 @@ describe("the defaults the agent is told are the ones the app uses", () => {
       expect(usedModel(name, reply)).toBe(defaults[key]);
     },
   );
+
+  it("generate_voiceover runs, with no model named, the default its model parameter names", async () => {
+    const fromParam = said(
+      param("generate_voiceover", "model").description,
+      /\(default ([^)\s]+)\)/,
+      "the voice default",
+    );
+    const reply = await run("generate_voiceover", PROMPT.generate_voiceover);
+    expect(reply.ok).toBe(true);
+    expect(usedModel("generate_voiceover", reply)).toBe(fromParam);
+    expect(sent().model).toBe(AUDIO_BY_ID[fromParam].backend_id);
+  });
 });
 
 describe("what a video call may ask for is what every video model makes", () => {

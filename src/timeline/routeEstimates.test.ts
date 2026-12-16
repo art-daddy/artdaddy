@@ -27,6 +27,7 @@ import {
   estimatesForRoutes,
   type RouteEstimatesDeps,
 } from "./routeEstimates";
+import { engineNow } from "./__fixtures__/estimateLegacyMoves";
 
 const NOW = 1_800_000_000_000;
 
@@ -456,7 +457,28 @@ describe("with the new estimate off it says what 0.27.0 said", () => {
         w.deps,
       );
       const said = got[way];
-      const wanted = entry.expected;
+      // A dialog case fix 2 reaches (a 4K picture on the chip: art-daddy/backlog#474) reads the one-pass engine: 0.27.0's own function for it.
+      const workload = golden.workloads[entry.workload];
+      const output = { width: entry.output[0], height: entry.output[1], fps: entry.output[2] };
+      const engine = engineNow(entry, workload, output);
+      const moved =
+        engine === entry.engine
+          ? null
+          : estimateExport(
+              workload,
+              output,
+              entry.settings.quality,
+              engine,
+              history,
+              entry.encoder,
+            );
+      const wanted = moved
+        ? {
+            seconds: moved.seconds,
+            guessed: moved.secondsGuessed === true,
+            finalBytes: moved.finalBytes,
+          }
+        : entry.expected;
       const ok =
         wanted.seconds === null
           ? said === null

@@ -44,7 +44,8 @@
 // - Windows; this worktree's node_modules and generated Tauri folders, with the engine that has the voice filter patch
 //   staged in src-tauri/binaries and src-tauri/resources/whisper, and the filter's model in src-tauri/resources/speech
 //   (npm run fetch:sidecars). The report records the hash of every engine file the app ran.
-// - The speech model already in the app's data folder (%APPDATA%\ArtDaddy\models). Never downloaded here.
+// - The speech model already in the test builds' data folder (webdriver.mjs testDataRoot():
+//   %APPDATA%\ArtDaddy-test\models on Windows), where this lane's test build looks for it. Never downloaded here.
 // - The shell is built from this worktree under the export lane's own identity (../export/app.mjs: never the installed
 //   app's); the page talks to scripts/qa/standInServer.mjs, which answers the build check and the switches, and refuses
 //   everything else (sign-in routes included) with 503: no model, no vendor, no account.
@@ -79,7 +80,7 @@ import {
 import path from "node:path";
 
 import { record } from "../../lib/timing.mjs";
-import { projectsRoot } from "../webdriver.mjs";
+import { projectsRoot, testDataRoot } from "../webdriver.mjs";
 import {
   App,
   buildShell,
@@ -105,7 +106,7 @@ const mediaDir = path.join(runDir, "media");
 mkdirSync(mediaDir, { recursive: true });
 process.env.ARTDADDY_TIMING_FILE ??= path.join(runDir, "timing.jsonl");
 
-const MODEL = path.join(process.env.APPDATA ?? "", "ArtDaddy", "models", "ggml-small.bin");
+const MODEL = path.join(testDataRoot(), "models", "ggml-small.bin");
 const CACHE = path.join(process.env.LOCALAPPDATA ?? "", IDENTIFIER, "cache", "transcripts");
 const STAND_IN_PORT = Number(process.env.ARTDADDY_QA_VAD_API_PORT || 8297);
 const FLAGS_FILE = path.join(runDir, "flags.json");

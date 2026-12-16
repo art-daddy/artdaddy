@@ -20,6 +20,16 @@ import {
   type ExportResolution,
 } from "./exportOptions";
 import type { RenderWorkload } from "./renderPlan";
+import {
+  ONE_PASS_ON_CHIP_CASES,
+  ONE_PASS_ON_CHIP_CHANGED,
+  ONE_PASS_ON_CHIP_WITHOUT_LENGTH,
+  SEGMENTS_ON_CHIP_CASES,
+  SEGMENTS_ON_CHIP_CHANGED,
+  engineNow,
+  onePassOnChip,
+  segmentsOnChip,
+} from "./__fixtures__/estimateLegacyMoves";
 
 const GOLDEN = "src/timeline/__fixtures__/estimateLegacy.golden.json";
 const GOLDEN_SHA256 = "d492c0974907395cf29233ab001d6ad4ad3854e5417ff04a1b960f22b9619441";
@@ -101,6 +111,30 @@ const outputOf = (entry: GoldenCase) => ({
   fps: entry.output[2],
 });
 
+/** What a case says now: the golden's own numbers, or, for a dialog case a later change of the engine rule reaches (art-daddy/backlog#474, fix 2,
+ *  and the segments' own population of phase 3: __fixtures__/estimateLegacyMoves.ts), 0.27.0's own function read for the population the dialog
+ *  reads now. */
+function wantedOf(entry: GoldenCase): GoldenCase["expected"] {
+  const workload = golden.workloads[entry.workload];
+  const engine = engineNow(entry, workload, outputOf(entry));
+  if (engine === entry.engine) return entry.expected;
+  const result = estimateExport(
+    workload,
+    outputOf(entry),
+    entry.settings.quality,
+    engine,
+    historyOf(entry),
+    entry.encoder,
+  );
+  return {
+    seconds: result.seconds,
+    guessed: result.secondsGuessed === true,
+    finalBytes: result.finalBytes,
+    memoryBytes: result.memoryBytes,
+    temporaryBytes: result.temporaryBytes,
+  };
+}
+
 describe("the legacy estimate golden (0.27.0's numbers)", () => {
   it("is the file that was captured from 0.27.0, not a regenerated one", () => {
     expect(createHash("sha256").update(text).digest("hex")).toBe(GOLDEN_SHA256);
@@ -158,6 +192,8 @@ describe("the legacy estimate golden (0.27.0's numbers)", () => {
       };
       if (JSON.stringify(now) !== JSON.stringify(entry.expected)) moved.push(entry.id);
       if (entry.call === "dialog") {
+        // The dialog reads the engine the planner chooses: a case fix 2 reaches reads the one-pass engine (wantedOf).
+        const wanted = wantedOf(entry);
         const dialog = estimateForDialog(
           workload,
           { ...entry.settings, mode: entry.route.mode },
@@ -165,14 +201,96 @@ describe("the legacy estimate golden (0.27.0's numbers)", () => {
           { chip: entry.route.chip, faster: entry.route.faster },
         );
         if (
-          dialog.seconds !== entry.expected.seconds ||
-          dialog.guessed !== entry.expected.guessed ||
-          dialog.finalBytes !== entry.expected.finalBytes
+          dialog.seconds !== wanted.seconds ||
+          dialog.guessed !== wanted.guessed ||
+          dialog.finalBytes !== wanted.finalBytes
         )
           moved.push(`${entry.id} (dialog)`);
       }
     }
     expect(moved).toEqual([]);
+  });
+
+  it("is moved by fix 2's rule (art-daddy/backlog#474) in exactly the dialog cases of a 4K picture on the chip in one streamed part, which are none: the length keeps the 4K project's cases on the streamed engine", () => {
+    const reached = golden.cases.filter((entry) =>
+      onePassOnChip(entry, golden.workloads[entry.workload], outputOf(entry)),
+    );
+    expect(reached).toHaveLength(ONE_PASS_ON_CHIP_CASES);
+    // Without the length the rule reaches the dialog cases of the 4K project on each maker's chip; every one is longer than one part.
+    const withoutLength = golden.cases.filter((entry) =>
+      onePassOnChip(entry, golden.workloads[entry.workload], outputOf(entry), { length: false }),
+    );
+    expect(withoutLength).toHaveLength(ONE_PASS_ON_CHIP_WITHOUT_LENGTH);
+    for (const entry of withoutLength)
+      expect(golden.workloads[entry.workload].durationSeconds, entry.id).toBeGreaterThan(60);
+    for (const entry of reached) {
+      expect(entry.engine, `${entry.id}: 0.27.0 assumed the streamed engine`).toBe(
+        "partition-pipes-v1",
+      );
+      expect(entry.encoder.startsWith("chip-"), entry.id).toBe(true);
+    }
+    // Those it reaches would say another number where a measurement of the streamed engine no longer speaks for one pass.
+    const changed = reached.filter(
+      (entry) => JSON.stringify(wantedOf(entry)) !== JSON.stringify(entry.expected),
+    );
+    expect(changed).toHaveLength(ONE_PASS_ON_CHIP_CHANGED);
+    // Nothing the rule does not reach moves, but for the segments' population (the next test).
+    for (const entry of golden.cases)
+      if (
+        !reached.includes(entry) &&
+        !segmentsOnChip(entry, golden.workloads[entry.workload], outputOf(entry))
+      )
+        expect(wantedOf(entry), entry.id).toBe(entry.expected);
+  });
+
+  it("is moved by the segments' own population (art-daddy/backlog#474 phase 3, review of #170 S4) in exactly the dialog cases of a long export the AMD chip draws in segments, read from segmented runs, and nowhere else", () => {
+    const reached = golden.cases.filter((entry) =>
+      segmentsOnChip(entry, golden.workloads[entry.workload], outputOf(entry)),
+    );
+    expect(reached).toHaveLength(SEGMENTS_ON_CHIP_CASES);
+    for (const entry of reached) {
+      expect(entry.call, entry.id).toBe("dialog");
+      expect(entry.encoder, entry.id).toBe("chip-amd");
+      expect(golden.workloads[entry.workload].durationSeconds, entry.id).toBeGreaterThan(60);
+    }
+    // The golden has no segmented run: such a case says what 0.27.0's own function says of the streamed export it replaces.
+    for (const entry of reached) {
+      const workload = golden.workloads[entry.workload];
+      const streamed = estimateExport(
+        workload,
+        outputOf(entry),
+        entry.settings.quality,
+        "partition-pipes-v1",
+        historyOf(entry),
+        entry.encoder,
+      );
+      expect(wantedOf(entry), entry.id).toEqual({
+        seconds: streamed.seconds,
+        guessed: streamed.secondsGuessed === true,
+        finalBytes: streamed.finalBytes,
+        memoryBytes: null,
+        temporaryBytes: null,
+      });
+    }
+    // What the dialog says (its time, whether it is a guess, its file) moves only where the golden read another engine than the streamed one; the
+    // memory a segmented export is expected to need is nobody's until it has run (exportOptions.ts `estimateExport`).
+    const changed = reached.filter((entry) => {
+      const wanted = wantedOf(entry);
+      return (
+        wanted.seconds !== entry.expected.seconds ||
+        wanted.guessed !== entry.expected.guessed ||
+        wanted.finalBytes !== entry.expected.finalBytes
+      );
+    });
+    expect(changed).toHaveLength(SEGMENTS_ON_CHIP_CHANGED);
+    for (const entry of changed) expect(entry.engine, entry.id).not.toBe("partition-pipes-v1");
+    // Nothing either rule does not reach moves.
+    for (const entry of golden.cases)
+      if (
+        !reached.includes(entry) &&
+        !onePassOnChip(entry, golden.workloads[entry.workload], outputOf(entry))
+      )
+        expect(wantedOf(entry), entry.id).toBe(entry.expected);
   });
 });
 
@@ -196,19 +314,22 @@ describe("estimate() with estimate_v2 off says exactly what the golden says", ()
     ...over,
   });
 
-  /** What the record must be, written from the golden's own numbers and nothing the estimator computes. */
-  const recordOf = (entry: GoldenCase) =>
-    entry.expected.seconds === null
+  /** What the record must be, written from the golden's own numbers (or, where fix 2 reaches a dialog case, 0.27.0's own function for the
+   *  one-pass engine: wantedOf) and nothing the estimator computes. */
+  const recordOf = (entry: GoldenCase) => {
+    const wanted = wantedOf(entry);
+    return wanted.seconds === null
       ? null
       : {
-          seconds: Math.max(1, entry.expected.seconds),
-          low: Math.max(1, entry.expected.seconds),
-          high: Math.max(1, entry.expected.seconds),
-          basis: entry.expected.guessed ? "guess" : "history",
-          bytes: entry.expected.finalBytes,
+          seconds: Math.max(1, wanted.seconds),
+          low: Math.max(1, wanted.seconds),
+          high: Math.max(1, wanted.seconds),
+          basis: wanted.guessed ? "guess" : "history",
+          bytes: wanted.finalBytes,
           muchLonger: false,
           family: entry.encoder.startsWith("chip-") ? "chip" : "processor",
         };
+  };
 
   it("gives 0.27.0's seconds, size and basis for every case, as a point", () => {
     const wrong: string[] = [];

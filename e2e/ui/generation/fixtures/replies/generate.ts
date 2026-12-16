@@ -35,6 +35,8 @@ export function askVideo(args: Record<string, unknown> = {}, prose = "I'll make 
 }
 
 export const VOICE_TEXT = "Welcome back. Today we build a boat out of paper.";
+/** A delivery note: how to say the words, never words to say. */
+export const VOICE_STYLE = "warm and unhurried";
 
 export function askVoiceover(
   args: Record<string, unknown> = {},

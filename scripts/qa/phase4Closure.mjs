@@ -11,6 +11,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { connect as connectPage, evaluate, pageTarget } from "../cdp.mjs";
+import { projectsRoot } from "../../e2e/desktop/webdriver.mjs";
 
 const output = path.resolve(import.meta.dirname, "../../reports/qa/phase4");
 mkdirSync(output, { recursive: true });
@@ -120,7 +121,7 @@ async function verifyPreview(scenario, source, label) {
 
 function verifySwissRotation(filename, directory, state) {
   verifyDelivered("swiss", filename);
-  const timeline = JSON.parse(readFileSync(path.join(process.env.APPDATA, "ArtDaddy", "projects", state.swiss.projectId, "internals", "timeline.json"), "utf8"));
+  const timeline = JSON.parse(readFileSync(path.join(projectsRoot(), state.swiss.projectId, "internals", "timeline.json"), "utf8"));
   const ffmpeg = path.resolve(import.meta.dirname, "../../src-tauri/binaries/artdaddy-ffmpeg-x86_64-pc-windows-msvc.exe");
   const corners = (input, frame) => {
     const decoded = spawnSync(ffmpeg, ["-v", "error", "-i", input, "-vf",

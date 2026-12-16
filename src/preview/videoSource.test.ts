@@ -4,8 +4,9 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import MP4Box, { type MP4ArrayBuffer } from "mp4box";
 import { PreviewFailureError } from "./previewFailure";
-import { VideoSource, indexedVideoSamples } from "./videoSource";
+import { VideoSource, bytesOf, indexedVideoSamples } from "./videoSource";
 import { H264_KINDS, h264KindPath } from "../test/h264Kinds";
+import { HEVC_KINDS, hevcKindPath } from "../test/hevcKinds";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -485,5 +486,186 @@ describe("a file the preview cannot open says why, in a word", () => {
     it("refuses no kind the approval proves", () => {
       expect(H264_KINDS.filter((kind) => kind.proven && kind.reader !== "plays")).toEqual([]);
     });
+  });
+
+  // The HEVC check: the reader hands WebCodecs an HEVC stream's own decoder description (its hvcC) and its codec string,
+  // from MP4 and from QuickTime, turned as a phone held upright turns it; and it refuses, before decoding, an HEVC no
+  // check proves (Main 10, an iPhone's HLG video, 4:2:2, an hev1 entry).
+  describe("the reader hands an HEVC to the decoder as the check clip proves it, and refuses any other", () => {
+    /** The payload of `file`'s hvcC box, found by walking its bytes for the box's name: what WebCodecs must be given. */
+    const hvcC = (file: Uint8Array): Uint8Array => {
+      for (let at = 4; at + 4 <= file.length; at++) {
+        if (String.fromCharCode(...file.subarray(at, at + 4)) !== "hvcC") continue;
+        const size =
+          ((file[at - 4] << 24) | (file[at - 3] << 16) | (file[at - 2] << 8) | file[at - 1]) >>> 0;
+        return file.subarray(at + 4, at - 4 + size);
+      }
+      throw new Error("no hvcC box");
+    };
+    const recordingDecoder = () => {
+      const configured: VideoDecoderConfig[] = [];
+      vi.stubGlobal(
+        "VideoDecoder",
+        class {
+          static isConfigSupported = async () => ({ supported: true });
+          state = "unconfigured";
+          configure(config: VideoDecoderConfig) {
+            configured.push(config);
+            this.state = "configured";
+          }
+          decode() {}
+          flush() {
+            return Promise.resolve();
+          }
+          close() {
+            this.state = "closed";
+          }
+        },
+      );
+      vi.stubGlobal("EncodedVideoChunk", class {});
+      return configured;
+    };
+
+    it.each(
+      HEVC_KINDS.filter((kind) => kind.file !== null).map((kind) => [kind.made, kind] as const),
+    )("%s", async (_name, kind) => {
+      const bytes = new Uint8Array(readFileSync(hevcKindPath(kind.file!)));
+      serve(bytes);
+      const configured = recordingDecoder();
+      const result = await outcome();
+      if (kind.reader === "refuses") {
+        expect(result.ok).toBe(false);
+        if (!result.ok) expect(result.error).toMatchObject({ reason: "unsupported" });
+        expect(configured, "a decoder was configured for it").toEqual([]);
+        return;
+      }
+      expect(result.ok, "an approvable kind was refused").toBe(true);
+      if (!result.ok) return;
+      expect(result.source.codecFamily).toBe("hvc1");
+      result.source.pump(0);
+      await vi.waitFor(() => expect(configured).toHaveLength(1));
+      expect(configured[0].codec).toMatch(/^hvc1\./);
+      expect(new Uint8Array(configured[0].description as Uint8Array)).toEqual(hvcC(bytes));
+      result.source.close();
+    });
+
+    it("turns a phone's upright HEVC .mov as the phone held it", async () => {
+      const file = hevcKindPath("src/test/__fixtures__/hevckinds/main_rot90.mov");
+      serve(new Uint8Array(readFileSync(file)));
+      recordingDecoder();
+      const result = await outcome();
+      expect(result.ok).toBe(true);
+      if (!result.ok) return;
+      expect(result.source.dims, "stored 160x96, shown upright").toEqual({ w: 96, h: 160 });
+      result.source.close();
+    });
+
+    it("refuses no kind the approval proves", () => {
+      expect(HEVC_KINDS.filter((kind) => kind.proven && kind.reader !== "plays")).toEqual([]);
+    });
+  });
+
+  // An open GOP: x265 puts a CRA keyframe at each scene cut, and the pictures decoded just after it but shown before it
+  // (RASL) refer to the GOP before. On macOS 15 CI the HEVC phone clip (red, green, blue; keyframes at 0, 1 and 2 s)
+  // showed red for good in WebKit after a click at 1.5 s: a decoder started at the 1 s keyframe was handed those
+  // pictures, failed, and was started there again. Chrome's decoder drops them itself.
+  describe("a seek into an open GOP", () => {
+    /** A decoder as WebKit's behaves: a picture shown before the keyframe it was started from is an error. */
+    const strictDecoder = () => {
+      const failures: number[] = [];
+      vi.stubGlobal(
+        "VideoDecoder",
+        class {
+          static isConfigSupported = async () => ({ supported: true });
+          state = "unconfigured";
+          private from = -Infinity;
+          constructor(
+            private readonly init: { output: (frame: unknown) => void; error: (e: Error) => void },
+          ) {}
+          configure() {
+            this.state = "configured";
+          }
+          decode(chunk: { type: string; timestamp: number }) {
+            if (this.state !== "configured") return;
+            if (this.from === -Infinity) this.from = chunk.timestamp;
+            if (chunk.timestamp < this.from) {
+              failures.push(chunk.timestamp);
+              this.state = "closed";
+              queueMicrotask(() => this.init.error(new Error("EncodingError: Decoding error.")));
+              return;
+            }
+            const frame = { timestamp: chunk.timestamp, close() {} };
+            queueMicrotask(() => this.init.output(frame));
+          }
+          flush() {
+            return Promise.resolve();
+          }
+          close() {
+            this.state = "closed";
+          }
+        },
+      );
+      vi.stubGlobal(
+        "EncodedVideoChunk",
+        class {
+          constructor(readonly input: { type: string; timestamp: number }) {}
+          get type() {
+            return this.input.type;
+          }
+          get timestamp() {
+            return this.input.timestamp;
+          }
+        },
+      );
+      return failures;
+    };
+    const opened = async () => {
+      serve(new Uint8Array(readFileSync("e2e/ui/media-library/fixtures/media/rgb_3s.hevc.mp4")));
+      const failures = strictDecoder();
+      const result = await outcome();
+      if (!result.ok) throw result.error;
+      const first = await result.source.frameAt(0);
+      return { source: result.source, failures, first: first!.timestamp };
+    };
+    const ms = (timestamp: number, first: number) => Math.round((timestamp - first) / 1000);
+
+    it("shows the moment sought, from the keyframe before it, with no picture that leads that keyframe", async () => {
+      const { source, failures, first } = await opened();
+      try {
+        const later = await source.frameAt(1.5);
+        expect(later, "nothing was shown at 1.5 s").not.toBeNull();
+        expect(ms(later!.timestamp, first)).toBe(1500);
+        expect(failures, "a decoder was handed a picture shown before its keyframe").toEqual([]);
+      } finally {
+        source.close();
+      }
+    });
+
+    it("decodes a picture that leads a keyframe from the keyframe before, where it can be", async () => {
+      const { source, failures, first } = await opened();
+      try {
+        await source.frameAt(2.5); // a run started at the 2 s keyframe
+        const leading = await source.frameAt(0.95); // shown at 0.933 s, decoded after the 1 s keyframe
+        expect(leading, "nothing was shown at 0.95 s").not.toBeNull();
+        expect(ms(leading!.timestamp, first)).toBe(933);
+        expect(failures).toEqual([]);
+      } finally {
+        source.close();
+      }
+    });
+  });
+
+  it("takes a box's bytes from the parts of the file read so far, across parts, and says when they do not hold them", () => {
+    const parts = [
+      { start: 10, bytes: Uint8Array.of(1, 2, 3, 4) },
+      { start: 14, bytes: Uint8Array.of(5, 6) },
+    ];
+    expect(bytesOf(parts, 11, 16)).toEqual(Uint8Array.of(2, 3, 4, 5, 6));
+    expect(bytesOf(parts, 9, 12), "a byte before the first part").toBeNull();
+    expect(bytesOf(parts, 15, 17), "a byte after the last part").toBeNull();
+    expect(bytesOf([parts[0], { start: 15, bytes: Uint8Array.of(6) }], 10, 16), "a gap").toBeNull();
+    expect(bytesOf([...parts, { start: 12, bytes: Uint8Array.of(3, 4, 5) }], 10, 16)).toEqual(
+      Uint8Array.of(1, 2, 3, 4, 5, 6),
+    );
   });
 });

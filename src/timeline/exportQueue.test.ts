@@ -4128,8 +4128,8 @@ describe("what happened to an export, as its report tells it", () => {
             jobs.stdout(id, block(second * 30, second * 3000));
           }
           jobs.exit(id, 0, resident(2 * GIB, 3.5 * GIB)); // ffmpeg is over
-          // The file check decodes every frame in a process the supervisor does not follow, so it
-          // prints no progress: ninety quiet seconds on a long 4K export, and nothing is wrong.
+          // The file check counts the frames and decodes a sample in processes the supervisor does not
+          // follow, so it prints no progress: quiet seconds after a long 4K export, and nothing is wrong.
           await vi.advanceTimersByTimeAsync(90_000);
           await fs.writeBytes(STAGE, new Uint8Array([1, 2, 3]));
           return {};

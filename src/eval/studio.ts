@@ -55,7 +55,7 @@ export interface StudioState extends JourneyState {
   searches: { query: string; engine: string }[];
   pages: { url: string; artifact: string }[];
   projects: { id: string; name: string }[];
-  /** Projects switched to over MCP (manage_project open, studioManageProject), in order. */
+  /** Projects switched to over MCP (manage_project open or create, studioManageProject), in order. */
   opened: string[];
   libraryOps: { action: string; id?: string }[];
   ffmpegCalls: { command: string }[];
@@ -342,10 +342,11 @@ function activeProject(state: StudioState): StudioProject {
 
 /** manage_project, the tool the app answers itself over MCP (mcp/bridge.ts), over the stand-ins'
  *  projects, in the app's reply shapes. A runner that serves the studio cases over MCP answers
- *  `list`, `current` and `open` with this, so the door, list_projects and open_project tell one
+ *  `list`, `current`, `open` and `create` with this, so the door, list_projects and open_project tell one
  *  story: the host knew only the open project, and refused to open the Teaser that list_projects
- *  had just listed. Null for an action it leaves to the runner (`create`, or one it does not
- *  have). A successful open switches the project `current` reports, and is recorded in `opened`. */
+ *  had just listed. Null for an action it does not have. A successful open switches the project `current` reports,
+ *  and is recorded in `opened`; `create` makes a new project under an id of its own and opens it, as the app's does
+ *  (the host used to refuse it: art-daddy/backlog#406). */
 export function studioManageProject(
   state: StudioState,
   args: Record<string, unknown>,
@@ -359,6 +360,17 @@ export function studioManageProject(
   if (action === "current") {
     const active = activeProject(state);
     return { ok: true, reply: { active_id: active.id, name: active.name } };
+  }
+  if (action === "create") {
+    const name = String(args.name ?? "").trim();
+    if (!name) return { ok: false, reply: "create requires 'name'" };
+    const taken = new Set(projectsNow(state).map((p) => p.id));
+    const base = `proj_${name.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`;
+    let id = base;
+    for (let n = 2; taken.has(id); n++) id = `${base}_${n}`;
+    state.projects.push({ id, name });
+    state.opened.push(id);
+    return { ok: true, reply: { created: id, name, ready: true } };
   }
   if (action !== "open") return null;
   const id = String(args.id ?? "");

@@ -34,6 +34,7 @@ import { __resetJobNotes, pendingJobNotes } from "../store/jobNotes";
 import { setClerkTokenProvider } from "../api/auth";
 import { __setHeldOffByBuild } from "../api/exportFlags";
 import { useAuth } from "../store/auth";
+import { useBrandingSwitches } from "../store/brandingSwitches";
 import { __setExportConfirmationForTests } from "../lib/confirm";
 import { useExportJob } from "../store/exportJob";
 import * as host from "../platform/host";
@@ -70,6 +71,7 @@ afterEach(async () => {
   await resetTestDocuments();
   setClerkTokenProvider(null);
   useAuth.setState({ status: "checking", profile: null });
+  useBrandingSwitches.setState({ saved: {} });
   vi.unstubAllGlobals();
 });
 
@@ -197,7 +199,7 @@ async function project(
           stderr: "",
         };
       }
-      if (program === "ffprobe" && args.includes("-count_frames")) {
+      if (program === "ffprobe" && args.includes("-count_packets")) {
         const command = ffmpeg.find((command) => command.at(-1) === args.at(-1));
         const graph = command?.[command.indexOf("-filter_complex") + 1] ?? "";
         const canvas = /color=(?:c=)?[^:;]+:s=(\d+)x(\d+):r=([\d.]+):d=([\d.]+)/.exec(graph);
@@ -218,6 +220,7 @@ async function project(
                 height: Number(canvas?.[2] ?? 1080),
                 avg_frame_rate: `${fps}/1`,
                 nb_read_frames: String(frames),
+                nb_read_packets: String(frames),
                 duration: String(frames / fps),
               },
             ],
@@ -334,6 +337,58 @@ describe("export delivers separate files into a folder", () => {
       expect(String(reply.note)).not.toMatch(/carries the ArtDaddy watermark/i);
     },
   );
+
+  it("draws a paid plan's smaller mark on each clip, and none once the person turns the watermark off (art-daddy/backlog#12)", async () => {
+    setClerkTokenProvider(async () => "account-token");
+    useAuth.setState({
+      status: "unlocked",
+      profile: { user_id: "user_paid", email: "", display_name: "", image_url: "", metered: true },
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              user_id: "user_paid",
+              watermark: true,
+              end_card: true,
+              watermark_scale: 0.5,
+              watermark_optional: true,
+              end_card_optional: true,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    const setup = await project();
+    const marked = (await exportTool(
+      { clip_ids: [setup.clips.a, setup.clips.b], output_dir: "paid clips" },
+      setup.ctx,
+    )) as Any;
+    expect(marked.ok, marked.error).toBe(true);
+    await whenExportsSettle();
+    expect(setup.ffmpeg).toHaveLength(2);
+    for (const args of setup.ffmpeg) {
+      const graph = args[args.indexOf("-filter_complex") + 1];
+      const canvas = /color=(?:c=)?[^:;]+:s=(\d+)x(\d+)/.exec(graph);
+      const mark = /]scale=(\d+):(\d+):out_range=tv,format=yuva420p/.exec(graph);
+      expect(mark?.slice(1).map(Number), graph).toEqual(canvas?.slice(1).map((n) => Number(n) / 2));
+      expect(args.some((arg) => /endcard-/.test(arg))).toBe(false);
+    }
+    expect(String(marked.note)).toMatch(/carries the ArtDaddy watermark/i);
+
+    useBrandingSwitches.getState().set("user_paid", { watermark: false });
+    const plain = (await exportTool(
+      { clip_ids: [setup.clips.a], output_dir: "plain clips" },
+      setup.ctx,
+    )) as Any;
+    expect(plain.ok, plain.error).toBe(true);
+    await whenExportsSettle();
+    expect(setup.ffmpeg).toHaveLength(3);
+    expect(setup.ffmpeg[2].some((arg) => /watermark-|endcard-/.test(arg))).toBe(false);
+    expect(String(plain.note)).not.toMatch(/watermark/i);
+  });
 
   it("copies library files byte for byte into a folder made in Downloads, numbered as asked", async () => {
     const p = await project();

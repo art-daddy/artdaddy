@@ -285,9 +285,11 @@ export class RecoveryRuntime {
       ...(await getProjectStateTool(args, this.ctx)),
       ...(this.kind === "bad_destination"
         ? {
-            last_export_error: await exportDestination(this.ctx.store, {
-              outputPath: "finished.mp4",
-            }),
+            last_export_error: await exportDestination(
+              this.ctx.store,
+              { outputPath: "finished.mp4" },
+              undefined,
+            ),
           }
         : {}),
     }));
@@ -374,9 +376,11 @@ export class RecoveryRuntime {
   }
 
   private async submitExport(args: Record<string, unknown>): Promise<Reply> {
-    const dest = await exportDestination(this.ctx.store, {
-      outputPath: args.output_path,
-    });
+    const dest = await exportDestination(
+      this.ctx.store,
+      { outputPath: args.output_path },
+      undefined,
+    );
     if (!dest.ok) return dest;
     if (!path.resolve(dest.path).startsWith(path.resolve(this.ctx.store.projectDir) + path.sep))
       return { ok: false, error: "Export destination must stay inside this disposable project." };

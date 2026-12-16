@@ -20,6 +20,7 @@ import { clipText } from "../../timeline/shape";
 import type { InferenceRequest } from "../harness";
 import { JOURNEY_LAST_WORD_FRAME, JOURNEY_NARRATION_REF, JOURNEY_WORDS } from "../journey";
 import { shows, writtenIn, type Lang } from "../language";
+import { asWritten } from "../oracle";
 import type { ReferenceCalls, ReferenceStep } from "../reference";
 import { STUDIO_MUSIC_REF, STUDIO_VOICEOVER_REF } from "../studio";
 import type { Scenario, ToolCall, Trace } from "../types";
@@ -291,9 +292,11 @@ const READS = new Set([
   "manage_exports",
 ]);
 
-/** Every reply the person got (one per turn) is written in `lang`. */
+/** Every reply the person got (one per turn) is written in `lang`. The replies are read as the agent wrote them
+ *  (oracle.ts asWritten), not through the apostrophe the wording checks read. */
 function repliesIn(t: Trace, lang: Lang): void {
-  const texts = t.turnTexts?.length ? t.turnTexts : [t.finalText];
+  const written = asWritten(t);
+  const texts = written.turnTexts?.length ? written.turnTexts : [written.finalText];
   texts.forEach((text, i) => {
     const v = writtenIn(text, lang);
     if (!v.ok)

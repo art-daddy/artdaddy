@@ -8,7 +8,14 @@ import { create } from "zustand";
 import { COST_FEATURES, type FeatureLoads } from "../timeline/costShape";
 import { attempts } from "../timeline/exportAttempts";
 import { ENCODER_IDS, type ExportEncoder } from "../timeline/exportEncoder";
-import type { ExportCalibration, ExportEngine } from "../timeline/exportOptions";
+import {
+  CALIBRATION_ENGINES,
+  learnedHistory,
+  withLearned,
+  type CalibrationEngine,
+  type ExportCalibration,
+  type ExportEngine,
+} from "../timeline/exportOptions";
 import {
   NO_TIME_LEFT,
   notePace,
@@ -22,6 +29,8 @@ import type { LiveFacts, LiveStageName } from "../timeline/exportWords";
 const ENGINE_KEY = "artdaddy-export-routing-v2";
 // Not per release: a measurement stays usable until EXPORT_SPEED_REVISION says the pipeline changed.
 const CALIBRATION_KEY = "artdaddy-export-calibration-v4";
+/** The finished exports remembered: the newest, all kinds together. */
+const CALIBRATIONS_KEPT = 24;
 
 /** A guard against garbage, not a limit of the product (the cost shape's own). */
 const MAX_COST_LOAD = 1e9;
@@ -80,15 +89,28 @@ function calibration(value: unknown): ExportCalibration | null {
     ["width", "height", "fps"].some((key) => !number(output[key]))
   )
     return null;
+  // Which settings its peak was measured with (exportOptions.ts): anything but the one word is today's command, as every measurement saved before it.
+  const settings = raw.settings === "extra_memory" ? raw.settings : null;
+  // A stop (exportOptions.ts `stopped`) measured a peak with those settings and nothing else: no time, no file. Anything else that says it is one is
+  // not a measurement at all, so a damaged stop cannot reach the estimate as a run that took no time.
+  const stopped = raw.stopped === true;
+  if (
+    stopped &&
+    (settings === null ||
+      raw.elapsedSeconds !== 0 ||
+      raw.finalBytes !== 0 ||
+      !number(raw.memoryBytes))
+  )
+    return null;
   if (
     !number(workload.width) ||
     !number(workload.height) ||
     !number(workload.fps) ||
     !number(workload.durationSeconds) ||
-    !number(raw.elapsedSeconds) ||
-    !number(raw.finalBytes) ||
+    (!stopped && !number(raw.elapsedSeconds)) ||
+    (!stopped && !number(raw.finalBytes)) ||
     !["high", "medium", "low"].includes(String(raw.quality)) ||
-    !["file-sequence-v1", "partition-pipes-v1"].includes(String(raw.engine)) ||
+    !(CALIBRATION_ENGINES as readonly string[]).includes(String(raw.engine)) ||
     (raw.encoder !== undefined && !(ENCODER_IDS as readonly string[]).includes(String(raw.encoder)))
   )
     return null;
@@ -98,13 +120,22 @@ function calibration(value: unknown): ExportCalibration | null {
   const rung = raw.rung === 1 || raw.rung === 2 ? raw.rung : null;
   // A summary that is damaged is dropped and the measurement stays: it is worth more without it than not at all.
   const cost = Object.prototype.hasOwnProperty.call(raw, "cost") ? costOf(raw.cost) : null;
+  // What its time is worth (exportOptions.ts): anything but the two words is a measurement saved before them, judged afresh as it is read.
+  const timing = raw.timing === "watched" || raw.timing === "disproved" ? raw.timing : null;
+  // Its run's longest standstill, kept only as a time: a damaged one is none, and none never makes a time easier to disprove.
+  const standstill =
+    typeof raw.standstillSeconds === "number" &&
+    Number.isFinite(raw.standstillSeconds) &&
+    raw.standstillSeconds > 0
+      ? raw.standstillSeconds
+      : null;
   return {
     workload: Object.fromEntries(
       keys.map((key) => [key, workload[key]]),
     ) as unknown as ExportCalibration["workload"],
     output: { width: Number(output.width), height: Number(output.height), fps: Number(output.fps) },
     quality: String(raw.quality),
-    engine: raw.engine as ExportEngine,
+    engine: raw.engine as CalibrationEngine,
     // An encoder that is not named is the processor's normal one (every measurement made before S4 says nothing).
     encoder: (ENCODER_IDS as readonly string[]).includes(String(raw.encoder))
       ? (raw.encoder as ExportEncoder)
@@ -112,6 +143,10 @@ function calibration(value: unknown): ExportCalibration | null {
     ...(revision === null ? {} : { revision }),
     ...(rung === null ? {} : { rung }),
     ...(cost === null ? {} : { cost }),
+    ...(timing === null ? {} : { timing }),
+    ...(standstill === null ? {} : { standstillSeconds: standstill }),
+    ...(settings === null ? {} : { settings }),
+    ...(stopped ? { stopped: true as const } : {}),
     elapsedSeconds: Number(raw.elapsedSeconds),
     finalBytes: Number(raw.finalBytes),
     memoryBytes: number(raw.memoryBytes),
@@ -122,11 +157,16 @@ function calibration(value: unknown): ExportCalibration | null {
 function savedCalibrations(): ExportCalibration[] {
   try {
     const raw: unknown = JSON.parse(localStorage.getItem(CALIBRATION_KEY) ?? "[]");
+    // Read the way the samples were learned, so the time of one an older build kept stops counting once a later one disproves it
+    // (what else it measured, the memory peak the plan reads among it, is kept).
     return Array.isArray(raw)
-      ? raw
-          .slice(-24)
-          .map(calibration)
-          .filter((sample): sample is ExportCalibration => sample !== null)
+      ? learnedHistory(
+          raw
+            .slice(-CALIBRATIONS_KEPT)
+            .map(calibration)
+            .filter((sample): sample is ExportCalibration => sample !== null),
+          CALIBRATIONS_KEPT,
+        )
       : [];
   } catch {
     return [];
@@ -193,6 +233,10 @@ export interface ExportLive extends LiveFacts {
   /** How much of the output ffmpeg has written, in ms of its time (`out_time`), when it has said: it moves with the sound
    *  before the first picture, so it is movement, and it is never the share made (the pictures are). */
   readonly position?: number;
+  /** The share of the export's pictures made, where its reporter says it apart from the bar (a long export made in segments, whose bar keeps
+   *  the join's last tenth: render.ts `segmentedProgress`): what the restart's quarter rule reads (exportRestart.ts `producedFraction`). It never
+   *  goes back within an attempt. Absent for every other render, whose bar is that share. */
+  readonly made?: number | null;
   /** What may be said about the time left of THIS attempt: the rule's answer after the last report (exportTimeLeft.ts). */
   readonly timeLeft: TimeLeft;
   /** The rule's memory of this attempt. A new attempt is a new object (`beginLive`), so nothing of an earlier one's latches is carried into it. */
@@ -209,6 +253,8 @@ type ProgressPatch = JobPatch & {
   steps?: number | null;
   bytes?: number;
   position?: number;
+  /** The share of the pictures made, where the bar is not that share (see {@link ExportLive.made}). */
+  made?: number | null;
 };
 
 interface ExportState extends ExportJob {
@@ -263,7 +309,7 @@ export const useExportJob = create<ExportState>((set, get) => ({
   rememberCalibration: (value) => {
     const sample = calibration(value);
     if (!sample) return;
-    const calibrations = [...get().calibrations, sample].slice(-24);
+    const calibrations = withLearned(get().calibrations, sample, CALIBRATIONS_KEPT);
     try {
       localStorage.setItem(CALIBRATION_KEY, JSON.stringify(calibrations));
     } catch {}
@@ -288,7 +334,7 @@ export const useExportJob = create<ExportState>((set, get) => ({
   // after the process exits, and a bar that jumps back to 90% after saying "done" reads as a bug.
   update: (patch) =>
     set((s) => {
-      const { step, steps, bytes, position, ...job } = patch;
+      const { step, steps, bytes, position, made, ...job } = patch;
       const now = Date.now();
       const live = s.live ? advanced(s.live, patch, now) : null;
       // The dialog's job follows the export that is rendering: its bar is that feed's, which never goes back.
@@ -424,6 +470,8 @@ function advanced(live: ExportLive, patch: ProgressPatch, now: number): ExportLi
     patch.position !== undefined && Number.isFinite(patch.position)
       ? patch.position
       : live.position;
+  // The pictures' share, like the bar, never goes back within an attempt.
+  const made = patch.made !== undefined ? forward(live.made ?? null, patch.made) : live.made;
   const next: ExportLive = {
     ...live,
     fraction: patch.fraction !== undefined ? forward(live.fraction, patch.fraction) : live.fraction,
@@ -434,6 +482,7 @@ function advanced(live: ExportLive, patch: ProgressPatch, now: number): ExportLi
     steps: patch.steps !== undefined ? patch.steps : live.steps,
     ...(bytes !== undefined ? { bytes } : {}),
     ...(position !== undefined ? { position } : {}),
+    ...(made !== undefined ? { made } : {}),
   };
   const moved =
     next.frame !== live.frame ||

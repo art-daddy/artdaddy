@@ -174,8 +174,100 @@ mod platform {
     QueryInformationJobObject, SetInformationJobObject, JobObjectBasicAndIoAccountingInformation, JobObjectExtendedLimitInformation,
     JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
     JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE};
-  use windows_sys::Win32::System::Threading::{OpenProcess, OpenThread, ResumeThread, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-    PROCESS_SET_QUOTA, PROCESS_TERMINATE, THREAD_SUSPEND_RESUME};
+  use windows_sys::Win32::System::Threading::{OpenProcess, OpenThread, ResumeThread, SetProcessInformation, CREATE_NO_WINDOW,
+    CREATE_SUSPENDED, PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+    PROCESS_POWER_THROTTLING_STATE, PROCESS_SET_INFORMATION, PROCESS_SET_QUOTA, PROCESS_TERMINATE, ProcessPowerThrottling,
+    THREAD_SUSPEND_RESUME};
+
+  /// Asks Windows to run `process` at full speed whatever the app's window does (art-daddy/backlog#474; the owner, 9 Dec 2026:
+  /// "Full speed always", on mains and on battery alike).
+  ///
+  /// A process started under a window takes that window's quality of service: High while the window has the focus, Medium
+  /// while it is only visible, Low once it is minimised or fully covered, and Windows runs a Low process on slower,
+  /// power-saving clocks. On the lab laptop E4's commands ran 74.9 s at 2.8 GHz under the covered app window and 60.0 s at
+  /// 3.2 GHz once tagged like this, with the same file byte for byte. Taking execution-speed throttling under the process's
+  /// own control and switching it off is Microsoft's documented way to keep it at High; only the processor's speed choice
+  /// changes, never the scheduling priority. A Windows older than 10 1709 does not know the setting and refuses it: the
+  /// process then runs as every earlier release ran it, so a refusal is never a reason to fail the work.
+  fn run_at_full_speed(process: &OwnedHandle) -> Result<(), String> {
+    let state = PROCESS_POWER_THROTTLING_STATE {
+      Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+      ControlMask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+      StateMask: 0,
+    };
+    if unsafe { SetProcessInformation(process.as_raw_handle(), ProcessPowerThrottling,
+      (&state as *const PROCESS_POWER_THROTTLING_STATE).cast(), std::mem::size_of_val(&state) as u32) } == 0 {
+      return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(())
+  }
+
+  /// The one way a suspended process is let go (art-daddy/backlog#474): first it joins `job`, so a process that is ever
+  /// let run at full speed is already owned and dies with its owner; then it runs at full speed; then its thread resumes.
+  /// Every step before the resume happens before its first instruction. `job_refused` names what a refused join means.
+  fn admit(child: &SharedChild, job: &OwnedHandle, job_refused: &str, what: &str) -> Result<(), String> {
+    let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SET_INFORMATION, 0, child.id()) };
+    if process.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } == 0 {
+      return Err(format!("{job_refused}: {}", std::io::Error::last_os_error()));
+    }
+    // Before its first instruction runs, so no part of the work is done on the covered window's slow clocks.
+    if let Err(error) = run_at_full_speed(&process) {
+      log::warn!("{what} {} keeps the window's speed: Windows refused to run it at full speed: {error}", child.id());
+    }
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot == INVALID_HANDLE_VALUE { return Err(std::io::Error::last_os_error().to_string()); }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
+    let mut present = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
+    while present {
+      if entry.th32OwnerProcessID == child.id() {
+        let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+        if thread.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
+        let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
+        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX { return Err(std::io::Error::last_os_error().to_string()); }
+        return Ok(());
+      }
+      present = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
+    }
+    Err(format!("suspended {what} has no owned thread"))
+  }
+
+  /// The job that owns every process an export starts through the page (`spawn_for_export`). It has no limit but one: it is
+  /// killed when it closes, and nothing but this process holds it, so its processes end with the app however the app ends
+  /// (a crash, a kill, a power-off of the process), and not only when its exit handler runs.
+  pub(super) fn export_job() -> Result<&'static OwnedHandle, String> {
+    static JOB: std::sync::OnceLock<Result<OwnedHandle, String>> = std::sync::OnceLock::new();
+    JOB.get_or_init(|| {
+      let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+      if job.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
+      let job = unsafe { OwnedHandle::from_raw_handle(job) };
+      let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+      limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      if unsafe { SetInformationJobObject(job.as_raw_handle(), JobObjectExtendedLimitInformation,
+        (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(), std::mem::size_of_val(&limits) as u32) } == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+      }
+      Ok(job)
+    }).as_ref().map_err(Clone::clone)
+  }
+
+  /// THE door for a process an export starts through the page, not as a job of its own (sidecar_run.rs, `exportWork`): its
+  /// preparation's ffprobe and ffmpeg, its finished-file check. Started suspended, owned by `export_job` before it may run at
+  /// full speed, then resumed: the process never runs unowned, and never runs at full speed after the app is gone
+  /// (art-daddy/backlog#474, round 2 of #160's review).
+  pub(crate) fn spawn_for_export(command: &mut Command) -> Result<SharedChild, String> {
+    let job = export_job()?;
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+    let child = SharedChild::spawn(command).map_err(|error| error.to_string())?;
+    if let Err(error) = admit(&child, job, "could not tie the export's process to the app", "export process") {
+      let _ = child.kill();
+      let _ = child.wait();
+      return Err(error);
+    }
+    Ok(child)
+  }
 
   pub struct Budget { job: OwnedHandle }
 
@@ -199,31 +291,7 @@ mod platform {
     pub fn spawn(&self, command: &mut Command) -> Result<SharedChild, String> {
       command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
       let child = SharedChild::spawn(command).map_err(|error| error.to_string())?;
-      let admitted = (|| -> Result<(), String> {
-        let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, child.id()) };
-        if process.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
-        let process = unsafe { OwnedHandle::from_raw_handle(process) };
-        if unsafe { AssignProcessToJobObject(self.job.as_raw_handle(), process.as_raw_handle()) } == 0 {
-          return Err(format!("could not enforce render commit budget: {}", std::io::Error::last_os_error()));
-        }
-        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-        if snapshot == INVALID_HANDLE_VALUE { return Err(std::io::Error::last_os_error().to_string()); }
-        let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
-        let mut entry = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
-        let mut present = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
-        while present {
-          if entry.th32OwnerProcessID == child.id() {
-            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-            if thread.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
-            let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
-            if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX { return Err(std::io::Error::last_os_error().to_string()); }
-            return Ok(());
-          }
-          present = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
-        }
-        Err("suspended render worker has no owned thread".into())
-      })();
-      if let Err(error) = admitted {
+      if let Err(error) = admit(&child, &self.job, "could not enforce render commit budget", "render worker") {
         let _ = child.kill();
         let _ = child.wait();
         return Err(error);
@@ -280,6 +348,8 @@ mod platform {
 }
 
 pub(super) use platform::Budget;
+#[cfg(windows)]
+pub(crate) use platform::spawn_for_export;
 
 // The floor is a pure function of the PC's memory and the watch over it is a small state machine, so the rules
 // that keep it from locking a tight PC out, or stopping an export for a blip, are properties of those two.
@@ -616,7 +686,7 @@ mod resident_tests {
 }
 
 #[cfg(all(test, windows))]
-mod tests {
+pub(crate) mod tests {
   use super::*;
   use std::io::{BufRead, Read, Write};
   use std::process::Stdio;
@@ -695,5 +765,152 @@ mod tests {
     assert_eq!(unsafe { WaitForSingleObject(process.as_raw_handle(), 10_000) }, 0, "job closure did not terminate its live worker");
     child.wait().unwrap();
     assert!(!survived.exists(), "worker reached the side effect after its owning budget closed");
+  }
+
+  /// What Windows reports about a live process's execution-speed throttling, read back from the process itself: (whether
+  /// the process controls it, whether it is on). Two zeros: Windows decides from the window the process runs under.
+  pub(crate) fn execution_speed_throttling(pid: u32) -> (bool, bool) {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{GetProcessInformation, OpenProcess, ProcessPowerThrottling,
+      PROCESS_POWER_THROTTLING_CURRENT_VERSION, PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
+      PROCESS_QUERY_LIMITED_INFORMATION};
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    assert!(!process.is_null(), "{}", std::io::Error::last_os_error());
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let mut state = PROCESS_POWER_THROTTLING_STATE { Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION, ControlMask: 0, StateMask: 0 };
+    assert_ne!(unsafe { GetProcessInformation(process.as_raw_handle(), ProcessPowerThrottling,
+      (&mut state as *mut PROCESS_POWER_THROTTLING_STATE).cast(), std::mem::size_of_val(&state) as u32) }, 0,
+      "{}", std::io::Error::last_os_error());
+    (state.ControlMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0, state.StateMask & PROCESS_POWER_THROTTLING_EXECUTION_SPEED != 0)
+  }
+
+  /// A worker that holds until its stdin closes, so its state can be read while it lives.
+  fn holding_worker(survived: &std::path::Path) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args(["--exact", "jobs::budget::tests::allocation_child", "--ignored", "--nocapture"])
+      .env("ARTDADDY_BUDGET_ALLOCATION", "hold").env("ARTDADDY_BUDGET_SURVIVAL", survived)
+      .stdin(Stdio::piped()).stdout(Stdio::piped());
+    command
+  }
+
+  /// art-daddy/backlog#474, the owner's "Full speed always": every export worker controls its own speed and is never
+  /// throttled, so a covered or minimised app window cannot put it on Windows' power-saving clocks. Read back from the
+  /// live worker, as Windows holds it.
+  #[test]
+  fn every_render_worker_runs_at_full_speed_whatever_the_window_does() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = Budget::new(128 * 1024 * 1024).unwrap();
+    let child = budget.spawn(&mut holding_worker(&dir.path().join("survived.txt"))).unwrap();
+    let _input = child.take_stdin().unwrap();
+    assert_eq!(execution_speed_throttling(child.id()), (true, false),
+      "(controls its speed, throttled): Windows still sets the worker's speed from the app's window");
+    drop(budget);
+    child.wait().unwrap();
+  }
+
+  /// Whether the live process `pid` is owned by the job of an export's processes (`export_job`), the job that dies with the app.
+  pub(crate) fn in_export_job(pid: u32) -> bool {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    assert!(!process.is_null(), "{}", std::io::Error::last_os_error());
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    let mut inside = 0;
+    assert_ne!(unsafe { IsProcessInJob(process.as_raw_handle(), super::platform::export_job().unwrap().as_raw_handle(), &mut inside) },
+      0, "{}", std::io::Error::last_os_error());
+    inside != 0
+  }
+
+  /// art-daddy/backlog#474, round 2 of #160's review: a process an export starts through the page (its preparation's probes, its
+  /// finished-file check) is owned by the job that dies with the app, and runs at full speed, from its start. A process started
+  /// any other way (a thumbnail's, a poster's) is in neither and keeps the window's rule.
+  #[test]
+  fn an_export_process_is_owned_by_the_app_and_at_full_speed_from_its_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let child = super::spawn_for_export(&mut holding_worker(&dir.path().join("survived.txt"))).unwrap();
+    let input = child.take_stdin().unwrap();
+    let mut output = std::io::BufReader::new(child.take_stdout().unwrap());
+    let mut line = String::new();
+    while !line.contains("worker-ready") {
+      line.clear();
+      assert_ne!(output.read_line(&mut line).unwrap(), 0, "the export's process never ran: it was left suspended");
+    }
+    assert!(in_export_job(child.id()), "the export's process runs outside the job that dies with the app");
+    assert_eq!(execution_speed_throttling(child.id()), (true, false),
+      "(controls its speed, throttled): Windows still sets the export's process's speed from the app's window");
+    let mut plain = holding_worker(&dir.path().join("plain.txt")).spawn().unwrap();
+    let _plain_input = plain.stdin.take().unwrap();
+    assert!(!in_export_job(plain.id()), "a process started any other way joined the export's job");
+    assert_eq!(execution_speed_throttling(plain.id()), (false, false), "a process started any other way keeps the window's rule");
+    plain.kill().unwrap();
+    plain.wait().unwrap();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    drop(input);
+  }
+
+  /// Sleeps long enough to be seen outliving the app; reads and writes nothing, so a parent that dies cannot end it by closing
+  /// a pipe. Started by `export_parent`.
+  #[test]
+  #[ignore = "export sleeper; started by export_parent"]
+  fn export_sleeper() {
+    if std::env::var_os("ARTDADDY_EXPORT_SLEEPER").is_none() { return; }
+    std::thread::sleep(std::time::Duration::from_secs(120));
+  }
+
+  /// Plays the app: starts `export_sleeper` through the export's door, says its id, and ends abruptly, as a crash does (no exit
+  /// handler, no destructor), when told to. Started by `an_export_process_dies_with_an_app_that_ends_abruptly`.
+  #[test]
+  #[ignore = "abrupt app; started by an_export_process_dies_with_an_app_that_ends_abruptly"]
+  fn export_parent() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    if std::env::var_os("ARTDADDY_EXPORT_PARENT").is_none() { return; }
+    let mut sleeper = Command::new(std::env::current_exe().unwrap());
+    sleeper.args(["--exact", "jobs::budget::tests::export_sleeper", "--ignored", "--nocapture", "--test-threads=1"])
+      .env("ARTDADDY_EXPORT_SLEEPER", "1").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let child = super::spawn_for_export(&mut sleeper).unwrap();
+    println!("export-child {}", child.id());
+    std::io::stdout().flush().unwrap();
+    let mut go = String::new();
+    std::io::stdin().read_line(&mut go).unwrap();
+    unsafe { TerminateProcess(GetCurrentProcess(), 9) };
+    unreachable!("the app survived its own termination");
+  }
+
+  /// art-daddy/backlog#474, round 2 of #160's review: an export's process at full speed must not outlive the app. The app ends
+  /// abruptly (terminated, so no exit handler runs) while the process it started for an export runs; the process must end with
+  /// it, ended by Windows when the app's last handle to its job closes.
+  #[test]
+  fn an_export_process_dies_with_an_app_that_ends_abruptly() {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, WaitForSingleObject,
+      PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
+    let mut app = Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", "jobs::budget::tests::export_parent", "--ignored", "--nocapture", "--test-threads=1"])
+      .env("ARTDADDY_EXPORT_PARENT", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
+      .spawn().unwrap();
+    let mut said = std::io::BufReader::new(app.stdout.take().unwrap());
+    let mut line = String::new();
+    // libtest prints the test's name on the same line, before what the test prints.
+    let pid = loop {
+      line.clear();
+      assert_ne!(said.read_line(&mut line).unwrap(), 0, "the app ended before it started the export's process");
+      if let Some(at) = line.find("export-child ") { break line[at + "export-child ".len()..].trim().parse::<u32>().unwrap(); }
+    };
+    // Opened while the app lives, so the id cannot be another process's by the time it is read.
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, pid) };
+    assert!(!process.is_null(), "{}", std::io::Error::last_os_error());
+    let process = unsafe { OwnedHandle::from_raw_handle(process) };
+    assert_eq!(execution_speed_throttling(pid), (true, false), "the export's process does not run at full speed");
+    let mut tell = app.stdin.take().unwrap();
+    tell.write_all(b"go\n").unwrap();
+    tell.flush().unwrap();
+    assert_eq!(app.wait().unwrap().code(), Some(9), "the app did not end abruptly");
+    if unsafe { WaitForSingleObject(process.as_raw_handle(), 10_000) } != 0 {
+      let state = execution_speed_throttling(pid);
+      unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+      panic!("the export's process outlived the app that started it, (controls its speed, throttled) = {state:?}");
+    }
   }
 }

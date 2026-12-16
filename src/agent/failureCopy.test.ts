@@ -1,4 +1,6 @@
 import fc from "fast-check";
+import { render } from "@testing-library/react";
+import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setApiBase } from "../api/config";
@@ -6,6 +8,7 @@ import { setClerkTokenProvider, setSessionRenewer } from "../api/auth";
 import { RateLimitError, SessionExpiredError } from "../api/http";
 import { StreamStalledError } from "../api/sse";
 import { CreditLimitError } from "../api/usage";
+import { TooLongNotice } from "../components/TooLongCard";
 import { isExpected } from "../lib/errors";
 import { clearRecentFailures } from "../observability/recentFailures";
 import { ClientUpdateRequiredError } from "../update/updater";
@@ -22,7 +25,7 @@ import {
 import { turnErrorCode } from "./turnError";
 
 const NEXT_STEP =
-  /try again|update artdaddy|start a new chat|remove some attachments|choose another|wait a moment|report this problem/i;
+  /try again|update artdaddy|start a new chat|remove some attachments|choose another|pick another|wait a moment|report this problem/i;
 // Words a person should never be shown: a protocol, a status number, a stack, or an empty value.
 const TECHNICAL =
   /\bhttp\b|\b[45]\d\d\b|exception|traceback|undefined|\bnull\b|\[object|status code|ECONN/i;
@@ -42,6 +45,33 @@ function everySentence(): Array<[string, string]> {
     ["nothing at all", undefined],
   ];
   for (const [name, error] of errors) out.push([name, describeTurnFailure(error).message]);
+  return out;
+}
+
+/** What the "Too long for this chat" card says for each kind of refusal, as the person reads it: [what, whether a model
+ *  call of the round ran before it (then it was charged, or its charge is not known), the words]. */
+function cardSentences(): Array<[string, boolean, string]> {
+  const base = {
+    kind: "error",
+    error: "too long",
+    error_code: "context_too_long",
+    input_tokens: 291_000,
+    window: 272_000,
+  };
+  const kinds: Array<[string, boolean, Record<string, unknown>]> = [
+    ["the server's refusal before any model call", false, {}],
+    ["the app's own refusal, measured", false, { by_app: true }],
+    ["a refusal after a charged call", true, { ran: true, credits: 2.35 }],
+    ["a refusal after a call charged a sliver", true, { ran: true, credits: 0.004 }],
+    ["a refusal after a call whose charge is not known", true, { ran: true }],
+  ];
+  const out: Array<[string, boolean, string]> = [];
+  for (const model of ["gpt-6-luna", ""])
+    for (const [what, ran, fields] of kinds) {
+      const view = render(createElement(TooLongNotice, { part: { ...base, ...fields }, model }));
+      out.push([`${what}${model ? "" : ", model unnamed"}`, ran, view.container.textContent ?? ""]);
+      view.unmount();
+    }
   return out;
 }
 
@@ -81,10 +111,26 @@ describe("every sentence a person can be shown for a failed round", () => {
   });
 
   it("says nothing was charged only where the server refused before it dispatched anything", () => {
-    const claims = sentences
+    const claims = [...sentences, ...cardSentences().map(([what, , text]) => [what, text])]
       .filter(([, text]) => /nothing was charged/i.test(text))
       .map(([what]) => what);
     expect(claims).toEqual(["code metering_unavailable"]);
+  });
+
+  // The "Too long for this chat" card (art-daddy/Akaru#50, round 2): a refusal can come after a model call of the round
+  // ran (its reply cut at the reply reserve, the rest over the window), which was charged. Its card never says the message
+  // was not sent, nor that nothing was charged; one where nothing ran may say it was not sent.
+  it("says a message was not sent only on a card where no model call ran", () => {
+    const cards = cardSentences();
+    expect(cards.filter(([, ran]) => ran).length).toBeGreaterThanOrEqual(3);
+    const untrue = cards
+      .filter(
+        ([, ran, text]) =>
+          ran && /wasn.t sent|was not sent|not sent|nothing was charged/i.test(text),
+      )
+      .map(([what]) => what);
+    expect(untrue).toEqual([]);
+    for (const [what, ran, text] of cards) if (!ran) expect(text, what).toMatch(/It wasn.t sent\./);
   });
 
   it("never shows the raw words of an error nobody typed", () => {
@@ -289,6 +335,32 @@ describe("the round sender, against the answers production gives", () => {
     expect(described.retryable).toBe(retryable);
     expect(described.message).toBe(describeHttpFailure(status, serverCode).message);
     expect(described.message).not.toMatch(/something went wrong/i);
+  });
+
+  // A model the person's account cannot use: the server refuses the round before sending anything, with a 403 and its
+  // own code. Without words of its own the person was told to update the app, and the refusal was reported as a crash.
+  it("points a person refused the model they picked to the model menu, and does not report a crash", async () => {
+    const reason = "model 'some-model' is available on paid plans only";
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        answer(
+          403,
+          JSON.stringify({
+            detail: { error: "model_requires_paid_plan", reason, model: "some-model" },
+          }),
+        ),
+      ),
+    );
+    const caught = await inferRoundStreaming(body, () => undefined).catch((e: unknown) => e);
+    expect(caught).toBeInstanceOf(RoundHttpError);
+    const described = describeTurnFailure(caught);
+    expect(described.message).not.toMatch(/update artdaddy|report this problem/i);
+    expect(described.message).toMatch(/model menu/);
+    expect(described.message).not.toContain(reason);
+    expect(described.retryable).toBe(false);
+    expect(turnErrorCode(caught)).toBe("model_requires_paid_plan");
+    expect(isExpected(caught)).toBe(true);
   });
 
   it("tells a stream that stops sending data apart from a refusal, and says how long it was quiet", async () => {

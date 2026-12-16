@@ -3,12 +3,16 @@
 // `overlay` is the exact assertion that passed while captions composited nothing.
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { brandRatio, endcardFile, watermarkFile } from "./branding";
+import { brandRatio, endcardFile, watermarkFile, type Branding } from "./branding";
+import { MARK_CORNER, type BrandingSwitches } from "./brandingChoice";
+import type { ExportOptions } from "./exportOptions";
+import { MAKE_DEADLINE_MS, READ_DEADLINE_MS } from "./exportReads";
 import type { Timeline } from "./model";
 import { buildRenderCommand, exportBranding } from "./render";
 import { recoverBrandAsset } from "./brandRecovery";
-import { fetchExportPolicy } from "../api/auth";
+import { fetchExportPolicy, type ExportPolicy } from "../api/auth";
 import { useAuth } from "../store/auth";
+import { useBrandingSwitches } from "../store/brandingSwitches";
 
 vi.mock("@tauri-apps/api/path", () => ({ resolveResource: async () => "/res/brand" }));
 vi.mock("./brandRecovery", () => ({ recoverBrandAsset: vi.fn(async () => null) }));
@@ -121,6 +125,7 @@ describe("missing branding recovery", () => {
         run: async () => ({ code: 0, stdout: "2", stderr: "" }),
       },
       { width: 1920, height: 1080 },
+      undefined,
     );
     expect(result.branding).toEqual({
       watermark: "/verified/watermark-16x9.png",
@@ -141,6 +146,7 @@ describe("missing branding recovery", () => {
         run: async () => ({ code: 0, stdout: "2", stderr: "" }),
       },
       { width: 1080, height: 1920 },
+      undefined,
     );
     expect(result.branding).toBeNull();
     expect(result.warning).toContain("exported unbranded");
@@ -163,6 +169,7 @@ describe("missing branding recovery", () => {
         run: async () => ({ code: 0, stdout: "2", stderr: "" }),
       },
       { width: 1920, height: 1080 },
+      undefined,
     );
     expect(result.branding).toEqual({
       watermark: null,
@@ -184,6 +191,7 @@ describe("missing branding recovery", () => {
             : { code: 1, stdout: "", stderr: "corrupt asset" },
       },
       { width: 1920, height: 1080 },
+      undefined,
     );
     expect(result.branding?.endcard).toBe("/verified/endcard-16x9.mp4");
     expect(result.warning).toBeUndefined();
@@ -208,6 +216,7 @@ describe("missing branding recovery", () => {
         run: async () => ({ code: 0, stdout: "2", stderr: "" }),
       },
       { width: 1920, height: 1080 },
+      undefined,
     );
     expect(result.branding).toEqual({
       watermark: null,
@@ -246,6 +255,7 @@ describe("missing branding recovery", () => {
         run: async () => ({ code: 0, stdout: "2", stderr: "" }),
       },
       { width: 1920, height: 1080 },
+      undefined,
     );
     expect(result.branding).toBeNull();
     expect(result.warning).toContain("exported unbranded");
@@ -253,6 +263,274 @@ describe("missing branding recovery", () => {
       "endcard-16x9.mp4",
       "watermark-16x9.png",
     ]);
+  });
+});
+
+// A paid plan (art-daddy/backlog#12): the server's policy draws the mark at half its size and lets the person's two switches leave the
+// watermark or the end card out. An export looks only for what it carries, and every doubt is the full branding every export has had.
+describe("a paid plan's branding", () => {
+  const PAID: ExportPolicy = {
+    user_id: "paid",
+    watermark: true,
+    end_card: true,
+    watermark_scale: 0.5,
+    watermark_optional: true,
+    end_card_optional: true,
+  };
+  const HALF = { scale: 0.5, corner: MARK_CORNER["16x9"] };
+  const signIn = (user_id: string) =>
+    useAuth.setState({
+      status: "unlocked",
+      profile: { user_id, email: "", display_name: "", image_url: "", metered: true },
+    });
+  afterEach(() => {
+    useBrandingSwitches.setState({ saved: {} });
+    localStorage.removeItem("artdaddy:export-branding");
+  });
+  /** One export's preparation for the account "paid" with `policy` and its switches, and the brand files it looked at and measured. */
+  async function prepare(
+    policy: ExportPolicy | null,
+    switches: Partial<BrandingSwitches> = {},
+    canvas = { width: 1920, height: 1080 },
+  ) {
+    signIn("paid");
+    useBrandingSwitches.setState({ saved: {} });
+    useBrandingSwitches.getState().set("paid", switches);
+    vi.mocked(fetchExportPolicy).mockResolvedValue(policy);
+    const looked: string[] = [];
+    const measured: string[] = [];
+    const result = await exportBranding(
+      { exists: async (file) => (looked.push(file), true) },
+      {
+        run: async (_program, args) => (
+          measured.push(args.at(-1)!),
+          { code: 0, stdout: "2", stderr: "" }
+        ),
+      },
+      canvas,
+      undefined,
+    );
+    return { result, looked, measured };
+  }
+
+  it("draws the mark at the plan's size in the corner of the canvas's own mark, with the end card, while both switches are on", async () => {
+    for (const [width, height, ratio] of [
+      [1920, 1080, "16x9"],
+      [1080, 1080, "1x1"],
+      [1080, 1920, "9x16"],
+    ] as const) {
+      const { result } = await prepare(PAID, {}, { width, height });
+      expect(result, ratio).toStrictEqual({
+        branding: {
+          watermark: `/res/brand/watermark-${ratio}.png`,
+          endcard: `/res/brand/endcard-${ratio}.mp4`,
+          endcardDuration: 2,
+          watermarkSize: { scale: 0.5, corner: MARK_CORNER[ratio] },
+        },
+      });
+    }
+    // Another account's switches are that account's own.
+    useBrandingSwitches.getState().set("other", { watermark: false, endCard: false });
+    signIn("paid");
+    expect(
+      await exportBranding(
+        { exists: async () => true },
+        { run: async () => ({ code: 0, stdout: "2", stderr: "" }) },
+        { width: 1920, height: 1080 },
+        undefined,
+      ),
+    ).toStrictEqual({ branding: { ...BRAND, watermarkSize: HALF } });
+  });
+
+  it.each([
+    {
+      off: { watermark: false },
+      branding: { watermark: null, endcard: BRAND.endcard, endcardDuration: 2 },
+      looked: [BRAND.endcard],
+      measured: [BRAND.endcard],
+    },
+    {
+      off: { endCard: false },
+      branding: {
+        watermark: BRAND.watermark,
+        endcard: null,
+        endcardDuration: 0,
+        watermarkSize: HALF,
+      },
+      looked: [BRAND.watermark],
+      measured: [],
+    },
+    { off: { watermark: false, endCard: false }, branding: null, looked: [], measured: [] },
+  ])(
+    "leaves out what the person turned off, and never looks for it or warns of it: $off",
+    async ({ off, branding, looked, measured }) => {
+      const prepared = await prepare(PAID, off);
+      expect(prepared.result).toStrictEqual({ branding });
+      expect(prepared.looked).toEqual(looked);
+      expect(prepared.measured).toEqual(measured);
+      expect(recoverBrandAsset).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each<[string, ExportPolicy | null]>([
+    [
+      "the plan has ended",
+      { ...PAID, watermark_scale: 1, watermark_optional: false, end_card_optional: false },
+    ],
+    ["the account has no plan", { user_id: "paid", watermark: true, end_card: true }],
+    ["the server does not answer", null],
+  ])(
+    "draws the full mark and the end card when %s, whatever the switches say",
+    async (_, policy) => {
+      const { result } = await prepare(policy, { watermark: false, endCard: false });
+      expect(result).toStrictEqual({ branding: BRAND });
+    },
+  );
+
+  it("draws the mark full size at a size the app does not draw", async () => {
+    for (const watermark_scale of [0.1, 0, -0.5, 1.5, 1])
+      expect(
+        (await prepare({ ...PAID, watermark_scale })).result,
+        String(watermark_scale),
+      ).toStrictEqual({ branding: BRAND });
+  });
+
+  it("keeps an exempt account's mark off whatever its switch says, and lets it leave the end card out", async () => {
+    const exempt: ExportPolicy = { ...PAID, watermark: false, watermark_optional: false };
+    const card = { watermark: null, endcard: BRAND.endcard, endcardDuration: 2 };
+    expect((await prepare(exempt)).result).toStrictEqual({ branding: card });
+    expect((await prepare(exempt, { watermark: true })).result).toStrictEqual({ branding: card });
+    expect((await prepare(exempt, { endCard: false })).result).toStrictEqual({ branding: null });
+  });
+
+  it("draws the full branding when the account changes while its policy is asked for", async () => {
+    useBrandingSwitches.getState().set("paid", { watermark: false, endCard: false });
+    useBrandingSwitches.getState().set("other", { watermark: false, endCard: false });
+    signIn("paid");
+    vi.mocked(fetchExportPolicy).mockImplementation(async () => {
+      signIn("other");
+      return PAID;
+    });
+    const result = await exportBranding(
+      { exists: async () => true },
+      { run: async () => ({ code: 0, stdout: "2", stderr: "" }) },
+      { width: 1920, height: 1080 },
+      undefined,
+    );
+    expect(result).toStrictEqual({ branding: BRAND });
+  });
+});
+
+// The review of fix 4, round 3 (art-daddy/backlog#474): every look at the brand's files is a read of the export's preparation (exportReads.ts):
+// the check of the install's own file, the fetch of one the install lost, and the end card's measure end at their deadlines or at the export's
+// Cancel. Before, a check or a fetch that never answered held the export's start for ever, and a Cancel did not reach it.
+describe("the brand's files are reads of the export's preparation", () => {
+  afterEach(() => vi.useRealTimers());
+  const canvas = { width: 1920, height: 1080 };
+  const measured = { run: async () => ({ code: 0, stdout: "2", stderr: "" }) };
+  const never = <T>(): Promise<T> => new Promise<T>(() => undefined);
+  const soon = (ms: number) =>
+    new Promise<"still waiting">((resolve) => setTimeout(resolve, ms, "still waiting"));
+  type Branded = Awaited<ReturnType<typeof exportBranding>>;
+
+  it("counts an install's file as there when the check of it never answers, from its deadline on, as when the platform will not say", async () => {
+    vi.useFakeTimers();
+    let result: Branded | undefined;
+    void exportBranding({ exists: () => never<boolean>() }, measured, canvas, undefined).then(
+      (value) => (result = value),
+    );
+    await vi.advanceTimersByTimeAsync(READ_DEADLINE_MS);
+    expect(result, "the watermark's check has a deadline of its own").toBeUndefined();
+    await vi.advanceTimersByTimeAsync(READ_DEADLINE_MS);
+    expect(result).toEqual({ branding: BRAND });
+    expect(recoverBrandAsset).not.toHaveBeenCalled();
+  });
+
+  it("goes unbranded with its warning when the fetch of a lost file never answers, at its deadline", async () => {
+    vi.useFakeTimers();
+    vi.mocked(recoverBrandAsset).mockImplementation(() => never<string | null>());
+    let result: Branded | undefined;
+    void exportBranding({ exists: async () => false }, measured, canvas, undefined).then(
+      (value) => (result = value),
+    );
+    await vi.advanceTimersByTimeAsync(MAKE_DEADLINE_MS);
+    expect(result).toEqual({
+      branding: null,
+      warning:
+        "brand asset unavailable after backend recovery (endcard-16x9.mp4) — exported unbranded",
+    });
+  });
+
+  it("leaves out a lost file fetched after its deadline: the export goes unbranded at the deadline, with its warning", async () => {
+    vi.useFakeTimers();
+    vi.mocked(recoverBrandAsset).mockImplementation(
+      (name) =>
+        new Promise((resolve) => setTimeout(resolve, MAKE_DEADLINE_MS + 1000, `/verified/${name}`)),
+    );
+    let result: Branded | undefined;
+    void exportBranding({ exists: async () => false }, measured, canvas, undefined).then(
+      (value) => (result = value),
+    );
+    await vi.advanceTimersByTimeAsync(MAKE_DEADLINE_MS);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(result?.branding, "the file fetched a second late was not taken").toBeNull();
+    expect(result?.warning).toContain("exported unbranded");
+  });
+
+  it("ends at once, unbranded, at the export's Cancel while its end card is measured, tells the probe to stop, and fetches nothing", async () => {
+    const given: (AbortSignal | undefined)[] = [];
+    const stop = new AbortController();
+    const asked = exportBranding(
+      { exists: async () => true },
+      {
+        run: (_program, _args, signal) => {
+          given.push(signal);
+          return never();
+        },
+      },
+      canvas,
+      stop.signal,
+    );
+    await vi.waitFor(() => expect(given).toHaveLength(1));
+    stop.abort();
+    expect(await Promise.race([asked, soon(1000)])).toEqual({ branding: null });
+    expect(given[0]?.aborted, "the probe was told to stop").toBe(true);
+    expect(recoverBrandAsset).not.toHaveBeenCalled();
+  });
+
+  it("ends at once at the export's Cancel while a lost file is fetched, and fetches nothing more", async () => {
+    vi.mocked(recoverBrandAsset).mockImplementation(() => never<string | null>());
+    const stop = new AbortController();
+    const asked = exportBranding({ exists: async () => false }, measured, canvas, stop.signal);
+    await vi.waitFor(() => expect(recoverBrandAsset).toHaveBeenCalledTimes(1));
+    stop.abort();
+    const result = await Promise.race([asked, soon(1000)]);
+    expect(result, "ended at the Cancel").not.toBe("still waiting");
+    expect((result as Branded).branding).toBeNull();
+    expect(vi.mocked(recoverBrandAsset).mock.calls.map(([name]) => name)).toEqual([
+      "endcard-16x9.mp4",
+    ]);
+  });
+
+  it("ends at once, unbranded, at the export's Cancel while the account's policy is asked for, and looks for nothing (art-daddy/backlog#12)", async () => {
+    useAuth.setState({
+      status: "unlocked",
+      profile: { user_id: "paid", email: "", display_name: "", image_url: "", metered: true },
+    });
+    vi.mocked(fetchExportPolicy).mockImplementation(() => never());
+    const looked: string[] = [];
+    const stop = new AbortController();
+    const asked = exportBranding(
+      { exists: async (file) => (looked.push(file), true) },
+      measured,
+      canvas,
+      stop.signal,
+    );
+    await vi.waitFor(() => expect(fetchExportPolicy).toHaveBeenCalledTimes(1));
+    stop.abort();
+    expect(await Promise.race([asked, soon(1000)])).toStrictEqual({ branding: null });
+    expect(looked).toEqual([]);
+    expect(recoverBrandAsset).not.toHaveBeenCalled();
   });
 });
 
@@ -287,9 +565,196 @@ describe("branded render plan", () => {
     // The bug is inset for the frame it was authored at, so it must be scaled to whatever the
     // export actually delivers. Overlaying a 1920-wide asset onto a 1280-wide frame would push
     // the bug off the right edge — invisible, and the string assertion would still pass.
-    expect(branded.filterComplex).toContain("[1:v]scale=1280:720:out_range=tv,format=yuva420p[wm]");
+    expect(branded.filterComplex).toMatch(
+      /\[1:v]scale=1280:720:out_range=tv,format=yuva420p[,[][^;]*\[wm]/,
+    );
     expect(branded.filterComplex).toContain("[scaled]scale=out_range=tv,format=yuv420p[tv]");
-    expect(branded.filterComplex).toContain("[tv][wm]overlay=0:0:format=yuv420[branded]");
+    expect(branded.filterComplex).toContain(
+      "[tv][wm]overlay=0:0:format=yuv420:eof_action=pass[branded]",
+    );
+  });
+
+  // The mark's own input options (between the `-i` before it and its `-i`) and its chain in the graph.
+  const markOf = (plan: { args: string[]; filterComplex: string }, mark = BRAND.watermark) => {
+    const at = plan.args.indexOf(mark);
+    const previous = plan.args.lastIndexOf("-i", at - 2);
+    const index = plan.args.filter((arg, i) => arg === "-i" && i < at).length - 1;
+    const chain = plan.filterComplex.split(";").find((c) => c.startsWith(`[${index}:v]`)) ?? "";
+    return { input: plan.args.slice(previous + 2, at - 1), chain };
+  };
+  /** Every way a watermarked export is built: the rates, deliveries and engines a person can pick, a clip exported on its own (the mark, no
+   *  end card), and the rebuilds the app makes of an export on its way (a gentler rung, the processor after a chip failure, a memory ceiling). */
+  const MARKED: { label: string; options: ExportOptions }[] = [
+    { label: "one pass", options: {} },
+    { label: "720p", options: { resolution: "720p" } },
+    { label: "streamed", options: { engine: "partition-pipes-v1" } },
+    {
+      label: "streamed on the chip",
+      options: { engine: "partition-pipes-v1", mode: "fast", chip: "amd" },
+    },
+    { label: "one pass on the chip", options: { mode: "fast", chip: "amd" } },
+    { label: "a range", options: { range: { from: 6, to: 30 } } },
+    {
+      label: "the mark alone",
+      options: { branding: { ...BRAND, endcard: null, endcardDuration: 0 } },
+    },
+    { label: "a gentler rung", options: { rung: 2 } },
+    { label: "x264's faster setting", options: { faster: true } },
+    {
+      label: "a memory ceiling",
+      options: { mode: "fast", chip: "amd", memoryCeiling: 8 * 2 ** 30 },
+    },
+  ];
+
+  it("ends the watermarked picture with the video, never with the mark (art-daddy/backlog#484)", () => {
+    // The overlay's default let the input that ended last set the end of the branded picture: when that was the mark, the end card's
+    // fps dropped the video's last frame, from run to run (endCardJoin.smoke.e2e.ts shows it on real files). The mark lasts one frame
+    // longer than the picture, so it still covers the video's last frame, and the overlay passes the video through once the mark ends, so
+    // the video alone decides the end. At every rate, delivery and engine, for a clip exported on its own (the mark, no end card), and in
+    // the frugal build, which reads the mark for every frame (`-t`) where every other build repeats its one frame (`trim=duration`).
+    for (const fps of [24, 25, 30, 60])
+      for (const { label, options } of MARKED)
+        for (const frugal of [false, true]) {
+          const what = `${fps} fps, ${label}${frugal ? ", frugal" : ""}`;
+          const plan = buildRenderCommand(timeline({ width: 1920, height: 1080, fps }), "/o.mp4", {
+            branding: BRAND,
+            ...options,
+            ...(frugal ? { frugal: true } : {}),
+          });
+          const { input, chain } = markOf(plan);
+          const length = Number(
+            frugal
+              ? input[input.indexOf("-t") + 1]
+              : /trim=duration=([\d.]+)\[wm]$/.exec(chain)?.[1],
+          );
+          // The video runs 2 s (the timeline), or the span's frames for a range.
+          const video = options.range ? (options.range.to - options.range.from) / fps : 2;
+          expect(length - video, what).toBeCloseTo(1 / fps, 5);
+          const overlays = plan.filterComplex.match(/\[wm\]overlay=[^[;]*/g) ?? [];
+          expect(overlays, what).toEqual(["[wm]overlay=0:0:format=yuv420:eof_action=pass"]);
+        }
+  });
+
+  it("reads, decodes and scales the watermark once per export and repeats that one frame, on every path that draws it; a frugal build reads it for every frame, as staging 0a8cffaf did (art-daddy/backlog#474)", () => {
+    // Read for every frame (`-loop 1`), the mark was decoded and scaled to the delivered size again for each of a 4K export's 1,200
+    // frames: about 34 processor-seconds for the same pixels. Read without `-loop`, the picture decoder gets one frame; the scale runs on
+    // it before the repeat, so it scales once; the repeat holds that frame (size=1) on the project's clock, cut at the length the read for
+    // every frame had: the same frames (b474-watermark: 924 lengths and rates, frame for frame, on the shipped ffmpeg).
+    for (const fps of [24, 25, 30, 60])
+      for (const { label, options } of MARKED) {
+        const what = `${fps} fps, ${label}`;
+        const plan = buildRenderCommand(timeline({ width: 1920, height: 1080, fps }), "/o.mp4", {
+          branding: BRAND,
+          ...options,
+        });
+        const final = [plan, ...(plan.steps ?? [])].filter((one) =>
+          one.args.includes(BRAND.watermark),
+        );
+        expect(final.length, `${what}: one command draws the mark`).toBe(1);
+        const { input, chain } = markOf({
+          args: final[0].args,
+          filterComplex: plan.filterComplex,
+        });
+        expect(input, `${what}: read once`).toEqual([
+          "-framerate",
+          String(fps),
+          ...(input.includes("-threads:v") ? ["-threads:v", "1"] : []),
+        ]);
+        const filters = chain
+          .replace(/^\[\d+:v]/, "")
+          .replace(/\[wm]$/, "")
+          .split(",");
+        expect(filters.slice(0, 2), `${what}: scaled once, before the repeat`).toEqual([
+          expect.stringMatching(/^scale=\d+:\d+:out_range=tv$/),
+          "format=yuva420p",
+        ]);
+        expect(filters.slice(2, 6), `${what}: one frame repeated on the project's clock`).toEqual([
+          "loop=loop=-1:size=1:start=0",
+          `settb=1/${fps}`,
+          "setpts=N",
+          expect.stringMatching(/^trim=duration=[\d.]+$/),
+        ]);
+        expect(filters, what).toHaveLength(6);
+        // The frugal build is the same export with the mark read for every frame, as staging 0a8cffaf built it, and nothing else of it moves.
+        const frugal = buildRenderCommand(timeline({ width: 1920, height: 1080, fps }), "/o.mp4", {
+          branding: BRAND,
+          ...options,
+          frugal: true,
+        });
+        const old = markOf({
+          args: [frugal, ...(frugal.steps ?? [])].find((one) => one.args.includes(BRAND.watermark))!
+            .args,
+          filterComplex: frugal.filterComplex,
+        });
+        expect(old.input.slice(0, 6), `${what}: frugal`).toEqual([
+          "-loop",
+          "1",
+          "-framerate",
+          String(fps),
+          "-t",
+          /trim=duration=([\d.]+)$/.exec(filters[5])![1],
+        ]);
+        expect(old.chain, `${what}: frugal`).toMatch(
+          /^\[\d+:v]scale=\d+:\d+:out_range=tv,format=yuva420p\[wm]$/,
+        );
+      }
+  });
+
+  it("draws a paid plan's smaller mark in the full mark's corner, in even pixels inside the picture, on every path that draws it, and moves nothing else (art-daddy/backlog#12)", () => {
+    const corner = MARK_CORNER["16x9"];
+    for (const fps of [24, 30])
+      for (const { label, options } of MARKED)
+        for (const frugal of [false, true]) {
+          const what = `${fps} fps, ${label}${frugal ? ", frugal" : ""}`;
+          const build = (branding: Branding) =>
+            buildRenderCommand(timeline({ width: 1920, height: 1080, fps }), "/o.mp4", {
+              ...options,
+              branding,
+              ...(frugal ? { frugal: true } : {}),
+            });
+          const brand = options.branding ?? BRAND;
+          const full = build(brand);
+          const small = build({ ...brand, watermarkSize: { scale: 0.5, corner } });
+          const [ow, oh] = options.resolution === "720p" ? [1280, 720] : [1920, 1080];
+          const size = /^\[\d+:v]scale=(\d+):(\d+):out_range=tv,format=yuva420p/.exec(
+            markOf(small).chain,
+          );
+          const at = /\[wm]overlay=(\d+):(\d+):format=yuv420:eof_action=pass\[branded]/.exec(
+            small.filterComplex,
+          );
+          expect(size && at, `${what}: ${small.filterComplex}`).toBeTruthy();
+          const [w, h, x, y] = [size![1], size![2], at![1], at![2]].map(Number);
+          // Half the delivered picture, in whole even pixels (the picture is 4:2:0).
+          expect(
+            [w, h, x, y].map((n) => n % 2),
+            what,
+          ).toEqual([0, 0, 0, 0]);
+          expect(Math.abs(w - ow / 2), what).toBeLessThanOrEqual(1);
+          expect(Math.abs(h - oh / 2), what).toBeLessThanOrEqual(1);
+          // The bug's right and bottom edges where the full mark has them, to a pixel or two, and the whole mark inside the picture.
+          expect(Math.abs(x + corner.x * w - corner.x * ow), what).toBeLessThanOrEqual(2);
+          expect(Math.abs(y + corner.y * h - corner.y * oh), what).toBeLessThanOrEqual(2);
+          expect(x + w <= ow && y + h <= oh, what).toBe(true);
+          // Put back at full size, it is the full mark's export to the byte.
+          const back = (arg: string) =>
+            arg
+              .replace(
+                `]scale=${w}:${h}:out_range=tv,format=yuva420p`,
+                `]scale=${ow}:${oh}:out_range=tv,format=yuva420p`,
+              )
+              .replace(`[wm]overlay=${x}:${y}:`, "[wm]overlay=0:0:");
+          expect(back(small.filterComplex), what).toBe(full.filterComplex);
+          expect(
+            [small, ...(small.steps ?? [])].map((one) => one.args.map(back)),
+            what,
+          ).toEqual([full, ...(full.steps ?? [])].map((one) => one.args));
+          // A size the app does not draw smaller is the full mark.
+          for (const scale of [1, 2, 0, Number.NaN])
+            expect(
+              build({ ...brand, watermarkSize: { scale, corner } }).args,
+              `${what}: ${scale}`,
+            ).toEqual(full.args);
+        }
   });
 
   it("concatenates the end card after the watermarked picture, not before", () => {

@@ -152,10 +152,11 @@ async function xFor(d, seconds) {
   return { x: b.x + inset + Math.max(0, Math.min(1, f)) * (b.w - 2 * inset), y: b.y + b.h / 2 };
 }
 
-/** Click the transport where `seconds` is, as a person does; returns the playhead it landed on. */
-export async function clickTransport(d, seconds) {
+/** Click the transport where `seconds` is, as a person does (`dx` pixels to the side of it, to land a click on the
+ *  0.05 s step a first click missed); returns the playhead it landed on. */
+export async function clickTransport(d, seconds, dx = 0) {
   const { x, y } = await xFor(d, seconds);
-  await d.clickAtPoint(x, y);
+  await d.clickAtPoint(x + dx, y);
   return playhead(d);
 }
 

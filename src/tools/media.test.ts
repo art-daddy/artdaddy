@@ -115,20 +115,37 @@ describe("parseProbe", () => {
         {
           codec_type: "video",
           codec_name: "h264",
+          codec_tag_string: "avc1",
           profile: "High 10",
           pix_fmt: "yuv420p10le",
           field_order: "progressive",
           color_range: "pc",
+          color_transfer: "arib-std-b67",
+          color_primaries: "bt2020",
         },
       ],
     });
 
     it("are added when asked for, as ffprobe says them, and null where it does not", () => {
       expect(parseProbe("/x.mp4", tagged, { decodeFacts: true })).toMatchObject({
-        video: { profile: "High 10", field_order: "progressive", color_range: "pc" },
+        video: {
+          profile: "High 10",
+          field_order: "progressive",
+          color_range: "pc",
+          color_transfer: "arib-std-b67",
+          color_primaries: "bt2020",
+          codec_tag: "avc1",
+        },
       });
       expect(parseProbe("/x.mp4", PROBE_JSON, { decodeFacts: true })).toMatchObject({
-        video: { profile: null, field_order: null, color_range: null },
+        video: {
+          profile: null,
+          field_order: null,
+          color_range: null,
+          color_transfer: null,
+          color_primaries: null,
+          codec_tag: null,
+        },
       });
     });
 
@@ -416,6 +433,33 @@ describe("probePath reports the size a decoder shows", () => {
       expect([r.video.width, r.video.height], format).toEqual([64, 48]);
       expect(vi.mocked(runner.run).mock.calls.length, format).toBe(1);
     }
+  });
+
+  // An export reads its sources through this probe with a deadline and its Cancel (sourceFacts.ts): both of its processes
+  // must be given them, or a stuck ffprobe holds the export (art-daddy/backlog#474, the review of fix 4).
+  it("gives both of its processes, the stream's and a still's first frame, the caller's signal, and starts no frame probe once stopped", async () => {
+    const stop = new AbortController();
+    const runner = ffprobeOf({ format: "png_pipe", w: 640, h: 320, frame: -90 });
+    const r = (await probePath(runner, "/p.png", { signal: stop.signal })) as Any;
+    expect([r.video.width, r.video.height]).toEqual([320, 640]);
+    expect(vi.mocked(runner.run).mock.calls.map((call) => call[2])).toEqual([
+      stop.signal,
+      stop.signal,
+    ]);
+
+    // Stopped while the stream's probe ran: the frame's is never started, and the stored size stands.
+    const halt = new AbortController();
+    const answers = ffprobeOf({ format: "png_pipe", w: 640, h: 320, frame: -90 });
+    const stopping: CommandRunner = {
+      run: vi.fn(async (program: string, args: string[], signal?: AbortSignal) => {
+        const answer = await answers.run(program, args, signal);
+        halt.abort();
+        return answer;
+      }),
+    };
+    const s = (await probePath(stopping, "/p.png", { signal: halt.signal })) as Any;
+    expect(vi.mocked(stopping.run).mock.calls).toHaveLength(1);
+    expect([s.video.width, s.video.height]).toEqual([640, 320]);
   });
 });
 

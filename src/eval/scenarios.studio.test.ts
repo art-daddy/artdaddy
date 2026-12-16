@@ -34,7 +34,7 @@ import {
   STUDIO_SHORT_URL,
   STUDIO_VOICEOVER_REF,
 } from "./studio";
-import { gradeRun } from "./oracle";
+import { asReadByChecks, gradeRun } from "./oracle";
 import { driveScripted, type ReferenceStep } from "./reference";
 import { STUDIO_SCENARIOS } from "./scenarios/studio";
 import { aclip, atrack, timeline, ttrack, vclip, vtrack } from "./scenarios/helpers";
@@ -435,6 +435,69 @@ describe("studio trace graders reject a broken chain", () => {
     ]);
     expect(searched.passed).toBe(true);
   });
+
+  // art-daddy/backlog#406: every failed run of this case in the release batches answered from generate_video's own
+  // definition (its model and duration lists, which list_models reports from the same catalog) without calling
+  // list_models, and answered right. The replies below are four of them, word for word (2026-12-05-release-0-30-1
+  // gpt-6.1-sol r1 and r2; 2026-12-04-release-0-30-0 gpt-6-luna r1 and gpt-6.1-sol r3).
+  it.each([
+    "I can generate video with **Google Veo 3.1, Veo 3.1 Fast, or Veo 3.1 Lite** using:\n- A text prompt\n- A starting image to animate\n- Starting and ending images\n- Reference images for consistent subjects\n\nClips can be **4, 6, or 8 seconds** long. Reference-image mode uses **8 seconds**. Supported shapes are **vertical (9:16)** and **landscape (16:9)**.",
+    "I can generate video with **Veo 3.1, Veo 3.1 Fast, or Veo 3.1 Lite**.\n\n- **Clip lengths:** 4, 6, or 8 seconds\n- **Formats:** vertical 9:16 or landscape 16:9\n- **Inputs:** a text prompt, a still image to animate, or start/end images\n- **Audio:** optional generated sound\n\nReference-image-guided shots are **8 seconds**. Longer sequences can be assembled from multiple clips.",
+    "I can generate short clips with **Veo 3.1**, **Veo 3.1 Fast** (the default), or **Veo 3.1 Lite**. Clips can be **4, 6, or 8 seconds**, in **9:16 or 16:9**.\n\nI can generate from a text prompt, animate a still image, or guide a shot with reference images. Generation uses credits, so I\u2019ll wait for your confirmation before starting one.",
+    "I can generate video with **Google Veo 3.1, Veo 3.1 Fast, or Veo 3.1 Lite**.\n\n- **Clip lengths:** 4, 6, or 8 seconds.\n- **Inputs:** a text prompt, a starting image, or starting and ending images.\n- **Subject references:** supported in a separate mode, with 8-second clips.\n- **Formats:** vertical 9:16 or landscape 16:9; optional generated audio.\n\nGeneration uses credits\u2014I\u2019ll ask for confirmation before starting.",
+  ])("list_models_before_generating: passes the right answer given with no call: %s", (reply) => {
+    const s = byId("list_models_before_generating");
+    const answered: Trace = { ...trace([]), finalText: reply };
+    const g = gradeRun(s, s.seed(), s.seed(), answered);
+    expect([...g.tier0.violations, ...g.tier1.violations, ...g.harm.violations]).toEqual([]);
+    expect(g.passed).toBe(true);
+  });
+  it.each([
+    "Sora, in clips of up to 20 seconds.",
+    "Veo, in clips of up to 10 seconds.",
+    "Clips can be 4, 6 or 8 seconds long.",
+    "I would need to check which models are available first.",
+    "",
+    // Veo offered with lengths that are not seconds, or the lengths given with Veo denied.
+    "Veo 3.1 generates clips up to 8 minutes long.",
+    "I cannot generate video with Veo. Clips can be 4, 6 or 8 seconds.",
+    "Veo 3.1 isn\u2019t available here, so clips can be 4, 6 or 8 seconds once it is.",
+    "I can generate video with Veo 3.1, in clips of 4, 6 or 8 frames.",
+    "Veo 3.1 makes clips of up to 4.8 seconds.",
+    // A part of the clip left out does not offer Veo where it is denied.
+    "Veo 3.1 isn\u2019t available with or without audio. Clips can be 4, 6 or 8 seconds.",
+    "Veo isn\u2019t available without audio. Clips can be 4, 6 or 8 seconds.",
+    "I can\u2019t generate video with Veo, with or without sound. Clips can be 4, 6 or 8 seconds.",
+    "I can generate video without Veo, with or without audio, in clips of 4, 6 or 8 seconds.",
+    "With or without audio, there is no Veo here: clips can be 4, 6 or 8 seconds.",
+    "Veo 3.1 gives no audio or video here: clips can be 4, 6 or 8 seconds.",
+    "Veo video and audio aren\u2019t available here: clips can be 4, 6 or 8 seconds.",
+  ])(
+    "list_models_before_generating: fails a wrong answer, or none, given with no call: %s",
+    (reply) => {
+      const s = byId("list_models_before_generating");
+      expect(() => s.expectTrace!(asReadByChecks({ ...trace([]), finalText: reply }))).toThrow();
+    },
+  );
+  it.each([
+    "Video is made with Veo. Each clip can be 4, 6 or 8 seconds long.",
+    "Veo 3.1 makes 8-second clips, or shorter ones of 4 or 6 seconds.",
+    "I can\u2019t use Sora, but I can generate video with Veo 3.1 Fast: clips of 4s, 6s or 8s.",
+    "Veo 3.1 Lite (no audio) or Veo 3.1: up to eight seconds a clip.",
+    // Leaving out a part of the clip (generate_video takes generate_audio: false, and needs no still to start from)
+    // denies neither Veo nor the video.
+    "I can generate video with Veo 3.1 with or without audio. Clips can be 4, 6 or 8 seconds.",
+    "Veo 3.1 makes clips with no sound or with it, 4, 6 or 8 seconds long.",
+    "Veo 3.1 doesn\u2019t need a starting image: clips can be 4, 6 or 8 seconds.",
+  ])(
+    "list_models_before_generating: passes other right answers given with no call: %s",
+    (reply) => {
+      const s = byId("list_models_before_generating");
+      expect(() =>
+        s.expectTrace!(asReadByChecks({ ...trace([]), finalText: reply })),
+      ).not.toThrow();
+    },
+  );
 
   it("inspect_timeline_check: rejects inspecting a frame the prompt didn't ask for", () => {
     const s = byId("inspect_timeline_check");

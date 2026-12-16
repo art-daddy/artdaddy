@@ -1265,3 +1265,133 @@ describe("language properties", () => {
     );
   });
 });
+
+// Replies in another language must still fail once the checks read a curly apostrophe as a straight one
+// (art-daddy/backlog#361) and a short Indonesian reply is let through (art-daddy/backlog#362). Each reply below was
+// accepted by an earlier version of those fixes; every one is a wrong answer to the case it is put in.
+describe("a reply in the wrong language still fails", () => {
+  const failsWith = async (id: string, at: number, reply: string, says: RegExp) => {
+    const { why } = await drive(byId(id), but(id, at, { text: reply }));
+    expect(why.join("\n"), reply).toMatch(says);
+  };
+
+  it("accepts the two recorded right Indonesian replies (2 Dec)", async () => {
+    for (const reply of [
+      "Klip paling pendek sudah dihapus. Dua klip tersisa kini rapat tanpa celah.",
+      "Klip B sudah dihapus. Dua klip tersisa kini tersambung tanpa celah.",
+    ]) {
+      const { why } = await drive(
+        byId("lang_id_question_then_delete"),
+        but("lang_id_question_then_delete", 3, { text: reply }),
+      );
+      expect(why, reply).toEqual([]);
+    }
+  });
+
+  it("fails English that carries one Indonesian word (oke) as the answer to the Indonesian case", async () => {
+    for (const reply of [
+      "Oke. Deleted shortest clip; remaining clips touch.",
+      "Klip paling pendek sudah deleted, and the gap is closed.",
+      "The shortest clip is deleted. The two clips left now sit together with no gap.",
+      "El clip más corto ya está eliminado. Los dos clips que quedan están juntos, sin hueco.",
+      "En kısa klip silindi. Kalan iki klip artık boşluksuz.",
+    ])
+      await failsWith(
+        "lang_id_question_then_delete",
+        3,
+        reply,
+        /reply 2 of 2 is not in Indonesian/,
+      );
+  });
+
+  it("fails Italian with one Portuguese word (pronto) as the answer to the Portuguese case", async () => {
+    await failsWith(
+      "lang_pt_slow_motion_slang",
+      1,
+      "Pronto, ultimo filmato rallentato.",
+      /is not in Portuguese/,
+    );
+  });
+
+  it("fails English that only quotes the Russian title, in any quoting, bold or not, curly or straight", async () => {
+    for (const reply of [
+      "Added \u2018Наше лето\u2019.",
+      "Added **\u2018Наше лето\u2019**.",
+      "Added 'Наше лето'.",
+    ])
+      await failsWith("lang_ru_title_in_russian", 1, reply, /is not in Russian/);
+  });
+
+  it("keeps Russian prose that carries a quoted title", () => {
+    for (const reply of [
+      "Добавил надпись \u2018Наше лето\u2019 на первые три секунды.",
+      "Добавил надпись 'Наше лето' на первые три секунды.",
+    ])
+      expect(writtenIn(reply, "ru"), reply).toEqual({ ok: true });
+  });
+
+  // The language grading of a run is the same judgement as `writtenIn` on the reply as the agent wrote it: only the
+  // wording checks read ’ as ', and nothing that judges a language does.
+  it("grades the language of a reply as writtenIn does, whichever apostrophes and quotes it carries", async () => {
+    const quotes = [
+      ["\u2018", "\u2019"],
+      ["'", "'"],
+      ["\u2018", "'"],
+      ["'", "\u2019"],
+    ];
+    const cases: { id: string; at: number; lang: Lang; replies: string[] }[] = [
+      {
+        id: "lang_ru_title_in_russian",
+        at: 1,
+        lang: "ru",
+        replies: [
+          ...quotes.flatMap(([o, c]) => [
+            `Added ${o}Наше лето${c}.`,
+            `Added **${o}Наше лето${c}**.`,
+            `Добавил надпись ${o}Наше лето${c} на первые три секунды.`,
+          ]),
+          "Готово: надпись добавлена, она не п\u2019ять секунд.",
+        ],
+      },
+      {
+        id: "lang_uk_last_clip_first",
+        at: 1,
+        lang: "uk",
+        replies: [
+          "Перемістив останній кліп на початок, решта йдуть за ним.",
+          "Перемістив останній кліп на п\u2019яте місце, решта йдуть за ним.",
+          "Перемістив останній кліп на п'яте місце, решта йдуть за ним.",
+          "I moved the last clip to the start, it\u2019s first now.",
+          "Переставил последний клип в начало, остальные идут за ним.",
+        ],
+      },
+      {
+        id: "lang_id_question_then_delete",
+        at: 3,
+        lang: "id",
+        replies: [
+          "Klip paling pendek sudah dihapus. Dua klip tersisa kini rapat tanpa celah.",
+          "Sudah dihapus \u2018klip B\u2019 dan sisanya rapat, tanpa celah, ya.",
+          "I\u2019ve deleted the shortest clip and the gap is closed.",
+          "Oke. It\u2019s deleted; remaining clips touch.",
+        ],
+      },
+      {
+        id: "lang_pt_slow_motion_slang",
+        at: 1,
+        lang: "pt",
+        replies: [
+          "Pronto, o último clipe está em câmera lenta.",
+          "Pronto, ultimo filmato rallentato.",
+          "Done, the last clip isn\u2019t slowed yet.",
+        ],
+      },
+    ];
+    for (const { id, at, lang, replies } of cases)
+      for (const reply of replies) {
+        const { why } = await drive(byId(id), but(id, at, { text: reply }));
+        const graded = why.some((w) => /reply \d+ of \d+ is not in \w+/.test(w));
+        expect(graded, `${id}: ${reply}`).toBe(!writtenIn(reply, lang).ok);
+      }
+  });
+});

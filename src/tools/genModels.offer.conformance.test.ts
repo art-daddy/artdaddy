@@ -229,6 +229,38 @@ describe("the vendor model each offered model runs", () => {
       offered("generate_voiceover").length + offered("generate_music").length,
     );
   });
+
+  // Google shuts the voices the app offered until now down on 18 Dec 2026. Every name the app offered or recorded them under (its
+  // id, Google's id, the label) still runs, as the 3.8 voice that replaces it by the owner's mapping (art-daddy/backlog#16):
+  // 3.1 Flash TTS and 2.5 Pro TTS by 3.8 Flash, 2.5 Flash TTS by 3.8 Flash-Lite. Written out here, not read from genModels.ts,
+  // so a table that drifts from his choice cannot pass; and each replacement is a voice the schema offers.
+  const RETIRED_VOICES: Record<string, string> = {
+    "gemini-tts-flash": "gemini-3.8-flash-tts",
+    "gemini-3.1-flash-tts-preview": "gemini-3.8-flash-tts",
+    "Gemini Flash TTS": "gemini-3.8-flash-tts",
+    "gemini-tts-pro-2.5": "gemini-3.8-flash-tts",
+    "gemini-2.5-pro-preview-tts": "gemini-3.8-flash-tts",
+    "Gemini 2.5 Pro TTS": "gemini-3.8-flash-tts",
+    "gemini-tts-flash-2.5": "gemini-3.8-flash-lite-tts",
+    "gemini-2.5-flash-preview-tts": "gemini-3.8-flash-lite-tts",
+    "Gemini 2.5 Flash TTS": "gemini-3.8-flash-lite-tts",
+  };
+
+  it("is, for a voice the schema no longer offers, the 3.8 voice that replaces it", async () => {
+    const { run, sent } = await load();
+    const wrong: string[] = [];
+    for (const [name, runs] of Object.entries(RETIRED_VOICES)) {
+      expect(
+        offered("generate_voiceover"),
+        `${name} is retired, so it is not offered`,
+      ).not.toContain(name);
+      expect(offered("generate_voiceover"), `${runs} is offered`).toContain(runs);
+      const reply = await run("generate_voiceover", { text: "Hello there.", model: name });
+      if (reply.ok !== true || reply.model !== runs || sent()?.args.model !== runs)
+        wrong.push(`${name}: ${reply.error ?? `ran ${reply.model}, sent ${sent()?.args.model}`}`);
+    }
+    expect(wrong).toEqual([]);
+  });
 });
 
 describe("the languages list_models says a voiceover speaks", () => {

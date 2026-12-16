@@ -1,0 +1,133 @@
+// What the server's /billing routes answer, written out from its reply models and checked against
+// payloads CAPTURED from the real service (fixtures/server.json, made by the server's own exporter),
+// never against samples written by hand.
+// Times are epoch SECONDS. Money is in minor units of its currency (cents for USD). The client
+// never works out a price or a credit amount: it shows what the server says.
+
+export type BillingMode = "test" | "live";
+
+/** How far a request that creates something at Dodo has got. Only `ready` carries a link. */
+export type AttemptState =
+  "pending" | "preparing" | "dispatching" | "ready" | "retryable" | "rejected" | "unknown";
+
+export interface PlanInfo {
+  key: string;
+  label: string;
+  rank: number;
+  monthly_credits: number;
+  price_cents: number;
+  /** The introductory price, in US cents; null when there is none. Shown only when the state
+   *  says `launch_eligible`, because a returning customer does not get it. */
+  launch_price_cents: number | null;
+}
+
+export interface TopupInfo {
+  label: string;
+  min_usd: number;
+  max_usd: number;
+  credits_per_usd: number;
+  validity_months: number;
+}
+
+export interface PlansView {
+  mode: BillingMode;
+  plans: PlanInfo[];
+  topup: TopupInfo;
+  /** How many payments the introductory price lasts. */
+  launch_cycles: number;
+  upgrade_collection: string;
+}
+
+export interface SubscriptionView {
+  plan: string | null;
+  /** Dodo's status: active, past_due, on_hold, paused, ... Unknown values are shown, not assumed. */
+  status: string;
+  renews_at: number | null;
+  cancels_at: number | null;
+  scheduled_plan: string | null;
+  scheduled_at: number | null;
+  past_due_until: number | null;
+}
+
+export interface PendingChangeView {
+  to_plan: string | null;
+  payment_link: string;
+  expires_at: number | null;
+}
+
+export interface WalletSummary {
+  plan: number;
+  topup: number;
+  operator: number;
+  spendable: number;
+  /** Paid credits are on hold while a payment dispute is open. */
+  frozen: boolean;
+}
+
+export interface BillingState {
+  mode: BillingMode;
+  subscription: SubscriptionView | null;
+  pending_change: PendingChangeView | null;
+  wallet: WalletSummary | null;
+  /** A lost dispute: nothing new can be bought until support clears it. */
+  blocked: boolean;
+  can_start_plan: boolean;
+  can_topup: boolean;
+  can_change_plan: boolean;
+  upgrade_collection: string;
+  /** The introductory price applies to this account's next plan checkout (false from an older server). */
+  launch_eligible: boolean;
+}
+
+export interface CheckoutView {
+  request_id: string;
+  kind: "plan" | "topup" | null;
+  state: AttemptState;
+  session_id: string | null;
+  checkout_url: string | null;
+  payment_id: string | null;
+  payment_status: string | null;
+}
+
+export interface PortalView {
+  portal_url: string;
+}
+
+export type Collect = "payment_link" | "saved_method" | "none";
+
+export interface PlanPreviewView {
+  kind: "upgrade" | "downgrade";
+  from_plan: string;
+  to_plan: string;
+  collect: Collect;
+  currency: string | null;
+  /** What is paid now, tax included, in `currency`'s minor unit. */
+  total_amount: number | null;
+  tax_amount: number | null;
+  credits_added: number | null;
+  renews_at: number | null;
+  effective_at: number | null;
+  /** A downgrade: the new plan's regular price, in US cents. */
+  new_price_cents: number | null;
+}
+
+export interface PlanChangeView {
+  kind: "upgrade" | "downgrade";
+  request_id: string;
+  state: AttemptState;
+  from_plan: string | null;
+  to_plan: string | null;
+  payment_link: string | null;
+  expires_at: number | null;
+  effective_at: number | null;
+}
+
+/** Why an account has no free credits (the reasons the server gives). */
+export type FreeGrantReason = "no_device" | "device_claimed" | "grants_paused" | "unavailable";
+
+export interface FreeGrant {
+  state: "pending";
+  /** Kept as the server wrote it: a reason added later is shown generically, never dropped. */
+  reason: string;
+  resumes_at: number | null;
+}

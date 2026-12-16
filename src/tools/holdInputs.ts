@@ -29,7 +29,7 @@ import {
   videoAudio,
   videoReferences,
   videoSeconds,
-  voiceoverContents,
+  voiceoverScript,
 } from "./genModels";
 
 /** The arguments of each priced proxy that move its hold, the ones that matter only by their length, and the ones quoted as a
@@ -140,11 +140,12 @@ export function holdInputs(tool: string, raw: Record<string, unknown>): HoldInpu
         };
       }
       case "generate_voiceover": {
-        const text = String(args.text ?? "").trim();
+        // The delivery note travels apart from the words (`style`), and the server holds for the words alone: only their length
+        // is quoted, never the note.
+        const { text } = voiceoverScript(args.text, args.style);
         const model = resolveTtsBackend(args.model);
         if (!text || !model) return null;
-        const contents = voiceoverContents(text, String(args.style ?? "").trim());
-        return { proxy: "voiceover", args: { model, text: "x".repeat(scriptLength(contents)) } };
+        return { proxy: "voiceover", args: { model, text: "x".repeat(scriptLength(text)) } };
       }
       case "generate_music": {
         const am = resolveMusicModel(args.model);

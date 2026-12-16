@@ -1,5 +1,13 @@
 // Generate identity and trusted server snapshots from the client-authored catalog.
-import { writeFileSync, readFileSync, mkdirSync, existsSync, readdirSync } from "node:fs";
+//
+//   node scripts/codegen.mjs                        write identity.json and the server's generated copies
+//   node scripts/codegen.mjs --check                compare them, writing nothing; the server's copies are
+//                                                   read from ARTDADDY_SERVER_DIR (default ../Akaru)
+//   node scripts/codegen.mjs --check --client-only  compare the client half alone (no server checkout)
+//
+// --check fails when the server folder does not hold the files it compares: a check that cannot see
+// them must not pass on the half it could read (art-daddy/backlog#443).
+import { writeFileSync, readFileSync, mkdirSync, existsSync, readdirSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -8,8 +16,13 @@ import { fileURLToPath } from "node:url";
 const CLIENT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SERVER_DIR = process.env.ARTDADDY_SERVER_DIR
   ? resolve(process.env.ARTDADDY_SERVER_DIR) : resolve(CLIENT_DIR, "../Akaru");
+const SERVER_TOOLS = join(SERVER_DIR, "src/akaru/turn/tools");
 const SOURCE = join(CLIENT_DIR, "src/contract/catalog.json");
 const CHECK = process.argv.includes("--check");
+const CLIENT_ONLY = process.argv.includes("--client-only");
+const SERVER_DIR_FROM = process.env.ARTDADDY_SERVER_DIR
+  ? "named by ARTDADDY_SERVER_DIR"
+  : "the default, ../Akaru beside this checkout, as ARTDADDY_SERVER_DIR is not set";
 const LEGACY_RELEASE = "0.21.5";
 const LEGACY_SOURCE_SHA256 = "37a97dc95368bd889d31b358f6e45afacbcabced2e56e19234b55c51b38aa88a";
 const LEGACY_SNAPSHOT_ID = "15f51a071da6f7ad5789a5e1e757a37caefdbca21a9d4429eac692279c2e98d5";
@@ -17,7 +30,8 @@ const LEGACY_SOURCE = join(CLIENT_DIR, "src/contract/legacy", `${LEGACY_RELEASE}
 
 function write(path, content) {
   if (CHECK) {
-    if (!existsSync(path) || readFileSync(path, "utf8").replace(/\r\n/g, "\n") !== content) {
+    if (!existsSync(path)) throw new Error(`generated catalog artifact is missing: ${path}`);
+    if (readFileSync(path, "utf8").replace(/\r\n/g, "\n") !== content) {
       throw new Error(`generated catalog artifact is stale: ${path}`);
     }
     return;
@@ -35,6 +49,18 @@ function retain(path, content) {
     return;
   }
   write(path, content);
+}
+
+/** Why SERVER_DIR cannot hold the server's generated copies, or null when it can. A check also needs the
+ *  copies themselves; a write makes them in a server checkout that has none yet. */
+function serverFolderProblem() {
+  if (!existsSync(SERVER_DIR)) return "does not exist";
+  if (!statSync(SERVER_DIR).isDirectory()) return "is not a folder";
+  if (!readdirSync(SERVER_DIR).length) return "is empty";
+  if (!existsSync(SERVER_TOOLS)) return "is not a server checkout: it has no src/akaru/turn/tools";
+  if (CHECK && !existsSync(join(SERVER_TOOLS, "generated/catalog.json")))
+    return "has none of the server's generated tool files (src/akaru/turn/tools/generated/catalog.json)";
+  return null;
 }
 
 function buildCatalog() {
@@ -111,9 +137,19 @@ async function main() {
   const legacyId = createHash("sha256").update(legacySnapshot).digest("hex");
   if (legacyId !== LEGACY_SNAPSHOT_ID) throw new Error("immutable legacy snapshot metadata differs from the reviewed release");
   write(join(CLIENT_DIR, "src/contract/identity.json"), JSON.stringify({ version: catalog.version, id }, null, 2) + "\n");
-  if (existsSync(join(SERVER_DIR, "src/akaru/turn/tools"))) {
-    const current = join(SERVER_DIR, "src/akaru/turn/tools/generated/catalog.json");
-    const retained = join(SERVER_DIR, "src/akaru/turn/tools/generated/catalogs");
+  const problem = CLIENT_ONLY ? null : serverFolderProblem();
+  if (CLIENT_ONLY) {
+    console.log(`--client-only: the server's generated copies were not ${CHECK ? "compared" : "written"}.`);
+  } else if (problem && CHECK) {
+    throw new Error(
+      `the server's generated copies cannot be compared: ${SERVER_DIR} (${SERVER_DIR_FROM}) ${problem}. ` +
+      "Set ARTDADDY_SERVER_DIR to a checkout of the server, or run --check --client-only to check the client half alone.",
+    );
+  } else if (problem) {
+    console.log(`the server's generated copies were not written: ${SERVER_DIR} (${SERVER_DIR_FROM}) ${problem}.`);
+  } else {
+    const current = join(SERVER_TOOLS, "generated/catalog.json");
+    const retained = join(SERVER_TOOLS, "generated/catalogs");
     if (existsSync(retained)) {
       for (const name of readdirSync(retained)) {
         const text = readFileSync(join(retained, name), "utf8").replace(/\r\n/g, "\n");
@@ -127,10 +163,10 @@ async function main() {
       const previousId = createHash("sha256").update(previous).digest("hex");
       retain(join(retained, `${previousId}.json`), previous);
     }
-    write(join(SERVER_DIR, "src/akaru/turn/tools/generated/catalog.json"), source);
+    write(current, source);
     retain(join(retained, `${id}.json`), source);
     retain(join(retained, `${legacyId}.json`), legacySnapshot);
-    write(join(SERVER_DIR, "src/akaru/turn/tools/generated/legacy.json"), JSON.stringify({ releases: { [LEGACY_RELEASE]: legacyId } }, null, 2) + "\n");
+    write(join(SERVER_TOOLS, "generated/legacy.json"), JSON.stringify({ releases: { [LEGACY_RELEASE]: legacyId } }, null, 2) + "\n");
   }
   console.log(`client catalog ${catalog.version}: ${catalog.tools.length} retained definitions, ${id}`);
   console.log("codegen complete.");

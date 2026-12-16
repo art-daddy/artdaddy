@@ -84,6 +84,7 @@ describe("the graphics chip's row of the table of automatic restarts", () => {
     expect(AUTO_RESTART_REASONS.map((row) => row.reason)).toEqual([
       "memory_short",
       "memory_ceiling",
+      "extra_memory",
       "chip_failed",
     ]);
     expect(CHIP_RESTART_ROW).toMatchObject({

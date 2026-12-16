@@ -8,7 +8,9 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { BRAND, IDENTITY } from "./brand";
-import { brandRatio, endcardFile, watermarkFile } from "./timeline/branding";
+import { PRODUCTION_HOSTS } from "./test/networkGuard";
+import { brandRatio, endcardFile, watermarkFile, type BrandRatio } from "./timeline/branding";
+import { MARK_CORNER } from "./timeline/brandingChoice";
 
 const root = resolve(__dirname, "..");
 const read = (p: string): string => readFileSync(resolve(root, p), "utf8");
@@ -86,10 +88,22 @@ describe("the app's names have one source of truth", () => {
   it("the startup migration knows the same folder names as the resolver", () => {
     // These two disagreeing is the one bug that loses people's projects: the app would
     // move the data somewhere the TypeScript side never looks.
-    const rs = read("src-tauri/src/lib.rs");
-    expect(rs).toContain(`const DATA_FOLDER: &str = "${IDENTITY.dataFolder}";`);
+    const rs = read("src-tauri/src/build_profile.rs");
+    expect(rs).toContain(`pub const SHIPPED_IDENTIFIER: &str = "${IDENTITY.bundleIdentifier}";`);
+    expect(rs).toContain(`pub const DATA_FOLDER: &str = "${IDENTITY.dataFolder}";`);
     const legacy = IDENTITY.legacyDataFolders.map((n) => `"${n}"`).join(", ");
-    expect(rs).toContain(`const LEGACY_DATA_FOLDERS: &[&str] = &[${legacy}];`);
+    expect(rs).toContain(`pub const LEGACY_DATA_FOLDERS: &[&str] = &[${legacy}];`);
+  });
+
+  it("test builds keep their data in a folder of their own, beside the shipped app's", () => {
+    // The shell names it to the page (build_profile.rs) and the lanes look in it (e2e/desktop/webdriver.mjs). The
+    // shipped folder or an old name of it here would put every dev and QA build back in the owner's projects.
+    expect(read("src-tauri/src/build_profile.rs")).toContain(
+      `pub const TEST_DATA_FOLDER: &str = "${IDENTITY.testDataFolder}";`,
+    );
+    expect(IDENTITY.testDataFolder).toMatch(/^[A-Za-z0-9][A-Za-z0-9 ._-]*[A-Za-z0-9]$/);
+    for (const shipped of [IDENTITY.dataFolder, ...IDENTITY.legacyDataFolders])
+      expect(IDENTITY.testDataFolder.toLowerCase()).not.toBe(shipped.toLowerCase());
   });
 
   it("the bundled browser sidecar keeps its profile under the same data folder", () => {
@@ -114,6 +128,79 @@ describe("the app's names have one source of truth", () => {
         expect(`${f}: ${src}`).not.toContain(`"${old}", "projects"`);
       }
     }
+  });
+
+  // Lanes run test builds, which keep their data in identity.testDataFolder. A lane finds that folder, and anything of
+  // the owner's it only compares, through e2e/desktop/webdriver.mjs (testDataRoot, projectsRoot, refuseOwnerData),
+  // never by building a path into the shipped app's folder itself: lanes with it frozen in read, cleaned and deleted
+  // the owner's projects (art-daddy/backlog#465; the timeline sweep purged every sweep_ folder there).
+  const names = [IDENTITY.dataFolder, ...IDENTITY.legacyDataFolders]
+    .map((n) => n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+    .join("|");
+  const q = "[\"'`]";
+  const shippedDataPaths = (src: string): string[] => {
+    const flat = src.replace(/\s+/g, " ");
+    const rules = [
+      // "ArtDaddy", "projects" (or models, browser-profiles, projects.json)
+      new RegExp(
+        `${q}(?:${names})${q} ?, ?${q}(?:projects|models|browser-profiles|projects\\.json)${q}`,
+        "g",
+      ),
+      // the OS data folder, then the shipped folder's name as its own string
+      new RegExp(
+        `(?:APPDATA|Application Support|XDG_DATA_HOME|\\.local${q} ?, ?${q}share|userData)[^;]{0,120}?${q}(?:${names})${q}`,
+        "g",
+      ),
+      // a path written out: %APPDATA%\ArtDaddy, AppData/Roaming/ArtDaddy, Application Support/ArtDaddy
+      new RegExp(
+        `(?:%APPDATA%|AppData[\\\\/]+Roaming|Application Support|\\.local[\\\\/]+share)[\\\\/]+(?:${names})(?=[\\\\/"'\`) ]|$)`,
+        "g",
+      ),
+    ];
+    return rules.flatMap((rule) => [...flat.matchAll(rule)].map((m) => m[0]));
+  };
+
+  it("the lane check finds a path into the shipped data folder however it is written, and nothing else", () => {
+    const owner = IDENTITY.dataFolder;
+    const test = IDENTITY.testDataFolder;
+    const caught = [
+      `const MODEL = path.join(process.env.APPDATA ?? "", "${owner}", "models", "ggml-small.bin");`,
+      `const root = path.join(process.env.APPDATA ?? "", "${owner}", "projects");`,
+      `await mkdir(path.join(os.homedir(), "Library", "Application Support", "${owner}"), {`,
+      `const PROJECTS = path.join(\n  process.env.APPDATA ?? path.join(process.env.HOME ?? "", ".config"),\n  "${owner}",\n  "projects",\n);`,
+      `assert.ok(await present(path.join(userData, '${owner}')));`,
+      `path.join(home, ".local", "share", \`${owner}\`)`,
+      `// the speech model in the app's data folder (%APPDATA%\\${owner}\\models)`,
+      `// under ~/Library/Application Support/${owner}/projects`,
+      ...IDENTITY.legacyDataFolders.map(
+        (old) => `path.join(process.env.APPDATA, "${old}", "projects")`,
+      ),
+    ];
+    for (const line of caught) expect(shippedDataPaths(line), line).not.toEqual([]);
+    const fine = [
+      `const box = nativeDialog(app.pid, ["-Kind", "message", "-Title", "${owner}", "-Button", "OK"]);`,
+      `const appWindow = found.windows.find((w) => w.title === "${owner}");`,
+      `const MODEL = path.join(testDataRoot(), "models", "ggml-small.bin");`,
+      `// the speech model in the test builds' folder (%APPDATA%\\${test}\\models)`,
+      `path.join(process.env.LOCALAPPDATA, "${owner}Qa", "packages")`,
+      `const SHARED_PROMPT = "You are ${owner}";`,
+    ];
+    for (const line of fine) expect(shippedDataPaths(line), line).toEqual([]);
+  });
+
+  it("no real-app lane builds a path into the shipped app's data folder itself", () => {
+    const lanes: string[] = [];
+    const walk = (dir: string): void => {
+      for (const e of readdirSync(resolve(root, dir), { withFileTypes: true })) {
+        const rel = `${dir}/${e.name}`;
+        if (e.isDirectory()) walk(rel);
+        else if (/\.(mjs|cjs|js|ts|ps1)$/.test(e.name)) lanes.push(rel);
+      }
+    };
+    for (const dir of ["e2e/desktop", "scripts/uisweep", "scripts/qa"]) walk(dir);
+    expect(lanes.length).toBeGreaterThan(50);
+    const found = lanes.flatMap((f) => shippedDataPaths(read(f)).map((hit) => `${f}: ${hit}`));
+    expect(found).toEqual([]);
   });
 
   it("no desktop e2e lane hardcodes the app binary name either", () => {
@@ -186,29 +273,93 @@ describe("the app's names have one source of truth", () => {
     }
   });
 
-  it("every build path talks to the same backend", () => {
-    // The backend hostname is inlined at BUILD time and lives in nine copies no bundler can
-    // reach: the production default, three CI lanes, codemagic and the auth broker. The brand
-    // rename rewrote all of them to a host that was never created, so a released build would
-    // 404 on every call and sign-in would be impossible — while a developer's .env kept
-    // pointing at the real one, so nothing looked wrong locally.
-    const files = [
-      "src/api/config.ts",
-      "auth-broker/index.html",
-      "scripts/auth-broker.test.ts",
-      ".github/workflows/macos-release.yml",
-      ".github/workflows/macos-e2e.yml",
-      "codemagic.yaml",
-    ];
-    const hosts = new Map<string, string[]>();
-    for (const file of files) {
-      for (const [, host] of read(file).matchAll(
-        /https:\/\/([a-z0-9.-]+\.azurecontainerapps\.io)/g,
+  it("the update feed stays where every installed app looks for it, apart from the API's name", () => {
+    // Polled for ever by every installed app, so it never moves: it is a file the website serves. The API has a name of
+    // its own for a server that may move behind it, and moving one must not take the other along.
+    expect(readJson("src-tauri/tauri.conf.json").plugins.updater.endpoints).toEqual([
+      `https://${BRAND.site}/updates/latest.json`,
+    ]);
+  });
+
+  /** The production server as src/api/config.ts writes it: what the shipped app calls when no variable names one. */
+  const shippedServer = (): string => {
+    const value = read("src/api/config.ts").match(/const PRODUCTION_API\s*=\s*"([^"]+)"/)?.[1];
+    if (!value) throw new Error("src/api/config.ts no longer writes PRODUCTION_API as one string");
+    return value;
+  };
+  const isLoopback = (url: string): boolean =>
+    /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?(\/|$)/i.test(url);
+  /** Every server a build or a lane is pointed at, where it is set; the lanes' stand-ins on this machine left out. Every
+   *  workflow is read, not a list of them: the list this replaced missed windows-release.yml and linux-release.yml. */
+  const buildPaths = (): { where: string; value: string }[] => {
+    const paths: { where: string; value: string }[] = [];
+    const workflows = readdirSync(resolve(root, ".github/workflows"))
+      .filter((name) => /\.ya?ml$/.test(name))
+      .map((name) => `.github/workflows/${name}`);
+    for (const file of [...workflows, "codemagic.yaml"]) {
+      const text = read(file);
+      for (const match of text.matchAll(
+        /^[ \t]*(VITE_API_BASE_URL|ARTDADDY_SERVER):[ \t]*["']?([^"'\s#]+)/gm,
       )) {
-        hosts.set(host, [...(hosts.get(host) ?? []), file]);
+        const line = text.slice(0, match.index).split("\n").length;
+        if (!isLoopback(match[2]))
+          paths.push({ where: `${file}:${line} ${match[1]}`, value: match[2] });
       }
     }
-    expect(hosts.size, `these name different backends: ${JSON.stringify([...hosts])}`).toBe(1);
+    for (const file of ["vitest.config.ts", "vitest.smoke.config.ts"]) {
+      const value = read(file).match(/VITE_API_BASE_URL:\s*"([^"]+)"/)?.[1];
+      if (!value) throw new Error(`${file} no longer sets VITE_API_BASE_URL`);
+      paths.push({ where: `${file} VITE_API_BASE_URL`, value });
+    }
+    return paths;
+  };
+
+  it("the shipped app's server is on a domain we own, not the hosting provider's", () => {
+    // An installed app keeps the address it shipped with until it updates. Ours, the server can move behind it (another
+    // region, another provider) the way the update feed can; a provider's name ends where its server does.
+    expect(new URL(shippedServer()).origin).toBe(`https://api.${BRAND.site}`);
+  });
+
+  it("every build path talks to the same backend", () => {
+    // The backend's address is inlined at BUILD time and lives in copies no bundler can reach:
+    // the production default, the release and end-to-end workflows, codemagic and the test
+    // configs. The brand rename rewrote all of them to a host that was never created, so a
+    // released build would 404 on every call and sign-in would be impossible — while a
+    // developer's .env kept pointing at the real one, so nothing looked wrong locally.
+    const shipped = shippedServer();
+    const paths = buildPaths();
+    const releases = readdirSync(resolve(root, ".github/workflows")).filter((name) =>
+      /-release\.ya?ml$/.test(name),
+    );
+    expect(releases.length).toBeGreaterThan(0);
+    for (const name of releases) {
+      const named = paths.some(({ where }) => where.startsWith(`.github/workflows/${name}:`));
+      expect(named, `${name} names no server for what it builds`).toBe(true);
+    }
+    const elsewhere = paths.filter(({ value }) => value.replace(/\/+$/, "") !== shipped);
+    expect(elsewhere, `these name another backend than ${shipped}`).toEqual([]);
+  });
+
+  it("the website's sign-in page and its test name the production server by one of its names", () => {
+    // The page is the website's (the landing repo serves a byte-for-byte copy, checked below), so it moves to our own
+    // name with the website, in a change of its own once that name answers and before the server moves. Until then it
+    // may name the hosting provider's, which reaches the same server.
+    const page = read("auth-broker/index.html").match(/const API_BASE = "([^"]+)"/)?.[1];
+    if (!page) throw new Error("auth-broker/index.html no longer sets API_BASE");
+    expect(read("scripts/auth-broker.test.ts")).toContain(`"${page}"`);
+    const host = new URL(page).hostname;
+    expect(PRODUCTION_HOSTS.has(host), `${host} is not a name of the production server`).toBe(true);
+  });
+
+  it("the test network guard refuses every server a build path names", () => {
+    // A server a build or a lane is pointed at is one a test could reach (src/test/networkGuard.ts).
+    for (const { where, value } of [
+      { where: "src/api/config.ts PRODUCTION_API", value: shippedServer() },
+      ...buildPaths(),
+    ]) {
+      const host = new URL(value).hostname;
+      expect(PRODUCTION_HOSTS.has(host), `${where}: ${host} is not refused`).toBe(true);
+    }
   });
 
   it("the sign-in page the website serves is the one this repo maintains", () => {
@@ -219,6 +370,182 @@ describe("the app's names have one source of truth", () => {
     const served = resolve(root, "../akaru-landing/landing/auth/index.html");
     if (!existsSync(served)) return; // sibling checkout absent (CI); the pre-push hook has it
     expect(readFileSync(served, "utf8")).toBe(read("auth-broker/index.html"));
+  });
+
+  // A dev or QA bundle is a different app from the installed one wherever its installer or the OS tells apps apart
+  // (art-daddy/backlog#465): the identifier, the product name (the install folder, the uninstall entry, the shortcuts,
+  // the macOS .app, the Linux package), the executable (the Windows installer closes every running process of that
+  // name) and the sign-in link it registers. It is made with src-tauri/tauri.dev.conf.json; only the release is made
+  // without it (src-tauri/src/bundle_identity.rs refuses `tauri build --debug` of the shipped config).
+  const devOverlay = (): any => readJson("src-tauri/tauri.dev.conf.json");
+  const schemesOf = (conf: any): string[] => {
+    const desktop = conf?.plugins?.["deep-link"]?.desktop;
+    return (Array.isArray(desktop) ? desktop : [desktop]).flatMap((p: any) => p?.schemes ?? []);
+  };
+
+  it("the shipped app's sign-in link and the dev build's names are written the same everywhere", () => {
+    const shipped = readJson("src-tauri/tauri.conf.json");
+    expect(schemesOf(shipped)).toEqual([IDENTITY.linkScheme]);
+    const dev = IDENTITY.devBuild;
+    const rs = read("src-tauri/src/build_profile.rs");
+    expect(rs).toContain(`pub const SHIPPED_LINK_SCHEME: &str = "${IDENTITY.linkScheme}";`);
+    expect(rs).toContain(`pub const DEV_LINK_SCHEME: &str = "${dev.linkScheme}";`);
+    expect(rs).toContain(`pub const TEST_IDENTIFIER: &str = "${dev.bundleIdentifier}";`);
+    const bundle = read("src-tauri/src/bundle_identity.rs");
+    expect(bundle).toContain(
+      `pub const SHIPPED_IDENTIFIER: &str = "${IDENTITY.bundleIdentifier}";`,
+    );
+    expect(bundle).toContain(`pub const SHIPPED_PRODUCT_NAME: &str = "${BRAND.productName}";`);
+    expect(bundle).toContain(`pub const SHIPPED_MAIN_BINARY: &str = "${BRAND.productName}";`);
+    expect(bundle).toContain(`pub const SHIPPED_LINK_SCHEME: &str = "${IDENTITY.linkScheme}";`);
+    // The binary cargo builds is the shipped app's executable name (Cargo.toml), which a dev bundle renames.
+    expect(read("src-tauri/Cargo.toml")).toMatch(
+      new RegExp(`^name = "${BRAND.productName}"$`, "m"),
+    );
+    const auth = read("src/api/desktopAuth.ts");
+    expect(auth).toContain(`const DEEP_LINK_PREFIX = "${IDENTITY.linkScheme}://auth/callback";`);
+    expect(auth).toContain(`link: "${dev.linkScheme}://auth/callback",`);
+  });
+
+  it("a dev or QA bundle carries none of the shipped app's names", () => {
+    const overlay = devOverlay();
+    const dev = IDENTITY.devBuild;
+    expect(overlay.identifier).toBe(dev.bundleIdentifier);
+    expect(overlay.productName).toBe(dev.productName);
+    expect(overlay.mainBinaryName).toBe(dev.productName);
+    expect(schemesOf(overlay)).toEqual([dev.linkScheme]);
+    // Never signed for the updater: no installed app may take it for an update.
+    expect(overlay.bundle?.createUpdaterArtifacts).toBe(false);
+    const shipped = [
+      IDENTITY.bundleIdentifier,
+      BRAND.productName,
+      IDENTITY.linkScheme,
+      ...IDENTITY.legacyProductNames,
+    ];
+    for (const name of [
+      overlay.identifier,
+      overlay.productName,
+      overlay.mainBinaryName,
+      ...schemesOf(overlay),
+    ]) {
+      for (const theirs of shipped) expect(name.toLowerCase(), name).not.toBe(theirs.toLowerCase());
+    }
+    // Identity only: everything a bundle is built from stays the release's.
+    expect(Object.keys(overlay).sort()).toEqual(
+      ["bundle", "identifier", "mainBinaryName", "plugins", "productName"].sort(),
+    );
+    expect(Object.keys(overlay.bundle)).toEqual(["createUpdaterArtifacts"]);
+    expect(Object.keys(overlay.plugins)).toEqual(["deep-link"]);
+  });
+
+  /** Every `tauri build` this repository runs or tells someone to run: in a workflow, a script, a package script or a
+   *  document, with its continuation lines joined. A mention in prose ("what `tauri build` bundles") is not one. */
+  const tauriBuilds = (): { file: string; section: string; command: string }[] => {
+    const files: string[] = [];
+    const walk = (dir: string): void => {
+      for (const e of readdirSync(resolve(root, dir), { withFileTypes: true })) {
+        const rel = dir ? `${dir}/${e.name}` : e.name;
+        if (e.isDirectory()) {
+          if (!["node_modules", "target", "dist", ".git", "coverage", "reports"].includes(e.name))
+            walk(rel);
+        } else if (/\.(ya?ml|mjs|cjs|js|ts|ps1|sh|md|json)$/.test(e.name)) files.push(rel);
+      }
+    };
+    for (const dir of [".github", "scripts", "e2e", "docs"]) walk(dir);
+    files.push("package.json", "codemagic.yaml", "README.md", "CONTRIBUTING.md");
+    const found: { file: string; section: string; command: string }[] = [];
+    for (const file of files.filter((f) => existsSync(resolve(root, f)))) {
+      const lines = read(file).split(/\r?\n/);
+      let section = "";
+      for (let i = 0; i < lines.length; i++) {
+        if (/^ {2}[A-Za-z0-9_-]+:\s*$/.test(lines[i])) section = lines[i].trim().slice(0, -1);
+        if (!buildsABundle(lines[i])) continue;
+        let command = lines[i];
+        for (let j = i; /(\\|\s`)\s*$/.test(lines[j]) && j + 1 < lines.length; j++)
+          command += ` ${lines[j + 1].trim()}`;
+        found.push({ file, section, command });
+      }
+    }
+    return found;
+  };
+  /** A line that runs `tauri build` or `tauri bundle` (or tells someone to): the words followed by its options, the end
+   *  of the command (a line end, a continuation, a closing quote, `&&`, `;`), or the CLI's arguments in a spawn call. A
+   *  workflow step's `name:` only names one. `tauri bundle` packs a binary built earlier, so build.rs never sees it:
+   *  this scan is its only guard. */
+  const buildsABundle = (line: string): boolean =>
+    !/^\s*-?\s*name:/.test(line) &&
+    /tauri (?:build|bundle)(?=\s*$|\s+--|\s*\\\s*$|\s+`\s*$|"|\s*&&|\s*;)|["']tauri["']\s*,\s*["'](?:build|bundle)["']/.test(
+      line,
+    );
+
+  it("finds a build however it is written, and no mention in prose", () => {
+    for (const command of [
+      "npx tauri build --debug",
+      "npx tauri bundle --debug --bundles nsis",
+      "  npx tauri build --bundles dmg \\",
+      "& npx tauri build --bundles nsis",
+      "npx tauri build `",
+      '"release": "npm run smoke && tauri build",',
+      'spawnSync("npx", ["tauri", "build", "--debug"])',
+      "npx tauri build",
+    ])
+      expect(buildsABundle(command), command).toBe(true);
+    for (const prose of [
+      "# and nothing in `tauri build` regenerates it.",
+      "// (`vite build --mode e2e`, what `tauri build` bundles",
+      "# A tauri build that cannot sign still leaves a perfectly convincing installer behind.",
+      "(tauri build would fail at bundling)",
+      "from a previous run are reused and `npx tauri build`",
+      "      - name: tauri build",
+    ])
+      expect(buildsABundle(prose), prose).toBe(false);
+  });
+
+  it("every bundle this repository builds is the release, or is made with the dev overlay", () => {
+    const builds = tauriBuilds();
+    const release = (b: { file: string; section: string }) =>
+      [
+        ".github/workflows/windows-release.yml",
+        ".github/workflows/macos-release.yml",
+        ".github/workflows/linux-release.yml",
+        "package.json",
+      ].includes(b.file) ||
+      (b.file === "codemagic.yaml" && b.section === "macos-release");
+    const releases = builds
+      .filter(release)
+      .map((b) => `${b.file}${b.file === "codemagic.yaml" ? `#${b.section}` : ""}`);
+    // The release builds, each where it has always been. One that moves must be looked at again, not missed.
+    expect(releases.sort()).toEqual(
+      [
+        ".github/workflows/linux-release.yml",
+        ".github/workflows/linux-release.yml",
+        ".github/workflows/macos-release.yml",
+        ".github/workflows/windows-release.yml",
+        "codemagic.yaml#macos-release",
+        "package.json",
+      ].sort(),
+    );
+    for (const b of builds.filter(release)) {
+      for (const identity of [
+        "tauri.dev.conf.json",
+        "identifier",
+        "productName",
+        "mainBinaryName",
+        "deep-link",
+      ])
+        expect(b.command, `${b.file}: the release build changes ${identity}`).not.toContain(
+          identity,
+        );
+    }
+    const others = builds.filter((b) => !release(b));
+    expect(others.length, "no other build was found: the search is broken").toBeGreaterThanOrEqual(
+      4,
+    );
+    for (const b of others)
+      expect(
+        b.command,
+        `${b.file}${b.section ? ` (${b.section})` : ""} builds a bundle of the shipped app`,
+      ).toContain("--config src-tauri/tauri.dev.conf.json");
   });
 
   it("the installer hook, if wired, uninstalls every product name the app shipped under", () => {
@@ -277,6 +604,24 @@ describe("the app's names have one source of truth", () => {
       expect(() =>
         readFileSync(resolve(root, "src-tauri/resources/brand", endcardFile(r))),
       ).not.toThrow();
+    }
+  });
+
+  it("a mark drawn smaller keeps the corner the artwork puts the bug in, for every ratio", () => {
+    // A paid plan's mark is the same artwork drawn smaller (art-daddy/backlog#12), placed so that the bug's right and bottom edges stay
+    // where brand-video.mjs draws them. The app holds that point in a table of its own: an artwork whose inset or edge moved would take
+    // the smaller mark out of its corner while every full-size export still looked right.
+    const gen = read("scripts/brand-video.mjs");
+    const inset = Number(/^const INSET = ([\d.]+);$/m.exec(gen)?.[1]);
+    expect(gen).toContain("const x = w * (1 - INSET) - (lw + gap + tw);");
+    expect(gen).toContain("const yMid = h * (1 - s.edgePct) - H / 2;");
+    const edges = [...gen.matchAll(/\{ id: "(\w+)", w: \d+, h: \d+, edgePct: ([\d.]+),/g)].map(
+      (m) => ({ ratio: m[1] as BrandRatio, edge: Number(m[2]) }),
+    );
+    expect(edges.map((e) => e.ratio).sort()).toEqual(Object.keys(MARK_CORNER).sort());
+    for (const { ratio, edge } of edges) {
+      expect(MARK_CORNER[ratio].x, ratio).toBeCloseTo(1 - inset, 12);
+      expect(MARK_CORNER[ratio].y, ratio).toBeCloseTo(1 - edge, 12);
     }
   });
 });
