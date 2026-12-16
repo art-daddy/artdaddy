@@ -728,7 +728,7 @@
       "reports": [],
       "marks": {
         "shown": {
-          "dom": "<div class=\"text-xs\"><button class=\"flex w-full items-center gap-1.5 text-left text-neutral-400 hover:text-neutral-200\" aria-expanded=\"false\"><span class=\"text-neutral-600\">▸</span><span class=\"text-red-400\">✗</span><span class=\"truncate\">Couldn't generate an image</span></button><div class=\"mt-0.5 pl-5 text-red-300/80\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></div></div>",
+          "dom": "<div class=\"text-xs\"><button class=\"flex w-full items-center gap-1.5 text-left text-neutral-400 hover:text-neutral-200\" aria-expanded=\"false\"><span class=\"text-neutral-600\">▸</span><span class=\"text-red-400\">✗</span><span class=\"min-w-0 truncate\">Couldn't generate an image</span></button><div class=\"mt-0.5 pl-5 text-red-300/80\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></div></div>",
           "where": null,
           "storage": {}
         }
@@ -741,7 +741,7 @@
       "reports": [],
       "marks": {
         "shown": {
-          "dom": "<div class=\"text-xs\"><button class=\"flex w-full items-center gap-1.5 text-left text-neutral-400 hover:text-neutral-200\" aria-expanded=\"false\"><span class=\"text-neutral-600\">▸</span><span class=\"text-red-400\">✗</span><span class=\"truncate\">Couldn't generate an image</span></button><div class=\"mt-0.5 pl-5 text-red-300/80\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></div></div>",
+          "dom": "<div class=\"text-xs\"><button class=\"flex w-full items-center gap-1.5 text-left text-neutral-400 hover:text-neutral-200\" aria-expanded=\"false\"><span class=\"text-neutral-600\">▸</span><span class=\"text-red-400\">✗</span><span class=\"min-w-0 truncate\">Couldn't generate an image</span></button><div class=\"mt-0.5 pl-5 text-red-300/80\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></div></div>",
           "where": null,
           "storage": {}
         }
@@ -754,7 +754,7 @@
       "reports": [],
       "marks": {
         "shown": {
-          "dom": "<div class=\"text-xs\"><button class=\"flex w-full items-center gap-1.5 text-left text-neutral-400 hover:text-neutral-200\" aria-expanded=\"false\"><span class=\"text-neutral-600\">▸</span><span class=\"text-red-400\">✗</span><span class=\"truncate\">Couldn't generate an image</span></button><div class=\"mt-0.5 pl-5 text-red-300/80\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></div></div>",
+          "dom": "<div class=\"text-xs\"><button class=\"flex w-full items-center gap-1.5 text-left text-neutral-400 hover:text-neutral-200\" aria-expanded=\"false\"><span class=\"text-neutral-600\">▸</span><span class=\"text-red-400\">✗</span><span class=\"min-w-0 truncate\">Couldn't generate an image</span></button><div class=\"mt-0.5 pl-5 text-red-300/80\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></div></div>",
           "where": null,
           "storage": {}
         }
@@ -767,7 +767,7 @@
       "reports": [],
       "marks": {
         "shown": {
-          "dom": "<div class=\"text-xs\"><button class=\"flex w-full items-center gap-1.5 text-left text-neutral-400 hover:text-neutral-200\" aria-expanded=\"false\"><span class=\"text-neutral-600\">▸</span><span class=\"text-red-400\">✗</span><span class=\"truncate\">Couldn't generate an image</span></button><div class=\"mt-0.5 pl-5 text-red-300/80\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></div></div>",
+          "dom": "<div class=\"text-xs\"><button class=\"flex w-full items-center gap-1.5 text-left text-neutral-400 hover:text-neutral-200\" aria-expanded=\"false\"><span class=\"text-neutral-600\">▸</span><span class=\"text-red-400\">✗</span><span class=\"min-w-0 truncate\">Couldn't generate an image</span></button><div class=\"mt-0.5 pl-5 text-red-300/80\">Out of credits. <span>For more credits, <button type=\"button\" class=\"font-medium underline underline-offset-2 hover:opacity-80\">Join our Discord</button> and raise a request.</span></div></div>",
           "where": null,
           "storage": {}
         }
