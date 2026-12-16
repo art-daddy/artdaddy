@@ -24,9 +24,6 @@
 // memory, streamed), a build whose exportOptions.ts reads such a picture as `processor-large` draws a picture above 4096 x 4096 that x264
 // delivers in one command where the streamed engine would draw it with one producer: then every 8K scenario but the layers one is checked
 // as one command with no producer (x264 on one thread, lookahead 10 at medium), and the layers one as streamed.
-// AT THE FLOOR: run with ARTDADDY_QA_RENDER_FREE_BYTES=4831838208 (4.5 GiB) in the environment and a debug app built with #186's second
-// round works out every export's limits for that much free memory, the 16 GB floor's 4,096 MiB committed and 3,584 MiB resident, on this
-// PC (a shipped build never reads it). Each export then checks that the app's own job reported those limits.
 // Each finished export must also have taught the app's estimate (its calibration list grew), unless the page's timers stood still 30 s
 // while it ran (a minimised or covered window): then the export's watch cannot vouch for its time and the estimate learns nothing, by
 // design, which is noted with the page's visibility.
@@ -49,16 +46,14 @@ import { near, outDir, projectWith } from "./01-dialog.mjs";
 import { addClips, importLinked, mcp } from "./14-streamed-read.mjs";
 
 const MiB = 2 ** 20;
-/** The least an export is given on a 16 GB PC (src-tauri/src/jobs/budget.rs `render_limits`), in MiB. */
+/** What the app held an export to on a 16 GB PC until 16 Dec 2026, at the least (no export has had a memory limit of the app's own
+ *  since), in MiB: the export's processes must peak under it. */
 const FLOOR = { commit: 4096, resident: 3584 };
 const LARGE_PICTURE_PIXELS = 4096 * 4096;
 /** One raw 8192 x 4096 frame in yuv420p is 48 MiB: a scratch file this big holds raw frames. */
 const BIG_FILE = 40 * MiB;
 const FLAGS_KEY = "artdaddy.exportFlags.v1";
 const COMPARE_RUN = process.env.ARTDADDY_QA186_COMPARE_RUN || "";
-/** Set, a debug app (not the shipped one) works out an export's limits for this much free memory (src-tauri/src/jobs/stream.rs
- *  `export_memory`): 4831838208 (4.5 GiB) gives the 16 GB floor's, FLOOR. The app inherits it from this run's environment. */
-const FLOOR_FREE = process.env.ARTDADDY_QA_RENDER_FREE_BYTES || "";
 const mib = (b) => (b === null || b === undefined || !Number.isFinite(Number(b)) ? null : Math.round((Number(b) / MiB) * 10) / 10);
 const round1 = (n) => Math.round(n * 10) / 10;
 const total = (list, key) => list.reduce((s, x) => s + (Number(x[key]) || 0), 0);
@@ -582,7 +577,7 @@ async function dialogBefore(t, { waitForLight = false } = {}) {
 /** One export through the Export dialog to `file`, watched from Save to its end (Cancel pressed at `cancelAt` percent once the final runs),
  *  and what is left once it ended. */
 async function watchedExport(t, { label, file, width, height, seconds, cancelAt = null, waitForLight = false, endMs = 45 * 60_000 }) {
-  const facts = { label, path: file, file: path.basename(file), width, height, seconds, change: await hasChange(t.d), onePass: await hasOnePass(t.d), floorFree: FLOOR_FREE || null };
+  const facts = { label, path: file, file: path.basename(file), width, height, seconds, change: await hasChange(t.d), onePass: await hasOnePass(t.d) };
   facts.idleBefore = await appIdle(t);
   if (!facts.idleBefore.idle) t.note(`${label}: the app still ran ${JSON.stringify(facts.idleBefore.running)} after 4 min; exporting anyway`);
   const arenaDir = path.join(process.env.LOCALAPPDATA ?? "", IDENTIFIER, "work", "exports");
@@ -771,12 +766,6 @@ async function judge(t, f, { veryfast = false, bytes = false, streamed: keepsStr
       `${m.boundResidentMiB}); native: ${JSON.stringify(f.native)}; least free memory ${m.minFreeMiB} MiB; scratch at most ${f.scratch.maxTotalMiB} MiB in ` +
       `${f.scratch.maxFiles} files`,
   );
-  if (f.floorFree)
-    t.check(
-      `${label}: the app worked out the export's limits for ${f.floorFree} bytes free: the 16 GB floor's 4,096 MiB committed and 3,584 MiB resident`,
-      f.native?.budget?.configuredCommit === FLOOR.commit * MiB && f.native?.resident?.limit === FLOOR.resident * MiB,
-      JSON.stringify({ budget: f.native?.budget ?? null, resident: f.native?.resident ?? null }),
-    );
   const fin = f.finals.at(-1) ?? null;
   t.check(`${label}: the export's final command was read while it ran`, fin !== null, `${f.finals.length} final(s), ${f.producers.length} producer(s), ${f.sound.length} sound`);
   if (fin) {
@@ -821,8 +810,8 @@ async function judge(t, f, { veryfast = false, bytes = false, streamed: keepsStr
     t.check(`${label}: ... and under its resident memory (3,584 MiB)`, m.sumResidentMiB !== null && m.sumResidentMiB < FLOOR.resident, `${m.sumResidentMiB} MiB`);
     const peak = f.native?.budget?.reportedPeak ?? null;
     const resident = f.native?.resident?.sampled_peak ?? null;
-    t.check(`${label}: the app's own job reported a commit peak under 4,096 MiB`, peak !== null && peak / MiB < FLOOR.commit, `${mib(peak)} MiB (limit on this PC ${mib(f.native?.budget?.configuredCommit)} MiB)`);
-    t.check(`${label}: the app's own job sampled a resident peak under 3,584 MiB`, resident !== null && resident / MiB < FLOOR.resident, `${mib(resident)} MiB (limit on this PC ${mib(f.native?.resident?.limit)} MiB)`);
+    t.check(`${label}: the app's own job reported a commit peak under 4,096 MiB`, peak !== null && peak / MiB < FLOOR.commit, `${mib(peak)} MiB`);
+    t.check(`${label}: the app's own job sampled a resident peak under 3,584 MiB`, resident !== null && resident / MiB < FLOOR.resident, `${mib(resident)} MiB`);
   }
   if (f.questions.length) t.note(`${label}: the app asked before it began: ${JSON.stringify(f.questions)}`);
   if (large && change)

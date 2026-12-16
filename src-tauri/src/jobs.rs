@@ -8482,7 +8482,7 @@ mod tests {
       fn identity(&self, _: &str) -> Result<ArtifactIdentity, String> { artifact_identity(Path::new(&self.0)) }
       fn spawn(&self, spec: &JobSpec, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>, workspace: Arc<Workspace>) -> Result<u32, String> {
         // A one-command export (the Automatic engine's one pass) runs as the app runs it (`ShellSpawner::spawn`): through the native
-        // worker, under the limits the export gets (art-daddy/backlog#599). The steps of a sequence run as they always did here.
+        // worker, which measures its memory (art-daddy/backlog#599). The steps of a sequence run as they always did here.
         if self.2 { return stream::spawn_single(Path::new(&self.0), spec, on_event, self.1.clone(), workspace); }
         let (mut capture, args) = match ScratchOutput::capture(spec, workspace)? {
           Some((capture, args)) => (Some(capture), args),
@@ -8561,7 +8561,7 @@ mod tests {
         if trace == "debug" { args.insert(0, "-debug_ts".into()); }
       }
     }
-    // A sequence (its scratch: parts, graphs, captions), or one command that the app runs under the export's limits (`RealSpawner`'s
+    // A sequence (its scratch: parts, graphs, captions), or one command that the app runs through the native worker (`RealSpawner`'s
     // third field), which has no scratch of its own when it draws no captions and its graph fits its command line, as in the app.
     let fixture = spec.cwd.as_ref().map(PathBuf::from);
     assert_eq!(spec.program, "ffmpeg");
@@ -8612,7 +8612,7 @@ mod tests {
           before.stdout_tail, stopped.stderr_head, stopped.stderr_tail);
       }
     };
-    // What the export's processes used and the limits they ran under (`native render ...`), for the case to read when it passes.
+    // What the export's processes used (`native render ...`), for the case to read when it passes.
     for line in result.stderr_tail.lines().filter(|line| line.starts_with("native render")) { println!("{line}"); }
     assert_eq!(result.code, Some(0), "{}\n{}", result.stderr_head, result.stderr_tail);
     assert!(!result.killed);

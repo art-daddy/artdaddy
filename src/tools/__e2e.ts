@@ -308,9 +308,8 @@ export function mkCtx(dir: string): ClientToolContext {
 }
 
 /** Run a streamed or sequenced export, or a one-command export, through the native render program (`cargo test`, so its test-only
- *  seams apply; one command runs as the app runs it, under the export's limits): `env` adds to its environment, for example
- *  `ARTDADDY_QA_RENDER_FREE_BYTES` to run it under a smaller PC's limits, or `ARTDADDY_QA_RENDER_WAIT_MS` to wait longer than two
- *  minutes for it to end. */
+ *  seams apply; one command runs as the app runs it, through the native worker): `env` adds to its environment, for example
+ *  `ARTDADDY_QA_RENDER_WAIT_MS` to wait longer than two minutes for it to end. */
 export async function runNativeRenderSequence(
   spec: JobSpec,
   env: Record<string, string> = {},

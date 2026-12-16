@@ -53,8 +53,8 @@ export function finalEncoderPolicy(
   };
 }
 
-/** A picture above this many pixels (6K and 8K; 4096 x 4096 holds every canvas up to 5K) is too large for the memory every PC is given
- *  when the streamed engine draws it as it draws smaller ones. The limits a 16 GB PC gets (src-tauri/src/jobs/budget.rs `render_limits`:
+/** A picture above this many pixels (6K and 8K; 4096 x 4096 holds every canvas up to 5K) is too large for the memory a 16 GB PC gives it
+ *  when the streamed engine draws it as it draws smaller ones. The limits a 16 GB PC got until 16 Dec 2026 (no export has had one since:
  *  3.5 GiB resident and 4 GiB committed at the least) stopped 2 seconds of an 8K canvas at once: its producer's lossless ffv1 encode holds
  *  a packet buffer of about 1.2 GB for each frame, and x264 holds about 87 MB for each frame in its lookahead (40 at its default preset),
  *  its B-frames and its threads, and 151 MB for each reference. Measured on 13 Dec 2026, with the shipped ffmpeg, producer and final
