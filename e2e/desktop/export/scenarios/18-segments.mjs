@@ -21,8 +21,9 @@
 //   - p3-export-early: Export pressed as the dialog opens, before its look at the graphics chip has answered (after a start of the app, and
 //     while the chip's test runs again after an update): known, it runs as Full quality on the processor, never in segments
 //     (art-daddy/backlog#750, beside its checks).
-//   - p3-memory: the PC squeezed under the app's memory floor while the first segment runs (the running segments held still until the
-//     squeeze ends, so the stop comes before a quarter of the pictures is made): one automatic restart, on today's command.
+//   - Retired (qa-217, 16 Dec 2026): p3-memory squeezed the PC under the app's memory floor to force a stop: art-daddy/artdaddy#217
+//     took out the app's memory floor and its stop, so a squeeze no longer stops an export and there is no stop to force; the restart
+//     after a real out-of-memory failure is covered by src/timeline/exportRestart.test.ts and 18-first-cause.mjs fc-memory-oom.
 //   - p3-crash: the app's process ends while the segments are joined: the next start settles the export, and a file it delivers plays.
 //
 //   node --experimental-websocket e2e/desktop/export/run.mjs p3-segmented,p3-switch-off,p3-cancel,p3-reload
@@ -36,7 +37,7 @@
 // switches only with a session, and the lane's app has none (its sign-in is bypassed), so a scenario asks through the app's own
 // refreshExportFlags with the session check answered yes: the request, the answer and what the app keeps are the app's.
 //
-// Heavy (exports of a long 1080p project; p3-memory squeezes the PC's memory): only inside the lab's real-app slot, on a PC whose graphics
+// Heavy (exports of a long 1080p project): only inside the lab's real-app slot, on a PC whose graphics
 // chip is AMD (the only maker drawn in segments). Every file goes to the scenario's own folder; the project is a `sweep_` one, removed at the end.
 import { spawn, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -47,14 +48,13 @@ import { IDENTIFIER, journalDir } from "../app.mjs";
 import { standIn } from "../backend.mjs";
 import { cardState, dialogState, nativeDialog, openExportDialog, openMenu, pressInDialog, startExport } from "../journey.mjs";
 import { busyClip, decodesCleanly, endCardSeconds, ffmpeg, ffprobe, partialsIn, probe, sha256 } from "../media.mjs";
-import { foreignEncoders, HARD_FLOOR, pcFloor, squeeze } from "../memorySqueeze.mjs";
+import { squeeze } from "../memorySqueeze.mjs";
 import { outDir } from "./01-dialog.mjs";
 import { addClips, chipKnown, clipsOn, fixtures, importLinked, mcp, savedClips } from "./14-streamed-read.mjs";
 import { calibrations } from "./15-memory-retry.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const MiB = 2 ** 20;
-const GiB = 2 ** 30;
 const mib = (b) => (typeof b === "number" && Number.isFinite(b) ? Math.round((b / MiB) * 10) / 10 : null);
 
 /** The project: CUTS cuts of CUT frames at 30 frames a second, 4,680 frames (156 s). The streamed engine draws it in four parts of 1,170
@@ -772,34 +772,6 @@ function sameShape(t, how, a, b) {
   t.check(`${how}: the same length as ${b.label}`, Math.abs(a.judged.duration - b.judged.duration) < 1e-3, `${a.judged.duration} vs ${b.judged.duration} s`);
 }
 
-/** The squeeze's line: 700 MiB under the floor the app's watcher keeps, or a reason not to squeeze. A squeeze needs the PC's commit headroom
- *  too: on a PC shared with other work, what it takes must leave ARTDADDY_QA_SQUEEZE_COMMIT_GIB (default 4) GiB of commit for everything
- *  else, for the few seconds it holds (a PC whose page file the system manages grows it beyond that on demand). */
-function squeezeLine(freeAtStart) {
-  const floor = Math.min(pcFloor(os.totalmem(), freeAtStart), pcFloor(os.totalmem(), os.freemem()));
-  const below = floor - 700 * MiB;
-  if (below < HARD_FLOOR) return { refused: `this PC keeps too little memory for itself to be squeezed under its floor safely (lowest line ${mib(HARD_FLOOR)} MiB)` };
-  const r = spawnSync("powershell", ["-NoProfile", "-Command", "(Get-CimInstance Win32_OperatingSystem).FreeVirtualMemory"], { encoding: "utf8", windowsHide: true });
-  const commitFree = Number(r.stdout.trim()) * 1024;
-  const take = os.freemem() - below;
-  const keepGiB = Number(process.env.ARTDADDY_QA_SQUEEZE_COMMIT_GIB || 4);
-  if (!(commitFree - take >= keepGiB * GiB)) return { refused: `the PC's commit headroom (${mib(commitFree)} MiB) would fall under ${keepGiB} GiB with ${mib(take)} MiB taken` };
-  return { floor, below, commitFreeMiB: mib(commitFree), takeMiB: mib(take) };
-}
-
-/** Wait until the PC can be squeezed: no export of another ArtDaddy process (its own floor would stop it) and the commit headroom. */
-async function squeezable(t, minutes = 20) {
-  const end = Date.now() + minutes * 60_000;
-  for (;;) {
-    const stoppable = foreignEncoders(t.pid).filter((p) => p.floor);
-    const line = squeezeLine(os.freemem());
-    if (!stoppable.length && !line.refused) return { ok: true, line };
-    if (Date.now() > end) return { ok: false, why: stoppable.length ? `another ArtDaddy export runs (${stoppable.map((p) => p.pid).join(", ")})` : line.refused };
-    t.note(`waiting to squeeze: ${stoppable.length ? `another ArtDaddy export runs (${stoppable.map((p) => p.pid).join(", ")})` : line.refused}`);
-    await sleep(30_000);
-  }
-}
-
 /** The Export dialog's Graphics chip row (behind Advanced settings), set as a person sets it. */
 async function chipRow(d, value) {
   const open = await d.eval(`!!document.querySelector('[aria-label="export video"] [role=radiogroup][aria-label="Graphics chip"]') && document.querySelector('[aria-label="export video"] [role=radiogroup][aria-label="Graphics chip"]').offsetParent !== null`);
@@ -1299,104 +1271,6 @@ export const scenarios = [
       const firstTest = await pressedEarly("early test", "p3 early test.mp4");
       t.knownBug(title, "early test: an Export pressed while the dialog's first test of the chip runs (after an update of the app) runs on the chip in segments", onChipInSegments(firstTest.chosen), JSON.stringify(firstTest.chosen));
       keep(t, "early", { relaunch, afterStart, firstTest });
-    },
-  },
-  {
-    name: "p3-memory",
-    group: "p3",
-    named: true,
-    needsMcp: true,
-    async run(t) {
-      await project(t);
-      await hear(t);
-      const ready = await squeezable(t, 5);
-      if (!ready.ok) return t.notRun(`the PC cannot be squeezed now: ${ready.why}`);
-      const file = path.join(outDir(t), "p3 memory.mp4");
-      let squeezed = null;
-      // Every segment that runs while the squeeze runs is held still until it ends. On a PC with much free memory the squeeze takes seconds to
-      // reach the floor, longer than a segment of this project lasts (15 Dec: the first segment ended while the PC still had 9 GB free), and a
-      // stop once a quarter of the pictures is made is final by design. Held, the export stands where it was when the PC ran short.
-      const held = [];
-      const letGo = async () => {
-        const out = [];
-        for (const pid of held.splice(0)) out.push({ pid, ...(await holdProcess(pid, false)) });
-        return out;
-      };
-      const hold = async (list) => {
-        for (const p of list) {
-          if ((await holdProcess(p.pid, true)).said !== "0") continue;
-          // The squeeze ended while this one was being held: let it go at once.
-          if (squeezed?.over) await holdProcess(p.pid, false);
-          else held.push(p.pid);
-        }
-      };
-      let run;
-      try {
-        run = await watched(t, file, {
-          label: "memory",
-          act: async (s) => {
-            if (squeezed?.refused || squeezed?.over) return null;
-            const segments = s.running.filter((p) => p.role === "segment");
-            if (squeezed) {
-              const fresh = segments.filter((p) => !squeezed.seen.has(p.pid));
-              if (!fresh.length) return null;
-              for (const p of fresh) squeezed.seen.add(p.pid);
-              await hold(fresh);
-              return `held segment(s) ${fresh.map((p) => p.index).join(", ")} still too, as they started during the squeeze`;
-            }
-            const seg0 = segments.find((p) => p.index === 0);
-            // Before a quarter of the pictures is made: the stop must start it again.
-            if (!seg0 || !(typeof s.bar === "number" && s.bar > 0 && s.bar < 12)) return null;
-            const line = squeezeLine(os.freemem());
-            if (line.refused) {
-              squeezed = { refused: line.refused };
-              return `no squeeze: ${line.refused}`;
-            }
-            squeezed = { at: s.at, bar: s.bar, line, seen: new Set(segments.map((p) => p.pid)), over: false };
-            await hold(segments);
-            const sq = squeeze({ targetPid: seg0.pid, below: line.below, maxMs: 45_000 });
-            squeezed.pid = sq.pid;
-            squeezed.done = sq.done;
-            squeezed.letGo = sq.done.then(() => {
-              squeezed.over = true;
-              return letGo();
-            });
-            return `held segment(s) ${segments.map((p) => p.index).join(", ")} still and squeezed the PC under ${mib(line.below)} MiB available while segment 0 (pid ${seg0.pid}) stood at ${s.bar}%`;
-          },
-        });
-      } finally {
-        if (squeezed && !squeezed.refused) squeezed.over = true;
-        if (held.length) await letGo();
-      }
-      const result = squeezed?.done ? await squeezed.done : null;
-      const letGone = squeezed?.letGo ? await squeezed.letGo : [];
-      if (squeezed?.refused) return t.notRun(`no squeeze: ${squeezed.refused}`);
-      if (result && result.underAtMs === null)
-        return t.notRun(`the squeeze never took the PC under ${mib(result.below)} MiB (${JSON.stringify(result.end)}): the app's floor was not reached, so the run says nothing about the app`);
-      t.note(`memory: held ${JSON.stringify([...(squeezed?.seen ?? [])])}, let go after the squeeze ${JSON.stringify(letGone)}`);
-      t.check("memory: the PC was squeezed while the first segment ran, before a quarter was made", !!squeezed && !!result, JSON.stringify({ at: squeezed?.at, bar: squeezed?.bar, end: result?.end, underAtMs: result?.underAtMs }));
-      // The stop is when the first segment, the squeeze's target, was last seen: what started after it is the restart's.
-      const stopAt = run.procs.find((p) => p.role === "segment" && p.index === 0)?.lastAt ?? Infinity;
-      const firstJob = run.procs.filter((p) => p.firstAt <= stopAt);
-      const afterSqueeze = run.procs.filter((p) => p.firstAt > stopAt);
-      const restartRoles = [...new Set(afterSqueeze.map((p) => p.role))];
-      t.check("memory: the export finished and names the file", run.status === "Done" && run.saved === `Saved to ${file}`, `${run.status} ${run.saved ?? run.error ?? ""}`);
-      t.check("memory: it was drawn in segments until the stop, and stopped before its join", firstJob.some((p) => p.role === "segment") && !firstJob.some((p) => p.role === "join"), JSON.stringify(firstJob.map((p) => ({ role: p.role, index: p.index, from: p.firstAt, to: p.lastAt }))));
-      t.check("memory: started again once, on today's streamed command (ffv1 producers and one final), never in segments", restartRoles.includes("final") && restartRoles.includes("producer") && !restartRoles.includes("segment") && !restartRoles.includes("join") && run.procs.filter((p) => p.role === "final").length === 1, JSON.stringify(afterSqueeze.map((p) => ({ role: p.role, index: p.index, at: p.firstAt, encoder: p.encoder }))));
-      const words = [...new Set(run.series.map((s) => s.restarted).filter(Boolean))];
-      t.check("memory: the dialog says it started again on a gentler setting because the PC ran short of memory", words.some((w) => /Started again on a gentler setting because your PC ran short of memory/.test(w)), JSON.stringify(words));
-      const rows = Array.isArray(run.rows) ? run.rows : [];
-      t.note(`memory: the export rows ${JSON.stringify(rows)}`);
-      const restartAt = afterSqueeze.find((p) => p.role === "producer" || p.role === "final")?.firstAt ?? null;
-      const tail = run.series.filter((s) => s.open && typeof s.bar === "number" && restartAt !== null && s.s >= restartAt);
-      const back = tail.findIndex((x, i) => i > 0 && x.bar < tail[i - 1].bar - 1e-9);
-      t.check("memory: after the restart the bar never goes back", back === -1, back === -1 ? `${tail.length} looks` : `${tail[back - 1].bar} then ${tail[back].bar}`);
-      let got = null;
-      if (run.status === "Done" && existsSync(file)) got = await judged(t, "memory", file, { keysAtJoins: false });
-      if (got && shared.onePiece) sameShape(t, "memory", { label: "memory", file, judged: got }, shared.onePiece);
-      nothingLeft(t, "memory", run);
-      keep(t, "memory", { squeeze: squeezed && { ...squeezed, seen: [...(squeezed.seen ?? [])], done: undefined, letGo: undefined, result, letGone }, run, file: got });
-      await closeDialog(t);
     },
   },
   {
