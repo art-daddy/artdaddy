@@ -117,7 +117,7 @@ test("G5: at turn 60 typing stays quick and the ring still updates within its bu
   expect(shown).not.toBeNull();
   record(
     cw.wait("ring shows the new percent after a reply, turn 60"),
-    shown! - cw.epoch(last.endedAt),
+    shown! - cw.noted(last.endedAt),
   );
   const t0 = Date.now();
   await qa.composer.type("quick?");
