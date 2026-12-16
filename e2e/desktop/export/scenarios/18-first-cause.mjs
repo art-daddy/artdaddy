@@ -23,12 +23,17 @@
 //                        followed until it reads the file that was missing).
 //   - fc-cancel:         Cancel part-way. The dialog says Cancelled and the report files a cancel, not a knock-on of it.
 //   - fc-quit:           File > Exit part-way, OK, then the app started again: nothing half-made is left, and the report says how it ended.
-//   - fc-memory-floor:   (group first-cause-small-pc, a PC of 16 GiB or less: the QA machine) other programs take the PC's memory
-//                        under the floor the app keeps for it, after the first quarter of the export (as the field's floor stops
-//                        came; an earlier stop makes the app start the export again by itself on a gentler setting). The app names
-//                        the floor, says the PC ran short of memory, and files memory_limit at the pc_floor limit. On a bigger PC
-//                        the floor (6% of its memory) is reached only by taking tens of GiB from everything else running, so the
-//                        scenario is not run there.
+//   The group first-cause-small-pc (a PC of 16 GiB or less: the QA machine; on a bigger PC the line below is reached only by taking
+//   tens of GiB from everything else running, so it is not run there). Since art-daddy/artdaddy#217 the app never stops, pauses or
+//   refuses an export because the PC is low on memory; other programs take the PC's free memory under the line its old floor kept
+//   (budget.rs `pc_floor`, memorySqueeze.mjs `pcFloor`), and only a real out-of-memory failure stops it:
+//   - fc-memory-held:    under the line before Export is pressed and for the whole export: no "Not enough free memory" question, no
+//                        stop; the file is whole (slower is fine: the wall time is kept).
+//   - fc-memory-dip:     under the line for a minute part-way, then given back: no stop, no question, no restart; the file is whole.
+//   - fc-memory-oom:     the final encoder ends with Windows' out-of-memory code (0xC0000017, what a failed allocation ends it with)
+//                        after the first quarter: the dialog says the PC ran short of memory and the report files memory_limit.
+//   - fc-memory-cancel, fc-memory-quit: fc-cancel and fc-quit with the PC held under the line from before Export is pressed.
+//   node --experimental-websocket e2e/desktop/export/run.mjs fc-memory   (every one of them, in this order: oom, cancel, quit, held, dip)
 //   - fc-disk-full:      (group first-cause-disk, only with ARTDADDY_QA_FC_SMALL_DRIVE naming a folder on a spare drive: a USB stick,
 //                        a small partition) the drive the export writes to fills up part-way. The app says a drive ran out of space,
 //                        offers Save somewhere else and files storage_full. The lane fills that drive with a file of its own and
@@ -111,6 +116,8 @@ const SAYS = {
   storageFull: "A drive ran out of space. Free up some space and try again.",
 };
 const CHIP_SET_ASIDE = "set aside for a day";
+/** The title of the question the app asked before #217 when the PC's free memory looked short of an export's need. */
+const MEMORY_QUESTION = "Not enough free memory";
 /** The graphics chips' encoders (the app's CHIP_MAKERS): a final encoder of these that ends may be taken for the chip's failure. */
 const CHIP_ENCODER = /^h264_(?:amf|nvenc|qsv)\b/;
 /** Reported today when a clip's file goes missing part-way, on Windows: the reason and the person's words do not say that a clip could
@@ -358,6 +365,7 @@ async function watchedExport(
     atEndMiB: null,
   };
   let acted = null;
+  let asked = null;
   let restart = null;
   let last = null;
   let lookedAt = 0;
@@ -381,6 +389,18 @@ async function watchedExport(
         pcFree.minAtMs = Math.round(performance.now() - savedAt);
       }
       const procs = appEncoders(t.pid);
+      // The question the app asked before #217 when the PC's free memory looked short (src/timeline/exportQuestions.ts): answered
+      // Cancel and the export given up, so a build that still asks reads as asked, not as an export that never ended.
+      const memoryQuestion = await t.d
+        .eval(`document.querySelector('[aria-label="${MEMORY_QUESTION}"]')?.innerText?.replace(/\\s+/g, ' ').trim() ?? null`)
+        .catch(() => null);
+      if (memoryQuestion) {
+        asked = memoryQuestion;
+        t.note(`the app asked: ${memoryQuestion.slice(0, 300)}`);
+        await t.shot("asked-memory").catch(() => {});
+        await t.d.clickText("Cancel", { sel: `[aria-label="${MEMORY_QUESTION}"] button` }).catch(() => {});
+        break;
+      }
       for (const pr of procs) {
         if (pr.role === "final" && !seen.finals.has(pr.pid)) {
           seen.finals.set(pr.pid, {
@@ -444,6 +464,7 @@ async function watchedExport(
     status: last?.status ?? null,
     saved: last?.saved ?? null,
     error: last?.error ?? null,
+    asked,
     details: last?.details ?? null,
     queue: last?.queue ?? [],
     restarted:
@@ -559,6 +580,89 @@ function failedLikeThis(t, how, run, after, { withinMs = 60_000 } = {}) {
     after.report?.status === "failed",
     JSON.stringify(after.report ?? null).slice(0, 300),
   );
+}
+
+/** The PC's free memory under the line the app's old floor kept (budget.rs `pc_floor` before art-daddy/artdaddy#217), less 128 MiB,
+ *  on a PC of 16 GiB or less with no other ArtDaddy export running; null (and the scenario not run) otherwise. */
+async function smallPc(t) {
+  const total = os.totalmem();
+  if (total > 16 * GiB) {
+    t.notRun(
+      `this PC has ${(total / GiB).toFixed(1)} GiB: the old floor is reached only by taking most of that from everything else running; run it on a PC of 16 GiB or less (the QA machine)`,
+    );
+    return null;
+  }
+  const others = foreignEncoders(t.pid);
+  if (others.length) {
+    t.notRun(`another export runs on this PC (${others.map((x) => x.pid).join(", ")}): the squeeze would take its memory too`);
+    return null;
+  }
+  await project(t);
+  const free = os.freemem();
+  const floor = pcFloor(total, Math.floor(free * 0.9));
+  const below = Math.max(floor - 128 * MiB, 256 * MiB);
+  return { below, mib: { freeMiB: Math.round(free / MiB), oldFloorMiB: Math.round(floor / MiB), belowMiB: Math.round(below / MiB) } };
+}
+
+/** `body(squeezed)` with the PC's free memory taken under the old line before it starts and held there until it ends (or the app ends). */
+async function underTheOldLine(t, body) {
+  const line = await smallPc(t);
+  if (!line) return;
+  const squeezed = holdUnder({ targetPid: t.pid, below: line.below, maxMs: 5_400_000 });
+  try {
+    const at = await Promise.race([squeezed.under, t.sleep(180_000).then(() => null)]);
+    t.check(
+      "before Export is pressed, the PC's free memory is under the line the app's old floor kept",
+      at !== null,
+      JSON.stringify({ ...line.mib, afterMs: at }),
+    );
+    if (at !== null) await body(squeezed);
+  } finally {
+    squeezed.stop();
+    const held = await squeezed.done;
+    t.note(`the squeeze (${JSON.stringify(line.mib)}): ${JSON.stringify(held.end ?? held)}`);
+  }
+}
+
+const byName = (name) => scenarios.find((s) => s.name === name);
+
+/** What an export that must run to the end despite the PC's memory delivers: no question, Done, a whole file, a report of a finished
+ *  export. */
+async function wholeExport(t, run, label) {
+  t.check(`no "${MEMORY_QUESTION}" question was asked`, !run.asked, run.asked ?? "");
+  t.check(
+    "the export finished and names the file",
+    run.status === "Done" && run.saved === `Saved to ${run.file}`,
+    `${run.status}; ${run.saved ?? run.error ?? ""}; ${run.account ?? ""}`,
+  );
+  const after = await afterwards(t, run);
+  const got =
+    run.status === "Done" && existsSync(run.file)
+      ? await judged(t, run.file, { width: 3840, height: 2160, seconds: SECONDS })
+      : null;
+  t.check(
+    "the report files a finished export: status done, reason none",
+    after.report?.status === "done" && after.report?.reason_code === "none",
+    JSON.stringify(after.report ?? null).slice(0, 300),
+  );
+  keep(t, label, { ...run, file: got, after });
+  await tidy(t, run, after);
+}
+
+/** Windows' STATUS_NO_MEMORY: what a process whose memory allocation fails ends with. */
+const OUT_OF_MEMORY = 0xc0000017;
+
+/** End process `pid` with exit code `code` (TerminateProcess), as a failed allocation ends it. */
+function endWithCode(pid, code) {
+  const script =
+    `$k = Add-Type -PassThru -Name K -Namespace QaFirstCause -MemberDefinition '[DllImport("kernel32.dll")] public static extern System.IntPtr OpenProcess(uint access, bool inherit, int pid); [DllImport("kernel32.dll")] public static extern bool TerminateProcess(System.IntPtr h, uint code);'; ` +
+    `$h = $k::OpenProcess(1, $false, ${Number(pid)}); if ($h -eq [System.IntPtr]::Zero) { 'NOT OPENED' } elseif ($k::TerminateProcess($h, [uint32]${Number(code)})) { 'ENDED' } else { 'NOT ENDED' }`;
+  const r = spawnSync(
+    "powershell",
+    ["-NoProfile", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+    { encoding: "utf8", windowsHide: true },
+  );
+  return (r.stdout ?? "").trim().split(/\r?\n/).pop() === "ENDED";
 }
 
 export const scenarios = [
@@ -1096,103 +1200,109 @@ export const scenarios = [
     },
   },
   {
-    name: "fc-memory-floor",
+    name: "fc-memory-oom",
     group: "first-cause-small-pc",
     named: true,
     needsMcp: true,
     async run(t) {
-      const total = os.totalmem();
-      if (total > 16 * GiB)
-        return t.notRun(
-          `this PC has ${(total / GiB).toFixed(1)} GiB: its floor is reached only by taking most of that from everything else running; run it on a PC of 16 GiB or less (the QA machine)`,
-        );
-      const others = foreignEncoders(t.pid).filter((x) => x.floor);
-      if (others.length)
-        return t.notRun(
-          `another ArtDaddy export runs on this PC (${others.map((x) => x.pid).join(", ")}): the floor would stop it too`,
-        );
       await project(t);
-      const file = path.join(outDir(t), "memory floor.mp4");
-      let squeezed = null;
+      const file = path.join(outDir(t), "memory oom.mp4");
       const run = await watchedExport(t, file, {
-        // After the first quarter, as the field's floor stops came (part 19 of 64 on the QA machine, 13 Dec): an earlier memory
-        // stop makes the app start the export again by itself on a gentler setting, and that restart is not what this looks at.
         endMs: 2_400_000,
-        when: ({ percent, procs }) =>
-          percent >= 27 &&
-          ["final", "producer", "sound"].every((role) => procs.some((x) => x.role === role)),
-        act: async ({ procs, freeAtStart }) => {
-          // The floor the app keeps for this PC (budget.rs `pc_floor`): from what was free as the export started, less a tenth
-          // (the app reads it as its final starts, with its own processes already taking some); the squeeze goes under it.
-          const free = os.freemem();
-          const floor = pcFloor(total, Math.floor(freeAtStart * 0.9));
-          const below = Math.max(floor - 128 * MiB, 256 * MiB);
+        // After the first quarter: an out-of-memory failure before it makes the app start the export again on a gentler setting
+        // (src/timeline/exportRestart.ts), which is not what this looks at.
+        when: ({ percent, procs }) => percent >= 27 && ["final", "producer"].every((role) => procs.some((x) => x.role === role)),
+        act: async ({ procs }) => {
           const final = procs.find((x) => x.role === "final");
-          squeezed = holdUnder({ targetPid: final.pid, below, maxMs: 90_000 });
-          return {
-            did: "took the PC's free memory under the floor while the final encoder ran",
-            freeAtStartMiB: Math.round(freeAtStart / MiB),
-            freeMiB: Math.round(free / MiB),
-            floorMiB: Math.round(floor / MiB),
-            belowMiB: Math.round(below / MiB),
-          };
+          const ended = endWithCode(final.pid, OUT_OF_MEMORY);
+          return { did: "ended the final encoder with 0xC0000017 (STATUS_NO_MEMORY)", pid: final.pid, ended };
         },
       });
-      const held = squeezed ? await squeezed.done : null;
-      t.note(`the squeeze: ${JSON.stringify(held?.end ?? held ?? null)}`);
       const after = await afterwards(t, run);
-      if (!run.acted) {
-        // Ended by itself before the lane took any memory: what this scenario looks at did not happen, so the run says only that,
-        // with what the PC had free on the way (a floor the PC crossed by itself shows here), and is run again.
-        t.check(
-          "the export was still running after the first quarter, where the lane takes the PC's memory",
-          false,
-          `it ended first: ${run.status} after ${Math.round(run.saveToEndMs / 1000)} s; ${run.account ?? run.error ?? "no account"}; ` +
-            `free memory ${run.pcFree.atStartMiB} MiB at the start, ${run.pcFree.minMiB} MiB at the lowest (${Math.round(run.pcFree.minAtMs / 1000)} s in)`,
-        );
-        keep(t, "memory-floor", { ...run, after, squeeze: null });
-        await tidy(t, run, after);
-        return;
-      }
-      t.time("export.first-cause.memory-floor.to-failed", run.acted.msBeforeEnd);
-      t.check(
-        "the squeeze took the PC under the line it was given",
-        !!held?.underAtMs || (held?.end?.minFree ?? Infinity) < (held?.below ?? 0),
-        JSON.stringify({ below: held?.below, end: held?.end }),
-      );
-      failedLikeThis(t, "the PC ran short of memory", run, after);
-      t.check(
-        "the reason is the plain sentence about the PC's memory",
-        run.error === SAYS.memory,
-        run.error ?? "",
-      );
-      t.check(
-        "the app's account names the floor it keeps for the PC",
-        /native streaming render failed: render memory floor crossed: the PC has \d+ MiB left and keeps \d+ MiB for itself/.test(
-          run.account ?? "",
-        ),
-        run.account ?? "none",
-      );
+      t.time("export.first-cause.memory-oom.to-failed", run.acted?.msBeforeEnd ?? 0);
+      t.check("the final encoder was ended with the out-of-memory code", run.acted?.ended === true, JSON.stringify(run.acted));
+      t.check("no memory question was asked", !run.asked, run.asked ?? "");
+      failedLikeThis(t, "the final encoder ran out of memory", run, after);
+      t.check("the reason is the plain sentence about the PC's memory", run.error === SAYS.memory, run.error ?? "");
+      t.check("the app's account names the out-of-memory exit", /0xc0000017/i.test(run.account ?? ""), run.account ?? "none");
       judgeNoKnockOn(t, "the app's account", run.account);
       t.check(
-        "the report files memory_limit at the PC's floor",
-        after.report?.reason_code === "memory_limit" && after.report?.limit === "pc_floor",
-        JSON.stringify({ reason: after.report?.reason_code, limit: after.report?.limit }),
+        "after the first quarter, the app does not start it again by itself",
+        !run.restart,
+        JSON.stringify(run.restart ?? null),
       );
       t.check(
-        "the report files the floor as the error",
-        /^native streaming render failed: render memory floor crossed/.test(
-          after.report?.error ?? "",
-        ),
-        after.report?.error ?? "none",
+        "the report files memory_limit",
+        after.report?.reason_code === "memory_limit",
+        JSON.stringify({ reason: after.report?.reason_code, limit: after.report?.limit, error: after.report?.error }).slice(0, 300),
       );
       t.check(
         "the assistant is told the failure code memory_limit",
         after.assistant?.failure_code === "memory_limit",
         JSON.stringify(after.assistant ?? null).slice(0, 300),
       );
-      keep(t, "memory-floor", { ...run, after, squeeze: held });
+      keep(t, "memory-oom", { ...run, after });
       await tidy(t, run, after);
+    },
+  },
+  {
+    name: "fc-memory-cancel",
+    group: "first-cause-small-pc",
+    named: true,
+    needsMcp: true,
+    run: (t) => underTheOldLine(t, () => byName("fc-cancel").run(t)),
+  },
+  {
+    name: "fc-memory-quit",
+    group: "first-cause-small-pc",
+    named: true,
+    needsMcp: true,
+    run: (t) => underTheOldLine(t, () => byName("fc-quit").run(t)),
+  },
+  {
+    name: "fc-memory-held",
+    group: "first-cause-small-pc",
+    named: true,
+    needsMcp: true,
+    run: (t) =>
+      underTheOldLine(t, async () => {
+        const file = path.join(outDir(t), "memory held.mp4");
+        const run = await watchedExport(t, file, { endMs: 5_400_000 });
+        t.time("export.first-cause.memory-held.save-to-done", run.saveToEndMs, { encoder: run.finalEncoder });
+        if (shared.normal)
+          t.note(`the same export with the PC's memory free took ${Math.round(shared.normal.saveToEndMs / 1000)} s in this run`);
+        await wholeExport(t, run, "memory-held");
+      }),
+  },
+  {
+    name: "fc-memory-dip",
+    group: "first-cause-small-pc",
+    named: true,
+    needsMcp: true,
+    async run(t) {
+      const line = await smallPc(t);
+      if (!line) return;
+      const file = path.join(outDir(t), "memory dip.mp4");
+      let squeezed = null;
+      const run = await watchedExport(t, file, {
+        endMs: 3_600_000,
+        when: partWay(["final"]),
+        act: async () => {
+          squeezed = holdUnder({ targetPid: t.pid, below: line.below, maxMs: 60_000 });
+          return { did: "took the PC's free memory under the old line for a minute, then gave it back", ...line.mib };
+        },
+      });
+      squeezed?.stop();
+      const held = squeezed ? await squeezed.done : null;
+      t.note(`the squeeze: ${JSON.stringify(held ?? null)}`);
+      t.check(
+        "the squeeze took the PC under the old line part-way",
+        held?.underAtMs !== null && held?.underAtMs !== undefined,
+        JSON.stringify({ below: held?.below, end: held?.end }),
+      );
+      t.check("the export was still running when the squeeze ended", !!held?.end && held.end.why === "time", held?.end?.why ?? "no end");
+      t.check("the app did not start it again by itself", !run.restart, JSON.stringify(run.restart ?? null));
+      await wholeExport(t, run, "memory-dip");
     },
   },
   {
@@ -1295,7 +1405,8 @@ export const scenarios = [
 /** Take the PC's free memory under `below` bytes while process `targetPid` runs (at most `maxMs`), from a child process that
  *  allocates and touches memory and gives all of it back when it exits. Unlike memorySqueeze.mjs (which never goes under 1.25 GiB
  *  free, for the lab PC that the owner and other runs share), it goes down to `below`, never under 192 MiB: for a small test machine
- *  that holds nobody's work. `done` resolves with what the child saw. */
+ *  that holds nobody's work. `under` resolves with the ms it took to get there (null when it never did); `stop()` gives it all back
+ *  at once; `done` resolves with what the child saw. */
 function holdUnder({ targetPid, below, maxMs }) {
   const child = spawn(
     process.execPath,
@@ -1307,12 +1418,14 @@ function holdUnder({ targetPid, below, maxMs }) {
       String(maxMs),
     ],
     {
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     },
   );
   const lines = [];
   let buffer = "";
+  let saidUnder;
+  const under = new Promise((resolve) => (saidUnder = resolve));
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
     buffer += chunk;
@@ -1320,7 +1433,9 @@ function holdUnder({ targetPid, below, maxMs }) {
     buffer = parts.pop() ?? "";
     for (const part of parts) {
       try {
-        lines.push(JSON.parse(part));
+        const line = JSON.parse(part);
+        lines.push(line);
+        if (line.phase === "under") saidUnder(line.ms);
       } catch {
         lines.push({ text: part });
       }
@@ -1330,19 +1445,28 @@ function holdUnder({ targetPid, below, maxMs }) {
   child.stderr.on("data", (d) => (stderr += d));
   const done = new Promise((resolve) => {
     child.on("exit", (code) => {
+      saidUnder(null);
       const end = [...lines].reverse().find((l) => l.phase === "end") ?? null;
-      const under = lines.find((l) => l.phase === "under") ?? null;
+      const first = lines.find((l) => l.phase === "under") ?? null;
       resolve({
         code,
         below,
         targetPid,
         end,
-        underAtMs: under?.ms ?? null,
+        underAtMs: first?.ms ?? null,
         stderr: stderr.slice(-1000),
       });
     });
   });
-  return { pid: child.pid, done };
+  const stop = () => {
+    if (child.exitCode !== null) return;
+    child.stdin.end();
+    setTimeout(() => {
+      if (child.exitCode === null)
+        spawnSync("taskkill.exe", ["/PID", String(child.pid), "/F"], { windowsHide: true });
+    }, 10_000).unref();
+  };
+  return { pid: child.pid, under, done, stop };
 }
 
 async function hold(targetPid, below, maxMs) {
@@ -1357,6 +1481,10 @@ async function hold(targetPid, below, maxMs) {
   let saidUnder = false;
   let why = "time";
   let touchedAt = 0;
+  let stopped = false;
+  // The parent closes this process's input to give everything back (holdUnder's stop).
+  process.stdin.on("end", () => (stopped = true));
+  process.stdin.resume();
   const say = (fields) =>
     process.stdout.write(
       `${JSON.stringify({ ms: Date.now() - t0, free: os.freemem(), held, ...fields })}\n`,
@@ -1371,6 +1499,10 @@ async function hold(targetPid, below, maxMs) {
   };
   say({ phase: "start", below, cap });
   while (Date.now() - t0 < maxMs) {
+    if (stopped) {
+      why = "stopped";
+      break;
+    }
     if (!alive()) {
       why = "target ended";
       break;

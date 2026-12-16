@@ -11,16 +11,16 @@
 //     artdaddy.chipPref.v1) and on the chip (its test for the size remembered first). Every file is branded (the stand-in server).
 //   - s8-section: the 4K project's second clip exported on its own over MCP (clip_ids), on the processor and on the chip.
 //   - s8-cancel: Cancel while the chip export of the 4K project runs (its final has read for 15 s); then the same export again.
-//   - s8-chip-over-cap, s8-x264-over-cap, s8-unsliced-over-cap: the app's own watcher stops attempt 1 (memorySqueeze.mjs, as
-//     15-memory-retry.mjs does): a chip export starts again once on the lean command (4 slices, the read on one thread) and delivers the
-//     same file; an x264 export does the same where this build cuts more than 4 slices (it has nothing leaner where it cuts 4); a 6K
-//     export, whose intermediate is not sliced, is not started again into the same command.
+//   - Retired (qa-217, 16 Dec 2026): s8-chip-over-cap, s8-x264-over-cap and s8-unsliced-over-cap forced a memory stop through
+//     the PC floor (memorySqueeze.mjs): art-daddy/artdaddy#217 took out the app's memory floor and its stop, so a squeeze no longer
+//     stops an export and there is no stop to force; the restart after a real out-of-memory failure is covered by
+//     src/timeline/exportRestart.test.ts and 18-first-cause.mjs fc-memory-oom.
 //   - s8-smallpc (named): the 4K chip export with the app, and every ffmpeg it starts, held to 4 logical processors (process affinity).
 //   - s8-l10, s8-long (named, long): ten minutes of vertical video in 180 cuts with music (b474-l10-timed's project), and a project folder
 //     ARTDADDY_QA_S8_LONG names (internals/timeline.json and library.json, its media found by file name in ARTDADDY_QA_STREAMED_MEDIA), on
 //     the chip, with the app's whole tree sampled.
 //
-//   node --experimental-websocket e2e/desktop/export/run.mjs s8-vertical,s8-1080p,s8-4k,s8-section,s8-cancel,s8-chip-over-cap,s8-x264-over-cap,s8-unsliced-over-cap
+//   node --experimental-websocket e2e/desktop/export/run.mjs s8-vertical,s8-1080p,s8-4k,s8-section,s8-cancel
 //   node --experimental-websocket e2e/desktop/export/run.mjs s8-smallpc        (ARTDADDY_QA_QUIET_WAIT_MIN=0: one look at the PC, no wait)
 //   node --experimental-websocket e2e/desktop/export/run.mjs s8-l10
 //
@@ -37,15 +37,7 @@ import { pressInDialog } from "../journey.mjs";
 import { busyClip, decodesCleanly, ffprobe, probe, sha256 } from "../media.mjs";
 import { outDir } from "./01-dialog.mjs";
 import { addClips, chipKnown, clipsOn, fixtures, fourKProject, importLinked, judged, mcp, savedClips } from "./14-streamed-read.mjs";
-import { afterRestart, calibrations, clipExport, noForeignEncoders, normalized, nothingLeft, sameAsReference, shared, stopLines, watchedRetry } from "./15-memory-retry.mjs";
-
-// The words of 15-memory-retry.mjs (the app's own), for the memory stops below.
-const GAP_WORDS = "Starting again on a gentler setting";
-const AFTER_WORDS =
-  "Started again on a gentler setting because your PC ran short of memory. It may take longer; your export settings are kept.";
-/** Today's lean command (every streamed export before art-daddy/artdaddy#148): the producers cut 4 slices on as many ffv1 threads. A lean
- *  restart runs exactly that (#148's first head kept the faster 8 there). */
-const STAGING_LEAN_SLICES = 4;
+import { calibrations, clipExport, nothingLeft, shared, watchedRetry } from "./15-memory-retry.mjs";
 
 const MiB = 2 ** 20;
 const GiB = 2 ** 30;
@@ -327,101 +319,6 @@ export function affinityGuard(appPid, mask) {
   };
 }
 
-/** A 6K canvas (6144x3456, the "6k-unsliced" shape of src/timeline/intermediateReadShapes.smoke.e2e.ts): one 10 s cut of the 4K clip.
- *  Its intermediate is not sliced (over 4096x4096 pixels), so its lean command is its normal one. */
-async function sixKProject(t, label) {
-  const p = await t.project(label);
-  const client = await mcp(t);
-  const settings = await client.call("set_project_settings", { size: "6144x3456", fps: 30 });
-  if (settings?.ok === false) throw new Error(`set_project_settings: ${JSON.stringify(settings).slice(0, 300)}`);
-  const ref = await importLinked(client, sources(t).fourK());
-  await addClips(client, [{ media_ref: ref, timeline_in: 0, source_span: [0, 10], with_audio: false }]);
-  await savedClips(p, 1);
-  const shown = await (await t.app.alive()).eval(`(() => { const tl = window.__artdaddyTest.editor.getState().timeline;
-    const frames = Math.max(0, ...(tl?.tracks ?? []).flatMap((t) => (t.clips ?? []).map((c) => Number(c.timeline_out) || 0)));
-    return { ...(tl?.canvas ?? {}), frames }; })()`);
-  t.check(`${label}: the project is a 6144x3456 canvas of 300 frames`, shown.width === 6144 && shown.height === 3456 && shown.frames === 300, JSON.stringify(shown));
-  return p;
-}
-
-/** The export of the open project stopped by the app's own watcher while its first attempt runs (memorySqueeze.mjs takes the PC under the
- *  export's floor while attempt 1's final runs, as the retry's QA did), judged against what THIS build should do:
- *  - `expectRestart`: it starts again once by itself on today's lean command (producers on STAGING_LEAN_SLICES slices and as many ffv1
- *    threads, the final's read on one thread, the same encoder), delivers, and the file is byte for byte `refKey`'s file of this run;
- *  - otherwise: it is not started again into the same command (one final), it ends Failed with the memory sentence, and nothing is left.
- *  `chip` false runs it on the processor (the Graphics chip switch Off). `sliced` false: an intermediate the producers do not slice. */
-async function overCap(t, { label, file, chip, expectRestart, refKey, sliced = true, dims = { width: 3840, height: 2160, seconds: 30 } }) {
-  if (!(await noForeignEncoders(t))) return t.notRun("an export of another ArtDaddy process kept running: no squeeze");
-  const declared = declaredSlices();
-  t.note(`${label}: this build declares ${declared} slices; it should ${expectRestart ? "start again once on today's lean command" : "not start again (no leaner command)"}`);
-  if (!chip) t.note(`${label}: Graphics chip Off (${CHIP_PREF} = ${await chipPref(t, true)})`);
-  let run;
-  try {
-    run = await watchedRetry(t, file, { label, squeezeIf: (f) => f.n === 1 });
-  } finally {
-    if (!chip) await chipPref(t, false);
-  }
-  t.time(`s8.${label.replaceAll(" ", "-")}.save-to-done`, run.saveToEndMs, { finals: run.finals.length });
-  const [a1, a2] = run.finals;
-  const a1End = a1?.lastAt ?? 0;
-  const prods = (run.helpers ?? []).filter((h) => h.role === "producer");
-  const byAttempt = {
-    attempt1: prods.filter((h) => h.firstAt <= a1End).map((h) => ({ pid: h.pid, firstAt: h.firstAt, slices: h.slices, encodeThreads: h.encodeThreads })),
-    attempt2: prods.filter((h) => h.firstAt > a1End).map((h) => ({ pid: h.pid, firstAt: h.firstAt, slices: h.slices, encodeThreads: h.encodeThreads })),
-  };
-  t.note(`${label}: producers by attempt (slices, ffv1 encode threads): ${JSON.stringify(byAttempt)}`);
-  const wantEncoder = chip ? /_(amf|nvenc|qsv)$/ : /^libx264/;
-  const normalRead = chip && sliced ? declared : 1;
-  t.check(`${label}: attempt 1 is the normal command: ${chip ? "the chip" : "libx264"} reading on ${normalRead} thread(s), every producer on ${sliced ? `this build's ${declared} slices` : "no slices"}`,
-    !!a1 && wantEncoder.test(a1.encoder ?? "") && a1.readThreads === normalRead && byAttempt.attempt1.length >= 1 && byAttempt.attempt1.every((p) => (sliced ? p.slices === declared && p.encodeThreads === declared : p.slices === null)),
-    JSON.stringify({ final: a1 && [a1.encoder, a1.readThreads], producers: byAttempt.attempt1 }));
-  t.check(`${label}: the PC was taken under the export's floor while attempt 1 ran`, a1?.squeeze?.result?.underAtMs != null, JSON.stringify(a1?.squeeze ?? null).slice(0, 400));
-  t.check(`${label}: attempt 1 was stopped while it ran: its final ended while the PC was short`, a1?.squeeze?.result?.end?.why === "target ended", JSON.stringify(a1?.squeeze?.result?.end ?? null));
-  const stops = stopLines(run);
-  t.check(`${label}: the app's own watcher stopped it: the native job says the PC's memory floor was crossed`, stops.some((s) => s.lines.some((l) => /floor crossed/.test(l))), JSON.stringify(stops).slice(0, 700));
-  const rows = Array.isArray(run.rows) ? run.rows : [];
-  const running = run.cards.map((c) => (c.cancel ?? []).filter((x) => x === `cancel ${path.basename(file)}`).length);
-  t.check(`${label}: one export on the card: never two rows running for this file`, Math.max(0, ...running) <= 1, JSON.stringify(running));
-  let got = null;
-  let lean = null;
-  if (expectRestart) {
-    t.check(`${label}: the app started it again by itself, once: a second final ran, and no third`, run.finals.length === 2, `${run.finals.length} final(s)`);
-    t.check(`${label}: the restart's final reads on one thread, on the same encoder`, a2?.readThreads === 1 && a2?.encoder === a1?.encoder, JSON.stringify(a2 && [a2.encoder, a2.readThreads]));
-    t.check(`${label}: the restart's producers run today's lean command: ${STAGING_LEAN_SLICES} slices on ${STAGING_LEAN_SLICES} ffv1 threads (staging's)`,
-      byAttempt.attempt2.length >= 1 && byAttempt.attempt2.every((p) => p.slices === STAGING_LEAN_SLICES && p.encodeThreads === STAGING_LEAN_SLICES), JSON.stringify(byAttempt.attempt2));
-    if (a1 && a2) {
-      const one = normalized(a1.cmd).replace(/-threads:v \d+ -f concat/, "-threads:v N -f concat");
-      const two = normalized(a2.cmd).replace(/-threads:v \d+ -f concat/, "-threads:v N -f concat");
-      t.check(`${label}: the restart's final command is attempt 1's but for the read's thread count`, one === two, one === two ? "" : `${one.slice(0, 300)} ... vs ... ${two.slice(0, 300)}`);
-      lean = { final: normalized(a2.cmd), producers: prods.filter((h) => h.firstAt > a1End).map((h) => normalized(h.cmd)) };
-    }
-    t.check(`${label}: the export ended Done and names the file`, run.status === "Done" && run.saved === `Saved to ${file}`, `${run.status} ${run.saved ?? run.error ?? ""}`);
-    if (run.status === "Done" && existsSync(file)) {
-      got = await judged(t, file, dims);
-      Object.assign(got, await sameAsReference(t, label, file, refKey));
-    }
-    t.check(`${label}: one row for this file in the export list at the end: done, attempt 2, started again for the extra memory`, rows.length === 1 && rows[0].state === "done" && rows[0].attempt === 2 && rows[0].restartReason === "extra_memory", JSON.stringify(run.rows).slice(0, 500));
-    t.check(`${label}: the dialog says why it started again, in the memory restart's words`, run.series.some((s) => s.restarted === AFTER_WORDS), JSON.stringify([...new Set(run.series.map((s) => s.restarted))]));
-    t.check(`${label}: the dialog never said Failed on the way`, run.flashes.length === 0, JSON.stringify(run.flashes));
-    const after = afterRestart(run);
-    t.check(`${label}: after the restart the bar went back and rose to the end without going back, and kept moving`, !!after && after.firstBar !== null && after.firstBar < 50 && after.neverBack && after.longestStandstillS < 30, JSON.stringify(after));
-    t.note(`${label}: the gap's words (${GAP_WORDS}): ${run.cards.some((c) => c.text.includes(GAP_WORDS)) ? "seen" : "not caught"}; time-left words after the restart ${JSON.stringify(after?.paces)}`);
-  } else {
-    t.check(`${label}: not started again into the same command: one final`, run.finals.length === 1, `${run.finals.length} final(s): ${JSON.stringify(run.finals.map((f) => [f.encoder, f.readThreads]))}`);
-    t.check(`${label}: it ends Failed with the memory sentence`, run.status === "Failed" && (run.error ?? "").includes("ran short of memory"), `${run.status}: ${run.error ?? ""}`);
-    t.check(`${label}: no file at the destination`, !existsSync(file), file);
-    t.check(`${label}: no row was started again (attempt 1 only)`, rows.every((r) => (r.attempt ?? 1) === 1), JSON.stringify(rows).slice(0, 400));
-    t.note(`${label}: what the person is offered: card ${JSON.stringify(run.cards.at(-1) ?? null).slice(0, 400)}; dialog ${(run.dialogAfter ?? "").slice(0, 300)}`);
-  }
-  nothingLeft(t, label, run);
-  const stopsKept = Array.isArray(run.calibrationsAfter) ? run.calibrationsAfter.filter((c) => c.stopped) : [];
-  const s = summary(run);
-  t.note(`${label}: ${run.status} in ${(run.saveToEndMs / 1000).toFixed(1)} s; memory per attempt ${JSON.stringify(run.memory)}; free at Save ${run.freeAtSaveMiB} MiB; floor estimate ${a1?.squeeze?.floorEstimateMiB} MiB; cap ${s.capMiB} MiB; stops kept ${JSON.stringify(stopsKept)}`);
-  ledger({ saveAsMs: t.d.saveAsMs ?? null, scenario: t.result.name, label, encoder: chip ? "chip" : "x264", expectRestart, file: got && { sha256: got.sha256, bytes: got.bytes, frames: got.frames, duration: got.duration, join: got.join }, ...s, producersByAttempt: byAttempt, lean, stops, rows, stopsKept, error: run.error ?? null });
-  keepS8(t, label, { ...run, summary: s, producersByAttempt: byAttempt, lean, stops, file: got });
-  await pressInDialog(t.d, "Close").catch(() => {});
-}
-
 function needs4k(t) {
   if (!shared.project) {
     t.notRun("s8-4k made no 4K project in this run");
@@ -470,7 +367,7 @@ export const scenarios = [
       const dims = { width: 3840, height: 2160, seconds: 30 };
       const out = outDir(t);
       const xFile = path.join(out, "s8 4k x264.mp4");
-      // ARTDADDY_QA_S8_CHIP_ONLY=1 leaves the processor's export out (a short run that needs only the chip reference, for b474r-over-cap).
+      // ARTDADDY_QA_S8_CHIP_ONLY=1 leaves the processor's export out (a short run that needs only the chip reference, for s8-cancel).
       if (process.env.ARTDADDY_QA_S8_CHIP_ONLY !== "1") {
         const x = await exportOn(t, { label: "4k x264", file: xFile, dims, chip: false });
         if (x.got) (shared.ref.x264 = { ...x.got, file: xFile }), (shared.refFinal.x264 = x.run.finals[0]?.cmd ?? null);
@@ -478,7 +375,7 @@ export const scenarios = [
       const cFile = path.join(out, "s8 4k chip.mp4");
       const c = await exportOn(t, { label: "4k chip", file: cFile, dims, chip: true, sizeClass: "uhd" });
       if (c.got) (shared.ref.chip = { ...c.got, file: cFile }), (shared.refFinal.chip = c.run.finals[0]?.cmd ?? null);
-      t.note(`references for b474r-over-cap: x264 ${shared.ref.x264?.sha256 ?? "-"}, chip ${shared.ref.chip?.sha256 ?? "-"}`);
+      t.note(`references: x264 ${shared.ref.x264?.sha256 ?? "-"}, chip ${shared.ref.chip?.sha256 ?? "-"}`);
     },
   },
   {
@@ -556,51 +453,6 @@ export const scenarios = [
       ledger({ scenario: t.result.name, label: "again after cancel", encoder: "chip", file: got && { sha256: got.sha256, bytes: got.bytes, frames: got.frames, duration: got.duration, join: got.join }, ...s2 });
       keepS8(t, "again", { ...again, summary: s2, file: got });
       await pressInDialog(t.d, "Close").catch(() => {});
-    },
-  },
-  {
-    name: "s8-chip-over-cap",
-    group: "s8-retry",
-    named: true,
-    needsMcp: true,
-    async run(t) {
-      if (!needs4k(t)) return;
-      if (!shared.ref.chip) return t.notRun("s8-4k delivered no chip file in this run");
-      t.note(`chip test for uhd: ${JSON.stringify(await chipKnown(t, "uhd"))}`);
-      // Every build here restarts a chip export stopped with the faster read (the retry, #152); the lean attempt must be staging's.
-      await overCap(t, { label: "chip over-cap", file: path.join(outDir(t), "s8 chip over cap.mp4"), chip: true, expectRestart: true, refKey: "chip" });
-    },
-  },
-  {
-    name: "s8-x264-over-cap",
-    group: "s8-retry",
-    named: true,
-    needsMcp: true,
-    async run(t) {
-      if (!needs4k(t)) return;
-      // An x264 export whose producers cut more than today's lean 4 slices has a leaner command to start again on (round 2 of #148):
-      // a build that cuts 8 must restart it; staging (4 slices: its normal command is the lean one) has nothing lighter to start.
-      const expectRestart = declaredSlices() > STAGING_LEAN_SLICES;
-      // The reference: the same export, not squeezed, just before (a profile's first 4K x264 export runs on medium and the later ones on
-      // veryfast, "x264_fast": the over-cap export is a later one). Where this build cuts 4 slices it is also the lean file.
-      const out = outDir(t);
-      const refFile = path.join(out, "s8 x264 reference.mp4");
-      const ref = await exportOn(t, { label: "x264 reference", file: refFile, dims: { width: 3840, height: 2160, seconds: 30 }, chip: false });
-      if (ref.got) shared.ref.x264ref = { ...ref.got, file: refFile };
-      if (expectRestart && !shared.ref.x264ref) return t.notRun("the reference x264 export delivered no file");
-      await overCap(t, { label: "x264 over-cap", file: path.join(out, "s8 x264 over cap.mp4"), chip: false, expectRestart, refKey: "x264ref" });
-    },
-  },
-  {
-    name: "s8-unsliced-over-cap",
-    group: "s8-retry",
-    named: true,
-    needsMcp: true,
-    async run(t) {
-      // Last of a run: it opens a project of its own. A 6K export's intermediate is not sliced, so its lean command is its normal one: a
-      // memory stop must not start it again into the same command.
-      await sixKProject(t, "s8 6k");
-      await overCap(t, { label: "6k over-cap", file: path.join(outDir(t), "s8 6k over cap.mp4"), chip: false, expectRestart: false, sliced: false, dims: { width: 6144, height: 3456, seconds: 10 } });
     },
   },
   {
