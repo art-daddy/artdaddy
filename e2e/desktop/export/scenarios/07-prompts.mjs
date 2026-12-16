@@ -1,4 +1,5 @@
-// The questions an export asks before it starts, when the PC is short: room for the file, or free memory.
+// The questions an export asks before it starts when the PC is short of room for the file, and that a PC short of free memory
+// is not asked about: since art-daddy/artdaddy#217 the memory question is gone (short-memory-exports-without-asking).
 //
 // The app has no test hook for a full disk or a PC short of memory, and making either for real would mean filling
 // the PC's disk. So the one native answer that carries those figures, `jobs_export_resources`,
@@ -173,36 +174,30 @@ export const scenarios = [
     },
   },
   {
-    name: "not-enough-memory-asks-before-starting",
+    // Until art-daddy/artdaddy#217 this asked "Not enough free memory"; now the app never asks about, stops or refuses an
+    // export for the PC's free memory (the owner, 16 Dec 2026), so the same short PC must export without a question.
+    name: "short-memory-exports-without-asking",
     group: "prompts",
     async run(t) {
       await projectWith(t, "memory", [{ file: t.fixtures.busy(12), at: 0 }]);
       const out = outDir(t);
       const file = path.join(out, "memory.mp4");
+      const before = t.d.rewritten ?? 0;
       const undo = await pcSays(t.d, { available_memory_bytes: 50_000_000 });
       try {
         await openExportDialog(t.d);
         const { savedAt } = await startExport(t.d, t.pid, file);
-        const q = await waitForQuestion(t.d, "Not enough free memory");
-        t.time("export.prompt.memory.save-to-question", performance.now() - savedAt);
-        await t.shot("memory-question");
-        t.check("the app asks before it starts: not enough free memory", !!q, JSON.stringify(await question(t.d)));
-        if (!q) return;
-        t.note(`it said: ${q.text}`);
-        const need = bytesOf(q.facts.Needed);
-        const have = bytesOf(q.facts["Available now"]);
-        t.check("it shows what is needed and what is available, and they agree with the verdict", need > have, JSON.stringify(q.facts));
-        t.check("nothing has started while it asks", exportProcesses().length === 0 && !existsSync(file));
-        const c0 = performance.now();
-        await answer(t.d, "Continue");
-        await t.d.waitFor(`!document.querySelector('${QUESTION}')`, 5000, 50).catch(() => {});
-        const again = await waitForQuestion(t.d, "Not enough free memory", 15_000);
-        t.time("export.prompt.memory.recheck", performance.now() - c0);
-        t.check("Continue with memory still short asks again", !!again);
-        // The person cannot close anything: Start anyway.
-        await answer(t.d, "Start anyway");
+        const q = await waitForQuestion(t.d, null, 8000);
+        t.check("the page was told the PC has 50 MB free", (t.d.rewritten ?? 0) > before, `figures rewritten ${(t.d.rewritten ?? 0) - before} times`);
+        t.check("no question is asked before it starts", !q, q ? `${q.title}: ${q.text}` : "");
+        if (q) {
+          await t.shot("memory-question");
+          await answer(t.d, "Cancel").catch(() => {});
+          return;
+        }
         const end = await waitForEnd(t.d, { ms: 300_000 });
-        t.check("Start anyway exports it", end.status === "Done", end.all);
+        t.time("export.prompt.memory.save-to-done", performance.now() - savedAt, { timelineSeconds: 12 });
+        t.check("it exports it", end.status === "Done" && end.saved === `Saved to ${file}`, end.all);
         if (end.status === "Done") {
           const info = probe(file);
           t.check("the file is whole", near(info.duration, 12 + endCardSeconds(1920, 1080), 0.2), `${info.duration} s`);
