@@ -286,7 +286,8 @@ try {
   const damagedRead = damaged?.media_ref ? await call("inspect_media", { media_ref: damaged.media_ref, max_frames: 1 }) : damaged;
   report.replies.importDamaged = damaged;
   report.replies.inspectDamaged = damagedRead;
-  check("D: a damaged file fails as the file's failure, not as Windows' block", damagedRead?.ok !== true && !/Windows blocked/.test(JSON.stringify([damaged, damagedRead])), JSON.stringify([damaged, damagedRead]));
+  // Its facts may still read (the header is whole); its frames cannot, in ffmpeg's own words about the file.
+  check("D: a damaged file fails as the file's failure, not as Windows' block", (damagedRead?.ok === false || /"error"/.test(JSON.stringify(damagedRead?.frames ?? ""))) && !/Windows blocked/.test(JSON.stringify([damaged, damagedRead])), JSON.stringify([damaged, damagedRead]));
   await sleep(2000);
   check("D: no Windows-blocked notice comes back", !(await noticeText()), (await noticeText()) || "");
 
