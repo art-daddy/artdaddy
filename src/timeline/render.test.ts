@@ -542,6 +542,43 @@ describe("buildRenderCommand — one frame (UJ-012)", () => {
     expect(trimOf(slow)).toBe(30 * 540 - 4 - 1);
   });
 
+  // art-daddy/backlog#273, 16 Dec 2026: a look's report tells decoding from compositing by the first frame each layer
+  // logs past its cut (tools/lookPhases.ts). Only a window that asks carries the mark, and it passes the frames through
+  // as they are; an export's command never carries it.
+  it("marks each of a window's video layers right after its cut when the look asks, and never an export's", () => {
+    const layers = {
+      canvas: { width: 1920, height: 1080, fps: 30 },
+      tracks: [0, 1].map((z) => ({
+        id: `t${z}`,
+        kind: "video",
+        z,
+        clips: [
+          {
+            media_ref: `/v${z}.mp4`,
+            source_in: 0,
+            source_out: 600,
+            timeline_in: 0,
+            timeline_out: 600,
+            color: { contrast: 1.2 },
+          },
+        ],
+      })),
+    } as Timeline;
+    const graphOf = (args: string[]): string => args[args.indexOf("-filter_complex") + 1];
+    const marked = graphOf(
+      buildRenderCommand(layers, "/f.png", {}, { frame: 300, marks: true }).args,
+    );
+    for (const i of [0, 1]) {
+      const chain = marked.split(";").find((part) => part.startsWith(`[${i}:v]`)) ?? "";
+      expect(chain, `layer ${i}`).toMatch(/trim=start_pts=\d+,showinfo=checksum=0,/);
+    }
+    expect(marked.match(/showinfo/g)).toHaveLength(2);
+    expect(graphOf(buildRenderCommand(layers, "/f.png", {}, { frame: 300 }).args)).not.toContain(
+      "showinfo",
+    );
+    expect(graphOf(buildRenderCommand(layers, "/o.mp4").args)).not.toContain("showinfo");
+  });
+
   // art-daddy/backlog#273: a look's command brings its share of the PC's decoder threads (tools/lookPool.ts); each of its
   // video inputs decodes on at most that share and never on more than today's count; without one it keeps today's count.
   it("caps each of a window's video inputs at the look's thread share, never above today's count, and keeps today's count without one", () => {
