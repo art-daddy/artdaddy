@@ -8612,8 +8612,11 @@ mod tests {
           before.stdout_tail, stopped.stderr_head, stopped.stderr_tail);
       }
     };
-    // What the export's processes used (`native render ...`), for the case to read when it passes.
-    for line in result.stderr_tail.lines().filter(|line| line.starts_with("native render")) { println!("{line}"); }
+    // What the export's processes used (`native render ...`), for the case to read when it passes. Read from the whole stderr as the
+    // app reads it (`jobStderr`): the head fills first, so a quiet export's lines are all in the head and none in the tail.
+    let stderr = if result.stderr_elided == 0 { format!("{}{}", result.stderr_head, result.stderr_tail) }
+      else { format!("{}\n{}", result.stderr_head, result.stderr_tail) };
+    for line in stderr.lines().filter(|line| line.starts_with("native render")) { println!("{line}"); }
     assert_eq!(result.code, Some(0), "{}\n{}", result.stderr_head, result.stderr_tail);
     assert!(!result.killed);
     assert_eq!(result.step, expected_steps);
