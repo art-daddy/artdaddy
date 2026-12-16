@@ -261,7 +261,15 @@ describe("the phases of any run", () => {
           // Many pictures with a `1` among their other values: one thread, not one picture.
           const args = single
             ? ONE
-            : ["-threads", "1", "-i", "a.mkv", "-frames:v", String(Math.max(2, frames)), "k_%03d.jpg"];
+            : [
+                "-threads",
+                "1",
+                "-i",
+                "a.mkv",
+                "-frames:v",
+                String(Math.max(2, frames)),
+                "k_%03d.jpg",
+              ];
           const p = lookProcessPhases(log, span + unlogged, args)!;
           const opened = at[inputs];
           const output = at[1 + inputs + frames];
