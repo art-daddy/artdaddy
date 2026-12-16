@@ -18,6 +18,7 @@
 // (on the graphics chip where it decodes) and composites them through filters that use many processors: four timeline looks
 // at once took longer as 16 processes than as 4 (median of four batches 145 s against 119 s, same window, a loaded PC).
 import { launchForLook, type CommandResult, type CommandRunner } from "./command";
+import { slotWaited } from "./lookReport";
 
 /** What a look process makes: a frame of one source (inspect_media, the overview sheet), or a frame of the timeline. */
 export type LookKind = "media" | "timeline";
@@ -138,7 +139,8 @@ export class LookPool {
   }
 
   /** `runner` with every process it starts made to wait for a slot of this pool (as a process of `kind`) and started as
-   *  look work. `onTimes` hears each process's wait and run, whatever its end. */
+   *  look work. `onTimes` hears each process's wait and run, whatever its end, and a look's own runner hears the wait too
+   *  (lookReport.ts `slotWaited`). */
   runner(
     base: CommandRunner,
     onTimes?: (times: LookRunTimes) => void,
@@ -149,6 +151,7 @@ export class LookPool {
         const asked = this.clock();
         const release = await this.acquire(signal, kind);
         const granted = this.clock();
+        slotWaited(base, Math.max(0, granted - asked));
         if (!release) {
           onTimes?.({ wait_ms: Math.max(0, granted - asked), run_ms: 0 });
           return { code: -1, stdout: "", stderr: "cancelled" };

@@ -104,6 +104,22 @@ export const LOOK_SEEN_FIELDS = ["gpu_seen", "together"] as const;
 /** More facts about the source, each only when known: frames a second (whole), the gap between keyframes the look met
  *  (ms) and the megabytes its seek probe read (tools/seekIndex.ts). */
 export const LOOK_SOURCE_FIELDS = ["fps", "gop_ms", "seek_mb"] as const;
+/** Where the time of ALL of a look's processes went, added up over them (tools/lookReport.ts `LookWork`): waiting for a
+ *  slot, ffprobe, and ffmpeg opening (seeking included), decoding, compositing, encoding and finishing; their processor
+ *  time; and how long an inspect_media waited for its words and sound after its frames. Whole milliseconds. */
+export const LOOK_WORK_FIELDS = [
+  "slot_ms",
+  "probe_ms",
+  "open_ms",
+  "decode_ms",
+  "composite_ms",
+  "encode_ms",
+  "close_ms",
+  "cpu_ms",
+  "words_ms",
+] as const;
+/** Whole MB the look's ffmpeg processes read from their files (a seek that reads a file from its start shows here). */
+export const LOOK_READ_FIELDS = ["read_mb"] as const;
 /** The most the server accepts: a number past these refuses the whole flush, so every number is clamped to them
  *  here first. A person may leave an approval open for days, hence a week for times. */
 export const MAX_TURN_MS = 604_800_000;
@@ -131,6 +147,27 @@ export const UNDO_VIAS = ["editor", "chat", "hand"] as const;
  *  agentEvents.undoDisclosure.test.ts holds them to it (art-daddy/backlog#131). A build that carries it must not reach
  *  users before the website's privacy page says it. */
 export const UNDO_EVENTS_SHIPPED = true;
+
+/** Whether a look's event says where its time went and what explains it: the slowest frame's phases, the other looks
+ *  beside it, the frames the chip really decoded, the source's frame rate, keyframe gap, container and seek index, how the
+ *  frames were read, and where all its processes' time went (LOOK_PHASE_FIELDS, LOOK_SEEN_FIELDS, LOOK_SOURCE_FIELDS,
+ *  LOOK_WORK_FIELDS, LOOK_READ_FIELDS, `container`, `method`, `index`). Off: the look item of both privacy documents
+ *  says only how long a look took and four facts about its source (the wiki's rule 7: a kind of data the policy does
+ *  not disclose stays unsent until the owner approves the words in both, art-daddy/backlog#273). The look keeps
+ *  measuring them all the same (tools/lookReport.ts), so turning this on is the wording's change and this word. */
+export const LOOK_TIMING_SHIPPED = false;
+
+let lookTimingShipped: boolean = LOOK_TIMING_SHIPPED;
+
+/** Whether a look's event carries where its time went (see {@link LOOK_TIMING_SHIPPED}) in this build right now. */
+export function lookTimingOn(): boolean {
+  return lookTimingShipped;
+}
+
+/** Tests only. */
+export function __setLookTimingShipped(value: boolean): void {
+  lookTimingShipped = value;
+}
 
 /** The context ring under the message box (components/ContextRing.tsx) and the longer-sessions choice beside the effort
  *  (components/EffortWindowPanel.tsx), art-daddy/backlog#229. A list of its own and not part of AGENT_EVENT_KINDS, so a
@@ -196,7 +233,9 @@ export interface AgentEvent extends Partial<
     | (typeof LOOK_FACT_FIELDS)[number]
     | (typeof LOOK_PHASE_FIELDS)[number]
     | (typeof LOOK_SEEN_FIELDS)[number]
-    | (typeof LOOK_SOURCE_FIELDS)[number],
+    | (typeof LOOK_SOURCE_FIELDS)[number]
+    | (typeof LOOK_WORK_FIELDS)[number]
+    | (typeof LOOK_READ_FIELDS)[number],
     number
   >
 > {
@@ -556,7 +595,8 @@ export interface ServerTimingSums extends ServerTiming {
 }
 
 /** A look at footage ended: how, how its frames came to exist, and where the time went. Words and numbers only: the
- *  source's codec is one short label, never a name or a path. The call itself is the `tool_call` this joins by `call_id`. */
+ *  source's codec is one short label, never a name or a path. The call itself is the `tool_call` this joins by `call_id`.
+ *  What the privacy documents do not name yet is said only while {@link lookTimingOn}. */
 export function recordLook(
   report: LookReport,
   callId = "",
@@ -578,32 +618,40 @@ export function recordLook(
       height: clampTo(source?.height, MAX_LOOK_DIM),
       dur_s: clampTo(source?.dur_s, MAX_LOOK_SECONDS),
       kbps: clampTo(source?.kbps, MAX_LOOK_KBPS),
-      // Each of the rest only when the look knew it: a look from a path that does not measure it says nothing (not 0).
-      ...Object.fromEntries(
-        LOOK_PHASE_FIELDS.filter((key) => typeof report[key] === "number").map((key) => [
-          key,
-          clampTo(report[key], MAX_CALL_MS),
-        ]),
-      ),
-      ...Object.fromEntries(
-        LOOK_SEEN_FIELDS.filter((key) => typeof report[key] === "number").map((key) => [
-          key,
-          clampCount(report[key] as number),
-        ]),
-      ),
-      ...(typeof source?.fps === "number" ? { fps: clampTo(source.fps, MAX_LOOK_FPS) } : {}),
-      ...(typeof source?.gop_ms === "number"
-        ? { gop_ms: clampTo(source.gop_ms, MAX_CALL_MS) }
-        : {}),
-      ...(typeof source?.seek_mb === "number"
-        ? { seek_mb: clampTo(source.seek_mb, MAX_LOOK_SEEK_MB) }
-        : {}),
-      ...(source?.container ? { container: legalText(source.container, 20) } : {}),
-      ...(report.method && LOOK_METHODS.includes(report.method) ? { method: report.method } : {}),
-      ...(source?.index && SEEK_INDEX_WORDS.includes(source.index) ? { index: source.index } : {}),
+      ...(lookTimingOn() ? lookTiming(report) : {}),
     },
     labels,
   );
+}
+
+/** Where a look's time went and what explains it (see {@link LOOK_TIMING_SHIPPED}), each only when the look knew it: a look
+ *  from a path that does not measure it says nothing (not 0). */
+function lookTiming(report: LookReport): Partial<AgentEvent> {
+  const source = report.source;
+  const known = <K extends keyof LookReport>(keys: readonly K[]) =>
+    keys.filter((key) => typeof report[key] === "number");
+  return {
+    ...Object.fromEntries(
+      known(LOOK_PHASE_FIELDS).map((key) => [key, clampTo(report[key], MAX_CALL_MS)]),
+    ),
+    ...Object.fromEntries(
+      known(LOOK_SEEN_FIELDS).map((key) => [key, clampCount(report[key] as number)]),
+    ),
+    ...Object.fromEntries(
+      known(LOOK_WORK_FIELDS).map((key) => [key, clampTo(report[key], MAX_CALL_MS)]),
+    ),
+    ...Object.fromEntries(
+      known(LOOK_READ_FIELDS).map((key) => [key, clampTo(report[key], MAX_LOOK_SEEK_MB)]),
+    ),
+    ...(typeof source?.fps === "number" ? { fps: clampTo(source.fps, MAX_LOOK_FPS) } : {}),
+    ...(typeof source?.gop_ms === "number" ? { gop_ms: clampTo(source.gop_ms, MAX_CALL_MS) } : {}),
+    ...(typeof source?.seek_mb === "number"
+      ? { seek_mb: clampTo(source.seek_mb, MAX_LOOK_SEEK_MB) }
+      : {}),
+    ...(source?.container ? { container: legalText(source.container, 20) } : {}),
+    ...(report.method && LOOK_METHODS.includes(report.method) ? { method: report.method } : {}),
+    ...(source?.index && SEEK_INDEX_WORDS.includes(source.index) ? { index: source.index } : {}),
+  };
 }
 
 /** A turn began: who started it and how it is set up. Nothing of what was typed. */

@@ -3743,4 +3743,165 @@ describe("inspect_media reads a file the way its seek index allows (art-daddy/ba
     await inspectMediaTool({ media_ref: "vid.mp4" }, ctxWith(runner, fs));
     expect(runner.calls.some((c) => c.args.includes("-read_intervals"))).toBe(false);
   });
+
+  // art-daddy/backlog#273, 16 Dec 2026: the conformance of the look's own runner. Every kind of look starts its processes
+  // through it (inspect.ts, at each tool's start), so each of its ffmpeg runs is timed and the report adds up where their
+  // time went. A kind that ran a process around it would come back with untimed commands or no phases.
+  describe("every kind of look says where its processes' time went", () => {
+    /** A real run's marks (lookPhases.ts), 18 ms of them, after whatever the rig's ffmpeg printed. */
+    const STAMPED = [
+      "12:00:00.000 [info] Input #0, matroska,webm, from 'a.mkv':",
+      "12:00:00.010 [info] Output #0, image2, to 'f.jpg':",
+      "12:00:00.015 [AVIOContext @ 0] [verbose] Statistics: 100 bytes written, 0 seeks, 1 writeouts",
+      "12:00:00.018 [verbose] Exiting with exit code 0",
+    ].join("\n");
+    /** `inner` with each ffmpeg taking 20 ms and saying so in its log; every ffmpeg command it is handed is kept, but the
+     *  look's sound (its loudness): the words and sound are not the look's processes (inspect.ts). */
+    const timed = (inner: CommandRunner, ffmpeg: string[][]): CommandRunner => ({
+      run: async (program, args, signal, cwd, onStdout) => {
+        const r = await inner.run(program, args, signal, cwd, onStdout);
+        if (program !== "ffmpeg" || args.some((a) => a.includes("ebur128"))) return r;
+        ffmpeg.push(args);
+        await new Promise((done) => setTimeout(done, 20));
+        return { ...r, stderr: `${r.stderr}\n${STAMPED}` };
+      },
+    });
+    const video = (): MockFs => {
+      const fs = new MockFs();
+      fs.touch(joinPath(DIR, "vid.mp4"));
+      fs.putBytes("C:/res/fonts/Poppins-Regular.ttf", new Uint8Array([1]));
+      return fs;
+    };
+    const KINDS: Array<{
+      kind: string;
+      method?: string;
+      /** ffmpeg runs the case makes after the look has reported: not in its report. */
+      late?: number;
+      look: (ffmpeg: string[][], reports: LookReport[]) => Promise<unknown>;
+    }> = [
+      {
+        kind: "a still picture",
+        look: async (ffmpeg, reports) => {
+          const fs = new MockFs();
+          fs.touch(joinPath(DIR, "pic.png"));
+          const still: CommandRunner = {
+            run: async (program, args) => {
+              if (program !== "ffmpeg") return { code: 0, stdout: IMAGE_PROBE, stderr: "" };
+              fs.touch(args[args.length - 1]);
+              return { code: 0, stdout: "", stderr: "" };
+            },
+          };
+          return inspectMediaTool(
+            { media_ref: "pic.png" },
+            lookCtx(timed(still, ffmpeg), fs, reports),
+          );
+        },
+      },
+      {
+        kind: "frames seeked one by one",
+        method: "frames",
+        look: (ffmpeg, reports) => {
+          const fs = video();
+          return inspectMediaTool(
+            { media_ref: "vid.mp4", max_frames: 4 },
+            lookCtx(timed(mediaRunner(fs, { probe: VIDEO_PROBE }), ffmpeg), fs, reports),
+          );
+        },
+      },
+      {
+        kind: "keyframes in one pass (no seek index, a wide span)",
+        method: "keyframes",
+        look: (ffmpeg, reports) => {
+          const fs = big();
+          const runner = timed(indexRunner(fs, { probe: VP9, readBytes: WITHOUT }), ffmpeg);
+          return inspectMediaTool(FIELD, lookCtx(runner, fs, reports));
+        },
+      },
+      {
+        kind: "exact frames in one pass (no seek index, a short span)",
+        method: "exact",
+        look: (ffmpeg, reports) => {
+          const fs = big();
+          const runner = timed(indexRunner(fs, { probe: VP9, readBytes: WITHOUT }), ffmpeg);
+          const short = {
+            media_ref: "big.mkv",
+            start_seconds: 2350,
+            end_seconds: 2356,
+            max_frames: 4,
+          };
+          return inspectMediaTool(short, lookCtx(runner, fs, reports));
+        },
+      },
+      {
+        kind: "frames of the preview copy",
+        method: "preview",
+        look: (ffmpeg, reports) => {
+          const fs = big();
+          fs.touch(joinPath(DIR, proxyRel(joinPath(DIR, "big.mkv"))));
+          const runner = timed(indexRunner(fs, { probe: VP9, readBytes: WITH_INDEX }), ffmpeg);
+          return inspectMediaTool(FIELD, lookCtx(runner, fs, reports));
+        },
+      },
+      {
+        kind: "an overview (its processes run through the context the look hands the storyboard)",
+        late: 1,
+        look: async (ffmpeg, reports) => {
+          const fs = big();
+          const runner = timed(indexRunner(fs, { probe: VP9, readBytes: WITHOUT }), ffmpeg);
+          vi.mocked(makeStoryboard).mockClear();
+          const r = await inspectMediaTool(
+            { media_ref: "big.mkv", overview: true },
+            lookCtx(runner, fs, reports),
+          );
+          // This file stands the storyboard in (above), so one ffmpeg is run through the context it was handed, as the
+          // storyboard runs each of its own: it reaches the look's runner, timed.
+          const handed = vi.mocked(makeStoryboard).mock.calls[0][0] as ClientToolContext;
+          await handed.runner.run("ffmpeg", [
+            "-loglevel",
+            "error",
+            "-i",
+            "a.mkv",
+            "-frames:v",
+            "1",
+            "s.jpg",
+          ]);
+          return r;
+        },
+      },
+      {
+        kind: "timeline frames",
+        look: (ffmpeg, reports) => {
+          const fs = new MockFs();
+          seedTimeline(fs);
+          return inspectTimelineTool(
+            { start_frame: 0, end_frame: 60, max_frames: 3 },
+            lookCtx(timed(frameRunner(fs), ffmpeg), fs, reports),
+          );
+        },
+      },
+    ];
+
+    it.each(KINDS)("$kind", async ({ method, late = 0, look }) => {
+      __resetSeekIndex();
+      const ffmpeg: string[][] = [];
+      const reports: LookReport[] = [];
+      await look(ffmpeg, reports);
+      expect(reports).toHaveLength(1);
+      const report = reports[0];
+      if (method) expect(report.method).toBe(method);
+      // Every ffmpeg it ran was timed as a look's ...
+      expect(ffmpeg.length).toBeGreaterThan(0);
+      for (const args of ffmpeg) {
+        expect(args.slice(0, 2)).toEqual(["-benchmark", "-loglevel"]);
+        expect(args[2]).toMatch(/^level\+time\+(info|verbose)$/);
+      }
+      // ... and the look's report says where their time went: at least the 20 ms each one took.
+      const counted = (["open_ms", "decode_ms", "composite_ms", "encode_ms", "close_ms"] as const)
+        .map((key) => report[key] ?? 0)
+        .reduce((a, b) => a + b, 0);
+      expect(counted).toBeGreaterThanOrEqual(15 * (ffmpeg.length - late));
+      expect(typeof report.probe_ms).toBe("number");
+      expect(typeof report.slot_ms).toBe("number");
+    });
+  });
 });

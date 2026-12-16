@@ -6,6 +6,8 @@
 // This keeps the facts that tell them apart, all of them numbers or one short label (a codec such as "hevc"), never a
 // file name, a path or what a picture shows.
 import type { LookOutcome } from "../api/agentEvents";
+import type { CommandRunner } from "./command";
+import { lookProcessPhases, PROCESS_PHASES, timedLookArgs } from "./lookPhases";
 import type { CallProgress } from "../store/liveWait";
 
 export type LookTool = "inspect_media" | "inspect_timeline";
@@ -79,13 +81,44 @@ export interface FrameStat {
   chip?: boolean;
 }
 
-export interface LookReport {
+/** Where the time of ALL the look's processes went, added up over them (lookPhases.ts), in milliseconds of process time:
+ *  processes that ran side by side add up to more than the look's own time. `slot_ms` waiting for a slot of the app's
+ *  pool of look processes (lookPool.ts); `probe_ms` ffprobe reading its sources' facts and seek index; then, for each
+ *  ffmpeg, `open_ms` starting and opening, probing and seeking its files, `decode_ms` decoding up to the frame it keeps,
+ *  `composite_ms` its filters (layers, effects, scaling, the grid), `encode_ms` encoding and writing the pictures and
+ *  `close_ms` finishing after them. A process stopped before it said where its time went (Stop) is in none of them. */
+export interface LookWork {
+  slot_ms: number;
+  probe_ms: number;
+  open_ms: number;
+  decode_ms: number;
+  composite_ms: number;
+  encode_ms: number;
+  close_ms: number;
+  /** Processor time of the look's ffmpeg processes (`-benchmark`), when they said it. */
+  cpu_ms?: number;
+  /** MB the look's ffmpeg processes read from their files, when they said it (a seek that reads a file from its start
+   *  shows here: seeking is inside `open_ms`). */
+  read_mb?: number;
+}
+export const LOOK_WORK_FIELDS = [
+  "slot_ms",
+  "probe_ms",
+  ...PROCESS_PHASES,
+  "cpu_ms",
+  "read_mb",
+] as const;
+
+export interface LookReport extends Partial<LookWork> {
   tool: LookTool;
   outcome: LookOutcome;
   /** The whole look, from its start to its report. */
   ms: number;
   /** From the first frame starting to the last one ending: the lanes run side by side, so this is not their sum. */
   frames_ms: number;
+  /** inspect_media: how long the look waited for its words and sound after its frames were made (up to the call's
+   *  `wait_seconds`). Absent when it did not wait for them. */
+  words_ms?: number;
   /** The slowest single frame that had to be made (a reused file costs nothing and is not counted). */
   slowest_ms: number;
   /** Frames the look wanted. The next four partition it with the frames made in software: every frame is exactly one. */
@@ -183,6 +216,8 @@ export class LookStats {
   private alongside = -1;
   private how: LookMethod | undefined;
   private report: LookReport | null = null;
+  private work: LookWork | null = null;
+  private wordsWait: number | undefined;
 
   constructor(
     readonly tool: LookTool,
@@ -285,6 +320,64 @@ export class LookStats {
     if (!this.report) this.halted = true;
   }
 
+  /** `base`, with every process run through it counted as this look's: what the look's own context runs on, from the
+   *  tool's start (inspect.ts), so every process the look starts, whichever path started it, is counted. Each ffmpeg is
+   *  timed as a look's is (lookPhases.ts `timedLookArgs`): the same pictures, a log that says where its time went. The
+   *  app's pool tells this runner how long each process waited for a slot ({@link slotWaited}). */
+  runner(base: CommandRunner): CommandRunner {
+    const own: CommandRunner = {
+      run: async (program, args, signal, cwd, onStdout) => {
+        const ffmpeg = program === "ffmpeg";
+        const command = ffmpeg ? timedLookArgs(args, onStdout !== undefined) : args;
+        const began = this.clock();
+        let stderr = "";
+        try {
+          const result = await base.run(program, command, signal, cwd, onStdout);
+          stderr = result.stderr;
+          return result;
+        } finally {
+          this.ran(program, command, stderr, this.clock() - began);
+        }
+      },
+    };
+    slotListeners.set(own, (ms) => this.add({ slot_ms: ms }));
+    return own;
+  }
+
+  /** One process of the look ran for `ms`: ffprobe's time is the look probing its sources, ffmpeg's goes where its log
+   *  says (lookPhases.ts); a process whose log said nothing (stopped) is in none. A process that ends after the report (one
+   *  that ignored Stop) changes nothing. */
+  private ran(program: string, args: readonly string[], stderr: string, ms: number): void {
+    if (program === "ffprobe") return this.add({ probe_ms: ms });
+    if (program !== "ffmpeg") return;
+    const phases = lookProcessPhases(stderr, ms, args);
+    if (phases) this.add(phases);
+  }
+
+  private add(part: Partial<LookWork>): void {
+    if (this.report) return;
+    const work: LookWork = (this.work ??= {
+      slot_ms: 0,
+      probe_ms: 0,
+      open_ms: 0,
+      decode_ms: 0,
+      composite_ms: 0,
+      encode_ms: 0,
+      close_ms: 0,
+    });
+    for (const key of LOOK_WORK_FIELDS) {
+      const value = part[key];
+      if (typeof value !== "number" || !Number.isFinite(value)) continue;
+      const sum = (work[key] ?? 0) + Math.max(0, value);
+      work[key] = key === "read_mb" ? Math.round(sum * 10) / 10 : Math.round(sum);
+    }
+  }
+
+  /** inspect_media waited `ms` for its words and sound after its frames were made. */
+  wordsWaited(ms: number): void {
+    if (!this.report && Number.isFinite(ms)) this.wordsWait = wholeMs(ms);
+  }
+
   /** The report. Said once: later calls return the same one. */
   finish(): LookReport {
     if (this.report) return this.report;
@@ -335,8 +428,23 @@ export class LookStats {
       ...(this.alongside >= 0 ? { together: this.alongside } : {}),
       ...(this.how ? { method: this.how } : {}),
       ...(slowestMade?.phases ?? {}),
+      ...(this.work ?? {}),
+      ...(this.wordsWait !== undefined ? { words_ms: this.wordsWait } : {}),
     };
     return this.report;
+  }
+}
+
+/** Each look's runner (see {@link LookStats.runner}), by the runner itself: where the pool says how long a process waited. */
+const slotListeners = new WeakMap<CommandRunner, (ms: number) => void>();
+
+/** A process to be run through `runner` waited `ms` for a slot of the app's pool of look processes (lookPool.ts): told to
+ *  the look `runner` belongs to, when it is a look's. */
+export function slotWaited(runner: CommandRunner, ms: number): void {
+  try {
+    slotListeners.get(runner)?.(ms);
+  } catch {
+    /* telemetry must never cost a look its frames */
   }
 }
 

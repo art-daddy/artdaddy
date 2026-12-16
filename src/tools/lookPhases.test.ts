@@ -20,8 +20,7 @@ const manifest = JSON.parse(readFileSync(path.join(LOGS, "manifest.json"), "utf8
   string,
   { run_ms: number; code: number; args: string[] }
 >;
-const logOf = (name: string): string =>
-  readFileSync(path.join(LOGS, `${name}.stderr.txt`), "utf8");
+const logOf = (name: string): string => readFileSync(path.join(LOGS, `${name}.stderr.txt`), "utf8");
 const phasesOf = (name: string): ProcessPhases => {
   const p = lookProcessPhases(logOf(name), manifest[name].run_ms, manifest[name].args);
   if (!p) throw new Error(`${name}: no phases`);
@@ -85,12 +84,14 @@ describe("where a real look run spent its time", () => {
     expect(p.read_mb).toBeUndefined();
   });
 
-  it("an overview's batch decodes until its last tile, and the sheet's tiles are read before the sheet is made", () => {
+  it("an overview's batch decodes until its last tile; the sheet, whose graph has no mark, counts its filters as decoding", () => {
     const batch = phasesOf("overview_batch_h264");
     expect(batch.decode_ms).toBeGreaterThan(0);
     const sheet = phasesOf("overview_sheet");
-    expect(sheet.decode_ms).toBeGreaterThan(0);
-    expect(sheet.composite_ms).toBeGreaterThan(0);
+    const opened = stampOf("overview_sheet", /^\[info\] Input #0,/);
+    const output = stampOf("overview_sheet", /^\[info\] Output #0,/);
+    expect(sheet.decode_ms).toBe(output - opened);
+    expect(sheet.composite_ms).toBe(0);
   });
 
   it("a run that could not open its file spent all of it opening", () => {
@@ -228,7 +229,8 @@ describe("a look's ffmpeg command, timed", () => {
       { maxLength: 8 },
     ),
   });
-  const build = (a: fc.RecordValue<typeof arb>): string[] => [
+  type Built = typeof arb extends fc.Arbitrary<infer T> ? T : never;
+  const build = (a: Built): string[] => [
     ...(a.bench ? ["-benchmark"] : []),
     ...(a.level ? ["-loglevel", [...a.level[0], a.level[1]].join("+")] : []),
     ...(a.progress ? ["-progress", "pipe:1"] : []),

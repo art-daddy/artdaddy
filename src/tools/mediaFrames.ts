@@ -93,15 +93,21 @@ async function settle(ctx: ClientToolContext, tmp: string, final: string): Promi
 const LOOK_LOGLEVEL = "level+verbose";
 
 /** What ffmpeg last said went wrong: its last line tagged as an error (`[error]`, `[fatal]`, `[panic]`), without the tag,
- *  else the last line it wrote. Undefined when it wrote nothing. */
+ *  else the last line it wrote; without the time a look's runs stamp each line with (lookPhases.ts). Undefined when it
+ *  wrote nothing. */
 export function ffmpegFailure(stderr: string): string | undefined {
-  const lines = (stderr ?? "").split(/\r?\n/).filter((l) => l.trim());
+  const unstamped = (l: string): string => l.replace(/^\d{2}:\d{2}:\d{2}\.\d{3} /, "");
+  const lines = (stderr ?? "")
+    .split(/\r?\n/)
+    .filter((l) => l.trim())
+    .map(unstamped);
   const tagged = lines.filter((l) => /\[(error|fatal|panic)\]/.test(l));
   if (tagged.length)
     return tagged[tagged.length - 1]
       .replace(/^(\[[^\]]*@[^\]]*\]\s*)*\[(error|fatal|panic)\]\s*/, "")
       .trim();
-  return stderrExcerpt(stderr, 200).split(/\r?\n/).filter(Boolean).pop();
+  const last = stderrExcerpt(stderr, 200).split(/\r?\n/).filter(Boolean).pop();
+  return last === undefined ? undefined : unstamped(last);
 }
 
 /** Pixel formats a decoder of the graphics chip hands to the filters: the frames it copies back from the chip. */
@@ -217,7 +223,9 @@ export async function sampleFrames(
               "-i",
               src,
               "-filter_complex",
-              `[0:v]scale=${dims.w}:${dims.h},setsar=1,split=2[s][m];[s]${gridFilter(grid.name)}[g];[m]format=gray[k]`,
+              // showinfo (no checksums): the frame coming out of the decoder, the look's mark between decoding and the
+              // filters (lookPhases.ts). It passes the picture through unchanged.
+              `[0:v]showinfo=checksum=0,scale=${dims.w}:${dims.h},setsar=1,split=2[s][m];[s]${gridFilter(grid.name)}[g];[m]format=gray[k]`,
               "-map",
               "[g]",
               "-frames:v",

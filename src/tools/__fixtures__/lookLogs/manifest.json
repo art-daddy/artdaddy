@@ -1,6 +1,6 @@
 {
   "frame_seek_h264": {
-    "run_ms": 275,
+    "run_ms": 245,
     "code": 0,
     "args": [
       "-benchmark",
@@ -34,7 +34,7 @@
     ]
   },
   "frame_seek_vp9_nocues": {
-    "run_ms": 236,
+    "run_ms": 227,
     "code": 0,
     "args": [
       "-benchmark",
@@ -68,7 +68,7 @@
     ]
   },
   "frame_seek_vp9_cues": {
-    "run_ms": 236,
+    "run_ms": 290,
     "code": 0,
     "args": [
       "-benchmark",
@@ -102,7 +102,7 @@
     ]
   },
   "frame_seek_hevc10": {
-    "run_ms": 301,
+    "run_ms": 278,
     "code": 0,
     "args": [
       "-benchmark",
@@ -136,7 +136,7 @@
     ]
   },
   "pass_keyframes_vp9_nocues": {
-    "run_ms": 173,
+    "run_ms": 177,
     "code": 0,
     "args": [
       "-benchmark",
@@ -176,7 +176,7 @@
     ]
   },
   "overview_batch_h264": {
-    "run_ms": 283,
+    "run_ms": 297,
     "code": 0,
     "args": [
       "-benchmark",
@@ -234,7 +234,7 @@
     ]
   },
   "overview_sheet": {
-    "run_ms": 127,
+    "run_ms": 138,
     "code": 0,
     "args": [
       "-benchmark",
@@ -249,7 +249,7 @@
       "-i",
       "work/tiles.txt",
       "-vf",
-      "showinfo=checksum=0,tile=2x2:color=black,ass=f=grid.ass:fontsdir=fonts",
+      "tile=2x2:color=black,ass=f=grid.ass:fontsdir=fonts",
       "-frames:v",
       "1",
       "-q:v",
@@ -258,7 +258,7 @@
     ]
   },
   "timeline_frame_2layers": {
-    "run_ms": 437,
+    "run_ms": 448,
     "code": 0,
     "args": [
       "-benchmark",
@@ -296,7 +296,7 @@
     ]
   },
   "open_failed": {
-    "run_ms": 84,
+    "run_ms": 97,
     "code": 4294967294,
     "args": [
       "-benchmark",

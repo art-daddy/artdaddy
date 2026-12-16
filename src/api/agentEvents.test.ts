@@ -26,6 +26,7 @@ vi.mock("../platform", () => ({ platform: { name: "tauri" } }));
 import {
   __bufferedAgentEvents,
   __resetAgentEvents,
+  __setLookTimingShipped,
   agentEventContext,
   createToolTrace,
   flushAgentEvents,
@@ -34,6 +35,12 @@ import {
   LOOK_FACT_FIELDS,
   LOOK_MS_FIELDS,
   LOOK_OUTCOMES,
+  LOOK_PHASE_FIELDS,
+  LOOK_READ_FIELDS,
+  LOOK_SEEN_FIELDS,
+  LOOK_SOURCE_FIELDS,
+  LOOK_TIMING_SHIPPED,
+  LOOK_WORK_FIELDS,
   MAX_CALL_MS,
   MAX_LOOK_DIM,
   MAX_LOOK_FPS,
@@ -770,24 +777,28 @@ describe("a look, as the server receives it", () => {
     ]);
   });
 
-  // art-daddy/backlog#273: why a look took its time.
-  it("carries how the look read its frames, its source's index and keyframe gap, and its slowest frame's phases", async () => {
+  // art-daddy/backlog#273: why a look took its time. Measured always; said only once both privacy documents say it.
+  it("says none of why its time went while the privacy documents do not name it (as this build ships)", async () => {
+    expect(LOOK_TIMING_SHIPPED).toBe(false);
     recordLook(
       report({
         method: "keyframes",
         together: 3,
         gpu_seen: 1,
         wait_ms: 5,
-        prep_ms: 10,
-        run_ms: 880,
-        write_ms: 4,
+        slot_ms: 12,
+        probe_ms: 300,
+        open_ms: 900,
+        decode_ms: 4000,
+        composite_ms: 30,
+        encode_ms: 20,
+        close_ms: 60,
+        cpu_ms: 9000,
+        read_mb: 2048,
+        words_ms: 15_000,
         source: {
           codec: "vp9",
-          width: 2560,
-          height: 1440,
-          dur_s: 4870,
-          kbps: 6658,
-          fps: 59.94,
+          fps: 60,
           gop_ms: 5000,
           seek_mb: 1041,
           container: "matroska",
@@ -796,59 +807,135 @@ describe("a look, as the server receives it", () => {
       }),
       "c",
     );
-    expect(await sentEvent()).toMatchObject({
-      method: "keyframes",
-      together: 3,
-      gpu_seen: 1,
-      wait_ms: 5,
-      prep_ms: 10,
-      run_ms: 880,
-      write_ms: 4,
-      fps: 60,
-      gop_ms: 5000,
-      seek_mb: 1041,
-      container: "matroska",
-      index: "missing",
-    });
-  });
-
-  it("says none of those for a look that did not know them, and clamps them, and keeps only known words", async () => {
-    recordLook(report(), "a");
-    recordLook(
-      report({
-        method: "sideways" as never,
-        together: 1e9,
-        run_ms: 1e15,
-        source: { codec: "h264", fps: 5000, seek_mb: 1e12, gop_ms: -3, index: "maybe" as never },
-      }),
-      "b",
-    );
-    await flushAgentEvents();
-    const [plain, wild] = (posted[0] as { events: Record<string, unknown>[] }).events;
+    const event = await sentEvent();
     for (const key of [
-      "method",
-      "together",
-      "gpu_seen",
-      "wait_ms",
-      "prep_ms",
-      "run_ms",
-      "write_ms",
-      "fps",
-      "gop_ms",
-      "seek_mb",
+      ...LOOK_PHASE_FIELDS,
+      ...LOOK_SEEN_FIELDS,
+      ...LOOK_SOURCE_FIELDS,
+      ...LOOK_WORK_FIELDS,
+      ...LOOK_READ_FIELDS,
       "container",
+      "method",
       "index",
     ])
-      expect(plain, key).not.toHaveProperty(key);
-    expect(wild).toMatchObject({
-      together: MAX_TURN_COUNT,
-      run_ms: MAX_CALL_MS,
-      fps: MAX_LOOK_FPS,
-      seek_mb: MAX_LOOK_SEEK_MB,
-      gop_ms: 0,
+      expect(event, key).not.toHaveProperty(key);
+    // What the documents do say is said as before.
+    expect(event).toMatchObject({ ms: 41_000, frames_ms: 40_000, codec: "vp9" });
+  });
+
+  describe("once the privacy documents say why a look's time went", () => {
+    beforeEach(() => __setLookTimingShipped(true));
+    afterEach(() => __setLookTimingShipped(LOOK_TIMING_SHIPPED));
+
+    it("carries where all its processes' time went and what they read, clamped to what the server accepts", async () => {
+      recordLook(
+        report({
+          slot_ms: 12,
+          probe_ms: 300,
+          open_ms: 900,
+          decode_ms: 4000,
+          composite_ms: 30,
+          encode_ms: 20,
+          close_ms: 1e15,
+          cpu_ms: 9000.4,
+          read_mb: 1e12,
+          words_ms: 15_000,
+        }),
+        "c",
+      );
+      expect(await sentEvent()).toMatchObject({
+        slot_ms: 12,
+        probe_ms: 300,
+        open_ms: 900,
+        decode_ms: 4000,
+        composite_ms: 30,
+        encode_ms: 20,
+        close_ms: MAX_CALL_MS,
+        cpu_ms: 9000,
+        read_mb: MAX_LOOK_SEEK_MB,
+        words_ms: 15_000,
+      });
     });
-    expect(wild).not.toHaveProperty("method");
-    expect(wild).not.toHaveProperty("index");
+
+    it("carries how the look read its frames, its source's index and keyframe gap, and its slowest frame's phases", async () => {
+      recordLook(
+        report({
+          method: "keyframes",
+          together: 3,
+          gpu_seen: 1,
+          wait_ms: 5,
+          prep_ms: 10,
+          run_ms: 880,
+          write_ms: 4,
+          source: {
+            codec: "vp9",
+            width: 2560,
+            height: 1440,
+            dur_s: 4870,
+            kbps: 6658,
+            fps: 59.94,
+            gop_ms: 5000,
+            seek_mb: 1041,
+            container: "matroska",
+            index: "missing",
+          },
+        }),
+        "c",
+      );
+      expect(await sentEvent()).toMatchObject({
+        method: "keyframes",
+        together: 3,
+        gpu_seen: 1,
+        wait_ms: 5,
+        prep_ms: 10,
+        run_ms: 880,
+        write_ms: 4,
+        fps: 60,
+        gop_ms: 5000,
+        seek_mb: 1041,
+        container: "matroska",
+        index: "missing",
+      });
+    });
+
+    it("says none of those for a look that did not know them, and clamps them, and keeps only known words", async () => {
+      recordLook(report(), "a");
+      recordLook(
+        report({
+          method: "sideways" as never,
+          together: 1e9,
+          run_ms: 1e15,
+          source: { codec: "h264", fps: 5000, seek_mb: 1e12, gop_ms: -3, index: "maybe" as never },
+        }),
+        "b",
+      );
+      await flushAgentEvents();
+      const [plain, wild] = (posted[0] as { events: Record<string, unknown>[] }).events;
+      for (const key of [
+        "method",
+        "together",
+        "gpu_seen",
+        "wait_ms",
+        "prep_ms",
+        "run_ms",
+        "write_ms",
+        "fps",
+        "gop_ms",
+        "seek_mb",
+        "container",
+        "index",
+      ])
+        expect(plain, key).not.toHaveProperty(key);
+      expect(wild).toMatchObject({
+        together: MAX_TURN_COUNT,
+        run_ms: MAX_CALL_MS,
+        fps: MAX_LOOK_FPS,
+        seek_mb: MAX_LOOK_SEEK_MB,
+        gop_ms: 0,
+      });
+      expect(wild).not.toHaveProperty("method");
+      expect(wild).not.toHaveProperty("index");
+    });
   });
 
   it("has a word and a bound for every field the server reads (the lists the conformance test compares)", () => {
