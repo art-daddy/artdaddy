@@ -514,10 +514,20 @@ function colorFilters(color: unknown): string[] {
   return out;
 }
 
-/** Ordered per-clip effects -> ffmpeg filters (mirrors renderer.py::_compile_effect). */
-function effectFilters(effects: unknown, clipId: unknown, warnings: string[]): string[] {
+/** Ordered per-clip effects -> ffmpeg filters (mirrors renderer.py::_compile_effect). `pxScale` is the factor a look drawn
+ *  at its own size (FrameWindow `composite`) scales every size in pixels by: the blur's radius, the sharpen and clarity
+ *  kernels (odd, 3 at the least) and denoise's spatial strengths (its temporal ones stay). 1, an export's, leaves every
+ *  filter as it always was. */
+function effectFilters(
+  effects: unknown,
+  clipId: unknown,
+  warnings: string[],
+  pxScale = 1,
+): string[] {
   if (!Array.isArray(effects)) return [];
   const out: string[] = [];
+  const kernel = (size: number): number =>
+    pxScale === 1 ? size : Math.max(3, Math.min(23, 2 * Math.round((size * pxScale - 1) / 2) + 1));
   for (const fx of effects) {
     if (!fx || typeof fx !== "object") continue;
     const e = fx as Record<string, unknown>;
@@ -525,11 +535,18 @@ function effectFilters(effects: unknown, clipId: unknown, warnings: string[]): s
     const type = String(e.type ?? "");
     const p = (e.params ?? {}) as Record<string, unknown>;
     const num = (k: string, d: number): number => (isNum(p[k]) ? (p[k] as number) : d);
-    if (type === "blur") out.push(`gblur=sigma=${num("radius", 8).toFixed(4)}`);
-    else if (type === "denoise") out.push(`hqdn3d=${num("strength", 4).toFixed(4)}`);
-    else if (type === "sharpen")
+    if (type === "blur") out.push(`gblur=sigma=${(num("radius", 8) * pxScale).toFixed(4)}`);
+    else if (type === "denoise") {
+      const strength = num("strength", 4);
+      // hqdn3d derives the other three from the first: chroma 3/4 of it, temporal 3/2 of it, chroma temporal 9/8 of it.
       out.push(
-        `unsharp=luma_msize_x=5:luma_msize_y=5:luma_amount=${num("sharpness", 1).toFixed(4)}`,
+        pxScale === 1
+          ? `hqdn3d=${strength.toFixed(4)}`
+          : `hqdn3d=luma_spatial=${(strength * pxScale).toFixed(4)}:chroma_spatial=${(strength * 0.75 * pxScale).toFixed(4)}:luma_tmp=${(strength * 1.5).toFixed(4)}:chroma_tmp=${(strength * 1.125).toFixed(4)}`,
+      );
+    } else if (type === "sharpen")
+      out.push(
+        `unsharp=luma_msize_x=${kernel(5)}:luma_msize_y=${kernel(5)}:luma_amount=${num("sharpness", 1).toFixed(4)}`,
       );
     else if (type === "grain") out.push(`noise=alls=${num("grain", 15).toFixed(4)}:allf=t`);
     else if (type === "vignette") {
@@ -543,7 +560,9 @@ function effectFilters(effects: unknown, clipId: unknown, warnings: string[]): s
       const cl = num("clarity", 0);
       const dh = num("dehaze", 0);
       if (cl !== 0)
-        out.push(`unsharp=luma_msize_x=7:luma_msize_y=7:luma_amount=${(cl * 1.5).toFixed(4)}`);
+        out.push(
+          `unsharp=luma_msize_x=${kernel(7)}:luma_msize_y=${kernel(7)}:luma_amount=${(cl * 1.5).toFixed(4)}`,
+        );
       if (dh !== 0)
         out.push(
           `eq=contrast=${(1 + dh * 0.3).toFixed(4)}:saturation=${(1 + dh * 0.2).toFixed(4)}`,
@@ -976,6 +995,24 @@ export interface FrameWindow {
    *  tools/lookDecode.ts). Only a frame window can ask: an export's command never carries them, so exports
    *  stay byte-identical. A still is never asked about. */
   decode?: (inputPath: string) => readonly string[];
+  /** Whole seconds a seek into this video input may land before the window (see GAP_MARGIN_S): 1 or 2, and 2 (the
+   *  margin a screen recording's gaps need) when not said. A look shortens it for a source with no gaps in its frames
+   *  (tools/inspect.ts `seekMarginFor`): the margin's frames are decoded for nothing there. */
+  seekMargin?: (inputPath: string) => number;
+  /** The decoder threads each video input of this one command may use, at most (tools/lookPool.ts): a look's share of
+   *  the PC, never above today's count. Absent: today's count. */
+  threads?: number;
+  /** Composite this window at a look's own size instead of the canvas's (tools/lookLean.ts, on as it ships; never an export): the
+   *  canvas and every box shrink by the same factor, and so does every parameter that is a size in pixels: the blur and
+   *  glow radii, the sharpen and clarity kernels, denoise's spatial strengths. Text keeps the canvas as its script's
+   *  coordinates (PlayRes), so libass scales its size, outline, shadow, box padding, letter spacing, wrap width and
+   *  position with the picture. Crop, position, scale, rotation and the transition masks are fractions already. Taken
+   *  only when smaller than the canvas, rounded to even sizes. */
+  composite?: { w: number; h: number };
+  /** The file a VIDEO input reads instead of its own (a look's preview copy, tools/lookLean.ts): the same frames at the same
+   *  times, a smaller picture. Absent, or the input's own path back: the original. The input keeps its own path
+   *  everywhere else (`sources`, the message of a file that is not on disk). */
+  input?: (inputPath: string) => string;
 }
 
 interface Input {
@@ -1036,6 +1073,8 @@ interface VRec {
   /** On canvas from..to, seconds ({@link onCanvasSec}). */
   span: { from: number; to: number };
   shift: Shift | null;
+  /** Frames its temporal effects need before the one shown ({@link temporalPreroll}). */
+  preroll: number;
 }
 interface ARec {
   inputIdx: number;
@@ -1098,9 +1137,53 @@ function spanOf(
  *  jumps FORWARD to the next keyframe, so a seek inside it can only show the frame after the gap.
  *  Seeking this far earlier and shifting timestamps back (whole seconds are exact in any time base)
  *  keeps that frame for gaps up to this long. It also hands the fps filter the frames just before
- *  the window's first slot, which it needs to pick the same frame for it the export picks. The
- *  margin's frames are dropped by the fps filter before anything but the scale runs on them. */
+ *  the window's first slot, which it needs to pick the same frame for it the export picks: one
+ *  second is plenty for that, so a source with no gaps may ask for {@link MIN_GAP_MARGIN_S}
+ *  (FrameWindow `seekMargin`). The margin's frames are dropped by the fps filter before anything
+ *  else runs on them: the window's graph runs it first. */
 const GAP_MARGIN_S = 2;
+/** The least a window's seek lands early: the fps filter's frames before the window's first slot. */
+const MIN_GAP_MARGIN_S = 1;
+
+/** The seek margin a look asks for one video source (FrameWindow `seekMargin`), from its probe (tools/media.ts `probePath`
+ *  `video`): {@link MIN_GAP_MARGIN_S} when its frames come at one constant rate (its nominal and average rates agree within
+ *  0.05 %, so there is no gap in its frames to bridge), else {@link GAP_MARGIN_S}: a screen recording, any variable rate, or
+ *  a probe that could not say. Trusts the container's average rate: a gap of 1 to 2 s in an otherwise constant file long
+ *  enough to keep its average within 0.05 % (about an hour at 30 fps) is not seen. */
+export function seekMarginFor(
+  video: { fps?: unknown; avg_fps?: unknown } | null | undefined,
+): number {
+  const nominal = Number(video?.fps);
+  const average = Number(video?.avg_fps);
+  if (!Number.isFinite(nominal) || !Number.isFinite(average) || nominal <= 0 || average <= 0)
+    return GAP_MARGIN_S;
+  return Math.abs(nominal - average) <= nominal * 5e-4 ? MIN_GAP_MARGIN_S : GAP_MARGIN_S;
+}
+
+/** A look's composite size (FrameWindow `composite`), in even pixels; null unless it is smaller than the canvas both ways
+ *  (the canvas is then drawn as the export draws it). */
+function smallerComposite(
+  asked: { w: number; h: number },
+  canvas: { w: number; h: number },
+): { w: number; h: number } | null {
+  if (!Number.isFinite(asked.w) || !Number.isFinite(asked.h)) return null;
+  const even = (n: number): number => Math.max(2, 2 * Math.round(n / 2));
+  const size = { w: even(asked.w), h: even(asked.h) };
+  return size.w < canvas.w && size.h < canvas.h ? size : null;
+}
+
+/** Frames back from a window's frame to the last one a clip stamps before it, which the overlay draws when none is
+ *  stamped at it: one at speed 1 or faster, the gap between stamps in slow motion; and one more for the rounding. */
+function stampGap(speed: number): number {
+  return (speed >= 1 || !(speed > 0) ? 1 : Math.ceil(1 / speed)) + 1;
+}
+
+/** Project frames that hold `preroll` of a clip's own frames (a temporal effect's, counted after the fps filter): as many
+ *  at speed 1 or faster; in slow motion each of the clip's frames stays 1/speed project frames, so the span is that much
+ *  longer (review of art-daddy/artdaddy#206: a 0.25x clip's motion blur kept only a quarter of the frames it averages). */
+function prerollSpan(preroll: number, speed: number): number {
+  return speed > 0 && speed < 1 ? Math.ceil(preroll / speed) : preroll;
+}
 
 /** Frames a temporal effect needs BEFORE the one shown, counted after the fps filter (the margin's
  *  frames are dropped before effects run): motion blur averages `frames`, denoise accumulates. */
@@ -1562,7 +1645,12 @@ function buildSingleRenderCommand(
   // enforced here rather than at each producer. An odd canvas cannot encode to
   // yuv420p h264 at all, and it fails the same misleading way an odd transform box
   // did: pad rounds its input up to even, then reports the padded size as "smaller".
-  const { w: cw, h: ch } = canvasPx(timeline);
+  const canvasSize = canvasPx(timeline);
+  // A look composited at its own size (FrameWindow `composite`) draws the canvas, every box and every size in pixels
+  // scaled by `pxScale`; text keeps `canvasSize` as its script's coordinates. Everything else: the canvas, factor 1.
+  const composite = window?.composite ? smallerComposite(window.composite, canvasSize) : null;
+  const { w: cw, h: ch } = composite ?? canvasSize;
+  const pxScale = composite ? composite.w / canvasSize.w : 1;
   const fps = Math.trunc(canvasFps(timeline));
   const duration = composed?.duration ?? canvasDuration(timeline);
   const win = window
@@ -1570,6 +1658,12 @@ function buildSingleRenderCommand(
         frame: Math.max(0, Math.trunc(window.frame)),
         t: Math.max(0, Math.trunc(window.frame)) / fps,
         decode: window.decode,
+        seekMargin: window.seekMargin,
+        threads:
+          window.threads !== undefined && Number.isFinite(window.threads) && window.threads >= 1
+            ? Math.trunc(window.threads)
+            : undefined,
+        input: window.input,
       }
     : null;
   // A span (a clip exported on its own): the whole graph with the canvas running only over the
@@ -1579,9 +1673,12 @@ function buildSingleRenderCommand(
   const outDuration = Math.min(availableDuration, options.maxDurationSec ?? Infinity);
   const durationCapped = outDuration < availableDuration;
   const warnings: string[] = [];
-  if (cw !== Math.trunc(Number(canvas.width)) || ch !== Math.trunc(Number(canvas.height))) {
+  if (
+    canvasSize.w !== Math.trunc(Number(canvas.width)) ||
+    canvasSize.h !== Math.trunc(Number(canvas.height))
+  ) {
     warnings.push(
-      `canvas ${canvas.width}x${canvas.height} is not even; rendered at ${cw}x${ch} (h264/yuv420p requires it)`,
+      `canvas ${canvas.width}x${canvas.height} is not even; rendered at ${canvasSize.w}x${canvasSize.h} (h264/yuv420p requires it)`,
     );
   }
 
@@ -1826,8 +1923,10 @@ function buildSingleRenderCommand(
         delete input.loop;
       }
       const clones = lead > 0 ? tpadFrames(lead * speed, fps) : 0;
+      // The frames a temporal effect reads before the window's are the clip's own: in slow motion they lie further back.
       const skip = Math.floor(
-        (win.frame - temporalPreroll(clip.effects) - (tin - lead) * fps) * speed,
+        (win.frame - prerollSpan(temporalPreroll(clip.effects), speed) - (tin - lead) * fps) *
+          speed,
       );
       if (skip > clones) {
         const step = seekStep(fps);
@@ -1846,7 +1945,9 @@ function buildSingleRenderCommand(
           shift = { k: clones + m, m };
           if (isImg) input.lengthArg = fmtUs(usOf(so - si) - deltaUs);
           else {
-            input.marginS = Math.min(GAP_MARGIN_S, Math.floor(deltaUs / 1e6));
+            const asked = Math.floor(win.seekMargin?.(input.path) ?? GAP_MARGIN_S);
+            const margin = Math.min(GAP_MARGIN_S, Math.max(MIN_GAP_MARGIN_S, asked || 0));
+            input.marginS = Math.min(margin, Math.floor(deltaUs / 1e6));
             input.seekArg = fmtUs(usOf(si) + deltaUs - input.marginS * 1e6);
           }
         }
@@ -1903,7 +2004,7 @@ function buildSingleRenderCommand(
       posCenter: ta.posCenter,
       preAlpha: [
         ...colorFilters(pc.media.color),
-        ...effectFilters(clip.effects, clip.id, warnings),
+        ...effectFilters(clip.effects, clip.id, warnings, pxScale),
       ],
       glow: clip.glow ?? glowFromEffects(clip.effects),
       blend: pc.media.blend,
@@ -1911,6 +2012,7 @@ function buildSingleRenderCommand(
       holdDur,
       span,
       shift,
+      preroll: temporalPreroll(clip.effects),
     });
   }
 
@@ -1956,7 +2058,7 @@ function buildSingleRenderCommand(
   );
   // Today's count (exportOptions.ts `decoderThreads`), raised to what a share of the ceiling holds for these inputs' decoded frames
   // (decoderBudget.ts), then capped by the rung.
-  const videoThreads =
+  const todaysThreads =
     pass === "audio"
       ? null
       : capThreads(
@@ -1967,6 +2069,13 @@ function buildSingleRenderCommand(
           ),
           RUNG_THREAD_CAPS[rungOf(options.rung)].decoder,
         );
+  // A look's frame window brings its share of the PC (tools/lookPool.ts), and each of its video inputs decodes on at most that
+  // share, never on more than today's count. Not the share split between the inputs: each input decodes only the few frames before
+  // the look's, and one thread each made a 4-layer frame a third slower (replay of 15 Dec 2026, art-daddy/backlog#273).
+  const videoThreads =
+    win?.threads !== undefined && videoInputIndices.size > 0 && pass !== "audio"
+      ? Math.min(win.threads, todaysThreads ?? win.threads)
+      : todaysThreads;
   const videoDecoder = videoThreads === null ? [] : ["-threads:v", String(videoThreads)];
   // Fix 5 (leanDecoders.ts): on the one-pass engine one decoder thread for a picture that fix 3 reads once; null leaves today's options.
   const decoderCap = (readOnce: boolean): string[] | null =>
@@ -2010,7 +2119,8 @@ function buildSingleRenderCommand(
         ...(videoInputIndices.has(index) ? videoDecoder : decoder),
         ...(win?.decode?.(inp.path) ?? []),
         "-i",
-        inp.path,
+        // A look may read the same frames from the file's preview copy (FrameWindow `input`); an export never does.
+        win?.input?.(inp.path) ?? inp.path,
       );
   }
   // The branding inputs go LAST so every clip keeps the input index it had; an unbranded plan
@@ -2092,7 +2202,12 @@ function buildSingleRenderCommand(
     while (bandPtr < captionBands.length && captionBands[bandPtr].ord < ordLimit) {
       const b = captionBands[bandPtr];
       const name = `${filePrefix}cap_band${bandPtr}.ass`;
-      assFiles.push({ name, content: buildBandAss(b.specs, { w: cw, h: ch }) });
+      // The script's coordinates are the canvas's, also when a look composites smaller: libass then scales the text's
+      // size, outline, shadow, padding and position to the picture it draws on.
+      assFiles.push({
+        name,
+        content: buildBandAss(b.specs, { w: canvasSize.w, h: canvasSize.h }),
+      });
       // Burn the band DIRECTLY onto the accumulated stream. libass's `ass` filter draws over its input's
       // pixels but does NOT write an alpha plane, so the old "draw on a transparent canvas then overlay"
       // produced a fully-transparent layer that composited NOTHING (verified against the bundled binary).
@@ -2149,8 +2264,25 @@ function buildSingleRenderCommand(
     const decoded = askFirst?.[i]
       ? `[${r.inputIdx}:v]split=2[jin${i}][jpf${i}];[jin${i}]`
       : `[${r.inputIdx}:v]`;
+    // Screen recorders (especially macOS) may advertise 120 fps while emitting no samples for
+    // hundreds of milliseconds when the screen is static. CFR-normalize each occupied clip here,
+    // in the renderer, so ffmpeg repeats the previous picture through source PTS gaps instead of
+    // exposing the black canvas below it. `start_time=0` also anchors the first project frame after
+    // input seeking; real empty TIMELINE spans remain black because no clip overlay is enabled there.
+    const fpsFilter = `fps=fps=${fps}:start_time=0:round=near:eof_action=round`;
+    // In a look's window a video layer's frames are cut to the ones it can show BEFORE any work on their pixels
+    // (art-daddy/backlog#273): the fps filter runs first (a seek's margin frames, before the window's first slot, go
+    // there), then the lead-in and hold pads and the clip's place on the timeline, then a trim of every frame before the
+    // window (keeping its temporal effects' preroll and the last frame stamped before it), and only then the crop, flip
+    // and scale to the box, the grade and the effects. Each of those works on one frame alone, so the frames kept come
+    // out the same pixels in either order. Before, every frame of a seek's margin, and of an unseeked clip from its start
+    // to the window, was scaled to its box (the canvas, for a full-screen layer), graded and blurred, then thrown away.
+    // An export, and a still, keep their order.
+    const windowVideo = win !== null && !inp.isImage;
     const parts = [
-      margin > 0 ? `${decoded}setpts=PTS-${margin}/TB,setsar=1` : `${decoded}setsar=1`,
+      windowVideo
+        ? `${decoded}${margin > 0 ? `setpts=PTS-${margin}/TB,` : ""}setsar=1,${fpsFilter}`
+        : `${decoded}setsar=1`,
     ];
     // An animated still in a frame window: the one frame the export shows there, repeated at the
     // project rate for as long as a picture's input would run.
@@ -2163,9 +2295,11 @@ function buildSingleRenderCommand(
         `trim=duration=${inp.lengthArg ?? Math.max(0, inp.so - inp.si).toFixed(6)}`,
       );
     if (!inp.loop?.graphAfterFit) parts.push(...loopParts);
-    if (r.cropExpr) parts.push(r.cropExpr);
-    if (r.flipH) parts.push("hflip");
-    if (r.flipV) parts.push("vflip");
+    // The work on each frame's pixels up to its box: where it runs depends on `windowVideo` (above).
+    const pixels: string[] = [];
+    if (r.cropExpr) pixels.push(r.cropExpr);
+    if (r.flipH) pixels.push("hflip");
+    if (r.flipV) pixels.push("vflip");
     const wAnimated = r.sizeW !== undefined && !isNum(r.sizeW);
     const hAnimated = r.sizeH !== undefined && !isNum(r.sizeH);
     // Set when the box size animates: the overlay (below) re-centers the
@@ -2185,7 +2319,7 @@ function buildSingleRenderCommand(
       // so the zoom only ever shrinks what was rendered and keeps the detail.
       const foar = fitAspect(fit);
       preScale = preScaleText(r.sizeW, r.sizeH, w, h, fit);
-      parts.push(preScale);
+      pixels.push(preScale);
       sizeAnim = {
         wBox: r.sizeW !== undefined ? compileAnim(r.sizeW, "t", r.tin) : String(w),
         hBox: r.sizeH !== undefined ? compileAnim(r.sizeH, "t", r.tin) : String(h),
@@ -2194,13 +2328,13 @@ function buildSingleRenderCommand(
     } else {
       switch (fit) {
         case "stretch":
-          parts.push(`scale=${w}:${h}`);
+          pixels.push(`scale=${w}:${h}`);
           break;
         case "cover":
-          parts.push(`scale=${w}:${h}:force_original_aspect_ratio=increase`, `crop=${w}:${h}`);
+          pixels.push(`scale=${w}:${h}:force_original_aspect_ratio=increase`, `crop=${w}:${h}`);
           break;
         case "contain":
-          parts.push(
+          pixels.push(
             `scale=${w}:${h}:force_original_aspect_ratio=decrease`,
             `pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black@0`,
           );
@@ -2209,16 +2343,13 @@ function buildSingleRenderCommand(
           assertNever(fit);
       }
     }
+    if (!windowVideo) parts.push(...pixels);
     if (inp.loop?.graphAfterFit) {
       if (gradeOnce) parts.push(...r.preAlpha);
       parts.push(...loopParts);
     }
-    // Screen recorders (especially macOS) may advertise 120 fps while emitting no samples for
-    // hundreds of milliseconds when the screen is static. CFR-normalize each occupied clip here,
-    // in the renderer, so ffmpeg repeats the previous picture through source PTS gaps instead of
-    // exposing the black canvas below it. `start_time=0` also anchors the first project frame after
-    // input seeking; real empty TIMELINE spans remain black because no clip overlay is enabled there.
-    parts.push(`fps=fps=${fps}:start_time=0:round=near:eof_action=round`);
+    // The CFR normalisation (`fpsFilter` above), here unless a look's window already ran it first.
+    if (!windowVideo) parts.push(fpsFilter);
     // Centered crossfade: freeze a lead-in at the FRONT (leadIn) so this clip's
     // dissolve starts half the window before the cut, and hold the last frame at
     // the BACK (holdDur) so the outgoing clip persists under the next clip's
@@ -2274,6 +2405,13 @@ function buildSingleRenderCommand(
           ? `setpts=ceil((${j}+1)/${sp}-0.000001)-1+${anchor}`
           : `setpts=ceil((${j})/${sp}-0.000001)+${anchor}`,
     );
+    // A look's window: the frames before it go now, then the work up to the box (`windowVideo` above). Its timestamps are
+    // project frames here.
+    if (windowVideo && win)
+      parts.push(
+        `trim=start_pts=${Math.max(0, win.frame - prerollSpan(r.preroll, r.speed) - stampGap(r.speed))}`,
+        ...pixels,
+      );
     // Colour grade + ordered effects act on the opaque, scaled clip (a picture held once already ran them, before its repeat).
     if (!gradeOnce) for (const f of r.preAlpha) parts.push(f);
     // Alpha-aware transform stage: fit/crop and per-clip opacity precede rotation.
@@ -2465,7 +2603,7 @@ function buildSingleRenderCommand(
       chains.push(`${parts.join(",")}[g${i}]`);
       chains.push(`[g${i}]split=2[g${i}a][g${i}b]`);
       chains.push(
-        `[g${i}b]lutyuv=y='if(gt(val,200),val,16)':u=128:v=128,gblur=sigma=${glow.sig.toFixed(4)}[g${i}bl]`,
+        `[g${i}b]lutyuv=y='if(gt(val,200),val,16)':u=128:v=128,gblur=sigma=${(glow.sig * pxScale).toFixed(4)}[g${i}bl]`,
       );
       chains.push(`[g${i}a][g${i}bl]blend=c0_mode=screen:c0_opacity=${glow.op.toFixed(4)}[g${i}o]`);
       chains.push(finish(`[g${i}o]`, true, alpha));
