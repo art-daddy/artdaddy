@@ -330,7 +330,7 @@ struct ResidentWorker {
 enum StopCause {
   /// A Cancel: the person, the app, or a test.
   Cancel,
-  /// The export's own limits, the PC's floor or the deadline (the watch).
+  /// The deadline (the watch). Nothing stops an export for its memory or the PC's (budget.rs).
   Limit,
   /// A part of the picture or the continuous sound failed, or could not be started.
   Part,
