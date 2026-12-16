@@ -49,7 +49,9 @@ const NOTICE =
   /Windows blocked ArtDaddy's video helper on this PC \(Smart App Control or another app control policy\), not your file\./;
 const AGENT_WORDS =
   "Windows blocked ArtDaddy's own video helper on this PC (os error 4551), not the file: do not retry, and do not ask for another copy of it.";
-const WINDOWS_WORDS = /Application Control policy has blocked/i;
+// Windows' words for os error 4551 differ by edition and language ("An Application Control policy has blocked this
+// file" on Windows 11, "Your organization used Device Guard to block this app" on Server 2022).
+const WINDOWS_WORDS = /Application Control policy has blocked|Device Guard|support person/i;
 const URL_MCP = `http://127.0.0.1:${MCP_PORT}/mcp`;
 
 const report = { lane: "e2e/desktop/media-library/helperBlocked.mjs", started: new Date().toISOString(), checks: [], replies: {}, policy: [], screen: {}, times: {} };
@@ -141,21 +143,28 @@ async function until(fn, ms) {
 }
 const landed = (p) => existsSync(p) && statSync(p).size > 10_000;
 
-// The export reply waits for any question the app asks first ("This export will take a while"): answer Continue.
+// The export reply may come before the question the app asks first ("This export will take a while", status
+// awaiting_confirmation): answer Continue until the reply is in and, when it waits for that answer, until it is given.
 async function exportAnswering(args) {
   const reply = call("export", args);
-  let answered = false;
+  let answer = null;
   reply.then(
-    () => (answered = true),
-    () => (answered = true),
+    (r) => (answer = { r }),
+    () => (answer = { r: null }),
   );
-  while (!answered) {
-    await s
+  const clickContinue = () =>
+    s
       .exec(
         "const d = document.querySelector('[role=dialog]'); const b = d && [...d.querySelectorAll('button')].find((e) => e.textContent.trim() === 'Continue'); if (b) b.click(); return !!b;",
       )
       .catch(() => false);
+  let clicked = false;
+  while (!answer) {
+    clicked = (await clickContinue()) || clicked;
     await sleep(100);
+  }
+  if (answer.r?.status === "awaiting_confirmation" && !clicked) {
+    for (let i = 0; i < 150 && !(await clickContinue()); i++) await sleep(100);
   }
   return reply;
 }
@@ -243,7 +252,9 @@ try {
   check("C: no file is written", !existsSync(blocked), blocked);
   const frames = await call("inspect_media", { media_ref: camera?.media_ref, max_frames: 2 });
   report.replies.inspectFfmpegDenied = frames;
-  check("C: inspect_media's frames say the same few words", frames?.ok === false && frames?.error === AGENT_WORDS, JSON.stringify(frames));
+  // The read still answers (ok, the file's facts are known); each frame it could not take carries the few words.
+  const framesText = JSON.stringify(frames);
+  check("C: inspect_media's frames say the same few words, not Windows'", framesText.includes(AGENT_WORDS) && !WINDOWS_WORDS.test(framesText), framesText);
 
   // D: allowed again.
   await dismissNotice();

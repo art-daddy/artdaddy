@@ -70,7 +70,9 @@ function Deploy([string[]]$Deny) {
   $doc.Save($xml)
   Set-CIPolicyIdInfo -FilePath $xml -PolicyName $PolicyName | Out-Null
   Set-CIPolicyVersion -FilePath $xml -Version "10.0.0.$n"
-  foreach ($o in 0, 6, 16) { Set-RuleOption -FilePath $xml -Option $o }
+  # 11, Disabled:Script Enforcement: with user-mode code integrity on, PowerShell would otherwise put every new session,
+  # this script's own next call and the lane's, in ConstrainedLanguage. Programs (the helpers) are still enforced.
+  foreach ($o in 0, 6, 11, 16) { Set-RuleOption -FilePath $xml -Option $o }
   Set-RuleOption -FilePath $xml -Option 3 -Delete
   $cip = Join-Path $work "$PolicyId.cip"
   ConvertFrom-CIPolicy -XmlFilePath $xml -BinaryFilePath $cip | Out-Null
