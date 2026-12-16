@@ -1021,8 +1021,7 @@ describe("import_media", () => {
 
     // Merged with staging's SVG import (16 Dec): a link that nothing names (no media extension in the name or the link,
     // no type from the caller or the server) is told by what is in it, as every import is, because an SVG is a picture
-    // whatever it is called. So it is read before it is refused, and the refusal must leave nothing of it behind; one
-    // that says it is larger than an SVG can be is refused before it is read.
+    // whatever it is called. So it is read before it is refused, and the refusal must leave nothing of it behind.
     it("refuses a link that nothing names and that is no SVG, leaving nothing of its download behind", async () => {
       /** The desktop's disk: a download is spooled to a file in the project's cache, not held in memory. */
       class DesktopFs extends MockFs {
@@ -1055,35 +1054,6 @@ describe("import_media", () => {
       expect([r.ok, r.error]).toEqual([false, unsupportedMediaMessage("Bronze lamp, front view")]);
       expect(await libraryRows(fs)).toEqual([]);
       expect([...fs.bytes.keys()]).toEqual([]);
-    });
-
-    it("refuses, before reading it, a link that nothing names and that says it is larger than an SVG can be", async () => {
-      let pulled = false;
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(
-          async () =>
-            new Response(
-              new ReadableStream(
-                {
-                  pull(c) {
-                    pulled = true;
-                    c.enqueue(jpeg);
-                    c.close();
-                  },
-                },
-                { highWaterMark: 0 },
-              ),
-              { headers: { "content-length": String(SVG_MAX_BYTES + 1) } },
-            ),
-        ),
-      );
-      const r = (await importMediaTool(
-        { source: { url: "https://cdn.example.org/v/4471" }, name: "Interview, full take" },
-        ctxWith(),
-      )) as Any;
-      expect([r.ok, r.error]).toEqual([false, unsupportedMediaMessage("Interview, full take")]);
-      expect(pulled).toBe(false);
     });
   });
 
@@ -1724,53 +1694,14 @@ describe("an SVG brought in through any door", () => {
       }
     });
 
-    // Merged with art-daddy/artdaddy#113 (16 Dec), which refuses a link unread when its server says it sent something
-    // other than media. An SVG is XML text, and a server that does not know the type says so; and a link that nothing
-    // names is told by what is in it, as every import is.
-    /** A link's answer of `body`, typed `type` (no type at all when null), and whether anyone read past its headers. */
-    const linkAnswers = (body: Uint8Array, type: string | null): { read: () => boolean } => {
-      let pulled = false;
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(
-          async () =>
-            new Response(
-              new ReadableStream(
-                {
-                  pull(c) {
-                    pulled = true;
-                    c.enqueue(body);
-                    c.close();
-                  },
-                },
-                { highWaterMark: 0 },
-              ),
-              type ? { headers: { "content-type": type } } : undefined,
-            ),
-        ),
-      );
-      return { read: () => pulled };
-    };
-
-    it("from a link sent as XML or plain text under an SVG's name, or untyped where nothing names it: a picture, kept under .svg", async () => {
+    // Merged with art-daddy/artdaddy#113 (16 Dec), which names a link's file by the type its server sent: an SVG link
+    // under a caption comes in named as one, and a link that nothing names is told by what is in it, as every import is.
+    it("from a link, typed as an SVG under a caption, or untyped where nothing names it: a picture, kept under .svg", async () => {
       for (const [type, args, filename] of [
         [
-          "text/xml",
-          { source: { url: "https://example.org/brand/logo.svg" }, name: "Company logo" },
+          "image/svg+xml",
+          { source: { url: "https://example.org/brand/logo" }, name: "Company logo" },
           "Company logo.svg",
-        ],
-        [
-          "application/xml; charset=utf-8",
-          { source: { url: "https://example.org/brand/mark" }, name: "mark.svg" },
-          "mark.svg",
-        ],
-        [
-          "text/plain",
-          {
-            source: { url: "https://example.org/badge", mimeType: "image/svg+xml" },
-            name: "Badge",
-          },
-          "Badge.svg",
         ],
         [
           null,
@@ -1783,8 +1714,14 @@ describe("an SVG brought in through any door", () => {
           "7f3b",
         ],
       ] as const) {
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(
+            async () =>
+              new Response(utf8(SVG), type ? { headers: { "content-type": type } } : undefined),
+          ),
+        );
         const fs = new MockFs();
-        linkAnswers(utf8(SVG), type);
         const said = JSON.stringify([type, args]);
         const r = await tried(args, fs);
         expect(r, said).toMatchObject({ ok: true, kind: "image", filename });
@@ -1793,41 +1730,6 @@ describe("an SVG brought in through any door", () => {
         expect(fs.bytes.get(joinPath(DIR, copy.path)), said).toEqual(utf8(SVG));
         expect(pngSize(fs, pictureOf(joinPath(DIR, copy.path))), said).toEqual([1024, 512]);
       }
-    });
-
-    it("from a link: a page under an SVG's name, XML nothing calls an SVG and plain text under a song's name are refused unread, an XML file that is no SVG by what is in it, and nothing is kept", async () => {
-      const fs = new MockFs();
-      const page = utf8("<!doctype html><html><body><form>Sign in</form></body></html>");
-      for (const [type, args] of [
-        [
-          "text/html; charset=utf-8",
-          { source: { url: "https://example.org/brand/logo.svg" }, name: "Logo" },
-        ],
-        ["text/xml", { source: { url: "https://example.org/brand/feed" }, name: "Brand feed" }],
-        ["text/plain", { source: { url: "https://example.org/brand/logo.svg" }, name: "song.mp3" }],
-      ] as const) {
-        const link = linkAnswers(page, type);
-        const said = JSON.stringify([type, args]);
-        expect(await tried(args, fs), said).toEqual({
-          ok: false,
-          error:
-            `that link sent ${type.split(";")[0]}, not a picture, video, sound or subtitle file, so there is nothing ` +
-            `to import. Use the file's own link; for a video page (YouTube and similar) use download_video.`,
-        });
-        expect(link.read(), said).toBe(false);
-      }
-      linkAnswers(
-        utf8(`<?xml version="1.0"?><Error><Code>NoSuchKey</Code></Error>`),
-        "application/xml",
-      );
-      expect(await tried({ source: { url: "https://example.org/brand/logo.svg" } }, fs)).toEqual({
-        ok: false,
-        error:
-          "'logo.svg' can't be used as a picture: it is named as an SVG picture, but what is in it is not one.",
-      });
-      expect(await rows(fs)).toEqual([]);
-      expect([...fs.bytes.keys()]).toEqual([]);
-      expect(drawn).toEqual([]);
     });
 
     it("refuses a damaged SVG and a file named as an SVG that is not one, whatever the agent named it, and keeps nothing", async () => {

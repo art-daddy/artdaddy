@@ -105,8 +105,6 @@ const UNTYPED = new Set([
   "application/x-download",
   "application/force-download",
 ]);
-/** What a server that does not know the SVG type sends for one: an SVG drawing is XML, and text. */
-const SVG_AS_TEXT = new Set(["text/xml", "application/xml", "text/plain"]);
 
 /** The extension a MIME type names when it is media we take, else "". */
 function mediaExtOf(mimeType: string): string {
@@ -117,8 +115,7 @@ function mediaExtOf(mimeType: string): string {
 /** Whether a server's answer can be the file at all, from the type it declared, before any of it is
  *  read. Nothing the caller says (its mimeType, the name, a kind) can make a declared web page,
  *  document or data into a picture, video or sound: only an answer that declares a media type, or
- *  says nothing about its type, goes on to be named and filed. (An SVG sent as XML or plain text is
- *  taken for one before this is asked, and is then judged by what is in it: importMediaTool.) */
+ *  says nothing about its type, goes on to be named and filed. */
 function answerCanBeMedia(type: string, kind: MediaKind | null): boolean {
   if (UNTYPED.has(type) || /^(video|audio|image)\//.test(type)) return true;
   if (["application/mp4", "application/ogg", "application/x-subrip", "text/vtt"].includes(type))
@@ -1335,35 +1332,19 @@ export async function importMediaTool(args: Args, ctx: ClientToolContext | null)
           error: `that download is ${(declared / 1e9).toFixed(1)} GB; the limit is 5 GB. Download it yourself and import the file.`,
         };
       // What the file is is known from the answer's headers, so a link that is not media is refused
-      // before a byte of it is written to disk, whatever the caller's mimeType or name claims. Two
-      // answers are judged by what is in them once they are here, as every import is (an SVG is a
-      // picture whatever it is called, and one named as an SVG that is not one is refused): an SVG
-      // its server sends as XML or plain text, where the name, the link or the caller's mimeType
-      // calls it one and it is filed under an SVG's name; and one that nothing names (no media
-      // extension in the name or the link, no type from the caller or the server). Only an SVG is
-      // told that way, and one is at most SVG_MAX_BYTES, so such an answer that says it is larger is
-      // refused unread as well.
-      const sent = (resp.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+      // before a byte of it is written to disk, whatever the caller's mimeType or name claims. One
+      // that nothing names is told by what is in it once it is here, as every import is (an SVG is a
+      // picture whatever it is called).
+      const type = (resp.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
       const linkPath = new URL(url).pathname;
-      const label = name || baseName(linkPath);
-      const calledSvg =
-        extOf(name) === ".svg" || extOf(linkPath) === ".svg" || mediaExtOf(mime) === ".svg";
-      const svgAsText =
-        calledSvg &&
-        SVG_AS_TEXT.has(sent) &&
-        extOf(mediaName(label, mime, "image/svg+xml", linkPath)) === ".svg";
-      const type = svgAsText ? "image/svg+xml" : sent;
-      filename = mediaName(label, mime, type, linkPath);
-      const kindNamed = explicitKind ?? kindOf(extOf(filename));
-      const declaredOther = !answerCanBeMedia(type, kindNamed);
-      if (declaredOther || (!kindNamed && declared > SVG_MAX_BYTES)) {
+      filename = mediaName(name || baseName(linkPath), mime, type, linkPath);
+      if (!answerCanBeMedia(type, explicitKind ?? kindOf(extOf(filename)))) {
         await resp.body?.cancel().catch(() => {});
         return {
           ok: false,
-          error: declaredOther
-            ? `that link sent ${type}, not a picture, video, sound or subtitle file, so there is nothing to import. ` +
-              `Use the file's own link; for a video page (YouTube and similar) use download_video.`
-            : unsupportedMediaMessage(filename),
+          error:
+            `that link sent ${type}, not a picture, video, sound or subtitle file, so there is nothing to import. ` +
+            `Use the file's own link; for a video page (YouTube and similar) use download_video.`,
         };
       }
       // Desktop spools to disk; only the web fallback, which has none, builds a buffer.
