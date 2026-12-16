@@ -8476,10 +8476,14 @@ mod tests {
   #[test]
   #[ignore = "invoked by exportRange.smoke.e2e.ts with a private real-ffmpeg fixture"]
   fn render_sequence_real_artifact() {
-    struct RealSpawner(String, stream::Registry);
+    /// The shipped ffmpeg, the streams' registry, and whether the fixture is one command (no steps).
+    struct RealSpawner(String, stream::Registry, bool);
     impl Spawner for RealSpawner {
       fn identity(&self, _: &str) -> Result<ArtifactIdentity, String> { artifact_identity(Path::new(&self.0)) }
       fn spawn(&self, spec: &JobSpec, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>, workspace: Arc<Workspace>) -> Result<u32, String> {
+        // A one-command export (the Automatic engine's one pass) runs as the app runs it (`ShellSpawner::spawn`): through the native
+        // worker, under the limits the export gets (art-daddy/backlog#599). The steps of a sequence run as they always did here.
+        if self.2 { return stream::spawn_single(Path::new(&self.0), spec, on_event, self.1.clone(), workspace); }
         let (mut capture, args) = match ScratchOutput::capture(spec, workspace)? {
           Some((capture, args)) => (Some(capture), args),
           None => (None, spec.args.clone()),
@@ -8557,39 +8561,46 @@ mod tests {
         if trace == "debug" { args.insert(0, "-debug_ts".into()); }
       }
     }
-    let fixture = PathBuf::from(spec.cwd.as_ref().expect("fixture input directory"));
+    // A sequence (its scratch: parts, graphs, captions), or one command that the app runs under the export's limits (`RealSpawner`'s
+    // third field), which has no scratch of its own when it draws no captions and its graph fits its command line, as in the app.
+    let fixture = spec.cwd.as_ref().map(PathBuf::from);
     assert_eq!(spec.program, "ffmpeg");
-    assert!(!spec.steps.is_empty(), "the fixture must exercise a real sequence");
+    let single = spec.steps.is_empty();
+    assert!(single || fixture.is_some(), "a sequence fixture needs its input directory");
     let journal = tempfile::tempdir().unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
-    let supervisor = Supervisor::new(Arc::new(RealSpawner(binary, Arc::default())), Arc::new(move |notice| {
+    let supervisor = Supervisor::new(Arc::new(RealSpawner(binary, Arc::default(), single)), Arc::new(move |notice| {
       if let Notice::Changed(view) = notice {
         if view.state == JobState::Exited {
           sender.send(view).unwrap();
         }
       }
-    })).with_export_work_root(journal.path().join("work")).unwrap().with_export_font_root(fixture.join("fonts"))
+    })).with_export_work_root(journal.path().join("work")).unwrap();
+    let supervisor = match &fixture { Some(fixture) => supervisor.with_export_font_root(fixture.join("fonts")), None => supervisor }
       .with_export_root(journal.path().join("journal")).unwrap();
-    let stage = PathBuf::from(spec.steps.last().and_then(|args| args.last()).expect("sequence final output"));
+    let stage = PathBuf::from(spec.steps.last().unwrap_or(&spec.args).last().expect("the export's final output"));
     let destination = stage.with_file_name("native-sequence-delivered.mkv");
     let dependencies: Vec<String> = spec.meta.get("dependencies").map(|value| serde_json::from_value(value.clone()).unwrap()).unwrap_or_default();
     supervisor.prepare_delivery(spec.id.clone(), "fixture-project".into(), stage.to_string_lossy().into(), destination.to_string_lossy().into(),
       DeliverySource::Render { paths: dependencies }).unwrap();
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(&fixture).unwrap() {
-      let entry = entry.unwrap();
-      if entry.file_type().unwrap().is_file() && entry.file_name() != "native-spec.json" {
-        files.push(RenderScratchFile { name: entry.file_name().to_string_lossy().into(), content: std::fs::read_to_string(entry.path()).unwrap() });
+    if let Some(fixture) = &fixture {
+      let mut files = Vec::new();
+      for entry in std::fs::read_dir(fixture).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() && entry.file_name() != "native-spec.json" {
+          files.push(RenderScratchFile { name: entry.file_name().to_string_lossy().into(), content: std::fs::read_to_string(entry.path()).unwrap() });
+        }
       }
+      let fonts = if fixture.join("fonts").is_dir() { std::fs::read_dir(fixture.join("fonts")).unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect() } else { Vec::new() };
+      spec.cwd = Some(supervisor.stage_render_scratch(&spec.id, files, fonts).unwrap());
     }
-    let fonts = if fixture.join("fonts").is_dir() { std::fs::read_dir(fixture.join("fonts")).unwrap()
-      .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect() } else { Vec::new() };
-    spec.cwd = Some(supervisor.stage_render_scratch(&spec.id, files, fonts).unwrap());
     let expected_steps = if is_streamed(&spec) { 0 } else { spec.steps.len() };
     let id = spec.id.clone();
+    // Two minutes unless the case asks for more; an 8K case asks for up to fifteen (art-daddy/backlog#611).
     let wait_ms = std::env::var("ARTDADDY_QA_RENDER_WAIT_MS").ok()
       .map(|value| value.parse::<u64>().expect("private fixture wait must be milliseconds")).unwrap_or(120_000);
-    assert!((1_000..=120_000).contains(&wait_ms));
+    assert!((1_000..=900_000).contains(&wait_ms));
     supervisor.submit(spec).unwrap();
     let result = match receiver.recv_timeout(std::time::Duration::from_millis(wait_ms)) {
       Ok(result) => result,
@@ -8601,6 +8612,8 @@ mod tests {
           before.stdout_tail, stopped.stderr_head, stopped.stderr_tail);
       }
     };
+    // What the export's processes used and the limits they ran under (`native render ...`), for the case to read when it passes.
+    for line in result.stderr_tail.lines().filter(|line| line.starts_with("native render")) { println!("{line}"); }
     assert_eq!(result.code, Some(0), "{}\n{}", result.stderr_head, result.stderr_tail);
     assert!(!result.killed);
     assert_eq!(result.step, expected_steps);

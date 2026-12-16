@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import fc from "fast-check";
 import { createHash } from "node:crypto";
 import { createRequire } from "node:module";
 import { readFileSync } from "node:fs";
@@ -36,6 +37,7 @@ import {
   renderTimelineTool,
   resolveClipSources,
   runRenderPlan,
+  seekMarginFor,
   spendsExtraMemory,
   type RenderPlan,
 } from "./render";
@@ -63,6 +65,9 @@ import { estimate } from "./estimator";
 import { summarizeRenderWorkload } from "./renderPlan";
 import * as host from "../platform/host";
 import type { ClientToolContext } from "../tools/context";
+import { inspectTimelineTool } from "../tools/inspect";
+import { createLookDecoder } from "../tools/lookDecode";
+import { proxyRel } from "../preview/proxyPaths";
 import { BUNDLED_FACES } from "./fontMetrics.data";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -428,6 +433,320 @@ describe("buildRenderCommand — one frame (UJ-012)", () => {
     expect(seek).toBeLessThanOrEqual(540);
     // the same clip in an export still starts at its source_in
     expect(seekOf(buildRenderCommand(tenMinutes, "/o.mp4").args, "/long.mp4")).toBe(0);
+  });
+
+  // art-daddy/backlog#273: the two seconds are for a source with gaps in its frames. A source a look's probe says has none
+  // needs only the fps filter's frames before the window, so its seek lands one second early; nothing a look can ask
+  // makes it land later than one second or earlier than two.
+  it("lands one second early for a source the look says has no gaps, two otherwise, and never outside that", () => {
+    const tenMinutes = tl([
+      { media_ref: "/long.mp4", source_in: 0, source_out: 600, timeline_in: 0, timeline_out: 600 },
+    ]);
+    const seek = (margin?: (path: string) => number): number =>
+      seekOf(
+        buildRenderCommand(
+          tenMinutes,
+          "/f.png",
+          {},
+          { frame: 30 * 540, ...(margin ? { seekMargin: margin } : {}) },
+        ).args,
+        "/long.mp4",
+      );
+    expect(seek()).toBe(538);
+    expect(seek(() => 2)).toBe(538);
+    expect(seek(() => 1)).toBe(539);
+    for (const asked of [0, 0.5, -3, Number.NaN, 1.9, 5, 99, Infinity])
+      expect([538, 539], `seekMargin ${asked}`).toContain(seek(() => asked));
+    // the graph moves the clock back by exactly what the seek moved
+    const graph = (margin: number): string => {
+      const args = buildRenderCommand(
+        tenMinutes,
+        "/f.png",
+        {},
+        { frame: 30 * 540, seekMargin: () => margin },
+      ).args;
+      return args[args.indexOf("-filter_complex") + 1];
+    };
+    expect(graph(1)).toContain("setpts=PTS-1/TB");
+    expect(graph(2)).toContain("setpts=PTS-2/TB");
+  });
+
+  // art-daddy/backlog#273: a window that seeked early decoded up to two seconds of frames before its own, and one that did
+  // not (a frame under a second into its clip, the incoming clip of a transition) decoded every frame from the clip's
+  // start; each of them was cropped, flipped and scaled to its box (the canvas, for a full-screen layer), graded and
+  // blurred before the overlay threw it away. In a window, a video layer now runs the fps filter, its pads and its place
+  // on the timeline first, then trims every frame before the window, and only then works on pixels. An export keeps its
+  // order.
+  it("cuts a window's layer to the frames it can show before any work on their pixels; an export keeps its order", () => {
+    const clip = (extra = {}) => ({
+      media_ref: "/long.mp4",
+      source_in: 0,
+      source_out: 600,
+      timeline_in: 0,
+      timeline_out: 600,
+      fit: "cover",
+      crop: { left: 0.1, right: 0.1 },
+      flip: { h: true },
+      transform: { scale: 0.8 },
+      color: { contrast: 1.2 },
+      effects: [{ type: "blur", params: { radius: 8 } }],
+      ...extra,
+    });
+    const chainOf = (args: string[]): string => {
+      const graph = args[args.indexOf("-filter_complex") + 1];
+      return graph.split(";").find((part) => part.startsWith("[0:v]")) ?? "";
+    };
+    const firstAt = (chain: string, filters: string[]): number =>
+      Math.min(
+        ...filters.map((f) => chain.indexOf(f)).filter((i) => i >= 0),
+        Number.POSITIVE_INFINITY,
+      );
+    const pixelWork = ["crop=", "hflip", "vflip", "scale=", "pad=", "eq=", "gblur="];
+    const trimOf = (chain: string): number => Number(/trim=start_pts=(\d+)/.exec(chain)?.[1]);
+    for (const [frame, seeked] of [
+      [30 * 540, true], // deep in: seeked, two seconds early
+      [12, false], // under a second in: not seeked
+    ] as const) {
+      const look = chainOf(buildRenderCommand(tl([clip()]), "/f.png", {}, { frame }).args);
+      expect(/setpts=PTS-\d+\/TB/.test(look), `frame ${frame}`).toBe(seeked);
+      const firstPixels = firstAt(look, pixelWork);
+      expect(look.indexOf("fps=fps=30")).toBeGreaterThan(-1);
+      expect(look.indexOf("fps=fps=30")).toBeLessThan(firstPixels);
+      expect(look.indexOf("trim=start_pts=")).toBeLessThan(firstPixels);
+      // every frame before the window goes, but the last one stamped before it (the overlay may draw that one)
+      expect(trimOf(look)).toBe(frame - 2);
+      // the same filters, the same once each: only the order moved
+      expect(look.match(/fps=fps=/g)).toHaveLength(1);
+    }
+    const exported = chainOf(buildRenderCommand(tl([clip()]), "/o.mp4").args);
+    expect(exported.indexOf("fps=fps=30")).toBeGreaterThan(firstAt(exported, ["crop=", "scale="]));
+    expect(exported).not.toContain("trim=start_pts=");
+    // a temporal effect keeps the frames it needs before the one shown, and slow motion the last frame stamped before it
+    const motion = chainOf(
+      buildRenderCommand(
+        tl([clip({ effects: [{ type: "motion", params: { frames: 6 } }] })]),
+        "/f.png",
+        {},
+        { frame: 30 * 540 },
+      ).args,
+    );
+    expect(trimOf(motion)).toBe(30 * 540 - 7 - 2);
+    const slow = chainOf(
+      buildRenderCommand(
+        tl([clip({ speed: 0.25, source_out: 150 })]),
+        "/f.png",
+        {},
+        { frame: 30 * 540 },
+      ).args,
+    );
+    expect(trimOf(slow)).toBe(30 * 540 - 4 - 1);
+  });
+
+  // art-daddy/backlog#273: a look's command brings its share of the PC's decoder threads (tools/lookPool.ts); each of its
+  // video inputs decodes on at most that share and never on more than today's count; without one it keeps today's count.
+  it("caps each of a window's video inputs at the look's thread share, never above today's count, and keeps today's count without one", () => {
+    const layers = (n: number) =>
+      ({
+        canvas: { width: 1920, height: 1080, fps: 30 },
+        tracks: Array.from({ length: n }, (_, z) => ({
+          id: `t${z}`,
+          kind: "video",
+          z,
+          clips: [
+            {
+              media_ref: `/v${z}.mp4`,
+              source_in: 0,
+              source_out: 60,
+              timeline_in: 0,
+              timeline_out: 60,
+              transform: { scale: 0.5 },
+            },
+          ],
+        })),
+      }) as Timeline;
+    const threadsOf = (args: string[]): (number | null)[] =>
+      optionsBeforeEachInput(args).map((e) => {
+        const at = e.options.indexOf("-threads:v");
+        return at < 0 ? null : Number(e.options[at + 1]);
+      });
+    fc.assert(
+      fc.property(fc.integer({ min: 1, max: 8 }), fc.integer({ min: 1, max: 32 }), (n, share) => {
+        const today = threadsOf(buildRenderCommand(layers(n), "/f.png", {}, { frame: 30 }).args);
+        const look = threadsOf(
+          buildRenderCommand(layers(n), "/f.png", {}, { frame: 30, threads: share }).args,
+        );
+        expect(look).toHaveLength(n);
+        look.forEach((threads, i) => {
+          expect(threads).not.toBeNull();
+          expect(threads!).toBeGreaterThanOrEqual(1);
+          expect(threads!).toBeLessThanOrEqual(share);
+          // the share is each input's, not split between them: a look with room decodes as fast as today
+          expect(threads).toBe(today[i] === null ? share : Math.min(share, today[i]!));
+        });
+      }),
+    );
+    expect(threadsOf(buildRenderCommand(layers(3), "/f.png", {}, { frame: 30 }).args)).toEqual([
+      8, 8, 8,
+    ]); // decoderThreads' own count for three inputs
+    expect(
+      threadsOf(buildRenderCommand(layers(3), "/f.png", {}, { frame: 30, threads: 4 }).args),
+    ).toEqual([4, 4, 4]);
+    expect(
+      threadsOf(buildRenderCommand(layers(2), "/f.png", {}, { frame: 30, threads: 4 }).args),
+    ).toEqual([4, 4]); // ffmpeg's own choice today, the share in a look
+  });
+
+  it("asks for the one-second margin only when a probe says the frames come at one constant rate", () => {
+    fc.assert(
+      fc.property(fc.double({ min: 1, max: 240, noNaN: true }), (rate) => {
+        expect(seekMarginFor({ fps: rate, avg_fps: rate })).toBe(1);
+        // an average below the nominal rate means frames are missing somewhere: a gap to bridge
+        expect(seekMarginFor({ fps: rate, avg_fps: rate * 0.99 })).toBe(2);
+        expect(seekMarginFor({ fps: rate, avg_fps: rate * 1.01 })).toBe(2);
+      }),
+    );
+    // 29.97 is one constant rate whichever way it is written
+    expect(seekMarginFor({ fps: 30000 / 1001, avg_fps: 2997 / 100 })).toBe(1);
+    for (const video of [
+      null,
+      undefined,
+      {},
+      { fps: 30 },
+      { avg_fps: 30 },
+      { fps: 0, avg_fps: 0 },
+      { fps: -30, avg_fps: -30 },
+      { fps: Number.NaN, avg_fps: 30 },
+      { fps: "30/1", avg_fps: "30/1" },
+      { fps: Infinity, avg_fps: Infinity },
+    ])
+      expect(seekMarginFor(video as Any), JSON.stringify(video)).toBe(2);
+  });
+
+  // art-daddy/backlog#273, the look switch (tools/lookLean.ts, on as it ships): a look may composite at its own size.
+  // The renderer stays the export's; the canvas, every box and every size in pixels shrink by one factor, and text keeps
+  // the canvas as its script's coordinates so libass scales it with the picture.
+  describe("composited at the look's own size", () => {
+    const portrait = (): Timeline =>
+      ({
+        canvas: { width: 1080, height: 1920, fps: 30 },
+        tracks: [
+          {
+            id: "v",
+            kind: "video",
+            z: 0,
+            clips: [
+              {
+                media_ref: "/clip.mp4",
+                source_in: 0,
+                source_out: 60,
+                timeline_in: 0,
+                timeline_out: 60,
+                fit: "cover",
+                transform: { position: { x: 0.25, y: 0.5 }, scale: 0.5 },
+                glow: 50,
+                effects: [
+                  { type: "blur", params: { radius: 18 } },
+                  { type: "sharpen", params: { sharpness: 1 } },
+                  { type: "clarity", params: { clarity: 0.5 } },
+                  { type: "denoise", params: { strength: 4 } },
+                ],
+              },
+            ],
+          },
+          {
+            id: "t",
+            kind: "text",
+            z: 1,
+            clips: [{ kind: "text", text: "Caption", timeline_in: 0, timeline_out: 60 }],
+          },
+        ],
+      }) as Timeline;
+    const graphOf = (plan: RenderPlan): string =>
+      plan.args[plan.args.indexOf("-filter_complex") + 1];
+    const look = (composite?: { w: number; h: number }) =>
+      buildRenderCommand(
+        portrait(),
+        "/f.png",
+        {},
+        { frame: 30, ...(composite ? { composite } : {}) },
+      );
+    const number = (graph: string, re: RegExp): number[] =>
+      [...graph.matchAll(re)].map((m) => Number(m[1]));
+
+    it("draws the canvas and every box at the smaller size", () => {
+      const full = graphOf(look());
+      const small = graphOf(look({ w: 432, h: 768 }));
+      expect(full).toContain("s=1080x1920");
+      expect(small).toContain("s=432x768");
+      expect(small).not.toContain("1080x1920");
+      // the half-size box at a quarter of the width: 540x960 at the canvas, 216x384 at 0.4
+      expect(full).toContain("scale=540:960");
+      expect(small).toContain("scale=216:384");
+    });
+
+    it("scales every size in pixels by the same factor: blur, glow, sharpen and clarity kernels, denoise's spatial strengths", () => {
+      const full = graphOf(look());
+      const small = graphOf(look({ w: 432, h: 768 }));
+      const sigmas = (g: string) => number(g, /gblur=sigma=([0-9.]+)/g);
+      // the blur effect's and the glow's
+      expect(sigmas(full)).toEqual([18, 7]);
+      expect(sigmas(small).map((s) => Math.round(s * 1000) / 1000)).toEqual([7.2, 2.8]);
+      expect(number(full, /luma_msize_x=(\d+)/g)).toEqual([5, 7]);
+      for (const k of number(small, /luma_msize_x=(\d+)/g)) {
+        expect(k % 2, "an unsharp kernel is odd").toBe(1);
+        expect(k).toBeGreaterThanOrEqual(3);
+      }
+      expect(full).toContain("hqdn3d=4.0000");
+      expect(small).toContain(
+        "hqdn3d=luma_spatial=1.6000:chroma_spatial=1.2000:luma_tmp=6.0000:chroma_tmp=4.5000",
+      );
+    });
+
+    it("keeps the canvas as the text's script coordinates, so libass scales the text with the picture", () => {
+      const small = look({ w: 432, h: 768 });
+      const script = small.assFiles.find((f) => f.name.includes("cap_band"))!.content;
+      expect(script).toContain("PlayResX: 1080");
+      expect(script).toContain("PlayResY: 1920");
+      expect(script).toEqual(look().assFiles.find((f) => f.name.includes("cap_band"))!.content);
+    });
+
+    it("is the export's window when the size is not smaller, or not asked; an export never has one", () => {
+      for (const composite of [
+        { w: 1080, h: 1920 },
+        { w: 2160, h: 3840 },
+        { w: Number.NaN, h: 768 },
+      ])
+        expect(look(composite).args, JSON.stringify(composite)).toEqual(look().args);
+      expect(graphOf(buildRenderCommand(portrait(), "/o.mp4"))).toContain("s=1080x1920");
+    });
+  });
+
+  // ...and may read a layer from the file's preview copy: the same graph and seek, another file after `-i`.
+  it("reads a video input from the file a look names, and still names the input by its own path", () => {
+    const timeline = tl([
+      { media_ref: "/clip.mp4", source_in: 0, source_out: 600, timeline_in: 0, timeline_out: 600 },
+      { media_ref: "/other.mp4", source_in: 0, source_out: 600, timeline_in: 0, timeline_out: 600 },
+    ]);
+    const window = { frame: 30 * 540 };
+    const plain = buildRenderCommand(timeline, "/f.png", {}, window);
+    const copied = buildRenderCommand(
+      timeline,
+      "/f.png",
+      {},
+      {
+        ...window,
+        input: (p) => (p === "/clip.mp4" ? "C:/proj/internals/cache/proxies/c.r4.mp4" : p),
+      },
+    );
+    expect(inputsOf(copied.args)).toEqual([
+      "C:/proj/internals/cache/proxies/c.r4.mp4",
+      "/other.mp4",
+    ]);
+    // nothing but the file changed: the same seek, the same graph
+    expect(
+      copied.args.map((a) => (a === "C:/proj/internals/cache/proxies/c.r4.mp4" ? "/clip.mp4" : a)),
+    ).toEqual(plain.args);
+    expect(copied.sources.map((s) => s.path)).toEqual(["/clip.mp4", "/other.mp4"]);
   });
 
   it("gives each VIDEO input the decoder options a look asks for, before its own -i, and nothing else changes", () => {
@@ -970,10 +1289,11 @@ describe("buildRenderCommand", () => {
           const slices = plan.steps!.map((step) => sliceCount(step.args));
           expect(new Set(slices).size, `${what}: every part is cut alike`).toBe(1);
           expect(slices[0] > 1, what).toBe(label !== "tiny" && label !== "8K");
-          // Each producer's ffv1 encode runs on as many threads as it cuts slices (one when it cuts none).
+          // Each producer's lossless encode runs on as many threads as it cuts slices (one when it cuts none): ffv1, or raw above
+          // 4096x4096 (8K here, art-daddy/backlog#599).
           for (const step of plan.steps!) {
             const codec = step.args.indexOf("-c:v");
-            expect(step.args[codec + 1], what).toBe("ffv1");
+            expect(step.args[codec + 1], what).toBe(label === "8K" ? "rawvideo" : "ffv1");
             expect(
               step.args[step.args.indexOf("-threads:v", codec) + 1],
               `${what}: the producer's encode`,
@@ -1100,6 +1420,113 @@ describe("buildRenderCommand", () => {
     const foreign = { ...buildRenderCommand(one, "/x.mp4", { engine: "partition-pipes-v1" }) };
     expect(rebuildFrugal(foreign)).toBeNull();
     expect(spendsExtraMemory(foreign)).toBe(false);
+  });
+
+  it("hands a picture above 4096x4096 from the producers to the final raw, and encodes it on one x264 thread looking at most 10 frames ahead, on the streamed engine only and in its frugal build alike (art-daddy/backlog#599)", () => {
+    // Above 4096x4096 the streamed engine's ffv1 producers and two-thread x264 final held more than the 4 GiB a 16 GB PC gives an export,
+    // and every 8K export of the 0.31.0 study stopped on one (exportOptions.ts LARGE_PICTURE_PIXELS). Each stage follows the picture it
+    // handles: the producers the canvas, the final the delivered size. Written out here, not read from render.ts.
+    const LARGE = 4096 * 4096;
+    const after = (args: string[], flag: string, from: number): string | null => {
+      const at = args.indexOf(flag, from);
+      return at < 0 ? null : args[at + 1];
+    };
+    const sizes: {
+      label: string;
+      canvas: { width: number; height: number };
+      out: number;
+      options: Any;
+    }[] = [
+      { label: "HD", canvas: { width: 1920, height: 1080 }, out: 1920 * 1080, options: {} },
+      { label: "4K", canvas: { width: 3840, height: 2160 }, out: 3840 * 2160, options: {} },
+      { label: "5K", canvas: { width: 5120, height: 2880 }, out: 5120 * 2880, options: {} },
+      { label: "4096x4096", canvas: { width: 4096, height: 4096 }, out: LARGE, options: {} },
+      { label: "4098x4096", canvas: { width: 4098, height: 4096 }, out: 4098 * 4096, options: {} },
+      { label: "6K", canvas: { width: 6144, height: 3456 }, out: 6144 * 3456, options: {} },
+      { label: "8K", canvas: { width: 7680, height: 4320 }, out: 7680 * 4320, options: {} },
+      { label: "8192x4096", canvas: { width: 8192, height: 4096 }, out: 8192 * 4096, options: {} },
+      {
+        label: "8K delivered at 4K",
+        canvas: { width: 7680, height: 4320 },
+        out: 3840 * 2160,
+        options: { resolution: "2160p" },
+      },
+    ];
+    // x264's own lookahead at each setting (its presets): the normal setting is its default, medium.
+    const encoders: { name: string; options: Any; lookahead: number }[] = [
+      { name: "the normal setting", options: {}, lookahead: 40 },
+      { name: "high quality", options: { quality: "high" }, lookahead: 40 },
+      { name: "the faster setting", options: { faster: true }, lookahead: 10 },
+      { name: "a slow preset", options: { preset: "slow" }, lookahead: 50 },
+      { name: "an ultrafast preset", options: { preset: "ultrafast" }, lookahead: 0 },
+    ];
+    let raw = 0;
+    let capped = 0;
+    for (const { label, canvas, out, options } of sizes)
+      for (const { name, options: encoder, lookahead } of encoders)
+        for (const engine of ["partition-pipes-v1", "file-sequence-v1"] as const)
+          for (const seconds of [2, 130]) {
+            const timeline = tl(
+              [
+                {
+                  media_ref: "/video.mp4",
+                  source_in: 0,
+                  source_out: seconds,
+                  timeline_in: 0,
+                  timeline_out: seconds,
+                },
+                {
+                  kind: "audio",
+                  media_ref: "/a.wav",
+                  source_in: 0,
+                  source_out: seconds,
+                  timeline_in: 0,
+                  timeline_out: seconds,
+                },
+              ],
+              { ...canvas, fps: 30 },
+            );
+            const what = `${label}, ${name}, ${engine}, ${seconds} s`;
+            const streamed = engine === "partition-pipes-v1";
+            const plan = buildRenderCommand(timeline, "/out.mp4", {
+              engine,
+              ...options,
+              ...encoder,
+            });
+            const intermediates = (plan.steps ?? []).map(
+              (step) => step.args[step.args.indexOf("-c:v") + 1],
+            );
+            const large = streamed && canvas.width * canvas.height > LARGE;
+            if (streamed) {
+              expect(plan.transport, what).toBe("partition-pipes-v1");
+              expect(intermediates.length, what).toBeGreaterThan(0);
+              for (const codec of intermediates)
+                expect(codec, what).toBe(large ? "rawvideo" : "ffv1");
+            } else expect(intermediates, what).not.toContain("rawvideo");
+            if (large) raw++;
+            const final = plan.args.lastIndexOf("-c:v");
+            expect(plan.args[final + 1], what).toBe("libx264");
+            if (streamed)
+              expect(after(plan.args, "-threads:v", final), what).toBe(
+                out > 1920 * 1080 && out <= LARGE ? "2" : "1",
+              );
+            const bounded = streamed && out > LARGE && lookahead > 10;
+            expect(after(plan.args, "-rc-lookahead", final), what).toBe(bounded ? "10" : null);
+            if (bounded) capped++;
+            if (large) {
+              // A frugal build is the same command: a hungrier one would be what a memory stop restarts with.
+              const frugal = buildRenderCommand(timeline, "/out.mp4", {
+                engine,
+                ...options,
+                ...encoder,
+                frugal: true,
+              });
+              expect(frugal, what).toEqual(plan);
+              expect(spendsExtraMemory(plan), what).toBe(false);
+            }
+          }
+    expect(raw).toBe(5 * 5 * 2);
+    expect(capped).toBe(4 * 3 * 2);
   });
 
   it("says a watermarked export spends extra memory exactly where the same export unbranded does: the mark made once is not one of those settings, and the frugal build reads the mark for every frame (art-daddy/backlog#474)", () => {
@@ -1352,10 +1779,13 @@ describe("buildRenderCommand", () => {
     expect(smaller.output.width * smaller.output.height).toBe(1920 * 1080);
   });
 
-  it("streams every canvas above 1440p under the Automatic policy, however few layers it has, and nothing at or below it", () => {
+  it("streams every canvas above 1440p up to 4096 x 4096 under the Automatic policy, however few layers it has, nothing at or below 1440p, and draws a picture above 4096 x 4096 in one pass (art-daddy/backlog#599)", () => {
     const oneClip = [
       { media_ref: "/video.mp4", source_in: 0, source_out: 2, timeline_in: 0, timeline_out: 2 },
     ];
+    // Above 4096 x 4096 x264 runs on one thread looking at most 10 frames ahead on either engine, so the streamed engine only adds its
+    // producer and the raw frames between it and the final: one command draws such an export as the streamed engine draws it, the same file.
+    const LARGE = 4096 * 4096;
     const cases: [number, number, boolean][] = [
       [1280, 720, false],
       [1920, 1080, false],
@@ -1372,10 +1802,20 @@ describe("buildRenderCommand", () => {
       [3840, 2160, true],
       [2160, 3840, true],
       [4096, 2160, true],
+      [5120, 2880, true],
+      [4096, 4096, true],
+      [4098, 4096, true],
+      [6144, 3456, true],
       [7680, 4320, true],
+      [8192, 4096, true],
+      [4096, 8192, true],
     ];
-    for (const [width, height, streamed] of cases) {
+    let large = 0;
+    for (const [width, height, aboveOnePass] of cases) {
       const label = `${width}x${height}`;
+      const onePassOfLarge = width * height > LARGE;
+      if (onePassOfLarge) large++;
+      const streamed = aboveOnePass && !onePassOfLarge;
       const authored = tl(oneClip, { width, height, fps: 30 });
       const automatic = buildRenderCommand(authored, "/auto.mp4", { engine: "auto" });
       expect(automatic.selection?.backend, label).toBe(
@@ -1401,6 +1841,7 @@ describe("buildRenderCommand", () => {
       // Whatever the engine, the delivered picture is the canvas's.
       expect(automatic.output, label).toEqual(buildRenderCommand(authored, "/standard.mp4").output);
     }
+    expect(large).toBe(5);
   });
 
   // art-daddy/backlog#474, fix 2: the streamed engine exists to bound x264's frame and lookahead memory above 2560 x 1440. A file the
@@ -1480,10 +1921,9 @@ describe("buildRenderCommand", () => {
       const uhd = { width: 3840, height: 2160, fps: 30 };
       const streamedOnChip = (timeline: Timeline, options: Any = {}): string | undefined =>
         buildRenderCommand(timeline, "/chip.mp4", { ...onChip, ...options }).selection?.backend;
-      // 8K delivered at its own size: no size class, so the processor's rule.
-      expect(streamedOnChip(cuts({ width: 7680, height: 4320, fps: 30 }))).toBe(
-        "partition-pipes-v1",
-      );
+      // 8K delivered at its own size: no size class, so the processor's rule, which draws a picture above 4096 x 4096 in one pass
+      // (art-daddy/backlog#599; the describe below).
+      expect(streamedOnChip(cuts({ width: 7680, height: 4320, fps: 30 }))).toBe("file-sequence-v1");
       // 4K at 120 frames a second: no size class either.
       expect(streamedOnChip(cuts({ ...uhd, fps: 120 }))).toBe("partition-pipes-v1");
       // The same 8K project delivered at 2160p: the chip encodes a 4K picture, so one pass.
@@ -1935,6 +2375,160 @@ describe("buildRenderCommand", () => {
         ]);
         expect(spendsExtraMemory(frugal), label).toBe(false);
       }
+    });
+  });
+
+  // art-daddy/backlog#599: above 4096 x 4096 x264 runs on one thread and looks at most 10 frames ahead on either engine, so the streamed engine
+  // spends memory on nothing but its producer and the raw frames queued between it and the final, and with the end card, the watermark and sound
+  // that put 2 s of 8K over the least resident limit a 16 GB PC gets. Where the streamed engine draws such an export with one producer, the
+  // Automatic policy draws it in one command as the streamed engine draws it, x264 with the streamed final's own options: the same file.
+  describe("a picture above 4096 x 4096 that x264 delivers", () => {
+    /** One clip with music under it: one picture layer, and one part of the streamed engine at up to a minute. */
+    const clip = (canvas: { width: number; height: number; fps: number }, seconds = 2): Timeline =>
+      tl(
+        [
+          {
+            media_ref: "/video.mp4",
+            source_in: 0,
+            source_out: seconds,
+            timeline_in: 0,
+            timeline_out: seconds,
+          },
+          {
+            kind: "audio",
+            media_ref: "/music.wav",
+            source_in: 0,
+            source_out: seconds,
+            timeline_in: 0,
+            timeline_out: seconds,
+          },
+        ],
+        canvas,
+      );
+    /** x264's own options in a command: from its `-c:v libx264` up to the sound's encoder. */
+    const x264Options = (args: readonly string[]): string[] => {
+      const at = args.lastIndexOf("-c:v");
+      expect(args[at + 1]).toBe("libx264");
+      const end = args.findIndex((arg, index) => index > at && (arg === "-c:a" || arg === "-an"));
+      return args.slice(at, end);
+    };
+    const after = (args: readonly string[], flag: string): string | null => {
+      const at = args.indexOf(flag);
+      return at < 0 ? null : args[at + 1];
+    };
+
+    it("is one command drawn as the streamed engine draws it, x264 with the streamed final's options (one thread, at most 10 frames ahead), and a frugal build is the same command", () => {
+      const canvases: [number, number, number][] = [
+        [4098, 4096, 30],
+        [6144, 3456, 30],
+        [7680, 4320, 30],
+        [8192, 4096, 30],
+        [4096, 8192, 30],
+        [7680, 4320, 24],
+        [7680, 4320, 25],
+        [7680, 4320, 60],
+      ];
+      const settings: { name: string; options: Any; bounded: boolean }[] = [
+        { name: "the normal setting", options: {}, bounded: true },
+        { name: "high quality", options: { quality: "high" }, bounded: true },
+        { name: "the faster setting", options: { faster: true }, bounded: false },
+      ];
+      for (const [width, height, fps] of canvases)
+        for (const { name, options, bounded } of settings) {
+          const label = `${width}x${height}@${fps}, ${name}`;
+          const timeline = clip({ width, height, fps });
+          const plan = buildRenderCommand(timeline, "/large.mp4", { engine: "auto", ...options });
+          expect(plan.selection, label).toMatchObject({
+            policy: "auto",
+            backend: "file-sequence-v1",
+            reason: "bounded-single-pass",
+          });
+          expect(plan.transport, label).toBeUndefined();
+          expect(plan.steps, label).toBeUndefined();
+          expect(plan.encoder, label).toBe(options.faster ? "x264-fast" : "x264-crf");
+          // Every input on one decoder thread and the graph on one thread: the streamed engine's producer's limits.
+          expect(
+            decoderFlags(plan.args).every((entry) => entry.threads === 1),
+            label,
+          ).toBe(true);
+          expect(after(plan.args, "-filter_complex_threads"), label).toBe("1");
+          // x264 runs as the streamed final runs it for the same export: one thread, at most 10 frames ahead where its setting looks further.
+          const x264 = x264Options(plan.args);
+          expect(after(x264, "-threads:v"), label).toBe("1");
+          expect(after(x264, "-rc-lookahead"), label).toBe(bounded ? "10" : null);
+          const streamed = buildRenderCommand(timeline, "/large.mp4", {
+            engine: "partition-pipes-v1",
+            ...options,
+          });
+          expect(streamed.transport, label).toBe("partition-pipes-v1");
+          expect(streamed.steps?.length, label).toBe(1);
+          expect(x264, label).toEqual(x264Options(streamed.args));
+          // The same picture, length and sound as the streamed export.
+          expect(plan.output, label).toEqual(streamed.output);
+          expect(plan.output.width * plan.output.height, label).toBeGreaterThan(4096 * 4096);
+          expect(plan.duration, label).toBe(streamed.duration);
+          expect(plan.audioExpected, label).toBe(streamed.audioExpected);
+          expect(plan.sources, label).toEqual(streamed.sources);
+          // The one pass is the leaner command, so the frugal build (a restart after a memory stop, a start known to be short of memory) is it
+          // too, and it spends no extra memory by the retry's own reading.
+          expect(
+            buildRenderCommand(timeline, "/large.mp4", {
+              engine: "auto",
+              ...options,
+              frugal: true,
+            }),
+            label,
+          ).toEqual(plan);
+          expect(rebuildFrugal(plan)?.args, label).toEqual(plan.args);
+          expect(spendsExtraMemory(plan), label).toBe(false);
+        }
+    });
+
+    it("keeps the streamed engine at and below 4096 x 4096, for a large canvas delivered at or below it, and where one command would not draw the streamed engine's picture or would open too much at once", () => {
+      const eightK = { width: 7680, height: 4320, fps: 30 };
+      const selection = (timeline: Timeline, options: Any = {}) =>
+        buildRenderCommand(timeline, "/large.mp4", { engine: "auto", ...options }).selection;
+      const streamedAsBefore = { backend: "partition-pipes-v1", reason: "resource-pressure" };
+      // At 4096 x 4096 x264 runs on two threads in the streamed final, with its own lookahead.
+      expect(selection(clip({ width: 4096, height: 4096, fps: 30 }))).toMatchObject(
+        streamedAsBefore,
+      );
+      // An 8K canvas delivered at 2160p: x264 delivers a 4K picture on two threads, the producers draw 8K.
+      expect(selection(clip(eightK), { resolution: "2160p" })).toMatchObject(streamedAsBefore);
+      // Two minutes: the streamed engine draws it in two parts (one command over two parts' sources is not always their pictures).
+      expect(selection(clip(eightK, 120))).toMatchObject(streamedAsBefore);
+      // A frame rate that is not whole: the streamed engine's window of the timeline is not the canvas's.
+      expect(selection(clip({ ...eightK, fps: 29.97 }))).toMatchObject(streamedAsBefore);
+      // More clips than one command may open at once.
+      const many = tl(
+        Array.from({ length: CHIP_ONE_PASS_MAX_CLIPS + 1 }, (_, index) => ({
+          media_ref: "/video.mp4",
+          source_in: index,
+          source_out: index + 1,
+          timeline_in: index,
+          timeline_out: index + 1,
+        })),
+        eightK,
+      );
+      expect(selection(many)).toMatchObject(streamedAsBefore);
+      // Two pictures at once (a clip over another).
+      const stacked = tl(
+        [
+          { media_ref: "/a.mp4", source_in: 0, source_out: 2, timeline_in: 0, timeline_out: 2 },
+          { media_ref: "/b.mp4", source_in: 0, source_out: 2, timeline_in: 1, timeline_out: 3 },
+        ],
+        eightK,
+      );
+      expect(selection(stacked)).toMatchObject(streamedAsBefore);
+      // The engines chosen by hand are untouched.
+      expect(
+        buildRenderCommand(clip(eightK), "/large.mp4", { engine: "partition-pipes-v1" }).transport,
+      ).toBe("partition-pipes-v1");
+      expect(
+        buildRenderCommand(clip(eightK), "/large.mp4", { engine: "file-sequence-v1" }).selection,
+      ).toMatchObject({ backend: "file-sequence-v1", reason: "standard-policy" });
+      // A frugal build of an export that streams streams too.
+      expect(selection(clip(eightK, 120), { frugal: true })).toMatchObject(streamedAsBefore);
     });
   });
 
@@ -4802,6 +5396,88 @@ describe("exportTimelineTool", () => {
     expect(String(bad.error)).toContain("unsupported");
     const mp4 = (await exportTimelineTool({ format: "mp4" }, ctx)) as Any;
     expect(mp4.ok).toBe(false); // empty timeline -> render error
+  });
+
+  // art-daddy/backlog#273: a timeline look takes both speed-ups as it ships (tools/lookLean.ts): it reads a layer from the
+  // file's preview copy and draws the frame at the look's own size. An export never does, whatever the switch says. The
+  // look beside it, in the same project with the same copy on disk, shows the switch really is on.
+  it("never reads a look's preview copy or draws at a look's size, with the look switch as it ships or set to both", async () => {
+    const { ctx, fs } = await renderCtx(() => ({ code: 0, stderr: "" }));
+    const ran: string[][] = [];
+    const runner: ClientToolContext["runner"] = {
+      run: async (program, args, signal, cwd, onStdout) => {
+        if (program === "ffmpeg") ran.push(args);
+        // The source as a probe reads it: an 8-bit SDR picture, whose copy may stand for it in a look.
+        if (
+          program === "ffprobe" &&
+          args.includes("-show_streams") &&
+          /a\.mp4$/.test(args[args.length - 1])
+        )
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              format: { format_name: "mov,mp4", duration: "10", size: "20" },
+              streams: [
+                {
+                  codec_type: "video",
+                  codec_name: "h264",
+                  width: 1080,
+                  height: 1920,
+                  pix_fmt: "yuv420p",
+                  r_frame_rate: "30/1",
+                  avg_frame_rate: "30/1",
+                },
+              ],
+            }),
+            stderr: "",
+          };
+        return ctx.runner.run(program, args, signal, cwd, onStdout);
+      },
+    };
+    const project: ClientToolContext = {
+      ...ctx,
+      runner,
+      lookDecode: createLookDecoder({ os: () => "linux", storage: null, now: () => 1 }),
+    };
+    await addClipsTool(
+      { entries: [{ media_ref: "a.mp4", timeline_in: 0, timeline_out: 60 }] },
+      project,
+    );
+    const original = "C:/proj/a.mp4";
+    const copy = joinPath("C:/proj", proxyRel(original));
+    await fs.writeTextFile(copy, "the preview copy");
+    const inputsOf = (args: string[]): string[] => args.filter((_, i) => args[i - 1] === "-i");
+    const graphOf = (args: string[]): string => args[args.indexOf("-filter_complex") + 1] ?? "";
+    try {
+      for (const word of [null, "both"]) {
+        if (word === null) localStorage.removeItem("artdaddy-look-lean-v1");
+        else localStorage.setItem("artdaddy-look-lean-v1", word);
+        ran.length = 0;
+        const look = (await inspectTimelineTool({ start_frame: 30 }, project)) as Any;
+        expect(look.ok, JSON.stringify(look).slice(0, 400)).toBe(true);
+        const frames = ran.filter((args) => args.includes("-filter_complex"));
+        expect(frames, `look, switch ${String(word)}`).toHaveLength(1);
+        expect(inputsOf(frames[0]), `the look reads the copy, switch ${String(word)}`).toEqual([
+          copy,
+        ]);
+        expect(graphOf(frames[0])).toContain("s=432x768");
+
+        ran.length = 0;
+        const r = (await exportTimelineTool({}, project)) as Any;
+        expect(r.ok, JSON.stringify(r).slice(0, 400)).toBe(true);
+        await whenExportsSettle();
+        const renders = ran.filter((args) => args.includes("-filter_complex"));
+        expect(renders.length, `export, switch ${String(word)}`).toBeGreaterThan(0);
+        for (const args of renders) {
+          expect(inputsOf(args), "an export read the look's copy").not.toContain(copy);
+          expect(inputsOf(args)).toContain(original);
+          expect(graphOf(args)).toMatch(/1080[x:]1920/);
+          expect(graphOf(args), "an export drew at the look's size").not.toMatch(/432[x:]768/);
+        }
+      }
+    } finally {
+      localStorage.removeItem("artdaddy-look-lean-v1");
+    }
   });
 
   it("renders the deliverable into the OS Downloads dir, not the project", async () => {

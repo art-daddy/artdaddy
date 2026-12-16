@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
 
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
-import type { CommandRunner } from "./command";
+import { startedForLook, type CommandRunner } from "./command";
 import type { ClientToolContext } from "./context";
 import { laplacianVariance, noiseSigma } from "./frameMeasures";
 import {
@@ -20,7 +20,9 @@ import { paceModel, spanLimitS, SPEECH_PACE_KEY, type SpeechBackend } from "./sp
 import { CAP_S } from "./speechPlan";
 import { ProjectStoreAccess, joinPath, type FsLike } from "./store";
 import { createLookDecoder } from "./lookDecode";
+import { __resetLookPool, LookPool, TIMELINE_LOOK_SLOTS } from "./lookPool";
 import type { LookReport } from "./lookReport";
+import { proxyRel } from "../preview/proxyPaths";
 import { registerLibraryClip } from "./import";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { emptyTimeline } from "../timeline/model";
@@ -1798,6 +1800,384 @@ describe("inspectTimelineTool", () => {
     );
     expect(captions).toEqual(reported);
   });
+
+  // art-daddy/backlog#273: four looks at once ran sixteen ffmpeg (four lanes each), and in the field one frame of a
+  // 480x272 clip then took two minutes. The app runs at most four timeline frames at once, whoever asks, however many
+  // processes its pool lets media looks run.
+  it("four looks at once run at most four ffmpeg at a time between them, and every frame still comes back", async () => {
+    __resetLookPool(new LookPool(16));
+    const fs = new MockFs();
+    seedTimeline(fs, longTimeline(900));
+    let inFlight = 0;
+    let peak = 0;
+    const inner = frameRunner(fs);
+    const runner: CommandRunner = {
+      run: async (...a: Parameters<CommandRunner["run"]>) => {
+        if (a[0] !== "ffmpeg") return inner.run(...a);
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await new Promise((r) => setTimeout(r, 5));
+        try {
+          return await inner.run(...a);
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    };
+    const looks = (await Promise.all(
+      [0, 200, 400, 600].map((start) =>
+        inspectTimelineTool(
+          { start_frame: start, end_frame: start + 200, max_frames: 12 },
+          ctxWith(runner, fs),
+        ),
+      ),
+    )) as Any[];
+    for (const r of looks) expect(r.frames_attached).toBe(12);
+    expect(peak, "frames rendered one at a time").toBeGreaterThan(1);
+    expect(peak, "more timeline frames at once than the app allows").toBeLessThanOrEqual(
+      TIMELINE_LOOK_SLOTS,
+    );
+  });
+
+  // art-daddy/backlog#273: a look's frames ran at the window's speed on Windows while exports ran at full speed.
+  it("starts every frame's ffmpeg as a look's, which the app runs at full speed", async () => {
+    const fs = new MockFs();
+    seedTimeline(fs, longTimeline(900));
+    const inner = frameRunner(fs);
+    const asLook: boolean[] = [];
+    const runner: CommandRunner = {
+      run: (...a: Parameters<CommandRunner["run"]>) => {
+        if (a[0] === "ffmpeg") asLook.push(startedForLook());
+        return inner.run(...a);
+      },
+    };
+    const r = (await inspectTimelineTool(
+      { start_frame: 0, end_frame: 900, max_frames: 6 },
+      ctxWith(runner, fs),
+    )) as Any;
+    expect(r.frames_attached).toBe(6);
+    expect(asLook).toEqual([true, true, true, true, true, true]);
+  });
+
+  // art-daddy/backlog#273: the seek of a frame deep in a clip lands early so a screen recording's gaps are filled as the
+  // export fills them. A source whose probe says its frames come at one constant rate has no gap: one second is enough.
+  it.each([
+    { rates: ["30/1", "30/1"], early: 1 },
+    { rates: ["30/1", "1785/71"], early: 2 }, // a screen recording: frames missing, a lower average
+    { rates: null, early: 2 }, // the probe said nothing
+  ])(
+    "seeks a frame deep in a clip $early s early for a source with rates $rates",
+    async ({ rates, early }) => {
+      const fs = new MockFs();
+      seedTimeline(fs, longTimeline(900));
+      const inner = frameRunner(fs);
+      const runner: CommandRunner = {
+        run: async (...a: Parameters<CommandRunner["run"]>) => {
+          if (a[0] === "ffprobe" && a[1].includes("-show_streams"))
+            return {
+              code: rates ? 0 : 1,
+              stdout: rates
+                ? JSON.stringify({
+                    format: { format_name: "mov,mp4", duration: "30", size: "1000" },
+                    streams: [
+                      {
+                        codec_type: "video",
+                        width: 200,
+                        height: 100,
+                        codec_name: "h264",
+                        pix_fmt: "yuv420p",
+                        r_frame_rate: rates[0],
+                        avg_frame_rate: rates[1],
+                      },
+                    ],
+                  })
+                : "",
+              stderr: "",
+            };
+          return inner.run(...a);
+        },
+      };
+      const r = (await inspectTimelineTool(
+        { start_frame: 600 },
+        {
+          ...ctxWith(runner, fs),
+          // no GPU proof runs among the frames counted here
+          lookDecode: createLookDecoder({ os: () => "linux", storage: null, now: () => 1 }),
+        },
+      )) as Any;
+      expect(r.ok, JSON.stringify(r).slice(0, 400)).toBe(true);
+      const args = inner.calls[0].args;
+      // frame 600 is 20 s into the clip
+      expect(Number(args[args.indexOf("-ss") + 1])).toBeCloseTo(20 - early, 6);
+    },
+  );
+
+  // art-daddy/backlog#273: each lane took every decoder thread ffmpeg would give it. A look now asks for its share of the
+  // PC's logical processors, shared by the processes the app runs at once (tools/lookPool.ts).
+  it("gives each frame's decoder its share of the PC's processors", async () => {
+    __resetLookPool();
+    vi.stubGlobal("navigator", { ...globalThis.navigator, hardwareConcurrency: 16 });
+    try {
+      const fs = new MockFs();
+      seedTimeline(fs, longTimeline(900));
+      const runner = frameRunner(fs);
+      const r = (await inspectTimelineTool(
+        { start_frame: 0, end_frame: 900, max_frames: 6 },
+        ctxWith(runner, fs),
+      )) as Any;
+      expect(r.frames_attached).toBe(6);
+      for (const c of runner.calls) expect(c.args[c.args.indexOf("-threads:v") + 1]).toBe("4");
+      const one = frameRunner(fs);
+      await inspectTimelineTool({ start_frame: 450 }, ctxWith(one, fs));
+      // a look of one frame alone may use the whole PC
+      expect(one.calls[0].args[one.calls[0].args.indexOf("-threads:v") + 1]).toBe("16");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // art-daddy/backlog#273: the look switch (lookLean.ts), both speed-ups on as it ships (decided 15 Dec 2026): a layer whose
+  // preview copy exists and can stand for it is read from the copy (in software), and the frame is composited at the look's
+  // size. "off" switches both off. An export never reads the switch (timeline/render.test.ts).
+  describe("the look switch", () => {
+    const LEAN = "artdaddy-look-lean-v1";
+    const wide = {
+      units: "frames",
+      canvas: { width: 1920, height: 1080, fps: 30 },
+      tracks: [
+        {
+          id: "v1",
+          kind: "video",
+          z: 0,
+          clips: [
+            {
+              id: "c1",
+              kind: "video",
+              media_ref: "/a.mp4",
+              source_in: 0,
+              source_out: 900,
+              timeline_in: 0,
+              timeline_out: 900,
+            },
+          ],
+        },
+      ],
+      failures: [],
+    };
+    /** A runner whose probe says `facts` of the picture (its pixel format, and its colour where given), and which puts a
+     *  preview copy where the app keeps one, if `copy`. */
+    const setup = (facts: string | Record<string, string>, copy: boolean) => {
+      const fs = new MockFs();
+      seedTimeline(fs, wide);
+      const inner = gpu(frameRunner(fs));
+      const copies: string[] = [];
+      const probed: string[] = [];
+      const runner: CommandRunner = {
+        run: async (...a: Parameters<CommandRunner["run"]>) => {
+          if (a[0] === "ffprobe" && a[1].includes("-show_streams")) {
+            const source = a[1][a[1].length - 1];
+            probed.push(source);
+            if (copy) {
+              const at = joinPath(DIR, proxyRel(source));
+              fs.touch(at);
+              copies.push(at);
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                format: { format_name: "mov,mp4", duration: "30", size: "1000" },
+                streams: [
+                  {
+                    codec_type: "video",
+                    width: 1920,
+                    height: 1080,
+                    codec_name: "h264",
+                    ...(typeof facts === "string" ? { pix_fmt: facts } : facts),
+                    r_frame_rate: "30/1",
+                    avg_frame_rate: "30/1",
+                  },
+                ],
+              }),
+              stderr: "",
+            };
+          }
+          return inner.run(...a);
+        },
+      };
+      return { fs, inner, runner, copies, probed };
+    };
+    const look = async (s: ReturnType<typeof setup>): Promise<string[]> => {
+      const r = (await inspectTimelineTool(
+        { start_frame: 600 },
+        { ...ctxWith(s.runner, s.fs), lookDecode: windows() },
+      )) as Any;
+      expect(r.ok, JSON.stringify(r).slice(0, 400)).toBe(true);
+      return s.inner.renders[s.inner.renders.length - 1];
+    };
+    const inputs = (args: string[]): string[] => args.filter((_, i) => args[i - 1] === "-i");
+    const graph = (args: string[]): string => args[args.indexOf("-filter_complex") + 1];
+    /** The switch as stored, or nothing stored (null). */
+    const switchTo = (word: string | null): void =>
+      word === null ? localStorage.removeItem(LEAN) : localStorage.setItem(LEAN, word);
+    afterEach(() => localStorage.removeItem(LEAN));
+
+    it("is both on as it ships: with nothing set, an 8-bit SDR layer is read from its copy in software, composited at the look's size", async () => {
+      for (const word of [null, "both"]) {
+        switchTo(word);
+        const s = setup("yuv420p", true);
+        const args = await look(s);
+        expect(s.copies, String(word)).toHaveLength(1);
+        expect(inputs(args), String(word)).toEqual([s.copies[0]]);
+        expect(args, String(word)).not.toContain("-hwaccel");
+        expect(graph(args), String(word)).toContain("s=768x432");
+        expect(graph(args), String(word)).not.toContain("1920x1080");
+      }
+    });
+
+    it("switched off, reads the original at the canvas's size, on the GPU where it may, even where a copy is kept", async () => {
+      switchTo("off");
+      const s = setup("yuv420p", true);
+      const args = await look(s);
+      expect(s.copies).toHaveLength(1);
+      expect(inputs(args)).not.toContain(s.copies[0]);
+      expect(inputs(args)).toEqual([s.probed[0]]);
+      expect(graph(args)).toContain("s=1920x1080");
+      expect(graph(args)).not.toContain("768x432");
+      expect(args).toContain("-hwaccel");
+    });
+
+    it("keeps the original for a 10-bit, an HDR or a wide-gamut layer, and for a layer with no copy, whatever the switch says", async () => {
+      const kept: Array<[string, Record<string, string>, boolean]> = [
+        ["10-bit", { pix_fmt: "yuv420p10le" }, true],
+        [
+          "HDR10",
+          { pix_fmt: "yuv420p10le", color_transfer: "smpte2084", color_primaries: "bt2020" },
+          true,
+        ],
+        ["PQ at 8 bits", { pix_fmt: "yuv420p", color_transfer: "smpte2084" }, true],
+        ["HLG at 8 bits", { pix_fmt: "yuv420p", color_transfer: "arib-std-b67" }, true],
+        ["wide gamut", { pix_fmt: "yuv420p", color_primaries: "bt2020" }, true],
+        ["no copy", { pix_fmt: "yuv420p" }, false],
+      ];
+      for (const word of [null, "both", "copy"])
+        for (const [what, facts, copy] of kept) {
+          switchTo(word);
+          const s = setup(facts, copy);
+          const args = await look(s);
+          const label = `${what}, switch ${String(word)}`;
+          expect(inputs(args), label).toEqual([s.probed[0]]);
+          expect(
+            inputs(args).some((p) => p.includes("proxies")),
+            label,
+          ).toBe(false);
+          // the size follows the switch alone: "copy" keeps the canvas's
+          expect(graph(args), label).toContain(word === "copy" ? "s=1920x1080" : "s=768x432");
+        }
+    });
+
+    // Review of art-daddy/artdaddy#206, later item 2: the mode is on by default and can be switched, so a frame drawn in one
+    // mode must never answer a look in another. Each mode's frame keeps its own name in the project's cache.
+    it("never serves a frame drawn in one mode for a look in another, in either order", async () => {
+      const cached = () => {
+        const fs = new StatFs();
+        seedTimeline(fs, wide);
+        fs.touch("/a.mp4");
+        fs.sizes.set(joinPath("/a.mp4"), 1000);
+        return { fs, runner: frameRunner(fs) };
+      };
+      const lookIn = async (
+        c: ReturnType<typeof cached>,
+        word: string | null,
+      ): Promise<{ path: string; ran: string[][] }> => {
+        switchTo(word);
+        const before = c.runner.calls.length;
+        const r = (await inspectTimelineTool({ start_frame: 12 }, ctxWith(c.runner, c.fs))) as Any;
+        expect(r.ok, JSON.stringify(r).slice(0, 400)).toBe(true);
+        return {
+          path: (r._attachments as Any[])[0].path,
+          ran: c.runner.calls.slice(before).map((call) => call.args),
+        };
+      };
+      const one = cached();
+      const off = await lookIn(one, "off");
+      expect(off.ran).toHaveLength(1);
+      expect(graph(off.ran[0])).toContain("s=1920x1080");
+      // switched on: drawn again, in its own mode, under a name of its own
+      const both = await lookIn(one, "both");
+      expect(both.ran, "a frame drawn off answered a look with both on").toHaveLength(1);
+      expect(graph(both.ran[0])).toContain("s=768x432");
+      expect(both.path).not.toBe(off.path);
+      // each mode's frame answers its own mode again, never the other's; nothing set is both
+      const offAgain = await lookIn(one, "off");
+      expect(offAgain.ran, "a frame drawn with both on answered a look switched off").toHaveLength(
+        0,
+      );
+      expect(offAgain.path).toBe(off.path);
+      const asShipped = await lookIn(one, null);
+      expect(asShipped.ran).toHaveLength(0);
+      expect(asShipped.path).toBe(both.path);
+      // the size or the copy alone is a mode of its own
+      const size = await lookIn(one, "size");
+      const copy = await lookIn(one, "copy");
+      expect(size.ran).toHaveLength(1);
+      expect(copy.ran).toHaveLength(1);
+      expect(new Set([off.path, both.path, size.path, copy.path]).size).toBe(4);
+      // the opposite order: both first, then off on a fresh cache
+      const two = cached();
+      const first = await lookIn(two, null);
+      const then = await lookIn(two, "off");
+      expect(first.ran).toHaveLength(1);
+      expect(then.ran, "a frame drawn with both on answered a look switched off").toHaveLength(1);
+      expect(graph(then.ran[0])).toContain("s=1920x1080");
+    });
+
+    // Review of art-daddy/artdaddy#206, later item 3: every source is probed (its seek margin, and whether its copy may stand
+    // for it), so a probe that hangs on a slow disk must end with the look's Stop, as its frames' processes do.
+    it("ends a source's probe with the look's Stop: a probe that hangs never holds the look", async () => {
+      const fs = new MockFs();
+      seedTimeline(fs, wide);
+      const inner = frameRunner(fs);
+      const stop = new AbortController();
+      let probing: () => void = () => undefined;
+      const asked = new Promise<void>((resolve) => (probing = resolve));
+      let answeredLate = false;
+      const late: ReturnType<typeof setTimeout>[] = [];
+      const runner: CommandRunner = {
+        run: (...a: Parameters<CommandRunner["run"]>) => {
+          if (a[0] === "ffprobe" && a[1].includes("-show_streams")) {
+            probing();
+            // answers when its process is stopped, or, much later, on its own
+            return new Promise((resolve) => {
+              const done = (): void => resolve({ code: 1, stdout: "", stderr: "stopped" });
+              late.push(
+                setTimeout(() => {
+                  answeredLate = true;
+                  done();
+                }, 4000),
+              );
+              a[2]?.addEventListener("abort", done, { once: true });
+            });
+          }
+          return inner.run(...a);
+        },
+      };
+      try {
+        const looking = inspectTimelineTool(
+          { start_frame: 600 },
+          { ...ctxWith(runner, fs), signal: stop.signal, lookDecode: windows() },
+        );
+        await asked;
+        stop.abort();
+        const r = (await looking) as Any;
+        expect(answeredLate, "the look waited for the probe to end on its own").toBe(false);
+        expect(r.ok).toBe(false);
+        expect(String(r.error)).toMatch(/cancel/i);
+        expect(inner.calls, "a frame was rendered after the Stop").toHaveLength(0);
+      } finally {
+        for (const t of late) clearTimeout(t);
+      }
+    }, 15_000);
+  });
 });
 
 /** MockFs plus the cheap size the frame cache keys on. Without `stat` the store's byteSize
@@ -2684,6 +3064,24 @@ describe("a look reports what it did", () => {
     };
     const args = { start_frame: 0, end_frame: 60, max_frames: 3 };
 
+    // art-daddy/backlog#273: a timeline look of 12 frames was stopped at 5 minutes with nothing on its row but a spinner.
+    it("tells the call's row how many of its frames are made, one at a time, up to all of them", async () => {
+      const fs = setup(new StatFs());
+      const told: Array<{ done: number; total: number; unit: string }> = [];
+      const r = (await inspectTimelineTool(args, {
+        ...ctxWith(frameRunner(fs), fs),
+        lookDecode: createLookDecoder({ os: () => "linux", storage: null, now: () => 1 }),
+        progress: (p) => told.push({ ...p }),
+      })) as Any;
+      expect(r.frames_attached).toBe(3);
+      expect(told.map((t) => [t.done, t.total, t.unit])).toEqual([
+        [0, 3, "frames"],
+        [1, 3, "frames"],
+        [2, 3, "frames"],
+        [3, 3, "frames"],
+      ]);
+    });
+
     it("says each frame was decoded on the GPU, with the source's facts, and that the time was real", async () => {
       const fs = setup(new StatFs());
       const { ctx, reports } = watched({
@@ -3026,5 +3424,52 @@ describe("inspectMediaTool reports where the voice filter heard no voice", () =>
     expect(r.transcript.language).toBe("en");
     expect(r.transcript).not.toHaveProperty("no_speech");
     expect(r.transcript).not.toHaveProperty("speech");
+  });
+});
+
+// A look's row in the chat hears how many of its frames are made, as they are made (art-daddy/backlog#273: 4K looks of
+// 13 s and timeline looks stopped at 5 minutes showed nothing but a spinner). Through the real tool, on fake ffmpeg.
+describe("a look says how far it is while it runs", () => {
+  type Told = { done: number; total: number; unit: string };
+  const project = (): MockFs => {
+    const fs = new MockFs();
+    fs.touch(joinPath(DIR, "vid.mp4"));
+    fs.putBytes("C:/res/fonts/Poppins-Regular.ttf", new Uint8Array([1]));
+    return fs;
+  };
+  const watchedLook = (fs: MockFs, failFrame?: (t: number) => boolean) => {
+    const told: Told[] = [];
+    const ctx: ClientToolContext = {
+      ...ctxWith(mediaRunner(fs, { probe: VIDEO_PROBE, failFrame }), fs),
+      progress: (p) => told.push({ ...p }),
+    };
+    return { ctx, told };
+  };
+
+  it("inspect_media: from none of its frames to all of them, one at a time, never past the count", async () => {
+    const fs = project();
+    const { ctx, told } = watchedLook(fs);
+    const r = (await inspectMediaTool({ media_ref: "vid.mp4", max_frames: 4 }, ctx)) as Any;
+    expect(r.frames_attached).toBe(4);
+    expect(told[0]).toEqual({ done: 0, total: 4, unit: "frames" });
+    expect(told.at(-1)).toEqual({ done: 4, total: 4, unit: "frames" });
+    expect(told.map((t) => t.done)).toEqual([0, 1, 2, 3, 4]);
+  });
+
+  it("counts a frame that could not be read as finished, so the count still reaches the end", async () => {
+    const fs = project();
+    const { ctx, told } = watchedLook(fs, (t) => t > 6);
+    const r = (await inspectMediaTool({ media_ref: "vid.mp4", max_frames: 4 }, ctx)) as Any;
+    expect(r.frames.some((f: Any) => f.error)).toBe(true);
+    expect(told.at(-1)).toEqual({ done: 4, total: 4, unit: "frames" });
+  });
+
+  it("works the same with nobody listening (an outside agent, the eval lane)", async () => {
+    const fs = project();
+    const r = (await inspectMediaTool(
+      { media_ref: "vid.mp4", max_frames: 4 },
+      ctxWith(mediaRunner(fs, { probe: VIDEO_PROBE }), fs),
+    )) as Any;
+    expect(r.frames_attached).toBe(4);
   });
 });

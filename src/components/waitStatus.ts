@@ -3,7 +3,8 @@
 // The old line said "working…" whatever was happening, so a person could not tell a model that was
 // thinking from a transcription that had stalled from a turn that wanted their OK. This names the wait,
 // shows how long it has lasted once that is worth showing, and after half a minute says the one thing
-// that matters then: it is still going, and Stop is there.
+// that matters then: it is still going, and Stop is there. The row of a running tool call says the same
+// of that call, beside its own words: how long it has run, and how far it says it is (`rowClock`).
 import type { LiveCall, LiveRequest, LiveRound } from "../store/liveWait";
 import { modelDownloadNote } from "../store/modelDownload";
 import { runningPhrase } from "./toolSummary";
@@ -177,4 +178,41 @@ export function clockText(totalSeconds: number): string {
   const m = Math.floor((s % 3600) / 60);
   const sec = String(s % 60).padStart(2, "0");
   return h > 0 ? `${h}:${String(m).padStart(2, "0")}:${sec}` : `${m}:${sec}`;
+}
+
+/** What the chat's row of a running call shows beside its words. */
+export interface RowClock {
+  /** How long the row's longest-running call has been running. */
+  elapsedS: number;
+  /** Whether that is long enough to show (the same few seconds as the status line). */
+  showElapsed: boolean;
+  /** How far that same call says it is ("2 of 4 frames"), once it is worth showing; null when it has not said. */
+  progress: string | null;
+}
+
+/** The live facts of a row of tool calls: of its calls (`callIds`) that are running in the live turn (`live`), the one
+ *  running longest, its time and its own progress. Null when none of them is running: a row from history, a call that
+ *  has ended, or one the live record never saw. Progress is shown only with the time, and only when there is more than
+ *  one thing to count. */
+export function rowClock(
+  callIds: readonly string[],
+  live: readonly LiveCall[],
+  now: number,
+): RowClock | null {
+  let oldest: LiveCall | null = null;
+  for (const call of live)
+    if (callIds.includes(call.id) && (!oldest || call.startedAt < oldest.startedAt)) oldest = call;
+  if (!oldest) return null;
+  const at = finite(now, 0);
+  const elapsedS = Math.min(
+    CLOCK_MAX_S,
+    Math.max(0, Math.floor((at - finite(oldest.startedAt, at)) / 1000)),
+  );
+  const showElapsed = elapsedS >= SHOW_ELAPSED_AFTER_S;
+  const p = oldest.progress;
+  const progress =
+    showElapsed && p && p.total > 1 && p.done >= 0 && p.done <= p.total
+      ? `${p.done} of ${p.total} ${p.unit}`
+      : null;
+  return { elapsedS, showElapsed, progress };
 }

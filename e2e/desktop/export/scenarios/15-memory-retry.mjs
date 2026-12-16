@@ -184,7 +184,7 @@ function journalStates() {
 /** The memory of the app's ffmpeg processes, every `everyMs`, each process on its own (kernel counters: working set and private
  *  bytes), so each attempt's peak can be read from the samples of its own final. */
 function memorySeries(appPid, everyMs = 500) {
-  const script = `while ($true) { $t = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); Get-CimInstance Win32_Process -Filter "Name='artdaddy-ffmpeg.exe' AND ParentProcessId=${Number(appPid)}" | ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f $t, $_.ProcessId, [int64]$_.WorkingSetSize, [int64]$_.PrivatePageCount, ($(if ($_.CommandLine -match 'segments\\.ffconcat') { 'final' } elseif ($_.CommandLine -match 'ffv1') { 'producer' } elseif ($_.CommandLine -match 'nut') { 'sound' } else { 'other' })) }; '#' + $t; [Console]::Out.Flush(); Start-Sleep -Milliseconds ${everyMs} }`;
+  const script = `while ($true) { $t = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); Get-CimInstance Win32_Process -Filter "Name='artdaddy-ffmpeg.exe' AND ParentProcessId=${Number(appPid)}" | ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f $t, $_.ProcessId, [int64]$_.WorkingSetSize, [int64]$_.PrivatePageCount, ($(if ($_.CommandLine -match 'segments\\.ffconcat') { 'final' } elseif ($_.CommandLine -match 'ffv1|-c:v rawvideo') { 'producer' } elseif ($_.CommandLine -match 'nut') { 'sound' } else { 'other' })) }; '#' + $t; [Console]::Out.Flush(); Start-Sleep -Milliseconds ${everyMs} }`;
   const proc = spawn("powershell", ["-NoProfile", "-Command", script], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
   const samples = [];
   let current = [];
