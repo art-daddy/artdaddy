@@ -26,6 +26,18 @@
 #
 # Deliberate bypass (rare): git push --no-verify
 
+# A hook that dies of a signal must never pass. Git for Windows takes such a death for success and pushes: the shell
+# reports a death by signal N as exit code N*256, and git reads only the low byte, 0 (art-daddy/backlog#642). So no
+# signal this shell can catch may end it. Whatever ran `git push` being stopped closes the pipe this hook writes to:
+# with SIGPIPE ignored, the next write only fails and the hook carries on to its own verdict. A hang-up, Ctrl+C,
+# Ctrl+\ or a termination ends it as a failure. SIGKILL cannot be caught: `kill -9` of this shell still lets the push
+# through on Windows.
+trap '' PIPE
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 131' QUIT
+trap 'exit 143' TERM
+
 NL='
 '
 MAIN_PUSH=0

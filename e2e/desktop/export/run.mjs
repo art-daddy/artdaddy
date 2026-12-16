@@ -253,7 +253,16 @@ async function main() {
         if (!app.running()) await app.launch(`before ${s.name}`);
         await app.alive();
         if (s.needsMcp) {
-          const holder = mcpPortHolder();
+          // The app opens its MCP door a moment after its page answers; on a slow PC (the QA machine's two processors) the
+          // door can still be shut then, so look again for up to 60 s before giving the scenario up.
+          let holder = mcpPortHolder();
+          const looked = performance.now();
+          while (holder !== app.pid && performance.now() - looked < 60_000) {
+            await sleep(2000);
+            holder = mcpPortHolder();
+          }
+          if (performance.now() - looked >= 2000)
+            t.note(`the MCP door opened ${holder === app.pid ? `after ${Math.round(performance.now() - looked)} ms` : "not within 60 s"}`);
           if (holder !== app.pid) {
             t.notRun(`MCP port 19787 is held by ${holder ?? "nobody"}, not this run's app (pid ${app.pid})`);
             throw new NotRun();
