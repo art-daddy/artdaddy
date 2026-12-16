@@ -112,7 +112,7 @@ test("C2: Compact by hand sends the focus, shows it running, folds into one line
   const folded = await cw.textSeenAt(/Conversation compacted/);
   record(
     cw.wait("compaction answer to the folded line"),
-    folded - cw.epoch(cw.desk.requests[0].answeredAt),
+    folded - cw.noted(cw.desk.requests[0].answeredAt),
   );
   // The server's numbers (231K -> 47K), or the app's own estimate said as "about".
   await expect(cw.compactedLine).toContainText(/231K\s*→\s*47K|about/);
