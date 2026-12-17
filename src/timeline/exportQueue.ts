@@ -987,8 +987,9 @@ function hardwareEncoderFailedIn(stderr: string): boolean {
 }
 
 /** What the app process kept of a failed run, for the rule below: all it printed (the failure's own words carry an excerpt of
- *  it, which can leave out the line that names the encoder), its own word on how the last export worker to end ended, and the
- *  engine the run was on. An export with no app process (the page ran it) has its excerpt alone. */
+ *  it, which can leave out the line that names the encoder), its own word on how the worker of the step the run failed on ended
+ *  (a failed export's output ends with that step's own, jobs.rs `end_with_own_words`), and the engine the run was on. An export
+ *  with no app process (the page ran it) has its excerpt alone. */
 export interface FailedRunEvidence {
   readonly stderr?: string;
   readonly encoder?: NativeRunFacts["encoder"];
@@ -999,7 +1000,7 @@ export interface FailedRunEvidence {
  *  crashes): that worker crashed, or, on the streamed engine where the final encoder only encodes what the parts hand it, it
  *  ended with an error before anything else was stopped. A worker that also reads the sources (one pass, a segment) and ended
  *  with an error is told by its words alone. A worker that did not run the chip's encoder (a part of a sequence, the sound, the
- *  join that copies the segments) is never the chip's. */
+ *  join that copies the segments, a step that never started) is never the chip's. */
 function encoderGaveOut(run: FailedRunEvidence): boolean {
   const end = run.encoder;
   if (!end?.chip) return false;
@@ -1012,9 +1013,11 @@ function encoderGaveOut(run: FailedRunEvidence): boolean {
  *  PC's memory, a Cancel or the person's. A failure that is only "the render failed" is the chip's when its cause names the
  *  chip's encoder; when a worker said the chip's encoder failed anywhere in what the app process kept of the run, unless the app
  *  process says the encoder was stopped for something else first (a part, a limit, a Cancel); or when the chip's encoder gave
- *  out by itself (a crash prints nothing). A broken source file or a filter that cannot be made fails the same way on any encoder
- *  and names neither. A file that did not pass its check, or a hang, cannot be told apart from the chip's fault and is taken as
- *  one: the processor is the encode that is known to work. */
+ *  out by itself (a crash prints nothing). It is never the chip's when the app process says the step the run failed on ran no
+ *  chip's encoder (a part, the sound, the join that copies the segments, a step that never started): what the other steps said,
+ *  a chip's warning at its start among it, is not that step's failure (review 187-r3, B2). A broken source file or a filter that
+ *  cannot be made fails the same way on any encoder and names neither. A file that did not pass its check, or a hang, cannot be
+ *  told apart from the chip's fault and is taken as one: the processor is the encode that is known to work. */
 export function chipFailureOf(
   choice: ChoiceFacts | undefined,
   error: string,
@@ -1024,6 +1027,7 @@ export function chipFailureOf(
   const code = failureOf(error).code;
   if (code === "verification_failed" || code === "time_limit") return choice.encoder;
   if (code !== "render_failed" && code !== "unknown") return null;
+  if (run.encoder && !run.encoder.chip) return null;
   if (namesHardwareEncoder(error)) return choice.encoder;
   if (run.encoder?.ended !== "stopped" && hardwareEncoderFailedIn(run.stderr ?? ""))
     return choice.encoder;

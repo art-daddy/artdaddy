@@ -6,10 +6,11 @@
 import { describe, expect, it } from "vitest";
 
 import type { ExportReasonCode } from "../api/exportReason";
+import { AMF_B_FRAME_WARNING } from "../test/failureTexts";
 import { failureOf } from "./exportWords";
 import { CHIP_MAKERS, type EncoderKind } from "./exportEncoder";
 import { chipFailureOf, type FailedRunEvidence } from "./exportQueue";
-import { ENCODER_ENDS } from "./nativeDiagnostics";
+import { ENCODER_ENDS, parseNativeDiagnostics } from "./nativeDiagnostics";
 
 /** Words that the failure's reason reads as each code it can give, naming no encoder. */
 const WORDS: Partial<Record<ExportReasonCode, string>> = {
@@ -35,6 +36,9 @@ const CHIP_WORDS = "[h264_videotoolbox @ 0x7fee3df0b640] Error encoding frame: -
 const CHIP_BANNER =
   "[h264_amf @ 0000028ecfad03c0] VBAQ is not supported by cqp Rate Control Method, automatically disabled";
 const SAID = { nothing: "", error: CHIP_WORDS, banner: CHIP_BANNER } as const;
+/** The app process's own account of how a worker ended, in its words (stream.rs `encoder_account`: its keys in this order). */
+const account = (said: { chip: boolean; ended: string; final: boolean; status: string }) =>
+  `native render encoder: ${JSON.stringify(said)}\n`;
 
 const choiceOf = (encoder: EncoderKind) => ({
   encoder,
@@ -86,13 +90,15 @@ describe("the one rule for a failure the graphics chip can cause", () => {
                   // only its name) and the app process does not say the encoder was stopped for something else first; or when the
                   // worker that ran the chip's encoder gave out by itself (it crashed; on the streamed engine, it failed before anything
                   // else was stopped). Never for an end the app process caused or that is not a fault (stopped, killed, early,
-                  // completed), nor for a worker that ran no chip's encoder, whether or not it wrote the file.
+                  // completed), nor when the app process says the step the run failed on ran no chip's encoder, whether or not it wrote
+                  // the file and whatever another step said (review 187-r3, B2).
+                  const own = ended === undefined || chip;
                   const named = said === "error" && ended !== "stopped";
                   const gaveOut =
                     chip &&
                     (ended === "faulted" ||
                       (ended === "failed" && engine === "partition-pipes-v1"));
-                  expect(answer !== null, label).toBe(named || gaveOut);
+                  expect(answer !== null, label).toBe(own && (named || gaveOut));
                 }
     expect(blamed).toBeGreaterThan(0);
   });
@@ -160,5 +166,45 @@ describe("the one rule for a failure the graphics chip can cause", () => {
         }),
         code,
       ).toBeNull();
+  });
+
+  // Review 187-r3 (B2): the join copies the segments on no chip. It crashed after both segments had ended well, each having warned at
+  // its start that it could not read the chip's B-frame capability: the app process says the step the run failed on ran no chip's
+  // encoder, and no other step's words make that failure the chip's. A join that never started (its worker's start refused by
+  // Windows) says so in the same words (jobs.rs `end_with_own_words`), and its raw error carries the whole output, the segments'
+  // words in it, as the failure's cause. Each account is read the way the queue reads it.
+  it("never holds a failure against the chip when the step it failed on ran no chip's encoder, whatever another step said", () => {
+    const segment = account({ chip: true, ended: "completed", final: false, status: "exit 0" });
+    const segments = `${AMF_B_FRAME_WARNING}${segment}`.repeat(2);
+    const joinCrashed = account({
+      chip: false,
+      ended: "faulted",
+      final: true,
+      status: "exit 0xc0000005",
+    });
+    const crash = "native render failed: worker exited with exit code: 0xc0000005\n";
+    const joinNeverStarted = account({
+      chip: false,
+      ended: "unknown",
+      final: true,
+      status: "not started",
+    });
+    const refused =
+      "could not start ffmpeg: could not tie the render worker to the export's job: " +
+      "Not enough quota is available to process this command. (os error 1816)";
+    for (const [what, stderr] of [
+      ["the join crashed", `${segments}${joinCrashed}${crash}`],
+      ["the join never started", `${segments}${joinNeverStarted}${refused}`],
+    ] as const)
+      for (const engine of ENGINES) {
+        const encoder = parseNativeDiagnostics(stderr).encoder;
+        expect(encoder?.chip, what).toBe(false);
+        const error = `ffmpeg render failed (code=-1): ${stderr}`;
+        expect(failureOf(error).code, what).toBe("render_failed");
+        expect(
+          chipFailureOf(choiceOf("amd"), error, { stderr, engine, encoder }),
+          `${what} / ${engine}`,
+        ).toBeNull();
+      }
   });
 });

@@ -225,7 +225,9 @@ impl Supervisor {
       }
       ProcEvent::Stderr(chunk) => {
         if let Some(job) = self.lock().jobs.get_mut(id) {
-          if job.state == JobState::Running && job.parallel.as_ref().is_some_and(|run| run.current(step)) { push_stderr(job, &chunk); }
+          if job.state == JobState::Running && job.parallel.as_ref().is_some_and(|run| run.current(step)) {
+            push_step_stderr(job, step, &chunk);
+          }
         }
       }
       ProcEvent::Exit(code) => self.member_ended(id, step, code, None),

@@ -32,7 +32,7 @@ import {
   type Way,
 } from "../test/exportReadKit";
 import { FakeJobs } from "../test/fakeJobs";
-import { FAILURE_TEXTS } from "../test/failureTexts";
+import { AMF_B_FRAME_WARNING, FAILURE_TEXTS } from "../test/failureTexts";
 import { findClipById, MemFs, registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { agentToolContext } from "../tools/agentStore";
 import type { CommandResult, CommandRunner } from "../tools/command";
@@ -75,6 +75,7 @@ import { addClipsTool } from "./placement";
 import { buildRenderCommand, exportTimelineTool, queueRenderJob, stagingPathFor } from "./render";
 import { producedFraction } from "./exportRestart";
 import { failureOf } from "./exportWords";
+import ownWords from "./__fixtures__/failedStepOwnWords.json";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -2863,8 +2864,8 @@ describe("a long export drawn in segments, when it stops", () => {
   // The same chip failing a segment by crashing, which prints nothing (art-daddy/artdaddy#187, review 187-b at the merge of staging): the app
   // process's own word on the segment's end (stream/group.rs) says it ran the chip's encoder and faulted, and the export starts again on the
   // processor as for the chip's loud failure. The join only copies the segments: its crash is not the chip's, and the chip is not set aside.
-  const encoderWord = (ended: string, final: boolean, chip: boolean) =>
-    `native render encoder: ${JSON.stringify({ chip, ended, final, status: "signal 11" })}\n`;
+  const encoderWord = (ended: string, final: boolean, chip: boolean, status = "signal 11") =>
+    `native render encoder: ${JSON.stringify({ chip, ended, final, status })}\n`;
   const CRASH = "native render failed: worker exited with signal: 11 (SIGSEGV)\n";
 
   it("stopped by a crash of the graphics chip in a segment, which prints nothing, it starts again once by itself on the processor, as for the chip's own words", async () => {
@@ -2897,6 +2898,57 @@ describe("a long export drawn in segments, when it stops", () => {
     inTheJoin(t, first);
     vi.mocked(markChipSuspect).mockClear();
     t.jobs.exit(first, -1, encoderWord("faulted", true, false) + CRASH);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(1);
+    const ended = await whenExportEnds(first);
+    expect(ended).toMatchObject({ state: "failed" });
+    expect(ended?.chipFailed).toBeUndefined();
+    expect(markChipSuspect).not.toHaveBeenCalled();
+    await whenExportsSettle();
+  });
+
+  // Review 187-r3 (B1), its replay: the two segments run side by side, and the second said it ended well after the first said its
+  // worker faulted and before the first's failure was heard. The app process ends the output with the failed segment's own words,
+  // the output its own tests make of that order (jobs/parallel_tests.rs, the same fixture), and the export starts again on the
+  // processor, once, into the one file, as for any crash of the chip.
+  it("stopped by a crash of the graphics chip in one segment while the segment beside it ended well, it starts again once by itself on the processor", async () => {
+    const { t, first } = await longEdit();
+    early(t, first);
+    vi.mocked(markChipSuspect).mockClear();
+    t.jobs.exit(first, -1, ownWords.stderr);
+    await flush(40);
+    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+    expect(t.jobs.submitted).toHaveLength(2);
+    const again = t.jobs.submitted[1];
+    expect((again.meta.telemetry as Any).choice?.encoder ?? "x264", "on the processor").toBe(
+      "x264",
+    );
+    expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+    expect(handed(t, again)).toBe(STAGING_PROCESSOR);
+    expect(listExportRecords()[0]).toMatchObject({
+      attempt: 2,
+      restarted: "processor",
+      restartReason: "chip_failed",
+    });
+    expect(markChipSuspect).toHaveBeenCalledTimes(1);
+    t.jobs.exit(again.id, 0);
+    expect(await whenExportEnds(first)).toMatchObject({ state: "done" });
+    await whenExportsSettle();
+    expect(t.jobs.submitted).toHaveLength(2);
+    expect(await t.fs.exists(DEST)).toBe(true);
+    expect(
+      [...t.fs.files.keys()].filter((key) => key.startsWith("C:/Users/test/Downloads/")),
+    ).toEqual([DEST]);
+  });
+
+  // Review 187-r3 (B2), its replay: each segment warned at its start that it could not read the chip's B-frame capability, encoded on
+  // and ended well; then the join, which copies them on no chip, crashed. A segment's warning is not the join's failure.
+  it("failed by a crash of its join after each segment warned of the chip and ended well, the chip is not set aside", async () => {
+    const { t, first } = await longEdit();
+    inTheJoin(t, first);
+    vi.mocked(markChipSuspect).mockClear();
+    const segment = AMF_B_FRAME_WARNING + encoderWord("completed", false, true, "exit 0");
+    t.jobs.exit(first, -1, segment + segment + encoderWord("faulted", true, false) + CRASH);
     await flush(40);
     expect(t.jobs.submitted).toHaveLength(1);
     const ended = await whenExportEnds(first);

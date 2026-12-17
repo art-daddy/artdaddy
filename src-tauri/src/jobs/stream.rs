@@ -360,7 +360,7 @@ enum EncoderEnd {
   Stopped,
   /// It exited cleanly before all of its input had come.
   Early,
-  /// Its end could not be read.
+  /// Its end could not be read, or it never started (`not_started_account`).
   Unknown,
 }
 
@@ -440,14 +440,42 @@ impl EncoderWorker {
   fn new(writes_file: bool, args: &[String]) -> Self { Self { writes_file, chip: runs_chip_encoder(args) } }
 }
 
+/// How the supervisor's own account of how an export's worker ended starts (`encoder_diagnostics`), as the page reads it
+/// (src/timeline/nativeDiagnostics.ts).
+pub(super) const ENCODER_ACCOUNT: &str = "native render encoder: ";
+/// How the supervisor's own account of why a render failed starts: a step's, on its own or beside others, and the streamed
+/// engine's. The page reads a failure's cause from the last of them on (src/api/exportReason.ts `causeAt`).
+pub(super) const RENDER_FAILED: &str = "native render failed: ";
+pub(super) const STREAMING_RENDER_FAILED: &str = "native streaming render failed: ";
+
 /// The supervisor's own account of how an export's worker ended: whether it wrote the export's file, whether it ran a graphics
 /// chip's encoder (a yes or no only: the line can reach a failure's report, so it never names the encoder), and how it ended.
 /// Printed once a worker has gone and every pipe from it has been read (the streamed engine's once all of its workers have), so
-/// the last such line of a step in a job's output is always the supervisor's, whatever a worker printed. No word of it is one
-/// the page's reason for a failure reads (exportReason.ts): it adds no reason, it only tells the end.
+/// the last such line of a step in a job's output is always the supervisor's, whatever a worker printed; a failed export's
+/// output ends with the failed step's own, told again when a step beside it spoke after it (jobs.rs `end_with_own_words`). No
+/// word of it is one the page's reason for a failure reads (exportReason.ts): it adds no reason, it only tells the end.
 fn encoder_diagnostics(worker: EncoderWorker, end: EncoderEnd, status: Option<&std::process::ExitStatus>) -> String {
-  format!("native render encoder: {}\n", serde_json::json!({ "final": worker.writes_file, "chip": worker.chip, "ended": end,
-    "status": status_words(status) }))
+  encoder_account(worker, end, &status_words(status))
+}
+
+fn encoder_account(worker: EncoderWorker, end: EncoderEnd, status: &str) -> String {
+  format!("{ENCODER_ACCOUNT}{}\n", serde_json::json!({ "final": worker.writes_file, "chip": worker.chip, "ended": end,
+    "status": status }))
+}
+
+/// The account of a step whose worker never started (refused at its start, or a start that failed): it ran no encoder, a chip's
+/// or any other, and has no end to read. The supervisor tells it for a failed step that has no account of its own, so the page
+/// does not read another step's as this one's (jobs.rs `end_with_own_words`).
+pub(super) fn not_started_account(writes_file: bool) -> String {
+  encoder_account(EncoderWorker { writes_file, chip: false }, EncoderEnd::Unknown, "not started")
+}
+
+/// The account a worker gives that wrote the export's file or not, ran a chip's encoder or not, and exited cleanly after all of its
+/// input or crashed (an access violation's status), for the tests of the steps that run beside it (jobs/parallel_tests.rs).
+#[cfg(test)]
+pub(super) fn account_for_tests(writes_file: bool, chip: bool, crashed: bool) -> String {
+  let (end, status) = if crashed { (EncoderEnd::Faulted, "exit 0xc0000005") } else { (EncoderEnd::Completed, "exit 0") };
+  encoder_account(EncoderWorker { writes_file, chip }, end, status)
 }
 
 #[derive(Default)]
@@ -958,7 +986,7 @@ pub(super) fn spawn_single(executable: &Path, spec: &JobSpec, observer: Observer
     match result {
       Ok(()) => observer(ProcEvent::Exit(Some(0))),
       Err(error) => {
-        observer(ProcEvent::Stderr(format!("native render failed: {error}\n")));
+        observer(ProcEvent::Stderr(format!("{RENDER_FAILED}{error}\n")));
         observer(ProcEvent::Exit(Some(-1)));
       }
     }
@@ -1109,7 +1137,7 @@ pub(super) fn spawn(executable: &Path, spec: &JobSpec, observer: Observer,
     match result {
       Ok(()) => observer(ProcEvent::Exit(Some(0))),
       Err(error) => {
-        observer(ProcEvent::Stderr(format!("native streaming render failed: {error}\n")));
+        observer(ProcEvent::Stderr(format!("{STREAMING_RENDER_FAILED}{error}\n")));
         observer(ProcEvent::Exit(Some(-1)));
       }
     }
@@ -2507,6 +2535,10 @@ mod tests {
       (EncoderEnd::Killed, "killed"), (EncoderEnd::Stopped, "stopped"), (EncoderEnd::Early, "early"), (EncoderEnd::Unknown, "unknown")] {
       assert_eq!(said(encoder_diagnostics(final_on_chip, end, None))["ended"], word);
     }
+    // A step whose worker never started ran no encoder, a chip's or any other, and has no end to read (jobs.rs
+    // `end_with_own_words`).
+    assert_eq!(said(not_started_account(true)),
+      serde_json::json!({ "final": true, "chip": false, "ended": "unknown", "status": "not started" }));
   }
 
   // Which of an export's workers ran a graphics chip's encoder, read from the command it ran: the chip's encode (the final of a

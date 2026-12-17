@@ -11,7 +11,7 @@
 // steps write to the job's one output, and a piece cut inside a line would splice two steps' lines together.
 
 use super::{activity, earliest, encoder_diagnostics, encoder_end, execution_deadline, first_cause, join, temporary_diagnostics,
-  Control, EncoderWorker, Failure, JobSpec, Observer, ProcEvent, Registry, StartGuard, StopCause, Weight, WorkerRole};
+  Control, EncoderWorker, Failure, JobSpec, Observer, ProcEvent, Registry, StartGuard, StopCause, Weight, WorkerRole, RENDER_FAILED};
 use super::super::{ScratchOutput, ScratchTally, Supervisor, Workspace};
 use std::io::Read;
 use std::path::Path;
@@ -132,7 +132,7 @@ impl Group {
       observer(ProcEvent::Stderr(encoder_diagnostics(encoder, end, exit.map(|exit| exit.status).as_ref())));
       registry.lock().unwrap_or_else(|error| error.into_inner()).remove(&key);
       let failed = result.is_err();
-      if let Err(error) = result { observer(ProcEvent::Stderr(format!("native render failed: {error}\n"))); }
+      if let Err(error) = result { observer(ProcEvent::Stderr(format!("{RENDER_FAILED}{error}\n"))); }
       // Let go before the supervisor hears the end, so the last step out ends the control before the next step starts.
       drop(group);
       // The supervisor hears this step fail before any other step is stopped, so the failure is blamed on this step and the
