@@ -307,17 +307,24 @@ export function mkCtx(dir: string): ClientToolContext {
   return { store: new ProjectStoreAccess(dir, nodeFs), runner: nodeRunner };
 }
 
+/** Run a streamed or sequenced export, or a one-command export, through the native render program (`cargo test`, so its test-only
+ *  seams apply; one command runs as the app runs it, through the native worker): `env` adds to its environment, for example
+ *  `ARTDADDY_QA_RENDER_WAIT_MS` to wait longer than two minutes for it to end. */
 export async function runNativeRenderSequence(
   spec: JobSpec,
+  env: Record<string, string> = {},
 ): Promise<{ code: number | null; stderr: string }> {
-  if (!spec.cwd) throw new Error("native render fixture requires a private working directory");
-  const file = path.join(spec.cwd, "native-spec.json");
+  // A sequence brings its scratch (its parts, graphs and captions); one command with none has no folder of its own, as in the app.
+  if (!spec.cwd && spec.steps?.length)
+    throw new Error("native render fixture requires a private working directory");
+  const file = path.join(spec.cwd ?? (await freshDir("artdaddy-native-spec-")), "native-spec.json");
   await fsp.writeFile(file, JSON.stringify(spec));
   return new Promise((resolve, reject) => {
     const child = spawn(NATIVE_RENDER_PROGRAM, nativeRenderCargoArgs("run"), {
       cwd: path.resolve(process.cwd(), "src-tauri"),
       env: {
         ...process.env,
+        ...env,
         ARTDADDY_QA_RENDER_SPEC: file,
         ARTDADDY_QA_FFMPEG: shippedSidecar("ffmpeg") ?? shippedSidecarPath("ffmpeg"),
       },

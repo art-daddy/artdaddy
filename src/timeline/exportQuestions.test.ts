@@ -6,7 +6,12 @@ import {
   REAL_COLD_MESSAGE,
   REAL_MEASURED_MESSAGE,
 } from "../../scripts/qa/exporterQualification.fixtures.mjs";
-import { isKnownProblem, type ExportPreflightReason as Reason } from "./exportOptions";
+import {
+  assessExport,
+  isKnownProblem,
+  type ExportPreflightReason as Reason,
+} from "./exportOptions";
+import { planRung } from "./exportPlan";
 import {
   answerButtons,
   asksAboutIt,
@@ -27,7 +32,7 @@ import { CONFIRM_REASON_BITS } from "./exportTrace";
 const GB = 1e9;
 const ALL_REASONS = Object.keys(CONFIRM_REASON_BITS) as Reason[];
 const VIAS: ExportVia[] = ["menu", "chat", "mcp", "other"];
-const KINDS: ExportQuestionKind[] = ["memory", "output_space", "working_space", "notice"];
+const KINDS: ExportQuestionKind[] = ["output_space", "working_space", "notice"];
 
 /** Every combination of findings the pre-start check can raise. */
 function everySubset(): Set<Reason>[] {
@@ -48,14 +53,11 @@ function picture(
   over: Partial<PreflightPicture> = {},
 ): PreflightPicture {
   const set = new Set(reasons);
-  const memoryShort = set.has("memory_shortage");
   const spaceShort = set.has("disk_shortage");
   return {
     via: "chat",
     count: 1,
     reasons: set,
-    memoryNeededBytes: memoryShort ? 3.2 * GB : 1 * GB,
-    memoryUsableBytes: memoryShort ? 1.9 * GB : 6 * GB,
     spaceNeededBytes: 3.4 * GB,
     destinationFreeBytes: spaceShort ? 1.2 * GB : 90 * GB,
     scratchFreeBytes: spaceShort ? 2 * GB : 90 * GB,
@@ -78,6 +80,50 @@ function bytesOf(text: string): number {
 }
 
 describe("what asks (today's rule, with one decided exception)", () => {
+  // The owner, 16 Dec 2026: no export waits or is refused before it starts because of memory ("dont pause exports on low memory, let
+  // the pc handle it"). The check still plans how gently an export runs (exportPlan.ts); it asks the person nothing about memory,
+  // however far the PC is from what the export is expected to need, with a plan and without one.
+  describe("memory", () => {
+    const workload = {
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      durationSeconds: 60,
+      visualClips: 10,
+      captionClips: 1,
+      audioClips: 1,
+      peakVisualLayers: 2,
+      peakMediaLayers: 1,
+    };
+    const budgets = { memoryBytes: 0.2 * GB, temporaryBytes: 18 * GB, executionSeconds: 28_800 };
+    const resources = {
+      total_memory_bytes: 8 * GB,
+      available_memory_bytes: 0.3 * GB,
+      scratch_free_bytes: 100 * GB,
+      destination_free_bytes: 100 * GB,
+      local_fast_candidate: false,
+      budgets,
+    };
+    const estimates = {
+      memoryBytes: 6 * GB,
+      temporaryBytes: 1 * GB,
+      finalBytes: 0.1 * GB,
+      seconds: 60,
+    };
+    it.each([
+      ["with no plan", undefined],
+      [
+        "with a plan whose gentlest setting needs 6 GB",
+        planRung({ samples: [{ rung: 2, bytes: 6 * GB }], freeBytes: 0.3 * GB }),
+      ],
+      ["for a first export with nothing measured", planRung({ samples: [], freeBytes: 0.3 * GB })],
+    ])("is asked nothing about it %s, on a PC with 0.3 GB free", (_case, plan) => {
+      const { reasons, severity } = assessExport(workload, resources, estimates, budgets, plan);
+      expect(severity).toBe("none");
+      for (const via of VIAS) expect(planQuestions(picture(reasons, { via })), via).toEqual([]);
+    });
+  });
+
   it("asks exactly when it asked before, for the chat and for an outside assistant", () => {
     for (const reasons of everySubset())
       for (const via of ["chat", "mcp", "other"] as const)
@@ -91,7 +137,7 @@ describe("what asks (today's rule, with one decided exception)", () => {
       );
     expect(asksAboutIt(new Set<Reason>(["slow"]), "menu")).toBe(false);
     expect(asksAboutIt(new Set<Reason>(["long"]), "menu")).toBe(false);
-    expect(asksAboutIt(new Set<Reason>(["slow", "memory_shortage"]), "menu")).toBe(true);
+    expect(asksAboutIt(new Set<Reason>(["slow", "disk_shortage"]), "menu")).toBe(true);
   });
 
   it("never asks about a measurement that is missing", () => {
@@ -122,7 +168,7 @@ describe("which question, in which order", () => {
   });
   const waivers = fc.subarray(KINDS);
 
-  it("asks memory, then the exported file's space, then the working space, then the rest, each at most once", () => {
+  it("asks the exported file's space, then the working space, then the rest, each at most once", () => {
     fc.assert(
       fc.property(pictures, waivers, (p, waived) => {
         const kinds = planQuestions(
@@ -172,7 +218,7 @@ describe("which question, in which order", () => {
     expect(only({ destinationShort: false, scratchShort: false })).toEqual(["output_space"]);
   });
 
-  it("puts everything that is not memory or space into ONE notice", () => {
+  it("puts everything that is not space into ONE notice", () => {
     const questions = planQuestions(
       picture(["outside_promise", "execution_limit", "temporary_limit", "long", "slow"]),
     );
@@ -203,10 +249,6 @@ describe("the numbers on the screen", () => {
         fc.double({ min: 0, max: 1, noNaN: true, maxExcluded: true }),
         (needed, share) => {
           const has = Math.floor(needed * share);
-          const [memory] = planQuestions(
-            picture(["memory_shortage"], { memoryNeededBytes: needed, memoryUsableBytes: has }),
-          );
-          expect(bytesOf(memory.facts[0].value)).toBeGreaterThan(bytesOf(memory.facts[1].value));
           const [space] = planQuestions(
             picture(["disk_shortage"], { spaceNeededBytes: needed, destinationFreeBytes: has }),
           );
@@ -218,10 +260,10 @@ describe("the numbers on the screen", () => {
   });
 
   it("says unknown rather than a made-up number", () => {
-    const [memory] = planQuestions(
-      picture(["memory_shortage"], { memoryNeededBytes: null, memoryUsableBytes: Number.NaN }),
+    const [space] = planQuestions(
+      picture(["disk_shortage"], { spaceNeededBytes: null, destinationFreeBytes: Number.NaN }),
     );
-    expect(memory.facts.map((fact) => fact.value)).toEqual(["unknown", "unknown"]);
+    expect(space.facts.map((fact) => fact.value)).toEqual(["unknown", "unknown"]);
   });
 
   it("names the drive the exported file is going to, and only that", () => {
@@ -284,11 +326,6 @@ describe("the words", () => {
       expect(q.answers).toContain("continue");
       expect(text).not.toMatch(/NaN|undefined|null|\[object|Infinity/);
     }
-  });
-
-  it("says what the PC can give an export right now, not what is free: the limit is the PC's and the app's together", () => {
-    const [q] = planQuestions(picture(["memory_shortage"]));
-    expect(q.lines).toEqual(["This export needs more memory than your PC can give it right now."]);
   });
 
   it("offers a quiet Start anyway where the estimate can be wrong, and never on a notice", () => {
@@ -564,7 +601,7 @@ describe("small helpers", () => {
   });
 
   it("does not change what it is given and answers the same twice", () => {
-    const p = picture(["memory_shortage", "disk_shortage", "long"]);
+    const p = picture(["outside_promise", "disk_shortage", "long"]);
     const before = JSON.stringify({ ...p, reasons: [...p.reasons] });
     const first = planQuestions(p);
     const second = planQuestions(p);

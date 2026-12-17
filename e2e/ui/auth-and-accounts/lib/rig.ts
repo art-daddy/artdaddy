@@ -214,10 +214,17 @@ export class Rig {
 
   /** File > New Project, named `name`, then wait for the editor. Returns the project's id. */
   async newProject(name = "sweep_qa_auth"): Promise<string> {
+    // With a project open, the app closes it before it goes to the new one. Until then the address and the timeline
+    // are the old project's, so wait for a new address and for the old timeline to go (art-daddy/backlog#614).
+    const from = this.page.url();
+    const closing = await this.page.locator("[data-track-id]").elementHandles();
     await this.choose("File", /New Project/);
     await this.page.getByPlaceholder("Project name…").fill(name);
     await this.page.getByRole("button", { name: /^Create$/ }).click();
-    await this.page.waitForURL(/\/p\//, { timeout: 30_000 });
+    await this.page.waitForURL((url) => /\/p\//.test(url.href) && url.href !== from, {
+      timeout: 30_000,
+    });
+    for (const track of closing) await track.waitForElementState("hidden", { timeout: 30_000 });
     // The editor itself, not only its address: the menus act on the open project only once its timeline is up.
     await this.page.locator("[data-track-id]").first().waitFor({ timeout: 60_000 });
     const m = /\/p\/([^/?#]+)/.exec(this.page.url());

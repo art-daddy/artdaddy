@@ -265,8 +265,12 @@ export class AgentRig {
     });
   }
 
-  /** File > New Project, as a person does it, then wait for the assistant to be ready. */
+  /** File > New Project, as a person does it, then wait for the new project's assistant to be ready. */
   async newProject(name = "sweep_qa_agent"): Promise<string> {
+    // With a project open, the app closes it before it goes to the new one. Until then the address and the enabled
+    // box are the old project's, so wait for a new address and for the old box to go (art-daddy/backlog#614).
+    const from = this.page.url();
+    const closing = await this.composer.elementHandles();
     await this.page.getByRole("button", { name: "File", exact: true }).click();
     await this.page
       .getByRole("button", { name: /New Project/i })
@@ -274,7 +278,10 @@ export class AgentRig {
       .click();
     await this.page.getByPlaceholder("Project name…").fill(name);
     await this.page.getByRole("button", { name: /^Create$/ }).click();
-    await this.page.waitForURL(/\/p\//, { timeout: 30_000 });
+    await this.page.waitForURL((url) => /\/p\//.test(url.href) && url.href !== from, {
+      timeout: 30_000,
+    });
+    for (const box of closing) await box.waitForElementState("hidden", { timeout: 30_000 });
     await expect(this.composer).toBeEnabled({ timeout: 30_000 });
     return this.projectId();
   }

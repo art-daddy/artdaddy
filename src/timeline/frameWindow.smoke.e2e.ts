@@ -12,9 +12,10 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { ff, gifLoopAtEnd, mkCtx } from "../tools/__e2e";
 import type { ClientToolContext } from "../tools/context";
+import { probePath } from "../tools/media";
 import { shippedSidecar, shippedSidecarPath } from "../test/sidecars";
 import type { Timeline } from "./model";
-import { buildRenderCommand, resolveClipSources, runRenderPlan } from "./render";
+import { buildRenderCommand, resolveClipSources, runRenderPlan, seekMarginFor } from "./render";
 
 // Captions only prove anything if libass has the bundled fonts to draw with.
 vi.mock("@tauri-apps/api/path", async () => {
@@ -88,8 +89,14 @@ async function referenceFrames(
   return got;
 }
 
-/** The frame window: one frame, written as raw yuv420p so nothing converts it. */
-async function windowFrame(tl: Timeline, frame: number, tag: string): Promise<Buffer> {
+/** The frame window: one frame, written as raw yuv420p so nothing converts it. `seekMargin` and the layers' marks
+ *  (art-daddy/backlog#273, a showinfo after each layer's cut) as a look asks for them. */
+async function windowFrame(
+  tl: Timeline,
+  frame: number,
+  tag: string,
+  seekMargin?: number,
+): Promise<Buffer> {
   const out = path.join(dir, `${tag}_w${frame}.yuv`);
   const plan = buildRenderCommand(
     tl,
@@ -97,7 +104,9 @@ async function windowFrame(tl: Timeline, frame: number, tag: string): Promise<Bu
     {},
     {
       frame,
+      marks: true,
       outputArgs: ["-f", "rawvideo", "-pix_fmt", "yuv420p"],
+      ...(seekMargin !== undefined ? { seekMargin: () => seekMargin } : {}),
     },
   );
   const r = await runRenderPlan(ctx, plan);
@@ -118,12 +127,12 @@ async function expectSameAsExport(
   tag: string,
   tl: Timeline,
   frames: number[],
-  o: { tolerance?: number; moving?: boolean } = {},
+  o: { tolerance?: number; moving?: boolean; seekMargin?: number } = {},
 ): Promise<void> {
   const ref = await referenceFrames(tl, frames, tag);
   let distinguishable = 0;
   for (const f of frames) {
-    const w = await windowFrame(tl, f, tag);
+    const w = await windowFrame(tl, f, tag, o.seekMargin);
     expect(w.length, `${tag} frame ${f}: size`).toBe((W * H * 3) / 2);
     expect(maxDiff(w, ref.get(f)!), `${tag} frame ${f}`).toBeLessThanOrEqual(o.tolerance ?? 0);
     if (maxDiff(ref.get(f)!, ref.get(f + 1)!) > (o.tolerance ?? 0)) distinguishable++;
@@ -657,5 +666,119 @@ describe("a frame window is the export's frame at that instant", () => {
       ]),
     ]);
     await expectSameAsExport("denoise", tl, [12, 150, 290], { tolerance: 3 });
+  });
+
+  // Review of art-daddy/artdaddy#206, later item 1: a temporal effect reads the clip's own frames before the one shown,
+  // and in slow motion each of them stays on screen for several project frames (four at 0.25x). A window keeps as many of
+  // the clip's frames before the one shown as the export gives the effect, at any speed: in its seek and in its trim.
+  it("slow motion with motion blur, near its start and deep in", async () => {
+    const blur = (frames: number) => [{ type: "motion", params: { frames } }];
+    const tl = timeline([
+      track("v", 0, [
+        vclip(src.a, 0, 60, 0),
+        vclip(src.b, 60, 420, 30, { speed: 0.25, effects: blur(6) }),
+        vclip(src.a, 420, 600, 100, { speed: 0.5, effects: blur(4) }),
+      ]),
+    ]);
+    await expectSameAsExport("slowblur", tl, [61, 150, 151, 300, 301, 419, 420, 500, 599]);
+  });
+
+  // art-daddy/backlog#273: a look asks for a one-second seek margin for a source whose probe says its frames come at one
+  // constant rate, and two for any other. With one second, every constant-rate case above still gives the export's frame.
+  it("a one-second margin still gives the export's frame for constant-rate sources: cuts, transitions, 60 fps, speed", async () => {
+    const one = { seekMargin: 1 };
+    await expectSameAsExport(
+      "m1-cuts",
+      timeline([
+        track("v", 0, [
+          vclip(src.a, 0, 150, 0),
+          vclip(src.b, 150, 300, 60),
+          vclip(src.a, 300, 390, 240),
+        ]),
+      ]),
+      [74, 148, 149, 150, 151, 299, 300, 389],
+      one,
+    );
+    await expectSameAsExport(
+      "m1-trans",
+      timeline([
+        track("v", 0, [
+          vclip(src.a, 0, 90, 0),
+          vclip(src.b, 90, 180, 0, { transition_in: { kind: "crossfade", duration: sec(16) } }),
+          vclip(src.a, 180, 270, 120, { transition_in: { kind: "whip", duration: sec(12) } }),
+          vclip(src.b, 270, 360, 200, {
+            transition_in: { kind: "dip-to-white", duration: sec(14) },
+          }),
+        ]),
+      ]),
+      [83, 86, 90, 97, 177, 182, 265, 268, 270, 275, 330],
+      one,
+    );
+    await expectSameAsExport(
+      "m1-fps60",
+      timeline([track("v", 0, [vclip(src.c60, 0, 330, 61)])]),
+      [33, 101, 271, 329],
+      one,
+    );
+    await expectSameAsExport(
+      "m1-speed",
+      timeline([
+        track("v", 0, [
+          vclip(src.a, 0, 120, 0, { speed: 1.5 }),
+          vclip(src.b, 120, 240, 30, { speed: 0.5 }),
+        ]),
+      ]),
+      [59, 118, 119, 120, 121, 200, 239],
+      one,
+    );
+  });
+
+  // ...and the probes say which is which: the screen recording above (a second with no frames) keeps two seconds.
+  it("a look's probe asks for two seconds for the variable-rate source and one for a constant-rate one", async () => {
+    const marginOf = async (file: string): Promise<number> =>
+      seekMarginFor((await probePath(ctx.runner, file)).video as Any);
+    expect(await marginOf(src.vfr)).toBe(2);
+    expect(await marginOf(src.a)).toBe(1);
+    expect(await marginOf(src.c60)).toBe(1);
+  });
+
+  // art-daddy/backlog#273: the field's 4-layer timeline (8 Dec): the same clip twice on two tracks, "cover" with a blur and
+  // opacity 0.72 under "contain", the field's grade on both, and transitions on both tracks. Inside every transition the
+  // window cuts each layer to the frames it can show before any work on their pixels, and still shows the export's frame.
+  it("the field's 4-layer timeline, inside its crossfade, whip and dip, on both sides of every cut", async () => {
+    const grade = { contrast: 1.05, saturation: 1.12, vibrance: 0.1 };
+    const spans: Array<[number, number, number]> = [
+      [0, 90, 30],
+      [90, 200, 150],
+      [200, 300, 60],
+      [300, 400, 250],
+    ];
+    const kinds = [null, "crossfade", "whip", "dip-to-white"];
+    const clips = (file: string, extra: Any): Any[] =>
+      spans.map(([tin, tout, srcIn], i) =>
+        vclip(file, tin, tout, srcIn, {
+          color: grade,
+          ...extra,
+          ...(kinds[i] ? { transition_in: { kind: kinds[i], duration: sec(12) } } : {}),
+        }),
+      );
+    const tl = timeline([
+      track(
+        "blur_bg",
+        0,
+        clips(src.a, {
+          fit: "cover",
+          opacity: 0.72,
+          effects: [{ type: "blur", params: { radius: 6 } }],
+          transform: { scale: 1.2 },
+        }),
+      ),
+      track("v1", 1, clips(src.b, { fit: "contain", transform: { scale: 0.6 } })),
+    ]);
+    await expectSameAsExport(
+      "field4",
+      tl,
+      [84, 89, 90, 95, 194, 199, 200, 205, 294, 299, 300, 305, 360],
+    );
   });
 });

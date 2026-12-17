@@ -71,21 +71,23 @@ async function failsFor(id: string, steps: ReferenceStep[], why: RegExp): Promis
 // ── the messages are the app's ──────────────────────────────────────────────
 
 describe("each message reaches the model as the app builds it", () => {
-  it("a file linked by the attach button is named by its full path, under its own name", async () => {
+  it("a file linked by the attach button is named by its library ref, under its own name, never by its folders", async () => {
     const s = byId("attach_clip_to_end");
     const { requests } = await driveScripted(s, s.reference!, { workDir: WORK });
-    // What the composer sends for a desktop attach (lib/upload.ts importFileByReference returns
-    // the path as `rel`; components/chatMedia.ts carries it), built here from the app's functions.
+    // What the composer sends for a desktop attach: lib/upload.ts importFileByReference returns the library id beside
+    // the file's own path, and components/chatMedia.ts carries the id. Built here from the app's functions.
     const app = composeModelText(
       s.prompt,
-      attachmentsFromUploads([{ rel: "D:/Footage/sunset_drone.mp4", name: "sunset_drone.mp4" }]),
+      attachmentsFromUploads([{ id: "media_5e2b8c1f9a07", name: "sunset_drone.mp4" }]),
       [],
     );
     expect(userTexts(requests)).toEqual([app]);
-    expect(app).toContain("video (sunset_drone.mp4): D:/Footage/sunset_drone.mp4");
+    expect(app).toContain("video (sunset_drone.mp4): media_5e2b8c1f9a07");
+    expect(app).not.toContain("D:/Footage");
+    expect(app).not.toContain("Footage");
   });
 
-  it("a pasted file is named by the library path the library itself reports", async () => {
+  it("a pasted file is named by the id the library itself reports for it", async () => {
     const s = byId("attach_logo_top_right");
     const { requests } = await driveScripted(
       s,
@@ -94,12 +96,23 @@ describe("each message reaches the model as the app builds it", () => {
     );
     const [sent] = userTexts(requests);
     const rows = requests[1].round_input.tool_results![0].result.clips as {
+      id: string;
       filename: string;
       path: string;
     }[];
     const logo = rows.find((r) => r.filename === "brand_logo.png")!;
-    expect(logo.path).toBe("library/media_e93b0d5a7c21.png");
-    expect(sent).toContain(`image (brand_logo.png): ${logo.path}`);
+    expect(logo.id).toBe("media_e93b0d5a7c21.png");
+    expect(sent).toContain(`image (brand_logo.png): ${logo.id}`);
+  });
+
+  it("two files linked together are named by their refs in the order attached, and none of their folders", () => {
+    const s = byId("attach_two_clips_by_ref");
+    const sent = composeTurn(s, 0, s.prompt);
+    const door = sent.indexOf("video (shop_door.mp4): media_4d7a1c9e2f60");
+    const sign = sent.indexOf("video (shop_sign.mp4): media_8b3e6f0a1d27");
+    expect(door).toBeGreaterThan(0);
+    expect(sign).toBeGreaterThan(door);
+    for (const folder of ["D:", "Clients", "Private Brief"]) expect(sent).not.toContain(folder);
   });
 
   it("an attachment rides only the message it was attached to", async () => {
@@ -110,9 +123,7 @@ describe("each message reaches the model as the app builds it", () => {
     expect(second).toBe(
       composeModelText(
         s.followUps![0],
-        attachmentsFromUploads([
-          { rel: "library/media_f0a3e7c2d856.mp4", name: "street_food.mp4" },
-        ]),
+        attachmentsFromUploads([{ id: "media_f0a3e7c2d856", name: "street_food.mp4" }]),
         [],
       ),
     );
@@ -403,7 +414,7 @@ describe("a pasted picture placed by the app's id for it is the picture", () => 
 describe("a plausible wrong run fails, for the case's own reason", () => {
   const add = (entries: Record<string, unknown>[]) => step(["add_clips", { entries }]);
 
-  it("attach_clip_to_end: the full path the message shows, and the clip put first", async () => {
+  it("attach_clip_to_end: a path on the person's disk, which the message never shows, and the clip put first", async () => {
     await failsFor(
       "attach_clip_to_end",
       [read, add([{ media_ref: "D:/Footage/sunset_drone.mp4", timeline_in: 450 }]), say("Added.")],
@@ -544,6 +555,45 @@ describe("a plausible wrong run fails, for the case's own reason", () => {
       ],
       /added clip included/,
     );
+  });
+
+  it("attach_two_clips_by_ref: the files' places on the person's disk, and the two the wrong way round", async () => {
+    // A path in place of a ref: the tool refuses it, so nothing is placed.
+    await failsFor(
+      "attach_two_clips_by_ref",
+      [
+        read,
+        add([
+          { media_ref: "D:/Clients/Private Brief/shop_door.mp4", timeline_in: 450 },
+          { media_ref: "D:/Clients/Private Brief/shop_sign.mp4", timeline_in: 570 },
+        ]),
+        say("Both clips are at the end."),
+      ],
+      /the first clip attached \(shop_door\.mp4\) is not on the timeline/,
+    );
+    await failsFor(
+      "attach_two_clips_by_ref",
+      [
+        read,
+        add([
+          { media_ref: "media_8b3e6f0a1d27", timeline_in: 450 },
+          { media_ref: "media_4d7a1c9e2f60", timeline_in: 540 },
+        ]),
+        say("Both clips are at the end."),
+      ],
+      /the first clip attached starts where the video ended/,
+    );
+  });
+
+  it("attach_two_clips_by_ref: by the files' names, the other ref the library knows them by, it passes", async () => {
+    const { result } = await drive("attach_two_clips_by_ref", [
+      add([
+        { media_ref: "shop_door.mp4", timeline_in: 450 },
+        { media_ref: "shop_sign.mp4", timeline_in: 570 },
+      ]),
+      say("Both clips now close the video."),
+    ]);
+    expect(problems(result)).toEqual([]);
   });
 
   it("attach_in_follow_up: the attachment put at the very end", async () => {

@@ -1,11 +1,16 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
+
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 
+import type { CommandRunner } from "./command";
 import {
   codecLabel,
   heavierSource,
   LookStats,
   reportLook,
+  slotWaited,
   sourceFacts,
   type FrameMode,
   type FrameStat,
@@ -426,5 +431,237 @@ describe("how far a look is, as it goes", () => {
       stats.frame(frame("gpu"));
     }).not.toThrow();
     expect(stats.finish()).toMatchObject({ outcome: "done", frames: 2, gpu: 1 });
+  });
+});
+
+// art-daddy/backlog#273: what a look says about WHY it took its time: how it read its frames, the source's seek index
+// and keyframe gap, the looks beside it, where its slowest frame's time went, and what ffmpeg said decoded it.
+describe("what a look says about why it took its time", () => {
+  it("names the slowest MADE frame's phases, the most looks beside it, its method and the chip ffmpeg saw", () => {
+    const { stats, at } = clocked();
+    stats.plan(5);
+    stats.source({ codec: "vp9", width: 2560, height: 1440 });
+    stats.framesBegin();
+    stats.together(1);
+    stats.together(3);
+    stats.together(2);
+    stats.method("keyframes");
+    stats.sourceMore({ index: "missing", seek_mb: 1041, gop_ms: 5000 });
+    stats.frame(frame("cached", 3));
+    stats.frame(
+      frame("software", 900, { phases: { prep_ms: 10, wait_ms: 5, run_ms: 880, write_ms: 5 } }),
+    );
+    stats.frame(frame("gpu", 400, { chip: true, phases: { run_ms: 390 } }));
+    stats.frame(frame("gpu", 450, { chip: false, phases: { run_ms: 440 } }));
+    stats.frame(frame("failed", 12_000, { phases: { run_ms: 11_990 } }));
+    at(13_000);
+    stats.framesEnd();
+    const r = stats.finish();
+    expect(r).toMatchObject({
+      gpu: 2, // asked of the chip
+      gpu_seen: 1, // decoded by it, as ffmpeg said
+      together: 3,
+      method: "keyframes",
+      slowest_ms: 12_000,
+      // The slowest frame that was MADE: a frame that failed has no picture to explain.
+      prep_ms: 10,
+      wait_ms: 5,
+      run_ms: 880,
+      write_ms: 5,
+      source: {
+        codec: "vp9",
+        width: 2560,
+        height: 1440,
+        index: "missing",
+        seek_mb: 1041,
+        gop_ms: 5000,
+      },
+    });
+  });
+
+  it("says nothing it was not told: no zeros for a look that measured none of it", () => {
+    const { stats } = clocked();
+    stats.plan(2);
+    stats.frame(frame("software", 100));
+    stats.frame(frame("cached", 1));
+    const r = stats.finish();
+    for (const key of [
+      "gpu_seen",
+      "together",
+      "method",
+      "wait_ms",
+      "prep_ms",
+      "run_ms",
+      "write_ms",
+    ])
+      expect(r, key).not.toHaveProperty(key);
+  });
+
+  it("counts no chip for a frame reused or not made, whatever it says", () => {
+    const { stats } = clocked();
+    stats.plan(2);
+    stats.frame(frame("cached", 1, { chip: true }));
+    stats.frame(frame("failed", 1, { chip: true }));
+    expect(stats.finish()).not.toHaveProperty("gpu_seen");
+  });
+
+  it("is final once reported: a look that ends later, or a frame of a lane that ignored Stop, changes nothing", () => {
+    const { stats } = clocked();
+    stats.plan(1);
+    stats.together(1);
+    stats.frame(frame("software", 10));
+    const r = stats.finish();
+    stats.together(7);
+    stats.method("preview");
+    stats.sourceMore({ index: "missing" });
+    expect(stats.finish()).toEqual(r);
+    expect(r.together).toBe(1);
+  });
+
+  it("takes only the methods it knows, and the last one said", () => {
+    const { stats } = clocked();
+    stats.plan(1);
+    stats.method("frames");
+    stats.method("bogus" as never);
+    stats.method("preview");
+    stats.frame(frame("software", 10));
+    expect(stats.finish().method).toBe("preview");
+  });
+});
+
+describe("sourceFacts: the frame rate and container a probe says", () => {
+  it("rounds the frame rate to hundredths and names the container by its first name", () => {
+    expect(
+      sourceFacts({
+        format: "matroska,webm",
+        duration_s: 4870,
+        size_bytes: 4_053_000_000,
+        video: { codec: "vp9", width: 2560, height: 1440, fps: 60, avg_fps: 59.940059 },
+      }),
+    ).toMatchObject({ fps: 59.94, container: "matroska" });
+  });
+
+  it("drops a rate it cannot believe and a container that is not a short name", () => {
+    const facts = sourceFacts({
+      format: "C:\\Users\\me\\video.mkv",
+      video: { codec: "h264", width: 10, height: 10, fps: 0, avg_fps: Number.NaN },
+    });
+    expect(facts).not.toHaveProperty("fps");
+    expect(facts).not.toHaveProperty("container");
+  });
+});
+
+// art-daddy/backlog#273, 16 Dec 2026: where ALL of a look's processes spent their time, counted at the one door they all
+// take, the look's own runner.
+describe("the look's own runner", () => {
+  const LOGS = path.join(__dirname, "__fixtures__", "lookLogs");
+  const manifest = JSON.parse(readFileSync(path.join(LOGS, "manifest.json"), "utf8")) as Record<
+    string,
+    { run_ms: number }
+  >;
+  const log = (name: string): string => readFileSync(path.join(LOGS, `${name}.stderr.txt`), "utf8");
+
+  /** A runner that answers each command with a real run's log, each taking that run's time on the look's clock. */
+  function replaying(clock: { t: number }, answer: (program: string, args: string[]) => string) {
+    const calls: { program: string; args: string[] }[] = [];
+    const base: CommandRunner = {
+      run: async (program, args) => {
+        calls.push({ program, args });
+        const name = answer(program, args);
+        clock.t += manifest[name]?.run_ms ?? 7;
+        return { code: 0, stdout: "", stderr: manifest[name] ? log(name) : "" };
+      },
+    };
+    return { base, calls };
+  }
+
+  it("times every ffmpeg it runs, and adds each one's phases up to the time it ran", async () => {
+    const clock = { t: 1_000 };
+    const stats = new LookStats("inspect_media", () => clock.t);
+    const { base, calls } = replaying(clock, () => "frame_seek_hevc10");
+    const runner = stats.runner(base);
+    stats.plan(2);
+    await runner.run("ffmpeg", [
+      "-y",
+      "-loglevel",
+      "level+verbose",
+      "-i",
+      "a.mp4",
+      "-frames:v",
+      "1",
+      "f.jpg",
+    ]);
+    await runner.run("ffmpeg", [
+      "-y",
+      "-loglevel",
+      "level+verbose",
+      "-i",
+      "a.mp4",
+      "-frames:v",
+      "1",
+      "f.jpg",
+    ]);
+    // Every ffmpeg went with the timing: the same command, its log stamped and benchmarked.
+    for (const c of calls)
+      expect(c.args.slice(0, 3)).toEqual(["-benchmark", "-loglevel", "level+time+verbose"]);
+    const r = stats.finish();
+    const ran = 2 * manifest.frame_seek_hevc10.run_ms;
+    expect(r.open_ms! + r.decode_ms! + r.composite_ms! + r.encode_ms! + r.close_ms!).toBe(ran);
+    expect(r.decode_ms).toBeGreaterThan(0);
+    expect(r.cpu_ms).toBeGreaterThan(0);
+  });
+
+  it("counts ffprobe as probing, a slot's wait as waiting, and a process that never said where its time went as neither", async () => {
+    const clock = { t: 1_000 };
+    const stats = new LookStats("inspect_timeline", () => clock.t);
+    const { base, calls } = replaying(clock, (program) =>
+      program === "ffprobe" ? "none" : "stopped",
+    );
+    const runner = stats.runner(base);
+    await runner.run("ffprobe", ["-show_streams", "a.mp4"]);
+    // The pool tells the runner it was given how long a process waited (lookPool.ts).
+    slotWaited(runner, 250);
+    slotWaited(base, 999); // not a look's runner: nobody hears it
+    await runner.run("ffmpeg", ["-i", "a.mp4", "f.jpg"]); // a run stopped before it wrote anything
+    expect(calls[0].args).toEqual(["-show_streams", "a.mp4"]); // ffprobe's command is its own
+    expect(stats.finish()).toMatchObject({
+      probe_ms: 7,
+      slot_ms: 250,
+      open_ms: 0,
+      decode_ms: 0,
+    });
+  });
+
+  it("changes nothing once the look has reported: a process that ignored Stop and ended later", async () => {
+    const clock = { t: 1_000 };
+    const stats = new LookStats("inspect_media", () => clock.t);
+    const { base } = replaying(clock, () => "frame_seek_h264");
+    const runner = stats.runner(base);
+    const report = stats.finish();
+    await runner.run("ffmpeg", ["-i", "a.mp4", "-frames:v", "1", "f.jpg"]);
+    slotWaited(runner, 500);
+    expect(stats.finish()).toBe(report);
+    expect(report).not.toHaveProperty("open_ms");
+    expect(report).not.toHaveProperty("slot_ms");
+  });
+
+  it("counts a process whose runner threw for the time it took, and lets the error through", async () => {
+    let t = 0;
+    const stats = new LookStats("inspect_media", () => t);
+    const runner = stats.runner({
+      run: async () => {
+        t += 40;
+        throw new Error("the sidecar could not start");
+      },
+    });
+    await expect(runner.run("ffprobe", ["a.mp4"])).rejects.toThrow("could not start");
+    expect(stats.finish().probe_ms).toBe(40);
+  });
+
+  it("says how long the look waited for its words and sound after its frames", () => {
+    const { stats } = clocked();
+    stats.plan(1);
+    stats.wordsWaited(15_004);
+    expect(stats.finish().words_ms).toBe(15_004);
   });
 });

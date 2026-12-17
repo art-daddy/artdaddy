@@ -833,6 +833,64 @@ describe("RunWatch asking about a stalled export early only when it is idle (the
       { numRuns: 400 },
     );
   });
+
+  // Streams these properties found (art-daddy/backlog#763; the first on CI on 15 Dec 2026, seed 745557260), kept as examples. Each is a run whose
+  // steps go one after another and whose step marks come back to a step that ran before, or whose new step starts with the run's last block.
+  // What 0.27.0 asked on each is what its own RunWatch (v0.27.0) asks: with the idle rule off the watch asks exactly that, and with it on never
+  // sooner.
+  const idleWait = (seconds: number): Step => ({ kind: "wait", seconds, activity: IDLE });
+  it.each<[string, Scenario, Stop | null]>([
+    [
+      "a block after a mark that came back is the run moving: 5 s later nothing is asked",
+      {
+        startMark: false,
+        steps: [
+          { kind: "step", value: 1 },
+          { kind: "step", value: 0 },
+          { kind: "step", value: 1 },
+          idleWait(185),
+          { kind: "block", frame: 0, outMs: 0 },
+          idleWait(5),
+        ],
+      },
+      null,
+    ],
+    [
+      "a mark that came back is life: the slow start is counted from it",
+      {
+        startMark: true,
+        steps: [
+          { kind: "step", value: 4 },
+          { kind: "step", value: 0 },
+          idleWait(5),
+          { kind: "step", value: 4 },
+          idleWait(305),
+        ],
+      },
+      { atMs: 305_000, kind: "slow_start", seconds: 300 },
+    ],
+    [
+      "a step that starts with the run's last block has not moved: the 3 minutes are counted from its mark",
+      {
+        startMark: true,
+        steps: [
+          { kind: "block", frame: 0, outMs: 3000 },
+          { kind: "step", value: 1 },
+          idleWait(5),
+          { kind: "block", frame: 0, outMs: 3000 },
+          idleWait(185),
+        ],
+      },
+      { atMs: 180_000, kind: "frozen", seconds: 180 },
+    ],
+  ])("is 0.27.0's question on a stream the properties found: %s", (_, scenario, asked027) => {
+    expect(playOld(scenario)).toEqual(asked027);
+    expect(playNew(scenario, false).stop).toEqual(asked027);
+    const early = playNew(scenario, true).stop;
+    expect(early?.atMs ?? Number.POSITIVE_INFINITY).toBeGreaterThanOrEqual(
+      asked027?.atMs ?? Number.POSITIVE_INFINITY,
+    );
+  });
 });
 
 describe("RunWatch's no-progress question: asked, never a stop", () => {

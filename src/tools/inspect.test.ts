@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
 
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
-import type { CommandRunner } from "./command";
+import { startedForLook, type CommandRunner } from "./command";
 import type { ClientToolContext } from "./context";
 import { laplacianVariance, noiseSigma } from "./frameMeasures";
 import {
@@ -20,11 +20,17 @@ import { paceModel, spanLimitS, SPEECH_PACE_KEY, type SpeechBackend } from "./sp
 import { CAP_S } from "./speechPlan";
 import { ProjectStoreAccess, joinPath, type FsLike } from "./store";
 import { createLookDecoder } from "./lookDecode";
+import { agentToolContext } from "./agentStore";
+import { _resetSeenBackgrounds } from "../media/seenPicture";
+import { __resetLookPool, LookPool, TIMELINE_LOOK_SLOTS } from "./lookPool";
 import type { LookReport } from "./lookReport";
+import { proxyRel } from "../preview/proxyPaths";
 import { registerLibraryClip } from "./import";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { emptyTimeline } from "../timeline/model";
 import { makeStoryboard } from "./storyboard";
+import { __resetSeekIndex } from "./seekIndex";
+import { emulatePass, type PacketFile } from "../test/lookPassEmulator";
 import { TranscriptionFailure } from "./speechFailure";
 import { peekTranscript, runWhisper, transcriptRunning } from "./transcribe";
 import { backgroundLoudness, prioritizeTranscript } from "./transcriptQueue";
@@ -898,6 +904,8 @@ describe("inspectMediaTool looks at what it returns (UJ-012)", () => {
       0,
       12.5,
       { w: 1080, h: 1920 },
+      // A small file is seeked as it always was: no probe of its index, no single pass.
+      { onePass: false },
     ]);
     // For a clip, the tiles' times come back as project frames (none for a time the clip skips).
     linked(fs, 1);
@@ -1797,6 +1805,384 @@ describe("inspectTimelineTool", () => {
       Number(/frame (\d+)/.exec(a.caption)?.[1]),
     );
     expect(captions).toEqual(reported);
+  });
+
+  // art-daddy/backlog#273: four looks at once ran sixteen ffmpeg (four lanes each), and in the field one frame of a
+  // 480x272 clip then took two minutes. The app runs at most four timeline frames at once, whoever asks, however many
+  // processes its pool lets media looks run.
+  it("four looks at once run at most four ffmpeg at a time between them, and every frame still comes back", async () => {
+    __resetLookPool(new LookPool(16));
+    const fs = new MockFs();
+    seedTimeline(fs, longTimeline(900));
+    let inFlight = 0;
+    let peak = 0;
+    const inner = frameRunner(fs);
+    const runner: CommandRunner = {
+      run: async (...a: Parameters<CommandRunner["run"]>) => {
+        if (a[0] !== "ffmpeg") return inner.run(...a);
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        await new Promise((r) => setTimeout(r, 5));
+        try {
+          return await inner.run(...a);
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    };
+    const looks = (await Promise.all(
+      [0, 200, 400, 600].map((start) =>
+        inspectTimelineTool(
+          { start_frame: start, end_frame: start + 200, max_frames: 12 },
+          ctxWith(runner, fs),
+        ),
+      ),
+    )) as Any[];
+    for (const r of looks) expect(r.frames_attached).toBe(12);
+    expect(peak, "frames rendered one at a time").toBeGreaterThan(1);
+    expect(peak, "more timeline frames at once than the app allows").toBeLessThanOrEqual(
+      TIMELINE_LOOK_SLOTS,
+    );
+  });
+
+  // art-daddy/backlog#273: a look's frames ran at the window's speed on Windows while exports ran at full speed.
+  it("starts every frame's ffmpeg as a look's, which the app runs at full speed", async () => {
+    const fs = new MockFs();
+    seedTimeline(fs, longTimeline(900));
+    const inner = frameRunner(fs);
+    const asLook: boolean[] = [];
+    const runner: CommandRunner = {
+      run: (...a: Parameters<CommandRunner["run"]>) => {
+        if (a[0] === "ffmpeg") asLook.push(startedForLook());
+        return inner.run(...a);
+      },
+    };
+    const r = (await inspectTimelineTool(
+      { start_frame: 0, end_frame: 900, max_frames: 6 },
+      ctxWith(runner, fs),
+    )) as Any;
+    expect(r.frames_attached).toBe(6);
+    expect(asLook).toEqual([true, true, true, true, true, true]);
+  });
+
+  // art-daddy/backlog#273: the seek of a frame deep in a clip lands early so a screen recording's gaps are filled as the
+  // export fills them. A source whose probe says its frames come at one constant rate has no gap: one second is enough.
+  it.each([
+    { rates: ["30/1", "30/1"], early: 1 },
+    { rates: ["30/1", "1785/71"], early: 2 }, // a screen recording: frames missing, a lower average
+    { rates: null, early: 2 }, // the probe said nothing
+  ])(
+    "seeks a frame deep in a clip $early s early for a source with rates $rates",
+    async ({ rates, early }) => {
+      const fs = new MockFs();
+      seedTimeline(fs, longTimeline(900));
+      const inner = frameRunner(fs);
+      const runner: CommandRunner = {
+        run: async (...a: Parameters<CommandRunner["run"]>) => {
+          if (a[0] === "ffprobe" && a[1].includes("-show_streams"))
+            return {
+              code: rates ? 0 : 1,
+              stdout: rates
+                ? JSON.stringify({
+                    format: { format_name: "mov,mp4", duration: "30", size: "1000" },
+                    streams: [
+                      {
+                        codec_type: "video",
+                        width: 200,
+                        height: 100,
+                        codec_name: "h264",
+                        pix_fmt: "yuv420p",
+                        r_frame_rate: rates[0],
+                        avg_frame_rate: rates[1],
+                      },
+                    ],
+                  })
+                : "",
+              stderr: "",
+            };
+          return inner.run(...a);
+        },
+      };
+      const r = (await inspectTimelineTool(
+        { start_frame: 600 },
+        {
+          ...ctxWith(runner, fs),
+          // no GPU proof runs among the frames counted here
+          lookDecode: createLookDecoder({ os: () => "linux", storage: null, now: () => 1 }),
+        },
+      )) as Any;
+      expect(r.ok, JSON.stringify(r).slice(0, 400)).toBe(true);
+      const args = inner.calls[0].args;
+      // frame 600 is 20 s into the clip
+      expect(Number(args[args.indexOf("-ss") + 1])).toBeCloseTo(20 - early, 6);
+    },
+  );
+
+  // art-daddy/backlog#273: each lane took every decoder thread ffmpeg would give it. A look now asks for its share of the
+  // PC's logical processors, shared by the processes the app runs at once (tools/lookPool.ts).
+  it("gives each frame's decoder its share of the PC's processors", async () => {
+    __resetLookPool();
+    vi.stubGlobal("navigator", { ...globalThis.navigator, hardwareConcurrency: 16 });
+    try {
+      const fs = new MockFs();
+      seedTimeline(fs, longTimeline(900));
+      const runner = frameRunner(fs);
+      const r = (await inspectTimelineTool(
+        { start_frame: 0, end_frame: 900, max_frames: 6 },
+        ctxWith(runner, fs),
+      )) as Any;
+      expect(r.frames_attached).toBe(6);
+      for (const c of runner.calls) expect(c.args[c.args.indexOf("-threads:v") + 1]).toBe("4");
+      const one = frameRunner(fs);
+      await inspectTimelineTool({ start_frame: 450 }, ctxWith(one, fs));
+      // a look of one frame alone may use the whole PC
+      expect(one.calls[0].args[one.calls[0].args.indexOf("-threads:v") + 1]).toBe("16");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // art-daddy/backlog#273: the look switch (lookLean.ts), both speed-ups on as it ships (decided 15 Dec 2026): a layer whose
+  // preview copy exists and can stand for it is read from the copy (in software), and the frame is composited at the look's
+  // size. "off" switches both off. An export never reads the switch (timeline/render.test.ts).
+  describe("the look switch", () => {
+    const LEAN = "artdaddy-look-lean-v1";
+    const wide = {
+      units: "frames",
+      canvas: { width: 1920, height: 1080, fps: 30 },
+      tracks: [
+        {
+          id: "v1",
+          kind: "video",
+          z: 0,
+          clips: [
+            {
+              id: "c1",
+              kind: "video",
+              media_ref: "/a.mp4",
+              source_in: 0,
+              source_out: 900,
+              timeline_in: 0,
+              timeline_out: 900,
+            },
+          ],
+        },
+      ],
+      failures: [],
+    };
+    /** A runner whose probe says `facts` of the picture (its pixel format, and its colour where given), and which puts a
+     *  preview copy where the app keeps one, if `copy`. */
+    const setup = (facts: string | Record<string, string>, copy: boolean) => {
+      const fs = new MockFs();
+      seedTimeline(fs, wide);
+      const inner = gpu(frameRunner(fs));
+      const copies: string[] = [];
+      const probed: string[] = [];
+      const runner: CommandRunner = {
+        run: async (...a: Parameters<CommandRunner["run"]>) => {
+          if (a[0] === "ffprobe" && a[1].includes("-show_streams")) {
+            const source = a[1][a[1].length - 1];
+            probed.push(source);
+            if (copy) {
+              const at = joinPath(DIR, proxyRel(source));
+              fs.touch(at);
+              copies.push(at);
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                format: { format_name: "mov,mp4", duration: "30", size: "1000" },
+                streams: [
+                  {
+                    codec_type: "video",
+                    width: 1920,
+                    height: 1080,
+                    codec_name: "h264",
+                    ...(typeof facts === "string" ? { pix_fmt: facts } : facts),
+                    r_frame_rate: "30/1",
+                    avg_frame_rate: "30/1",
+                  },
+                ],
+              }),
+              stderr: "",
+            };
+          }
+          return inner.run(...a);
+        },
+      };
+      return { fs, inner, runner, copies, probed };
+    };
+    const look = async (s: ReturnType<typeof setup>): Promise<string[]> => {
+      const r = (await inspectTimelineTool(
+        { start_frame: 600 },
+        { ...ctxWith(s.runner, s.fs), lookDecode: windows() },
+      )) as Any;
+      expect(r.ok, JSON.stringify(r).slice(0, 400)).toBe(true);
+      return s.inner.renders[s.inner.renders.length - 1];
+    };
+    const inputs = (args: string[]): string[] => args.filter((_, i) => args[i - 1] === "-i");
+    const graph = (args: string[]): string => args[args.indexOf("-filter_complex") + 1];
+    /** The switch as stored, or nothing stored (null). */
+    const switchTo = (word: string | null): void =>
+      word === null ? localStorage.removeItem(LEAN) : localStorage.setItem(LEAN, word);
+    afterEach(() => localStorage.removeItem(LEAN));
+
+    it("is both on as it ships: with nothing set, an 8-bit SDR layer is read from its copy in software, composited at the look's size", async () => {
+      for (const word of [null, "both"]) {
+        switchTo(word);
+        const s = setup("yuv420p", true);
+        const args = await look(s);
+        expect(s.copies, String(word)).toHaveLength(1);
+        expect(inputs(args), String(word)).toEqual([s.copies[0]]);
+        expect(args, String(word)).not.toContain("-hwaccel");
+        expect(graph(args), String(word)).toContain("s=768x432");
+        expect(graph(args), String(word)).not.toContain("1920x1080");
+      }
+    });
+
+    it("switched off, reads the original at the canvas's size, on the GPU where it may, even where a copy is kept", async () => {
+      switchTo("off");
+      const s = setup("yuv420p", true);
+      const args = await look(s);
+      expect(s.copies).toHaveLength(1);
+      expect(inputs(args)).not.toContain(s.copies[0]);
+      expect(inputs(args)).toEqual([s.probed[0]]);
+      expect(graph(args)).toContain("s=1920x1080");
+      expect(graph(args)).not.toContain("768x432");
+      expect(args).toContain("-hwaccel");
+    });
+
+    it("keeps the original for a 10-bit, an HDR or a wide-gamut layer, and for a layer with no copy, whatever the switch says", async () => {
+      const kept: Array<[string, Record<string, string>, boolean]> = [
+        ["10-bit", { pix_fmt: "yuv420p10le" }, true],
+        [
+          "HDR10",
+          { pix_fmt: "yuv420p10le", color_transfer: "smpte2084", color_primaries: "bt2020" },
+          true,
+        ],
+        ["PQ at 8 bits", { pix_fmt: "yuv420p", color_transfer: "smpte2084" }, true],
+        ["HLG at 8 bits", { pix_fmt: "yuv420p", color_transfer: "arib-std-b67" }, true],
+        ["wide gamut", { pix_fmt: "yuv420p", color_primaries: "bt2020" }, true],
+        ["no copy", { pix_fmt: "yuv420p" }, false],
+      ];
+      for (const word of [null, "both", "copy"])
+        for (const [what, facts, copy] of kept) {
+          switchTo(word);
+          const s = setup(facts, copy);
+          const args = await look(s);
+          const label = `${what}, switch ${String(word)}`;
+          expect(inputs(args), label).toEqual([s.probed[0]]);
+          expect(
+            inputs(args).some((p) => p.includes("proxies")),
+            label,
+          ).toBe(false);
+          // the size follows the switch alone: "copy" keeps the canvas's
+          expect(graph(args), label).toContain(word === "copy" ? "s=1920x1080" : "s=768x432");
+        }
+    });
+
+    // Review of art-daddy/artdaddy#206, later item 2: the mode is on by default and can be switched, so a frame drawn in one
+    // mode must never answer a look in another. Each mode's frame keeps its own name in the project's cache.
+    it("never serves a frame drawn in one mode for a look in another, in either order", async () => {
+      const cached = () => {
+        const fs = new StatFs();
+        seedTimeline(fs, wide);
+        fs.touch("/a.mp4");
+        fs.sizes.set(joinPath("/a.mp4"), 1000);
+        return { fs, runner: frameRunner(fs) };
+      };
+      const lookIn = async (
+        c: ReturnType<typeof cached>,
+        word: string | null,
+      ): Promise<{ path: string; ran: string[][] }> => {
+        switchTo(word);
+        const before = c.runner.calls.length;
+        const r = (await inspectTimelineTool({ start_frame: 12 }, ctxWith(c.runner, c.fs))) as Any;
+        expect(r.ok, JSON.stringify(r).slice(0, 400)).toBe(true);
+        return {
+          path: (r._attachments as Any[])[0].path,
+          ran: c.runner.calls.slice(before).map((call) => call.args),
+        };
+      };
+      const one = cached();
+      const off = await lookIn(one, "off");
+      expect(off.ran).toHaveLength(1);
+      expect(graph(off.ran[0])).toContain("s=1920x1080");
+      // switched on: drawn again, in its own mode, under a name of its own
+      const both = await lookIn(one, "both");
+      expect(both.ran, "a frame drawn off answered a look with both on").toHaveLength(1);
+      expect(graph(both.ran[0])).toContain("s=768x432");
+      expect(both.path).not.toBe(off.path);
+      // each mode's frame answers its own mode again, never the other's; nothing set is both
+      const offAgain = await lookIn(one, "off");
+      expect(offAgain.ran, "a frame drawn with both on answered a look switched off").toHaveLength(
+        0,
+      );
+      expect(offAgain.path).toBe(off.path);
+      const asShipped = await lookIn(one, null);
+      expect(asShipped.ran).toHaveLength(0);
+      expect(asShipped.path).toBe(both.path);
+      // the size or the copy alone is a mode of its own
+      const size = await lookIn(one, "size");
+      const copy = await lookIn(one, "copy");
+      expect(size.ran).toHaveLength(1);
+      expect(copy.ran).toHaveLength(1);
+      expect(new Set([off.path, both.path, size.path, copy.path]).size).toBe(4);
+      // the opposite order: both first, then off on a fresh cache
+      const two = cached();
+      const first = await lookIn(two, null);
+      const then = await lookIn(two, "off");
+      expect(first.ran).toHaveLength(1);
+      expect(then.ran, "a frame drawn with both on answered a look switched off").toHaveLength(1);
+      expect(graph(then.ran[0])).toContain("s=1920x1080");
+    });
+
+    // Review of art-daddy/artdaddy#206, later item 3: every source is probed (its seek margin, and whether its copy may stand
+    // for it), so a probe that hangs on a slow disk must end with the look's Stop, as its frames' processes do.
+    it("ends a source's probe with the look's Stop: a probe that hangs never holds the look", async () => {
+      const fs = new MockFs();
+      seedTimeline(fs, wide);
+      const inner = frameRunner(fs);
+      const stop = new AbortController();
+      let probing: () => void = () => undefined;
+      const asked = new Promise<void>((resolve) => (probing = resolve));
+      let answeredLate = false;
+      const late: ReturnType<typeof setTimeout>[] = [];
+      const runner: CommandRunner = {
+        run: (...a: Parameters<CommandRunner["run"]>) => {
+          if (a[0] === "ffprobe" && a[1].includes("-show_streams")) {
+            probing();
+            // answers when its process is stopped, or, much later, on its own
+            return new Promise((resolve) => {
+              const done = (): void => resolve({ code: 1, stdout: "", stderr: "stopped" });
+              late.push(
+                setTimeout(() => {
+                  answeredLate = true;
+                  done();
+                }, 4000),
+              );
+              a[2]?.addEventListener("abort", done, { once: true });
+            });
+          }
+          return inner.run(...a);
+        },
+      };
+      try {
+        const looking = inspectTimelineTool(
+          { start_frame: 600 },
+          { ...ctxWith(runner, fs), signal: stop.signal, lookDecode: windows() },
+        );
+        await asked;
+        stop.abort();
+        const r = (await looking) as Any;
+        expect(answeredLate, "the look waited for the probe to end on its own").toBe(false);
+        expect(r.ok).toBe(false);
+        expect(String(r.error)).toMatch(/cancel/i);
+        expect(inner.calls, "a frame was rendered after the Stop").toHaveLength(0);
+      } finally {
+        for (const t of late) clearTimeout(t);
+      }
+    }, 15_000);
   });
 });
 
@@ -2738,6 +3124,17 @@ describe("a look reports what it did", () => {
       });
     });
 
+    it("says how many other looks ran beside it, as an inspect_media look does", async () => {
+      const fs = setup(new StatFs());
+      const { ctx, reports } = watched({
+        ...ctxWith(slow(frameRunner(fs), 30), fs),
+        lookDecode: createLookDecoder({ os: () => "linux", storage: null, now: () => 1 }),
+      });
+      await Promise.all([inspectTimelineTool(args, ctx), inspectTimelineTool(args, ctx)]);
+      expect(reports).toHaveLength(2);
+      for (const r of reports) expect(r.together).toBe(1);
+    });
+
     it("says software where no GPU is asked, and nothing of the source it never probed", async () => {
       const fs = setup(new StatFs());
       const linux = createLookDecoder({ os: () => "linux", storage: null, now: () => 1 });
@@ -3091,5 +3488,479 @@ describe("a look says how far it is while it runs", () => {
       ctxWith(mediaRunner(fs, { probe: VIDEO_PROBE }), fs),
     )) as Any;
     expect(r.frames_attached).toBe(4);
+  });
+});
+
+describe("inspect_media reads a file the way its seek index allows (art-daddy/backlog#273)", () => {
+  // An 81-minute 1440p60 Matroska file of 4 GB, a keyframe every 5 s: the shape of a file a look stalled on in the field (9 Dec 2026).
+  const bigProbe = (o: {
+    w: number;
+    h: number;
+    codec: string;
+    facts?: Record<string, string | undefined>;
+  }): string =>
+    JSON.stringify({
+      format: { format_name: "matroska,webm", duration: "4870.0", size: "4053000000" },
+      streams: [
+        {
+          codec_type: "video",
+          width: o.w,
+          height: o.h,
+          r_frame_rate: "60/1",
+          avg_frame_rate: "60/1",
+          codec_name: o.codec,
+          pix_fmt: "yuv420p",
+          ...o.facts,
+        },
+        { codec_type: "audio", codec_name: "opus", sample_rate: "48000", channels: 2 },
+      ],
+    });
+  const VP9 = bigProbe({ w: 2560, h: 1440, codec: "vp9" });
+  const FILE: PacketFile = { duration: 4870, fps: 10, keyEvery: 5 };
+  // The index probe's packets a quarter of the way in, and what it read with and without the file's index.
+  const PACKETS = "1217.000000,___\n1220.000000,K__\n1225.000000,K__\n1230.000000,K__\n";
+  const WITH_INDEX = 2_191_283;
+  const WITHOUT = 1_250_000_000;
+  const FIELD = { media_ref: "big.mkv", start_seconds: 2350, end_seconds: 2500, max_frames: 12 };
+  const asked = evenTimes(2350, 2500, 12).map((t) => Math.round(t * 1000) / 1000);
+
+  function indexRunner(fs: MockFs, o: { probe: string; readBytes: number }) {
+    const calls: MediaCall[] = [];
+    const runner: CommandRunner & { calls: MediaCall[] } = {
+      calls,
+      run: vi.fn(async (program: string, args: string[], signal?: AbortSignal, cwd?: string) => {
+        calls.push({ program, args, signal, cwd });
+        if (program === "ffprobe" && args.includes("-read_intervals"))
+          return {
+            code: 0,
+            stdout: PACKETS,
+            stderr: `[AVIOContext @ 1] Statistics: ${o.readBytes} bytes read, 3 seeks`,
+          };
+        if (program === "ffprobe") return { code: 0, stdout: o.probe, stderr: "" };
+        if (args.some((a) => a.includes("ebur128"))) return { code: 0, stdout: "", stderr: "" };
+        const graph = args[args.indexOf("-filter_complex") + 1] ?? "";
+        const dims = /scale=(\d+):(\d+),setsar/.exec(graph);
+        const size = dims ? Number(dims[1]) * Number(dims[2]) : 0;
+        if (args.includes("image2")) {
+          const { rel, stderr } = emulatePass(args, FILE);
+          const pattern = args[args.indexOf("image2") + 1];
+          rel.forEach((_, i) => fs.touch(pattern.replace("%03d", String(i).padStart(3, "0"))));
+          fs.touch(args.at(-1)!);
+          fs.putBytes(args.at(-1)!, new Uint8Array(size * rel.length).fill(128));
+          return { code: 0, stdout: "", stderr };
+        }
+        fs.touch(args[args.indexOf("-q:v") + 2]);
+        fs.touch(args.at(-1)!);
+        fs.putBytes(args.at(-1)!, new Uint8Array(size).fill(128));
+        return { code: 0, stdout: "", stderr: "" };
+      }),
+    };
+    return runner;
+  }
+  const isPass = (c: MediaCall): boolean => c.args.includes("image2");
+  const seekRuns = (calls: MediaCall[]): MediaCall[] =>
+    calls.filter((c) => c.program === "ffmpeg" && c.args.includes("-frames:v") && !isPass(c));
+  const lookCtx = (
+    runner: CommandRunner,
+    fs: MockFs,
+    reports: LookReport[],
+  ): ClientToolContext => ({
+    ...ctxWith(runner, fs),
+    lookDecode: createLookDecoder({ os: () => "linux", storage: null, now: () => 1 }),
+    look: (r) => reports.push(r),
+  });
+  const big = (): MockFs => {
+    const fs = new MockFs();
+    fs.touch(joinPath(DIR, "big.mkv"));
+    return fs;
+  };
+  afterEach(() => __resetSeekIndex());
+
+  it("seeks frame by frame, as before, in a file WITH an index, and says so in its report", async () => {
+    const fs = big();
+    const runner = indexRunner(fs, { probe: VP9, readBytes: WITH_INDEX });
+    const reports: LookReport[] = [];
+    const r = (await inspectMediaTool(FIELD, lookCtx(runner, fs, reports))) as Any;
+    expect(r.frames.map((f: Any) => f.t)).toEqual(asked);
+    expect(runner.calls.filter(isPass)).toHaveLength(0);
+    expect(seekRuns(runner.calls).map((c) => Number(c.args[c.args.indexOf("-ss") + 1]))).toEqual(
+      asked.map((t) => Number(t.toFixed(3))),
+    );
+    expect(reports[0]).toMatchObject({
+      method: "frames",
+      source: { index: "present", seek_mb: 2, gop_ms: 5000, fps: 60, container: "matroska" },
+    });
+  });
+
+  it("reads a file WITHOUT an index once for all its frames, and gives each frame its own time", async () => {
+    const fs = big();
+    const runner = indexRunner(fs, { probe: VP9, readBytes: WITHOUT });
+    const reports: LookReport[] = [];
+    const r = (await inspectMediaTool(FIELD, lookCtx(runner, fs, reports))) as Any;
+    expect(runner.calls.filter(isPass)).toHaveLength(1);
+    expect(seekRuns(runner.calls)).toHaveLength(0);
+    expect(r.frames_attached).toBe(12);
+    const times = r.frames.map((f: Any) => f.t);
+    // Keyframes' own times, near the times asked, never the times asked themselves.
+    times.forEach((t: number, i: number) => {
+      expect(t % 5).toBeCloseTo(0, 6);
+      expect(Math.abs(t - asked[i])).toBeLessThanOrEqual(2.5 + 1e-6);
+    });
+    expect(times).not.toEqual(asked);
+    expect(reports[0]).toMatchObject({
+      outcome: "done",
+      frames: 12,
+      method: "keyframes",
+      source: { index: "missing", seek_mb: 1250, gop_ms: 5000 },
+    });
+  });
+
+  it("asks for the overview of a file without an index in one pass, and of one with an index by seeks", async () => {
+    for (const [readBytes, onePass] of [
+      [WITHOUT, true],
+      [WITH_INDEX, false],
+    ] as const) {
+      __resetSeekIndex();
+      vi.mocked(makeStoryboard).mockClear();
+      const fs = big();
+      const runner = indexRunner(fs, { probe: VP9, readBytes });
+      const reports: LookReport[] = [];
+      await inspectMediaTool(
+        { media_ref: "big.mkv", overview: true },
+        lookCtx(runner, fs, reports),
+      );
+      expect(vi.mocked(makeStoryboard).mock.calls[0][5]).toEqual({ onePass });
+      expect(reports[0].method).toBe(onePass ? "keyframes" : "frames");
+    }
+  });
+
+  it("reads a heavy file's 720p preview copy when the app has made one, and only then", async () => {
+    const fs = big();
+    const copy = joinPath(DIR, proxyRel(joinPath(DIR, "big.mkv")));
+    const runner = indexRunner(fs, { probe: VP9, readBytes: WITH_INDEX });
+    const reports: LookReport[] = [];
+    // No copy yet: the original.
+    await inspectMediaTool(FIELD, lookCtx(runner, fs, reports));
+    for (const c of seekRuns(runner.calls))
+      expect(c.args[c.args.indexOf("-i") + 1]).toBe(joinPath(DIR, "big.mkv"));
+    fs.touch(copy);
+    runner.calls.length = 0;
+    const r = (await inspectMediaTool(FIELD, lookCtx(runner, fs, reports))) as Any;
+    const runs = seekRuns(runner.calls);
+    expect(runs).toHaveLength(12);
+    for (const c of runs) expect(c.args[c.args.indexOf("-i") + 1]).toBe(copy);
+    expect(r.frames.map((f: Any) => f.t)).toEqual(asked);
+    expect(reports[1].method).toBe("preview");
+    // A light file (1080p30) is read from its original even with a copy beside it.
+    const light = big();
+    light.touch(copy);
+    const lr = indexRunner(light, {
+      probe: bigProbe({ w: 1920, h: 1080, codec: "h264" }).replace(/"60\/1"/g, '"30/1"'),
+      readBytes: WITH_INDEX,
+    });
+    await inspectMediaTool(FIELD, lookCtx(lr, light, reports));
+    for (const c of seekRuns(lr.calls))
+      expect(c.args[c.args.indexOf("-i") + 1]).toBe(joinPath(DIR, "big.mkv"));
+  });
+
+  // The preview copy is 8-bit 4:2:0 made without tone mapping (mediaProxy.ts): banded or in other colours for these.
+  const UHD = (facts: Record<string, string | undefined>): string =>
+    bigProbe({ w: 3840, h: 2160, codec: "hevc", facts });
+  /** Where a look's frames were read from: every frame's own run, or its one pass. */
+  const inputsOf = (calls: MediaCall[]): string[] =>
+    [...seekRuns(calls), ...calls.filter(isPass)].map((c) => c.args[c.args.indexOf("-i") + 1]);
+  const lookWithCopy = async (probe: string, readBytes: number, args: Record<string, unknown>) => {
+    const fs = big();
+    const copy = joinPath(DIR, proxyRel(joinPath(DIR, "big.mkv")));
+    fs.touch(copy);
+    const runner = indexRunner(fs, { probe, readBytes });
+    const reports: LookReport[] = [];
+    const r = (await inspectMediaTool(args, lookCtx(runner, fs, reports))) as Any;
+    return { r, inputs: inputsOf(runner.calls), copy, method: reports[0].method };
+  };
+
+  it("reads a 10-bit source from its original, never its 8-bit copy, heavy or without a seek index", async () => {
+    const tenBit = UHD({
+      pix_fmt: "yuv420p10le",
+      color_transfer: "bt709",
+      color_primaries: "bt709",
+    });
+    const heavy = await lookWithCopy(tenBit, WITH_INDEX, FIELD);
+    expect(heavy.inputs).toHaveLength(12);
+    expect(new Set(heavy.inputs)).toEqual(new Set([joinPath(DIR, "big.mkv")]));
+    expect(heavy.method).toBe("frames");
+    __resetSeekIndex();
+    const noIndex = await lookWithCopy(tenBit, WITHOUT, FIELD);
+    expect(noIndex.inputs).toEqual([joinPath(DIR, "big.mkv")]);
+    expect(noIndex.method).toBe("keyframes");
+    expect(noIndex.r.frames_attached).toBe(12);
+  });
+
+  it("reads an 8-bit HDR source (PQ or HLG), or one in BT.2020, from its original", async () => {
+    for (const facts of [
+      { pix_fmt: "yuv420p", color_transfer: "smpte2084", color_primaries: "bt2020" },
+      { pix_fmt: "yuv420p", color_transfer: "arib-std-b67", color_primaries: "bt2020" },
+      { pix_fmt: "yuvj420p", color_transfer: "arib-std-b67" },
+      { pix_fmt: "yuv420p", color_transfer: "bt709", color_primaries: "bt2020" },
+    ]) {
+      __resetSeekIndex();
+      const look = await lookWithCopy(UHD(facts), WITH_INDEX, FIELD);
+      expect(look.inputs, JSON.stringify(facts)).toHaveLength(12);
+      for (const input of look.inputs) expect(input, JSON.stringify(facts)).not.toBe(look.copy);
+      expect(look.method, JSON.stringify(facts)).toBe("frames");
+    }
+  });
+
+  it("still reads an 8-bit SDR source's copy, its transfer and primaries said or not, and answers with the probe as before", async () => {
+    for (const facts of [
+      { pix_fmt: "yuv420p", color_transfer: "bt709", color_primaries: "bt709" },
+      { pix_fmt: "yuvj420p", color_transfer: undefined, color_primaries: undefined },
+      { pix_fmt: "nv12", color_transfer: "smpte170m", color_primaries: "smpte170m" },
+    ]) {
+      __resetSeekIndex();
+      const look = await lookWithCopy(UHD(facts), WITH_INDEX, FIELD);
+      expect(look.inputs, JSON.stringify(facts)).toHaveLength(12);
+      for (const input of look.inputs) expect(input, JSON.stringify(facts)).toBe(look.copy);
+      expect(look.method, JSON.stringify(facts)).toBe("preview");
+      expect(look.r.frames_attached).toBe(12);
+      // The transfer and primaries were asked for the choice only: the tool's answer is the probe it always gave.
+      expect(Object.keys(look.r.metadata.video)).not.toContain("color_transfer");
+    }
+  });
+
+  it("reads the original when the pixel format is not said, or not one of 8 bits", async () => {
+    for (const pix of [undefined, "", "p010le", "yuv422p10le", "gbrp12le", "rgb48le", "y210le"]) {
+      __resetSeekIndex();
+      const look = await lookWithCopy(UHD({ pix_fmt: pix }), WITH_INDEX, FIELD);
+      expect(look.inputs, String(pix)).toHaveLength(12);
+      for (const input of look.inputs) expect(input, String(pix)).not.toBe(look.copy);
+      expect(look.method, String(pix)).toBe("frames");
+    }
+  });
+
+  it("never probes a small file: it is read from its start quickly enough", async () => {
+    const fs = new MockFs();
+    fs.touch(joinPath(DIR, "vid.mp4"));
+    const runner = mediaRunner(fs, { probe: VIDEO_PROBE });
+    await inspectMediaTool({ media_ref: "vid.mp4" }, ctxWith(runner, fs));
+    expect(runner.calls.some((c) => c.args.includes("-read_intervals"))).toBe(false);
+  });
+
+  // art-daddy/backlog#273, 16 Dec 2026: the conformance of the look's own runner. Every kind of look starts its processes
+  // through it (inspect.ts, at each tool's start), so each of its ffmpeg runs is timed and the report adds up where their
+  // time went. A kind that ran a process around it would come back with untimed commands or no phases.
+  describe("every kind of look says where its processes' time went", () => {
+    /** A real run's marks (lookPhases.ts), 18 ms of them, after whatever the rig's ffmpeg printed. */
+    const STAMPED = [
+      "12:00:00.000 [info] Input #0, matroska,webm, from 'a.mkv':",
+      "12:00:00.010 [info] Output #0, image2, to 'f.jpg':",
+      "12:00:00.015 [AVIOContext @ 0] [verbose] Statistics: 100 bytes written, 0 seeks, 1 writeouts",
+      "12:00:00.018 [verbose] Exiting with exit code 0",
+    ].join("\n");
+    /** `inner` with each ffmpeg taking 20 ms and saying so in its log; every ffmpeg command it is handed is kept, but the
+     *  look's sound (its loudness): the words and sound are not the look's processes (inspect.ts). */
+    const timed = (inner: CommandRunner, ffmpeg: string[][]): CommandRunner => ({
+      run: async (program, args, signal, cwd, onStdout) => {
+        const r = await inner.run(program, args, signal, cwd, onStdout);
+        if (program !== "ffmpeg" || args.some((a) => a.includes("ebur128"))) return r;
+        ffmpeg.push(args);
+        await new Promise((done) => setTimeout(done, 20));
+        return { ...r, stderr: `${r.stderr}\n${STAMPED}` };
+      },
+    });
+    const video = (): MockFs => {
+      const fs = new MockFs();
+      fs.touch(joinPath(DIR, "vid.mp4"));
+      fs.putBytes("C:/res/fonts/Poppins-Regular.ttf", new Uint8Array([1]));
+      return fs;
+    };
+    // Review of art-daddy/artdaddy#216: each kind is called as a test calls it and as an agent's turn does
+    // (agentStore.ts `agentToolContext`), whose `detach` hands out the runner from before the turn's Stop: work the look
+    // shares with other callers runs there (media/seenPicture.ts), and is still the look's.
+    let called: (ctx: ClientToolContext) => ClientToolContext = (ctx) => ctx;
+    const asCalled = (runner: CommandRunner, fs: MockFs, reports: LookReport[]) =>
+      called(lookCtx(runner, fs, reports));
+    /** A PNG whose header says it carries alpha (colour type 6), so its background is probed before a model sees it. */
+    const TRANSPARENT_PNG = Uint8Array.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52, 0, 0, 0,
+      64, 0, 0, 0, 64, 8, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    const KINDS: Array<{
+      kind: string;
+      method?: string;
+      /** ffmpeg runs the case makes after the look has reported: not in its report. */
+      late?: number;
+      look: (ffmpeg: string[][], reports: LookReport[]) => Promise<unknown>;
+    }> = [
+      {
+        kind: "a still picture (with transparency: its background is probed first)",
+        look: async (ffmpeg, reports) => {
+          const fs = new MockFs();
+          fs.touch(joinPath(DIR, "pic.png"));
+          fs.putBytes(joinPath(DIR, "pic.png"), TRANSPARENT_PNG);
+          const still: CommandRunner = {
+            run: async (program, args) => {
+              if (program !== "ffmpeg") return { code: 0, stdout: IMAGE_PROBE, stderr: "" };
+              fs.touch(args[args.length - 1]);
+              return { code: 0, stdout: "", stderr: "" };
+            },
+          };
+          const r = await inspectMediaTool(
+            { media_ref: "pic.png" },
+            asCalled(timed(still, ffmpeg), fs, reports),
+          );
+          expect(ffmpeg.some((args) => args.join(" ").includes("alphaextract"))).toBe(true);
+          return r;
+        },
+      },
+      {
+        kind: "frames seeked one by one",
+        method: "frames",
+        look: (ffmpeg, reports) => {
+          const fs = video();
+          return inspectMediaTool(
+            { media_ref: "vid.mp4", max_frames: 4 },
+            asCalled(timed(mediaRunner(fs, { probe: VIDEO_PROBE }), ffmpeg), fs, reports),
+          );
+        },
+      },
+      {
+        kind: "keyframes in one pass (no seek index, a wide span)",
+        method: "keyframes",
+        look: (ffmpeg, reports) => {
+          const fs = big();
+          const runner = timed(indexRunner(fs, { probe: VP9, readBytes: WITHOUT }), ffmpeg);
+          return inspectMediaTool(FIELD, asCalled(runner, fs, reports));
+        },
+      },
+      {
+        kind: "exact frames in one pass (no seek index, a short span)",
+        method: "exact",
+        look: (ffmpeg, reports) => {
+          const fs = big();
+          const runner = timed(indexRunner(fs, { probe: VP9, readBytes: WITHOUT }), ffmpeg);
+          const short = {
+            media_ref: "big.mkv",
+            start_seconds: 2350,
+            end_seconds: 2356,
+            max_frames: 4,
+          };
+          return inspectMediaTool(short, asCalled(runner, fs, reports));
+        },
+      },
+      {
+        kind: "frames of the preview copy",
+        method: "preview",
+        look: (ffmpeg, reports) => {
+          const fs = big();
+          fs.touch(joinPath(DIR, proxyRel(joinPath(DIR, "big.mkv"))));
+          const runner = timed(indexRunner(fs, { probe: VP9, readBytes: WITH_INDEX }), ffmpeg);
+          return inspectMediaTool(FIELD, asCalled(runner, fs, reports));
+        },
+      },
+      {
+        kind: "an overview (its processes run through the context the look hands the storyboard)",
+        late: 1,
+        look: async (ffmpeg, reports) => {
+          const fs = big();
+          const runner = timed(indexRunner(fs, { probe: VP9, readBytes: WITHOUT }), ffmpeg);
+          vi.mocked(makeStoryboard).mockClear();
+          const r = await inspectMediaTool(
+            { media_ref: "big.mkv", overview: true },
+            asCalled(runner, fs, reports),
+          );
+          // This file stands the storyboard in (above), so one ffmpeg is run through the context it was handed, as the
+          // storyboard runs each of its own: it reaches the look's runner, timed.
+          const handed = vi.mocked(makeStoryboard).mock.calls[0][0] as ClientToolContext;
+          await handed.runner.run("ffmpeg", [
+            "-loglevel",
+            "error",
+            "-i",
+            "a.mkv",
+            "-frames:v",
+            "1",
+            "s.jpg",
+          ]);
+          return r;
+        },
+      },
+      {
+        kind: "timeline frames",
+        look: (ffmpeg, reports) => {
+          const fs = new MockFs();
+          seedTimeline(fs);
+          return inspectTimelineTool(
+            { start_frame: 0, end_frame: 60, max_frames: 3 },
+            asCalled(timed(frameRunner(fs), ffmpeg), fs, reports),
+          );
+        },
+      },
+    ];
+
+    describe.each([
+      { how: "called on its own", wrap: (ctx: ClientToolContext) => ctx },
+      {
+        how: "called in an agent's turn (a detached runner beside the turn's)",
+        wrap: (ctx: ClientToolContext) => agentToolContext(ctx, new AbortController().signal),
+      },
+    ])("$how", ({ wrap }) => {
+      it.each(KINDS)("$kind", async ({ method, late = 0, look }) => {
+        __resetSeekIndex();
+        _resetSeenBackgrounds();
+        called = wrap;
+        const ffmpeg: string[][] = [];
+        const reports: LookReport[] = [];
+        await look(ffmpeg, reports);
+        expect(reports).toHaveLength(1);
+        const report = reports[0];
+        if (method) expect(report.method).toBe(method);
+        // Every ffmpeg it ran was timed as a look's ...
+        expect(ffmpeg.length).toBeGreaterThan(0);
+        for (const args of ffmpeg) {
+          expect(args.slice(0, 2)).toEqual(["-benchmark", "-loglevel"]);
+          expect(args[2]).toMatch(/^level\+time\+(info|verbose)$/);
+        }
+        // ... and the look's report says where their time went: at least the 20 ms each one took.
+        const counted = (["open_ms", "decode_ms", "composite_ms", "encode_ms", "close_ms"] as const)
+          .map((key) => report[key] ?? 0)
+          .reduce((a, b) => a + b, 0);
+        expect(counted).toBeGreaterThanOrEqual(15 * (ffmpeg.length - late));
+        expect(typeof report.probe_ms).toBe("number");
+        expect(typeof report.slot_ms).toBe("number");
+      });
+    });
+
+    // A clip for a model that watches video is no frame look, so it is not reported; its encode is shared between callers
+    // on the detached runner (geminiEncode.ts), and it is still the look's process, logged as a look's are: a failure
+    // names ffmpeg's error, not the head of that log.
+    it("encodes a clip for a model that watches video as the look's, and names the encode's error", async () => {
+      const fs = video();
+      const inner = mediaRunner(fs, { probe: VIDEO_PROBE });
+      const said = [
+        "12:00:00.000 [info] Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'vid.mp4':",
+        "12:00:00.004 [error] Error opening output file encode.mp4.",
+        "12:00:00.005 [verbose] Exiting with exit code 1",
+      ].join("\n");
+      const encodes: string[][] = [];
+      const runner: CommandRunner = {
+        run: async (program, args, signal, cwd, onStdout) => {
+          if (program !== "ffmpeg" || !args.includes("libx264"))
+            return inner.run(program, args, signal, cwd, onStdout);
+          encodes.push(args);
+          return { code: 1, stdout: "", stderr: said };
+        },
+      };
+      const reports: LookReport[] = [];
+      const r = await inspectMediaTool(
+        { media_ref: "vid.mp4", _model_id: "gemini-3-pro" },
+        agentToolContext(lookCtx(runner, fs, reports), new AbortController().signal),
+      );
+      expect(encodes).toHaveLength(1);
+      expect(encodes[0].slice(0, 3)).toEqual(["-benchmark", "-loglevel", "level+time+verbose"]);
+      expect(r.attach_error).toBe(
+        "Error: encode for gemini failed: Error opening output file encode.mp4.",
+      );
+      expect(reports).toEqual([]);
+    });
   });
 });

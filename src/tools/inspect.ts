@@ -10,7 +10,7 @@ import { type Attachment, audioAttachment, imageAttachment, videoAttachment } fr
 import { stderrExcerpt } from "./command";
 import type { ClientToolContext } from "./context";
 import { missingClipMessage } from "../contract/params";
-import { clipAbs, isUnsafeAgentRef } from "./store";
+import { clipAbs, isUnsafeAgentRef, joinPath } from "./store";
 import { probePath, shortHash } from "./media";
 import { encodeImageForGemini, encodeVideoForGemini } from "./geminiEncode";
 import type { ClientToolRegistry } from "./registry";
@@ -30,8 +30,17 @@ import { CAP_S } from "./speechPlan";
 import { lookLoudness, type Loudness } from "./loudness";
 import { reportAppError } from "../api/appEvents";
 import { STOPPED_ERROR, stoppedAnswer } from "../lib/stopped";
-import { displaySize, mediaFrameDims, sampleFrames, stillWithGrid } from "./mediaFrames";
+import {
+  displaySize,
+  ffmpegFailure,
+  mediaFrameDims,
+  sampleFrames,
+  stillWithGrid,
+  type FramesFacts,
+} from "./mediaFrames";
 import { lookDecoder, type LookDecoder } from "./lookDecode";
+import { copyStandsFor, lookLean, lookLeanTag, type LookLean } from "./lookLean";
+import { beginLook, lookRunner } from "./lookPool";
 import {
   heavierSource,
   LookStats,
@@ -41,6 +50,8 @@ import {
   type SourceFacts,
 } from "./lookReport";
 import { makeStoryboard } from "./storyboard";
+import { seekIndexOf } from "./seekIndex";
+import { proxyRel } from "../preview/proxyPaths";
 import { loadTimeline } from "../timeline/engine";
 import { timelineUnreadable } from "../timeline/errors";
 import { clipSourceSpanSeconds, clipSpanToFrames, findClip } from "../timeline/helpers";
@@ -54,6 +65,7 @@ import {
   canvasPx,
   resolveClipSources,
   runRenderPlan,
+  seekMarginFor,
 } from "../timeline/render";
 import { onCanvasFrames, resolveRenderPlan, type SecondsRenderPlan } from "../timeline/renderPlan";
 import { validateTimeline } from "../timeline/validate";
@@ -451,16 +463,107 @@ function reportTranscriptFailure(path: string, reason: TranscriptFailureReason):
   reportAppError(`transcript_failed: ${reason}`);
 }
 
+/** A source at least this heavy to decode (pixels a second: 2560x1440 at 48 fps and up, 3840x2160 at 24) is read from the
+ *  app's 720p preview copy of it when there is one: on four 4K60 looks at once its frames decode in a fraction of the
+ *  time, and a look at 512 px loses nothing it can show. */
+const HEAVY_PIXEL_RATE = 2560 * 1440 * 48;
+
+/** Where a look reads its frames from. */
+interface LookFrom {
+  /** The file: the original, or its preview copy. */
+  file: string;
+  /** The preview copy is read (mediaProxy.ts: 720p H.264, a keyframe every 15 frames, made after import). */
+  copy: boolean;
+  /** The original has no seek index: it is read once for all the frames (keyframePass.ts), never seeked per frame. */
+  onePass: boolean;
+}
+
+/** The source's frame rate from its probe: the average, else the declared one. Null when it says neither. */
+function frameRate(video: Result | null | undefined): number | null {
+  for (const r of [video?.avg_fps, video?.fps])
+    if (typeof r === "number" && Number.isFinite(r) && r > 0 && r < 1000) return r;
+  return null;
+}
+
+/** Where a look at `original` reads its frames from. Its seek index is asked once per file (seekIndex.ts) and goes into
+ *  the look's report with the keyframe gap the probe met. A file with no index, or one heavy to decode, is read from its
+ *  preview copy when the app has made one and the copy can stand for the original (lookLean.ts `copyStandsFor`: never a
+ *  source of more than 8 bits, HDR or a wide gamut); a file with no index and no such copy is read once for all its
+ *  frames. */
+async function lookSource(
+  ctx: ClientToolContext,
+  original: string,
+  probe: Result,
+  look: LookStats,
+): Promise<LookFrom> {
+  const video = (probe.video ?? null) as Result | null;
+  const index = await seekIndexOf(
+    { ...ctx, runner: lookRunner(ctx.runner) },
+    original,
+    Number(probe.size_bytes) || 0,
+    Number(probe.duration_s) || 0,
+  ).catch(() => null);
+  if (index)
+    look.sourceMore({
+      index: index.index,
+      seek_mb: index.seek_mb,
+      ...(index.gop_ms ? { gop_ms: index.gop_ms } : {}),
+    });
+  const pixels = (Number(video?.width) || 0) * (Number(video?.height) || 0);
+  const heavy = pixels * (frameRate(video) ?? 30) >= HEAVY_PIXEL_RATE;
+  // The look's probe says the pixel format; the transfer and primaries are asked of the original only when its copy
+  // would be read, so the probe the tool answers with stays as the catalog documents it.
+  if ((index?.index === "missing" || heavy) && copyStandsFor(video)) {
+    const copy = joinPath(ctx.store.projectDir, proxyRel(original));
+    if (
+      (await ctx.store.exists(copy).catch(() => false)) &&
+      copyStandsFor(await decodeFactsOf(ctx, original))
+    )
+      return { file: copy, copy: true, onePass: false };
+  }
+  return { file: original, copy: false, onePass: index?.index === "missing" };
+}
+
+/** The picture of `path` with its decode facts (media.ts `decodeFacts`: the transfer and primaries among them). Null when
+ *  the probe fails or is stopped. */
+async function decodeFactsOf(ctx: ClientToolContext, path: string): Promise<Result | null> {
+  const probe = await probePath(ctx.runner, path, { decodeFacts: true, signal: ctx.signal }).catch(
+    () => null,
+  );
+  return probe?.ok ? ((probe.video ?? null) as Result | null) : null;
+}
+
+/** The context a look runs in: `ctx` with every process counted as the look's (lookReport.ts `LookStats.runner`), those
+ *  run on its detached runner too (agentStore.ts `agentToolContext`: work the look shares with other callers, such as a
+ *  still's background probe, media/seenPicture.ts, and a clip's encode, geminiEncode.ts). Detached keeps its meaning: no
+ *  Stop of this turn ends it. */
+function lookContext(ctx: ClientToolContext, look: LookStats): ClientToolContext {
+  const detach = ctx.detach;
+  return {
+    ...ctx,
+    runner: look.runner(ctx.runner),
+    ...(detach
+      ? {
+          detach: () => {
+            const detached = detach();
+            return { ...detached, runner: look.runner(detached.runner) };
+          },
+        }
+      : {}),
+  };
+}
+
 export async function inspectMediaTool(
   args: Record<string, unknown>,
   ctx: ClientToolContext | null,
 ): Promise<Result> {
   if (!ctx) return NOT_READY;
   // One report for the look, whichever way it ends (answer, error, Stop): the host tells the telemetry what it did.
-  // The call's row in the chat hears how many of its frames are made as they are.
+  // The call's row in the chat hears how many of its frames are made as they are. Every process the look starts runs
+  // through the look's own runner, which counts where its time went; its words and sound are not the look's processes.
   const look = new LookStats("inspect_media", undefined, ctx.progress);
   try {
-    return await inspectMedia(args, ctx, look);
+    return await inspectMedia(args, lookContext(ctx, look), look, ctx);
   } finally {
     reportLook(ctx, look, ctx.signal);
   }
@@ -470,6 +573,7 @@ async function inspectMedia(
   args: Record<string, unknown>,
   ctx: ClientToolContext,
   look: LookStats,
+  words: ClientToolContext,
 ): Promise<Result> {
   // Counted from the start of the call, so the probe and the resolving before the work begins
   // come out of the wait, not on top of it.
@@ -616,7 +720,7 @@ async function inspectMedia(
   const waitLeftMs = (): number => Math.max(0, waitBudgetMs - (Date.now() - began));
   const loudnessTask: Promise<Result | null> = hasAudio
     ? lookLoudness(
-        ctx,
+        words,
         path,
         whole ? null : start,
         whole ? null : end,
@@ -625,7 +729,7 @@ async function inspectMedia(
       ).then((l) => ("integrated_lufs" in l ? withClipGain(l, clipTimeline, timelineClip) : l))
     : Promise.resolve(null);
   const transcriptTask: Promise<Result | null> = hasAudio
-    ? buildTranscript(ctx, path, {
+    ? buildTranscript(words, path, {
         start,
         end,
         duration: dur || null,
@@ -639,7 +743,9 @@ async function inspectMedia(
       })
     : Promise.resolve(null);
   const finish = async (body: Result): Promise<Result> => {
+    const waiting = Date.now();
     const [loudness, transcript] = await Promise.all([loudnessTask, transcriptTask]);
+    if (hasAudio) look.wordsWaited(Date.now() - waiting);
     if (ctx.signal?.aborted) return stoppedAnswer();
     return { ...body, loudness, transcript };
   };
@@ -704,15 +810,29 @@ async function inspectMedia(
       window_s: [round3(span[0]), round3(span[1])],
       timing,
     };
+    // Where the frames are read from, and how (lookSource): the original seeked frame by frame, the original read once
+    // (a file with no seek index), or the app's 720p preview copy of a file that is slow to read.
+    const from = await lookSource(ctx, resolved, probe, look);
     // Coarse first: ONE storyboard of the span's visual flow, instead of frames.
     if (args.overview === true) {
       look.plan(1);
       look.source(sourceFacts(probe));
+      look.method(from.copy ? "preview" : from.onePass ? "keyframes" : "frames");
       look.framesBegin();
       const sheetStarted = Date.now();
       let sheetCounted = false;
       try {
-        const sb = await makeStoryboard(ctx, path, span[0], span[1], display);
+        // In the app's pool of look processes (lookPool.ts), as a look of four lanes (the overview's seek batches) or of
+        // one (its single pass).
+        const pooled = beginLook(from.onePass ? 1 : 4, (others) => look.together(others));
+        const sb = await makeStoryboard(
+          { ...ctx, runner: lookRunner(ctx.runner) },
+          from.file,
+          span[0],
+          span[1],
+          display,
+          { onePass: from.onePass },
+        ).finally(() => pooled.end());
         look.frame({ mode: "software", ms: Date.now() - sheetStarted });
         sheetCounted = true;
         look.framesEnd();
@@ -746,15 +866,23 @@ async function inspectMedia(
     const times = mediaLookTimes(span[0], span[1], args.max_frames);
     look.plan(times.length);
     look.source(sourceFacts(probe));
+    if (from.copy) look.method("preview");
     look.framesBegin();
     const shots = await sampleFrames(
       ctx,
-      path,
+      from.file,
       times,
       mediaFrameDims(display),
       sizeKey,
-      video,
+      from.copy ? null : video,
       look,
+      from.onePass ? { span, fps: frameRate(video) } : undefined,
+      (f: FramesFacts) => {
+        if (!from.copy) look.method(f.method);
+        look.sourceMore({
+          ...(f.gop_ms ? { gop_ms: f.gop_ms } : {}),
+        });
+      },
     );
     look.framesEnd();
     // Rebuilt in request order: the lanes finish out of order and the model reads a sequence.
@@ -902,37 +1030,60 @@ export function planTimelineLook(
   return { ok: true, seconds, fps, total, nums, outOfRange };
 }
 
-/** What a timeline look needs to know about each source it opens: may the GPU decode it? A source's stream
- *  shape is probed once per look, and the decoder answers from this PC's verdicts (proving a new shape once).
- *  Where the OS has no hardware decoder nothing is probed at all, and a picture (which ffmpeg opens as a still:
- *  nothing there for a GPU to decode) is not probed either. The probe's rounded facts ride along for the
- *  look's own report. */
+/** What a timeline look needs to know about each source it opens: may the GPU decode it, and how far before a frame
+ *  must a seek into it land? A source's stream is probed once per look (a picture, which ffmpeg opens as a still, is not:
+ *  nothing there to decode or seek), and the probe ends with the look's Stop. The decoder answers from this PC's verdicts
+ *  (proving a new shape once); where the OS has no hardware decoder it is never asked. The probe's rounded facts ride
+ *  along for the look's own report. With the switch's `copy` on (lookLean.ts, on as it ships), a source whose preview copy
+ *  exists and can stand for it is read from the copy. */
 type SourceShape = {
   flags: string[];
   video: Record<string, unknown> | null;
+  /** Whole seconds a seek into it lands before the frame (render.ts `seekMarginFor`). */
+  margin: number;
   facts?: SourceFacts;
+  /** The preview copy this look reads instead of the source (lookLean.ts), decoded in software. */
+  copy?: string;
 };
-function lookDecodeFor(ctx: ClientToolContext): {
+function lookDecodeFor(
+  ctx: ClientToolContext,
+  lean: LookLean,
+): {
   decoder: LookDecoder;
   shapeOf: (path: string) => Promise<SourceShape>;
 } {
   const decoder = ctx.lookDecode ?? lookDecoder();
   const shapes = new Map<string, Promise<SourceShape>>();
+  // The copy the app keeps of a file its web view cannot play (preview/mediaProxy.ts), where the preview finds it.
+  const copyOf = async (path: string): Promise<string | null> => {
+    const copy = joinPath(ctx.store.projectDir, proxyRel(path));
+    return (await ctx.store.exists(copy).catch(() => false)) ? copy : null;
+  };
   const shapeOf = (path: string) => {
     let known = shapes.get(path);
     if (!known) {
       known = (async () => {
-        if (!decoder.enabled() || kindOf(path) === "image") return { flags: [], video: null };
-        const probe = await probePath(ctx.runner, path);
+        if (kindOf(path) === "image")
+          return { flags: [], video: null, margin: seekMarginFor(null) };
+        const probe = await probePath(ctx.runner, path, {
+          ...(lean.copy ? { decodeFacts: true } : {}),
+          signal: ctx.signal,
+        });
         const video = (probe.ok && probe.video ? probe.video : null) as Record<
           string,
           unknown
         > | null;
         const facts = sourceFacts(probe);
+        const copy = lean.copy && copyStandsFor(video) ? await copyOf(path) : null;
         return {
-          flags: await decoder.flags(ctx.runner, path, video, ctx.signal),
+          flags:
+            !copy && decoder.enabled()
+              ? await decoder.flags(ctx.runner, path, video, ctx.signal)
+              : [],
           video,
+          margin: seekMarginFor(video),
           ...(facts ? { facts } : {}),
+          ...(copy ? { copy } : {}),
         };
       })();
       shapes.set(path, known);
@@ -948,18 +1099,22 @@ function lookDecodeFor(ctx: ClientToolContext): {
  *  window): only the clips on canvas near that frame are opened, each seeked close to it, so a look
  *  costs a few frames of work wherever it lands. It used to render the timeline from frame 0 up to
  *  the deepest frame asked for, which made a look at minute 14 cost 14 minutes of encode (UJ-012).
- *  The frame is the export's frame at that instant, then fitted to 768 px with the inspect grid and
- *  an \"f<frame>\" label drawn on. */
+ *  The frame shows what the export shows at that instant, with the inspect grid and an \"f<frame>\"
+ *  label drawn on at 768 px. As it ships (the look switch, lookLean.ts) the graph composites at those
+ *  768 px and reads each 8-bit SDR layer from its preview copy where one exists: the same layers in
+ *  the same places, each drawn once at the look's size rather than at the canvas's and then fitted.
+ *  With the switch off it is the export's frame fitted to 768 px, exactly. */
 export async function inspectTimelineTool(
   args: Record<string, unknown>,
   ctx: ClientToolContext | null,
 ): Promise<Result> {
   if (!ctx) return NOT_READY;
   // One report for the look, whichever way it ends (answer, error, Stop): the host tells the telemetry what it did.
-  // The call's row in the chat hears how many of its frames are made as they are.
+  // The call's row in the chat hears how many of its frames are made as they are. Every process the look starts runs
+  // through the look's own runner, which counts where its time went.
   const look = new LookStats("inspect_timeline", undefined, ctx.progress);
   try {
-    return await inspectTimeline(args, ctx, look);
+    return await inspectTimeline(args, lookContext(ctx, look), look);
   } finally {
     reportLook(ctx, look, ctx.signal);
   }
@@ -985,8 +1140,8 @@ async function inspectTimeline(
   // open a path.
   const warnings = new Set(await resolveClipSources(ctx, seconds, { stillTiming: true }));
   const renderPlan = resolveRenderPlan(seconds);
-  // Each file is named for the timeline STATE it shows (plus the size and overlay it was drawn
-  // with), never just its frame number: the conversation keeps re-sending the frames an earlier
+  // Each file is named for the timeline STATE it shows (plus the size, overlay and look-switch mode it was
+  // drawn with), never just its frame number: the conversation keeps re-sending the frames an earlier
   // round saw, so a later look at the same frame number must not overwrite one. No key (the
   // platform cannot size a file) gets a one-off name, and is rendered every time: a stale frame is
   // a wrong answer.
@@ -994,12 +1149,25 @@ async function inspectTimeline(
   const state = key ?? nextCallToken();
   const canvas = canvasPx(seconds);
   const dims = fitDims(canvas.w, canvas.h, TIMELINE_FRAME_EDGE);
-  const gpu = lookDecodeFor(ctx);
+  // The look switch (lookLean.ts, both on as it ships): composite at the look's own size, and read a layer from its
+  // preview copy. The renderer is the export's either way. Read once a look; its mode is in each frame's name, so a frame
+  // drawn in one mode never answers a look in another.
+  const lean = lookLean();
+  const mode = lookLeanTag(lean);
+  const gpu = lookDecodeFor(ctx, lean);
+  // The look's place in the app's one pool of look processes (lookPool.ts): its frames wait there for a slot with every
+  // other look's, at most four timeline frames at once, and share the PC's decoder threads with them. Its report hears how
+  // many other looks run beside it, as inspect_media's does.
+  const pool = beginLook(
+    Math.min(FRAME_LANES, nums.length),
+    (others) => look.together(others),
+    "timeline",
+  );
 
   const renderFrame = async (frame: number): Promise<FrameShot> => {
     const began = Date.now();
     const final = await ctx.store.prepareArtifact(
-      `inspect/tl_${state}_${frame}_${TIMELINE_FRAME_EDGE}g${OVERLAY_REV}.jpg`,
+      `inspect/tl_${state}_${frame}_${TIMELINE_FRAME_EDGE}g${OVERLAY_REV}${mode ? `_${mode}` : ""}.jpg`,
     );
     if (key && (await ctx.store.exists(final))) {
       look.frame({ mode: "cached", ms: Date.now() - began });
@@ -1013,73 +1181,109 @@ async function inspectTimeline(
       ? final.replace(/\.jpg$/, `.${nextCallToken()}.tmp.jpg`)
       : final;
     const assName = `grid_f${frame}.ass`;
-    const windowOf = (decode?: (path: string) => readonly string[]) => ({
+    const threads = pool.threads();
+    const windowOf = (shapes?: Map<string, SourceShape>, onGpu = false) => ({
       frame,
+      // Each layer says when its first frame comes out of its decoder and the window's cut, so the look's report can
+      // tell decoding from compositing (lookPhases.ts).
+      marks: true,
       post: `${scaleTo(TIMELINE_FRAME_EDGE)},${gridFilter(assName)}`,
       postAss: [{ name: assName, content: gridAss(dims.w, dims.h, `f${frame}`) }],
       postFonts: [OVERLAY_FONT_FILE],
       outputArgs: ["-q:v", FRAME_JPEG_Q],
-      ...(decode ? { decode } : {}),
+      ...(threads !== null ? { threads } : {}),
+      ...(lean.size ? { composite: { w: dims.w, h: dims.h } } : {}),
+      ...(shapes
+        ? { seekMargin: (p: string) => shapes.get(p)?.margin ?? seekMarginFor(null) }
+        : {}),
+      ...(shapes && onGpu ? { decode: (p: string) => shapes.get(p)?.flags ?? [] } : {}),
+      ...(shapes && [...shapes.values()].some((shape) => shape.copy)
+        ? { input: (p: string) => shapes.get(p)?.copy ?? p }
+        : {}),
     });
-    const software = buildRenderCommand(seconds, out, {}, windowOf());
-    for (const w of software.warnings) warnings.add(w);
-    // The GPU may decode a source whose stream shape this PC has proved identical (lookDecode.ts).
-    const onGpu = new Map<string, SourceShape>();
+    // The sources this frame opens, then each one's shape (probed once a look): whether the GPU may decode it (a stream
+    // shape this PC has proved identical, lookDecode.ts) and how far before the frame a seek into it must land.
+    const opened = buildRenderCommand(seconds, out, {}, windowOf());
+    for (const w of opened.warnings) warnings.add(w);
+    const shapes = new Map<string, SourceShape>();
     let heaviest: SourceFacts | undefined;
-    for (const source of software.sources) {
+    for (const source of opened.sources) {
       const shape = await gpu.shapeOf(source.path);
-      if (shape.flags.length) onGpu.set(source.path, shape);
+      shapes.set(source.path, shape);
       heaviest = heavierSource(heaviest, shape.facts);
     }
-    const plan = onGpu.size
-      ? buildRenderCommand(
-          seconds,
-          out,
-          {},
-          windowOf((p) => onGpu.get(p)?.flags ?? []),
-        )
-      : software;
-    let rr = await runRenderPlan(ctx, plan);
+    const onGpu = [...shapes.values()].filter((shape) => shape.flags.length > 0);
+    const plan = buildRenderCommand(seconds, out, {}, windowOf(shapes, onGpu.length > 0));
+    // Each run waits for a slot of the pool; how long it waited and ran is the frame's own account of its time.
+    const times = { wait_ms: 0, run_ms: 0 };
+    const pooled: ClientToolContext = {
+      ...ctx,
+      runner: lookRunner(
+        ctx.runner,
+        (t) => {
+          times.wait_ms += t.wait_ms;
+          times.run_ms += t.run_ms;
+        },
+        "timeline",
+      ),
+    };
+    let rr = await runRenderPlan(pooled, plan);
     let rendered = rr.code === 0 && (await ctx.store.exists(out));
-    let how: FrameMode = onGpu.size ? "gpu" : "software";
-    if (!rendered && onGpu.size && !ctx.signal?.aborted) {
+    let how: FrameMode = onGpu.length ? "gpu" : "software";
+    if (!rendered && onGpu.length && !ctx.signal?.aborted) {
       // A GPU run that did not succeed is redone in software; the shapes are remembered as bad only when
       // software then worked (if it failed too, the file was the problem).
-      rr = await runRenderPlan(ctx, software);
+      rr = await runRenderPlan(pooled, buildRenderCommand(seconds, out, {}, windowOf(shapes)));
       rendered = rr.code === 0 && (await ctx.store.exists(out));
       how = "retried";
-      if (rendered) for (const shape of onGpu.values()) gpu.decoder.demote(shape.video);
+      if (rendered) for (const shape of onGpu) gpu.decoder.demote(shape.video);
     }
     const stat = {
       ms: Date.now() - began,
-      layers: software.sources.length,
+      layers: plan.sources.length,
       ...(heaviest ? { source: heaviest } : {}),
     };
+    // Where the frame's time went (the look event's phases, art-daddy/backlog#273): waiting for a slot, ffmpeg itself,
+    // the commit, and the rest before and around the process (the probe, the command, the scratch folder).
+    const phasesOf = (ms: number, write: number) => ({
+      wait_ms: times.wait_ms,
+      run_ms: times.run_ms,
+      write_ms: write,
+      prep_ms: Math.max(0, ms - times.wait_ms - times.run_ms - write),
+    });
     if (!rendered) {
       // Whatever a failed run left is not a frame: never let the name of one point at it.
       if (out !== final) await ctx.store.remove(out).catch(() => undefined);
-      look.frame({ mode: "failed", ...stat });
+      const failed = { mode: "failed" as const, ...stat, phases: phasesOf(stat.ms, 0) };
+      look.frame(failed);
       return {
         frame,
         error: `frame ${frame} could not be rendered${ffmpegReason(rr.stderr) || " — ffmpeg wrote no image"}`,
       };
     }
+    const writing = Date.now();
     if (out !== final) {
       if (await ctx.store.exists(final)) await ctx.store.remove(out).catch(() => undefined);
       else await ctx.store.rename(out, final);
     }
-    look.frame({ mode: how, ...stat, ms: Date.now() - began });
+    const ms = Date.now() - began;
+    const made = { mode: how, ...stat, ms, phases: phasesOf(ms, Date.now() - writing) };
+    look.frame(made);
     return { frame, path: final };
   };
 
   const shots: FrameShot[] = [];
   let next = 0;
   look.framesBegin();
-  await Promise.all(
-    Array.from({ length: Math.min(FRAME_LANES, nums.length) }, async () => {
-      for (let i = next++; i < nums.length; i = next++) shots[i] = await renderFrame(nums[i]);
-    }),
-  );
+  try {
+    await Promise.all(
+      Array.from({ length: Math.min(FRAME_LANES, nums.length) }, async () => {
+        for (let i = next++; i < nums.length; i = next++) shots[i] = await renderFrame(nums[i]);
+      }),
+    );
+  } finally {
+    pool.end();
+  }
   look.framesEnd();
   if (ctx.signal?.aborted) return stoppedAnswer();
 
@@ -1402,14 +1606,19 @@ async function shownColorFrame(ctx: ClientToolContext, measured: string): Promis
 }
 
 /** The last meaningful ffmpeg line, so a failure names its cause instead of "could not render". */
+/** Why an ffmpeg run failed, as one line: its last line when the app added it after ffmpeg's log (render.ts
+ *  `explainRenderExit` names a source that is not on disk), else ffmpeg's last error. A look's run logs at `verbose` with
+ *  each line stamped (lookPhases.ts), where its last lines are statistics, not the error (mediaFrames.ts `ffmpegFailure`). */
 function ffmpegReason(stderr: string): string {
-  const line = (stderr || "")
+  const last = (stderr || "")
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean)
     .pop();
+  const line = last && STAMPED.test(last) ? (ffmpegFailure(stderr) ?? last) : last;
   return line ? ` — ${line.slice(0, 300)}` : "";
 }
+const STAMPED = /^\d{2}:\d{2}:\d{2}\.\d{3} /;
 
 export async function inspectColorTool(
   args: Record<string, unknown>,

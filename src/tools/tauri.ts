@@ -16,9 +16,16 @@ import {
 import { downloadDir, resolveResource } from "@tauri-apps/api/path";
 import { Channel, invoke } from "@tauri-apps/api/core";
 
-import { startedForExport, type CommandResult, type CommandRunner } from "./command";
+import {
+  startedForBackground,
+  startedForExport,
+  startedForLook,
+  type CommandResult,
+  type CommandRunner,
+} from "./command";
 import type { ClientToolContext } from "./context";
 import { ffmpegPolicy } from "./ffmpegPolicy";
+import { windowsBlocked } from "./helperBlocked";
 import { BROWSER_BIN, packagedSidecarName, resolveSidecar } from "./sidecar";
 import { type DirEntry, type FsLike, ProjectStoreAccess } from "./store";
 
@@ -62,10 +69,14 @@ export class TauriCommandRunner implements CommandRunner {
     // Asked as the run is called, before its first await: whether an export is starting this command (command.ts
     // `launchForExport`). The app starts an export's process owned by the app and at full speed; any other as before.
     const exportWork = startedForExport();
+    // A look's frame process (command.ts `launchForLook`) is started the same way: owned and at full speed.
+    const lookWork = !exportWork && startedForLook();
+    // Work nobody waits on (command.ts `launchForBackground`) runs below normal priority (background.rs).
+    const backgroundWork = !exportWork && !lookWork && startedForBackground();
     if (signal?.aborted) return { code: -1, stdout: "", stderr: "cancelled" };
     try {
       const spec = await this.build(program, args, cwd);
-      return await runInApp(spec, program, signal, onStdout, exportWork);
+      return await runInApp(spec, program, signal, onStdout, exportWork, lookWork, backgroundWork);
     } catch (e) {
       // Never throw: surface a spawn failure as a structured result so the tool
       // returns a readable error instead of rejecting with a raw exception.
@@ -155,6 +166,8 @@ function runInApp(
   signal: AbortSignal | undefined,
   onStdout?: (chunk: string) => void,
   exportWork = false,
+  lookWork = false,
+  backgroundWork = false,
 ): Promise<CommandResult> {
   const runId = newRunId();
   return new Promise<CommandResult>((resolve) => {
@@ -198,20 +211,36 @@ function runInApp(
       onStdout: channel,
       // Only an export's own command says so: every other run's request is what it always was.
       ...(exportWork ? { exportWork: true } : {}),
+      // And a look's frame process (lookPool.ts), which the app starts the same way.
+      ...(lookWork ? { lookWork: true } : {}),
+      // And work nobody waits on, which the app runs below normal priority.
+      ...(backgroundWork ? { backgroundWork: true } : {}),
     })
       .then((o) => {
         // The process has ended: from here a Stop has nothing left to stop.
         signal?.removeEventListener("abort", onAbort);
-        const result = { code: o.code ?? -1, stdout: o.stdout, stderr: o.stderr };
+        const ran = { code: o.code ?? -1, stdout: o.stdout, stderr: o.stderr };
+        // Ended by Windows' code integrity before it printed a word: told as a start Windows refused is (helperBlocked.ts).
+        const result = windowsBlocked(program, ran) ?? ran;
         if (received >= o.progress_sent) return finish(result);
         // Progress travels apart from the result; hand on the rest before resolving, so a
         // late message cannot move a finished job's bar. A lost one must not hang the run.
         arrived = { sent: o.progress_sent, result };
         setTimeout(() => finish(result), PROGRESS_GRACE_MS);
       })
-      .catch((e: unknown) =>
-        finish({ code: -1, stdout: "", stderr: `spawn failed: ${String(e)}` }),
-      );
+      .catch((e: unknown) => {
+        // The app could not start it. When Windows would not let it (Smart App Control or another app control policy),
+        // the person and the agent are told it is ArtDaddy's own helper, not their file (art-daddy/backlog#757); the
+        // rule reads the refusal in the app's own words for a start it could not make, as the speech engine's does.
+        const reason = String(e);
+        finish(
+          windowsBlocked(program, {
+            code: -1,
+            stdout: "",
+            stderr: `could not start ${program}: ${reason}`,
+          }) ?? { code: -1, stdout: "", stderr: `spawn failed: ${reason}` },
+        );
+      });
   });
 }
 

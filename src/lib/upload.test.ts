@@ -441,7 +441,10 @@ describe("importFileByReference", () => {
     const out = await importFileByReference("proj", "D:/media/hero.mp4", refStore());
     expect(out.name).toBe("hero.mp4");
     expect(out.path).toBe("D:/media/hero.mp4"); // the absolute source, unchanged
-    expect(out.rel).toBe("D:/media/hero.mp4"); // an external entry records the absolute path as its ref
+    // An external entry's library path is where the file is; the ref a message or a tool names it by is its id
+    // (components/chatMedia.ts attachmentsFromUploads, art-daddy/backlog#80).
+    expect(out.rel).toBe("D:/media/hero.mp4");
+    expect(out.id).toMatch(/^media_[0-9a-f]{12}$/);
   });
 
   it("throws without a store (no desktop client)", async () => {

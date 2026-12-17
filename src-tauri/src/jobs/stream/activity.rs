@@ -595,14 +595,12 @@ mod tests {
     control.stop();
   }
 
-  // The reason the sampler is a thread of its own. Its reading never returns, as a hung query would leave it; the memory
-  // guard still stops a worker that goes over its limit, and the export still settles.
+  // The reason the sampler is a thread of its own. Its reading never returns, as a hung query would leave it; the watch still
+  // stops a worker at its deadline (a job that is not an export has one), and the job still settles.
   #[test]
-  fn a_sampler_that_never_returns_cannot_hold_back_the_memory_guard() {
+  fn a_sampler_that_never_returns_cannot_hold_back_the_watch() {
     let dir = tempfile::Builder::new().prefix("artdaddy-memory-qa-").tempdir().unwrap();
-    let mut control = Control::new(Some(deadline()), None).unwrap();
-    control.resident_limit = 32 * 1024 * 1024;
-    let control = Arc::new(control);
+    let control = Arc::new(Control::new(Some(super::super::super::now_ms() + 1_500), None).unwrap());
     let args = ["--exact", "jobs::stream::tests::resident_allocator_child", "--ignored", "--nocapture"].iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
     let guard: StartGuard = Arc::new(|| Ok(()));
     let tracked = control.spawn(&std::env::current_exe().unwrap(), &args, dir.path().to_str(), true, WorkerRole::Single, &guard).unwrap();
@@ -615,9 +613,9 @@ mod tests {
       let control = control.clone();
       std::thread::spawn(move || run(&control, Duration::from_millis(10), move || { let _ = held.recv(); None }, |_| {}))
     };
-    assert!(tracked.wait().is_err(), "the guard let a worker over its limit run on while the sampler was stuck");
+    assert!(tracked.wait().is_err(), "the watch let a worker run past its deadline while the sampler was stuck");
     let settled = control.settle();
-    assert!(settled.unwrap_err().contains("resident memory budget exceeded"));
+    assert!(settled.unwrap_err().contains("execution deadline expired"));
     drop(release);
     sampler.join().unwrap();
   }
