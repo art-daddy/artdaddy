@@ -24,6 +24,13 @@ export const FAILURE_TEXTS: Readonly<Partial<Record<ExportReasonCode, string>>> 
 /** The table as rows: the reason, and a text that means it. */
 export const FAILURE_TEXT_ROWS = Object.entries(FAILURE_TEXTS) as [ExportReasonCode, string][];
 
+/** What AMD's encoder warns at the start of an encode when it cannot read the chip's B-frame capability, and then encodes on without
+ *  B-frames to a good end: FFmpeg's libavcodec/amfenc_h264.c at e0c94b2d, lines 523-524 (review 187-r3). A warning with a word of
+ *  a failure in it, from an encode that did not fail. */
+export const AMF_B_FRAME_WARNING =
+  "[h264_amf @ 0000028ecfad03c0] Unable to get H.264 B-frame capability.\n" +
+  "[h264_amf @ 0000028ecfad03c0] There will be no B-frame in bitstream.\n";
+
 /** The reasons with no text in the table, which are the states an export is in rather than ways it stopped. */
 export const REASONS_WITHOUT_TEXT: readonly ExportReasonCode[] = ["none", "cancelled", "declined"];
 

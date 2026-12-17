@@ -172,6 +172,18 @@ struct Job {
   /// Those steps, while they run. `step` is then the first of the job's steps not yet done: every step before it is done (a
   /// later one may be done too, out of order: the view's meta names every step done, `parallel::STEPS_DONE`).
   parallel: Option<parallel::ParallelRun>,
+  /// What each step told of its own end, by step (`Told`).
+  told: HashMap<usize, Told>,
+}
+
+/// What a step of a job told of its own end in the supervisor's own words (stream.rs): the last account it printed of how its
+/// worker ended (`stream::ENCODER_ACCOUNT`) and the last account of why it failed (`stream::RENDER_FAILED`,
+/// `stream::STREAMING_RENDER_FAILED`). Kept so a failed export's output ends with the failed step's own, whatever a step beside
+/// it said after them (`end_with_own_words`).
+#[derive(Clone, Default)]
+struct Told {
+  account: Option<String>,
+  cause: Option<String>,
 }
 
 impl Job {
@@ -198,6 +210,13 @@ impl Job {
       started_at: self.started_at,
       ended_at: self.ended_at,
     }
+  }
+
+  /// The job's error output as a page reads it (src/tools/jobSupervisor.ts `jobStderr`): its head, then its tail, with what
+  /// was dropped between them noted.
+  fn kept_stderr(&self) -> String {
+    if self.stderr_elided == 0 { return format!("{}{}", self.stderr_head, self.stderr); }
+    format!("{}\n…[{} bytes elided]…\n{}", self.stderr_head, self.stderr_elided, self.stderr)
   }
 }
 
@@ -240,6 +259,63 @@ fn push_stderr(job: &mut Job, chunk: &str) {
   }
   if !rest.is_empty() {
     job.stderr_elided += push_tail(&mut job.stderr, rest);
+  }
+}
+
+/// Keep what step `step` of a job printed on its error stream, and, when it is the supervisor's own account of how the step's
+/// worker ended or of why the step failed (each printed as a chunk of its own), as that step's own (`Told`).
+fn push_step_stderr(job: &mut Job, step: usize, chunk: &str) {
+  push_stderr(job, chunk);
+  if chunk.starts_with(stream::ENCODER_ACCOUNT) {
+    job.told.entry(step).or_default().account = Some(chunk.to_string());
+  } else if [stream::RENDER_FAILED, stream::STREAMING_RENDER_FAILED].iter().any(|marker| chunk.starts_with(marker)) {
+    job.told.entry(step).or_default().cause = Some(chunk.to_string());
+  }
+}
+
+/// What a page reads as a failure's cause in `text`: from the last of the supervisor's accounts of why a render failed on, as
+/// src/api/exportReason.ts `causeOf` reads it, or None when the text has none.
+fn cause_in(text: &str) -> Option<&str> {
+  [stream::RENDER_FAILED, stream::STREAMING_RENDER_FAILED].iter().filter_map(|marker| text.rfind(marker)).max().map(|at| &text[at..])
+}
+
+/// What a page reads as the account of how the worker of the step a run failed on ended: what follows the marker in the last
+/// line of `text` that has one, as src/timeline/nativeDiagnostics.ts reads it.
+fn account_in(text: &str) -> Option<&str> {
+  text.lines().rev().find_map(|line| line.split_once(stream::ENCODER_ACCOUNT).map(|(_, said)| said))
+}
+
+/// End a failed export's output with the failed step's own end: the account of how its worker ended, then why it failed, then
+/// `error`, the supervisor's own failure of the step when it has one. A page reads the last of each in the job's output
+/// (nativeDiagnostics.ts, exportReason.ts `causeOf`), and a step that ran beside the failed one can have said its own after them:
+/// a segment that ended well while the failed one was being read, or one that failed too a moment later (jobs/parallel.rs). The
+/// failed step's own are then told again; when they are still the last, nothing is. A step whose worker never started (refused
+/// at its start, or a start that failed) told none: when another step's account stands in the output, one that says this step ran
+/// nothing is told, and its error is told as the cause when another step's cause stands, so neither is read as this step's.
+fn end_with_own_words(job: &mut Job, step: usize, error: Option<&str>) {
+  let kept = job.kept_stderr();
+  let own = job.told.get(&step).cloned().unwrap_or_default();
+  let mut cause_stands = cause_in(&kept).is_some();
+  match &own.account {
+    Some(account) => {
+      let account_is_last = account_in(&kept) == account_in(account);
+      let cause_is_last = own.cause.as_deref().is_none_or(|cause| cause_in(&kept) == cause_in(cause));
+      if !(account_is_last && cause_is_last) {
+        push_stderr(job, account);
+        if let Some(cause) = &own.cause {
+          push_stderr(job, cause);
+          cause_stands = true;
+        }
+      }
+    }
+    None if error.is_some() && account_in(&kept).is_some() => {
+      let writes_file = is_streamed(&job.spec) || step == job.spec.steps.len();
+      push_stderr(job, &stream::not_started_account(writes_file));
+    }
+    None => {}
+  }
+  if let Some(error) = error {
+    if cause_stands { push_stderr(job, &format!("{}{error}\n", stream::RENDER_FAILED)); } else { push_stderr(job, error); }
   }
 }
 
@@ -2459,7 +2535,8 @@ impl Supervisor {
     state.order.push(spec.id.clone());
     state.jobs.insert(spec.id.clone(), Job { spec, state: JobState::Exited, pid: None, step: 0, code: Some(0),
       kill_requested: false, committed: false, stdout: String::new(), stderr_head: String::new(), stderr_elided: 0,
-      stderr: String::new(), queued_at, started_at: None, ended_at: Some(now_ms()), parallel_plan: None, parallel: None });
+      stderr: String::new(), queued_at, started_at: None, ended_at: Some(now_ms()), parallel_plan: None, parallel: None,
+      told: HashMap::new() });
   }
 
   fn restore_delivery_view(&self, delivery: &ExportDelivery) {
@@ -2508,7 +2585,7 @@ impl Supervisor {
       state.jobs.insert(delivery.id.clone(), Job { spec, state: phase, pid: None, step: 0, code: None,
         kill_requested: false, committed: false, stdout: String::new(), stderr_head: String::new(), stderr_elided: 0,
         stderr: String::new(), queued_at: delivery.created_at, started_at: (phase == JobState::Running).then(now_ms), ended_at: None,
-        parallel_plan: None, parallel: None });
+        parallel_plan: None, parallel: None, told: HashMap::new() });
       state.jobs[&delivery.id].view()
     };
     Ok(view)
@@ -2790,6 +2867,7 @@ impl Supervisor {
         ended_at: None,
         parallel_plan,
         parallel: None,
+        told: HashMap::new(),
       };
       let view = job.view();
       st.order.push(job.spec.id.clone());
@@ -2965,7 +3043,7 @@ impl Supervisor {
       ProcEvent::Stderr(chunk) => {
         if let Some(job) = self.lock().jobs.get_mut(id) {
           if job.state == JobState::Running && job.step == step {
-            push_stderr(job, &chunk);
+            push_step_stderr(job, step, &chunk);
           }
         }
       }
@@ -3010,7 +3088,10 @@ impl Supervisor {
       job.state = JobState::Exited;
       job.code = code;
       job.ended_at = Some(now_ms());
-      if let Some(e) = error {
+      let rendered = deliveries.get(id).is_some_and(|delivery| matches!(delivery.source, DeliverySource::Render { .. }));
+      if rendered && (code != Some(0) || error.is_some()) && !job.kill_requested {
+        end_with_own_words(job, step, error.as_deref());
+      } else if let Some(e) = error {
         push_stderr(job, &e);
       }
       if !job.spec.steps.is_empty() && code != Some(0) && !job.kill_requested {

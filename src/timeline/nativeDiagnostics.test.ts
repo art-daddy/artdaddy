@@ -126,7 +126,14 @@ describe("the app process's word on the encoder", () => {
 
   it("adds no reason and no limit to a failure: none of its words is one the reason or the limit reads", () => {
     for (const ended of ["completed", "faulted", "failed", "killed", "stopped", "early", "unknown"])
-      for (const status of ["signal 11", "signal 9", "exit 187", "exit 0xc0000005", "unknown"]) {
+      for (const status of [
+        "signal 11",
+        "signal 9",
+        "exit 187",
+        "exit 0xc0000005",
+        "unknown",
+        "not started",
+      ]) {
         const line = encoder(ended, true, status);
         expect(reasonOfError(line), line).toBe(reasonOfError("native render encoder: {}"));
         expect(limitThatFired(line, parseNativeDiagnostics(line)), line).toBeUndefined();
