@@ -5,6 +5,7 @@ import { useNavigate } from "react-router-dom";
 
 import { signOutDesktop } from "../api/desktopAuth";
 import { getUsage, subscribeUsage } from "../api/usage";
+import { PLANS_SCREEN } from "../lib/outOfCredits";
 import { useAuth } from "../store/auth";
 
 /** Initials for the avatar fallback — Clerk has no picture for plenty of accounts. */
@@ -96,7 +97,7 @@ export default function AccountMenu() {
                   navigate("/billing");
                 }}
               >
-                Plans &amp; credits
+                {PLANS_SCREEN}
               </button>
             )}
             <button

@@ -68,14 +68,16 @@ export async function flush(turns = 20): Promise<void> {
   for (let turn = 0; turn < turns; turn++) await settleTick();
 }
 
-/** What the app process prints for an encoder that falls over mid-export, and for a PC that ran short of memory. */
+/** What the app process prints for an encoder that falls over mid-export, and for a PC that ran short of memory: since 16 Dec 2026
+ *  the app stops no export for memory itself, so that is the system's own end of a worker (Windows ends one it could not give
+ *  memory with STATUS_NO_MEMORY; Linux and macOS end one with SIGKILL), after the worker's measured peak. */
 export const DRIVER_ERROR =
   "native render failed: [h264_amf @ 0000028f] Error submitting video frame to the encoder\n";
 export const resident = (peak: number): string =>
   `native render resident: ${JSON.stringify({ limit: 3.5 * GIB, sampled_peak: peak, workers_at_peak: [] })}\n`;
 export const MEMORY_SHORT =
-  resident(1.2 * GIB) +
-  "native render failed: render memory floor crossed: the PC has 410 MiB left and keeps 768 MiB for itself\n";
+  `native render resident: ${JSON.stringify({ sampled_peak: 1.2 * GIB, workers_at_peak: [] })}\n` +
+  "native render failed: worker exited with exit code: 0xc0000017\n";
 
 /** What ffmpeg prints as it goes: `frame` frames made, `ms` milliseconds of the project in. */
 export const progressBlock = (frame: number, ms: number): string =>

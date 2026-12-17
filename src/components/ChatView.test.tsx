@@ -50,6 +50,7 @@ const usageMock = vi.hoisted(() => ({
   metered: true,
   over: false,
   globalPaused: undefined as true | undefined,
+  billing: undefined as "live" | "test" | undefined,
   used: 10,
   limit: 100,
   remaining: 1_500_000,
@@ -157,6 +158,7 @@ beforeEach(() => {
   useCompatibility.setState({ status: "allowed" });
   usageMock.over = false;
   usageMock.globalPaused = undefined;
+  usageMock.billing = undefined;
   usageMock.remaining = 1_500_000;
   usageMock.used = 10;
   usageMock.limit = 100;
@@ -875,6 +877,87 @@ describe("ChatView", () => {
     );
     open.mockRestore();
   });
+
+  // With paid plans open (art-daddy/backlog#612): the note says the case, the credit limit or free AI paused for
+  // everyone, and its way out is the plans screen, which also keeps working during the pause.
+  it("with paid plans open, a background job's note says the credit limit or the pause for everyone, and offers the plans screen", async () => {
+    const { CreditLimitError } =
+      await vi.importActual<typeof import("../api/usage")>("../api/usage");
+    const note = (id: string, error: string) => ({
+      id,
+      system: true,
+      userText: `Background work you started earlier has finished:\n- an image FAILED: ${error}`,
+      attachments: [],
+      parts: [],
+      status: "done" as const,
+    });
+    usageMock.billing = "live";
+    usageMock.over = true;
+    state.turns = [note("t1", new CreditLimitError({ used: 500, limit: 500 }).message)];
+    const view = render(<ChatView />);
+    expect(screen.getByText(/an image failed — credit limit reached/)).toBeInTheDocument();
+    expect(screen.queryByText(/out of credits/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
+    view.unmount();
+
+    usageMock.globalPaused = true;
+    state.turns = [
+      note("t2", new CreditLimitError({ scope: "global", used: 9000, limit: 9000 }).message),
+    ];
+    render(<ChatView />);
+    expect(
+      screen.getByText(/an image failed — Free AI is paused for everyone right now/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/out of credits|credit limit/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
+  });
+
+  // The banner shows the REAL error's sentence as the error says it where paid plans are open: the credit limit, or
+  // free AI paused for everyone, each with the way to the plans screen.
+  it.each([
+    ["user", "Credit limit reached."],
+    ["global", "Free AI is paused for everyone right now."],
+  ])(
+    "with paid plans open, the banner for %s credits says the case and offers the plans screen",
+    async (scope, said) => {
+      const usage = await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                metered: true,
+                used: 500,
+                limit: 500,
+                remaining: 0,
+                over: true,
+                pause_scope: scope,
+                billing: "live",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+        ),
+      );
+      try {
+        await usage.refreshUsage();
+        usageMock.billing = "live";
+        usageMock.over = true;
+        if (scope === "global") usageMock.globalPaused = true;
+        state.error = toUserMessage(new usage.CreditLimitError({ scope, used: 500, limit: 500 }));
+        render(<ChatView />);
+        expect(screen.getByText(said)).toBeInTheDocument();
+        expect(screen.queryByText(/out of credits/i)).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
+      } finally {
+        usage.clearUsage();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 
   // The owner, 11 Dec 2026: the composer's undo and redo are dropped; the per-message Restore Checkpoint and Undo
   // restore stay. A chat saved with a turn the old composer Undo hid (no restore record) shows neither button, and the
@@ -1681,13 +1764,11 @@ describe("ChatView: the export card", () => {
       const [question] = planQuestions({
         via: "chat",
         count: 1,
-        reasons: new Set(["memory_shortage"]),
-        memoryNeededBytes: 3.2e9,
-        memoryUsableBytes: 1.9e9,
-        spaceNeededBytes: null,
-        destinationFreeBytes: null,
-        scratchFreeBytes: null,
-        destinationShort: false,
+        reasons: new Set(["disk_shortage"]),
+        spaceNeededBytes: 3.4e9,
+        destinationFreeBytes: 1.2e9,
+        scratchFreeBytes: 90e9,
+        destinationShort: true,
         scratchShort: false,
         drive: null,
         movable: false,
@@ -1704,7 +1785,7 @@ describe("ChatView: the export card", () => {
       expect(screen.queryByRole("group", { name: "export question" })).toBeNull();
       act(() => void setQuestionHidden(useExportQuestions.getState().open!.id, true));
       const box = await screen.findByRole("group", { name: "export question" });
-      expect(within(box).getByText("Not enough free memory")).toBeVisible();
+      expect(within(box).getByText("Not enough space for the exported file")).toBeVisible();
       // It sits with the message box, above it.
       expect(
         box.compareDocumentPosition(screen.getByPlaceholderText(/Message the editor/)) &

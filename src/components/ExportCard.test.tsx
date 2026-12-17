@@ -993,8 +993,6 @@ describe("ExportCard", () => {
         via: "chat",
         count: 1,
         reasons: new Set(reasons) as never,
-        memoryNeededBytes: 3.2e9,
-        memoryUsableBytes: 1.9e9,
         spaceNeededBytes: 3.4e9,
         destinationFreeBytes: 1.2e9,
         scratchFreeBytes: 2e9,
@@ -1006,7 +1004,7 @@ describe("ExportCard", () => {
         secondsGuessed: false,
         executionLimitSeconds: 28_800,
       })[0];
-    const question = () => questionOf(["memory_shortage"]);
+    const question = () => questionOf(["disk_shortage"]);
     const putAway = () =>
       act(() => void setQuestionHidden(useExportQuestions.getState().open!.id, true));
     // The app mounts the dialog, which is what asks. The card carries the question only once the person
@@ -1029,9 +1027,9 @@ describe("ExportCard", () => {
       await act(async () => undefined);
       putAway();
       const box = await screen.findByRole("group", { name: "export question" });
-      expect(within(box).getByText("Not enough free memory")).toBeVisible();
-      expect(within(box).getByText(/Needed about 3\.2 GB/)).toBeVisible();
-      expect(within(box).getByText(/Available now about 1\.9 GB/)).toBeVisible();
+      expect(within(box).getByText("Not enough space for the exported file")).toBeVisible();
+      expect(within(box).getByText(/Needed about 3\.4 GB/)).toBeVisible();
+      expect(within(box).getByText(/Free on D: about 1\.2 GB/)).toBeVisible();
       fireEvent.click(within(box).getByRole("button", { name: "Continue" }));
       expect(await outcome).toMatchObject({ answer: "continue", by: "card" });
       expect(screen.queryByRole("group", { name: "export question" })).toBeNull();
@@ -1060,12 +1058,7 @@ describe("ExportCard", () => {
 
     it("has its buttons in the order the question lists them, whatever the question", async () => {
       render(<ExportCard />);
-      for (const reasons of [
-        ["memory_shortage"],
-        ["disk_shortage"],
-        ["long"],
-        ["outside_promise"],
-      ]) {
+      for (const reasons of [["disk_shortage"], ["long"], ["outside_promise"]]) {
         const q = questionOf(reasons);
         act(() => void askQuestion(q, { projectDir: "/proj" }));
         putAway();

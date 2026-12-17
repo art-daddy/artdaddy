@@ -1,13 +1,14 @@
-// art-daddy/backlog#599: an 8K export finishes inside the memory the app allows itself on a 16 GB PC. In the 0.31.0 export study every
+// art-daddy/backlog#599: an 8K export finishes inside the memory a 16 GB PC gives it. In the 0.31.0 export study every
 // 8K export stopped on a 16 GB laptop (an encoder's allocation failed at the committed-memory limit, "producer 1 failed") and on an
 // 8 GB PC (at that PC's floor). This case exports one second of an 8192x4096 timeline through the app's export door and the native
-// render program, with the program's limits worked out for 4.5 GiB of free memory (ARTDADDY_QA_RENDER_FREE_BYTES, a seam a shipped
-// build does not read): 3,584 MiB resident and 4,096 MiB committed, the least the app plans with and what that laptop had. The export
-// must finish, and the file must be the whole 8K picture of the source. The normal setting is the hungrier one (more reference frames
-// than the faster setting a long export gets), so it is the one exported. The streamed engine is chosen by hand: the Automatic engine
-// draws this export in one command (export8kMemoryBranded.smoke.e2e.ts), and the streamed engine still draws an 8K export that one
-// command does not take (longer than a part, more clips or layers, a frame rate that is not whole) and one whose engine is chosen.
-// Windows only: the committed-memory limit is a Windows job object.
+// render program, and its processes must peak under what the app held an export to on such a PC until 16 Dec 2026 (no export has had a
+// memory limit of the app's own since), as the native program measures them: 3,584 MiB resident and 4,096 MiB committed, the least the
+// app planned with and what that laptop had. The export must finish, and the file must be the whole 8K picture of the source. The normal
+// setting is the hungrier one (more reference frames than the faster setting a long export gets), so it is the one exported. The streamed
+// engine is chosen by hand: the Automatic engine draws this export in one command (export8kMemoryBranded.smoke.e2e.ts), and the streamed
+// engine still draws an 8K export that one command does not take (longer than a part, more clips or layers, a frame rate that is not
+// whole) and one whose engine is chosen.
+// Windows only: the committed-memory peak is a Windows job object's.
 // Run: npx vitest run --config vitest.smoke.config.ts src/timeline/export8kMemory.smoke.e2e.ts
 import { existsSync, promises as fsp } from "node:fs";
 import os from "node:os";
@@ -35,6 +36,7 @@ import { setCanvasTool } from "./ops";
 import { addClipsTool } from "./placement";
 import { exportTimelineTool } from "./render";
 import { localDeliveryPort, whenExportEnds, whenExportsSettle } from "./exportQueue";
+import { parseNativeDiagnostics } from "./nativeDiagnostics";
 
 type Rec = Record<string, unknown>;
 
@@ -42,8 +44,8 @@ const FF = shippedSidecar("ffmpeg");
 const W = 8192;
 const H = 4096;
 const FPS = 30;
-/** 4.5 GiB: render_limits() gives its floor for it, 3,584 MiB resident and 4,096 MiB committed. */
-const SIXTEEN_GB_PC_FREE_BYTES = String(4.5 * 1024 ** 3);
+/** What the app held an export to on a 16 GB PC until 16 Dec 2026, at the least: the export's processes must peak under it. */
+const SIXTEEN_GB_PC = { residentBytes: 3584 * 1024 ** 2, committedBytes: 4096 * 1024 ** 2 };
 const SPAN: [number, number] = [0.5, 1.5];
 const ROOT = joinPath(os.tmpdir(), `artdaddy-8k-memory-${Date.now()}`);
 /** A small grey picture of one frame, for comparing what was exported with its source. */
@@ -125,9 +127,7 @@ describe.skipIf(!FF || process.platform !== "win32")(
       jobs.onStart = async (spec) => {
         transport = spec.meta?.renderTransport ?? null;
         try {
-          const result = await runNativeRenderSequence(spec, {
-            ARTDADDY_QA_RENDER_FREE_BYTES: SIXTEEN_GB_PC_FREE_BYTES,
-          });
+          const result = await runNativeRenderSequence(spec);
           native = result.stderr;
           jobs.exit(spec.id, result.code, result.stderr);
         } catch (error) {
@@ -170,9 +170,17 @@ describe.skipIf(!FF || process.platform !== "win32")(
       console.log(
         `[8K memory] ${memory
           .split("\n")
-          .filter((line) => /native render budget/.test(line))
+          .filter((line) => /native render (budget|resident)/.test(line))
           .join(" ")}`,
       );
+      // What its processes used at their peaks, as the native program measured them: the highest of its lines.
+      const runs = native.split(/\r?\n/).map((line) => parseNativeDiagnostics(line));
+      const resident = Math.max(0, ...runs.map((facts) => facts.residentPeakBytes ?? 0));
+      const committed = Math.max(0, ...runs.map((facts) => facts.commitPeakBytes ?? 0));
+      expect(resident, memory).toBeGreaterThan(0);
+      expect(resident, memory).toBeLessThan(SIXTEEN_GB_PC.residentBytes);
+      expect(committed, memory).toBeGreaterThan(0);
+      expect(committed, memory).toBeLessThan(SIXTEEN_GB_PC.committedBytes);
 
       const file = await ctx.store.exportPath(`${name}.mp4`);
       const made = await probe(file);

@@ -16,7 +16,13 @@ import { reportExport } from "./exportEvents";
 import type { ExportLimit, ExportStarter, TraceEvent } from "./exportVocabulary";
 import { authedFetch, hasSession } from "./auth";
 import type { TurnSummary } from "../agent/turnTiming";
-import type { LookReport } from "../tools/lookReport";
+import {
+  LOOK_METHODS,
+  SEEK_INDEX_WORDS,
+  type LookMethod,
+  type LookReport,
+  type SeekIndexWord,
+} from "../tools/lookReport";
 import { readFileRecord } from "../tools/read/record";
 import { legalText } from "../observability/recentFailures";
 import { isAbortFailure, STOPPED_ERROR, stoppedAnswer } from "../lib/stopped";
@@ -89,6 +95,15 @@ export const LOOK_COUNT_FIELDS = [
 export const LOOK_MS_FIELDS = ["frames_ms", "slowest_ms"] as const;
 /** Rounded facts about the source of a look's slowest frame: pixels, seconds, and kilobits a second. (Its codec is one label.) */
 export const LOOK_FACT_FIELDS = ["width", "height", "dur_s", "kbps"] as const;
+/** Where a look's slowest made frame spent its time, whole milliseconds (tools/lookReport.ts `LookPhases`): waiting for a
+ *  turn to run, before its process, the process, the decoding ffmpeg said it did, and after it. Each only when measured. */
+export const LOOK_PHASE_FIELDS = ["wait_ms", "prep_ms", "run_ms", "write_ms"] as const;
+/** More counts of a look, each only when known: frames ffmpeg itself said the graphics chip decoded (`gpu` counts the frames
+ *  it was asked to), and the most other looks that ran beside it at once. */
+export const LOOK_SEEN_FIELDS = ["gpu_seen", "together"] as const;
+/** More facts about the source, each only when known: frames a second (whole), the gap between keyframes the look met
+ *  (ms) and the megabytes its seek probe read (tools/seekIndex.ts). */
+export const LOOK_SOURCE_FIELDS = ["fps", "gop_ms", "seek_mb"] as const;
 /** The most the server accepts: a number past these refuses the whole flush, so every number is clamped to them
  *  here first. A person may leave an approval open for days, hence a week for times. */
 export const MAX_TURN_MS = 604_800_000;
@@ -99,6 +114,9 @@ export const MAX_CALL_MS = 86_400_000;
 export const MAX_LOOK_DIM = 100_000;
 export const MAX_LOOK_SECONDS = 31_536_000;
 export const MAX_LOOK_KBPS = 10_000_000;
+/** The most frames a second and megabytes a seek probe may say. */
+export const MAX_LOOK_FPS = 1_000;
+export const MAX_LOOK_SEEK_MB = 10_000_000;
 
 /** What the person did, soon after, to an edit the agent made (timeline/agentUndo.ts): took it back, or brought it back again.
  *  A list of their own and not part of AGENT_EVENT_KINDS, so a server that predates them drops these two kinds and keeps the
@@ -175,7 +193,10 @@ export interface AgentEvent extends Partial<
     | (typeof TURN_SERVER_FIELDS)[number]
     | (typeof LOOK_COUNT_FIELDS)[number]
     | (typeof LOOK_MS_FIELDS)[number]
-    | (typeof LOOK_FACT_FIELDS)[number],
+    | (typeof LOOK_FACT_FIELDS)[number]
+    | (typeof LOOK_PHASE_FIELDS)[number]
+    | (typeof LOOK_SEEN_FIELDS)[number]
+    | (typeof LOOK_SOURCE_FIELDS)[number],
     number
   >
 > {
@@ -202,6 +223,11 @@ export interface AgentEvent extends Partial<
   bytes_up?: number;
   /** A look: its source's codec, one short label (tools/lookReport.ts `codecLabel`). */
   codec?: string;
+  /** A look: its source's container, one short label as ffprobe names it first ("matroska", "mov"). */
+  container?: string;
+  /** A look: how it read its frames, and whether a seek in its source reads only near where it lands. */
+  method?: LookMethod;
+  index?: SeekIndexWord;
   /** An undo event: where the person undid or brought back the agent's edit. A context ring event: how its details
    *  opened. */
   via?: UndoVia | ContextMeterVia;
@@ -552,6 +578,29 @@ export function recordLook(
       height: clampTo(source?.height, MAX_LOOK_DIM),
       dur_s: clampTo(source?.dur_s, MAX_LOOK_SECONDS),
       kbps: clampTo(source?.kbps, MAX_LOOK_KBPS),
+      // Each of the rest only when the look knew it: a look from a path that does not measure it says nothing (not 0).
+      ...Object.fromEntries(
+        LOOK_PHASE_FIELDS.filter((key) => typeof report[key] === "number").map((key) => [
+          key,
+          clampTo(report[key], MAX_CALL_MS),
+        ]),
+      ),
+      ...Object.fromEntries(
+        LOOK_SEEN_FIELDS.filter((key) => typeof report[key] === "number").map((key) => [
+          key,
+          clampCount(report[key] as number),
+        ]),
+      ),
+      ...(typeof source?.fps === "number" ? { fps: clampTo(source.fps, MAX_LOOK_FPS) } : {}),
+      ...(typeof source?.gop_ms === "number"
+        ? { gop_ms: clampTo(source.gop_ms, MAX_CALL_MS) }
+        : {}),
+      ...(typeof source?.seek_mb === "number"
+        ? { seek_mb: clampTo(source.seek_mb, MAX_LOOK_SEEK_MB) }
+        : {}),
+      ...(source?.container ? { container: legalText(source.container, 20) } : {}),
+      ...(report.method && LOOK_METHODS.includes(report.method) ? { method: report.method } : {}),
+      ...(source?.index && SEEK_INDEX_WORDS.includes(source.index) ? { index: source.index } : {}),
     },
     labels,
   );

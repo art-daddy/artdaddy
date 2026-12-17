@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 
 import { contextUse, estimatedWindow } from "../agent/contextWindow";
 import { DOCUMENT_EXTENSIONS, attachDocument as attachForReadFile } from "../agent/documents";
@@ -8,8 +16,9 @@ import { startDesktopSignIn } from "../api/desktopAuth";
 import { recordContextMeter, type ContextMeterChat } from "../api/agentEvents";
 import type { Attachment, FileNode } from "../api/types";
 import type { FeedbackKind } from "../api/feedback";
+import { getUsage, subscribeUsage } from "../api/usage";
 import { BRAND } from "../brand";
-import { isOutOfCredits } from "../lib/outOfCredits";
+import { isOutOfCredits, pausedWithPlansOpen } from "../lib/outOfCredits";
 import DiscordCreditsCta from "./DiscordCreditsCta";
 import { listProjectFiles } from "../lib/files";
 import { onOsDragOver, onOsDrop, webOwnsFileDrops } from "../lib/osDrop";
@@ -167,6 +176,10 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     cancelRewind,
   } = useChat();
   const aiStatus = useAuth((s) => s.status);
+  // A background job refused for credits, where paid plans are open, says the case: the credit limit, or while free AI is
+  // paused for everyone, that pause.
+  const creditsPaused = useSyncExternalStore(subscribeUsage, () => pausedWithPlansOpen(getUsage()));
+  const plansOpen = useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
   // The context window (art-daddy/backlog#229): a compaction running, what to say about one asked for, and its actions.
   const windowChat = useChat();
   const { compacting, compactionNote, undoCompaction, compactAndRetry, roundCredits, setAside } =
@@ -676,7 +689,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                 // reads as if they typed it.
                 <div className="flex justify-center">
                   <div className="max-w-[90%] rounded-md border border-neutral-800 bg-neutral-900/60 px-3 py-1.5 text-center text-[11px] text-neutral-400">
-                    {jobNoteSummary(turn.userText)}
+                    {jobNoteSummary(turn.userText, { paused: creditsPaused, plans: plansOpen })}
                     {isOutOfCredits(turn.userText) && <DiscordCreditsCta className="block" />}
                   </div>
                 </div>

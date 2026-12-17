@@ -650,6 +650,32 @@ describe("the reason an export stopped, in plain words", () => {
     expect(failureOf("").plain).toBe(plainFailure("unknown"));
   });
 
+  // The owner, 16 Dec 2026: "keep the message when export fails on memory". On each system, the way the system really ends an export
+  // for memory reads as today's sentence and code.
+  it.each([
+    [
+      "Windows, ffmpeg refused memory",
+      "native render failed: worker exited with exit code: 0xfffffff4; stderr: Error while filtering: Cannot allocate memory",
+    ],
+    [
+      "Windows, the system could not give it memory",
+      "native render failed: worker exited with exit code: 0xc0000017",
+    ],
+    [
+      "Linux, the out-of-memory killer",
+      "native streaming render failed: final encoder failed: worker exited with signal: 9 (SIGKILL)",
+    ],
+    [
+      "macOS, a memory kill",
+      "native render failed: producer 2 failed: worker exited with signal: 9 (SIGKILL)",
+    ],
+  ])("tells the person their PC ran short of memory when it really did (%s)", (_case, text) => {
+    expect(failureOf(text)).toEqual({
+      code: "memory_limit",
+      plain: "Your PC ran short of memory. Close other programs and try again.",
+    });
+  });
+
   it("tells the person what to do about the ones they can fix", () => {
     expect(plainFailure("memory_limit")).toMatch(/close other programs/i);
     expect(plainFailure("storage_full")).toMatch(/free up/i);

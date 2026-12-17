@@ -41,8 +41,9 @@ export const GIB = 1024 ** 3;
 
 /** The share of the PC's free memory an export may use together (the owner chose 75%). */
 export const CEILING_SHARE = 0.75;
-/** The most an export may use. The native watcher stops an export at its own cap of the same size
- *  (`RENDER_RESIDENT_CEILING`), so a plan never counts on more than the watcher allows. */
+/** The most an export is planned to use. Until 16 Dec 2026 the native watcher stopped an export at its own cap of the same
+ *  size; nothing stops one for memory now, and the plan keeps this ceiling as it was (the rungs and frame sizes it chooses
+ *  are unchanged). */
 export const CEILING_CAP_BYTES = 8 * GIB;
 /** What an export with no measurement needs free (XR-21): it covers the heaviest gentlest-rung peak the lab
  *  measured (1.3 GiB, 8K HEVC) with about half to spare; ordinary clips need 0.5 to 1.3 GiB. */
