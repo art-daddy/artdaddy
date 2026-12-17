@@ -674,6 +674,18 @@ test("the harness page refuses a cold pass that is not cold before it queues the
   assert.match(page, /pageOrigin: location\.origin/, "a result must say which origin its page was served from");
 });
 
+// The queue's door plans an export by what its producer can do (render.ts `planned`): only one the app can start again by itself keeps the
+// streamed final's four x264 threads (art-daddy/backlog#596); any other is built on the threads before them, and its run is filed under their
+// history identity. A promise pass measures the Export dialog's export, which can, so it is queued as that one is. Queued without saying so,
+// its run was filed under another identity than the one the page reads, and the repeat found no history of its own (P6 on 889a90f6).
+test("the harness page queues a promise pass as the Export dialog queues its export, so the history identity it reads is the one that runs", async () => {
+  const page = await readFile(new URL("./exporterNative.ts", import.meta.url), "utf8");
+  const queued = page.indexOf("const queued = await queueRenderJob(context, { plan, admission: captured, destPath: destination");
+  assert.ok(queued > 0, "the promise pass's queue call was not found");
+  const call = page.slice(queued, page.indexOf(";", queued));
+  assert.match(call, /,\s*\{\s*restartable:\s*true\s*\}\s*\)$/, "a promise pass must be queued restartable, as the Export dialog queues its export");
+});
+
 test("the native proof's source set names every harness module a run depends on", async () => {
   const source = await readFile(new URL("./exporterNative.mjs", import.meta.url), "utf8");
   for (const name of ["exporterVite.mjs", "exporterColdStart.mjs", "exporterQualification.mjs", "exporterConformance.ts"])

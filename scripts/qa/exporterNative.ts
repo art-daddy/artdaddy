@@ -285,8 +285,13 @@ async function exercise(): Promise<void> {
         .then((entries) => { scratchPath = entries.find((entry) => entry.id === promiseId)?.render_scratch?.path; })
         .catch((error: unknown) => { scratchError = error; });
     });
+    // Queued as the Export dialog queues the person's export (render.ts `exportTimelineTool`: `restartable`), so the queue's door plans it as it
+    // plans theirs: the streamed final keeps x264's four threads where it keeps them for them (render.ts `planned`, art-daddy/backlog#596), and the
+    // history identity read above is the one that runs. Queued without it, the door builds the threads before #596 and files the run under their
+    // identity: the pass measured an export the dialog does not run, and its repeat found no history of its own. This page offers no retry, so a
+    // memory stop fails the pass instead of being started again, as any failure of a promise pass does.
     const queued = await queueRenderJob(context, { plan, admission: captured, destPath: destination, stagePath: stage,
-      filename: `${name}.mp4`, quality: "medium" });
+      filename: `${name}.mp4`, quality: "medium" }, { restartable: true });
     mark("queued");
     promiseId = queued.job_id;
     const outcome = await whenExportEnds(queued.job_id);
