@@ -1025,7 +1025,13 @@ mod tests {
     assert!(response(&mut control).starts_with("220 "));
     request(&mut control, "USER export", 331);
     request(&mut control, &format!("PASS {}", broker.password), 230);
-    let passive = request(&mut control, "EPSV", 229);
+    let data = passive_data(&mut control);
+    request(&mut control, "STOR /output.mp4", 150);
+    (control, data)
+  }
+
+  fn passive_data(control: &mut BufReader<TcpStream>) -> TcpStream {
+    let passive = request(control, "EPSV", 229);
     let port = passive
       .split("|||")
       .nth(1)
@@ -1037,8 +1043,7 @@ mod tests {
       .unwrap();
     let data = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
     data.set_nodelay(true).unwrap();
-    request(&mut control, "STOR /output.mp4", 150);
-    (control, data)
+    data
   }
 
   #[test]
@@ -1248,5 +1253,65 @@ mod tests {
       (0, 0, false)
     );
     drop((control, data));
+  }
+
+  // ffmpeg's +faststart pass reads the file back over RETR while it rewrites it over STOR on the same thread, so the
+  // readback stops whenever the rewrite waits on a slow disk. Here the reader and the writer each pause for three poll
+  // intervals at a time: the file must reach the disk, and come back, exactly once. A block sent twice shifts the rest
+  // of the moved media, and the published file no longer decodes.
+  #[test]
+  fn a_file_written_and_read_back_with_pauses_past_the_poll_interval_arrives_exactly_once() {
+    const MIB: usize = 1024 * 1024;
+    let file = (0..(3 * MIB / 4) as u32)
+      .flat_map(u32::to_le_bytes)
+      .collect::<Vec<_>>();
+    let (_directory, path, mut broker) = sink(file.len() as u64);
+    let (mut control, mut data) = upload_peer(&broker);
+    for part in file.chunks(MIB) {
+      data.write_all(part).unwrap();
+      thread::sleep(POLL * 3);
+    }
+    data.shutdown(Shutdown::Write).unwrap();
+    assert!(response(&mut control).starts_with("226 "));
+    assert!(
+      std::fs::read(&path).unwrap() == file,
+      "the upload did not reach the file exactly once"
+    );
+    let mut data = passive_data(&mut control);
+    data
+      .set_read_timeout(Some(Duration::from_secs(10)))
+      .unwrap();
+    request(&mut control, "RETR /output.mp4", 150);
+    let mut read = Vec::new();
+    let mut bytes = vec![0u8; 65536];
+    let mut paused = 0;
+    loop {
+      let count = data.read(&mut bytes).unwrap();
+      if count == 0 {
+        break;
+      }
+      read.extend_from_slice(&bytes[..count]);
+      if read.len() - paused >= MIB {
+        thread::sleep(POLL * 3);
+        paused = read.len();
+      }
+    }
+    let first = read
+      .iter()
+      .zip(&file)
+      .position(|(left, right)| left != right);
+    assert!(
+      read.len() == file.len() && first.is_none(),
+      "read back {} bytes of a {}-byte file, first difference at byte {first:?}",
+      read.len(),
+      file.len()
+    );
+    assert!(response(&mut control).starts_with("226 "));
+    // The waits are poll-interval waits: about 40 wake-ups in this test, where a busy loop makes thousands.
+    let idle = broker.statistics().idle_wakeups;
+    assert!(idle < 200, "{idle} idle wake-ups");
+    request(&mut control, "QUIT", 221);
+    broker.finish(true).unwrap();
+    assert!(std::fs::read(&path).unwrap() == file);
   }
 }
