@@ -456,7 +456,10 @@ export class QaShell {
     const program = String(a.program ?? "");
     const ext = process.platform === "win32" ? ".exe" : "";
     const bin = path.resolve("src-tauri/binaries", `${program}-${hostTriple()}${ext}`);
-    if (!existsSync(bin))
+    // Windows refuses to start a blocked program whether its file is there or not, so a lane that stages
+    // no such helper (CI stages no yt-dlp) is refused the same way.
+    const refusal = this.refused.get(program.replace(/^artdaddy-/, ""));
+    if (refusal === undefined && !existsSync(bin))
       return {
         code: -1,
         stdout: "",
@@ -476,7 +479,6 @@ export class QaShell {
       killed: false,
     };
     this.sidecarRuns.push(run);
-    const refusal = this.refused.get(program.replace(/^artdaddy-/, ""));
     if (refusal !== undefined) {
       run.ended = { at: performance.now(), code: null };
       throw new Error(refusal);
