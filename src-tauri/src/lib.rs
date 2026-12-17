@@ -1,4 +1,7 @@
 mod build_profile;
+// Work nobody waits on runs below normal priority (background.rs).
+#[cfg(desktop)]
+mod background;
 // The pages billing may open in the person's browser, and nothing else (billing_links.rs).
 #[cfg(desktop)]
 mod billing_links;

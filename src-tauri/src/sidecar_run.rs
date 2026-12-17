@@ -298,6 +298,12 @@ fn runs_owned(export_work: Option<bool>, look_work: Option<bool>) -> bool {
   export_work == Some(true) || look_work == Some(true)
 }
 
+/// Whether a run is background work to lower (background.rs): the page said so, and it is not an export's or a look's, which
+/// someone waits on whatever else the page said.
+fn runs_in_background(background_work: Option<bool>, owned: bool) -> bool {
+  background_work == Some(true) && !owned
+}
+
 /// A process started by the app's door, reported as the shell plugin reports one: its stdout and stderr as raw chunks while
 /// they arrive, then its exit once both are read to their end, then the channel closes.
 #[cfg(windows)]
@@ -376,8 +382,9 @@ mod owned {
 
 /// Run a bundled sidecar to its end and return what it wrote. `run_id` is the page's handle
 /// for Stop (`sidecar_kill`); `progress` sends stdout to `on_stdout` as it arrives, coalesced;
-/// `export_work` says the command is an export's own and `look_work` that it is a look's frame process (see `start`). A page
-/// that sends neither runs every command as before.
+/// `export_work` says the command is an export's own and `look_work` that it is a look's frame process (see `start`);
+/// `background_work` that it is work nobody waits on, which runs below normal priority (background.rs). A page
+/// that sends none of them runs every command as before.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn sidecar_run<R: Runtime>(
@@ -390,6 +397,7 @@ pub async fn sidecar_run<R: Runtime>(
   on_stdout: Channel<String>,
   export_work: Option<bool>,
   look_work: Option<bool>,
+  background_work: Option<bool>,
 ) -> Result<RunOutput, String> {
   let bundled = app.config().bundle.external_bin.clone().unwrap_or_default();
   if !is_bundled(&bundled, &program) {
@@ -419,7 +427,8 @@ pub async fn sidecar_run<R: Runtime>(
     }
     Ok(cmd)
   };
-  let (rx, child) = match start(make, runs_owned(export_work, look_work), &program) {
+  let owned = runs_owned(export_work, look_work);
+  let (rx, child) = match start(make, owned, &program) {
     Ok(x) => x,
     Err(e) => {
       runs.end(&run_id);
@@ -431,6 +440,8 @@ pub async fn sidecar_run<R: Runtime>(
     if let Err(e) = crate::kill_tree(pid) {
       log::warn!("sidecar {program} (pid {pid}) was stopped while starting and could not be killed: {e}");
     }
+  } else {
+    crate::background::lower_if(runs_in_background(background_work, owned), pid, &program);
   }
   let out = collect(rx, progress, |text| on_stdout.send(text).is_ok()).await;
   // Held until the end, as the plugin held it for the page: the child owns its stdin pipe.
@@ -648,6 +659,16 @@ mod tests {
     assert!(runs_owned(Some(true), Some(true)));
     for (export_work, look_work) in [(None, None), (Some(false), None), (None, Some(false)), (Some(false), Some(false))] {
       assert!(!runs_owned(export_work, look_work), "{export_work:?} {look_work:?} must run as before");
+    }
+  }
+
+  /// art-daddy/backlog#273: only a run the page marks as background work runs below normal priority, and never an export's or a
+  /// look's, which someone waits on whatever else the page said.
+  #[test]
+  fn only_background_work_that_nobody_waits_on_is_lowered() {
+    assert!(runs_in_background(Some(true), false));
+    for (background_work, owned) in [(Some(true), true), (None, false), (Some(false), false), (None, true), (Some(false), true)] {
+      assert!(!runs_in_background(background_work, owned), "{background_work:?} owned {owned} must keep its priority");
     }
   }
 
