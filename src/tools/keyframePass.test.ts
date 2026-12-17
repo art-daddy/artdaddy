@@ -6,6 +6,7 @@ import { describe, expect, it } from "vitest";
 
 import { candidateTimes } from "./storyboard";
 import {
+  endMicrosecond,
   EXACT_MAX_FRAMES,
   framesPass,
   NEAR_S,
@@ -33,18 +34,12 @@ function frameArgs(p: ReturnType<typeof framesPass>): string[] {
 const near = (a: number, b: number): boolean => Math.abs(a - b) < 1e-6;
 
 /** The keyframes an overview pass over [start, end) decodes of `file`, in source seconds: the pass run with the
- *  arguments storyboard.ts runs it with (its seek, its packet filter and the head of its filter graph). */
+ *  arguments storyboard.ts runs it with (its input options and the head of its filter graph). Its times are the file's
+ *  own (`-copyts`). */
 function overviewFrames(start: number, end: number, file: PacketFile): number[] {
   const p = overviewPass(start, end);
-  const args = [
-    "-ss",
-    p.ss.toFixed(3),
-    "-bsf:v",
-    `noise=drop=${p.drop}`,
-    "-filter_complex",
-    `[0:v]${p.cut},showinfo`,
-  ];
-  return emulatePass(args, file).rel.map((r) => Math.round((p.ss + r) * 1000) / 1000);
+  const args = [...p.input, "-i", "src.mkv", "-filter_complex", `[0:v]${p.cut},showinfo`];
+  return emulatePass(args, file).rel.map((r) => Math.round(r * 1000) / 1000);
 }
 
 describe("framesPass over a wide span: the keyframes near the times asked, and nothing else", () => {
@@ -202,6 +197,62 @@ describe("overviewPass: the first keyframe at or after each candidate, at most o
     // A start off the second: 12.5 s sits a microsecond before the first candidate (12.500001 s), so it is not shown; 15 s
     // is the first keyframe after it, and 17.5 s is past the end.
     expect(overviewFrames(12.000001, 17.000001, file)).toEqual([15]);
+  });
+
+  it("leaves out a keyframe exactly on the span's end, in a file counted in milliseconds", () => {
+    // Keyframes at 0, 2.035 and 4.07 s: 2.035 * 1e6 is 2035000.0000000002 in a double and 4.07 * 1e6 4070000.0000000005,
+    // so an end rounded up to the microsecond let the keyframe on it in (review of art-daddy/artdaddy#224, 18 Dec 2026).
+    const file: PacketFile = { duration: 10, fps: 1000, keyEvery: 2.035 };
+    expect(overviewFrames(0, 2.035, file)).toEqual([]);
+    expect(overviewFrames(0, 2.035001, file)).toEqual([2.035]);
+    expect(overviewFrames(1, 4.07, file)).toEqual([2.035]);
+    expect(overviewFrames(1, 4.070001, file)).toEqual([2.035, 4.07]);
+  });
+
+  it("never shows a keyframe that sits exactly on the span's end", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom(0.7, 1.001, 1.1, 2.035, 3.003, 4.07, 4.17),
+        fc.integer({ min: 1, max: 6 }),
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        (keyEvery, k, at) => {
+          const file: PacketFile = { duration: 30, fps: 1000, keyEvery };
+          const keys = packetsOf(file)
+            .filter((p) => p.key)
+            .map((p) => p.t);
+          const end = keys[k];
+          const start = at * (end - 0.001);
+          const cands = candidateTimes(start, end);
+          fc.pre(cands.every((c) => keys.every((t) => Math.abs(t - c) > 0.002)));
+          const want = [
+            ...new Set(
+              cands
+                .map((c) => keys.find((t) => t >= c))
+                .filter((t): t is number => t !== undefined && t < end),
+            ),
+          ];
+          expect(overviewFrames(start, end, file)).toEqual(want);
+        },
+      ),
+      { numRuns: 200 },
+    );
+  });
+
+  it("ends at the first microsecond not before the end: microsecond n is before it exactly when n / 1e6 < end", () => {
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.integer({ min: 0, max: 2e9 }).map((n) => n / 1e6),
+          fc.integer({ min: 0, max: 1e7 }).map((n) => n / 1000),
+          fc.double({ min: 0, max: 1e4, noNaN: true }),
+        ),
+        (end) => {
+          const cut = endMicrosecond(end);
+          for (let n = Math.max(0, cut - 3); n <= cut + 3; n++) expect(n < cut).toBe(n / 1e6 < end);
+        },
+      ),
+      { numRuns: 3000, examples: [[2.035], [4.07], [11.54], [5.000001]] },
+    );
   });
 });
 

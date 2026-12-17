@@ -95,16 +95,31 @@ export function framesPass(
 }
 
 export interface OverviewPass {
-  /** Where the pass seeks to (`-ss`): the whole second at or before the span's start, which a file counts exactly in any
-   *  time base (a millisecond is not exact in 1/15360), so the times the pass reads are the file's own, counted from it. */
+  /** The pass's input options, before its `-i`: `-copyts -start_at_zero`, the seek and the packet filter. Every time the
+   *  pass reads is then the file's own, counted from the file's start as a seek counts it. Without `-copyts` ffmpeg
+   *  counted them from the seek point rounded to the file's time base: a seek to 10 s in 1001/30000 counted from 300
+   *  ticks (10.01 s), so a 29.97 fps AVI's frames all read 10 ms early and the pass took the frame after each one it
+   *  should and labelled it 10 ms early (review of art-daddy/artdaddy#224, 18 Dec 2026). */
+  input: string[];
+  /** Where the pass seeks to (`-ss`): the whole second at or before the span's start. Only where it starts to read: the
+   *  frames before it are dropped by ffmpeg's accurate seek, and the times stay the file's own. */
   ss: number;
   /** The head of the pass's filter graph: each frame's time counted in microseconds, and the pass ended at the first
-   *  frame at or past the span's end (`trim`, its end written to the microsecond above the span's end). */
+   *  frame at or past the span's end (`trim`, its end the first microsecond not before the span's end). */
   cut: string;
-  /** What the input's bitstream filter drops (`-bsf:v noise=drop=<this>`). */
+  /** What the input's bitstream filter drops (`-bsf:v noise=drop=<this>`, in `input`). */
   drop: string;
   /** The interval between the overview's candidates, seconds. */
   interval: number;
+}
+
+/** The first whole microsecond not before `end` seconds: a frame on microsecond n is before the end exactly when n / 1e6
+ *  is, both doubles. The end is rounded to its microsecond and compared back, never rounded up: 2.035 * 1e6 is
+ *  2035000.0000000002 in a double, and rounded up it let a keyframe on 2.035 s, the end itself, in (review of
+ *  art-daddy/artdaddy#224, 18 Dec 2026). */
+export function endMicrosecond(end: number): number {
+  const n = Math.round(end * 1e6);
+  return Math.max(0, n / 1e6 < end ? n + 1 : n);
 }
 
 /** The pass that makes an overview's tiles over [start, end) for a file with no seek index: of the keyframes it reads,
@@ -116,24 +131,26 @@ export function overviewPass(start: number, end: number, candidates = 120): Over
   const ss = Math.floor(from);
   const span = Math.max(end - from, 0.001);
   const interval = Math.max(1, span / candidates);
-  // The candidates' bounds counted from the span's start, written in full (a double's shortest form, which ffmpeg reads
-  // back to the same double): one written to 6 places drifted up to 60 us from storyboard.ts's over 120 candidates.
-  const slot = `floor((pts*tb-${from - ss})/${interval}+0.5)`;
-  // A frame's time in microseconds is a whole number, so it is before the span's end exactly when it is before the end
-  // rounded up to the microsecond. The packet filter lets the first keyframe at or past it through, and trim ends there.
-  const stopUs = Math.max(1, Math.ceil((end - ss) * 1e6));
+  // The span's start and the candidates' interval written in full (a double's shortest form, which ffmpeg reads back to
+  // the same double): one written to 6 places drifted up to 60 us from storyboard.ts's over 120 candidates.
+  const slot = `floor((pts*tb-${from})/${interval}+0.5)`;
+  // A frame's time in microseconds is a whole number (settb=AVTB), so trim ends the pass at the first frame on or past
+  // the end's microsecond. The packet filter lets the first keyframe at or past it through, so the read ends there too.
+  const stopUs = endMicrosecond(end);
   const stop = `${Math.floor(stopUs / 1e6)}.${String(stopUs % 1e6).padStart(6, "0")}`;
   const c = BSF_COMMA;
+  const drop = `if(not(key)${c}1${c}if(gte(pts*tb${c}${stop})${c}0${c}if(gte(ld(0)${c}${slot})${c}1${c}st(0${c}${slot})*0)))`;
   return {
+    input: ["-copyts", "-start_at_zero", "-ss", String(ss), "-bsf:v", `noise=drop=${drop}`],
     ss,
     cut: `settb=AVTB,trim=end=${stop}`,
     interval,
-    drop: `if(not(key)${c}1${c}if(gte(pts*tb${c}${stop})${c}0${c}if(gte(ld(0)${c}${slot})${c}1${c}st(0${c}${slot})*0)))`,
+    drop,
   };
 }
 
 /** The frames a pass made, in the order it wrote them: each one's time in source seconds (`ss` plus the time showinfo
- *  printed). */
+ *  printed; an overview pass's times are the file's own, so its `ss` here is 0). */
 export function passFrameTimes(stderr: string, ss: number): number[] {
   const out: number[] = [];
   for (const m of stderr.matchAll(
