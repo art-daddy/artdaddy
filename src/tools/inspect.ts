@@ -32,6 +32,7 @@ import { reportAppError } from "../api/appEvents";
 import { STOPPED_ERROR, stoppedAnswer } from "../lib/stopped";
 import {
   displaySize,
+  ffmpegFailure,
   mediaFrameDims,
   sampleFrames,
   stillWithGrid,
@@ -532,16 +533,37 @@ async function decodeFactsOf(ctx: ClientToolContext, path: string): Promise<Resu
   return probe?.ok ? ((probe.video ?? null) as Result | null) : null;
 }
 
+/** The context a look runs in: `ctx` with every process counted as the look's (lookReport.ts `LookStats.runner`), those
+ *  run on its detached runner too (agentStore.ts `agentToolContext`: work the look shares with other callers, such as a
+ *  still's background probe, media/seenPicture.ts, and a clip's encode, geminiEncode.ts). Detached keeps its meaning: no
+ *  Stop of this turn ends it. */
+function lookContext(ctx: ClientToolContext, look: LookStats): ClientToolContext {
+  const detach = ctx.detach;
+  return {
+    ...ctx,
+    runner: look.runner(ctx.runner),
+    ...(detach
+      ? {
+          detach: () => {
+            const detached = detach();
+            return { ...detached, runner: look.runner(detached.runner) };
+          },
+        }
+      : {}),
+  };
+}
+
 export async function inspectMediaTool(
   args: Record<string, unknown>,
   ctx: ClientToolContext | null,
 ): Promise<Result> {
   if (!ctx) return NOT_READY;
   // One report for the look, whichever way it ends (answer, error, Stop): the host tells the telemetry what it did.
-  // The call's row in the chat hears how many of its frames are made as they are.
+  // The call's row in the chat hears how many of its frames are made as they are. Every process the look starts runs
+  // through the look's own runner, which counts where its time went; its words and sound are not the look's processes.
   const look = new LookStats("inspect_media", undefined, ctx.progress);
   try {
-    return await inspectMedia(args, ctx, look);
+    return await inspectMedia(args, lookContext(ctx, look), look, ctx);
   } finally {
     reportLook(ctx, look, ctx.signal);
   }
@@ -551,6 +573,7 @@ async function inspectMedia(
   args: Record<string, unknown>,
   ctx: ClientToolContext,
   look: LookStats,
+  words: ClientToolContext,
 ): Promise<Result> {
   // Counted from the start of the call, so the probe and the resolving before the work begins
   // come out of the wait, not on top of it.
@@ -697,7 +720,7 @@ async function inspectMedia(
   const waitLeftMs = (): number => Math.max(0, waitBudgetMs - (Date.now() - began));
   const loudnessTask: Promise<Result | null> = hasAudio
     ? lookLoudness(
-        ctx,
+        words,
         path,
         whole ? null : start,
         whole ? null : end,
@@ -706,7 +729,7 @@ async function inspectMedia(
       ).then((l) => ("integrated_lufs" in l ? withClipGain(l, clipTimeline, timelineClip) : l))
     : Promise.resolve(null);
   const transcriptTask: Promise<Result | null> = hasAudio
-    ? buildTranscript(ctx, path, {
+    ? buildTranscript(words, path, {
         start,
         end,
         duration: dur || null,
@@ -720,7 +743,9 @@ async function inspectMedia(
       })
     : Promise.resolve(null);
   const finish = async (body: Result): Promise<Result> => {
+    const waiting = Date.now();
     const [loudness, transcript] = await Promise.all([loudnessTask, transcriptTask]);
+    if (hasAudio) look.wordsWaited(Date.now() - waiting);
     if (ctx.signal?.aborted) return stoppedAnswer();
     return { ...body, loudness, transcript };
   };
@@ -1085,10 +1110,11 @@ export async function inspectTimelineTool(
 ): Promise<Result> {
   if (!ctx) return NOT_READY;
   // One report for the look, whichever way it ends (answer, error, Stop): the host tells the telemetry what it did.
-  // The call's row in the chat hears how many of its frames are made as they are.
+  // The call's row in the chat hears how many of its frames are made as they are. Every process the look starts runs
+  // through the look's own runner, which counts where its time went.
   const look = new LookStats("inspect_timeline", undefined, ctx.progress);
   try {
-    return await inspectTimeline(args, ctx, look);
+    return await inspectTimeline(args, lookContext(ctx, look), look);
   } finally {
     reportLook(ctx, look, ctx.signal);
   }
@@ -1158,6 +1184,9 @@ async function inspectTimeline(
     const threads = pool.threads();
     const windowOf = (shapes?: Map<string, SourceShape>, onGpu = false) => ({
       frame,
+      // Each layer says when its first frame comes out of its decoder and the window's cut, so the look's report can
+      // tell decoding from compositing (lookPhases.ts).
+      marks: true,
       post: `${scaleTo(TIMELINE_FRAME_EDGE)},${gridFilter(assName)}`,
       postAss: [{ name: assName, content: gridAss(dims.w, dims.h, `f${frame}`) }],
       postFonts: [OVERLAY_FONT_FILE],
@@ -1577,14 +1606,19 @@ async function shownColorFrame(ctx: ClientToolContext, measured: string): Promis
 }
 
 /** The last meaningful ffmpeg line, so a failure names its cause instead of "could not render". */
+/** Why an ffmpeg run failed, as one line: its last line when the app added it after ffmpeg's log (render.ts
+ *  `explainRenderExit` names a source that is not on disk), else ffmpeg's last error. A look's run logs at `verbose` with
+ *  each line stamped (lookPhases.ts), where its last lines are statistics, not the error (mediaFrames.ts `ffmpegFailure`). */
 function ffmpegReason(stderr: string): string {
-  const line = (stderr || "")
+  const last = (stderr || "")
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean)
     .pop();
+  const line = last && STAMPED.test(last) ? (ffmpegFailure(stderr) ?? last) : last;
   return line ? ` — ${line.slice(0, 300)}` : "";
 }
+const STAMPED = /^\d{2}:\d{2}:\d{2}\.\d{3} /;
 
 export async function inspectColorTool(
   args: Record<string, unknown>,

@@ -16,6 +16,7 @@ import { __resetExportFlags, exportFlag, refreshExportFlags } from "../api/expor
 import type { CommandResult, CommandRunner } from "./command";
 import type { ClientToolContext } from "./context";
 import { inspectMediaTool } from "./inspect";
+import type { LookReport } from "./lookReport";
 import { measureLoudness } from "./loudness";
 import { currentPaceModel, recordSpeechRun } from "./speechPace";
 import { CAP_S } from "./speechPlan";
@@ -148,6 +149,29 @@ describe("frames cost a seek each, wherever they are (UJ-012)", () => {
     const total = (a: number[]): number => a.reduce((s, n) => s + n, 0);
     expect(total(atEnd.frames)).toBeLessThanOrEqual(total(atStart.frames) + 6 * GOP);
     expect(atEnd.ms).toBeLessThan(LOOK_CEILING_MS);
+  });
+
+  // art-daddy/backlog#273, 16 Dec 2026: the look's own runner times every ffmpeg it starts; the shipped ffmpeg's log then
+  // says where each frame's time went, and the report adds it up.
+  it("its report says where its processes' time went: decoding and filtering apart, what they read", async () => {
+    const reports: LookReport[] = [];
+    const r = (await inspectMediaTool(
+      { media_ref: ref, start_seconds: 301.7, end_seconds: 420, max_frames: 3 },
+      { ...ctx, look: (x) => reports.push(x) },
+    )) as Any;
+    expect(r.frames_attached).toBe(3);
+    expect(reports).toHaveLength(1);
+    const look = reports[0];
+    console.log(`[inspect_media] where a look's time went: ${JSON.stringify(look)}`); // eslint-disable-line no-console
+    for (const key of ["probe_ms", "open_ms", "decode_ms", "composite_ms", "cpu_ms"] as const)
+      expect(look[key], key).toBeGreaterThan(0);
+    expect(look.read_mb).toBeGreaterThan(0);
+    // Three frames' processes, side by side: their time adds up to more than none of them and to no more than all three
+    // running for the whole of the frames' time.
+    const ran = (["open_ms", "decode_ms", "composite_ms", "encode_ms", "close_ms"] as const)
+      .map((key) => look[key] ?? 0)
+      .reduce((a, b) => a + b, 0);
+    expect(ran).toBeLessThanOrEqual(3 * look.frames_ms + 50);
   });
 });
 

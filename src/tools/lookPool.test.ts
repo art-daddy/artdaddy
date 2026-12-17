@@ -10,6 +10,7 @@ import {
   type LookKind,
   type LookRunTimes,
 } from "./lookPool";
+import { LookStats } from "./lookReport";
 
 /** A runner whose processes end when the test says, and that records what ran and how many ran at once. */
 function heldRunner() {
@@ -162,6 +163,30 @@ describe("the app's one pool of look processes", () => {
       { wait_ms: 0, run_ms: 700 },
       { wait_ms: 700, run_ms: 300 },
     ]);
+  });
+
+  // art-daddy/backlog#273, 16 Dec 2026: a look's report says how long its processes waited for a slot of the pool.
+  it("tells a look's own runner how long each of its processes waited for a slot, and no other runner", async () => {
+    let now = 0;
+    const pool = new LookPool(1, () => now);
+    const held = heldRunner();
+    const first = new LookStats("inspect_media", () => now);
+    const second = new LookStats("inspect_timeline", () => now);
+    const a = pool.runner(first.runner(held.runner)).run("ffprobe", ["a"]);
+    const b = pool.runner(second.runner(held.runner)).run("ffprobe", ["b"]);
+    const c = pool.runner(held.runner).run("ffprobe", ["c"]); // not a look's runner: its wait is told to nobody
+    await settle();
+    now = 700;
+    held.live.shift()!.end();
+    await settle();
+    now = 1000;
+    held.live.shift()!.end();
+    await settle();
+    now = 1600;
+    held.live.shift()!.end();
+    await Promise.all([a, b, c]);
+    expect(first.finish().slot_ms).toBe(0);
+    expect(second.finish().slot_ms).toBe(700);
   });
 
   it("is one pool for the whole app: four timeline looks of four lanes run four processes, not sixteen, however wide the pool", async () => {

@@ -13,6 +13,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import type { ClientToolContext } from "./context";
 import { inspectTimelineTool } from "./inspect";
+import type { LookReport } from "./lookReport";
 import { ProjectStoreAccess, joinPath } from "./store";
 import { ensureTimeline } from "../timeline/engine";
 import { addClipsTool, addTextClipsTool } from "../timeline/placement";
@@ -194,6 +195,28 @@ describe("inspect_timeline costs the frames it shows, wherever they are (UJ-012)
       expect(n).toBeGreaterThan(0);
       expect(n).toBeLessThanOrEqual(GOP + 2 * FPS + 60);
     }
+  });
+
+  // art-daddy/backlog#273, 16 Dec 2026: each layer logs its first frame past the window's cut, so the report tells the
+  // time ffmpeg spent decoding from the time its filters spent putting the frame together.
+  it("its report says where its processes' time went: decoding and compositing apart, what they read", async () => {
+    await clearFrameCache(proj);
+    const reports: LookReport[] = [];
+    const r = (await inspectTimelineTool(
+      { start_frame: 2345, end_frame: 2405, max_frames: 2 },
+      { ...ctx, look: (x) => reports.push(x) },
+    )) as Any;
+    expect(r.frames_attached).toBe(2);
+    expect(reports).toHaveLength(1);
+    const look = reports[0];
+    console.log(`[inspect_timeline] where a look's time went: ${JSON.stringify(look)}`); // eslint-disable-line no-console
+    for (const key of ["probe_ms", "open_ms", "decode_ms", "composite_ms", "cpu_ms"] as const)
+      expect(look[key], key).toBeGreaterThan(0);
+    expect(look.read_mb).toBeGreaterThan(0);
+    const ran = (["open_ms", "decode_ms", "composite_ms", "encode_ms", "close_ms"] as const)
+      .map((key) => look[key] ?? 0)
+      .reduce((a, b) => a + b, 0);
+    expect(ran).toBeLessThanOrEqual(2 * look.frames_ms + 50);
   });
 });
 

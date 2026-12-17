@@ -1014,6 +1014,10 @@ export interface FrameWindow {
    *  times, a smaller picture. Absent, or the input's own path back: the original. The input keeps its own path
    *  everywhere else (`sources`, the message of a file that is not on disk). */
   input?: (inputPath: string) => string;
+  /** Each video layer logs its frames as they come out of its decoder and past the window's cut (a `showinfo` that
+   *  passes them through unchanged), so the look can tell decoding from compositing (tools/lookPhases.ts). Only a window
+   *  can ask: an export's command never carries it. */
+  marks?: boolean;
 }
 
 interface Input {
@@ -1667,6 +1671,7 @@ function buildSingleRenderCommand(
             ? Math.trunc(window.threads)
             : undefined,
         input: window.input,
+        marks: window.marks === true,
       }
     : null;
   // A span (a clip exported on its own): the whole graph with the canvas running only over the
@@ -2413,6 +2418,7 @@ function buildSingleRenderCommand(
     if (windowVideo && win)
       parts.push(
         `trim=start_pts=${Math.max(0, win.frame - prerollSpan(r.preroll, r.speed) - stampGap(r.speed))}`,
+        ...(win.marks ? ["showinfo=checksum=0"] : []),
         ...pixels,
       );
     // Colour grade + ordered effects act on the opaque, scaled clip (a picture held once already ran them, before its repeat).

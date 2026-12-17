@@ -4,7 +4,7 @@
 // numbers). One ffmpeg per frame decodes it once and writes both. A file whose seeks read it from
 // its start (no seek index: seekIndex.ts) is read once instead, by one ffmpeg for all its frames
 // (keyframePass.ts).
-import { stderrExcerpt } from "./command";
+import { ffmpegFailure } from "./command";
 import type { ClientToolContext } from "./context";
 import { withAssScratch } from "./assScratch";
 import { laplacianVariance, noiseSigma } from "./frameMeasures";
@@ -92,17 +92,7 @@ async function settle(ctx: ClientToolContext, tmp: string, final: string): Promi
  *  told from the rest. A pass logs at keyframePass.ts `PASS_LOGLEVEL`. */
 const LOOK_LOGLEVEL = "level+verbose";
 
-/** What ffmpeg last said went wrong: its last line tagged as an error (`[error]`, `[fatal]`, `[panic]`), without the tag,
- *  else the last line it wrote. Undefined when it wrote nothing. */
-export function ffmpegFailure(stderr: string): string | undefined {
-  const lines = (stderr ?? "").split(/\r?\n/).filter((l) => l.trim());
-  const tagged = lines.filter((l) => /\[(error|fatal|panic)\]/.test(l));
-  if (tagged.length)
-    return tagged[tagged.length - 1]
-      .replace(/^(\[[^\]]*@[^\]]*\]\s*)*\[(error|fatal|panic)\]\s*/, "")
-      .trim();
-  return stderrExcerpt(stderr, 200).split(/\r?\n/).filter(Boolean).pop();
-}
+export { ffmpegFailure };
 
 /** Pixel formats a decoder of the graphics chip hands to the filters: the frames it copies back from the chip. */
 const CHIP_FORMATS =
@@ -217,7 +207,9 @@ export async function sampleFrames(
               "-i",
               src,
               "-filter_complex",
-              `[0:v]scale=${dims.w}:${dims.h},setsar=1,split=2[s][m];[s]${gridFilter(grid.name)}[g];[m]format=gray[k]`,
+              // showinfo (no checksums): the frame coming out of the decoder, the look's mark between decoding and the
+              // filters (lookPhases.ts). It passes the picture through unchanged.
+              `[0:v]showinfo=checksum=0,scale=${dims.w}:${dims.h},setsar=1,split=2[s][m];[s]${gridFilter(grid.name)}[g];[m]format=gray[k]`,
               "-map",
               "[g]",
               "-frames:v",
