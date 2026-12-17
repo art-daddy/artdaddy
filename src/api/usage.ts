@@ -421,7 +421,7 @@ export function withoutFreeCredits(usage: UsageState): boolean {
 }
 
 /** Credit balances are fractional and arrive as decimals, so the server's `remaining` and this side's `limit - used` can
- *  differ by a floating-point step (500.1 - 0.3 is 499.79999999999995, not 499.8). Within this much they agree. */
+ *  differ by a floating-point step (500.4 - 0.6 is 499.79999999999995, not 499.8). Within this much they agree. */
 const HEADROOM_SLACK = 1e-9;
 
 function unaffordableReservation(detail: unknown): ReservationRefusal | null {

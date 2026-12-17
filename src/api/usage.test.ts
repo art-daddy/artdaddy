@@ -156,7 +156,7 @@ describe("markOverLimit", () => {
   });
 
   // The server keeps exact decimal balances and sends its own `remaining`, while `limit - used` here can fall one
-  // floating-point step below it: a 500-credit grant plus 0.1 credits bought, 0.3 used, leaves 499.8, but 500.1 - 0.3 is
+  // floating-point step below it: a 500-credit grant plus 0.4 credits bought, 0.6 used, leaves 499.8, but 500.4 - 0.6 is
   // 499.79999999999995. A request that needs more than is left is still that, never the credits used up
   // (art-daddy/backlog#799).
   it("tells a request that needs more than is left from credits used up, at every decimal balance", async () => {
@@ -183,7 +183,7 @@ describe("markOverLimit", () => {
           expect(isOutOfCredits(error.message)).toBe(false);
         },
       ),
-      { examples: [[300, 500_000, 100, 1_000]] },
+      { examples: [[600, 500_000, 400, 1_000]] },
     );
   });
 
