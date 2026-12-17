@@ -95,8 +95,13 @@ export function framesPass(
 }
 
 export interface OverviewPass {
+  /** Where the pass seeks to (`-ss`): the whole second at or before the span's start, which a file counts exactly in any
+   *  time base (a millisecond is not exact in 1/15360), so the times the pass reads are the file's own, counted from it. */
   ss: number;
-  end: number;
+  /** The head of the pass's filter graph: each frame's time counted in microseconds, and the pass ended at the first
+   *  frame at or past the span's end (`trim`, its end written to the microsecond above the span's end). */
+  cut: string;
+  /** What the input's bitstream filter drops (`-bsf:v noise=drop=<this>`). */
   drop: string;
   /** The interval between the overview's candidates, seconds. */
   interval: number;
@@ -104,20 +109,24 @@ export interface OverviewPass {
 
 /** The pass that makes an overview's tiles over [start, end) for a file with no seek index: of the keyframes it reads,
  *  only the first at or after each candidate (storyboard.ts `candidateTimes`: one per interval of max(1 s, span/120), at
- *  its middle) is decoded, so at most one per candidate. The choice is kept in the filter's own memory (`st`/`ld`): the
- *  candidate the last kept keyframe served, plus one. */
+ *  its middle) is decoded, so at most one per candidate, and every keyframe before the span's end can be one. The choice
+ *  is kept in the filter's own memory (`st`/`ld`): the candidate the last kept keyframe served, plus one. */
 export function overviewPass(start: number, end: number, candidates = 120): OverviewPass {
-  const ss = Math.max(0, start);
-  const span = Math.max(end - ss, 0.001);
+  const from = Math.max(0, start);
+  const ss = Math.floor(from);
+  const span = Math.max(end - from, 0.001);
   const interval = Math.max(1, span / candidates);
-  // To the microsecond: the candidates' bounds drift from storyboard.ts's by at most 120 of these.
-  const iv = interval.toFixed(6);
-  const slot = `floor(pts*tb/${iv}-0.5)+1`;
-  const stop = s3(span);
+  // The candidates' bounds counted from the span's start, written in full (a double's shortest form, which ffmpeg reads
+  // back to the same double): one written to 6 places drifted up to 60 us from storyboard.ts's over 120 candidates.
+  const slot = `floor((pts*tb-${from - ss})/${interval}+0.5)`;
+  // A frame's time in microseconds is a whole number, so it is before the span's end exactly when it is before the end
+  // rounded up to the microsecond. The packet filter lets the first keyframe at or past it through, and trim ends there.
+  const stopUs = Math.max(1, Math.ceil((end - ss) * 1e6));
+  const stop = `${Math.floor(stopUs / 1e6)}.${String(stopUs % 1e6).padStart(6, "0")}`;
   const c = BSF_COMMA;
   return {
     ss,
-    end: Number(stop),
+    cut: `settb=AVTB,trim=end=${stop}`,
     interval,
     drop: `if(not(key)${c}1${c}if(gte(pts*tb${c}${stop})${c}0${c}if(gte(ld(0)${c}${slot})${c}1${c}st(0${c}${slot})*0)))`,
   };

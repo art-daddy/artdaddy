@@ -34,6 +34,14 @@ export function packetsOf(f: PacketFile): readonly Packet[] {
   return out;
 }
 
+/** A duration as ffmpeg reads an option (av_parse_time), in whole microseconds: digits past the sixth after the point
+ *  are ignored. */
+function microseconds(s: string): number {
+  const m = /^(\d+)(?:\.(\d*))?$/.exec(s);
+  if (!m) throw new Error(`not a duration ffmpeg reads: ${s}`);
+  return Number(m[1]) * 1e6 + Number(`${m[2] ?? ""}000000`.slice(0, 6));
+}
+
 /** What one pass run writes: its frames' times counted from the seek point, in order, and showinfo's lines for them. */
 export function emulatePass(
   args: readonly string[],
@@ -44,7 +52,15 @@ export function emulatePass(
   const drop: AvExpr | null =
     bsf >= 0 ? parseAvExpr(unescapeOption(args[bsf + 1].replace(/^noise=drop=/, ""))) : null;
   const graph = args[args.indexOf("-filter_complex") + 1] ?? "";
-  const end = Number(/trim=end=([\d.]+)/.exec(graph)?.[1] ?? Infinity);
+  const trimEnd = /trim=end=([^,;:[\]]+)/.exec(graph)?.[1];
+  // trim keeps a frame while its time is before its end, both counted in its input's time base, the end rounded to it:
+  // microseconds after `settb=AVTB`, else the file's milliseconds.
+  const endUs = trimEnd === undefined ? Infinity : microseconds(trimEnd);
+  const inMicroseconds = /settb=AVTB,trim=/.test(graph);
+  const past = (r: number): boolean =>
+    inMicroseconds
+      ? Math.round(r * 1000) * 1000 >= endUs
+      : Math.round(r * 1000) >= Math.round(endUs / 1000);
   const sel = /select='([^']*)'/.exec(graph)?.[1];
   const select = sel ? parseAvExpr(sel) : null;
   const packets = packetsOf(file);
@@ -59,7 +75,7 @@ export function emulatePass(
     if (drop && drop.eval({ pts: Math.round(r * 1000), tb: 0.001, key: p.key ? 1 : 0 }) > 0)
       continue;
     if (r < 0) continue;
-    if (r >= end) break;
+    if (past(r)) break;
     if (select) {
       const keep = select.eval({ t: r, prev_t: prev }) > 0;
       prev = r;
