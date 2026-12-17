@@ -328,15 +328,7 @@
       "launch_eligible": false,
       "mode": "test",
       "pending_change": null,
-      "subscription": {
-        "cancels_at": null,
-        "past_due_until": null,
-        "plan": "pro",
-        "renews_at": 1802592000.0,
-        "scheduled_at": null,
-        "scheduled_plan": null,
-        "status": "active"
-      },
+      "subscription": null,
       "upgrade_collection": "payment_link",
       "wallet": {
         "frozen": false,
