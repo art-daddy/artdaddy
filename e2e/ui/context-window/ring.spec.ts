@@ -33,13 +33,32 @@ test("B1: the ring reads the server's last call, as a percent of the whole 272K 
   const round = qa.server.modelRounds()[0];
   const shown = await cw.ringReadAt(/38%/);
   expect(shown).not.toBeNull();
-  record(cw.wait("ring shows the new percent after a reply"), shown! - cw.epoch(round.endedAt));
+  record(cw.wait("ring shows the new percent after a reply"), shown! - cw.noted(round.endedAt));
 
   await cw.openPopover("click");
   await expect(cw.popover).toContainText("Context window");
   await expect(cw.popover).toContainText(`${kOf(MOCKUP_INPUT)} / 272K · ${pctOf(MOCKUP_INPUT)}%`);
   // Not an estimate: the server gave the number, so the popover does not say "about".
   await expect(cw.popover).not.toContainText("about");
+});
+
+test("B1b: the ring's wait is timed on one clock: a page clock 2 s behind the test's changes nothing", async ({
+  qa,
+  cw,
+}) => {
+  await qa.openProject(PROJECT);
+  await cw.skewPageClock(-2_000);
+  await cw.watchRing();
+  qa.server.script(sayAt("Here's a first cut.", { input: MOCKUP_INPUT, credits: 1.2 }));
+  await qa.send("make a first cut from the interview");
+  await expect(cw.ring).toContainText("38%");
+  const round = qa.server.modelRounds()[0];
+  const shown = await cw.ringReadAt(/38%/);
+  expect(shown).not.toBeNull();
+  // A wait cannot end before it began, and a person-visible ring does not take seconds to follow a reply.
+  const wait = shown! - cw.noted(round.endedAt);
+  expect(wait).toBeGreaterThanOrEqual(0);
+  expect(wait).toBeLessThan(1_500);
 });
 
 test("B2: grey under 75%, amber from 75% exactly, red from 90% exactly", async ({ qa, cw }) => {

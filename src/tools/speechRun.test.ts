@@ -590,6 +590,23 @@ describe("a run of the real engine", () => {
     await transcript;
   });
 
+  // art-daddy/backlog#273: a look took 7 to 51 s beside the speech engine at the same priority, 3 s alone. The index's run is
+  // work nobody waits on: its job says so, and the app runs it below normal priority (background.rs). A run somebody asked
+  // for never says so.
+  it("says an index run is background work, and never a run somebody asked for", async () => {
+    const rig = speechRig({ audioSeconds: 30 });
+    const index = runWhisper(rig.ctx({ background: true }), freshSource());
+    await until(() => whisperJobs().length === 1);
+    expect(whisperJobs()[0].meta).toMatchObject({ background: true });
+    exits(rig, whisperJobs()[0], "");
+    await index;
+    const look = runWhisper(rig.ctx(), freshSource());
+    await until(() => whisperJobs().length === 2);
+    expect(whisperJobs()[1].meta).not.toHaveProperty("background");
+    exits(rig, whisperJobs()[1], "");
+    await look;
+  });
+
   it("keeps the start-up it measured with the pace sample of the run, in the sample's own format", async () => {
     const rig = speechRig({ audioSeconds: 120 });
     holdCpuOnly(-1073740791, Date.now()); // the processor, so the run is `-ng` and the engine's log says so

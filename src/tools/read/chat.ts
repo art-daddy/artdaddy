@@ -6,6 +6,7 @@
 // chat when the call comes from it (the newest turn may not be on disk yet), else from the chat file
 // on disk. Pictures and the model's encrypted reasoning are left out; tool results are laid out as
 // JSON so their ids can be found line by line.
+import { attachmentRef } from "../../agent/attachmentRef";
 import type { ChatHistoryEntry, Turn } from "../../store/chatTranscript";
 import { agentCallOf } from "../agentCall";
 import type { ClientToolContext } from "../context";
@@ -58,10 +59,12 @@ export function chatLines(entries: readonly ChatHistoryEntry[], turns: readonly 
     }
     if (e.role === "user" || e.role === "app") {
       out.push(...splitLines(e.text));
+      // Each file by its ref and its own name, never where it is on this computer (art-daddy/backlog#80).
       for (const a of turn?.attachments ?? []) {
-        const name = a.caption ?? a.path ?? "a file";
+        const ref = attachmentRef(a.path);
+        const name = attachmentRef(a.caption) ?? ref ?? "a file";
         out.push(
-          `[attached ${a.kind ?? "file"}: ${name}${a.path && a.path !== name ? ` (${a.path})` : ""}]`,
+          `[attached ${a.kind ?? "file"}: ${name}${ref && ref !== name ? ` (${ref})` : ""}]`,
         );
       }
       continue;

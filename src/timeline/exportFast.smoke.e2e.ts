@@ -1058,8 +1058,8 @@ describe.skipIf(!FF || !FP || !STREAMED_FAST)(
       // A longer wait does not help: the stalled render did not advance between a 90 s and a 120 s wait. The file's other 12 cases pass; why this one stops is not known. The streamed engine's
       // crossfade, caption and sound are still checked by exportRange.smoke.e2e.ts ("partition-pipes-v1 chunk seams preserve every crossfade, caption, animated still and ducked sample"). With the flag
       // on, the `smoke` script's second pass runs this file by itself, which is how these cases are meant to be run.
-      // The native program waits for a render to END, at most this long in all and whatever progress it shows (`recv_timeout` in jobs.rs: it then kills the job and prints where the render had got to; it
-      // accepts nothing above two minutes, which is also its default), so the wait is the whole two minutes it allows, and the test's own timeout has to cover the three renders of this describe one after
+      // The native program waits for a render to END, at most this long in all and whatever progress it shows (`recv_timeout` in jobs.rs: it then kills the job and prints where the render had got to; its
+      // default is two minutes, which these renders keep), so the wait is the whole two minutes, and the test's own timeout has to cover the three renders of this describe one after
       // the other. Alone, the three renders take 72 s (about 24 s each, every one starts `cargo test`). The text that the log below prints after "real render ended" is the OLDEST 3000 characters of the
       // last 64 KB of the render's progress, not its end: the numbers in it are the render's first seconds.
       waitBefore = process.env.ARTDADDY_QA_RENDER_WAIT_MS;

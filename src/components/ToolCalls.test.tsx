@@ -1,11 +1,13 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { CreditLimitError } from "../api/usage";
+import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
+import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLink";
 import { DISCORD_URL } from "../lib/community";
+import { resetLiveWait, useLiveWait } from "../store/liveWait";
 import { ClientToolRegistry } from "../tools/registry";
 import ToolCalls from "./ToolCalls";
-import { summarizeCall, type SummaryContext, type ToolCallView } from "./toolSummary";
+import { buildRows, summarizeCall, type SummaryContext, type ToolCallView } from "./toolSummary";
 
 const ctx: SummaryContext = { trackLabel: (id) => (id === "trk_a" ? "v1" : id) };
 
@@ -57,6 +59,71 @@ describe("a call the turn never answered", () => {
   it("is not counted as a failure — nothing reported an error", () => {
     render(<ToolCalls calls={[deadCall("export")]} ctx={ctx} />);
     expect(screen.queryByText("✗")).toBeNull();
+  });
+});
+
+describe("a call that is still running says how long, and how far", () => {
+  // Reported from the field (art-daddy/backlog#273): looks of 13 s to 5 minutes sat behind a spinner and a
+  // sentence, with no sign of how long they had been going or whether they were moving.
+  const live = () => useLiveWait.getState();
+  /** The row as the chat builds it from the turn's parts while the turn is live. */
+  const rowOf = (...ids: string[]) => {
+    const rows = buildRows(
+      ids.map((id) => ({ kind: "tool_call", call_id: id, name: "inspect_media", args: {} })),
+      ctx,
+      true,
+    );
+    return rows[0].kind === "tools" ? rows[0].calls : [];
+  };
+  const clock = () => screen.queryByTestId("tool-clock")?.textContent ?? null;
+  afterEach(() => {
+    resetLiveWait();
+    vi.useRealTimers();
+  });
+
+  it("shows no clock for a quick call, then the time the call has been running, ticking", () => {
+    vi.useFakeTimers();
+    live().callStarted("c1", "inspect_media", Date.now());
+    render(<ToolCalls calls={rowOf("c1")} ctx={ctx} />);
+    expect(screen.getByText("Looking at media")).toBeInTheDocument();
+    expect(clock()).toBeNull();
+    act(() => vi.advanceTimersByTime(3_000));
+    expect(clock()).toBe("0:03");
+    act(() => vi.advanceTimersByTime(62_000));
+    expect(clock()).toBe("1:05");
+  });
+
+  it("shows how many of its frames the look has made, beside the time", () => {
+    vi.useFakeTimers();
+    live().callStarted("c1", "inspect_media", Date.now() - 7_000);
+    live().callProgress("c1", { done: 2, total: 4, unit: "frames" });
+    render(<ToolCalls calls={rowOf("c1")} ctx={ctx} />);
+    expect(screen.getByTestId("tool-progress").textContent).toBe("2 of 4 frames");
+    expect(clock()).toBe("0:07");
+    act(() => live().callProgress("c1", { done: 3, total: 4, unit: "frames" }));
+    expect(screen.getByTestId("tool-progress").textContent).toBe("3 of 4 frames");
+  });
+
+  it("stops the clock the moment the call has its answer", () => {
+    vi.useFakeTimers();
+    live().callStarted("c1", "inspect_media", Date.now() - 9_000);
+    const { rerender } = render(<ToolCalls calls={rowOf("c1")} ctx={ctx} />);
+    expect(clock()).toBe("0:09");
+    act(() => live().callEnded("c1"));
+    rerender(<ToolCalls calls={[answered("inspect_media", { ok: true })]} ctx={ctx} />);
+    expect(clock()).toBeNull();
+    expect(screen.getByText("✓")).toBeInTheDocument();
+  });
+
+  it("never times a call the live turn is not running: a row from history keeps still", () => {
+    vi.useFakeTimers();
+    // A stale record of another call, and the row's own call never announced (a reloaded history).
+    live().callStarted("other", "inspect_media", Date.now() - 90_000);
+    render(<ToolCalls calls={rowOf("c1")} ctx={ctx} />);
+    act(() => vi.advanceTimersByTime(10_000));
+    expect(clock()).toBeNull();
+    render(<ToolCalls calls={[deadCall("inspect_media")]} ctx={ctx} />);
+    expect(clock()).toBeNull();
   });
 });
 
@@ -282,5 +349,99 @@ describe("ToolCalls", () => {
   it("renders nothing when there is nothing to say", () => {
     const { container } = render(<ToolCalls calls={[]} ctx={ctx} />);
     expect(container.firstChild).toBeNull();
+  });
+});
+
+// With paid plans open for the account (art-daddy/backlog#612), through the REAL balance as /usage set it, the REAL
+// error and the REAL registry: the card says the case (the credit limit, or free AI paused for everyone), its one way out
+// is the plans screen, which also keeps working while free AI is paused, and its own text says the same.
+describe("a call refused for credits while paid plans are open", () => {
+  async function balance(reply: Record<string, unknown>): Promise<void> {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              metered: true,
+              used: 500,
+              limit: 500,
+              remaining: 0,
+              over: true,
+              pause_scope: "user",
+              billing: "live",
+              ...reply,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    await act(async () => {
+      await refreshUsage();
+    });
+  }
+
+  async function refused(detail: Record<string, unknown>): Promise<ToolCallView> {
+    const reg = new ClientToolRegistry().register("generate_image", () => {
+      throw new CreditLimitError(detail);
+    });
+    return call(
+      "generate_image",
+      {},
+      (await reg.run("generate_image", {})) as Record<string, unknown>,
+    );
+  }
+
+  afterEach(() => {
+    act(() => clearUsage());
+    __resetBillingRequests();
+    vi.unstubAllGlobals();
+  });
+
+  it("says the credit limit and offers the plans screen and nothing else, folded or opened, and the opened text names it too", async () => {
+    await balance({});
+    render(<ToolCalls calls={[await refused({ used: 500, limit: 500 })]} ctx={ctx} />);
+    expect(screen.getByText(/^Credit limit reached\./)).toBeInTheDocument();
+    expect(screen.queryByText(/out of credits/i)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
+    expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(
+      screen.getByText(/You've reached your credit limit\. .*Plans & credits/),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
+    expect(screen.queryByText(/discord/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: /discord/i })).toBeNull();
+  });
+
+  it("says free AI is paused for everyone while it is, never that the person's own credits ran out, and offers the plans, which keep working", async () => {
+    await balance({ used: 120, remaining: 380, pause_scope: "global" });
+    render(
+      <ToolCalls calls={[await refused({ scope: "global", used: 9000, limit: 9000 })]} ctx={ctx} />,
+    );
+    expect(screen.getByText(/^Free AI is paused for everyone right now\./)).toBeInTheDocument();
+    expect(screen.queryByText(/out of credits|credit limit/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: /discord/i })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
+    expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(screen.getByText(/Paid plans keep working: .*Plans & credits/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
+    expect(screen.queryByText(/discord|their own credits/i)).toBeNull();
+  });
+
+  it("goes back to exactly what it was once billing ends for the account", async () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    await balance({});
+    act(() => clearUsage()); // a sign-out
+    render(<ToolCalls calls={[await refused({ used: 500, limit: 500 })]} ctx={ctx} />);
+    fireEvent.click(screen.getByRole("button", { name: /join our discord/i }));
+    await waitFor(() =>
+      expect(open).toHaveBeenCalledWith(DISCORD_URL, "_blank", "noopener,noreferrer"),
+    );
+    expect(screen.queryByRole("button", { name: /get more credits/i })).toBeNull();
+    open.mockRestore();
   });
 });

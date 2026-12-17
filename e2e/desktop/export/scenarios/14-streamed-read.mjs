@@ -82,9 +82,11 @@ export function appEncoders(appPid) {
 /** ffmpeg processes seen that are not the app's children (another worker's, or a tree this lane misreads): kept for the report. */
 const strangers = new Map();
 
+/** What an ffmpeg of the app does in a streamed export, from its command line. A producer writes the intermediate: lossless ffv1, or raw
+ *  frames (rawvideo in NUT) for a picture above 4096 x 4096 (art-daddy/backlog#599). */
 export function roleOf(cmd) {
   if (/segments\.ffconcat/.test(cmd)) return "final";
-  if (/-c:v\s+"?ffv1/.test(cmd)) return "producer";
+  if (/-c:v\s+"?(ffv1|rawvideo)\b/.test(cmd)) return "producer";
   if (/-f\s+"?nut/.test(cmd)) return "sound";
   return "other";
 }
@@ -108,7 +110,7 @@ export function encoderOf(cmd) {
 /** Every second, the memory the app's ffmpeg processes hold (working set and private bytes, summed and per role), read from the
  *  kernel's counters by one long-lived PowerShell. `stop()` returns the peaks. */
 function memorySampler(appPid, everyMs = 1000) {
-  const script = `while ($true) { $t = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); Get-CimInstance Win32_Process -Filter "Name='artdaddy-ffmpeg.exe' AND ParentProcessId=${Number(appPid)}" | ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f $t, $_.ProcessId, [int64]$_.WorkingSetSize, [int64]$_.PrivatePageCount, ($(if ($_.CommandLine -match 'segments\\.ffconcat') { 'final' } elseif ($_.CommandLine -match 'ffv1') { 'producer' } else { 'other' })) }; '#' + $t; [Console]::Out.Flush(); Start-Sleep -Milliseconds ${everyMs} }`;
+  const script = `while ($true) { $t = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds(); Get-CimInstance Win32_Process -Filter "Name='artdaddy-ffmpeg.exe' AND ParentProcessId=${Number(appPid)}" | ForEach-Object { '{0}|{1}|{2}|{3}|{4}' -f $t, $_.ProcessId, [int64]$_.WorkingSetSize, [int64]$_.PrivatePageCount, ($(if ($_.CommandLine -match 'segments\\.ffconcat') { 'final' } elseif ($_.CommandLine -match 'ffv1|-c:v rawvideo') { 'producer' } else { 'other' })) }; '#' + $t; [Console]::Out.Flush(); Start-Sleep -Milliseconds ${everyMs} }`;
   const child = spawn("powershell", ["-NoProfile", "-Command", script], { windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
   const peaks = { wsSum: 0, privateSum: 0, finalWs: 0, producerWs: 0, samples: 0 };
   let current = [];

@@ -41,7 +41,9 @@ export const MAX_ROUTE_SECONDS = 6 * 3600;
 export const ROOM_SHARE = 0.85;
 
 /** The guards that say the PC itself ran short (stage 1), and the ones that say the export reached its own ceiling
- *  (stage 2). `scratch` and `clock` are not memory and never restart. */
+ *  (stage 2). `scratch` and `clock` are not memory and never restart. Since 16 Dec 2026 the app stops no export for memory
+ *  itself, so the one that fires is `os`: the system refused memory or ended a worker for it (exportReason.ts
+ *  MEMORY_REFUSED). The app's own (`pc_floor`, `resident`, `commit`) are read still, for words no build says any more. */
 export const PC_SHORT_GUARDS: readonly ExportLimit[] = Object.freeze(["pc_floor", "os"]);
 export const OWN_CEILING_GUARDS: readonly ExportLimit[] = Object.freeze(["resident", "commit"]);
 
@@ -614,13 +616,12 @@ function memoryCeiling(facts: RestartFacts, { table }: RestartContext): RowVerdi
   return chooseRoute(facts, table);
 }
 
-/** A run that spent extra memory for speed (render.ts `spendsExtraMemory`) and stopped for memory: at the export's own
- *  ceiling (the resident or commit guard) or with the PC itself short (on a PC with less than about 4.3 GiB free the PC's
- *  floor stops an export before its own ceiling does, budget.rs). It starts again on today's command, built frugal by the
- *  same builder: the one setting changed is the one that spent the memory, so no export that finishes on today's command
- *  is lost to the faster one. Before a quarter of it is made, as every memory restart. Nothing is predicted: today's
- *  command is what the export would have run before, and a PC that is short with it too stops it again, with the words of
- *  a second memory stop. */
+/** A run that spent extra memory for speed (render.ts `spendsExtraMemory`) and stopped for memory: the system refused it
+ *  memory or ended it for memory (the `os` guard; until 16 Dec 2026 also the app's own ceiling or floor). It starts again on
+ *  today's command, built frugal by the same builder: the one setting changed is the one that spent the memory, so no export
+ *  that finishes on today's command is lost to the faster one. Before a quarter of it is made, as every memory restart.
+ *  Nothing is predicted: today's command is what the export would have run before, and a PC that is short with it too fails
+ *  it again, with the words of a second memory failure. */
 function extraMemoryStop(facts: RestartFacts): RowVerdict {
   const { failure, attempt } = facts;
   const guard = failure.guard;

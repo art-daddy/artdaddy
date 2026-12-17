@@ -153,4 +153,30 @@ describe("read_file on the chat: the whole conversation, the compacted part incl
     expect(r.ok).toBe(false);
     expect(String(r.error)).toMatch(/could not be read/);
   });
+
+  // art-daddy/backlog#80: a file is named by its ref and its own name, whether the chat is the app's or one an earlier
+  // version saved with a linked file's full path.
+  it("names each attached file by its ref and its own name, never by where it is", async () => {
+    const [first] = requests();
+    const chat: TranscriptRequest[] = [
+      {
+        ...first,
+        message: {
+          text: "Use these.",
+          attachments: [
+            { path: "media_5e2b8c1f9a07", kind: "video", caption: "take 2.mov" },
+            {
+              path: "C:/Users/user/Asha Verma/Private/beach day.mp4",
+              kind: "video",
+              caption: "beach day.mp4",
+            },
+          ],
+        },
+      },
+    ];
+    const whole = String((await read(ctxOf(projectWithChat(chat)), {})).content);
+    expect(whole).toContain("[attached video: take 2.mov (media_5e2b8c1f9a07)]");
+    expect(whole).toContain("[attached video: beach day.mp4]");
+    for (const folder of ["Users", "Asha Verma", "Private"]) expect(whole).not.toContain(folder);
+  });
 });

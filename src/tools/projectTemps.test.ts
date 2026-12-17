@@ -21,7 +21,7 @@ import { sweepArtifactCache, sweepOwnedMedia } from "./mediaGc";
 import { sweepProjectTemps } from "./projectTemps";
 import { joinPath, ProjectStoreAccess, type DirEntry, type FsLike } from "./store";
 import { makeStoryboard } from "./storyboard";
-import { isScratchDirName, isTempName, TEMP_STALE_MS } from "./tempNames";
+import { isScratchDirName, isTempName, runScratchDirName, TEMP_STALE_MS } from "./tempNames";
 
 const DIR = "C:/data/projects/p1";
 const enc = (s: string): Uint8Array => new TextEncoder().encode(s);
@@ -241,6 +241,39 @@ describe("what a writer that died leaves in a project", () => {
     expect((await sweep(disk)).removed).toEqual([`internals/cache/inspect/${work[0].name}`]);
     expect(files(disk)).toEqual([]);
   });
+
+  it("a one-pass look's work folder, over a file with no seek index", async () => {
+    const disk = new Disk();
+    const store = new ProjectStoreAccess(DIR, disk);
+    // The pass writes its frames and their grey copies into its work folder, and never comes back.
+    const runner = hangingRunner(disk, (args) =>
+      args.includes("image2")
+        ? [args[args.indexOf("image2") + 1].replace("%03d", "000"), args[args.length - 1]]
+        : [],
+    );
+    void sampleFrames(
+      { store, runner },
+      "D:/clips/a.mkv",
+      [100, 300],
+      { w: 64, h: 36 },
+      "k",
+      null,
+      undefined,
+      { span: [0, 600], fps: null },
+    );
+    await vi.waitFor(() =>
+      expect(files(disk, "internals/cache/inspect").length).toBeGreaterThan(0),
+    );
+    const work = (await disk.readDir(joinPath(DIR, "internals/cache/inspect"))).filter(
+      (e) => e.isDirectory,
+    );
+    expect(work).toHaveLength(1);
+    expect(isScratchDirName(work[0].name)).toBe(true);
+    expect((await sweep(disk)).removed).toEqual([]); // the look may still be running
+    disk.later(TEMP_STALE_MS);
+    expect((await sweep(disk)).removed).toContain(`internals/cache/inspect/${work[0].name}`);
+    expect(files(disk, "internals/cache/inspect")).toEqual([]);
+  });
 });
 
 describe("what a temp is called", () => {
@@ -258,7 +291,12 @@ describe("what a temp is called", () => {
   });
 
   it("a scratch folder only by its whole name", () => {
-    for (const n of ["caps-lk2j3-a8f9z1", "ov_0123456789ab_work"])
+    for (const n of [
+      "caps-lk2j3-a8f9z1",
+      "ov_0123456789ab_work",
+      "ov_0123456789ab_m4k2x91_work",
+      "kp_0123456789ab_m4k2x91_work",
+    ])
       expect(isScratchDirName(n), n).toBe(true);
     const others = [
       "xcaps-1-2",
@@ -267,8 +305,26 @@ describe("what a temp is called", () => {
       "ov_0123456789ab_workspace",
       "caps-1",
       "ov__work",
+      "kp__m4k2x91_work",
+      "kp_0123456789ab_m4k2x91_work_old",
+      "xx_0123456789ab_m4k2x91_work",
     ];
     for (const n of others) expect(isScratchDirName(n), n).toBe(false);
+  });
+
+  it("property: a look run's own scratch folder is a scratch name, and no other run's", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom("ov" as const, "kp" as const),
+        fc.stringMatching(/^[0-9a-f]{12}$/),
+        (kind, key) => {
+          const one = runScratchDirName(kind, key);
+          const two = runScratchDirName(kind, key);
+          expect(isScratchDirName(one), one).toBe(true);
+          expect(two).not.toBe(one);
+        },
+      ),
+    );
   });
 });
 

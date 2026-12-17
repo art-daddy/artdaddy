@@ -91,10 +91,10 @@ async function flush(turns = 20) {
   for (let turn = 0; turn < turns; turn++) await settleTick();
 }
 
-/** What the app process prints when the PC ran short of memory with the export at 1.2 GiB. */
+/** What the app process prints when the PC ran short of memory with the export at 1.2 GiB: the system ended a worker for it. */
 const MEMORY_SHORT =
-  `native render resident: ${JSON.stringify({ limit: 3.5 * GIB, sampled_peak: 1.2 * GIB, workers_at_peak: [] })}\n` +
-  "native render failed: render memory floor crossed: the PC has 410 MiB left and keeps 768 MiB for itself\n";
+  `native render resident: ${JSON.stringify({ sampled_peak: 1.2 * GIB, workers_at_peak: [] })}\n` +
+  "native render failed: worker exited with exit code: 0xc0000017\n";
 
 const checkRecord = (rHat: number): PcCheckRecord => ({
   revision: 1,

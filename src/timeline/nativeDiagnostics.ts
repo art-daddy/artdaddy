@@ -1,15 +1,16 @@
 // What the app process prints at the end of every export run, read back for the report.
 //
 // The native side ends each run, success or failure, with a few diagnostic lines (src-tauri/src/jobs/
-// stream.rs): the resident-memory peak and the limit it ran under, the temporary-space peak, and the
-// commit limit and peak. They already feed the export-time estimate; here they also say how much
-// memory an export really used and which limit stopped it, so the limits can be set from evidence.
+// stream.rs): the resident-memory peak, the temporary-space peak, and on Windows the commit peak. They
+// feed the export-time estimate and the plan's memory history, and say how much memory an export really
+// used. Since 16 Dec 2026 no export runs under a memory limit of the app's own: the resident line has no
+// limit and the commit limit is 0 (none); the parser still reads a limit when a line names one.
 // An export's run also says how each of its workers ended, and whether it ran a graphics chip's
 // encoder: the one rule for a failure the graphics chip can cause reads it (exportQueue.ts
 // `chipFailureOf`), because a crash prints nothing.
 //
 // The formats are the Rust formats, word for word:
-//   native render resident: {"limit":N,"sampled_peak":N,"workers_at_peak":[...]}
+//   native render resident: {"sampled_peak":N,"workers_at_peak":[...]}
 //   native render temporary: {"accounted_peak_payload_bytes":N}
 //   native render budget: configured_commit=N, reported_peak=N; peak is accounting, not ...
 //   native render encoder: {"chip":true,"ended":"faulted","final":true,"status":"signal 11"}

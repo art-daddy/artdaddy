@@ -2443,10 +2443,14 @@ async function engineFor(
               args: run,
               // The filter alone is a job of its own kind: a page that takes it over after a crash lets it go and never
               // finishes it as a transcript, which it is not.
-              meta: (filterAlone ? prepassMetaOf(meta) : { ...meta }) as unknown as Record<
-                string,
-                unknown
-              >,
+              meta: {
+                ...((filterAlone ? prepassMetaOf(meta) : { ...meta }) as unknown as Record<
+                  string,
+                  unknown
+                >),
+                // Nobody waits on the index's runs: the app runs them below normal priority (background.rs).
+                ...(ctx.background ? { background: true } : {}),
+              },
             },
             both.signal,
             watch.onStdout,

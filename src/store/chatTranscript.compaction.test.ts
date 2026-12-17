@@ -4,6 +4,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
+import { attachmentRef } from "../agent/attachmentRef";
 import { composeModelText } from "../agent/compose";
 import {
   CHAT_POINTER,
@@ -328,12 +329,25 @@ const anyPlainChat = fc
   .map((specs) => specs.map((s, i): Turn => ({ id: `t${i}`, ...s })));
 
 describe("a chat that never held a compaction is sent exactly as before", () => {
+  // One deliberate change since c9f79d60 (art-daddy/backlog#80): an attachment is sent by its ref and its own name, never
+  // by where the file is (agent/attachmentRef.ts). The old code is handed the attachments as the app holds them now, so
+  // everything else is still compared byte for byte.
+  const asHeldNow = (turns: Turn[]): Turn[] =>
+    turns.map((t) => ({
+      ...t,
+      attachments: t.attachments.map((a) => ({
+        ...a,
+        path: attachmentRef(a.path) ?? "",
+        caption: attachmentRef(a.caption) ?? null,
+      })),
+    }));
+
   it("byte for byte, for every kind of turn the history is built from", () => {
     const chat = everything();
     const cases = [chat, [], ...chat.map((t) => [t]), chat.slice(0, 3), chat.slice(3)];
     for (const turns of cases)
       expect(JSON.stringify(requestsForHistory(turns))).toBe(
-        JSON.stringify(oldRequestsForHistory(turns)),
+        JSON.stringify(oldRequestsForHistory(asHeldNow(turns))),
       );
   });
 
@@ -341,7 +355,7 @@ describe("a chat that never held a compaction is sent exactly as before", () => 
     fc.assert(
       fc.property(anyPlainChat, (turns) => {
         expect(JSON.stringify(requestsForHistory(turns))).toBe(
-          JSON.stringify(oldRequestsForHistory(turns)),
+          JSON.stringify(oldRequestsForHistory(asHeldNow(turns))),
         );
       }),
       { numRuns: 300 },

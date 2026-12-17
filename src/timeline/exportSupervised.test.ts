@@ -362,26 +362,6 @@ describe("in the app, an export runs as a job of the app process", () => {
     expect(t.jobs.forgotten).toEqual([a.job_id, b.job_id]);
   });
 
-  it("tells the app process whether to hold each export to the PC's floor, as the server's switch says at that moment", async () => {
-    const t = await setup();
-    const held = await t.exportNow();
-    __setExportFlag("pc_floor", false);
-    try {
-      const free = await t.exportNow("b");
-      await flush();
-      expect(t.jobs.submitted.map((s) => s.id)).toEqual([held.job_id, free.job_id]);
-      expect(t.jobs.submitted[0].meta.pcFloor).toBe(true);
-      expect(t.jobs.submitted[1].meta.pcFloor).toBe(false);
-      t.jobs.exit(held.job_id, 0);
-      await whenExportEnds(held.job_id);
-      await flush();
-      t.jobs.exit(free.job_id, 0);
-      await whenExportsSettle();
-    } finally {
-      __setExportFlag("pc_floor", true);
-    }
-  });
-
   it("tells the app process whether to print the activity marks, as the server's idle_rule switch says at that moment", async () => {
     const t = await setup();
     const marked = await t.exportNow();

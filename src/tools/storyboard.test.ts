@@ -7,6 +7,7 @@ import {
   OVERVIEW,
   candidateTimes,
   keepTiles,
+  seekBatches,
   tileSize,
   timeLabel,
   type Candidate,
@@ -37,6 +38,44 @@ describe("candidateTimes", () => {
   it("never samples closer than a second apart", () => {
     const ts = candidateTimes(0, 30);
     for (let i = 1; i < ts.length; i++) expect(ts[i] - ts[i - 1]).toBeGreaterThanOrEqual(1 - 1e-9);
+  });
+});
+
+describe("seekBatches", () => {
+  // art-daddy/backlog#273: batched 30 to a process, a span under half a minute was one process's work, so a short 4K
+  // clip's overview decoded its keyframes one after another on one core while three lanes sat idle.
+  it("spreads a short span's seeks over every lane", () => {
+    const sizes = (n: number) => seekBatches(candidateTimes(0, n)).map((b) => b.length);
+    expect(sizes(19)).toEqual([5, 5, 5, 4]);
+    expect(sizes(8)).toEqual([2, 2, 2, 2]);
+    expect(sizes(2)).toEqual([1, 1]);
+    expect(sizes(240)).toEqual([30, 30, 30, 30]); // a long span is batched as it always was
+  });
+
+  it("hands every candidate to exactly one process, in order, and none more than its share", () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: 0, max: 10_000, noNaN: true }),
+        fc.double({ min: 0.5, max: 20_000, noNaN: true }),
+        (start, span) => {
+          const times = candidateTimes(start, start + span);
+          const batches = seekBatches(times);
+          expect(batches.flat()).toEqual(times);
+          for (const b of batches) {
+            expect(b.length).toBeGreaterThan(0);
+            expect(b.length).toBeLessThanOrEqual(OVERVIEW.batch);
+          }
+          // Four lanes run at once: up to 120 candidates, they all go in one round, and the biggest batch (what the wall
+          // time waits on) is a lane's share and no more.
+          if (times.length <= OVERVIEW.lanes * OVERVIEW.batch) {
+            expect(batches.length).toBeLessThanOrEqual(OVERVIEW.lanes);
+            expect(Math.max(...batches.map((b) => b.length))).toBe(
+              Math.ceil(times.length / OVERVIEW.lanes),
+            );
+          }
+        },
+      ),
+    );
   });
 });
 

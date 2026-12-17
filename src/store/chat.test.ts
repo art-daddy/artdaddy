@@ -443,7 +443,8 @@ describe("useChat.load", () => {
     expect(st.projectId).toBe("p1");
     expect(st.turns).toHaveLength(1);
     expect(st.turns[0].userText).toBe("hi");
-    expect(st.turns[0].attachments[0].path).toBe("/a.mp4");
+    // A file an earlier version attached by where it was is held by its own name only (art-daddy/backlog#80).
+    expect(st.turns[0].attachments[0]).toEqual({ path: "a.mp4", kind: "video", caption: "a" });
     expect(st.session?.cost_usd).toBe(0.1);
   });
 });

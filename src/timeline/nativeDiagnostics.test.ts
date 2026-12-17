@@ -197,6 +197,19 @@ describe("limitThatFired", () => {
     }
   });
 
+  // A worker the system ended for lack of memory (Windows STATUS_NO_MEMORY; the out-of-memory kill of Linux and macOS, a SIGKILL the app
+  // did not give) is the PC's own refusal, as ffmpeg's "Cannot allocate memory" is: the restart rows read it as the PC running short.
+  it("names the system's own refusal when it ended a worker for lack of memory", () => {
+    for (const ended of [
+      "native render failed: worker exited with exit code: 0xc0000017",
+      "native streaming render failed: producer 1 failed: worker exited with signal: 9 (SIGKILL); stderr: frame=   30",
+    ])
+      expect(limitThatFired(ended, parseNativeDiagnostics(ended)), ended).toBe("os");
+    expect(
+      limitThatFired("native render failed: worker stopped by the app (signal: 9 (SIGKILL))", none),
+    ).toBeUndefined();
+  });
+
   it("names the temporary-space allowance and the clock", () => {
     expect(limitThatFired("export workspace allocation budget exceeded before write", none)).toBe(
       "scratch",

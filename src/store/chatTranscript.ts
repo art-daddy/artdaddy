@@ -2,6 +2,7 @@
 // turns<->transcript-requests transforms. Mirrors the backend turn/transcript.py
 // (the transcript is the durable conversation; turns are its UI projection).
 import type { Attachment, TranscriptPart, TranscriptRequest } from "../api/types";
+import { attachmentRef } from "../agent/attachmentRef";
 import { composeModelText } from "../agent/compose";
 import {
   COMPACTION_PART,
@@ -124,15 +125,17 @@ export function lastKeptTimeline(turns: readonly Turn[]): Timeline | null {
   return last?.timelineAfter ?? last?.checkpoint ?? null;
 }
 
-/** Persisted transcript requests -> UI turns. */
+/** Persisted transcript requests -> UI turns. An attachment is read by its ref and its own name (agent/attachmentRef.ts):
+ *  a chat an earlier version saved named a linked file by its full path, which must not reach the model again with the
+ *  history, nor go back into the message box with a restored prompt (art-daddy/backlog#80). */
 export function mapRequests(reqs: TranscriptRequest[]): Turn[] {
   return reqs.map((r) => ({
     id: r.id,
     userText: r.message?.text ?? "",
     attachments: (r.message?.attachments ?? []).map((a) => ({
-      path: a.path ?? "",
+      path: attachmentRef(a.path) ?? "",
       kind: a.kind ?? null,
-      caption: a.caption ?? a.name ?? null,
+      caption: attachmentRef(a.caption ?? a.name) ?? null,
     })),
     ...(r.message?.mentions?.length ? { mentions: r.message.mentions } : {}),
     ...(r.message?.timeline_changed ? { timelineChanged: true } : {}),
@@ -161,16 +164,20 @@ export function mapRequests(reqs: TranscriptRequest[]): Turn[] {
  *  transcript and the history sent back to the model pass through. They are live
  *  presentation that the round's authoritative part replaces; one that outlives its
  *  round (a tool-call round streams prose that never becomes a `text` part) would
- *  otherwise be written to disk AND re-sent as context the model never said. */
+ *  otherwise be written to disk AND re-sent as context the model never said.
+ *
+ *  For the same reason an attachment leaves here by its ref and its own name only (agent/attachmentRef.ts): every copy of
+ *  the chat the app saves or sends (each round's history, a summary's request, a problem report) is made here, so none of
+ *  them can name where a file is on this computer (art-daddy/backlog#80). */
 export function buildRequests(turns: Turn[]): TranscriptRequest[] {
   return turns.map((t) => ({
     id: t.id,
     message: {
       text: t.userText,
       attachments: t.attachments.map((a) => ({
-        path: a.path,
+        path: attachmentRef(a.path) ?? "",
         kind: a.kind ?? undefined,
-        caption: a.caption ?? undefined,
+        caption: attachmentRef(a.caption) ?? undefined,
       })),
       // Saved because the model's message is rebuilt from them on every later round, also after
       // a reload; a turn that lost them would show the model different words than it got.

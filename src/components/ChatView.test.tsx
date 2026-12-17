@@ -50,6 +50,7 @@ const usageMock = vi.hoisted(() => ({
   metered: true,
   over: false,
   globalPaused: undefined as true | undefined,
+  billing: undefined as "live" | "test" | undefined,
   used: 10,
   limit: 100,
   remaining: 1_500_000,
@@ -157,6 +158,7 @@ beforeEach(() => {
   useCompatibility.setState({ status: "allowed" });
   usageMock.over = false;
   usageMock.globalPaused = undefined;
+  usageMock.billing = undefined;
   usageMock.remaining = 1_500_000;
   usageMock.used = 10;
   usageMock.limit = 100;
@@ -368,9 +370,10 @@ describe("ChatView", () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (uploadFiles as any).mockResolvedValue([
       {
-        path: "/proj/library/pic_abc.png",
+        path: "/proj/library/media_0a1b2c3d4e5f.png",
         name: "pic.png",
-        rel: "library/pic_abc.png",
+        rel: "library/media_0a1b2c3d4e5f.png",
+        id: "media_0a1b2c3d4e5f",
       },
     ]);
     const { container } = render(<ChatView />);
@@ -382,17 +385,24 @@ describe("ChatView", () => {
       target: { value: "look" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    // By its library ref, the one the tools take (art-daddy/backlog#80).
     expect(state.send).toHaveBeenCalledWith("look", [
-      { path: "library/pic_abc.png", kind: "image", caption: "pic.png" },
+      { path: "media_0a1b2c3d4e5f", kind: "image", caption: "pic.png" },
     ]);
   });
 
   // On macOS a file input never opens its dialog while the window keeps native drag-drop, so the
   // desktop path must go through the OS dialog and must NOT fall back to clicking the input.
   it("attaches through the OS dialog on desktop, without touching the file input", async () => {
-    attachDialog.pickAttachPaths.mockResolvedValue(["/m/library/shot.mp4"]);
+    attachDialog.pickAttachPaths.mockResolvedValue(["/Users/user/Shoot/shot.mp4"]);
+    // Linked where it is: the library keeps its path on disk (lib/upload.ts importFileByReference).
     vi.mocked(importPaths).mockResolvedValue([
-      { path: "/m/library/shot.mp4", name: "shot.mp4", rel: "library/shot.mp4", id: "media_s" },
+      {
+        path: "/Users/user/Shoot/shot.mp4",
+        name: "shot.mp4",
+        rel: "/Users/user/Shoot/shot.mp4",
+        id: "media_5a5a5a5a5a5a",
+      },
     ]);
     const { container } = render(<ChatView />);
     const input = container.querySelector('input[type="file"]') as HTMLInputElement;
@@ -401,8 +411,17 @@ describe("ChatView", () => {
     fireEvent.click(screen.getByTitle("Attach"));
 
     expect(await screen.findByText("shot.mp4")).toBeInTheDocument();
-    expect(importPaths).toHaveBeenCalledWith("p1", ["/m/library/shot.mp4"]);
+    expect(importPaths).toHaveBeenCalledWith("p1", ["/Users/user/Shoot/shot.mp4"]);
     expect(clicked).not.toHaveBeenCalled();
+    // The message carries the file's library ref and its own name, never where it is (art-daddy/backlog#80).
+    fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
+      target: { value: "use this" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(state.send).toHaveBeenCalledWith("use this", [
+      { path: "media_5a5a5a5a5a5a", kind: "video", caption: "shot.mp4" },
+    ]);
+    expect(JSON.stringify(state.send.mock.calls)).not.toContain("/Users/");
   });
 
   it("still falls back to the file input on web", async () => {
@@ -699,6 +718,80 @@ describe("ChatView", () => {
       expect(screen.getByTestId("status-line").textContent).toContain("Waiting for your OK…");
     });
 
+    it("puts the running call's own time and progress on its row, as the look reports frames", () => {
+      vi.useFakeTimers();
+      try {
+        state.streaming = true;
+        state.turns = [
+          {
+            id: "t1",
+            userText: "look at it",
+            attachments: [],
+            parts: [{ kind: "tool_call", call_id: "c1", name: "inspect_media", args: {} }],
+            status: "streaming",
+          },
+        ];
+        useLiveWait.getState().callStarted("c1", "inspect_media", Date.now() - 13_000);
+        render(<ChatView />);
+        const row = screen.getByRole("button", { name: /Looking at media/ });
+        expect(row.textContent).toContain("0:13");
+        expect(screen.queryByTestId("tool-progress")).toBeNull();
+        act(() => {
+          useLiveWait.getState().callProgress("c1", { done: 1, total: 4, unit: "frames" });
+          vi.advanceTimersByTime(2_000);
+        });
+        expect(screen.getByTestId("tool-progress").textContent).toBe("1 of 4 frames");
+        expect(row.textContent).toContain("0:15");
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("shows the same time on the call's row as on the line under the turn, whichever started its clock first", () => {
+      // Seen in the real app: each with a timer of its own, the row read "0:04" over a line that read "0:03".
+      vi.useFakeTimers();
+      try {
+        state.streaming = true;
+        const turn = (parts: unknown[]) => ({
+          id: "t1",
+          userText: "look at it",
+          attachments: [],
+          parts,
+          status: "streaming",
+        });
+        state.turns = [turn([{ kind: "reasoning", text: "Looking first." }])];
+        useLiveWait.getState().roundStarted(Date.now());
+        const { rerender } = render(<ChatView />);
+        act(() => vi.advanceTimersByTime(400));
+        // The call starts 0.4 s after the line's clock did, and has been running 2.6 s by its own start time.
+        act(() => {
+          useLiveWait.getState().roundEnded();
+          useLiveWait.getState().callStarted("c1", "inspect_media", Date.now() - 2_600);
+        });
+        state.turns = [
+          turn([
+            { kind: "reasoning", text: "Looking first." },
+            { kind: "tool_call", call_id: "c1", name: "inspect_media", args: {} },
+          ]),
+        ];
+        rerender(<ChatView />);
+        const rowClock = () => screen.queryByTestId("tool-clock")?.textContent ?? null;
+        const lineClock = () =>
+          screen.getByTestId("status-line").querySelector(".tabular-nums")?.textContent ?? null;
+        const seen = new Set<string | null>();
+        for (let i = 0; i < 8; i++) {
+          act(() => vi.advanceTimersByTime(300));
+          expect(rowClock(), `after ${(0.4 + 0.3 * (i + 1)).toFixed(1)} s`).toBe(lineClock());
+          seen.add(rowClock());
+        }
+        // Not two blanks: both clocks were drawn, and they moved.
+        expect(seen.has("0:03")).toBe(true);
+        expect(seen.has("0:04")).toBe(true);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it("is not shown for a turn that has finished, even if a stale record is left behind", () => {
       state.turns = [runningTurn("done")];
       useLiveWait.getState().callStarted("c1", "add_captions", Date.now());
@@ -784,6 +877,87 @@ describe("ChatView", () => {
     );
     open.mockRestore();
   });
+
+  // With paid plans open (art-daddy/backlog#612): the note says the case, the credit limit or free AI paused for
+  // everyone, and its way out is the plans screen, which also keeps working during the pause.
+  it("with paid plans open, a background job's note says the credit limit or the pause for everyone, and offers the plans screen", async () => {
+    const { CreditLimitError } =
+      await vi.importActual<typeof import("../api/usage")>("../api/usage");
+    const note = (id: string, error: string) => ({
+      id,
+      system: true,
+      userText: `Background work you started earlier has finished:\n- an image FAILED: ${error}`,
+      attachments: [],
+      parts: [],
+      status: "done" as const,
+    });
+    usageMock.billing = "live";
+    usageMock.over = true;
+    state.turns = [note("t1", new CreditLimitError({ used: 500, limit: 500 }).message)];
+    const view = render(<ChatView />);
+    expect(screen.getByText(/an image failed — credit limit reached/)).toBeInTheDocument();
+    expect(screen.queryByText(/out of credits/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
+    view.unmount();
+
+    usageMock.globalPaused = true;
+    state.turns = [
+      note("t2", new CreditLimitError({ scope: "global", used: 9000, limit: 9000 }).message),
+    ];
+    render(<ChatView />);
+    expect(
+      screen.getByText(/an image failed — Free AI is paused for everyone right now/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/out of credits|credit limit/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
+  });
+
+  // The banner shows the REAL error's sentence as the error says it where paid plans are open: the credit limit, or
+  // free AI paused for everyone, each with the way to the plans screen.
+  it.each([
+    ["user", "Credit limit reached."],
+    ["global", "Free AI is paused for everyone right now."],
+  ])(
+    "with paid plans open, the banner for %s credits says the case and offers the plans screen",
+    async (scope, said) => {
+      const usage = await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                metered: true,
+                used: 500,
+                limit: 500,
+                remaining: 0,
+                over: true,
+                pause_scope: scope,
+                billing: "live",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+        ),
+      );
+      try {
+        await usage.refreshUsage();
+        usageMock.billing = "live";
+        usageMock.over = true;
+        if (scope === "global") usageMock.globalPaused = true;
+        state.error = toUserMessage(new usage.CreditLimitError({ scope, used: 500, limit: 500 }));
+        render(<ChatView />);
+        expect(screen.getByText(said)).toBeInTheDocument();
+        expect(screen.queryByText(/out of credits/i)).not.toBeInTheDocument();
+        expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
+        expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
+      } finally {
+        usage.clearUsage();
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 
   // The owner, 11 Dec 2026: the composer's undo and redo are dropped; the per-message Restore Checkpoint and Undo
   // restore stay. A chat saved with a turn the old composer Undo hid (no restore record) shows neither button, and the
@@ -1103,13 +1277,27 @@ describe("ChatView drop", () => {
 
   it("attaches the PATHS Tauri delivers, linked in place", async () => {
     platformName = "tauri";
+    // Linked where it is: the library keeps its path on disk (lib/upload.ts importFileByReference).
     vi.mocked(importPaths).mockResolvedValue([
-      { path: "/Users/me/clip.mov", name: "clip.mov", rel: "library/clip.mov", id: "media_c" },
+      {
+        path: "/Users/user/clip.mov",
+        name: "clip.mov",
+        rel: "/Users/user/clip.mov",
+        id: "media_c0c0c0c0c0c0",
+      },
     ]);
     render(<ChatView />);
-    osDrop({ paths: ["/Users/me/clip.mov"], target: "chat" });
+    osDrop({ paths: ["/Users/user/clip.mov"], target: "chat" });
     expect(await screen.findByText("clip.mov")).toBeInTheDocument();
-    expect(importPaths).toHaveBeenCalledWith("p1", ["/Users/me/clip.mov"]);
+    expect(importPaths).toHaveBeenCalledWith("p1", ["/Users/user/clip.mov"]);
+    // The message carries the file's library ref and its own name, never where it is (art-daddy/backlog#80).
+    fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
+      target: { value: "add it" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(state.send).toHaveBeenCalledWith("add it", [
+      { path: "media_c0c0c0c0c0c0", kind: "video", caption: "clip.mov" },
+    ]);
   });
 
   it("leaves a drop aimed at another zone alone", async () => {
@@ -1315,7 +1503,12 @@ describe("ChatView drop", () => {
     const pasted = new File(["x"], "clip.mov", { type: "video/quicktime" });
     vi.mocked(filesFromItems).mockReturnValue([pasted]);
     vi.mocked(uploadFiles).mockResolvedValue([
-      { path: "/p/library/clip.mov", name: "clip.mov", rel: "library/clip.mov", id: "media_v" },
+      {
+        path: "/p/library/media_7e7e7e7e7e7e.mov",
+        name: "clip.mov",
+        rel: "library/media_7e7e7e7e7e7e.mov",
+        id: "media_7e7e7e7e7e7e",
+      },
     ]);
     render(<ChatView />);
     fireEvent.paste(screen.getByPlaceholderText(/Message the editor/), {
@@ -1323,6 +1516,14 @@ describe("ChatView drop", () => {
     });
     expect(await screen.findByText("clip.mov")).toBeInTheDocument();
     expect(uploadFiles).toHaveBeenCalledWith("p1", [pasted]);
+    // A pasted file is copied in, and named by its library ref like any other (art-daddy/backlog#80).
+    fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
+      target: { value: "add it" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(state.send).toHaveBeenCalledWith("add it", [
+      { path: "media_7e7e7e7e7e7e", kind: "video", caption: "clip.mov" },
+    ]);
   });
 });
 
@@ -1343,14 +1544,16 @@ describe("ChatView first prompt with start-screen footage", () => {
     { name: "a.mp4", path: "C:/v/a.mp4" },
     { name: "b.mov", path: "C:/v/b.mov" },
   ];
+  // Linked where they are (lib/upload.ts importFootage, through importFileByReference): the library keeps each one's path.
   const pool = [
-    { path: "C:/v/a.mp4", name: "a.mp4", rel: "library/a.mp4", id: "media_a" },
-    { path: "C:/v/b.mov", name: "b.mov", rel: "library/b.mov", id: "media_b" },
-    { path: "C:/v/c.mp3", name: "c.mp3", rel: "library/c.mp3", id: "media_c" },
+    { path: "C:/v/a.mp4", name: "a.mp4", rel: "C:/v/a.mp4", id: "media_aaaaaaaaaaaa" },
+    { path: "C:/v/b.mov", name: "b.mov", rel: "C:/v/b.mov", id: "media_bbbbbbbbbbbb" },
+    { path: "C:/v/c.mp3", name: "c.mp3", rel: "C:/v/c.mp3", id: "media_cccccccccccc" },
   ];
   const kinds: Record<string, string> = { "a.mp4": "video", "b.mov": "video", "c.mp3": "audio" };
+  // Each by its library ref and its own name, never where it is (art-daddy/backlog#80).
   const attachedFor = (landed: typeof pool) =>
-    landed.map((u) => ({ path: u.rel, kind: kinds[u.name], caption: u.name }));
+    landed.map((u) => ({ path: u.id, kind: kinds[u.name], caption: u.name }));
   const openProject = (id = "p1") =>
     act(() => {
       useEditor.setState({ projectId: id, store: {} as never });
@@ -1561,13 +1764,11 @@ describe("ChatView: the export card", () => {
       const [question] = planQuestions({
         via: "chat",
         count: 1,
-        reasons: new Set(["memory_shortage"]),
-        memoryNeededBytes: 3.2e9,
-        memoryUsableBytes: 1.9e9,
-        spaceNeededBytes: null,
-        destinationFreeBytes: null,
-        scratchFreeBytes: null,
-        destinationShort: false,
+        reasons: new Set(["disk_shortage"]),
+        spaceNeededBytes: 3.4e9,
+        destinationFreeBytes: 1.2e9,
+        scratchFreeBytes: 90e9,
+        destinationShort: true,
         scratchShort: false,
         drive: null,
         movable: false,
@@ -1584,7 +1785,7 @@ describe("ChatView: the export card", () => {
       expect(screen.queryByRole("group", { name: "export question" })).toBeNull();
       act(() => void setQuestionHidden(useExportQuestions.getState().open!.id, true));
       const box = await screen.findByRole("group", { name: "export question" });
-      expect(within(box).getByText("Not enough free memory")).toBeVisible();
+      expect(within(box).getByText("Not enough space for the exported file")).toBeVisible();
       // It sits with the message box, above it.
       expect(
         box.compareDocumentPosition(screen.getByPlaceholderText(/Message the editor/)) &

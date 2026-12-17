@@ -106,11 +106,11 @@ export class ExportTrace {
   }
 }
 
-/** One bit per reason the pre-start check can raise, so one number says which were on the screen. */
+/** One bit per reason the pre-start check can raise, so one number says which were on the screen. 4 was `memory_shortage`,
+ *  retired on 16 Dec 2026: no export is held for memory. */
 export const CONFIRM_REASON_BITS: Readonly<Record<string, number>> = {
   outside_promise: 1,
   memory_unknown: 2,
-  memory_shortage: 4,
   disk_unknown: 8,
   disk_shortage: 16,
   temporary_limit: 32,
@@ -338,7 +338,9 @@ interface StepWatch {
  *  the export has stood still for the whole interval again.
  *
  *  The silence is each step's own. A step is followed from its start (step 0 from the run's: a render in one process prints
- *  no mark) until its last block says it is over, or, where steps run one after another, until the next one starts. Where
+ *  no mark) until its last block says it is over, or, where steps run one after another, until the next one starts. One after
+ *  another, only one step runs, so its silence is the run's as 0.27.0 read it: a step mark that differs from the last one
+ *  starts its step (again, if it ran before), and a block is new against the run's last one, whichever step printed it. Where
  *  they may run side by side (a long export's segments, `sideBySide`), a step is over only when it says so: a step that
  *  stands still is asked about after its own limits however much a sibling moves, a step that starts waits for its own
  *  first picture whatever a sibling has made, and the question is about the step that is silent: it goes when that step
@@ -390,9 +392,12 @@ export class RunWatch {
   /** The run waited: it stood still for {@link STANDSTILL_SECONDS} while its processes were idle, however short of the
    *  no-progress rule's limits. Seen with or without a policy. See {@link timedWork}. */
   private waited = false;
-  private readonly marks: { verify?: number } = {};
+  /** The last value of each kind of the app process's marks. */
+  private readonly marks: { verify?: number; step?: number } = {};
   /** The steps of this run whose start was seen. */
   private readonly started = new Set<number>();
+  /** The run's last progress block, whichever step printed it. */
+  private lastBlock: { frame: number; outMs: number; bytes: number } | null = null;
   private readonly ring = new ActivityRing();
   /** Each step's progress to that step's own reader: steps that run side by side print their blocks in turns. */
   private readonly reader = createSteppedReader((step) =>
@@ -429,20 +434,24 @@ export class RunWatch {
     // The app process says it is still working when ffmpeg prints nothing: it checks every source before a job
     // starts and at every step, which can take minutes on a big project. A beat that differs from the last is life,
     // as a progress block that differs is, and so is a step that starts; the render itself is not moving yet, so only
-    // the clock restarts. A mark of a step that started already only says whose output follows: the app process marks
-    // every chunk of steps that run side by side, and their turns are not life.
+    // the clock restarts. Side by side, a mark of a step that started already only says whose output follows: the app
+    // process marks every chunk of steps that run side by side, and their turns are not life. One after another, only one
+    // step runs, so what follows a mark is the running step's output: a mark that differs from the last one starts its
+    // step, again if it ran before, as 0.27.0 read it, and one that repeats the last one says nothing.
     for (const mark of text.matchAll(PROCESS_MARKS)) {
       const kind = mark[1] as "verify" | "step";
       const value = Number(mark[2]);
       if (kind === "step") {
-        if (this.started.has(value)) continue;
+        if (this.sideBySide ? this.started.has(value) : this.marks.step === value) continue;
         this.started.add(value);
+        this.marks.step = value;
         this.pictured = false;
-        // One after another, a step that starts is the end of the ones before it.
+        // One after another, a step that starts is the end of the ones before it, and its blocks are new against the run's last
+        // one, whichever step printed it (0.27.0's reading); side by side, against its own last.
         if (!this.sideBySide) for (const step of this.steps.values()) step.over = true;
         this.steps.set(value, {
           lastMove: this.clock(),
-          last: this.steps.get(value)?.last ?? null,
+          last: this.sideBySide ? (this.steps.get(value)?.last ?? null) : this.lastBlock,
           pictured: false,
           over: false,
         });
@@ -519,6 +528,7 @@ export class RunWatch {
     }
     // Its last block: the step is over, and its silence from here is no step's.
     if (record.done === true) own.over = true;
+    this.lastBlock = own.last;
   }
 
   /** Call every few seconds while the export runs. */
