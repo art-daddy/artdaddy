@@ -2563,11 +2563,11 @@ function buildSingleRenderCommand(
           fps,
           from: rng ? Math.max(visible.first, rng.from) : visible.first,
           to: rng ? Math.min(visible.end, rng.to) : visible.end,
-          // A turn runs after the alpha stage, on the masked picture (turnAndFit), so it does not keep a clip off the mask.
+          // A turn runs after the alpha stage, on the masked picture (turnAndFit), so it does not keep a clip off the mask. Nor does a glow
+          // (art-daddy/backlog#739): its bloom runs before the alpha stage, on the opaque picture, and keeps its size, its timestamps and its alpha.
           unproven:
             dimConst ||
             !preAlphaIsLeanSafe(r.preAlpha) ||
-            parseGlow(r.glow) !== null ||
             Math.abs(r.speed - 1) > 1e-6 ||
             r.cropExpr !== null ||
             r.flipH ||
@@ -2608,22 +2608,25 @@ function buildSingleRenderCommand(
     // Glow (soft bloom) is spliced between the texture stage and the alpha stage:
     // brighten highlights, blur, screen-blend back, then apply rotate/opacity.
     const glow = parseGlow(r.glow);
+    // The picture the alpha stage takes: the texture stage's chain, or the glow's output pad.
+    let picture = parts.join(",");
     if (glow) {
-      chains.push(`${parts.join(",")}[g${i}]`);
+      chains.push(`${picture}[g${i}]`);
       chains.push(`[g${i}]split=2[g${i}a][g${i}b]`);
       chains.push(
         `[g${i}b]lutyuv=y='if(gt(val,200),val,16)':u=128:v=128,gblur=sigma=${(glow.sig * pxScale).toFixed(4)}[g${i}bl]`,
       );
       chains.push(`[g${i}a][g${i}bl]blend=c0_mode=screen:c0_opacity=${glow.op.toFixed(4)}[g${i}o]`);
-      chains.push(finish(`[g${i}o]`, true, alpha));
-    } else if (leanMask) {
+      picture = `[g${i}o]`;
+    }
+    if (leanMask) {
       // The picture, then its mask stream, merged at the very START of the alpha stage: alphamerge replaces the alpha plane, so anything that touches alpha
       // (opacity, crossfade, fade) must come after it, where it multiplies the aperture exactly as it multiplied the geq's 0 or 1. A turn comes after them all.
-      chains.push(`${parts.join(",")},${alpha[0]}[leanpic${i}]`);
+      chains.push(`${picture}${glow ? "" : ","}${alpha[0]}[leanpic${i}]`);
       chains.push(`${leanMask.text}[leanmask${i}]`);
       chains.push(finish(`[leanpic${i}][leanmask${i}]alphamerge`, false, alpha.slice(1)));
     } else {
-      chains.push(finish(parts.join(","), false, alpha));
+      chains.push(finish(picture, glow !== null, alpha));
     }
     // Overlay position is integer-only in ffmpeg; round the animated expression
     // (and the WebGL box) so both snap to the same pixel. When the box size

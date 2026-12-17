@@ -156,7 +156,7 @@ describe("fix 1: the builder", () => {
   });
 
   it("shapes the proof does not cover keep today's graph, counted as not_proven", () => {
-    for (const extra of [{ speed: 2 }, { flip: { h: true } }, { glow: { amount: 0.5 } }]) {
+    for (const extra of [{ speed: 2 }, { flip: { h: true } }]) {
       const t = oneClip(2, extra);
       const base = buildRenderCommand(t, OUT);
       const plan = buildRenderCommand(t, OUT, { lean: withProbe() });
@@ -195,6 +195,42 @@ describe("fix 1: the builder", () => {
         )
         .replace("[leanpic0]", "");
       expect(rebuilt).toBe(base.filterComplex);
+    }
+  });
+
+  // art-daddy/backlog#739: a video that zoomed under a glow kept the per-pixel geq on every frame, and its export crawled. The bloom runs before the
+  // alpha stage, on the opaque picture, so the mask merges with the bloom's output; its pixels and its time are proved in glowZoom.smoke.e2e.ts.
+  it("a clip that zooms under a glow takes the mask after the bloom: nothing else in the graph moved", () => {
+    const aperture =
+      /,geq=lum='lum\(X,Y\)':cb='cb\(X,Y\)':cr='cr\(X,Y\)':a='alpha\(X,Y\)\*gte\(X,\(W-[^']*'/;
+    const mask =
+      /\[leanpic0\];color=c=white:[^[]*\[leanmask0\];\[leanpic0\]\[leanmask0\]alphamerge,/;
+    for (const extra of [
+      { glow: { amount: 40 } },
+      // the card's clips: a glow and a vignette from the effects list
+      {
+        effects: [
+          { type: "glow", params: { intensity: 14, opacity: 0.18 } },
+          { type: "vignette", params: { vignette: 0.12 } },
+        ],
+      },
+      { glow: 30, rotate: 10 },
+      { glow: { amount: 40, opacity: 0.4 }, fade: { in: 9, out: 9 } },
+    ]) {
+      const what = JSON.stringify(extra);
+      const t = oneClip(2, extra);
+      const base = buildRenderCommand(t, OUT).filterComplex;
+      const plan = buildRenderCommand(t, OUT, { lean: withProbe() });
+      const fc = plan.filterComplex;
+      expect(plan.lean?.ran, what).toEqual(["zoom"]);
+      expect(plan.lean?.kept, what).not.toContain("not_proven");
+      expect(fc, what).not.toContain("gte(X,(W-");
+      expect(fc, what).toMatch(
+        /\[g0a\]\[g0bl\]blend=c0_mode=screen:c0_opacity=[\d.]+\[g0o\];\[g0o\]format=yuva420p\[leanpic0\];color=c=white:/,
+      );
+      // today's graph without its aperture geq is the lean graph without its mask: the bloom, the alpha steps after it, the turn and the zoom are the same text
+      expect(base, what).toMatch(aperture);
+      expect(fc.replace(mask, ","), what).toBe(base.replace(aperture, ""));
     }
   });
 
@@ -355,7 +391,7 @@ describe("fix 1: shapes where the mask would change the picture keep today's geq
       ["motion", { frames: 3 }, true],
       ["clarity", { clarity: 0.5, dehaze: 0.3 }, true],
       ["chroma", { color: "#00FF00" }, false],
-      ["glow", { glow: 0.5 }, false],
+      ["glow", { intensity: 14, opacity: 0.18 }, true],
       ["custom", { expr: "hue=s=2" }, false],
     ];
     for (const [type, params, takes] of effects) {

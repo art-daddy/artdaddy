@@ -60,8 +60,10 @@ export interface ZoomMaskRequest {
   /** The frames the clip is drawn on, within this command's range: [from, to). */
   from: number;
   to: number;
-  /** Shapes the proof does not cover (DESIGN-3a 2.1 item 7): glow, a speed other than 1, a crop or flip, an animated still, a window's frozen frame. A turn
-   *  is no longer among them: it runs after the mask, on the masked picture, and its parity is proved by rotatedPhotos.smoke.e2e.ts (art-daddy/backlog#276). */
+  /** Shapes the proof does not cover (DESIGN-3a 2.1 item 7): a speed other than 1, a crop or flip, an animated still, a window's frozen frame. A turn
+   *  is no longer among them: it runs after the mask, on the masked picture, and its parity is proved by rotatedPhotos.smoke.e2e.ts (art-daddy/backlog#276).
+   *  Nor is a glow: it runs before the mask on the opaque picture and leaves its size, timestamps and alpha alone; glowZoom.smoke.e2e.ts proves its
+   *  parity (art-daddy/backlog#739). */
   unproven: boolean;
 }
 

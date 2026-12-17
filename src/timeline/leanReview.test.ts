@@ -264,6 +264,8 @@ interface Scenario {
     drift?: boolean;
     /** A photograph (a .jpg) rather than a camera clip. */
     still?: boolean;
+    /** More of the clip's own properties (a look). */
+    extra?: Record<string, unknown>;
   }>;
   range?: { from: number; to: number };
   scaled: [number, number];
@@ -301,6 +303,7 @@ function scenarioTimeline(s: Scenario): Timeline {
           { t: c.frames / s.fps, v: c.scale[1] },
         ],
       },
+      ...c.extra,
     };
   });
   return timeline([{ id: "v", kind: "video", z: 0, clips }], { ...s.canvas, fps: s.fps });
@@ -317,6 +320,13 @@ function bothGraphs(s: Scenario, options: Record<string, unknown> = {}) {
 
 const TRANSITIONS = ["crossfade", "wipe-l", "wipe-r", "whip", "dip-to-black", "dip-to-white"];
 const CANVAS = { width: 60, height: 108 };
+/** The look on every clip of art-daddy/backlog#739's film: a glow and a vignette from the effects list. */
+const CARD_LOOK = {
+  effects: [
+    { type: "glow", params: { intensity: 14, opacity: 0.18 } },
+    { type: "vignette", params: { vignette: 0.12 } },
+  ],
+};
 
 describe("EVIDENCE (questions 1 to 3): every frame the overlay draws meets the mask frame of its own time, with the rectangle the geq keeps", () => {
   const scenarios: Array<[string, Scenario]> = [
@@ -362,6 +372,38 @@ describe("EVIDENCE (questions 1 to 3): every frame the overlay draws meets the m
             transition: { kind: "dip-to-black", frames: 10 },
           },
           { frames: 40, scale: [1, 1.1], drift: true, transition: { kind: "whip", frames: 9 } },
+        ],
+      },
+    ],
+    [
+      "art-daddy/backlog#739: eased zooms under a glow and a vignette, with a wipe, a dip and a whip",
+      {
+        fps: 30,
+        canvas: CANVAS,
+        scaled: [96, 130],
+        clips: [
+          { frames: 40, scale: [1, 1.05], ease: "ease-in-out", extra: CARD_LOOK },
+          {
+            frames: 40,
+            scale: [1.04, 1],
+            ease: "ease-in-out",
+            transition: { kind: "wipe-l", frames: 8 },
+            extra: CARD_LOOK,
+          },
+          {
+            frames: 40,
+            scale: [1, 1.05],
+            ease: "ease-in-out",
+            transition: { kind: "dip-to-black", frames: 10 },
+            extra: CARD_LOOK,
+          },
+          {
+            frames: 40,
+            scale: [1.04, 1],
+            ease: "ease-in-out",
+            transition: { kind: "whip", frames: 9 },
+            extra: { glow: { amount: 40 } },
+          },
         ],
       },
     ],
