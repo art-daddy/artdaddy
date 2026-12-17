@@ -338,8 +338,11 @@ class Sandbox {
   }
 
   // The real hook, run as git runs it for the push of a work branch at `tip`, whose call that matches `wait` fails
-  // after it sent `signal` to the hook's shell. Answers, once that call has ended too, the shell's exit code (null: it
-  // died of a signal, as Node reports it outside Windows) and whether the signal was sent.
+  // after it sent `signal` to the hook's shell. Answers, once that call has ended too, the hook's exit code as git gets
+  // it and whether the signal was sent. On Windows that is the code Node gets (a death by signal N is N*256). Elsewhere a
+  // shell runs the hook and passes on its `$?` (128+N for a death by signal N), which git's own code mimics: Node reports
+  // a death by a signal it has no name for, such as Linux's 32 and 33 (glibc keeps them, so no shell can trap them), as
+  // exit code 0.
   hitBy(
     signal: string,
     tip: string,
@@ -357,7 +360,13 @@ class Sandbox {
     });
     return new Promise((done, fail) => {
       // the call inherits the hook's stdout and stderr, so they close when both have ended
-      const child = spawn(SHELL as string, [posix(HOOK)], { cwd: this.repo, env });
+      const child = spawn(
+        SHELL as string,
+        process.platform === "win32"
+          ? [posix(HOOK)]
+          : ["-c", '"$0" "$1"; exit $?', SHELL as string, posix(HOOK)],
+        { cwd: this.repo, env },
+      );
       child.stdout.resume();
       child.stderr.resume();
       child.once("error", fail);
