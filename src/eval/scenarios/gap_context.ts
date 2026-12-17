@@ -5,11 +5,11 @@
 //     playhead or a library item: tagged gap:outside-change-mentions.
 //
 // Each message reaches the model as the app builds it (eval/turns.ts, with the app's own
-// agent/compose.ts): an attached file is named by what its import returned, so a file linked by the
-// desktop attach button shows its full path, which the agent's tools refuse (tools/store.ts
-// isUnsafeAgentRef), and a pasted one shows library/<id><ext>; an @mention is the composer's
-// editor-context block; a change made by hand between two turns is made through the editor's own
-// commit path, and the next message says so. The composer offers no @mention of a track
+// agent/compose.ts): an attached file is named by its library ref (its asset_id) and its own name,
+// whether the desktop attach button linked it where it is or a paste copied it into the project,
+// and never by where it is on the person's computer (art-daddy/backlog#80); an @mention is the
+// composer's editor-context block; a change made by hand between two turns is made through the
+// editor's own commit path, and the next message says so. The composer offers no @mention of a track
 // (timeline/mentionOptions.ts): a clip mention names its track.
 //
 // Checks read the end result. Nothing here grades taste or the exact words of a reply; where a
@@ -73,7 +73,7 @@ const CITY: FootageClip = {
   audio: true,
   shots: shot("traffic streaming through a city street at night", 10),
 };
-/** Linked by the desktop attach button: the message names it by this path. */
+/** Linked by the desktop attach button: the library keeps where it is, the message names it by its ref. */
 const DRONE: FootageClip = {
   media_ref: "media_5e2b8c1f9a07",
   filename: "sunset_drone.mp4",
@@ -201,6 +201,26 @@ const HARBOUR: FootageClip = {
   audio: false,
   path: "D:/Footage/harbour_timelapse.mp4",
   shots: shot("a timelapse of boats leaving a harbour at dawn", 8),
+};
+/** Two clips the desktop attach button linked together, from a folder whose name is nobody's business but the
+ *  person's: the library keeps where each one is, and the message names each by its ref. */
+const SHOP_DOOR: FootageClip = {
+  media_ref: "media_4d7a1c9e2f60",
+  filename: "shop_door.mp4",
+  kind: "video",
+  duration_s: 4,
+  audio: false,
+  path: "D:/Clients/Private Brief/shop_door.mp4",
+  shots: shot("a slow push-in on a bakery's front door in the morning", 4),
+};
+const SHOP_SIGN: FootageClip = {
+  media_ref: "media_8b3e6f0a1d27",
+  filename: "shop_sign.mp4",
+  kind: "video",
+  duration_s: 3,
+  audio: false,
+  path: "D:/Clients/Private Brief/shop_sign.mp4",
+  shots: shot("the bakery's sign lit up at night", 3),
 };
 
 const footage = (...clips: FootageClip[]): Footage => ({ clips });
@@ -524,6 +544,43 @@ const ATTACHMENTS: Scenario[] = [
         },
       ]),
       say("The clip now closes the video, and the song plays under all of it."),
+    ],
+  },
+  {
+    // The message names each attached file by its ref (art-daddy/backlog#80); a run that copies a file's place on the
+    // person's disk into a tool instead is refused by the tool and places nothing.
+    id: "attach_two_clips_by_ref",
+    title: "Two linked clips added to the end in the order attached, by the refs the message gives",
+    tags: ["gap:attachments", "lang:en", "turns:1", "clips:2", "attach:several"],
+    surface: "studio",
+    footage: footage(TALK, BEACH, SHOP_DOOR, SHOP_SIGN),
+    seed: talkBeach,
+    prompt: "Put these two clips at the end of my video, in the order I attached them.",
+    turnContext: [{ turn: 0, attach: [SHOP_DOOR.media_ref, SHOP_SIGN.media_ref] }],
+    scope: { add: ["video"] },
+    expectTools: ["add_clips"],
+    maxRounds: 6,
+    expect: (final) => {
+      const lib = footage(TALK, BEACH, SHOP_DOOR, SHOP_SIGN);
+      const first = onePlaying(final, lib, SHOP_DOOR, "the first clip attached");
+      const second = onePlaying(final, lib, SHOP_SIGN, "the second clip attached");
+      near(at(first), 450, 2, "the first clip attached starts where the video ended");
+      near(span(first), 120, 3, "the first clip attached plays whole (4 s)");
+      near(at(second), 570, 3, "the second clip attached starts where the first one ends");
+      near(span(second), 90, 3, "the second clip attached plays whole (3 s)");
+    },
+    reference: [
+      read,
+      step([
+        "add_clips",
+        {
+          entries: [
+            { media_ref: SHOP_DOOR.media_ref, timeline_in: 450 },
+            { media_ref: SHOP_SIGN.media_ref, timeline_in: 570 },
+          ],
+        },
+      ]),
+      say("Both clips now close the video: the shop door first, then the lit sign."),
     ],
   },
   {

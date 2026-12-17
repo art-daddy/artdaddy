@@ -267,7 +267,7 @@ test("RS1: the real server's free refusal (nothing sent to the vendor) is met by
   cw.desk.next({ kind: "ok", answer: compacted(["add the captions", ASK]) });
   qa.server.script(sayAt(ANSWER, { input: 60_000, credits: 1 }));
   await cw.watchPane(/The strongest opening/);
-  const sent = Date.now();
+  const sent = cw.now();
   await qa.send(ASK);
   await expect(qa.reply(ANSWER)).toBeVisible({ timeout: 60_000 });
   record(

@@ -1,15 +1,14 @@
-// A short squeeze of the PC's memory, for the export lane (art-daddy/backlog#474): the real app stops an export for memory
-// only through its own native watcher (src-tauri/src/jobs/stream.rs `Control::watch`), and nothing in the app can be told to
-// stop one. The watcher stops an export at the export's own limits (resident and commit, `budget::render_limits`) or when
-// the PC itself runs short: the PC's available memory under its floor (`budget::pc_floor`: 6% of the PC's memory or
-// 0.75 GiB, whichever is more, never more than a quarter of what was free when the export started) on three looks a second
-// apart (`FloorWatch`). A person's other programs taking the memory is that second case, and it is what this does: a child
-// process allocates and touches memory until the PC's available memory is under `below`, keeps it there while one process
-// runs (the export's final command), and gives all of it back the moment that process ends, or after `maxMs`.
+// A short squeeze of the PC's memory, for the export lane: a child process allocates and touches memory until the PC's available
+// memory is under `below`, keeps it there while one process runs (an export's final command), and gives all of it back the moment
+// that process ends, or after `maxMs` (a person's other programs taking the memory). Before art-daddy/artdaddy#217 (16 Dec 2026) the
+// app's native watcher stopped an export when the PC's available memory went under its floor (`budget::pc_floor`); that floor and its
+// stop are gone, so a squeeze now only slows an export, and every scenario that squeezed to force a stop is retired (15-memory-retry,
+// 16-slices, 18-segments). `pcFloor` keeps the old floor's arithmetic as the line 18-first-cause.mjs squeezes under to show that
+// nothing stops there any more.
 //
 // PC-wide and heavy: run it only inside the lane's real-app slot. Its callers wait while an export of another ArtDaddy process runs
-// (another worker's, or the owner's: the floor of that export would stop it too; `foreignEncoders` says which), and it never takes the
-// PC under `HARD_FLOOR`.
+// (another worker's, or the owner's: the squeeze would slow it; `foreignEncoders` says which), and it never takes the PC under
+// `HARD_FLOOR`.
 import { spawn, spawnSync } from "node:child_process";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
@@ -19,7 +18,7 @@ const GiB = 2 ** 30;
 /** The squeeze never leaves the PC less available memory than this, whatever it is asked. */
 export const HARD_FLOOR = 1.25 * GiB;
 
-/** The floor the app's watcher keeps for the PC (budget.rs `pc_floor`, the same integer arithmetic). */
+/** The floor the app's watcher kept for the PC before art-daddy/artdaddy#217 (budget.rs `pc_floor`, the same integer arithmetic). */
 export function pcFloor(total, freeAtStart) {
   return Math.min(Math.max(Math.floor(total / 100) * 6, (3 * GiB) / 4), Math.floor(freeAtStart / 4));
 }

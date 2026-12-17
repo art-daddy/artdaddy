@@ -155,13 +155,13 @@ function shownName(path: string): string {
 }
 
 export interface Uploaded {
-  /** Absolute path on disk (used for server-side chat attachments). */
+  /** Where the file is on this computer: the project's copy, or the linked file itself. Stays on this computer. */
   path: string;
   name: string;
-  /** Project-relative path — the portable clip source that resolves against the
-   *  client's project dir regardless of the server's sandboxed location. */
+  /** Library path: project-relative (library/<id><ext>) for a copied file, the file's absolute path on this computer
+   *  for a linked one. Never what a message names the file by: that is `id` (components/chatMedia.ts). */
   rel: string;
-  /** Library id, for callers that need to act on the entry they just created. */
+  /** Library id (media_...): the ref every tool takes, and the one a chat attachment carries. */
   id: string;
 }
 

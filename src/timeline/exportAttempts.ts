@@ -53,7 +53,7 @@ export interface RestartLink {
    *  as the bits of the question's own band (`CONFIRM_REASON_BITS`): an automatic restart is not asked about what the person
    *  was already told, and is refused when its pre-start check has anything else to ask. */
   noticesAnswered?: number;
-  /** The shortages (too little free memory, room for the file, working space) the person chose to start the attempt this one continues despite:
+  /** The shortages (room for the file, working space) the person chose to start the attempt this one continues despite:
    *  Start anyway, or the message box's Continue where no dialog was there to ask, or what that attempt itself carried. An automatic restart is
    *  the same export and is not asked them again, so it is not refused for them; any other shortage still refuses it. */
   waived?: readonly ExportQuestionKind[];

@@ -59,6 +59,8 @@ const BREAKS: ReadonlyArray<[SegmentRefusal, Partial<SegmentFacts>]> = [
   ["short", { frames: 1_800 }],
   ["short", { frames: 1_200, parts: 2 }],
   ["processor", { encoder: "processor", maker: null }],
+  // Above 4096 x 4096 x264 is the processor's large picture (exportOptions.ts `finalEncoderKind`): the processor's too, never segmented.
+  ["processor", { encoder: "processor-large", maker: null, width: 8192, height: 4096 }],
   ["maker", { maker: "nvidia" }],
   ["maker", { maker: "intel" }],
   ["maker", { maker: null }],
@@ -91,7 +93,7 @@ const anyFactsArb: fc.Arbitrary<SegmentFacts> = fc.record({
   lean: fc.constantFrom("none" as const, "plain" as const, "on" as const),
   capped: fc.boolean(),
   switchedOff: fc.boolean(),
-  encoder: fc.constantFrom("chip" as const, "processor" as const),
+  encoder: fc.constantFrom("chip" as const, "processor" as const, "processor-large" as const),
   maker: fc.constantFrom(null, ...CHIP_MAKERS),
   fps: fc.constantFrom(0, 1, 2, 3, 4, 23.976, 24, 25, 29.97, 30, 50, 60, 120),
   canvasFps: fc.constantFrom(0, 1, 2, 3, 3.99, 4, 23.976, 24, 25, 29.97, 30, 50, 59.94, 60, 120),
@@ -197,6 +199,7 @@ describe("which exports are drawn in segments", () => {
         const minute = facts.fps * STREAMED_PART_SECONDS;
         const anyOf = [
           { ...facts, encoder: "processor" as const },
+          { ...facts, encoder: "processor-large" as const },
           { ...facts, maker: "nvidia" as const },
           { ...facts, maker: "intel" as const },
           { ...facts, frugal: true },

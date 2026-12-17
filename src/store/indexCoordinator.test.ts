@@ -415,6 +415,45 @@ describe("IndexCoordinator", () => {
     expect(transcribed()).toEqual(["library/a.mp4"]);
   });
 
+  // art-daddy/backlog#273: a look took 7 to 51 s beside an import's preview copy or the speech engine at the same priority,
+  // 3 s alone. Nobody waits on the index's work, so every command of its passes is background work, which the app runs
+  // below normal priority; the same runner's other commands are not.
+  it("runs every command of its passes as background work", async () => {
+    const { startedForBackground } = await import("../tools/command");
+    const seen: Array<[string, boolean]> = [];
+    const recording = {
+      run: vi.fn(async (program: string) => {
+        seen.push([program, startedForBackground()]);
+        return { code: 0, stdout: "", stderr: "" };
+      }),
+    } as Any;
+    (processImportedMedia as Any).mockImplementation(async (_s: Any, r: Any) => {
+      await r.run("ffmpeg-copy", ["-i", "a.mp4"]);
+      return false;
+    });
+    (ensureTranscript as Any).mockImplementation(async (ctx: Any) => {
+      await ctx.runner.run("whisper-cli", []);
+      return { path: "t.json", parsed: {}, existed: false };
+    });
+    (ensureTranscripts as Any).mockImplementation(async (ctx: Any, refs: readonly string[]) => {
+      await ctx.runner.run("whisper-cli", []);
+      return refs.map(() => ({ ok: true as const, existed: false }));
+    });
+    (measureLoudness as Any).mockImplementation(async (ctx: Any) => {
+      await ctx.runner.run("ffmpeg-loudness", []);
+      return FIGURES;
+    });
+    const c = new IndexCoordinator(fakeStore(), async () => recording, vi.fn(), vi.fn());
+    await c.sweep(tl([{ media_ref: "library/a.mp4" }]));
+    await settle(() => new Set(seen.map(([p]) => p)).size >= 3);
+    expect(new Set(seen.map(([p]) => p))).toEqual(
+      new Set(["ffmpeg-copy", "whisper-cli", "ffmpeg-loudness"]),
+    );
+    expect(seen.filter(([, background]) => !background)).toEqual([]);
+    await recording.run("ffprobe");
+    expect(seen.at(-1)).toEqual(["ffprobe", false]);
+  });
+
   // Her footage included silent video. ffmpeg is asked for an audio-only output, says "Output
   // file does not contain any stream" and exits EINVAL -- which read as a broken transcriber.
   it("never transcribes media that has no audio track", async () => {

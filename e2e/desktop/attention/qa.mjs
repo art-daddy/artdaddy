@@ -20,24 +20,27 @@
 //   approval  the assistant's approval lands while the person is in another window; they come back
 //   twowaits  the approval lands while the person is answering one of the app's own boxes, in front
 //   continue  the assistant's Continue pause, the other wait of the assistant, while they are away
-//   question  an export the assistant starts while they are away stops at the export check's question (the PC's free
-//             memory is reported short, as the export lane does: e2e/desktop/export/journey.mjs, pcSays)
 //   projects  Delete in Open Project: behind (Cancel), in front (OK, to the Recycle Bin); Rename: a name, and Cancel
 //   discard   "Save changes before closing?" then Discard: the system box behind (Cancel), in front (OK)
 //   gate      the server says this build must be updated (426) while the person is away; Retry Check lets them back in
 //   gone      the second round of #97: waits that end without the person while they are away (an approval answered or
-//             cancelled elsewhere, a system box, the export question answered elsewhere or stopped, a dialog closed by
-//             its own code, the update-required screen gone): the flash stops, the window still behind; two overlapping
-//             waits ask once and flash until both end; a wait with no signal keeps flashing until the person is back
-//             (expected). Only reported on a page without the take-back
+//             cancelled elsewhere, a system box, a dialog closed by its own code, the update-required screen gone): the
+//             flash stops, the window still behind; two overlapping waits ask once and flash until both end; a wait with
+//             no signal keeps flashing until the person is back (expected). Only reported on a page without the take-back
 //   runask    the questions an export asks while it runs (art-daddy/backlog#286, #359): no progress (its encoder
 //             suspended, then resumed) and four hours (a fake clock in the page). Each comes up behind another window
 //             and minimised and flashes; the flash stops when the export moves again and when the question is answered
 //             elsewhere, the person still away. Staging before #359 keeps flashing: those rows fail there
 //   runaskqa  the QA of #359 (runaskQa.mjs beside this file, its header lists its parts): every way those questions go
 //             (the card, the Export dialog, the queue, MCP, the switch, the four-hour one making way or the export
-//             ending), the person at the window, a question coming back, two exports at once, the delivered file
+//             ending), the person at the window, a question coming back, the delivered file
 //   quit      an export runs; the app is closed from the taskbar while behind (Cancel), then by its X in front (OK)
+//
+// Retired (art-daddy/backlog#795, 16 Dec 2026): the `question` group and the gone group's two rows for the export
+// check's question (answered elsewhere, gone with its request). Both made the PC report its free memory short
+// (../export/journey.mjs, pcSays) so the check asked "Not enough free memory"; since art-daddy/artdaddy#217 no export
+// asks about memory, and a space question cannot be brought on by hand (../export/scenarios/07-prompts.mjs,
+// NO_SPACE_QUESTION). The questions an export asks while it runs keep their rows (runask, runaskqa).
 //
 // The app is built from THIS worktree under its own identity (com.artdaddy.qa.attention-qa, its own link scheme, the
 // window titled "ArtDaddy QA (test)"), its page served by Vite with the API pointed at a stand-in server on 127.0.0.1
@@ -61,7 +64,6 @@ import {
   exportProcesses,
   nativeDialog,
   openExportDialog,
-  pcSays,
   pressInDialog,
   startExport,
 } from "../export/journey.mjs";
@@ -163,8 +165,6 @@ function cleanEnv(extra = {}) {
 // ---------------------------------------------------------------------------------------------------------------
 // The stand-in server: written replies, keyed on what the person typed.
 
-const EXPORT_FILE = path.join(runDir, "out", "assistant export.mp4");
-
 function startBackend() {
   const seen = [];
   const answered = [];
@@ -216,12 +216,6 @@ function startBackend() {
         result: calls(
           Array.from({ length: 40 }, () => ({ name: "get_project_state", arguments: {} })),
         ),
-      };
-    if (text.includes("export"))
-      return {
-        kind: "export",
-        hold: HOLD_MS,
-        result: calls([{ name: "export", arguments: { output_path: EXPORT_FILE } }]),
       };
     if (text.includes("update")) return { kind: "426", hold: HOLD_MS, status: 426 };
     return { kind: "words", result: words("Hello."), hold: 0 };
@@ -517,7 +511,7 @@ async function main() {
 
   // Made once and kept between runs (reports/ is ignored by git): a busy 150 s picture takes a while to encode.
   const media = busyClip(path.join(root, "reports", "qa", "attention", "media"), { seconds: 150 });
-  mkdirSync(path.dirname(EXPORT_FILE), { recursive: true });
+  mkdirSync(path.join(runDir, "out"), { recursive: true });
   const backend = await startBackend();
   const page = await startPage(backend.url);
   let app = null;
@@ -1227,50 +1221,6 @@ async function main() {
     });
 
     // ---------------------------------------------------------------------------------------------------------
-    await group("question", async () => {
-      await ensureClip();
-      await toFront();
-      const undoPc = await pcSays(d, { available_memory_bytes: 50_000_000 });
-      try {
-        await sendPrompt("Export the video to a file.");
-        await behind();
-        const t0 = Date.now();
-        const QUESTION = "[data-export-question] [role=dialog]";
-        await d.waitFor(`!!document.querySelector('${QUESTION}')`, 90_000);
-        const shownAt = Date.now();
-        await sleep(SETTLE_MS);
-        const s = await said(t0);
-        att(
-          "the export check's question, window behind another: asked, and the taskbar flashes",
-          asked(s) && s.flashes > 0,
-          { ...s, questionAfterMs: shownAt - t0 },
-        );
-        await comeBack("export question", t0);
-        const title = await d.eval(
-          `document.querySelector('${QUESTION}')?.getAttribute('aria-label') ?? null`,
-        );
-        check(
-          "the question is on screen when the person is back",
-          title === "Not enough free memory",
-          { title },
-        );
-        await shot("question-on-return");
-        const wordsBefore = await wordsSoFar();
-        await d.clickText("Cancel", { sel: `${QUESTION} button` });
-        await d.waitFor(`!document.querySelector('${QUESTION}')`, 10_000);
-        await moreWords(wordsBefore);
-        await sleep(1500);
-        check(
-          "Cancel: nothing is exported",
-          !existsSync(EXPORT_FILE) && exportProcesses().length === 0,
-        );
-      } finally {
-        await undoPc();
-      }
-      await composerReady();
-    });
-
-    // ---------------------------------------------------------------------------------------------------------
     await group("projects", async () => {
       const keepName = `${PREFIX} keep`;
       const trashName = `${PREFIX} trash`;
@@ -1526,8 +1476,8 @@ async function main() {
     // ---------------------------------------------------------------------------------------------------------
     // The second round of #97 (6f1165be): the call is taken back when the last wait ends while the window is still
     // behind. The rows: (1) a wait ends while the window is behind and the flash stops, for the waits that say when they
-    // end (an approval answered or cancelled elsewhere, a system box, the export question answered elsewhere or stopped, a
-    // dialog closed by its own code, the update-required screen gone); (2) two overlapping waits ask once, and the flash
+    // end (an approval answered or cancelled elsewhere, a system box, a dialog closed by its own code, the
+    // update-required screen gone); (2) two overlapping waits ask once, and the flash
     // goes on until both have ended; (3) coming back still stops it; (4) expected, not a fail: a wait with no signal
     // (askForAttention() with no argument, from the page; no wait of the app's own calls it so since
     // art-daddy/backlog#359) keeps flashing until the person is back.
@@ -1541,7 +1491,6 @@ async function main() {
       }
       const STOP_GRACE_MS = 1_500;
       const STOP_WATCH_MS = 5_000;
-      const QUESTION = "[data-export-question] [role=dialog]";
       const raisePending = () =>
         d.eval(`import('/src/store/closeCoordinator.ts').then(({ useCloseCoordinator }) => {
           useCloseCoordinator.getState().setPending({ failedId: ${JSON.stringify(made.main)}, target: null, exit: false, kind: 'unsaved' });
@@ -1695,45 +1644,6 @@ async function main() {
           r,
         );
         if (end === deny) await moreWords(wordsBefore);
-      }
-
-      // Row 1: the export check's question answered elsewhere, and one whose request is stopped.
-      const undoPc = await pcSays(d, { available_memory_bytes: 50_000_000 });
-      try {
-        for (const [how, end] of [
-          [
-            "answered elsewhere (Cancel on the chat's card, from the page)",
-            () =>
-              d.eval(
-                `import('/src/store/exportQuestionHost.ts').then(({ useExportQuestions, answerQuestion }) => { const q = useExportQuestions.getState().open; return q ? answerQuestion(q.id, 'cancel', 'card') : 'no question'; })`,
-              ),
-          ],
-          ["gone with its request (the turn stopped, from the page)", stopTurn],
-        ]) {
-          await toFront();
-          await composerReady();
-          const wordsBefore = await wordsSoFar();
-          await sendPrompt("Export the video to a file.");
-          await awayWith("row 1: the export check's question", () =>
-            d.waitFor(`!!document.querySelector('${QUESTION}')`, 90_000),
-          );
-          r = await after(async () => {
-            await end();
-            await d.waitFor(`!document.querySelector('${QUESTION}')`, 15_000);
-          });
-          gone(
-            `row 1: the export question is ${how} while the person is away: the call is taken back, the flash stops`,
-            stopped(r),
-            r,
-          );
-          if (end !== stopTurn) await moreWords(wordsBefore);
-          check(
-            `the export question ${how}: nothing is exported`,
-            !existsSync(EXPORT_FILE) && exportProcesses().length === 0,
-          );
-        }
-      } finally {
-        await undoPc();
       }
 
       // Row 1: the update-required screen goes by itself (the app checks the build again, and it is fine).

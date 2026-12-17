@@ -1773,7 +1773,6 @@ async function measurePreflight(
   refuse: (status: "cancelled" | "declined" | "blocked") => Promise<never>,
 ): Promise<Preflight> {
   const checks: ExportAssessment[] = [];
-  const plans: Array<Plan | undefined> = [];
   const snapshots: ExportResources[] = [];
   for (const spec of specs) {
     if (spec.submissionSignal?.aborted || !spec.store.sessionLive()) return refuse("cancelled");
@@ -1783,10 +1782,10 @@ async function measurePreflight(
     const workload = workloadOf(spec);
     const descriptor = spec.meta?.calibration;
     const estimates = estimateOf(spec);
-    // The memory verdict is about the rung the command was CAPTURED at (it cannot change now): does that rung
-    // fit what the PC has free right now? An export nothing planned keeps today's rule. A command that spends no extra
-    // memory for speed is judged on what today's command measured: a peak those settings reached says nothing about it,
-    // and the plan built it without them because that peak did not fit (render.ts `planned`).
+    // The plan the check reads is the one of the rung the command was CAPTURED at (it cannot change now). It holds no export for
+    // memory (the owner, 16 Dec 2026: "dont pause exports on low memory, let the pc handle it"); it says only whether this PC measured
+    // anything like the export. A command that spends no extra memory for speed is read with what today's command measured (render.ts
+    // `planned`).
     const memoryPlan =
       descriptor && exportFlag("plan_rung")
         ? (() => {
@@ -1806,7 +1805,6 @@ async function measurePreflight(
             });
           })()
         : undefined;
-    plans.push(memoryPlan);
     checks.push(assessExport(workload, resources, estimates, resources.budgets, memoryPlan));
   }
   if (specs.some((spec) => spec.submissionSignal?.aborted || !spec.store.sessionLive()))
@@ -1844,35 +1842,6 @@ async function measurePreflight(
   const storageReady = !["disk_unknown", "disk_shortage", "temporary_limit"].some((reason) =>
     reasons.has(reason as (typeof checks)[number]["reasons"][number]),
   );
-  // The export that is furthest over what it may use now: what it needs and what there is.
-  let memoryNeeded: number | null = null;
-  let memoryUsable: number | null = null;
-  checks.forEach((check, index) => {
-    const plan = plans[index];
-    if (plan) {
-      // Under a plan the need is the free memory the captured rung asks for (its peak over the share of
-      // free memory an export may use), so "needed" is above "available" exactly when the verdict is short.
-      const free = snapshots[index].available_memory_bytes;
-      if (plan.fits || plan.neededFreeBytes === null || free === null) return;
-      if (memoryNeeded === null || plan.neededFreeBytes - free > memoryNeeded - memoryUsable!) {
-        memoryNeeded = plan.neededFreeBytes;
-        memoryUsable = free;
-      }
-      return;
-    }
-    const needed = check.estimates.memoryBytes;
-    const free = snapshots[index].available_memory_bytes;
-    const limit = snapshots[index].budgets.memoryBytes;
-    if (needed === null || free === null || limit === null) return;
-    const usable = Math.min(free, limit);
-    if (
-      needed > usable &&
-      (memoryNeeded === null || needed - usable > memoryNeeded - memoryUsable!)
-    ) {
-      memoryNeeded = needed;
-      memoryUsable = usable;
-    }
-  });
   const shortDestination = snapshots.findIndex(
     (snapshot) =>
       spaceNeeded !== null &&
@@ -1888,8 +1857,6 @@ async function measurePreflight(
       via: specs[0].via ?? (specs[0].origin ? "chat" : "other"),
       count: specs.length,
       reasons,
-      memoryNeededBytes: memoryNeeded,
-      memoryUsableBytes: memoryUsable,
       spaceNeededBytes: spaceNeeded,
       destinationFreeBytes: least(snapshots.map((snapshot) => snapshot.destination_free_bytes)),
       scratchFreeBytes: least(snapshots.map((snapshot) => snapshot.scratch_free_bytes)),
@@ -1918,8 +1885,8 @@ function noteNoticeContinued(specs: readonly ExportSpec[], question: ExportQuest
       noticesContinued.set(spec.story, (noticesContinued.get(spec.story) ?? 0) | question.bands.m);
 }
 
-/** The shortages each request was started despite, by the request's story, written as its confirmation lets it in: the kinds of question (memory,
- *  the file's room, the working space) its person answered with Start anyway, or with the message box's Continue (the box has no Start anyway, and
+/** The shortages each request was started despite, by the request's story, written as its confirmation lets it in: the kinds of question (the
+ *  file's room, the working space) its person answered with Start anyway, or with the message box's Continue (the box has no Start anyway, and
  *  its Continue starts the export as it is), and the kinds the request carried in (a move to another folder, the attempt the app started again).
  *  An export the app starts again by itself carries them (exportAttempts.ts `RestartLink.waived`): it is the same export, so the person's choice
  *  is not asked again, and undone, by a restart that may ask nobody. */
@@ -2008,9 +1975,9 @@ async function askNatively(
 }
 
 /** Check the request before anything is admitted, and ask the person about what they can fix: not
- *  enough free memory, not enough room on a drive, a heads-up. One question at a time, and after
- *  *Continue* on a memory or space question the PC is measured again, so closing programs or freeing
- *  space really counts and a repeat is the same question with the new numbers. Resolves with whether the
+ *  enough room on a drive, a heads-up. Never about memory (the owner, 16 Dec 2026). One question at a time,
+ *  and after *Continue* on a space question the PC is measured again, so freeing space really counts and a
+ *  repeat is the same question with the new numbers. Resolves with whether the
  *  room for the files is established; throws {@link ExportRequestError} when nothing may start. A request asked over
  *  MCP (`lane`) has its caller answered the moment it first asks the person, and goes on waiting without the call
  *  (exportAwaiting.ts).

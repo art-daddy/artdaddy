@@ -52,24 +52,38 @@
 // (BASE_COMBINED), kept untouched and checked to be the two fixtures side by side. Then (9 Dec 2026, art-daddy/backlog#474), the watermark is
 // made once per export: read, decoded and scaled once and that frame repeated, where it was read, decoded and scaled again for every frame (a
 // frugal build still reads it for every frame), so only the plans that draw the watermark move (section A), some of them plans the two changes
-// above had moved already. `exportFullGuard.mark.sha256.json` was printed from the tree after that change, derived from the base fixture
-// (MARK_COMBINED), also kept untouched. Last (13 Dec 2026, art-daddy/backlog#596), the streamed engine's final x264 runs four threads up to DCI 4K
-// (4096 x 2160) at the processor's normal setting where it ran one up to 1080p and two above, whatever the rung, and the encoder id names the count
-// (the faster setting and a frugal build keep the old counts): the plans and the submitted commands of such exports move (sections A and C), and
-// nothing else: until this PC has measured four threads for an export, its run of the same export at the old count speaks for their time and
-// sizes (four threads were never slower), so no answer of the encoder choice (B, D) moves, nor an export call that runs no such x264.
-// `exportFullGuard.threads.sha256.json` was printed from the tree after that change, derived from the mark fixture: it is the one the four
-// sections below compare with.
-// Eleven describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
+// above had moved already. `exportFullGuard.mark.sha256.json` was printed from the tree after that change, derived from the base fixture (MARK_COMBINED),
+// also kept untouched. Then (13 Dec 2026, art-daddy/backlog#599), a streamed export of a canvas above 4096 x 4096 is drawn within the memory a
+// 16 GB PC gives an export: its producers hand their frames to the final raw instead of in lossless ffv1, and when it also delivers such a picture,
+// the final's x264 runs on one thread instead of two and looks at most 10 frames ahead, so only the plans and the submitted commands of such
+// exports move (sections A and C). `exportFullGuard.large.sha256.json` was printed from the tree after that change, derived from the mark fixture
+// (LARGE_COMBINED), also kept untouched. Then (14 Dec 2026, finding 1 of the QA of art-daddy/artdaddy#186): with the end card, the watermark and
+// sound such an export still peaked over the least resident limit, so the Automatic engine draws a picture above 4096 x 4096 that x264 delivers in
+// one command where the streamed engine would draw it with one producer, x264 with the streamed final's options (the same file, without the
+// producer and the raw frames between it and the final), so only the export door's calls of that kind move (section C).
+// `exportFullGuard.largepass.sha256.json` was printed from the tree after that change, derived from the large fixture (LARGEPASS_COMBINED), also
+// kept untouched. Last (art-daddy/backlog#596, made on 13 Dec 2026 beside the two changes above and printed again on top of them on 16 Dec), the
+// streamed engine's final x264 runs four threads up to DCI 4K (4096 x 2160) at the processor's normal setting where it ran one up to 1080p and two
+// above, whatever the rung, and the encoder id names the count (the faster setting and a frugal build keep the old counts): the plans and the
+// submitted commands of such exports move (sections A and C), and nothing else: until this PC has measured four threads for an export, its run of
+// the same export at the old count speaks for their time and sizes (four threads were never slower), so no answer of the encoder choice (B, D)
+// moves, nor an export call that runs no such x264. `exportFullGuard.threads.sha256.json` was printed from the tree after that change, derived from
+// the largepass fixture: it is the one the four sections below compare with.
+// Thirteen describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
 //
-// THE FRUGAL FIXTURE. `exportFullGuard.frugal.sha256.json` holds every plan of section A built frugal (render.ts `rebuildFrugal`, ExportOptions
+// THE FRUGAL FIXTURES. `exportFullGuard.frugal.sha256.json` holds every plan of section A built frugal (render.ts `rebuildFrugal`, ExportOptions
 // `frugal`: the lean attempt the app starts again after a memory stop, and the build its check before a start picks when the memory is short),
 // printed from staging 0a8cffaf, the code the retry (art-daddy/artdaddy#152) landed with, before any later change (9 Dec 2026,
 // art-daddy/backlog#474). A frugal build is today's lean command, byte for byte: it is what an export falls back on when the memory runs short,
-// so a change that makes it hungrier breaks the retry's promise, whatever it does to the export it is built from. EVERY LATER CHANGE KEEPS
-// THIS FIXTURE AS IT IS: a change that moves one of its keys is wrong, never the fixture. Its combined hash is pinned below
-// (FRUGAL_COMBINED), and the last describe builds every frugal plan again and compares it key for key.
+// so a change that makes it hungrier breaks the retry's promise, whatever it does to the export it is built from. That fixture is kept untouched
+// and its combined hash is pinned below (FRUGAL_0A8_COMBINED). One change has moved frugal keys since, and only toward a leaner command: the bound
+// on large pictures above (art-daddy/backlog#599), because staging 0a8cffaf's frugal build of a streamed 8K export was the very command that ran
+// out of memory on a 16 GB PC, so the retry had nothing leaner to start again on. `exportFullGuard.frugal-large.sha256.json` was printed after
+// it, derived from the 0a8cffaf fixture (FRUGAL_COMBINED), and a describe checks that only the frugal builds of streamed exports of a canvas above
+// 4096 x 4096 moved, each within the bound, and that with the bound lifted every frugal build is the 0a8cffaf fixture's, byte for byte. EVERY
+// OTHER CHANGE KEEPS THESE FIXTURES AS THEY ARE: a change that moves one of their keys is wrong, never the fixture. The frugal describe builds
+// every frugal plan again and compares it key for key with the newer one.
 //
 // THE BUDGET WALK (art-daddy/backlog#474, fix 3). Every section above builds with no memory ceiling, as every build outside the export's planner
 // does (render.ts `planned` reads the free memory and builds the export again under its ceiling, `rebuildWithin`), so none of them can see the
@@ -163,6 +177,8 @@ import {
 type Any = any;
 
 const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.threads.sha256.json";
+const LARGEPASS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.largepass.sha256.json";
+const LARGE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.large.sha256.json";
 const MARK_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.mark.sha256.json";
 const BASE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.base.sha256.json";
 const ONEPASS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.onepass.sha256.json";
@@ -178,10 +194,16 @@ const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
 /** The combined hash of the fixture printed after the streamed engine's final x264 began to run four threads up to DCI 4K (art-daddy/backlog#596;
- *  set once, when the fixture was made; see the header). */
-const PINNED_COMBINED = "f87171cae789ed036fcae70d65aa783af93e2f9cbcc09d734f9405a96118e91f";
-/** The combined hash of the fixture printed after the watermark began to be made once per export, before the threads (kept as the record; see the
- *  header). */
+ *  set once, when the fixture was printed on top of the largepass fixture; see the header). */
+const PINNED_COMBINED = "aa13577fa0a8ed7c9753ad5d748a6e30d3833463d275726c4afa45110020aa41";
+/** The combined hash of the fixture printed after a picture above 4096 x 4096 that x264 delivers began to be drawn in one command where the streamed
+ *  engine would draw it with one producer (art-daddy/backlog#599, finding 1 of its QA), before the threads (kept as the record; see the header). */
+const LARGEPASS_COMBINED = "1282d0bcd7c902587a5ebee845769b7ef91c6942c60b6495703ccf6a6fc6cbe3";
+/** The combined hash of the fixture printed after a streamed canvas above 4096 x 4096 began to be drawn within the memory a 16 GB PC gives an
+ *  export, before such a picture was drawn in one command (art-daddy/backlog#599; kept as the record; see the header). */
+const LARGE_COMBINED = "13c1055f40aefa4686cbfcff17f8e4e13962f66199f72d39515d60743d26b6cb";
+/** The combined hash of the fixture printed after the watermark began to be made once per export, before the bound on large pictures (kept as the
+ *  record; see the header). */
 const MARK_COMBINED = "72aef2ad99a9d35561fa5c8df352b123acac5e62aef0c6e5994f44cea1fd6dba";
 /** The combined hash of the fixture printed from the tree with fix 2 and fix 4 (staging b69b3184), before the watermark was made once: the one-pass
  *  and spans fixtures side by side (`currentFixture`), printed as they are (kept as the record; see the header). */
@@ -212,11 +234,16 @@ const UHD60_COMBINED = "bc08c42d43115dfe367f62b03cd2fbdd6f2777701cfbe369ed911b9e
 const ALWAYS_COMBINED = "a4e4d59c61535a7fca8c8f5b22418195caffbba86499847ea0bbef56c90bd170";
 /** The combined hash of the fixture made on 0.28.0, which is kept as the record (see the header). */
 const OLD_COMBINED = "5050b04afc969defc30a2f767c351a22104aeb3717a708f4dd03d1392bacadf5";
-/** Every plan of section A built frugal, printed from staging 0a8cffaf and never printed again (THE FRUGAL FIXTURE in the header). */
-const FRUGAL_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.frugal.sha256.json";
-/** The combined hash of the frugal fixture, set once, when it was printed from staging 0a8cffaf (see the header). */
-const FRUGAL_COMBINED = "bc6ed8d1609944a0bcb71c252dddda9d0a1412b2be64dc9f340353bddb512884";
-/** Print mode for the frugal fixture alone: used once, on staging 0a8cffaf, to make it. */
+/** Every plan of section A built frugal, printed from staging 0a8cffaf and kept as the record (THE FRUGAL FIXTURE in the header). */
+const FRUGAL_0A8_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.frugal.sha256.json";
+/** The combined hash of the frugal fixture printed from staging 0a8cffaf, set once, when it was printed (see the header). */
+const FRUGAL_0A8_COMBINED = "bc6ed8d1609944a0bcb71c252dddda9d0a1412b2be64dc9f340353bddb512884";
+/** Every plan of section A built frugal, printed after the bound on large pictures (art-daddy/backlog#599) from the frugal fixture of 0a8cffaf: the
+ *  one the frugal describe and the budget walk compare with (THE FRUGAL FIXTURE in the header). */
+const FRUGAL_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.frugal-large.sha256.json";
+/** The combined hash of the frugal fixture printed after the bound on large pictures, set once, when it was printed (see the header). */
+const FRUGAL_COMBINED = "c8385f36bcf3d82079a95ae8f25077ea817559f77810ac4bd73dba60697f5564";
+/** Print mode for the frugal fixture alone: used on staging 0a8cffaf to make the first, and once after the bound on large pictures. */
 const FRUGAL_PRINT_TO = process.env.EXPORT_GUARD_FRUGAL_PRINT;
 const SEED = 20261118;
 
@@ -1029,15 +1056,52 @@ function buildBeforeOnePassOnChip(
     : plan;
 }
 
-/** A plan as the builder made it before art-daddy/backlog#596: the final x264 of a streamed export on one thread up to 1920 x 1080 and on two above
- *  (the counts a frugal build and the faster setting keep), under the encoder id that names them. Any other plan is as it is. The describes of the
- *  changes before it reverse their own change on top of this, so what they say stays true of the fixtures they compare. */
+/** The picture above which a streamed export is drawn within the memory a 16 GB PC gives it (art-daddy/backlog#599): exportOptions.ts
+ *  `LARGE_PICTURE_PIXELS`, written out here so that the guard does not read the rule it checks. */
+const LARGE_PICTURE = 4096 * 4096;
+
+/** A plan as the builder made it before the bound on large pictures (art-daddy/backlog#599). Under it, the producers of a streamed export hand a
+ *  picture above 4096 x 4096 (the canvas they draw, whatever size the final delivers) to the final raw where they wrote lossless ffv1, and the final
+ *  of one that delivers such a picture runs x264 on one thread where it ran on two, looking at most 10 frames ahead where it looked as far as its
+ *  preset does, recorded under the encoder of one thread. Undone from what the plan says, never from the builder's rule (no producer wrote raw
+ *  frames before it), so that the describes of the changes before it compare what they compared; any other plan is returned as it is. */
+function beforeTheBound(plan: RenderPlan): RenderPlan {
+  if (plan.transport !== "partition-pipes-v1") return plan;
+  const steps = plan.steps?.map((step) => {
+    const codec = step.args.indexOf("-c:v");
+    return codec >= 0 && step.args[codec + 1] === "rawvideo"
+      ? { ...step, args: step.args.map((arg, at) => (at === codec + 1 ? "ffv1" : arg)) }
+      : step;
+  });
+  if (plan.output.width * plan.output.height <= LARGE_PICTURE)
+    return { ...plan, ...(steps ? { steps } : {}) };
+  const args = [...plan.args];
+  const codec = args.lastIndexOf("-c:v");
+  if (args[codec + 1] === "libx264") {
+    const threads = args.indexOf("-threads:v", codec);
+    if (threads >= 0 && args[threads + 1] === "1") args[threads + 1] = "2";
+    const lookahead = args.indexOf("-rc-lookahead", codec);
+    if (lookahead >= 0) args.splice(lookahead, 2);
+  }
+  const twoThreads: Partial<Record<ExportEncoder, ExportEncoder>> = {
+    "x264-crf": "x264-crf-threads2",
+    "x264-fast": "x264-fast-threads2",
+  };
+  const encoder = plan.encoder && (twoThreads[plan.encoder] ?? plan.encoder);
+  return { ...plan, args, ...(steps ? { steps } : {}), ...(encoder ? { encoder } : {}) };
+}
+
+/** A plan as the builder made it before art-daddy/backlog#596: the final x264 of a streamed export on one thread up to 1920 x 1080, on two above
+ *  and on one again above 4096 x 4096 (the bound on large pictures; the counts a frugal build and the faster setting keep), under the encoder id that
+ *  names them. Any other plan is as it is. The describes of the changes before it reverse their own change on top of this, so what they say stays
+ *  true of the fixtures they compare. */
 function withThreadsBefore(plan: RenderPlan): RenderPlan {
   const codec = plan.args.lastIndexOf("-c:v");
   if (plan.transport !== "partition-pipes-v1" || plan.args[codec + 1] !== "libx264") return plan;
   const at = plan.args.indexOf("-threads:v", codec);
   if (at < 0 || !plan.encoder) throw new Error("a streamed final x264 without its threads or id");
-  const before = plan.output.width * plan.output.height > 1920 * 1080 ? 2 : 1;
+  const pixels = plan.output.width * plan.output.height;
+  const before = pixels > 1920 * 1080 && pixels <= LARGE_PICTURE ? 2 : 1;
   const args = [...plan.args];
   args[at + 1] = String(before);
   const kind = plan.encoder.replace(/-threads\d$/, "");
@@ -1973,9 +2037,9 @@ describe("the full-quality guard", () => {
     expect(fixture.combined, "the fixture is not the one pinned in this file").toBe(
       PINNED_COMBINED,
     );
-    expect(fixture.derivedFrom, "the fixture is made from the mark fixture").toEqual({
-      file: "exportFullGuard.mark.sha256.json",
-      combined: MARK_COMBINED,
+    expect(fixture.derivedFrom, "the fixture is made from the largepass fixture").toEqual({
+      file: "exportFullGuard.largepass.sha256.json",
+      combined: LARGEPASS_COMBINED,
     });
     // The base fixture is the tree with the two changes made side by side from the slices fixture, printed: the two fixtures' hashes, as
     // `currentFixture` puts them together, key for key.
@@ -2738,11 +2802,12 @@ describe("what joining the spans moved: the fixture before it against the one pr
       let drawn: RenderPlan;
       try {
         // Built with the watermark read for every frame (ExportOptions `markEachFrame`), as every plan drew it when these fixtures were printed:
-        // making the mark once moved the plans that draw it later (the describe of the mark). And with the final x264 on the threads it ran on
-        // then (`withThreadsBefore`): its four threads up to DCI 4K moved the streamed plans later still (the describe of the threads).
+        // making the mark once moved the plans that draw it later (the describe of the mark). And as the builder made a picture above 4096 x 4096
+        // then (`beforeTheBound`): the bound on large pictures moved those later still (the describe of the bound). And with the final x264 on the
+        // threads it ran on then (`withThreadsBefore`): its four threads up to DCI 4K moved the streamed plans later still (the describe of the threads).
         const asPrinted = { extra: { markEachFrame: true } };
-        joined = withThreadsBefore(buildA(row, asPrinted));
-        drawn = withThreadsBefore(buildA(row, { ...asPrinted, spans: false }));
+        joined = beforeTheBound(withThreadsBefore(buildA(row, asPrinted)));
+        drawn = beforeTheBound(withThreadsBefore(buildA(row, { ...asPrinted, spans: false })));
       } catch (error) {
         // A refusal is behaviour too: the same refusal before and after.
         const refused = digest({ threw: error instanceof Error ? error.message : String(error) }, [
@@ -2956,11 +3021,14 @@ describe("what making the watermark once moved: the base fixture against the one
     const reach: string[] = [];
     const kinds = { streamed: 0, onePass: 0, onePassOnChip: 0, joined: 0, movedBefore: 0 };
     for (const row of aRows()) {
-      // Reversing only this change gives back the base fixture, for every key: the plan with the mark read for every frame, or the same refusal;
-      // with the final x264 on the threads it ran on then (`withThreadsBefore`: the describe of the threads moved streamed plans later).
+      // Reversing only this change gives back the base fixture, for every key: the plan with the mark read for every frame (and a picture above
+      // 4096 x 4096 drawn as it was then, `beforeTheBound`, with the final x264 on the threads it ran on then, `withThreadsBefore`), or the same
+      // refusal.
       let reversed: string;
       try {
-        reversed = hashOf(withThreadsBefore(buildA(row, { extra: { markEachFrame: true } })));
+        reversed = hashOf(
+          beforeTheBound(withThreadsBefore(buildA(row, { extra: { markEachFrame: true } }))),
+        );
       } catch (error) {
         reversed = digest({ threw: error instanceof Error ? error.message : String(error) }, [
           "threw",
@@ -2992,7 +3060,223 @@ describe("what making the watermark once moved: the base fixture against the one
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
-// What the final x264's threads moved (art-daddy/backlog#596, 13 Dec 2026): the mark fixture against the one printed after it (both read from disk)
+// What the bound on large pictures moved (art-daddy/backlog#599, 13 Dec 2026): the mark fixture against the one printed after it (both read from
+// disk)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures: the plans (section A) and the submitted commands (section C) of streamed exports
+ *  of a canvas above 4096 x 4096, and nothing else. A later change of the rule shows up as a change of these numbers. */
+const MOVED_BY_THE_BOUND: Record<SectionName, number> = { A: 11, B: 0, C: 256, D: 0 };
+
+/** What the bound on large pictures makes of a streamed plan whose canvas is above 4096 x 4096: producers that hand their frames over raw, and,
+ *  when it delivers such a picture too, a final whose x264 runs on one thread looking at most 10 frames ahead (said where the preset's own
+ *  lookahead is longer, as the normal setting's 40; left to the preset where it is 10, the faster setting's veryfast). */
+function expectWithinTheBound(plan: RenderPlan, key: string): void {
+  expect(plan.steps?.length, `${key}: its producers`).toBeGreaterThan(0);
+  for (const step of plan.steps ?? [])
+    expect(step.args[step.args.indexOf("-c:v") + 1], `${key}: a producer's codec`).toBe("rawvideo");
+  if (plan.output.width * plan.output.height <= LARGE_PICTURE) return;
+  const codec = plan.args.lastIndexOf("-c:v");
+  expect(plan.args[codec + 1], `${key}: the final's encoder`).toBe("libx264");
+  expect(plan.args[plan.args.indexOf("-threads:v", codec) + 1], `${key}: x264's threads`).toBe("1");
+  const preset = plan.args.includes("-preset", codec)
+    ? plan.args[plan.args.indexOf("-preset", codec) + 1]
+    : "medium";
+  const lookahead = plan.args.indexOf("-rc-lookahead", codec);
+  expect(
+    `${preset}: ${lookahead >= 0 ? plan.args[lookahead + 1] : "its own"}`,
+    `${key}: x264's lookahead`,
+  ).toBe(preset === "veryfast" ? "veryfast: its own" : `${preset}: 10`);
+}
+
+describe("what the bound on large pictures moved: the mark fixture against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(MARK_FIXTURE);
+    const now = readFixture(LARGE_FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the mark fixture as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the mark fixture's own lines").toBe(MARK_COMBINED);
+    expect(before.combined).toBe(MARK_COMBINED);
+    expect(before.derivedFrom?.file).toBe("exportFullGuard.base.sha256.json");
+    expect(combinedOf(now.hashes), "the large fixture's own lines").toBe(LARGE_COMBINED);
+    expect(now.combined).toBe(LARGE_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.mark.sha256.json",
+      combined: MARK_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(/above 4096 x 4096/);
+  });
+
+  it("has the same keys in both, and only the plans (A) and the submitted commands (C) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["B", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_BOUND,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every plan of section A that streams a canvas above 4096 x 4096 (raw frames from its producers, and x264 on one thread looking at most 10 frames ahead when it delivers such a picture), and no other; with the bound lifted every plan of A is the mark fixture's, byte for byte", () => {
+    const { before, moved } = both();
+    const reach: string[] = [];
+    const large = { deliveredSmaller: 0, notStreamed: 0 };
+    for (const row of aRows()) {
+      let plan: RenderPlan;
+      try {
+        plan = buildA(row);
+      } catch (error) {
+        // A refusal is behaviour too: the same refusal before and after.
+        const refused = digest({ threw: error instanceof Error ? error.message : String(error) }, [
+          "threw",
+        ]).hash;
+        expect(before.hashes[row.key], `${row.key}: the same refusal`).toBe(refused);
+        continue;
+      }
+      // Reversing only this change gives back the mark fixture, for every key, with the final x264 on the threads it ran on then
+      // (`withThreadsBefore`: the describe of the threads moved streamed plans later).
+      expect(
+        hashOf(beforeTheBound(withThreadsBefore(plan))),
+        `${row.key}: the plan with the bound lifted`,
+      ).toBe(before.hashes[row.key]);
+      // The producers draw the canvas; the final delivers the picture the export asked for.
+      if (row.canvas.w * row.canvas.h <= LARGE_PICTURE) continue;
+      if (plan.transport !== "partition-pipes-v1") {
+        large.notStreamed++;
+        continue;
+      }
+      reach.push(row.key);
+      if (plan.output.width * plan.output.height <= LARGE_PICTURE) large.deliveredSmaller++;
+      expectWithinTheBound(plan, row.key);
+    }
+    // The walk reaches the rule's edges: a large canvas delivered smaller (its producers move, its final does not), and a large canvas the
+    // bound leaves alone (not streamed: one pass, or the file-sequence engine).
+    expect(large.deliveredSmaller, "streamed large canvases delivered smaller").toBeGreaterThan(0);
+    expect(large.notStreamed, "large canvases not streamed").toBeGreaterThan(0);
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
+  });
+
+  it("moved every export call of section C that streams a canvas above 4096 x 4096, and no other", () => {
+    const { now, moved } = both();
+    const reach = Object.keys(now.hashes)
+      .filter((key) => key.startsWith("C|"))
+      .filter((key) => {
+        const [size, rate] = key.split("|")[1].split("@");
+        const [w, h] = size.split("x").map(Number);
+        if (w * h <= LARGE_PICTURE) return false;
+        // The door's project is one clip. Automatic keeps it in one pass when the graphics chip encodes (a chip that passed its test for the
+        // delivered picture's size class, a call that did not ask for Quality), else streams a picture larger than one pass may draw.
+        const delivered = deliveredPicture(
+          { width: w, height: h, fps: Number(rate) },
+          C_SETTINGS[field(key, "args") as CArgs],
+        );
+        const onChip =
+          field(key, "chip") === "amd" &&
+          field(key, "who") !== "menu-quality" &&
+          sizeClassOf(delivered.width, delivered.height, delivered.fps) !== null;
+        return (
+          field(key, "eng") === "partition-pipes-v1" ||
+          (field(key, "eng") === "auto" &&
+            exceedsFileSequencePicture({ width: w, height: h }) &&
+            !onChip)
+        );
+      })
+      .sort();
+    expect(reach.length).toBeGreaterThan(0);
+    expect(movedIn(moved, "C")).toEqual(reach);
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What drawing a large x264 picture in one command moved (art-daddy/backlog#599, finding 1 of its QA, 14 Dec 2026): the large fixture against the
+// one printed after it (both read from disk), and the calls that moved built again
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures: the export door's calls (section C) under the Automatic engine on the 8K canvas
+ *  that deliver it at its own size, which x264 encodes (no size class of the graphics chip stands for 8K). Section A's 8K rows keep the streamed
+ *  engine for their layers or an engine chosen by hand, or never streamed, so none moves, and the encoder choice (B, D) cannot. A later change of
+ *  the rule shows up as a change of these numbers. */
+const MOVED_BY_THE_LARGE_PASS: Record<SectionName, number> = { A: 0, B: 0, C: 80, D: 0 };
+
+describe("what drawing a large x264 picture in one command moved: the large fixture against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(LARGE_FIXTURE);
+    const now = readFixture(LARGEPASS_FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+  /** The calls of section C the rule reaches: the Automatic engine, a canvas above 4096 x 4096 delivered at a size above it too (the door's
+   *  project is one clip of a few seconds, at a whole rate: one part of the streamed engine, one picture at a time). */
+  const reached = (keys: readonly string[]): string[] =>
+    keys
+      .filter((key) => key.startsWith("C|") && field(key, "eng") === "auto")
+      .filter((key) => {
+        const [size, rate] = key.split("|")[1].split("@");
+        const [w, h] = size.split("x").map(Number);
+        const delivered = deliveredPicture(
+          { width: w, height: h, fps: Number(rate) },
+          C_SETTINGS[field(key, "args") as CArgs],
+        );
+        return w * h > LARGE_PICTURE && delivered.width * delivered.height > LARGE_PICTURE;
+      })
+      .sort();
+
+  it("keeps the large fixture as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the large fixture's own lines").toBe(LARGE_COMBINED);
+    expect(before.combined).toBe(LARGE_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.large.sha256.json",
+      combined: LARGE_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /above 4096 x 4096 .* in one command/,
+    );
+  });
+
+  it("has the same keys in both, and only the submitted commands (C) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["A", "B", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_LARGE_PASS,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every export call of section C that the Automatic engine now draws in one command because x264 delivers a picture above 4096 x 4096, and no other; each one command now, the same calls on the other engines unmoved", async () => {
+    const { before, now, moved } = both();
+    const reach = reached(Object.keys(now.hashes));
+    expect(reach.length).toBeGreaterThan(0);
+    expect(movedIn(moved, "C")).toEqual(reach);
+    // Built again: each reached call hands the app process one command with no producer steps, on the 8K canvas the streamed engine drew
+    // before; the same call with the streamed engine chosen by hand is the large fixture's, byte for byte.
+    const rows = cRows();
+    for (const key of reach) {
+      const row = rows.find((one) => one.key === key)!;
+      const one = await runC(row);
+      expect(one.hash, `${key}: the new fixture's`).toBe(now.hashes[key]);
+      expect(one.tags, `${key}: one command`).toContain("backend:file-sequence-v1");
+      expect(one.tags, `${key}: no producers`).not.toContain("steps");
+      const streamedKey = key.replace("|eng=auto|", "|eng=partition-pipes-v1|");
+      expect(now.hashes[streamedKey], `${streamedKey}: unmoved`).toBe(before.hashes[streamedKey]);
+    }
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the final x264's threads moved (art-daddy/backlog#596, 13 Dec 2026): the largepass fixture against the one printed after it (both read
+// from disk)
 // ---------------------------------------------------------------------------------------------------------------------
 
 /** How many keys of each section differ between the two fixtures: the plans (A) and the submitted commands (C) of streamed exports the processor
@@ -3004,7 +3288,7 @@ const MOVED_BY_THE_THREADS: Record<SectionName, number> = { A: 209, B: 0, C: 447
 /** The plans of section A that moved, by the count their final x264 ran before (one up to 1920 x 1080, two above), and how many of them were asked
  *  for a gentler rung (whose cap never lowered those counts); and the streamed plans x264 encodes that did not move: at the faster setting, which
  *  keeps the counts it had (`fasterKept`: four threads measured no faster at veryfast), and at the normal setting above DCI 4K, which keep two
- *  threads (`keptAbove`). */
+ *  threads, or one above 4096 x 4096, the bound on large pictures (`keptAbove`). */
 const THREADS_BY_KIND = {
   fromOne: 126,
   fromTwo: 83,
@@ -3036,9 +3320,9 @@ function alsoUnderThreads4(samples: ExportCalibration[]): ExportCalibration[] {
   return [...samples, ...copies];
 }
 
-describe("what the final x264's threads moved: the mark fixture against the one printed after it", () => {
+describe("what the final x264's threads moved: the largepass fixture against the one printed after it", () => {
   const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
-    const before = readFixture(MARK_FIXTURE);
+    const before = readFixture(LARGEPASS_FIXTURE);
     const now = readFixture(FIXTURE);
     const moved = Object.keys(now.hashes)
       .filter((key) => now.hashes[key] !== before.hashes[key])
@@ -3046,13 +3330,13 @@ describe("what the final x264's threads moved: the mark fixture against the one 
     return { before, now, moved };
   };
 
-  it("keeps the mark fixture as the record, and the new one names it as its origin", () => {
+  it("keeps the largepass fixture as the record, and the new one names it as its origin", () => {
     const { before, now } = both();
-    expect(combinedOf(before.hashes), "the mark fixture's own lines").toBe(MARK_COMBINED);
-    expect(before.combined).toBe(MARK_COMBINED);
+    expect(combinedOf(before.hashes), "the largepass fixture's own lines").toBe(LARGEPASS_COMBINED);
+    expect(before.combined).toBe(LARGEPASS_COMBINED);
     expect(now.derivedFrom).toEqual({
-      file: "exportFullGuard.mark.sha256.json",
-      combined: MARK_COMBINED,
+      file: "exportFullGuard.largepass.sha256.json",
+      combined: LARGEPASS_COMBINED,
     });
     expect(now.about, "the new fixture says why it exists").toMatch(
       /final x264 began to run four threads up to DCI 4K/,
@@ -3069,7 +3353,7 @@ describe("what the final x264's threads moved: the mark fixture against the one 
     expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
   });
 
-  it("moved every streamed plan of section A whose final x264 runs the normal setting and delivers at most DCI 4K, now on four threads under the id that names them, and no other (the faster setting keeps its counts); with the final x264 on the threads it ran on before, every plan of A is the mark fixture's, byte for byte", () => {
+  it("moved every streamed plan of section A whose final x264 runs the normal setting and delivers at most DCI 4K, now on four threads under the id that names them, and no other (the faster setting keeps its counts); with the final x264 on the threads it ran on before, every plan of A is the largepass fixture's, byte for byte", () => {
     const { before, moved } = both();
     const reach: string[] = [];
     const kinds = { fromOne: 0, fromTwo: 0, gentlerRung: 0, keptAbove: 0, fasterKept: 0 };
@@ -3085,7 +3369,7 @@ describe("what the final x264's threads moved: the mark fixture against the one 
         expect(before.hashes[row.key], `${row.key}: the same refusal`).toBe(refused);
         continue;
       }
-      // Reversing only this change gives back the mark fixture, for every key.
+      // Reversing only this change gives back the largepass fixture, for every key.
       expect(
         hashOf(withThreadsBefore(plan)),
         `${row.key}: the plan with the final x264 on the threads it ran on before`,
@@ -3102,16 +3386,18 @@ describe("what the final x264's threads moved: the mark fixture against the one 
       const pixels = plan.output.width * plan.output.height;
       const preset = plan.args.indexOf("-preset", codec);
       if (preset >= 0 && plan.args[preset + 1] === "veryfast") {
-        // The faster setting (x264's veryfast) keeps the counts it ran on before.
-        const kept = pixels > 1920 * 1080 ? "2" : "1";
+        // The faster setting (x264's veryfast) keeps the counts it ran on before, one again above 4096 x 4096 (the bound on large pictures).
+        const kept = pixels > 1920 * 1080 && pixels <= LARGE_PICTURE ? "2" : "1";
         expect(threads, `${row.key}: the faster setting`).toBe(kept);
         expect(plan.encoder, row.key).toBe(kept === "2" ? "x264-fast-threads2" : "x264-fast");
         kinds.fasterKept++;
         continue;
       }
       if (pixels > DCI_4K_PIXELS) {
-        expect(threads, `${row.key}: above DCI 4K`).toBe("2");
-        expect(plan.encoder, row.key).toBe("x264-crf-threads2");
+        // Above DCI 4K the normal setting keeps the count it had: two threads, and one above 4096 x 4096 (the bound on large pictures).
+        const kept = pixels > LARGE_PICTURE ? "1" : "2";
+        expect(threads, `${row.key}: above DCI 4K`).toBe(kept);
+        expect(plan.encoder, row.key).toBe(kept === "2" ? "x264-crf-threads2" : "x264-crf");
         kinds.keptAbove++;
         continue;
       }
@@ -3126,7 +3412,7 @@ describe("what the final x264's threads moved: the mark fixture against the one 
     expect(movedIn(moved, "A")).toEqual(reach.sort());
   });
 
-  it("moved no answer of the encoder choice (B, D): until this PC has measured four threads, its run of the same export at the old count speaks for them; with the old counts' runs recorded under the new id as well, every answer is still the mark fixture's, byte for byte", async () => {
+  it("moved no answer of the encoder choice (B, D): until this PC has measured four threads, its run of the same export at the old count speaks for them; with the old counts' runs recorded under the new id as well, every answer is still the largepass fixture's, byte for byte", async () => {
     const { before, moved } = both();
     expect([...movedIn(moved, "B"), ...movedIn(moved, "D")], "the answers that moved").toEqual([]);
     for (const name of ["B", "D"] as const)
@@ -3137,7 +3423,7 @@ describe("what the final x264's threads moved: the mark fixture against the one 
         ).toBe(before.hashes[row.key]);
   }, 1_500_000);
 
-  it("moved every export call of section C that streams a picture of at most DCI 4K the processor encodes at its normal setting, and no other: a call whose choice carries a Full quality time this PC measured for that picture at the old count only is the mark fixture's, with the old count's runs recorded under the new id as well and without", async () => {
+  it("moved every export call of section C that streams a picture of at most DCI 4K the processor encodes at its normal setting, and no other: a call whose choice carries a Full quality time this PC measured for that picture at the old count only is the largepass fixture's, with the old count's runs recorded under the new id as well and without", async () => {
     const { before, now, moved } = both();
     const rows = new Map(cRows().map((row) => [row.key, row]));
     const command: string[] = [];
@@ -3199,15 +3485,17 @@ describe("what the final x264's threads moved: the mark fixture against the one 
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
-// A frugal build is today's lean command: every plan of section A built frugal, against THE FRUGAL FIXTURE (see the header), printed from
-// staging 0a8cffaf and never printed again. Recomputed here, so a later change to the builder that moves a frugal command fails here.
+// A frugal build is today's lean command: every plan of section A built frugal, against THE FRUGAL FIXTURES (see the header): the one printed
+// after the bound on large pictures, from staging 0a8cffaf's. Recomputed here, so a later change to the builder that moves a frugal command fails here.
 // ---------------------------------------------------------------------------------------------------------------------
 
 const FRUGAL_ABOUT =
   "Every plan of section A built frugal (render.ts rebuildFrugal, ExportOptions frugal: the lean attempt the app starts again after a memory " +
-  "stop, and the build its check before a start picks when the memory is short), hashed whole like section A, printed from staging 0a8cffaf " +
-  "(art-daddy/artdaddy#152, the retry) on 9 Dec 2026 (art-daddy/backlog#474). A frugal build is today's lean command, byte for byte: " +
-  "never printed again, and no later change may move a key of it.";
+  "stop, and the build its check before a start picks when the memory is short), hashed whole like section A. Printed on 13 Dec 2026 " +
+  "(art-daddy/backlog#599) from the frugal fixture of staging 0a8cffaf (art-daddy/artdaddy#152, the retry; 9 Dec 2026, art-daddy/backlog#474): " +
+  "the same plans, but for a streamed export of a canvas above 4096 x 4096, drawn within the memory a 16 GB PC gives an export in its frugal " +
+  "build as in the export it is built from (its producers hand the frames over raw, and when it delivers such a picture x264 runs on one thread " +
+  "looking at most 10 frames ahead), so leaner than before. A frugal build is today's lean command, byte for byte: no later change may make one hungrier.";
 
 /** A row of section A built frugal: the plan `buildA` makes, rebuilt the way the app rebuilds it (`rebuildFrugal`), hashed whole. */
 function runFrugal(row: ARow): Digest {
@@ -3220,7 +3508,7 @@ function runFrugal(row: ARow): Digest {
   }
 }
 
-describe("a frugal build is today's lean command: every plan of section A built frugal is what staging 0a8cffaf built", () => {
+describe("a frugal build is today's lean command: every plan of section A built frugal is the frugal fixture's", () => {
   it("is the frugal fixture key for key, no key more, none less, and its combined hash is the pinned one", () => {
     const now: Record<string, string> = {};
     for (const row of aRows()) now[`F|${row.key.slice("A|".length)}`] = runFrugal(row).hash;
@@ -3249,8 +3537,75 @@ describe("a frugal build is today's lean command: every plan of section A built 
     const differ = keys.filter((key) => fixture.hashes[key] !== now[key]);
     expect(
       differ.length,
-      `${differ.length} of ${keys.length} frugal plans differ from staging 0a8cffaf's (${differ.filter((key) => now[key] === undefined).length} no longer built, ${differ.filter((key) => fixture.hashes[key] === undefined).length} not in the fixture). The first: ${differ.slice(0, 10).join(" ; ")}`,
+      `${differ.length} of ${keys.length} frugal plans differ from the frugal fixture's (${differ.filter((key) => now[key] === undefined).length} no longer built, ${differ.filter((key) => fixture.hashes[key] === undefined).length} not in the fixture). The first: ${differ.slice(0, 10).join(" ; ")}`,
     ).toBe(0);
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the bound on large pictures moved in a frugal build (art-daddy/backlog#599, 13 Dec 2026): staging 0a8cffaf's frugal fixture against the one
+// printed after it (both read from disk). The one change that has moved a frugal key, toward a leaner command (see THE FRUGAL FIXTURES).
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many frugal builds the bound on large pictures moved: those of streamed exports of a canvas above 4096 x 4096. */
+const FRUGAL_MOVED_BY_THE_BOUND = 11;
+
+describe("what the bound on large pictures moved in a frugal build: staging 0a8cffaf's frugal fixture against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(FRUGAL_0A8_FIXTURE);
+    const now = readFixture(FRUGAL_FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps staging 0a8cffaf's frugal fixture as the record, the new one names it as its origin, with the same keys, and lists every key that moved", () => {
+    const { before, now, moved } = both();
+    expect(combinedOf(before.hashes), "the 0a8cffaf fixture's own lines").toBe(FRUGAL_0A8_COMBINED);
+    expect(before.combined).toBe(FRUGAL_0A8_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.frugal.sha256.json",
+      combined: FRUGAL_0A8_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toBe(FRUGAL_ABOUT);
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    expect(moved.length).toBe(FRUGAL_MOVED_BY_THE_BOUND);
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved only the frugal builds of streamed exports of a canvas above 4096 x 4096, each leaner (raw frames; x264 on one thread looking at most 10 frames ahead when it delivers such a picture); with the bound lifted every frugal build is staging 0a8cffaf's, byte for byte", () => {
+    const { before, moved } = both();
+    const reach: string[] = [];
+    for (const row of aRows()) {
+      const key = `F|${row.key.slice("A|".length)}`;
+      let lean: RenderPlan | null;
+      try {
+        lean = rebuildFrugal(buildA(row));
+      } catch (error) {
+        // A refusal is behaviour too: the same refusal before and after.
+        const refused = digest({ threw: error instanceof Error ? error.message : String(error) }, [
+          "threw",
+        ]).hash;
+        expect(before.hashes[key], `${key}: the same refusal`).toBe(refused);
+        continue;
+      }
+      expect(
+        digest(lean === null ? { frugal: "none" } : beforeTheBound(lean), []).hash,
+        `${key}: the frugal build with the bound lifted`,
+      ).toBe(before.hashes[key]);
+      if (
+        lean === null ||
+        lean.transport !== "partition-pipes-v1" ||
+        row.canvas.w * row.canvas.h <= LARGE_PICTURE
+      )
+        continue;
+      reach.push(key);
+      expectWithinTheBound(lean, key);
+    }
+    expect(reach.length).toBeGreaterThan(0);
+    expect(moved).toEqual(reach.sort());
   }, 1_500_000);
 });
 

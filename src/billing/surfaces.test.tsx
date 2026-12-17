@@ -125,11 +125,15 @@ describe("the out-of-credits offer", () => {
     expect(() => render(<DiscordCreditsCta className="block" />)).not.toThrow();
   });
 
-  it("offers neither plans nor Discord while AI is paused for everyone and billing is open: more credits would not help", () => {
+  // Free AI is paused for everyone, but a paid plan keeps working (the owner's choice of 16 Dec, art-daddy/backlog#612):
+  // the way to the plans stays.
+  it("is still the plans screen while free AI is paused for everyone and billing is open", () => {
     mocks.usage = usageWith({ billing: "live", over: true, globalPaused: true });
-    const { container } = render(<DiscordCreditsCta />);
-    expect(container.innerHTML).toBe("");
-    expect(billingRequestVersion()).toBe(0);
+    render(<DiscordCreditsCta />);
+    expect(screen.queryByRole("button", { name: "Join our Discord" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
+    expect(mocks.openDiscord).not.toHaveBeenCalled();
+    expect(takeBillingRequest()).toMatchObject({ version: 1, kind: "open" });
   });
 });
 
@@ -155,14 +159,25 @@ describe("the status bar at zero", () => {
     expect(takeBillingRequest()).toMatchObject({ version: 1, kind: "open" });
   });
 
-  it("still says AI is paused for everyone, and offers nothing, whether billing is open or not", () => {
-    for (const billing of [undefined, "live"] as const) {
-      mocks.usage = usageWith({ over: true, globalPaused: true, remaining: 40, billing });
-      const { unmount } = render(<StatusBar />);
-      expect(screen.getByText("AI paused - 40 cr left")).toBeInTheDocument();
-      expect(screen.queryByRole("button")).toBeNull();
-      unmount();
-    }
+  it("still says AI is paused for everyone, and offers nothing, while billing is off", () => {
+    mocks.usage = usageWith({ over: true, globalPaused: true, remaining: 40 });
+    render(<StatusBar />);
+    expect(screen.getByText("AI paused - 40 cr left")).toBeInTheDocument();
+    expect(screen.queryByRole("button")).toBeNull();
+  });
+
+  it("says free AI is paused, and offers the plans, which keep working, where billing is open", () => {
+    mocks.usage = usageWith({ over: true, globalPaused: true, remaining: 40, billing: "live" });
+    render(<StatusBar />);
+    expect(screen.getByText("Free AI paused - 40 cr left")).toHaveAttribute(
+      "title",
+      "Free AI is paused for everyone right now.",
+    );
+    expect(screen.queryByText(/^AI paused/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /discord/i })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
+    expect(mocks.openDiscord).not.toHaveBeenCalled();
+    expect(takeBillingRequest()).toMatchObject({ version: 1, kind: "open" });
   });
 });
 
@@ -233,10 +248,21 @@ describe("the profile page", () => {
     expect(screen.queryByRole("button", { name: "Plans & credits" })).toBeNull();
   });
 
-  it("keeps the out-of-credits message and its offer", () => {
+  it("says the credit limit is reached, with its offer, where billing is open", () => {
     mocks.usage = usageWith({ over: true, remaining: 0, billing: "live" });
     show();
-    expect(screen.getByText(/Out of credits\./)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
+    expect(screen.getByText(/Credit limit reached\./)).toBeInTheDocument();
+    expect(screen.queryByText(/Out of credits/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
+    expect(takeBillingRequest()).toMatchObject({ version: 1, kind: "open" });
+  });
+
+  it("says free AI is paused for everyone, with the way to the plans, where billing is open", () => {
+    mocks.usage = usageWith({ over: true, globalPaused: true, remaining: 40, billing: "live" });
+    show();
+    expect(screen.getByText(/Free AI is paused for everyone right now\./)).toBeInTheDocument();
+    expect(screen.queryByText(/Credit limit|Out of credits|AI generation is paused/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
+    expect(takeBillingRequest()).toMatchObject({ version: 1, kind: "open" });
   });
 });

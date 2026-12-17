@@ -28,12 +28,52 @@ export const RING_COLOURS = {
   red: "rgb(248, 113, 113)",
 } as const;
 
+/** How long a stamp the page has sent may take to arrive here before the test says so. */
+const STAMP_ARRIVAL_MS = 5_000;
+
 export class ContextRig {
   constructor(
     readonly qa: AgentRig,
     readonly desk: CompactDesk,
     readonly info: TestInfo,
   ) {}
+
+  // Every wait these specs record is a difference of two moments on ONE clock: this process's `performance.now()`,
+  // which is also the clock the fake servers stamp `at`, `endedAt` and `answeredAt` with. The page never tells us
+  // the time (its clock is another process's and can disagree with ours by milliseconds: a negative wait on the
+  // Windows browser job, art-daddy/backlog#613); its observers only call `__cwStamp`, and the moment the call
+  // ARRIVES here is the stamp. A call travels from the page to this process, so a stamp is never earlier than the
+  // moment the page saw the change, and a wait ending in one can only come out longer than the truth, never negative.
+  private stampsInstalled = false;
+  private readonly ringStamps = new Map<number, { at: number; text: string }>();
+  private readonly paneStamps = new Map<string, number>();
+
+  /** Now on the clock every wait is measured on (the fake servers' `at` / `endedAt` / `answeredAt` use it too). */
+  now(): number {
+    return performance.now();
+  }
+
+  private async installStamps(): Promise<void> {
+    if (this.stampsInstalled) return;
+    this.stampsInstalled = true;
+    await this.page.exposeFunction("__cwStamp", (kind: string, key: string, seq: number) => {
+      const at = performance.now();
+      if (kind === "ring") this.ringStamps.set(seq, { at, text: key });
+      else if (!this.paneStamps.has(key)) this.paneStamps.set(key, at);
+    });
+  }
+
+  /** Wait for `get` to give a value: the stamp of something the page has already shown is on its way here. */
+  private async arrived<T>(get: () => T | undefined, what: string): Promise<T> {
+    const until = performance.now() + STAMP_ARRIVAL_MS;
+    for (;;) {
+      const value = get();
+      if (value !== undefined) return value;
+      if (performance.now() > until)
+        throw new Error(`the page showed ${what}, but its stamp never arrived`);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
 
   get page() {
     return this.qa.page;
@@ -97,19 +137,42 @@ export class ContextRig {
     const found = Object.entries(RING_COLOURS).find(([, c]) => c === colour);
     return found ? found[0] : colour;
   }
-  /** From now on, note every text the ring shows and when (epoch ms, the page's clock), however briefly. */
+  /** Test-only: make the page's wall clock (`performance.timeOrigin`) read `ms` later (negative: earlier) than the
+   *  real one, in this page and in any page it loads next, as two clocks that disagree. `ARTDADDY_E2E_PAGE_CLOCK_SKEW_MS`
+   *  does it for every test of the lane, to see that no wait it records still depends on the page's clock. */
+  async skewPageClock(ms: number): Promise<void> {
+    const apply = (skew: number) => {
+      const real = Object.getOwnPropertyDescriptor(Performance.prototype, "timeOrigin")!;
+      Object.defineProperty(Performance.prototype, "timeOrigin", {
+        configurable: true,
+        get() {
+          return real.get!.call(this) + skew;
+        },
+      });
+    };
+    await this.page.addInitScript(apply, ms);
+    await this.page.evaluate(apply, ms);
+  }
+  /** From now on, note every text the ring shows, however briefly, and stamp each one on `now()`'s clock. */
   async watchRing(): Promise<void> {
+    await this.installStamps();
+    this.ringStamps.clear();
     await this.page.evaluate(() => {
-      const w = window as unknown as { __cwRing?: Array<{ at: number; text: string }> };
-      const seen: Array<{ at: number; text: string }> = [];
+      const w = window as unknown as {
+        __cwRing?: string[];
+        __cwStamp: (kind: string, key: string, seq: number) => Promise<void>;
+      };
+      const seen: string[] = [];
       w.__cwRing = seen;
       const note = () => {
         const el = [...document.querySelectorAll('section[aria-label="Assistant"] button')].find(
           (b) => (b.getAttribute("aria-label") ?? "").startsWith("Context window"),
         );
         const text = (el?.textContent ?? "").trim();
-        if (text && seen[seen.length - 1]?.text !== text)
-          seen.push({ at: performance.timeOrigin + performance.now(), text });
+        if (text && seen[seen.length - 1] !== text) {
+          seen.push(text);
+          void w.__cwStamp("ring", text, seen.length - 1).catch(() => {});
+        }
       };
       new MutationObserver(note).observe(document.body, {
         subtree: true,
@@ -120,26 +183,24 @@ export class ContextRig {
       note();
     });
   }
-  /** When the ring first read `re` since `watchRing()` (epoch ms), or null. */
+  /** When the ring first read `re` since `watchRing()`, on `now()`'s clock (the one the servers' `endedAt` is on), or
+   *  null when it never did. */
   async ringReadAt(re: RegExp): Promise<number | null> {
-    const seen = await this.page.evaluate(
-      () =>
-        (window as unknown as { __cwRing?: Array<{ at: number; text: string }> }).__cwRing ?? [],
-    );
-    return seen.find((s) => re.test(s.text))?.at ?? null;
+    const seen = await this.ringTexts();
+    const seq = seen.findIndex((text) => re.test(text));
+    if (seq < 0) return null;
+    return (await this.arrived(() => this.ringStamps.get(seq), `the ring read ${re}`)).at;
   }
   /** The texts the ring showed since `watchRing()`, in order. */
   async ringTexts(): Promise<string[]> {
-    return this.page.evaluate(() =>
-      ((window as unknown as { __cwRing?: Array<{ text: string }> }).__cwRing ?? []).map(
-        (s) => s.text,
-      ),
+    return this.page.evaluate(
+      () => (window as unknown as { __cwRing?: string[] }).__cwRing?.slice() ?? [],
     );
   }
-  /** A moment the fake server noted (performance.now() in this process), as epoch ms. */
-  epoch(t: number | undefined): number {
+  /** A moment a fake server noted (`endedAt`, `answeredAt`): already on `now()`'s clock, and a throw when it noted none. */
+  noted(t: number | undefined): number {
     if (t === undefined) throw new Error("the server noted no time for it");
-    return performance.timeOrigin + t;
+    return t;
   }
   /** From now on, note when the pointer first enters the ring and when its details first show (page clock). */
   async watchPopover(): Promise<void> {
@@ -173,19 +234,25 @@ export class ContextRig {
       return s?.entered !== undefined && s?.shown !== undefined ? s.shown - s.entered : null;
     });
   }
-  /** From now on, note when the assistant pane's text first matches each pattern (epoch ms, the page's clock), so a
+  /** From now on, note when the assistant pane's text first matches each pattern, stamped on `now()`'s clock, so a
    *  wait is timed from the event that started it to the moment the words appeared, not to the next poll. */
   async watchPane(...patterns: RegExp[]): Promise<void> {
+    await this.installStamps();
     await this.page.evaluate(
       (sources) => {
-        const w = window as unknown as { __cwSeen?: Record<string, number> };
-        const seen: Record<string, number> = (w.__cwSeen = w.__cwSeen ?? {});
+        const w = window as unknown as {
+          __cwSeen?: Record<string, boolean>;
+          __cwStamp: (kind: string, key: string, seq: number) => Promise<void>;
+        };
+        const seen: Record<string, boolean> = (w.__cwSeen = w.__cwSeen ?? {});
         const res = sources.map(([s, f]) => [`${s}/${f}`, new RegExp(s, f)] as const);
         const note = () => {
           const text = document.querySelector('section[aria-label="Assistant"]')?.textContent ?? "";
           for (const [key, re] of res)
-            if (seen[key] === undefined && re.test(text))
-              seen[key] = performance.timeOrigin + performance.now();
+            if (!seen[key] && re.test(text)) {
+              seen[key] = true;
+              void w.__cwStamp("pane", key, 0).catch(() => {});
+            }
         };
         new MutationObserver(note).observe(document.body, {
           subtree: true,
@@ -197,16 +264,15 @@ export class ContextRig {
       patterns.map((p) => [p.source, p.flags] as [string, string]),
     );
   }
-  /** When the pane first showed `pattern` (given to `watchPane` before), epoch ms. */
+  /** When the pane first showed `pattern` (given to `watchPane` before), on `now()`'s clock. */
   async textSeenAt(pattern: RegExp): Promise<number> {
     const key = `${pattern.source}/${pattern.flags}`;
-    const at = await this.page.evaluate(
-      (k) => (window as unknown as { __cwSeen?: Record<string, number> }).__cwSeen?.[k],
+    const shown = await this.page.evaluate(
+      (k) => (window as unknown as { __cwSeen?: Record<string, boolean> }).__cwSeen?.[k] === true,
       key,
     );
-    if (at === undefined)
-      throw new Error(`the pane never showed ${pattern} (or it was not watched)`);
-    return at;
+    if (!shown) throw new Error(`the pane never showed ${pattern} (or it was not watched)`);
+    return this.arrived(() => this.paneStamps.get(key), `${pattern}`);
   }
   async openPopover(how: "hover" | "click"): Promise<void> {
     if (how === "hover") await this.ring.hover();
@@ -224,14 +290,14 @@ export class ContextRig {
   get compactDialog(): Locator {
     return this.page.getByRole("dialog", { name: "Compact the conversation" });
   }
-  /** Compact now from the ring's popover, with an optional focus, and press Compact. Returns the moment (epoch ms)
-   *  just before the press, to time what follows. */
+  /** Compact now from the ring's popover, with an optional focus, and press Compact. Returns the moment (`now()`'s
+   *  clock) just before the press, to time what follows. */
   async compactByHand(focus?: string): Promise<number> {
     await this.openPopover("click");
     await this.compactNowButton.click();
     await expect(this.compactDialog).toBeVisible();
     if (focus) await this.compactDialog.getByRole("textbox").fill(focus);
-    const pressed = Date.now();
+    const pressed = this.now();
     await this.compactDialog.getByRole("button", { name: "Compact", exact: true }).click();
     return pressed;
   }
@@ -378,6 +444,8 @@ export const test = agentTest.extend<{ cw: ContextRig }>({
     const desk = new CompactDesk(qa.server.origin);
     await desk.install(qa.page);
     const rig = new ContextRig(qa, desk, info);
+    const skew = Number(process.env.ARTDADDY_E2E_PAGE_CLOCK_SKEW_MS);
+    if (Number.isFinite(skew) && skew !== 0) await rig.skewPageClock(skew);
     await use(rig);
     await info.attach("compactions.json", {
       body: JSON.stringify(

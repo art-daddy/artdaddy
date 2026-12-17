@@ -36,7 +36,7 @@ import type { ExportResources } from "../platform/host";
 export const EXPORT_SPEED_REVISION = 2;
 
 /** The largest picture whose streamed final x264 runs STREAMED_X264_THREADS threads: DCI 4K. Above it (6K, 8K) nothing was measured, and the
- *  final keeps the two threads it had. */
+ *  final keeps the count it had: two, and one above LARGE_PICTURE_PIXELS (`finalEncoderPolicy`). */
 export const STREAMED_X264_MAX_PIXELS = 4096 * 2160;
 
 /** The threads the streamed engine's final x264 runs up to STREAMED_X264_MAX_PIXELS at the normal setting (art-daddy/backlog#596, 13 Dec
@@ -65,10 +65,11 @@ export function runsExtraThreads(encoder: ExportEncoder | null | undefined): boo
 /** The encoder an export runs and is remembered under. The chip is used only when Fast was chosen AND a chip is named
  *  (exportEncoder.ts `chooseEncoder` decides that); the faster setting only for Full quality's processor path. The one-pass engine's
  *  x264 is today's encoder, id for id. The streamed engine pins its final x264's threads, and the id names the count: at the normal
- *  setting four up to STREAMED_X264_MAX_PIXELS and two above. Built frugal (render.ts ExportOptions `frugal`), or on the threads before
+ *  setting four up to STREAMED_X264_MAX_PIXELS and above it the count it had before art-daddy/backlog#596, two (one above
+ *  LARGE_PICTURE_PIXELS, art-daddy/backlog#599). Built frugal (render.ts ExportOptions `frugal`), or on the threads before
  *  (ExportOptions `threadsBefore`, which render.ts passes here as `frugal`), it keeps the counts it had before art-daddy/backlog#596, one up
- *  to 1080p and two above, so a stop for memory starts again on the command that ran before; the faster setting keeps them too
- *  (STREAMED_X264_THREADS). */
+ *  to 1080p, two above and one above LARGE_PICTURE_PIXELS (`streamedOnTwoThreads`), so a stop for memory starts again on the command that
+ *  ran before; the faster setting keeps them too (STREAMED_X264_THREADS). */
 export function finalEncoderPolicy(
   output: { width: number; height: number },
   engine: ExportEngine,
@@ -85,16 +86,47 @@ export function finalEncoderPolicy(
       threads: null,
     };
   const pixels = output.width * output.height;
-  // The counts the streamed final x264 ran before art-daddy/backlog#596.
-  const before = pixels > 1920 * 1080 ? 2 : 1;
+  // The counts the streamed final x264 ran before art-daddy/backlog#596 (one above LARGE_PICTURE_PIXELS since art-daddy/backlog#599).
+  const before = streamedOnTwoThreads(output, engine) ? 2 : 1;
   if (route.faster)
     return { encoder: encoderIdFor({ kind: "x264_fast", threads: before }), threads: before };
   const threads: X264Threads = route.frugal
     ? before
     : pixels <= STREAMED_X264_MAX_PIXELS
       ? STREAMED_X264_THREADS
-      : 2;
+      : before;
   return { encoder: encoderIdFor({ kind: "x264", threads }), threads };
+}
+
+/** A picture above this many pixels (6K and 8K; 4096 x 4096 holds every canvas up to 5K) is too large for the memory a 16 GB PC gives it
+ *  when the streamed engine draws it as it draws smaller ones. The limits a 16 GB PC got until 16 Dec 2026 (no export has had one since:
+ *  3.5 GiB resident and 4 GiB committed at the least) stopped 2 seconds of an 8K canvas at once: its producer's lossless ffv1 encode holds
+ *  a packet buffer of about 1.2 GB for each frame, and x264 holds about 87 MB for each frame in its lookahead (40 at its default preset),
+ *  its B-frames and its threads, and 151 MB for each reference. Measured on 13 Dec 2026, with the shipped ffmpeg, producer and final
+ *  together: 8,696 MiB committed and 7,438 MiB resident (about 2,100 MiB the producer). So above it, and on the streamed engine only (its
+ *  producers draw the canvas, its final encodes the picture the export delivers, and each is held by its own size):
+ *  - the producers hand their frames over raw (render.ts `rawIntermediate`): the same pixels as ffv1 (the delivered file was the same, byte
+ *    for byte, on both encoder settings), 848 MiB in the producer instead of about 2.1 GiB; the frames cross a pipe and are never stored;
+ *  - the processor's final encode runs on one thread instead of two (`streamedOnTwoThreads`), so x264 holds the frames of one thread;
+ *  - x264 looks at most 10 frames ahead (render.ts `LARGE_PICTURE_LOOKAHEAD`, the faster setting's own default), as many as it would
+ *    hold at the faster setting.
+ *  Together 3,730 MiB committed and 3,450 MiB resident at the normal setting, 3,678 and 3,413 at the faster one. At the faster setting (the
+ *  one the app picks for a long export) the file was the same quality (PSNR 43.9474 and SSIM 0.98988 against its source, before and after) and
+ *  the export took 0.44 to 0.88 times as long; at the normal setting the file was 0.65% smaller and 0.22 dB lower in PSNR (SSIM 0.9934 against
+ *  0.9941) and the export took 0.93 to 1.34 times as long (two windows of a busy 16-thread PC each). The same settings on every PC and in a
+ *  frugal build (ExportOptions `frugal`), so what is made never depends on the PC (art-daddy/backlog#599). With the end card, the watermark and
+ *  sound that still peaked over the least resident limit, so where the streamed engine would draw the export with one producer the Automatic
+ *  policy draws it in one command, with the same settings and the same file (`finalEncoderKind`'s `processor-large`). */
+export const LARGE_PICTURE_PIXELS = 4096 * 4096;
+
+/** Whether the streamed engine's processor encode of a delivered `output` runs on two threads: above HD, up to LARGE_PICTURE_PIXELS. Any other
+ *  population an export is measured under (one pass, segments) is not the streamed engine's. */
+function streamedOnTwoThreads(
+  output: { width: number; height: number },
+  engine: CalibrationEngine,
+): boolean {
+  const pixels = output.width * output.height;
+  return engine === "partition-pipes-v1" && pixels > 1920 * 1080 && pixels <= LARGE_PICTURE_PIXELS;
 }
 
 // ffmpeg opens every input of a command at the start and decodes each on its own pool of frame threads, so the decoders hold (inputs x
@@ -124,7 +156,8 @@ export function decoderThreads(engine: ExportEngine, videoInputs: number): numbe
 // 8; eight clips failed on 4, 8 and 16. The streamed engine, whose final encoder was pinned to two threads then (four up to DCI 4K since
 // art-daddy/backlog#596: STREAMED_X264_THREADS, a count that does not grow with the PC), finished the same projects at 2.1-2.7
 // GiB on 4, 8 and 16 processors. Pictures above this size therefore leave the one-pass engine under the Automatic policy when the processor (x264)
-// encodes. The graphics chip keeps no such buffers on the processor, so a picture the chip encodes stays in one pass (`exceedsOnePass`) where the
+// encodes, up to LARGE_PICTURE_PIXELS: above that x264 runs on one thread with a short lookahead on either engine, and such a picture is drawn as the
+// chip's is (`exceedsOnePass`). The graphics chip keeps no such buffers on the processor, so a picture the chip encodes stays in one pass (`exceedsOnePass`) where the
 // project has few clips (CHIP_ONE_PASS_MAX_CLIPS). The size is the one the render composites at (the authored canvas made even), and a delivery
 // preset never exceeds it because presets never upscale.
 export const FILE_SEQUENCE_MAX_PIXELS = 2560 * 1440;
@@ -482,11 +515,11 @@ function encoderGain(encoder: ExportEncoder): number {
 }
 
 /** The processor's normal setting that an encoder is measured against: a run on the threads the encoder itself runs, or on the threads the
- *  streamed engine gave x264 before art-daddy/backlog#596 (one up to 1080p, two above). The faster setting: the normal setting on its own
- *  threads, so a streamed export is compared with the processor run it would have been. The chip: the run the estimate read before. A run on
- *  the four threads the normal setting gets since is faster, and the gain divided into it would promise the faster setting or the chip more
- *  than it gives. Where no such run exists (the normal setting's new streamed exports are remembered on four threads), the estimate is the
- *  guess from the size. */
+ *  streamed engine gave x264 before art-daddy/backlog#596 (one up to 1080p, two above and one above LARGE_PICTURE_PIXELS). The faster setting:
+ *  the normal setting on its own threads, so a streamed export is compared with the processor run it would have been. The chip: the run the
+ *  estimate read before. A run on the four threads the normal setting gets since is faster, and the gain divided into it would promise the
+ *  faster setting or the chip more than it gives. Where no such run exists (the normal setting's new streamed exports are remembered on four
+ *  threads), the estimate is the guess from the size. */
 function processorEquivalent(
   encoder: ExportEncoder,
   engine: CalibrationEngine,
@@ -495,9 +528,7 @@ function processorEquivalent(
   if (encoder === "x264-fast") return "x264-crf";
   if (encoder === "x264-fast-threads2") return "x264-crf-threads2";
   if (encoder.startsWith("chip-"))
-    return engine === "partition-pipes-v1" && output.width * output.height > 1920 * 1080
-      ? "x264-crf-threads2"
-      : "x264-crf";
+    return streamedOnTwoThreads(output, engine) ? "x264-crf-threads2" : "x264-crf";
   return encoder;
 }
 
@@ -614,12 +645,16 @@ export function estimateExport(
   return guess === null ? measured : { ...measured, seconds: guess, secondsGuessed: true };
 }
 
-/** Which encoder makes the delivered file, as the engine rule reads it: the graphics chip, or the processor's x264. */
-export type FinalEncoderKind = "chip" | "processor";
+/** Which encoder makes the delivered file, as the engine rule reads it: the graphics chip; the processor's x264 delivering a picture
+ *  above LARGE_PICTURE_PIXELS (`processor-large`); or the processor's x264 at any other size. */
+export type FinalEncoderKind = "chip" | "processor-large" | "processor";
 
 /** Whether the graphics chip is the final encoder of an export with these settings: Fast with a chip named, read as
  *  `finalEncoderPolicy` reads it (exportEncoder.ts `chooseEncoder` names only a chip that passed its test for the delivered
- *  picture's size class), and a delivered picture one of the chip's size classes stands for. Anything else is the processor.
+ *  picture's size class), and a delivered picture one of the chip's size classes stands for. Anything else is the processor:
+ *  `processor-large` for a delivered picture above LARGE_PICTURE_PIXELS, where x264 runs on one thread and looks at most 10
+ *  frames ahead on either engine (`finalEncoderPolicy`, render.ts `LARGE_PICTURE_LOOKAHEAD`), so its frame and lookahead
+ *  memory is the same in one command as in the streamed final (`exceedsOnePass` says what follows from that).
  *  The ONE reading of the encoder for the engine rule: the planner, the export dialog's estimate and the held estimator ask it. */
 export function finalEncoderKind(
   output: { width: number; height: number; fps: number },
@@ -627,9 +662,8 @@ export function finalEncoderKind(
   route: { chip?: ChipMaker | null } = {},
 ): FinalEncoderKind {
   const chip = mode === "fast" ? (route.chip ?? null) : null;
-  return chip !== null && sizeClassOf(output.width, output.height, output.fps) !== null
-    ? "chip"
-    : "processor";
+  if (chip !== null && sizeClassOf(output.width, output.height, output.fps) !== null) return "chip";
+  return output.width * output.height > LARGE_PICTURE_PIXELS ? "processor-large" : "processor";
 }
 
 /** Whether a project's picture or layers are too much for one pass, so that the Automatic policy uses the
@@ -639,10 +673,16 @@ export function finalEncoderKind(
  *  The layers decide for every encoder. The picture decides for the processor: the streamed engine exists
  *  to bound x264's frame and lookahead memory above 2560 x 1440 (FILE_SEQUENCE_MAX_PIXELS), and a file the
  *  graphics chip encodes has no such buffers, so a picture the chip encodes is drawn and encoded in one command
- *  (render.ts builds that command with the streamed engine's thread limits). One command opens all of its inputs
- *  at once, and draws what the streamed engine's producers draw part by part, so for the chip the picture decides past
- *  CHIP_ONE_PASS_MAX_CLIPS clips, for an export the streamed engine draws in more than one part (`streamedInOnePart`), and at a
- *  frame rate that is not whole, where the streamed engine's frame window is not the canvas's (`streamedOnCanvasFrames`). */
+ *  (render.ts builds that command with the streamed engine's thread limits). So is a picture x264 delivers above
+ *  LARGE_PICTURE_PIXELS (`processor-large`): there x264 holds the frames of one thread and a 10-frame lookahead on either
+ *  engine, and the streamed engine only adds its producer and the raw frames queued on both sides of the pipe between it and
+ *  the final, about 600 MiB at 8K (art-daddy/backlog#599: 2 s of 8192 x 4096 with the end card, the watermark and sound peaked
+ *  at 3,721 MiB resident streamed, 81 to 119 MiB over the least limits, and at 3,111 MiB in one command, the same file byte for
+ *  byte). One command opens all of its inputs at once, and draws what the streamed engine's producers draw part by part, so for
+ *  both the picture decides past CHIP_ONE_PASS_MAX_CLIPS clips, for an export the streamed engine draws in more than one part
+ *  (`streamedInOnePart`), and at a frame rate that is not whole, where the streamed engine's frame window is not the canvas's
+ *  (`streamedOnCanvasFrames`). A delivered picture is never larger than the composite (no resolution preset upscales), so
+ *  `processor-large` is read so only for a composite above LARGE_PICTURE_PIXELS too, and as `processor` for any other. */
 export function exceedsOnePass(
   workload: Pick<
     RenderWorkload,
@@ -657,11 +697,14 @@ export function exceedsOnePass(
   composite: { width: number; height: number },
   encoder: FinalEncoderKind,
 ): boolean {
+  const asTheChip =
+    encoder === "chip" ||
+    (encoder === "processor-large" && composite.width * composite.height > LARGE_PICTURE_PIXELS);
   return (
     workload.peakVisualLayers > 4 ||
     (workload.width * workload.height > 1920 * 1080 && workload.peakMediaLayers > 1) ||
     (exceedsFileSequencePicture(composite) &&
-      (encoder === "processor" ||
+      (!asTheChip ||
         workload.visualClips > CHIP_ONE_PASS_MAX_CLIPS ||
         !streamedInOnePart(workload) ||
         !streamedOnCanvasFrames(workload)))
@@ -838,10 +881,11 @@ export function describeExportSize(bytes: number | null): string {
   return `about ${gigabytes < 10 ? gigabytes.toFixed(1) : Math.round(gigabytes)} GB`;
 }
 
+// Memory is never a finding that holds an export (the owner, 16 Dec 2026: "dont pause exports on low memory, let the pc handle it"):
+// the plan still chooses how gently an export runs, and `memory_unknown` only says nothing was measured.
 export type ExportPreflightReason =
   | "outside_promise"
   | "memory_unknown"
-  | "memory_shortage"
   | "disk_unknown"
   | "disk_shortage"
   | "temporary_limit"
@@ -853,7 +897,6 @@ export type ExportPreflightReason =
 // The user is asked about a problem the export is known to have, never about a measurement that is missing.
 const KNOWN_PROBLEM: Record<ExportPreflightReason, boolean> = {
   outside_promise: true,
-  memory_shortage: true,
   disk_shortage: true,
   temporary_limit: true,
   execution_limit: true,
@@ -925,9 +968,9 @@ export function assessExport(
   resources: ExportResources,
   measured: ExportEstimates,
   budgets: ExportBudgets,
-  /** The memory verdict when the exporter plans a rung (exportPlan.ts): memory is short only when even the
-   *  gentlest rung does not fit. Without it, today's rule: the measured peak against what the PC and the
-   *  app allow. */
+  /** The exporter's plan of a rung (exportPlan.ts), when there is one: it says only whether this PC measured anything
+   *  like the export. Without it, whether the measured peak and the PC's figures are known. Memory never makes a
+   *  finding that holds an export (16 Dec 2026). */
   memoryPlan?: Plan,
 ): ExportAssessment {
   const valid = (value: number | null): value is number =>
@@ -942,20 +985,16 @@ export function assessExport(
   const promiseLine = promiseLineOf(workload);
   const reasons: ExportPreflightReason[] = [];
   if (promiseLine === "outside") reasons.push("outside_promise");
-  const memory = estimates.memoryBytes;
+  // Nothing measured is still said (the report counts it); it asks nothing.
   if (memoryPlan) {
-    if (!memoryPlan.fits) reasons.push("memory_shortage");
-    // Nothing measured is still said (the report counts it), though it only asks below the reserve.
-    else if (memoryPlan.basis === "unmeasured" || memoryPlan.basis === "unknown_pc")
+    if (memoryPlan.basis === "unmeasured" || memoryPlan.basis === "unknown_pc")
       reasons.push("memory_unknown");
   } else if (
-    memory === null ||
+    estimates.memoryBytes === null ||
     !valid(resources.available_memory_bytes) ||
     !valid(budgets.memoryBytes)
   )
     reasons.push("memory_unknown");
-  else if (memory > Math.min(resources.available_memory_bytes, budgets.memoryBytes))
-    reasons.push("memory_shortage");
   const temporary = estimates.temporaryBytes;
   const final = estimates.finalBytes;
   if (
@@ -1024,8 +1063,9 @@ export interface ExportOptions {
    *  edit of 14 HD clips), and the streamed final's x264 on four threads up to DCI 4K at the normal setting, where today's command
    *  runs one up to 1080p and two above (`finalEncoderPolicy`, art-daddy/backlog#596: at most half a GiB more at the peak on the
    *  runners it was measured on). A frugal plan never changes what is drawn, only how; the file differs only as x264's encode of it does
-   *  on another thread count (the same settings, its size within 0.05% where measured). It is held to what staging 0a8cffaf built
-   *  (the frugal fixture of exportFullGuard.test.ts). Left out of a frugal build too, so that it stays today's command, though
+   *  on another thread count (the same settings, its size within 0.05% where measured). It is held to what staging 0a8cffaf built,
+   *  leaner only for a streamed picture above LARGE_PICTURE_PIXELS (the frugal fixtures of exportFullGuard.test.ts). Left out
+   *  of a frugal build too, so that it stays today's command, though
    *  they spend less memory and so make no export one that spends extra memory: the spans fix 4 joins end to end (render.ts
    *  `joinPlan`), and the watermark made once (a frugal build draws it as that build did, `markEachFrame`). */
   frugal?: boolean;

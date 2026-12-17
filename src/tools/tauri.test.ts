@@ -19,6 +19,8 @@ interface RunArgs {
   progress: boolean;
   onStdout: FakeChannel<string>;
   exportWork?: boolean;
+  lookWork?: boolean;
+  backgroundWork?: boolean;
 }
 interface RunOutput {
   code: number | null;
@@ -179,6 +181,70 @@ describe("TauriCommandRunner — sidecar wiring", () => {
       ["finished.mp4", true],
       ["poster.mp4", "absent"],
       ["after.mp4", "absent"],
+    ]);
+  });
+
+  // art-daddy/backlog#273: a look's frame processes ran at the window's speed while an export's ran at full speed. A look's
+  // frame process now says so, the same way and only then; an export's own command stays an export's.
+  it("says a command is a look's frame process exactly when the look pool starts it, and an export's stays an export's", async () => {
+    const { launchForExport, launchForLook } = await import("./command");
+    const { LookPool } = await import("./lookPool");
+    const runner = new TauriCommandRunner();
+    await new LookPool().runner(runner).run("ffmpeg", ["-i", "frame.mp4"]);
+    await launchForLook(() => runner.run("ffmpeg", ["-i", "launched.mp4"]));
+    // A look's probe, outside the pool: as before.
+    await runner.run("ffprobe", ["-v", "error", "probe.mp4"]);
+    // Started once the look's launch had returned: not the look's.
+    await launchForLook(() => Promise.resolve()).then(() =>
+      runner.run("ffmpeg", ["-i", "after.mp4"]),
+    );
+    // An export's command started inside a look's launch is the export's, never both.
+    await launchForLook(() => launchForExport(() => runner.run("ffprobe", ["export.mp4"])));
+    expect(
+      runs.map((r) => [
+        r.args.args.find((arg) => arg.endsWith(".mp4")),
+        "lookWork" in r.args ? r.args.lookWork : "absent",
+        "exportWork" in r.args ? r.args.exportWork : "absent",
+      ]),
+    ).toEqual([
+      ["frame.mp4", true, "absent"],
+      ["launched.mp4", true, "absent"],
+      ["probe.mp4", "absent", "absent"],
+      ["after.mp4", "absent", "absent"],
+      ["export.mp4", "absent", true],
+    ]);
+  });
+
+  // art-daddy/backlog#273: a look took 7 to 51 s beside an import's preview copy or the speech engine at the same priority,
+  // 3 s alone. Work nobody waits on now says so, the same way and only then, and the app runs it below normal priority; an
+  // export's or a look's command is never background work, whatever launched it.
+  it("says a command is background work exactly when the index's runner starts it, and never an export's or a look's", async () => {
+    const { backgroundRunner, launchForBackground, launchForExport, launchForLook } =
+      await import("./command");
+    const runner = new TauriCommandRunner();
+    await backgroundRunner(runner).run("ffmpeg", ["-i", "copy.mp4"]);
+    await launchForBackground(() => runner.run("ffprobe", ["-v", "error", "poster.mp4"]));
+    // A look's probe, outside the index: as before.
+    await runner.run("ffprobe", ["-v", "error", "probe.mp4"]);
+    // Started once the background launch had returned: not background work.
+    await launchForBackground(() => Promise.resolve()).then(() =>
+      runner.run("ffmpeg", ["-i", "after.mp4"]),
+    );
+    // An export's or a look's command started inside a background launch is theirs, never background work.
+    await launchForBackground(() => launchForExport(() => runner.run("ffprobe", ["export.mp4"])));
+    await launchForBackground(() => launchForLook(() => runner.run("ffmpeg", ["-i", "look.mp4"])));
+    expect(
+      runs.map((r) => [
+        r.args.args.find((arg) => arg.endsWith(".mp4")),
+        "backgroundWork" in r.args ? r.args.backgroundWork : "absent",
+      ]),
+    ).toEqual([
+      ["copy.mp4", true],
+      ["poster.mp4", true],
+      ["probe.mp4", "absent"],
+      ["after.mp4", "absent"],
+      ["export.mp4", "absent"],
+      ["look.mp4", "absent"],
     ]);
   });
 

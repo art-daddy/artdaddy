@@ -67,7 +67,6 @@ import {
   whenExportTelemetrySettles,
   whenExportsSettle,
 } from "./exportQueue";
-import { UNMEASURED_RESERVE_BYTES } from "./exportPlan";
 import { LEAN_FLAG_NAMES } from "./leanOptions";
 import { setCanvasTool } from "./ops";
 import { addClipsTool } from "./placement";
@@ -356,12 +355,13 @@ afterEach(async () => {
     __setExportFlag(flag, true);
 });
 
-/** What the app process prints when the PC ran short of memory with the export at `peak` bytes. */
+/** What the app process prints of an export whose workers held `peak` bytes at most. */
 const resident = (peak: number): string =>
-  `native render resident: ${JSON.stringify({ limit: 3.5 * GIB, sampled_peak: peak, workers_at_peak: [] })}\n`;
-const FLOOR =
-  "native render failed: render memory floor crossed: the PC has 410 MiB left and keeps 768 MiB for itself\n";
-const SHORT = resident(1.2 * GIB) + FLOOR;
+  `native render resident: ${JSON.stringify({ sampled_peak: peak, workers_at_peak: [] })}\n`;
+/** The PC really ran out: the system ended the export's worker for lack of memory (Linux's out-of-memory killer, macOS's memory
+ *  kill). The app stops no export for memory itself (the owner, 16 Dec 2026). */
+const KILLED = "native render failed: worker exited with signal: 9 (SIGKILL)\n";
+const SHORT = resident(1.2 * GIB) + KILLED;
 /** One block of ffmpeg's `-progress` output: the render has made `frame` pictures, `outMs` of the video. */
 const progressBlock = (frame: number, outMs: number): string =>
   `frame=${frame}\nfps=30\nout_time_us=${outMs * 1000}\nspeed=1.0x\nprogress=continue\n`;
@@ -428,10 +428,10 @@ describe("the app starts an export again by itself when the PC ran short of memo
     });
     expect(listExportRecords()[0].restarting).toBeUndefined();
     expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
-    // What the decision was shown: a memory stop at the PC's floor, and no stop for standing still. Its words do not name the chip.
+    // What the decision was shown: the system ended it for memory, and no stop for standing still. Its words do not name the chip.
     expect(restartDecisions()[0].failure).toEqual({
       code: "memory_limit",
-      guard: "pc_floor",
+      guard: "os",
       stopKind: null,
       stopSeconds: null,
       namesChip: false,
@@ -464,8 +464,8 @@ describe("the app starts an export again by itself when the PC ran short of memo
 
     // Each attempt told the truth about itself; neither carries the restart (the client send is held).
     expect(reported.map((r) => r.status)).toEqual(["failed", "done"]);
-    expect(reported[0]).toMatchObject({ limit: "pc_floor" });
-    expect(story(reported[0])).toContain("guard_tripped:pc_floor");
+    expect(reported[0]).toMatchObject({ limit: "os" });
+    expect(story(reported[0])).toContain("guard_tripped:os_refusal");
     for (const report of reported) {
       expect(story(report)).not.toContain("retry:app");
       expect(story(report)).not.toContain("retry:try_again");
@@ -726,12 +726,14 @@ describe("the app starts an export again by itself when the PC ran short of memo
     });
   });
 
-  it("does not ask the person anything: a question the pre-start check would put is a refusal, and the failure stands", async () => {
+  // The owner, 16 Dec 2026: "dont pause exports on low memory, let the pc handle it". The restart is asked nothing at its door about
+  // memory, however short of it the PC still is by the check's own measure: it starts, and the PC handles it.
+  it("does not ask the person anything, and is not refused at its door for memory: the restart starts", async () => {
     const t = await setup();
     const first = await t.exportNow();
     await flush();
     // What this PC has learned since: the export needs more memory than the PC has free for the gentler setting, which the
-    // pre-start check of the new export would ask the person about.
+    // pre-start check of the new export asked the person about until 0.32.0 (and so refused the restart).
     const descriptor = (t.jobs.submitted[0].meta.telemetry as Any).calibration;
     useExportJob.getState().rememberCalibration({
       ...descriptor,
@@ -743,12 +745,12 @@ describe("the app starts an export again by itself when the PC ran short of memo
     pc.available = 3 * GIB;
     t.jobs.exit(first.job_id, -1, SHORT);
     await flush(40);
-    expect(t.jobs.submitted).toHaveLength(1);
-    expect(listExportRecords()[0]).toMatchObject({ job_id: first.job_id, state: "failed" });
-    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible", "refused_at_door"]);
+    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+    expect(t.jobs.submitted).toHaveLength(2);
+    expect(rungOf(t.jobs.submitted[1])).toBeGreaterThan(0); // gentler than the setting that failed
+    t.jobs.exit(t.jobs.submitted[1].id, 0);
+    expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "done" });
     await whenExportsSettle();
-    await whenExportTelemetrySettles();
-    expect(reported.map((r) => r.status)).toEqual(["failed"]);
   });
 
   // A heads-up (the export is expected to take a while) is not a shortage: the person was told, continued, and the export ran
@@ -1076,8 +1078,7 @@ describe("what the reports say of an export the app started again", () => {
 // a second failure attributable. So it asks for the gentler setting and for no change of recipe; if that attempt fails too, the
 // person's Try again is the one that goes to 0.27.0's recipe.
 describe("an export the app starts again after one that ran a lean render path", () => {
-  const FLOOR_ERROR =
-    "native render failed: render memory floor crossed: the PC has 410 MiB left and keeps 768 MiB for itself";
+  const KILLED_ERROR = KILLED.trim();
   async function failsShort(
     lean: { readonly ran: readonly string[]; readonly kept: readonly string[] } | undefined,
   ) {
@@ -1106,7 +1107,7 @@ describe("an export the app starts again after one that ran a lean render path",
         await t.jobs.submit({ id, lane: "export", program: "ffmpeg", args: ["x"], meta: {} });
         await held;
         t.jobs.exit(id, -1, SHORT);
-        throw new Error(FLOOR_ERROR);
+        throw new Error(KILLED_ERROR);
       },
     });
     offerExportRetry(sub.job_id, async (minRung, from, options) => {
@@ -1813,67 +1814,83 @@ describe("an export whose final x264 runs four threads (art-daddy/backlog#596)",
     await whenExportsSettle();
   });
 
-  // Review of art-daddy/artdaddy#190, round 2 (B1 not fixed). An 8 GiB PC with 1,500 MiB available before the first attempt and after it is cleaned
-  // up keeps 375 MiB for itself (a quarter of what was free, budget.rs `pc_floor`); at 1080 x 1920 the Windows runner measured the final's x264 at
-  // 847 MiB on one thread and 1,252 MiB on four, so only the four threads cross that floor. Under the 2 GB the pre-start check asks for an export
-  // nothing was measured for, the person is asked about memory first, and Start anyway is their choice to go on with what there is. The app's restart
-  // after the four threads' late stop is the same export, on the old count: it must not ask that again (for a restart, a question is a refusal) and
-  // so undo the choice. What the person did not choose to go past still refuses it at the door, as before.
-  describe("after the person chose to start it despite too little free memory", () => {
+  // Review of art-daddy/artdaddy#190, round 2 (B1 not fixed): the app's restart after the four threads' late failure is the same export, on the
+  // old count, so it must not ask again what the person chose to start the export despite (for a restart, a question is a refusal) and so undo the
+  // choice. Until 16 Dec 2026 that choice was Start anyway on too little free memory; memory is never asked about now, so the choice left is Start
+  // anyway on too little room for the file, and the late failure left is the system ending the worker for memory (Windows' STATUS_NO_MEMORY, at
+  // the 1,252 MiB the Windows runner measured the four threads' x264 at for 1080 x 1920). What the person did not choose to go past still refuses
+  // the restart at the door, as before. The rows that pinned the 2 GB the memory question asked for went with that question. The room question
+  // needs the export's sizes, which a first export has not measured, so each test first teaches this PC a run of the export at the old count.
+  describe("after the person chose to start it despite too little room for the file", () => {
     /** The count the 1080 x 1920 final ran before art-daddy/backlog#596. */
     const OLD_PORTRAIT = { threads: "1", encoder: "x264-crf" };
     const MADE_60_PERCENT = { fraction: 0.3, step: 0, steps: 2 } as const;
-    /** The app process's words when the PC's floor stops the four-thread run of an export that began with `free` available on an 8 GiB PC: the floor
-     *  is 768 MiB, or a quarter of `free` where that is less (budget.rs `pc_floor`), and the run left 127 MiB less than it. At the review's point,
-     *  1,252 MiB in use and 248 left of a 375 MiB floor. */
-    const floorStop = (free: number): string => {
-      const floor = Math.min(768, Math.floor(free / 4 / MIB));
-      const left = floor - 127;
-      return (
-        resident(free - left * MIB) +
-        `native render failed: render memory floor crossed: the PC has ${left} MiB left and keeps ${floor} MiB for itself\n`
-      );
-    };
+    /** The system ended the four-thread run's worker for memory with 1,252 MiB in use (Windows' STATUS_NO_MEMORY). */
+    const OUT_OF_MEMORY =
+      resident(1252 * MIB) + "native render failed: worker exited with exit code: 0xc0000017\n";
+    /** What the drive the file is saved to has free: too little for the file, and room enough. */
+    const FULL = MIB;
+    const ROOMY = 500 * GIB;
     const question = () => useExportQuestions.getState().open?.question;
     const answer = (choice: "continue" | "start_anyway") =>
       answerQuestion(useExportQuestions.getState().open!.id, choice, "dialog");
+    /** The row of the export under test: the last one, after the first export that taught the sizes. */
+    const lastRecord = () => listExportRecords().at(-1);
+    /** Teaches this PC the export's sizes as every PC that exported it before the update has them: a finished run at the old count, a 6 MB file
+     *  and 1 MB of working space, which peaked at 900 MiB (a figure for the test). The pre-start check reads the sizes for the four threads too,
+     *  and the restart, which runs the old count, at its door. That peak with what four threads may add fits the 8 GiB free, so the four threads
+     *  run. The descriptor is that of a first export of the project, cancelled: nothing is measured before it, so it is asked nothing. */
+    async function teachSizes(t: Awaited<ReturnType<typeof streamedAt>>) {
+      const warm = await t.exportNow("warm");
+      await flush();
+      const descriptor = (t.jobs.submitted[0].meta.telemetry as Any).calibration;
+      cancelExport(warm.job_id, "app");
+      await whenExportsSettle();
+      useExportJob.getState().rememberCalibration({
+        ...descriptor,
+        encoder: OLD_PORTRAIT.encoder,
+        settings: "extra_memory",
+        elapsedSeconds: 2 * descriptor.workload.durationSeconds,
+        finalBytes: 6_000_000,
+        memoryBytes: 900 * MIB,
+        temporaryBytes: 1_000_000,
+      });
+    }
     afterEach(() => {
       __resetExportQuestions();
       __setExportConfirmationForTests(null);
     });
 
     it.each([
-      ["1,500 MiB, the review's point", 1500 * MIB, true],
-      ["a byte under the 2 GB the check asks for", UNMEASURED_RESERVE_BYTES - 1, true],
-      ["the 2 GB it asks for, where nothing is asked", UNMEASURED_RESERVE_BYTES, false],
+      ["too little room for the file, started anyway", FULL, true],
+      ["room for the file, where nothing is asked", ROOMY, false],
     ] as const)(
-      "with %s free before and after the first attempt: the four threads stop late, and the app starts it again on the old count, asks nothing and delivers the file",
+      "with %s: the four threads fail late, and the app starts it again on the old count, asks nobody and delivers the file",
       async (_point, free, asks) => {
-        pc.available = free;
+        pc.destinationFree = free;
         const t = await streamedAt(1080, 1920);
+        await teachSizes(t);
         mountQuestionHost();
         const reply = t.exportNow();
         if (asks) {
-          await vi.waitFor(() => expect(question()?.kind).toBe("memory"));
+          await vi.waitFor(() => expect(question()?.kind).toBe("output_space"));
           answer("start_anyway");
         }
         const first = await reply;
         expect(first.ok, JSON.stringify(first)).not.toBe(false);
         await flush();
-        expect(t.jobs.submitted).toHaveLength(1);
-        expect(finalX264(t.jobs.submitted[0]), "nothing measured: the four threads run").toEqual(
-          FOUR,
-        );
+        expect(t.jobs.submitted).toHaveLength(2);
+        expect(finalX264(t.jobs.submitted[1]), "the four threads fit: they run").toEqual(FOUR);
         useExportJob.getState().update(MADE_60_PERCENT);
-        t.jobs.exit(first.job_id, -1, floorStop(free));
+        t.jobs.exit(first.job_id, -1, OUT_OF_MEMORY);
         await flush(40);
 
         expect(question(), "the restart asks nobody").toBeUndefined();
         expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
-        expect(t.jobs.submitted).toHaveLength(2);
-        const second = t.jobs.submitted[1];
+        expect(t.jobs.submitted).toHaveLength(3);
+        const second = t.jobs.submitted[2];
         expect(finalX264(second), "the restart runs the old count").toEqual(OLD_PORTRAIT);
-        expect(listExportRecords()[0]).toMatchObject({
+        expect(lastRecord()).toMatchObject({
           state: "running",
           attempt: 2,
           restartReason: "extra_memory",
@@ -1888,36 +1905,38 @@ describe("an export whose final x264 runs four threads (art-daddy/backlog#596)",
       },
     );
 
-    it("is the same where no dialog is there to ask: the message box's Continue on the memory question is the person's choice too", async () => {
+    it("is the same where no dialog is there to ask: the message box's Continue on the room question is the person's choice too", async () => {
       const told: string[] = [];
       __setExportConfirmationForTests(async (message) => {
         told.push(message);
         return "continue";
       });
-      pc.available = 1500 * MIB;
+      pc.destinationFree = FULL;
       const t = await streamedAt(1080, 1920);
+      await teachSizes(t);
       const first = await t.exportNow();
       expect(first.ok, JSON.stringify(first)).not.toBe(false);
       expect(told).toHaveLength(1);
-      expect(told[0]).toMatch(/Not enough free memory/);
+      expect(told[0]).toMatch(/Not enough space for the exported file/);
       await flush();
-      expect(finalX264(t.jobs.submitted[0])).toEqual(FOUR);
+      expect(finalX264(t.jobs.submitted[1])).toEqual(FOUR);
       useExportJob.getState().update(MADE_60_PERCENT);
-      t.jobs.exit(first.job_id, -1, floorStop(1500 * MIB));
+      t.jobs.exit(first.job_id, -1, OUT_OF_MEMORY);
       await flush(40);
       expect(told, "nobody is asked again").toHaveLength(1);
       expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
-      expect(t.jobs.submitted).toHaveLength(2);
-      expect(finalX264(t.jobs.submitted[1])).toEqual(OLD_PORTRAIT);
-      t.jobs.exit(t.jobs.submitted[1].id, 0);
+      expect(t.jobs.submitted).toHaveLength(3);
+      expect(finalX264(t.jobs.submitted[2])).toEqual(OLD_PORTRAIT);
+      t.jobs.exit(t.jobs.submitted[2].id, 0);
       expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "done" });
       await whenExportsSettle();
       expect(await t.fs.exists(DEST)).toBe(true);
     });
 
-    it("honours the choice when it is made after a first retry: the person's Try again is asked about memory and started anyway, and its own late stop is started again by itself and delivered", async () => {
-      pc.available = 3200 * MIB;
+    it("honours the choice when it is made after a first retry: the person's Try again is asked about the room for the file and started anyway, and its own late failure is started again by itself and delivered", async () => {
+      pc.destinationFree = ROOMY;
       const t = await streamedAt(1080, 1920);
+      await teachSizes(t);
       mountQuestionHost();
       const first = await t.exportNow(); // room enough: nothing is asked
       expect(first.ok, JSON.stringify(first)).not.toBe(false);
@@ -1926,84 +1945,86 @@ describe("an export whose final x264 runs four threads (art-daddy/backlog#596)",
       t.jobs.exit(first.job_id, -1, "native render failed: ffmpeg exited with code 1\n");
       expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "failed" });
       expect(restartDecisions()).toEqual([]);
-      // The PC has 1,500 MiB now. The person's Try again is asked about memory, and they start it anyway.
-      pc.available = 1500 * MIB;
+      // The drive has filled up since. The person's Try again is asked about the room for the file, and they start it anyway.
+      pc.destinationFree = FULL;
       const again = retryExport(first.job_id);
-      await vi.waitFor(() => expect(question()?.kind).toBe("memory"));
+      await vi.waitFor(() => expect(question()?.kind).toBe("output_space"));
       answer("start_anyway");
       await again;
       await flush();
-      expect(t.jobs.submitted).toHaveLength(2);
-      const retried = t.jobs.submitted[1];
+      expect(t.jobs.submitted).toHaveLength(3);
+      const retried = t.jobs.submitted[2];
       expect(finalX264(retried), "the Try again runs the four threads").toEqual(FOUR);
       useExportJob.getState().update(MADE_60_PERCENT);
-      t.jobs.exit(retried.id, -1, floorStop(1500 * MIB));
+      t.jobs.exit(retried.id, -1, OUT_OF_MEMORY);
       await flush(40);
 
       expect(question(), "the restart asks nobody").toBeUndefined();
       expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
-      expect(t.jobs.submitted).toHaveLength(3);
-      expect(finalX264(t.jobs.submitted[2])).toEqual(OLD_PORTRAIT);
-      t.jobs.exit(t.jobs.submitted[2].id, 0);
+      expect(t.jobs.submitted).toHaveLength(4);
+      expect(finalX264(t.jobs.submitted[3])).toEqual(OLD_PORTRAIT);
+      t.jobs.exit(t.jobs.submitted[3].id, 0);
       expect(await whenExportEnds(retried.id)).toMatchObject({ state: "done" });
       await whenExportsSettle();
       expect(await t.fs.exists(DEST)).toBe(true);
     });
 
     it.each([
-      ["nothing was asked: it started with 3,200 MiB free", "room"],
+      ["nothing was asked: there was room for the file when it started", "room"],
       ["the person made room when asked and pressed Continue", "continue"],
     ] as const)(
-      "still refuses the restart at the door, as before, when %s and the PC has 1,500 MiB when it would start again",
+      "still refuses the restart at the door, as before, when %s and the drive is full when it would start again",
       async (_how, how) => {
-        pc.available = how === "room" ? 3200 * MIB : 1500 * MIB;
+        pc.destinationFree = how === "room" ? ROOMY : FULL;
         const t = await streamedAt(1080, 1920);
+        await teachSizes(t);
         mountQuestionHost();
         const reply = t.exportNow();
         if (how === "continue") {
-          await vi.waitFor(() => expect(question()?.kind).toBe("memory"));
-          pc.available = 3200 * MIB; // they closed their browser
+          await vi.waitFor(() => expect(question()?.kind).toBe("output_space"));
+          pc.destinationFree = ROOMY; // they emptied their recycle bin
           answer("continue");
         }
         const first = await reply;
         expect(first.ok, JSON.stringify(first)).not.toBe(false);
         await flush();
-        expect(finalX264(t.jobs.submitted[0])).toEqual(FOUR);
-        // Something else takes memory while it runs: 1,500 MiB are left when the four threads stop late and are cleaned up.
-        pc.available = 1500 * MIB;
+        expect(finalX264(t.jobs.submitted[1])).toEqual(FOUR);
+        // Something else fills the drive while it runs: it is full when the four threads fail late and are cleaned up.
+        pc.destinationFree = FULL;
         useExportJob.getState().update(MADE_60_PERCENT);
-        t.jobs.exit(first.job_id, -1, floorStop(3200 * MIB));
+        t.jobs.exit(first.job_id, -1, OUT_OF_MEMORY);
         await flush(40);
 
         expect(question(), "nobody is asked").toBeUndefined();
         expect(restartDecisions().map((d) => d.record)).toEqual(["eligible", "refused_at_door"]);
-        expect(t.jobs.submitted).toHaveLength(1);
-        expect(listExportRecords()[0]).toMatchObject({
+        expect(t.jobs.submitted).toHaveLength(2);
+        expect(lastRecord()).toMatchObject({
           job_id: first.job_id,
           state: "failed",
           canRetry: true,
         });
-        expect((await outcomes())[0]).toMatchObject({ failure_code: "memory_limit" });
+        expect((await outcomes(first.job_id))[0]).toMatchObject({ failure_code: "memory_limit" });
         await whenExportsSettle();
       },
     );
 
     it("never carries the export past the person's Cancel: one in the gap before the restart is admitted stops it for good", async () => {
-      pc.available = 1500 * MIB;
+      pc.destinationFree = FULL;
       const t = await streamedAt(1080, 1920);
+      await teachSizes(t);
       mountQuestionHost();
       const gate = holdTheRestart(t);
       const reply = t.exportNow();
-      await vi.waitFor(() => expect(question()?.kind).toBe("memory"));
+      await vi.waitFor(() => expect(question()?.kind).toBe("output_space"));
       answer("start_anyway");
       const first = await reply;
       await flush();
       gate.arm();
       useExportJob.getState().update(MADE_60_PERCENT);
-      t.jobs.exit(first.job_id, -1, floorStop(1500 * MIB));
+      t.jobs.exit(first.job_id, -1, OUT_OF_MEMORY);
       await flush(40);
       // the restart went past its pre-start check and waits where its delivery is prepared
-      expect(listExportRecords()[0]).toMatchObject({
+      expect(lastRecord()).toMatchObject({
         job_id: first.job_id,
         state: "running",
         restarting: expect.any(String),
@@ -2012,7 +2033,7 @@ describe("an export whose final x264 runs four threads (art-daddy/backlog#596)",
       gate.release();
       expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "cancelled" });
       await whenExportsSettle();
-      expect(t.jobs.submitted).toHaveLength(1);
+      expect(t.jobs.submitted).toHaveLength(2);
       expect(await t.fs.exists(DEST)).toBe(false);
       expect(isDestinationReserved(DEST)).toBe(false);
     });

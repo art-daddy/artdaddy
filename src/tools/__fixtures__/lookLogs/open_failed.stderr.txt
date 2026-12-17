@@ -1,0 +1,20 @@
+11:51:37.932 [Parsed_scale_1 @ 000001a99469d580] [verbose] w:512 h:288 flags:'' interl:0
+11:51:37.933 [Parsed_ass_4 @ 000001a99469d980] [info] libass API version: 0x1705000
+11:51:37.933 [Parsed_ass_4 @ 000001a99469d980] [info] libass source: meson, commit: f61db567e6593df3470e91594bcd4ad2d0473aff
+11:51:37.933 [Parsed_ass_4 @ 000001a99469d980] [verbose] Raster: FreeType 2.14.3
+11:51:37.935 [Parsed_ass_4 @ 000001a99469d980] [info] Shaper: FriBidi 1.0.17 (SIMPLE) HarfBuzz-ng 14.5.0 (COMPLEX)
+11:51:37.935 [Parsed_ass_4 @ 000001a99469d980] [verbose] Initialized
+11:51:37.936 [Parsed_ass_4 @ 000001a99469d980] [info] Loading font file 'fonts\Poppins-Regular.ttf'
+11:51:37.938 [Parsed_ass_4 @ 000001a99469d980] [verbose] File size: 160316
+11:51:37.939 [Parsed_ass_4 @ 000001a99469d980] [info] Using font provider directwrite (with GDI)
+11:51:37.939 [Parsed_ass_4 @ 000001a99469d980] [verbose] File size: 5788
+11:51:37.939 [Parsed_ass_4 @ 000001a99469d980] [verbose] [000001a9946b16e0] Style: Line,Poppins,10.3,&H00FFFFFF,&H00FFFFFF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,0,0,7,0,0,0,1
+11:51:37.939 [Parsed_ass_4 @ 000001a99469d980] [verbose] [000001a9946b16e0] Style: Chip,Poppins,10.3,&H00FFFFFF,&H00FFFFFF,&H59000000,&H59000000,-1,0,0,0,100,100,0,0,3,2,0,5,0,0,0,1
+11:51:37.939 [Parsed_ass_4 @ 000001a99469d980] [verbose] [000001a9946b16e0] Style: Caption,Poppins,12,&H00FFFFFF,&H00FFFFFF,&H59000000,&H59000000,-1,0,0,0,100,100,0,0,3,3,0,7,0,0,0,1
+11:51:37.939 [Parsed_ass_4 @ 000001a99469d980] [info] Added subtitle file: 'grid.ass' (4 styles, 26 events)
+11:51:37.941 [in#0 @ 000001a994691a80] [error] Error opening input: No such file or directory
+11:51:37.942 [error] Error opening input file no_such_file.mp4.
+11:51:37.942 [fatal] Error opening input files: No such file or directory
+11:51:37.942 [info] bench: maxrss=21972KiB
+11:51:37.942 [verbose] 
+11:51:37.942 [verbose] Exiting with exit code -2
