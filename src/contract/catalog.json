@@ -1589,7 +1589,7 @@
           },
           "resolution": {
             "type": "string",
-            "description": "Optional. Output resolution '1K' | '2K' | '4K' for models that list 'resolutions' (nano-banana-pro / nano-banana-2 / nano-banana-2-lite / gpt-image-2 / mai-image-2.7 / mai-image-2.7-flash — gpt-image-2 reaches true 4K; the MAI 2.7 models take '1K' | '2K' only, nano-banana-2-lite '1K' only); omit for the model default. Ignored by other models (they size from aspect_ratio)."
+            "description": "Optional. Output resolution '1K' | '2K' | '4K' for models that list 'resolutions' (nano-banana-pro / nano-banana-2 / nano-banana-2-lite / gpt-image-2 / mai-image-2.7 / mai-image-2.7-flash — gpt-image-2 reaches true 4K for wide or tall output, not square); omit for the model default. Ignored by other models (they size from aspect_ratio). Nano Banana 2 Lite supports 1K only. For 2K or 4K, offer a compatible model; do not silently change the requested size or model. MAI Image 2.7 and 2.7 Flash take 1K or 2K with no references; when editing with references, MAI chooses the size."
           },
           "reference_images": {
             "type": "array",
@@ -1695,7 +1695,7 @@
     },
     {
       "name": "generate_video",
-      "description": "Generate a short AI video clip from a text prompt — optionally animating a still you supply as the first frame (image-to-video), interpolating from a `start_frame` to an `end_frame` (first → last keyframe), or guiding the shot with `reference_images` of a subject to keep consistent. The result is saved to the project asset library (with audio when the model produces it); YOU place it with add_clips, which auto-splits its audio onto an audio track.\n\nBest practice: generate the look first with generate_image, then pass that as `start_frame` (add an `end_frame` to control the landing frame — the clip interpolates start → end).\n\n`model` (default 'veo-3.1-fast'): veo-3.1 | veo-3.1-fast | veo-3.1-lite (fast = cheaper / quicker) — see list_models. `aspect_ratio` '9:16' (default) or '16:9'. `duration` 4 | 6 | 8 seconds (default 8).\n\nReturns IMMEDIATELY with {ok, model, media_ref, kind:'video', status:'generating'} — the clip does NOT exist yet and takes ~1-15 min. The `media_ref` is a real library handle you can pass straight to add_clips (it is placed at the `duration` you asked for); the clip shows a placeholder until the video lands and then fills in by itself.\n\nAn export refuses while any generated media is still pending. Costs real money.",
+      "description": "Generate a short AI video clip from a text prompt — optionally animating a still you supply as the first frame (image-to-video), interpolating from a `start_frame` to an `end_frame` (first → last keyframe), or guiding the shot with `reference_images` of a subject to keep consistent (not on veo-3.1-lite). The result is saved to the project asset library (with audio when the model produces it); YOU place it with add_clips, which auto-splits its audio onto an audio track.\n\nTo control the opening look, use a finished library still as `start_frame` (add an `end_frame` to control the landing frame — the clip interpolates start → end).\n\n`model` (default 'veo-3.1-fast'): veo-3.1 | veo-3.1-fast | veo-3.1-lite — see list_models. `aspect_ratio` '9:16' (default) or '16:9'. `duration` 4 | 6 | 8 seconds (default 8).\n\nReturns IMMEDIATELY with {ok, model, media_ref, kind:'video', status:'generating'} — the clip does NOT exist yet and takes ~1-15 min. The `media_ref` is a real library handle you can pass straight to add_clips (it is placed at the `duration` you asked for); the clip shows a placeholder until the video lands and then fills in by itself.\n\nAn export refuses while any generated media is still pending. Costs real money.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1742,7 +1742,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Optional. Up to 5 library asset ids — one per DISTINCT subject in this shot (e.g. the hero AND the rival character), each kept on-model. Build a reference still per recurring subject first and pass only the ones that actually feature here; anchoring a shot to the WRONG subject's reference makes it render as that subject. A separate mode — don't combine with start_frame/end_frame; always renders at 8s."
+            "description": "Optional. On supported Veo models, use up to three imported image media_refs, one per DISTINCT subject in this shot (e.g. the hero AND the rival character), each kept on-model. Build a reference still per recurring subject first and pass only the ones that actually feature here; anchoring a shot to the WRONG subject's reference makes it render as that subject. Don't use reference-image mode with Veo 3.1 Lite or combine it with start/end frames. References use an 8-second clip."
           },
           "negative_prompt": {
             "type": "string",

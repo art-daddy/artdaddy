@@ -310,18 +310,23 @@ describe("what an image call may ask for is what every image model makes", () =>
     expect(named.sort()).toEqual(union);
   });
 
-  /** The image models a clause of the schema is about: those it names by id, else those whose id holds every word it
-   *  says ("the MAI 2.7 models" -> mai-image-2.7 and mai-image-2.7-flash). */
+  /** The image models a sentence of the schema is about, named by id or by name: "Nano Banana 2 Lite" is
+   *  nano-banana-2-lite, and "MAI Image 2.7 and 2.7 Flash" is mai-image-2.7 and mai-image-2.7-flash. */
   const meant = (subject: string): string[] => {
     const ids = IMAGE_MODELS.map((m) => m.id);
     const named = idsIn(subject).filter((w) => ids.includes(w));
     if (named.length) return named;
-    const words = subject
-      .toLowerCase()
-      .split(/\s+/)
-      .filter((w) => w && !["the", "model", "models", "take", "takes"].includes(w));
-    return words.length ? ids.filter((id) => words.every((w) => id.split("-").includes(w))) : [];
+    const each = subject.split(/\s+and\s+/).map((part) => {
+      const id = part.trim().toLowerCase().replace(/\s+/g, "-");
+      // A name that leaves out the words before it ("2.7 Flash" after "MAI Image 2.7") ends the id it is about.
+      return ids.includes(id) ? [id] : ids.filter((m) => m.endsWith(`-${id}`));
+    });
+    return each.every((found) => found.length) ? each.flat() : [];
   };
+  /** A sentence that limits models to some sizes: "Nano Banana 2 Lite supports 1K only", "… take 1K or 2K with no
+   *  references" (the calls this test makes carry none). */
+  const LIMIT =
+    /^(.+?)\s+(?:supports?|takes?)\s+('?\d+K'?(?:(?:\s*\|\s*|\s+or\s+|\s*,\s*)'?\d+K'?)*)\s+(?:only|with no references)$/;
 
   // The schema names the models with a resolution lever and the sizes any of them is limited to, and says every other
   // model ignores the lever. A size it says a model makes must be the size sent, one beyond a model's limit must be
@@ -330,18 +335,16 @@ describe("what an image call may ask for is what every image model makes", () =>
   it("every image model makes, refuses or ignores each named resolution as the schema says", async () => {
     const text = param("generate_image", "resolution").description;
     const named = quoted(said(text, RESOLUTIONS, "the resolutions"));
-    const [models, limits = ""] = said(
-      text,
-      /list 'resolutions' \(([^)]+)\)/,
-      "the models with a lever",
-    ).split("—");
+    const [models] = said(text, /list 'resolutions' \(([^)]+)\)/, "the models with a lever").split(
+      "—",
+    );
     const levered = idsIn(models);
     const only = new Map<string, string[]>();
-    for (const clause of limits.split(/[;,]/).map((c) => c.trim())) {
-      const limit = /^(.*?)\s*((?:'[^']+'(?:\s*\|\s*)?)+)\s+only$/.exec(clause);
+    for (const sentence of (text ?? "").split(/[.;]\s+/).map((s) => s.trim().replace(/\.$/, ""))) {
+      const limit = LIMIT.exec(sentence);
       if (!limit) continue;
-      expect(meant(limit[1]), `"${clause}" is about no image model`).not.toEqual([]);
-      for (const id of meant(limit[1])) only.set(id, quoted(limit[2]));
+      expect(meant(limit[1]), `"${sentence}" is about no image model`).not.toEqual([]);
+      for (const id of meant(limit[1])) only.set(id, limit[2].match(/\d+K/g)!);
     }
     expect([...only.keys()].filter((id) => !levered.includes(id))).toEqual([]);
     const wrong: string[] = [];

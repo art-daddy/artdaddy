@@ -96,15 +96,24 @@ async function load() {
 }
 
 describe("the levers the generate_video schema offers every model", () => {
-  const REFS = Number(
-    /Up to (\d+) library asset ids/.exec(
-      param("generate_video", "reference_images").description ?? "",
-    )?.[1],
-  );
+  const refsText = param("generate_video", "reference_images").description ?? "";
+  const COUNTS: Record<string, number> = { two: 2, three: 3, four: 4, five: 5 };
+  const most = /use up to (\w+) imported image media_refs/.exec(refsText)?.[1] ?? "";
+  const REFS = COUNTS[most] ?? Number(most);
+  /** The video model the schema says not to use reference shots with, by its id ("Veo 3.1 Lite" is veo-3.1-lite). */
+  const unreferenced = (
+    /Don't use reference-image mode with (.+?) or combine it/.exec(refsText)?.[1] ?? ""
+  )
+    .toLowerCase()
+    .replace(/\s+/g, "-");
 
-  it("are taken by every video model the schema offers: a first frame, a first and a last frame, reference shots", async () => {
+  it("are taken by every video model the schema offers them to: a first frame, a first and a last frame, reference shots", async () => {
     const { run, sent } = await load();
     expect(REFS).toBeGreaterThan(1);
+    expect(offered("generate_video")).toContain(unreferenced);
+    // The tool's own text leaves out the same model where it names reference shots.
+    const description = TOOLS.find((t) => t.name === "generate_video")?.description ?? "";
+    expect(description).toContain(`keep consistent (not on ${unreferenced})`);
     const wrong: string[] = [];
     for (const model of offered("generate_video")) {
       const base = { prompt: "a red kite", model };
@@ -118,6 +127,7 @@ describe("the levers the generate_video schema offers every model", () => {
       reply = await run("generate_video", { ...base, start_frame: "first", end_frame: "last" });
       if (reply.ok !== true || sent()?.args.end_frame !== "end_frame" || !sent()?.media.end_frame)
         wrong.push(`${model}, first and last frame: ${reply.error ?? "not sent"}`);
+      if (model === unreferenced) continue;
       const refs = Array.from({ length: REFS }, (_, i) => `subject_${i}`);
       reply = await run("generate_video", { ...base, reference_images: refs });
       if (
