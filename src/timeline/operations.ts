@@ -18,7 +18,7 @@
 //   2. Throw `OpError` to refuse. The caller's apply turns that into `{ok:false}` with nothing
 //      written; inside a gesture it rolls the whole intent back.
 //   3. Frames come from the timeline (`canvasFps`), so a caller never does fps math itself.
-import { OpError } from "./errors";
+import { OpError, clipGone } from "./errors";
 import { canvasFps, newId, toFrames } from "./frames";
 import {
   appendMediaClip,
@@ -68,17 +68,9 @@ function assertEditable(track: Track): void {
     throw new OpError(`track '${track.id}' is locked — unlock it to edit its clips`);
 }
 
-/** A clip id the timeline no longer holds.
- *
- *  A bare "not found" tells the model nothing it can act on, so it retries the same dead id.
- *  The id was almost always valid when it was read: a manual delete, an undo, or a checkpoint
- *  restore moved underneath the turn, and nothing reports those to the agent. Name the
- *  recovery ("re-read with get_timeline for current ids"). */
+/** A clip id the timeline does not hold, in the words every clip-id tool uses (`clipGone`). */
 export function missingClip(clipId: unknown): OpError {
-  return new OpError(
-    `clip '${String(clipId)}' no longer exists — it was removed, or the timeline changed ` +
-      "under this turn; re-read get_timeline for current ids",
-  );
+  return new OpError(clipGone(clipId));
 }
 
 export function requireClip(timeline: Timeline, clipId: unknown): [Track, Clip] {

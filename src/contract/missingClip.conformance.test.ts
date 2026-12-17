@@ -10,7 +10,7 @@ import { joinPath } from "../tools/store";
 type Any = any;
 
 // Every tool that takes a clip id must, when that clip is gone, tell the model so in words it can
-// act on: the id, that it no longer exists, and to re-read get_timeline. One user's session hit a
+// act on: the id, that it isn't on the current timeline, and to re-read get_timeline. One user's session hit a
 // clip removed between reading the timeline and acting on it, and the refusal gave no way to tell
 // a stale id from a typo. 3ba29aa added `missingClip` at the sites that were seen; this walks
 // EVERY such tool in the contract, with otherwise-VALID arguments, so the only thing wrong with
@@ -89,7 +89,7 @@ describe("every clip-id tool explains a missing clip actionably", () => {
     expect(r.ok, `${name} accepted a clip that does not exist`).toBe(false);
     const msg = String(r.error ?? "");
     expect(msg, `${name}: ${msg}`).toContain(GONE);
-    expect(msg, `${name}: ${msg}`).toMatch(/no clip|no longer exists|not found|does not exist/i);
+    expect(msg, `${name}: ${msg}`).toMatch(/isn't on the current timeline/);
     expect(msg, `${name}: ${msg}`).toMatch(/get_timeline/);
   };
 
@@ -118,14 +118,14 @@ describe("every clip-id tool explains a missing clip actionably", () => {
     const gone = (await reg.run("unlink_clips", { clip_ids: [GONE] })) as Any;
     expect(gone.ok).toBe(false);
     expect(gone.error).toContain(GONE);
-    expect(gone.error).toMatch(/no longer exists/);
+    expect(gone.error).toMatch(/isn't on the current timeline/);
     expect(gone.error).toMatch(/get_timeline/);
     await unchanged();
 
     const unlinked = (await reg.run("unlink_clips", { clip_ids: [there] })) as Any;
     expect(unlinked.ok).toBe(false);
     expect(unlinked.error).toMatch(/no linked clips to unlink/);
-    expect(unlinked.error).not.toMatch(/no longer exists|get_timeline/);
+    expect(unlinked.error).not.toMatch(/current timeline|get_timeline/);
     await unchanged();
   });
 });

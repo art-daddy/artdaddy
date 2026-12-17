@@ -18,6 +18,7 @@
 // frames-vs-seconds mapping and the timeline itself are the app's own code.
 //
 // The shape is shared with the lab's Copilot host, which calls `useFootage` the way the harness does.
+import { missingClipMessage } from "../contract/params";
 import { CAPTION_DEFAULT_POSITION } from "../tools/captions";
 import { kindOf } from "../media/formats";
 import type { CommandRunner } from "../tools/command";
@@ -738,10 +739,7 @@ export function useFootage(
     if (clipId) {
       const tl = await timeline();
       const found = findClip(tl, clipId);
-      if (!found)
-        return {
-          error: `${tool}: no clip '${clipId}' on the timeline (read get_timeline for the ids)`,
-        };
+      if (!found) return { error: missingClipMessage(tool, clipId) };
       const clip = found[1];
       if (!clip.media_ref)
         return { error: `clip ${clipId} has no source media to inspect (e.g. a text clip).` };
@@ -1124,8 +1122,7 @@ export function useFootage(
     let group: string | null = null;
     if (wantId) {
       const found = findClip(tl, wantId);
-      if (!found)
-        return { ok: false, error: `get_transcript: no clip '${wantId}' on the timeline` };
+      if (!found) return { ok: false, error: missingClipMessage("get_transcript", wantId) };
       group =
         typeof found[1].link_group === "string" && found[1].link_group ? found[1].link_group : null;
     }

@@ -320,13 +320,15 @@ describe("deleting", () => {
     const t = scene();
     const r = removeClips(t, ["gone", "x"]);
     expect(r.removed).toBe(1);
-    expect(r.notes).toEqual([expect.stringMatching(/clip 'gone' no longer exists.*get_timeline/)]);
+    expect(r.notes).toEqual([
+      expect.stringMatching(/Clip 'gone' isn't on the current timeline.*get_timeline/),
+    ]);
     expect(ids(t, "v1")).toEqual(["v"]);
   });
 
   it("deleting only ids that are no longer there is refused, naming the id as gone", () => {
     expect(() => removeClips(scene(), ["gone"])).toThrow(
-      /clip 'gone' no longer exists.*get_timeline/,
+      /Clip 'gone' isn't on the current timeline.*get_timeline/,
     );
     expect(() => removeClips(scene(), [])).toThrow(/no matching clip ids/);
   });
@@ -358,7 +360,9 @@ describe("linking", () => {
     const t = groups();
     const r = unlinkClips(t, ["gone", "a"]);
     expect(r.unlinked).toBe(2);
-    expect(r.notes).toEqual([expect.stringMatching(/clip 'gone' no longer exists.*get_timeline/)]);
+    expect(r.notes).toEqual([
+      expect.stringMatching(/Clip 'gone' isn't on the current timeline.*get_timeline/),
+    ]);
     expect(clipOf(t, "a").link_group).toBeUndefined();
     expect(clipOf(t, "b").link_group).toBeUndefined();
     expect(clipOf(t, "c").link_group).toBe("g2");
@@ -372,10 +376,12 @@ describe("linking", () => {
 
   it("unlinking ids that are no longer there says they are gone, not that they are unlinked", () => {
     expect(() => unlinkClips(groups(), ["gone"])).toThrow(
-      /clip 'gone' no longer exists.*get_timeline/,
+      /Clip 'gone' isn't on the current timeline.*get_timeline/,
     );
     const t = tl(track("v1", "video", [vid("a", 0, 60)]));
-    expect(() => unlinkClips(t, ["a", "gone"])).toThrow(/clip 'gone' no longer exists/);
+    expect(() => unlinkClips(t, ["a", "gone"])).toThrow(
+      /Clip 'gone' isn't on the current timeline/,
+    );
   });
 });
 
