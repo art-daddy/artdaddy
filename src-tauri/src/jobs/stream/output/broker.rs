@@ -14,6 +14,7 @@ const MAX_PEERS: usize = 8;
 const MAX_COMMANDS: u64 = 512;
 const MAX_LINE: usize = 4096;
 const POLL: Duration = Duration::from_millis(100);
+const BACKOFF: Duration = Duration::from_millis(10);
 const FILE_SHARE_READ: u32 = 1;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -134,8 +135,8 @@ impl Shared {
       ));
     }
     // Both listeners are non-blocking and Winsock hands that mode to every accepted socket. It stays: each read and
-    // write waits for readiness at most one POLL (see `ready`), so an idle connection wakes once per POLL instead of
-    // spinning, and no call ever times out midway.
+    // write waits for readiness (see `ready`), so an idle connection wakes about once per POLL instead of spinning, and
+    // no call ever times out midway.
     socket
       .set_nonblocking(true)
       .map_err(|error| PeerError::Failed(error.to_string()))?;
@@ -280,7 +281,10 @@ impl Drop for Task {
 // One read or write on a non-blocking peer socket: if it would block, wait at most one POLL for the socket to become
 // ready and try once more. `None` means it is still not ready, and nothing was read or sent. A blocking call with a
 // timeout cannot stand in for this: Winsock leaves the connection in an indeterminate state after one, and a send that
-// reported its timeout had already queued its bytes, so sending them again put them in the stream twice.
+// reported its timeout had already queued its bytes, so sending them again put them in the stream twice. Nor is a
+// WSAPoll wake-up proof of readiness: once the peer has half-closed its side, WSAPoll reports POLLHUP at once on every
+// call while a send to that peer still blocks until it reads, and it may still read. So a second try that would still
+// block pauses BACKOFF before `None`: every `None` has waited, and a loop that retries counts each as one idle wake-up.
 fn ready(
   socket: &mut TcpStream,
   events: i16,
@@ -301,7 +305,10 @@ fn ready(
     _ => {}
   }
   match operation(socket) {
-    Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+      thread::sleep(BACKOFF);
+      Ok(None)
+    }
     result => result.map(Some),
   }
 }
