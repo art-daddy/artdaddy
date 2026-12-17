@@ -6,6 +6,7 @@
 // records); the supervisor only runs the process, in order, and remembers how it ended.
 import type { CommandResult, CommandRunner } from "./command";
 import type { AssFile } from "./assScratch";
+import { windowsBlocked } from "./helperBlocked";
 
 export type JobState = "queued" | "running" | "exited";
 
@@ -330,7 +331,9 @@ export function runAsJob(
       done = true;
       stop();
       signal?.removeEventListener("abort", onAbort);
-      resolve(r);
+      // A job Windows would not let start is told as the page's runs are (helperBlocked.ts, art-daddy/backlog#757). Not
+      // the speech engine's: its one launch place reads how its own start ended (transcribe.ts, speechEngineStart.ts).
+      resolve(spec.program === "whisper-cli" ? r : (windowsBlocked(spec.program, r) ?? r));
     };
     const stop = sup.subscribe(
       (v) => {
