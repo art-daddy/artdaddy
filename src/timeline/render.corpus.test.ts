@@ -359,12 +359,30 @@ describe("render corpus (UJ-007: clips whose size does not animate)", () => {
       fade: { in: 0.3, out: 0.3 },
     },
   };
+  // art-daddy/backlog#771, reviewed: a contained clip with a grade or effects gets its transparent bars after them, in
+  // yuva420p (padded first, they went through the grade, and most of its filters made them opaque), from a pad that never
+  // makes the picture smaller. Each case names the last filter of its grade and effects.
+  const BARS_AFTER: Record<string, string> = {
+    "every effect, contain": "chromakey=0x00FF00:0.3000:0.1000:threads=1",
+    "grade + glow + static rotate + crop + flip": "colortemperature=temperature=8450.0",
+    "position-only animation keeps a fixed size": "vignette=angle=0.6283",
+    "speed + effects + opacity animation + fades": "vignette=angle=0.6283",
+  };
+  const barsAfterGrade = (graph: string, last: string): string => {
+    const bars = /,pad=(\d+):(\d+):\(ow-iw\)\/2:\(oh-ih\)\/2:color=black@0/.exec(graph);
+    expect(bars, "the frozen graph pads the clip").not.toBeNull();
+    expect(graph.split(last), `the frozen graph holds ${last} once`).toHaveLength(2);
+    const [pad, w, h] = bars!;
+    const after = `,format=yuva420p,pad=w='max(ceil(iw/2)*2,${w})':h='max(ceil(ih/2)*2,${h})':x=(ow-iw)/2:y=(oh-ih)/2:color=black@0`;
+    return graph.replace(pad, "").replace(last, `${last}${after}`);
+  };
   for (const [name, clip] of Object.entries(CASES)) {
     it(name, () => {
       if (
         name === "grade + glow + static rotate + crop + flip" ||
         name === "every effect, cover, scaled" ||
-        name === "every effect, contain"
+        name === "every effect, contain" ||
+        name in BARS_AFTER
       ) {
         const filename = "src/timeline/__snapshots__/render.corpus.test.ts.snap";
         const baselines = createRequire(`${process.cwd()}/package.json`)(`./${filename}`) as Record<
@@ -388,7 +406,7 @@ describe("render corpus (UJ-007: clips whose size does not animate)", () => {
                 "chromakey=0x00FF00:0.3000:0.1000:threads=1",
               );
         expect(fc(one(clip)), "only reviewed graph changes differ from the frozen corpus").toBe(
-          expected,
+          name in BARS_AFTER ? barsAfterGrade(expected, BARS_AFTER[name]) : expected,
         );
       } else expect(fc(one(clip))).toMatchSnapshot();
     });

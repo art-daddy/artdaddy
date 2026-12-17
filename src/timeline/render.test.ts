@@ -2770,6 +2770,12 @@ describe("buildRenderCommand", () => {
     expect(legacy.split(seam)).toHaveLength(2);
     const normalized =
       "[1:a]aresample=48000:async=1:first_pts=0,asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,adelay=0|0";
+    // art-daddy/backlog#771: the contained, graded clip gets its transparent bars after its grade and blur, from a pad that
+    // never makes the picture smaller.
+    const bars = ",pad=960:540:(ow-iw)/2:(oh-ih)/2:color=black@0";
+    expect(legacy.split(bars)).toHaveLength(2);
+    const barsAfter =
+      ",format=yuva420p,pad=w='max(ceil(iw/2)*2,960)':h='max(ceil(ih/2)*2,540)':x=(ow-iw)/2:y=(oh-ih)/2:color=black@0";
     const expected = legacy
       .replace(seam, normalized)
       .replace("[a0];", "[a0];[a0]aresample=48000[amix_rate];")
@@ -2780,10 +2786,12 @@ describe("buildRenderCommand", () => {
       .replace(
         "overlay=x=672:y=162:",
         "overlay=x='round((672.000000)+((960)-overlay_w)/2)':y='round((162.000000)+((540)-overlay_h)/2)':",
-      );
+      )
+      .replace(bars, "")
+      .replace("gblur=sigma=5.0000", `gblur=sigma=5.0000${barsAfter}`);
     expect(
       plan.filterComplex,
-      "reviewed audio normalization, mix-rate boundary and centre-preserving unclipped rotation",
+      "reviewed audio normalization, mix-rate boundary, centre-preserving unclipped rotation and bars after the grade",
     ).toBe(expected);
   });
 

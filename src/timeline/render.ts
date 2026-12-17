@@ -2319,6 +2319,8 @@ function buildSingleRenderCommand(
     // The per-frame zoom, appended as the clip's LAST filter (UJ-007): grade, effects, glow and
     // rotate size their state on the first frame they see, so they run at one size before it.
     let zoom: string | null = null;
+    // The clip's grade and effects, then the transparent bars of a contained clip that has any of them (below).
+    let graded: readonly string[] = r.preAlpha;
     if (wAnimated || hAnimated) {
       // Animated size (Ken Burns zoom): scale to the per-frame box PRESERVING
       // the source aspect — cover fills the box (crop overflow), contain fits
@@ -2341,19 +2343,33 @@ function buildSingleRenderCommand(
         case "cover":
           pixels.push(`scale=${w}:${h}:force_original_aspect_ratio=increase`, `crop=${w}:${h}`);
           break;
-        case "contain":
-          pixels.push(
-            `scale=${w}:${h}:force_original_aspect_ratio=decrease`,
-            `pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black@0`,
-          );
+        case "contain": {
+          pixels.push(`scale=${w}:${h}:force_original_aspect_ratio=decrease`);
+          // art-daddy/backlog#771: the bars are added AFTER the clip's grade and effects. Added before, they went through them:
+          // ffmpeg gives the pad the format the filter after it takes, and exposure, temperature, tint, vibrance, levels, wheels,
+          // curves, denoise and vignette take none with an alpha plane, so `black@0` came out opaque black over the layers below
+          // (a chroma key wrote the bars' alpha itself, a blur spread the picture into them, grain its noise). `format=yuva420p`
+          // first: a pad right after an RGB grade took the grade's format and its bars stayed opaque (measured on the bundled
+          // ffmpeg). The preview grades only the picture too (scene.ts fitRects). A clip with neither keeps its graph. After
+          // them the pad never makes the picture smaller: a custom effect can enlarge it, and a pad smaller than its input fails
+          // the whole graph (a picture so enlarged is drawn from its box's corner, as an enlarged one always was).
+          if (r.preAlpha.length === 0)
+            pixels.push(`pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black@0`);
+          else
+            graded = [
+              ...r.preAlpha,
+              "format=yuva420p",
+              `pad=w='max(ceil(iw/2)*2,${w})':h='max(ceil(ih/2)*2,${h})':x=(ow-iw)/2:y=(oh-ih)/2:color=black@0`,
+            ];
           break;
+        }
         default:
           assertNever(fit);
       }
     }
     if (!windowVideo) parts.push(...pixels);
     if (inp.loop?.graphAfterFit) {
-      if (gradeOnce) parts.push(...r.preAlpha);
+      if (gradeOnce) parts.push(...graded);
       parts.push(...loopParts);
     }
     // The CFR normalisation (`fpsFilter` above), here unless a look's window already ran it first.
@@ -2421,8 +2437,8 @@ function buildSingleRenderCommand(
         ...(win.marks ? ["showinfo=checksum=0"] : []),
         ...pixels,
       );
-    // Colour grade + ordered effects act on the opaque, scaled clip (a picture held once already ran them, before its repeat).
-    if (!gradeOnce) for (const f of r.preAlpha) parts.push(f);
+    // Colour grade + ordered effects act on the opaque, scaled clip, before a contained clip's bars (a picture held once already ran them, before its repeat).
+    if (!gradeOnce) parts.push(...graded);
     // Alpha-aware transform stage: fit/crop and per-clip opacity precede rotation.
     // The rotated surface retains its corners; only the canvas clips them. format=yuva420p adds the alpha
     // plane only when one of them is present so the no-transform path is unchanged.
