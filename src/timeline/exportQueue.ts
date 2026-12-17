@@ -1472,7 +1472,9 @@ export interface ExportSpec {
    *  on the threads before art-daddy/backlog#596, as is one whose restart is no longer the app's to run). Asked at
    *  the queue's door ({@link confirmExportRequest}), before the export is measured and again before it is admitted: an export is handed to the
    *  app process as the switches stand then. One the app process holds already (queued there behind another export, or running) runs as it was
-   *  handed over, as with every switch that shapes a command. */
+   *  handed over, as with every switch that shapes a command. The four threads' switches are read once more as the render is handed over
+   *  (render.ts, the spec's `run`): one turned off after the door hands nothing over, and the export fails with nothing started, Try again
+   *  building it as they stand then. */
   replan?: () => Promise<ExportSpec | null>;
   /** Runs the encode. Rejects with a message on failure. `jobId` names the job everywhere: the
    *  ledger, this queue and the supervisor. */

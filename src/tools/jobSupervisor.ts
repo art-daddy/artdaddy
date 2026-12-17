@@ -233,16 +233,22 @@ export function __resetJobSupervisor(): void {
   current = null;
 }
 
+/** What a run reports when its `handOver` refused it ({@link supervisedRunner}): nothing was handed to the app process. */
+export const HAND_OVER_REFUSED = "the render was not handed over: nothing was started";
+
 /** A runner whose first ffmpeg run becomes job `id` in the supervisor, so the process outlives
  *  the page; anything else (the ffprobe that checks the result) runs on `base` as usual. Resolves
  *  like the runner it replaces: when the process ends, with its code and output, or "cancelled"
- *  once `signal` aborts. If the page dies first, the next page finds the job by its id. */
+ *  once `signal` aborts. If the page dies first, the next page finds the job by its id. `handOver`, when given, is asked as
+ *  the job is submitted, with nothing awaited between its answer and the submission: false hands nothing over, and the run
+ *  resolves as a process that never started ({@link HAND_OVER_REFUSED}). */
 export function supervisedRunner(
   base: CommandRunner,
   sup: JobSupervisor,
-  job: { id: string; lane: string; meta: Record<string, unknown> },
+  job: { id: string; lane: string; meta: Record<string, unknown>; handOver?: () => boolean },
 ): CommandRunner {
   let used = false;
+  const refused = (): boolean => job.handOver !== undefined && !job.handOver();
   const runner: CommandRunner = {
     runSequence(steps, signal, cwd, onStdout, audio) {
       if (used || !steps.length)
@@ -252,6 +258,7 @@ export function supervisedRunner(
           stderr: "render sequence already submitted or empty",
         });
       used = true;
+      if (refused()) return Promise.resolve({ code: -1, stdout: "", stderr: HAND_OVER_REFUSED });
       return runAsJob(
         sup,
         {
@@ -274,6 +281,7 @@ export function supervisedRunner(
     run(program, args, signal, cwd, onStdout) {
       if (program !== "ffmpeg" || used) return base.run(program, args, signal, cwd, onStdout);
       used = true;
+      if (refused()) return Promise.resolve({ code: -1, stdout: "", stderr: HAND_OVER_REFUSED });
       return runAsJob(
         sup,
         {

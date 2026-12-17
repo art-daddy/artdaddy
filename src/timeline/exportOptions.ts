@@ -837,17 +837,17 @@ export function estimateForDialog(
     mode: ExportMode;
   },
   history: readonly ExportCalibration[],
-  /** The chip Fast would run on, and whether the faster processor setting is meant: which encoder is estimated. */
-  route: { chip?: ChipMaker | null; faster?: boolean } = {},
+  /** The chip Fast would run on, and whether the faster processor setting is meant: which encoder is estimated. `threadsBefore`: the
+   *  streamed final's x264 on the threads before art-daddy/backlog#596, as the switches of the four threads being off build it. */
+  route: { chip?: ChipMaker | null; faster?: boolean; threadsBefore?: boolean } = {},
 ): DialogEstimate {
   const output = deliveredPicture(workload, settings);
   const population = dialogCalibrationEngine(workload, output, settings.mode, route);
-  const { encoder } = finalEncoderPolicy(
-    output,
-    executionEngineOf(population),
-    settings.mode,
-    route,
-  );
+  const { encoder } = finalEncoderPolicy(output, executionEngineOf(population), settings.mode, {
+    chip: route.chip,
+    faster: route.faster,
+    frugal: route.threadsBefore,
+  });
   const estimate = estimateExport(workload, output, settings.quality, population, history, encoder);
   return {
     seconds: estimate.seconds,
@@ -1121,6 +1121,10 @@ export interface ExportOptions {
    *  is started again on the old count (exportRestart.ts, the row `extra_memory`, at whatever point it comes); and for one whose runs at the
    *  old count on this PC say the four threads will not fit (STREAMED_X264_EXTRA_BYTES). Absent: the policy's count. */
   threadsBefore?: boolean;
+  /** The encoder's choice on the threads before art-daddy/backlog#596 (exportChoice.ts, the decision's `before`), where it is another than
+   *  `faster` and `choice`: what the export is built with once a switch of the four threads turned off after its choice was made (render.ts
+   *  `rebuildSwitchedOff`), so it runs what an export started with the switch off runs. Kept beside the plan, never in it; read by nothing else. */
+  choiceBefore?: { faster?: true; choice: ChoiceFacts };
   resolution?: ExportResolution;
   quality?: ExportQuality;
   fps?: number;

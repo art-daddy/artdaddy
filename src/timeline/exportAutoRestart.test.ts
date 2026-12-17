@@ -37,15 +37,17 @@ import { findClipById, MemFs, registerTestDocument, resetTestDocuments } from ".
 import { agentToolContext } from "../tools/agentStore";
 import type { CommandResult, CommandRunner } from "../tools/command";
 import type { ClientToolContext } from "../tools/context";
+import { runProjectMutation } from "../tools/coordinator";
 import { __resetProjectJobs } from "../tools/genJobs";
 import { __resetJobSupervisor, __setJobSupervisor } from "../tools/jobSupervisor";
 import { joinPath, ProjectStoreAccess } from "../tools/store";
 import { findChip, markChipSuspect } from "./chipTest";
 import { __resetDecodedFrames } from "./decodedFrames";
 import { ctxApplyOp, ensureTimeline, loadTimeline } from "./engine";
-import { chipVideoArgs } from "./exportEncoder";
+import { chipVideoArgs, FAST_DEFAULT_SECONDS } from "./exportEncoder";
 import { attempts, ID_ENTRY_POINTS } from "./exportAttempts";
 import { exportTool } from "./exportItems";
+import { promiseLineOf, promiseMultipleOf } from "./exportOptions";
 import {
   __resetExportQueue,
   cancelExport,
@@ -70,7 +72,7 @@ import {
 import { LEAN_FLAG_NAMES } from "./leanOptions";
 import { setCanvasTool } from "./ops";
 import { addClipsTool } from "./placement";
-import { exportTimelineTool } from "./render";
+import { buildRenderCommand, exportTimelineTool, queueRenderJob, stagingPathFor } from "./render";
 import { producedFraction } from "./exportRestart";
 import { failureOf } from "./exportWords";
 
@@ -1857,6 +1859,129 @@ describe("an export whose final x264 runs four threads (art-daddy/backlog#596)",
     await whenExportsSettle();
   });
 
+  // Review of art-daddy/artdaddy#190 on 721d36ed: a run at four threads whose peak was not measured (a time and a file only) says nothing
+  // about what they spend, so it must not stand for them over the old count's measured peak: 3,500 MiB with the 768 MiB they may add is still
+  // over the 3,600 MiB a PC with 4,800 MiB free gives an export.
+  it("still reads the old count's peak where this PC's only run at four threads measured none", async () => {
+    const t = await streamedAt(7680, 4320);
+    const at4k = async (name: string) =>
+      (await exportTimelineTool(
+        { name, resolution: "2160p" },
+        agentToolContext(
+          { store: t.store, runner: t.nextPage().runner },
+          new AbortController().signal,
+        ),
+      )) as Any;
+    __setExportFlag("memory_restart", false);
+    const before = await at4k("before");
+    await flush();
+    expect(finalX264(t.jobs.submitted[0])).toEqual(OLD);
+    t.jobs.exit(before.job_id, 0, resident(3500 * MIB));
+    await whenExportsSettle();
+    await whenExportTelemetrySettles();
+    __setExportFlag("memory_restart", true);
+    const descriptor = (t.jobs.submitted[0].meta.telemetry as Any).calibration;
+    useExportJob.getState().rememberCalibration({
+      ...descriptor,
+      encoder: FOUR.encoder,
+      settings: "extra_memory",
+      elapsedSeconds: 2 * descriptor.workload.durationSeconds,
+      finalBytes: 6_000_000,
+      memoryBytes: null,
+      temporaryBytes: null,
+    });
+    expect(useExportJob.getState().calibrations).toHaveLength(2);
+    pc.available = 4800 * MIB;
+    const tight = await at4k("tight");
+    await flush();
+    expect(t.jobs.submitted).toHaveLength(2);
+    expect(finalX264(t.jobs.submitted[1])).toEqual(OLD);
+    t.jobs.exit(tight.job_id, 0);
+    await whenExportsSettle();
+  });
+
+  // Review of art-daddy/artdaddy#190 on 721d36ed (1): a switch of the restart turned off after the queue's door, while the export's delivery is
+  // prepared, must not hand the four threads over, since nothing could start them again after a memory stop. Nothing is started, nothing starts
+  // it again by itself, and Try again builds the export as one started with the switch off.
+  it("hands nothing over when memory_restart is turned off after the queue's door, and its Try again runs the old count", async () => {
+    const t = await uhd();
+    const delivery = t.jobs.delivery!;
+    const prepare = delivery.prepare.bind(delivery);
+    let turned = false;
+    delivery.prepare = async (...args) => {
+      if (!turned) {
+        turned = true;
+        __setExportFlag("memory_restart", false);
+      }
+      return prepare(...args);
+    };
+    const first = await t.exportNow();
+    expect(first.ok, JSON.stringify(first)).not.toBe(false);
+    await flush();
+    expect(turned, "the switch went off as the delivery was prepared").toBe(true);
+    expect(t.jobs.submitted, "nothing was handed over").toHaveLength(0);
+    expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "failed" });
+    expect(listExportRecords()[0]).toMatchObject({
+      job_id: first.job_id,
+      state: "failed",
+      canRetry: true,
+    });
+    expect(restartDecisions(), "nothing starts it again by itself").toEqual([]);
+    await retryExport(first.job_id);
+    await flush();
+    expect(t.jobs.submitted).toHaveLength(1);
+    expect(
+      finalX264(t.jobs.submitted[0]),
+      "Try again: as an export started with the switch off",
+    ).toEqual(OLD);
+    t.jobs.exit(t.jobs.submitted[0].id, 0);
+    await whenExportsSettle();
+    expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
+  });
+
+  // The native exporter QA's conformance step queues a structured clone of the product's plan (scripts/qa/exporterConformance.ts): the queue
+  // cannot build it again, so it runs as it was built, its four threads included. On 721d36ed the queue's door asked for it to be built again as
+  // the switches stand, got the same clone back, asked again, and refused the export as blocked after its last round (the promise lane, 17 Dec).
+  it("runs a plan it cannot build again as it was built, four threads included: a structured clone is not sent back to be built again", async () => {
+    const t = await uhd();
+    const timeline = await loadTimeline(t.store);
+    const stagePath = stagingPathFor(DEST);
+    const plan = structuredClone(
+      buildRenderCommand(timeline, stagePath, { engine: "partition-pipes-v1" }),
+    );
+    expect(plan.encoder).toBe(FOUR.encoder);
+    const documentSessionId = await runProjectMutation(
+      DIR,
+      "read the project's session",
+      async (document) => (document ? String(document.sessionId) : null),
+    );
+    const queued = await queueRenderJob(
+      { store: t.store, runner: t.nextPage().runner },
+      {
+        plan,
+        admission: {
+          version: 1,
+          projectDir: DIR,
+          projectId: "cloned-plan",
+          documentSessionId,
+          projectRevision: null,
+          snapshotSha256: createHash("sha256").update(JSON.stringify(timeline)).digest("hex"),
+        },
+        destPath: DEST,
+        stagePath,
+        filename: "proj.mp4",
+        quality: "medium",
+      },
+    ).catch((error: unknown) => ({ refused: String(error) }));
+    expect(queued, `admitted, not refused: ${JSON.stringify(queued)}`).toHaveProperty("job_id");
+    await flush();
+    expect(t.jobs.submitted).toHaveLength(1);
+    expect(finalX264(t.jobs.submitted[0]), "as it was built").toEqual(FOUR);
+    t.jobs.exit(t.jobs.submitted[0].id, 0);
+    await whenExportsSettle();
+    expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
+  });
+
   // Review of art-daddy/artdaddy#190, round 2 (B1 not fixed): the app's restart after the four threads' late failure is the same export, on the
   // old count, so it must not ask again what the person chose to start the export despite (for a restart, a question is a refusal) and so undo the
   // choice. Until 16 Dec 2026 that choice was Start anyway on too little free memory; memory is never asked about now, so the choice left is Start
@@ -1977,6 +2102,91 @@ describe("an export whose final x264 runs four threads (art-daddy/backlog#596)",
         expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "failed" });
       },
     );
+
+    // Review of art-daddy/artdaddy#190, round 5 (2): the switch turned off while the question is up builds the export as one started with it off,
+    // its encoder's choice included, not only its thread count. At 4K (an export the choice reads the streamed engine's runs for) this PC took over
+    // the minute and over the promise on the old count and half a minute on four threads: the choice made with the switch on keeps x264's normal
+    // setting, the one made with it off is the faster setting.
+    it("chooses the encoder again on the old count when memory_restart is turned off while the question is up: the faster setting, as an export started with it off", async () => {
+      const t = await uhd();
+      const warm = await t.exportNow("warm");
+      await flush();
+      const descriptor = (t.jobs.submitted[0].meta.telemetry as Any).calibration;
+      cancelExport(warm.job_id, "app");
+      await whenExportsSettle();
+      const { workload } = descriptor;
+      const line = Math.max(
+        FAST_DEFAULT_SECONDS,
+        workload.durationSeconds * promiseMultipleOf(promiseLineOf(workload)),
+      );
+      const ran = (encoder: string, elapsedSeconds: number) =>
+        useExportJob.getState().rememberCalibration({
+          ...descriptor,
+          encoder,
+          settings: "extra_memory",
+          elapsedSeconds,
+          finalBytes: 6_000_000,
+          memoryBytes: 900 * MIB,
+          temporaryBytes: 1_000_000,
+        });
+      ran(OLD.encoder, 2 * line);
+      ran(FOUR.encoder, FAST_DEFAULT_SECONDS / 2);
+      /** The final's preset and threads, the encoder id it is remembered under and the choice it records. */
+      const finalOf = (spec: (typeof t.jobs.submitted)[number]) => {
+        const commands = [spec.args, ...(spec.steps ?? [])];
+        const final = commands[commands.length - 1];
+        const preset = final.indexOf("-preset", final.lastIndexOf("-c:v"));
+        const choice = (spec.meta.telemetry as Any).choice;
+        return {
+          ...finalX264(spec),
+          preset: preset < 0 ? "x264's own" : final[preset + 1],
+          choice: { encoder: choice.encoder, reason: choice.reason },
+        };
+      };
+      const FASTER = {
+        threads: OLD.threads,
+        encoder: "x264-fast-threads2",
+        preset: "veryfast",
+        choice: { encoder: "x264_fast", reason: "promise_line" },
+      };
+
+      // An export started with the switch off: the faster setting on the old count.
+      pc.destinationFree = ROOMY;
+      __setExportFlag("memory_restart", false);
+      const control = await t.exportNow("control");
+      await flush();
+      expect(t.jobs.submitted).toHaveLength(2);
+      expect(finalOf(t.jobs.submitted[1]), "started with the switch off").toEqual(FASTER);
+      cancelExport(control.job_id, "app");
+      await whenExportsSettle();
+      // Started with it on: four threads, x264's normal setting.
+      __setExportFlag("memory_restart", true);
+      const on = await t.exportNow("on");
+      await flush();
+      expect(t.jobs.submitted).toHaveLength(3);
+      expect(finalOf(t.jobs.submitted[2]), "started with the switch on").toEqual({
+        ...FOUR,
+        preset: "x264's own",
+        choice: { encoder: "x264", reason: "none" },
+      });
+      cancelExport(on.job_id, "app");
+      await whenExportsSettle();
+
+      // The same export started with it on, and the switch goes off while the question is up.
+      pc.destinationFree = FULL;
+      mountQuestionHost();
+      const reply = t.exportNow();
+      await vi.waitFor(() => expect(question()?.kind).toBe("output_space"));
+      __setExportFlag("memory_restart", false);
+      answer("start_anyway");
+      const first = await reply;
+      expect(first.ok, JSON.stringify(first)).not.toBe(false);
+      await flush();
+      expect(t.jobs.submitted).toHaveLength(4);
+      expect(finalOf(t.jobs.submitted[3]), "built again as with the switch off").toEqual(FASTER);
+      cancelExport(first.job_id, "app");
+      await whenExportsSettle();
+    });
 
     it("is the same where no dialog is there to ask: the message box's Continue on the room question is the person's choice too", async () => {
       const told: string[] = [];
