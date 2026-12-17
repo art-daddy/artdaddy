@@ -584,7 +584,9 @@ pub struct ExportResources {
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportResourceBudgets {
-  memory_bytes: u64,
+  /// The memory an export can count on now (`resources::usable_memory`): what a new process can get, and no more than a Linux
+  /// cgroup allows. A figure for the plan, never a limit: no export is held to one (budget.rs).
+  memory_bytes: Option<u64>,
   temporary_bytes: u64,
   execution_seconds: u64,
 }
@@ -621,9 +623,7 @@ fn resource_free_bytes(path: &Path, disks: &sysinfo::Disks) -> Option<u64> {
 fn export_resources(destination: &Path, scratch: Option<&Path>, workspace: &Workspace) -> ExportResources {
   let (total_memory_bytes, available_memory_bytes) = resources::memory_figures();
   let memory_cgroup = resources::memory_cgroup();
-  // The same function an export's own limits come from (`Control::new`), over the figure measured here.
-  let memory_budget = budget::render_limits(resources::usable_memory(
-    available_memory_bytes, memory_cgroup.as_ref().and_then(|group| group.memory_max()))).resident;
+  let memory_budget = resources::usable_memory(available_memory_bytes, memory_cgroup.as_ref().and_then(|group| group.memory_max()));
   let disks = sysinfo::Disks::new_with_refreshed_list();
   ExportResources { total_memory_bytes, available_memory_bytes,
     scratch_free_bytes: scratch.and_then(|path| resource_free_bytes(path, &disks)),
@@ -8453,11 +8453,9 @@ mod tests {
     workspace.account_existing("retained", 123, 1).unwrap();
     let measured = export_resources(&destination, Some(root.path()), &workspace);
     assert_eq!(measured.budgets.temporary_bytes, 9877);
-    // The budget reported is the one an export would install: derived from the free memory measured in
-    // the same call, never below the fixed limit of every earlier release.
-    assert!(measured.budgets.memory_bytes >= budget::RENDER_RESIDENT_LIMIT);
-    assert_eq!(measured.budgets.memory_bytes, budget::render_limits(resources::usable_memory(
-      measured.available_memory_bytes, measured.memory_cgroup.as_ref().and_then(|group| group.memory_max()))).resident);
+    // The memory reported is what an export can count on, measured in the same call: no limit of the app's own.
+    assert_eq!(measured.budgets.memory_bytes, resources::usable_memory(
+      measured.available_memory_bytes, measured.memory_cgroup.as_ref().and_then(|group| group.memory_max())));
     assert_eq!(measured.budgets.execution_seconds * 1000, EXPORT_EXECUTION_LIMIT_MS);
     assert_eq!(measured.temporary_space.payload_bytes, 10_000);
     assert_eq!(measured.temporary_space.total_bytes, 10_000 + measured.temporary_space.infrastructure_bytes);
@@ -8484,7 +8482,7 @@ mod tests {
       fn identity(&self, _: &str) -> Result<ArtifactIdentity, String> { artifact_identity(Path::new(&self.0)) }
       fn spawn(&self, spec: &JobSpec, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>, workspace: Arc<Workspace>) -> Result<u32, String> {
         // A one-command export (the Automatic engine's one pass) runs as the app runs it (`ShellSpawner::spawn`): through the native
-        // worker, under the limits the export gets (art-daddy/backlog#599). The steps of a sequence run as they always did here.
+        // worker, which measures its memory (art-daddy/backlog#599). The steps of a sequence run as they always did here.
         if self.2 { return stream::spawn_single(Path::new(&self.0), spec, on_event, self.1.clone(), workspace); }
         let (mut capture, args) = match ScratchOutput::capture(spec, workspace)? {
           Some((capture, args)) => (Some(capture), args),
@@ -8563,7 +8561,7 @@ mod tests {
         if trace == "debug" { args.insert(0, "-debug_ts".into()); }
       }
     }
-    // A sequence (its scratch: parts, graphs, captions), or one command that the app runs under the export's limits (`RealSpawner`'s
+    // A sequence (its scratch: parts, graphs, captions), or one command that the app runs through the native worker (`RealSpawner`'s
     // third field), which has no scratch of its own when it draws no captions and its graph fits its command line, as in the app.
     let fixture = spec.cwd.as_ref().map(PathBuf::from);
     assert_eq!(spec.program, "ffmpeg");
@@ -8614,8 +8612,11 @@ mod tests {
           before.stdout_tail, stopped.stderr_head, stopped.stderr_tail);
       }
     };
-    // What the export's processes used and the limits they ran under (`native render ...`), for the case to read when it passes.
-    for line in result.stderr_tail.lines().filter(|line| line.starts_with("native render")) { println!("{line}"); }
+    // What the export's processes used (`native render ...`), for the case to read when it passes. Read from the whole stderr as the
+    // app reads it (`jobStderr`): the head fills first, so a quiet export's lines are all in the head and none in the tail.
+    let stderr = if result.stderr_elided == 0 { format!("{}{}", result.stderr_head, result.stderr_tail) }
+      else { format!("{}\n{}", result.stderr_head, result.stderr_tail) };
+    for line in stderr.lines().filter(|line| line.starts_with("native render")) { println!("{line}"); }
     assert_eq!(result.code, Some(0), "{}\n{}", result.stderr_head, result.stderr_tail);
     assert!(!result.killed);
     assert_eq!(result.step, expected_steps);

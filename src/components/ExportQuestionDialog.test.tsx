@@ -28,8 +28,6 @@ const picture = (over: Partial<PreflightPicture>): PreflightPicture => ({
   via: "chat",
   count: 1,
   reasons: new Set(),
-  memoryNeededBytes: 3.2e9,
-  memoryUsableBytes: 1.9e9,
   spaceNeededBytes: 3.4e9,
   destinationFreeBytes: 1.2e9,
   scratchFreeBytes: 2e9,
@@ -43,7 +41,8 @@ const picture = (over: Partial<PreflightPicture>): PreflightPicture => ({
   ...over,
 });
 const first = (over: Partial<PreflightPicture>): ExportQuestion => planQuestions(picture(over))[0];
-const MEMORY = () => first({ reasons: new Set(["memory_shortage"]) });
+const WORKING = () =>
+  first({ reasons: new Set(["disk_shortage"]), destinationShort: false, scratchShort: true });
 const SPACE = () => first({ reasons: new Set(["disk_shortage"]) });
 const WARNING = () => first({ reasons: new Set(["outside_promise"]) });
 const HEADS_UP = () => first({ reasons: new Set(["long"]) });
@@ -65,17 +64,17 @@ describe("ExportQuestionDialog", () => {
     expect(hostMounted()).toBe(false);
   });
 
-  it("shows the memory question with what is needed, what is available and what to do", async () => {
+  it("shows the working-space question with what is needed, what is free and what to do", async () => {
     render(<ExportQuestionDialog />);
-    void askQuestion(MEMORY(), { projectDir: "p" });
-    const dialog = await screen.findByRole("dialog", { name: "Not enough free memory" });
+    void askQuestion(WORKING(), { projectDir: "p" });
+    const dialog = await screen.findByRole("dialog", { name: "Not enough working space" });
     expect(dialog).toHaveAttribute("aria-modal", "true");
-    expect(within(dialog).getByText(/needs more memory than your PC can give it/)).toBeVisible();
+    expect(within(dialog).getByText(/keeps temporary files while it exports/)).toBeVisible();
     expect(within(dialog).getByText("Needed")).toBeVisible();
-    expect(within(dialog).getByText("about 3.2 GB")).toBeVisible();
-    expect(within(dialog).getByText("Available now")).toBeVisible();
-    expect(within(dialog).getByText("about 1.9 GB")).toBeVisible();
-    expect(within(dialog).getByText(/Close other programs/)).toBeVisible();
+    expect(within(dialog).getByText("about 3.4 GB")).toBeVisible();
+    expect(within(dialog).getByText("Free for temporary files")).toBeVisible();
+    expect(within(dialog).getByText("about 2.0 GB")).toBeVisible();
+    expect(within(dialog).getByText(/Free up some space on the drive/)).toBeVisible();
     expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeVisible();
     expect(within(dialog).getByRole("button", { name: "Continue" })).toBeVisible();
     expect(within(dialog).getByRole("button", { name: "Start anyway" })).toBeVisible();
@@ -83,7 +82,7 @@ describe("ExportQuestionDialog", () => {
 
   it("answers Continue as the dialog, and the asker hears it", async () => {
     render(<ExportQuestionDialog />);
-    const outcome = askQuestion(MEMORY(), { projectDir: "p" });
+    const outcome = askQuestion(WORKING(), { projectDir: "p" });
     fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
     expect(await outcome).toMatchObject({ answer: "continue", by: "dialog" });
     expect(screen.queryByRole("dialog")).toBeNull();
@@ -92,7 +91,7 @@ describe("ExportQuestionDialog", () => {
   it("answers Start anyway and Cancel as themselves", async () => {
     vi.useFakeTimers({ now: 20_000_000, toFake: ["Date"] });
     render(<ExportQuestionDialog />);
-    const start = askQuestion(MEMORY(), { projectDir: "p" });
+    const start = askQuestion(WORKING(), { projectDir: "p" });
     fireEvent.click(await screen.findByRole("button", { name: "Start anyway" }));
     expect(await start).toMatchObject({ answer: "start_anyway", by: "dialog" });
     vi.setSystemTime(20_000_000 + 1_000); // a person reading the next question, not a double-click
@@ -103,7 +102,7 @@ describe("ExportQuestionDialog", () => {
 
   it("treats Escape as Cancel: nothing starts", async () => {
     render(<ExportQuestionDialog />);
-    const outcome = askQuestion(MEMORY(), { projectDir: "p" });
+    const outcome = askQuestion(WORKING(), { projectDir: "p" });
     await screen.findByRole("dialog");
     fireEvent.keyDown(window, { key: "Escape" });
     expect(await outcome).toMatchObject({ answer: "cancel", by: "dialog" });
@@ -111,7 +110,7 @@ describe("ExportQuestionDialog", () => {
 
   it("does not put a button under a stray Enter: the dialog itself has the focus", async () => {
     render(<ExportQuestionDialog />);
-    void askQuestion(MEMORY(), { projectDir: "p" });
+    void askQuestion(WORKING(), { projectDir: "p" });
     const dialog = await screen.findByRole("dialog");
     expect(document.activeElement).toBe(dialog);
   });
@@ -144,7 +143,7 @@ describe("ExportQuestionDialog", () => {
   it("goes away when the question is answered somewhere else, and the late click is turned down", async () => {
     render(<ExportQuestionDialog />);
     const ignored = vi.fn();
-    const outcome = askQuestion(MEMORY(), { projectDir: "p", onIgnored: ignored });
+    const outcome = askQuestion(WORKING(), { projectDir: "p", onIgnored: ignored });
     const dialog = await screen.findByRole("dialog");
     const button = within(dialog).getByRole("button", { name: "Continue" });
     const id = useExportQuestions.getState().open!.id;
@@ -160,9 +159,9 @@ describe("ExportQuestionDialog", () => {
 
   it("shows the questions one after another, in the order they were asked", async () => {
     render(<ExportQuestionDialog />);
-    void askQuestion(MEMORY(), { projectDir: "p" });
+    void askQuestion(WORKING(), { projectDir: "p" });
     void askQuestion(SPACE(), { projectDir: "p" });
-    expect(await screen.findByRole("dialog", { name: "Not enough free memory" })).toBeVisible();
+    expect(await screen.findByRole("dialog", { name: "Not enough working space" })).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Continue" }));
     expect(
       await screen.findByRole("dialog", { name: "Not enough space for the exported file" }),
@@ -172,7 +171,7 @@ describe("ExportQuestionDialog", () => {
   it("closes when the request that asked is stopped", async () => {
     render(<ExportQuestionDialog />);
     const stop = new AbortController();
-    const outcome = askQuestion(MEMORY(), { projectDir: "p", signal: stop.signal });
+    const outcome = askQuestion(WORKING(), { projectDir: "p", signal: stop.signal });
     await screen.findByRole("dialog");
     act(() => stop.abort());
     expect(await outcome).toMatchObject({ answer: "aborted" });
@@ -183,7 +182,7 @@ describe("ExportQuestionDialog", () => {
     it("answers one question, not the next one that appears under the cursor", async () => {
       vi.useFakeTimers({ now: 20_000_000, toFake: ["Date"] });
       render(<ExportQuestionDialog />);
-      const first = askQuestion(MEMORY(), { projectDir: "p" });
+      const first = askQuestion(WORKING(), { projectDir: "p" });
       const second = askQuestion(SPACE(), { projectDir: "p" });
       const button = await screen.findByRole("button", { name: "Continue" });
       fireEvent.click(button);
@@ -205,7 +204,7 @@ describe("ExportQuestionDialog", () => {
     it("does not stop an assistant's answer, which no click is behind", async () => {
       vi.useFakeTimers({ now: 20_000_000, toFake: ["Date"] });
       render(<ExportQuestionDialog />);
-      void askQuestion(MEMORY(), { projectDir: "p" });
+      void askQuestion(WORKING(), { projectDir: "p" });
       const second = askQuestion(SPACE(), { projectDir: "p" });
       fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
       act(() => void answerQuestion(useExportQuestions.getState().open!.id, "cancel", "assistant"));
@@ -215,7 +214,7 @@ describe("ExportQuestionDialog", () => {
     it("does not let Escape pressed twice cancel two questions", async () => {
       vi.useFakeTimers({ now: 20_000_000, toFake: ["Date"] });
       render(<ExportQuestionDialog />);
-      const first = askQuestion(MEMORY(), { projectDir: "p" });
+      const first = askQuestion(WORKING(), { projectDir: "p" });
       void askQuestion(SPACE(), { projectDir: "p" });
       await screen.findByRole("dialog");
       fireEvent.keyDown(window, { key: "Escape" });
@@ -228,7 +227,7 @@ describe("ExportQuestionDialog", () => {
     it("does not swallow answers when the clock steps backwards (a time sync, waking from sleep)", async () => {
       vi.useFakeTimers({ now: 20_000_000, toFake: ["Date"] });
       render(<ExportQuestionDialog />);
-      const first = askQuestion(MEMORY(), { projectDir: "p" });
+      const first = askQuestion(WORKING(), { projectDir: "p" });
       fireEvent.click(await screen.findByRole("button", { name: "Continue" }));
       expect(await first).toMatchObject({ answer: "continue", by: "dialog" });
       vi.setSystemTime(20_000_000 - 60_000); // the clock was corrected a minute backwards
@@ -254,7 +253,7 @@ describe("ExportQuestionDialog", () => {
         act(() => {
           card = mountQuestionCard("p");
         });
-        void askQuestion(MEMORY(), { projectDir: "p" });
+        void askQuestion(WORKING(), { projectDir: "p" });
         const dialog = await screen.findByRole("dialog");
         expect(within(dialog).queryByRole("button", { name: "Answer in chat" })).toBeNull();
         expect(useExportQuestions.getState().open).toMatchObject({ hidden: false });
@@ -270,7 +269,7 @@ describe("ExportQuestionDialog", () => {
       act(() => {
         card = mountQuestionCard("p");
       });
-      void askQuestion(MEMORY(), { projectDir: "p" });
+      void askQuestion(WORKING(), { projectDir: "p" });
       const button = await screen.findByRole("button", { name: "Answer in chat" });
       const layer = overlay(); // opened between the dialog being drawn and the click
       try {
@@ -286,7 +285,7 @@ describe("ExportQuestionDialog", () => {
     });
     it("is offered when a card above the chat box can carry the question, and not otherwise", async () => {
       render(<ExportQuestionDialog />);
-      void askQuestion(MEMORY(), { projectDir: "p" });
+      void askQuestion(WORKING(), { projectDir: "p" });
       const dialog = await screen.findByRole("dialog");
       expect(within(dialog).queryByRole("button", { name: "Answer in chat" })).toBeNull();
       let card!: () => void;
@@ -304,7 +303,7 @@ describe("ExportQuestionDialog", () => {
       act(() => {
         card = mountQuestionCard("p");
       });
-      const outcome = askQuestion(MEMORY(), { projectDir: "p" });
+      const outcome = askQuestion(WORKING(), { projectDir: "p" });
       const settled = vi.fn();
       void outcome.then(settled);
       fireEvent.click(await screen.findByRole("button", { name: "Answer in chat" }));
@@ -328,7 +327,7 @@ describe("ExportQuestionDialog", () => {
   describe("the buttons", () => {
     it("are in the order the question lists them, whatever the question", async () => {
       render(<ExportQuestionDialog />);
-      for (const make of [MEMORY, SPACE, WARNING, HEADS_UP]) {
+      for (const make of [WORKING, SPACE, WARNING, HEADS_UP]) {
         const q = make();
         act(() => void askQuestion(q, { projectDir: "p" }));
         const dialog = await screen.findByRole("dialog", { name: q.title });

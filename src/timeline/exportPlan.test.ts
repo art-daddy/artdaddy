@@ -26,11 +26,11 @@ const samples = fc.array(sample, { minLength: 0, maxLength: 6 });
 const free = fc.double({ min: 0, max: 128 * GIB, noNaN: true });
 
 describe("the ceiling", () => {
-  it("is three quarters of the free memory, never more than the cap the native watcher shares", () => {
+  it("is three quarters of the free memory, never more than the planning cap", () => {
     expect(ceilingBytes(8 * GIB)).toBe(6 * GIB);
     expect(ceilingBytes(2 * GIB)).toBe(1.5 * GIB);
     expect(ceilingBytes(100 * GIB)).toBe(CEILING_CAP_BYTES);
-    expect(CEILING_CAP_BYTES).toBe(8 * GIB); // the native resident cap (budget.rs RENDER_RESIDENT_CEILING)
+    expect(CEILING_CAP_BYTES).toBe(8 * GIB);
     expect(CEILING_SHARE).toBe(0.75);
   });
 

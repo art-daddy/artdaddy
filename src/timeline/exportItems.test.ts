@@ -1240,10 +1240,10 @@ describe("starting again where the person chose (Save to)", () => {
     await runWithMoves(async (placed) => {
       seen.push(placed?.waived);
       if (seen.length === 1)
-        throw new ExportMoveRequest("E:/One", undefined, undefined, ["memory"]);
+        throw new ExportMoveRequest("E:/One", undefined, undefined, ["working_space"]);
       return { ok: true };
     });
-    expect(seen).toEqual([undefined, ["memory"]]);
+    expect(seen).toEqual([undefined, ["working_space"]]);
   });
 
   it("carries the story of the request that moved into the report of the export that starts at the folder", async () => {

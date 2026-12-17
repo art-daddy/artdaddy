@@ -172,9 +172,9 @@ describe("export preflight assessment", () => {
         (reason) => reason.startsWith("memory"),
       );
 
-    it("is exactly today's verdict when there is no plan", () => {
+    it("says only whether anything was measured when there is no plan, however much the export needs", () => {
       expect(reasons(undefined)).toEqual([]);
-      expect(reasons(undefined, { memoryBytes: 5e9 })).toEqual(["memory_shortage"]);
+      expect(reasons(undefined, { memoryBytes: 5e9 })).toEqual([]);
       expect(reasons(undefined, { memoryBytes: null })).toEqual(["memory_unknown"]);
     });
 
@@ -184,10 +184,11 @@ describe("export preflight assessment", () => {
       expect(reasons(plan, { memoryBytes: 3.52 * GIB })).toEqual([]);
     });
 
-    it("asks when even the gentlest rung does not fit, and when a first export has less than the reserve", () => {
-      expect(reasons(planFor(0.5 * GIB, [[0, 3.52 * GIB]]))).toEqual(["memory_shortage"]);
+    // The owner, 16 Dec 2026: no export is held for memory ("dont pause exports on low memory, let the pc handle it").
+    it("raises nothing when even the gentlest rung does not fit, nor for a first export with less than the reserve", () => {
+      expect(reasons(planFor(0.5 * GIB, [[0, 3.52 * GIB]]))).toEqual([]);
       expect(reasons(planFor(UNMEASURED_RESERVE_BYTES - 1), { memoryBytes: null })).toEqual([
-        "memory_shortage",
+        "memory_unknown",
       ]);
     });
 
@@ -275,8 +276,6 @@ describe("export preflight assessment", () => {
     const scenario: Record<ExportPreflightReason, () => ReturnType<typeof assessExport>> = {
       outside_promise: () =>
         assessExport({ ...workload, peakVisualLayers: 9 }, resources, estimates, budgets),
-      memory_shortage: () =>
-        assessExport(workload, resources, { ...estimates, memoryBytes: 5e9 }, budgets),
       disk_shortage: () =>
         assessExport(
           workload,
@@ -301,7 +300,6 @@ describe("export preflight assessment", () => {
     // Written out, not derived from isKnownProblem, so this pins which reasons ask.
     const asked: Record<ExportPreflightReason, "warning" | "notice" | "none"> = {
       outside_promise: "warning",
-      memory_shortage: "warning",
       disk_shortage: "warning",
       temporary_limit: "warning",
       execution_limit: "warning",
@@ -351,7 +349,8 @@ describe("export preflight assessment", () => {
   it("does not let a guess hide a known problem the resources show", () => {
     const guessed = { ...estimates, seconds: 30, secondsGuessed: true };
     expect(
-      assessExport(workload, resources, { ...guessed, memoryBytes: 5e9 }, budgets).severity,
+      assessExport(workload, { ...resources, destination_free_bytes: 1.05e9 }, guessed, budgets)
+        .severity,
     ).toBe("warning");
   });
 
@@ -382,14 +381,13 @@ describe("export preflight assessment", () => {
       assessExport(workload, { ...resources, destination_free_bytes: 1.05e9 }, estimates, budgets),
     ).toMatchObject({ severity: "warning", reasons: ["disk_shortage"] });
     expect(
-      assessExport(workload, resources, { ...estimates, memoryBytes: 5e9 }, budgets).reasons,
-    ).toContain("memory_shortage");
-    expect(
       assessExport(workload, resources, { ...estimates, temporaryBytes: 19e9 }, budgets).reasons,
     ).toContain("temporary_limit");
   });
 
-  it("never downgrades a fit warning when available memory or storage decreases", () => {
+  // The owner, 16 Dec 2026: memory never holds an export ("dont pause exports on low memory, let the pc handle it"); a drive too
+  // small for the file still warns.
+  it("warns when a drive is too small, whatever the PC's free memory, and never because of memory", () => {
     fc.assert(
       fc.property(
         fc.integer({ min: 0, max: 8_000_000_000 }),
@@ -401,11 +399,9 @@ describe("export preflight assessment", () => {
             estimates,
             budgets,
           );
-          if (
-            memory < estimates.memoryBytes! ||
-            disk < estimates.temporaryBytes! + estimates.finalBytes!
-          )
-            expect(result.severity).toBe("warning");
+          expect(result.severity === "warning").toBe(
+            disk < estimates.temporaryBytes! + estimates.finalBytes!,
+          );
         },
       ),
       { numRuns: 200 },

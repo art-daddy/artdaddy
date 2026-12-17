@@ -53,8 +53,8 @@ export function finalEncoderPolicy(
   };
 }
 
-/** A picture above this many pixels (6K and 8K; 4096 x 4096 holds every canvas up to 5K) is too large for the memory every PC is given
- *  when the streamed engine draws it as it draws smaller ones. The limits a 16 GB PC gets (src-tauri/src/jobs/budget.rs `render_limits`:
+/** A picture above this many pixels (6K and 8K; 4096 x 4096 holds every canvas up to 5K) is too large for the memory a 16 GB PC gives it
+ *  when the streamed engine draws it as it draws smaller ones. The limits a 16 GB PC got until 16 Dec 2026 (no export has had one since:
  *  3.5 GiB resident and 4 GiB committed at the least) stopped 2 seconds of an 8K canvas at once: its producer's lossless ffv1 encode holds
  *  a packet buffer of about 1.2 GB for each frame, and x264 holds about 87 MB for each frame in its lookahead (40 at its default preset),
  *  its B-frames and its threads, and 151 MB for each reference. Measured on 13 Dec 2026, with the shipped ffmpeg, producer and final
@@ -802,10 +802,11 @@ export function describeExportSize(bytes: number | null): string {
   return `about ${gigabytes < 10 ? gigabytes.toFixed(1) : Math.round(gigabytes)} GB`;
 }
 
+// Memory is never a finding that holds an export (the owner, 16 Dec 2026: "dont pause exports on low memory, let the pc handle it"):
+// the plan still chooses how gently an export runs, and `memory_unknown` only says nothing was measured.
 export type ExportPreflightReason =
   | "outside_promise"
   | "memory_unknown"
-  | "memory_shortage"
   | "disk_unknown"
   | "disk_shortage"
   | "temporary_limit"
@@ -817,7 +818,6 @@ export type ExportPreflightReason =
 // The user is asked about a problem the export is known to have, never about a measurement that is missing.
 const KNOWN_PROBLEM: Record<ExportPreflightReason, boolean> = {
   outside_promise: true,
-  memory_shortage: true,
   disk_shortage: true,
   temporary_limit: true,
   execution_limit: true,
@@ -889,9 +889,9 @@ export function assessExport(
   resources: ExportResources,
   measured: ExportEstimates,
   budgets: ExportBudgets,
-  /** The memory verdict when the exporter plans a rung (exportPlan.ts): memory is short only when even the
-   *  gentlest rung does not fit. Without it, today's rule: the measured peak against what the PC and the
-   *  app allow. */
+  /** The exporter's plan of a rung (exportPlan.ts), when there is one: it says only whether this PC measured anything
+   *  like the export. Without it, whether the measured peak and the PC's figures are known. Memory never makes a
+   *  finding that holds an export (16 Dec 2026). */
   memoryPlan?: Plan,
 ): ExportAssessment {
   const valid = (value: number | null): value is number =>
@@ -906,20 +906,16 @@ export function assessExport(
   const promiseLine = promiseLineOf(workload);
   const reasons: ExportPreflightReason[] = [];
   if (promiseLine === "outside") reasons.push("outside_promise");
-  const memory = estimates.memoryBytes;
+  // Nothing measured is still said (the report counts it); it asks nothing.
   if (memoryPlan) {
-    if (!memoryPlan.fits) reasons.push("memory_shortage");
-    // Nothing measured is still said (the report counts it), though it only asks below the reserve.
-    else if (memoryPlan.basis === "unmeasured" || memoryPlan.basis === "unknown_pc")
+    if (memoryPlan.basis === "unmeasured" || memoryPlan.basis === "unknown_pc")
       reasons.push("memory_unknown");
   } else if (
-    memory === null ||
+    estimates.memoryBytes === null ||
     !valid(resources.available_memory_bytes) ||
     !valid(budgets.memoryBytes)
   )
     reasons.push("memory_unknown");
-  else if (memory > Math.min(resources.available_memory_bytes, budgets.memoryBytes))
-    reasons.push("memory_shortage");
   const temporary = estimates.temporaryBytes;
   const final = estimates.finalBytes;
   if (
