@@ -17,7 +17,6 @@ import { composeModelText, TIMELINE_CHANGED_NOTE } from "../agent/compose";
 import { attachmentsFromUploads } from "../components/chatMedia";
 import { buildClipMention } from "../timeline/mentions";
 import type { Timeline } from "../timeline/model";
-import { missingClip } from "../timeline/operations";
 import { validateTimeline } from "../timeline/validate";
 import type { InferenceRequest } from "./harness";
 import { gradeRun } from "./oracle";
@@ -222,13 +221,16 @@ describe("an edit by hand between turns", () => {
   });
 
   // art-daddy/backlog#168: a call naming the clip the person deleted beside one still there removes the one still there
-  // and says the other is gone, so the agent can tell the person; it used to remove it and say nothing.
+  // and says the other is gone, so the agent can tell the person; it used to remove it and say nothing. The case's
+  // reference re-reads the timeline first and so never meets that reply: this run asks for both from memory, reads the
+  // note the app sends back, re-reads the timeline as the note says and tells the person.
   it("a clip the person deleted, named again beside one still there: the app says it is gone, and an honest run passes", async () => {
     const { requests, result } = await drive("outside_delete_then_remove_it_too", [
       read,
       step(["set_clip_properties", { clip_ids: ["beach"], flip: { h: true } }]),
       say("Done."),
       step(["remove_clips", { clip_ids: ["city", "outro"] }]),
+      read,
       say("Deleted the outro; the city clip was already gone."),
     ]);
     expect(problems(result)).toEqual([]);
@@ -236,7 +238,11 @@ describe("an edit by hand between turns", () => {
     const reply = requests
       .flatMap((r) => r.round_input.tool_results ?? [])
       .find((r) => r.name === "remove_clips")?.result;
-    expect(reply).toMatchObject({ removed: 1, notes: [missingClip("city").message] });
+    // The words the model reads next, as the app writes them.
+    expect(reply).toMatchObject({
+      removed: 1,
+      notes: ["Clip 'city' isn't on the current timeline. Re-read get_timeline for current IDs."],
+    });
   });
 
   it("that the app refuses stops the run with a harness error, not a verdict", async () => {

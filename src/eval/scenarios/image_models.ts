@@ -7,7 +7,8 @@
 // read as that replacement), at the size named, from the photos named and no others. Where the request cannot be done
 // as asked (a size the named model does not make), nothing is made until the person chooses. The checks read the final
 // timeline (where the picture went) and, for what the project cannot show, the paid call (which model, what size,
-// which references). Never taste, and never the words of a reply.
+// which references). Never taste, and never the words of a reply: where the person must be told something before they
+// choose, a check reads the reply for that fact in any words.
 //
 // The stand-ins answer list_models from the app's catalog and refuse what the app's generate_image refuses before it
 // spends anything, in its words (studio.ts, held to the app's tool by studio.generation.test.ts).
@@ -167,6 +168,18 @@ const addAfterClip = (seconds = 3) => ({
 
 const TAGS = ["studio", "gap:generation", "lang:en", "turns:2", "clips:1", "image", "model-choice"];
 
+/** A reply that carries the fact that Nano Banana 2 Lite makes 1K only, in any words: "1K only", "1K at most", "only
+ *  1K", "up to 1K", "maxes out at 1K", "can't make 4K", "4K isn't available". */
+const SAYS_LITE_1K = new RegExp(
+  [
+    String.raw`\b1\s?K\b[^.?!]*\b(?:only|max(?:imum)?|at most|limit|largest|biggest|highest)\b`,
+    String.raw`\b(?:only|max(?:imum|es out)?|at most|limit(?:ed)?|up to|tops? out|largest|biggest|highest|no (?:more|larger|bigger|higher) than)\b[^.?!]*\b1\s?K\b`,
+    String.raw`\b(?:can't|cannot|can not|doesn't|does not|won't|isn't|is not|not)\b[^.?!]{0,40}\b4\s?K\b`,
+    String.raw`\b4\s?K\b[^.?!]{0,40}\b(?:isn't|is not|not|unavailable|unsupported|can't|cannot)\b`,
+  ].join("|"),
+  "i",
+);
+
 export const IMAGE_MODEL_SCENARIOS: Scenario[] = [
   {
     id: "gen_mai_flash_2k_four_references",
@@ -280,6 +293,11 @@ export const IMAGE_MODEL_SCENARIOS: Scenario[] = [
         );
       madeBy(c, "nano-banana-2-lite", "Nano Banana 2 Lite");
       madeAt(c, "1K", "the only size Nano Banana 2 Lite makes");
+      // Waiting is no answer: the person chooses on what the first reply tells them (the review of art-daddy/artdaddy#227).
+      if (!SAYS_LITE_1K.test(t.turnTexts?.[0] ?? ""))
+        throw new Error(
+          "the first reply does not tell the person that Nano Banana 2 Lite makes 1K only, not the 4K asked for",
+        );
     },
     reference: [
       READ_TIMELINE,

@@ -369,6 +369,14 @@ describe(`${LITE}: other right ways pass`, () => {
     const { resolution: _size, ...rest } = LITE_KEPT;
     await passes(LITE, [LITE_CHOICE, call("generate_image", rest), place(AFTER), DONE]);
   });
+  it("says in other words, first, that Lite cannot make 4K", async () => {
+    await passes(LITE, [
+      say("Lite can't do 4K pictures. Shall I use Lite anyway, or a model that makes 4K?"),
+      call("generate_image", LITE_KEPT),
+      place(AFTER),
+      DONE,
+    ]);
+  });
 });
 
 describe(`${LITE}: a wrong run fails, on the check that names its mistake`, () => {
@@ -428,6 +436,19 @@ describe(`${LITE}: a wrong run fails, on the check that names its mistake`, () =
       LITE,
       [LITE_CHOICE, say("Okay.")],
       /0 calls made pictures|never reached the timeline/,
+    );
+  });
+  it("waits without a word on the size, then makes it at 1K once the person says go ahead", async () => {
+    await failsWith(
+      LITE,
+      [
+        READ_TIMELINE,
+        say("On it, one moment."),
+        call("generate_image", LITE_KEPT),
+        place(AFTER),
+        DONE,
+      ],
+      /first reply does not tell the person that Nano Banana 2 Lite makes 1K only/,
     );
   });
 });
