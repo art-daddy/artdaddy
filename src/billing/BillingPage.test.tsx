@@ -548,6 +548,12 @@ describe("a renewal that has not landed yet", () => {
     ...STATE_SUBSCRIBED,
     subscription: { ...STATE_SUBSCRIBED.subscription!, status },
   });
+  // The captured blocked account has no plan (losing a dispute cancels it), but its plan can still be
+  // running until that cancel goes through.
+  const BLOCKED_ON_PLAN: BillingState = {
+    ...stateOf("state_blocked"),
+    subscription: STATE_SUBSCRIBED.subscription,
+  };
 
   it("says 'renewal processing', calmly, once an active plan's renewal date has passed", async () => {
     await open(STATE_SUBSCRIBED, { now: afterRenewal(49) });
@@ -609,12 +615,12 @@ describe("a renewal that has not landed yet", () => {
   });
 
   it("leaves the stronger notes in charge: a blocked or disputed account hears about that instead", async () => {
-    const cases: Array<[string, RegExp]> = [
-      ["state_blocked", /Buying is paused/],
-      ["state_frozen", /on hold while a payment dispute is open/],
+    const cases: Array<[string, BillingState, RegExp]> = [
+      ["blocked, its plan still running", BLOCKED_ON_PLAN, /Buying is paused/],
+      ["state_frozen", stateOf("state_frozen"), /on hold while a payment dispute is open/],
     ];
-    for (const [name, says] of cases) {
-      const { unmount } = await open(stateOf(name), { now: afterRenewal(49) });
+    for (const [name, state, says] of cases) {
+      const { unmount } = await open(state, { now: afterRenewal(49) });
       expect(screen.getByRole("status"), name).toHaveTextContent(says);
       expect(screen.getByRole("status"), name).not.toHaveTextContent(/Renewal processing/i);
       unmount();
@@ -657,11 +663,15 @@ describe("a renewal that has not landed yet", () => {
   });
 
   it("only ever adds a note to an account that has none: a late renewal never replaces or hides another note", () => {
-    const names = Object.keys(samples).filter((n) => n.startsWith("state_"));
+    const states: Array<[string, BillingState]> = [
+      ...Object.keys(samples)
+        .filter((n) => n.startsWith("state_"))
+        .map((n): [string, BillingState] => [n, stateOf(n)]),
+      ["blocked, its plan still running", BLOCKED_ON_PLAN],
+    ];
     const times = [-7 * 24, 0, 1, 49, 73, 24 * 30].map((hours) => RENEWS_AT + hours * 3600);
     let added = 0;
-    for (const name of names) {
-      const state = stateOf(name);
+    for (const [name, state] of states) {
       const base = standingNote(state);
       for (const now of times) {
         const timed = standingNote(state, now);
