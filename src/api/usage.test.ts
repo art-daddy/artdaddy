@@ -42,6 +42,67 @@ describe("formatCredits", () => {
       ),
     );
   });
+
+  // art-daddy/backlog#799, review-225: what is left to spend is never shown as more than it is. Six figures, cut rather
+  // than rounded: 1234.567 left reads 1234.56, never 1234.57.
+  it("never shows more credit left than there is in a refusal for one request", async () => {
+    const { CreditLimitError } = await load();
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 99_999_999 }),
+        fc.integer({ min: 1, max: 5_000 }),
+        (milli, more) => {
+          const remaining = milli / 1000;
+          const said = new CreditLimitError({
+            scope: "user",
+            used: 0,
+            limit: remaining,
+            remaining,
+            requested: remaining + more,
+          }).userMessage;
+          const shown = Number(/; ([\d.e+-]+) credits? remains?\.$/.exec(said)?.[1]);
+          expect(shown, said).toBeLessThanOrEqual(remaining);
+          expect(shown, said).toBeGreaterThan(remaining * (1 - 1e-5));
+        },
+      ),
+    );
+    expect(
+      new CreditLimitError({
+        scope: "user",
+        used: 65.433,
+        limit: 1300,
+        remaining: 1234.567,
+        requested: 1300,
+      }).userMessage,
+    ).toBe("This request needs up to 1300 credits; 1234.56 credits remain.");
+  });
+
+  // Every place that shows what is left to spend (the status bar, the approval, the profile, the plans screen and its paid
+  // credits by kind, a refusal) goes through the one formatter that never rounds up: a new one cannot round up again
+  // unseen.
+  it("shows every balance left to spend without rounding it up", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const files: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const at = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(at);
+        else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) files.push(at);
+      }
+    };
+    walk(path.resolve("src"));
+    const rounded = files.flatMap((file) =>
+      (
+        fs
+          .readFileSync(file, "utf8")
+          .match(
+            /formatCredits\([^)]*\b(?:remaining|wallet\.(?:plan|topup|operator|spendable))\b[^)]*\)/g,
+          ) ?? []
+      ).map((call) => `${path.relative(path.resolve("src"), file)}: ${call}`),
+    );
+    expect(rounded).toEqual([]);
+  });
 });
 
 describe("subscribeUsage", () => {
@@ -212,6 +273,33 @@ describe("markOverLimit", () => {
           expect(isOutOfCredits(error.message)).toBe(true);
         },
       ),
+    );
+  });
+
+  // review-225 (art-daddy/backlog#799): only floating-point rounding is forgiven, at any balance. A refusal that claims a
+  // millionth of a credit more than its balance leaves is still ambiguous at ten million credits, and blocks.
+  it("forgives rounding only: a millionth of a credit more than the balance leaves still blocks", async () => {
+    const { markOverLimit, getUsage, CreditLimitError } = await load();
+    const { isOutOfCredits, CREDIT_LIMIT } = await import("../lib/outOfCredits");
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 1, max: 10_000_000 }),
+        fc.integer({ min: 0, max: 999 }),
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        fc.double({ min: 1e-6, max: 1e-3, noNaN: true }),
+        (whole, thousandths, share, extra) => {
+          const limit = whole + thousandths / 1000;
+          const used = Math.round(limit * share * 1000) / 1000;
+          const remaining = limit - used + extra;
+          const detail = { used, limit, remaining, requested: remaining + 1, scope: "user" };
+          markOverLimit(detail);
+          expect(getUsage()).toMatchObject({ over: true, remaining: 0 });
+          const error = new CreditLimitError(detail);
+          expect(error.code).toBe(CREDIT_LIMIT);
+          expect(isOutOfCredits(error.message)).toBe(true);
+        },
+      ),
+      { examples: [[5_000_000, 0, 0.5, 1e-4]] },
     );
   });
 
@@ -682,7 +770,8 @@ describe("CreditLimitError", () => {
       requested: 1,
       scope: "user",
     });
-    expect(error.userMessage).toContain("0.9999998 credits remain");
+    // What is left is cut to six figures, as everywhere it is shown (formatCreditsLeft), never rounded up to the request.
+    expect(error.userMessage).toContain("0.999999 credits remain");
     expect(error.userMessage).not.toContain("1 credit remains");
   });
 
@@ -743,9 +832,10 @@ describe("CreditLimitError", () => {
         "substituting anything; other work that fits the remaining credit is not blocked.",
     };
     const reservation = { used: 460, limit: 500, remaining: 40, requested: 200, scope: "user" };
-    // The refusal before a paid call (src/tools/genJobs.ts) and one for an account the server gives no free credits:
-    // with billing off both keep the words they always had, lowercase join included (art-daddy/backlog#797, #800 change
-    // them only where paid plans are open).
+    // The refusal before a paid call (src/tools/genJobs.ts) and one for an account the server gives no free credits. The
+    // first is re-frozen on purpose (art-daddy/backlog#797): with billing off too, what the caller knows and the refusal are
+    // sentences of their own, never "nothing was charged. the credit limit". The second keeps the words it always had
+    // (#800 changes them only where paid plans are open).
     const beforeSubmitting =
       "no credit left (500 of 500 used), so this was not submitted and nothing was charged";
     const noFreeCredits = {
@@ -775,7 +865,8 @@ describe("CreditLimitError", () => {
       expect(new usage.CreditLimitError({ scope: "global" }).message, why).toBe(before.global);
       expect(new usage.CreditLimitError(reservation).message, why).toBe(before.reservation);
       expect(new usage.CreditLimitError(null, beforeSubmitting).message, why).toBe(
-        `[credit_limit] ${beforeSubmitting}. ${before.user.slice("[credit_limit] ".length)}`,
+        "[credit_limit] No credit left (500 of 500 used), so this was not submitted and nothing was charged. The " +
+          before.user.slice("[credit_limit] the ".length),
       );
       expect(new usage.CreditLimitError(noFreeCredits).message, why).toBe(before.user);
       expect(new usage.CreditLimitError(noFreeCredits).userMessage, why).toBe("Out of credits.");
@@ -842,10 +933,11 @@ describe("CreditLimitError", () => {
 
     // From the payloads the real billing server produced: an account it gives no free credits (its computer already
     // received the one free grant, or the grant waits for it), refused by a 402, read by the one reader every paid request
-    // uses. It never had credits, so it reached no limit: the agent says the server's reason in the words the profile shows,
-    // and where to get credits (art-daddy/backlog#800).
+    // uses. It never had credits, so it reached no limit: the agent says the account has no free credits, or the server's
+    // reason where it is about shared capacity or a check that could not be made, and where to get credits
+    // (art-daddy/backlog#800). One free grant per computer stays the account settings' to explain (review-225 finding 6).
     it.each(["device_claimed", "grants_paused", "no_device", "unavailable"])(
-      "tells an account with no free credits (%s) why, and where to get credits, never that it reached a limit",
+      "tells an account with no free credits (%s) so, and where to get credits, never that it reached a limit",
       async (reason) => {
         const samples = serverFixtures.samples as unknown as Record<string, { body?: unknown }>;
         const usage = await load();
@@ -863,10 +955,13 @@ describe("CreditLimitError", () => {
         const refused = creditWallFromBody(JSON.stringify(body));
         const grant = usage.getUsage().freeGrant;
         expect(grant?.reason).toBe(reason);
-        const why = freeGrantMessage(grant!, { canBuy: false, formatDate });
+        const why =
+          reason === "grants_paused" || reason === "unavailable"
+            ? freeGrantMessage(grant!, { canBuy: false, formatDate })
+            : "No free credits are available on this account.";
         expect(refused.message).toContain(quoted(`${why} You can get more credits ${WHERE}`));
         expect(refused.message).not.toMatch(
-          /credit limit|reached|discord|don't have enough|for everyone/i,
+          /credit limit|reached|discord|don't have enough|for everyone|this computer|another account/i,
         );
         expect(refused.message).toMatch(/do not retry this or any other paid tool/i);
         expect(isOutOfCredits(refused.message)).toBe(true);
@@ -983,6 +1078,81 @@ describe("CreditLimitError", () => {
       );
     });
 
+    // review-225 (art-daddy/backlog#800): the servers that run today, staging and main, send no `free_grant` in a 402, and
+    // a /usage reply may not either. A refusal that does not say why keeps what the balance said, and no reason is needed
+    // to know the account has no free credits: a refusal for its own credits at a limit of 0, with no paid credits on
+    // record, is metering.NO_GRANT (the operator's unlimited cap of 0 is never refused for its own credits).
+    it("tells an account with no free credits so from a refusal in the shape today's servers send", async () => {
+      const samples = serverFixtures.samples as unknown as Record<string, Record<string, unknown>>;
+      const { creditWallFromBody } = await import("./creditWall");
+      const { outOfCreditsHeadline } = await import("../lib/outOfCredits");
+      for (const reply of [
+        samples.usage_no_free_credits_device_claimed,
+        { used: 0, limit: 0, remaining: 0 },
+      ]) {
+        const usage = await withBilling(reply);
+        const said = usage.getUsage().freeGrant;
+        const refused = creditWallFromBody(
+          JSON.stringify({
+            detail: { error: "credit_limit_reached", scope: "user", used: 0, limit: 0 },
+          }),
+        );
+        const why = JSON.stringify(reply);
+        expect(usage.getUsage().freeGrant, why).toEqual(said);
+        expect(refused.userMessage, why).toBe("Out of credits.");
+        expect(outOfCreditsHeadline(refused.message), why).toBe("Out of credits.");
+        expect(refused.message, why).toMatch(/no free credits/i);
+        expect(refused.message, why).not.toMatch(/credit limit|reached/i);
+      }
+    });
+
+    // A plan in good standing whose credits are spent: the server counts only live paid credit, so the limit reads 0 while
+    // the account still has no free grant (Akaru metering.limit_total, allowance). It had credits and used them.
+    it("says the credit limit to a subscriber with no free credits whose paid credits are spent", async () => {
+      const { CreditLimitError } = await withBilling({
+        used: 0,
+        limit: 0,
+        remaining: 0,
+        pool: "paid",
+        wallet: { plan: 0, topup: 0, spendable: 0, frozen: false },
+        free_grant: { state: "pending", reason: "device_claimed" },
+      });
+      const refused = new CreditLimitError({
+        error: "credit_limit_reached",
+        scope: "user",
+        used: 0,
+        limit: 0,
+      });
+      expect(refused.message).toContain(quoted(EXHAUSTED));
+      expect(refused.message).not.toMatch(/no free credits|another account|computer/i);
+      expect(refused.userMessage).toBe("Credit limit reached.");
+    });
+
+    // One free grant per computer is explained in the account's own settings, not by the agent: the owner keeps that rule
+    // opaque beyond them (art-daddy/backlog#676; paid-plans.md). In chat and over MCP the agent says the account has no
+    // free credits and where to get credits.
+    it.each(["device_claimed", "no_device"])(
+      "never has the agent tell the one-grant-per-computer rule (%s)",
+      async (reason) => {
+        const grant = { state: "pending", reason };
+        const { CreditLimitError } = await withBilling({
+          used: 0,
+          limit: 0,
+          free_grant: grant,
+        });
+        const told = new CreditLimitError({
+          error: "credit_limit_reached",
+          scope: "user",
+          used: 0,
+          limit: 0,
+          free_grant: grant,
+        }).message;
+        expect(told).not.toMatch(/computer|another account|identify/i);
+        expect(told).toMatch(/no free credits/i);
+        expect(told).toContain(`You can get more credits ${WHERE}`);
+      },
+    );
+
     it("goes back to the Discord the moment billing ends for the account", async () => {
       const { DISCORD_URL } = await import("../lib/community");
       const usage = await withBilling();
@@ -1000,6 +1170,29 @@ describe("CreditLimitError", () => {
     expect(shared.userMessage).toMatch(/everyone/i);
     expect(shared.message).not.toMatch(/they are out of credits/i);
     expect(new CreditLimitError({ scope: "user" }).userMessage).not.toMatch(/everyone/i);
+  });
+
+  // art-daddy/backlog#797, review-225: with billing off too, what the caller knows (nothing was submitted, nothing was
+  // uploaded) and the refusal are sentences of their own, for every caller that says something first.
+  it("with billing off, joins what the caller knows and the refusal as sentences", async () => {
+    const { CreditLimitError } = await load();
+    for (const context of [
+      "no credit left (500 of 500 used), so this was not submitted and nothing was charged",
+      "the shared AI budget is paused, so this was not submitted and nothing was charged",
+      "Nothing was uploaded",
+    ]) {
+      for (const detail of [
+        null,
+        { scope: "global" },
+        { used: 460, limit: 500, remaining: 40, requested: 200, scope: "user" },
+      ]) {
+        const told = new CreditLimitError(detail, context).message.replace(/^\[[a-z_:]+\] /, "");
+        const why = JSON.stringify({ detail, context });
+        expect(told[0], why).toBe(told[0].toUpperCase());
+        expect(told, why).not.toMatch(/[.!?]\s+[a-z]/);
+        expect(told, why).not.toMatch(/[.!?]\s*,/);
+      }
+    }
   });
 });
 

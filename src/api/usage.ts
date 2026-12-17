@@ -22,12 +22,15 @@ import type { FreeGrant } from "../billing/types";
 import {
   CREDIT_LIMIT,
   CREDIT_LIMIT_REACHED,
+  CREDIT_LIMIT_WORDS,
   CREDITS_PAUSED,
   FREE_AI_PAUSED,
   GET_MORE_CREDITS,
+  NO_FREE_CREDITS,
   NOT_ENOUGH_CREDITS,
   OUT_OF_CREDITS,
   PLANS_SCREEN,
+  REQUEST_NOT_SUBMITTED,
   markOutOfCredits,
 } from "../lib/outOfCredits";
 
@@ -98,6 +101,15 @@ export function getUsage(): UsageState {
 
 export function formatCredits(value: number): string {
   return String(Number(value.toPrecision(6)));
+}
+
+/** What is left to spend, as a person reads it: six figures like formatCredits, but cut rather than rounded, so a balance
+ *  is never shown as more than it is (1234.567 left reads 1234.56, never 1234.57; art-daddy/backlog#799). Floating-point
+ *  noise in the last digits is washed out first, so 499.79999999999995 still reads 499.8. */
+export function formatCreditsLeft(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return formatCredits(value);
+  const [digits, exponent] = value.toExponential(14).split("e");
+  return String(Number(`${digits.slice(0, 7)}e${exponent}`));
 }
 
 /** Hover text of the credit readout. `held` is the part of `used` reserved for generations in progress. */
@@ -254,9 +266,13 @@ export function markOverLimit(detail: unknown): void {
     limit,
     remaining: globalPaused ? Math.max(0, headroom) : 0,
     globalPaused: globalPaused ? true : undefined,
-    // A refusal says why an account without free credits has none, shown at once. Kept only where billing is on
-    // (`set` drops it otherwise).
-    freeGrant: parseFreeGrant((detail as { free_grant?: unknown } | null)?.free_grant) ?? undefined,
+    // A refusal says why an account without free credits has none, shown at once. One that says nothing of it (today's
+    // servers send no reason in a 402) keeps the reason the balance gave while it is still the refusal of an account with
+    // no credits at all (review-225, art-daddy/backlog#800); a refusal at a limit above 0 ends it. Kept only where billing
+    // is on (`set` drops it otherwise).
+    freeGrant:
+      parseFreeGrant((detail as { free_grant?: unknown } | null)?.free_grant) ??
+      (!globalPaused && withoutAnyCredits(limit, state.wallet) ? state.freeGrant : undefined),
   });
   // Reported HERE rather than at the three 402 call sites: ai.ts and both agent round senders
   // all funnel through this, so one of them growing a fourth caller cannot miss it. A hard stop
@@ -297,7 +313,7 @@ export class CreditLimitError extends ArtDaddyError {
   detail: unknown;
   /** Whether the server said paid plans were open for the account when the refusal was made: the words are chosen then. */
   private readonly plansOpen: boolean;
-  /** Whether the refusal was for an account the server gives no free credits and that never had any to spend. */
+  /** Whether the refusal was for an account with no free credits that never had credits to spend (see noFreeCredits). */
   private readonly noGrant: boolean;
   /** `context` is what the caller knows that a 402 does not, e.g. that nothing was submitted. */
   constructor(detail: unknown, context?: string) {
@@ -308,23 +324,22 @@ export class CreditLimitError extends ArtDaddyError {
     const global = isGlobal(detail);
     const reservation = unaffordableReservation(detail);
     const plansOpen = state.billing !== undefined;
-    const noGrant = plansOpen && !global && !reservation ? noFreeGrant(detail) : null;
-    // Where paid plans are open each part starts its own sentence, so the caller's context and the refusal join as
-    // sentences. With billing off the words stay what they always were, to the byte.
-    const sentence = (text: string): string =>
-      plansOpen ? text.charAt(0).toUpperCase() + text.slice(1) : text;
+    const noGrant = plansOpen && !global && !reservation && noFreeCredits(detail);
+    // What the caller knows and the refusal are sentences of their own, billing on or off (art-daddy/backlog#797). With
+    // billing off and nothing said before it, a refusal keeps the words it always had, to the byte.
+    const told = context ? `${capital(context)}. ` : "";
+    const refusal = (text: string): string => (plansOpen || context ? capital(text) : text);
     super(
       reservation
-        ? `${context ? `${sentence(context)}. ` : ""}${reservationMessage(reservation)} ` +
-            "The request was not submitted and you were not charged. Do NOT retry the same request. " +
+        ? `${told}${reservationMessage(reservation)} ${REQUEST_NOT_SUBMITTED} ` +
             (plansOpen
               ? `Tell the user, in these words or close to them: "${notEnoughWords(reservation)}". Then offer a ` +
                 "smaller or cheaper request, and ask the user to approve it before substituting anything; "
               : "Ask the user to approve a smaller or cheaper request before substituting anything; ") +
             "other work that fits the remaining credit is not blocked."
         : markOutOfCredits(
-            (context ? `${sentence(context)}. ` : "") +
-              sentence(
+            told +
+              refusal(
                 global
                   ? "ArtDaddy's shared AI budget is used up for now"
                   : noGrant
@@ -332,7 +347,7 @@ export class CreditLimitError extends ArtDaddyError {
                     : "the credit limit is reached",
               ) +
               ", so no paid call can succeed right now. Do NOT retry this or any other paid tool — tell the user" +
-              wayOutForTheModel(global, plansOpen, noGrant),
+              wayOutForTheModel(global, plansOpen, noGrant ? noFreeCreditsWords(detail) : null),
             plansOpen ? (global ? "paused" : noGrant ? "no_grant" : "limit") : undefined,
           ),
     );
@@ -340,7 +355,7 @@ export class CreditLimitError extends ArtDaddyError {
     this.name = "CreditLimitError";
     this.detail = detail;
     this.plansOpen = plansOpen;
-    this.noGrant = noGrant !== null;
+    this.noGrant = noGrant;
   }
 
   /** What a person sees; `message` is aimed at the model. Free credits are one-time, so it
@@ -367,11 +382,10 @@ const WHERE_THE_PLANS_ARE = `${GET_MORE_CREDITS} at the bottom right, or ${PLANS
 
 /** What the model is told to tell the person, chosen when the refusal is made. Where the server says paid plans are open
  *  for the account, the words to say for each case, in quotes: the credits are used up, free AI is paused for everyone,
- *  where a paid plan keeps working, or the account has no free credits, with the server's reason in the words the
- *  profile and the plans screen show it. Each names the plans screen, the one way out every surface offers, and where it
- *  is (over MCP this sentence is all a person is told), and the public page of plans and prices. Otherwise the Discord,
- *  exactly as it always was. */
-function wayOutForTheModel(global: boolean, plansOpen: boolean, noGrant: FreeGrant | null): string {
+ *  where a paid plan keeps working, or the account has no free credits (`noGrant`, see noFreeCreditsWords). Each names
+ *  the plans screen, the one way out every surface offers, and where it is (over MCP this sentence is all a person is
+ *  told), and the public page of plans and prices. Otherwise the Discord, exactly as it always was. */
+function wayOutForTheModel(global: boolean, plansOpen: boolean, noGrant: string | null): string {
   if (!plansOpen)
     return (
       ` ${global ? "AI generation is paused for everyone right now" : "they are out of credits"}, tell them they can ` +
@@ -380,8 +394,7 @@ function wayOutForTheModel(global: boolean, plansOpen: boolean, noGrant: FreeGra
   const where = `on the ${PLANS_SCREEN} screen in ArtDaddy (${WHERE_THE_PLANS_ARE}). Plans and prices: ${RULE_PAGES.pricing}`;
   const words = global
     ? `${FREE_AI_PAUSED} Paid plans keep working: you can get more credits ${where}`
-    : `${noGrant ? freeGrantMessage(noGrant, { canBuy: false, formatDate }) : "You've reached your credit limit."} ` +
-      `You can get more credits ${where}`;
+    : `${noGrant ?? CREDIT_LIMIT_WORDS} You can get more credits ${where}`;
   return `, in these words or close to them: "${words}", and stop.`;
 }
 
@@ -395,34 +408,50 @@ function notEnoughWords(refusal: ReservationRefusal): string {
   );
 }
 
-/** An account the server gives no free credits (metering.NO_GRANT: its computer already received the one free grant,
- *  or the grant waits for this computer) and that never had credits to spend, with the server's reason: no credit
- *  limit was reached, it had none. Null for an account that spent credits it had, a subscriber without free credits
- *  among them. The server says why only where paid plans are open. */
-function noFreeGrant(detail: unknown): FreeGrant | null {
-  const d = (detail && typeof detail === "object" ? detail : {}) as {
-    free_grant?: unknown;
-    limit?: unknown;
-  };
-  const grant = parseFreeGrant(d.free_grant) ?? state.freeGrant ?? null;
-  const limit = Number(d.limit ?? state.limit);
-  return grant && Number.isFinite(limit) && limit <= 0 ? grant : null;
+/** Whether a refusal for the account's own credits is for one with no free credits that never had credits to spend
+ *  (metering.NO_GRANT: its computer already received the one free grant, or the grant waits for this computer). The
+ *  refusal is at a limit of 0, which is the free cap the server gives it plus the paid credits it has, and the account
+ *  has no paid credits on record (the server reports a wallet for every account that ever had paid credits, so a plan in
+ *  good standing whose credits are spent is at its credit limit). The operator's unlimited cap of 0 is never refused for
+ *  its own credits. No reason is needed, and none is guessed: today's servers send none in a 402. */
+function noFreeCredits(detail: unknown): boolean {
+  const d = (detail && typeof detail === "object" ? detail : {}) as { limit?: unknown };
+  return withoutAnyCredits(Number(d.limit ?? state.limit), state.wallet);
 }
 
-/** Whether the balance is that of an account with no free credits that never had any to spend (see noFreeGrant): then
- *  it is out of credits, never at a credit limit. Only where paid plans are open. */
+function withoutAnyCredits(limit: number, wallet: UsageState["wallet"]): boolean {
+  return Number.isFinite(limit) && limit <= 0 && wallet === undefined;
+}
+
+/** The words the agent is told to say to an account with no free credits: the server's reason where it is about shared
+ *  capacity or a check that could not be made, in the words the account's settings show it, and otherwise only that the
+ *  account has none. One free grant per computer is the account settings' to explain, never the agent's (review-225
+ *  finding 6), and a refusal that gives no reason gets none made up. */
+function noFreeCreditsWords(detail: unknown): string {
+  const grant =
+    parseFreeGrant((detail as { free_grant?: unknown } | null)?.free_grant) ?? state.freeGrant;
+  return grant && (grant.reason === "grants_paused" || grant.reason === "unavailable")
+    ? freeGrantMessage(grant, { canBuy: false, formatDate })
+    : NO_FREE_CREDITS;
+}
+
+/** Whether the balance is that of an account refused for its own credits that has no free credits and never had credits
+ *  to spend (see noFreeCredits): then it is out of credits, never at a credit limit. Only where paid plans are open. */
 export function withoutFreeCredits(usage: UsageState): boolean {
   return (
     usage.billing !== undefined &&
-    usage.freeGrant !== undefined &&
-    Number.isFinite(usage.limit) &&
-    usage.limit <= 0
+    usage.over &&
+    usage.globalPaused !== true &&
+    withoutAnyCredits(usage.limit, usage.wallet)
   );
 }
 
 /** Credit balances are fractional and arrive as decimals, so the server's `remaining` and this side's `limit - used` can
- *  differ by a floating-point step (500.4 - 0.6 is 499.79999999999995, not 499.8). Within this much they agree. */
-const HEADROOM_SLACK = 1e-9;
+ *  differ by floating-point rounding (500.4 - 0.6 is 499.79999999999995, not 499.8). Within a few units in the last place
+ *  of the larger number they agree: a millionth of a credit is still told apart at ten million credits. */
+function roundingOf(...values: number[]): number {
+  return 64 * Number.EPSILON * Math.max(1, ...values.map(Math.abs));
+}
 
 function unaffordableReservation(detail: unknown): ReservationRefusal | null {
   if (!detail || typeof detail !== "object") return null;
@@ -434,16 +463,17 @@ function unaffordableReservation(detail: unknown): ReservationRefusal | null {
   const headroom = refusal.limit - refusal.used;
   return refusal.used >= 0 &&
     refusal.remaining > 0 &&
-    refusal.remaining <= headroom + HEADROOM_SLACK * Math.max(1, Math.abs(refusal.limit)) &&
+    refusal.remaining <= headroom + roundingOf(refusal.limit, refusal.used) &&
     refusal.requested > refusal.remaining
     ? refusal
     : null;
 }
 
-/** Both numbers as a person reads them, never rounded into a request that seems to fit. */
+/** Both numbers as a person reads them: what is left never more than it is (formatCreditsLeft), and never rounded into a
+ *  request that seems to fit. */
 function reservationNumbers(refusal: ReservationRefusal): { requested: string; remaining: string } {
   const requested = formatCredits(refusal.requested);
-  const remaining = formatCredits(refusal.remaining);
+  const remaining = formatCreditsLeft(refusal.remaining);
   return Number(requested) <= Number(remaining)
     ? { requested: String(refusal.requested), remaining: String(refusal.remaining) }
     : { requested, remaining };
@@ -461,4 +491,9 @@ function isGlobal(detail: unknown): boolean {
   return (
     !!detail && typeof detail === "object" && (detail as { scope?: unknown }).scope === "global"
   );
+}
+
+/** A part of a refusal that starts a sentence of its own. */
+function capital(text: string): string {
+  return text.charAt(0).toUpperCase() + text.slice(1);
 }

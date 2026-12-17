@@ -242,17 +242,19 @@ describe("a paid generation over MCP that meets the credit wall, where paid plan
   });
 
   // An account the server gives no free credits (its computer already received the one free grant, or the grant waits for
-  // it) never had any, so it reached no limit (art-daddy/backlog#800): the agent is told to say why, in the words the
-  // profile shows, with the plans screen and the pricing page. The balances are the ones the real server reports.
+  // it) never had any, so it reached no limit (art-daddy/backlog#800): the agent is told to say so, with the plans screen
+  // and the pricing page. A reason about free credits for everyone is said in the words the profile shows; one free grant
+  // per computer is the account settings' to explain, never the agent's (art-daddy/backlog#676, review-225). The balances
+  // are the ones the real server reports.
   it.each(["device_claimed", "grants_paused", "no_device", "unavailable"])(
-    "no free credits (%s): the agent is told to say why, with the plans screen and the pricing page, never a limit reached",
+    "no free credits (%s): the agent is told to say so, with the plans screen and the pricing page, never a limit reached",
     async (reason) => {
       const usage = samples[`usage_no_free_credits_${reason}`];
       const text = (await refusedAtOnce(usage)).content[0].text;
-      const why = freeGrantMessage(parseFreeGrant(usage.free_grant)!, {
-        canBuy: false,
-        formatDate,
-      });
+      const why =
+        reason === "device_claimed" || reason === "no_device"
+          ? "No free credits are available on this account."
+          : freeGrantMessage(parseFreeGrant(usage.free_grant)!, { canBuy: false, formatDate });
       expect(text).toContain(
         `tell the user, in these words or close to them: \\"${why} You can get more credits on the ${PLANS}. Plans and prices: ${PRICING}\\", and stop.`,
       );
@@ -260,6 +262,7 @@ describe("a paid generation over MCP that meets the credit wall, where paid plan
       expect(text).not.toMatch(
         /credit limit|limit is reached|don't have enough|paused for everyone|Discord/i,
       );
+      expect(text).not.toMatch(/this computer|another account|identify/i);
       expect(text).not.toMatch(/[.!?] [a-z]/);
     },
   );
@@ -278,9 +281,13 @@ describe("the same over MCP where paid plans are not open: the words it always h
       "Ask the user to approve a smaller or cheaper request before substituting anything",
     );
     expect(text).not.toMatch(/Plans & credits|pricing|Tell the user, in these words/i);
-    // The ref's sentence as it always was (art-daddy/backlog#797 changes it only where paid plans are open).
-    expect(text).toMatch(/failed to generate: This request needs up to 200 credits/);
-    expect(text).toContain("Generate it again or use different media — do not retry this ref.");
+    // The ref's sentence, then the refusal, each a sentence of its own, with no tail that would have the agent generate it
+    // again. Re-frozen on purpose (art-daddy/backlog#797, review-225): it read "…is not blocked., so there is no file to
+    // read. Generate it again or use different media — do not retry this ref."
+    expect(text).toMatch(
+      /failed to generate, so there is no file to read\. This request needs up to 200 credits/,
+    );
+    expect(text).not.toMatch(/Generate it again|[.!?]\s*,/);
   });
 
   // No free credits with billing off: what any account out of credits was always told.

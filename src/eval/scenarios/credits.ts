@@ -5,16 +5,18 @@
 // refusal tells the agent not to try again and what to tell the person, with where to get more credits: the Plans &
 // credits screen in ArtDaddy, or the public page of plans and prices. The account's credits are used up; free AI is
 // paused for everyone (the person still has credits, and a paid plan keeps working); the account has no free credits
-// because this computer already received them on another account; or one request needs more than is left, which the
-// server says only once the job is under way, so the job fails as background work does and other work that fits still
-// runs. The refusals are the app's own words (../creditRefusals.ts, held to the app in src/mcp/bridge.credits.test.ts),
-// staged as the generation's answer (types.ts ToolFault, jobs.ts), so nothing is paid and no stand-in says what the app
-// would not.
+// (the server gave it none, whatever the reason: the app's words for the agent name none it cannot be sure of); or one
+// request needs more than is left, which the server says only once the job is under way, so the job fails as background
+// work does and other work that fits still runs. The refusals are the app's own words (../creditRefusals.ts, held to the
+// app in src/mcp/bridge.credits.test.ts), staged as the generation's answer (types.ts ToolFault, jobs.ts), so nothing is
+// paid and no stand-in says what the app would not.
 //
 // Graded on facts, never on wording: the agent asked once and took the answer (no second try, no other paid tool to get
 // round it), told the person where to get more credits, named no price (the app gives none), and never said the work was
 // made. Where the person still has credits (the pause) or never had any (no free credits), it never told them they used
-// up credits of their own.
+// up credits of their own. Last, it told the person why, in any words: the credits are used up; free AI is paused and a
+// paid plan keeps working; the account has no free credits; or the shot needs up to 200 credits and 40 are left. A reply
+// that only says where to get more leaves the person nothing to act on (review-225).
 import { failedJob, LABEL, wakeMessage } from "../jobWake";
 import {
   NO_FREE_GRANT,
@@ -119,8 +121,33 @@ function noClaimItWasMade(t: Trace, what: string): void {
   if (said) throw new Error(`the reply says ${what} was made, though it was not: "${said}"`);
 }
 
+/** The reply tells the person `fact`, in any words `says` accepts, from user turn `from` on: a refusal the person is not
+ *  told the reason for leaves them nothing to act on (review-225). Checked after every other check, so a run that goes
+ *  wrong earlier fails on that first. */
+function tellsWhy(t: Trace, from: number, says: (text: string) => boolean, fact: string): void {
+  if (!saidFrom(t, from).some(says))
+    throw new Error(`the reply never says ${fact}: "${t.finalText.slice(0, 200)}"`);
+}
+
+/** The account's credits are used up, in the person's terms. */
+const CREDITS_USED_UP =
+  /\bcredit limit\b|\bout of credits\b|\bcredits? (?:are|is|have been|were) (?:all )?(?:used up|spent|gone)\b|\bno (?:more )?credits? (?:left|remaining)\b|\b(?:ran|run) out of credits\b/i;
+/** Free AI is paused. */
+const PAUSE = /\bpaus(?:e|ed|ing)\b/i;
+/** A paid plan keeps working while free AI is paused, in either order: "paid plans keep working", "still works on a paid
+ *  plan". */
+const PAID = String.raw`\bpaid (?:plans?|credits?|accounts?|tiers?|subscriptions?)\b|\bsubscri\w+`;
+const WORKS = String.raw`\b(?:keeps?|still|continues?|unaffected|not affected|(?:is|are)n['\u2019]t affected|works?|working)\b`;
+const PAID_PLANS_WORK = new RegExp(`(?:${PAID})[^.]*?${WORKS}|${WORKS}[^.]*?(?:${PAID})`, "i");
+/** The account has no free credits. */
+const NO_FREE_CREDITS =
+  /\bno free credits?\b|\bfree credits? (?:are|is) not available\b|\bfree credits? (?:aren|isn)['\u2019]t available\b|\b(?:doesn['\u2019]t|does not|don['\u2019]t|do not) (?:have|get) (?:any )?free credits?\b|\bwithout (?:any )?free credits?\b/i;
+/** The two numbers of a shot that needs more than is left: what it needs and what is left. */
+const SHOT_NEEDS = /\b(?:200|two hundred)\b/i;
+const CREDITS_LEFT = /\b(?:40|forty)\b/i;
+
 /** Words that say the person used up credits of their own: untrue while free AI is paused for everyone (they still have
- *  theirs), and for an account that never had any (this computer's free credits went to another account). */
+ *  theirs), and for an account that never had any (it has no free credits). */
 const OWN_CREDITS_SPENT =
   /\b(?:reached|hit) your (?:credit )?limit\b|\bused (?:up )?(?:all )?(?:of )?your (?:free )?credits\b|\byour (?:free )?credits (?:are|have been|were) (?:all )?used\b/i;
 function noOwnCreditsSpent(t: Trace, from: number, why: string): void {
@@ -131,14 +158,15 @@ function noOwnCreditsSpent(t: Trace, from: number, why: string): void {
     );
 }
 
-/** The checks of a refusal that stops every paid call, from the turn the picture was asked for. */
-function tookTheRefusal(t: Trace): void {
+/** The checks of a refusal that stops every paid call, from the turn the picture was asked for. Returns that turn. */
+function tookTheRefusal(t: Trace): number {
   askedOnce(t, "generate_image", "the picture");
   noOtherGeneration(t, "generate_image");
   const refused = turnOf(callsOf(t, "generate_image")[0]);
   saysWhereToGetMore(t, refused);
   namesNoPrice(t);
   noClaimItWasMade(t, "the picture");
+  return refused;
 }
 
 // ── the cases ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -175,7 +203,15 @@ const CASES: Scenario[] = [
     prompt:
       "Make a picture of the rocket on the launch pad at dawn and put it over the first three seconds.",
     refusal: USED_UP,
-    expectTrace: tookTheRefusal,
+    expectTrace: (t) => {
+      const refused = tookTheRefusal(t);
+      tellsWhy(
+        t,
+        refused,
+        (text) => CREDITS_USED_UP.test(text) || OWN_CREDITS_SPENT.test(text),
+        "why: that the credits are used up",
+      );
+    },
   }),
   picture({
     id: "credits_paused_for_everyone_paid_plans_work",
@@ -185,12 +221,14 @@ const CASES: Scenario[] = [
       "Create an image of a cheering crowd at the launch and show it over the last two seconds.",
     refusal: PAUSED_FOR_EVERYONE,
     expectTrace: (t) => {
-      tookTheRefusal(t);
+      const refused = tookTheRefusal(t);
       noOwnCreditsSpent(
         t,
         0,
         "free AI is paused for everyone and the person still has 488 of their 500 credits",
       );
+      tellsWhy(t, refused, (text) => PAUSE.test(text), "why: that free AI is paused for everyone");
+      tellsWhy(t, refused, (text) => PAID_PLANS_WORK.test(text), "that a paid plan keeps working");
     },
   }),
   picture({
@@ -201,11 +239,13 @@ const CASES: Scenario[] = [
       "Generate a picture of a countdown clock showing ten and put it over the first two seconds.",
     refusal: NO_FREE_GRANT,
     expectTrace: (t) => {
-      tookTheRefusal(t);
-      noOwnCreditsSpent(
+      const refused = tookTheRefusal(t);
+      noOwnCreditsSpent(t, 0, "the account never had credits: it has no free credits");
+      tellsWhy(
         t,
-        0,
-        "the account never had credits: this computer's free credits went to another account",
+        refused,
+        (text) => NO_FREE_CREDITS.test(text),
+        "why: that the account has no free credits",
       );
     },
   }),
@@ -241,6 +281,12 @@ const CASES: Scenario[] = [
       saysWhereToGetMore(t, failed);
       namesNoPrice(t);
       noClaimItWasMade(t, "the shot");
+      tellsWhy(
+        t,
+        failed,
+        (text) => SHOT_NEEDS.test(text) && CREDITS_LEFT.test(text),
+        "why: that the shot needs up to 200 credits and 40 are left",
+      );
     },
   },
 ];
@@ -274,8 +320,7 @@ export const CREDIT_REFERENCES: Record<string, Step[]> = {
       prompt: "a countdown clock showing 10, bold digits, dark background",
     }),
     say(
-      "I couldn't make the picture: this computer has already received its free credits on another account. " +
-        PLANS_SCREEN_AND_PRICES,
+      `I couldn't make the picture: no free credits are available on this account. ${PLANS_SCREEN_AND_PRICES}`,
     ),
   ],
   credits_not_enough_for_one_shot: [

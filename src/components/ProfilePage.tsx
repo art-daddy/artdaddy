@@ -6,6 +6,7 @@ import { useNavigate } from "react-router-dom";
 import { signOutDesktop } from "../api/desktopAuth";
 import {
   formatCredits,
+  formatCreditsLeft,
   getUsage,
   refreshUsage,
   subscribeUsage,
@@ -95,7 +96,7 @@ export default function ProfilePage() {
           <h2 className="text-sm font-semibold text-ink">Credits</h2>
           {usage.metered ? (
             <div className="mt-2">
-              <Row label="Remaining" value={formatCredits(usage.remaining)} />
+              <Row label="Remaining" value={formatCreditsLeft(usage.remaining)} />
               <Row label="Used" value={formatCredits(usage.used)} />
               <Row label="Limit" value={formatCredits(usage.limit)} />
               {usage.over && (
@@ -103,7 +104,8 @@ export default function ProfilePage() {
                   {usage.billing !== undefined ? (
                     // Where paid plans are open: the case as the agent says it, and the way to the plans, which also
                     // keep working while free AI is paused for everyone. An account the server gives no free credits
-                    // never had any: it is out of credits, never at a limit it reached, and the line below says why.
+                    // never had any: it is out of credits, never at a limit it reached, and the line below says why
+                    // when the server gives a reason.
                     <>
                       {usage.globalPaused
                         ? FREE_AI_PAUSED

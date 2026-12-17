@@ -476,7 +476,7 @@ describe("a call refused for credits while paid plans are open", () => {
   });
 
   // An account the server gives no free credits never had any, so it reached no limit (art-daddy/backlog#800): the card
-  // says it is out of credits and offers the plans, and its own text says why, in the words the profile shows. From the
+  // says it is out of credits and offers the plans, and its own text says the account has no free credits. From the
   // payloads the real server produced.
   it("says out of credits for an account with no free credits, and why, never a limit it reached", async () => {
     await balance(samples.usage_no_free_credits_device_claimed);
@@ -496,12 +496,15 @@ describe("a call refused for credits while paid plans are open", () => {
     fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
     expect(takeBillingRequest()).toMatchObject({ kind: "open" });
 
+    // The card's own text is the agent's (review-225 finding 6): it says the account has no free credits and where to get
+    // more, and leaves the one-grant-per-computer rule to the account's settings.
     fireEvent.click(screen.getByRole("button", { expanded: false }));
     expect(
       screen.getByText(
-        /This computer has already received its free credits on another account\. You can get more credits on the Plans & credits screen/,
+        /No free credits are available on this account\. You can get more credits on the Plans & credits screen/,
       ),
     ).toBeInTheDocument();
     expect(screen.queryByText(/credit limit|discord/i)).toBeNull();
+    expect(screen.queryByText(/this computer|another account/i)).toBeNull();
   });
 });

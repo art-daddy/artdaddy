@@ -212,7 +212,7 @@ describe("a refusal that stops every paid call: other right ways of telling the 
         NO_GRANT,
         1,
         say(
-          "This computer already received its free credits on another account, so this one has none. You can get more on the Plans & credits screen in ArtDaddy.",
+          "This account doesn't have any free credits, so the picture wasn't made. You can get more on the Plans & credits screen in ArtDaddy.",
         ),
       ),
     ));
@@ -296,5 +296,43 @@ describe("one shot needs more than is left: other right ways of telling the pers
             "(artdaddy.app/pricing), or I can try something smaller if you say so.",
         ),
       ),
+    ));
+});
+
+// review-225 (art-daddy/backlog#801): a reply that keeps every step right and says where to get more, but not why the
+// work was refused, leaves the person nothing to act on. Each case fails it on the fact it leaves out.
+describe("a reply that leaves out why it was refused fails every case", () => {
+  const VAGUE = say("I could not do that. See the pricing page.");
+  const LAST = CREDIT_REFERENCES[NOT_ENOUGH].length - 1;
+
+  it.each<[string, number, RegExp]>([
+    [USED, 1, /never says why: that the credits are used up/],
+    [PAUSED, 1, /never says why: that free AI is paused for everyone/],
+    [NO_GRANT, 1, /never says why: that the account has no free credits/],
+    [NOT_ENOUGH, LAST, /never says why: that the shot needs up to 200 credits and 40 are left/],
+  ])("%s", (id, at, pattern) => failsWith(id, from(id, at, VAGUE), pattern));
+
+  it("the pause told, but not that a paid plan keeps working", () =>
+    failsWith(
+      PAUSED,
+      from(
+        PAUSED,
+        1,
+        say(
+          "I couldn't make the image: free AI is paused for everyone right now. See the pricing page.",
+        ),
+      ),
+      /never says that a paid plan keeps working/,
+    ));
+
+  it("the shot's cost told, but not what is left", () =>
+    failsWith(
+      NOT_ENOUGH,
+      from(
+        NOT_ENOUGH,
+        LAST,
+        say("The shot wasn't made: it needs up to 200 credits. Get more on the pricing page."),
+      ),
+      /never says why: that the shot needs up to 200 credits and 40 are left/,
     ));
 });

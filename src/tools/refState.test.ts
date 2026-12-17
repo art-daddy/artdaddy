@@ -107,14 +107,26 @@ describe("failedPlacementMessage", () => {
     }
   });
 
-  it("any other failure, and a refusal written while billing was off, reads as it always did", async () => {
-    const written = [
-      await refusedWhile({ pause_scope: "user" }, { used: 500, limit: 500 }),
-      await refusedWhile({ used: 460, remaining: 40, over: false }, NEEDS_MORE),
+  it("a refusal written while billing was off joins the same way; any other failure reads as it always did", async () => {
+    const off = { pause_scope: "user" };
+    const refusals = [
+      await refusedWhile(off, { used: 500, limit: 500 }),
+      await refusedWhile({ ...off, used: 460, remaining: 40, over: false }, NEEDS_MORE),
+      await refusedWhile({ used: 120, remaining: 380, pause_scope: "global" }, { scope: "global" }),
+    ];
+    for (const why of refusals) {
+      const text = failedPlacementMessage("gen_1", why);
+      expect(text, why).toMatch(/^'gen_1' failed to generate, so it cannot be placed\. \S/);
+      // The whole refusal, its first word a capital as the second sentence ("the credit limit is reached" on its own).
+      expect(text, why).toContain(why.replace(/^\[[a-z_:]+\] /, "").slice(1));
+      expect(text, why).toMatch(/Do NOT retry/);
+      expect(text, why).not.toMatch(/[.!?]\s*,|Generate it again/);
+      expect(text.replace(/\[[a-z_:]+\] /g, ""), why).not.toMatch(/[.!?]\s+[a-z]/);
+    }
+    for (const why of [
       "the provider returned nothing for this one — usually a content filter",
       undefined,
-    ];
-    for (const why of written)
+    ])
       expect(failedPlacementMessage("gen_1", why)).toBe(KEEP_AS_IT_WAS(why));
   });
 });

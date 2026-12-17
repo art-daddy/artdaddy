@@ -304,4 +304,30 @@ describe("the profile page", () => {
     expect(screen.getByText(/Credit limit reached\./)).toBeInTheDocument();
     expect(screen.queryByText(/Out of credits/)).toBeNull();
   });
+
+  // review-225 (art-daddy/backlog#800): the balance today's servers report carries no reason, and none is needed: refused for
+  // its own credits at a limit of 0 with no paid credits on record is an account with no free credits (metering.NO_GRANT).
+  it("says out of credits for an account with no free credits whose balance gives no reason", () => {
+    mocks.usage = usageWith({ used: 0, limit: 0, remaining: 0, over: true, billing: "live" });
+    show();
+    expect(screen.getByText(/Out of credits\./)).toBeInTheDocument();
+    expect(screen.queryByText(/Credit limit|reached/)).toBeNull();
+  });
+
+  // A plan in good standing whose credits are spent reads a limit of 0 too (the server counts only live paid credit), with
+  // no free grant: it had credits and used them, so it is at its credit limit.
+  it("says the credit limit for a subscriber with no free credits whose paid credits are spent", () => {
+    mocks.usage = usageWith({
+      used: 0,
+      limit: 0,
+      remaining: 0,
+      over: true,
+      billing: "live",
+      wallet: { plan: 0, topup: 0, spendable: 0, frozen: false },
+      freeGrant: { state: "pending", reason: "device_claimed", resumes_at: null },
+    });
+    show();
+    expect(screen.getByText(/Credit limit reached\./)).toBeInTheDocument();
+    expect(screen.queryByText(/Out of credits/)).toBeNull();
+  });
 });
