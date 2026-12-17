@@ -9,7 +9,8 @@
  * So the routing is checked against the config that decides it, not against a copy of the rule. What is asserted is
  * what the push ran, and whether it was stopped. And a push lands only when the hook passes, even when nobody reads its
  * output any more or its shell is sent a signal: those tests go through a real `git push` into a bare repository and
- * read what the remote holds afterwards.
+ * read what the remote holds afterwards, but one, which sends the hook every signal its shell lists and reads its exit
+ * code the way git does.
  */
 import { spawn, spawnSync } from "node:child_process";
 import {
@@ -70,9 +71,10 @@ function posixShell(): string | null {
 const SHELL = posixShell();
 
 // Writes "<name>\t<arguments>\t<ARTDADDY_SPEND_KEYS or unset>" and fails when the call matches HOOK_TEST_FAIL. A call that
-// matches HOOK_TEST_WAIT first sends HOOK_TEST_SIGNAL, if set, to its parent (the hook's own shell), then waits until the
-// test releases it and exits with HOOK_TEST_EXIT. The npx stand-in hands `vitest list` to the real vitest, with the real
-// config and the sandbox as its root.
+// matches HOOK_TEST_WAIT first sends HOOK_TEST_SIGNAL, if set, to its parent (the hook's own shell) and marks that it did,
+// then waits until the test releases it, the hook's shell is gone or HOOK_TEST_HOLD tenths of a second pass, and exits
+// with HOOK_TEST_EXIT. The npx stand-in hands `vitest list` to the real vitest, with the real config and the sandbox as
+// its root.
 const standIn = (name: string): string => `#!/bin/sh
 printf '%s\\t%s\\t%s\\n' "${name}" "$*" "\${ARTDADDY_SPEND_KEYS-unset}" >> "$HOOK_TEST_LOG"
 if [ -n "$HOOK_TEST_FAIL" ]; then
@@ -83,12 +85,12 @@ fi
 if [ -n "$HOOK_TEST_WAIT" ]; then
   case "${name} $*" in
     $HOOK_TEST_WAIT)
-      if [ -n "$HOOK_TEST_SIGNAL" ]; then
-        kill -s "$HOOK_TEST_SIGNAL" "$PPID"
+      if [ -n "$HOOK_TEST_SIGNAL" ] && kill -s "$HOOK_TEST_SIGNAL" "$PPID"; then
+        : > "$HOOK_TEST_BOX/sent"
       fi
       : > "$HOOK_TEST_BOX/started"
       waited=0
-      while [ ! -f "$HOOK_TEST_BOX/release" ] && [ "$waited" -lt 1200 ]; do
+      while [ ! -f "$HOOK_TEST_BOX/release" ] && [ "$waited" -lt "\${HOOK_TEST_HOLD:-1200}" ] && kill -0 "$PPID" 2>/dev/null; do
         sleep 0.1
         waited=$((waited + 1))
       done
@@ -334,9 +336,64 @@ class Sandbox {
     );
     return { landed: held.stdout.trim() || null, output };
   }
+
+  // The real hook, run as git runs it for the push of a work branch at `tip`, whose call that matches `wait` fails
+  // after it sent `signal` to the hook's shell. Answers, once that call has ended too, the shell's exit code (null: it
+  // died of a signal, as Node reports it outside Windows) and whether the signal was sent.
+  hitBy(
+    signal: string,
+    tip: string,
+    wait: string,
+  ): Promise<{ code: number | null; sent: boolean }> {
+    const box = join(this.top, `hit-${signal}`);
+    mkdirSync(box, { recursive: true });
+    const env = this.env({
+      HOOK_TEST_LOG: posix(join(box, "hook.log")),
+      HOOK_TEST_WAIT: wait,
+      HOOK_TEST_EXIT: "1",
+      HOOK_TEST_SIGNAL: signal,
+      HOOK_TEST_BOX: posix(box),
+      HOOK_TEST_HOLD: "2",
+    });
+    return new Promise((done, fail) => {
+      // the call inherits the hook's stdout and stderr, so they close when both have ended
+      const child = spawn(SHELL as string, [posix(HOOK)], { cwd: this.repo, env });
+      child.stdout.resume();
+      child.stderr.resume();
+      child.once("error", fail);
+      child.once("close", (code) => done({ code, sent: existsSync(join(box, "sent")) }));
+      child.stdin.end(`${line("refs/heads/work/x", tip)}\n`);
+    });
+  }
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
+
+// Runs `run` on every item, at most `limit` at a time, and answers the results in the items' order.
+async function atMost<T, R>(
+  limit: number,
+  items: readonly T[],
+  run: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const queue = items.map((item, index) => ({ item, index }));
+  const results: R[] = [];
+  const worker = async (): Promise<void> => {
+    for (let job = queue.shift(); job; job = queue.shift())
+      results[job.index] = await run(job.item);
+  };
+  await Promise.all(Array.from({ length: limit }, worker));
+  return results;
+}
+
+// How git judges the hook's exit. Git for Windows keeps only the low byte of the code (there WIFSIGNALED is 0 and
+// WEXITSTATUS is the code & 0xff); elsewhere a death by a signal is a failure too.
+const gitReadsAFailure = (code: number | null): boolean =>
+  code === null || (process.platform === "win32" ? (code & 0xff) !== 0 : code !== 0);
+
+// Never sent to the hook: SIGKILL cannot be caught (`kill -9` of the hook's shell still lets the push through, the one
+// signal left), and the stop signals stop the shell instead of ending it (git waits; nothing is pushed while it is
+// stopped).
+const NOT_SENT = new Set(["KILL", "STOP", "TSTP", "TTIN", "TTOU"]);
 
 async function within(promise: Promise<void>, ms: number, failure: string): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -782,6 +839,45 @@ describe.skipIf(SHELL === null)(
             pushed.landed,
             `SIG${signal} reached the hook's shell and the push still landed:\n${pushed.output}`,
           ).toBeNull();
+        },
+        SLOW,
+      );
+
+      // Every other signal its shell lists. A failing check is the hook's own verdict here, so only a death by the
+      // signal could read as a pass, and on Windows every such death does. The list is the shell's own (`kill -l`), so
+      // a signal the hook forgets fails here.
+      it(
+        "no signal to the hook's shell lets a failing check pass",
+        async () => {
+          const listed = spawnSync(SHELL as string, ["-c", "kill -l"], { encoding: "utf8" }).stdout;
+          const names = listed
+            .split(/\s+/)
+            .filter((word) => word !== "" && !word.endsWith(")"))
+            .map((word) => word.replace(/^SIG/, ""));
+          expect(names).toEqual(
+            expect.arrayContaining(["HUP", "INT", "QUIT", "TERM", "PIPE", "ALRM", "USR1", "USR2"]),
+          );
+          const box = sandbox();
+          const tip = box.change("notes", { "docs/notes.md": "more notes\n" });
+
+          const runs = await atMost(
+            16,
+            names.filter((name) => !NOT_SENT.has(name)),
+            async (signal) => ({ signal, ...(await box.hitBy(signal, tip, QUICK)) }),
+          );
+
+          expect(
+            runs.filter((run) => !run.sent).map((run) => run.signal),
+            "never sent",
+          ).toEqual([]);
+          expect(
+            Object.fromEntries(
+              runs
+                .filter((run) => !gitReadsAFailure(run.code))
+                .map((run) => [run.signal, run.code]),
+            ),
+            "git reads the hook as passing although its check failed (signal: exit code)",
+          ).toEqual({});
         },
         SLOW,
       );
