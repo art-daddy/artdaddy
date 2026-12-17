@@ -1373,4 +1373,57 @@ mod tests {
     broker.finish(true).unwrap();
     assert!(std::fs::read(&path).unwrap() == file);
   }
+
+  // A reader may half-close its side of the RETR data connection and go on reading. On Windows WSAPoll then reports
+  // POLLHUP for that connection at once on every call, while a send to it still blocks until the reader makes room. The
+  // readback must neither spin on that nor fail the transfer: here the reader half-closes, reads nothing for 500 ms, and
+  // then reads the whole file.
+  #[test]
+  fn a_reader_that_half_closes_and_pauses_neither_spins_the_readback_nor_loses_a_byte() {
+    const MIB: usize = 1024 * 1024;
+    let file = (0..(4 * MIB) as u32)
+      .flat_map(u32::to_le_bytes)
+      .collect::<Vec<_>>();
+    let (_directory, path, mut broker) = sink(file.len() as u64);
+    let (mut control, mut data) = upload_peer(&broker);
+    data.write_all(&file).unwrap();
+    data.shutdown(Shutdown::Write).unwrap();
+    assert!(response(&mut control).starts_with("226 "));
+    let mut data = passive_data(&mut control);
+    data
+      .set_read_timeout(Some(Duration::from_secs(10)))
+      .unwrap();
+    request(&mut control, "RETR /output.mp4", 150);
+    data.shutdown(Shutdown::Write).unwrap();
+    let before = broker.statistics().idle_wakeups;
+    thread::sleep(Duration::from_millis(500));
+    let idle = broker.statistics().idle_wakeups - before;
+    control.get_ref().set_nonblocking(true).unwrap();
+    let reply = control.get_ref().peek(&mut [0u8; 1]);
+    control.get_ref().set_nonblocking(false).unwrap();
+    assert!(
+      control.buffer().is_empty()
+        && matches!(&reply, Err(error) if error.kind() == io::ErrorKind::WouldBlock),
+      "the readback ended while the reader was not reading, so nothing held it back: {reply:?}"
+    );
+    // A blocked send waits about 10 ms per try and the idle control connection 100 ms: about 55 wake-ups in 500 ms.
+    // Polling again at once made about 85,000.
+    assert!(idle <= 150, "{idle} idle wake-ups in 500 ms");
+    let mut read = Vec::new();
+    data.read_to_end(&mut read).unwrap();
+    let first = read
+      .iter()
+      .zip(&file)
+      .position(|(left, right)| left != right);
+    assert!(
+      read.len() == file.len() && first.is_none(),
+      "read back {} bytes of a {}-byte file, first difference at byte {first:?}",
+      read.len(),
+      file.len()
+    );
+    assert!(response(&mut control).starts_with("226 "));
+    request(&mut control, "QUIT", 221);
+    broker.finish(true).unwrap();
+    assert!(std::fs::read(&path).unwrap() == file);
+  }
 }
