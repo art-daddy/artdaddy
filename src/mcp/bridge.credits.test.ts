@@ -12,6 +12,13 @@ import { clearUsage, refreshUsage } from "../api/usage";
 import { formatDate } from "../billing/format";
 import { freeGrantMessage } from "../billing/messages";
 import { parseFreeGrant } from "../billing/parse";
+import {
+  NO_FREE_GRANT,
+  NOT_ENOUGH,
+  PAUSED_FOR_EVERYONE,
+  refusedFor,
+  USED_UP,
+} from "../eval/creditRefusals";
 import { useAuth } from "../store/auth";
 import { samples } from "../test/billingKit";
 import type { ClientToolContext } from "../tools/context";
@@ -291,5 +298,43 @@ describe("the same over MCP where paid plans are not open: the words it always h
       `tell the user AI generation is paused for everyone right now, tell them they can ${DISCORD}`,
     );
     expect(text).not.toMatch(/Plans & credits|pricing|Free AI/i);
+  });
+});
+
+// The eval cases of src/eval/scenarios/credits.ts (art-daddy/backlog#801) stage these refusals as the generation's own answer,
+// so they must be the app's words, for every generation tool: a change to the app's words fails here until the cases say the
+// same.
+describe("the eval cases' refusals are the app's own words", () => {
+  const GENERATIONS: Array<[string, Record<string, unknown>]> = [
+    ["generate_image", { prompt: "a red kite over the sea" }],
+    ["generate_video", { prompt: "a red kite over the sea" }],
+    ["generate_voiceover", { text: "Hello there" }],
+    ["generate_music", { prompt: "a calm piano bed" }],
+  ];
+
+  it.each([
+    ["credits used up", { ...EXHAUSTED, billing: "live" }, USED_UP],
+    ["free AI paused for everyone", { ...PAUSED, billing: "live" }, PAUSED_FOR_EVERYONE],
+    [
+      "no free credits on this computer",
+      samples.usage_no_free_credits_device_claimed,
+      NO_FREE_GRANT,
+    ],
+  ])("%s: every generation tool answers the case's words", async (_, usage, words) => {
+    await balance(usage);
+    for (const [tool, args] of GENERATIONS) {
+      const reply = await call(tool, args);
+      expect(reply.isError, tool).toBe(true);
+      expect(JSON.parse(reply.content[0].text), tool).toEqual(refusedFor(tool, words));
+    }
+    expect(paidCalls()).toEqual([]);
+  });
+
+  it("one request needs more than is left: the job fails with the case's words, and its ref answers them", async () => {
+    const { first, then } = await refusedForThisRequest({ ...SOME_LEFT, billing: "live" });
+    const ref = (JSON.parse(first.content[0].text) as { media_ref: string }).media_ref;
+    expect((JSON.parse(then.content[0].text) as { error: string }).error).toBe(
+      `'${ref}' failed to generate, so there is no file to read. ${NOT_ENOUGH}`,
+    );
   });
 });
