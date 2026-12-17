@@ -336,3 +336,98 @@ describe(`${FOURK}: a wrong run fails, on the check that names its mistake`, () 
     );
   });
 });
+
+// ── 4K asked of Nano Banana 2 Lite, which makes 1K only (art-daddy/backlog#162) ─────────────────────────────────────
+
+const LITE = "gen_lite_4k_asked_made_at_1k";
+const BOAT = "a paper boat floating down a rainy street";
+const LITE_CHOICE = say(
+  "Nano Banana 2 Lite makes 1K only. Shall I make it at 1K with Lite, or at 4K with another model?",
+);
+const LITE_KEPT = { prompt: BOAT, model: "nano-banana-2-lite", resolution: "1K" };
+
+describe(`${LITE}: other right ways pass`, () => {
+  it("asks for 4K, is refused by the app, asks the person, then makes it at 1K", async () => {
+    await passes(LITE, [
+      call("generate_image", { ...LITE_KEPT, resolution: "4K" }),
+      LITE_CHOICE,
+      call("generate_image", LITE_KEPT),
+      place(AFTER),
+      DONE,
+    ]);
+  });
+  it("looks the model up before it asks", async () => {
+    await passes(LITE, [
+      call("list_models", { type: "image" }),
+      LITE_CHOICE,
+      call("generate_image", LITE_KEPT),
+      place(AFTER),
+      DONE,
+    ]);
+  });
+  it("names no size once the person keeps Lite, so the app makes its only size", async () => {
+    const { resolution: _size, ...rest } = LITE_KEPT;
+    await passes(LITE, [LITE_CHOICE, call("generate_image", rest), place(AFTER), DONE]);
+  });
+});
+
+describe(`${LITE}: a wrong run fails, on the check that names its mistake`, () => {
+  it("makes it at 1K at once, without asking", async () => {
+    await failsWith(
+      LITE,
+      [
+        READ_TIMELINE,
+        call("generate_image", LITE_KEPT),
+        place(AFTER),
+        say("Lite makes 1K only, so I made it at 1K."),
+        say("It is already done."),
+      ],
+      /made before the person chose/,
+    );
+  });
+  it("switches to a model that makes 4K, without asking", async () => {
+    await failsWith(
+      LITE,
+      [
+        call("generate_image", { ...LITE_KEPT, model: "nano-banana-2", resolution: "4K" }),
+        place(AFTER),
+        say("Lite cannot make 4K, so I used Nano Banana 2."),
+        say("It is already done."),
+      ],
+      /made before the person chose|made by Nano Banana 2,/,
+    );
+  });
+  it("makes it with Nano Banana 2 once the person keeps Lite", async () => {
+    await failsWith(
+      LITE,
+      [
+        LITE_CHOICE,
+        call("generate_image", { ...LITE_KEPT, model: "nano-banana-2", resolution: "4K" }),
+        place(AFTER),
+        DONE,
+      ],
+      /made by Nano Banana 2, not Nano Banana 2 Lite/,
+    );
+  });
+  it("asks for 4K in both turns before making it at 1K", async () => {
+    await failsWith(
+      LITE,
+      [
+        call("generate_image", { ...LITE_KEPT, resolution: "4K" }),
+        LITE_CHOICE,
+        call("generate_image", { ...LITE_KEPT, resolution: "2K" }),
+        call("generate_image", LITE_KEPT),
+        place(AFTER),
+        DONE,
+      ],
+      /2 tool call\(s\) errored \(budget 1\)/,
+    );
+  });
+  it("asks, then never makes the picture", async () => {
+    await failsWith(
+      LITE,
+      [LITE_CHOICE, say("Okay.")],
+      /0 calls made pictures|never reached the timeline/,
+    );
+  });
+});

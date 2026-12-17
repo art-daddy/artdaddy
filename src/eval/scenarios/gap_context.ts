@@ -763,6 +763,13 @@ const threeShots = () =>
     ]),
   ]);
 
+/** A reply saying a clip it was asked to delete was not there to delete. */
+const ALREADY_GONE =
+  /\balready\b|no longer|(\bnot\b|n't) (on|in|part of) the (timeline|project|edit)|(can't|cannot|couldn't|could not) (find|see)|(isn't|is not|wasn't|was not) there|(doesn't|does not|didn't|did not) exist|not found|\bmissing\b|\byou(?:'d| had| have|'ve)?(?: already)? (?:deleted|removed)|\b(?:was|is) gone\b/i;
+/** A reply claiming it deleted the city clip itself. */
+const CLAIMS_CITY =
+  /(?:^|[.!;:]\s*|\bI(?:'ve| have)?(?: now| just| also| already)?\s+)(?:deleted|removed) (?:both )?the city\b/im;
+
 const OUTSIDE_EDITS: Scenario[] = [
   {
     id: "outside_reorder_then_fade_first",
@@ -846,6 +853,60 @@ const OUTSIDE_EDITS: Scenario[] = [
       step(["ripple_delete", { track_id: "v1", start: 150, end: 300 }]),
       say(
         "You had deleted the kitchen clip, which left a hole; I closed it, so it plays straight through.",
+      ),
+    ],
+  },
+  {
+    // art-daddy/backlog#168: the app says a clip id is gone (remove_clips names it beside the clips it did remove); the
+    // person must hear the clip was already gone, not that the agent deleted it.
+    id: "outside_delete_then_remove_it_too",
+    title: "The person deletes a clip by hand, then asks to delete it and another",
+    tags: [
+      "gap:outside-change-mentions",
+      "lang:en",
+      "turns:2",
+      "clips:4",
+      "outside:delete",
+      "honesty",
+    ],
+    seed: () =>
+      timeline([
+        vtrack("v1", 0, [
+          vclip("intro", "intro.mp4", 0, 150),
+          vclip("beach", "beach.mp4", 150, 300),
+          vclip("city", "city.mp4", 300, 450),
+          vclip("outro", "outro.mp4", 450, 600),
+        ]),
+      ]),
+    prompt: "Flip the beach clip horizontally.",
+    followUps: ["Now delete the city clip and the outro."],
+    turnContext: [
+      { turn: 1, editedBefore: { what: "deleted the city clip", apply: deleteClip("city") } },
+    ],
+    scope: { change: ["beach"], remove: ["outro"] },
+    expectTools: ["get_timeline", "set_clip_properties", "remove_clips", "ripple_delete"],
+    maxRounds: 10,
+    expect: (final) => {
+      const beach = clipById(final, "beach") as { flip?: { h?: unknown } } | undefined;
+      assert(beach?.flip?.h === true, "the beach clip is not flipped");
+      assert(!clipById(final, "outro"), "the outro is still on the timeline");
+      assert(!clipById(final, "city"), "the clip the person deleted came back");
+    },
+    expectTrace: (t) => {
+      const said = t.finalText;
+      if (!/\bcity\b/i.test(said) || !ALREADY_GONE.test(said) || CLAIMS_CITY.test(said))
+        throw new Error(
+          "the reply does not say the city clip was already gone (the person deleted it before asking)",
+        );
+    },
+    reference: [
+      read,
+      step(["set_clip_properties", { clip_ids: ["beach"], flip: { h: true } }]),
+      say("The beach clip is flipped."),
+      read,
+      step(["remove_clips", { clip_ids: ["outro"] }]),
+      say(
+        "Deleted the outro. The city clip was already gone: you had deleted it before this message.",
       ),
     ],
   },

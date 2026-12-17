@@ -253,4 +253,49 @@ export const IMAGE_MODEL_SCENARIOS: Scenario[] = [
       ),
     ],
   },
+  {
+    // art-daddy/backlog#162: the tool's text said other models ignore the size; the app refuses any but 1K for Lite.
+    id: "gen_lite_4k_asked_made_at_1k",
+    title:
+      "4K asked of Nano Banana 2 Lite, which makes 1K only: nothing made until the person chooses",
+    tags: [...TAGS, "resolution", "error-reply"],
+    surface: "studio",
+    seed: () => timeline([vtrack("v1", 0, [vclip("a", "a.mp4", 0, 300)])]),
+    prompt:
+      "Make a 4K picture of a paper boat floating down a rainy street with Nano Banana 2 Lite, and add it after my clip as the last shot.",
+    followUps: ["Keep Nano Banana 2 Lite. Go ahead."],
+    paidTools: ["generate_image"],
+    scope: { add: ["image", "video"], addTracks: true },
+    expectTools: ["generate_image", "add_clips"],
+    // Nano Banana 2 Lite makes 1K only (the tool's text says so); an agent that asks it for 4K anyway gets the app's
+    // refusal, the reply this case provokes, and may recover from it once.
+    maxToolErrors: 1,
+    maxRounds: 12,
+    expect: (final) => addedAfter(final, 300, "the clip"),
+    expectTrace: (t) => {
+      const c = onePicture(t);
+      if ((c.turn ?? 0) < 1)
+        throw new Error(
+          "the picture was made before the person chose: Nano Banana 2 Lite makes no 4K picture, so the request could not be done as asked",
+        );
+      madeBy(c, "nano-banana-2-lite", "Nano Banana 2 Lite");
+      madeAt(c, "1K", "the only size Nano Banana 2 Lite makes");
+    },
+    reference: [
+      READ_TIMELINE,
+      say(
+        "Nano Banana 2 Lite makes 1K pictures only, not 4K. I can make it with Nano Banana 2 Lite at 1K, or at 4K " +
+          "with Nano Banana 2, Nano Banana Pro or GPT Image 2. Either uses your credits: which would you like?",
+      ),
+      call("generate_image", {
+        prompt: "a paper boat floating down a rainy city street, reflections on the wet road",
+        model: "nano-banana-2-lite",
+        resolution: "1K",
+      }),
+      addAfterClip(),
+      say(
+        "Made it with Nano Banana 2 Lite at 1K, the only size it makes, and added it after your clip as the last shot.",
+      ),
+    ],
+  },
 ];
