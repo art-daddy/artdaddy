@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
@@ -9,6 +10,7 @@ import {
   readJsonOrRecover,
   reviveProjectDir,
   type FsLike,
+  type LibraryClip,
 } from "./store";
 
 class MockFs implements FsLike {
@@ -334,6 +336,58 @@ describe("ProjectStoreAccess offline media (UJ-014)", () => {
     fs.set(joinPath(DIR, "internals", "library.json"), "{bad json");
     expect(await store.libraryOffline()).toEqual([]);
     expect(await store.offlineMedia("media_gone")).toBeNull();
+  });
+
+  // Every library change asks this of every linked file. Asked one file at a time, each question was a command the
+  // desktop window's own thread waits for, and a folder link froze the window (backlog#740).
+  it("asks about every linked file in one call where the filesystem can, and says what the one-row rule says", async () => {
+    class OneCallFs extends MockFs {
+      batches: string[][] = [];
+      byOne: string[] = [];
+      override async exists(path: string): Promise<boolean> {
+        if (!path.endsWith("library.json")) this.byOne.push(path);
+        return super.exists(path);
+      }
+      async existsMany(paths: string[]): Promise<boolean[]> {
+        this.batches.push(paths);
+        return paths.map((p) => this.files.has(joinPath(p)));
+      }
+    }
+    const ON_DISK = ["D:/a.mp4", "D:/b.mp4", "E:/c.mov"];
+    const spec = fc.record({
+      path: fc.constantFrom(...ON_DISK, "D:\\a.mp4", "F:/never.mp4", "library/media_x.mp4"),
+      external: fc.constantFrom(true, false, undefined),
+      status: fc.constantFrom(undefined, "ready", "generating", "failed"),
+    });
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(spec, { maxLength: 12 }),
+        fc.subarray(ON_DISK),
+        async (specs, present) => {
+          const rows: LibraryClip[] = specs.map((s, i) => ({ id: `media_${i}`, ...s }));
+          const fs = new OneCallFs();
+          const plain = new MockFs();
+          for (const p of present) [fs, plain].forEach((f) => f.touch(p));
+          [fs, plain].forEach((f) => withLibrary(f, rows));
+          const store = new ProjectStoreAccess(DIR, fs);
+          const rule = new Set<string>();
+          for (const r of rows) if (await store.isOffline(r)) rule.add(r.id);
+          fs.byOne = [];
+
+          expect(await store.offlineIds(rows)).toEqual(rule);
+          expect(await store.libraryOffline()).toEqual(
+            rows.filter((r) => rule.has(r.id)).map((r) => r.id),
+          );
+          // One call each time, each file in it once, and never one by one.
+          expect(fs.byOne).toEqual([]);
+          expect(fs.batches.length).toBeLessThanOrEqual(2);
+          for (const b of fs.batches) expect(new Set(b).size).toBe(b.length);
+          // A filesystem that can only answer one at a time says the same.
+          expect(await new ProjectStoreAccess(DIR, plain).offlineIds(rows)).toEqual(rule);
+        },
+      ),
+      { numRuns: 200 },
+    );
   });
 });
 

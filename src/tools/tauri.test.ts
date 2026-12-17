@@ -660,6 +660,55 @@ describe("TauriFs", () => {
     expect(invoke).toHaveBeenCalledWith("commit_file", { from: "/a", to: "/b" });
     expect(fs.rename).not.toHaveBeenCalled();
   });
+
+  // The plugin's `exists` is a sync command, run on the window's own thread; linking a folder asked it
+  // hundreds of times per file and the window stopped answering (backlog#740).
+  describe("whether files are there, asked off the window's thread", () => {
+    it("asks for a whole list in ONE native call and answers in the order asked", async () => {
+      invoke.mockResolvedValueOnce([true, false, true]);
+      await expect(new TauriFs().existsMany(["/a", "/gone", "/c"])).resolves.toEqual([
+        true,
+        false,
+        true,
+      ]);
+      expect(invoke.mock.calls).toEqual([["paths_exist", { paths: ["/a", "/gone", "/c"] }]]);
+      expect(fs.exists).not.toHaveBeenCalled();
+    });
+
+    it("asks the same way for one path, and believes a no", async () => {
+      invoke.mockResolvedValueOnce([false]);
+      await expect(new TauriFs().exists("/gone")).resolves.toBe(false);
+      expect(invoke).toHaveBeenCalledWith("paths_exist", { paths: ["/gone"] });
+      expect(fs.exists).not.toHaveBeenCalled();
+    });
+
+    it("asks nothing for an empty list", async () => {
+      await expect(new TauriFs().existsMany([])).resolves.toEqual([]);
+      expect(invoke).not.toHaveBeenCalled();
+      expect(fs.exists).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        "refuses the command (an app without it)",
+        () => invoke.mockRejectedValueOnce(new Error("command paths_exist not found")),
+      ],
+      ["answers too few", () => invoke.mockResolvedValueOnce([true])],
+      [
+        "answers something that is not a yes or no",
+        () => invoke.mockResolvedValueOnce([true, "yes"]),
+      ],
+    ])("falls back to the plugin, path by path, when the app %s", async (_why, answer) => {
+      answer();
+      fs.exists.mockImplementation(async (...args: unknown[]) => args[0] === "/a");
+      try {
+        await expect(new TauriFs().existsMany(["/a", "/gone"])).resolves.toEqual([true, false]);
+        expect(fs.exists.mock.calls).toEqual([["/a"], ["/gone"]]);
+      } finally {
+        fs.exists.mockImplementation(async () => true);
+      }
+    });
+  });
 });
 
 describe("makeTauriContext", () => {

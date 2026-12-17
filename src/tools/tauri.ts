@@ -245,8 +245,28 @@ function runInApp(
 }
 
 export class TauriFs implements FsLike {
-  exists(path: string): Promise<boolean> {
-    return exists(path);
+  /** Through `paths_exist` (lib.rs), off the window's thread: the fs plugin's `exists` is a sync
+   *  command that runs ON it, and linking a folder made hundreds of them per file, which froze
+   *  the window (backlog#740). */
+  async exists(path: string): Promise<boolean> {
+    return (await this.existsMany([path]))[0] === true;
+  }
+  /** One answer per path, in order, from one call. The plugin answers when the app cannot (a
+   *  shell without the command). */
+  async existsMany(paths: string[]): Promise<boolean[]> {
+    if (!paths.length) return [];
+    try {
+      const answer = await invoke<unknown>("paths_exist", { paths });
+      if (
+        Array.isArray(answer) &&
+        answer.length === paths.length &&
+        answer.every((there) => typeof there === "boolean")
+      )
+        return answer as boolean[];
+    } catch {
+      // Asked below, where a refusal still surfaces as one.
+    }
+    return Promise.all(paths.map((path) => exists(path)));
   }
   readTextFile(path: string): Promise<string> {
     return readTextFile(path);

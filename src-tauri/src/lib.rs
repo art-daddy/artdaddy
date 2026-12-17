@@ -238,6 +238,22 @@ fn read_range_blocking(path: &str, offset: u64, max_bytes: usize) -> Result<Vec<
   Ok(bytes)
 }
 
+/// Whether each path exists, in the order asked, for the page's every existence check (is a
+/// linked file still there, is a name free). The fs plugin's `exists` is a SYNC command, so it
+/// runs on the window's thread: a folder import made hundreds of them per file and froze the
+/// window for up to half a minute (backlog#740). Off that thread like `probe_media_file`, and one
+/// call answers a whole library.
+#[tauri::command]
+async fn paths_exist(paths: Vec<String>) -> Result<Vec<bool>, String> {
+  tauri::async_runtime::spawn_blocking(move || paths_exist_blocking(&paths))
+    .await
+    .map_err(|e| e.to_string())
+}
+
+fn paths_exist_blocking(paths: &[String]) -> Vec<bool> {
+  paths.iter().map(|p| std::path::Path::new(p).exists()).collect()
+}
+
 fn probe_media_blocking(
   path: String,
   head_bytes: usize,
@@ -702,6 +718,7 @@ pub fn run() {
       probe_media_file,
       read_file_head,
       read_file_range,
+      paths_exist,
       host_platform,
       check_for_update,
       download_update,
@@ -749,6 +766,7 @@ pub fn run() {
       mcp::mcp_status,
       mcp::mcp_port_holder,
       mcp::mcp_reply,
+      mcp::mcp_progress,
       mcp::mcp_set_instructions
     ]);
 
@@ -762,6 +780,7 @@ pub fn run() {
     probe_media_file,
     read_file_head,
     read_file_range,
+    paths_exist,
     host_platform,
     data_folder
   ]);
@@ -1606,6 +1625,33 @@ mod tests {
     fn a_missing_file_is_an_error_naming_it() {
       let err = read_head_blocking("Z:/no/such/still.png", 2048).unwrap_err();
       assert!(err.contains("still.png"), "{err}");
+    }
+  }
+
+  /// The page's one existence check (backlog#740): an answer per path, in the order asked.
+  mod paths_exist {
+    use super::super::paths_exist_blocking;
+    use super::scratch;
+
+    #[test]
+    fn answers_each_path_in_the_order_asked() {
+      let dir = scratch("exists");
+      std::fs::create_dir_all(dir.join("Footage")).unwrap();
+      let file = dir.join("C0001.MP4");
+      std::fs::write(&file, b"x").unwrap();
+      let as_text = |p: &std::path::Path| p.to_string_lossy().to_string();
+      let fwd = as_text(&file).replace('\\', "/");
+      let asked = vec![
+        as_text(&dir.join("gone.mp4")),
+        as_text(&file),
+        as_text(&dir.join("Footage")),
+        fwd,
+        as_text(&file),
+        String::new(),
+      ];
+      assert_eq!(paths_exist_blocking(&asked), vec![false, true, true, true, true, false]);
+      assert!(paths_exist_blocking(&[]).is_empty());
+      std::fs::remove_dir_all(&dir).ok();
     }
   }
 

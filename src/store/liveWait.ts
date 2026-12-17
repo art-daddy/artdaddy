@@ -28,12 +28,12 @@ export interface LiveRequest {
   answered: boolean;
 }
 
-/** How far a running tool call says it is, in its own unit: `done` of `total` frames. Only the call itself says it
- *  (tools/context.ts `progress`); a tool that says nothing has none. */
+/** How far a running tool call says it is, in its own unit: `done` of `total` frames (a look) or files (a folder
+ *  import). Only the call itself says it (tools/context.ts `progress`); a tool that says nothing has none. */
 export interface CallProgress {
   done: number;
   total: number;
-  unit: "frames";
+  unit: "frames" | "files";
 }
 
 export interface LiveCall {

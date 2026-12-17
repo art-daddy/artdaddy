@@ -83,19 +83,17 @@ export async function listProjectFiles(
   // cannot see it at all, so the catalog is the only record it exists. Key the
   // node by media id: resolveRef() maps that back to the external absolute path,
   // so preview / @mention / drag all keep working.
-  const external = await Promise.all(
-    (await store.listClips())
-      .filter((c) => c.external)
-      .map(async (c): Promise<FileNode> => ({
-        name: c.filename || c.path.split(/[\\/]/).pop() || c.id,
-        path: c.id,
-        type: "file",
-        // The user can move or delete their own file at any time; say so instead of
-        // failing at render with a path nobody recognises.
-        offline: await store.isOffline(c),
-        ...(typeof c.notes === "string" && c.notes.trim() ? { note: c.notes } : {}),
-      })),
-  );
+  const rows = (await store.listClips()).filter((c) => c.external);
+  // The user can move or delete their own file at any time; say so instead of failing at render
+  // with a path nobody recognises. One check for every row: this runs on each library change.
+  const offline = await store.offlineIds(rows);
+  const external = rows.map((c): FileNode => ({
+    name: c.filename || c.path.split(/[\\/]/).pop() || c.id,
+    path: c.id,
+    type: "file",
+    offline: offline.has(c.id),
+    ...(typeof c.notes === "string" && c.notes.trim() ? { note: c.notes } : {}),
+  }));
   if (!external.length) return onDisk;
   return [...onDisk, ...external].sort((a, b) => {
     if (a.type !== b.type) return a.type === "dir" ? -1 : 1;

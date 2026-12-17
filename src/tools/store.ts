@@ -20,6 +20,10 @@ export interface MediaProbe {
 
 export interface FsLike {
   exists(path: string): Promise<boolean>;
+  /** Whether each of `paths` exists, in order, from ONE call: a library of linked files is
+   *  checked at once instead of a round trip per file (backlog#740). Optional: without it each
+   *  path goes through `exists`. */
+  existsMany?(paths: string[]): Promise<boolean[]>;
   readTextFile(path: string): Promise<string>;
   writeTextFile(path: string, contents: string): Promise<void>;
   mkdir(path: string): Promise<void>;
@@ -369,6 +373,12 @@ function rowFor(clips: readonly LibraryClip[], s: string): LibraryClip | null {
 const linkedOnDisk = (c: LibraryClip): boolean =>
   c.external === true && c.status !== "generating" && c.status !== "failed";
 
+/** Whether each of `paths` exists, in order: one call where the filesystem answers many at once. */
+async function existsEach(fs: FsLike, paths: string[]): Promise<boolean[]> {
+  if (!paths.length) return [];
+  return fs.existsMany ? fs.existsMany(paths) : Promise.all(paths.map((p) => fs.exists(p)));
+}
+
 export class ProjectStoreAccess {
   /** The project's session generation captured when THIS store was built. The editor
    *  (makeProjectStore) and the agent tool-host (makeTauriContext) each build their own store
@@ -469,11 +479,23 @@ export class ProjectStoreAccess {
     return linkedOnDisk(row) && !(await this.fs.exists(normSep(String(row.path ?? ""))));
   }
 
-  /** The ids of every linked row whose file is gone. */
+  /** The ids of `rows` (the whole library when omitted) that are offline by {@link isOffline}'s
+   *  rule, with every linked file asked about in ONE call where the filesystem can. A check per
+   *  row, on every library change, is what froze the window through a folder link (backlog#740). */
+  async offlineIds(rows?: readonly LibraryClip[]): Promise<Set<string>> {
+    const linked = (rows ?? (await this.listClips())).filter(linkedOnDisk);
+    const pathOf = (c: LibraryClip): string => normSep(String(c.path ?? ""));
+    const paths = [...new Set(linked.map(pathOf))];
+    const there = await existsEach(this.fs, paths);
+    const gone = new Set(paths.filter((_, i) => there[i] !== true));
+    return new Set(linked.filter((c) => gone.has(pathOf(c))).map((c) => c.id));
+  }
+
+  /** The ids of every linked row whose file is gone, in library order. */
   async libraryOffline(): Promise<string[]> {
-    const out: string[] = [];
-    for (const c of await this.listClips()) if (await this.isOffline(c)) out.push(c.id);
-    return out;
+    const clips = await this.listClips();
+    const offline = await this.offlineIds(clips);
+    return clips.filter((c) => offline.has(c.id)).map((c) => c.id);
   }
 
   /** WHICH bytes `abs` holds, the same in every project that uses them: what a transcript or a

@@ -288,8 +288,11 @@ async function refreshMediaNames(
   try {
     const names: Record<string, string> = {};
     const status: Record<string, string> = {};
+    const clips = await store.listClips();
+    // Every linked file in one check: this runs on each library change (backlog#740).
+    const gone = await store.offlineIds(clips);
     const offline: string[] = [];
-    for (const c of await store.listClips()) {
+    for (const c of clips) {
       const id = String(c.id ?? "");
       if (!id) continue;
       const name =
@@ -300,7 +303,7 @@ async function refreshMediaNames(
       if (name) names[id] = name;
       const st = typeof c.status === "string" ? c.status : "";
       if (st === "generating" || st === "failed") status[id] = st;
-      if (await store.isOffline(c)) offline.push(id);
+      if (gone.has(c.id)) offline.push(id);
     }
     if (current()) set({ mediaNames: names, mediaStatus: status, mediaOffline: offline });
     return offline.length;

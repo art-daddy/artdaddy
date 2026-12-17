@@ -34,7 +34,8 @@ import { ImportRefusal, importDoor, importReasonOf } from "../media/importReason
 import { reportMediaImport } from "../api/appEvents";
 import { recordImport, type ImportReason } from "../api/editorEvents";
 import { projectIdOfDir } from "./dataRoot";
-import { writeLibraryCatalog } from "./libraryCatalog";
+import { holdLibraryAnnouncements, writeLibraryCatalog } from "./libraryCatalog";
+import type { CallProgress } from "../store/liveWait";
 import { projectReferences } from "./mediaGc";
 import { indexImportedSource, transcriptQueueStatus, type QueueStatus } from "./transcriptQueue";
 import {
@@ -1091,7 +1092,12 @@ async function importFromPath(
   args: Args,
   mime: string,
   note: string | undefined,
-  opts?: { origin?: MutationOrigin; signal?: AbortSignal },
+  opts?: {
+    origin?: MutationOrigin;
+    signal?: AbortSignal;
+    /** Told as each file of a folder settles (tools/context.ts `progress`). */
+    progress?: (progress: CallProgress) => void;
+  },
 ): Promise<Result> {
   if (!(await store.exists(path))) return { ok: false, error: `no file or directory at '${path}'` };
   const provenance =
@@ -1180,26 +1186,47 @@ async function importFromPath(
   const imported: Result[] = [];
   const libEntries: LibEntry[] = [];
   const failed: { filename: string; error: string }[] = [];
-  for (const e of mediaFiles) {
-    const child = joinExternal(path, e.name);
+  // Each file's catalog write announces, and every announcement re-reads the project in the
+  // editor, the library panel and the chat: held to one a second for the folder (backlog#740).
+  // Each file is reported as it settles, so a caller's wait can tell a long folder from a
+  // stuck one (backlog#747).
+  const total = mediaFiles.length;
+  const tell = (done: number): void => {
     try {
-      const src = await fileForLibrary(store, child);
-      if ((isStaged(src) ? src.size : src.length) === 0) {
-        failed.push({ filename: e.name, error: "empty file" });
-        continue;
-      }
-      const kind = kindOf(extOf(e.name))!;
-      const entry = await registerLibraryClip(store, src, e.name, kind, provenance, child, opts);
-      libEntries.push(entry);
-      imported.push({
-        media_ref: entry.id,
-        filename: entry.filename,
-        kind: entry.kind,
-        existed: entry.existed,
-      });
-    } catch (err) {
-      failed.push({ filename: e.name, error: String(err) });
+      opts?.progress?.({ done, total, unit: "files" });
+    } catch {
+      /* a watcher that cannot be told must never cost the import */
     }
+  };
+  const release = holdLibraryAnnouncements();
+  try {
+    tell(0);
+    let settled = 0;
+    for (const e of mediaFiles) {
+      const child = joinExternal(path, e.name);
+      try {
+        const src = await fileForLibrary(store, child);
+        if ((isStaged(src) ? src.size : src.length) === 0) {
+          failed.push({ filename: e.name, error: "empty file" });
+          continue;
+        }
+        const kind = kindOf(extOf(e.name))!;
+        const entry = await registerLibraryClip(store, src, e.name, kind, provenance, child, opts);
+        libEntries.push(entry);
+        imported.push({
+          media_ref: entry.id,
+          filename: entry.filename,
+          kind: entry.kind,
+          existed: entry.existed,
+        });
+      } catch (err) {
+        failed.push({ filename: e.name, error: String(err) });
+      } finally {
+        tell(++settled);
+      }
+    }
+  } finally {
+    release();
   }
   if (!imported.length) {
     return {
@@ -1261,6 +1288,7 @@ export async function importMediaTool(args: Args, ctx: ClientToolContext | null)
     return importFromPath(ctx.store, pathIn, args, mime, linkNote, {
       origin: ctx.origin,
       signal: ctx.signal,
+      progress: ctx.progress,
     });
   }
   // url/bytes are alternative COPY sources (path was handled above). Keep the most concrete USABLE

@@ -16,7 +16,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
@@ -25,11 +25,31 @@ pub const DEFAULT_PORT: u16 = 19787;
 /// Negotiated per the MCP spec; echoed back to the client on initialize.
 const PROTOCOL_VERSION: &str = "2025-06-18";
 /// A tool call can legitimately take minutes (render, transcribe), but a wedged bridge must not
-/// hold the connection forever.
+/// hold the connection forever. The limit runs from the call's last sign of progress, not from its
+/// start: a call that keeps reporting (a folder import, file after file) is waited on for as long
+/// as it moves, and one that goes quiet this long is answered with how far it got (backlog#747).
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
 
-/// One in-flight request to the webview.
-type Pending = Arc<Mutex<HashMap<u64, std::sync::mpsc::Sender<Value>>>>;
+/// The in-flight requests to the webview, by bridge id.
+type Pending = Arc<Mutex<HashMap<u64, Waiting>>>;
+
+/// One in-flight request: where its answer goes, and how far it has said it got.
+struct Waiting {
+  reply: std::sync::mpsc::Sender<Value>,
+  moved: Option<Moved>,
+}
+
+/// The newest progress a call reported, and when its count last changed.
+#[derive(Clone, Debug, PartialEq)]
+struct Moved {
+  at: Instant,
+  done: u64,
+  total: u64,
+  unit: String,
+}
+
+/// Longest progress unit kept, in characters ("files", "frames").
+const UNIT_TEXT_MAX: usize = 16;
 
 /// Longest a name or version is kept, in characters. A client names itself in one line; anything longer
 /// is not a name.
@@ -114,9 +134,9 @@ impl McpState {
 }
 
 /// Ask the webview to answer an MCP method. Blocks the connection thread until the webview
-/// replies via `mcp_reply`, or the call times out. `cancel_key` (session + JSON-RPC id) lets a
-/// later `notifications/cancelled` find and abort this exact call. `client` is who is asking, so
-/// the app can tell which program is driving it.
+/// replies via `mcp_reply`, or the call goes quiet for `CALL_TIMEOUT` (see `await_answer`).
+/// `cancel_key` (session + JSON-RPC id) lets a later `notifications/cancelled` find and abort this
+/// exact call. `client` is who is asking, so the app can tell which program is driving it.
 fn ask_webview(
   app: &AppHandle,
   state: &McpState,
@@ -127,7 +147,11 @@ fn ask_webview(
 ) -> Result<Value, String> {
   let id = state.next_id.fetch_add(1, Ordering::SeqCst);
   let (tx, rx) = std::sync::mpsc::channel::<Value>();
-  state.pending.lock().map_err(|_| "bridge poisoned")?.insert(id, tx);
+  state
+    .pending
+    .lock()
+    .map_err(|_| "bridge poisoned")?
+    .insert(id, Waiting { reply: tx, moved: None });
   if let Some(key) = cancel_key.clone() {
     state.in_flight.lock().map_err(|_| "bridge poisoned")?.insert(key, id);
   }
@@ -139,16 +163,101 @@ fn ask_webview(
     )
     .map_err(|e| format!("emit failed: {e}"))?;
 
-  let out = rx.recv_timeout(CALL_TIMEOUT);
+  let out = await_answer(&rx, &state.pending, id, CALL_TIMEOUT, Instant::now());
   state.pending.lock().map_err(|_| "bridge poisoned")?.remove(&id);
   if let Some(key) = cancel_key {
     state.in_flight.lock().map_err(|_| "bridge poisoned")?.remove(&key);
   }
   match out {
     Ok(v) => bridge_payload(v),
-    // The webview never answered: it is closing, reloading, or the tool wedged.
-    Err(_) => Err("the editor did not respond (is a project open?)".into()),
+    // The webview never answered: it is closing, reloading, or the tool wedged or never reports.
+    Err(no_answer) => Err(no_answer.message(CALL_TIMEOUT)),
   }
+}
+
+/// Why a bridged call ended with no answer.
+#[derive(Debug, PartialEq)]
+enum NoAnswer {
+  /// Nothing came back, and the call never said how far it got.
+  Silent,
+  /// The call reported progress, then nothing moved for the whole limit.
+  Stalled { done: u64, total: u64, unit: String },
+}
+
+impl NoAnswer {
+  fn from_last(moved: Option<Moved>) -> Self {
+    match moved {
+      Some(m) => NoAnswer::Stalled { done: m.done, total: m.total, unit: m.unit },
+      None => NoAnswer::Silent,
+    }
+  }
+
+  /// What the client is told. The work may well still be running in the app, so it is told to look
+  /// before it calls again: a second folder import on top of a running one doubles the work.
+  fn message(&self, idle: Duration) -> String {
+    let secs = idle.as_secs();
+    match self {
+      NoAnswer::Silent => format!(
+        "no answer from the editor within {secs} s, and it reported no progress. The call may \
+         still be running in the app (or the window closed or reloaded); check the project with \
+         get_project_state before calling again."
+      ),
+      NoAnswer::Stalled { done, total, unit } => format!(
+        "the editor stopped reporting progress: {done} of {total} {unit} done, then nothing moved \
+         for {secs} s. The call may still be running in the app; check the project with \
+         get_project_state before calling again."
+      ),
+    }
+  }
+}
+
+/// Wait for the webview's answer to bridged call `id`. The limit `idle` runs from the call's last
+/// progress (from `started` while it has reported none), so a long call that keeps moving is never
+/// cut off, and one that goes quiet is.
+fn await_answer(
+  rx: &std::sync::mpsc::Receiver<Value>,
+  pending: &Pending,
+  id: u64,
+  idle: Duration,
+  started: Instant,
+) -> Result<Value, NoAnswer> {
+  use std::sync::mpsc::RecvTimeoutError;
+  loop {
+    let moved = pending.lock().ok().and_then(|p| p.get(&id).and_then(|w| w.moved.clone()));
+    let deadline = moved.as_ref().map_or(started, |m| m.at.max(started)) + idle;
+    let now = Instant::now();
+    if now >= deadline {
+      // An answer may have landed just as the limit passed.
+      return rx.try_recv().map_err(|_| NoAnswer::from_last(moved));
+    }
+    match rx.recv_timeout(deadline - now) {
+      Ok(v) => return Ok(v),
+      // A report may have moved the limit meanwhile: look again.
+      Err(RecvTimeoutError::Timeout) => {}
+      // Every remover answers first, so this is a call dropped unanswered: say what is known.
+      Err(RecvTimeoutError::Disconnected) => return Err(NoAnswer::from_last(moved)),
+    }
+  }
+}
+
+/// Record how far bridged call `id` has got. Only a call still waiting is touched, so a report
+/// that lands after the answer leaves nothing behind. The clock restarts only when the count
+/// changes: the same count again is not movement.
+fn note_progress(pending: &Pending, id: u64, done: u64, total: u64, unit: &str, now: Instant) {
+  let Ok(mut calls) = pending.lock() else { return };
+  let Some(waiting) = calls.get_mut(&id) else { return };
+  let at = match &waiting.moved {
+    Some(last) if last.done == done && last.total == total => last.at,
+    _ => now,
+  };
+  let unit: String = unit.trim().chars().take(UNIT_TEXT_MAX).collect();
+  waiting.moved = Some(Moved { at, done, total, unit });
+}
+
+/// Hand `payload` to the connection thread waiting on bridged call `id`; false when none waits.
+fn answer(pending: &Pending, id: u64, payload: Value) -> bool {
+  let waiting = pending.lock().ok().and_then(|mut p| p.remove(&id));
+  waiting.is_some_and(|w| w.reply.send(payload).is_ok())
 }
 
 /// `__mcpError` is the webview saying the REQUEST failed, not that a tool ran and returned
@@ -164,10 +273,14 @@ fn bridge_payload(v: Value) -> Result<Value, String> {
 /// The webview's answer to one bridged request.
 #[tauri::command]
 pub fn mcp_reply(state: tauri::State<'_, McpState>, id: u64, payload: Value) {
-  let sender = state.pending.lock().ok().and_then(|mut p| p.remove(&id));
-  if let Some(tx) = sender {
-    let _ = tx.send(payload);
-  }
+  answer(&state.pending, id, payload);
+}
+
+/// The webview saying how far one bridged request has got (a folder import's files so far), so
+/// the wait for its answer runs from its last progress.
+#[tauri::command]
+pub fn mcp_progress(state: tauri::State<'_, McpState>, id: u64, done: u64, total: u64, unit: String) {
+  note_progress(&state.pending, id, done, total, &unit, Instant::now());
 }
 
 #[tauri::command]
@@ -256,13 +369,14 @@ fn cancel_request(app: &AppHandle, state: &McpState, session: &str, request_id: 
   let Some(bridge_id) = bridge_id else { return };
   // Tell the webview to abort the tool, then unblock the waiting connection thread.
   let _ = app.emit("artdaddy://mcp-cancel", json!({ "id": bridge_id }));
-  let sender = state.pending.lock().ok().and_then(|mut p| p.remove(&bridge_id));
-  if let Some(tx) = sender {
-    let _ = tx.send(json!({
+  answer(
+    &state.pending,
+    bridge_id,
+    json!({
       "content": [{ "type": "text", "text": "cancelled by the client" }],
       "isError": true
-    }));
-  }
+    }),
+  );
 }
 
 /// Remember what a session's client said about itself. Re-sent on a repeat `initialize` (a client may
@@ -768,6 +882,96 @@ mod tests {
     // A tool result that merely mentions the marker as data is still a result.
     let listed = json!({ "tools": [{ "name": "__mcpError" }] });
     assert_eq!(bridge_payload(listed.clone()), Ok(listed));
+  }
+
+  /// A bridged call the way `ask_webview` registers one, with the end its answer arrives at.
+  fn waiting_call(pending: &Pending, id: u64) -> std::sync::mpsc::Receiver<Value> {
+    let (reply, rx) = std::sync::mpsc::channel();
+    pending.lock().unwrap().insert(id, Waiting { reply, moved: None });
+    rx
+  }
+
+  fn last_moved(pending: &Pending, id: u64) -> Option<Moved> {
+    pending.lock().unwrap().get(&id).and_then(|w| w.moved.clone())
+  }
+
+  #[test]
+  fn a_call_that_keeps_reporting_progress_is_waited_on_past_the_limit() {
+    // backlog#747: a 255-file folder import was cut off at exactly 600 s with "the editor did not
+    // respond" while it went on importing, file after file. The limit runs from the last progress.
+    let state = McpState::default();
+    let rx = waiting_call(&state.pending, 7);
+    let pending = state.pending.clone();
+    let idle = Duration::from_millis(500);
+    let worker = std::thread::spawn(move || {
+      for done in 1..=30u64 {
+        std::thread::sleep(Duration::from_millis(50));
+        note_progress(&pending, 7, done, 30, "files", Instant::now());
+      }
+      assert!(answer(&pending, 7, json!({ "content": [], "isError": false })));
+    });
+    let started = Instant::now();
+    let out = await_answer(&rx, &state.pending, 7, idle, started);
+    worker.join().unwrap();
+    assert_eq!(out, Ok(json!({ "content": [], "isError": false })));
+    assert!(started.elapsed() >= idle * 2, "the answer came after {:?}", started.elapsed());
+  }
+
+  #[test]
+  fn a_call_that_stops_moving_ends_saying_how_far_it_got() {
+    let state = McpState::default();
+    let rx = waiting_call(&state.pending, 8);
+    let started = Instant::now();
+    note_progress(&state.pending, 8, 3, 10, "files", started);
+    let out = await_answer(&rx, &state.pending, 8, Duration::from_millis(150), started);
+    assert_eq!(out, Err(NoAnswer::Stalled { done: 3, total: 10, unit: "files".into() }));
+    let text = out.unwrap_err().message(CALL_TIMEOUT);
+    assert!(text.contains("3 of 10 files done") && text.contains("600 s"), "{text}");
+    assert!(text.contains("may still be running") && text.contains("get_project_state"), "{text}");
+  }
+
+  #[test]
+  fn a_call_that_never_reports_ends_at_the_limit_and_says_it_may_still_run() {
+    let state = McpState::default();
+    let rx = waiting_call(&state.pending, 9);
+    let started = Instant::now();
+    let idle = Duration::from_millis(150);
+    assert_eq!(await_answer(&rx, &state.pending, 9, idle, started), Err(NoAnswer::Silent));
+    assert!(started.elapsed() >= idle);
+    let text = NoAnswer::Silent.message(CALL_TIMEOUT);
+    assert!(text.contains("600 s") && text.contains("reported no progress"), "{text}");
+    assert!(text.contains("may still be running") && text.contains("get_project_state"), "{text}");
+    assert!(!text.contains("is a project open"), "the old text blamed a closed project: {text}");
+  }
+
+  #[test]
+  fn the_same_count_again_is_not_movement() {
+    // Otherwise a call stuck on one file while repeating its count would be waited on forever.
+    let state = McpState::default();
+    let _rx = waiting_call(&state.pending, 10);
+    let t0 = Instant::now();
+    note_progress(&state.pending, 10, 3, 10, "files", t0);
+    note_progress(&state.pending, 10, 3, 10, "files", t0 + Duration::from_secs(300));
+    assert_eq!(last_moved(&state.pending, 10).map(|m| m.at), Some(t0));
+    note_progress(&state.pending, 10, 4, 10, &"x".repeat(10_000), t0 + Duration::from_secs(301));
+    let moved = last_moved(&state.pending, 10).unwrap();
+    assert_eq!((moved.at, moved.done, moved.total), (t0 + Duration::from_secs(301), 4, 10));
+    assert_eq!(moved.unit.chars().count(), UNIT_TEXT_MAX, "a unit is a word, not a megabyte");
+  }
+
+  #[test]
+  fn progress_for_a_call_no_longer_waiting_leaves_nothing_behind() {
+    let state = McpState::default();
+    note_progress(&state.pending, 11, 1, 2, "files", Instant::now());
+    assert!(state.pending.lock().unwrap().is_empty(), "a report created a call nobody waits on");
+
+    let rx = waiting_call(&state.pending, 12);
+    note_progress(&state.pending, 12, 1, 2, "files", Instant::now());
+    assert!(answer(&state.pending, 12, json!({ "content": [] })));
+    assert_eq!(rx.recv().unwrap(), json!({ "content": [] }), "the answer still arrives");
+    note_progress(&state.pending, 12, 2, 2, "files", Instant::now());
+    assert!(state.pending.lock().unwrap().is_empty(), "a late report revived a finished call");
+    assert!(!answer(&state.pending, 12, json!({})), "a second answer found the call again");
   }
 
   #[test]
