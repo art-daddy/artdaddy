@@ -3,6 +3,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, TcpListener, TcpStream};
 use std::os::windows::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawSocket;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -17,6 +18,8 @@ const FILE_SHARE_READ: u32 = 1;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+const POLLWRNORM: i16 = 0x0010;
+const POLLRDNORM: i16 = 0x0100;
 
 #[link(name = "bcrypt")]
 extern "system" {
@@ -26,6 +29,19 @@ extern "system" {
     size: u32,
     flags: u32,
   ) -> i32;
+}
+
+#[repr(C)]
+struct WsaPollFd {
+  fd: usize,
+  events: i16,
+  revents: i16,
+}
+
+#[link(name = "ws2_32")]
+extern "system" {
+  fn WSAPoll(fds: *mut WsaPollFd, count: u32, timeout: i32) -> i32;
+  fn WSAGetLastError() -> i32;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -117,16 +133,11 @@ impl Shared {
         "native output refused a non-loopback peer".into(),
       ));
     }
-    // Both listeners are non-blocking and Winsock hands that mode to every accepted socket, which would turn the
-    // timeouts below into no-ops and every idle read into an immediate retry.
+    // Both listeners are non-blocking and Winsock hands that mode to every accepted socket. It stays: each read and
+    // write waits for readiness at most one POLL (see `ready`), so an idle connection wakes once per POLL instead of
+    // spinning, and no call ever times out midway.
     socket
-      .set_nonblocking(false)
-      .map_err(|error| PeerError::Failed(error.to_string()))?;
-    socket
-      .set_read_timeout(Some(POLL))
-      .map_err(|error| PeerError::Failed(error.to_string()))?;
-    socket
-      .set_write_timeout(Some(POLL))
+      .set_nonblocking(true)
       .map_err(|error| PeerError::Failed(error.to_string()))?;
     socket
       .set_nodelay(true)
@@ -266,11 +277,41 @@ impl Drop for Task {
   }
 }
 
-fn timeout(error: &io::Error) -> bool {
-  matches!(
-    error.kind(),
-    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-  )
+// One read or write on a non-blocking peer socket: if it would block, wait at most one POLL for the socket to become
+// ready and try once more. `None` means it is still not ready, and nothing was read or sent. A blocking call with a
+// timeout cannot stand in for this: Winsock leaves the connection in an indeterminate state after one, and a send that
+// reported its timeout had already queued its bytes, so sending them again put them in the stream twice.
+fn ready(
+  socket: &mut TcpStream,
+  events: i16,
+  mut operation: impl FnMut(&mut TcpStream) -> io::Result<usize>,
+) -> io::Result<Option<usize>> {
+  match operation(socket) {
+    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+    result => return result.map(Some),
+  }
+  let mut descriptor = WsaPollFd {
+    fd: socket.as_raw_socket() as usize,
+    events,
+    revents: 0,
+  };
+  match unsafe { WSAPoll(&mut descriptor, 1, POLL.as_millis() as i32) } {
+    0 => return Ok(None),
+    count if count < 0 => return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() })),
+    _ => {}
+  }
+  match operation(socket) {
+    Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(None),
+    result => result.map(Some),
+  }
+}
+
+fn receive(socket: &mut TcpStream, bytes: &mut [u8]) -> io::Result<Option<usize>> {
+  ready(socket, POLLRDNORM, |socket| socket.read(bytes))
+}
+
+fn transmit(socket: &mut TcpStream, bytes: &[u8]) -> io::Result<Option<usize>> {
+  ready(socket, POLLWRNORM, |socket| socket.write(bytes))
 }
 
 fn peer_closed(error: &io::Error) -> bool {
@@ -304,11 +345,19 @@ impl Replies {
       .socket
       .lock()
       .unwrap_or_else(|error| error.into_inner());
-    match socket.write_all(bytes) {
-      Ok(()) => Ok(Delivery::Sent),
-      Err(error) if peer_closed(&error) => Ok(Delivery::Closed),
-      Err(error) => Err(format!("native output control reply failed: {error}")),
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+      match transmit(&mut socket, remaining) {
+        Ok(Some(0)) => return Err("native output control reply made no progress".into()),
+        Ok(Some(count)) => remaining = &remaining[count..],
+        Ok(None) => {
+          return Err("native output control reply failed: the peer stopped reading".into())
+        }
+        Err(error) if peer_closed(&error) => return Ok(Delivery::Closed),
+        Err(error) => return Err(format!("native output control reply failed: {error}")),
+      }
     }
+    Ok(Delivery::Sent)
   }
 }
 
@@ -343,16 +392,16 @@ impl Lines {
       }
       shared.check()?;
       let mut bytes = [0u8; 1024];
-      match socket.read(&mut bytes) {
-        Ok(0) => {
+      match receive(socket, &mut bytes) {
+        Ok(Some(0)) => {
           return Ok(if self.pending.is_empty() {
             Line::Closed
           } else {
             Line::Rejected
           })
         }
-        Ok(count) => self.pending.extend_from_slice(&bytes[..count]),
-        Err(error) if timeout(&error) => {
+        Ok(Some(count)) => self.pending.extend_from_slice(&bytes[..count]),
+        Ok(None) => {
           shared.idle_wakeups.fetch_add(1, Ordering::Relaxed);
           if shared.closing.load(Ordering::Acquire) {
             return Ok(if self.pending.is_empty() {
@@ -444,8 +493,8 @@ fn upload(socket: &mut TcpStream, shared: &Shared, mut offset: u64) -> Result<()
   let mut bytes = [0u8; 65536];
   loop {
     shared.check()?;
-    match socket.read(&mut bytes) {
-      Ok(0) => {
+    match receive(socket, &mut bytes) {
+      Ok(Some(0)) => {
         if let Err(error) = socket.shutdown(Shutdown::Write) {
           if !peer_closed(&error) {
             return Err(format!(
@@ -456,12 +505,17 @@ fn upload(socket: &mut TcpStream, shared: &Shared, mut offset: u64) -> Result<()
         shared.completed_uploads.fetch_add(1, Ordering::Release);
         return Ok(());
       }
-      Ok(count) => {
+      Ok(Some(count)) => {
         shared.write_at(&bytes[..count], offset)?;
         offset += count as u64;
       }
-      Err(error) if timeout(&error) && !shared.closing.load(Ordering::Acquire) => {
+      Ok(None) if !shared.closing.load(Ordering::Acquire) => {
         shared.idle_wakeups.fetch_add(1, Ordering::Relaxed);
+      }
+      Ok(None) => {
+        return Err(
+          "native output upload ended without EOF: the connection went idle after the producer settled".into(),
+        )
       }
       Err(error) => return Err(format!("native output upload ended without EOF: {error}")),
     }
@@ -485,13 +539,18 @@ fn readback(
     let mut remaining = &bytes[..count];
     while !remaining.is_empty() && !abort.load(Ordering::Acquire) {
       shared.check()?;
-      match socket.write(remaining) {
-        Ok(0) => return Err("native output readback write made no progress".into()),
-        Ok(count) => remaining = &remaining[count..],
-        Err(error) if timeout(&error) && !shared.closing.load(Ordering::Acquire) => {
+      match transmit(socket, remaining) {
+        Ok(Some(0)) => return Err("native output readback write made no progress".into()),
+        Ok(Some(count)) => remaining = &remaining[count..],
+        Ok(None) if !shared.closing.load(Ordering::Acquire) => {
           shared.idle_wakeups.fetch_add(1, Ordering::Relaxed);
         }
-        Err(_) if abort.load(Ordering::Acquire) => return Ok(()),
+        _ if abort.load(Ordering::Acquire) => return Ok(()),
+        Ok(None) => {
+          return Err(
+            "native output readback transport failed: the peer stopped reading after the producer settled".into(),
+          )
+        }
         Err(error) => return Err(format!("native output readback transport failed: {error}")),
       }
     }
@@ -1172,8 +1231,8 @@ mod tests {
     );
   }
 
-  // Winsock gives an accepted socket the non-blocking mode of its listener, which silently disables its receive
-  // timeout: every idle read then returns at once and the retry loops pin a core per connection for a whole export.
+  // Winsock gives an accepted socket the non-blocking mode of its listener, so an idle read returns at once: without a
+  // readiness wait the retry loops would pin a core per connection for a whole export.
   fn accepted_by_a_nonblocking_listener() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -1201,8 +1260,8 @@ mod tests {
     let mut byte = [0u8; 1];
     for _ in 0..3 {
       let begin = Instant::now();
-      let error = peer.socket.read(&mut byte).unwrap_err();
-      assert!(timeout(&error), "{error}");
+      let read = receive(&mut peer.socket, &mut byte);
+      assert!(matches!(read, Ok(None)), "an idle read returned {read:?}");
       assert!(
         begin.elapsed() >= POLL / 2,
         "an idle read returned after {:?}",
