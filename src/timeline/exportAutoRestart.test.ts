@@ -1649,12 +1649,13 @@ describe("an export whose final x264 runs four threads (art-daddy/backlog#596)",
   /** The project at 4K on the streamed engine. */
   const uhd = () => streamedAt(3840, 2160);
   afterEach(() => useExportJob.getState().setEngine("auto"));
-  /** What the app process says when the PC's floor stopped the review's four-thread run: 2,555 MiB in use, 645 MiB left of the 3,200. */
-  const FLOOR_AT_FOUR =
-    resident(2555 * MIB) +
-    "native render failed: render memory floor crossed: the PC has 645 MiB left and keeps 768 MiB for itself\n";
+  /** What the app process says when the system ended the review's four-thread run for lack of memory, 2,555 MiB in use (645 MiB left of the
+   *  3,200): Windows' STATUS_NO_MEMORY on the worker's exit. The app stops no export for memory itself (16 Dec 2026), so the PC's floor and the
+   *  export's own ceiling these tests were first written with are never what ends an export now. */
+  const NO_MEMORY =
+    resident(2555 * MIB) + "native render failed: worker exited with exit code: 0xc0000017\n";
 
-  it("stopped by the PC's floor after a quarter, on a PC that never ran four threads (the review's boundary), starts again by itself on the old count and delivers the file", async () => {
+  it("ended by the system for lack of memory after a quarter, on a PC that never ran four threads (the review's boundary), starts again by itself on the old count and delivers the file", async () => {
     pc.available = 3200 * MIB;
     const t = await uhd();
     const first = await t.exportNow();
@@ -1663,7 +1664,7 @@ describe("an export whose final x264 runs four threads (art-daddy/backlog#596)",
     expect(finalX264(t.jobs.submitted[0]), "nothing measured: the four threads run").toEqual(FOUR);
     // 60% of the picture made (the parts' share of the bar), well past a quarter
     useExportJob.getState().update({ fraction: 0.3, step: 0, steps: 2 });
-    t.jobs.exit(first.job_id, -1, FLOOR_AT_FOUR);
+    t.jobs.exit(first.job_id, -1, NO_MEMORY);
     await flush(40);
 
     expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
@@ -1691,24 +1692,20 @@ describe("an export whose final x264 runs four threads (art-daddy/backlog#596)",
     await whenExportsSettle();
   });
 
-  it("is started again the same way when its own ceiling stops it late, and a late stop of a run on the old count is still refused", async () => {
+  it("is started again the same way when the system kills its worker late, and a late memory failure of the run on the old count is still refused", async () => {
     const t = await uhd();
     const first = await t.exportNow();
     await flush();
     expect(finalX264(t.jobs.submitted[0])).toEqual(FOUR);
     useExportJob.getState().update({ fraction: 0.45, step: 0, steps: 2 });
-    const peak = 3_865_470_566;
-    t.jobs.exit(
-      first.job_id,
-      -1,
-      `${resident(peak)}native render failed: render resident memory budget exceeded: sampled=${peak}, limit=3758096384\n`,
-    );
+    // Linux's out-of-memory killer, or macOS's memory kill, with 3.6 GiB in use
+    t.jobs.exit(first.job_id, -1, resident(3_865_470_566) + KILLED);
     await flush(40);
     expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
     expect(finalX264(t.jobs.submitted[1])).toEqual(OLD);
-    // the restart on the old count stops late as well: a second memory stop, final, as the old count's own stop always was
+    // the restart on the old count fails late as well: a second memory failure, final, as the old count's own always was
     useExportJob.getState().update({ fraction: 0.45, step: 0, steps: 2 });
-    t.jobs.exit(t.jobs.submitted[1].id, -1, FLOOR_AT_FOUR);
+    t.jobs.exit(t.jobs.submitted[1].id, -1, NO_MEMORY);
     await flush(40);
     expect(t.jobs.submitted).toHaveLength(2);
     expect(restartDecisions().map((d) => d.record)).toEqual(["eligible", "second"]);
@@ -1814,6 +1811,52 @@ describe("an export whose final x264 runs four threads (art-daddy/backlog#596)",
     await whenExportsSettle();
   });
 
+  // Review of art-daddy/artdaddy#190, round 4 (B3): a run at the old count whose build spends no extra memory for speed is kept without the
+  // extra-memory tag. An 8K canvas delivered at 4K is one: its producers hand their frames over raw (no slices to cut), so its build at the old
+  // count is its frugal build. Its peak speaks for the four threads all the same: 3,500 MiB with the 768 MiB they may add is over the 3,600 MiB a
+  // PC with 4,800 MiB free gives an export.
+  it("reads this PC's run of the same export at the old count where it was kept without the extra-memory tag (an 8K canvas delivered at 4K)", async () => {
+    const t = await streamedAt(7680, 4320);
+    const at4k = async (name: string) =>
+      (await exportTimelineTool(
+        { name, resolution: "2160p" },
+        agentToolContext(
+          { store: t.store, runner: t.nextPage().runner },
+          new AbortController().signal,
+        ),
+      )) as Any;
+    // The run every PC that exported this before the update has: the old count, finished at 3,500 MiB, and kept as its build is, untagged.
+    __setExportFlag("memory_restart", false);
+    const before = await at4k("before");
+    await flush();
+    expect(before.ok, JSON.stringify(before)).not.toBe(false);
+    expect(finalX264(t.jobs.submitted[0])).toEqual(OLD);
+    expect(slicesOf(t.jobs.submitted[0]), "raw frames: no slices").toEqual([]);
+    t.jobs.exit(before.job_id, 0, resident(3500 * MIB));
+    await whenExportsSettle();
+    await whenExportTelemetrySettles();
+    const kept = useExportJob.getState().calibrations;
+    expect(kept).toHaveLength(1);
+    expect(kept[0]).toMatchObject({ encoder: OLD.encoder, memoryBytes: 3500 * MIB });
+    expect(kept[0].settings, "the build is its frugal build").toBeUndefined();
+    __setExportFlag("memory_restart", true);
+    // 4,800 MiB free: the plan gives the export three quarters, 3,600 MiB; with four threads the run would need 4,268
+    pc.available = 4800 * MIB;
+    const tight = await at4k("tight");
+    await flush();
+    expect(t.jobs.submitted).toHaveLength(2);
+    expect(finalX264(t.jobs.submitted[1])).toEqual(OLD);
+    t.jobs.exit(tight.job_id, 0);
+    await whenExportsSettle();
+    // 8 GiB free: room for them
+    pc.available = 8 * 1024 * MIB;
+    const roomy = await at4k("roomy");
+    await flush();
+    expect(finalX264(t.jobs.submitted[2])).toEqual(FOUR);
+    t.jobs.exit(roomy.job_id, 0);
+    await whenExportsSettle();
+  });
+
   // Review of art-daddy/artdaddy#190, round 2 (B1 not fixed): the app's restart after the four threads' late failure is the same export, on the
   // old count, so it must not ask again what the person chose to start the export despite (for a restart, a question is a refusal) and so undo the
   // choice. Until 16 Dec 2026 that choice was Start anyway on too little free memory; memory is never asked about now, so the choice left is Start
@@ -1902,6 +1945,36 @@ describe("an export whose final x264 runs four threads (art-daddy/backlog#596)",
         });
         await whenExportsSettle();
         expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
+      },
+    );
+
+    // Review of art-daddy/artdaddy#190, round 4 (B1): a switch for restarts turned off while the question is up. The four threads were built while
+    // it was on, and now nothing could start a stop of them again: the export is built again on the old count before it is handed over, as the
+    // switches stand then, and a late failure of it is the old count's own, which is not started again, as before art-daddy/backlog#596.
+    it.each(["auto_restart", "memory_restart"] as const)(
+      "runs the old count when %s is turned off while the question is up",
+      async (flag) => {
+        pc.destinationFree = FULL;
+        const t = await streamedAt(1080, 1920);
+        await teachSizes(t);
+        mountQuestionHost();
+        const reply = t.exportNow();
+        await vi.waitFor(() => expect(question()?.kind).toBe("output_space"));
+        __setExportFlag(flag, false);
+        answer("start_anyway");
+        const first = await reply;
+        expect(first.ok, JSON.stringify(first)).not.toBe(false);
+        await flush();
+        expect(t.jobs.submitted).toHaveLength(2);
+        expect(finalX264(t.jobs.submitted[1]), "built again on the old count").toEqual(
+          OLD_PORTRAIT,
+        );
+        useExportJob.getState().update(MADE_60_PERCENT);
+        t.jobs.exit(first.job_id, -1, OUT_OF_MEMORY);
+        await flush(40);
+        expect(t.jobs.submitted, "nothing starts it again").toHaveLength(2);
+        expect(restartDecisions().map((d) => d.record)).not.toContain("eligible");
+        expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "failed" });
       },
     );
 

@@ -106,7 +106,8 @@ mod platform {
   use super::*;
   use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
   use std::os::windows::process::CommandExt;
-  use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+  use std::time::{Duration, Instant};
+  use windows_sys::Win32::Foundation::{ERROR_NOT_ENOUGH_QUOTA, INVALID_HANDLE_VALUE};
   use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Thread32First, Thread32Next, THREADENTRY32, TH32CS_SNAPTHREAD};
   use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW,
     QueryInformationJobObject, SetInformationJobObject, JobObjectBasicAndIoAccountingInformation, JobObjectExtendedLimitInformation,
@@ -140,36 +141,45 @@ mod platform {
     Ok(())
   }
 
+  /// Why `admit` did not let a process go. `full`: the job already held as many processes as it may (ERROR_NOT_ENOUGH_QUOTA;
+  /// Windows then ends the new process before its first instruction), which the end of one of them changes.
+  struct Refusal { text: String, full: bool }
+
+  impl From<String> for Refusal {
+    fn from(text: String) -> Self { Self { text, full: false } }
+  }
+
   /// The one way a suspended process is let go (art-daddy/backlog#474): first it joins `job`, so a process that is ever
   /// let run at full speed is already owned and dies with its owner; then it runs at full speed; then its thread resumes.
   /// Every step before the resume happens before its first instruction. `job_refused` names what a refused join means.
-  fn admit(child: &SharedChild, job: &OwnedHandle, job_refused: &str, what: &str) -> Result<(), String> {
+  fn admit(child: &SharedChild, job: &OwnedHandle, job_refused: &str, what: &str) -> Result<(), Refusal> {
     let process = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE | PROCESS_SET_INFORMATION, 0, child.id()) };
-    if process.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
+    if process.is_null() { return Err(std::io::Error::last_os_error().to_string().into()); }
     let process = unsafe { OwnedHandle::from_raw_handle(process) };
     if unsafe { AssignProcessToJobObject(job.as_raw_handle(), process.as_raw_handle()) } == 0 {
-      return Err(format!("{job_refused}: {}", std::io::Error::last_os_error()));
+      let error = std::io::Error::last_os_error();
+      return Err(Refusal { full: error.raw_os_error() == Some(ERROR_NOT_ENOUGH_QUOTA as i32), text: format!("{job_refused}: {error}") });
     }
     // Before its first instruction runs, so no part of the work is done on the covered window's slow clocks.
     if let Err(error) = run_at_full_speed(&process) {
       log::warn!("{what} {} keeps the window's speed: Windows refused to run it at full speed: {error}", child.id());
     }
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
-    if snapshot == INVALID_HANDLE_VALUE { return Err(std::io::Error::last_os_error().to_string()); }
+    if snapshot == INVALID_HANDLE_VALUE { return Err(std::io::Error::last_os_error().to_string().into()); }
     let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
     let mut entry = THREADENTRY32 { dwSize: std::mem::size_of::<THREADENTRY32>() as u32, ..Default::default() };
     let mut present = unsafe { Thread32First(snapshot.as_raw_handle(), &mut entry) } != 0;
     while present {
       if entry.th32OwnerProcessID == child.id() {
         let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-        if thread.is_null() { return Err(std::io::Error::last_os_error().to_string()); }
+        if thread.is_null() { return Err(std::io::Error::last_os_error().to_string().into()); }
         let thread = unsafe { OwnedHandle::from_raw_handle(thread) };
-        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX { return Err(std::io::Error::last_os_error().to_string()); }
+        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX { return Err(std::io::Error::last_os_error().to_string().into()); }
         return Ok(());
       }
       present = unsafe { Thread32Next(snapshot.as_raw_handle(), &mut entry) } != 0;
     }
-    Err(format!("suspended {what} has no owned thread"))
+    Err(format!("suspended {what} has no owned thread").into())
   }
 
   /// The job that owns every process an export starts through the page (`spawn_for_export`). It has no limit but one: it is
@@ -199,13 +209,20 @@ mod platform {
     let job = export_job()?;
     command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
     let child = SharedChild::spawn(command).map_err(|error| error.to_string())?;
-    if let Err(error) = admit(&child, job, "could not tie the export's process to the app", "export process") {
+    if let Err(refusal) = admit(&child, job, "could not tie the export's process to the app", "export process") {
       let _ = child.kill();
       let _ = child.wait();
-      return Err(error);
+      return Err(refusal.text);
     }
     Ok(child)
   }
+
+  /// How long a render worker waits for a seat in its export's full job. Windows still counts an ended worker in the job a
+  /// moment after a wait on its end returns (on the lab PC, after every one of 200 ends), and the next worker is started at once
+  /// into the seat it frees. On a PC with two processors kept busy by a four-thread final, that moment outlasted the start, and
+  /// the export failed at its second part (QA of #190, 17 Dec 2026, os error 1816). The wait ends when the seat is free; it
+  /// runs out only when three workers really live, which is reported as before.
+  const SEAT_WAIT: Duration = Duration::from_secs(5);
 
   pub struct Budget { job: OwnedHandle }
 
@@ -226,15 +243,28 @@ mod platform {
       Ok(Self { job })
     }
 
-    pub fn spawn(&self, command: &mut Command) -> Result<SharedChild, String> {
+    pub fn spawn(&self, command: &mut Command) -> Result<SharedChild, String> { self.spawn_within(command, SEAT_WAIT) }
+
+    /// `spawn`, waiting at most `wait` for a seat while the job is full. Each try starts the process again: Windows ends the
+    /// one it refused, and counts it in the job until every handle to it is closed, so they are all closed before the next.
+    pub(super) fn spawn_within(&self, command: &mut Command, wait: Duration) -> Result<SharedChild, String> {
       command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
-      let child = SharedChild::spawn(command).map_err(|error| error.to_string())?;
-      if let Err(error) = admit(&child, &self.job, "could not tie the render worker to the export's job", "render worker") {
+      let until = Instant::now() + wait;
+      let mut pause = Duration::from_millis(5);
+      loop {
+        let child = SharedChild::spawn(command).map_err(|error| error.to_string())?;
+        let refusal = match admit(&child, &self.job, "could not tie the render worker to the export's job", "render worker") {
+          Ok(()) => return Ok(child),
+          Err(refusal) => refusal,
+        };
         let _ = child.kill();
         let _ = child.wait();
-        return Err(error);
+        drop(child);
+        let now = Instant::now();
+        if !refusal.full || now >= until { return Err(refusal.text); }
+        std::thread::sleep(pause.min(until - now));
+        pause = (pause * 2).min(Duration::from_millis(250));
       }
-      Ok(child)
     }
 
     /// The job's memory limit as Windows holds it (0: none, as `new` sets) and the peak of what its processes committed.
@@ -532,6 +562,73 @@ pub(crate) mod tests {
       "(controls its speed, throttled): Windows still sets the worker's speed from the app's window");
     drop(budget);
     child.wait().unwrap();
+  }
+
+  /// QA of #190 (17 Dec 2026): a vertical export failed at the start of its second part, "could not tie the render worker to
+  /// the export's job: Not enough quota is available to process this command. (os error 1816)", because Windows still counted
+  /// the first part's worker in the job a moment after its end was seen. A worker started into a full job whose seat is being
+  /// freed waits for that seat; it never runs beside three others.
+  #[test]
+  fn a_worker_started_while_a_seat_is_being_freed_waits_for_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = Budget::new().unwrap();
+    let held = (0..3).map(|seat| budget.spawn(&mut holding_worker(&dir.path().join(format!("held-{seat}.txt")))).unwrap())
+      .collect::<Vec<_>>();
+    let mut inputs = held.iter().map(|child| child.take_stdin().unwrap()).collect::<Vec<_>>();
+    let ending = inputs.pop().unwrap();
+    let freeing = std::thread::spawn(move || {
+      std::thread::sleep(std::time::Duration::from_millis(300));
+      drop(ending);
+    });
+    let next = budget.spawn(&mut holding_worker(&dir.path().join("next.txt")));
+    freeing.join().unwrap();
+    let next = next.unwrap_or_else(|error| panic!("the job refused a worker while a seat was being freed: {error}"));
+    assert!(held[2].try_wait().unwrap().is_some(), "the fourth worker ran beside three others");
+    let _next_input = next.take_stdin().unwrap();
+    let mut output = std::io::BufReader::new(next.take_stdout().unwrap());
+    let mut line = String::new();
+    while !line.contains("worker-ready") {
+      line.clear();
+      assert_ne!(output.read_line(&mut line).unwrap(), 0, "the worker that waited for its seat never ran");
+    }
+    drop(budget);
+    next.wait().unwrap();
+    for child in held { child.wait().unwrap(); }
+    drop(inputs);
+  }
+
+  /// The wait for a seat is bounded: a job whose three workers all live refuses a fourth once the wait runs out, as before,
+  /// and leaves the three running. Every refused try is let go whole: Windows counts a refused process in the job until every
+  /// handle to it is closed, so one kept open would fill the seat the next worker needs.
+  #[test]
+  fn a_job_that_stays_full_refuses_after_its_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let budget = Budget::new().unwrap();
+    let mut held = (0..3).map(|seat| budget.spawn(&mut holding_worker(&dir.path().join(format!("held-{seat}.txt")))).unwrap())
+      .collect::<Vec<_>>();
+    let mut inputs = held.iter().map(|child| child.take_stdin().unwrap()).collect::<Vec<_>>();
+    let started = std::time::Instant::now();
+    let refused = budget.spawn_within(&mut holding_worker(&dir.path().join("fourth.txt")), std::time::Duration::from_millis(400));
+    let waited = started.elapsed();
+    let error = refused.err().expect("a fourth worker ran beside three live ones");
+    assert!(error.contains("could not tie the render worker to the export's job"), "{error}");
+    assert!(waited >= std::time::Duration::from_millis(400), "refused after {waited:?}, before its wait ran out");
+    for child in &held { assert!(child.try_wait().unwrap().is_none(), "a held worker ended while the fourth waited"); }
+    drop(inputs.pop());
+    held.pop().unwrap().wait().unwrap();
+    let next = budget.spawn(&mut holding_worker(&dir.path().join("next.txt")))
+      .unwrap_or_else(|error| panic!("a refused try still fills a seat: {error}"));
+    let _next_input = next.take_stdin().unwrap();
+    let mut output = std::io::BufReader::new(next.take_stdout().unwrap());
+    let mut line = String::new();
+    while !line.contains("worker-ready") {
+      line.clear();
+      assert_ne!(output.read_line(&mut line).unwrap(), 0, "the worker started into the freed seat never ran");
+    }
+    drop(budget);
+    next.wait().unwrap();
+    for child in held { child.wait().unwrap(); }
+    drop(inputs);
   }
 
   /// Whether the live process `pid` is owned by the job of an export's processes (`export_job`), the job that dies with the app.

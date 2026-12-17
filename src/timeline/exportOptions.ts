@@ -46,7 +46,7 @@ export const STREAMED_X264_MAX_PIXELS = 4096 * 2160;
  *  half per processor) gained at most a few percent more there and grows with the PC, as its memory does (what made the one-pass engine leave
  *  4K: FILE_SEQUENCE_MAX_PIXELS), so the count is pinned and the file does not depend on the PC's processor count. The faster setting (x264
  *  veryfast) was measured the same way and four threads gained it nothing (0.93 to 1.05 times at 1080 x 1920, 0.99 to 1.00 at 4K): it keeps
- *  the counts it had. */
+ *  the counts it had. And only while the switches of the app's own restart are on ({@link extraThreadsSwitchedOn}): off, nothing runs it. */
 export const STREAMED_X264_THREADS = 4;
 
 /** What the STREAMED_X264_THREADS threads may add to an export's memory peak over the threads it ran before art-daddy/backlog#596, for the plan
@@ -62,19 +62,41 @@ export function runsExtraThreads(encoder: ExportEncoder | null | undefined): boo
   return encoder === encoderIdFor({ kind: "x264", threads: STREAMED_X264_THREADS });
 }
 
+/** Whether the server's switches let the streamed final's x264 run STREAMED_X264_THREADS (art-daddy/backlog#596): those of the app's own
+ *  restart after a memory stop, the net the four threads run on (exportRestart.ts, the row `extra_memory`). Read again at every build and
+ *  every choice (`finalEncoderPolicy`): with either off, an export is built, chosen and estimated as before #596, its encoder id and the
+ *  history its choice reads included, and one already built on four threads is built again before the app process is handed it
+ *  (render.ts `prepareRenderSubmission`, its `replan`). */
+export function extraThreadsSwitchedOn(): boolean {
+  return exportFlag("auto_restart") && exportFlag("memory_restart");
+}
+
 /** The encoder an export runs and is remembered under. The chip is used only when Fast was chosen AND a chip is named
  *  (exportEncoder.ts `chooseEncoder` decides that); the faster setting only for Full quality's processor path. The one-pass engine's
  *  x264 is today's encoder, id for id. The streamed engine pins its final x264's threads, and the id names the count: at the normal
  *  setting four up to STREAMED_X264_MAX_PIXELS and above it the count it had before art-daddy/backlog#596, two (one above
  *  LARGE_PICTURE_PIXELS, art-daddy/backlog#599). Built frugal (render.ts ExportOptions `frugal`), or on the threads before
- *  (ExportOptions `threadsBefore`, which render.ts passes here as `frugal`), it keeps the counts it had before art-daddy/backlog#596, one up
- *  to 1080p, two above and one above LARGE_PICTURE_PIXELS (`streamedOnTwoThreads`), so a stop for memory starts again on the command that
- *  ran before; the faster setting keeps them too (STREAMED_X264_THREADS). */
+ *  (ExportOptions `threadsBefore`, which render.ts passes here as `frugal`), or while the switches of the four threads are off
+ *  ({@link extraThreadsSwitchedOn}), it keeps the counts it had before art-daddy/backlog#596, one up to 1080p, two above and one above
+ *  LARGE_PICTURE_PIXELS (`streamedOnTwoThreads`), so a stop for memory starts again on the command that ran before, and with the switches
+ *  off every reader of this policy (the builder, the encoder's choice, the estimates) is as before #596; the faster setting keeps them too
+ *  (STREAMED_X264_THREADS). */
 export function finalEncoderPolicy(
   output: { width: number; height: number },
   engine: ExportEngine,
   mode: ExportMode = "quality",
   route: { chip?: ChipMaker | null; faster?: boolean; frugal?: boolean } = {},
+): { encoder: ExportEncoder; threads: X264Threads | null } {
+  return encoderPolicy(output, engine, mode, route, extraThreadsSwitchedOn());
+}
+
+/** `finalEncoderPolicy` with the switches' answer given: `extraThreads` false is the policy before art-daddy/backlog#596. */
+function encoderPolicy(
+  output: { width: number; height: number },
+  engine: ExportEngine,
+  mode: ExportMode,
+  route: { chip?: ChipMaker | null; faster?: boolean; frugal?: boolean },
+  extraThreads: boolean,
 ): { encoder: ExportEncoder; threads: X264Threads | null } {
   const chip = mode === "fast" ? (route.chip ?? null) : null;
   const streamed = engine === "partition-pipes-v1";
@@ -90,11 +112,12 @@ export function finalEncoderPolicy(
   const before = streamedOnTwoThreads(output, engine) ? 2 : 1;
   if (route.faster)
     return { encoder: encoderIdFor({ kind: "x264_fast", threads: before }), threads: before };
-  const threads: X264Threads = route.frugal
-    ? before
-    : pixels <= STREAMED_X264_MAX_PIXELS
-      ? STREAMED_X264_THREADS
-      : before;
+  const threads: X264Threads =
+    route.frugal || !extraThreads
+      ? before
+      : pixels <= STREAMED_X264_MAX_PIXELS
+        ? STREAMED_X264_THREADS
+        : before;
   return { encoder: encoderIdFor({ kind: "x264", threads }), threads };
 }
 
@@ -357,9 +380,11 @@ export function peakSamples(
   );
 }
 
-/** The peaks this PC reached on this shape with the settings that spend extra memory for speed, finished or stopped, each at its rung:
- *  what the plan reads to build an export frugal at once (render.ts `planned`). The one reader of a stop. */
-export function extraMemoryPeaks(
+/** The peaks this PC reached on this shape with an encoder, each at its rung: every finished run's, with the settings it ran with (the tag
+ *  `extra_memory` kept where it ran them), and every stop's, which is recorded only for a command that spends extra memory for speed and is
+ *  at least the limit it stopped at. What the plan reads of a count of threads that ran here, whatever else the run spent (render.ts
+ *  `fourThreadsKept`). */
+export function encoderPeaks(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
   quality: string,
@@ -367,9 +392,7 @@ export function extraMemoryPeaks(
   history: readonly ExportCalibration[],
   encoder: ExportEncoder = "x264-crf",
 ): PeakSample[] {
-  const finished = peakSamples(workload, output, quality, engine, history, encoder).filter(
-    (sample) => sample.settings === "extra_memory",
-  );
+  const finished = peakSamples(workload, output, quality, engine, history, encoder);
   const stops = history
     .filter(
       (sample) =>
@@ -383,6 +406,21 @@ export function extraMemoryPeaks(
       settings: "extra_memory" as const,
     }));
   return [...finished, ...stops];
+}
+
+/** The peaks this PC reached on this shape with the settings that spend extra memory for speed, finished or stopped, each at its rung:
+ *  what the plan reads to build an export frugal at once (render.ts `planned`). The one reader of a stop. */
+export function extraMemoryPeaks(
+  workload: RenderWorkload,
+  output: ExportCalibration["output"],
+  quality: string,
+  engine: CalibrationEngine,
+  history: readonly ExportCalibration[],
+  encoder: ExportEncoder = "x264-crf",
+): PeakSample[] {
+  return encoderPeaks(workload, output, quality, engine, history, encoder).filter(
+    (sample) => sample.settings === "extra_memory",
+  );
 }
 
 export function estimateExportFromHistory(
@@ -535,14 +573,15 @@ function processorEquivalent(
 /** The encoder the same export runs built frugal (render.ts ExportOptions `frugal`), where that is another one: the normal setting on
  *  the streamed engine's STREAMED_X264_THREADS threads runs the threads it had before art-daddy/backlog#596 (one up to 1080p, two above)
  *  when it is built frugal. Null for every other encoder, the frugal build's own included: a run on fewer threads may speak for more (it
- *  took 1.06 to 1.65 times as long in every pair measured), never the other way round. */
+ *  took 1.06 to 1.65 times as long in every pair measured), never the other way round. Whatever the switches say now: an id names its
+ *  count, and an export built on four threads before they were turned off is estimated as it runs. */
 function frugalEquivalent(
   encoder: ExportEncoder,
   engine: ExportEngine,
   output: { width: number; height: number },
 ): ExportEncoder | null {
-  if (finalEncoderPolicy(output, engine).encoder !== encoder) return null;
-  const frugal = finalEncoderPolicy(output, engine, "quality", { frugal: true }).encoder;
+  if (encoderPolicy(output, engine, "quality", {}, true).encoder !== encoder) return null;
+  const frugal = encoderPolicy(output, engine, "quality", { frugal: true }, true).encoder;
   return frugal === encoder ? null : frugal;
 }
 

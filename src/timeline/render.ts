@@ -47,8 +47,10 @@ import {
   LARGE_PICTURE_PIXELS,
   crfFor,
   decoderThreads,
+  encoderPeaks,
   exceedsOnePass,
   extraMemoryPeaks,
+  extraThreadsSwitchedOn,
   finalEncoderKind,
   finalEncoderPolicy,
   outputFps,
@@ -69,6 +71,7 @@ import {
   capThreads,
   ceilingBytes,
   extraMemoryFits,
+  peaksFit,
   rungOf,
   type Ladder,
   type Rung,
@@ -6164,8 +6167,10 @@ async function planned(
  *    is not an attempt the app started again, which has used the one restart an export has, and the switches for restarts are on), whose
  *    memory stop is then started again on the old count wherever it comes (exportRestart.ts, the row `extra_memory`);
  *  - and, where this PC ran the same export at the old count and never at four, only while those runs' peaks with what the four threads may
- *    add (STREAMED_X264_EXTRA_BYTES) fit what the PC can give it now, the reading of `extraMemoryFits`. Runs at four threads speak for
- *    themselves (the frugal choice of `planned` reads them), and with nothing measured the four threads run, the restart their net.
+ *    add (STREAMED_X264_EXTRA_BYTES) fit what the PC can give it now, the reading of `extraMemoryFits` given every such run: a run at the
+ *    old count is its own measurement whatever else it spent, so one kept without the tag `extra_memory` (an 8K canvas delivered at 4K,
+ *    whose producers hand their frames over raw, spends nothing a frugal build leaves out) speaks as one kept with it. Runs at four threads
+ *    speak for themselves (the frugal choice of `planned` reads them), and with nothing measured the four threads run, the restart their net.
  *  True for every plan that does not run them. Pure but for the plan's rebuild. */
 function fourThreadsKept(
   plan: RenderPlan,
@@ -6179,15 +6184,16 @@ function fourThreadsKept(
   if (!runsExtraThreads(plan.encoder)) return true;
   if (!on.restartable) return false;
   const engine = calibrationEngineOf(plan);
-  const peaksOf = (encoder: ExportEncoder) =>
-    extraMemoryPeaks(plan.workload, plan.output, on.quality, engine, on.history, encoder);
-  if (on.free === null || peaksOf(plan.encoder ?? "x264-crf").length > 0) return true;
+  const of = (encoder: ExportEncoder) =>
+    [plan.workload, plan.output, on.quality, engine, on.history, encoder] as const;
+  if (on.free === null || extraMemoryPeaks(...of(plan.encoder ?? "x264-crf")).length > 0)
+    return true;
   const before = rebuildThreadsBefore(plan);
   if (!before) return true;
-  const withFour = peaksOf(before.encoder ?? "x264-crf").map((sample) =>
+  const withFour = encoderPeaks(...of(before.encoder ?? "x264-crf")).map((sample) =>
     sample.bytes === null ? sample : { ...sample, bytes: sample.bytes + STREAMED_X264_EXTRA_BYTES },
   );
-  return extraMemoryFits(withFour, on.free, rungOf(plan.rung));
+  return peaksFit(withFour, on.free, rungOf(plan.rung));
 }
 
 /** What the PC has for an export now, or null when it cannot be read; never throws. */
@@ -6238,6 +6244,19 @@ async function unsegmentedSubmission(
   return prepareRenderSubmission(ctx, { ...original, plan }, carry);
 }
 
+/** Whether the app can start an export again by itself after a memory stop (exportRestart.ts): its producer offers the retry the restart runs
+ *  through, the chain it joins has not used its one automatic restart (this attempt is not that restart, and a switch does not reset it,
+ *  exportAttempts.ts), and the switches for restarts are on now ({@link extraThreadsSwitchedOn}). Read as the export is planned and again at
+ *  the queue's door (the spec's `replan`): only such an export runs the streamed final's x264 on STREAMED_X264_THREADS. */
+function restartsItself(carry?: Carried): boolean {
+  return (
+    carry?.restartable === true &&
+    carry.restart?.kind !== "auto" &&
+    !(carry.restart && attempts.autoRestartsUsed(carry.restart.from) > 0) &&
+    extraThreadsSwitchedOn()
+  );
+}
+
 export async function prepareRenderSubmission(
   ctx: ClientToolContext,
   original: Parameters<typeof queueRenderJob>[1],
@@ -6246,14 +6265,7 @@ export async function prepareRenderSubmission(
   const { job, decision } = await planned(
     ctx,
     await onProvenEncoder(ctx, original),
-    // Whether the app can start this export again by itself after a memory stop (exportRestart.ts): its producer offers the retry the
-    // restart runs through, the chain it joins has not used its one automatic restart (this attempt is not that restart, and a switch
-    // does not reset it, exportAttempts.ts), and the switches for restarts are on now.
-    carry?.restartable === true &&
-      carry.restart?.kind !== "auto" &&
-      !(carry.restart && attempts.autoRestartsUsed(carry.restart.from) > 0) &&
-      exportFlag("auto_restart") &&
-      exportFlag("memory_restart"),
+    restartsItself(carry),
   );
   // Worked out on the plan as it was built (its rebuilds are known only by it, not by a copy): the queue keeps it beside the
   // export, never in the job the app process is handed, for the restart and the plan to read (exportRestart.ts).
@@ -6394,12 +6406,20 @@ export async function prepareRenderSubmission(
     // (exportQueue.ts `confirmExportRequest`): once it is off, the same export is built again from the same snapshot without them, today's
     // command, and goes through this function again (planned, its request fingerprinted afresh, its job described anew). An export the app
     // process already holds, queued there behind another or running, runs as it was handed over: that guarantee is for exports not handed over.
+    // The same door for the streamed final's x264 on STREAMED_X264_THREADS (art-daddy/backlog#596): they run only on an export the app can start
+    // again by itself (`restartsItself`), so once that no longer holds (a switch of the restart turned off while a question about the room for
+    // the file was up, say) the export goes through this function again from the same snapshot and is built on the threads before #596.
     ...(renderPlan.segments
       ? {
           replan: async () =>
             exportFlag("segments") ? null : unsegmentedSubmission(ctx, original, carry),
         }
-      : {}),
+      : runsExtraThreads(renderPlan.encoder)
+        ? {
+            replan: async () =>
+              restartsItself(carry) ? null : prepareRenderSubmission(ctx, original, carry),
+          }
+        : {}),
     submissionSignal: ctx.signal,
     workload: renderPlan.workload,
     ...(request.outputDirectory ? { outputDirectory: request.outputDirectory } : {}),

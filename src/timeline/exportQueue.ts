@@ -1396,7 +1396,9 @@ export interface ExportSpec {
    *  arrives; a caller leaves it out. */
   story?: ExportStory;
   /** The same export as the server's switches allow it now, or null while they still allow it as it was built (render.ts: a long export drawn
-   *  in segments, once the `segments` switch is off, is built again on the same snapshot as today's command and fingerprinted afresh). Asked at
+   *  in segments, once the `segments` switch is off, is built again on the same snapshot as today's command and fingerprinted afresh; and one
+   *  whose streamed final x264 runs STREAMED_X264_THREADS, once a switch of the app's own restart after a memory stop is off, is built again
+   *  on the threads before art-daddy/backlog#596, as is one whose restart is no longer the app's to run). Asked at
    *  the queue's door ({@link confirmExportRequest}), before the export is measured and again before it is admitted: an export is handed to the
    *  app process as the switches stand then. One the app process holds already (queued there behind another export, or running) runs as it was
    *  handed over, as with every switch that shapes a command. */
