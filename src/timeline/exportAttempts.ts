@@ -57,6 +57,9 @@ export interface RestartLink {
    *  Start anyway, or the message box's Continue where no dialog was there to ask, or what that attempt itself carried. An automatic restart is
    *  the same export and is not asked them again, so it is not refused for them; any other shortage still refuses it. */
   waived?: readonly ExportQuestionKind[];
+  /** The export call the attempt it continues was one file of, when that call delivers several (exportQueue.ts, a batch): an
+   *  automatic restart keeps that file's place in the call's one wake, so the call is told once, by the attempt that ends it. */
+  batch?: string;
   meta: LinkMeta;
 }
 

@@ -1537,6 +1537,7 @@ const MAKER_FLAG: Record<ChipMaker, ExportFlagName> = {
   amd: "chip_amd",
   nvidia: "chip_nvidia",
   intel: "chip_intel",
+  apple: "chip_apple",
 };
 const PRESENT: Record<ChipsId, readonly ChipMaker[]> = {
   none: [],
@@ -2110,6 +2111,8 @@ const chipUsable = (key: string): boolean => {
     amd: field(key, "amd") === "1",
     nvidia: field(key, "nv") === "1",
     intel: field(key, "in") === "1",
+    // The fixtures were printed before a Mac's chip existed: no key's PC has one.
+    apple: false,
   };
   return PRESENT[field(key, "chips") as ChipsId].some((maker) => on[maker]);
 };

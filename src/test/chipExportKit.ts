@@ -79,6 +79,31 @@ export const MEMORY_SHORT =
   `native render resident: ${JSON.stringify({ sampled_peak: 1.2 * GIB, workers_at_peak: [] })}\n` +
   "native render failed: worker exited with exit code: 0xc0000017\n";
 
+/** The app process's own word on how an export's worker ended (src-tauri/src/jobs/stream.rs `encoder_diagnostics`), printed once
+ *  that worker has gone: what the one rule for a chip's failure reads when the encoder said nothing. `chip` says whether the worker
+ *  ran a graphics chip's encoder: on an export that runs on a chip, the worker that writes the file does (the default), a part of a
+ *  sequence does not, a segment does although it does not write the file, and the join that copies the segments does not. */
+export const encoderEnd = (
+  ended: string,
+  final = true,
+  status = "signal 11",
+  chip = final,
+): string => `native render encoder: ${JSON.stringify({ ended, final, chip, status })}\n`;
+
+/** A final encoder that dies printing nothing (a graphics chip's encoder can), as the app process reports the run on each engine:
+ *  the one worker's own exit, or on the streamed engine the part whose pipe found the encoder gone. Neither names the encoder; only
+ *  the app process's own word says that it faulted. */
+export const SILENT_CRASH: Readonly<Record<"file-sequence-v1" | "partition-pipes-v1", string>> = {
+  "file-sequence-v1":
+    resident(640 * 1024 * 1024) +
+    encoderEnd("faulted") +
+    "native render failed: worker exited with signal: 11 (SIGSEGV)\n",
+  "partition-pipes-v1":
+    resident(640 * 1024 * 1024) +
+    encoderEnd("faulted") +
+    "native streaming render failed: producer 1 failed: streaming pipe cancelled\n",
+};
+
 /** What ffmpeg prints as it goes: `frame` frames made, `ms` milliseconds of the project in. */
 export const progressBlock = (frame: number, ms: number): string =>
   `frame=${frame}\nfps=30\nout_time_us=${ms * 1000}\nspeed=1.0x\nprogress=continue\n`;

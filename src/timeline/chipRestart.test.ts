@@ -128,15 +128,15 @@ describe("the graphics chip's row of the table of automatic restarts", () => {
 });
 
 // Which failures restart, written out here and not read from the module: a failed check, a hang while the PC was idle, a render failure
-// that names the chip's encoder: each on an export that ran on a chip. Nothing else.
+// the app's one rule holds against the chip: each on an export that ran on a chip. Nothing else.
 const restartsOn = (
   code: ExportReasonCode,
   stopKind: "idle" | "ceiling" | null,
-  namesChip: boolean,
+  chipCaused: boolean,
 ) =>
   code === "verification_failed" ||
   (code === "time_limit" && stopKind === "idle") ||
-  ((code === "render_failed" || code === "unknown") && namesChip);
+  ((code === "render_failed" || code === "unknown") && chipCaused);
 
 describe("which failures the chip answers for", () => {
   const stops = [null, "idle", "ceiling"] as const;
@@ -146,12 +146,12 @@ describe("which failures the chip answers for", () => {
     let restarted = 0;
     for (const code of EXPORT_REASON_CODES)
       for (const stopKind of stops)
-        for (const namesChip of [false, true])
+        for (const chipCaused of [false, true])
           for (const chipMaker of makers) {
-            const label = `${code} / ${stopKind} / names the chip ${namesChip} / ${chipMaker}`;
+            const label = `${code} / ${stopKind} / the chip caused it ${chipCaused} / ${chipMaker}`;
             const decision = decideRestart(
               facts({
-                failure: { code, stopKind, stopSeconds: stopKind ? 200 : null, namesChip },
+                failure: { code, stopKind, stopSeconds: stopKind ? 200 : null, chipCaused },
                 attempt: { chipMaker, encoder: chipMaker ? `chip-${chipMaker}` : "x264-crf" },
               }),
             );
@@ -160,7 +160,7 @@ describe("which failures the chip answers for", () => {
               expect(decision, label).toEqual({ restart: false, why: "not_memory" });
               continue;
             }
-            if (restartsOn(code, stopKind, namesChip) && chipMaker !== null) {
+            if (restartsOn(code, stopKind, chipCaused) && chipMaker !== null) {
               restarted++;
               expect(decision, label).toMatchObject({ restart: true, reason: "chip_failed" });
               continue;
@@ -170,8 +170,8 @@ describe("which failures the chip answers for", () => {
             const word = chipMaker !== null && code === "time_limit" ? "no_route" : "not_memory";
             expect(decision, label).toEqual({ restart: false, why: word });
           }
-    // a failed check (6 spellings of the rest), an idle hang (2), a named render failure of either code (3 + 3): on each of the 3 makers
-    expect(restarted).toBe((6 + 2 + 3 + 3) * 3);
+    // a failed check (6 spellings of the rest), an idle hang (2), a named render failure of either code (3 + 3): on each of the 4 makers
+    expect(restarted).toBe((6 + 2 + 3 + 3) * 4);
   });
 
   it("does not restart a stop at the busy ceiling, or a time limit the no-progress rule did not give", () => {
@@ -200,7 +200,7 @@ describe("which failures the chip answers for", () => {
     ] as const)
       for (const stopKind of stops)
         expect(
-          decideRestart(facts({ failure: { code, stopKind, namesChip: true } })),
+          decideRestart(facts({ failure: { code, stopKind, chipCaused: true } })),
           `${code} ${stopKind}`,
         ).toEqual({
           restart: false,
@@ -210,7 +210,7 @@ describe("which failures the chip answers for", () => {
 
   it("leaves a memory stop of an export on a chip to the memory rows, which keep the chip", () => {
     const stop = facts({
-      failure: { code: "memory_limit", guard: "pc_floor", namesChip: true },
+      failure: { code: "memory_limit", guard: "pc_floor", chipCaused: true },
       progress: { producedFraction: 0.05 },
       machine: { freeBytes: 8 * GIB, failedPeakBytes: 1.2 * GIB, limitBytes: 3.5 * GIB },
       attempt: { ladder: [0, 1, 2] },
@@ -228,11 +228,11 @@ describe("which failures the chip answers for", () => {
     for (const code of EXPORT_REASON_CODES)
       for (const guard of [...EXPORT_LIMITS, null])
         for (const stopKind of stops)
-          for (const namesChip of [false, true])
+          for (const chipCaused of [false, true])
             for (const chipMaker of makers) {
               const eligible = eligibleReasons(
                 facts({
-                  failure: { code, guard, stopKind, namesChip },
+                  failure: { code, guard, stopKind, chipCaused },
                   attempt: { chipMaker, encoder: chipMaker ? `chip-${chipMaker}` : "x264-crf" },
                   progress: { producedFraction: 0.05 },
                   machine: {
@@ -245,7 +245,7 @@ describe("which failures the chip answers for", () => {
               for (const reason of eligible) accepted.add(reason);
               expect(
                 eligible.length,
-                `${code} / ${guard} / ${stopKind} / ${namesChip} / ${chipMaker}`,
+                `${code} / ${guard} / ${stopKind} / ${chipCaused} / ${chipMaker}`,
               ).toBeLessThanOrEqual(1);
             }
     expect(accepted.has("chip_failed")).toBe(true); // not vacuous
@@ -313,9 +313,9 @@ describe("what every reason must respect, for the chip's row too", () => {
         fc.constantFrom(...stopsOf()),
         fc.boolean(),
         fc.integer({ min: 1, max: 5 }),
-        (code, stopKind, namesChip, used) => {
+        (code, stopKind, chipCaused, used) => {
           const decision = decideRestart(
-            facts({ failure: { code, stopKind, namesChip }, request: { autoRestartsUsed: used } }),
+            facts({ failure: { code, stopKind, chipCaused }, request: { autoRestartsUsed: used } }),
           );
           expect(decision.restart).toBe(false);
         },

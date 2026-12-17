@@ -574,8 +574,8 @@ pub struct ExportResources {
   pub destination_free_bytes: Option<u64>,
   pub budgets: ExportResourceBudgets,
   pub temporary_space: ExportTemporarySpace,
-  /// The graphics chips of the makers the exporter has an encoder for (Windows only; empty elsewhere): what the page's
-  /// chip test reads to know which encoder to try.
+  /// The graphics chips of the makers the exporter has an encoder for (Windows, and an Apple silicon Mac's own encoder;
+  /// empty elsewhere): what the page's chip test reads to know which encoder to try.
   pub adapters: Vec<adapters::GraphicsAdapter>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub memory_cgroup: Option<resources::LinuxMemoryCgroup>,

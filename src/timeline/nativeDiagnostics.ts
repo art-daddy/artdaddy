@@ -5,14 +5,33 @@
 // feed the export-time estimate and the plan's memory history, and say how much memory an export really
 // used. Since 16 Dec 2026 no export runs under a memory limit of the app's own: the resident line has no
 // limit and the commit limit is 0 (none); the parser still reads a limit when a line names one.
+// An export's run also says how each of its workers ended, and whether it ran a graphics chip's
+// encoder: the one rule for a failure the graphics chip can cause reads it (exportQueue.ts
+// `chipFailureOf`), because a crash prints nothing.
 //
 // The formats are the Rust formats, word for word:
 //   native render resident: {"sampled_peak":N,"workers_at_peak":[...]}
 //   native render temporary: {"accounted_peak_payload_bytes":N}
 //   native render budget: configured_commit=N, reported_peak=N; peak is accounting, not ...
+//   native render encoder: {"chip":true,"ended":"faulted","final":true,"status":"signal 11"}
 //   native render failed: <why>
 import type { ExportLimit } from "../api/exportVocabulary";
 import { MEMORY_REFUSED, causeOf } from "../api/exportReason";
+
+/** How an export's worker ended, as the app process that owns it saw it (stream.rs `EncoderEnd`): `faulted` a crash of its own,
+ *  `failed` an error before anything else was stopped (or the app process ended it after the run was stopped for its own end),
+ *  `stopped` the app process stopped it for something else first (a Cancel, a limit, a part that failed), `killed` a signal the
+ *  app process did not send, `early` a clean exit before all of its input, `unknown` its end could not be read. */
+export const ENCODER_ENDS = [
+  "completed",
+  "faulted",
+  "failed",
+  "killed",
+  "stopped",
+  "early",
+  "unknown",
+] as const;
+export type EncoderEnd = (typeof ENCODER_ENDS)[number];
 
 export interface NativeRunFacts {
   residentPeakBytes?: number;
@@ -20,6 +39,11 @@ export interface NativeRunFacts {
   commitLimitBytes?: number;
   commitPeakBytes?: number;
   temporaryPeakBytes?: number;
+  /** The app process's own word on the last export worker to end: whether it wrote the export's file (`final`), whether it ran a
+   *  graphics chip's encoder (`chip`: the final encode of an export on a chip, or a segment of one) and how it ended. The app
+   *  process prints it once that worker has gone, so the last one is always its own whatever a worker printed; one that cannot be
+   *  read leaves this out. */
+  encoder?: { readonly final: boolean; readonly chip: boolean; readonly ended: EncoderEnd };
 }
 
 const MIB = 1024 * 1024;
@@ -64,6 +88,15 @@ export function parseNativeDiagnostics(stderr: string): NativeRunFacts {
         if (limit !== undefined && limit > 0) facts.commitLimitBytes = limit;
         if (peak !== undefined && peak > 0) facts.commitPeakBytes = peak;
       }
+    } else if (line.includes("native render encoder: ")) {
+      // The last one is the app process's own: a line that cannot be read takes back what an earlier one said.
+      const parsed = jsonAfter(line, "native render encoder: ");
+      const ended = (ENCODER_ENDS as readonly unknown[]).includes(parsed?.ended)
+        ? (parsed?.ended as EncoderEnd)
+        : null;
+      if (ended !== null && typeof parsed?.final === "boolean" && typeof parsed?.chip === "boolean")
+        facts.encoder = { final: parsed.final, chip: parsed.chip, ended };
+      else delete facts.encoder;
     }
   }
   return facts;

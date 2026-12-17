@@ -91,6 +91,19 @@ const PROJECTS: Record<string, { timeline: () => Timeline; options: Any }> = {
     timeline: () => tl([video(0)]),
     options: { mode: "fast", chip: "intel", quality: "medium" },
   },
+  // A Mac's own encoder (art-daddy/backlog#597): new, so pinned by hand below like the other chips.
+  chip_apple_medium: {
+    timeline: () => tl([video(0)]),
+    options: { mode: "fast", chip: "apple", quality: "medium" },
+  },
+  chip_apple_high: {
+    timeline: () => tl([video(0)]),
+    options: { mode: "fast", chip: "apple", quality: "high" },
+  },
+  chip_apple_low: {
+    timeline: () => tl([video(0)]),
+    options: { mode: "fast", chip: "apple", quality: "low" },
+  },
   faster_x264: {
     timeline: () => tl([video(0)]),
     options: { faster: true, quality: "medium" },
@@ -253,6 +266,44 @@ describe("the commands of the graphics chip and the faster setting", () => {
       "-global_quality",
       "21",
     ],
+    // VideoToolbox's constant quality (higher is better, unlike the qp and crf above), from a sweep of six public test
+    // sequences on GitHub's Apple silicon runners; one key frame every 250 frames, as the processor's encoder does.
+    chip_apple_medium: [
+      "-c:v",
+      "h264_videotoolbox",
+      "-pix_fmt",
+      "nv12",
+      "-r",
+      "30",
+      "-q:v",
+      "63",
+      "-g",
+      "250",
+    ],
+    chip_apple_high: [
+      "-c:v",
+      "h264_videotoolbox",
+      "-pix_fmt",
+      "nv12",
+      "-r",
+      "30",
+      "-q:v",
+      "69",
+      "-g",
+      "250",
+    ],
+    chip_apple_low: [
+      "-c:v",
+      "h264_videotoolbox",
+      "-pix_fmt",
+      "nv12",
+      "-r",
+      "30",
+      "-q:v",
+      "54",
+      "-g",
+      "250",
+    ],
     faster_x264: [
       "-c:v",
       "libx264",
@@ -295,6 +346,7 @@ describe("the commands of the graphics chip and the faster setting", () => {
     expect(encoderOf("chip_amd_medium")).toBe("chip-amd");
     expect(encoderOf("chip_nvidia_medium")).toBe("chip-nvidia");
     expect(encoderOf("chip_intel_medium")).toBe("chip-intel");
+    expect(encoderOf("chip_apple_medium")).toBe("chip-apple");
     expect(encoderOf("faster_x264")).toBe("x264-fast");
     expect(encoderOf("fast_without_a_chip")).toBe("x264-crf");
     // The streamed engine's final x264 on four threads (art-daddy/backlog#596): an id of its own, which no earlier export was measured under.

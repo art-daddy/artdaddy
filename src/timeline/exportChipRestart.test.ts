@@ -10,6 +10,7 @@ import { useExportJob } from "../store/exportJob";
 import {
   DEST_LONG,
   DRIVER_ERROR,
+  encoderEnd,
   GIB,
   MEMORY_SHORT,
   amdChip,
@@ -22,6 +23,7 @@ import {
   progressBlock,
   rungOf,
   setupExport,
+  SILENT_CRASH,
   story,
   type Any,
   type ExportRig,
@@ -132,7 +134,32 @@ const outcomes = async (jobId?: string): Promise<Any[]> =>
 const until = (check: () => void) => vi.waitFor(check, { timeout: 5_000, interval: 20 });
 
 const ENGINES = ["file-sequence-v1", "partition-pipes-v1"] as const;
-const FAULTS = ["after some frames", "at the check of the finished file"] as const;
+const FAULTS = [
+  "after some frames",
+  "at the check of the finished file",
+  "when its encoder dies printing nothing",
+] as const;
+
+/** Fails a started chip export the way the chip fails it: some frames in, with the encoder's own words; at the check of the file it
+ *  made; or some frames in, its encoder dying with nothing printed, so that only the app process's own word says it did (review 187,
+ *  B2). `engine` is the one the attempt ran on: it decides how the app process reports the run. */
+async function failOnChip(
+  t: ExportRig,
+  jobId: string,
+  when: (typeof FAULTS)[number],
+  engine: (typeof ENGINES)[number],
+  error = DRIVER_ERROR,
+  progress = progressBlock(30, 1000),
+): Promise<void> {
+  if (when === "at the check of the finished file") {
+    failTheCheckOf(t, jobId);
+    t.jobs.exit(jobId, 0);
+    return;
+  }
+  t.jobs.stdout(jobId, progress);
+  await flush(5);
+  t.jobs.exit(jobId, -1, when === "after some frames" ? error : SILENT_CRASH[engine]);
+}
 
 /** A long project on the chip, started, and failed the way the chip fails: some frames in, or at the check of the file it made. */
 async function chipFails(
@@ -148,14 +175,7 @@ async function chipFails(
   expect(started.ok, JSON.stringify(started)).toBe(true);
   expect(encoderOf(first), "the first attempt runs on the chip").toBe("amd");
   const jobsBefore = t.jobs.submitted.length;
-  if (when === "after some frames") {
-    t.jobs.stdout(started.job_id, progressBlock(30, 1000));
-    await flush(5);
-    t.jobs.exit(started.job_id, -1, error);
-  } else {
-    failTheCheckOf(t, started.job_id);
-    t.jobs.exit(started.job_id, 0);
-  }
+  await failOnChip(t, started.job_id, when, engine, error);
   return { t, firstId: started.job_id as string, jobsBefore };
 }
 
@@ -290,14 +310,7 @@ describe("a chip the app chose for a short export, with nothing measured, ends i
           reason: "chip_default",
         });
         const jobsBefore = t.jobs.submitted.length;
-        if (when === "after some frames") {
-          t.jobs.stdout(started.job_id, progressBlock(30, 1000));
-          await flush(5);
-          t.jobs.exit(started.job_id, -1, DRIVER_ERROR);
-        } else {
-          failTheCheckOf(t, started.job_id);
-          t.jobs.exit(started.job_id, 0);
-        }
+        await failOnChip(t, started.job_id, when, engine);
 
         await until(() => expect(t.jobs.submitted.length).toBe(jobsBefore + 1));
         await flush(40);
@@ -375,14 +388,15 @@ describe("a 4K export the chip runs in one pass, when the chip stops it", () => 
         "-filter_complex_threads",
       );
       const jobsBefore = t.jobs.submitted.length;
-      if (when === "after some frames") {
-        t.jobs.stdout(started.job_id, progressBlock(15, 500));
-        await flush(5);
-        t.jobs.exit(started.job_id, -1, DRIVER_ERROR);
-      } else {
-        failTheCheckOf(t, started.job_id);
-        t.jobs.exit(started.job_id, 0);
-      }
+      // The first attempt ran in one pass: the app process reports it as the one worker's.
+      await failOnChip(
+        t,
+        started.job_id,
+        when,
+        "file-sequence-v1",
+        DRIVER_ERROR,
+        progressBlock(15, 500),
+      );
 
       await until(() => expect(t.jobs.submitted.length).toBe(jobsBefore + 1));
       await flush(40);
@@ -488,6 +502,38 @@ describe("one automatic restart, shared with the memory restart", () => {
     await flush(60);
     expect(t.jobs.submitted).toHaveLength(jobsBefore + 2);
     expect(encoderOf(t.jobs.submitted.at(-1)!)).toBe("x264");
+    t.jobs.exit(t.jobs.submitted.at(-1)!.id, 0);
+    await whenExportsSettle();
+    expect(await t.fs.exists(DEST_LONG)).toBe(true);
+  });
+
+  // The system's own kill of the encoder is not a fault of the encoder's (review 187, B2). The app stops no export for memory, and when
+  // it ends a worker itself it says so, so a SIGKILL it did not send is Linux's out-of-memory killer or macOS's memory kill: the PC ran
+  // short of memory (exportReason.ts MEMORY_REFUSED). The memory restart starts it again; the chip is neither blamed nor set aside.
+  it("starts the system's kill of the chip's encoder again as the PC short of memory: on the same chip, which is not blamed", async () => {
+    const t = await longProject();
+    const started = await t.exportNow("long");
+    await flush();
+    expect(encoderOf(t.jobs.submitted.at(-1)!)).toBe("amd");
+    const jobsBefore = t.jobs.submitted.length;
+    t.jobs.exit(
+      started.job_id,
+      -1,
+      encoderEnd("killed", true, "signal 9") +
+        "native render failed: worker exited with signal: 9 (SIGKILL)\n",
+    );
+    await until(() => expect(t.jobs.submitted).toHaveLength(jobsBefore + 1));
+    await flush(40);
+    expect(t.jobs.submitted, "one successor, not two").toHaveLength(jobsBefore + 1);
+    expect(encoderOf(t.jobs.submitted.at(-1)!), "a memory restart keeps the chip").toBe("amd");
+    expect(restartDecisions()).toMatchObject([
+      { record: "eligible", failure: { code: "memory_limit", guard: "os" } },
+    ]);
+    expect(restartDecisions()[0].failure?.chipCaused).not.toBe(true);
+    expect(listExportRecords()).toHaveLength(1);
+    expect(listExportRecords()[0]).toMatchObject({ attempt: 2, restarted: "gentler_setting" });
+    expect(listExportRecords()[0].chipFailed).toBeUndefined();
+    expect(markChipSuspect).not.toHaveBeenCalled();
     t.jobs.exit(t.jobs.submitted.at(-1)!.id, 0);
     await whenExportsSettle();
     expect(await t.fs.exists(DEST_LONG)).toBe(true);
@@ -699,6 +745,22 @@ describe("a failure the chip does not explain is not restarted", () => {
       "native render failed: ffmpeg: Invalid data found when processing input\n",
       "render_failed",
     ],
+    // What the app process says of the encoder keeps every failure that is not the encoder's apart from one that is (review 187, B2):
+    // a part that failed first, the encoder stopped for it; and a part of a sequence (no chip in it) that crashed. The system's own
+    // kill is not a fault of the encoder's either, and it is the PC short of memory, which is started again ("one automatic restart,
+    // shared with the memory restart").
+    [
+      "a part that failed first, the encoder stopped for it",
+      encoderEnd("stopped", true, "signal 9") +
+        "native streaming render failed: producer 2 failed: worker exited with exit status: 1\n",
+      "render_failed",
+    ],
+    [
+      "a part of a sequence that crashed",
+      encoderEnd("faulted", false) +
+        "native render failed: worker exited with signal: 11 (SIGSEGV)\nrender step 1 of 3 failed\n",
+      "render_failed",
+    ],
     // art-daddy/backlog#591: a streamed render's text holds every worker's lines before the app's own account of the failure
     // that came first. AMD's encoder prints this warning at the start of every export the app sends it (artdaddy-ffmpeg 7.1,
     // h264_amf with the app's cqp settings at -loglevel warning, captured 13 Dec 2026), so the encoder's name in a worker's
@@ -709,6 +771,26 @@ describe("a failure the chip does not explain is not restarted", () => {
         "native streaming render failed: producer 2 failed: worker exited with exit code: 0xbebbb1b7; stderr: " +
         "[in#0 @ 0000026a1c2be880] Error opening input: Invalid data found when processing input | Error opening input " +
         "file C:/media/b.mp4. | Error opening input files: Invalid data found when processing input\n",
+      "render_failed",
+    ],
+    // The same on the merged app process, which says how the encoder ended (stopped for the part), and on the one-pass engine,
+    // where the one worker that reads the sources also runs the chip's encoder and ends with its own error: the warning AMD's
+    // encoder prints at its start says nothing of a failure (review 187-b, step-11 merge with art-daddy/backlog#591).
+    [
+      "a source file that broke while the chip's encoder ran, the encoder stopped for it",
+      "[h264_amf @ 0000028ecfad03c0] VBAQ is not supported by cqp Rate Control Method, automatically disabled\n" +
+        encoderEnd("stopped", true, "exit 0x53544f50") +
+        "native streaming render failed: producer 2 failed: worker exited with exit code: 0xbebbb1b7; stderr: " +
+        "[in#0 @ 0000026a1c2be880] Error opening input: Invalid data found when processing input\n",
+      "render_failed",
+    ],
+    [
+      "a source file that broke in the one worker that also ran the chip's encoder",
+      "[h264_amf @ 0000028ecfad03c0] VBAQ is not supported by cqp Rate Control Method, automatically disabled\n" +
+        "[mov,mp4,m4a @ 000001] stream 0, offset 0x30: partial file\n".repeat(12) +
+        encoderEnd("failed", true, "exit 0xbebbb1b7") +
+        "native render failed: worker exited with exit code: 0xbebbb1b7; stderr: " +
+        "[in#0 @ 0000026a1c2be880] Error during demuxing: Invalid data found when processing input | Conversion failed!\n",
       "render_failed",
     ],
   ])("%s", async (_name, error, code) => {

@@ -5,7 +5,6 @@
 // estimates for each way) and never lets a failing lookup fail an export.
 import type { GraphicsAdapter } from "../platform/host";
 import { exportFlag } from "../api/exportFlags";
-import type { ExportEncoderKind } from "../api/exportVocabulary";
 import {
   findChip,
   takeChipTestEvents,
@@ -14,9 +13,11 @@ import {
   type ChipVerdict,
 } from "./chipTest";
 import {
+  CHIP_MAKERS,
   chooseEncoder,
   sizeClassOf,
   type ChipMaker,
+  type EncoderKind,
   type ModeReason,
   type ModeRequest,
 } from "./exportEncoder";
@@ -58,8 +59,9 @@ export interface ChoiceInput {
 
 /** What an export records about how its encoder was chosen: plain data, kept with the plan, the job and the report. */
 export interface ChoiceFacts {
-  /** The encoder that runs, in the report's own words. */
-  readonly encoder: ExportEncoderKind;
+  /** The encoder that runs, in the report's own words (a maker the server's report does not list yet is left out of the
+   *  report: exportQueue.ts). */
+  readonly encoder: EncoderKind;
   /** The chip that has proven itself at this picture size, whether or not this export uses it. */
   readonly chip?: ChipMaker;
   readonly reason: ModeReason;
@@ -160,8 +162,7 @@ export async function decideExportEncoder(
     durationSeconds: input.workload.durationSeconds,
     promiseMultiple: promiseMultipleOf(promiseLineOf(input.workload)),
   });
-  const onChip =
-    choice.encoder === "amd" || choice.encoder === "nvidia" || choice.encoder === "intel";
+  const onChip = (CHIP_MAKERS as readonly string[]).includes(choice.encoder);
   const used = onChip && chip ? chip : null;
   const facts: ChoiceFacts = {
     encoder: choice.encoder,
