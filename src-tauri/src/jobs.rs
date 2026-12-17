@@ -584,7 +584,9 @@ pub struct ExportResources {
 #[derive(Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportResourceBudgets {
-  memory_bytes: u64,
+  /// The memory an export can count on now (`resources::usable_memory`): what a new process can get, and no more than a Linux
+  /// cgroup allows. A figure for the plan, never a limit: no export is held to one (budget.rs).
+  memory_bytes: Option<u64>,
   temporary_bytes: u64,
   execution_seconds: u64,
 }
@@ -621,9 +623,7 @@ fn resource_free_bytes(path: &Path, disks: &sysinfo::Disks) -> Option<u64> {
 fn export_resources(destination: &Path, scratch: Option<&Path>, workspace: &Workspace) -> ExportResources {
   let (total_memory_bytes, available_memory_bytes) = resources::memory_figures();
   let memory_cgroup = resources::memory_cgroup();
-  // The same function an export's own limits come from (`Control::new`), over the figure measured here.
-  let memory_budget = budget::render_limits(resources::usable_memory(
-    available_memory_bytes, memory_cgroup.as_ref().and_then(|group| group.memory_max()))).resident;
+  let memory_budget = resources::usable_memory(available_memory_bytes, memory_cgroup.as_ref().and_then(|group| group.memory_max()));
   let disks = sysinfo::Disks::new_with_refreshed_list();
   ExportResources { total_memory_bytes, available_memory_bytes,
     scratch_free_bytes: scratch.and_then(|path| resource_free_bytes(path, &disks)),
@@ -8458,11 +8458,9 @@ mod tests {
     workspace.account_existing("retained", 123, 1).unwrap();
     let measured = export_resources(&destination, Some(root.path()), &workspace);
     assert_eq!(measured.budgets.temporary_bytes, 9877);
-    // The budget reported is the one an export would install: derived from the free memory measured in
-    // the same call, never below the fixed limit of every earlier release.
-    assert!(measured.budgets.memory_bytes >= budget::RENDER_RESIDENT_LIMIT);
-    assert_eq!(measured.budgets.memory_bytes, budget::render_limits(resources::usable_memory(
-      measured.available_memory_bytes, measured.memory_cgroup.as_ref().and_then(|group| group.memory_max()))).resident);
+    // The memory reported is what an export can count on, measured in the same call: no limit of the app's own.
+    assert_eq!(measured.budgets.memory_bytes, resources::usable_memory(
+      measured.available_memory_bytes, measured.memory_cgroup.as_ref().and_then(|group| group.memory_max())));
     assert_eq!(measured.budgets.execution_seconds * 1000, EXPORT_EXECUTION_LIMIT_MS);
     assert_eq!(measured.temporary_space.payload_bytes, 10_000);
     assert_eq!(measured.temporary_space.total_bytes, 10_000 + measured.temporary_space.infrastructure_bytes);
@@ -8483,10 +8481,14 @@ mod tests {
   #[test]
   #[ignore = "invoked by exportRange.smoke.e2e.ts with a private real-ffmpeg fixture"]
   fn render_sequence_real_artifact() {
-    struct RealSpawner(String, stream::Registry);
+    /// The shipped ffmpeg, the streams' registry, and whether the fixture is one command (no steps).
+    struct RealSpawner(String, stream::Registry, bool);
     impl Spawner for RealSpawner {
       fn identity(&self, _: &str) -> Result<ArtifactIdentity, String> { artifact_identity(Path::new(&self.0)) }
       fn spawn(&self, spec: &JobSpec, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>, workspace: Arc<Workspace>) -> Result<u32, String> {
+        // A one-command export (the Automatic engine's one pass) runs as the app runs it (`ShellSpawner::spawn`): through the native
+        // worker, which measures its memory (art-daddy/backlog#599). The steps of a sequence run as they always did here.
+        if self.2 { return stream::spawn_single(Path::new(&self.0), spec, on_event, self.1.clone(), workspace); }
         let (mut capture, args) = match ScratchOutput::capture(spec, workspace)? {
           Some((capture, args)) => (Some(capture), args),
           None => (None, spec.args.clone()),
@@ -8564,39 +8566,46 @@ mod tests {
         if trace == "debug" { args.insert(0, "-debug_ts".into()); }
       }
     }
-    let fixture = PathBuf::from(spec.cwd.as_ref().expect("fixture input directory"));
+    // A sequence (its scratch: parts, graphs, captions), or one command that the app runs through the native worker (`RealSpawner`'s
+    // third field), which has no scratch of its own when it draws no captions and its graph fits its command line, as in the app.
+    let fixture = spec.cwd.as_ref().map(PathBuf::from);
     assert_eq!(spec.program, "ffmpeg");
-    assert!(!spec.steps.is_empty(), "the fixture must exercise a real sequence");
+    let single = spec.steps.is_empty();
+    assert!(single || fixture.is_some(), "a sequence fixture needs its input directory");
     let journal = tempfile::tempdir().unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
-    let supervisor = Supervisor::new(Arc::new(RealSpawner(binary, Arc::default())), Arc::new(move |notice| {
+    let supervisor = Supervisor::new(Arc::new(RealSpawner(binary, Arc::default(), single)), Arc::new(move |notice| {
       if let Notice::Changed(view) = notice {
         if view.state == JobState::Exited {
           sender.send(view).unwrap();
         }
       }
-    })).with_export_work_root(journal.path().join("work")).unwrap().with_export_font_root(fixture.join("fonts"))
+    })).with_export_work_root(journal.path().join("work")).unwrap();
+    let supervisor = match &fixture { Some(fixture) => supervisor.with_export_font_root(fixture.join("fonts")), None => supervisor }
       .with_export_root(journal.path().join("journal")).unwrap();
-    let stage = PathBuf::from(spec.steps.last().and_then(|args| args.last()).expect("sequence final output"));
+    let stage = PathBuf::from(spec.steps.last().unwrap_or(&spec.args).last().expect("the export's final output"));
     let destination = stage.with_file_name("native-sequence-delivered.mkv");
     let dependencies: Vec<String> = spec.meta.get("dependencies").map(|value| serde_json::from_value(value.clone()).unwrap()).unwrap_or_default();
     supervisor.prepare_delivery(spec.id.clone(), "fixture-project".into(), stage.to_string_lossy().into(), destination.to_string_lossy().into(),
       DeliverySource::Render { paths: dependencies }).unwrap();
-    let mut files = Vec::new();
-    for entry in std::fs::read_dir(&fixture).unwrap() {
-      let entry = entry.unwrap();
-      if entry.file_type().unwrap().is_file() && entry.file_name() != "native-spec.json" {
-        files.push(RenderScratchFile { name: entry.file_name().to_string_lossy().into(), content: std::fs::read_to_string(entry.path()).unwrap() });
+    if let Some(fixture) = &fixture {
+      let mut files = Vec::new();
+      for entry in std::fs::read_dir(fixture).unwrap() {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_file() && entry.file_name() != "native-spec.json" {
+          files.push(RenderScratchFile { name: entry.file_name().to_string_lossy().into(), content: std::fs::read_to_string(entry.path()).unwrap() });
+        }
       }
+      let fonts = if fixture.join("fonts").is_dir() { std::fs::read_dir(fixture.join("fonts")).unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect() } else { Vec::new() };
+      spec.cwd = Some(supervisor.stage_render_scratch(&spec.id, files, fonts).unwrap());
     }
-    let fonts = if fixture.join("fonts").is_dir() { std::fs::read_dir(fixture.join("fonts")).unwrap()
-      .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect() } else { Vec::new() };
-    spec.cwd = Some(supervisor.stage_render_scratch(&spec.id, files, fonts).unwrap());
     let expected_steps = if is_streamed(&spec) { 0 } else { spec.steps.len() };
     let id = spec.id.clone();
+    // Two minutes unless the case asks for more; an 8K case asks for up to fifteen (art-daddy/backlog#611).
     let wait_ms = std::env::var("ARTDADDY_QA_RENDER_WAIT_MS").ok()
       .map(|value| value.parse::<u64>().expect("private fixture wait must be milliseconds")).unwrap_or(120_000);
-    assert!((1_000..=120_000).contains(&wait_ms));
+    assert!((1_000..=900_000).contains(&wait_ms));
     supervisor.submit(spec).unwrap();
     let result = match receiver.recv_timeout(std::time::Duration::from_millis(wait_ms)) {
       Ok(result) => result,
@@ -8608,6 +8617,11 @@ mod tests {
           before.stdout_tail, stopped.stderr_head, stopped.stderr_tail);
       }
     };
+    // What the export's processes used (`native render ...`), for the case to read when it passes. Read from the whole stderr as the
+    // app reads it (`jobStderr`): the head fills first, so a quiet export's lines are all in the head and none in the tail.
+    let stderr = if result.stderr_elided == 0 { format!("{}{}", result.stderr_head, result.stderr_tail) }
+      else { format!("{}\n{}", result.stderr_head, result.stderr_tail) };
+    for line in stderr.lines().filter(|line| line.starts_with("native render")) { println!("{line}"); }
     assert_eq!(result.code, Some(0), "{}\n{}", result.stderr_head, result.stderr_tail);
     assert!(!result.killed);
     assert_eq!(result.step, expected_steps);

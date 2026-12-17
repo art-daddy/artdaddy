@@ -333,7 +333,6 @@ struct State {
   settled: bool,
   /// Why the deadline stopped the work, once it has.
   expiry: Option<Failure>,
-  resource_failure: Option<Failure>,
   /// Why the app was asked to stop the work (a cancel), when the asking stopped it.
   stop_cause: Option<Failure>,
   /// The workers the app itself set out to end: an end like the app's is then the app's doing, not the worker's.
@@ -351,33 +350,6 @@ pub(super) struct Control {
   /// When the job is stopped for running long, if ever: never for an export (see `execution_deadline`).
   deadline: Option<Instant>,
   settled: Condvar,
-  resident_limit: u64,
-  /// The memory the PC keeps for itself, looked at beside the export's own limits. Absent: not watched.
-  floor: Option<Mutex<PcFloor>>,
-}
-
-/// One export's watch over the PC's own memory.
-struct PcFloor {
-  watch: super::budget::FloorWatch,
-  sample: Box<dyn Fn() -> Option<u64> + Send>,
-  every: Duration,
-  next: Instant,
-}
-
-impl PcFloor {
-  /// One look when one is due: the words to stop the export with, once the PC has stayed under its floor.
-  fn look(&mut self) -> Option<String> {
-    let now = Instant::now();
-    if now < self.next { return None; }
-    self.next = now + self.every;
-    match (self.sample)() {
-      Some(available) => self.watch.look(available),
-      None => { self.watch.unknown(); None }
-    }
-  }
-
-  #[cfg(test)]
-  fn floor(&self) -> u64 { self.watch.floor() }
 }
 
 fn admitted_deadline(deadline_ms: Option<u64>) -> Result<Option<Instant>, String> {
@@ -387,38 +359,13 @@ fn admitted_deadline(deadline_ms: Option<u64>) -> Result<Option<Instant>, String
   Instant::now().checked_add(Duration::from_millis(remaining)).map(Some).ok_or_else(|| "render execution deadline overflow".into())
 }
 
-/// Whether the page asked for the PC floor (`pcFloor`, a remote switch the page reads): silence means on, as the
-/// page's own default is, and only a real `false` turns it off.
-fn pc_floor_enabled(spec: &JobSpec) -> bool {
-  spec.meta.get("pcFloor").and_then(|value| value.as_bool()).unwrap_or(true)
-}
-
 impl Control {
-  /// The limits come from the memory the PC can give right now (`budget::render_limits`): never below the fixed
-  /// ones, higher on a PC with room.
+  /// The control of one render's workers. It holds them to no memory limit and never stops them for memory: what it measures
+  /// of their memory is for the report and the plan (budget.rs says why).
   fn new(deadline_ms: Option<u64>, final_output: Option<FinalOutput>) -> Result<Self, String> {
-    Self::with_limits(deadline_ms, final_output, super::budget::render_limits(super::resources::export_memory()))
-  }
-
-  fn with_limits(deadline_ms: Option<u64>, final_output: Option<FinalOutput>, limits: super::budget::RenderLimits) -> Result<Self, String> {
     let deadline = admitted_deadline(deadline_ms)?;
     Ok(Self { state: Mutex::new(State { final_output, ..State::default() }), wake: pipe::Wake::new().map_err(|error| error.to_string())?,
-      budget: super::budget::Budget::new(limits.commit)?, deadline, settled: Condvar::new(),
-      resident_limit: limits.resident, floor: None })
-  }
-
-  /// Hold the export to a floor of `floor` bytes of available memory, looked at every `every` through `sample`.
-  fn with_floor_every(mut self, floor: u64, every: Duration, sample: impl Fn() -> Option<u64> + Send + 'static) -> Self {
-    self.floor = Some(Mutex::new(PcFloor { watch: super::budget::FloorWatch::new(floor), sample: Box::new(sample), every, next: Instant::now() + every }));
-    self
-  }
-
-  /// Hold the export to the PC's own floor, read from the PC as it is now (`budget::pc_floor`). Not when the page
-  /// switched it off, and not for a PC that does not say how much memory it has: nothing is invented.
-  fn with_pc_floor(self, enabled: bool) -> Self {
-    if !enabled { return self; }
-    let (Some(total), Some(free)) = super::resources::memory_figures() else { return self };
-    self.with_floor_every(super::budget::pc_floor(total, free), Duration::from_secs(1), || super::resources::memory_figures().1)
+      budget: super::budget::Budget::new()?, deadline, settled: Condvar::new() })
   }
 
   fn spawn(self: &Arc<Self>, executable: &Path, args: &[String], cwd: Option<&str>,
@@ -524,39 +471,19 @@ impl Control {
         let workers = state.children.values().cloned().collect::<Vec<_>>();
         let children = workers.iter().map(|worker| worker.child.clone()).collect::<Vec<_>>();
         drop(state);
+        // What the workers hold, for the peak the report and the plan read; a reading that fails is left out. Nothing here
+        // stops a worker for its memory or the PC's (budget.rs).
         let resident = super::budget::resident_samples(&children);
-        // The PC's own memory, looked at on its own schedule and, like the samples above, with no lock held.
-        let squeezed = control.floor.as_ref().and_then(|floor| floor.lock().unwrap_or_else(|error| error.into_inner()).look());
         state = control.state.lock().unwrap_or_else(|error| error.into_inner());
         if state.settled { return; }
-        match resident {
-          Ok((bytes, samples)) => {
-            if bytes >= state.resident_peak {
-              state.resident_peak = bytes;
-              state.resident_workers = workers.iter().filter_map(|worker|
-                samples.iter().find(|(pid, _)| *pid == worker.child.id()).map(|(pid, bytes)|
-                  ResidentWorker { pid: *pid, role: worker.role, bytes: *bytes })).collect();
-              state.resident_workers.sort_by_key(|worker| worker.pid);
-            }
-            if bytes > control.resident_limit {
-              let failure = Self::failure_in(&state, Weight::Cause,
-                format!("render resident memory budget exceeded: sampled={bytes}, limit={}", control.resident_limit));
-              state.resource_failure = Some(failure);
-            }
+        if let Ok((bytes, samples)) = resident {
+          if bytes >= state.resident_peak {
+            state.resident_peak = bytes;
+            state.resident_workers = workers.iter().filter_map(|worker|
+              samples.iter().find(|(pid, _)| *pid == worker.child.id()).map(|(pid, bytes)|
+                ResidentWorker { pid: *pid, role: worker.role, bytes: *bytes })).collect();
+            state.resident_workers.sort_by_key(|worker| worker.pid);
           }
-          Err(error) => {
-            let failure = Self::failure_in(&state, Weight::Cause, format!("render resident memory accounting failed: {error}"));
-            state.resource_failure = Some(failure);
-          }
-        }
-        // The export's own limits speak first; the PC's floor stops an export that kept to them.
-        if let Some(message) = squeezed {
-          if state.resource_failure.is_none() { state.resource_failure = Some(Self::failure_in(&state, Weight::Cause, message)); }
-        }
-        if state.resource_failure.is_some() {
-          drop(state);
-          control.stop();
-          return;
         }
         let poll = Duration::from_millis(100);
         state = control.settled.wait_timeout(state, remaining.map_or(poll, |remaining| remaining.min(poll)))
@@ -568,7 +495,7 @@ impl Control {
   fn memory_diagnostics(&self) -> String {
     let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
     format!("native render resident: {}\n", serde_json::json!({ "sampled_peak": state.resident_peak,
-      "limit": self.resident_limit, "workers_at_peak": state.resident_workers }))
+      "workers_at_peak": state.resident_workers }))
   }
 
   /// The bytes written so far to the export's own output file, for the activity sampler: what ffmpeg has really made,
@@ -610,7 +537,7 @@ impl Control {
       state.expiry = Some(expiry);
     }
     self.settled.notify_all();
-    earliest([state.resource_failure.clone(), state.expiry.clone(), state.stop_cause.clone()].into_iter().flatten().map(Err))
+    earliest([state.expiry.clone(), state.stop_cause.clone()].into_iter().flatten().map(Err))
   }
 
   #[cfg(test)]
@@ -786,7 +713,7 @@ pub(super) fn spawn_single(executable: &Path, spec: &JobSpec, observer: Observer
   let captured = capture.is_some();
   let started = (|| -> Result<_, String> {
     let final_output = FinalOutput::open(spec, &mut args, workspace.clone())?;
-    let control = Arc::new(Control::new(deadline, final_output)?.with_pc_floor(pc_floor_enabled(spec)));
+    let control = Arc::new(Control::new(deadline, final_output)?);
     let guard: StartGuard = Arc::new(|| Ok(()));
     let worker = control.spawn(executable, &args, spec.cwd.as_deref(), false, WorkerRole::Single, &guard)?;
     let output = worker.child().take_stdout().ok_or("native worker has no output stream")?;
@@ -898,7 +825,7 @@ pub(super) fn spawn(executable: &Path, spec: &JobSpec, observer: Observer,
     scratch_guard.admit_manifest(manifest_content.len() as u64)?;
     std::fs::write(&manifest, manifest_content).map_err(|error| error.to_string())?;
     let final_budget = FinalOutput::open(spec, &mut final_args, workspace.clone())?;
-    let control = Arc::new(Control::new(deadline, final_budget)?.with_pc_floor(pc_floor_enabled(spec)));
+    let control = Arc::new(Control::new(deadline, final_budget)?);
     let consumer = control.spawn(executable, &final_args, spec.cwd.as_deref(), false, WorkerRole::FinalEncoder, &guard)?;
     let output = consumer.child().take_stdout().ok_or("streaming consumer has no progress stream")?;
     let errors = consumer.child().take_stderr().ok_or("streaming consumer has no error stream")?;
@@ -1630,148 +1557,120 @@ mod tests {
     }
   }
 
-  // The PC's own floor, watched beside the export's limits. The sampler stands in for the PC's memory, so a test
-  // can squeeze it without freezing the machine it runs on; the worker is a real process held by a real watcher.
-  // The worker is let finish once the watch has looked one time more than a stop takes (`PC_FLOOR_LOOKS`), or as soon
-  // as the watch has stopped the export, whichever comes first: the looks are counted, not timed. A busy PC takes fewer
-  // looks in a given time (fewer than four in 0.7 s failed on a busy macOS runner) and decides the same on each one.
-  // Also gives back how many looks were taken.
-  fn hold_a_worker_while_the_pc_reports(sample: impl Fn() -> Option<u64> + Send + 'static) -> (bool, Result<(), String>, bool, u32) {
-    use std::io::{BufRead, Write};
-    use std::sync::atomic::{AtomicU32, Ordering};
-    let dir = tempfile::Builder::new().prefix("artdaddy-memory-qa-").tempdir().unwrap();
-    let looks = Arc::new(AtomicU32::new(0));
-    let counted = looks.clone();
-    // Counted before the watch reads the answer: a look past `PC_FLOOR_LOOKS` is only ever taken once the watch has
-    // decided about the ones before it.
-    let control = Control::new(Some(super::super::now_ms() + 120_000), None).unwrap()
-      .with_floor_every(1024 * 1024 * 1024, Duration::from_millis(10), move || { counted.fetch_add(1, Ordering::SeqCst); sample() });
-    let control = Arc::new(control);
-    let args = strings(&["--exact", "jobs::stream::tests::resident_allocator_child", "--ignored", "--nocapture"]);
-    let guard: StartGuard = Arc::new(|| Ok(()));
-    let worker = control.spawn(&std::env::current_exe().unwrap(), &args, dir.path().to_str(), true, WorkerRole::Single, &guard).unwrap();
-    let mut input = worker.child().take_stdin().unwrap();
-    let output = worker.child().take_stdout().unwrap();
-    let _errors = worker.child().take_stderr().unwrap();
-    control.watch();
-    let mut output = std::io::BufReader::new(output);
-    let mut line = String::new();
-    loop {
-      line.clear();
-      if output.read_line(&mut line).unwrap_or(0) == 0 || line.contains("resident-child-ready") { break; }
-    }
-    let stopped = || control.state.lock().unwrap_or_else(|error| error.into_inner()).cancelled;
-    let end = Instant::now() + Duration::from_secs(30);
-    while looks.load(Ordering::SeqCst) <= super::super::budget::PC_FLOOR_LOOKS && !stopped() && Instant::now() < end {
-      std::thread::sleep(Duration::from_millis(5));
-    }
-    // A stop marks the export cancelled before it kills the workers (`Control::stop`), so a worker let finish the moment
-    // the mark is seen could still beat the kill (it did once on a Windows runner). Once the watch has stopped the
-    // export, the worker is given until `end` to be gone first.
-    if stopped() {
-      while matches!(worker.child().try_wait(), Ok(None)) && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(5));
+  // The owner, 16 Dec 2026: an export never stops because the PC is low on memory ("dont pause exports on low memory, let the pc
+  // handle it"). Windows, macOS and Linux page and compress memory and give it back, so a dip makes an export slower, not broken.
+  // The PC's memory is the stand-in `resources::memory_figures` reads in a test process started for it, so the squeeze is the app's
+  // view of the PC and never the machine the tests run on: 16 GiB, 8 GiB available as the export starts, then 100 MiB for the rest
+  // of it. That is under every floor the app kept until 16 Dec 2026 (0.75 GiB or 6% of the PC, here 0.96 GiB), which stopped an export on
+  // its third look, 3 s in; the export runs 8 s.
+  const SHORT_MEMORY: &str = "17179869184,8589934592,104857600";
+
+  /// Runs the test `name` in a process of its own whose PC has the memory of SHORT_MEMORY, and gives back what it said once it passed.
+  fn on_a_pc_short_of_memory(name: &str) -> String {
+    let ran = Command::new(std::env::current_exe().unwrap())
+      .args(["--exact", name, "--ignored", "--nocapture", "--test-threads=1"])
+      .env("ARTDADDY_TEST_PC_MEMORY", SHORT_MEMORY).output().unwrap();
+    let said = format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+    assert!(ran.status.success(), "{name}, on a PC short of memory: {said}");
+    assert!(said.contains("1 passed"), "{name} did not run: {said}");
+    said
+  }
+
+  /// The worker of an export on a PC short of memory: 8 s of work, then its mark. Does nothing outside a folder made for it.
+  #[test]
+  #[ignore = "the worker of an export on a PC short of memory; started by an_export_on_a_pc_short_of_memory"]
+  fn short_memory_worker() {
+    let root = std::env::current_dir().unwrap();
+    if !root.file_name().unwrap_or_default().to_string_lossy().starts_with("artdaddy-short-memory-") { return; }
+    std::thread::sleep(Duration::from_secs(8));
+    std::fs::write(root.join("completed.bin"), b"completed").unwrap();
+  }
+
+  /// An export started the way the app starts one (`spawn_single`), in a test process whose PC is short of memory (SHORT_MEMORY).
+  #[test]
+  #[ignore = "runs in a process of its own; started by an_export_on_a_pc_short_of_memory_runs_to_its_end"]
+  fn an_export_on_a_pc_short_of_memory() {
+    if std::env::var_os("ARTDADDY_TEST_PC_MEMORY").is_none() { return; }
+    let dir = tempfile::Builder::new().prefix("artdaddy-short-memory-").tempdir().unwrap();
+    let spec = JobSpec { id: "short-memory".into(), lane: "export".into(), program: "ffmpeg".into(),
+      args: strings(&["--exact", "jobs::stream::tests::short_memory_worker", "--ignored", "--nocapture"]), steps: vec![],
+      cwd: Some(dir.path().to_string_lossy().into_owned()), meta: serde_json::json!({}) };
+    // The PC's memory as the export starts: 8 GiB available, then 100 MiB from a second on (the stand-in's clock starts here).
+    assert_eq!(super::super::resources::memory_figures().1, Some(8 * 1024 * 1024 * 1024));
+    let started = Instant::now();
+    let (code, said) = observed(|observer, registry|
+      spawn_single(&std::env::current_exe().unwrap(), &spec, observer, registry, super::super::Workspace::new(20_000_000_000)));
+    let took = started.elapsed();
+    // The squeeze was there: the PC said it had 100 MiB once the export had started.
+    assert_eq!(super::super::resources::memory_figures().1, Some(100 * 1024 * 1024));
+    assert_eq!(code, 0, "the export was stopped on a PC short of memory: {said}");
+    assert!(dir.path().join("completed.bin").exists(), "the export's work was not done: {said}");
+    assert!(took >= Duration::from_secs(8), "the worker did not run its 8 s: {took:?}");
+    println!("short-memory export finished after {took:?}");
+  }
+
+  #[test]
+  fn an_export_on_a_pc_short_of_memory_runs_to_its_end() {
+    let said = on_a_pc_short_of_memory("jobs::stream::tests::an_export_on_a_pc_short_of_memory");
+    assert!(said.contains("short-memory export finished"), "{said}");
+  }
+
+  /// A real export of the streamed engine (`spawn`: two producers and the final encode, with the bundled ffmpeg), 8 s of pictures read
+  /// at their own pace, in a test process whose PC is short of memory (SHORT_MEMORY). The delivered file is decoded.
+  #[test]
+  #[ignore = "runs in a process of its own; started by a_real_export_on_a_pc_short_of_memory_runs_to_its_end"]
+  fn a_real_export_on_a_pc_short_of_memory() {
+    if std::env::var_os("ARTDADDY_TEST_PC_MEMORY").is_none() { return; }
+    let dir = tempfile::tempdir().unwrap();
+    let mut spec = spec(dir.path());
+    // Each part 4 s long, and read at its own pace (`-re` before each input).
+    let last = spec.steps.len() - 1;
+    for args in std::iter::once(&mut spec.args).chain(spec.steps[..last].iter_mut()) {
+      let mut paced = Vec::new();
+      for arg in args.drain(..) {
+        if arg == "lavfi" && paced.last().is_some_and(|previous: &String| previous == "-f") { paced.insert(paced.len() - 1, "-re".into()); }
+        paced.push(arg.replace(":d=1", ":d=4"));
       }
+      let duration = paced.iter().rposition(|arg| arg == "-t").unwrap();
+      paced[duration + 1] = "4".into();
+      *args = paced;
     }
-    // Then the worker is let finish if it is still there to.
-    let _ = input.write_all(&[1]);
-    let finished = worker.wait().is_ok();
-    let settled = control.settle();
-    (finished, settled, dir.path().join("completed.bin").exists(), looks.load(Ordering::SeqCst))
+    let duration = spec.steps[last].iter().rposition(|arg| arg == "-t").unwrap();
+    spec.steps[last][duration + 1] = "8".into();
+    assert_eq!(super::super::resources::memory_figures().1, Some(8 * 1024 * 1024 * 1024));
+    let started = Instant::now();
+    let (code, said) = observed(|observer, registry|
+      spawn(&ffmpeg(), &spec, observer, Arc::new(|| Ok(())), registry, super::super::Workspace::new(20_000_000_000)));
+    let took = started.elapsed();
+    assert_eq!(super::super::resources::memory_figures().1, Some(100 * 1024 * 1024));
+    assert_eq!(code, 0, "the export was stopped on a PC short of memory: {said}");
+    let decoded = Command::new(ffmpeg()).args(["-v", "error", "-i"]).arg(dir.path().join("delivered.nut"))
+      .args(["-map", "0:v:0", "-f", "rawvideo", "-pix_fmt", "yuv420p", "pipe:1"]).output().unwrap();
+    assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
+    let frame = 320 * 180 * 3 / 2;
+    assert_eq!(decoded.stdout.len(), frame * 240, "the delivered file is not 8 s at 30 frames a second");
+    assert_ne!(&decoded.stdout[..frame], &decoded.stdout[frame * 239..], "the first and last pictures are the same");
+    assert!(took >= Duration::from_secs(7), "the export did not take the time of its pictures: {took:?}");
+    println!("short-memory real export finished after {took:?}: 240 frames");
   }
 
   #[test]
-  fn a_pc_squeezed_under_its_floor_stops_the_export_and_leaves_no_final_side_effect() {
-    let (finished, settled, completed, _) = hold_a_worker_while_the_pc_reports(|| Some(100 * 1024 * 1024));
-    assert!(!finished, "the worker was left running on a PC with 100 MiB left");
-    let error = settled.unwrap_err();
-    assert!(error.contains("memory floor crossed"), "{error}");
-    assert!(error.contains("100 MiB"), "the words say what the PC had: {error}");
-    assert!(!completed, "a stopped export must not complete its work");
+  #[ignore = "requires the real bundled ffmpeg"]
+  fn a_real_export_on_a_pc_short_of_memory_runs_to_its_end() {
+    let said = on_a_pc_short_of_memory("jobs::stream::tests::a_real_export_on_a_pc_short_of_memory");
+    assert!(said.contains("short-memory real export finished"), "{said}");
   }
 
+  // Windows holds every process of an export in one job (it dies with the app and runs at full speed). Until 16 Dec 2026 that job had
+  // a memory limit of the app's own (three quarters of the memory free as the export started, at least 4 GiB): Windows refused the
+  // export's memory past it and the export failed "Cannot allocate memory" with memory to spare (art-daddy/backlog#329). An export now
+  // gets what Windows gives any program: its job has no memory limit.
+  #[cfg(windows)]
   #[test]
-  fn a_pc_that_keeps_its_floor_lets_the_export_finish() {
-    let (finished, settled, completed, looks) = hold_a_worker_while_the_pc_reports(|| Some(8 * 1024 * 1024 * 1024));
-    assert!(finished && settled.is_ok() && completed, "{settled:?}");
-    assert!(looks > super::super::budget::PC_FLOOR_LOOKS, "the watch looked only {looks} times in 30 s");
-  }
-
-  #[test]
-  fn a_squeeze_shorter_than_the_looks_it_takes_is_not_a_stop() {
-    let looks = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let counted = looks.clone();
-    let (finished, settled, completed, _) = hold_a_worker_while_the_pc_reports(move || {
-      // Under the floor on the first two looks only: a browser tab that opened and closed.
-      Some(if counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < super::super::budget::PC_FLOOR_LOOKS - 1 { 100 * 1024 * 1024 } else { 8 * 1024 * 1024 * 1024 })
-    });
-    assert!(finished && settled.is_ok() && completed, "{settled:?}");
-    assert!(looks.load(std::sync::atomic::Ordering::SeqCst) > super::super::budget::PC_FLOOR_LOOKS, "the watch kept looking after the blip");
-  }
-
-  #[test]
-  fn a_pc_that_does_not_say_how_much_memory_it_has_is_never_stopped_for_it() {
-    let (finished, settled, completed, looks) = hold_a_worker_while_the_pc_reports(|| None);
-    assert!(finished && settled.is_ok() && completed, "{settled:?}");
-    assert!(looks > super::super::budget::PC_FLOOR_LOOKS, "the watch looked only {looks} times in 30 s");
-  }
-
-  #[test]
-  fn the_pages_switch_turns_the_floor_off_and_its_silence_leaves_it_on() {
-    let root = tempfile::tempdir().unwrap();
-    let with = |meta: Option<serde_json::Value>| {
-      let mut spec = spec(root.path());
-      if let Some(value) = meta { spec.meta["pcFloor"] = value; }
-      pc_floor_enabled(&spec)
-    };
-    assert!(with(None));
-    assert!(with(Some(serde_json::json!(true))));
-    assert!(!with(Some(serde_json::json!(false))));
-    assert!(with(Some(serde_json::json!("no"))), "only a real false switches it off");
-    assert!(with(Some(serde_json::json!(0))), "only a real false switches it off");
-  }
-
-  #[test]
-  fn an_export_started_the_way_the_app_starts_one_is_held_to_the_floor_the_pc_gives_it() {
-    let control = Control::new(Some(super::super::now_ms() + 10_000), None).unwrap().with_pc_floor(true);
-    let (total, free) = super::super::resources::memory_figures();
-    match (total, free) {
-      (Some(total), Some(_)) => {
-        let floor = control.floor.as_ref().expect("a PC that reports its memory gets a floor").lock().unwrap();
-        assert!(floor.floor() <= total / 2, "a floor is a share of the PC, never most of it");
-        assert!(floor.floor() <= (total / 100 * 6).max(3 * 1024 * 1024 * 1024 / 4), "and never more than the PC asked to keep");
-      }
-      _ => assert!(control.floor.is_none(), "nothing is invented for a PC that does not say"),
-    }
-    assert!(Control::new(Some(super::super::now_ms() + 10_000), None).unwrap().with_pc_floor(false).floor.is_none());
-  }
-
-  fn registered_control(spec: &JobSpec, single: bool) -> Arc<Control> {
-    let registry: Registry = Arc::default();
-    let observer: Observer = Arc::new(|_| {});
-    let workspace = super::super::Workspace::new(20_000_000_000);
-    let guard: StartGuard = Arc::new(|| Ok(()));
-    let pid = if single { spawn_single(&ffmpeg(), spec, observer, registry.clone(), workspace) }
-      else { spawn(&ffmpeg(), spec, observer, guard, registry.clone(), workspace) }.unwrap();
-    let control = registry.lock().unwrap().get(&(spec.id.clone(), pid)).cloned().expect("a started export is registered");
-    control.stop();
-    control
-  }
-
-  #[test]
-  fn both_engines_hold_an_export_to_the_floor_unless_the_page_switched_it_off() {
-    let (total, free) = super::super::resources::memory_figures();
-    if total.is_none() || free.is_none() { return; }
-    for single in [true, false] {
-      for (meta, held) in [(None, true), (Some(serde_json::json!(true)), true), (Some(serde_json::json!(false)), false)] {
-        let root = tempfile::tempdir().unwrap();
-        let mut admitted = spec(root.path());
-        if single { admitted.steps.clear(); }
-        if let Some(value) = meta.clone() { admitted.meta["pcFloor"] = value; }
-        let control = registered_control(&admitted, single);
-        assert_eq!(control.floor.is_some(), held, "single={single}, meta={meta:?}");
-      }
-    }
+  fn windows_holds_an_exports_processes_to_no_memory_limit_of_the_apps_own() {
+    let control = Control::new(None, None).unwrap();
+    let (configured, _) = control.budget.commit_accounting().unwrap();
+    assert_eq!(configured, 0, "the export's job has a memory limit of {configured} bytes");
   }
 
   #[test]
@@ -1789,115 +1688,46 @@ mod tests {
     std::fs::write(root.join("completed.bin"), &bytes[..32]).unwrap();
   }
 
+  // An export's own memory is measured, for the report and the plan's memory history, and never stops it: a worker that holds
+  // 64 MiB runs to its end, and the peak names it. Until 16 Dec 2026 a worker over the export's resident limit was stopped.
   #[test]
-  fn resident_guard_stops_real_owned_allocations_without_allowing_a_final_side_effect() {
+  fn an_exports_own_memory_is_measured_and_never_stops_it() {
     use std::io::{BufRead, Write};
-    for (limit, refused) in [(512 * 1024 * 1024, false), (32 * 1024 * 1024, true)] {
-      let dir = tempfile::Builder::new().prefix("artdaddy-memory-qa-").tempdir().unwrap();
-      let mut control = Control::new(Some(super::super::now_ms() + 10_000), None).unwrap();
-      control.resident_limit = limit;
-      let control = Arc::new(control);
-      let args = strings(&["--exact", "jobs::stream::tests::resident_allocator_child", "--ignored", "--nocapture"]);
-      let guard: StartGuard = Arc::new(|| Ok(()));
-      let worker = control.spawn(&std::env::current_exe().unwrap(), &args, dir.path().to_str(), true, WorkerRole::Single, &guard).unwrap();
-      let pid = worker.child().id();
-      let mut input = worker.child().take_stdin().unwrap();
-      let output = worker.child().take_stdout().unwrap();
-      let _errors = worker.child().take_stderr().unwrap();
-      control.watch();
-      if !refused {
-        let mut output = std::io::BufReader::new(output);
-        let mut line = String::new();
-        loop {
-          line.clear();
-          assert_ne!(output.read_line(&mut line).unwrap(), 0, "allocation control exited before its outcome");
-          if line.contains("resident-child-ready") { break; }
-        }
-        input.write_all(&[1]).unwrap();
-        assert!(worker.wait().is_ok());
-        assert!(control.settle().is_ok());
-        assert_eq!(std::fs::read(dir.path().join("completed.bin")).unwrap(), vec![37; 32]);
-      } else {
-        assert!(worker.wait().is_err());
-        assert!(control.settle().unwrap_err().contains("resident memory budget exceeded"));
-        let state = control.state.lock().unwrap();
-        assert!(state.resident_peak > limit);
-        assert_eq!(state.resident_workers.len(), 1);
-        assert_eq!(state.resident_workers[0].pid, pid);
-        assert!(state.resident_workers[0].bytes > limit);
-        assert!(state.children.is_empty());
-        assert!(!dir.path().join("completed.bin").exists());
-        drop(state);
-        let diagnostic = control.memory_diagnostics();
-        let parsed: serde_json::Value = serde_json::from_str(diagnostic.trim().strip_prefix("native render resident: ").unwrap()).unwrap();
-        assert_eq!(parsed["workers_at_peak"][0]["role"], "single");
-        assert_eq!(parsed["workers_at_peak"][0]["bytes"], parsed["sampled_peak"]);
-      }
+    let dir = tempfile::Builder::new().prefix("artdaddy-memory-qa-").tempdir().unwrap();
+    let control = Arc::new(Control::new(Some(super::super::now_ms() + 30_000), None).unwrap());
+    let args = strings(&["--exact", "jobs::stream::tests::resident_allocator_child", "--ignored", "--nocapture"]);
+    let guard: StartGuard = Arc::new(|| Ok(()));
+    let worker = control.spawn(&std::env::current_exe().unwrap(), &args, dir.path().to_str(), true, WorkerRole::Single, &guard).unwrap();
+    let pid = worker.child().id();
+    let mut input = worker.child().take_stdin().unwrap();
+    let mut output = std::io::BufReader::new(worker.child().take_stdout().unwrap());
+    let _errors = worker.child().take_stderr().unwrap();
+    control.watch();
+    let mut line = String::new();
+    loop {
+      line.clear();
+      assert_ne!(output.read_line(&mut line).unwrap(), 0, "the worker exited before it held its memory");
+      if line.contains("resident-child-ready") { break; }
     }
-  }
-
-  // The limits an export runs under are the ones it was given, read back from the operating system where
-  // there is a commit cap, and the diagnostics every run prints name that same limit.
-  #[test]
-  fn a_control_installs_exactly_the_limits_it_is_given() {
-    let limits = super::super::budget::RenderLimits { resident: 6 * 1024 * 1024 * 1024, commit: 7 * 1024 * 1024 * 1024 };
-    let control = Control::with_limits(Some(super::super::now_ms() + 10_000), None, limits).unwrap();
-    assert_eq!(control.resident_limit, limits.resident);
-    if let Ok((configured, _)) = control.budget.commit_accounting() { assert_eq!(configured, limits.commit); }
-    assert!(control.memory_diagnostics().contains(&format!("\"limit\":{}", limits.resident)), "{}", control.memory_diagnostics());
-  }
-
-  #[test]
-  fn a_control_built_the_way_the_app_builds_it_never_runs_under_less_than_the_fixed_limits() {
-    let control = Control::new(Some(super::super::now_ms() + 10_000), None).unwrap();
-    assert!(control.resident_limit >= super::super::budget::RENDER_RESIDENT_LIMIT);
-    assert!(control.resident_limit <= super::super::budget::RENDER_RESIDENT_CEILING);
-    if let Ok((configured, _)) = control.budget.commit_accounting() { assert!(configured >= super::super::budget::RENDER_COMMIT_LIMIT); }
-  }
-
-  // JOURNEY REPLAY (field, 0.22.x). One 8K vertical HEVC clip exported to 1080x1920 needs about 3.5 GiB of
-  // working set at ffmpeg's default decoder threads, which is where the fixed 3.5 GiB limit every release
-  // had stopped it. Set ARTDADDY_REPLAY_8K to such a clip (it is only read) and ARTDADDY_REPLAY_FFMPEG to
-  // the bundled ffmpeg: the same export then runs under the old fixed limits and under the limits this
-  // PC's free memory gives, through the real watcher and the real job object, and prints what each did.
-  #[test]
-  #[ignore = "journey replay: needs ARTDADDY_REPLAY_8K and ARTDADDY_REPLAY_FFMPEG"]
-  fn replay_an_8k_export_under_the_old_and_the_derived_limits() {
-    use std::io::Read;
-    let (Some(clip), Some(ffmpeg)) = (std::env::var_os("ARTDADDY_REPLAY_8K"), std::env::var_os("ARTDADDY_REPLAY_FFMPEG")) else { return };
-    let old = super::super::budget::RenderLimits { resident: super::super::budget::RENDER_RESIDENT_LIMIT, commit: super::super::budget::RENDER_COMMIT_LIMIT };
-    let derived = super::super::budget::render_limits(super::super::resources::export_memory());
-    let mut outcomes = Vec::new();
-    for (name, limits) in [("old", old), ("derived", derived)] {
-      let dir = tempfile::tempdir().unwrap();
-      let output = dir.path().join("out.mp4");
-      let control = Arc::new(Control::with_limits(Some(super::super::now_ms() + 600_000), None, limits).unwrap());
-      let args = strings(&["-hide_banner", "-nostdin", "-y", "-ss", "3", "-t", "6", "-i", &clip.to_string_lossy(), "-an",
-        "-vf", "scale=1080:1920:flags=bicubic,fps=30", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "medium", "-crf", "23",
-        &output.to_string_lossy()]);
-      let guard: StartGuard = Arc::new(|| Ok(()));
-      let worker = control.spawn(Path::new(&ffmpeg), &args, dir.path().to_str(), false, WorkerRole::Single, &guard).unwrap();
-      let mut stdout = worker.child().take_stdout().unwrap();
-      let mut stderr = worker.child().take_stderr().unwrap();
-      let drain_out = std::thread::spawn(move || { let mut sink = Vec::new(); let _ = stdout.read_to_end(&mut sink); });
-      let drain_err = std::thread::spawn(move || { let mut text = String::new(); let _ = stderr.read_to_string(&mut text); text });
-      control.watch();
-      let started = std::time::Instant::now();
-      let waited = worker.wait();
-      let settled = control.settle();
-      let _ = drain_out.join();
-      let log = drain_err.join().unwrap_or_default();
-      let peak = control.state.lock().unwrap().resident_peak;
-      let commit = control.budget.commit_accounting().ok();
-      let size = std::fs::metadata(&output).map(|meta| meta.len()).unwrap_or(0);
-      let finished = waited.is_ok() && settled.is_ok() && size > 0;
-      println!("REPLAY {name}: finished={finished} after {:.1}s | resident limit {} MiB, sampled peak {} MiB | commit limit {:?} MiB, commit peak {:?} MiB | output {} bytes | settle={:?} | ffmpeg says: {}",
-        started.elapsed().as_secs_f64(), limits.resident >> 20, peak >> 20, commit.map(|c| c.0 >> 20), commit.map(|c| c.1 >> 20), size, settled,
-        log.lines().rev().find(|line| line.contains("rror") || line.contains("annot allocate")).unwrap_or("(no error line)"));
-      outcomes.push((name, finished));
+    // The watch looks every 100 ms: it has seen the worker's memory by the time it is let finish.
+    let until = Instant::now() + Duration::from_secs(10);
+    while control.state.lock().unwrap().resident_peak < 64 * 1024 * 1024 {
+      assert!(Instant::now() < until, "the watch never saw the worker's memory");
+      std::thread::sleep(Duration::from_millis(20));
     }
-    // The point of the raise: what the old limits stopped, the derived limits let through.
-    assert!(outcomes[1].1, "the export did not finish under the derived limits");
+    input.write_all(&[1]).unwrap();
+    assert!(worker.wait().is_ok());
+    assert!(control.settle().is_ok());
+    assert_eq!(std::fs::read(dir.path().join("completed.bin")).unwrap(), vec![37; 32]);
+    let state = control.state.lock().unwrap();
+    assert_eq!(state.resident_workers.len(), 1);
+    assert_eq!(state.resident_workers[0].pid, pid);
+    drop(state);
+    let diagnostic = control.memory_diagnostics();
+    let parsed: serde_json::Value = serde_json::from_str(diagnostic.trim().strip_prefix("native render resident: ").unwrap()).unwrap();
+    assert_eq!(parsed["workers_at_peak"][0]["role"], "single");
+    assert_eq!(parsed["workers_at_peak"][0]["bytes"], parsed["sampled_peak"]);
+    assert!(parsed.get("limit").is_none(), "the export ran under a limit: {diagnostic}");
   }
 
   #[cfg(target_os = "macos")]
@@ -2214,25 +2044,19 @@ mod tests {
     }
   }
 
-  // The person cancels, and the workers' memory still squeezes the PC a moment after: the report says cancelled.
+  // The person cancels, and the job's deadline passes a moment after: the report says cancelled (art-daddy/backlog#591).
   #[test]
   fn a_cancel_is_reported_rather_than_what_the_watch_saw_after_it() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let squeezed = Arc::new(AtomicBool::new(false));
-    let squeezing = squeezed.clone();
-    let control = Arc::new(Control::new(Some(super::super::now_ms() + 120_000), None).unwrap()
-      .with_floor_every(1024 * 1024 * 1024, Duration::from_millis(10),
-        move || Some(if squeezing.load(Ordering::SeqCst) { 100 * 1024 * 1024 } else { 8 * 1024 * 1024 * 1024 })));
+    let control = Arc::new(Control::new(Some(super::super::now_ms() + 300), None).unwrap());
     let registry: Registry = Arc::default();
     registry.lock().unwrap().insert(("cancelled".into(), 1), control.clone());
     control.watch();
     assert!(cancel(&registry, "cancelled", 1));
-    squeezed.store(true, Ordering::SeqCst);
     let until = Instant::now() + Duration::from_secs(30);
-    while control.state.lock().unwrap().resource_failure.is_none() && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
-    assert!(control.state.lock().unwrap().resource_failure.is_some(), "the watch never saw the squeeze after the cancel");
+    while control.state.lock().unwrap().expiry.is_none() && Instant::now() < until { std::thread::sleep(Duration::from_millis(5)); }
+    assert!(control.state.lock().unwrap().expiry.is_some(), "the watch never saw the deadline after the cancel");
     let error = control.settle().unwrap_err();
-    assert!(error.contains("cancelled") && !error.contains("memory floor"), "{error}");
+    assert!(error.contains("cancelled") && !error.contains("deadline"), "{error}");
   }
 
   #[test]

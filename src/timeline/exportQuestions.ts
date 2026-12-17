@@ -10,7 +10,8 @@
 // What asks is today's rule, unchanged (a known problem, or a long or slow estimate), with one
 // exception the plan decided (section 10.2): a person who pressed Export in the dialog has just been
 // shown the estimate there, so a time notice alone is not asked again. An assistant's export has no
-// such dialog, so it keeps the notice.
+// such dialog, so it keeps the notice. Memory is never asked about (the owner, 16 Dec 2026: "dont pause
+// exports on low memory, let the pc handle it"): the plan still chooses how gently an export runs.
 import type { ExportTraceValue } from "../api/exportVocabulary";
 import {
   describeExportTime,
@@ -19,7 +20,7 @@ import {
 } from "./exportOptions";
 import { CONFIRM_REASON_BITS, LONG_RUN_SECONDS } from "./exportTrace";
 
-export type ExportQuestionKind = "memory" | "output_space" | "working_space" | "notice";
+export type ExportQuestionKind = "output_space" | "working_space" | "notice";
 export type ExportAnswer = "continue" | "start_anyway" | "cancel";
 /** Who asked for the export: the Export menu, the in-app chat, an outside assistant over MCP, or
  *  something that did not say (treated like an assistant: only the menu has just shown the estimate). */
@@ -32,8 +33,8 @@ export interface QuestionFact {
 
 export interface ExportQuestion {
   readonly kind: ExportQuestionKind;
-  /** The trace's code for the screen (a value of the report vocabulary). */
-  readonly code: Extract<ExportTraceValue, "b1" | "b2" | "b3" | "confirm">;
+  /** The trace's code for the screen (a value of the report vocabulary; `b1` was the memory question, retired on 16 Dec 2026). */
+  readonly code: Extract<ExportTraceValue, "b2" | "b3" | "confirm">;
   readonly title: string;
   /** What is wrong, one plain sentence each. */
   readonly lines: readonly string[];
@@ -45,14 +46,14 @@ export interface ExportQuestion {
   /** The same, for the native message box that stands in when no dialog is mounted: that box has no loop,
    *  so it cannot promise to look again; it says to cancel, make room and export again. */
   readonly nativeAdvice: string;
-  /** Said beside the quiet "Start anyway" link (memory and space questions only). */
+  /** Said beside the quiet "Start anyway" link (space questions only). */
   readonly startAnywayNote: string;
   /** The answers offered, in button order. */
   readonly answers: readonly ExportAnswer[];
   /** A known problem, not just a heads-up: the native box says "Continue anyway?". */
   readonly warning: boolean;
-  /** What the trace records when it is shown: for a memory or space question the need and what the PC has,
-   *  in 128 MiB steps; for a notice how many reasons it lists and which (one bit each). */
+  /** What the trace records when it is shown: for a space question the need and what the PC has, in 128 MiB
+   *  steps; for a notice how many reasons it lists and which (one bit each). */
   readonly bands: { readonly n: number; readonly m: number };
   /** The question takes a folder as part of its answer: the exported file's room can be had by saving the
    *  video somewhere else. A flag, not a path: the folder the file is going to and the one the person
@@ -67,9 +68,6 @@ export interface PreflightPicture {
   /** How many exports the request holds (a batch is asked about once). */
   readonly count: number;
   readonly reasons: ReadonlySet<Reason>;
-  readonly memoryNeededBytes: number | null;
-  /** What an export may use right now: the smaller of the PC's free memory and the app's own limit. */
-  readonly memoryUsableBytes: number | null;
   /** The files and their temporary data together, the number the check compared with each drive. */
   readonly spaceNeededBytes: number | null;
   readonly destinationFreeBytes: number | null;
@@ -152,32 +150,8 @@ export function displayFolder(path: string): string {
   return /^([A-Za-z]:|\/\/[^/])/.test(path) ? path.replace(/\//g, "\\") : path;
 }
 
-const ADVICE_FIT =
-  "Close other programs (web browsers, games, other editors), then press Continue. We'll check again.";
-const NATIVE_ADVICE_FIT =
-  "To make room, choose Cancel, close other programs (web browsers, games, other editors) and export again. Or continue now: your PC may be slow while it exports.";
 const NATIVE_RISK =
   "Or continue now: if the drive fills up, the export stops and your project is unchanged.";
-
-function memoryQuestion(p: PreflightPicture): ExportQuestion {
-  return {
-    kind: "memory",
-    code: "b1",
-    title: "Not enough free memory",
-    lines: ["This export needs more memory than your PC can give it right now."],
-    facts: [
-      { label: "Needed", value: sized(p.memoryNeededBytes, "up") },
-      { label: "Available now", value: sized(p.memoryUsableBytes, "down") },
-    ],
-    advice: ADVICE_FIT,
-    nativeAdvice: NATIVE_ADVICE_FIT,
-    startAnywayNote: "Can't close anything? Your PC may be slow while it exports.",
-    answers: ["cancel", "continue", "start_anyway"],
-    warning: true,
-    bands: { n: bandOf(p.memoryNeededBytes), m: bandOf(p.memoryUsableBytes) },
-    folderBox: null,
-  };
-}
 
 function spaceQuestion(
   p: PreflightPicture,
@@ -299,16 +273,15 @@ function noticeQuestion(p: PreflightPicture, shown: readonly NoticeReason[]): Ex
   };
 }
 
-/** The questions to ask now, in the order they are asked: memory, then the exported file's space, then
- *  the working space, then everything else in one notice. A kind the person already waived with
- *  *Start anyway* is not asked again. The caller asks the FIRST one, and after *Continue* on a memory or
- *  space question measures again and calls this again, so a repeat is the same question with new numbers. */
+/** The questions to ask now, in the order they are asked: the exported file's space, then the working
+ *  space, then everything else in one notice. A kind the person already waived with *Start anyway* is not
+ *  asked again. The caller asks the FIRST one, and after *Continue* on a space question measures again and
+ *  calls this again, so a repeat is the same question with new numbers. Memory is never asked about. */
 export function planQuestions(
   p: PreflightPicture,
   waived: ReadonlySet<ExportQuestionKind> = new Set(),
 ): ExportQuestion[] {
   const out: ExportQuestion[] = [];
-  if (p.reasons.has("memory_shortage") && !waived.has("memory")) out.push(memoryQuestion(p));
   if (p.reasons.has("disk_shortage")) {
     // When the check cannot say which drive failed, it is the exported file's drive the person can act on.
     const output = p.destinationShort || !p.scratchShort;

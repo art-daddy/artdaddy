@@ -1,9 +1,8 @@
 // Steps of one job that run at once (art-daddy/backlog#474, export phase 3, slice P3; the supervisor's side is jobs/parallel.rs)
-// share ONE memory control, the way the streamed engine's producers and final share one: one commit budget (one Windows job
-// object, which also ends them with the app and keeps them off the power-saving clocks, #160), one watch of their resident memory
-// against one limit, one PC floor and one activity sampler. So steps that run together are held to the memory of one export,
-// never each to all of it. Their captured output is counted the same way: against one total of the scratch's bytes
-// (`ScratchTally`), besides the one workspace every export's files are charged to.
+// share ONE control, the way the streamed engine's producers and final share one: one Windows job object (which ends them with
+// the app and keeps them off the power-saving clocks, #160), one watch of their resident memory (for the report and the plan:
+// nothing stops them for memory, budget.rs) and one activity sampler. Their captured output is counted against one total of the
+// scratch's bytes (`ScratchTally`), besides the one workspace every export's files are charged to.
 //
 // Each step is otherwise started exactly as `spawn_single` starts a step on its own: through the control (`Control::spawn`, the
 // door every render worker takes), its output captured into the export's scratch (`ScratchOutput`), its result reported once its
@@ -11,7 +10,7 @@
 // other steps end at once. And its progress reaches the page in whole lines, each piece led by `artdaddy_step=<its step>`: the
 // steps write to the job's one output, and a piece cut inside a line would splice two steps' lines together.
 
-use super::{activity, earliest, execution_deadline, first_cause, join, pc_floor_enabled, temporary_diagnostics, Control, Failure,
+use super::{activity, earliest, execution_deadline, first_cause, join, temporary_diagnostics, Control, Failure,
   JobSpec, Observer, ProcEvent, Registry, StartGuard, Weight, WorkerRole};
 use super::super::{ScratchOutput, ScratchTally, Supervisor, Workspace};
 use std::io::Read;
@@ -23,7 +22,7 @@ use std::time::Instant;
 /// The most bytes held back waiting for the end of a line: a writer that never ends one is forwarded in pieces this big.
 const LINE_LIMIT: usize = 8 * 1024;
 
-/// The memory control, and the scratch total, of one job's steps that run at once. The supervisor opens it before the first of
+/// The control, and the scratch total, of one job's steps that run at once. The supervisor opens it before the first of
 /// them starts and lets go once they have all ended; each step holds it while it runs; the last one out ends it (`Drop`).
 pub struct Group {
   control: Arc<Control>,
@@ -35,15 +34,15 @@ pub struct Group {
 }
 
 impl Group {
-  /// The group of `spec`'s steps, held to the limits the PC can give right now (`Control::new`, an export's own), with its
-  /// watch and its sampler running. `observer` hears what the group itself says: its activity marks.
+  /// The group of `spec`'s steps (`Control::new`, an export's own), with its watch and its sampler running. `observer` hears
+  /// what the group itself says: its activity marks.
   pub fn open(spec: &JobSpec, observer: Observer) -> Result<Arc<Self>, String> {
     Self::with_control(spec, observer, Control::new(execution_deadline(spec)?, None)?)
   }
 
   fn with_control(spec: &JobSpec, observer: Observer, control: Control) -> Result<Arc<Self>, String> {
     let scratch = ScratchTally::measure(spec.cwd.as_deref())?;
-    let control = Arc::new(control.with_pc_floor(pc_floor_enabled(spec)));
+    let control = Arc::new(control);
     control.watch();
     if activity::wanted(spec) { activity::start(&control, observer); }
     Ok(Arc::new(Self { control, scratch, #[cfg(test)] spawned: Default::default() }))
@@ -53,7 +52,7 @@ impl Group {
   /// output, diagnostics and exit arrive through `observer`: the exit once its process has ended and its capture is settled.
   pub fn spawn(self: &Arc<Self>, executable: &Path, spec: &JobSpec, step: usize, observer: Observer, registry: Registry,
     workspace: Arc<Workspace>) -> Result<u32, String> {
-    // A group stopped for memory or for the PC's floor starts nothing more, and says why: that is the job's failure.
+    // A group that was stopped (a cancel, its deadline) starts nothing more, and says why: that is the job's failure.
     self.outcome().map_err(|failure| failure.text)?;
     // The export's own file is written by its last step alone (`spawn_single`'s final-output contract), never beside others.
     if spec.meta.get("_native_final_stage").is_some() { return Err("the step that writes the export's file cannot run beside others".into()); }
@@ -82,8 +81,11 @@ impl Group {
     let captured = capture.is_some();
     std::thread::spawn(move || {
       let control = group.control.clone();
-      // A step whose output cannot be read or kept stops its own process; the others are stopped once its end is heard.
-      let stop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || { let _ = process.kill(); });
+      // A step whose output cannot be read or kept stops its own process; the others are stopped once its end is heard. The app
+      // ends it the way it ends any worker (`Control::end`), so its end reads as the app's and the read's failure stands: an end
+      // the app did not give is the worker's own, such as the system's memory kill (src/api/exportReason.ts).
+      let ending = control.clone();
+      let stop: Arc<dyn Fn() + Send + Sync> = Arc::new(move || ending.end(&process));
       // With the output captured, ffmpeg's progress is on its error stream (`captured_output_args`).
       let errors = forward(errors, observer.clone(), control.clone(), stop.clone(), step, captured, true);
       let (reading, said, stopping) = (control.clone(), observer.clone(), stop.clone());
@@ -133,13 +135,13 @@ impl Group {
     });
     Ok(pid)
   }
-  /// The group's own verdict so far, without ending it: a stop for memory or for the PC's floor, a deadline passed, or a
-  /// cancel fails every step, the one that came first named (`Control::settled` gives the same verdict when the group ends).
+  /// The group's own verdict so far, without ending it: a deadline passed or a cancel fails every step, the one that came
+  /// first named (`Control::settled` gives the same verdict when the group ends).
   fn outcome(&self) -> Result<(), Failure> {
     let state = self.control.state.lock().unwrap_or_else(|error| error.into_inner());
     let expiry = state.expiry.clone().or_else(|| self.control.deadline.is_some_and(|deadline| Instant::now() >= deadline)
       .then(|| Control::failure_in(&state, Weight::Cause, "render execution deadline expired; worker group stopped")));
-    earliest([state.resource_failure.clone(), expiry, state.stop_cause.clone()].into_iter().flatten().map(Err))
+    earliest([expiry, state.stop_cause.clone()].into_iter().flatten().map(Err))
   }
 }
 
@@ -187,7 +189,6 @@ fn forward(input: impl Read + Send + 'static, observer: Observer, control: Arc<C
 #[cfg(test)]
 mod tests {
   use super::*;
-  use super::super::super::budget::RenderLimits;
   use super::super::super::{artifact_identity, DeliverySource, JobState, JobView, Notice, RenderScratchFile, Spawner, StepGroup};
   use super::super::super::ArtifactIdentity;
   use std::collections::HashMap;
@@ -295,11 +296,11 @@ mod tests {
     let mut args = strings(&CHILD);
     if let Some(last) = last { args.push(last.into()); }
     JobSpec { id: id.into(), lane: "export".into(), program: "ffmpeg".into(), args, steps: vec![],
-      cwd: Some(cwd.to_string_lossy().into_owned()), meta: serde_json::json!({ "pcFloor": false, "activityMarks": false }) }
+      cwd: Some(cwd.to_string_lossy().into_owned()), meta: serde_json::json!({ "activityMarks": false }) }
   }
 
-  fn group(spec: &JobSpec, limits: RenderLimits) -> Arc<Group> {
-    Group::with_control(spec, Arc::new(|_| {}), Control::with_limits(None, None, limits).unwrap()).unwrap()
+  fn group(spec: &JobSpec) -> Arc<Group> {
+    Group::with_control(spec, Arc::new(|_| {}), Control::new(None, None).unwrap()).unwrap()
   }
 
   /// A process a test started, watched through the very child its group started (`Group::spawned`, kept from before its waiter
@@ -318,46 +319,47 @@ mod tests {
     fn alive(&self) -> bool { matches!(self.0.try_wait(), Ok(None)) }
   }
 
-  // The memory of steps that run at once is accounted once: two steps are held to ONE commit budget (one job object, the
-  // limit of one export), not each to its own. Each step alone fits it; the two together do not, so the second step's
-  // allocation is refused while the first holds its own. Both run at full speed inside that job (#160).
+  // The memory of steps that run at once is accounted once, in ONE job object (the one of their export), and limited by none of
+  // the app's own: each step commits 256 MiB while the other holds its own, both run to their end at full speed (#160), and the
+  // job counts both. Until 16 Dec 2026 the job had a commit limit, and the second step was refused.
   #[cfg(windows)]
   #[test]
-  fn steps_that_run_at_once_are_held_to_one_commit_budget() {
+  fn steps_that_run_at_once_share_one_job_and_no_memory_limit() {
     let (first, second) = (folder("commit 256"), folder("commit 256"));
-    let shared = group(&member("one-budget", first.path(), None), RenderLimits { resident: 8 * 1024 * MIB, commit: 400 * MIB as usize });
+    let shared = group(&member("one-job", first.path(), None));
     let heard = Arc::new(Heard::default());
     let (exits, ended) = mpsc::channel();
     let registry: Registry = Arc::default();
     let workspace = Workspace::new(20_000_000_000);
-    let holder = shared.spawn(&std::env::current_exe().unwrap(), &member("one-budget", first.path(), None), 1,
+    let holder = shared.spawn(&std::env::current_exe().unwrap(), &member("one-job", first.path(), None), 1,
       heard.observer(1, exits.clone()), registry.clone(), workspace.clone()).unwrap();
     heard.wait_for(1, "committed");
     assert_eq!(super::super::super::execution_speed_throttling(holder), (true, false),
       "(controls its speed, throttled): a step of the group runs at the window's speed");
-    shared.spawn(&std::env::current_exe().unwrap(), &member("one-budget", second.path(), None), 2,
+    shared.spawn(&std::env::current_exe().unwrap(), &member("one-job", second.path(), None), 2,
       heard.observer(2, exits), registry.clone(), workspace).unwrap();
-    assert_eq!(ended.recv_timeout(Duration::from_secs(20)).expect("the second step never ended"), 2);
-    assert!(heard.said(2).contains("refused"), "the second step was given its own budget: {}", heard.said(2));
-    assert!(!heard.said(2).contains("committed"));
+    heard.wait_for(2, "committed");
+    assert!(!heard.said(2).contains("refused"), "the second step was refused memory: {}", heard.said(2));
     std::fs::write(first.path().join("release"), b"").unwrap();
-    assert_eq!(ended.recv_timeout(Duration::from_secs(20)).expect("the first step never ended"), 1);
+    std::fs::write(second.path().join("release"), b"").unwrap();
+    let mut ended_steps = (0..2).map(|_| ended.recv_timeout(Duration::from_secs(20)).expect("a step never ended")).collect::<Vec<_>>();
+    ended_steps.sort();
+    assert_eq!(ended_steps, [1, 2]);
     assert_eq!(heard.code(1), Some(0), "{}", heard.said(1));
-    // The first step's commit was charged to the group's one job object. Its peak is accounting, not a ceiling (the engine's
-    // own diagnostic says so): Windows can count the refused attempt in it, so it is not compared with the limit.
+    assert_eq!(heard.code(2), Some(0), "{}", heard.said(2));
     let (limit, peak) = shared.control.budget.commit_accounting().unwrap();
-    assert_eq!(limit, 400 * MIB as usize);
-    assert!(peak >= 256 * MIB as usize, "peak {peak}");
+    assert_eq!(limit, 0, "the group's job holds a memory limit");
+    assert!(peak >= 512 * MIB as usize, "the job did not count both steps: {peak}");
     assert!(registry.lock().unwrap().is_empty());
   }
 
-  // The same for the watch of resident memory: two steps' working sets are added up against one limit. Each alone stays
-  // under it; together they pass it, so the group stops both, and each reports the memory stop the page reads.
+  // The same for the watch of resident memory: two steps' working sets are added up for the peak the report and the plan read,
+  // and nothing stops them for it. Until 16 Dec 2026 the group stopped both once together they passed its limit.
   #[test]
-  fn steps_that_run_at_once_are_held_to_one_resident_limit() {
+  fn steps_that_run_at_once_are_measured_together_and_never_stopped_for_it() {
     let both = folder("touch 160");
     let spec = member("one-watch", both.path(), None);
-    let shared = group(&spec, RenderLimits { resident: 300 * MIB, commit: 8 * 1024 * MIB as usize });
+    let shared = group(&spec);
     let heard = Arc::new(Heard::default());
     let (exits, ended) = mpsc::channel();
     let registry: Registry = Arc::default();
@@ -366,25 +368,21 @@ mod tests {
       .unwrap();
     let first = Watched::of(&shared, 1);
     heard.wait_for(1, "touched");
-    // One step alone keeps under the limit: the group lets it run.
-    std::thread::sleep(Duration::from_millis(400));
-    assert!(heard.code(1).is_none() && first.alive(), "one step alone was stopped: {}", heard.said(1));
-    let started = Instant::now();
     shared.spawn(&std::env::current_exe().unwrap(), &spec, 2, heard.observer(2, exits), registry.clone(), workspace).unwrap();
     let second = Watched::of(&shared, 2);
-    let mut ended_steps = (0..2).map(|_| ended.recv_timeout(Duration::from_secs(15)).expect("a step was never stopped")).collect::<Vec<_>>();
+    heard.wait_for(2, "touched");
+    // Both hold their memory for a while: the watch looks every 100 ms.
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(first.alive() && second.alive(), "a step was stopped: {} | {}", heard.said(1), heard.said(2));
+    std::fs::write(both.path().join("release"), b"").unwrap();
+    let mut ended_steps = (0..2).map(|_| ended.recv_timeout(Duration::from_secs(15)).expect("a step never ended")).collect::<Vec<_>>();
     ended_steps.sort();
     assert_eq!(ended_steps, [1, 2]);
-    assert!(started.elapsed() < Duration::from_secs(12), "the steps ran to their own end: nothing added them up");
-    for step in [1, 2] {
-      assert_eq!(heard.code(step), Some(-1));
-      assert!(heard.said(step).contains("render resident memory budget exceeded"), "step {step}: {}", heard.said(step));
-    }
+    for step in [1, 2] { assert_eq!(heard.code(step), Some(0), "step {step}: {}", heard.said(step)); }
     let state = shared.control.state.lock().unwrap();
     assert!(state.resident_peak > 300 * MIB, "peak {}", state.resident_peak);
     assert_eq!(state.resident_workers.len(), 2, "the peak was not measured over both steps");
     drop(state);
-    assert!(!first.alive() && !second.alive());
     assert!(registry.lock().unwrap().is_empty());
   }
 
@@ -394,7 +392,7 @@ mod tests {
   #[test]
   fn steps_that_run_at_once_share_one_scratch_total() {
     let scratch = folder("write 600000");
-    let shared = group(&member("one-scratch", scratch.path(), None), RenderLimits { resident: 8 * 1024 * MIB, commit: 8 * 1024 * MIB as usize });
+    let shared = group(&member("one-scratch", scratch.path(), None));
     let heard = Arc::new(Heard::default());
     let (exits, ended) = mpsc::channel();
     let registry: Registry = Arc::default();
@@ -422,7 +420,7 @@ mod tests {
   #[test]
   fn a_failing_step_stops_the_others_and_their_output_is_removed() {
     let (holding, failing) = (folder("hold"), folder("fail"));
-    let shared = group(&member("one-failure", holding.path(), None), RenderLimits { resident: 8 * 1024 * MIB, commit: 8 * 1024 * MIB as usize });
+    let shared = group(&member("one-failure", holding.path(), None));
     let heard = Arc::new(Heard::default());
     let (exits, ended) = mpsc::channel();
     let registry: Registry = Arc::default();
@@ -452,16 +450,16 @@ mod tests {
     assert!(registry.lock().unwrap().is_empty());
   }
 
-  // A step that failed on its own before the group was stopped for memory reports its own failure, not the group's stop: a step's
-  // result is read once its output is, and the group's verdict read then is weighed by when it happened (art-daddy/backlog#591).
-  // The failing step's output is held open past the memory stop by a process it started, so its result is read after it.
+  // A step that failed on its own before the group was stopped reports its own failure, not the group's stop: a step's result is
+  // read once its output is, and the group's verdict read then is weighed by when it happened (art-daddy/backlog#591). The failing
+  // step's output is held open past the stop (a cancel) by a process it started, so its result is read after it.
   #[test]
   fn a_step_that_failed_before_the_group_was_stopped_reports_its_own_failure() {
-    let (failing, touching) = (folder("fail-held-open"), folder("touch 400"));
+    let (failing, holding) = (folder("fail-held-open"), folder("hold"));
     let pipes = failing.path().join("artdaddy-group-qa-pipes");
     std::fs::create_dir(&pipes).unwrap();
     std::fs::write(pipes.join("plan.txt"), "hold").unwrap();
-    let shared = group(&member("first-cause", failing.path(), None), RenderLimits { resident: 300 * MIB, commit: 8 * 1024 * MIB as usize });
+    let shared = group(&member("first-cause", failing.path(), None));
     let heard = Arc::new(Heard::default());
     let (exits, ended) = mpsc::channel();
     let registry: Registry = Arc::default();
@@ -476,11 +474,13 @@ mod tests {
     }
     heard.wait_for(1, "holding");
     assert_eq!(heard.code(1), None, "the failing step was reported before its output was read");
-    // Then a step that alone passes the group's limit: the group is stopped for memory.
-    shared.spawn(&std::env::current_exe().unwrap(), &member("first-cause", touching.path(), None), 2, heard.observer(2, exits),
+    // Then the group is stopped: a cancel, through the step still running.
+    let pid = shared.spawn(&std::env::current_exe().unwrap(), &member("first-cause", holding.path(), None), 2, heard.observer(2, exits),
       registry.clone(), workspace).unwrap();
-    assert_eq!(ended.recv_timeout(Duration::from_secs(20)).expect("the group was never stopped for memory"), 2);
-    assert!(heard.said(2).contains("native render failed: render resident memory budget exceeded"), "{}", heard.said(2));
+    heard.wait_for(2, "holding");
+    assert!(super::super::cancel(&registry, "first-cause", pid));
+    assert_eq!(ended.recv_timeout(Duration::from_secs(20)).expect("the group was never stopped"), 2);
+    assert!(heard.said(2).contains("native render failed: streaming render was cancelled"), "{}", heard.said(2));
     std::fs::write(pipes.join("release"), b"").unwrap();
     assert_eq!(ended.recv_timeout(Duration::from_secs(25)).expect("the failing step was never reported"), 1);
     assert_eq!(heard.code(1), Some(-1));
@@ -495,7 +495,7 @@ mod tests {
   #[test]
   fn cancelling_one_step_stops_every_step_and_leaves_nothing() {
     let scratch = folder("hold");
-    let shared = group(&member("one-cancel", scratch.path(), None), RenderLimits { resident: 8 * 1024 * MIB, commit: 8 * 1024 * MIB as usize });
+    let shared = group(&member("one-cancel", scratch.path(), None));
     let heard = Arc::new(Heard::default());
     let (exits, ended) = mpsc::channel();
     let registry: Registry = Arc::default();
@@ -531,7 +531,7 @@ mod tests {
   fn a_group_refuses_the_step_that_writes_the_exports_file() {
     let scratch = folder("hold");
     let mut spec = member("one-final", scratch.path(), Some("out.mp4"));
-    let shared = group(&spec, RenderLimits { resident: 8 * 1024 * MIB, commit: 8 * 1024 * MIB as usize });
+    let shared = group(&spec);
     spec.meta["_native_final_stage"] = serde_json::json!(scratch.path().join("out.mp4"));
     let registry: Registry = Arc::default();
     let refused = shared.spawn(&std::env::current_exe().unwrap(), &spec, 1, Arc::new(|_| {}), registry.clone(),
@@ -563,7 +563,7 @@ mod tests {
       ProcEvent::Exit(_) => {}
     });
     let stream = Pieces(vec![b"frame=1", b"2\nout_time_us=40", b"0000\nprogress=continue\nfr", b"ame=13\n", b"out_time_us=4"]);
-    let control = Arc::new(Control::with_limits(None, None, RenderLimits { resident: 8 * 1024 * MIB, commit: 8 * 1024 * MIB as usize }).unwrap());
+    let control = Arc::new(Control::new(None, None).unwrap());
     join(forward(stream, observer, control, Arc::new(|| panic!("nothing failed")), 3, true, true)).unwrap();
     let pieces = said.lock().unwrap().clone();
     assert_eq!(pieces, ["artdaddy_step=3\nframe=12\n", "artdaddy_step=3\nout_time_us=400000\nprogress=continue\n",
@@ -652,7 +652,7 @@ mod tests {
       "-c", "copy", "-f", "nut", &staged]));
     let args = commands.remove(0);
     let mut spec = JobSpec { id: name.into(), lane: "export".into(), program: "ffmpeg".into(), args, steps: commands,
-      cwd: Some(scratch.to_string_lossy().into_owned()), meta: serde_json::json!({ "kind": "export", "pcFloor": false }) };
+      cwd: Some(scratch.to_string_lossy().into_owned()), meta: serde_json::json!({ "kind": "export" }) };
     if parallel { spec.meta["renderParallel"] = serde_json::json!({ "width": 2, "independent": [0, segments.len() - 1] }); }
     jobs.submit(spec).unwrap();
     RealRun { jobs, spawner, id: name.into(), stage, destination, scratch, notices, ended, _dir: dir }

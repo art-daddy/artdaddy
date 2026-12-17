@@ -1,7 +1,8 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { CreditLimitError } from "../api/usage";
+import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
+import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLink";
 import { DISCORD_URL } from "../lib/community";
 import { resetLiveWait, useLiveWait } from "../store/liveWait";
 import { ClientToolRegistry } from "../tools/registry";
@@ -348,5 +349,99 @@ describe("ToolCalls", () => {
   it("renders nothing when there is nothing to say", () => {
     const { container } = render(<ToolCalls calls={[]} ctx={ctx} />);
     expect(container.firstChild).toBeNull();
+  });
+});
+
+// With paid plans open for the account (art-daddy/backlog#612), through the REAL balance as /usage set it, the REAL
+// error and the REAL registry: the card says the case (the credit limit, or free AI paused for everyone), its one way out
+// is the plans screen, which also keeps working while free AI is paused, and its own text says the same.
+describe("a call refused for credits while paid plans are open", () => {
+  async function balance(reply: Record<string, unknown>): Promise<void> {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              metered: true,
+              used: 500,
+              limit: 500,
+              remaining: 0,
+              over: true,
+              pause_scope: "user",
+              billing: "live",
+              ...reply,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    await act(async () => {
+      await refreshUsage();
+    });
+  }
+
+  async function refused(detail: Record<string, unknown>): Promise<ToolCallView> {
+    const reg = new ClientToolRegistry().register("generate_image", () => {
+      throw new CreditLimitError(detail);
+    });
+    return call(
+      "generate_image",
+      {},
+      (await reg.run("generate_image", {})) as Record<string, unknown>,
+    );
+  }
+
+  afterEach(() => {
+    act(() => clearUsage());
+    __resetBillingRequests();
+    vi.unstubAllGlobals();
+  });
+
+  it("says the credit limit and offers the plans screen and nothing else, folded or opened, and the opened text names it too", async () => {
+    await balance({});
+    render(<ToolCalls calls={[await refused({ used: 500, limit: 500 })]} ctx={ctx} />);
+    expect(screen.getByText(/^Credit limit reached\./)).toBeInTheDocument();
+    expect(screen.queryByText(/out of credits/i)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
+    expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(
+      screen.getByText(/You've reached your credit limit\. .*Plans & credits/),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
+    expect(screen.queryByText(/discord/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: /discord/i })).toBeNull();
+  });
+
+  it("says free AI is paused for everyone while it is, never that the person's own credits ran out, and offers the plans, which keep working", async () => {
+    await balance({ used: 120, remaining: 380, pause_scope: "global" });
+    render(
+      <ToolCalls calls={[await refused({ scope: "global", used: 9000, limit: 9000 })]} ctx={ctx} />,
+    );
+    expect(screen.getByText(/^Free AI is paused for everyone right now\./)).toBeInTheDocument();
+    expect(screen.queryByText(/out of credits|credit limit/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: /discord/i })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
+    expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(screen.getByText(/Paid plans keep working: .*Plans & credits/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
+    expect(screen.queryByText(/discord|their own credits/i)).toBeNull();
+  });
+
+  it("goes back to exactly what it was once billing ends for the account", async () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    await balance({});
+    act(() => clearUsage()); // a sign-out
+    render(<ToolCalls calls={[await refused({ used: 500, limit: 500 })]} ctx={ctx} />);
+    fireEvent.click(screen.getByRole("button", { name: /join our discord/i }));
+    await waitFor(() =>
+      expect(open).toHaveBeenCalledWith(DISCORD_URL, "_blank", "noopener,noreferrer"),
+    );
+    expect(screen.queryByRole("button", { name: /get more credits/i })).toBeNull();
+    open.mockRestore();
   });
 });

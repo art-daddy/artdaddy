@@ -5,6 +5,7 @@ import {
   failPendingClip,
   finalizePendingClip,
   importMediaTool,
+  MIME_EXT,
   newPendingMediaId,
   pendingMediaState,
   readMediaTool,
@@ -21,7 +22,9 @@ import {
   acceptedMediaSummary,
   AUDIO_EXTS,
   IMAGE_EXTS,
+  kindOf as kindOfName,
   SUBTITLE_EXTS,
+  unsupportedMediaMessage,
   unsupportedTypeText,
   VIDEO_EXTS,
 } from "../media/formats";
@@ -837,6 +840,223 @@ describe("import_media", () => {
     );
   });
 
+  // The calls agents made in the field (17 Oct to 2 Dec): a link to a photo or a song, with a name that describes it
+  // and carries no extension. The name is a label; what the file is comes from the link and the server's answer.
+  // 8 of the 32 link imports were refused this way, and the agent then sent each one again with ".jpg" added.
+  describe("a link imported under a name with no extension (art-daddy/backlog#238)", () => {
+    /** The start of a real JPEG: SOI, then a baseline frame header carrying the picture's size. */
+    const jpeg = new Uint8Array([
+      0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x02, 0x58, 0x04, 0xb0, 0x03, 0x01, 0x22, 0x00,
+      0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xd9,
+    ]);
+    const answer = (body: BodyInit, type?: string) =>
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () => new Response(body, type ? { headers: { "content-type": type } } : undefined),
+        ),
+      );
+    const libraryRows = async (fs: MockFs): Promise<Any[]> =>
+      fs.files.has(joinPath(DIR, "internals/library.json"))
+        ? JSON.parse(await fs.readTextFile(joinPath(DIR, "internals/library.json"))).clips
+        : [];
+    /** A server that answers with a sign-in page, and says whether anyone read it. */
+    const answerPage = (): { read: () => boolean } => {
+      let pulled = false;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              new ReadableStream(
+                {
+                  pull(c) {
+                    pulled = true;
+                    c.enqueue(new TextEncoder().encode("<html>sign in</html>"));
+                    c.close();
+                  },
+                },
+                { highWaterMark: 0 },
+              ),
+              { headers: { "content-type": "text/html; charset=utf-8" } },
+            ),
+        ),
+      );
+      return { read: () => pulled };
+    };
+
+    it("files a photo by the link's own extension and the type the server sent", async () => {
+      answer(jpeg, "image/jpeg");
+      const fs = new MockFs();
+      const r = (await importMediaTool(
+        {
+          source: { url: "https://images.example.org/archive/photos/harbour_dawn_0042.jpg" },
+          name: "Harbour at dawn, archive photo",
+        },
+        ctxWith(fs),
+      )) as Any;
+      expect(r.ok, r.error).toBe(true);
+      expect(r.kind).toBe("image");
+      expect(r.filename).toBe("Harbour at dawn, archive photo.jpg");
+      const row = (await libraryRows(fs)).find((c) => c.id === r.media_ref);
+      expect(row?.path).toBe(`library/${r.media_ref}.jpg`);
+      expect(fs.bytes.get(joinPath(DIR, row.path))).toEqual(jpeg);
+    });
+
+    it("files a link with no extension at all by the type the server sent", async () => {
+      answer(jpeg, "image/jpeg; charset=binary");
+      const r = (await importMediaTool(
+        {
+          source: { url: "https://collections.example.org/api/objects/1001/images/main" },
+          name: "Bronze lamp, front view",
+        },
+        ctxWith(),
+      )) as Any;
+      expect(r.ok, r.error).toBe(true);
+      expect(r.kind).toBe("image");
+      expect(r.filename).toBe("Bronze lamp, front view.jpg");
+    });
+
+    it("files a song whose name looks like it has an extension but has none we take", async () => {
+      // "(CC BY 4.0)" ends the name; a server that does not say what it sent leaves the link's own .mp3.
+      answer(new Uint8Array([0x49, 0x44, 0x33, 4, 0, 0]), "application/octet-stream");
+      const r = (await importMediaTool(
+        {
+          source: { url: "https://music.example.com/free/morning-run.mp3" },
+          name: "Morning Run, A. Composer (CC BY 4.0)",
+        },
+        ctxWith(),
+      )) as Any;
+      expect(r.ok, r.error).toBe(true);
+      expect(r.kind).toBe("audio");
+      expect(r.filename).toBe("Morning Run, A. Composer (CC BY 4.0).mp3");
+    });
+
+    it("refuses a link that sent a web page, says so, and writes nothing", async () => {
+      // The other direction: a link that LOOKS like a song but answered with a page is not filed as a song.
+      const page = answerPage();
+      const fs = new MockFs();
+      const r = (await importMediaTool(
+        { source: { url: "https://music.example.com/get/sunrise.mp3" }, name: "Sunrise" },
+        ctxWith(fs),
+      )) as Any;
+      expect(r.ok).toBe(false);
+      expect(r.error).toContain("text/html");
+      expect(r.error).not.toContain("Sunrise' can't be imported");
+      expect(page.read()).toBe(false);
+      expect(await libraryRows(fs)).toEqual([]);
+      expect([...fs.bytes.keys()]).toEqual([]);
+    });
+
+    // Review of art-daddy/artdaddy#113, round 2: the caller's mimeType named the page a song, so it was
+    // downloaded and filed as sound. A declared type that is not media decides, whatever is claimed.
+    it("refuses a web page whatever the caller's mimeType, the name or a kind claims, before reading it", async () => {
+      for (const claim of [
+        { source: { url: "https://example.test/track", mimeType: "audio/mp3" }, name: "Track" },
+        {
+          source: { url: "https://example.test/track", mimeType: "audio/mpeg" },
+          name: "Track.mp3",
+        },
+        { source: { url: "https://example.test/track.mp3" }, kind: "audio" },
+      ]) {
+        const page = answerPage();
+        const fs = new MockFs();
+        const r = (await importMediaTool(claim, ctxWith(fs))) as Any;
+        const said = JSON.stringify(claim);
+        expect(r.ok, said).toBe(false);
+        expect(r.error, said).toContain("text/html");
+        expect(page.read(), said).toBe(false);
+        expect(await libraryRows(fs), said).toEqual([]);
+        expect([...fs.bytes.keys()], said).toEqual([]);
+      }
+    });
+
+    it("still imports real media whose server sends a generic type, or none", async () => {
+      for (const type of [undefined, "application/octet-stream", "binary/octet-stream"]) {
+        answer(new Uint8Array([0x49, 0x44, 0x33, 4, 0, 0]), type);
+        const r = (await importMediaTool(
+          { source: { url: "https://example.test/track", mimeType: "audio/mpeg" }, name: "Track" },
+          ctxWith(),
+        )) as Any;
+        expect([r.ok, r.filename, r.kind], String(type)).toEqual([true, "Track.mp3", "audio"]);
+      }
+    });
+
+    it("takes a subtitle file its server calls plain text, and refuses plain text as a song", async () => {
+      const srt = new TextEncoder().encode("1\n00:00:00,000 --> 00:00:01,000\nHello\n");
+      answer(srt, "text/plain; charset=utf-8");
+      const sub = (await importMediaTool(
+        { source: { url: "https://example.test/subs/talk.srt" } },
+        ctxWith(),
+      )) as Any;
+      expect([sub.ok, sub.kind]).toEqual([true, "subtitle"]);
+      answer(srt, "text/plain; charset=utf-8");
+      const song = (await importMediaTool(
+        { source: { url: "https://example.test/music/song.mp3" } },
+        ctxWith(),
+      )) as Any;
+      expect(song.ok).toBe(false);
+      expect(song.error).toContain("text/plain");
+    });
+
+    it("a name with an extension we take still decides, and so does the caller's mimeType", async () => {
+      answer(jpeg, "image/png");
+      const named = (await importMediaTool(
+        { source: { url: "https://ex.com/a" }, name: "cover.jpg" },
+        ctxWith(),
+      )) as Any;
+      expect([named.ok, named.filename, named.kind]).toEqual([true, "cover.jpg", "image"]);
+      answer(new Uint8Array([1, 2, 3]), "image/png");
+      const typed = (await importMediaTool(
+        { source: { url: "https://ex.com/b", mimeType: "video/mp4" }, name: "Teaser" },
+        ctxWith(),
+      )) as Any;
+      expect([typed.ok, typed.filename, typed.kind]).toEqual([true, "Teaser.mp4", "video"]);
+    });
+
+    it("every MIME type it reads names an extension the importer takes (conformance)", () => {
+      for (const [type, ext] of Object.entries(MIME_EXT))
+        expect(kindOfName(`x${ext}`), `${type} -> ${ext}`).not.toBeNull();
+    });
+
+    // Merged with staging's SVG import (16 Dec): a link that nothing names (no media extension in the name or the link,
+    // no type from the caller or the server) is told by what is in it, as every import is, because an SVG is a picture
+    // whatever it is called. So it is read before it is refused, and the refusal must leave nothing of it behind.
+    it("refuses a link that nothing names and that is no SVG, leaving nothing of its download behind", async () => {
+      /** The desktop's disk: a download is spooled to a file in the project's cache, not held in memory. */
+      class DesktopFs extends MockFs {
+        async appendBytes(p: string, b: Uint8Array): Promise<void> {
+          const had = this.bytes.get(joinPath(p)) ?? new Uint8Array(0);
+          const all = new Uint8Array(had.length + b.length);
+          all.set(had);
+          all.set(b, had.length);
+          this.bytes.set(joinPath(p), all);
+        }
+        async probeMedia(p: string, headBytes: number) {
+          const b = await this.readBytes(p);
+          return {
+            id12: "0123456789ab",
+            sha256: "0".repeat(64),
+            size: b.length,
+            head: b.subarray(0, headBytes),
+          };
+        }
+      }
+      const fs = new DesktopFs();
+      answer(jpeg, "application/octet-stream");
+      const r = (await importMediaTool(
+        {
+          source: { url: "https://collections.example.org/api/objects/1001/images/main" },
+          name: "Bronze lamp, front view",
+        },
+        ctxWith(fs),
+      )) as Any;
+      expect([r.ok, r.error]).toEqual([false, unsupportedMediaMessage("Bronze lamp, front view")]);
+      expect(await libraryRows(fs)).toEqual([]);
+      expect([...fs.bytes.keys()]).toEqual([]);
+    });
+  });
+
   // A COPY source has to have a ceiling: the bytes land on the user's disk and in the webview.
   // A referenced local file has none, because we never read it.
   describe("size ceilings", () => {
@@ -1471,6 +1691,44 @@ describe("an SVG brought in through any door", () => {
         const copy = await rowOf(fs, r.media_ref);
         expect(copy.path, JSON.stringify(args)).toMatch(/^library\/media_[0-9a-f]{12}\.svg$/);
         expect(pngSize(fs, pictureOf(joinPath(DIR, copy.path)))).toEqual([1024, 512]);
+      }
+    });
+
+    // Merged with art-daddy/artdaddy#113 (16 Dec), which names a link's file by the type its server sent: an SVG link
+    // under a caption comes in named as one, and a link that nothing names is told by what is in it, as every import is.
+    it("from a link, typed as an SVG under a caption, or untyped where nothing names it: a picture, kept under .svg", async () => {
+      for (const [type, args, filename] of [
+        [
+          "image/svg+xml",
+          { source: { url: "https://example.org/brand/logo" }, name: "Company logo" },
+          "Company logo.svg",
+        ],
+        [
+          null,
+          { source: { url: "https://cdn.example.org/api/assets/7f3a" }, name: "Brand mark" },
+          "Brand mark",
+        ],
+        [
+          "application/octet-stream",
+          { source: { url: "https://cdn.example.org/api/assets/7f3b" } },
+          "7f3b",
+        ],
+      ] as const) {
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(
+            async () =>
+              new Response(utf8(SVG), type ? { headers: { "content-type": type } } : undefined),
+          ),
+        );
+        const fs = new MockFs();
+        const said = JSON.stringify([type, args]);
+        const r = await tried(args, fs);
+        expect(r, said).toMatchObject({ ok: true, kind: "image", filename });
+        const copy = await rowOf(fs, r.media_ref);
+        expect(copy.path, said).toMatch(/^library\/media_[0-9a-f]{12}\.svg$/);
+        expect(fs.bytes.get(joinPath(DIR, copy.path)), said).toEqual(utf8(SVG));
+        expect(pngSize(fs, pictureOf(joinPath(DIR, copy.path))), said).toEqual([1024, 512]);
       }
     });
 

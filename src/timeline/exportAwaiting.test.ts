@@ -129,7 +129,7 @@ describe("once it asks the person, the caller is answered and the call no longer
   it("asking again keeps the ids and the time it started waiting, and brings the question and the names up to date", () => {
     const { r, advance } = registry();
     const lane = r.open(new AbortController().signal);
-    r.ask(lane, [render("reel.mp4")], "Not enough free memory");
+    r.ask(lane, [render("reel.mp4")], "Not enough working space");
     advance(4_000);
     // The person chose another folder: the request starts again there, under a new name, and is asked about its room.
     r.ask(lane, [render("reel 2.mp4")], "Not enough space for the exported file");

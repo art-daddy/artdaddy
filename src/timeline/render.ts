@@ -44,6 +44,7 @@ import {
 import { canvasFps, isNum, toSecondsView } from "./frames";
 import {
   EXPORT_SPEED_REVISION,
+  LARGE_PICTURE_PIXELS,
   crfFor,
   decoderThreads,
   exceedsOnePass,
@@ -1471,17 +1472,19 @@ function planRenderCommand(
   // `frugal`: today's proven command, so its frugal build is the streamed one and a stop at the memory cap starts it again streamed), never
   // for a look at one frame, and the one-pass command must fit the command budget. Everywhere else the plan is today's, byte for byte: the
   // same build, the same selection.
+  // A picture x264 delivers above LARGE_PICTURE_PIXELS takes the same one pass (exportOptions.ts `finalEncoderKind`, `processor-large`): x264 on
+  // one thread looking at most LARGE_PICTURE_LOOKAHEAD frames ahead, as in the streamed final, so the same file, without the producer and the raw
+  // frames queued between it and the final (art-daddy/backlog#599). There the one pass is the leaner command, so a frugal build takes it too: a
+  // frugal build that streamed would be the hungrier one, which a restart after a memory stop and a start the plan knows is short of memory must
+  // never pick (and `spendsExtraMemory` would read the one pass as spending extra memory).
+  const kind = finalEncoderKind(built.output, options.mode, { chip: options.chip });
   const candidate =
     !window &&
-    !options.frugal &&
+    (!options.frugal || kind === "processor-large") &&
     policy === "auto" &&
     built.sources.length <= STREAMED_SOURCE_INPUTS &&
     exceedsOnePass(workload, picture, "processor") &&
-    !exceedsOnePass(
-      workload,
-      picture,
-      finalEncoderKind(built.output, options.mode, { chip: options.chip }),
-    );
+    !exceedsOnePass(workload, picture, kind);
   let onePass: CompiledRenderPlan | null = null;
   if (candidate && streamedByOneProducer(raw, outPath, options, built)) {
     if (budget && unspent) Object.assign(budget, unspent);
@@ -3084,6 +3087,15 @@ function buildSingleRenderCommand(
     if (preset) cmd.push("-preset", preset);
     const crf = crfFor(options.quality);
     if (crf !== null) cmd.push("-crf", String(crf));
+    // A streamed final above LARGE_PICTURE_PIXELS (exportOptions.ts says why) looks at most LARGE_PICTURE_LOOKAHEAD frames ahead, and so does the
+    // one command that draws such an export as the streamed engine draws it (planRenderCommand's one pass): the same encoder, the same file.
+    if (
+      (composed || (!win && filePrefix === "")) &&
+      options.engine === "partition-pipes-v1" &&
+      ow * oh > LARGE_PICTURE_PIXELS &&
+      (X264_PRESET_LOOKAHEAD[preset ?? "medium"] ?? Infinity) > LARGE_PICTURE_LOOKAHEAD
+    )
+      cmd.push("-rc-lookahead", String(LARGE_PICTURE_LOOKAHEAD));
   }
   if (aout) cmd.push("-c:a", "aac");
   else cmd.push("-an");
@@ -3413,8 +3425,9 @@ function segmentedRenderPlan(
     );
     const args = [...part.args];
     const codec = args.indexOf("-c:v");
-    args.splice(codec, 2, "-c:v", "ffv1");
-    const cut = sliceIntermediate(args, codec, part.output, options.frugal === true);
+    const unpacked = rawIntermediate(part.output, options.engine);
+    args.splice(codec, 2, "-c:v", unpacked ? "rawvideo" : "ffv1");
+    const cut = unpacked ? 0 : sliceIntermediate(args, codec, part.output, options.frugal === true);
     const audio = args.indexOf("-c:a");
     if (audio >= 0) args.splice(audio, 2, "-c:a", "pcm_f64le");
     const format = args.lastIndexOf("-f");
@@ -3943,7 +3956,7 @@ const GRAPH_FILE = "graph.ffgraph";
  *    under MIN_SLICED_SIDE is left alone;
  *  - a slice over 8<<24 / (3 planes * 9 bits) = 4,971,026 pixels: 4 slices were accepted up to 19.8 million pixels and refused from
  *    19.9 million (8192x2432), whatever the aspect ratio. MAX_SLICED_PIXELS stays well inside that for every count from 4 up (4096x4096,
- *    which covers every canvas up to 5K) and 6K and 8K canvases are not sliced;
+ *    which covers every canvas up to 5K) and 6K and 8K canvases are not sliced (the streamed engine hands them over raw, `rawIntermediate`);
  *  - on an odd side, some cuts (they would need new slice coordinates). The canvas is always made even (`canvasPx`); an odd size is left
  *    alone all the same.
  *
@@ -3959,10 +3972,37 @@ const INTERMEDIATE_SLICES = 8;
  *  memory stop, and the build its check before a start picks when the memory is short). They are the 4 every streamed export cut before
  *  INTERMEDIATE_SLICES went to 8 (art-daddy/artdaddy#148), encoded on as many threads. ffv1 keeps buffers for every slice (libavcodec/ffv1.c),
  *  so more slices hold more memory, and a frugal build is today's lean command byte for byte: its producers never cut more than these. The
- *  frugal fixture of exportFullGuard.test.ts holds every frugal plan to what staging 0a8cffaf built. */
+ *  frugal fixtures of exportFullGuard.test.ts hold every frugal plan to what staging 0a8cffaf built, leaner only above LARGE_PICTURE_PIXELS. */
 const LEAN_INTERMEDIATE_SLICES = 4;
 const MIN_SLICED_SIDE = 64;
 const MAX_SLICED_PIXELS = 4096 * 4096;
+
+/** Whether a streamed export's producers hand a `width` x `height` picture to the final raw (`rawvideo` in NUT) instead of in lossless ffv1:
+ *  above LARGE_PICTURE_PIXELS, where ffv1's packet buffer alone is about 1.2 GB a frame (exportOptions.ts says what that cost). The final reads
+ *  both as the same pixels, so the delivered file does not change. Only the streamed engine: its intermediate crosses a pipe and is never
+ *  stored, while the standard engine's parts are files on disk, and two seconds of 8K would be 3 GB of them raw. */
+function rawIntermediate(
+  output: { width: number; height: number },
+  engine: ExportEngine | undefined,
+): boolean {
+  return engine === "partition-pipes-v1" && output.width * output.height > LARGE_PICTURE_PIXELS;
+}
+
+/** The most frames x264 looks ahead in a streamed final above LARGE_PICTURE_PIXELS: the faster setting's (`veryfast`) own default. */
+const LARGE_PICTURE_LOOKAHEAD = 10;
+/** How many frames x264 looks ahead at each preset when nothing else is said (x264's `param_apply_preset`); medium is its default. */
+const X264_PRESET_LOOKAHEAD: Readonly<Record<string, number>> = {
+  ultrafast: 0,
+  superfast: 0,
+  veryfast: 10,
+  faster: 20,
+  fast: 30,
+  medium: 40,
+  slow: 50,
+  slower: 60,
+  veryslow: 60,
+  placebo: 60,
+};
 
 /** How many slices a producer's lossless encode of a `width` x `height` frame is cut into, for an export or for its frugal build (`frugal`:
  *  today's lean command, LEAN_INTERMEDIATE_SLICES); 0 keeps one thread. The same window decides both. */
@@ -3986,7 +4026,8 @@ export function intermediateSlices(width: number, height: number, frugal = false
  *  intermediate decodes on as many threads as it has slices, and a lossless stream decodes to the same pixels on any number of threads: the
  *  frames handed to the encoder do not change, only how long the read takes and the few frames held while it runs. An intermediate the producers
  *  did not slice keeps one thread, as it always had: ffv1 still cuts it into slices of its own choosing (about 360x288 pixels each, 325 at 8K,
- *  read from the files on 8 Dec 2026), but it was written on one thread and its read on several has not been measured. A final the processor
+ *  read from the files on 8 Dec 2026), but it was written on one thread and its read on several has not been measured. A raw one (above
+ *  LARGE_PICTURE_PIXELS, `rawIntermediate`) has nothing to decode. A final the processor
  *  encodes keeps one thread too: x264 is that export's slowest stage, and reading on four threads made the 4K x264
  *  export about 6% SLOWER in the real app (QA of art-daddy/artdaddy#140, 8 Dec 2026: 191.8 and 192.8 s on one thread, 202.1 and 206.4 s on four,
  *  one same-window pair), so its command stays the command it was before #474. The streamed engine has only the normal rung (exportPlan.ts), so
@@ -6318,9 +6359,6 @@ export async function prepareRenderSubmission(
                     },
                   }
                 : {}),
-              // Whether the app process stops this job when the PC itself runs short of memory: the server's
-              // switch (api/exportFlags.ts), read as the job is handed over. The process treats silence as on.
-              pcFloor: exportFlag("pc_floor"),
               // Whether the app process prints what the export's processes have used on the job's output, which the
               // "no progress" stop reads (the `idle_rule` switch, read as the job is handed over). Silence means on.
               activityMarks: exportFlag("idle_rule"),
