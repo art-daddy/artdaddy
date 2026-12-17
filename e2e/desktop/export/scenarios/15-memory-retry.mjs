@@ -1,13 +1,11 @@
-// An export that the app stops for memory while it runs with the faster settings starts again once by itself, on today's
-// lean command, and delivers the file (art-daddy/backlog#474, art-daddy/artdaddy#152), in the REAL app.
+// A 4K export on the processor and on the graphics chip, each finishing in one attempt (one final command), whose bytes are the
+// references the lane compares builds on (art-daddy/backlog#474, art-daddy/artdaddy#152), in the REAL app.
 //
 // The faster setting today is the streamed final's read of its lossless intermediate on as many threads as it has slices, which
-// only a final the graphics chip encodes uses (#140); the lean command reads it on one thread. The app's own native watcher is the
-// only thing that stops an export for memory, and it cannot be told to: its limits come from the PC's free memory (budget.rs), and
-// the read on the slices costs about 0.1 GiB at 4K against an 8 GiB ceiling on a PC with room, so no project sits between the two.
-// So the stop here is FORCED, through the watcher's own PC-floor path: memorySqueeze.mjs takes the PC's available memory under the
-// floor while the first attempt's final runs (a person's other programs taking the memory), and gives it back the moment that
-// process ends. Everything else is the app's: the watcher's stop, the decision to start again, the lean command, the card.
+// only a final the graphics chip encodes uses (#140); the lean command reads it on one thread. Before art-daddy/artdaddy#217 (16 Dec
+// 2026) the app's native watcher stopped an export when the PC's available memory went under its floor and started it again once
+// by itself on the lean command, and this file's scenarios forced that stop by squeezing the PC's memory (memorySqueeze.mjs). That
+// floor and its stop are gone: the app never stops an export for memory, so there is no stop to force and nothing here squeezes.
 //
 //   - b474r-under-cap: the 4K project of b474-4k-cuts on the processor (a fresh profile's first export) and on the chip. Their
 //     bytes are the references below, and two builds are compared on them (the same project makes the same file).
@@ -16,14 +14,12 @@
 //     so a squeeze no longer stops an export and there is no stop to force; the restart after a real out-of-memory failure is covered
 //     by src/timeline/exportRestart.test.ts and 18-first-cause.mjs fc-memory-oom.
 // Each writes what it saw to <run>/<scenario>/b474r.json: the finals' command lines, read threads and memory per attempt, the
-// squeeze's own record, the dialog and card samples, the export rows, the native jobs' last lines, the calibrations, the hashes.
+// dialog and card samples, the export rows, the native jobs' last lines, the calibrations, the hashes.
 //
 //   node --experimental-websocket e2e/desktop/export/run.mjs b474r
 //   node --experimental-websocket e2e/desktop/export/run.mjs b474r,chiponly     (the processor's export of b474r-under-cap left out)
 //
-// Heavy and PC-wide (the squeeze): only inside the lab's real-app slot, and only on a PC with about 32 GB of memory or more (the floor
-// must sit well above the squeeze's own lowest line). A squeeze waits while an export of another ArtDaddy process runs (its own floor
-// would stop it); a script's ffmpeg is only slowed, and is noted.
+// Heavy (two 4K exports in the real app): only inside the lab's real-app slot.
 import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import os from "node:os";

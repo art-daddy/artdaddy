@@ -1,5 +1,5 @@
-// An export an outside agent asks for over MCP, when the app's pre-export check must ask the person first (QA of
-// art-daddy/artdaddy#93, art-daddy/backlog#320 and the first half of #100), in the REAL app.
+// An export an outside agent asks for over MCP, and the app's pre-export check (QA of art-daddy/artdaddy#93,
+// art-daddy/backlog#320 and the first half of #100), in the REAL app.
 //
 // An outside agent asked for an export, the app asked its question (free memory, free space or a heads-up) in its own
 // window, nobody saw it, the outside program gave up on its call after three minutes and cancelled it, and the question
@@ -8,31 +8,40 @@
 // outside program does with its call; the taskbar flashes; `manage_exports` follows it (`list` shows the wait, `cancel`
 // ends it); Continue renders under the same job id; Cancel or Escape ends it `declined`. Nothing else changes.
 //
-// This lane is that journey, the way an outside agent and a person meet it: an MCP client speaking JSON-RPC over HTTP to
-// the app's own door on port 19787 (initialize, tools/call, notifications/cancelled, its own give-up timer), and a person
-// at the window (the question's buttons, Escape, the window's X, the chat's Stop). It judges what they get: the replies
-// on the wire, the question on screen, Windows' own taskbar flash (a shell hook, taskbarFlash.ps1), the delivered file
-// (ffprobe: its length; every frame decodes), the destination left alone, and what the next launch shows.
+// Since art-daddy/artdaddy#217 (the owner, 16 Dec 2026) the app never asks about, stops or refuses an export for the PC's
+// free memory, and short free memory was this lane's one way to make the check ask: a space question needs a learned
+// temporary-space figure this PC does not have (../export/scenarios/07-prompts.mjs, NO_SPACE_QUESTION). So the lane now
+// checks the other side: `short-memory` (J1 turned around) exports with the PC short of memory, and nothing may ask.
+// Retired (art-daddy/backlog#795, 16 Dec 2026), each because it needs the check to ask and nothing can make it ask now:
+//   - decline-cancel, decline-escape (J2), manage-cancel (J4), client-gives-up (J3), second-export-while-waiting,
+//     in-app-stop (J6), restart-while-waiting (J7): what becomes of a question that waits (with them went the taskbar
+//     and window helpers, taskbarFlash.ps1 and window.ps1).
+//   - separate-files, try-again, menu-asks: the same journey for clip_ids, the card's Try again and the menu's export;
+//     without the question they are ../export/scenarios/16-slices.mjs s8-section (clip_ids over MCP), 03-failure.mjs
+//     (Try again) and 07-prompts.mjs short-memory-exports-without-asking (the menu's export with the PC short).
+//
+// The lane meets the app the way an outside agent does: an MCP client speaking JSON-RPC over HTTP to the app's own door
+// on port 19787 (initialize, tools/call, notifications/cancelled, its own give-up timer). It judges what the agent gets:
+// the replies on the wire, whether a question opens in the window, and the delivered file (ffprobe: its length; every
+// frame decodes).
 //
 //   python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/mcp/exportConfirm.mjs [filter] [--label L]
 //
 // `filter` picks scenarios by name, comma-separated (a scenario that needs another runs it first). `--label` names the
 // run's folder (for example `green`, or `red-b5eee9e9` for a run with the sources before the fix put back).
-// ARTDADDY_QA_CONFIRM_GIVE_UP_S (default 180) is when the outside program of `client-gives-up` gives up on its call (the
-// reported one gave up after three minutes, as Copilot does); ARTDADDY_QA_CONFIRM_LONG_S (default 0: off) keeps that
-// question open that long before Continue (660 goes past the app's own 600 s bound on an MCP call).
+// ARTDADDY_QA_CONFIRM_GIVE_UP_S (default 180) is how long the outside program waits for an export call's answer (the
+// reported one gave up after three minutes, as Copilot does).
 //
 // What a run needs and does (the qa skill's rules):
 //   - Its own identity (`com.artdaddy.qa.mcpconfirm`, link scheme `artdaddy-qa-mcpconfirm`, window "ArtDaddy QA (test):
 //     MCP export confirm") through TAURI_CONFIG, its web view storage in the run folder, the page from a Vite server with
 //     hot reload off, the e2e sign-in bypass, no Sentry, no model key in the app's environment (app.mjs).
 //   - The API is an in-process stand-in (../generation/standIn.mjs): every /auth/ route 503 and unread, any request with
-//     a token refused unread (the owner's saved sign-in is never cleared, rotated or overwritten), the in-app agent's
-//     replies pre-written (one export call), nothing reaching a model, a vendor or a payment provider. The AI is switched
-//     on in the page's own auth store (the one test hook, as the generation lane does).
+//     a token refused unread (the owner's saved sign-in is never cleared, rotated or overwritten), no in-app agent turn,
+//     nothing reaching a model, a vendor or a payment provider. The AI is switched on in the page's own auth store (the
+//     one test hook, as the generation lane does).
 //   - The PC's free memory is made to read short for a while by rewriting the one native answer that carries it
-//     (`jobs_export_resources`, ../export/journey.mjs pcSays): the app's own check, question, answers and export run
-//     unchanged. That is how the check is made to ask; "the person frees memory" is the rewrite being taken away.
+//     (`jobs_export_resources`, ../export/journey.mjs pcSays): the app's own check and export run unchanged.
 //   - MCP requests go out only while Windows says this run's app holds port 19787, and only to `export` and
 //     `manage_exports` (free, local tools; anything else is refused here).
 //   - Throwaway data only: one project `sweep_qa-mcpconfirm …`, removed through the app at the end (and any an
@@ -43,7 +52,6 @@
 // 1 when a check failed.
 import { spawn, spawnSync } from "node:child_process";
 import {
-  copyFileSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -55,15 +63,11 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import { fileURLToPath } from "node:url";
 
 import { record } from "../../lib/timing.mjs";
 import {
-  cardState,
-  dialogState,
   exportProcesses,
   importFiles,
-  lockFile,
   nativeDialog,
   openExportDialog,
   openMenu,
@@ -74,15 +78,8 @@ import {
   startExport,
   waitForEnd,
 } from "../export/journey.mjs";
-import {
-  colourClip,
-  decodesCleanly,
-  endCardSeconds,
-  partialsIn,
-  probe,
-  sha256,
-} from "../export/media.mjs";
-import { callTools, GenStandIn, say } from "../generation/standIn.mjs";
+import { colourClip, decodesCleanly, endCardSeconds, partialsIn, probe } from "../export/media.mjs";
+import { GenStandIn } from "../generation/standIn.mjs";
 import { projectsRoot } from "../webdriver.mjs";
 
 // This lane's own page and debugging ports, set before the MCP lane's app module reads them.
@@ -103,7 +100,6 @@ const {
   startPage,
 } = await import("./app.mjs");
 
-const here = path.dirname(fileURLToPath(import.meta.url));
 const IDENTIFIER = "com.artdaddy.qa.mcpconfirm";
 const LINK_SCHEME = "artdaddy-qa-mcpconfirm";
 const WINDOW_TITLE = "ArtDaddy QA (test): MCP export confirm";
@@ -111,19 +107,10 @@ const API_PORT = Number(process.env.ARTDADDY_QA_CONFIRM_API_PORT || 8739);
 const MCP_URL = "http://127.0.0.1:19787/mcp";
 const MCP_PORT = 19787;
 const OURS = /^sweep_qa_mcpconfirm_/;
-const QUESTION = "[data-export-question] [role=dialog]";
-const PANE = 'section[aria-label="Assistant"]';
-const COMPOSER = 'textarea[placeholder="Message the editor…"]';
-const STOP = "⏹ Stop";
-/** The figure that makes the check ask "Not enough free memory" (07-prompts.mjs does the same for the menu's export). */
+/** The figure that made the check ask "Not enough free memory" until art-daddy/artdaddy#217 (07-prompts.mjs does the same
+ *  for the menu's export): now nothing may be asked for it. */
 const SHORT = { available_memory_bytes: 50_000_000 };
-const MEMORY_QUESTION = "Not enough free memory";
-/** What the caller is told first, in the words the owner agreed. */
-const WAITING_WORDS = "Waiting for your confirmation in the ArtDaddy window.";
-/** "At once": far inside any outside program's patience (Copilot's is 180 s), and the time the person cannot see. */
-const AT_ONCE_MS = 10_000;
 const GIVE_UP_MS = Number(process.env.ARTDADDY_QA_CONFIRM_GIVE_UP_S || 180) * 1000;
-const LONG_MS = Number(process.env.ARTDADDY_QA_CONFIRM_LONG_S || 0) * 1000;
 /** The timeline: one 30 s clip (long enough that its export is not "slow" against its length once this PC has made one). */
 const CLIP_SECONDS = 30;
 
@@ -148,7 +135,7 @@ const report = {
     cpus: os.cpus().length,
     totalMemoryGb: Math.round(os.totalmem() / 1e9),
   },
-  settings: { giveUpMs: GIVE_UP_MS, longMs: LONG_MS, atOnceMs: AT_ONCE_MS },
+  settings: { giveUpMs: GIVE_UP_MS },
   build: {},
   scenarios: [],
   timings: [],
@@ -264,8 +251,6 @@ function readJson(file, fallback) {
     return fallback;
   }
 }
-const ledgerRows = (id) =>
-  readJson(path.join(projectDir(id), "internals", "jobs.json"), {}).jobs ?? [];
 
 // ---------------------------------------------------------------------------------------------------------------
 // An outside agent: JSON-RPC over HTTP to the app's door, with its own request ids, its own give-up timer, and its
@@ -418,17 +403,6 @@ async function followToEnd(agent, jobId, ms = 300_000) {
 // ---------------------------------------------------------------------------------------------------------------
 // What the person sees and does.
 
-const questionNow = (d) =>
-  d.eval(`(() => {
-    const q = document.querySelector(${JSON.stringify(QUESTION)});
-    if (!q) return null;
-    return {
-      title: q.getAttribute('aria-label'),
-      text: q.innerText.replace(/\\s+/g, ' ').trim(),
-      buttons: [...q.querySelectorAll('button')].map((b) => b.innerText.trim()).filter(Boolean),
-    };
-  })()`);
-
 /** The question the app holds open, whether or not it is on screen (put away, a minimized window), and when it appeared
  *  (the page's wall clock). */
 const questionOpen = (d) =>
@@ -447,36 +421,9 @@ async function waitQuestion(d, ms = 15_000, { title, notId } = {}) {
   }
 }
 
-async function waitNoQuestion(d, ms = 5_000) {
-  const end = performance.now() + ms;
-  for (;;) {
-    if (!(await questionOpen(d).catch(() => null))) return true;
-    if (performance.now() > end) return false;
-    await sleep(100);
-  }
-}
-
 /** Press one of the question's buttons, as a person does (a real click on the dialog's button). */
 async function answer(d, labelText) {
   await d.clickText(labelText, { sel: "[data-export-question] button" });
-}
-
-/** After Continue the app looks again, and may ask a second time (a heads-up about the time, say): a person reads it and
- *  goes on. Returns the titles of the questions answered after the first. */
-async function answerFollowUps(d, firstId, ms = 4_000) {
-  const more = [];
-  let lastId = firstId;
-  for (let i = 0; i < 4; i += 1) {
-    const next = await waitQuestion(d, ms, { notId: lastId });
-    if (!next) break;
-    more.push(next.title);
-    lastId = next.id;
-    await sleep(500); // the dialog ignores an answer within 400 ms of the last one from the same place
-    const on = await questionNow(d);
-    const go = on?.buttons.find((b) => /^Continue/.test(b)) ?? "Continue";
-    await answer(d, go);
-  }
-  return more;
 }
 
 /** Wait until no export encode is running (the app's ffmpeg writing to its export broker), up to `ms`. */
@@ -619,118 +566,6 @@ async function watchIpc(d, pattern, { bodies = true } = {}) {
   };
 }
 
-/** What the app's own window says about its focus right now (the check askForAttention makes before it flashes). */
-const windowFocused = (d) =>
-  d.eval(`(() => { const i = window.__TAURI_INTERNALS__;
-    const label = i?.metadata?.currentWindow?.label ?? 'main';
-    return i.invoke('plugin:window|is_focused', { label }).then((v) => v, (e) => 'error: ' + String(e)); })()`);
-
-/** Watch Windows' taskbar for a flash of this app's windows (taskbarFlash.ps1). */
-function flashWatcher(pid, seconds = 300) {
-  const child = spawn(
-    "powershell",
-    [
-      "-NoProfile",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-File",
-      path.join(here, "taskbarFlash.ps1"),
-      "-ProcessId",
-      String(pid),
-      "-Seconds",
-      String(seconds),
-    ],
-    { stdio: ["ignore", "pipe", "pipe"], windowsHide: true },
-  );
-  const events = [];
-  let buffer = "";
-  let readyResolve;
-  const ready = new Promise((resolve) => (readyResolve = resolve));
-  child.stdout.setEncoding("utf8");
-  child.stdout.on("data", (chunk) => {
-    buffer += chunk;
-    const lines = buffer.split(/\r?\n/);
-    buffer = lines.pop() ?? "";
-    for (const line of lines) {
-      try {
-        const ev = JSON.parse(line);
-        if (ev.ready) readyResolve(true);
-        else if (ev.flash) events.push({ ...ev.flash, seenAt: performance.now() });
-      } catch {
-        /* not a line of ours */
-      }
-    }
-  });
-  child.on("exit", () => readyResolve(false));
-  return {
-    ready: Promise.race([ready, sleep(20_000).then(() => false)]),
-    events,
-    async firstAfter(t0, ms) {
-      const end = performance.now() + ms;
-      for (;;) {
-        const hit = events.find((e) => e.seenAt >= t0);
-        if (hit) return hit;
-        if (performance.now() > end) return null;
-        await sleep(100);
-      }
-    },
-    stop() {
-      try {
-        child.kill();
-      } catch {
-        /* gone */
-      }
-    },
-  };
-}
-
-/** The app's window: minimize it (the person is in another program), restore it (they click its taskbar button). */
-function appWindow(pid, action) {
-  const r = spawnSync(
-    "powershell",
-    [
-      "-NoProfile",
-      "-ExecutionPolicy",
-      "Bypass",
-      "-File",
-      path.join(here, "window.ps1"),
-      "-ProcessId",
-      String(pid),
-      "-Title",
-      WINDOW_TITLE,
-      "-Action",
-      action,
-    ],
-    { encoding: "utf8", windowsHide: true },
-  );
-  try {
-    return JSON.parse((r.stdout || "").trim().split(/\r?\n/).pop());
-  } catch {
-    return { ok: false, reason: `window.ps1 printed: ${(r.stdout + r.stderr).slice(0, 300)}` };
-  }
-}
-
-/** The export reports the app is keeping to send (a run with the stand-in sends none): only their outcome fields. */
-const outbox = (d) =>
-  d.eval(`(() => { try {
-      const s = JSON.parse(localStorage.getItem('artdaddy.exportReports.v1') ?? 'null');
-      return (s?.reports ?? []).map((r) => ({ status: r.body?.status ?? null, reason_code: r.body?.reason_code ?? null }));
-    } catch (e) { return String(e); } })()`);
-
-const paneText = (d) => d.eval(`document.querySelector(${JSON.stringify(PANE)})?.innerText ?? ''`);
-const stopShown = `[...document.querySelectorAll('button')].some((b) => (b.innerText ?? '').trim() === ${JSON.stringify(STOP)})`;
-
-/** Type a message in the chat box and press Enter. */
-async function send(d, text) {
-  await d.waitFor(
-    `(() => { const b = document.querySelector(${JSON.stringify(COMPOSER)}); return !!b && !b.disabled; })()`,
-    30_000,
-  );
-  await d.click(COMPOSER);
-  await d.type(text);
-  await d.key("Enter");
-}
-
 /** The AI switched on as a reachable server would leave it (the one test hook; the generation lane does the same). */
 async function unlockAi(d) {
   const before = await d.waitFor(
@@ -768,17 +603,6 @@ async function newProject(d, name) {
   return { id, name, dir: projectDir(id) };
 }
 
-/** File > Open Project…, then this run's project by its own name (no other project is ever clicked). */
-async function openProjectByName(d, project) {
-  await openMenu(d, "File", "Open Project…");
-  await d.clickText(project.name, { sel: "button", ms: 20_000 });
-  await d.waitFor(
-    `decodeURIComponent(location.pathname.slice(3)) === ${JSON.stringify(project.id)}`,
-    60_000,
-  );
-  await d.waitFor("!!document.querySelector('[data-track-id]')", 60_000);
-}
-
 /** A delivered export: there, the timeline's length plus the end card, every frame decodable. */
 function whole(file) {
   if (!existsSync(file)) return { ok: false, detail: "no file" };
@@ -814,49 +638,6 @@ const state = {
   agent: null,
   fixtures: path.join(root, "reports", "qa", "mcp", "fixtures"),
 };
-
-/** An export over MCP while the check asks about memory: the reply, how long it took, and the question it raised. */
-async function exportThatAsks(
-  t,
-  file,
-  { timeoutMs = GIVE_UP_MS, waitForReplyMs = AT_ONCE_MS * 2 } = {},
-) {
-  const call = t.agent.start("export", { output_path: file }, { timeoutMs });
-  const first = await Promise.race([call.reply, sleep(waitForReplyMs).then(() => null)]);
-  const ms = first ? first.at - call.startedAt : null;
-  const p = first?.payload ?? null;
-  t.note(
-    `the export call answered ${first ? `in ${Math.round(ms)} ms: ${brief(first.text, 700)}` : `nothing within ${waitForReplyMs / 1000} s`}`,
-  );
-  if (first) t.time("mcp: export answered while it waits on the person [real app]", ms);
-  t.check(
-    "the export call is answered at once (it does not wait for the person)",
-    !!first && ms <= AT_ONCE_MS && first.status === 200,
-    first
-      ? `${Math.round(ms)} ms, HTTP ${first.status}`
-      : `no answer within ${waitForReplyMs / 1000} s`,
-  );
-  t.check(
-    "the answer says it waits on the person, with a job id, the file and the question",
-    p?.ok === true &&
-      p?.status === "awaiting_confirmation" &&
-      typeof p?.job_id === "string" &&
-      p.job_id.length > 0 &&
-      typeof p?.saved_to === "string" &&
-      path.basename(p.saved_to.replaceAll("\\", "/")) === path.basename(file) &&
-      p?.question === MEMORY_QUESTION,
-    brief(p, 400),
-  );
-  t.check(
-    `its note opens with "${WAITING_WORDS}" and tells the agent not to export again and to follow it with manage_exports`,
-    typeof p?.note === "string" &&
-      p.note.startsWith(WAITING_WORDS) &&
-      /Do not call export again/.test(p.note) &&
-      /manage_exports/.test(p.note),
-    brief(p?.note, 300),
-  );
-  return { call, first, payload: p, jobId: typeof p?.job_id === "string" ? p.job_id : null };
-}
 
 const scenarios = [
   {
@@ -1007,817 +788,52 @@ const scenarios = [
     },
   },
   {
-    name: "continue",
-    what: "J1: the check asks; the call is answered at once; the taskbar flashes; list shows the wait; the person frees memory and presses Continue; the same job id delivers the file",
-    async run(t) {
-      const file = path.join(t.out, "after continue.mp4");
-      const undo = await pcSays(t.d, SHORT);
-      let flash = null;
-      let ipc = null;
-      let restored = false;
-      try {
-        ipc = await watchIpc(t.d, /plugin:window\|(request_user_attention|is_focused)/);
-        const min = appWindow(t.app.pid, "minimize");
-        const focused = await windowFocused(t.d).catch((e) => `error: ${e.message}`);
-        t.note(`after minimizing, the window says focused: ${focused}`);
-        t.check(
-          "the app's window is minimized and has lost the focus (the person is in another program)",
-          min.ok && min.minimized && focused === false,
-          `${brief(min)}; focused ${focused}`,
-        );
-        flash = flashWatcher(t.app.pid, 600);
-        t.check("the taskbar watcher is listening", await flash.ready);
-        const asked = await exportThatAsks(t, file);
-        const q = await waitQuestion(t.d, 15_000, { title: MEMORY_QUESTION });
-        t.check("the question is open in the app's window", !!q, q ? q.title : "none");
-        if (asked.first && q?.shownAt) {
-          const replyWall = Date.now() - (performance.now() - asked.first.at);
-          t.note(
-            `the reply reached the agent ${Math.round(replyWall - q.shownAt)} ms after the question appeared (wall clocks)`,
-          );
-        }
-        const flashed = await flash.firstAfter(asked.call.startedAt, 15_000);
-        t.check(
-          "Windows flashes the app's taskbar button (HSHELL_FLASH for its window)",
-          !!flashed,
-          flashed ? `${flashed.title} at ${flashed.at}` : "no flash within 15 s of the call",
-        );
-        if (flashed && q?.shownAt)
-          t.time(
-            "mcp: the question to the taskbar flash [real app]",
-            Math.max(0, Date.parse(flashed.at) - q.shownAt),
-          );
-        const calls = ipc.calls
-          .filter((c) => !q?.shownAt || c.at >= q.shownAt - 1_000)
-          .map((c) => ({ ...c, at: new Date(c.at).toISOString() }));
-        t.note(`the page's window calls around the question: ${brief(calls, 500)}`);
-        t.check(
-          "the app asked Windows for the person's attention when the question appeared",
-          calls.some((c) => /request_user_attention/.test(c.cmd)),
-          brief(calls, 300),
-        );
-        t.check(
-          "nothing is encoded or written while it waits",
-          (await encodesNow()) === 0 && !existsSync(file),
-        );
-        if (asked.jobId) {
-          const l = await listed(t.agent, asked.jobId);
-          t.note(`manage_exports list while it waits: ${brief(l.reply.text, 500)}`);
-          t.check(
-            "manage_exports lists it as awaiting_confirmation, with the question and how long it has waited",
-            l.row?.state === "awaiting_confirmation" &&
-              l.row?.question === MEMORY_QUESTION &&
-              typeof l.row?.elapsed_s === "number",
-            brief(l.row, 300),
-          );
-        }
-        // The person sees the flashing button and comes back to the window.
-        const back = appWindow(t.app.pid, "restore");
-        restored = true;
-        t.check("the window is back on screen", back.ok && !back.minimized, brief(back));
-        const shown = await questionNow(t.d);
-        t.note(`the question on screen: ${brief(shown, 500)}`);
-        await t.d.screenshot(path.join(t.out, "question-on-screen.png")).catch(() => {});
-        t.check(
-          "the question on screen offers Cancel and Continue",
-          !!shown && ["Cancel", "Continue"].every((b) => shown.buttons.includes(b)),
-          brief(shown?.buttons),
-        );
-        // The agent waits on it, as its note told it to; the person frees memory and presses Continue.
-        const waiting = asked.jobId
-          ? t.agent.start(
-              "manage_exports",
-              { action: "list", job_id: asked.jobId, wait_seconds: 60 },
-              { timeoutMs: 90_000 },
-            )
-          : null;
-        await undo();
-        await sleep(1_500);
-        const c0 = performance.now();
-        await answer(t.d, "Continue");
-        let encodeAt = null;
-        const encodeWatch = (async () => {
-          const until = performance.now() + 120_000;
-          while (encodeAt === null && performance.now() < until) {
-            if ((await encodesNow()) > 0) encodeAt = performance.now();
-            else await sleep(250);
-          }
-        })();
-        const more = await answerFollowUps(t.d, q?.id);
-        if (more.length) t.note(`after Continue it asked again: ${more.join("; ")}`);
-        if (waiting) {
-          const w = await waiting.reply;
-          t.note(
-            `the agent's wait (wait_seconds 60) answered after ${Math.round(w.at - c0)} ms from Continue: ${brief(w.text, 400)}`,
-          );
-        }
-        // A build that holds the call until the person answers gives its job id only now.
-        const late = asked.first
-          ? null
-          : await Promise.race([asked.call.reply, sleep(30_000).then(() => null)]);
-        if (late)
-          t.note(
-            `the call answered only after Continue, ${Math.round(late.at - c0)} ms later: ${brief(late.text, 300)}`,
-          );
-        const jobId = asked.jobId ?? late?.payload?.job_id ?? null;
-        const end = await followToEnd(t.agent, jobId);
-        t.time("mcp: Continue to the file delivered [real app]", performance.now() - c0);
-        await encodeWatch;
-        if (encodeAt !== null)
-          t.time("mcp: Continue to the encode running [real app]", encodeAt - c0);
-        t.note(
-          `the encode started ${encodeAt === null ? "(not seen)" : `${Math.round(encodeAt - c0)} ms`} after Continue`,
-        );
-        t.check(
-          "manage_exports says done under the job id the call was answered with",
-          !!asked.jobId && end?.row?.state === "done" && end.row.job_id === asked.jobId,
-          brief(end?.row, 300),
-        );
-        const w = whole(file);
-        t.check("the file is delivered whole", w.ok, w.detail);
-        t.check(
-          "no partial file is left",
-          partialsIn(t.out).length === 0,
-          partialsIn(t.out).join(", "),
-        );
-        const ledger = jobId ? ledgerRows(t.project.id).find((j) => j.id === jobId) : null;
-        t.note(`the project's job ledger row for it: ${brief(ledger, 300)}`);
-        t.check(
-          "the project's job ledger keeps the export under the id the agent holds",
-          !!ledger,
-          brief(ledger, 200),
-        );
-      } finally {
-        await undo();
-        flash?.stop();
-        await ipc?.stop();
-        if (!restored) appWindow(t.app.pid, "restore");
-        // The call may still be open on a build where it waits for the person: answer it so nothing is left behind.
-        if (await waitQuestion(t.d, 500)) await answer(t.d, "Cancel").catch(() => {});
-      }
-    },
-  },
-  {
-    name: "decline-cancel",
-    what: "J2: the person presses Cancel: declined; nothing written; the file already there untouched; the agent's wait answers at once",
-    async run(t) {
-      const file = path.join(t.out, "keep me.mp4");
-      copyFileSync(colourClip(state.fixtures, { colour: "red", seconds: 3 }), file);
-      const before = await sha256(file);
-      const undo = await pcSays(t.d, SHORT);
-      try {
-        const asked = await exportThatAsks(t, file);
-        const q = await waitQuestion(t.d, 15_000, { title: MEMORY_QUESTION });
-        t.check("the question is open", !!q);
-        const waiting = asked.jobId
-          ? t.agent.start(
-              "manage_exports",
-              { action: "list", job_id: asked.jobId, wait_seconds: 60 },
-              { timeoutMs: 90_000 },
-            )
-          : null;
-        await sleep(1_500);
-        const c0 = performance.now();
-        await answer(t.d, "Cancel");
-        t.check("the question goes away", await waitNoQuestion(t.d, 3_000));
-        if (waiting) {
-          const w = await waiting.reply;
-          const ms = w.at - c0;
-          const row = (w.payload?.exports ?? []).find((x) => x.job_id === asked.jobId);
-          t.time("mcp: Cancel to the agent's wait answered declined [real app]", ms);
-          t.check(
-            "the agent's wait answers on the person's answer, with declined",
-            row?.state === "declined" && ms < 5_000,
-            `${Math.round(ms)} ms; ${brief(row, 300)}`,
-          );
-        }
-        if (asked.jobId) {
-          const c = await t.agent.call("manage_exports", { action: "cancel", job_id: asked.jobId });
-          t.note(`manage_exports cancel after it: ${brief(c.text, 300)}`);
-          t.check(
-            "a cancel after it says it was declined and that there is nothing to cancel",
-            c.payload?.cancelled === false && c.payload?.state === "declined",
-            brief(c.payload, 300),
-          );
-        }
-        t.check("nothing is encoded", await noEncode(3_000));
-        t.check(
-          "the file already at the destination is untouched",
-          (await sha256(file)) === before,
-        );
-        t.check(
-          "no partial file is left",
-          partialsIn(t.out).length === 0,
-          partialsIn(t.out).join(", "),
-        );
-        t.note(`reports kept to send: ${brief(await outbox(t.d), 400)}`);
-      } finally {
-        await undo();
-        if (await waitQuestion(t.d, 500)) await answer(t.d, "Cancel").catch(() => {});
-      }
-    },
-  },
-  {
-    name: "decline-escape",
-    what: "J2: the person presses Escape: declined, nothing written",
-    async run(t) {
-      const file = path.join(t.out, "escape.mp4");
-      const undo = await pcSays(t.d, SHORT);
-      try {
-        const asked = await exportThatAsks(t, file);
-        const q = await waitQuestion(t.d, 15_000, { title: MEMORY_QUESTION });
-        t.check("the question is open", !!q);
-        await sleep(800);
-        await t.d.key("Escape");
-        t.check("Escape puts the question away", await waitNoQuestion(t.d, 3_000));
-        if (asked.jobId) {
-          const l = await listed(t.agent, asked.jobId);
-          t.check(
-            "manage_exports lists it as declined",
-            l.row?.state === "declined",
-            brief(l.row, 300),
-          );
-        }
-        t.check(
-          "nothing is encoded or written",
-          (await noEncode(3_000)) && !existsSync(file) && partialsIn(t.out).length === 0,
-        );
-      } finally {
-        await undo();
-        if (await waitQuestion(t.d, 500)) await answer(t.d, "Cancel").catch(() => {});
-      }
-    },
-  },
-  {
-    name: "manage-cancel",
-    what: "J4: while it waits, the agent cancels it with manage_exports: the question goes away and nothing is written",
-    async run(t) {
-      const file = path.join(t.out, "cancelled by the agent.mp4");
-      const undo = await pcSays(t.d, SHORT);
-      try {
-        const asked = await exportThatAsks(t, file);
-        const q = await waitQuestion(t.d, 15_000, { title: MEMORY_QUESTION });
-        t.check("the question is open", !!q);
-        if (!asked.jobId) {
-          t.check("the agent has a job id to cancel", false, "the call gave none");
-          return;
-        }
-        const c0 = performance.now();
-        const c = await t.agent.call("manage_exports", { action: "cancel", job_id: asked.jobId });
-        t.note(`manage_exports cancel: ${brief(c.text, 300)}`);
-        t.check(
-          "manage_exports cancel answers cancelled",
-          c.payload?.ok === true && c.payload?.cancelled === true,
-          brief(c.payload, 300),
-        );
-        const gone = await waitNoQuestion(t.d, 3_000);
-        t.time(
-          "mcp: manage_exports cancel to the question gone [real app]",
-          performance.now() - c0,
-        );
-        t.check("the question goes away", gone);
-        const l = await listed(t.agent, asked.jobId);
-        t.check(
-          "manage_exports lists it as cancelled",
-          l.row?.state === "cancelled",
-          brief(l.row, 300),
-        );
-        const again = await t.agent.call("manage_exports", {
-          action: "cancel",
-          job_id: asked.jobId,
-        });
-        t.check(
-          "a second cancel says it was already cancelled",
-          again.payload?.cancelled === false && again.payload?.state === "cancelled",
-          brief(again.payload, 300),
-        );
-        t.check(
-          "nothing is encoded or written",
-          (await noEncode(3_000)) && !existsSync(file) && partialsIn(t.out).length === 0,
-        );
-      } finally {
-        await undo();
-        if (await waitQuestion(t.d, 500)) await answer(t.d, "Cancel").catch(() => {});
-      }
-    },
-  },
-  {
-    name: "separate-files",
-    what: "J1 for separate files (clip_ids into a folder): answered at once with `exports`, each with the job id it starts under; Continue delivers it",
-    async run(t) {
-      const doc = readJson(path.join(projectDir(t.project.id), "internals", "timeline.json"), {});
-      const clipIds = (doc.tracks ?? [])
-        .flatMap((track) => (track.clips ?? []).map((c) => c.id))
-        .filter(Boolean);
-      t.check("the timeline has a clip to export on its own", clipIds.length >= 1, brief(clipIds));
-      if (!clipIds.length) return;
-      const folder = path.join(t.out, "clips");
-      const undo = await pcSays(t.d, SHORT);
-      try {
-        const call = t.agent.start(
-          "export",
-          { clip_ids: [clipIds[0]], output_dir: folder },
-          { timeoutMs: GIVE_UP_MS },
-        );
-        const first = await Promise.race([call.reply, sleep(AT_ONCE_MS * 2).then(() => null)]);
-        const p = first?.payload ?? null;
-        t.note(
-          `the call answered ${first ? `in ${Math.round(first.at - call.startedAt)} ms: ${brief(first.text, 500)}` : "nothing within 20 s"}`,
-        );
-        t.check("answered at once", !!first && first.at - call.startedAt <= AT_ONCE_MS);
-        const rows = Array.isArray(p?.exports) ? p.exports : [];
-        t.check(
-          "the answer lists the file under `exports`, with its job id, and waits on the person",
-          p?.ok === true &&
-            p?.status === "awaiting_confirmation" &&
-            rows.length === 1 &&
-            typeof rows[0]?.job_id === "string" &&
-            !("job_id" in p) &&
-            typeof p?.note === "string" &&
-            p.note.startsWith(WAITING_WORDS),
-          brief(p, 400),
-        );
-        const q = await waitQuestion(t.d, 15_000, { title: MEMORY_QUESTION });
-        t.check("the question is open", !!q);
-        const jobId = rows[0]?.job_id ?? null;
-        if (jobId) {
-          const l = await listed(t.agent, jobId);
-          t.check(
-            "manage_exports lists that job id as awaiting_confirmation",
-            l.row?.state === "awaiting_confirmation",
-            brief(l.row, 300),
-          );
-        }
-        await undo();
-        await sleep(1_000);
-        await answer(t.d, "Continue");
-        await answerFollowUps(t.d, q?.id);
-        const late = first
-          ? null
-          : await Promise.race([call.reply, sleep(30_000).then(() => null)]);
-        const id =
-          jobId ?? (Array.isArray(late?.payload?.exports) ? late.payload.exports[0]?.job_id : null);
-        const end = await followToEnd(t.agent, id);
-        t.check(
-          "it is done under the job id the call was answered with",
-          !!jobId && end?.row?.state === "done" && end.row.job_id === jobId,
-          brief(end?.row, 300),
-        );
-        const files = existsSync(folder)
-          ? readdirSync(folder).filter((f) => f.endsWith(".mp4"))
-          : [];
-        const info = files.length === 1 ? probe(path.join(folder, files[0])) : null;
-        t.check(
-          "one file is delivered in the folder, the clip's length (no end card)",
-          !!info && near(info.duration, CLIP_SECONDS, 0.25),
-          info ? `${files[0]}: ${info.duration} s` : brief(files),
-        );
-      } finally {
-        await undo();
-        if (await waitQuestion(t.d, 500)) await answer(t.d, "Cancel").catch(() => {});
-      }
-    },
-  },
-  {
-    name: "second-export-while-waiting",
-    what: "an agent that exports again while the first waits (its note says not to): both answered at once; the person answers one question after the other; both delivered",
-    async run(t) {
-      const fileA = path.join(t.out, "first.mp4");
-      const fileB = path.join(t.out, "second.mp4");
-      const undo = await pcSays(t.d, SHORT);
-      try {
-        const a = await exportThatAsks(t, fileA);
-        const qa = await waitQuestion(t.d, 15_000, { title: MEMORY_QUESTION });
-        const callB = t.agent.start("export", { output_path: fileB }, { timeoutMs: GIVE_UP_MS });
-        const b = await Promise.race([callB.reply, sleep(AT_ONCE_MS * 2).then(() => null)]);
-        t.note(
-          `the second call answered ${b ? `in ${Math.round(b.at - callB.startedAt)} ms: ${brief(b.text, 400)}` : "nothing within 20 s"}`,
-        );
-        t.check(
-          "the second call is answered at once too, waiting on the person",
-          !!b && b.payload?.status === "awaiting_confirmation" && b.payload?.job_id !== a.jobId,
-          brief(b?.payload, 300),
-        );
-        const both = await listed(t.agent);
-        const waitingNow = both.rows
-          .filter((r) => r.state === "awaiting_confirmation")
-          .map((r) => r.job_id);
-        t.check(
-          "manage_exports lists both as awaiting_confirmation",
-          !!a.jobId && waitingNow.includes(a.jobId) && waitingNow.includes(b?.payload?.job_id),
-          brief(waitingNow),
-        );
-        const shown = await questionNow(t.d);
-        t.check(
-          "one question is on screen at a time",
-          !!shown && !!qa && (await questionOpen(t.d))?.id === qa.id,
-          brief(shown?.title),
-        );
-        await undo();
-        await sleep(1_000);
-        await answer(t.d, "Continue");
-        const more = await answerFollowUps(t.d, qa?.id, 8_000);
-        t.note(
-          `after the first Continue the person was asked: ${more.length ? more.join("; ") : "nothing more"}`,
-        );
-        t.check(
-          "the second question comes once the first is answered",
-          more.length >= 1,
-          brief(more),
-        );
-        const endA = await followToEnd(t.agent, a.jobId);
-        const endB = await followToEnd(t.agent, b?.payload?.job_id);
-        t.check(
-          "both are done under their own job ids",
-          endA?.row?.state === "done" && endB?.row?.state === "done",
-          `${brief(endA?.row, 150)} / ${brief(endB?.row, 150)}`,
-        );
-        t.check(
-          "both files are delivered whole",
-          whole(fileA).ok && whole(fileB).ok,
-          `${whole(fileA).detail} / ${whole(fileB).detail}`,
-        );
-      } finally {
-        await undo();
-        for (let i = 0; i < 3; i += 1)
-          if (await waitQuestion(t.d, 500)) await answer(t.d, "Cancel").catch(() => {});
-      }
-    },
-  },
-  {
-    name: "client-gives-up",
-    what: `J3: the outside program stops its call (at once, and again when its own ${GIVE_UP_MS / 1000} s run out, as the reported one did): the question stays; Continue renders`,
-    async run(t) {
-      const file = path.join(t.out, "after the client gave up.mp4");
-      const undo = await pcSays(t.d, SHORT);
-      try {
-        const asked = await exportThatAsks(t, file, { timeoutMs: GIVE_UP_MS });
-        const q = await waitQuestion(t.d, 15_000, { title: MEMORY_QUESTION });
-        t.check("the question is open", !!q);
-        if (asked.first) {
-          // A client that cancels the call it just had answered (its own Stop, a clean-up of finished requests).
-          await t.agent.cancel(asked.call.id, "QA: the client stopped its call");
-          await sleep(3_000);
-          t.check(
-            "the question stays after the client cancels its answered call",
-            !!(await questionOpen(t.d)),
-          );
-        }
-        // The reported client: when its own time runs out it gives up on its call and cancels it, whatever it has heard.
-        const wait = asked.call.startedAt + GIVE_UP_MS - performance.now();
-        if (wait > 0) await sleep(wait);
-        await t.agent.cancel(asked.call.id, `QA: timed out after ${GIVE_UP_MS / 1000} s`);
-        const after = asked.first ? null : await asked.call.reply;
-        if (after)
-          t.note(
-            `the call, given up at ${GIVE_UP_MS / 1000} s: ${after.gaveUp ? "no answer by then" : brief(after.text, 200)}`,
-          );
-        await sleep(3_000);
-        const still = await questionOpen(t.d);
-        t.check(
-          `the question is still open ${GIVE_UP_MS / 1000} s after the call, after the client gave up and cancelled it`,
-          !!still,
-          still?.title ?? "gone",
-        );
-        if (asked.jobId) {
-          const l = await listed(t.agent, asked.jobId);
-          t.check(
-            "manage_exports still lists it as awaiting_confirmation",
-            l.row?.state === "awaiting_confirmation",
-            brief(l.row, 300),
-          );
-          t.note(`elapsed_s then: ${l.row?.elapsed_s}`);
-        }
-        if (LONG_MS > GIVE_UP_MS && still) {
-          const more = asked.call.startedAt + LONG_MS - performance.now();
-          if (more > 0) await sleep(more);
-          const later = await questionOpen(t.d);
-          t.check(
-            `the question is still open ${LONG_MS / 1000} s after the call (no time limit)`,
-            !!later,
-            later?.title ?? "gone",
-          );
-        }
-        if (!still) {
-          t.check("Continue renders it", false, "no question left to answer");
-          return;
-        }
-        await undo();
-        await sleep(1_000);
-        const c0 = performance.now();
-        await answer(t.d, "Continue");
-        const more = await answerFollowUps(t.d, still.id);
-        if (more.length) t.note(`after Continue it asked again: ${more.join("; ")}`);
-        const end = asked.jobId ? await followToEnd(t.agent, asked.jobId) : null;
-        t.time(
-          "mcp: Continue to the file delivered, after the client gave up [real app]",
-          performance.now() - c0,
-        );
-        t.check(
-          "Continue renders it under the same job id",
-          end?.row?.state === "done" && end.row.job_id === asked.jobId,
-          brief(end?.row, 300),
-        );
-        const w = whole(file);
-        t.check("the file is delivered whole", w.ok, w.detail);
-      } finally {
-        await undo();
-        if (await waitQuestion(t.d, 500)) await answer(t.d, "Cancel").catch(() => {});
-      }
-    },
-  },
-  {
-    name: "in-app-stop",
-    needsMcp: false,
-    what: "J6 (unchanged): the in-app assistant's export asks; its turn waits; the person puts the question in the chat and presses Stop: the question goes, nothing is written",
-    async run(t) {
-      const file = path.join(t.out, "in app.mp4");
-      const roundsBefore = t.standIn.rounds.length;
-      t.standIn.script(
-        callTools([{ name: "export", arguments: { output_path: file } }], "I'll export it now."),
-        say("Stopped."),
-      );
-      const undo = await pcSays(t.d, SHORT);
-      try {
-        await send(t.d, "Export the video");
-        const q = await waitQuestion(t.d, 60_000, { title: MEMORY_QUESTION });
-        t.check(
-          "the assistant's export asks the person",
-          !!q,
-          q?.title ?? "no question within 60 s",
-        );
-        if (!q) return;
-        await sleep(3_000);
-        t.check(
-          "its turn is still running while the question is open (Stop is shown)",
-          !!(await t.d.eval(stopShown)),
-        );
-        t.check(
-          "no reply went back to the model while it waits",
-          t.standIn.rounds.length === roundsBefore + 1,
-          `${t.standIn.rounds.length - roundsBefore} round(s)`,
-        );
-        // The question covers the window: the person puts it in the chat to reach Stop.
-        const putAway = (await questionNow(t.d))?.buttons.includes("Answer in chat");
-        t.check("the question can be put in the chat", !!putAway);
-        if (putAway) {
-          await answer(t.d, "Answer in chat");
-          await t.d
-            .waitFor(`!document.querySelector(${JSON.stringify(QUESTION)})`, 5_000)
-            .catch(() => {});
-          const card = await t.d.eval(
-            `document.querySelector('[aria-label="export question"]')?.innerText?.replace(/\\s+/g, ' ') ?? null`,
-          );
-          t.check(
-            "the card above the chat box carries the question",
-            !!card && card.includes(MEMORY_QUESTION),
-            brief(card, 200),
-          );
-          await t.d.screenshot(path.join(t.out, "question-in-chat.png")).catch(() => {});
-        }
-        const s0 = performance.now();
-        await t.d.clickText(STOP, { sel: "button" });
-        const gone = await waitNoQuestion(t.d, 5_000);
-        t.time("in-app: Stop to the export question gone [real app]", performance.now() - s0);
-        t.check("Stop puts the question away", gone);
-        await t.d.waitFor(`!(${stopShown})`, 30_000).catch(() => {});
-        t.check("the turn ends", !(await t.d.eval(stopShown)));
-        t.check(
-          "nothing is encoded or written",
-          (await noEncode(3_000)) && !existsSync(file) && partialsIn(t.out).length === 0,
-        );
-        const pane = await paneText(t.d);
-        t.note(`the chat's last words: ${brief(pane.slice(-400), 400)}`);
-      } finally {
-        await undo();
-        if (await waitQuestion(t.d, 500)) await answer(t.d, "Cancel").catch(() => {});
-      }
-    },
-  },
-  {
-    name: "menu-asks",
-    needsMcp: false,
-    what: "J6 (unchanged): the Export menu's export asks about memory; the person frees memory and presses Continue; the file is delivered",
-    async run(t) {
-      const file = path.join(t.out, "menu asks.mp4");
-      await openExportDialog(t.d);
-      const undo = await pcSays(t.d, SHORT);
-      try {
-        const { savedAt } = await startExport(t.d, t.app.pid, file);
-        const q = await waitQuestion(t.d, 20_000, { title: MEMORY_QUESTION });
-        t.check(
-          "the menu's export asks the person before it starts",
-          !!q,
-          q?.title ?? "no question",
-        );
-        if (q)
-          t.time(
-            "export menu: Save to the memory question [real app]",
-            performance.now() - savedAt,
-          );
-        if (!q) return;
-        t.check(
-          "nothing is encoded or written while it asks",
-          (await encodesNow()) === 0 && !existsSync(file),
-        );
-        await undo();
-        await sleep(800);
-        const c0 = performance.now();
-        await answer(t.d, "Continue");
-        await answerFollowUps(t.d, q.id);
-        const end = await waitForEnd(t.d, { ms: 300_000 });
-        t.time("export menu: Continue to Done [real app]", performance.now() - c0);
-        const w = whole(file);
-        t.check(
-          "Continue exports it: the dialog says Done and the file is whole",
-          end.status === "Done" && w.ok,
-          `${end.status}; ${w.detail}`,
-        );
-        await pressInDialog(t.d, "Close").catch(() => {});
-      } finally {
-        await undo();
-        if (await waitQuestion(t.d, 500)) await answer(t.d, "Cancel").catch(() => {});
-        const s = await dialogState(t.d);
-        if (s.open) {
-          // An export the dialog is still running (one that asked nothing) ends before the next row starts.
-          if (s.status && !["Done", "Failed", "Cancelled"].includes(s.status))
-            await waitForEnd(t.d, { ms: 120_000 }).catch(() => {});
-          await pressInDialog(t.d, "Close").catch(() => {});
-        }
-      }
-    },
-  },
-  {
-    name: "try-again",
+    name: "short-memory",
     needs: "calibrate",
-    what: "J6 (unchanged): an MCP export fails (its file held open by another program); the card's Try again asks the person in the window as before, and delivers it",
+    what: "J1 turned around (art-daddy/artdaddy#217): the agent exports while the PC reads 50 MB free: nothing is asked, the call is answered as when nothing needs asking, the file is delivered",
     async run(t) {
-      const name = "try again.mp4";
-      const file = path.join(t.out, name);
-      copyFileSync(colourClip(state.fixtures, { colour: "red", seconds: 3 }), file);
-      const r = await t.agent.call("export", { output_path: file }, { timeoutMs: GIVE_UP_MS });
-      t.check(
-        "the agent's export starts",
-        r.payload?.ok === true && ["exporting", "queued"].includes(r.payload?.status),
-        brief(r.payload, 200),
-      );
-      // Another program opens the old video while it renders and will not share it (a player, a sync client).
-      const lock = await lockFile(file);
-      let end;
-      try {
-        end = await followToEnd(t.agent, r.payload?.job_id, 180_000);
-      } finally {
-        lock.release();
-      }
-      t.check(
-        "with its file held open, it fails",
-        end?.row?.state === "failed",
-        brief(end?.row, 300),
-      );
-      const card = await cardState(t.d);
-      t.check(
-        "the card above the chat offers Try again for it",
-        !!card?.tryAgain.includes(`try again ${name}`),
-        card?.text ?? "no card",
-      );
-      if (!card?.tryAgain.includes(`try again ${name}`)) return;
+      const file = path.join(t.out, "short memory.mp4");
+      const before = t.d.rewritten ?? 0;
       const undo = await pcSays(t.d, SHORT);
       try {
-        const r0 = performance.now();
-        await t.d.click(`button[aria-label="try again ${name}"]`);
-        const q = await waitQuestion(t.d, 20_000, { title: MEMORY_QUESTION });
+        const r = await t.agent.call("export", { output_path: file }, { timeoutMs: GIVE_UP_MS });
+        t.time("mcp: export answered with the PC short of memory [real app]", r.ms);
+        t.note(`reply: ${brief(r.text, 600)}`);
         t.check(
-          "Try again asks the person in the window, as before",
-          !!q,
-          q?.title ?? "no question",
+          "the page was told the PC has 50 MB free",
+          (t.d.rewritten ?? 0) > before,
+          `figures rewritten ${(t.d.rewritten ?? 0) - before} times`,
         );
-        if (!q) return;
-        await undo();
-        await sleep(800);
-        await answer(t.d, "Continue");
-        await answerFollowUps(t.d, q.id);
-        const until = performance.now() + 180_000;
-        let said = "";
-        // The card's own line for this file ("Exported “try again.mp4”"): another export's good news can share the card.
-        while (performance.now() < until) {
-          said = (await cardState(t.d))?.text ?? "";
-          if (said.includes(`Exported “${name}”`)) break;
-          await sleep(300);
+        const p = r.payload;
+        t.check(
+          "answered with the export started (exporting or queued), its job id and the file",
+          p?.ok === true &&
+            ["exporting", "queued"].includes(p?.status) &&
+            typeof p?.job_id === "string",
+          brief(p, 300),
+        );
+        t.check(
+          "nothing in the answer about a question",
+          p && !("question" in p) && !/Waiting for your confirmation/.test(String(p.note ?? "")),
+          brief(p, 300),
+        );
+        const asked = await waitQuestion(t.d, 3_000);
+        t.check("no question is open in the app's window", asked === null, asked?.title ?? "");
+        if (asked) {
+          await sleep(500);
+          await answer(t.d, "Cancel").catch(() => {});
+          return;
         }
-        t.time("export card: Try again to the file delivered [real app]", performance.now() - r0);
-        const w = whole(file);
-        t.check("Try again delivers the file", w.ok, `${w.detail}; the card: ${brief(said, 200)}`);
-        const all = await listed(t.agent);
-        t.note(
-          `manage_exports list then: ${brief(
-            all.rows.filter((x) => x.filename === name),
-            400,
-          )}`,
-        );
-      } finally {
-        await undo();
-        if (await waitQuestion(t.d, 500)) await answer(t.d, "Cancel").catch(() => {});
-      }
-    },
-  },
-  {
-    name: "restart-while-waiting",
-    what: "J7: the person closes the app with its X while the question waits, and starts it again: what it shows, and what manage_exports says of the job",
-    async run(t) {
-      const file = path.join(t.out, "closed while waiting.mp4");
-      const undo = await pcSays(t.d, SHORT);
-      let asked;
-      try {
-        asked = await exportThatAsks(t, file);
-        const q = await waitQuestion(t.d, 15_000, { title: MEMORY_QUESTION });
-        t.check("the question is open", !!q);
-      } finally {
-        await undo();
-      }
-      const oldPid = t.app.pid;
-      const q0 = performance.now();
-      const closed = nativeDialog(oldPid, ["-Kind", "close"]);
-      t.note(`the window's X: ${brief(closed)}`);
-      // Most closes end on their own; only one that is still up after a moment is looked at for a question.
-      let end = performance.now() + 4_000;
-      while (t.app.running() && performance.now() < end) await sleep(100);
-      if (t.app.running()) {
-        const quitQuestion = nativeDialog(oldPid, [
-          "-Kind",
-          "message",
-          "-Title",
-          "ArtDaddy",
-          "-Button",
-          "OK",
-          "-TimeoutMs",
-          "6000",
-        ]);
-        t.note(
-          `a quit question: ${quitQuestion.ok ? `"${quitQuestion.text}", answered OK` : "none"}`,
-        );
-      } else t.note("no quit question: the app closed by itself");
-      end = performance.now() + 30_000;
-      while (t.app.running() && performance.now() < end) await sleep(100);
-      const exited = !t.app.running();
-      t.check("the app closes", exited, exited ? "" : "still running 30 s after the X");
-      if (exited)
-        t.time(
-          "app: close with an MCP export waiting on the person, to exit [real app]",
-          performance.now() - q0,
-        );
-      if (!exited) t.app.kill();
-      if (asked && !asked.first) {
-        const r = await Promise.race([asked.call.reply, sleep(5_000).then(() => null)]);
-        t.note(
-          `the waiting call, after the close: ${r ? (r.error ?? brief(r.text, 200)) : "still nothing"}`,
-        );
-      }
-      t.check(
-        "nothing was encoded or written",
-        (await noEncode(3_000)) && !existsSync(file) && partialsIn(t.out).length === 0,
-      );
-
-      const start = await t.app.launch("after closing with an MCP export waiting");
-      t.time("app: launch to the menu after closing with an export waiting [real app]", start.ms);
-      state.mcpFor = portHolder() === t.app.pid ? t.app.pid : null;
-      t.check(
-        "the new copy holds the MCP port",
-        state.mcpFor === t.app.pid,
-        `holder ${portHolder()}, app ${t.app.pid}`,
-      );
-      await unlockAi(t.d).catch(() => null);
-      await sleep(2_000);
-      const atStart = await questionOpen(t.d).catch(() => null);
-      t.note(
-        `at the next start the window shows: path ${await t.d.eval("location.pathname")}; question ${brief(atStart)}`,
-      );
-      t.check("no question is left open at the next start", !atStart, brief(atStart));
-      await openProjectByName(t.d, t.project);
-      await sleep(2_000);
-      const inProject = await questionOpen(t.d).catch(() => null);
-      t.check("none either once the project is open again", !inProject, brief(inProject));
-      if (state.mcpFor === null) return;
-      // The same outside agent carries on, with the session and the job id it had.
-      const all = await listed(t.agent);
-      t.note(`manage_exports list after the restart: ${brief(all.reply.text, 600)}`);
-      const one = asked?.jobId ? await listed(t.agent, asked.jobId) : null;
-      if (one)
-        t.note(`manage_exports list job_id after the restart: ${brief(one.reply.text, 400)}`);
-      const phantom = all.rows.filter((r) =>
-        ["running", "queued", "awaiting_confirmation"].includes(r.state),
-      );
-      t.check(
-        "no export is listed as running, queued or waiting after the restart",
-        phantom.length === 0,
-        brief(phantom, 300),
-      );
-      if (asked?.jobId) {
-        const c = await t.agent.call("manage_exports", { action: "cancel", job_id: asked.jobId });
-        t.note(`manage_exports cancel of the old job id after the restart: ${brief(c.text, 300)}`);
+        const end = await followToEnd(t.agent, p?.job_id, 300_000);
         t.check(
-          "the old job id is not in the project's job ledger",
-          !ledgerRows(t.project.id).some((j) => j.id === asked.jobId),
+          "manage_exports says done under the same job id",
+          end?.row?.state === "done",
+          brief(end?.row, 300),
         );
+        const w = whole(file);
+        t.check("the file is delivered whole", w.ok, w.detail);
+      } finally {
+        await undo();
       }
     },
   },
