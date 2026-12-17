@@ -14,6 +14,7 @@ mod output;
 mod activity;
 pub(super) mod group;
 
+/// A worker's start is let go only if this holds: checked right before every try to start it (`Control::spawn`).
 pub(super) type StartGuard = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
 pub(super) type Registry = Arc<Mutex<HashMap<(String, u32), Arc<Control>>>>;
 type Observer = Arc<dyn Fn(ProcEvent) + Send + Sync>;
@@ -497,25 +498,32 @@ impl Control {
 
   fn spawn(self: &Arc<Self>, executable: &Path, args: &[String], cwd: Option<&str>,
     input: bool, role: WorkerRole, guard: &StartGuard) -> Result<TrackedChild, String> {
-    let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-    if state.cancelled { return Err("streaming render was cancelled before worker start".into()); }
-    if self.deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-      return Err("render execution deadline expired before worker start".into());
-    }
-    guard()?;
     let mut command = Command::new(executable);
     command.args(args).stdin(if input { Stdio::piped() } else { Stdio::null() })
       .stdout(Stdio::piped()).stderr(Stdio::piped());
     if let Some(cwd) = cwd { command.current_dir(cwd); }
-    if let Some(output) = state.final_output.as_ref() {
-      output.output_limit.as_ref().ok_or("native output write limit is missing")?.configure(&mut command);
-    }
     #[cfg(windows)]
     {
       use std::os::windows::process::CommandExt;
       command.creation_flags(0x08000000);
     }
-    let child = Arc::new(self.budget.spawn(&mut command)?);
+    // The checks a start must pass are made right before every try, under the group's lock, which is held until the worker is
+    // registered and let go while it waits for a seat (budget.rs `SEAT_WAIT`). A stop, a passed deadline or a guard taken back
+    // while it waited refuses it; checked once before the wait, they let it run (review of #190, finding 4).
+    let (group, deadline) = (&self.state, self.deadline);
+    let (child, mut state) = self.budget.spawn(&mut command, move |command| {
+      let state = group.lock().unwrap_or_else(|error| error.into_inner());
+      if state.cancelled { return Err("streaming render was cancelled before worker start".into()); }
+      if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err("render execution deadline expired before worker start".into());
+      }
+      guard()?;
+      if let Some(output) = state.final_output.as_ref() {
+        output.output_limit.as_ref().ok_or("native output write limit is missing")?.configure(command);
+      }
+      Ok(state)
+    })?;
+    let child = Arc::new(child);
     state.children.insert(child.id(), RegisteredWorker { child: child.clone(), role });
     Ok(TrackedChild { child: Some(child), control: self.clone() })
   }
@@ -1920,6 +1928,99 @@ mod tests {
     assert_eq!(parsed["workers_at_peak"][0]["role"], "single");
     assert_eq!(parsed["workers_at_peak"][0]["bytes"], parsed["sampled_peak"]);
     assert!(parsed.get("limit").is_none(), "the export ran under a limit: {diagnostic}");
+  }
+
+  #[test]
+  #[ignore = "seat-holding child; invoked by the seat-wait test"]
+  fn seat_holding_child() {
+    use std::io::Write;
+    let root = std::env::current_dir().unwrap();
+    if !root.file_name().unwrap_or_default().to_string_lossy().starts_with("artdaddy-seat-qa-") { return; }
+    std::fs::write(root.join(format!("ran-{}.txt", std::process::id())), b"ran").unwrap();
+    println!("seat-child-ready");
+    std::io::stdout().flush().unwrap();
+    let mut input = [0u8; 1];
+    let _ = std::io::stdin().read_exact(&mut input);
+  }
+
+  /// Review of #190, finding 4: a worker that waits for a seat in its export's full job (budget.rs `SEAT_WAIT`) is let run only
+  /// if every check a start must pass still holds when the seat comes free. Its guard taken back (the export cancelled or
+  /// superseded), a stop of its group or its deadline passed while it waited refuses it. Until then the checks ran once, before
+  /// the wait, and the worker ran.
+  #[cfg(windows)]
+  #[test]
+  fn a_worker_waiting_for_a_seat_starts_only_if_its_checks_still_hold() {
+    use std::io::BufRead;
+    let executable = std::env::current_exe().unwrap();
+    let args = strings(&["--exact", "jobs::stream::tests::seat_holding_child", "--ignored", "--nocapture"]);
+    let mut failures = Vec::<String>::new();
+    for case in ["guard", "stop", "deadline"] {
+      let dir = tempfile::Builder::new().prefix("artdaddy-seat-qa-").tempdir().unwrap();
+      let deadline = (case == "deadline").then(|| super::super::now_ms() + 3_000);
+      let control = Arc::new(Control::new(deadline, None).unwrap());
+      let open: StartGuard = Arc::new(|| Ok(()));
+      let held = (0..3).map(|_| control.spawn(&executable, &args, dir.path().to_str(), true, WorkerRole::PartitionProducer, &open)
+        .unwrap()).collect::<Vec<_>>();
+      for worker in &held {
+        let mut output = std::io::BufReader::new(worker.child().take_stdout().unwrap());
+        let mut line = String::new();
+        while !line.contains("seat-child-ready") {
+          line.clear();
+          assert_ne!(output.read_line(&mut line).unwrap(), 0, "{case}: a seat holder ended before it ran");
+        }
+      }
+      let mut inputs = held.iter().map(|worker| worker.child().take_stdin().unwrap()).collect::<Vec<_>>();
+      let revoked = Arc::new(AtomicBool::new(false));
+      let taken_back = revoked.clone();
+      let guard: StartGuard = Arc::new(move || if taken_back.load(Ordering::Acquire) {
+        Err("the export was superseded while its worker waited for a seat".into())
+      } else { Ok(()) });
+      // The check turns false first; a seat comes free 200 ms later, from a thread of its own, so a stop that has to wait for the
+      // group's lock cannot hold the seat back.
+      let turned_false = match case {
+        "deadline" => control.deadline.unwrap(),
+        _ => Instant::now() + Duration::from_millis(300),
+      };
+      assert!(Instant::now() + Duration::from_millis(100) < turned_false,
+        "{case}: the seat holders took so long to start that the check turns false before the worker waits for its seat");
+      let stopping = control.clone();
+      let revoking = std::thread::spawn(move || {
+        std::thread::sleep(turned_false.saturating_duration_since(Instant::now()));
+        match case {
+          "guard" => revoked.store(true, Ordering::Release),
+          "stop" => stopping.stop(),
+          _ => {}
+        }
+      });
+      let ending = inputs.pop().unwrap();
+      let freeing = std::thread::spawn(move || {
+        std::thread::sleep((turned_false + Duration::from_millis(200)).saturating_duration_since(Instant::now()));
+        drop(ending);
+      });
+      let started = control.spawn(&executable, &args, dir.path().to_str(), true, WorkerRole::PartitionProducer, &guard);
+      revoking.join().unwrap();
+      freeing.join().unwrap();
+      let expected = match case {
+        "guard" => "superseded while its worker waited for a seat",
+        "stop" => "cancelled before worker start",
+        _ => "deadline expired before worker start",
+      };
+      match started {
+        Ok(worker) => {
+          failures.push(format!("{case}: a worker was let run after its {case} check turned false while it waited for a seat"));
+          drop(worker);
+        }
+        Err(error) if !error.contains(expected) => failures.push(format!("{case}: refused for another reason: {error}")),
+        Err(_) => {}
+      }
+      control.stop();
+      drop(inputs);
+      for worker in held { let _ = worker.wait(); }
+      let ran = std::fs::read_dir(dir.path()).unwrap().filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with("ran-")).count();
+      if ran != 3 { failures.push(format!("{case}: {ran} workers ran, not the 3 that held the seats")); }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
   }
 
   #[cfg(target_os = "macos")]

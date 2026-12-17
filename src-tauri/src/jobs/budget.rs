@@ -243,23 +243,30 @@ mod platform {
       Ok(Self { job })
     }
 
-    pub fn spawn(&self, command: &mut Command) -> Result<SharedChild, String> { self.spawn_within(command, SEAT_WAIT) }
+    /// Start a render worker in the job. `before` runs right before every try and may refuse it: what it returns is held through
+    /// the try, given back with the worker it let run, and let go while the worker waits for a seat. So a check it makes under a
+    /// lock it holds is made again after every wait, and nothing waits for a seat while holding it (review of #190, finding 4).
+    pub fn spawn<T>(&self, command: &mut Command, before: impl FnMut(&mut Command) -> Result<T, String>)
+      -> Result<(SharedChild, T), String> { self.spawn_within(command, SEAT_WAIT, before) }
 
     /// `spawn`, waiting at most `wait` for a seat while the job is full. Each try starts the process again: Windows ends the
     /// one it refused, and counts it in the job until every handle to it is closed, so they are all closed before the next.
-    pub(super) fn spawn_within(&self, command: &mut Command, wait: Duration) -> Result<SharedChild, String> {
-      command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+    pub(super) fn spawn_within<T>(&self, command: &mut Command, wait: Duration,
+      mut before: impl FnMut(&mut Command) -> Result<T, String>) -> Result<(SharedChild, T), String> {
       let until = Instant::now() + wait;
       let mut pause = Duration::from_millis(5);
       loop {
+        let held = before(command)?;
+        command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
         let child = SharedChild::spawn(command).map_err(|error| error.to_string())?;
         let refusal = match admit(&child, &self.job, "could not tie the render worker to the export's job", "render worker") {
-          Ok(()) => return Ok(child),
+          Ok(()) => return Ok((child, held)),
           Err(refusal) => refusal,
         };
         let _ = child.kill();
         let _ = child.wait();
         drop(child);
+        drop(held);
         let now = Instant::now();
         if !refusal.full || now >= until { return Err(refusal.text); }
         std::thread::sleep(pause.min(until - now));
@@ -301,8 +308,13 @@ mod platform {
 
   impl Budget {
     pub fn new() -> Result<Self, String> { Ok(Self) }
-    pub fn spawn(&self, command: &mut Command) -> Result<SharedChild, String> {
-      SharedChild::spawn(command).map_err(|error| error.to_string())
+    /// Start a render worker: `before` runs first and may refuse it, and what it returns is given back with the worker. There is
+    /// one try: nothing here holds an export to a number of workers.
+    pub fn spawn<T>(&self, command: &mut Command, mut before: impl FnMut(&mut Command) -> Result<T, String>)
+      -> Result<(SharedChild, T), String> {
+      let held = before(command)?;
+      let child = SharedChild::spawn(command).map_err(|error| error.to_string())?;
+      Ok((child, held))
     }
     pub fn commit_accounting(&self) -> Result<(usize, usize), String> {
       Err("aggregate commit accounting is not available on this platform".into())
@@ -481,7 +493,7 @@ pub(crate) mod tests {
     let mut command = Command::new(std::env::current_exe().unwrap());
     command.args(["--exact", "jobs::budget::tests::allocation_child", "--ignored", "--nocapture"])
       .env("ARTDADDY_BUDGET_ALLOCATION", "complete").stdout(Stdio::piped()).stderr(Stdio::piped());
-    let child = budget.spawn(&mut command).unwrap();
+    let child = started(&budget, &mut command).unwrap();
     let mut output = String::new();
     child.take_stdout().unwrap().read_to_string(&mut output).unwrap();
     let result = child.wait().unwrap();
@@ -504,7 +516,7 @@ pub(crate) mod tests {
     command.args(["--exact", "jobs::budget::tests::allocation_child", "--ignored", "--nocapture"])
       .env("ARTDADDY_BUDGET_ALLOCATION", "hold").env("ARTDADDY_BUDGET_SURVIVAL", &survived)
       .stdin(Stdio::piped()).stdout(Stdio::piped());
-    let child = budget.spawn(&mut command).unwrap();
+    let child = started(&budget, &mut command).unwrap();
     let _input = child.take_stdin().unwrap();
     let mut output = std::io::BufReader::new(child.take_stdout().unwrap());
     let mut line = String::new();
@@ -549,6 +561,11 @@ pub(crate) mod tests {
     command
   }
 
+  /// `Budget::spawn` with no check of its own before each try.
+  fn started(budget: &Budget, command: &mut Command) -> Result<SharedChild, String> {
+    budget.spawn(command, |_| Ok(())).map(|(child, ())| child)
+  }
+
   /// art-daddy/backlog#474, the owner's "Full speed always": every export worker controls its own speed and is never
   /// throttled, so a covered or minimised app window cannot put it on Windows' power-saving clocks. Read back from the
   /// live worker, as Windows holds it.
@@ -556,7 +573,7 @@ pub(crate) mod tests {
   fn every_render_worker_runs_at_full_speed_whatever_the_window_does() {
     let dir = tempfile::tempdir().unwrap();
     let budget = Budget::new().unwrap();
-    let child = budget.spawn(&mut holding_worker(&dir.path().join("survived.txt"))).unwrap();
+    let child = started(&budget, &mut holding_worker(&dir.path().join("survived.txt"))).unwrap();
     let _input = child.take_stdin().unwrap();
     assert_eq!(execution_speed_throttling(child.id()), (true, false),
       "(controls its speed, throttled): Windows still sets the worker's speed from the app's window");
@@ -572,7 +589,7 @@ pub(crate) mod tests {
   fn a_worker_started_while_a_seat_is_being_freed_waits_for_it() {
     let dir = tempfile::tempdir().unwrap();
     let budget = Budget::new().unwrap();
-    let held = (0..3).map(|seat| budget.spawn(&mut holding_worker(&dir.path().join(format!("held-{seat}.txt")))).unwrap())
+    let held = (0..3).map(|seat| started(&budget, &mut holding_worker(&dir.path().join(format!("held-{seat}.txt")))).unwrap())
       .collect::<Vec<_>>();
     let mut inputs = held.iter().map(|child| child.take_stdin().unwrap()).collect::<Vec<_>>();
     let ending = inputs.pop().unwrap();
@@ -580,7 +597,7 @@ pub(crate) mod tests {
       std::thread::sleep(std::time::Duration::from_millis(300));
       drop(ending);
     });
-    let next = budget.spawn(&mut holding_worker(&dir.path().join("next.txt")));
+    let next = started(&budget, &mut holding_worker(&dir.path().join("next.txt")));
     freeing.join().unwrap();
     let next = next.unwrap_or_else(|error| panic!("the job refused a worker while a seat was being freed: {error}"));
     assert!(held[2].try_wait().unwrap().is_some(), "the fourth worker ran beside three others");
@@ -604,19 +621,20 @@ pub(crate) mod tests {
   fn a_job_that_stays_full_refuses_after_its_wait() {
     let dir = tempfile::tempdir().unwrap();
     let budget = Budget::new().unwrap();
-    let mut held = (0..3).map(|seat| budget.spawn(&mut holding_worker(&dir.path().join(format!("held-{seat}.txt")))).unwrap())
+    let mut held = (0..3).map(|seat| started(&budget, &mut holding_worker(&dir.path().join(format!("held-{seat}.txt")))).unwrap())
       .collect::<Vec<_>>();
     let mut inputs = held.iter().map(|child| child.take_stdin().unwrap()).collect::<Vec<_>>();
-    let started = std::time::Instant::now();
-    let refused = budget.spawn_within(&mut holding_worker(&dir.path().join("fourth.txt")), std::time::Duration::from_millis(400));
-    let waited = started.elapsed();
+    let asked = std::time::Instant::now();
+    let refused = budget.spawn_within(&mut holding_worker(&dir.path().join("fourth.txt")), std::time::Duration::from_millis(400),
+      |_| Ok(())).map(|(child, ())| child);
+    let waited = asked.elapsed();
     let error = refused.err().expect("a fourth worker ran beside three live ones");
     assert!(error.contains("could not tie the render worker to the export's job"), "{error}");
     assert!(waited >= std::time::Duration::from_millis(400), "refused after {waited:?}, before its wait ran out");
     for child in &held { assert!(child.try_wait().unwrap().is_none(), "a held worker ended while the fourth waited"); }
     drop(inputs.pop());
     held.pop().unwrap().wait().unwrap();
-    let next = budget.spawn(&mut holding_worker(&dir.path().join("next.txt")))
+    let next = started(&budget, &mut holding_worker(&dir.path().join("next.txt")))
       .unwrap_or_else(|error| panic!("a refused try still fills a seat: {error}"));
     let _next_input = next.take_stdin().unwrap();
     let mut output = std::io::BufReader::new(next.take_stdout().unwrap());
