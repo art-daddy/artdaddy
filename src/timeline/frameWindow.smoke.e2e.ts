@@ -89,7 +89,8 @@ async function referenceFrames(
   return got;
 }
 
-/** The frame window: one frame, written as raw yuv420p so nothing converts it. `seekMargin` as a look asks for it. */
+/** The frame window: one frame, written as raw yuv420p so nothing converts it. `seekMargin` and the layers' marks
+ *  (art-daddy/backlog#273, a showinfo after each layer's cut) as a look asks for them. */
 async function windowFrame(
   tl: Timeline,
   frame: number,
@@ -103,6 +104,7 @@ async function windowFrame(
     {},
     {
       frame,
+      marks: true,
       outputArgs: ["-f", "rawvideo", "-pix_fmt", "yuv420p"],
       ...(seekMargin !== undefined ? { seekMargin: () => seekMargin } : {}),
     },

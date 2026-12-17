@@ -15,6 +15,7 @@ import { shortHash } from "./media";
 import { withAssScratch, type AssFile } from "./assScratch";
 import { OVERLAY_FONT_FILE } from "./inspectOverlay";
 import { overviewPass, PASS_LOGLEVEL, passFrameTimes } from "./keyframePass";
+import { ffmpegFailure } from "./mediaFrames";
 import { runScratchDirName } from "./tempNames";
 
 export const OVERVIEW = {
@@ -348,7 +349,9 @@ export async function makeStoryboard(
       ),
     );
     if (r.code !== 0 || !(await ctx.store.exists(out)))
-      throw new Error(`composing the overview failed: ${stderrExcerpt(r.stderr, 300)}`);
+      throw new Error(
+        `composing the overview failed: ${ffmpegFailure(r.stderr) ?? stderrExcerpt(r.stderr, 300)}`,
+      );
     const tileTimes = kept.map((k) => Math.round(k.t * 1000) / 1000);
     await ctx.store.writeText(meta, JSON.stringify(tileTimes));
     return { path: out, tile_times: tileTimes };
