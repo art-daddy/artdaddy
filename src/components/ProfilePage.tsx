@@ -4,7 +4,13 @@ import { useEffect, useSyncExternalStore } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { signOutDesktop } from "../api/desktopAuth";
-import { formatCredits, getUsage, refreshUsage, subscribeUsage } from "../api/usage";
+import {
+  formatCredits,
+  getUsage,
+  refreshUsage,
+  subscribeUsage,
+  withoutFreeCredits,
+} from "../api/usage";
 import { BRAND } from "../brand";
 import { formatDate } from "../billing/format";
 import { freeGrantMessage } from "../billing/messages";
@@ -96,9 +102,14 @@ export default function ProfilePage() {
                 <p className="mt-2 text-xs text-red-400">
                   {usage.billing !== undefined ? (
                     // Where paid plans are open: the case as the agent says it, and the way to the plans, which also
-                    // keep working while free AI is paused for everyone.
+                    // keep working while free AI is paused for everyone. An account the server gives no free credits
+                    // never had any: it is out of credits, never at a limit it reached, and the line below says why.
                     <>
-                      {usage.globalPaused ? FREE_AI_PAUSED : CREDIT_LIMIT_REACHED}{" "}
+                      {usage.globalPaused
+                        ? FREE_AI_PAUSED
+                        : withoutFreeCredits(usage)
+                          ? OUT_OF_CREDITS
+                          : CREDIT_LIMIT_REACHED}{" "}
                       <DiscordCreditsCta />
                     </>
                   ) : usage.globalPaused ? (

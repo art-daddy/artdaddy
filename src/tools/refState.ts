@@ -14,6 +14,7 @@
 // The same holds for a linked file the user moved (UJ-014): the ref is right and the file is offline. And for a file the person is still
 // importing (UJ-088): the name is right and the file is on its way in; the conformance test walks that case too.
 import { ArtDaddyError } from "../lib/errors";
+import { refusalWithPlansOpen } from "../lib/outOfCredits";
 import type { ClientToolContext } from "./context";
 import { generationWait, type GenerationWait } from "./generationWait";
 import { importingMatch, type ImportingRow } from "./importing";
@@ -77,9 +78,7 @@ export async function unresolvedRef(
     return { error: importing ? importingRefMessage(importing, use) : whenUnknown };
   }
   if (pending.status === "failed") {
-    return {
-      error: `'${ref}' failed to generate${failureReason(pending.error)}, so there is no file to ${use}. Generate it again or use different media — do not retry this ref.`,
-    };
+    return { error: failedToGenerate(ref, `there is no file to ${use}`, pending.error) };
   }
   if (ctx.surface !== "mcp") {
     return {
@@ -114,6 +113,15 @@ export function importingRefError(
 
 /** `: <reason>` when the provider gave one. */
 const failureReason = (why?: string): string => (why ? `: ${why}` : "");
+
+/** What a ref whose generation failed is, and what to do. A generation refused for credits where paid plans were open
+ *  already says, in sentences of its own, not to retry and what to tell the person: they follow the ref's sentence, and
+ *  nothing is added that would tell the agent to generate it again. Any other failure, and a refusal written while
+ *  billing was off, reads as it always did. */
+function failedToGenerate(ref: string, outcome: string, why?: string): string {
+  if (why && refusalWithPlansOpen(why)) return `'${ref}' failed to generate, so ${outcome}. ${why}`;
+  return `'${ref}' failed to generate${failureReason(why)}, so ${outcome}. Generate it again or use different media — do not retry this ref.`;
+}
 
 /** How long is left, in words an outside caller can plan around. */
 const timeLeft = (wait: GenerationWait): string =>
@@ -172,7 +180,7 @@ export async function pendingPlacementRefusal(
 
 /** The same for a generation that failed: there is nothing to wait for and the ref cannot be placed. */
 export function failedPlacementMessage(ref: string, why?: string): string {
-  return `'${ref}' failed to generate${failureReason(why)}, so it cannot be placed. Generate it again or use different media — do not retry this ref.`;
+  return failedToGenerate(ref, "it cannot be placed", why);
 }
 
 /** `{ok:false}` shape for the same, for the tools that return rather than throw. */

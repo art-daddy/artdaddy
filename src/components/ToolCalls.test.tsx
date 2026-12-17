@@ -1,10 +1,12 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { creditWallFromBody } from "../api/creditWall";
 import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
 import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLink";
 import { DISCORD_URL } from "../lib/community";
 import { resetLiveWait, useLiveWait } from "../store/liveWait";
+import { samples } from "../test/billingKit";
 import { ClientToolRegistry } from "../tools/registry";
 import ToolCalls from "./ToolCalls";
 import { buildRows, summarizeCall, type SummaryContext, type ToolCallView } from "./toolSummary";
@@ -443,5 +445,63 @@ describe("a call refused for credits while paid plans are open", () => {
     );
     expect(screen.queryByRole("button", { name: /get more credits/i })).toBeNull();
     open.mockRestore();
+  });
+
+  // A card keeps the words it was refused with (art-daddy/backlog#798): a pause for everyone that ends, or starts, after
+  // the refusal changes nothing in what it says.
+  it("keeps the case each call was refused for when a pause for everyone ends, or starts", async () => {
+    await balance({ used: 120, remaining: 380, pause_scope: "global" });
+    const whilePaused = await refused({ scope: "global", used: 9000, limit: 9000 });
+    await balance({});
+    const atTheLimit = await refused({ used: 500, limit: 500 });
+    const cards = () => (
+      <>
+        <ToolCalls calls={[whilePaused]} ctx={ctx} />
+        <ToolCalls calls={[atTheLimit]} ctx={ctx} />
+      </>
+    );
+    const view = render(cards());
+    const said = () => [
+      screen.getByText(/^Free AI is paused for everyone right now\./),
+      screen.getByText(/^Credit limit reached\./),
+    ];
+    expect(said()).toHaveLength(2);
+    await balance({ used: 120, remaining: 380, pause_scope: "global" }); // a pause for everyone starts
+    view.rerender(cards());
+    expect(said()).toHaveLength(2);
+    await balance({ used: 120, remaining: 380, over: false }); // and ends
+    view.rerender(cards());
+    expect(said()).toHaveLength(2);
+    expect(screen.getAllByRole("button", { name: "Get more credits" })).toHaveLength(2);
+  });
+
+  // An account the server gives no free credits never had any, so it reached no limit (art-daddy/backlog#800): the card
+  // says it is out of credits and offers the plans, and its own text says why, in the words the profile shows. From the
+  // payloads the real server produced.
+  it("says out of credits for an account with no free credits, and why, never a limit it reached", async () => {
+    await balance(samples.usage_no_free_credits_device_claimed);
+    const reg = new ClientToolRegistry().register("generate_image", () => {
+      throw creditWallFromBody(
+        JSON.stringify(samples.refused_402_no_free_credits_device_claimed.body),
+      );
+    });
+    const card = call(
+      "generate_image",
+      {},
+      (await reg.run("generate_image", {})) as Record<string, unknown>,
+    );
+    render(<ToolCalls calls={[card]} ctx={ctx} />);
+    expect(screen.getByText(/^Out of credits\./)).toBeInTheDocument();
+    expect(screen.queryByText(/credit limit|reached/i)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
+    expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(
+      screen.getByText(
+        /This computer has already received its free credits on another account\. You can get more credits on the Plans & credits screen/,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/credit limit|discord/i)).toBeNull();
   });
 });

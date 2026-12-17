@@ -9,7 +9,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setClerkTokenProvider } from "../api/auth";
 import { clearUsage, refreshUsage } from "../api/usage";
+import { formatDate } from "../billing/format";
+import { freeGrantMessage } from "../billing/messages";
+import { parseFreeGrant } from "../billing/parse";
 import { useAuth } from "../store/auth";
+import { samples } from "../test/billingKit";
 import type { ClientToolContext } from "../tools/context";
 import { __resetProjectJobs, whenGenerationsSettle } from "../tools/genJobs";
 import { dispatch } from "./bridge";
@@ -190,10 +194,14 @@ describe("a paid generation over MCP that meets the credit wall, where paid plan
     );
     expect(text).toContain("Do NOT retry this or any other paid tool");
     expect(text).not.toMatch(/don't have enough|paused|Discord/i);
+    // What the generation knows (nothing was submitted) and the refusal are sentences of their own
+    // (art-daddy/backlog#797): never "nothing was charged. the credit limit is reached".
+    expect(text).toContain("nothing was charged. The credit limit is reached");
+    expect(text).not.toMatch(/[.!?] [a-z]/);
   });
 
   it("one request needs more than is left: the agent is told to say so with both numbers, never that the limit is reached", async () => {
-    const { then } = await refusedForThisRequest({ ...SOME_LEFT, billing: "live" });
+    const { first, then } = await refusedForThisRequest({ ...SOME_LEFT, billing: "live" });
     const text = then.content[0].text;
     expect(text).toContain(
       `Tell the user, in these words or close to them: \\"You don't have enough credits for this: it needs up to 200 and you have 40 left. You can get more on the Plans & credits screen in ArtDaddy, or see plans and prices at ${PRICING}\\".`,
@@ -203,6 +211,13 @@ describe("a paid generation over MCP that meets the credit wall, where paid plan
     expect(text).toMatch(/offer a smaller or cheaper request, and ask the user to approve it/);
     expect(text).toContain("other work that fits the remaining credit is not blocked");
     expect(text).not.toMatch(/credit limit|paused|Discord/i);
+    // The ref's sentence, then the refusal's own (art-daddy/backlog#797): no ". ," where they meet, and nothing that tells
+    // the agent to generate it again, which the refusal says not to do.
+    const ref = (JSON.parse(first.content[0].text) as { media_ref: string }).media_ref;
+    expect(text).toContain(`'${ref}' failed to generate, so `);
+    expect(text).toMatch(/failed to generate, so [^.]+\. This request needs up to 200 credits/);
+    expect(text).not.toMatch(/[.!?]\s*,/);
+    expect(text).not.toMatch(/Generate it again/i);
   });
 
   it("free AI paused for everyone: the agent is told to say so, that paid plans keep working, with the plans screen and the pricing page", async () => {
@@ -213,7 +228,34 @@ describe("a paid generation over MCP that meets the credit wall, where paid plan
     expect(text).not.toMatch(
       /reached your credit limit|their own credits|don't have enough|Discord/i,
     );
+    expect(text).toContain(
+      "The shared AI budget is paused, so this was not submitted and nothing was charged. ArtDaddy's shared AI budget is used up for now",
+    );
+    expect(text).not.toMatch(/[.!?] [a-z]/);
   });
+
+  // An account the server gives no free credits (its computer already received the one free grant, or the grant waits for
+  // it) never had any, so it reached no limit (art-daddy/backlog#800): the agent is told to say why, in the words the
+  // profile shows, with the plans screen and the pricing page. The balances are the ones the real server reports.
+  it.each(["device_claimed", "grants_paused", "no_device", "unavailable"])(
+    "no free credits (%s): the agent is told to say why, with the plans screen and the pricing page, never a limit reached",
+    async (reason) => {
+      const usage = samples[`usage_no_free_credits_${reason}`];
+      const text = (await refusedAtOnce(usage)).content[0].text;
+      const why = freeGrantMessage(parseFreeGrant(usage.free_grant)!, {
+        canBuy: false,
+        formatDate,
+      });
+      expect(text).toContain(
+        `tell the user, in these words or close to them: \\"${why} You can get more credits on the ${PLANS}. Plans and prices: ${PRICING}\\", and stop.`,
+      );
+      expect(text).toContain("Do NOT retry this or any other paid tool");
+      expect(text).not.toMatch(
+        /credit limit|limit is reached|don't have enough|paused for everyone|Discord/i,
+      );
+      expect(text).not.toMatch(/[.!?] [a-z]/);
+    },
+  );
 });
 
 describe("the same over MCP where paid plans are not open: the words it always had", () => {
@@ -229,6 +271,18 @@ describe("the same over MCP where paid plans are not open: the words it always h
       "Ask the user to approve a smaller or cheaper request before substituting anything",
     );
     expect(text).not.toMatch(/Plans & credits|pricing|Tell the user, in these words/i);
+    // The ref's sentence as it always was (art-daddy/backlog#797 changes it only where paid plans are open).
+    expect(text).toMatch(/failed to generate: This request needs up to 200 credits/);
+    expect(text).toContain("Generate it again or use different media — do not retry this ref.");
+  });
+
+  // No free credits with billing off: what any account out of credits was always told.
+  it("no free credits: out of credits, and the Discord", async () => {
+    const usage = { ...samples.usage_no_free_credits_device_claimed };
+    delete usage.billing;
+    const text = (await refusedAtOnce(usage)).content[0].text;
+    expect(text).toContain(`tell the user they are out of credits, tell them they can ${DISCORD}`);
+    expect(text).not.toMatch(/Plans & credits|pricing|free credits|this computer/i);
   });
 
   it("paused for everyone: AI generation is paused for everyone, and the Discord", async () => {

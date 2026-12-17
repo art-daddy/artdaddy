@@ -155,6 +155,66 @@ describe("markOverLimit", () => {
     );
   });
 
+  // The server keeps exact decimal balances and sends its own `remaining`, while `limit - used` here can fall one
+  // floating-point step below it: a 500-credit grant plus 0.1 credits bought, 0.3 used, leaves 499.8, but 500.1 - 0.3 is
+  // 499.79999999999995. A request that needs more than is left is still that, never the credits used up
+  // (art-daddy/backlog#799).
+  it("tells a request that needs more than is left from credits used up, at every decimal balance", async () => {
+    const { markOverLimit, getUsage, CreditLimitError } = await load();
+    const { isOutOfCredits } = await import("../lib/outOfCredits");
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 10_000_000 }),
+        fc.integer({ min: 0, max: 10_000_000 }),
+        fc.integer({ min: 0, max: 10_000_000 }),
+        fc.integer({ min: 1, max: 1_000_000 }),
+        (usedK, freeK, paidK, excessK) => {
+          fc.pre(freeK + paidK > usedK);
+          // Thousandths of a credit, as the server's JSON carries them.
+          const used = usedK / 1000;
+          const limit = (freeK + paidK) / 1000;
+          const remaining = (freeK + paidK - usedK) / 1000;
+          const requested = (freeK + paidK - usedK + excessK) / 1000;
+          const detail = { used, limit, remaining, requested, scope: "user" };
+          markOverLimit(detail);
+          expect(getUsage()).toMatchObject({ over: false, remaining });
+          const error = new CreditLimitError(detail);
+          expect(error.code).toBe("credit_request_unaffordable");
+          expect(isOutOfCredits(error.message)).toBe(false);
+        },
+      ),
+      { examples: [[300, 500_000, 100, 1_000]] },
+    );
+  });
+
+  // The other direction: a refusal whose `remaining` is more than its own balance leaves, by a thousandth or more, is
+  // still ambiguous, and blocks.
+  it("still blocks a refusal that claims more left than its balance leaves", async () => {
+    const { markOverLimit, getUsage, CreditLimitError } = await load();
+    const { isOutOfCredits, CREDIT_LIMIT } = await import("../lib/outOfCredits");
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 10_000_000 }),
+        fc.integer({ min: 0, max: 10_000_000 }),
+        fc.integer({ min: 1, max: 1_000_000 }),
+        fc.integer({ min: 1, max: 1_000_000 }),
+        (usedK, limitK, extraK, excessK) => {
+          fc.pre(limitK >= usedK);
+          const used = usedK / 1000;
+          const limit = limitK / 1000;
+          const remaining = (limitK - usedK + extraK) / 1000;
+          const requested = (limitK - usedK + extraK + excessK) / 1000;
+          const detail = { used, limit, remaining, requested, scope: "user" };
+          markOverLimit(detail);
+          expect(getUsage()).toMatchObject({ over: true, remaining: 0 });
+          const error = new CreditLimitError(detail);
+          expect(error.code).toBe(CREDIT_LIMIT);
+          expect(isOutOfCredits(error.message)).toBe(true);
+        },
+      ),
+    );
+  });
+
   it("clears a prior exhausted mirror and can still be cleared on sign-out", async () => {
     const { markOverLimit, clearUsage, getUsage } = await load();
     markOverLimit({ used: 100, limit: 100 });
@@ -683,6 +743,18 @@ describe("CreditLimitError", () => {
         "substituting anything; other work that fits the remaining credit is not blocked.",
     };
     const reservation = { used: 460, limit: 500, remaining: 40, requested: 200, scope: "user" };
+    // The refusal before a paid call (src/tools/genJobs.ts) and one for an account the server gives no free credits:
+    // with billing off both keep the words they always had, lowercase join included (art-daddy/backlog#797, #800 change
+    // them only where paid plans are open).
+    const beforeSubmitting =
+      "no credit left (500 of 500 used), so this was not submitted and nothing was charged";
+    const noFreeCredits = {
+      error: "credit_limit_reached",
+      scope: "user",
+      used: 0,
+      limit: 0,
+      free_grant: { state: "pending", reason: "device_claimed" },
+    };
     for (const said of [
       {},
       { billing: null },
@@ -702,6 +774,11 @@ describe("CreditLimitError", () => {
       expect(new usage.CreditLimitError(null).message, why).toBe(before.user);
       expect(new usage.CreditLimitError({ scope: "global" }).message, why).toBe(before.global);
       expect(new usage.CreditLimitError(reservation).message, why).toBe(before.reservation);
+      expect(new usage.CreditLimitError(null, beforeSubmitting).message, why).toBe(
+        `[credit_limit] ${beforeSubmitting}. ${before.user.slice("[credit_limit] ".length)}`,
+      );
+      expect(new usage.CreditLimitError(noFreeCredits).message, why).toBe(before.user);
+      expect(new usage.CreditLimitError(noFreeCredits).userMessage, why).toBe("Out of credits.");
       expect(new usage.CreditLimitError(null).userMessage, why).toBe("Out of credits.");
       expect(new usage.CreditLimitError({ scope: "global" }).userMessage, why).toBe(
         "AI generation is paused for everyone right now.",
@@ -763,24 +840,94 @@ describe("CreditLimitError", () => {
       },
     );
 
-    // From the payloads the real billing server produced: an account with no credits, refused by a 402, read by the one
-    // reader every paid request uses.
-    it("names the plans screen for a refusal exactly as the real server sends it", async () => {
-      const samples = serverFixtures.samples as unknown as Record<string, { body?: unknown }>;
-      const usage = await load();
-      vi.stubGlobal(
-        "fetch",
-        vi.fn(async () => jsonResponse(samples.usage_no_free_credits_device_claimed)),
-      );
-      await usage.refreshUsage();
-      expect(usage.getUsage().billing).toBe("test");
-      const { creditWallFromBody } = await import("./creditWall");
-      const refused = creditWallFromBody(
-        JSON.stringify(samples.refused_402_no_free_credits_device_claimed.body),
-      );
+    // From the payloads the real billing server produced: an account it gives no free credits (its computer already
+    // received the one free grant, or the grant waits for it), refused by a 402, read by the one reader every paid request
+    // uses. It never had credits, so it reached no limit: the agent says the server's reason in the words the profile shows,
+    // and where to get credits (art-daddy/backlog#800).
+    it.each(["device_claimed", "grants_paused", "no_device", "unavailable"])(
+      "tells an account with no free credits (%s) why, and where to get credits, never that it reached a limit",
+      async (reason) => {
+        const samples = serverFixtures.samples as unknown as Record<string, { body?: unknown }>;
+        const usage = await load();
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(async () => jsonResponse(samples[`usage_no_free_credits_${reason}`])),
+        );
+        await usage.refreshUsage();
+        expect(usage.getUsage().billing).toBe("test");
+        const { creditWallFromBody } = await import("./creditWall");
+        const { freeGrantMessage } = await import("../billing/messages");
+        const { formatDate } = await import("../billing/format");
+        const { isOutOfCredits, outOfCreditsHeadline } = await import("../lib/outOfCredits");
+        const body = samples[`refused_402_no_free_credits_${reason}`].body;
+        const refused = creditWallFromBody(JSON.stringify(body));
+        const grant = usage.getUsage().freeGrant;
+        expect(grant?.reason).toBe(reason);
+        const why = freeGrantMessage(grant!, { canBuy: false, formatDate });
+        expect(refused.message).toContain(quoted(`${why} You can get more credits ${WHERE}`));
+        expect(refused.message).not.toMatch(
+          /credit limit|reached|discord|don't have enough|for everyone/i,
+        );
+        expect(refused.message).toMatch(/do not retry this or any other paid tool/i);
+        expect(isOutOfCredits(refused.message)).toBe(true);
+        expect(refused.userMessage).toBe("Out of credits.");
+        expect(outOfCreditsHeadline(refused.message)).toBe("Out of credits.");
+      },
+    );
+
+    it("still says the credit limit to a subscriber with no free credits who spent what they bought", async () => {
+      const grant = { state: "pending", reason: "device_claimed" };
+      const { CreditLimitError } = await withBilling({
+        used: 6500,
+        limit: 6500,
+        free_grant: grant,
+      });
+      const refused = new CreditLimitError({
+        error: "credit_limit_reached",
+        scope: "user",
+        used: 6500,
+        limit: 6500,
+        free_grant: grant,
+      });
       expect(refused.message).toContain(quoted(EXHAUSTED));
-      expect(refused.message).not.toMatch(/discord|don't have enough/i);
       expect(refused.userMessage).toBe("Credit limit reached.");
+    });
+
+    // Each part of a refusal is a sentence of its own (art-daddy/backlog#797): what the caller knows (that nothing was
+    // submitted), the refusal, and the words to say. Never "nothing was charged. the credit limit is reached".
+    it("joins what the caller knows and the refusal as sentences, in every case", async () => {
+      const contexts = [
+        undefined,
+        "no credit left (500 of 500 used), so this was not submitted and nothing was charged",
+        "the shared AI budget is paused, so this was not submitted and nothing was charged",
+        "Nothing was uploaded",
+      ];
+      const cases: Array<[Record<string, unknown>, unknown]> = [
+        [{}, { used: 500, limit: 500 }],
+        [{ used: 120, remaining: 380, pause_scope: "global" }, { scope: "global" }],
+        [
+          { used: 460, remaining: 40, over: false },
+          { used: 460, limit: 500, remaining: 40, requested: 200, scope: "user" },
+        ],
+        [
+          { used: 0, limit: 0, free_grant: { state: "pending", reason: "device_claimed" } },
+          {
+            scope: "user",
+            used: 0,
+            limit: 0,
+            free_grant: { state: "pending", reason: "device_claimed" },
+          },
+        ],
+      ];
+      for (const [reply, detail] of cases) {
+        const { CreditLimitError } = await withBilling(reply);
+        for (const context of contexts) {
+          const told = new CreditLimitError(detail, context).message.replace(/^\[[a-z_:]+\] /, "");
+          const why = JSON.stringify({ detail, context });
+          expect(told[0], why).toBe(told[0].toUpperCase());
+          expect(told, why).not.toMatch(/[.!?]\s+[a-z]/);
+        }
+      }
     });
 
     // One request that needs more than is left is not the credit limit: other work that fits still runs, so the words

@@ -1,13 +1,6 @@
-import { useState, useSyncExternalStore } from "react";
+import { useState } from "react";
 
-import { getUsage, subscribeUsage } from "../api/usage";
-import {
-  CREDIT_LIMIT_REACHED,
-  FREE_AI_PAUSED,
-  isOutOfCredits,
-  OUT_OF_CREDITS,
-  pausedWithPlansOpen,
-} from "../lib/outOfCredits";
+import { isOutOfCredits, outOfCreditsHeadline } from "../lib/outOfCredits";
 import { useLiveWait, type LiveCall } from "../store/liveWait";
 import DiscordCreditsCta from "./DiscordCreditsCta";
 import { useNow } from "./liveClock";
@@ -25,10 +18,6 @@ const NOTHING_LIVE: readonly LiveCall[] = [];
  *  so a long look never sits there silent. */
 export default function ToolCalls({ calls, ctx }: { calls: ToolCallView[]; ctx: SummaryContext }) {
   const [open, setOpen] = useState(false);
-  // Where paid plans are open, a call refused for credits says the case as the chat's plate does: the credit limit, or
-  // while free AI is paused for everyone, that pause, never that the person's own credits ran out.
-  const plansOpen = useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
-  const paused = useSyncExternalStore(subscribeUsage, () => pausedWithPlansOpen(getUsage()));
   const running = calls.some((c) => c.running);
   const runningIds = running
     ? calls.filter((c) => c.running && c.callId).map((c) => c.callId as string)
@@ -85,13 +74,13 @@ export default function ToolCalls({ calls, ctx }: { calls: ToolCallView[]; ctx: 
       )}
 
       {/* The first failure's real message, without expanding: a summary that only said
-          "Couldn't export the video" would leave the user with nowhere to go. */}
+          "Couldn't export the video" would leave the user with nowhere to go. A call refused for credits says the case
+          its refusal was written for, as the chat's plate does, whatever the balance says later. */}
       {!open && failed.length > 0 && failed[0].error && (
         <div className="mt-0.5 pl-5 text-red-300/80">
           {isOutOfCredits(failed[0].error) ? (
             <>
-              {paused ? FREE_AI_PAUSED : plansOpen ? CREDIT_LIMIT_REACHED : OUT_OF_CREDITS}{" "}
-              <DiscordCreditsCta />
+              {outOfCreditsHeadline(failed[0].error)} <DiscordCreditsCta />
             </>
           ) : (
             failed[0].error

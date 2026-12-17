@@ -58,6 +58,7 @@ import DiscordCreditsCta from "../components/DiscordCreditsCta";
 import ProfilePage from "../components/ProfilePage";
 import StatusBar from "../components/StatusBar";
 import { endBilling, grantBilling } from "../test/billingKit";
+import serverFixtures from "./fixtures/server.json";
 import { __resetBillingRequests, billingRequestVersion, takeBillingRequest } from "./returnLink";
 
 const usageWith = (extra: Partial<UsageState> = {}): UsageState => ({
@@ -264,5 +265,43 @@ describe("the profile page", () => {
     expect(screen.queryByText(/Credit limit|Out of credits|AI generation is paused/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
     expect(takeBillingRequest()).toMatchObject({ version: 1, kind: "open" });
+  });
+
+  // An account the server gives no free credits never had any to spend (art-daddy/backlog#800): it is out of credits and
+  // the server's reason says why, never that it reached a limit. From the balance the real server reports for it.
+  it.each(["device_claimed", "grants_paused", "no_device", "unavailable"])(
+    "never tells an account with no free credits (%s) that it reached its credit limit",
+    (reason) => {
+      const samples = serverFixtures.samples as unknown as Record<string, Record<string, unknown>>;
+      const sample = samples[`usage_no_free_credits_${reason}`];
+      mocks.usage = usageWith({
+        used: Number(sample.used),
+        limit: Number(sample.limit),
+        remaining: Number(sample.remaining),
+        over: sample.over === true,
+        billing: "test",
+        freeGrant: sample.free_grant as UsageState["freeGrant"],
+      });
+      show();
+      expect(screen.queryByText(/Credit limit|reached/)).toBeNull();
+      expect(screen.getByText(/Out of credits\./)).toBeInTheDocument();
+      expect(screen.getByText(/free credits/i)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
+      expect(takeBillingRequest()).toMatchObject({ version: 1, kind: "open" });
+    },
+  );
+
+  it("still says the credit limit for a subscriber with no free credits who spent what they bought", () => {
+    mocks.usage = usageWith({
+      used: 6500,
+      limit: 6500,
+      remaining: 0,
+      over: true,
+      billing: "live",
+      freeGrant: { state: "pending", reason: "device_claimed", resumes_at: null },
+    });
+    show();
+    expect(screen.getByText(/Credit limit reached\./)).toBeInTheDocument();
+    expect(screen.queryByText(/Out of credits/)).toBeNull();
   });
 });
