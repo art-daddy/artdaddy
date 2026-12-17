@@ -31,9 +31,12 @@
 # signal this shell can catch may end it. Whatever ran `git push` being stopped closes the pipe this hook writes to:
 # with SIGPIPE ignored, the next write only fails and the hook carries on to its own verdict. A hang-up, Ctrl+C,
 # Ctrl+\, a termination and every other signal that would end this shell end it as a failure. The last lines add the
-# signals only some systems have (EMT, PWR and the real-time 32 to 64); a shell without one skips it. SIGKILL cannot
-# be caught: `kill -9` of this shell still lets the push through on Windows. src/test/prePushScope.test.ts sends this
-# hook every signal its shell lists.
+# signals only some systems have (EMT, PWR) and, on the MSYS and Cygwin runtime only, its real-time signals 32 to 64 by
+# number. Elsewhere git reads a death by a signal as a failure anyway, and zsh (which can run as sh) numbers its ZERR
+# and DEBUG traps 32 and 33: `exit 1` on them would refuse every push. A shell without one of these signals skips it.
+# What a trap cannot close (art-daddy/backlog#815): SIGKILL cannot be caught, so `kill -9` of this shell still lets the
+# push through on Windows, and so can a signal that arrives while the shell starts, before these lines run.
+# src/test/prePushScope.test.ts sends this hook every signal its shell lists, and runs it under zsh where zsh is.
 trap '' PIPE
 trap 'exit 129' HUP
 trap 'exit 130' INT
@@ -42,11 +45,17 @@ trap 'exit 143' TERM
 trap 'exit 1' ILL TRAP ABRT FPE BUS SEGV SYS ALRM XCPU XFSZ VTALRM PROF USR1 USR2
 trap 'exit 1' EMT 2>/dev/null
 trap 'exit 1' PWR 2>/dev/null
-sig=32
-while [ "$sig" -le 64 ]; do
-  trap 'exit 1' "$sig" 2>/dev/null
-  sig=$((sig + 1))
-done
+case "$(uname -s 2>/dev/null || /usr/bin/uname -s 2>/dev/null)" in
+  MINGW*|MSYS*|CYGWIN*)
+    if [ -z "${ZSH_VERSION-}" ]; then
+      sig=32
+      while [ "$sig" -le 64 ]; do
+        trap 'exit 1' "$sig" 2>/dev/null
+        sig=$((sig + 1))
+      done
+    fi
+    ;;
+esac
 
 NL='
 '
@@ -119,15 +128,22 @@ $TIPS
 EOF
   fi
 
-  # The files the pushed commits touch, leaving out commits a remote-tracking branch already holds.
+  # The files the pushed commits touch, leaving out commits a remote-tracking branch already holds. A listing that fails
+  # refuses the push: its empty list would let the checks below pass without running them.
   CHANGED=""
   while read -r tip base; do
     [ -n "$tip" ] || continue
     if git cat-file -e "$base^{commit}" 2>/dev/null; then
-      CHANGED="$CHANGED$(git log --format= --name-only --no-renames "$tip" --not "$base" --remotes </dev/null)$NL"
+      FILES=$(git log --format= --name-only --no-renames "$tip" --not "$base" --remotes </dev/null)
     else
-      CHANGED="$CHANGED$(git log --format= --name-only --no-renames "$tip" --not --remotes </dev/null)$NL"
+      FILES=$(git log --format= --name-only --no-renames "$tip" --not --remotes </dev/null)
     fi
+    # $? is the status of the git log that ran
+    if [ $? -ne 0 ]; then
+      echo "[pre-push] could not list the files the commits up to $tip change (git log failed) - push aborted."
+      exit 1
+    fi
+    CHANGED="$CHANGED$FILES$NL"
   done <<EOF
 $TIPS
 EOF

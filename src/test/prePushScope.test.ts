@@ -9,8 +9,9 @@
  * So the routing is checked against the config that decides it, not against a copy of the rule. What is asserted is
  * what the push ran, and whether it was stopped. And a push lands only when the hook passes, even when nobody reads its
  * output any more or its shell is sent a signal: those tests go through a real `git push` into a bare repository and
- * read what the remote holds afterwards, but one, which sends the hook every signal its shell lists and reads its exit
- * code the way git does.
+ * read what the remote holds afterwards and the hook's exit code as git read it (git's trace2 events), but one, which
+ * sends the hook every signal its shell lists and reads its exit code the way git does. Where zsh is (macOS can make it
+ * /bin/sh), the hook also runs under it.
  */
 import { spawn, spawnSync } from "node:child_process";
 import {
@@ -69,6 +70,7 @@ function posixShell(): string | null {
 }
 
 const SHELL = posixShell();
+const ZSH = which("zsh");
 
 // Writes "<name>\t<arguments>\t<ARTDADDY_SPEND_KEYS or unset>" and fails when the call matches HOOK_TEST_FAIL. A call that
 // matches HOOK_TEST_WAIT first sends HOOK_TEST_SIGNAL, if set, to its parent (the hook's own shell) and marks that it did,
@@ -258,10 +260,17 @@ class Sandbox {
     return Object.assign(env, environment);
   }
 
-  push(lines: string[], environment: Record<string, string> = {}): Pushed {
+  // The real hook, run by `shell` (a POSIX shell by default) under the name `argv0`, as git runs it with `lines` on its
+  // stdin.
+  push(
+    lines: string[],
+    environment: Record<string, string> = {},
+    interpreter: { shell: string; argv0?: string } = { shell: SHELL as string },
+  ): Pushed {
     const env = this.env(environment);
     rmSync(this.log, { force: true });
-    const done = spawnSync(SHELL as string, [posix(HOOK)], {
+    const done = spawnSync(interpreter.shell, [posix(HOOK)], {
+      ...(interpreter.argv0 === undefined ? {} : { argv0: interpreter.argv0 }),
       cwd: this.repo,
       env,
       input: lines.map((line) => `${line}\n`).join(""),
@@ -283,13 +292,16 @@ class Sandbox {
   // A real `git push` of this sandbox into a bare repository beside it, through the real hook. The stand-in call that
   // matches `wait` holds the hook until the test releases it; meanwhile, with `cutOff`, the test closes its ends of git's
   // stdout and stderr, which is what stopping the shell that ran `git push` does to the hook: its next write goes to a
-  // closed pipe. Answers what the remote's ref holds afterwards (null: the push did not land).
+  // closed pipe. With `signal`, that call first sends it to the hook's shell, and the push goes on only once it marked
+  // the signal sent. Answers what the remote's ref holds afterwards (null: the push did not land) and the hook's exit
+  // code as git read it.
   async pushThroughGit(
     remoteRef: string,
     options: { wait: string; checksPass: boolean; cutOff?: boolean; signal?: string },
-  ): Promise<{ landed: string | null; output: string }> {
+  ): Promise<{ landed: string | null; output: string; hookCode: number }> {
     const remote = join(this.top, "remote.git");
     const box = join(this.top, "box");
+    const trace = join(this.top, "trace2.json");
     mkdirSync(box, { recursive: true });
     git(this.top, "init", "-q", "--bare", remote);
     const env = this.env({
@@ -297,6 +309,7 @@ class Sandbox {
       HOOK_TEST_EXIT: options.checksPass ? "0" : "1",
       HOOK_TEST_SIGNAL: options.signal ?? "",
       HOOK_TEST_BOX: posix(box),
+      GIT_TRACE2_EVENT: trace,
     });
     const child = spawn(
       "git",
@@ -313,28 +326,25 @@ class Sandbox {
         await sleep(50);
       if (!existsSync(join(box, "started")))
         throw new Error(`the hook never reached the call that waits (${options.wait}):\n${output}`);
+      // the stand-in marks the signal sent once its kill succeeded, before it marks that it started
+      if (options.signal && !existsSync(join(box, "sent")))
+        throw new Error(`SIG${options.signal} was never sent to the hook's shell:\n${output}`);
       if (options.cutOff) {
         child.stdout.destroy();
         child.stderr.destroy();
         output += "\n(output cut off here)";
       }
-      // the signal is on its way from the stand-in to the hook's shell
-      if (options.signal) await sleep(1000);
       writeFileSync(join(box, "release"), "");
       await within(ended, SLOW - 30_000, `git push did not end:\n${output}`);
     } finally {
       writeFileSync(join(box, "release"), "");
       if (child.exitCode === null && child.signalCode === null) child.kill();
     }
-    const held = spawnSync(
-      "git",
-      [`--git-dir=${remote}`, "rev-parse", "--verify", "-q", remoteRef],
-      {
-        env: isolated(this.top),
-        encoding: "utf8",
-      },
-    );
-    return { landed: held.stdout.trim() || null, output };
+    return {
+      landed: refIn(remote, remoteRef, this.top),
+      output,
+      hookCode: hookExitReadByGit(trace),
+    };
   }
 
   // The real hook, run as git runs it for the push of a work branch at `tip`, whose call that matches `wait` fails
@@ -398,6 +408,47 @@ async function atMost<T, R>(
 // WEXITSTATUS is the code & 0xff); elsewhere a death by a signal is a failure too.
 const gitReadsAFailure = (code: number | null): boolean =>
   code === null || (process.platform === "win32" ? (code & 0xff) !== 0 : code !== 0);
+
+// The pre-push hook's exit code as git itself read it: the code of git's trace2 child_exit event for the child it
+// started as that hook.
+function hookExitReadByGit(trace: string): number {
+  const events = readFileSync(trace, "utf8")
+    .split("\n")
+    .filter((entry) => entry.trim() !== "")
+    .map((entry) => JSON.parse(entry) as Record<string, unknown>);
+  const starts = events.filter(
+    (event) => event.event === "child_start" && event.hook_name === "pre-push",
+  );
+  const start = starts.length === 1 ? starts[0] : undefined;
+  if (start === undefined) throw new Error(`git started the pre-push hook ${starts.length} times`);
+  const ends = events.filter(
+    (event) =>
+      event.event === "child_exit" && event.sid === start.sid && event.child_id === start.child_id,
+  );
+  const code = ends.length === 1 ? ends[0]?.code : undefined;
+  if (typeof code !== "number") throw new Error("git never saw the pre-push hook end");
+  return code;
+}
+
+// What `ref` of the bare repository `remote` holds; null when it has no such ref. A query that fails throws, so a
+// broken query cannot pass for an absent ref.
+function refIn(remote: string, ref: string, ceiling: string): string | null {
+  const query = spawnSync(
+    "git",
+    [`--git-dir=${remote}`, "for-each-ref", "--format=%(refname) %(objectname)", ref],
+    { env: isolated(ceiling), encoding: "utf8" },
+  );
+  if (query.status !== 0)
+    throw new Error(`the query of ${ref} in ${remote} failed: ${query.error ?? query.stderr}`);
+  const held = query.stdout
+    .split(/\r?\n/)
+    .map((entry) => entry.split(" "))
+    .find(([name]) => name === ref);
+  return held?.[1] ?? null;
+}
+
+// The exit code each of these signals' traps gives the hook.
+const TRAPPED_EXIT: Record<string, number> = { HUP: 129, INT: 130, QUIT: 131, TERM: 143 };
 
 // Never sent to the hook: SIGKILL cannot be caught (`kill -9` of the hook's shell still lets the push through, the one
 // signal left), and the stop signals stop the shell instead of ending it (git waits; nothing is pushed while it is
@@ -785,6 +836,59 @@ describe.skipIf(SHELL === null)(
       SLOW,
     );
 
+    // A listing of the changed files that fails (an interrupted git log, a broken repository) once left the list empty,
+    // and the quick check passed with nothing checked. Here the pushed tip is a commit the repository does not have.
+    it.each([
+      ["a base the repository holds", true],
+      ["no base (a new branch)", false],
+    ])(
+      "a listing of the changed files that fails refuses the push: %s",
+      (_case, withBase) => {
+        const box = sandbox();
+        const missing = "1".repeat(40);
+
+        const pushed = box.push([line("refs/heads/work/x", missing, withBase ? box.base : ZEROS)]);
+
+        expect(pushed.status, pushed.output).not.toBe(0);
+        expect(pushed.output).toContain("push aborted");
+        expect(pushed.output).not.toContain("quick check passed");
+        expect(ran(pushed, "npx")).toEqual([]);
+      },
+      SLOW,
+    );
+
+    // /bin/sh can be zsh (macOS can select it), and zsh numbers its ZERR and DEBUG traps 32 and 33: the traps of the
+    // hook's first lines must leave those alone, or every push is refused before any check runs.
+    describe.skipIf(ZSH === null)("under zsh", () => {
+      it.each([
+        ["run as sh", "sh"],
+        ["run as zsh", "zsh"],
+      ])(
+        "%s, a work-branch push runs its checks and passes, and a failing check refuses it",
+        (_case, argv0) => {
+          const box = sandbox();
+          const tip = box.change("work", { "src/feature/thing.ts": "export const thing = 2;\n" });
+          const interpreter = { shell: ZSH as string, argv0 };
+
+          const passing = box.push([line("refs/heads/work/x", tip)], {}, interpreter);
+          const failing = box.push(
+            [line("refs/heads/work/x", tip)],
+            { HOOK_TEST_FAIL: "npx tsc*" },
+            interpreter,
+          );
+
+          expect(passing.status, passing.output).toBe(0);
+          expect(ran(passing, "npx tsc"), passing.output).toHaveLength(1);
+          expect(ran(passing, "npx vitest run"), passing.output).toHaveLength(1);
+          expect(passing.output).toContain("quick check passed");
+          expect(failing.status, failing.output).not.toBe(0);
+          expect(failing.output).toContain("type check FAILED");
+          expect(ran(failing, "npx vitest run")).toEqual([]);
+        },
+        SLOW,
+      );
+    });
+
     // Two pushes once reached origin with no passing hook, each at the moment the shell running `git push` was stopped:
     // the hook's next write went to a closed pipe, its shell died of SIGPIPE, and Git for Windows took that death for a
     // pass, because it reads a death by signal N (exit code N*256) as 0. The hook's own verdict must decide.
@@ -819,19 +923,26 @@ describe.skipIf(SHELL === null)(
 
           const pushed = await box.pushThroughGit(remoteRef, { wait, checksPass, cutOff });
 
-          if (checksPass)
+          if (checksPass) {
+            expect(pushed.hookCode, `the hook did not pass:\n${pushed.output}`).toBe(0);
             expect(pushed.landed, `a passing hook did not push:\n${pushed.output}`).toBe(tip);
-          else
+          } else {
+            expect(
+              pushed.hookCode,
+              `git did not read the check's failure from the hook:\n${pushed.output}`,
+            ).toBe(1);
             expect(
               pushed.landed,
               `the push landed although a check failed:\n${pushed.output}`,
             ).toBeNull();
+          }
         },
         SLOW,
       );
 
       // A hang-up (a closed terminal), Ctrl+C, Ctrl+\ or a termination. Untrapped, a hang-up or a termination killed the
-      // hook's shell and the push landed; Ctrl+C and Ctrl+\ reached a shell that let its check finish and passed.
+      // hook's shell and the push landed; Ctrl+C and Ctrl+\ reached a shell that let its check finish and passed. The
+      // hook's exit code as git read it shows the signal was received (on Windows a death by it reads as 0).
       it.each(["HUP", "INT", "QUIT", "TERM"])(
         "SIG%s to the hook's shell stops it, even when every check passes",
         async (signal) => {
@@ -844,6 +955,10 @@ describe.skipIf(SHELL === null)(
             signal,
           });
 
+          expect(
+            pushed.hookCode,
+            `git read the hook's exit as ${pushed.hookCode} after SIG${signal}:\n${pushed.output}`,
+          ).toBe(TRAPPED_EXIT[signal]);
           expect(
             pushed.landed,
             `SIG${signal} reached the hook's shell and the push still landed:\n${pushed.output}`,
