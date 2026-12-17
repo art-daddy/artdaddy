@@ -12,6 +12,7 @@ import {
   overviewPass,
   passFrameTimes,
   pickFrames,
+  TIE_S,
 } from "./keyframePass";
 import { emulatePass, packetsOf, type PacketFile } from "../test/lookPassEmulator";
 
@@ -30,6 +31,9 @@ function frameArgs(p: ReturnType<typeof framesPass>): string[] {
 }
 
 const near = (a: number, b: number): boolean => Math.abs(a - b) < 1e-6;
+/** How far an overview pass's end may sit from the end of the span asked: its seek point and its stop are each counted
+ *  to the millisecond (half a millisecond off at most), plus a double's rounding. */
+const END_TIE = 0.001 + 1e-6;
 
 describe("framesPass over a wide span: the keyframes near the times asked, and nothing else", () => {
   it("decodes exactly the keyframes within NEAR_S of a time asked, inside the span, and one past the end", () => {
@@ -157,18 +161,32 @@ describe("overviewPass: the first keyframe at or after each candidate, at most o
             `[0:v]trim=end=${p.end},showinfo`,
           ];
           const got = emulatePass(args, file).rel.map((r) => Math.round((p.ss + r) * 1000) / 1000);
-          const want = [
+          // What the overview should show, from the span asked rather than from the pass: the first keyframe at or after
+          // each candidate, before the span's end. The pass counts that end to the millisecond twice (its seek point,
+          // `-ss` to 3 places, and its stop), so a keyframe within a millisecond of the end may fall on either side.
+          const firsts = [
             ...new Set(
               cands
                 .map((c) => keys.find((k) => k >= c))
-                .filter((k): k is number => k !== undefined && k < p.ss + p.end - 1e-6),
+                .filter((k): k is number => k !== undefined),
             ),
           ];
-          expect(got).toHaveLength(want.length);
-          want.forEach((k, i) => expect(Math.abs(got[i] - k)).toBeLessThanOrEqual(0.002));
+          const must = firsts.filter((k) => k < end - END_TIE);
+          const may = firsts.filter((k) => k < end + END_TIE);
+          expect(got.length).toBeGreaterThanOrEqual(must.length);
+          expect(got.length).toBeLessThanOrEqual(may.length);
+          got.forEach((g, i) => expect(Math.abs(g - may[i])).toBeLessThanOrEqual(0.002));
         },
       ),
-      { numRuns: 60 },
+      {
+        numRuns: 60,
+        // Ends CI runs hit (art-daddy/backlog#807), run first every time: a keyframe a microsecond before the end, and one
+        // half a millisecond after it (3000 s against 2999.9995 s, which the pass's stop rounds up to 3000).
+        examples: [
+          [0.0000010000000005838672, 5, 5],
+          [0.0000010000001111620804, 2999.9995, 40],
+        ],
+      },
     );
   });
 });
@@ -187,10 +205,30 @@ describe("pickFrames: which frame each time gets", () => {
             const best = Math.min(...d);
             if (!(best <= NEAR_S + 1e-3)) return expect(picks[i]).toBeNull();
             expect(picks[i]).not.toBeNull();
-            expect(d[picks[i]!]).toBeCloseTo(best, 9);
+            const p = picks[i]!;
+            // The nearest, the earlier on a tie: every frame before the pick is further away, and none after it is
+            // nearer by more than a tie (plus a few ulps of the subtraction that measures it).
+            d.forEach((dj, j) => {
+              if (j < p) expect(dj).toBeGreaterThan(d[p]);
+              else expect(d[p] - dj).toBeLessThanOrEqual(TIE_S + 16 * Number.EPSILON);
+            });
           });
         },
       ),
+      {
+        // A tie a CI run hit (art-daddy/backlog#807) and one like it, run first every time: a later frame nearer by half
+        // a nanosecond.
+        examples: [
+          [
+            [4.999999858590343e-10, 0],
+            [0.5014750948743742, 0],
+          ],
+          [
+            [5e-10, 0],
+            [5e-10, 0],
+          ],
+        ],
+      },
     );
   });
 

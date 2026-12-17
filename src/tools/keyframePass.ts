@@ -12,6 +12,10 @@
 /** Keyframes within this many seconds of a time asked are decoded, and the nearest is its frame: a file whose keyframes
  *  are further apart than twice this leaves a time without one, which is then seeked to as before. */
 export const NEAR_S = 10;
+/** Two distances from a time asked that differ by no more than this many seconds are a tie, which the earlier frame wins:
+ *  far above the rounding of a source time in a double (under 1e-11 s in a day-long file), far below the millisecond a
+ *  frame's time is counted in. */
+export const TIE_S = 1e-9;
 /** A span whose every frame takes no more than this many decodes is read whole, and each time gets its exact frame. */
 export const EXACT_MAX_FRAMES = 1200;
 /** How far before the first time an exact pass starts, so that time's frame is never the pass's first. */
@@ -134,7 +138,8 @@ export function passFrameTimes(stderr: string, ss: number): number[] {
 }
 
 /** Which of the pass's frames (their times, in order) each time asked gets: the nearest keyframe within {@link NEAR_S}
- *  (an earlier one on a tie), or for an exact pass the first frame at or after it. Null where none qualifies. */
+ *  (an earlier one on a tie, {@link TIE_S}), or for an exact pass the first frame at or after it. Null where none
+ *  qualifies. */
 export function pickFrames(
   frames: readonly number[],
   times: readonly number[],
@@ -149,7 +154,7 @@ export function pickFrames(
       }
       const d = Math.abs(f - t);
       if (d > NEAR_S + 1e-3) return;
-      if (best === null || d < Math.abs(frames[best] - t) - 1e-9) best = i;
+      if (best === null || d < Math.abs(frames[best] - t) - TIE_S) best = i;
     });
     return best;
   });
