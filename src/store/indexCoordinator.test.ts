@@ -86,7 +86,10 @@ const fakeStore = (
     resolveRef: vi.fn(async (r: string) =>
       offline.has(r) ? null : /^[A-Za-z]:\//.test(r) ? r : `C:/p/${r}`,
     ),
-    offlineMedia: vi.fn(async (r: string) => (offline.has(r) ? { id: r, path: r } : null)),
+    // An offline row is always a linked one: copied media lives in the project (store.ts isOffline).
+    offlineMedia: vi.fn(async (r: string) =>
+      offline.has(r) ? { id: r, path: r, external: true } : null,
+    ),
     // Every file is on disk but the ones a test takes offline.
     exists: vi.fn(async (p: string) => !offline.has(p)),
   };
@@ -713,6 +716,49 @@ describe("IndexCoordinator", () => {
         }
       },
     );
+
+    // review-230 r3, finding 2: a job can find its file gone, and the drive come back, between two of the editor's
+    // checks of the linked files. No badge changed, so no sweep ran, and nothing queued the job again, ever.
+    it("queues what waited for a file once a check finds that file, with no sweep", async () => {
+      const TALK = "D:/Downloads/charla.mp4";
+      const OTHER = "D:/Downloads/otra.mp4";
+      const VIDEO = "D:/Downloads/hero.mp4";
+      const offline = new Set([TALK, OTHER, VIDEO]);
+      const store = fakeStore([{ id: "v1", path: VIDEO }], offline);
+      const c = new IndexCoordinator(store, makeRunner, vi.fn(), vi.fn());
+      const ran = () =>
+        [...ensureTranscript.mock.calls, ...runWhisper.mock.calls]
+          .map((k) => {
+            const call = k as unknown[];
+            return `${String(call[1])}|${String(call[3] ?? "")}`;
+          })
+          .sort();
+      const proxied = () => processImportedMedia.mock.calls.map((k) => (k as unknown[])[2]);
+      try {
+        await c.sweep(tl([{ media_ref: "v1", kind: "video" }]));
+        expect(prioritizeTranscript("C:/p", TALK, "es")).toBe(true);
+        expect(prioritizeTranscript("C:/p", OTHER, "es")).toBe(true);
+        await settle(() => store.offlineMedia.mock.calls.length >= 4);
+        await new Promise((r) => setTimeout(r, 50));
+        expect(ran()).toEqual([]);
+        expect(proxied()).toEqual([]);
+
+        // All three are back on disk; the check found two of them.
+        offline.clear();
+        c.filesBack([
+          { id: "media_talk", path: TALK, external: true },
+          { id: "v1", path: VIDEO, external: true },
+        ]);
+        await settle(() => ran().length > 1 && proxied().length > 0);
+        await new Promise((r) => setTimeout(r, 50));
+        // The film's own transcript and copy, and the one asked for in Spanish; not the other file's.
+        expect(ran()).toEqual([`${TALK}|es`, `${VIDEO}|`].sort());
+        expect(proxied()).toEqual([VIDEO]);
+        expect(reportAppError).not.toHaveBeenCalled();
+      } finally {
+        c.dispose();
+      }
+    });
   });
 
   // review-230 r2, R2-3: the library read as having no rows when it could not be read, and the indexer took that

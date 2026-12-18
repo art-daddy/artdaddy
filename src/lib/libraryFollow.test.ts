@@ -10,14 +10,32 @@ import type { FileNode } from "../api/types";
 import { MemFs } from "../test/timelineKit";
 import { INTERNAL_DIR, joinPath, type LibraryClip, ProjectStoreAccess } from "../tools/store";
 import { followProjectFiles } from "./libraryFollow";
+import { type ShownTree, treeNodes } from "./libraryNodes";
 
 const DIR = "C:/proj";
 const CATALOG = joinPath(DIR, INTERNAL_DIR, "library.json");
 
-/** The disk, with reads of the library that fail while another program holds the file. */
+/** The disk, with reads of the library that fail while another program holds the file, and a project
+ *  folder the filesystem may not answer about for a moment (`denied`): the plugin's `exists` then
+ *  says no, as the app's own did (review-230 r3, finding 3), `existsSure` refuses and reads fail. */
 class Disk extends MemFs {
   catalogReadsFailing = 0;
+  denied = false;
+  deniedAsked = 0;
+  private refused(p: string): boolean {
+    if (!this.denied || !joinPath(p).startsWith(DIR)) return false;
+    this.deniedAsked += 1;
+    return true;
+  }
+  async exists(p: string): Promise<boolean> {
+    return this.refused(p) ? false : super.exists(p);
+  }
+  async existsSure(p: string): Promise<boolean> {
+    if (this.refused(p)) throw new Error(`EACCES: permission denied, stat '${p}'`);
+    return super.exists(p);
+  }
   async readTextFile(p: string): Promise<string> {
+    if (this.refused(p)) throw new Error(`EACCES: permission denied, open '${p}'`);
     if (this.catalogReadsFailing > 0 && joinPath(p) === CATALOG) {
       this.catalogReadsFailing -= 1;
       throw new Error(`EBUSY: resource busy or locked, open '${p}'`);
@@ -34,8 +52,15 @@ const film = (name: string): LibraryClip => ({
   external: true,
 });
 
-const ids = (tree: readonly FileNode[] | undefined): string[] =>
-  (tree ?? []).map((n) => n.path).sort();
+/** The nodes a view was told, in order: by blocks, or as one list (how the red run on code before
+ *  review-230 r3 tells them). */
+const nodesOf = (tree: ShownTree | undefined): readonly FileNode[] =>
+  !tree ? [] : Array.isArray(tree) ? (tree as readonly FileNode[]) : treeNodes(tree);
+
+const ids = (tree: ShownTree | undefined): string[] =>
+  nodesOf(tree)
+    .map((n) => n.path)
+    .sort();
 
 let stops: Array<() => void> = [];
 afterEach(() => {
@@ -53,7 +78,7 @@ function followed(...films: LibraryClip[]) {
     disk.files.set(CATALOG, JSON.stringify({ version: 1, clips: library, folders: [] }, null, 2));
   for (const f of films) disk.files.set(joinPath(f.path), "bytes");
   write();
-  const trees: FileNode[][] = [];
+  const trees: ShownTree[] = [];
   const failures: unknown[] = [];
   stops.push(
     followProjectFiles(
@@ -119,6 +144,24 @@ describe("the project's file list, following the library", () => {
     await vi.waitFor(() => expect(p.disk.catalogReadsFailing).toBe(0));
     p.imported(film("b"), false);
     await vi.waitFor(() => expect(p.shown()).toEqual(["media_a", "media_b"]), { timeout: 4000 });
+    for (const tree of p.trees.slice(before)) expect(ids(tree)).toContain("media_a");
+  });
+
+  // review-230 r3, finding 3: a project folder the filesystem could not answer about read as no
+  // library: the list was shown emptied, and as that read had "worked", nothing read it again.
+  it("never shows the library emptied while the filesystem cannot tell whether it is there", async () => {
+    const p = followed(film("a"));
+    await vi.waitFor(() => expect(p.shown()).toEqual(["media_a"]));
+    const before = p.trees.length;
+    p.disk.denied = true;
+    window.dispatchEvent(
+      new CustomEvent("artdaddy:files-changed", { detail: { full: true, changes: [] } }),
+    );
+    await vi.waitFor(() => expect(p.failures.length).toBeGreaterThan(0));
+    p.disk.denied = false;
+    p.imported(film("b"), false);
+    await vi.waitFor(() => expect(p.shown()).toEqual(["media_a", "media_b"]), { timeout: 4000 });
+    expect(p.disk.deniedAsked).toBeGreaterThan(0);
     for (const tree of p.trees.slice(before)) expect(ids(tree)).toContain("media_a");
   });
 });

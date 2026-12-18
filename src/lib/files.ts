@@ -87,7 +87,9 @@ export async function listProjectFiles(
       strictDepth: 1,
     });
   } catch (e) {
-    if (await store.exists(store.projectDir).catch(() => true)) throw e;
+    // Only a project that is surely not there is empty: one the filesystem could not answer about
+    // is the failure it was (review-230 r3, finding 3).
+    if (await store.existsSure(store.projectDir).catch(() => true)) throw e;
     return [];
   }
   // Show the library's CONTENTS at the tree root (not a nested `library` node).

@@ -134,6 +134,15 @@ const loudKey = (j: LoudJob): string =>
     ? `loudness\u0000${j.source}`
     : `loudness\u0000${j.source}\u0000${j.start ?? 0}-${j.end ?? "end"}`;
 
+/** Work that waits for its file to come back: the `pass` a sweep queues for `source`, or the
+ *  transcript a caller asked for (`job`). `abs` is the file, as the library's row names it. */
+interface Parked {
+  abs: string;
+  pass: Pass;
+  source: string;
+  job?: TxJob;
+}
+
 type Measured = Loudness | { error: string };
 
 /** The desktop-only modules a drain needs, resolved once rather than per job. */
@@ -197,9 +206,10 @@ export class IndexCoordinator {
     { result: Promise<Measured>; settle: (m: Measured) => void }
   >();
   private readonly seen = new Set<string>(); // `${pass}\0${source}` already enqueued
-  /** Transcripts a caller asked for, parked because their file was offline, by {@link txKey}: the
-   *  next sweep puts them back ({@link unpark}). */
-  private readonly parked = new Map<string, TxJob>();
+  /** What waited for its file because the file was offline, by its key: put back when a check finds
+   *  that file again ({@link filesBack}), and a transcript a caller asked for by the next sweep too
+   *  ({@link unpark}), since a sweep queues only the default work of what the library has. */
+  private readonly parked = new Map<string, Parked>();
   private readonly attempts = new Map<string, number>();
   private engineAttempts = 0;
   private engineDown = false;
@@ -510,6 +520,7 @@ export class IndexCoordinator {
     if (this.seen.has(key)) return;
     if (pass === "transcript" && this.engineDown) return; // this machine cannot transcribe
     this.seen.add(key);
+    this.parked.delete(key); // queued again: it waits for nothing now
     if (pass === "proxy") {
       this.proxyQ.push(source);
       if (!this.proxyRunning) void this.drainProxies();
@@ -606,16 +617,24 @@ export class IndexCoordinator {
   }
 
   /** A linked file the user moved or deleted is OFFLINE, not failing (UJ-014): the library panel
-   *  shows it with Relink, so nothing is attempted, reported or counted against it. Released to the
-   *  next sweep, so Relink (which announces itself and re-sweeps) or a drive coming back picks it up.
-   *  A transcript a caller asked for is kept for the next sweep to put back (review-230 r2, R2-4):
-   *  a sweep queues only the default work of what is on the timeline, so one asked for in a language,
-   *  for a part, or of a film on no track was made by nothing once its file was back. */
+   *  shows it with Relink, so nothing is attempted, reported or counted against it. The work is kept
+   *  until its file is back: a check that finds the file queues it again ({@link filesBack}), and so
+   *  does a sweep, which also queues what Relink or a drive coming back changed. A transcript a caller
+   *  asked for is kept for the next sweep too (review-230 r2, R2-4): a sweep queues only the default
+   *  work of what is on the timeline, so one asked for in a language, for a part, or of a film on no
+   *  track was made by nothing once its file was back. A look's own part of a file's loudness is
+   *  not kept: the look was told the file is offline. */
   private async parkedOffline(key: string, source: string, job?: TxJob): Promise<boolean> {
-    if (!(await this.offlineRow(source).catch(() => null))) return false;
+    const row = await this.offlineRow(source).catch(() => null);
+    if (!row) return false;
     this.seen.delete(key);
-    if (job && (job.urgent || job.language || job.window) && !this.disposed)
-      this.parked.set(key, job);
+    if (this.disposed) return true;
+    const pass = key.slice(0, key.indexOf("\u0000")) as Pass;
+    const asked = job && (job.urgent || job.language || job.window) ? job : undefined;
+    if (asked || key === `${pass}\u0000${source}`) {
+      const abs = clipAbs(this.store.projectDir, row).replace(/\\/g, "/");
+      this.parked.set(key, { abs, pass, source, job: asked });
+    }
     return true;
   }
 
@@ -632,18 +651,46 @@ export class IndexCoordinator {
     return this.store.offlineMedia(source);
   }
 
-  /** Queue again what was parked offline: a file that is still offline parks it again. */
+  /** Queue again the transcripts a caller asked for that were parked offline: a file that is still
+   *  offline parks one again. The default work is the sweep's that calls this: it queues it for
+   *  what the library still has. */
   private unpark(): void {
-    if (this.disposed || this.engineDown || this.parked.size === 0) return;
-    const jobs = [...this.parked];
-    this.parked.clear();
-    for (const [key, job] of jobs) {
+    if (this.disposed || this.parked.size === 0) return;
+    this.requeue([...this.parked].filter(([, p]) => p.job).map(([key]) => key));
+  }
+
+  /** Linked files a check found where the library says they are (store/editor.ts asks about every
+   *  linked file when the window comes to the front and every minute): what waited for one of them
+   *  is queued again now, whatever the badges showed. A job can find its file gone and the file come
+   *  back between two checks, and then no badge changed and no sweep ran, so nothing queued it again
+   *  (review-230 r3, finding 2). Only work for these files is touched. */
+  filesBack(rows: readonly LibraryClip[]): void {
+    if (this.disposed || this.parked.size === 0 || rows.length === 0) return;
+    const back = new Set(rows.map((c) => clipAbs(this.store.projectDir, c).replace(/\\/g, "/")));
+    this.requeue([...this.parked].filter(([, p]) => back.has(p.abs)).map(([key]) => key));
+  }
+
+  /** Queue the parked work `keys` names: a file still offline parks it again. A transcript asked
+   *  for waits on while the speech engine cannot start (Retry on it sweeps). */
+  private requeue(keys: readonly string[]): void {
+    let tx = false;
+    for (const key of keys) {
+      const p = this.parked.get(key);
+      if (!p) continue;
+      if (!p.job) {
+        this.parked.delete(key);
+        this.enqueue(p.pass, p.source);
+        continue;
+      }
+      if (this.engineDown) continue;
+      this.parked.delete(key);
       if (this.seen.has(key) || this.txCurrent.has(key)) continue;
       this.seen.add(key);
-      if (job.urgent) this.txQ.unshift(job);
-      else this.txQ.push(job);
+      if (p.job.urgent) this.txQ.unshift(p.job);
+      else this.txQ.push(p.job);
+      tx = true;
     }
-    if (this.txQ.length > 0 && !this.txRunning) void this.drainTranscripts();
+    if (tx && !this.txRunning) void this.drainTranscripts();
   }
 
   /** The runner + desktop-only modules a drain needs. Null on the web build (no runner),

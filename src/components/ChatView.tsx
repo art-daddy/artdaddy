@@ -21,6 +21,7 @@ import { BRAND } from "../brand";
 import { isOutOfCredits, pausedWithPlansOpen } from "../lib/outOfCredits";
 import DiscordCreditsCta from "./DiscordCreditsCta";
 import { followProjectFiles } from "../lib/libraryFollow";
+import { NO_TREE, type ShownTree, treeNodes } from "../lib/libraryNodes";
 import { onOsDragOver, onOsDrop, webOwnsFileDrops } from "../lib/osDrop";
 import {
   acceptDroppedFiles,
@@ -208,7 +209,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   // The project's files, for the @ / Add-context picker to list its media from when it opens.
-  const projectFiles = useRef<FileNode[]>([]);
+  const projectFiles = useRef<ShownTree>(NO_TREE);
   const [picker, setPicker] = useState<{
     query: string;
     options: MentionOption[];
@@ -305,11 +306,12 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     void send(first, withFootage);
   }, [projectId, transcriptId, aiReady, closing, streaming, uploading, turns, send, attachments]);
 
-  // The files for the @ / Add-context picker; follows the library like FileTree does. Kept as they come, and their
-  // media listed when the picker opens: listed (and the whole chat drawn again) on every file a folder link added,
-  // they cost a pass over the library per file (review-230 r2 of backlog#740, R2-1).
+  // The files for the @ / Add-context picker; follows the library like FileTree does. Kept as they come (the
+  // blocks of lib/libraryNodes.ts, not one list copied per file), and their media listed when the picker opens:
+  // listed (and the whole chat drawn again) on every file a folder link added, they cost a pass over the library
+  // per file (review-230 r2 of backlog#740, R2-1; r3, finding 1).
   useEffect(() => {
-    projectFiles.current = [];
+    projectFiles.current = NO_TREE;
     if (!projectId) return;
     return followProjectFiles(projectId, { tree: (t) => void (projectFiles.current = t) });
   }, [projectId]);
@@ -325,7 +327,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
         playheadFrame: ed.timeline ? frameAtSeconds(ed.playhead, fps) : null,
         selectedRange: ed.selectedRange,
         selectedGap: ed.selectedGap,
-        media: collectMediaRefs(projectFiles.current),
+        media: collectMediaRefs(treeNodes(projectFiles.current)),
       },
       query,
     );

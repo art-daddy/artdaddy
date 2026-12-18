@@ -24,6 +24,10 @@ export interface FsLike {
    *  checked at once instead of a round trip per file (backlog#740). Optional: without it each
    *  path goes through `exists`. */
   existsMany?(paths: string[]): Promise<boolean[]>;
+  /** Whether `path` is there, REFUSING when the filesystem could not tell (a folder this user may
+   *  not read, a drive that did not answer), where `exists` says no: for a read that takes "not
+   *  there" for "empty" (review-230 r3, finding 3). Optional: without it `exists` answers. */
+  existsSure?(path: string): Promise<boolean>;
   readTextFile(path: string): Promise<string>;
   writeTextFile(path: string, contents: string): Promise<void>;
   mkdir(path: string): Promise<void>;
@@ -428,16 +432,17 @@ export class ProjectStoreAccess {
 
   /** The library's rows for a view that follows them: {@link listClips} answers a library it cannot
    *  read with no rows, which a view would show as the library emptied (review-230 r2, R2-3). Here
-   *  only a library that is not there is empty; one there that cannot be read, or that is not a
-   *  library, throws. Sets nothing aside: the editor's open does that, and tells the person. */
+   *  only a library that is not there is empty; one there that cannot be read, that is not a
+   *  library, or whose folder the filesystem could not answer about (review-230 r3, finding 3),
+   *  throws. Sets nothing aside: the editor's open does that, and tells the person. */
   async readClips(): Promise<LibraryClip[]> {
     const p = this.catalogPath();
-    if (!(await this.fs.exists(p))) return [];
+    if (!(await this.existsSure(p))) return [];
     let text: string;
     try {
       text = await this.fs.readTextFile(p);
     } catch (e) {
-      if (!(await this.fs.exists(p))) return [];
+      if (!(await this.existsSure(p).catch(() => true))) return [];
       throw e;
     }
     const data = JSON.parse(text) as { clips?: unknown } | null;
@@ -699,6 +704,11 @@ export class ProjectStoreAccess {
 
   exists(path: string): Promise<boolean> {
     return this.fs.exists(path);
+  }
+  /** {@link FsLike.existsSure}: whether `path` is there, refusing when the filesystem could not
+   *  tell. For a read that would take "not there" for "empty". */
+  existsSure(path: string): Promise<boolean> {
+    return this.fs.existsSure ? this.fs.existsSure(path) : this.fs.exists(path);
   }
   readText(path: string): Promise<string> {
     return this.fs.readTextFile(path);

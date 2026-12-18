@@ -242,16 +242,31 @@ fn read_range_blocking(path: &str, offset: u64, max_bytes: usize) -> Result<Vec<
 /// linked file still there, is a name free). The fs plugin's `exists` is a SYNC command, so it
 /// runs on the window's thread: a folder import made hundreds of them per file and froze the
 /// window for up to half a minute (backlog#740). Off that thread like `probe_media_file`, and one
-/// call answers a whole library.
+/// call answers a whole library. `null` for a path the filesystem could not answer about.
 #[tauri::command]
-async fn paths_exist(paths: Vec<String>) -> Result<Vec<bool>, String> {
+async fn paths_exist(paths: Vec<String>) -> Result<Vec<Option<bool>>, String> {
   tauri::async_runtime::spawn_blocking(move || paths_exist_blocking(&paths))
     .await
     .map_err(|e| e.to_string())
 }
 
-fn paths_exist_blocking(paths: &[String]) -> Vec<bool> {
-  paths.iter().map(|p| std::path::Path::new(p).exists()).collect()
+/// `Some(true)` there, `Some(false)` not there, `None` when the filesystem could not tell: a folder
+/// this user may not read, a drive that did not answer. `Path::exists` says no to those too, and a
+/// project's library taken for not there was shown empty, with nothing left to read it again
+/// (review-230 r3, finding 3).
+fn paths_exist_blocking(paths: &[String]) -> Vec<Option<bool>> {
+  paths.iter().map(|p| path_there(p)).collect()
+}
+
+fn path_there(path: &str) -> Option<bool> {
+  if path.is_empty() {
+    return Some(false);
+  }
+  match std::fs::metadata(path) {
+    Ok(_) => Some(true),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+    Err(_) => None,
+  }
 }
 
 fn probe_media_blocking(
@@ -1696,9 +1711,42 @@ mod tests {
         as_text(&file),
         String::new(),
       ];
-      assert_eq!(paths_exist_blocking(&asked), vec![false, true, true, true, true, false]);
+      assert_eq!(
+        paths_exist_blocking(&asked),
+        vec![Some(false), Some(true), Some(true), Some(true), Some(true), Some(false)]
+      );
       assert!(paths_exist_blocking(&[]).is_empty());
       std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// review-230 r3, finding 3: `Path::exists` said no when the filesystem could not answer, and a
+    /// library behind a folder the app could not read was taken for no library at all.
+    #[test]
+    fn says_so_when_the_filesystem_cannot_answer() {
+      let dir = scratch("exists-unanswered");
+      std::fs::create_dir_all(&dir).unwrap();
+      let named = |name: &str| dir.join(name).to_string_lossy().to_string();
+      let asked = vec![named("library\0.json"), named("gone.json")];
+      assert_eq!(paths_exist_blocking(&asked), vec![None, Some(false)]);
+      std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_it_may_not_read_is_not_taken_for_an_empty_one() {
+      use std::os::unix::fs::PermissionsExt;
+      let dir = scratch("exists-denied");
+      let inner = dir.join("internals");
+      std::fs::create_dir_all(&inner).unwrap();
+      let library = inner.join("library.json");
+      std::fs::write(&library, b"{\"clips\":[]}").unwrap();
+      std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o000)).unwrap();
+      // Root reads through any mode, and then the file is simply there.
+      let root = std::fs::read_dir(&inner).is_ok();
+      let answer = paths_exist_blocking(&[library.to_string_lossy().to_string()]);
+      std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o755)).unwrap();
+      std::fs::remove_dir_all(&dir).ok();
+      assert_eq!(answer, vec![if root { Some(true) } else { None }]);
     }
   }
 

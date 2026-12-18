@@ -402,14 +402,16 @@ export const LINKED_CHECK_EVERY_MS = 60_000;
 
 /** Ask whether `linked` files are where they were: when the window gets the focus, when it is shown
  *  again, and every {@link LINKED_CHECK_EVERY_MS} while it is shown; one check at a time, a check
- *  asked for meanwhile running once after it. When a file went or came back, the library is
- *  announced as changed, so every view reads it again and the indexer sweeps, which puts back the
- *  work that waited for the file. Returns the stop. */
+ *  asked for meanwhile running once after it. Every file found is handed to `back`, the indexer's
+ *  retry, whether or not its badge changed: work that found its file gone may be waiting for it
+ *  (review-230 r3, finding 2). When a file went or came back, the library is announced as changed,
+ *  so every view reads it again and the indexer sweeps. Returns the stop. */
 function watchLinkedFiles(
   store: ProjectStoreAccess,
   linked: () => LibraryClip[],
   shown: () => readonly string[],
   live: () => boolean,
+  back: (rows: readonly LibraryClip[]) => void,
 ): () => void {
   let checking = false;
   let again = false;
@@ -428,6 +430,7 @@ function watchLinkedFiles(
         if (rows.length === 0) continue;
         const gone = await store.offlineIds(rows);
         if (stopped || !live()) return;
+        back(rows.filter((c) => !gone.has(c.id)));
         // Compared over the rows asked about: one the library gained meanwhile is not news.
         const asked = new Set(rows.map((c) => String(c.id)));
         const was = new Set(shown().filter((id) => asked.has(id)));
@@ -699,6 +702,7 @@ const editorCreator: StateCreator<EditorState> = (set, get) => {
           follow.linked,
           () => get().mediaOffline,
           () => loadSeq === seq,
+          (rows) => index.filesBack(rows),
         );
         const unsubAll = () => {
           unsub();

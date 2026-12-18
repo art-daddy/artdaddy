@@ -25,6 +25,7 @@ import {
   seededCtx,
 } from "../test/timelineKit";
 import { type FsLike, ProjectStoreAccess } from "../tools/store";
+import { IndexCoordinator } from "./indexCoordinator";
 import { useProjectNotice } from "./projectNotice";
 import {
   _zoomBounds,
@@ -1232,6 +1233,44 @@ describe("offline media", () => {
       await until(() => useEditor.getState().mediaOffline.length > 0);
       expect(useEditor.getState().mediaOffline).toEqual(["media_1"]);
     } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // review-230 r3, finding 2: work that found its file gone waits for it. A file that went and came
+  // back between two checks changes no badge, so the indexer was told only of badge changes and the
+  // work waited for good. Every check hands every file it found to the indexer's retry.
+  it("tells the indexer of every linked file a check finds, when no badge changed", async () => {
+    const until = async (ok: () => boolean): Promise<void> => {
+      for (let i = 0; i < 300 && !ok(); i++) await new Promise((r) => setTimeout(r, 10));
+    };
+    const back = vi.spyOn(IndexCoordinator.prototype, "filesBack");
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const { store, fs } = seedStore(P1, withClip());
+      const CATALOG = `${P1}/internals/library.json`;
+      fs.files.set("D:/Downloads/hero.mp4", "bytes");
+      fs.files.set(
+        CATALOG,
+        lib([
+          { id: "media_1", path: "D:/Downloads/hero.mp4", filename: "hero.mp4", external: true },
+          { id: "media_2", path: "D:/Other/broll.mp4", filename: "broll.mp4", external: true },
+        ]),
+      );
+      const library = fs.files.get(CATALOG);
+      setProjectStoreFactory(() => store);
+      await useEditor.getState().load("p1");
+      await until(() => useEditor.getState().mediaOffline.length > 0);
+      expect(useEditor.getState().mediaOffline).toEqual(["media_2"]);
+      back.mockClear();
+
+      vi.advanceTimersByTime(LINKED_CHECK_EVERY_MS);
+      await until(() => back.mock.calls.length > 0);
+      expect(back.mock.calls.map(([rows]) => rows.map((c) => c.id))).toEqual([["media_1"]]);
+      expect(useEditor.getState().mediaOffline).toEqual(["media_2"]);
+      expect(fs.files.get(CATALOG)).toBe(library);
+    } finally {
+      back.mockRestore();
       vi.useRealTimers();
     }
   });

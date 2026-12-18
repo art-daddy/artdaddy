@@ -251,18 +251,31 @@ export class TauriFs implements FsLike {
   async exists(path: string): Promise<boolean> {
     return (await this.existsMany([path]))[0] === true;
   }
-  /** One answer per path, in order, from one call. The plugin answers when the app cannot (a
-   *  shell without the command). */
+  /** One answer per path, in order, from one call. A path the filesystem could not answer about
+   *  is not there for this answer, as the plugin's own says. The plugin answers when the app
+   *  cannot (a shell without the command). */
   async existsMany(paths: string[]): Promise<boolean[]> {
+    return (await this.existence(paths)).map((there) => there === true);
+  }
+  /** Whether `path` is there, refusing when the filesystem could not tell (a folder this user may
+   *  not read, a drive that did not answer): a library taken for not there was shown empty
+   *  (review-230 r3, finding 3). */
+  async existsSure(path: string): Promise<boolean> {
+    const [there] = await this.existence([path]);
+    if (there === null) throw new Error(`could not tell whether ${path} is there`);
+    return there;
+  }
+  /** `paths_exist`'s answers: yes, no, or null where the filesystem could not tell. */
+  private async existence(paths: string[]): Promise<(boolean | null)[]> {
     if (!paths.length) return [];
     try {
       const answer = await invoke<unknown>("paths_exist", { paths });
       if (
         Array.isArray(answer) &&
         answer.length === paths.length &&
-        answer.every((there) => typeof there === "boolean")
+        answer.every((there) => typeof there === "boolean" || there === null)
       )
-        return answer as boolean[];
+        return answer as (boolean | null)[];
     } catch {
       // Asked below, where a refusal still surfaces as one.
     }

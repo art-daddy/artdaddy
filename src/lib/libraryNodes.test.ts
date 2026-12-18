@@ -6,7 +6,14 @@ import { describe, expect, it } from "vitest";
 
 import type { FileNode } from "../api/types";
 import { listProjectFiles } from "./files";
-import { MAX_ENTRIES, withLibraryRows } from "./libraryNodes";
+import {
+  LibraryTree,
+  MAX_ENTRIES,
+  TREE_BLOCK,
+  type TreeBlock,
+  treeNodes,
+  withLibraryRows,
+} from "./libraryNodes";
 import { joinPath, type DirEntry, type LibraryClip, ProjectStoreAccess } from "../tools/store";
 
 const DIR = "C:/proj";
@@ -96,7 +103,7 @@ describe("the rows an import adds to a library tree already shown", () => {
       { selector: (f) => f.name.toLowerCase(), maxLength: 24 },
     );
     await fc.assert(
-      fc.asyncProperty(files, async (plan) => {
+      fc.asyncProperty(files, fc.integer({ min: 1, max: 4 }), async (plan, blockSize) => {
         const before: Project = { copied: [], inFolder: [], linked: [], present: new Set() };
         const after: Project = { copied: [], inFolder: [], linked: [], present: new Set() };
         const added: LibraryClip[] = [];
@@ -129,7 +136,8 @@ describe("the rows an import adds to a library tree already shown", () => {
 
         const shown = await listProjectFiles("proj", storeOf(before));
         const asShown = JSON.parse(JSON.stringify(shown)) as FileNode[];
-        const next = withLibraryRows(shown, added, offline);
+        // Blocks of a few nodes, so that rows go into, split and leave blocks among many.
+        const next = withLibraryRows(shown, added, offline, blockSize);
 
         expect(next).toEqual(await listProjectFiles("proj", storeOf(after)));
         expect(shown).toEqual(asShown);
@@ -178,5 +186,66 @@ describe("the rows an import adds to a library tree already shown", () => {
       else expect(next).toBeNull();
       expect(walked.length === onDisk + 1).toBe(onDisk === MAX_ENTRIES - 2);
     }
+  });
+});
+
+// A view of the library redrew, and each view copied, the whole tree for every film a folder linked: 1 + 2 + ... + N
+// nodes over the folder, and twice the films cost four times the work (review-230 r3, finding 1). A view is told the
+// tree by blocks, and only the blocks a row went into are new.
+describe("telling a view the rows an import adds", () => {
+  /** `films` rows added one at a time (the `order(i)`th film i-th) to a tree of `before` files, each told to a view
+   *  as it went in: the node slots the view was told that it did not hold already (a block it holds is the same
+   *  object; the list of blocks is new each time) and the most blocks new at once. */
+  function told(before: number, films: number, order: (i: number) => number = (i) => i) {
+    const name = (i: number): string => `clip-${String(i).padStart(4, "0")}.mp4`;
+    const tree = new LibraryTree(
+      Array.from({ length: before }, (_, i) => ({
+        name: `old-${String(i).padStart(4, "0")}.mp4`,
+        path: `media_old_${i}`,
+        type: "file" as const,
+      })),
+    );
+    let held = new Set<TreeBlock>(tree.shown().blocks);
+    const first = tree.shown().blocks;
+    let slots = 0;
+    let mostNew = 0;
+    for (let i = 0; i < films; i++) {
+      const n = order(i);
+      expect(tree.add([linkedRow(`media_${n}`, name(n))], new Set())).toBe(true);
+      const shown = tree.shown();
+      const fresh = shown.blocks.filter((b) => !held.has(b));
+      slots += shown.blocks.length + fresh.reduce((s, b) => s + b.nodes.length, 0);
+      mostNew = Math.max(mostNew, fresh.length);
+      held = new Set(shown.blocks);
+      expect(shown.size).toBe(before + i + 1);
+    }
+    const last = tree.shown().blocks;
+    return { slots, mostNew, first, last, paths: treeNodes(tree.shown()).map((n) => n.path) };
+  }
+  const inOrder = (films: number): string[] =>
+    Array.from({ length: films }, (_, i) => `media_${i}`);
+
+  it("tells each row by the block it went into, so twice the films cost about twice, not four times", () => {
+    for (const order of [undefined, (films: number) => (i: number) => (i * 7919) % films]) {
+      const small = told(0, 255, order?.(255));
+      const large = told(0, 510, order?.(510));
+      expect(small.paths).toEqual(inOrder(255));
+      expect(large.paths).toEqual(inOrder(510));
+      expect(small.mostNew).toBeLessThanOrEqual(2);
+      expect(large.mostNew).toBeLessThanOrEqual(2);
+      expect(small.slots).toBeLessThanOrEqual(255 * (2 * TREE_BLOCK + 1 + 255 / TREE_BLOCK));
+      expect(large.slots / small.slots).toBeLessThan(2.5);
+    }
+  });
+
+  it("leaves the files the library had where they were, in the blocks the view already holds", () => {
+    const { paths, first, last } = told(300, 255);
+    expect(paths).toEqual([
+      ...inOrder(255),
+      ...Array.from({ length: 300 }, (_, i) => `media_old_${i}`),
+    ]);
+    // The films all sort before the files it had: every block but the first is the one the view held before them.
+    expect(first.length).toBeGreaterThan(1);
+    expect(first.slice(1).filter((b) => !last.includes(b))).toEqual([]);
   });
 });

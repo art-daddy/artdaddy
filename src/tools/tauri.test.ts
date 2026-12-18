@@ -708,6 +708,32 @@ describe("TauriFs", () => {
         fs.exists.mockImplementation(async () => true);
       }
     });
+
+    // review-230 r3, finding 3: a folder the app may not read answered no, and a library behind it
+    // was taken for no library at all and shown empty.
+    it("tells a path the filesystem could not answer about from one that is not there", async () => {
+      invoke.mockResolvedValueOnce([null, false, true]);
+      await expect(new TauriFs().existsMany(["/denied", "/gone", "/c"])).resolves.toEqual([
+        false,
+        false,
+        true,
+      ]);
+      invoke.mockResolvedValueOnce([null]);
+      await expect(new TauriFs().existsSure("/denied/library.json")).rejects.toThrow(
+        /could not tell whether \/denied\/library.json is there/,
+      );
+      invoke.mockResolvedValueOnce([false]);
+      await expect(new TauriFs().existsSure("/gone")).resolves.toBe(false);
+      invoke.mockResolvedValueOnce([true]);
+      await expect(new TauriFs().existsSure("/c")).resolves.toBe(true);
+      expect(invoke.mock.calls.map((c) => c[1])).toEqual([
+        { paths: ["/denied", "/gone", "/c"] },
+        { paths: ["/denied/library.json"] },
+        { paths: ["/gone"] },
+        { paths: ["/c"] },
+      ]);
+      expect(fs.exists).not.toHaveBeenCalled();
+    });
   });
 });
 

@@ -1,7 +1,8 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { memo, type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 
 import type { FileNode } from "../api/types";
 import { followProjectFiles } from "../lib/libraryFollow";
+import { NO_TREE, type ShownTree } from "../lib/libraryNodes";
 import { copyIntoProject, relinkMedia } from "../lib/mediaLink";
 import { beginDrag } from "../lib/dragSource";
 import { onOsDragOver, onOsDrop, webOwnsFileDrops } from "../lib/osDrop";
@@ -49,7 +50,7 @@ export default function FileTree({
 }) {
   const session = useChat((s) => s.session);
   const store = useEditor((s) => s.store);
-  const [tree, setTree] = useState<FileNode[]>([]);
+  const [tree, setTree] = useState<ShownTree>(NO_TREE);
   const [listError, setListError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [nonce, setNonce] = useState(0);
@@ -66,7 +67,8 @@ export default function FileTree({
   } | null>(null);
   const addMention = useChat((s) => s.addMention);
   const [toast, setToast] = useState<string | null>(null);
-  const onItemMenu = (e: React.MouseEvent, node: FileNode) => {
+  // The same function on every render, so a block of the library that did not change is not drawn again.
+  const onItemMenu = useCallback((e: React.MouseEvent, node: FileNode) => {
     e.preventDefault();
     e.stopPropagation();
     setItemMenu({
@@ -77,7 +79,7 @@ export default function FileTree({
       kind: tileKind(node.name),
       offline: node.offline === true,
     });
-  };
+  }, []);
 
   // Premiere's Link Media: locate ONE file, then match the rest by name in that folder,
   // so a whole moved folder relinks in a single pass.
@@ -290,9 +292,9 @@ export default function FileTree({
         </div>
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto pb-2 text-xs">
-        {loading && tree.length === 0 ? (
+        {loading && tree.size === 0 ? (
           <p className="px-3 py-1 text-neutral-600">Loading…</p>
-        ) : listError && tree.length === 0 ? (
+        ) : listError && tree.size === 0 ? (
           <div className="px-3 py-1 text-neutral-400">
             <p>Couldn’t read this project’s files.</p>
             <p className="mt-0.5 text-neutral-600">{listError}</p>
@@ -304,16 +306,16 @@ export default function FileTree({
               Try again
             </button>
           </div>
-        ) : tree.length === 0 ? (
+        ) : tree.size === 0 ? (
           <p className="px-3 py-1 text-neutral-600">No files yet.</p>
         ) : view === "thumbnails" ? (
           <div className="library-grid p-2">
-            {collectMedia(tree).map((n) => (
-              <LibraryTile key={n.path} node={n} store={store} onItemMenu={onItemMenu} />
+            {tree.blocks.map((b) => (
+              <TileBlock key={b.key} nodes={b.nodes} store={store} onItemMenu={onItemMenu} />
             ))}
           </div>
         ) : (
-          tree.map((n) => <Node key={n.path} node={n} depth={0} onItemMenu={onItemMenu} />)
+          tree.blocks.map((b) => <NodeBlock key={b.key} nodes={b.nodes} onItemMenu={onItemMenu} />)
         )}
       </div>
       {menu && (
@@ -435,7 +437,7 @@ function dragToTimeline(e: React.PointerEvent, node: FileNode): void {
   });
 }
 
-function collectMedia(nodes: FileNode[]): FileNode[] {
+function collectMedia(nodes: readonly FileNode[]): FileNode[] {
   const out: FileNode[] = [];
   for (const n of nodes) {
     if (n.type === "dir") out.push(...collectMedia(n.children ?? []));
@@ -443,6 +445,45 @@ function collectMedia(nodes: FileNode[]): FileNode[] {
   }
   return out;
 }
+
+type ItemMenu = (e: React.MouseEvent, node: FileNode) => void;
+
+// One block of the library (lib/libraryNodes.ts ShownTree): drawn again only when a file went into
+// it or left it, so a folder import adding one film redraws its block and not every tile
+// (review-230 r3, finding 1). The tiles still sit side by side in the one grid.
+const TileBlock = memo(function TileBlock({
+  nodes,
+  store,
+  onItemMenu,
+}: {
+  nodes: readonly FileNode[];
+  store: ProjectStoreAccess | null;
+  onItemMenu: ItemMenu;
+}) {
+  return (
+    <>
+      {collectMedia(nodes).map((n) => (
+        <LibraryTile key={n.path} node={n} store={store} onItemMenu={onItemMenu} />
+      ))}
+    </>
+  );
+});
+
+const NodeBlock = memo(function NodeBlock({
+  nodes,
+  onItemMenu,
+}: {
+  nodes: readonly FileNode[];
+  onItemMenu: ItemMenu;
+}) {
+  return (
+    <>
+      {nodes.map((n) => (
+        <Node key={n.path} node={n} depth={0} onItemMenu={onItemMenu} />
+      ))}
+    </>
+  );
+});
 
 function tileKind(name: string): string {
   return kindOf(name) ?? "video";

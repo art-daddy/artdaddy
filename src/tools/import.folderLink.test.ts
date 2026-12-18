@@ -19,7 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FileNode } from "../api/types";
 import { listProjectFiles } from "../lib/files";
 import { followProjectFiles } from "../lib/libraryFollow";
-import { libraryTreeWork } from "../lib/libraryNodes";
+import { libraryTreeWork, type ShownTree, treeNodes } from "../lib/libraryNodes";
 import { processImportedMedia } from "../preview/mediaProxy";
 import { setProjectStoreFactory, setRunnerFactory, useEditor } from "../store/editor";
 import type { CallProgress } from "../store/liveWait";
@@ -422,8 +422,24 @@ describe("a folder whose films land seconds apart, with the indexer at work", ()
     ]);
     vi.mocked(processImportedMedia).mockClear();
     await useEditor.getState().load("p1");
-    let listing: FileNode[] = [];
-    const stopListing = followProjectFiles("p1", { tree: (t) => (listing = t) }, () => shown);
+    let listing: readonly FileNode[] = [];
+    // The node slots the file list was told that it had not been told before: a block it already holds is the same
+    // object and costs nothing, a new block costs its nodes, and the list of blocks its length. A view told one list
+    // (as before review-230 r3) is told every node again each time.
+    let published = 0;
+    let held = new Set<unknown>();
+    const told = (t: ShownTree): void => {
+      if (Array.isArray(t)) {
+        published += t.length;
+        listing = t as readonly FileNode[];
+        return;
+      }
+      published += t.blocks.length;
+      for (const b of t.blocks) if (!held.has(b)) published += b.nodes.length;
+      held = new Set(t.blocks);
+      listing = treeNodes(t);
+    };
+    const stopListing = followProjectFiles("p1", { tree: told }, () => shown);
     /** What the counting below undoes, also when the test fails. */
     const undo: Array<() => void> = [];
     try {
@@ -463,6 +479,8 @@ describe("a folder whose films land seconds apart, with the indexer at work", ()
       // And what the readers' own lists cost: the nodes the file list looked at to place each film, and the names
       // the editor published, each publication counted whole.
       libraryTreeWork.visited = 0;
+      libraryTreeWork.copied = 0;
+      published = 0;
       let namesPublished = 0;
       undo.push(
         useEditor.subscribe((s, prev) => {
@@ -500,6 +518,10 @@ describe("a folder whose films land seconds apart, with the indexer at work", ()
       // them all again.
       expect.soft(libraryTreeWork.visited).toBeLessThanOrEqual(40 * FILMS);
       expect.soft(namesPublished).toBeLessThanOrEqual(LINKED_BEFORE + FILMS);
+      // And the file list told of each film by the block it went into, not by every node again: told whole, it was
+      // 1 + 2 + ... + 255 nodes over the 300 linked before, 109,140 in all (review-230 r3, finding 1).
+      expect.soft(published).toBeLessThanOrEqual(120 * FILMS);
+      expect.soft(libraryTreeWork.copied).toBeLessThanOrEqual(120 * FILMS);
       const rows = catalogRows(disk);
       expect(rows).toHaveLength(LINKED_BEFORE + FILMS);
       const ids = rows.map((c) => String(c.id)).sort();

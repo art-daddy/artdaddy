@@ -49,36 +49,80 @@ function onDiskCount(nodes: readonly FileNode[]): number {
   return n;
 }
 
-/** What placing rows in a {@link LibraryTree} cost: the nodes looked at to find where each goes.
- *  Read by the folder-link test (tools/import.folderLink.test.ts), which bounds it per film. */
-export const libraryTreeWork = { visited: 0 };
+/** What placing rows in a {@link LibraryTree} cost: the nodes looked at to find where each goes
+ *  (`visited`), and the node slots it copied into new lists, the lists it published included
+ *  (`copied`). Read by the folder-link test (tools/import.folderLink.test.ts), which bounds both per film. */
+export const libraryTreeWork = { visited: 0, copied: 0 };
+
+/** How many nodes a block of a {@link LibraryTree} holds before it is split in two. */
+export const TREE_BLOCK = 32;
+
+/** A run of the tree's nodes, in order. A block is never changed: a row that goes into it makes a
+ *  new one under the same key, and every other block stays the same object, so a view that keeps
+ *  what it drew by block redraws only the block that changed. */
+export interface TreeBlock {
+  readonly key: number;
+  readonly nodes: readonly FileNode[];
+}
+
+/** The project's tree as a view gets it: every node in order, in {@link TreeBlock}s. */
+export interface ShownTree {
+  readonly blocks: readonly TreeBlock[];
+  /** How many nodes the blocks hold. */
+  readonly size: number;
+}
+
+export const NO_TREE: ShownTree = { blocks: [], size: 0 };
+
+/** Every node of `tree`, in order: a new list, for a reader that wants one list (the chat's @
+ *  list builds it when it opens, not each time the tree changes). */
+export function treeNodes(tree: ShownTree): FileNode[] {
+  return tree.blocks.flatMap((b) => b.nodes);
+}
 
 /** The project's tree, kept so that the rows the library gains go into it by their keys: a node is
- *  found by its path in a map and placed by a binary search of the sorted list, so a row costs a
+ *  found by its path in a map and placed by a binary search of the sorted blocks, so a row costs a
  *  few looks whatever the size of the library. Found by a pass over the whole list, and placed by
  *  another, each of a folder's films looked at every node linked before it: 1 + 2 + ... + N over
- *  the folder (review-230 r2, R2-1). */
+ *  the folder (review-230 r2, R2-1). And the tree is published by blocks, a row copying the block it
+ *  goes into and the list of blocks, never every node: a copy of the whole list for each film, in
+ *  each view that follows it, was the same 1 + 2 + ... + N (review-230 r3, finding 1). */
 export class LibraryTree {
-  private readonly nodes: FileNode[];
+  private blocks: TreeBlock[] = [];
+  private size = 0;
+  private nextKey = 0;
   /** Each path's node, while the path names one node only. */
   private readonly byPath = new Map<string, FileNode>();
   /** Paths more than one node has (a library listing a row twice): found the slow way. */
   private readonly shared = new Set<string>();
   private onDisk: number;
 
-  constructor(tree: readonly FileNode[]) {
-    this.nodes = [...tree];
-    for (const n of this.nodes) {
+  constructor(
+    tree: readonly FileNode[],
+    private readonly blockSize = TREE_BLOCK,
+  ) {
+    for (let at = 0; at < tree.length; at += blockSize)
+      this.blocks.push({ key: this.nextKey++, nodes: tree.slice(at, at + blockSize) });
+    libraryTreeWork.copied += tree.length;
+    this.size = tree.length;
+    for (const n of tree) {
       if (this.byPath.has(n.path)) this.shared.add(n.path);
       else this.byPath.set(n.path, n);
     }
     for (const p of this.shared) this.byPath.delete(p);
-    this.onDisk = onDiskCount(this.nodes);
+    this.onDisk = onDiskCount(tree);
   }
 
-  /** The tree as it is now: a new list each time, for a view that compares lists by identity. */
+  /** The tree as it is now, every node in one new list. */
   list(): FileNode[] {
-    return this.nodes.slice();
+    return treeNodes(this.shown());
+  }
+
+  /** The tree as it is now, for a view: a new list of blocks each time (a view compares by identity),
+   *  each block the same object as before unless a row went into it. */
+  shown(): ShownTree {
+    libraryTreeWork.copied += this.blocks.length;
+    return { blocks: this.blocks.slice(), size: this.size };
   }
 
   /** Add the rows the library gained, as walking the project again would show them. False when only
@@ -112,10 +156,15 @@ export class LibraryTree {
   private remove(path: string): void {
     libraryTreeWork.visited += 1;
     if (this.shared.has(path)) {
-      const at = this.nodes.findIndex((n) => n.path === path);
-      libraryTreeWork.visited += this.nodes.length;
-      if (at >= 0) this.nodes.splice(at, 1);
-      const left = this.nodes.filter((n) => n.path === path);
+      libraryTreeWork.visited += this.size;
+      for (let block = 0; block < this.blocks.length; block++) {
+        const at = this.blocks[block].nodes.findIndex((n) => n.path === path);
+        if (at < 0) continue;
+        this.dropAt(block, at);
+        break;
+      }
+      const left: FileNode[] = [];
+      for (const b of this.blocks) for (const n of b.nodes) if (n.path === path) left.push(n);
       if (left.length <= 1) {
         this.shared.delete(path);
         if (left.length === 1) this.byPath.set(path, left[0]);
@@ -126,54 +175,102 @@ export class LibraryTree {
     if (!node) return;
     this.byPath.delete(path);
     // Nodes that sort equal sit together: search to the first of them, then step to this one.
-    let at = this.firstNotBefore(node);
-    while (at < this.nodes.length && this.nodes[at] !== node) {
-      libraryTreeWork.visited += 1;
-      at += 1;
+    let { block, at } = this.find(node, false);
+    while (block >= 0 && block < this.blocks.length) {
+      const nodes = this.blocks[block].nodes;
+      if (at >= nodes.length) {
+        block += 1;
+        at = 0;
+      } else if (nodes[at] === node) {
+        this.dropAt(block, at);
+        return;
+      } else {
+        libraryTreeWork.visited += 1;
+        at += 1;
+      }
     }
-    if (at < this.nodes.length) this.nodes.splice(at, 1);
   }
 
   /** `node` after every node it does not come before, as a sort of the whole list that keeps equal
    *  names in the order they were listed would put it. */
   private insert(node: FileNode): void {
-    let lo = 0;
-    let hi = this.nodes.length;
-    while (lo < hi) {
-      const mid = (lo + hi) >>> 1;
-      libraryTreeWork.visited += 1;
-      if (compareNodes(this.nodes[mid], node) > 0) hi = mid;
-      else lo = mid + 1;
+    const { block, at } = this.find(node, true);
+    if (block < 0) this.blocks.push({ key: this.nextKey++, nodes: [node] });
+    else {
+      const b = this.blocks[block];
+      const nodes = [...b.nodes.slice(0, at), node, ...b.nodes.slice(at)];
+      libraryTreeWork.copied += nodes.length;
+      if (nodes.length > 2 * this.blockSize) {
+        const half = nodes.length >>> 1;
+        libraryTreeWork.copied += nodes.length;
+        this.blocks.splice(
+          block,
+          1,
+          { key: b.key, nodes: nodes.slice(0, half) },
+          { key: this.nextKey++, nodes: nodes.slice(half) },
+        );
+      } else this.blocks[block] = { key: b.key, nodes };
     }
-    this.nodes.splice(lo, 0, node);
+    this.size += 1;
     if (this.byPath.has(node.path) || this.shared.has(node.path)) {
       this.byPath.delete(node.path);
       this.shared.add(node.path);
     } else this.byPath.set(node.path, node);
   }
 
-  /** The index of the first node that does not come before `node`. */
-  private firstNotBefore(node: FileNode): number {
+  /** The node at `at` of block `block` out of the tree, in a new block. */
+  private dropAt(block: number, at: number): void {
+    const b = this.blocks[block];
+    const nodes = [...b.nodes.slice(0, at), ...b.nodes.slice(at + 1)];
+    libraryTreeWork.copied += nodes.length;
+    if (nodes.length === 0) this.blocks.splice(block, 1);
+    else this.blocks[block] = { key: b.key, nodes };
+    this.size -= 1;
+  }
+
+  /** Where the first node that comes after `node` is (`after`), or the first that does not come
+   *  before it: its block and its place in that block, or the end of the last block when no node
+   *  is (block -1 while the tree is empty). A binary search of the blocks by their last nodes, then
+   *  of the one block. */
+  private find(node: FileNode, after: boolean): { block: number; at: number } {
+    const past = (n: FileNode): boolean => {
+      libraryTreeWork.visited += 1;
+      const c = compareNodes(n, node);
+      return after ? c > 0 : c >= 0;
+    };
     let lo = 0;
-    let hi = this.nodes.length;
+    let hi = this.blocks.length;
     while (lo < hi) {
       const mid = (lo + hi) >>> 1;
-      libraryTreeWork.visited += 1;
-      if (compareNodes(this.nodes[mid], node) < 0) lo = mid + 1;
-      else hi = mid;
+      const nodes = this.blocks[mid].nodes;
+      if (past(nodes[nodes.length - 1])) hi = mid;
+      else lo = mid + 1;
     }
-    return lo;
+    if (lo === this.blocks.length) {
+      const last = lo - 1;
+      return { block: last, at: last < 0 ? 0 : this.blocks[last].nodes.length };
+    }
+    const nodes = this.blocks[lo].nodes;
+    let l = 0;
+    let h = nodes.length - 1;
+    while (l < h) {
+      const m = (l + h) >>> 1;
+      if (past(nodes[m])) h = m;
+      else l = m + 1;
+    }
+    return { block: lo, at: l };
   }
 }
 
 /** `tree` with the rows its library gained, as walking the project again would show it, or null
  *  when only that walk can say (see {@link LibraryTree.add}). `offline` holds the ids of the rows
- *  whose linked file is gone. `tree` itself is left as it was. */
+ *  whose linked file is gone. `tree` itself is left as it was. `blockSize` is for tests. */
 export function withLibraryRows(
   tree: readonly FileNode[],
   rows: readonly LibraryClip[],
   offline: ReadonlySet<string>,
+  blockSize = TREE_BLOCK,
 ): FileNode[] | null {
-  const keyed = new LibraryTree(tree);
+  const keyed = new LibraryTree(tree, blockSize);
   return keyed.add(rows, offline) ? keyed.list() : null;
 }

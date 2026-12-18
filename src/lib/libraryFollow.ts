@@ -7,16 +7,18 @@ import { LibraryFollower, libraryRowsChanged } from "../tools/libraryAnnounce";
 import type { ProjectStoreAccess } from "../tools/store";
 import { desktopStore } from "./desktop";
 import { listProjectFiles } from "./files";
-import { LibraryTree } from "./libraryNodes";
+import { LibraryTree, type ShownTree } from "./libraryNodes";
 
 /** Follow `projectId`'s file tree: `tree` hears it as it is now and after every change, `failed` when
  *  reading it whole failed (what was shown stays, and it is read again: libraryAnnounce.ts). One read
  *  or change at a time, in order, so an older read never replaces a newer tree. The rows an import
- *  adds go in by their keys (lib/libraryNodes.ts LibraryTree), not by a pass over the tree each.
- *  `store` is injectable for tests. Returns the stop. */
+ *  adds go in by their keys (lib/libraryNodes.ts LibraryTree), not by a pass over the tree each, and
+ *  the tree is told by blocks: only the block a row went into is new, so a view redraws that block
+ *  and not the whole list for every film of a folder (review-230 r3, finding 1). `store` is
+ *  injectable for tests. Returns the stop. */
 export function followProjectFiles(
   projectId: string,
-  view: { tree: (tree: FileNode[]) => void; failed?: (error: unknown) => void },
+  view: { tree: (tree: ShownTree) => void; failed?: (error: unknown) => void },
   store: () => ProjectStoreAccess | null = () => desktopStore(projectId),
 ): () => void {
   let alive = true;
@@ -35,7 +37,7 @@ export function followProjectFiles(
     if (!alive) return;
     shown = new LibraryTree(tree);
     readFrom = from;
-    view.tree(tree);
+    view.tree(shown.shown());
   };
   const follower = new LibraryFollower({
     live: () => alive,
@@ -49,7 +51,7 @@ export function followProjectFiles(
         shown = null;
         return readWhole();
       }
-      view.tree(shown.list());
+      view.tree(shown.shown());
     },
   });
   const onChanged = (e: Event): void => {
