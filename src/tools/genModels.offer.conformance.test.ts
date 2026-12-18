@@ -98,11 +98,11 @@ async function load() {
 describe("the levers the generate_video schema offers every model", () => {
   const refsText = param("generate_video", "reference_images").description ?? "";
   const COUNTS: Record<string, number> = { two: 2, three: 3, four: 4, five: 5 };
-  const most = /use up to (\w+) imported image media_refs/.exec(refsText)?.[1] ?? "";
+  const most = /use up to (\w+) finished image media_refs/.exec(refsText)?.[1] ?? "";
   const REFS = COUNTS[most] ?? Number(most);
   /** The video model the schema says not to use reference shots with, by its id ("Veo 3.1 Lite" is veo-3.1-lite). */
   const unreferenced = (
-    /Don't use reference-image mode with (.+?) or combine it/.exec(refsText)?.[1] ?? ""
+    /not supported on (Veo \d+(?:\.\d+)?(?: [A-Z]\w*)*)/.exec(refsText)?.[1] ?? ""
   )
     .toLowerCase()
     .replace(/\s+/g, "-");
