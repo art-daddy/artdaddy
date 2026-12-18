@@ -3,12 +3,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
 import { samples } from "../test/billingKit";
+import { SAVED_NO_GRANT_REFUSAL } from "../test/savedRefusals";
 import { DISCORD_URL } from "./community";
 import { ClientToolRegistry } from "../tools/registry";
 import {
   CREDIT_LIMIT_REACHED,
   CREDITS_PAUSED,
   FREE_AI_PAUSED,
+  isCreditRefusal,
   isOutOfCredits,
   markOutOfCredits,
   OUT_OF_CREDITS,
@@ -176,6 +178,20 @@ describe("the headline of a refusal already written", () => {
     for (const [text, headline] of stored) {
       expect(outOfCreditsHeadline(text), text).toBe(headline);
       expect(outOfCreditsHeadline(`- an image FAILED: ${text}`), text).toBe(headline);
+    }
+  });
+
+  // An earlier build named the case of an account out of credits `no_grant` (src/test/savedRefusals.ts): a chat, a
+  // library row or a job's note saved then is still that refusal, as the registry, the wake prompt or nothing wraps it.
+  it("reads a refusal saved with the marker an earlier build wrote as out of credits", () => {
+    for (const text of [
+      SAVED_NO_GRANT_REFUSAL,
+      `generate_image: ${SAVED_NO_GRANT_REFUSAL}`,
+      `- an image FAILED: ${SAVED_NO_GRANT_REFUSAL}`,
+    ]) {
+      expect(isOutOfCredits(text), text).toBe(true);
+      expect(isCreditRefusal(text), text).toBe(true);
+      expect(outOfCreditsHeadline(text), text).toBe(OUT_OF_CREDITS);
     }
   });
 

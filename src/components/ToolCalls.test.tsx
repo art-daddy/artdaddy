@@ -7,6 +7,7 @@ import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLin
 import { DISCORD_URL } from "../lib/community";
 import { resetLiveWait, useLiveWait } from "../store/liveWait";
 import { samples } from "../test/billingKit";
+import { SAVED_NO_GRANT_REFUSAL } from "../test/savedRefusals";
 import { ClientToolRegistry } from "../tools/registry";
 import ToolCalls from "./ToolCalls";
 import { buildRows, summarizeCall, type SummaryContext, type ToolCallView } from "./toolSummary";
@@ -267,6 +268,23 @@ describe("a call that ran out of credits", () => {
   it("keeps the offer once the row is expanded", async () => {
     render(<ToolCalls calls={[await outOfCredits()]} ctx={ctx} />);
     fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(screen.getByRole("button", { name: /join our discord/i })).toBeInTheDocument();
+  });
+
+  // A chat an earlier build saved keeps the refusal it was given then (src/test/savedRefusals.ts), with the tool's name
+  // the registry put in front of it.
+  it("reads a refusal saved with the marker an earlier build wrote as out of credits, with the offer", () => {
+    const saved = call(
+      "generate_image",
+      {},
+      {
+        ok: false,
+        error: `generate_image: ${SAVED_NO_GRANT_REFUSAL}`,
+      },
+    );
+    render(<ToolCalls calls={[saved]} ctx={ctx} />);
+    expect(screen.getByText("Out of credits.")).toBeInTheDocument();
+    expect(screen.queryByText(/do not retry|no free credits/i)).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: /join our discord/i })).toBeInTheDocument();
   });
 

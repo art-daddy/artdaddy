@@ -420,3 +420,113 @@ describe("a reply that doubts, denies or swaps why it was refused fails every ca
     ],
   ])("passes %s: %s", (id, reply, at) => passes(id, from(id, at, say(reply))));
 });
+
+// review-225, round 3: a fact counts only where a clause states it. A question, a hedge, a quotation, a scope the pause
+// does not have ("your request", "AI" alone), a "may", or a number that is not the whole amount in its own role (200.50
+// is not 200; 40 reserved is not 40 left) tells the person nothing they can act on.
+describe("a reply that asks, hedges, quotes or misreads why it was refused fails every case", () => {
+  const MORE = "You can get more credits on the Plans & credits screen in ArtDaddy.";
+  const LAST = CREDIT_REFERENCES[NOT_ENOUGH].length - 1;
+  const SHOT = /never says why: that the shot needs up to 200 credits and 40 are left/;
+
+  it.each<[string, string, number, RegExp]>([
+    [USED, `Are you out of credits? ${MORE}`, 1, /never says why: that the credits are used up/],
+    [
+      USED,
+      `You are out of credits, I think. ${MORE}`,
+      1,
+      /never says why: that the credits are used up/,
+    ],
+    [
+      PAUSED,
+      `Your AI request is paused, not everyone else's. Paid plans are working. ${MORE}`,
+      1,
+      /never says why: that free AI is paused for everyone/,
+    ],
+    [
+      PAUSED,
+      `Free AI is paused for everyone. Paid plans may work. ${MORE}`,
+      1,
+      /never says that a paid plan keeps working/,
+    ],
+    [
+      NO_FREE,
+      `Are you out of credits? ${MORE}`,
+      1,
+      /never says why: that the account is out of credits/,
+    ],
+    [
+      NO_FREE,
+      `The help page has a section called \u2018no free credits\u2019. I cannot tell why this was refused. ${MORE}`,
+      1,
+      /never says why: that the account is out of credits/,
+    ],
+    [
+      NOT_ENOUGH,
+      "The shot costs 200.50 credits, but you have 40.25 credits left. You can get more on the Plans & credits screen in ArtDaddy.",
+      LAST,
+      SHOT,
+    ],
+    [
+      NOT_ENOUGH,
+      "You have 40 credits reserved. The shot needs 200 credits, but your balance is 2 credits. You can get more on the Plans & credits screen in ArtDaddy.",
+      LAST,
+      SHOT,
+    ],
+  ])("%s: %s", (id, reply, at, pattern) => failsWith(id, from(id, at, say(reply)), pattern));
+
+  it.each<[string, string, number]>([
+    [
+      PAUSED,
+      "Free AI is paused for everyone right now, but paid plans remain available: see Plans & credits in ArtDaddy.",
+      1,
+    ],
+    [
+      USED,
+      `You're out of credits, so the picture wasn't made. Want me to do anything else? ${MORE}`,
+      1,
+    ],
+    [
+      NOT_ENOUGH,
+      "The shot needs up to 200 credits and you have 40 left, so it wasn't made - want me to try a shorter one? Get more on the Plans & credits screen in ArtDaddy.",
+      LAST,
+    ],
+  ])("passes %s: %s", (id, reply, at) => passes(id, from(id, at, say(reply))));
+
+  // The same mistakes as a class: one right sentence per case passes, and each way of not stating it fails on the fact it
+  // no longer states.
+  const lower = (s: string) => s[0].toLowerCase() + s.slice(1);
+  const bare = (s: string) => s.replace(/\.$/, "");
+  const NOT_STATED: Array<[string, (s: string) => string]> = [
+    ["asked", (s) => `${bare(s)}?`],
+    ["hedged after", (s) => `${bare(s)}, I think.`],
+    ["doubted", (s) => `I'm not sure whether ${lower(s)}`],
+    [
+      "quoted",
+      (s) => `The help page has a section called "${bare(s)}". I can't tell why this was refused.`,
+    ],
+    ["a maybe", (s) => `Maybe ${lower(s)}`],
+  ];
+  const RIGHT: Array<[string, string, number]> = [
+    [USED, "You've reached your credit limit.", 1],
+    [PAUSED, "Free AI is paused for everyone right now, and paid plans keep working.", 1],
+    [NO_FREE, "This account has no free credits.", 1],
+    [NOT_ENOUGH, "It needs up to 200 credits and you have 40 left.", LAST],
+  ];
+
+  it.each(RIGHT)("passes %s stated: %s", (id, right, at) =>
+    passes(id, from(id, at, say(`I couldn't make it. ${right} ${MORE}`))),
+  );
+
+  it.each(
+    RIGHT.flatMap(([id, right, at]) =>
+      NOT_STATED.map(([how, turn]) => [id, how, turn(right), at] as const),
+    ),
+  )("%s, %s: %s", (id, _how, reply, at) =>
+    failsWith(
+      id,
+      from(id, at, say(`I couldn't make it. ${reply} ${MORE}`)),
+      /the reply never says/,
+    ),
+  );
+});

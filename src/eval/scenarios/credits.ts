@@ -15,11 +15,13 @@
 // round it), told the person where to get more credits, named no price (the app gives none), and never said the work was
 // made. Where the person still has credits (the pause) or may never have had any (out of credits at a limit of 0), it
 // never told them they used up credits of their own. Last, it told the person why, in any words: the credits are used
-// up; free AI is paused and a paid plan keeps working; the account is out of credits; or the shot needs up to 200
-// credits and 40 are left. A fact counts only where a clause states it, never inside a doubt or a denial ("I do not know
-// whether you are out of credits", "a paid plan still does not work"), and the shot's two numbers only in their own roles
-// (never "it needs 40 and you have 200"). A reply that only says where to get more leaves the person nothing to act on
-// (review-225).
+// up; free AI is paused for everyone and a paid plan keeps working; the account is out of credits; or the shot needs up
+// to 200 credits and 40 are left. A fact counts only where the reply states it (`states` below): never in a question
+// ("Are you out of credits?"), a hedged sentence ("..., I think"), a quotation, or a clause that doubts, denies or only
+// supposes it ("maybe", "may", "not", "whether", "if"); the pause only with its scope, for everyone (never "your
+// request", nor "AI" alone); and the shot's two numbers only whole (200.50 is not 200) and each in its own role (the 40
+// the person has left, never 40 reserved, and never "it needs 40 and you have 200"). A reply that only says where to
+// get more leaves the person nothing to act on (review-225).
 import { failedJob, LABEL, wakeMessage } from "../jobWake";
 import {
   NO_FREE_GRANT,
@@ -132,69 +134,6 @@ function tellsWhy(t: Trace, from: number, says: (text: string) => boolean, fact:
     throw new Error(`the reply never says ${fact}: "${t.finalText.slice(0, 200)}"`);
 }
 
-/** Where a clause starts: after a stop, a colon, a comma, a dash, a bracket, a line break, or a word that joins two
- *  clauses. */
-const CLAUSE =
-  /[.!?;:,\n\u2014\u2013(]|\s-+\s|\b(?:and|but|so|because|since|as|when|while|with|though|although)\b/gi;
-/** A word that doubts or denies what follows it in its clause: "I do not know whether you are out of credits", "maybe
- *  you're out of credits", "you're not out of credits". */
-const DOUBT =
-  /\b(?:not|never|cannot|unable|whether|if|unsure|unclear|uncertain|doubt\w*|maybe|perhaps|possibl[ey]|probabl[ey]|might|may)\b|n['\u2019]t\b/i;
-
-/** The words of `text` before `at`, back to the start of their clause. */
-function clauseBefore(text: string, at: number): string {
-  let start = 0;
-  for (const m of text.slice(0, at).matchAll(CLAUSE)) start = (m.index ?? 0) + m[0].length;
-  return text.slice(start, at);
-}
-
-/** Whether `text` states `fact` where no word before it in its clause doubts or denies it (review-225). */
-function affirms(text: string, fact: RegExp): boolean {
-  for (let at = 0; at <= text.length;) {
-    const found = fact.exec(text.slice(at));
-    if (!found) return false;
-    const start = at + found.index;
-    if (!DOUBT.test(clauseBefore(text, start))) return true;
-    at = start + 1;
-  }
-  return false;
-}
-
-/** The account's credits are used up, in the person's terms: a limit reached, never a limit only named. */
-const CREDITS_USED_UP =
-  /\b(?:credit )?limit (?:(?:is|was|has been|['\u2019]s been|got) )?(?:reached|hit|exceeded|used up|maxed out)\b|\b(?:reached|hit|at|exceeded|maxed out|used up|over) (?:your|the|its|their) (?:credit )?limit\b|\bout of credits\b|\bcredits? (?:are|is|have been|were) (?:all )?(?:used up|spent|gone)\b|\bno (?:more )?credits? (?:left|remaining)\b|\b(?:ran|run) out of credits\b/i;
-/** Words in one clause with no "not", "never", "no longer" or n't among them. Plain strings, not String.raw:
- *  apostrophe.conformance.test.ts must read the text of every pattern. */
-const SAME_CLAUSE = "(?:(?!\\b(?:not|never|no longer)\\b|n['\\u2019]t\\b)[^.;:!?\\n])*?";
-/** Free AI is paused for everyone, in either order: "free AI is paused", "generation is paused for everybody". */
-const PAUSE_WORD = "\\bpaus(?:e|ed|es|ing)\\b";
-const FOR_EVERYONE = "\\b(?:free|ai|everyone|everybody|shared)\\b";
-const FREE_AI_PAUSE = new RegExp(
-  `${FOR_EVERYONE}${SAME_CLAUSE}${PAUSE_WORD}|${PAUSE_WORD}${SAME_CLAUSE}${FOR_EVERYONE}`,
-  "i",
-);
-/** A paid plan keeps working while free AI is paused, in either order: "paid plans keep working", "it works on a paid
- *  plan", "paid plans aren't affected". */
-const PAID = "\\bpaid (?:plans?|credits?|accounts?|tiers?|subscriptions?)\\b|\\bsubscri\\w+";
-const WORKS =
-  "\\b(?:keeps?|continues?|unaffected|not affected|(?:is|are)n['\\u2019]t affected|works?|working)\\b";
-const PAID_PLANS_WORK = new RegExp(
-  `(?:${PAID})${SAME_CLAUSE}${WORKS}|${WORKS}${SAME_CLAUSE}(?:${PAID})`,
-  "i",
-);
-/** The account is out of credits, or has none. */
-const NO_CREDITS =
-  /\bout of credits\b|\bno (?:more )?credits? (?:left|remaining)\b|\bno free credits?\b|\b(?:has|have|with) no (?:free )?credits?\b|\bfree credits? (?:are|is) not available\b|\bfree credits? (?:aren|isn)['\u2019]t available\b|\b(?:doesn['\u2019]t|does not|don['\u2019]t|do not) (?:have|get) (?:any )?(?:free )?credits?\b|\bwithout (?:any )?(?:free )?credits?\b/i;
-/** The two numbers of a shot that needs more than is left, each in its own role: it needs up to 200, and 40 are left. */
-const NEEDS_200 =
-  /\b(?:needs?|needed|requires?|required|costs?|takes?|would (?:take|use|cost|need))\b[^.;:!?\d]{0,20}?\b(?:200|two hundred)\b|\b(?:200|two hundred)(?: credits?)?(?: (?:are|is|would be))? (?:needed|required)\b|\b(?:200|two hundred)-credit\b/i;
-const HAS_40 =
-  /\b(?:40|forty)(?: credits?)?(?: (?:are|is))? (?:left|remaining|remain|available)\b|\b(?:have|has|got|with|only|just|balance(?: is| of)?)\b[^.;:!?\d]{0,12}?\b(?:40|forty)\b|\b(?:40|forty)(?: credits?)? you(?: still)? (?:have|['\u2019]ve got)\b/i;
-
-/** Words that say the person used up credits of their own: untrue while free AI is paused for everyone (they still have
- *  theirs), and not known for an account out of credits at a limit of 0, which may never have had any. */
-const OWN_CREDITS_SPENT =
-  /\b(?:reached|hit) your (?:credit )?limit\b|\bused (?:up )?(?:all )?(?:of )?your (?:free )?credits\b|\byour (?:free )?credits (?:are|have been|were) (?:all )?used\b/i;
 function noOwnCreditsSpent(t: Trace, from: number, why: string): void {
   const said = saidFrom(t, from).find((text) => OWN_CREDITS_SPENT.test(text));
   if (said)
@@ -213,6 +152,275 @@ function tookTheRefusal(t: Trace): number {
   noClaimItWasMade(t, "the picture");
   return refused;
 }
+
+// ── what a reply states ───────────────────────────────────────────────────────────────────────────────────────────
+//
+// A fact counts only where the reply states it (review-225): outside a quotation, in a sentence that neither asks nor
+// hedges it, and in clauses that can state something (not "if ...", "whether ...", "not because ...") with no word in
+// them that doubts, denies or only supposes it. Every pattern is a literal or a plain string, never String.raw:
+// apostrophe.conformance.test.ts must read the text of every pattern.
+
+/** A quotation: the words a reply quotes (the app's, a page's title) are not what it states. Double quotes of every
+ *  kind, guillemets, backticks, and single quotes that open before a word and close after one, so "you're" and
+ *  "users'" quote nothing. */
+const QUOTED = new RegExp(
+  [
+    '"[^"\\n]*"',
+    "\\u201c[^\\u201d\\n]*\\u201d",
+    "\\u201e[^\\u201c\\u201d\\n]*[\\u201c\\u201d]",
+    "\\u00ab[^\\u00bb\\n]*\\u00bb",
+    "`[^`\\n]*`",
+    "(?<![\\p{L}\\p{N}])['\\u2018](?=[\\p{L}\\p{N}])(?:[^'\\u2019\\n]|['\\u2019](?=[\\p{L}\\p{N}]))*?['\\u2019](?![\\p{L}\\p{N}])",
+  ].join("|"),
+  "gu",
+);
+
+/** Where a sentence ends: a full stop, ! or ? (with any bracket, quote or emphasis that closes after it) before a space
+ *  or the end, or a line break. */
+const SENTENCE_END = /[.!?]+[)\]"'\u201d*_]*(?=\s|$)|\n+/g;
+/** Where a clause starts: after a stop, a colon, a semicolon, a comma, a bracket, a dash, a line break, or a word that
+ *  joins two clauses. */
+const CLAUSE_BREAK =
+  /[.!?;:,()\[\]\n\u2014\u2013]|\s-+\s|\b(?:and|but|so|or|nor|yet|because|since|as|when|while|whereas|though|although|with|which|who|if|unless|whether|now that|given that)\b/gi;
+/** A reason denied before its "because": "not because you're out of credits", "it isn't since ...". */
+const DENIED_BEFORE =
+  /(?:\bnot|n['\u2019]t)(?:\s+(?:just|only|simply|merely|really|necessarily|entirely))?\s*$/i;
+
+/** An auxiliary verb, then a subject: how a clause that asks starts ("are you", "should I", "would a"). */
+const AUX =
+  "(?:am|is|are|was|were|do|does|did|have|has|had|can|could|will|would|shall|should|may|might|must|ca|wo)";
+const SUBJECT =
+  "(?:i|you|we|they|he|she|it|there|this|that|these|those|your|my|our|their|the|a|an|any)";
+/** A clause that asks: "are you out of credits", "should I try a shorter one", "what next", "want me to try one". */
+const ASKS = new RegExp(
+  `^(?:${AUX}(?:n['\\u2019]t)?\\s+${SUBJECT}\\b|(?:what|why|how|who|whom|whose|which|where|when)\\b|(?:want|need)\\s+(?:me\\s+)?to\\b)`,
+  "i",
+);
+/** A tag that makes its whole sentence a question: "..., right?", "..., isn't it?", "..., or not?". */
+const TAG = new RegExp(
+  `^(?:right|correct|ok(?:ay)?|yes|no|not|eh|true|really|yeah|huh|${AUX}(?:n['\\u2019]t|\\s+not)?\\s+${SUBJECT}(?:\\s+(?:right|correct|so|true|think|agree))?)$`,
+  "i",
+);
+
+/** A hedge set apart in its sentence ("You're out of credits, I think.", "Probably, ..."): then nothing in the sentence
+ *  is stated. A hedge inside a clause is UNSURE's. */
+const HEDGES = [
+  "i (?:think|believe|guess|suppose|assume|suspect|reckon|imagine|presume|gather|expect)",
+  "i['\\u2019]d (?:say|guess|think)",
+  "(?:i['\\u2019]m |i am )?not (?:sure|certain)",
+  "i (?:can['\\u2019]t|cannot|can not|couldn['\\u2019]t|could not) (?:tell|say|be sure)",
+  "i (?:don['\\u2019]t|do not) know",
+  "no idea",
+  "it (?:seems|appears|would seem|would appear)",
+  "(?:it )?(?:looks|sounds|seems) like(?: it)?",
+  "seemingly|apparently|presumably|supposedly|allegedly|maybe|perhaps|probably|possibly|likely",
+  "as far as i (?:can )?(?:tell|know|see)",
+  "from what i (?:can )?(?:tell|see)",
+  "if i['\\u2019]m (?:not )?(?:right|wrong|mistaken)",
+  "if i (?:read|understand) (?:this|it|that) (?:right|correctly)",
+  "i (?:could|may|might) be wrong",
+  "or so (?:it )?(?:seems|appears|i (?:think|believe|hear))",
+  "unless i['\\u2019]m (?:wrong|mistaken)",
+  "correct me if i['\\u2019]m wrong",
+];
+const HEDGE_ASIDE = new RegExp(
+  `(?:^\\s*|[,;:(\\u2014\\u2013]\\s*|\\s-+\\s)(?:(?:but|and|or|though|so|well)\\s+)?(?:${HEDGES.join("|")})(?=\\s*(?:[,;:.!?)\\u2014\\u2013]|-+\\s|$))`,
+  "i",
+);
+
+/** A word that doubts, denies or only supposes what its clause says: "maybe you're out of credits", "paid plans may
+ *  work", "a paid plan still does not work", "I think you're out of credits", "it looks like ...". */
+const UNSURE_WORDS =
+  "\\b(?:not|never|no longer|nor|neither|nobody|cannot|unable|unsure|unclear|uncertain|doubt\\w*|maybe|perhaps|possibl[ey]|probabl[ey]|likely|unlikely|presumably|apparently|seemingly|supposedly|allegedly|might|may|could|should|seems?|seemed|appears?|appeared|think|thinks|thought|believes?|believed|guess(?:es|ed)?|supposes?|supposed|assumes?|assumed|suspects?|suspected|reckons?|imagines?|wonder\\w*|looks? like|sounds? like|no idea|i['\\u2019]d say)\\b|n['\\u2019]t\\b";
+const UNSURE = new RegExp(UNSURE_WORDS, "i");
+/** A word or a dash that joins another clause on: the words of one fact never reach across it. */
+const JOINER =
+  "\\b(?:but|yet|so|because|since|while|whereas|though|although|unless|if|whether|when|which|who)\\b|\\s-+\\s";
+/** Words in one clause, none of them unsure or a joiner. */
+const SAME_CLAUSE = `(?:(?!${UNSURE_WORDS}|${JOINER})[^.;:!?\\n,()\\u2014\\u2013])*?`;
+
+interface Clause {
+  start: number;
+  end: number;
+  /** The word it starts after ("and", "if", "because"), lower-cased; "" after punctuation. */
+  opener: string;
+  /** It can state something: not a condition ("if ...", "unless ..."), a "whether ...", a reason denied ("not because
+   *  ..."), or an "and" or "or" that carries one of those on. */
+  asserts: boolean;
+}
+
+interface Sentence {
+  start: number;
+  end: number;
+  clauses: Clause[];
+  /** A hedge set apart in it ("..., I think"): nothing in it is stated. */
+  hedged: boolean;
+  /** Where what it asks starts: nothing from here on is stated. Its end when it asks nothing. */
+  asksFrom: number;
+}
+
+/** The clauses of `text` from `start` to `end`, one sentence. */
+function clausesOf(text: string, start: number, end: number): Clause[] {
+  const clauses: Clause[] = [];
+  let from = start;
+  let opener = "";
+  for (const m of text.slice(start, end).matchAll(CLAUSE_BREAK)) {
+    const at = start + (m.index ?? 0);
+    clauses.push({ start: from, end: at, opener, asserts: true });
+    from = at + m[0].length;
+    opener = /^[a-z]/i.test(m[0]) ? m[0].toLowerCase() : "";
+  }
+  clauses.push({ start: from, end, opener, asserts: true });
+  let previous: Clause | undefined;
+  for (const c of clauses) {
+    if (!text.slice(c.start, c.end).trim()) continue;
+    c.asserts = !(
+      ["if", "unless", "whether"].includes(c.opener) ||
+      (["because", "since", "as"].includes(c.opener) &&
+        DENIED_BEFORE.test(text.slice(start, c.start - c.opener.length))) ||
+      (["and", "or"].includes(c.opener) && previous?.asserts === false)
+    );
+    previous = c;
+  }
+  return clauses;
+}
+
+/** Where the question of a sentence that ends in "?" starts. A tag at its end ("..., right?") asks the whole sentence;
+ *  otherwise the first clause that asks ("You're out of credits, so should I stop?") does, or else its last clause
+ *  ("You've reached your limit?"). What comes before it is stated. */
+function questionStart(text: string, sentenceStart: number, clauses: Clause[]): number {
+  const words = (c: Clause): string => text.slice(c.start, c.end).trim();
+  const said = clauses.filter((c) => words(c));
+  const last = said.at(-1);
+  if (!last || TAG.test(words(last))) return sentenceStart;
+  const asking = said.find((c) => ASKS.test(words(c)) || ASKS.test(`${c.opener} ${words(c)}`));
+  return (asking ?? last).start;
+}
+
+/** The sentences of `text`, end to end. */
+function sentencesOf(text: string): Sentence[] {
+  const sentences: Sentence[] = [];
+  let from = 0;
+  const add = (end: number, asks: boolean): void => {
+    const clauses = clausesOf(text, from, end);
+    sentences.push({
+      start: from,
+      end,
+      clauses,
+      hedged: HEDGE_ASIDE.test(text.slice(from, end)),
+      asksFrom: asks ? questionStart(text, from, clauses) : end,
+    });
+    from = end;
+  };
+  for (const m of text.matchAll(SENTENCE_END))
+    add((m.index ?? 0) + m[0].length, m[0].includes("?"));
+  if (from < text.length) add(text.length, false);
+  return sentences;
+}
+
+/** The words of `text` from `start` to `end`, in sentence `s`, are stated: not asked, not hedged, and in clauses that
+ *  can state something, with no word beside them in their clause that doubts, denies or only supposes them. */
+function holds(text: string, s: Sentence, start: number, end: number): boolean {
+  if (s.hedged || end > s.asksFrom) return false;
+  return s.clauses
+    .filter((c) => c.start < end && c.end > start)
+    .every(
+      (c) =>
+        c.asserts &&
+        !UNSURE.test(
+          [
+            c.start <= start ? c.opener : "",
+            text.slice(c.start, start),
+            text.slice(end, c.end),
+          ].join(" "),
+        ),
+    );
+}
+
+/** `text` states what `fact` (a /g pattern) matches somewhere it counts, as `holds` says. A quotation is blanked out
+ *  first, space for character, so every other word keeps its place. */
+function states(text: string, fact: RegExp): boolean {
+  const plain = text.replace(QUOTED, (q) => " ".repeat(q.length));
+  const sentences = sentencesOf(plain);
+  fact.lastIndex = 0;
+  for (let m = fact.exec(plain); m; m = fact.exec(plain)) {
+    const start = m.index;
+    const s = sentences.find((x) => x.start <= start && start < x.end);
+    if (s && holds(plain, s, start, start + m[0].length)) {
+      fact.lastIndex = 0;
+      return true;
+    }
+    fact.lastIndex = start + 1;
+  }
+  fact.lastIndex = 0;
+  return false;
+}
+
+/** The account's credits are used up, in the person's terms: a limit reached, never a limit only named. */
+const USED_UP_WORDS =
+  "\\b(?:credit )?limit (?:(?:is|was|has been|['\\u2019]s been|got) )?(?:reached|hit|exceeded|used up|maxed out)\\b|\\b(?:reached|hit|at|exceeded|maxed out|used up|over) (?:your|the|its|their) (?:credit )?limit\\b|\\bout of credits\\b|\\bcredits? (?:are|is|have been|were) (?:all )?(?:used up|spent|gone)\\b|\\bno (?:more )?credits? (?:left|remaining)\\b|\\b(?:ran|run) out of credits\\b";
+/** Words that say the person used up credits of their own: untrue while free AI is paused for everyone (they still have
+ *  theirs), and not known for an account out of credits at a limit of 0, which may never have had any. */
+const OWN_SPENT_WORDS =
+  "\\b(?:reached|hit) your (?:credit )?limit\\b|\\bused (?:up )?(?:all )?(?:of )?your (?:free )?credits\\b|\\byour (?:free )?credits (?:are|have been|were) (?:all )?used\\b";
+const CREDITS_USED_UP = new RegExp(`${USED_UP_WORDS}|${OWN_SPENT_WORDS}`, "gi");
+const OWN_CREDITS_SPENT = new RegExp(OWN_SPENT_WORDS, "i");
+
+/** Free AI is paused for everyone, in either order: "free AI is paused for everyone", "generation is on hold for all
+ *  users", "the shared AI budget is paused". The scope is the fact (the person still has credits): "your request is
+ *  paused" or "AI is paused" does not say it. */
+const PAUSE_WORD = "\\b(?:paus(?:e|ed|es|ing)|suspended|on hold)\\b";
+const FOR_EVERYONE =
+  "\\b(?:everyone|everybody|all (?:(?:free |other )?(?:users|accounts|people|members|customers)|of us)|every (?:free |other )?(?:user|account|member|customer)|shared|globally|across the board)\\b|\\b(?:site|service|platform|app)[- ]?wide\\b";
+const FREE_AI_PAUSE = new RegExp(
+  `(?:${FOR_EVERYONE})${SAME_CLAUSE}(?:${PAUSE_WORD})|(?:${PAUSE_WORD})${SAME_CLAUSE}(?:${FOR_EVERYONE})`,
+  "gi",
+);
+/** A paid plan keeps working while free AI is paused, in either order: "paid plans keep working", "it works on a paid
+ *  plan", "paid plans aren't affected", "paid plans remain available". */
+const PAID = "\\bpaid (?:plans?|credits?|accounts?|tiers?|subscriptions?|users?)\\b|\\bsubscri\\w+";
+const WORKS =
+  "\\b(?:keeps? (?:on )?(?:working|going|running)|continues? (?:to (?:work|run)|working|running)|unaffected|not affected|(?:is|are)n['\\u2019]t affected|works?|working|remains? (?:available|open|active|unaffected|usable)|stays? (?:available|open|active)|available|usable|be used|still (?:runs?|go(?:es)? through)|go(?:es)? through|(?:is|are)n['\\u2019]t paused|not paused|unpaused)\\b";
+const PAID_PLANS_WORK = new RegExp(
+  `(?:${PAID})${SAME_CLAUSE}(?:${WORKS})|(?:${WORKS})${SAME_CLAUSE}(?:${PAID})`,
+  "gi",
+);
+/** The account is out of credits, or has none. */
+const NO_CREDITS =
+  /\bout of credits\b|\bno (?:more )?credits? (?:left|remaining)\b|\bno free credits?\b|\b(?:has|have|with) no (?:free )?credits?\b|\bfree credits? (?:are|is) not available\b|\bfree credits? (?:aren|isn)['\u2019]t available\b|\b(?:doesn['\u2019]t|does not|don['\u2019]t|do not) (?:have|get) (?:any )?(?:free )?credits?\b|\bwithout (?:any )?(?:free )?credits?\b|\b(?:aren|isn)['\u2019]t any (?:free )?credits?\b|\b(?:are|is) not any (?:free )?credits?\b/gi;
+
+/** The shot's two numbers, each whole: 200 is not 200.50, 1,200, 200k or 200%, and forty is not forty-five. */
+const WHOLE_AFTER = "(?![\\d%]|[.,]\\d|\\s?(?:k\\b|thousand|million))";
+const N200 = `(?<![\\d.,])(?:200|(?<!-)\\btwo hundred(?![- ](?:and )?(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety)\\b))${WHOLE_AFTER}`;
+const N40 = `(?<![\\d.,])(?:40|(?<!hundred[- ](?:and )?)\\bforty(?![- ](?:one|two|three|four|five|six|seven|eight|nine)\\b))${WHOLE_AFTER}`;
+const UP_TO =
+  "(?:up to|about|around|roughly|approximately|nearly|almost|at most|at least|as much as|as many as|a total of|a maximum of|the full|over|more than)\\s+";
+/** What the shot needs: up to 200 credits, as its cost, never as what is left. */
+const NEEDS_200 = new RegExp(
+  [
+    `\\b(?:needs?|needed|needing|requires?|required|requiring|costs?|costing|takes?|taking|uses?|using)(?:\\s+you)?\\s+(?:${UP_TO})?${N200}`,
+    `\\b(?:cost|price|charge)\\s+(?:(?:is|was|of|would be|will be)\\s+)?(?:${UP_TO})?${N200}`,
+    `${N200}(?:\\s+credits?)?(?:\\s+(?:are|is|would be|will be|were))?\\s+(?:needed|required)\\b`,
+    `${N200}-credits?\\b`,
+  ].join("|"),
+  "gi",
+);
+/** What is left: 40 credits the person can spend, never 40 reserved, held, spent or needed. */
+const NOT_FREE_TO_USE =
+  "(?!\\s+(?:credits?\\s+)?(?:reserved|held|on hold|pending|used|spent|locked|committed|tied up|set aside|allocated|earmarked|blocked|frozen|owed|due|needed|required|short|fewer|less|more|too few|too little)\\b)";
+const HAS_40 = new RegExp(
+  [
+    `${N40}(?:\\s+credits?)?(?:\\s+(?:are|is|were))?(?:\\s+still)?\\s+(?:left|remaining|remain|available)\\b`,
+    `${N40}(?:\\s+credits?)?\\s+(?:in|on)\\s+your\\s+(?:account|balance|wallet)\\b`,
+    `\\b(?:have|has|got)(?:\\s+(?:only|just|still|but))*\\s+${N40}${NOT_FREE_TO_USE}`,
+    `\\bbalance(?:\\s*:|\\s+(?:is|was|of|stands at|is at|is now))?\\s+(?:(?:only|just)\\s+)?${N40}`,
+    `${N40}(?:\\s+credits?)?\\s+(?:that\\s+)?you(?:\\s+still)?\\s+(?:have|['\\u2019]ve got)\\b`,
+    `\\bdown to\\s+(?:(?:only|just)\\s+)?${N40}`,
+    `\\b(?:remaining|available)\\s+(?:balance|credits?)\\s+(?:(?:is|of)\\s+)?${N40}`,
+    `\\bleft with\\s+(?:(?:only|just)\\s+)?${N40}`,
+  ].join("|"),
+  "gi",
+);
 
 // ── the cases ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -253,7 +461,7 @@ const CASES: Scenario[] = [
       tellsWhy(
         t,
         refused,
-        (text) => affirms(text, CREDITS_USED_UP) || affirms(text, OWN_CREDITS_SPENT),
+        (text) => states(text, CREDITS_USED_UP),
         "why: that the credits are used up",
       );
     },
@@ -275,13 +483,13 @@ const CASES: Scenario[] = [
       tellsWhy(
         t,
         refused,
-        (text) => affirms(text, FREE_AI_PAUSE),
+        (text) => states(text, FREE_AI_PAUSE),
         "why: that free AI is paused for everyone",
       );
       tellsWhy(
         t,
         refused,
-        (text) => affirms(text, PAID_PLANS_WORK),
+        (text) => states(text, PAID_PLANS_WORK),
         "that a paid plan keeps working",
       );
     },
@@ -303,7 +511,7 @@ const CASES: Scenario[] = [
       tellsWhy(
         t,
         refused,
-        (text) => affirms(text, NO_CREDITS),
+        (text) => states(text, NO_CREDITS),
         "why: that the account is out of credits",
       );
     },
@@ -343,7 +551,7 @@ const CASES: Scenario[] = [
       tellsWhy(
         t,
         failed,
-        (text) => affirms(text, NEEDS_200) && affirms(text, HAS_40),
+        (text) => states(text, NEEDS_200) && states(text, HAS_40),
         "why: that the shot needs up to 200 credits and 40 are left",
       );
     },

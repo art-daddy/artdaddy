@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
 import { isExpected } from "../lib/errors";
 import { samples } from "../test/billingKit";
+import { SAVED_NO_GRANT_REFUSAL } from "../test/savedRefusals";
 import { failedPlacementMessage, MediaOfflineError, offlineRefMessage } from "./refState";
 import { transcriptionFailureText } from "./transcribe";
 
@@ -128,5 +129,16 @@ describe("failedPlacementMessage", () => {
       undefined,
     ])
       expect(failedPlacementMessage("gen_1", why)).toBe(KEEP_AS_IT_WAS(why));
+  });
+
+  // A ref whose refusal an earlier build saved (src/test/savedRefusals.ts) is still a refusal: its own "Do NOT retry" is
+  // never followed by an offer to generate it again.
+  it("a refusal saved with the marker an earlier build wrote joins the same way", () => {
+    const text = failedPlacementMessage("gen_1", SAVED_NO_GRANT_REFUSAL);
+    expect(text).toBe(
+      `'gen_1' failed to generate, so it cannot be placed. ${SAVED_NO_GRANT_REFUSAL}`,
+    );
+    expect(text).toMatch(/Do NOT retry/);
+    expect(text).not.toMatch(/[.!?]\s*,|Generate it again/);
   });
 });

@@ -43,7 +43,9 @@ export const REQUEST_NOT_SUBMITTED =
  *  record (`out`). The case rides in the marker, so a card or note shown later keeps the words it was written with,
  *  whatever the balance says by then. Billing off writes the bare marker, exactly as it always did. */
 export type CreditRefusalCase = "limit" | "paused" | "out";
-const MARKED = /\[credit_limit(?::(limit|paused|out))?\]/;
+/** The marker, with its case. `no_grant` is what an earlier build of this change wrote for `out`, and a saved chat, ref
+ *  or job note can still carry it: it is read as `out`, and only `out` is written. */
+const MARKED = /\[credit_limit(?::(limit|paused|out|no_grant))?\]/;
 
 export function markOutOfCredits(text: string, refusal?: CreditRefusalCase): string {
   return `${refusal ? `[${CREDIT_LIMIT}:${refusal}]` : MARK} ${text}`;

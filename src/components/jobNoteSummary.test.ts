@@ -4,6 +4,7 @@ import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
 import { jobWakePrompt } from "../store/chat";
 import type { SettledJob } from "../store/jobNotes";
 import { samples } from "../test/billingKit";
+import { SAVED_NO_GRANT_REFUSAL } from "../test/savedRefusals";
 
 const job = (over: Partial<SettledJob> = {}): SettledJob => ({
   id: "j1",
@@ -49,6 +50,17 @@ describe("job note summary", () => {
     const error = new CreditLimitError({ used: 500, limit: 500 }).message;
     const out = jobNoteSummary(
       jobWakePrompt([job({ status: "failed", error, media_refs: undefined })]),
+    );
+    expect(out).toBe("an image failed — out of credits");
+  });
+
+  // A job's refusal an earlier build saved (src/test/savedRefusals.ts) still reads as out of credits, never as the words
+  // it told the agent to say.
+  it("reports a refusal saved with the marker an earlier build wrote as out of credits", () => {
+    const out = jobNoteSummary(
+      jobWakePrompt([
+        job({ status: "failed", error: SAVED_NO_GRANT_REFUSAL, media_refs: undefined }),
+      ]),
     );
     expect(out).toBe("an image failed — out of credits");
   });

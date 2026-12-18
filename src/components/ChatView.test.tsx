@@ -100,6 +100,7 @@ import { __resetDocuments } from "../agent/documents";
 import type { Attachment } from "../api/types";
 import { makePdf } from "../test/pdfWriter";
 import { ProjectDisk } from "../test/projectDisk";
+import { SAVED_NO_GRANT_REFUSAL } from "../test/savedRefusals";
 import { agentToolContext } from "../tools/agentStore";
 import { readFileTool } from "../tools/read/readFile";
 import { ProjectStoreAccess } from "../tools/store";
@@ -876,6 +877,29 @@ describe("ChatView", () => {
       expect(open).toHaveBeenCalledWith(DISCORD_URL, "_blank", "noopener,noreferrer"),
     );
     open.mockRestore();
+  });
+
+  // A note an earlier build saved keeps the refusal it was written with (src/test/savedRefusals.ts): it still says out of
+  // credits and carries the way out, the Discord or, where paid plans are open, the plans screen.
+  it("reads a background job's refusal saved with the marker an earlier build wrote as out of credits, with the offer", () => {
+    state.turns = [
+      {
+        id: "t1",
+        system: true,
+        userText: `Background work you started earlier has finished:\n- an image FAILED: ${SAVED_NO_GRANT_REFUSAL}`,
+        attachments: [],
+        parts: [],
+        status: "done",
+      },
+    ];
+    const view = render(<ChatView />);
+    expect(screen.getByText(/an image failed — out of credits/)).toBeInTheDocument();
+    expect(screen.queryByText(/do not retry|no free credits/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /join our discord/i })).toBeInTheDocument();
+    usageMock.billing = "live";
+    view.rerender(<ChatView />);
+    expect(screen.getByText(/an image failed — out of credits/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
   });
 
   // With paid plans open (art-daddy/backlog#612): each note says the case its refusal was made for, the credit limit or
