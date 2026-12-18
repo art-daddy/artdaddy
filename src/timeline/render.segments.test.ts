@@ -1,8 +1,9 @@
 // Long exports in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): the plan a long export the AMD chip encodes gets, against
-// today's streamed plan of the same export. The rules held here are the ones the owner's choice A keeps: the segments are today's parts, each
-// drawn by its producer's own graph and finished by the streamed final's own chain; the sound is today's command; the delivered file's
-// frames, length and sound are the streamed final's; and every export outside the rule, a frugal build and a rebuild on the processor are
-// today's plans. The frames themselves are compared on real ffmpeg in exportSegments.smoke.e2e.ts; the whole table of exports in the guard.
+// today's streamed plan of the same export. The rules held here are the ones the owner's choice A keeps: the segments are today's parts, cut on
+// the streamed final's key frame grid (art-daddy/backlog#831), each drawn by its producer's own graph and finished by the streamed final's own
+// chain; the sound is today's command; the delivered file's frames, length and sound are the streamed final's; and every export outside the
+// rule, a frugal build and a rebuild on the processor are today's plans. The frames themselves are compared on real ffmpeg in
+// exportSegments.smoke.e2e.ts; the whole table of exports in the guard.
 import { describe, expect, it } from "vitest";
 
 import { __setExportFlag, exportFlag } from "../api/exportFlags";
@@ -256,27 +257,33 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
   });
 
   it("starts each of an hour's segments, as ffmpeg reads the plan's list, within half a microsecond of its first frame's time", () => {
-    // An hour at 30 is cut as the research's LONG is, into 64 parts of 1,687 and 1,688 frames. The concat demuxer keeps whole microseconds
-    // of each duration (av_parse_time drops the further digits) and starts each segment at their sum: with the lengths written to nine
-    // places LONG's join drifted a tick of its time base by segment 17 (review of #170, P4).
-    const plan = build(cuts(60, 60));
-    const frames = plan.segments!.frames;
-    expect(frames).toHaveLength(64);
-    const list = plan.assFiles.find((one) => one.name === "segments.ffconcat")!.content;
-    const durations = [...list.matchAll(/^duration (\d+)(?:\.(\d+))?$/gm)].map(
-      ([, whole, fraction = ""]) =>
-        Number(whole) * 1_000_000 + Number(fraction.slice(0, 6).padEnd(6, "0")),
-    );
-    expect(durations).toHaveLength(64);
-    const off: number[] = [];
-    let start = 0;
-    let frame = 0;
-    for (let index = 0; index <= durations.length; index++) {
-      if (Math.abs(start * 30 - frame * 1_000_000) * 2 > 30) off.push(index);
-      start += durations[index] ?? 0;
-      frame += frames[index] ?? 0;
+    // An hour is cut on the key frame grid of 240 frames into parts of at most a minute: at 30 frames a second 66 parts of 960 and 1,680
+    // frames, at 18 frames a second 78 of 480, 720 and 960, whose lengths (26.666... s) are no whole number of microseconds. The concat
+    // demuxer keeps whole microseconds of each duration (av_parse_time drops the further digits) and starts each segment at their sum: with
+    // the lengths written to nine places LONG's join drifted a tick of its time base by segment 17 (review of #170, P4).
+    for (const [fps, count] of [
+      [30, 66],
+      [18, 78],
+    ]) {
+      const plan = build(cuts(60, 60, { ...VERTICAL, fps }));
+      const frames = plan.segments!.frames;
+      expect(frames, `${fps}`).toHaveLength(count);
+      const list = plan.assFiles.find((one) => one.name === "segments.ffconcat")!.content;
+      const durations = [...list.matchAll(/^duration (\d+)(?:\.(\d+))?$/gm)].map(
+        ([, whole, fraction = ""]) =>
+          Number(whole) * 1_000_000 + Number(fraction.slice(0, 6).padEnd(6, "0")),
+      );
+      expect(durations, `${fps}`).toHaveLength(count);
+      const off: number[] = [];
+      let start = 0;
+      let frame = 0;
+      for (let index = 0; index <= durations.length; index++) {
+        if (Math.abs(start * fps - frame * 1_000_000) * 2 > fps) off.push(index);
+        start += durations[index] ?? 0;
+        frame += frames[index] ?? 0;
+      }
+      expect(off, `${fps}: the segments (and the end) off their first frame's time`).toEqual([]);
     }
-    expect(off, "the segments (and the end, 64) off their first frame's time").toEqual([]);
   });
 
   it("draws each segment with its producer's own graph and inputs, then finishes it with the final's chain and encodes it on the chip", () => {
@@ -319,7 +326,7 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
     expect(plan.output).toEqual(streamed.output);
   });
 
-  it("forces each segment's key frames onto the streamed final's grid, so the segments joined keep every one of its key frames (#831)", () => {
+  it("cuts every segment on the streamed final's key frame grid and forces its key frames onto it, so the segments joined have exactly its key frames (#831)", () => {
     // The AMD chip's IDR period in its transcoding usage, counted from the streamed final's first frame (keyframeGrid.ts).
     const grid = 240;
     const exports: Array<[string, Timeline, Any]> = [
@@ -329,6 +336,7 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
       ["40 cuts at 4", cuts(40, 2, { ...VERTICAL, fps: 4 }), DELIVERABLE],
       ["40 cuts at 60", cuts(40, 2, { ...VERTICAL, fps: 60 }), DELIVERABLE],
       ["an hour at 30", cuts(60, 60), DELIVERABLE],
+      ["an hour at 18", cuts(60, 60, { ...VERTICAL, fps: 18 }), DELIVERABLE],
       ...UNMARKED.map(([label, options]): [string, Timeline, Any] => [
         `GAP, ${label}`,
         GAP,
@@ -336,6 +344,8 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
       ]),
     ];
     const offTheGrid: string[] = [];
+    // The exports whose streamed parts (today's) have a join off the grid: there the segments are not cut where today's parts are.
+    const movedFromToday: string[] = [];
     for (const [label, timeline, options] of exports) {
       const plan = build(timeline, options);
       expect(plan.segments?.count, label).toBeGreaterThanOrEqual(2);
@@ -370,8 +380,20 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
       expect([...forced], label).toEqual(
         Array.from({ length: Math.ceil(total / grid) }, (_, k) => k * grid),
       );
+      const fps = plan.output.fps;
+      let join = 0;
+      for (const step of streamedOf(timeline, options).steps!.slice(0, -1)) {
+        join += Math.round(step.duration * fps);
+        if (join % grid !== 0) {
+          movedFromToday.push(label);
+          break;
+        }
+      }
     }
-    expect(offTheGrid.length, "joins that fall off the grid").toBeGreaterThan(0);
+    expect(offTheGrid, "joins off the grid").toEqual([]);
+    expect(movedFromToday, "exports whose streamed parts join off the grid").toEqual(
+      expect.arrayContaining(["a section of LONG", "an hour at 30", "an hour at 18"]),
+    );
   });
 
   it("draws a part with no input in segments too, its key frames on the grid: 80 s of black before 40 one-second cuts, unmarked (review of #236)", () => {
@@ -379,9 +401,10 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
       const plan = build(GAP, options);
       expect(plan.transport, label).toBeUndefined();
       expect(plan.encoder, label).toBe("chip-amd");
-      expect(plan.segments, label).toEqual({ count: 3, frames: [1800, 900, 900] });
+      // Today's parts are 1,800, 900 and 900 frames; cut on the grid, every segment starts on a grid frame.
+      expect(plan.segments, label).toEqual({ count: 3, frames: [1680, 960, 960] });
       const segments = plan.steps!.filter((step) => step.role === "segment");
-      // The first part is a minute of black ffmpeg draws from its graph alone, encoded on the chip like every other.
+      // The first part is 56 s of black ffmpeg draws from its graph alone, encoded on the chip like every other.
       expect(segments[0].args, label).not.toContain("-i");
       expect(
         segments.every((segment) => segment.args.includes("h264_amf")),
@@ -390,11 +413,7 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
       expect(
         segments.map((segment) => segment.args[segment.args.indexOf("-force_key_frames") + 1]),
         label,
-      ).toEqual([
-        "expr:eq(mod(n+0,240),0)",
-        "expr:eq(mod(n+120,240),0)",
-        "expr:eq(mod(n+60,240),0)",
-      ]);
+      ).toEqual(Array(3).fill("expr:eq(mod(n+0,240),0)"));
     }
   });
 });
@@ -423,6 +442,44 @@ describe("everything outside the rule keeps today's plan", () => {
     ];
     for (const options of variants) today(LONG, options);
     expect(today(LONG, { ...DELIVERABLE, segments: false }).transport).toBe("partition-pipes-v1");
+  });
+
+  it("a part it must cut again that holds no frame of the key frame grid: 40 clips of a fifth of a second filling one cell of the grid", () => {
+    // 80 s of one clip, then `each` seconds of each of 40 clips from 80 s on, then 2 s of one clip, at 30 frames a second: the 40 clips are
+    // more sources than one producer reads. Of a fifth of a second they fill the 240 frames from 80 s on, one cell of the grid, which cannot
+    // be cut on the grid, so the export keeps today's streamed plan; of two fifths they fill two cells, and the export is drawn in segments.
+    const cluster = (each: number): Timeline =>
+      ({
+        canvas: { width: 320, height: 180, fps: 30 },
+        tracks: [
+          {
+            id: "video",
+            kind: "video",
+            z: 0,
+            clips: [
+              { media: 0, from: 0, to: 80 },
+              ...Array.from({ length: 40 }, (_, index) => ({
+                media: index % 4,
+                from: 80 + index * each,
+                to: 80 + (index + 1) * each,
+              })),
+              { media: 1, from: 80 + 40 * each, to: 82 + 40 * each },
+            ].map(({ media, from, to }, index) => ({
+              id: `clip${index}`,
+              kind: "video",
+              media_ref: `/clips/source${media}.mp4`,
+              source_in: 10,
+              source_out: 10 + to - from,
+              timeline_in: from,
+              timeline_out: to,
+            })),
+          },
+        ],
+      }) as Any as Timeline;
+    const refused = today(cluster(0.2), DELIVERABLE);
+    expect(refused.transport).toBe("partition-pipes-v1");
+    expect(refused.encoder).toBe("chip-amd");
+    expect(build(cluster(0.4)).segments).toEqual({ count: 4, frames: [1440, 720, 480, 300] });
   });
 
   it("an export the streamed engine draws in one part, a minute or less it draws in two, and one it does not stream", () => {

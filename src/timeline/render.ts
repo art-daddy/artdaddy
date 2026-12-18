@@ -95,7 +95,7 @@ import {
   segmentsConcat,
   type SegmentFacts,
 } from "./exportSegments";
-import { segmentKeyframeArgs } from "./keyframeGrid";
+import { keyframeInterval, segmentKeyframeArgs } from "./keyframeGrid";
 import { exportFlag } from "../api/exportFlags";
 import { clipKind, rendersAsStill } from "./helpers";
 import { extOf, kindOf, REPLAYED_STILL_EXTS } from "../media/formats";
@@ -1538,12 +1538,12 @@ function planRenderCommand(
     const streamOptions: ExportOptions = { ...options, engine: "partition-pipes-v1" };
     const beforeParts = budget ? { ...budget } : null;
     const streamed = segmentedRenderPlan(raw, outPath, streamOptions, plan);
-    // A long export the graphics chip encodes is drawn in today's parts and each part is encoded into a segment of its own, joined by copying
-    // (exportSegments.ts): only where the rule admits it, and only where every segment's command can be built. Everywhere else the plan is
-    // today's streamed one, byte for byte.
+    // A long export the graphics chip encodes is drawn in parts cut on its key frame grid and each part is encoded into a segment of its own,
+    // joined by copying (exportSegments.ts): only where the rule admits it, and only where every segment's command can be built. Everywhere
+    // else the plan is today's streamed one, byte for byte.
     const segmented =
       segmentRefusal(segmentFacts(raw, streamOptions, policy, streamed)) === null
-        ? segmentedOnTheSameBudget(raw, outPath, streamOptions, streamed, beforeParts)
+        ? segmentedOnTheSameBudget(raw, outPath, streamOptions, plan, streamed, beforeParts)
         : null;
     if (segmented)
       return {
@@ -1590,25 +1590,44 @@ function segmentFacts(
   };
 }
 
-/** The segmented plan, its segments spending the lean mask budget from where the streamed plan's producers started (`before`), as theirs did,
- *  and leaving it where they left it: a segment is drawn by the builder its producer is drawn by, so it must decide every mask as that producer
- *  decided it. Null (with the budget where the producers left it) when it cannot be built or its segments did not spend exactly what the
- *  producers spent. */
+/** The segmented plan, its parts cut on the streamed final's key frame grid (`keyframeInterval`): the streamed engine's parts, a part that is
+ *  cut again cut at the frame of the grid nearest its middle (`segmentedRenderPlan` with the grid), so every segment starts on a key frame of
+ *  the one-piece file and its pictures are the one-piece file's from its first frame on (art-daddy/backlog#831; the decision of 18 Dec
+ *  2026 on door bar 8 of art-daddy/backlog#170). Its segments spend the lean mask budget from where the streamed plan's producers
+ *  started (`before`), as producers over the same parts do, and leave it where those leave it: a segment is drawn by the builder its producer
+ *  is drawn by, so it must decide every mask as that producer decides it. Null, with the budget where the streamed plan's producers left it,
+ *  when the grid is not known, a part that must be cut again holds no frame of the grid, a segment cannot be built, or the segments did not
+ *  spend exactly what the producers over the same parts spent: the export then keeps its streamed plan. */
 function segmentedOnTheSameBudget(
   raw: Timeline,
   outPath: string,
   options: ExportOptions,
+  original: CompiledRenderPlan,
   streamed: CompiledRenderPlan,
   before: LeanMaskBudget | null,
 ): CompiledRenderPlan | null {
+  const grid = keyframeInterval(streamed.args);
+  if (grid === null) return null;
   const budget = options.lean?.budget;
   const after = budget ? { ...budget } : null;
-  if (budget && before) Object.assign(budget, before);
-  const segmented = segmentedChipPlan(raw, outPath, options, streamed);
-  const same = !budget || JSON.stringify(budget) === JSON.stringify(after);
-  if (segmented && same) return segmented;
-  if (budget && after) Object.assign(budget, after);
-  return null;
+  const restart = (): void => {
+    if (budget && before) Object.assign(budget, before);
+  };
+  const giveUp = (): null => {
+    if (budget && after) Object.assign(budget, after);
+    return null;
+  };
+  try {
+    restart();
+    const ranges = streamedParts.get(segmentedRenderPlan(raw, outPath, options, original, grid));
+    const spent = budget ? { ...budget } : null;
+    restart();
+    const segmented = ranges ? segmentedChipPlan(raw, outPath, options, streamed, ranges) : null;
+    const same = !budget || JSON.stringify(budget) === JSON.stringify(spent);
+    return segmented && same ? segmented : giveUp();
+  } catch {
+    return giveUp();
+  }
 }
 
 export function buildAudioRenderCommand(
@@ -3366,14 +3385,30 @@ function firstPictureLines(asked: readonly boolean[]): string[] {
   ];
 }
 
+/** The export's window drawn in parts, each by a producer of its own into a lossless intermediate, and one final that encodes them in order.
+ *  A part is cut in two again where it is too long, reads too many sources or its command is too long: at its middle, or, given the one-piece
+ *  file's key frame grid (`grid`, in frames from the window's first), at the frame of the grid nearest its middle, the earlier of two as near
+ *  (a segmented export's parts, `segmentedOnTheSameBudget`). With the grid it throws where such a part holds no frame of it. */
 function segmentedRenderPlan(
   raw: Timeline,
   outPath: string,
   options: ExportOptions,
   original: CompiledRenderPlan,
+  grid?: number,
 ): CompiledRenderPlan {
   const timeline = toSecondsView(raw);
   const { fps, from, frames } = streamedWindow(timeline, options);
+  const splitAt = (start: number, end: number): number => {
+    const middle = start + Math.floor((end - start) / 2);
+    if (grid === undefined) return middle;
+    const below = from + Math.floor((middle - from) / grid) * grid;
+    const inside = [below, below + grid].filter((at) => at > start && at < end);
+    if (inside.length === 0)
+      throw new Error(`no frame of the key frame grid inside project frames ${start} to ${end}`);
+    return inside.reduce((nearest, at) =>
+      Math.abs(at - middle) < Math.abs(nearest - middle) ? at : nearest,
+    );
+  };
   const videoIds = new Set(
     resolveRenderPlan(timeline)
       .clips.filter((clip) => clip.clipRef.kind !== "audio" && clip.clipRef.kind !== "text")
@@ -3397,7 +3432,7 @@ function segmentedRenderPlan(
   const append = (start: number, end: number): void => {
     const spanLimit = options.__qaPieceSpanSeconds === 180 ? 180 : STREAMED_PART_SECONDS;
     if (options.engine === "partition-pipes-v1" && end - start > fps * spanLimit) {
-      const middle = start + Math.floor((end - start) / 2);
+      const middle = splitAt(start, end);
       append(start, middle);
       append(middle, end);
       return;
@@ -3444,7 +3479,7 @@ function segmentedRenderPlan(
     const videos = part.sources.filter((source) => videoIds.has(source.clipId)).length;
     if (options.__qaPieceSpanSeconds === 180 && videos > 8 && end - start > fps * 60) {
       giveBack();
-      const middle = start + Math.floor((end - start) / 2);
+      const middle = splitAt(start, end);
       append(start, middle);
       append(middle, end);
       return;
@@ -3459,7 +3494,7 @@ function segmentedRenderPlan(
           `too many simultaneous source inputs at project frame ${start} for the safe render command/native reader budget`,
         );
       giveBack();
-      const middle = start + Math.floor((end - start) / 2);
+      const middle = splitAt(start, end);
       append(start, middle);
       append(middle, end);
       return;
@@ -3511,8 +3546,9 @@ function segmentedRenderPlan(
   return streamed;
 }
 
-/** The project frames each part of a streamed plan draws, in order, as `segmentedRenderPlan` accepted them: where a segmented export cuts
- *  (`segmentedChipPlan`). Kept beside the plan, never in it, so the streamed plan is byte for byte what it was. */
+/** The project frames each part of a streamed plan draws, in order, as `segmentedRenderPlan` accepted them: how many parts the rule reads
+ *  (`segmentFacts`) and where a segmented export cuts (`segmentedOnTheSameBudget`). Kept beside the plan, never in it, so the streamed plan is
+ *  byte for byte what it was. */
 const streamedParts = new WeakMap<
   CompiledRenderPlan,
   ReadonlyArray<{ from: number; to: number }>
@@ -3557,23 +3593,23 @@ function soundThroughEndCard(aout: string, capped: number | null, totalDuration:
   return `[${aout}]asetpts=N/SR/TB${capped !== null ? `,atrim=duration=${capped.toFixed(6)}` : ""},apad=whole_dur=${totalDuration.toFixed(9)},atrim=duration=${totalDuration.toFixed(9)}[abrand]`;
 }
 
-/** A long export the graphics chip encodes, drawn in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): each of today's parts
- *  (`streamedParts` of its streamed plan, the same frames in the same order) is drawn by the builder its producer is drawn by, finished as the
- *  streamed final finishes those frames (the step that drops the colour tags the lossless intermediate drops, the delivery scale, the
- *  watermark, and the end card on the last segment), and encoded by the chip with the export's own settings into a file of its own, its key
- *  frames forced onto the streamed final's grid (keyframeGrid.ts, art-daddy/backlog#831); the sound is today's continuous mix, written once;
- *  the join copies the segments' video in order, each at its exact length (`segments.ffconcat`), and finishes and encodes the sound as today's
- *  final does. No lossless intermediate is written or read. The lean mask budget is spent part by part from where the producers started, as
- *  theirs is. Null when a segment's command does not fit the command budget or the final's key frame grid is not known: the export then keeps
- *  its streamed plan, whose parts are cut at the same frames. */
+/** A long export the graphics chip encodes, drawn in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): each of its parts (`ranges`,
+ *  the parts of a streamed plan of the same export cut on the streamed final's key frame grid, `segmentedOnTheSameBudget`) is drawn by the
+ *  builder its producer is drawn by, finished as the streamed final finishes those frames (the step that drops the colour tags the lossless
+ *  intermediate drops, the delivery scale, the watermark, and the end card on the last segment), and encoded by the chip with the export's own
+ *  settings into a file of its own, its key frames forced onto the streamed final's grid (keyframeGrid.ts, art-daddy/backlog#831); the sound
+ *  is today's continuous mix, written once; the join copies the segments' video in order, each at its exact length (`segments.ffconcat`), and
+ *  finishes and encodes the sound as today's final does. No lossless intermediate is written or read. The lean mask budget is spent part by
+ *  part, as the producers spend it. Null when there are fewer than two parts, a segment's command does not fit the command budget or the
+ *  final's key frame grid is not known: the export then keeps its streamed plan. */
 function segmentedChipPlan(
   raw: Timeline,
   outPath: string,
   options: ExportOptions,
   streamed: CompiledRenderPlan,
+  ranges: ReadonlyArray<{ from: number; to: number }>,
 ): CompiledRenderPlan | null {
-  const ranges = streamedParts.get(streamed);
-  if (!ranges || ranges.length < 2) return null;
+  if (ranges.length < 2) return null;
   const timeline = toSecondsView(raw);
   const { fps, from, frames } = streamedWindow(timeline, options);
   const sound = streamed.audio !== undefined;

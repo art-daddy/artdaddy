@@ -1921,8 +1921,8 @@ describe("the app's own restart is cancelled at once, whatever its new attempt i
   });
 });
 
-// art-daddy/backlog#474, phase 3: a long export the AMD chip encodes is drawn in segments (exportSegments.ts), each of today's parts encoded by the
-// chip into a file of its own and joined by copying. When it stops, what the app starts again is today's: a stop at the memory cap starts it again
+// art-daddy/backlog#474, phase 3: a long export the AMD chip encodes is drawn in segments (exportSegments.ts), each of today's parts, cut on the
+// key frame grid, encoded by the chip into a file of its own and joined by copying. When it stops, what the app starts again is today's: a stop at the memory cap starts it again
 // once on today's streamed command (its frugal build), a failure of the chip starts it again once on the processor (x264, streamed), and the
 // person's Try again after any other failure is today's command, never in segments. What the app process is handed for each is held to what
 // staging (c9f79d60) hands it for the same edit and the same stop, captured on staging's code by these same journeys. The app process is played.
@@ -1956,7 +1956,7 @@ describe("a long export drawn in segments, when it stops", () => {
   });
 
   /** 41 cuts of 2 s (82 s at 30 fps): 41 sources, so the Automatic engine streams it in two of its parts, and the chip's export of it is drawn
-   *  in segments: its sound, two segments of 1,230 frames, the join. */
+   *  in segments: its sound, two segments (today's two parts of 1,230 frames cut on the key frame grid: 1,200 and 1,260 frames), the join. */
   async function longEdit() {
     const t = await setup();
     // A job of several commands writes the file its last command makes: the staged file the export was handed.
@@ -2004,9 +2004,9 @@ describe("a long export drawn in segments, when it stops", () => {
   /** The app process reports the sound made and the first 300 pictures of the first segment (12 % of them): early in the export. */
   const early = (t: Awaited<ReturnType<typeof setup>>, id: string) =>
     t.jobs.stdout(id, mark(0) + block(0, 82_000, 40, true) + mark(1) + block(300, 10_000, 6));
-  /** ... and on: the first segment made, and 600 pictures of the second (74 % of them). */
+  /** ... and on: the first segment made, and 600 pictures of the second (73 % of them). */
   const late = (t: Awaited<ReturnType<typeof setup>>, id: string) =>
-    t.jobs.stdout(id, block(1230, 41_000, 6, true) + mark(2) + block(600, 20_000, 6));
+    t.jobs.stdout(id, block(1200, 40_000, 6, true) + mark(2) + block(600, 20_000, 6));
   /** The sound and both segments made, and the join halfway: it copies the segments into the file and encodes the sound. */
   const inTheJoin = (t: Awaited<ReturnType<typeof setup>>, id: string) =>
     t.jobs.stdout(
@@ -2014,9 +2014,9 @@ describe("a long export drawn in segments, when it stops", () => {
       mark(0) +
         block(0, 82_000, 40, true) +
         mark(1) +
-        block(1230, 41_000, 6, true) +
+        block(1200, 40_000, 6, true) +
         mark(2) +
-        block(1230, 41_000, 6, true) +
+        block(1260, 42_000, 6, true) +
         mark(3) +
         block(1230, 41_000, 20),
     );
@@ -2195,9 +2195,9 @@ describe("a long export drawn in segments, when it stops", () => {
       mark(0) +
         block(0, 82_000, 40, true) +
         mark(1) +
-        block(1230, 41_000, 6, true) +
+        block(1200, 40_000, 6, true) +
         mark(2) +
-        block(1230, 41_000, 6, true),
+        block(1260, 42_000, 6, true),
     );
     expect(feed().fraction, "every picture made, the join not started").toBeCloseTo(0.9, 12);
     expect(producedFraction(feed())).toBe(1);

@@ -6,8 +6,10 @@
 // file's first frame, whatever the frame rate. A segment is an encode of its own, so it starts on a key frame of its own and, left alone,
 // counts its grid again from there (0.32.0: every one-piece key frame that fell inside a segment's grid was missing from the joined file). So
 // each segment forces an IDR picture on every frame of the one-piece grid it holds, counted from the export's first frame. The chip counts
-// its interval again from a forced IDR, so from a segment's first grid frame on, its key frames are the one-piece file's, and only the frames
-// from a join to the next grid frame are encoded differently.
+// its interval again from a forced IDR, so from a segment's first grid frame on, its key frames are the one-piece file's. And the planner cuts
+// the segments on the grid (`keyframeInterval`, render.ts `segmentedOnTheSameBudget`): each segment then starts on a frame of the grid, where
+// the one-piece encode starts a new group of pictures too, so from its first frame on its pictures are the one-piece file's, where a join off
+// the grid left the frames from the join to the next grid frame encoded differently.
 //
 // The grid is known only for the encoders and usages measured below; for any other command, or one that sets or moves key frames itself, it
 // is unknown and the export is not drawn in segments (render.ts `segmentedChipPlan`).
@@ -78,6 +80,12 @@ function gridOf(
   const interval = usage === undefined ? undefined : rule?.byUsage.get(usage);
   if (codec === undefined || rule === undefined || interval === undefined) return null;
   return { codec, interval, idr: rule.idr };
+}
+
+/** The interval of an encode's key frame grid (`gridOf`), or null when it is not known: where a segmented export may join its segments
+ *  (render.ts `segmentedOnTheSameBudget`). */
+export function keyframeInterval(args: readonly string[]): number | null {
+  return gridOf(args)?.interval ?? null;
 }
 
 /** The options a segment's encode takes so its key frames fall on the one-piece file's grid: an IDR forced on every frame whose place in the

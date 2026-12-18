@@ -2,9 +2,10 @@
 // today's streamed export of the same timeline, on the shipped ffmpeg.
 //
 // The timeline is the research's L10 in small: 34 cuts of 2 s from one moving pattern with its own sound and music under them (35 sources, so it
-// streams; 68 s, so the streamed engine draws it in two parts), branded with the watermark and the end card every export carries, its spans
-// joined end to end as a cut project's are (fix 4). Both plans are built by the planner and run as the app runs them, command by command in
-// one scratch folder: today's streamed plan with its parts written to files (the bytes the app's pipes carry), the segmented plan as built.
+// streams; 68 s, so the streamed engine draws it in two parts, and the segments are those parts cut on the key frame grid), branded with the
+// watermark and the end card every export carries, its spans joined end to end as a cut project's are (fix 4). Both plans are built by the
+// planner and run as the app runs them, command by command in one scratch folder: today's streamed plan with its parts written to files (the
+// bytes the app's pipes carry), the segmented plan as built.
 //   - The frames handed to the encoder, on any machine: every chip encode swapped for a lossless one (a lossless stream decodes to exactly the
 //     frames it was given), the segments joined as the join joins them. Every decoded frame's checksum, their count and their times must be the
 //     streamed export's, and every sample of the sound.
@@ -12,11 +13,11 @@
 //     against the streamed export's file with ffmpeg's VMAF, PSNR and SSIM, and held to the picture rule (VMAF 98 or higher on average, no frame
 //     below 95) over the frames from the first join on, the whole file's numbers stated beside them. Frames before the first join are the same
 //     encode, so they must be identical.
-//   - The key frames (art-daddy/backlog#831), on any machine and on the chip: the streamed export's are the chip's grid, and the segments joined
-//     have exactly those and every join as key frames. The lossless swap encodes on the chip's grid as the chip does (an IDR every 240 frames,
-//     counted again from a forced one). On the chip, the frames that differ from the streamed export's lie only between a join and the next
-//     frame of the grid. The same again for an export whose first part has no input (the review of #236): a minute of black, unmarked, that
-//     ffmpeg draws from its graph alone, before 40 one-second cuts.
+//   - The key frames (art-daddy/backlog#831), on any machine and on the chip: the streamed export's are the chip's grid, every join is a frame
+//     of it, and the segments joined have exactly the streamed export's key frames. The lossless swap encodes on the chip's grid as the chip
+//     does (an IDR every 240 frames, counted again from a forced one). On the chip, every frame of the segments joined decodes to the streamed
+//     export's (the decision of 18 Dec 2026 on door bar 8: the joins on the grid). The same again for an export whose first
+//     part has no input (the review of #236): black, unmarked, that ffmpeg draws from its graph alone, before 40 one-second cuts.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/exportSegments.smoke.e2e.ts
 import { existsSync, promises as fsp } from "node:fs";
 import os from "node:os";
@@ -249,8 +250,8 @@ const segmentStarts = (plan: RenderPlan): number[] =>
     all.slice(0, index).reduce((sum, frames) => sum + frames, 0),
   );
 
-/** The streamed export's key frames are the chip's grid, and the segments joined have exactly those and every segment's first frame as key
- *  frames (art-daddy/backlog#831). */
+/** The streamed export's key frames are the chip's grid, every segment starts on a frame of it, and the segments joined have exactly the
+ *  streamed export's key frames (art-daddy/backlog#831). */
 async function expectGridKept(
   segmented: string,
   streamed: string,
@@ -258,23 +259,23 @@ async function expectGridKept(
 ): Promise<void> {
   const starts = segmentStarts(plan);
   expect(
-    starts.some((start) => start % GRID !== 0),
-    "a join that is not a frame of the grid",
-  ).toBe(true);
+    starts.filter((start) => start % GRID !== 0),
+    "the joins that are not a frame of the grid",
+  ).toEqual([]);
   const one = await keyframes(streamed);
   const joined = await keyframes(segmented);
   expect(joined.frames, "as many frames").toBe(one.frames);
   expect(one.keys, "the streamed export's key frames: the grid").toEqual(
     Array.from({ length: Math.ceil(one.frames / GRID) }, (_, index) => index * GRID),
   );
-  expect(
-    joined.keys,
-    "the key frames of the segments joined: the streamed export's and every segment's first, no other",
-  ).toEqual([...new Set([...one.keys, ...starts])].sort((x, y) => x - y));
+  expect(joined.keys, "the key frames of the segments joined: the streamed export's").toEqual(
+    one.keys,
+  );
 }
 
-/** The frames of the segments joined that differ from the streamed export's lie only between a join and the next frame of the grid. */
-async function expectDifferOnlyAfterJoins(
+/** Every frame of the segments joined decodes to the streamed export's, those at the joins among them: each segment starts on a frame of the
+ *  grid, where the streamed export's encode starts a group of pictures too (art-daddy/backlog#831). */
+async function expectSameFrames(
   segmented: string,
   streamed: string,
   plan: RenderPlan,
@@ -284,17 +285,15 @@ async function expectDifferOnlyAfterJoins(
     streamed: await frames(streamed, "v"),
   };
   expect(pictures.segmented.length, "as many frames").toBe(pictures.streamed.length);
-  const windows = segmentStarts(plan)
-    .slice(1)
-    .map((join) => [join, Math.ceil(join / GRID) * GRID] as const);
-  const outside = pictures.segmented.flatMap((sum, index) =>
-    sum === pictures.streamed[index] || windows.some(([from, to]) => index >= from && index < to)
-      ? []
-      : [index],
-  );
-  expect(outside, "frames that differ outside a join's run to the next frame of the grid").toEqual(
-    [],
-  );
+  const joins = segmentStarts(plan).slice(1);
+  expect(
+    joins.filter((join) => pictures.segmented[join] !== pictures.streamed[join]),
+    "the joins whose frame differs from the streamed export's",
+  ).toEqual([]);
+  expect(
+    pictures.segmented.flatMap((sum, index) => (sum === pictures.streamed[index] ? [] : [index])),
+    "the frames that differ from the streamed export's",
+  ).toEqual([]);
 }
 
 /** A value made once, when a test first asks for it, for every test that reads it. */
@@ -356,9 +355,9 @@ const chipRuns = once(async () => {
 });
 
 describe("a long export the AMD chip encodes, in segments", () => {
-  it("is planned in today's two parts, as a sound step, two segments and a join", () => {
+  it("is planned in today's two parts cut on the key frame grid, as a sound step, two segments and a join", () => {
     const plan = buildRenderCommand(timeline(), path.join(ROOT, "plan.mp4"), deliverable(true));
-    expect(plan.segments).toEqual({ count: 2, frames: [1020, 1020] });
+    expect(plan.segments).toEqual({ count: 2, frames: [960, 1080] });
     expect(plan.steps?.map((step) => step.role)).toEqual(["audio", "segment", "segment"]);
     const streamed = buildRenderCommand(
       timeline(),
@@ -366,7 +365,10 @@ describe("a long export the AMD chip encodes, in segments", () => {
       deliverable(false),
     );
     expect(streamed.transport).toBe("partition-pipes-v1");
-    expect(streamed.steps?.length).toBe(2);
+    // Today's parts, 1,020 frames each, cut at the middle.
+    expect(streamed.steps?.map((step) => Math.round(step.duration * CANVAS.fps))).toEqual([
+      1020, 1020,
+    ]);
   });
 
   it("hands the encoder the streamed export's frames, at its times, with its sound, its clips decoded on the threads a PC with room gives them", async () => {
@@ -405,7 +407,7 @@ describe("a long export the AMD chip encodes, in segments", () => {
     expect(await duration(a)).toBeCloseTo(await duration(b), 3);
   }, 900_000);
 
-  it("keeps the streamed export's key frames: every one is a key frame of the segments joined, whose only others are the segments' first (#831)", async () => {
+  it("joins on the key frame grid, and the segments joined have exactly the streamed export's key frames (#831)", async () => {
     const { segmented, a, b } = await losslessRuns();
     await expectGridKept(a, b, segmented);
   }, 900_000);
@@ -452,18 +454,18 @@ describe("a long export the AMD chip encodes, in segments", () => {
   );
 
   it.runIf(REAL)(
-    "on this PC's AMD chip: the streamed export's key frames kept, and the frames that differ from its own only between a join and the next frame of the grid (#831)",
+    "on this PC's AMD chip: exactly the streamed export's key frames, and every frame, those at the joins among them, the streamed export's (#831)",
     async () => {
       const { segmented, a, b } = await chipRuns();
       await expectGridKept(a, b, segmented);
-      await expectDifferOnlyAfterJoins(a, b, segmented);
+      await expectSameFrames(a, b, segmented);
     },
     900_000,
   );
 });
 
-/** The review of #236's export: 40 one-second cuts from 80 s to 120 s at 320 by 180 with the end card and no watermark, so its first part is a
- *  minute of black that ffmpeg draws from its graph alone, with no input. */
+/** The review of #236's export: 40 one-second cuts from 80 s to 120 s at 320 by 180 with the end card and no watermark, so its first part is
+ *  black that ffmpeg draws from its graph alone, with no input. */
 function gapTimeline(): Timeline {
   return {
     canvas: { width: 320, height: 180, fps: 30 },
@@ -509,10 +511,11 @@ const gapRuns = (swap: boolean) =>
 const gapLossless = gapRuns(true);
 const gapChip = gapRuns(false);
 
-describe("a long export whose first part has no input: a minute of black before 40 one-second cuts, unmarked (review of #236)", () => {
-  it("is drawn in segments, the first from its graph alone, and hands the encoder the streamed export's frames, keeping its key frames and adding only the joins", async () => {
+describe("a long export whose first part has no input: 80 s of black before 40 one-second cuts, unmarked (review of #236)", () => {
+  it("is drawn in segments cut on the key frame grid, the first from its graph alone, and hands the encoder the streamed export's frames, with exactly its key frames", async () => {
     const { segmented, a, b } = await gapLossless();
-    expect(segmented.segments).toEqual({ count: 3, frames: [1800, 900, 900] });
+    // Today's parts are 1,800, 900 and 900 frames.
+    expect(segmented.segments).toEqual({ count: 3, frames: [1680, 960, 960] });
     const parts = (segmented.steps ?? []).filter((step) => step.role === "segment");
     expect(parts[0].args, "the first segment's inputs").not.toContain("-i");
     const pictures = { segmented: await frames(a, "v"), streamed: await frames(b, "v") };
@@ -526,12 +529,12 @@ describe("a long export whose first part has no input: a minute of black before 
   }, 900_000);
 
   it.runIf(REAL)(
-    "on this PC's AMD chip: the streamed export's key frames and every join's, no other, and the frames that differ only between a join and the next frame of the grid",
+    "on this PC's AMD chip: exactly the streamed export's key frames, and every frame, those at the joins among them, the streamed export's",
     async () => {
       const { segmented, a, b } = await gapChip();
       expect(segmented.segments?.count).toBe(3);
       await expectGridKept(a, b, segmented);
-      await expectDifferOnlyAfterJoins(a, b, segmented);
+      await expectSameFrames(a, b, segmented);
     },
     900_000,
   );

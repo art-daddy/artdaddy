@@ -6,9 +6,11 @@
 // the chip encodes, joined by copying, with today's one continuous sound (exportSegments.ts). The owner's choice of 10 Dec 2026 ("A: all long
 // videos faster, tiny invisible difference") is what a person must get:
 //   - today's frame count, every frame's time, today's length and today's sound, sample for sample;
-//   - after each join, the chip's encode of today's frames from a key frame of its own: a difference under the picture rule of 14 Nov 2026, a
-//     VMAF of 98 or more on average with no frame below 95 against today's file, held on the frames from the first join on (the whole file's
-//     numbers beside them, src/test/pictureRule.ts); before the first join, today's frames exactly;
+//   - today's frames exactly, every one: each segment is cut on today's key frame grid (240 frames on AMD, keyframeGrid.ts) and keeps it, so
+//     the chip's encode of a segment is today's encode of the same frames (art-daddy/backlog#831; the decision of 18 Dec 2026 on door
+//     bar 8: the file must be today's, so the joins move onto the grid). The picture rule of 14 Nov 2026 (a VMAF of 98 or more on
+//     average with no frame below 95 against today's file, from the first join on, the whole file's numbers beside them,
+//     src/test/pictureRule.ts) is measured and held beside it;
 //   - every export the rule leaves alone: today's job, command for command, and today's file: byte for byte, or every encoded packet of its
 //     picture and sound with its times where ffmpeg interleaves the same packets in another order (it can, run to run, at 2 frames a second).
 // Each project is built once and exported twice through the door on Automatic: as it is, and with the rule switched off, which is today's
@@ -103,6 +105,9 @@ const OUT = path.resolve(process.env.ARTDADDY_QA_SEGMENTS_DOOR_OUT || "reports/q
 /** The picture rule of 14 Nov 2026 for a change that is not the same pixels (src/test/pictureRule.ts): against today's file, VMAF on average
  *  and at its lowest frame, over the frames from the first join on. */
 const BAR = { mean: PICTURE_RULE.vmafMean, min: PICTURE_RULE.vmafMin };
+
+/** The chip's key frame grid in its transcoding usage: an IDR every 240 frames from a file's first (keyframeGrid.ts). */
+const GRID = 240;
 
 /** Whether this PC's AMD chip encodes with the app's own arguments. ARTDADDY_QA_NO_CHIP=1 runs the test as a PC without one does (CI). */
 async function amdEncodes(): Promise<boolean> {
@@ -230,9 +235,10 @@ async function place(ctx: ClientToolContext, entries: Rec[]): Promise<Rec[]> {
 }
 
 /** The research's L10 in small: hard cuts of `each` frames of one moving pattern, each with its own sound, and music under them (so more
- *  sources than one command takes, and the streamed engine draws it), `frames` long at `fps` on a 640x360 canvas. A cut lands on the middle
- *  frame, where the streamed engine's first part ends when it halves the window (render.ts `segmentedRenderPlan`: a part is at most 60 s and 32
- *  clips), and a crossfade centred on that cut and a title over it cross the join. */
+ *  sources than one command takes, and the streamed engine draws it), `frames` long at `fps` on a 640x360 canvas. A cut lands on the join:
+ *  the middle frame, where the streamed engine's first part ends when it halves the window (render.ts `segmentedRenderPlan`: a part is at most
+ *  60 s and 32 clips), or, for an export the rule draws in segments, the frame of the key frame grid nearest it, where the first segment ends
+ *  (`segmentedOnTheSameBudget`); a crossfade centred on that cut and a title over it cross the join. */
 function cuts(
   name: string,
   fps: number,
@@ -252,10 +258,11 @@ function cuts(
       const clip = await libRef(ctx, await pattern(fps, seconds), "video");
       const song = await libRef(ctx, await music(seconds), "audio");
       const middle = Math.floor(frames / 2);
+      const join = (more.answer ?? null) === null ? Math.ceil(middle / GRID - 0.5) * GRID : middle;
       const starts: number[] = [];
-      for (let at = middle - each; at > 0; at -= each) starts.unshift(at);
+      for (let at = join - each; at > 0; at -= each) starts.unshift(at);
       starts.unshift(0);
-      for (let at = middle; at < frames; at += each) starts.push(at);
+      for (let at = join; at < frames; at += each) starts.push(at);
       const created = await place(
         ctx,
         starts.map((at, index) => {
@@ -272,7 +279,7 @@ function cuts(
       );
       await place(ctx, [{ media_ref: song, timeline_in: 0, source_span: [0, frames / fps] }]);
       const videos = created.filter((clip) => clip.kind === "video");
-      const atJoin = videos[starts.indexOf(middle)];
+      const atJoin = videos[starts.indexOf(join)];
       expect(atJoin?.clip_id, "the clip that starts on the join").toBeTruthy();
       const faded = (await setTransitionTool(
         {
@@ -287,8 +294,8 @@ function cuts(
           entries: [
             {
               content: "ACROSS THE JOIN",
-              timeline_in: middle - 15,
-              timeline_out: middle + 15,
+              timeline_in: join - 15,
+              timeline_out: join + 15,
               style: { preset: "headline" },
             },
           ],
@@ -322,8 +329,9 @@ const looks: Project = {
   },
 };
 
-/** Drawn in segments: 42 cuts at 30 frames a second, 1,833 frames (two parts, of 916 and 917 frames: the first one's length in seconds,
- *  30.5333..., does not end, so the second segment's times rest on how the list writes it). */
+/** Drawn in segments: 42 cuts at 30 frames a second, 1,833 frames. Today's two parts are of 916 and 917 frames (the first one's length in
+ *  seconds, 30.5333..., does not end, so the second part's times rest on how the list writes it); the segments are cut on the grid, of 960
+ *  and 873 frames. */
 const SEGMENTED: Project[] = [cuts("cuts-30fps-1833-frames", 30, 1833, 45)];
 
 /** Left on today's path by the rule (exportSegments.ts `segmentRefusal`): cut exports like the first, at 2 frames a second (the fewest frames
@@ -712,7 +720,8 @@ describe("a long export the AMD chip encodes, drawn in segments and joined: toda
       const { automatic, today, dir } = await bothWays(project);
       const fps = project.canvas.fps;
 
-      // Automatic drew it in segments, cut where today's parts are cut: no streamed transport, one chip encode a segment, the join last.
+      // Automatic drew it in segments, today's parts cut on the chip's key frame grid: no streamed transport, one chip encode a segment, the
+      // join last.
       expect(automatic.answer, "the rule admits it").toBeNull();
       expect(today.answer, "today's export: the rule switched off").toBe("switched_off");
       const meta = automatic.spec.meta as Rec;
@@ -720,9 +729,19 @@ describe("a long export the AMD chip encodes, drawn in segments and joined: toda
       expect(today.spec.meta.renderTransport, "today: streamed").toBe("partition-pipes-v1");
       const segments = listedFrames(automatic.staged, fps);
       expect(segments.length, "Automatic: more than one segment").toBeGreaterThan(1);
-      expect(listedFrames(today.staged, fps), "today's parts: the segments' frames").toEqual(
-        segments,
-      );
+      const joins = segments
+        .slice(0, -1)
+        .map((_, index) => segments.slice(0, index + 1).reduce((sum, frames) => sum + frames, 0));
+      const window = segments.reduce((sum, frames) => sum + frames, 0);
+      const parts = listedFrames(today.staged, fps);
+      expect(
+        parts.reduce((sum, frames) => sum + frames, 0),
+        "today's parts: the segments' window",
+      ).toBe(window);
+      expect(
+        joins.filter((at) => at % GRID !== 0),
+        "the joins that are not a frame of the key frame grid",
+      ).toEqual([]);
       const chip = chipVideoArgs(project.maker, "medium");
       const encodes = commands(automatic.spec).filter(
         (args) => args[args.lastIndexOf("-c:v") + 1] === chip.codec,
@@ -733,10 +752,6 @@ describe("a long export the AMD chip encodes, drawn in segments and joined: toda
       expect(roles.filter((role) => role === "segment").length, "a step a segment").toBe(
         segments.length,
       );
-      const joins = segments
-        .slice(0, -1)
-        .map((_, index) => segments.slice(0, index + 1).reduce((sum, frames) => sum + frames, 0));
-      const window = segments.reduce((sum, frames) => sum + frames, 0);
 
       // On any machine: the frames handed to the encoder, every one, their count and times, the length and the sound.
       expect(automatic.frames, "Automatic delivered its lossless file").not.toBeNull();
@@ -842,16 +857,23 @@ describe("a long export the AMD chip encodes, drawn in segments and joined: toda
           );
           soundStamps.chip = stamps.differ;
         }
-        // Before the first join the first segment is the same encode of the same frames: today's frames exactly.
-        expect(
-          decoded.segments.slice(0, joins[0]),
-          "the chip's files: the frames before the first join",
-        ).toEqual(decoded.today.slice(0, joins[0]));
-        // Each join starts a key frame of its own: where the picture may change.
+        // Every segment starts on a frame of today's key frame grid, where today's encode starts a group of pictures too, and keeps the grid:
+        // today's key frames, and today's frames exactly, those at the joins among them (art-daddy/backlog#831).
         expect(
           joins.map((at) => chipVideo.segments.keys[at]),
           "the chip's files: a key frame at every join",
         ).toEqual(joins.map(() => true));
+        expect(chipVideo.segments.keys, "the chip's files: today's key frames").toEqual(
+          chipVideo.today.keys,
+        );
+        expect(
+          joins.filter((at) => decoded.segments[at] !== decoded.today[at]),
+          "the chip's files: the joins whose frame is not today's",
+        ).toEqual([]);
+        expect(
+          decoded.segments.flatMap((sum, index) => (sum === decoded.today[index] ? [] : [index])),
+          "the chip's files: the frames that are not today's",
+        ).toEqual([]);
         // From the first join on, the chip's encode of today's frames: within the picture rule of 14 Nov.
         const scored = await scores(files.segments, files.today, dir);
         expect(scored.vmaf.length, "every frame scored").toBe(decoded.today.length);

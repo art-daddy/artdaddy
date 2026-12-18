@@ -4,14 +4,16 @@
 // plain sequence of steps, jobs.rs).
 //
 // What a segment changes and what it does not (the choice of 10 Dec 2026 for art-daddy/backlog#474: all long videos faster, a difference
-// nobody can see): every segment is today's part, drawn by today's builder over today's frames, and handed to the chip exactly as today's
-// final hands those frames to it; the sound is today's one continuous mix, encoded once. Each segment is its own encode, so it starts on a
-// key frame of its own; from its first frame on the single encode's grid it keeps that encode's key frames (keyframeGrid.ts,
-// art-daddy/backlog#831), so every key frame of the single encode is a key frame of the joined file, and on AMD every frame from there to the
-// next join is the single encode's own (measured 18 Dec 2026): only the frames from each join to the next grid frame are another encode of the
-// same picture. (0.32.0's segments each counted a grid of their own, so every frame from the first join on was another encode: 45.1 dB PSNR
-// on average and 42.4 dB at the lowest frame against the single encode, AMD, 10 Dec 2026.) The frames, their times, the length and the sound
-// are today's. A slideshow, below 4 frames a second, is never segmented (SEGMENT_MIN_FPS; the choice of 11 Dec 2026).
+// nobody can see): every segment is one of today's parts, cut on the single encode's key frame grid (render.ts `segmentedOnTheSameBudget`),
+// drawn by today's builder over its frames and handed to the chip exactly as today's final hands those frames to it; the sound is today's one
+// continuous mix, encoded once. Each segment is its own encode, so it starts on a key frame of its own: on a frame of the grid, where the
+// single encode starts a group of pictures too, and it keeps that encode's key frames from there (keyframeGrid.ts, art-daddy/backlog#831), so
+// the joined file's key frames are the single encode's, and on AMD its frames are the single encode's own (the decision of 18 Dec 2026
+// on door bar 8 of art-daddy/backlog#170; exportSegments.smoke.e2e.ts compares them). (0.32.0's segments were cut at the middle and
+// each counted a grid of its own, so every frame from the first join on was another encode: 45.1 dB PSNR on average and 42.4 dB at the lowest
+// frame against the single encode, AMD, 10 Dec 2026.) An export whose part must be cut again where it holds no frame of the grid keeps today's
+// streamed plan. The frames, their times, the length and the sound are today's. A slideshow, below 4 frames a second, is never segmented
+// (SEGMENT_MIN_FPS; the choice of 11 Dec 2026).
 
 import type { ChipMaker } from "./exportEncoder";
 import type { FinalEncoderKind } from "./exportOptions";
