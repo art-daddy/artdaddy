@@ -24,6 +24,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 
@@ -397,9 +398,11 @@ describe.skipIf(SHELL === null)(
       build(template);
     }, SLOW);
 
-    afterAll(() => {
-      if (root) rmSync(root, { recursive: true, force: true });
-    });
+    // The removal of every sandbox took over 30 s on a busy Windows PC (18 Dec), and a push whose tests had all passed
+    // was refused for it: it gets the slow budget, and it is async so that vitest's worker keeps answering meanwhile.
+    afterAll(async () => {
+      if (root) await rm(root, { recursive: true, force: true, maxRetries: 3 });
+    }, SLOW);
 
     const sandbox = (): Sandbox => {
       const top = join(root, `box-${++count}`);
