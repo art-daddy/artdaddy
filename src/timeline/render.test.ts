@@ -2771,10 +2771,10 @@ describe("buildRenderCommand", () => {
     const normalized =
       "[1:a]aresample=48000:async=1:first_pts=0,asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,adelay=0|0";
     // art-daddy/backlog#771: the contained, graded clip gets its transparent bars (the same pad) after its grade and blur,
-    // in yuva420p.
+    // in a format with alpha (a list: ffmpeg keeps the one the filters around it agree on).
     const bars = ",pad=960:540:(ow-iw)/2:(oh-ih)/2:color=black@0";
     expect(legacy.split(bars)).toHaveLength(2);
-    const barsAfter = `,format=yuva420p${bars}`;
+    const barsAfter = `,format=pix_fmts=yuva420p|yuva422p|yuva444p|gbrap|rgba|bgra|argb|abgr|ya8${bars}`;
     const expected = legacy
       .replace(seam, normalized)
       .replace("[a0];", "[a0];[a0]aresample=48000[amix_rate];")

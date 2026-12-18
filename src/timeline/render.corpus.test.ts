@@ -360,9 +360,10 @@ describe("render corpus (UJ-007: clips whose size does not animate)", () => {
     },
   };
   // art-daddy/backlog#771, reviewed: a contained clip with a grade or effects gets its transparent bars (the same pad)
-  // after them, in yuva420p (padded first, they went through the grade, and most of its filters made them opaque); one
-  // with a glow gets them after its bloom (padded first, the bloom took their black in at the picture's edges). Each case
-  // names what its bars follow: the last filter of its grade and effects, or the start of the chain after its bloom.
+  // after them, in a format with alpha (a list of them: ffmpeg keeps the one the filters around it agree on; padded first,
+  // they went through the grade, and most of its filters made them opaque); one with a glow gets them after its bloom
+  // (padded first, the bloom took their black in at the picture's edges). Each case names what its bars follow: the last
+  // filter of its grade and effects, or the start of the chain after its bloom.
   const BARS_AFTER: Record<string, string> = {
     "every effect, contain": "chromakey=0x00FF00:0.3000:0.1000:threads=1",
     "grade + glow + static rotate + crop + flip": ";[g0o]",
@@ -374,9 +375,8 @@ describe("render corpus (UJ-007: clips whose size does not animate)", () => {
     expect(bars, "the frozen graph pads the clip").not.toBeNull();
     expect(graph.split(last), `the frozen graph holds ${last} once`).toHaveLength(2);
     const [pad] = bars!;
-    const moved = last.startsWith(";")
-      ? `${last}format=yuva420p${pad},`
-      : `${last},format=yuva420p${pad}`;
+    const alpha = "format=pix_fmts=yuva420p|yuva422p|yuva444p|gbrap|rgba|bgra|argb|abgr|ya8";
+    const moved = last.startsWith(";") ? `${last}${alpha}${pad},` : `${last},${alpha}${pad}`;
     return graph.replace(pad, "").replace(last, moved);
   };
   for (const [name, clip] of Object.entries(CASES)) {

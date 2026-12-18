@@ -10,8 +10,10 @@
 // frame. Every pixel of the bars, up to the picture's edge, must be the layer beneath, the picture must be drawn, and its
 // grade or effect must still change it (a wheel's hue, from the same amount at the neutral hue). A glow must bloom a
 // contained picture as it blooms the same picture with no bars. A `custom` effect is ffmpeg text written against the box
-// with its bars, so it still gets that box: a fixed-size crop of it keeps rendering, and a custom that shrinks or
-// enlarges it is drawn from the box's corner, every pixel of it, as it always was.
+// with its bars, so it still gets that box, in the format it had there: a fixed-size crop of it keeps rendering, an odd
+// crop keeps its last row and column, and a custom that shrinks or enlarges it is drawn from the box's corner, every
+// pixel of it, as it always was. The built-in effects after a custom keep the bars transparent too (each video effect of
+// the catalog is walked after one), and a glow after a custom blooms the picture alone.
 // Run: npx vitest run --config vitest.smoke.config.ts src/timeline/containBars.smoke.e2e.ts
 import { spawn } from "node:child_process";
 import { promises as fsp } from "node:fs";
@@ -189,15 +191,23 @@ const outside =
   (x, y) =>
     !inside(r)(x, y);
 
-/** The largest difference between frame `a` and frame `b` moved by (dx, dy) (even: chroma moves by whole samples) over
- *  every pixel `keep` takes, up to its edge (a chroma sample counts when all the pixels it covers are taken), and where
- *  it is. */
-function worst(a: Buffer, b: Buffer, keep: Mask, dx = 0, dy = 0): { diff: number; at: string } {
+/** The largest difference between frame `a` and frame `b` moved by (dx, dy) over every pixel `keep` takes, up to its
+ *  edge (a chroma sample counts when all the pixels it covers are taken), and where it is. The luma alone when `luma`,
+ *  or when a shift is odd (the 4:2:0 chroma has no sample there). */
+function worst(
+  a: Buffer,
+  b: Buffer,
+  keep: Mask,
+  dx = 0,
+  dy = 0,
+  luma = false,
+): { diff: number; at: string } {
   expect(a.length, "frame size").toBe((W * H * 3) / 2);
   expect(b.length, "frame size").toBe((W * H * 3) / 2);
   let diff = 0;
   let at = "nowhere";
-  for (const [name, offset, sub] of PLANES) {
+  const planes = luma || dx % 2 !== 0 || dy % 2 !== 0 ? PLANES.slice(0, 1) : PLANES;
+  for (const [name, offset, sub] of planes) {
     const width = W / sub;
     for (let y = 0; y < H / sub; y++)
       for (let x = 0; x < width; x++) {
@@ -429,6 +439,39 @@ for (const { name, make, shape, label } of WALK)
     }
   }, 60_000);
 
+// art-daddy/backlog#771, reviewed twice: a built-in effect after a `custom` effect runs on the box with its bars, as the
+// custom does, so it must keep them transparent: a chroma key wrote their alpha over, and denoise, vignette, a blur and
+// grain (none takes a format with alpha) painted them. Each video effect of the catalog runs after a custom that leaves
+// the box as it is: every pixel of the bars is the layer beneath, and the effect changes the picture from the custom alone.
+const KEEPS_THE_BOX = "hue=s=1";
+const AFTER_A_CUSTOM = typesFor("video").filter((type) => type !== "custom");
+/** The frames of each shape with the custom alone, rendered once. */
+const customAlone = new Map<string, Promise<Buffer>>();
+it("the walk after a custom effect holds the effects found painting the bars, so it cannot pass empty", () => {
+  expect(AFTER_A_CUSTOM).toEqual(
+    expect.arrayContaining(["chroma", "denoise", "vignette", "blur", "grain"]),
+  );
+});
+for (const shape of SHAPES)
+  for (const type of AFTER_A_CUSTOM)
+    it(`effect ${type} after a custom effect, ${shape.name}: the bars stay transparent in the export and in a look`, async () => {
+      const { video } = pictures.get(shape.tag)!;
+      const box = effect("custom", { expr: KEEPS_THE_BOX });
+      for (const [kind, render] of RENDERS) {
+        const alone = `${shape.tag}-${kind}`;
+        if (!customAlone.has(alone))
+          customAlone.set(
+            alone,
+            render(scene({ effects: [box] }, video), `${shape.tag}-custom-alone`),
+          );
+        const got = await render(
+          scene({ effects: [box, effect(type)] }, video),
+          `${shape.tag}-${type}-after-a-custom`,
+        );
+        expectContained(kind, got, under[kind], await customAlone.get(alone)!, shape);
+      }
+    }, 60_000);
+
 it.each([
   { name: "alone", fields: {} },
   { name: "after a grade", fields: { color: { vibrance: 1 } } },
@@ -453,45 +496,94 @@ it.each([
   60_000,
 );
 
-// art-daddy/backlog#771, reviewed: a `custom` effect is ffmpeg text saved against the box with its bars. `crop=300:150`
-// takes 300 x 150 of the 320 x 180 box, centred (ffmpeg moves a 4:2:0 crop's top up to an even row: 14, not 15), and the
-// overlay draws it at the box's corner. Given the 180 x 180 picture alone, ffmpeg refuses it and the whole export fails.
-it.each([
-  { name: "alone", fields: {} },
-  { name: "after a grade", fields: { color: { vibrance: 1 } } },
-])(
-  "a saved custom crop of the box with its bars still renders and keeps its effect, $name",
-  async ({ name, fields }) => {
-    const kept: Rect = { x: 60, y: 0, w: 180, h: 150 };
+// art-daddy/backlog#771, reviewed twice: a `custom` effect is ffmpeg text saved against the box with its bars, in the
+// format it had there. `crop=300:150` takes 300 x 150 of the 320 x 180 box, centred, and the overlay draws it at the box's
+// corner; given the 180 x 180 picture alone, ffmpeg refuses it and the whole export fails. ffmpeg moves a 4:2:0 crop's top
+// up to an even row (14, not 15); after an RGB grade (vibrance) the box is RGB and the crop keeps row 15, as it always did.
+// A custom that ends in `format=rgba` gets the box in RGB too: an odd crop keeps its last column and row (in yuva420p, both
+// went) and a crop one column wide renders (in yuva420p, it aborted the export). Each crop keeps the box's picture from where
+// it starts, drawn at the box's corner, against the same clip without the crop (or with only its `format=rgba`, the same
+// colours): its luma when its size is odd, as an odd-sized frame's chroma is resampled at a ratio other than two.
+const SAVED_CROPS: Array<{
+  name: string;
+  make: () => { fields: Any; whole: Any };
+  kept: Rect;
+  from: [x: number, y: number];
+}> = [
+  {
+    name: "alone",
+    make: () => ({ fields: { effects: [effect("custom", { expr: "crop=300:150" })] }, whole: {} }),
+    kept: { x: 60, y: 0, w: 180, h: 150 },
+    from: [10, 14],
+  },
+  {
+    name: "after a grade",
+    make: () => ({
+      fields: { color: { vibrance: 1 }, effects: [effect("custom", { expr: "crop=300:150" })] },
+      whole: { color: { vibrance: 1 } },
+    }),
+    kept: { x: 60, y: 0, w: 180, h: 150 },
+    from: [10, 15],
+  },
+  {
+    name: "an odd crop that ends in format=rgba",
+    make: () => ({
+      fields: { effects: [effect("custom", { expr: "crop=171:151:76:16,format=rgba" })] },
+      whole: { effects: [effect("custom", { expr: "format=rgba" })] },
+    }),
+    kept: { x: 0, y: 0, w: 171, h: 151 },
+    from: [76, 16],
+  },
+  {
+    name: "a crop one column wide that ends in format=rgba",
+    make: () => ({
+      fields: { effects: [effect("custom", { expr: "crop=1:150:160:14,format=rgba" })] },
+      whole: { effects: [effect("custom", { expr: "format=rgba" })] },
+    }),
+    kept: { x: 0, y: 0, w: 1, h: 150 },
+    from: [160, 14],
+  },
+  {
+    name: "an odd crop after a grade",
+    make: () => ({
+      fields: {
+        color: { vibrance: 1 },
+        effects: [effect("custom", { expr: "crop=171:151:76:16" })],
+      },
+      whole: { color: { vibrance: 1 } },
+    }),
+    kept: { x: 0, y: 0, w: 171, h: 151 },
+    from: [76, 16],
+  },
+];
+for (const { name, make, kept, from } of SAVED_CROPS)
+  it(`a saved custom crop of the box with its bars still renders and keeps its effect, ${name}`, async () => {
+    const { fields, whole } = make();
     const { video } = pictures.get(SQUARE.tag)!;
     const tag = `custom-crop-${name.replace(/\W+/g, "-")}`;
-    const cropped = scene(
-      { ...fields, effects: [effect("custom", { expr: "crop=300:150" })] },
-      video,
-    );
+    const odd = kept.w % 2 !== 0 || kept.h % 2 !== 0;
     for (const [kind, render] of RENDERS) {
-      const got = await render(cropped, tag);
-      const uncropped = await render(scene(fields, video), `${tag}-uncropped`);
+      const got = await render(scene(fields, video), tag);
+      const uncropped = await render(scene(whole, video), `${tag}-uncropped`);
       const around = worst(got, under[kind], outside(kept));
       expect(
         around.diff,
         `${kind}: around what it keeps, the layer beneath, at ${around.at}`,
       ).toBeLessThanOrEqual(1);
-      const picture = worst(got, uncropped, inside(kept), 10, 14);
+      const picture = worst(got, uncropped, inside(kept), from[0], from[1], odd);
       expect(
         picture.diff,
-        `${kind}: what it keeps is the box's picture, drawn at the box's corner, at ${picture.at}`,
+        `${kind}: what it keeps is the box's picture from (${from}), drawn at the box's corner, every pixel of it, at ${picture.at}`,
       ).toBeLessThanOrEqual(1);
     }
-  },
-  60_000,
-);
+  }, 60_000);
 
 // art-daddy/backlog#771, reviewed: a glow blooms a picture's highlights (a blur of them, screened back on), so a
 // contained picture must bloom as the same picture with no bars at all does (stretched into a box of its own size, where
 // the contained one sits). Padded first, the blur took the bars' black in at the picture's edges and the glow faded
-// there; the bars go in after the bloom, and before a turn, which still turns the box about its centre. The grade is
-// one ffmpeg runs in YUV: after an RGB one (vibrance) it blooms in RGB, where white is already full and cannot brighten.
+// there; the bars go in after the bloom, and before a turn, which still turns the box about its centre. After a custom
+// effect, which gets the box with its bars, the bloom leaves the bars out (weighted by their alpha). The grade is one
+// ffmpeg runs in YUV: after an RGB one (vibrance) it blooms in RGB, where white is already full and cannot brighten.
 const UNPADDED = {
   fit: "stretch",
   transform: { position: { x: 0.5, y: 0.5 }, scale_x: SQUARE.w / W, scale_y: 1 },
@@ -506,6 +598,19 @@ const GLOWS: Array<{ name: string; fields: () => Any }> = [
   {
     name: "the glow effect, turned a quarter",
     fields: () => ({ effects: [effect("glow", { intensity: 100 })], rotate: 90 }),
+  },
+  {
+    name: "a custom effect, then the glow effect",
+    fields: () => ({
+      effects: [effect("custom", { expr: KEEPS_THE_BOX }), effect("glow", { intensity: 100 })],
+    }),
+  },
+  {
+    name: "a custom effect, then its own glow",
+    fields: () => ({
+      effects: [effect("custom", { expr: KEEPS_THE_BOX })],
+      glow: { amount: 80, opacity: 0.6 },
+    }),
   },
 ];
 it.each(GLOWS)(

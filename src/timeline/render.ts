@@ -518,13 +518,13 @@ function colorFilters(color: unknown): string[] {
 /** Ordered per-clip effects -> ffmpeg filters (mirrors renderer.py::_compile_effect). `pxScale` is the factor a look drawn
  *  at its own size (FrameWindow `composite`) scales every size in pixels by: the blur's radius, the sharpen and clarity
  *  kernels (odd, 3 at the least) and denoise's spatial strengths (its temporal ones stay). 1, an export's, leaves every
- *  filter as it always was. `marks.custom` is set to the index in the result where the first `custom` effect's text starts. */
+ *  filter as it always was. `customs` gets the index in the result of each `custom` effect's text. */
 function effectFilters(
   effects: unknown,
   clipId: unknown,
   warnings: string[],
   pxScale = 1,
-  marks: { custom?: number } = {},
+  customs: number[] = [],
 ): string[] {
   if (!Array.isArray(effects)) return [];
   const out: string[] = [];
@@ -579,12 +579,51 @@ function effectFilters(
     } else if (type === "custom") {
       const raw = String(p.expr ?? p.filter ?? "").trim();
       if (raw) {
-        marks.custom ??= out.length;
+        customs.push(out.length);
         out.push(raw);
         warnings.push(`clip ${clipId}: UNVERIFIED custom effect injected: ${raw}`);
       }
     } else warnings.push(`clip ${clipId}: unknown effect '${type}' skipped`);
   }
+  return out;
+}
+
+/** art-daddy/backlog#771: what a contained clip's transparent bars are padded in: any format with an alpha plane. A list,
+ *  not one format: ffmpeg gives a filter the format the filters around it agree on, so a `custom` effect after the bars
+ *  keeps the one it had before them (4:2:0 on its way to the compositor; RGB after an RGB grade or when it ends in
+ *  `format=rgba`). yuva420p alone aborted a saved `crop=1:150:160:14,format=rgba` and took an odd crop's last column and
+ *  row (measured on the bundled ffmpeg). Only formats with alpha: a custom that scales takes any format, and a pad before
+ *  it took the source's, its bars opaque black. */
+const BARS_FORMAT = "format=pix_fmts=yuva420p|yuva422p|yuva444p|gbrap|rgba|bgra|argb|abgr|ya8";
+const PLANAR_ALPHA = "yuva420p|yuva422p|yuva444p|gbrap";
+const OPAQUE = "yuv420p|yuv422p|yuv444p|gbrp|rgb24|bgr24|gray";
+
+/** art-daddy/backlog#771: a contained clip's grade and effects from its first `custom` effect on (`customs`: the index in
+ *  `preAlpha` of each custom's text), which run on the box with its bars. A custom is raw ffmpeg text and runs as it is.
+ *  Each run of built-in effects between them keeps the bars' alpha: it works on the colour alone, and the alpha that
+ *  leaves (a chroma key's, else opaque) is multiplied by the box's (blend's `c3_mode=multiply`; the colour is the effects').
+ *  Run on the box itself, a chroma key wrote the bars' alpha over, and denoise, vignette, a blur or grain, with no alpha
+ *  format, painted them (measured on the bundled ffmpeg). The format before the split: split takes one format for all its
+ *  outputs, so the colour branch's could otherwise take the alpha off both. `clip` keeps the labels apart. */
+function onTheBox(preAlpha: readonly string[], customs: readonly number[], clip: number): string[] {
+  const out: string[] = [];
+  let run: string[] = [];
+  const keepBars = (): void => {
+    if (run.length === 0) return;
+    const n = `${clip}n${out.length}`;
+    out.push(
+      `${BARS_FORMAT},split=2[fxc${n}][fxm${n}];` +
+        `[fxc${n}]format=pix_fmts=${OPAQUE},${run.join(",")},format=pix_fmts=${PLANAR_ALPHA}[fxg${n}];` +
+        `[fxm${n}]format=pix_fmts=${PLANAR_ALPHA}[fxa${n}];[fxg${n}][fxa${n}]blend=c3_mode=multiply`,
+    );
+    run = [];
+  };
+  for (let k = customs[0]; k < preAlpha.length; k++)
+    if (customs.includes(k)) {
+      keepBars();
+      out.push(preAlpha[k]);
+    } else run.push(preAlpha[k]);
+  keepBars();
   return out;
 }
 
@@ -1073,8 +1112,8 @@ interface VRec {
   sizeH: Animatable | undefined;
   posCenter: boolean;
   preAlpha: string[];
-  /** Where in `preAlpha` the first `custom` effect's filter text starts, or null when the clip has none: a contained clip's bars go in there (art-daddy/backlog#771). */
-  customFrom: number | null;
+  /** The index in `preAlpha` of each `custom` effect's filter text, in order: a contained clip's bars go in before the first (art-daddy/backlog#771, onTheBox). */
+  customs: readonly number[];
   glow: unknown;
   blend: BlendKind;
   transition: ResolvedTransition | null;
@@ -1993,8 +2032,8 @@ function buildSingleRenderCommand(
     const holdDur = pc.visibility.holdSec;
     const vfade = (clip.fade ?? {}) as { in?: number; out?: number };
     const colour = colorFilters(pc.media.color);
-    const marks: { custom?: number } = {};
-    const effectsText = effectFilters(clip.effects, clip.id, warnings, pxScale, marks);
+    const customs: number[] = [];
+    const effectsText = effectFilters(clip.effects, clip.id, warnings, pxScale, customs);
     vrecs.push({
       inputIdx: inputs.length - 1,
       ord: vord,
@@ -2018,7 +2057,7 @@ function buildSingleRenderCommand(
       sizeH: ta.sizeH,
       posCenter: ta.posCenter,
       preAlpha: [...colour, ...effectsText],
-      customFrom: marks.custom === undefined ? null : colour.length + marks.custom,
+      customs: customs.map((k) => colour.length + k),
       glow: clip.glow ?? glowFromEffects(clip.effects),
       blend: pc.media.blend,
       transition: pc.transition,
@@ -2328,6 +2367,8 @@ function buildSingleRenderCommand(
     let graded: readonly string[] = r.preAlpha;
     // A contained clip's bars when they go in after its glow's bloom (below), else empty.
     let barsAfterGlow: readonly string[] = [];
+    // Set when a contained clip's bars go in before its glow (a custom effect's box): its bloom leaves them out (below).
+    let glowOnBars = false;
     // The clip's glow (bloom), or null.
     const glow = parseGlow(r.glow);
     if (wAnimated || hAnimated) {
@@ -2358,25 +2399,29 @@ function buildSingleRenderCommand(
           // them: ffmpeg gives the pad the format the filter after it takes, and exposure, temperature, tint, vibrance, levels, wheels,
           // curves, denoise and vignette take none with an alpha plane, so `black@0` came out opaque black over the layers below (a
           // chroma key wrote the bars' alpha itself, a blur spread the picture into them, grain its noise), and a glow's bloom took
-          // their black in at the picture's edges. `format=yuva420p` first: a pad right after an RGB grade took the grade's format and
-          // its bars stayed opaque (measured on the bundled ffmpeg). The preview grades only the picture too (scene.ts fitRects).
-          // A `custom` effect is raw ffmpeg text written against the box WITH its bars (a `crop=300:150` of a 320 x 180 box: on the
-          // picture alone, 180 x 180, ffmpeg refuses it and the whole export fails), so the bars go in just before it, and it, the
-          // effects after it and the glow see the box as they always did. `format=yuva420p` there too when it comes first: a custom
-          // that scales the box takes any format, so a pad before it took the source's and its bars came out opaque black (measured
-          // on the bundled ffmpeg). A clip with nothing to run on its picture keeps its graph.
+          // their black in at the picture's edges. A format with alpha first (BARS_FORMAT): a pad right after an RGB grade took the
+          // grade's format and its bars stayed opaque (measured on the bundled ffmpeg). The preview grades only the picture too
+          // (scene.ts fitRects). A `custom` effect is raw ffmpeg text written against the box WITH its bars (a `crop=300:150` of a
+          // 320 x 180 box: on the picture alone, 180 x 180, ffmpeg refuses it and the whole export fails), so the bars go in just
+          // before it, and it, the effects after it and the glow see the box as they always did: the built-in effects after it keep
+          // the bars' alpha (onTheBox), and the glow's bloom leaves the bars out (below). A clip with nothing to run on its
+          // picture keeps its graph.
           const pad = `pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black@0`;
-          const onPicture = r.customFrom ?? r.preAlpha.length;
-          if (r.customFrom === null && glow !== null) barsAfterGlow = ["format=yuva420p", pad];
-          else if (onPicture > 0)
-            graded = [
-              ...r.preAlpha.slice(0, onPicture),
-              "format=yuva420p",
-              pad,
-              ...r.preAlpha.slice(onPicture),
-            ];
-          else if (r.customFrom === 0) pixels.push("format=yuva420p", pad);
-          else pixels.push(pad);
+          const customFrom = r.customs.length > 0 ? r.customs[0] : null;
+          if (customFrom === null) {
+            if (glow !== null) barsAfterGlow = [BARS_FORMAT, pad];
+            else if (r.preAlpha.length > 0) graded = [...r.preAlpha, BARS_FORMAT, pad];
+            else pixels.push(pad);
+          } else {
+            glowOnBars = true;
+            const onBox = onTheBox(r.preAlpha, r.customs, i);
+            if (customFrom > 0)
+              graded = [...r.preAlpha.slice(0, customFrom), BARS_FORMAT, pad, ...onBox];
+            else {
+              pixels.push(BARS_FORMAT, pad);
+              graded = onBox;
+            }
+          }
           break;
         }
         default:
@@ -2639,11 +2684,19 @@ function buildSingleRenderCommand(
     };
     // Glow (soft bloom) is spliced between the texture stage and the alpha stage:
     // brighten highlights, blur, screen-blend back, then a contained clip's bars (art-daddy/backlog#771, above), then apply rotate/opacity.
+    // When the bars went in before it (`glowOnBars`), the blur is weighted by the alpha (premultiplied, blurred, divided again), so
+    // the bloom is the picture's alone and does not fade at its edges; the screen keeps the clip's alpha, so the bars stay clear.
+    // premultiply works only in 4:4:4 with alpha, and lutyuv's 200 and 16 are 8-bit values, so the bloom runs in yuva444p, and a
+    // `scale` at each end keeps its format from the clip's chain (filters a split feeds take one format with it).
     if (glow) {
+      const highlights = `lutyuv=y='if(gt(val,200),val,16)':u=128:v=128`;
+      const blur = `gblur=sigma=${(glow.sig * pxScale).toFixed(4)}`;
       chains.push(`${parts.join(",")}[g${i}]`);
       chains.push(`[g${i}]split=2[g${i}a][g${i}b]`);
       chains.push(
-        `[g${i}b]lutyuv=y='if(gt(val,200),val,16)':u=128:v=128,gblur=sigma=${(glow.sig * pxScale).toFixed(4)}[g${i}bl]`,
+        glowOnBars
+          ? `[g${i}b]scale,format=pix_fmts=yuva444p,${highlights},premultiply=inplace=1,${blur},unpremultiply=inplace=1,scale[g${i}bl]`
+          : `[g${i}b]${highlights},${blur}[g${i}bl]`,
       );
       chains.push(`[g${i}a][g${i}bl]blend=c0_mode=screen:c0_opacity=${glow.op.toFixed(4)}[g${i}o]`);
       chains.push(finish(`[g${i}o]`, true, [...barsAfterGlow, ...alpha]));
