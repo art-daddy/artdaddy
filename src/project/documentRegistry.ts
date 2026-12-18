@@ -5,6 +5,7 @@ import {
   activateChatProject,
   deactivateChatProject,
   isChatExecutionCurrent,
+  noteChatProjectHolders,
   quiesceChatProject,
   resumeChatProject,
   saveProjectSessionNow,
@@ -30,20 +31,23 @@ import { ProjectDocumentRegistry } from "./ProjectDocumentRegistry";
 import { setOpenDocumentResolver } from "./openDocuments";
 import type { ProjectId } from "./types";
 
-/** Warn when another machine already has this project open, then claim it, then clear what a
- *  writer that died left in it (projectTemps.ts: a crash skips the close that would have). The
- *  sweep goes after the claim and only when nobody else held the project: the claim replaces
- *  another machine's lock, after which nothing here could tell its writers were there. Best-effort
- *  and never blocks the open: a project on a shared drive is the only way the lock fires, and the
- *  answer to a stale lock has to be "you can still work". */
+/** Warn when another machine already has this project open (and tell the chat whether one does),
+ *  then claim it, then clear what a writer that died left in it (projectTemps.ts: a crash skips
+ *  the close that would have). The sweep goes after the claim and only when nobody else held the
+ *  project: the claim replaces another machine's lock, after which nothing here could tell its
+ *  writers were there. Best-effort and never blocks the open: a project on a shared drive is the
+ *  only way the lock fires, and the answer to a stale lock has to be "you can still work". */
 async function noteAndClaimProjectLock(id: ProjectId): Promise<void> {
   let store: Awaited<ReturnType<typeof storeForProject>> | null = null;
   let held: Awaited<ReturnType<typeof foreignProjectLock>> = null;
+  // Until the lock reads free, another copy may hold the project (store/chat.ts noteHolders).
+  let heldElsewhere = true;
   try {
     store = await storeForProject(id);
     if (!store) return;
     const fs = store.fsForProjectRegistry();
     held = await foreignProjectLock(fs, store.projectDir);
+    heldElsewhere = held !== null;
     if (held)
       useProjectNotice
         .getState()
@@ -53,6 +57,12 @@ async function noteAndClaimProjectLock(id: ProjectId): Promise<void> {
     await claimProjectLock(fs, store.projectDir);
   } catch (e) {
     captureError(e, { scope: "project.open.lock" });
+  } finally {
+    try {
+      noteChatProjectHolders(id, heldElsewhere);
+    } catch (e) {
+      captureError(e, { scope: "project.open.chat" });
+    }
   }
   if (!store || held) return;
   try {

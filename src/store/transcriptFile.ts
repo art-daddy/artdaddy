@@ -301,7 +301,11 @@ export async function archiveSession(
 ): Promise<boolean> {
   if (!isChatId(id)) return false;
   const title = chatTitle(session.requests.map((r) => r.message?.text ?? ""));
-  const body = sessionJson({ ...session, transcriptId: id }, { title, updated_at: updatedAt });
+  // A put-away chat keeps no note of a waiting card: the note is about the open chat only.
+  const body = sessionJson(
+    { ...session, transcriptId: id, approvalNote: undefined },
+    { title, updated_at: updatedAt },
+  );
   const summary = JSON.stringify({ version: 1, id, title, updated_at: updatedAt });
   const live = () => store.sessionLive();
   // Under the project lock, like every other writer of the project folder, so it cannot interleave
@@ -399,7 +403,6 @@ export async function readArchivedSession(
     restore?: unknown;
     estimate?: unknown;
     marks?: unknown;
-    approval_note?: unknown;
   } | null>(chatFilePath(store.projectDir, id), null);
   if (!data || !Array.isArray(data.requests)) return null;
   return {
@@ -409,7 +412,6 @@ export async function readArchivedSession(
     session: data.session ?? null,
     ...(isRestoreRecord(data.restore) ? { restore: data.restore } : {}),
     ...contextFields(data),
-    ...noteField(data.approval_note),
   };
 }
 

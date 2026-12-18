@@ -102,7 +102,13 @@ import {
   unansweredCalls,
 } from "./chatTranscript";
 import { isChatId } from "./chatFiles";
-import { approvalNote, withPrice, type ApprovalNote } from "./approvalNote";
+import {
+  approvalNote,
+  withCallBack,
+  withoutCalls,
+  withPrice,
+  type ApprovalNote,
+} from "./approvalNote";
 import { DEFAULT_EFFORT, DEFAULT_MODEL } from "./chatControls";
 import { undoFlags, localSession } from "./chatSession";
 import { projectConfig } from "./projectConfig";
@@ -169,10 +175,16 @@ interface ChatState {
    *  nothing is waiting; each entry is allowed or denied on its own. */
   pending: PendingApproval[] | null;
   /** What the waiting card asked, as it asked it, kept with the chat while it waits and through a close
-   *  (store/approvalNote.ts): after a reopen the turn says what was waiting. For display only; nothing runs from it. */
+   *  (store/approvalNote.ts). Only the chat that asked keeps it: a note read from disk is never written back.
+   *  For display only; nothing runs from it. */
   approvalNote: ApprovalNote | null;
+  /** The note a reopen read from disk, shown on its turn when no other open copy of the project could still be
+   *  keeping the chat. Never saved. */
+  waitedNote: ApprovalNote | null;
   /** The card showed a price for one of its calls: the note keeps it. */
   notePrice: (callId: string, credits: number) => void;
+  /** Whether another open copy of this project (another window or computer) holds it as this chat is reopened. */
+  noteHolders: (heldElsewhere: boolean) => void;
   /** True when an autonomous run paused at the loop cap (Cursor-style) and the
    *  user can resume it with the Continue button. */
   canContinue: boolean;
@@ -396,9 +408,12 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
   }
   let currentRunner: ClientTurnRunner | null = null;
   let currentExec: TurnExecution | null = null;
-  // The write that takes an answered card's note out of the chat's file: no tool runs before it is done (runTool), so a
-  // crash cannot leave a note saying a call did not run when it did.
-  let noteSaved: Promise<void> | null = null;
+  // The calls whose entry in the waiting card's note may still be in the chat's saved file. An allowed call runs only
+  // once its entry is confirmed off the disk (clearNote, awaited by approve and runTool), so a crash cannot leave a note
+  // saying a call did not run when it did. Only the chat that asked fills it: a note read from disk is never saved again.
+  let noteOnDisk = new Set<string>();
+  // The note the last load read from disk, until the project's registry says whether another open copy holds it.
+  let loadedNote: ApprovalNote | null = null;
   // A compaction the person asked for while no turn was running ("Compact now"): Stop and a project switch end it. It
   // starts only while the chat is idle (no turn running, no approval waiting) and nothing starts or resumes a turn while
   // it runs, so two compactions never write at once and no answer is left queued behind it for a Stop to miss.
@@ -681,14 +696,18 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         const calls = ((data as { calls?: PendingApproval[] })?.calls ?? [
           data as PendingApproval,
         ]) as PendingApproval[];
+        // The note is kept only where this chat is saved (the open project's own folder).
+        const ed = useEditor.getState();
+        const kept = Boolean(ed.store) && ed.projectId === get().projectId;
         set((s) => {
           const turn = s.turns.at(-1);
           return {
             pending: calls,
             turns: withLast(s.turns, (t) => ({ ...t, status: "awaiting" })),
-            approvalNote: turn && calls.length ? approvalNote(turn.id, calls) : null,
+            approvalNote: kept && turn && calls.length ? approvalNote(turn.id, calls) : null,
           };
         });
+        noteOnDisk = new Set(get().approvalNote?.calls.map((c) => c.id) ?? []);
         persistCurrentSession();
         break;
       }
@@ -1228,12 +1247,17 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         // Core fix: a superseded/stopped turn NEVER runs a tool -> no hidden edits on
         // its old project after a switch. Bound to THIS turn's host + abort signal.
         if (halted()) return { ok: false, error: "turn cancelled" };
-        // A card was just answered: its note leaves the chat's file before anything runs (dropNote).
-        const saving = noteSaved;
-        if (saving) {
-          await saving;
-          if (noteSaved === saving) noteSaved = null;
+        // A call the waiting card asked about runs only once it is off the card's note in the chat's file (clearNote):
+        // an answer clears it before it resumes the turn; this catches a call run without one (Autopilot switched on).
+        const callId = trace?.callId;
+        if (callId && noteOnDisk.has(callId)) {
+          const cleared = await clearNote([callId]);
           if (halted()) return { ok: false, error: "turn cancelled" };
+          if (!cleared)
+            return {
+              ok: false,
+              error: "not run — the chat could not be saved before this tool call",
+            };
         }
         if (!exec.host.has(name)) return { ok: false, error: `unknown tool: ${name}` };
         // A whole-timeline read shows the model every outside edit made before it began.
@@ -1380,19 +1404,26 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     persistSessionSoon(ed.store, chatSnapshot());
   }
 
-  /** The card is answered, so what it allowed may run: its note goes, and the write that takes it out of the chat's file
-   *  is what the next tool waits for (runTool). */
-  function dropNote(): void {
-    if (!get().approvalNote) return;
-    set({ approvalNote: null });
+  /** Take answered calls off the waiting card's note, in the chat and in its saved file. True once no entry for any of
+   *  them can be left on the disk: the write that removed them is confirmed (or none was there). An allowed call runs
+   *  only after this (approve, runTool), so the chat never says a call did not run when it may have. */
+  async function clearNote(ids: readonly string[]): Promise<boolean> {
+    const todo = ids.filter((id) => noteOnDisk.has(id));
+    if (!todo.length) return true;
+    const note = get().approvalNote;
+    if (note) set({ approvalNote: withoutCalls(note, todo) });
     const { projectId } = get();
     const ed = useEditor.getState();
-    if (!projectId || !ed.store || ed.projectId !== projectId) return;
-    const store = ed.store;
-    // The same ordered queue as every other write of the chat, waited on until it has drained.
-    noteSaved = (async () => {
-      await persistSessionNow(store, chatSnapshot());
-    })().catch(() => undefined);
+    if (!projectId || !ed.store || ed.projectId !== projectId) return false;
+    let saved = false;
+    try {
+      // The same ordered queue as every other write of the chat, waited on until it has drained.
+      saved = (await persistSessionNow(ed.store, chatSnapshot())) === true;
+    } catch (e) {
+      captureError(e, { phase: "chat.approval_note" });
+    }
+    if (saved) for (const id of todo) noteOnDisk.delete(id);
+    return saved;
   }
 
   /** Put the open chat away, whole, in a file of its own. True once it is on disk. The open chat's own
@@ -1501,6 +1532,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     streaming: false,
     pending: null,
     approvalNote: null,
+    waitedNote: null,
     canContinue: false,
     closing: false,
     switching: false,
@@ -1547,6 +1579,12 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       persistCurrentSession();
     },
 
+    noteHolders: (heldElsewhere) => {
+      const note = loadedNote;
+      loadedNote = null;
+      if (note && !heldElsewhere) set({ waitedNote: note });
+    },
+
     deactivate: () => {
       // Retire the active turn + reset to idle WITHOUT opening another project.
       // loadChat's supersede() only fires once a NEW project opens, so leaving to no
@@ -1554,6 +1592,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // hidden turn running paid calls + tools against its old host (R7-3).
       quiesceTurn(); // retire the turn (+ pending load) so it can't repopulate after we reset (R8-7).
       awareness.reset();
+      noteOnDisk = new Set();
+      loadedNote = null;
       set({
         projectId: null,
         transcriptId: null,
@@ -1561,6 +1601,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         session: null,
         pending: null,
         approvalNote: null,
+        waitedNote: null,
         canContinue: false,
         streaming: false,
         closing: false,
@@ -1610,6 +1651,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // can't keep working and its late events/edits can't land here.
       supersede();
       awareness.reset();
+      noteOnDisk = new Set();
+      loadedNote = null;
       set({
         projectId,
         transcriptId: null,
@@ -1617,6 +1660,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         session: null,
         pending: null,
         approvalNote: null,
+        waitedNote: null,
         canContinue: false,
         streaming: false,
         closing: false,
@@ -1634,6 +1678,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       const sess = await loadClientSession(projectId);
       if (loadSeq !== seq) return; // a newer switch superseded this load (even a same-id A->B->A, R6-3)
       const turns = mapRequests(sess.requests);
+      // What a card was waiting for when the chat was last saved is shown only once the project's registry says no other
+      // open copy holds it (noteHolders), and is never saved again from here: only the chat that asked keeps it.
+      loadedNote = sess.approvalNote ?? null;
       set({
         turns,
         transcriptId: sess.transcriptId ?? crypto.randomUUID(),
@@ -1642,7 +1689,6 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         restored: liveRestore(sess.restore, turns),
         contextEstimate: sess.estimate ?? null,
         contextMarks: sess.marks ?? null,
-        approvalNote: sess.approvalNote ?? null,
       });
       // Deferred a tick: attaching delivers anything that finished while this project was
       // closed, and that starts a turn — which must not run inside load().
@@ -1667,11 +1713,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         checkpoint: clientOwned ? (ed.timeline ?? null) : null,
         undone: false,
       };
+      loadedNote = null;
       set((s) => ({
         turns: [...s.turns, turn],
         pending: null,
         // The person moved on: a card that was waiting is not, and a reopened chat's note has been read.
         approvalNote: null,
+        waitedNote: null,
         pendingMentions: [],
         streaming: true,
         error: null,
@@ -1821,16 +1869,38 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       const { projectId, pending, closing } = get();
       if (!projectId || !pending?.length || closing || !currentRunner || !currentExec) return;
       const id = callId ?? pending[0].call_id;
+      const asked = pending.find((p) => p.call_id === id);
+      if (!asked) return;
+      const exec = currentExec;
+      const runner = currentRunner;
+      const noteBefore = get().approvalNote;
       // Only THIS call leaves the bar; the rest stay up until they are answered too.
       const rest = pending.filter((p) => p.call_id !== id);
-      currentExec.telemetry.approvalDecided(id, "approved");
+      exec.telemetry.approvalDecided(id, "approved");
       set((s) => ({
         pending: rest,
         turns: rest.length ? s.turns : withLast(s.turns, (t) => ({ ...t, status: "streaming" })),
       }));
-      dropNote();
-      rearm(currentExec);
-      await runTurn(currentExec, () => currentRunner!.approve(id));
+      rearm(exec);
+      await runTurn(exec, async () => {
+        // The call runs only once the chat's file no longer says it is waiting. When that cannot be saved, it does not run
+        // and its card comes back, so the person can answer it again.
+        if (!(await clearNote([id]))) {
+          // Not when the call left the note another way since (it ran under Autopilot): its card does not come back.
+          if (exec !== currentExec || exec.stopped || get().closing || !noteOnDisk.has(id)) return;
+          set((s) => ({
+            pending: [...(s.pending ?? []).filter((p) => p.call_id !== id), asked],
+            turns: withLast(s.turns, (t) => ({ ...t, status: "awaiting" })),
+            approvalNote: noteBefore
+              ? withCallBack(s.approvalNote, noteBefore, id)
+              : s.approvalNote,
+            error: PUT_AWAY_FAILED,
+          }));
+          return;
+        }
+        if (exec.stopped || exec !== currentExec) return;
+        await runner.approve(id);
+      });
     },
 
     deny: async (reason = "user denied this tool call", callId) => {
@@ -1840,11 +1910,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       const id = callId ?? pending[0].call_id;
       const rest = pending.filter((p) => p.call_id !== id);
       currentExec.telemetry.approvalDecided(id, "declined");
+      // A refused call never runs, so what the note says of it stays true: it leaves with the next write, not before.
       set((s) => ({
         pending: rest,
         turns: rest.length ? s.turns : withLast(s.turns, (t) => ({ ...t, status: "streaming" })),
+        approvalNote: s.approvalNote && withoutCalls(s.approvalNote, [id]),
       }));
-      dropNote();
+      persistCurrentSession();
       rearm(currentExec);
       await runTurn(currentExec, () => currentRunner!.deny(reason, id));
     },
@@ -2075,6 +2147,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           supersede();
           carriedDebt = []; // owed to the provider chain of the chat that was put away
           awareness.reset();
+          loadedNote = null;
           set({
             transcriptId: crypto.randomUUID(),
             turns: [],
@@ -2082,6 +2155,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             providerSnapshot: null,
             pending: null,
             approvalNote: null,
+            waitedNote: null,
             canContinue: false,
             canRetry: false,
             error: null,
@@ -2140,6 +2214,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           supersede();
           carriedDebt = [];
           awareness.reset();
+          loadedNote = null;
           set({
             transcriptId: id,
             turns,
@@ -2154,7 +2229,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             compactionNote: null,
             contextEstimate: target.estimate ?? null,
             contextMarks: target.marks ?? null,
-            approvalNote: target.approvalNote ?? null,
+            // A put-away chat keeps no note of a card (archiveSession drops it): its turn says only that it was cut short.
+            approvalNote: null,
+            waitedNote: null,
           });
           // The put-away copy goes only once the open file holds the chat: a crash between the two
           // leaves it in both places, never in neither.
@@ -2484,6 +2561,13 @@ export function quiesceChatProject(projectId: string): void {
  *  mutations are admitted again. Called from the document's cancelClose. No-op if there's no instance. */
 export function resumeChatProject(projectId: string): void {
   chatStores.get(projectId)?.getState().resume();
+}
+
+/** Tell project `projectId`'s chat, as the project opens, whether another open copy of it (another window or computer)
+ *  holds it (project/documentRegistry.ts reads the project's lock). Only when none does may a reopened turn say what its
+ *  card was waiting for: another copy could still be keeping that chat, and could have run the call since. */
+export function noteChatProjectHolders(projectId: string, heldElsewhere: boolean): void {
+  chatStores.get(projectId)?.getState().noteHolders(heldElsewhere);
 }
 
 /** Resolve once project `projectId`'s already-admitted non-turn ops (undo/redo/restore) have completed.

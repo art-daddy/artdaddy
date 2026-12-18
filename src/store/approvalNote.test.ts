@@ -4,7 +4,14 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
 import type { PendingApproval } from "../api/types";
-import { approvalNote, readApprovalNote, withPrice } from "./approvalNote";
+import {
+  approvalNote,
+  readApprovalNote,
+  withCallBack,
+  withoutCalls,
+  withPrice,
+  type ApprovalNote,
+} from "./approvalNote";
 
 const label = fc.string({ minLength: 1 }).filter((s) => s.trim() !== "");
 /** A call as a chat file might hold it: a label, maybe a price, and what a runnable call would carry besides. */
@@ -70,6 +77,70 @@ describe("what is kept of a waiting card", () => {
           expect(readApprovalNote(JSON.parse(JSON.stringify(note)))).toEqual(note);
         },
       ),
+    );
+  });
+});
+
+/** A card's note: a turn and up to four calls, each with its own id, some with a price. */
+const aNote = fc
+  .record({
+    turn: fc.string({ minLength: 1 }),
+    calls: fc.uniqueArray(
+      fc.record(
+        { id: fc.string({ minLength: 1 }), label, credits: fc.nat() },
+        { requiredKeys: ["id", "label"] },
+      ),
+      { minLength: 1, maxLength: 4, selector: (c) => c.id },
+    ),
+  })
+  .map((n): ApprovalNote => ({ v: 1, ...n }));
+
+describe("a card's note as its calls are answered", () => {
+  it("leaves out exactly the answered calls, in the card's order, and is gone with the last", () => {
+    fc.assert(
+      fc.property(
+        aNote,
+        fc.array(fc.string({ minLength: 1 }), { maxLength: 3 }),
+        fc.nat(),
+        (note, others, pick) => {
+          const ids = [...note.calls.filter((_, i) => (pick >> i) & 1).map((c) => c.id), ...others];
+          const left = withoutCalls(note, ids);
+          const waiting = note.calls.filter((c) => !ids.includes(c.id));
+          if (waiting.length === 0) expect(left).toBeNull();
+          else expect(left).toEqual({ ...note, calls: waiting });
+        },
+      ),
+    );
+  });
+
+  it("puts a call it could not take off back as it was, where the card listed it", () => {
+    fc.assert(
+      fc.property(aNote, fc.nat(), (note, i) => {
+        const id = note.calls[i % note.calls.length].id;
+        expect(withCallBack(withoutCalls(note, [id]), note, id)).toEqual(note);
+      }),
+    );
+  });
+
+  it("puts back only that call, once, and keeps what the note now says of every other", () => {
+    fc.assert(
+      fc.property(aNote, fc.nat(), fc.nat(), fc.nat(), fc.nat(), (earlier, i, drop, j, credits) => {
+        const id = earlier.calls[i % earlier.calls.length].id;
+        // Since the answer, other calls of the card were answered too, and the card showed a new price for one still
+        // waiting.
+        const answered = earlier.calls
+          .filter((c, k) => c.id === id || (drop >> k) & 1)
+          .map((c) => c.id);
+        let now = withoutCalls(earlier, answered);
+        if (now) now = withPrice(now, now.calls[j % now.calls.length].id, credits);
+        const back = withCallBack(now, earlier, id);
+        const calls = back?.calls ?? [];
+        expect(calls.filter((c) => c.id === id)).toEqual(earlier.calls.filter((c) => c.id === id));
+        expect(calls.filter((c) => c.id !== id)).toEqual(now?.calls ?? []);
+        const order = calls.map((c) => earlier.calls.findIndex((e) => e.id === c.id));
+        expect(order).toEqual([...order].sort((a, b) => a - b));
+        expect(withCallBack(back, earlier, id)).toEqual(back);
+      }),
     );
   });
 });

@@ -12,6 +12,7 @@ const notify = vi.fn();
 const captureErr = vi.fn();
 const store = { projectDir: "/root/projects/p1", fsForProjectRegistry: () => ({}) };
 const storeFor = vi.fn(async (): Promise<typeof store | null> => store);
+const holders = vi.fn((_id: string, _heldElsewhere: boolean) => undefined);
 
 vi.mock("../store/editor", () => ({
   activateEditorProject: async () => "loaded",
@@ -25,6 +26,7 @@ vi.mock("../store/chat", () => ({
   resumeChatProject: () => undefined,
   whenChatQuiescent: async () => undefined,
   isChatExecutionCurrent: () => true,
+  noteChatProjectHolders: (id: string, heldElsewhere: boolean) => holders(id, heldElsewhere),
   saveProjectSessionNow: async () => true,
 }));
 vi.mock("../timeline/engine", () => ({
@@ -146,5 +148,30 @@ describe("a project's temps are swept", () => {
     );
     await expect(makeProjectChildren(id).dispose(ctx())).resolves.toBeUndefined();
     sweepTemps.mockReset();
+  });
+});
+
+// store/chat.ts noteHolders: a reopened chat may say what its card was waiting for only when no other copy holds it.
+describe("the chat is told whether another copy holds the project", () => {
+  it("not when the lock reads free", async () => {
+    expect(await makeProjectChildren(id).open(ctx())).toBe("loaded");
+    expect(holders.mock.calls).toEqual([[id, false]]);
+  });
+
+  it("held while another machine's lock is live", async () => {
+    foreignLock.mockResolvedValueOnce({ instance: "another-machine", at: Date.now() });
+    expect(await makeProjectChildren(id).open(ctx())).toBe("loaded");
+    expect(holders.mock.calls).toEqual([[id, true]]);
+  });
+
+  it("held when the lock does not read, or there is no project folder to read it in", async () => {
+    foreignLock.mockRejectedValueOnce(new Error("unreadable"));
+    expect(await makeProjectChildren(id).open(ctx())).toBe("loaded");
+    storeFor.mockResolvedValueOnce(null);
+    expect(await makeProjectChildren(id).open(ctx())).toBe("loaded");
+    expect(holders.mock.calls).toEqual([
+      [id, true],
+      [id, true],
+    ]);
   });
 });

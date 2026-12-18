@@ -32,6 +32,34 @@ export function withPrice(note: ApprovalNote, id: string, credits: number): Appr
   return { ...note, calls: note.calls.map((c) => (c.id === id ? { ...c, credits } : c)) };
 }
 
+/** The note without the given calls (each answered, so no longer waiting); null when no call is left, and the same note
+ *  when none of them was in it. */
+export function withoutCalls(note: ApprovalNote, ids: readonly string[]): ApprovalNote | null {
+  const calls = note.calls.filter((c) => !ids.includes(c.id));
+  if (calls.length === note.calls.length) return note;
+  return calls.length ? { ...note, calls } : null;
+}
+
+/** The note with one call of an earlier note back in it, as the earlier note worded it and where the card listed it: an
+ *  answer whose call could not be taken off the saved chat leaves that call waiting. Every other call keeps what the
+ *  note says of it now. */
+export function withCallBack(
+  note: ApprovalNote | null,
+  earlier: ApprovalNote,
+  id: string,
+): ApprovalNote | null {
+  const at = earlier.calls.findIndex((c) => c.id === id);
+  if (at < 0) return note;
+  const entry = earlier.calls[at];
+  if (!note) return { ...earlier, calls: [entry] };
+  if (note.turn !== earlier.turn || note.calls.some((c) => c.id === id)) return note;
+  const before = new Set(earlier.calls.slice(0, at).map((c) => c.id));
+  const after = note.calls.findIndex((c) => !before.has(c.id));
+  const calls = [...note.calls];
+  calls.splice(after < 0 ? calls.length : after, 0, entry);
+  return { ...note, calls };
+}
+
 /** A note read back from a chat file, or null when it is not one this build writes: the turn then says only that it was
  *  cut short. Only the fields above are kept. */
 export function readApprovalNote(v: unknown): ApprovalNote | null {

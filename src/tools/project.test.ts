@@ -25,6 +25,9 @@ import { BRAND } from "../brand";
 import { ProjectClosingError } from "../project/MutationGate";
 import { foreignProjectLock } from "./projectLock";
 import { resetImportBatches, withImportBatch } from "../store/importJobs";
+import type { PendingApproval } from "../api/types";
+import { approvalNote, withPrice } from "../store/approvalNote";
+import { loadSession, persistSession, SESSION_REL } from "../store/transcriptFile";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -658,6 +661,41 @@ describe("a copy of a project never owns the original's running work", () => {
       const dir = await copy(fs);
       expect(await fs.exists(`${dir}/internals/jobs.json`)).toBe(false);
       expect(await fs.exists(`${dir}/internals/library.json`)).toBe(false);
+    },
+  );
+
+  // The note of a card waiting in the original's chat (store/approvalNote.ts) is the original's: the copy never had that card,
+  // and the copy that asked may still answer it. Opened, the copy's chat says only that the reply was cut short.
+  it.each(copies)(
+    "%s: the copy's chat keeps no note of a card waiting in the original, and the original keeps its own",
+    async (_name, copy) => {
+      const { fs } = await seeded();
+      const original = new ProjectStoreAccess(SRC, fs);
+      const picture: PendingApproval = {
+        call_id: "call_1",
+        name: "generate_image",
+        arguments: { prompt: "a red fox", count: 1 },
+        rationale: "I need this for your edit.",
+        reasoning_summary: [],
+      };
+      const note = withPrice(approvalNote("turn-1", [picture]), "call_1", 96);
+      expect(
+        await persistSession(original, {
+          requests: [{ message: { text: "Make the intro better." } } as Any],
+          providerSnapshot: null,
+          transcriptId: "chat-1",
+          approvalNote: note,
+        }),
+      ).toBe(true);
+      const bytes = await fs.readTextFile(`${SRC}/${SESSION_REL}`);
+      const { approvalNote: kept, ...chat } = await loadSession(original);
+      expect(kept).toEqual(note);
+
+      const dir = await copy(fs);
+      const copied = await loadSession(new ProjectStoreAccess(dir, fs));
+      expect(copied.approvalNote).toBeUndefined();
+      expect(copied).toEqual(chat);
+      expect(await fs.readTextFile(`${SRC}/${SESSION_REL}`)).toBe(bytes);
     },
   );
 

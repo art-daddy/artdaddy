@@ -146,7 +146,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     closing,
     streaming,
     pending,
-    approvalNote,
+    waitedNote,
     notePrice,
     session,
     model,
@@ -759,8 +759,8 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
             )}
             {turn.status === "interrupted" && (
               <p className="pl-[36px] text-[11px] text-neutral-500">
-                {approvalNote?.turn === turn.id
-                  ? waitedLine(approvalNote)
+                {waitedNote?.turn === turn.id
+                  ? waitedLine(waitedNote)
                   : "This reply was cut short: the app closed or the project was switched before it finished. Send a message to carry on."}
               </p>
             )}

@@ -25,9 +25,9 @@ interface CatalogFile {
   clips?: Record<string, unknown>[];
 }
 
-/** Make the copy in ``projectDir`` hold none of the original's running work. Only the copy is written; nothing is invented for a
- *  project that has no job record or catalog. Throws when the copy cannot be written, and the caller must then not hand out a copy
- *  that could still adopt the original's order. */
+/** Make the copy in ``projectDir`` hold none of the original's running work, nor its chat's note of a waiting card. Only the
+ *  copy is written; nothing is invented for a project that has no job record, catalog or chat. Throws when the copy cannot be
+ *  written, and the caller must then not hand out a copy that could still adopt the original's order. */
 export async function releaseCopiedWork(fs: FsLike, projectDir: string): Promise<void> {
   const jobsFile = jobsPath(projectDir);
   const ledger = await readJsonOrRecover<JobsFile | null>(fs, jobsFile, null);
@@ -60,5 +60,19 @@ export async function releaseCopiedWork(fs: FsLike, projectDir: string): Promise
       }
     }
     if (changed) await atomicWriteText(fs, catalogFile, JSON.stringify(catalog, null, 2));
+  }
+
+  // Nor what the original's chat was waiting for you to allow (store/approvalNote.ts): the copy never had that card, so its turn
+  // says only that it was cut short. A chat file that does not read is left exactly as it was copied.
+  const chatFile = joinPath(projectDir, INTERNAL_DIR, "transcript.json");
+  let chat: unknown = null;
+  try {
+    if (await fs.exists(chatFile)) chat = JSON.parse(await fs.readTextFile(chatFile));
+  } catch {
+    chat = null;
+  }
+  if (chat && typeof chat === "object" && "approval_note" in chat) {
+    delete (chat as Record<string, unknown>).approval_note;
+    await atomicWriteText(fs, chatFile, JSON.stringify(chat, null, 2));
   }
 }
