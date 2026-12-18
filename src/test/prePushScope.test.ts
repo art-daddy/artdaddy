@@ -821,6 +821,46 @@ describe.skipIf(SHELL === null)(
         },
         SLOW,
       );
+
+      // vitest reads a backslash in a name as a folder separator on every system, in the names it is asked about and in
+      // the ones it finds: asked about scripts/ci/a\b.test.ts, it answered scripts/ci/a/b.test.ts, and the test was
+      // neither run nor reported. Windows holds no such name: there it is in git's index only, and the working tree holds
+      // scripts/ci/a/b.test.ts, the file a shell on Windows finds for it. A POSIX working tree holds the name itself.
+      it(
+        "with a backslash, which vitest reads as a folder separator, it refuses the push before any check",
+        () => {
+          const box = sandbox();
+          const name = "scripts/ci/a\\b.test.ts";
+          write(box.repo, { [name]: 'import { it } from "vitest";\n\nit("a", () => {});\n' });
+          const tip = box.changeInIndex("backslash", name);
+
+          const pushed = box.push([line("refs/heads/work/x", tip)]);
+
+          expect(pushed.status, pushed.output).not.toBe(0);
+          expect(pushed.output).toContain(`${name} has a backslash in its name`);
+          expect(ran(pushed, "npx")).toEqual([]);
+        },
+        SLOW,
+      );
+
+      // Only a POSIX file system holds such a name, so only there can such a test sit beside a changed file.
+      it.skipIf(process.platform === "win32")(
+        "with a backslash in the name of a test beside a changed file, it refuses the push before any check",
+        () => {
+          const box = sandbox();
+          const beside = "src/feature/thing.a\\b.test.ts";
+          box.change("on origin", { [beside]: "export {};\n" });
+          git(box.repo, "update-ref", "refs/remotes/origin/main", "HEAD");
+          const tip = box.change("work", { "src/feature/thing.ts": "export const thing = 2;\n" });
+
+          const pushed = box.push([line("refs/heads/work/x", tip)]);
+
+          expect(pushed.status, pushed.output).not.toBe(0);
+          expect(pushed.output).toContain(`${beside} has a backslash in its name`);
+          expect(ran(pushed, "npx")).toEqual([]);
+        },
+        SLOW,
+      );
     });
 
     // Two pushes once reached origin with no passing hook, each at the moment the shell running `git push` was stopped:

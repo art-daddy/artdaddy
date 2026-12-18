@@ -183,6 +183,22 @@ EOF
 $CHANGED
 EOF
 
+  # The checks are handed the files by name, and a backslash in a name does not survive that: vitest reads it as a
+  # folder separator on every system, in the names it is asked about and in the ones it finds, as Windows does. So a test
+  # file scripts/ci/a\b.test.ts was neither run nor reported, or scripts/ci/a/b.test.ts ran in its place. A name the
+  # checks would be handed refuses the push instead. Deleting or renaming such a file still passes: a file the working
+  # tree no longer holds is handed to no check.
+  while IFS= read -r file; do
+    case "$file" in
+      *\\*)
+        printf '[pre-push] %s has a backslash in its name, which vitest reads as a folder separator, so the checks cannot reach it - rename it. Push aborted.\n' "$file"
+        exit 1
+        ;;
+    esac
+  done <<EOF
+$FORMAT$TESTS
+EOF
+
   set --
   SEEN="$NL"
   while IFS= read -r file; do
