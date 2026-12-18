@@ -40,7 +40,11 @@ import { ImportRefusal, importDoor, importReasonOf } from "../media/importReason
 import { reportMediaImport } from "../api/appEvents";
 import { recordImport, type ImportReason } from "../api/editorEvents";
 import { projectIdOfDir } from "./dataRoot";
-import { holdLibraryAnnouncements, writeLibraryCatalog } from "./libraryCatalog";
+import {
+  holdLibraryAnnouncements,
+  openLibraryForAppend,
+  writeLibraryCatalog,
+} from "./libraryCatalog";
 import type { CallProgress } from "../store/liveWait";
 import { stoppedAnswer } from "../lib/stopped";
 import { projectReferences } from "./mediaGc";
@@ -742,7 +746,6 @@ async function registerLibraryClipInner(
     await staged?.discard();
   }
 
-  const catPath = joinPath(store.projectDir, INTERNAL_DIR, "library.json");
   // The catalog row is authoritative document state, so its READ-MODIFY-WRITE commits through the
   // SHARED project-mutation executor (the AUTHORITY document's MutationGate) — the SAME boundary as
   // timeline + library_op edits — NOT a private lock. During close the gate REJECTS it (blocker 1: a
@@ -750,18 +753,15 @@ async function registerLibraryClipInner(
   // signal fence rejects a superseded/Stopped agent publish; and the write honors sessionLive so a
   // stale store (a zombie job whose session ended post-eviction, past the drain window) is abandoned
   // even on the no-document fallback. registerLibraryClip never nests inside a lease, so no self-deadlock.
+  // The one change is a row appended, so it is appended to the catalog as last written when nothing
+  // else changed it, not parsed and written out whole again (libraryCatalog.ts, openLibraryForAppend).
   try {
     const entry = await runProjectMutation(
       store.projectDir,
       "library.import",
       async (_doc, gctx) => {
-        const cat = await store.readJson<{
-          version?: number;
-          clips?: Record<string, unknown>[];
-          folders?: unknown[];
-        }>(catPath, { version: 1, clips: [], folders: [] });
-        cat.clips ??= [];
-        const already = cat.clips.find((c) => c && c.id === id);
+        const library = await openLibraryForAppend(store);
+        const already = library.find(id);
         if (source?.kind === "export") {
           const expected = source.identity as
             { sha256?: unknown; size?: unknown } | null | undefined;
@@ -820,11 +820,10 @@ async function registerLibraryClipInner(
           ...(source ? { source } : {}),
           ...(opts?.notes ? { notes: opts.notes } : {}),
         };
-        cat.clips.push(row);
         // sessionLive guard: a write for a closed/superseded session is ABANDONED (returns false), not
         // torn — reject cleanly so the caller maps it + the staged bytes are cleaned below. The one
         // change is the row appended, so the announcement carries it (libraryAnnounce.ts).
-        const committed = await writeLibraryCatalog(store, cat, [row]);
+        const committed = await library.append(row);
         if (!committed)
           throw new ProjectClosingError("library.import abandoned — the project session ended");
         gctx?.markCommitted(); // a real catalog change advances the document revision

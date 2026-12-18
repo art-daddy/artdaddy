@@ -1688,20 +1688,32 @@ describe("an export outlives a crash of the page", () => {
             });
           return receipt;
         });
+      const replaceAtCatalogRead = async (file: string) => {
+        if (
+          phase === "catalog-read" &&
+          registrationRead &&
+          joinPath(file) === joinPath(`${DIR}/internals/library.json`) &&
+          !replaced
+        ) {
+          replaced = true;
+          await t.fs.writeTextFile(DEST, "unrelated replacement bytes");
+        }
+      };
       const readJson = registerStore.readJson.bind(registerStore);
       const catalogRead = vi
         .spyOn(registerStore, "readJson")
         .mockImplementation(async <Value>(file: string, fallback: Value) => {
           const result = await readJson<Value>(file, fallback);
-          if (
-            phase === "catalog-read" &&
-            registrationRead &&
-            joinPath(file) === joinPath(`${DIR}/internals/library.json`) &&
-            !replaced
-          ) {
-            replaced = true;
-            await t.fs.writeTextFile(DEST, "unrelated replacement bytes");
-          }
+          await replaceAtCatalogRead(file);
+          return result;
+        });
+      // A library this window last appended to is read as text, not parsed (libraryCatalog.ts).
+      const readText = registerStore.readText.bind(registerStore);
+      const catalogText = vi
+        .spyOn(registerStore, "readText")
+        .mockImplementation(async (file: string) => {
+          const result = await readText(file);
+          await replaceAtCatalogRead(file);
           return result;
         });
       t.jobs.exit(submitted.job_id, 0);
@@ -1723,6 +1735,7 @@ describe("an export outlives a crash of the page", () => {
       mediaRead.mockRestore();
       mediaProbe?.mockRestore();
       catalogRead.mockRestore();
+      catalogText.mockRestore();
       await t.fs.writeTextFile(DEST, "a whole video");
       await adoptExports({ contextFor: t.nextPage });
       await whenExportsSettle();

@@ -8,9 +8,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   BATCH_ANNOUNCE_EVERY_MS as EVERY,
   LIBRARY_CHANGE_QUIET_MS as QUIET,
+  LIBRARY_RETRY_FIRST_MS,
+  LIBRARY_RETRY_MOST_MS,
+  LibraryFollower,
   holdLibraryAnnouncements,
   notifyLibraryChanged,
 } from "./libraryAnnounce";
+import type { LibraryClip } from "./store";
 
 /** What happened, in the order it happened: a change, an announcement heard, or the last hold let go. */
 type Event = { kind: "change" | "heard" | "free"; at: number; held: boolean };
@@ -242,5 +246,91 @@ describe("whatever a batch does", () => {
       }),
       { numRuns: 300 },
     );
+  });
+});
+
+// review-230 r2, R2-3: a view that failed to add a film and was then given the next one showed the first and the
+// third, and never the second, with nothing left to read the library again.
+describe("a view kept current from the announcements", () => {
+  const row = (id: string): LibraryClip => ({ id, path: `D:/films/${id}.mp4`, external: true });
+
+  /** A view of `library` whose next `failing` reads fail, and when each read was made. */
+  function view() {
+    const library: LibraryClip[] = [];
+    const shown = new Map<string, LibraryClip>();
+    const reads: Array<{ whole: boolean; at: number }> = [];
+    let failing = 0;
+    const read = (whole: boolean): void => {
+      reads.push({ whole, at: Date.now() });
+      if (failing <= 0) return;
+      failing -= 1;
+      throw new Error("EBUSY: the disk did not answer");
+    };
+    const follower = new LibraryFollower({
+      live: () => true,
+      full: async () => {
+        read(true);
+        shown.clear();
+        for (const c of library) shown.set(c.id, c);
+      },
+      rows: async (rows) => {
+        read(false);
+        for (const c of rows) shown.set(c.id, c);
+      },
+    });
+    const gained = (id: string): Promise<void> => {
+      library.push(row(id));
+      return follower.add([row(id)]);
+    };
+    const fail = (n: number): void => void (failing = n);
+    return { library, shown, reads, follower, gained, fail };
+  }
+
+  it("reads the library whole when the film after a failed one is announced, and shows them both", async () => {
+    const v = view();
+    await v.gained("a");
+    v.fail(1);
+    await v.gained("b");
+    await v.gained("c");
+    expect([...v.shown.keys()]).toEqual(["a", "b", "c"]);
+    expect(v.reads.map((r) => r.whole)).toEqual([false, false, true]);
+    await vi.advanceTimersByTimeAsync(10 * LIBRARY_RETRY_MOST_MS);
+    expect(v.reads).toHaveLength(3);
+    v.follower.stop();
+  });
+
+  it("reads it whole by itself after a failure, waiting twice as long after each one that fails, up to the most", async () => {
+    const v = view();
+    v.fail(Infinity);
+    const start = Date.now();
+    await v.gained("a");
+    await vi.advanceTimersByTimeAsync(4 * LIBRARY_RETRY_MOST_MS);
+    const at = v.reads.map((r) => r.at - start);
+    const gaps = at.slice(1).map((t, i) => t - at[i]);
+    expect(gaps.slice(0, 4)).toEqual([1, 2, 4, 8].map((n) => n * LIBRARY_RETRY_FIRST_MS));
+    for (let i = 1; i < gaps.length; i++) expect(gaps[i]).toBeGreaterThanOrEqual(gaps[i - 1]);
+    expect(Math.max(...gaps)).toBe(LIBRARY_RETRY_MOST_MS);
+    expect(v.reads.slice(1).every((r) => r.whole)).toBe(true);
+
+    v.fail(0);
+    await vi.advanceTimersByTimeAsync(LIBRARY_RETRY_MOST_MS);
+    expect([...v.shown.keys()]).toEqual(["a"]);
+    const made = v.reads.length;
+    v.fail(Infinity);
+    await v.gained("b");
+    await vi.advanceTimersByTimeAsync(LIBRARY_RETRY_FIRST_MS);
+    // After a read that worked, the wait starts again from the first.
+    expect(v.reads.length).toBe(made + 2);
+    v.follower.stop();
+  });
+
+  it("reads nothing more once stopped, a retry it was waiting for included", async () => {
+    const v = view();
+    v.fail(1);
+    await v.gained("a");
+    v.follower.stop();
+    await vi.advanceTimersByTimeAsync(10 * LIBRARY_RETRY_MOST_MS);
+    await v.follower.full();
+    expect(v.reads).toHaveLength(1);
   });
 });

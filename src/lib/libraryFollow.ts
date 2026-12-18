@@ -7,18 +7,20 @@ import { LibraryFollower, libraryRowsChanged } from "../tools/libraryAnnounce";
 import type { ProjectStoreAccess } from "../tools/store";
 import { desktopStore } from "./desktop";
 import { listProjectFiles } from "./files";
-import { withLibraryRows } from "./libraryNodes";
+import { LibraryTree } from "./libraryNodes";
 
 /** Follow `projectId`'s file tree: `tree` hears it as it is now and after every change, `failed` when
- *  reading it whole failed (what was shown stays). One read or change at a time, in order, so an older
- *  read never replaces a newer tree. `store` is injectable for tests. Returns the stop. */
+ *  reading it whole failed (what was shown stays, and it is read again: libraryAnnounce.ts). One read
+ *  or change at a time, in order, so an older read never replaces a newer tree. The rows an import
+ *  adds go in by their keys (lib/libraryNodes.ts LibraryTree), not by a pass over the tree each.
+ *  `store` is injectable for tests. Returns the stop. */
 export function followProjectFiles(
   projectId: string,
   view: { tree: (tree: FileNode[]) => void; failed?: (error: unknown) => void },
   store: () => ProjectStoreAccess | null = () => desktopStore(projectId),
 ): () => void {
   let alive = true;
-  let shown: FileNode[] | null = null;
+  let shown: LibraryTree | null = null;
   /** The store the tree shown was read from: a store that changed since is read whole. */
   let readFrom: ProjectStoreAccess | null = null;
   const readWhole = async (): Promise<void> => {
@@ -28,10 +30,10 @@ export function followProjectFiles(
       tree = await listProjectFiles(projectId, from);
     } catch (e) {
       if (alive) view.failed?.(e);
-      return;
+      throw e;
     }
     if (!alive) return;
-    shown = tree;
+    shown = new LibraryTree(tree);
     readFrom = from;
     view.tree(tree);
   };
@@ -43,10 +45,11 @@ export function followProjectFiles(
       if (!shown || !from || from !== readFrom) return readWhole();
       const offline = await from.offlineIds(rows.filter((c) => c.external));
       if (!alive) return;
-      const next = shown && withLibraryRows(shown, rows, offline);
-      if (!next) return readWhole();
-      shown = next;
-      view.tree(next);
+      if (!shown.add(rows, offline)) {
+        shown = null;
+        return readWhole();
+      }
+      view.tree(shown.list());
     },
   });
   const onChanged = (e: Event): void => {
@@ -59,6 +62,7 @@ export function followProjectFiles(
   void follower.full();
   return () => {
     alive = false;
+    follower.stop();
     window.removeEventListener("artdaddy:files-changed", onChanged);
   };
 }

@@ -33,6 +33,7 @@ import {
   deactivateEditorProject,
   disposeEditorStore,
   getEditorStore,
+  LINKED_CHECK_EVERY_MS,
   setProjectStoreFactory,
   setRunnerFactory,
   useEditor,
@@ -1174,6 +1175,118 @@ describe("offline media", () => {
     await waitFor(() => expect(useEditor.getState().mediaOffline).toEqual(["media_1"]));
     await new Promise((r) => setTimeout(r, 20));
     expect(useProjectNotice.getState().message).toBeNull();
+  });
+
+  // review-230 r2, R2-4: the library is followed from what it announces, and the film an import adds says
+  // nothing about the files already linked, so a file that walked away or came back while nothing re-read the
+  // whole library was shown as it had been. They are asked about again when the window comes to the front.
+  it("sees a linked file walk away and come back with no change to the library", async () => {
+    const { store, fs } = seedStore(P1, withClip());
+    const CATALOG = `${P1}/internals/library.json`;
+    fs.files.set("D:/Downloads/hero.mp4", "bytes");
+    fs.files.set(
+      CATALOG,
+      lib([{ id: "media_1", path: "D:/Downloads/hero.mp4", filename: "hero.mp4", external: true }]),
+    );
+    const library = fs.files.get(CATALOG);
+    setProjectStoreFactory(() => store);
+    await useEditor.getState().load("p1");
+    await waitFor(() => expect(useEditor.getState().mediaNames.media_1).toBe("hero.mp4"));
+    expect(useEditor.getState().mediaOffline).toEqual([]);
+
+    fs.files.delete("D:/Downloads/hero.mp4");
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => expect(useEditor.getState().mediaOffline).toEqual(["media_1"]));
+
+    fs.files.set("D:/Downloads/hero.mp4", "bytes");
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => expect(useEditor.getState().mediaOffline).toEqual([]));
+    expect(fs.files.get(CATALOG)).toBe(library);
+  });
+
+  it("asks about the linked files every so often while the window stays in front", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    // Waits on the real clock: vi.waitFor moves the fake one each time it looks.
+    const until = async (ok: () => boolean): Promise<void> => {
+      for (let i = 0; i < 300 && !ok(); i++) await new Promise((r) => setTimeout(r, 10));
+    };
+    try {
+      const { store, fs } = seedStore(P1, withClip());
+      fs.files.set("D:/Downloads/hero.mp4", "bytes");
+      fs.files.set(
+        `${P1}/internals/library.json`,
+        lib([
+          { id: "media_1", path: "D:/Downloads/hero.mp4", filename: "hero.mp4", external: true },
+        ]),
+      );
+      setProjectStoreFactory(() => store);
+      await useEditor.getState().load("p1");
+      await until(() => useEditor.getState().mediaNames.media_1 === "hero.mp4");
+      expect(useEditor.getState().mediaNames.media_1).toBe("hero.mp4");
+
+      fs.files.delete("D:/Downloads/hero.mp4");
+      vi.advanceTimersByTime(LINKED_CHECK_EVERY_MS - 1);
+      await new Promise((r) => setTimeout(r, 100));
+      expect(useEditor.getState().mediaOffline).toEqual([]);
+      vi.advanceTimersByTime(1);
+      await until(() => useEditor.getState().mediaOffline.length > 0);
+      expect(useEditor.getState().mediaOffline).toEqual(["media_1"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // review-230 r2, R2-3: a film whose add failed was lost to the editor for good: once a later film was added, its
+  // name and whether it was offline were never learnt, with nothing left to read the library again.
+  it("names a film whose add failed once the next film is added", async () => {
+    const { store, fs } = seedStore(P1, withClip());
+    const CATALOG = `${P1}/internals/library.json`;
+    const film = (n: number) => ({
+      id: `media_${n}`,
+      path: `D:/Downloads/film-${n}.mp4`,
+      filename: `film-${n}.mp4`,
+      external: true,
+    });
+    const rows = [film(1)];
+    const imported = (n: number) => {
+      const row = film(n);
+      fs.files.set(row.path, "bytes");
+      rows.push(row);
+      fs.files.set(CATALOG, lib(rows));
+      window.dispatchEvent(
+        new CustomEvent("artdaddy:files-changed", {
+          detail: { full: false, changes: [{ dir: P1, rows: [row] }] },
+        }),
+      );
+    };
+    fs.files.set("D:/Downloads/film-1.mp4", "bytes");
+    fs.files.set(CATALOG, lib(rows));
+    setProjectStoreFactory(() => store);
+    await useEditor.getState().load("p1");
+    await waitFor(() => expect(useEditor.getState().mediaNames.media_1).toBe("film-1.mp4"));
+
+    const offlineIds = store.offlineIds.bind(store);
+    let failed = false;
+    vi.spyOn(store, "offlineIds").mockImplementation(async (asked) => {
+      if (!failed && asked?.some((c) => c.id === "media_2")) {
+        failed = true;
+        throw new Error("EBUSY: the disk did not answer");
+      }
+      return offlineIds(asked);
+    });
+    imported(2);
+    await waitFor(() => expect(failed).toBe(true));
+    imported(3);
+    await waitFor(
+      () =>
+        expect(useEditor.getState().mediaNames).toMatchObject({
+          media_1: "film-1.mp4",
+          media_2: "film-2.mp4",
+          media_3: "film-3.mp4",
+        }),
+      { timeout: 4000 },
+    );
+    expect(useEditor.getState().mediaOffline).toEqual([]);
   });
 
   // The refresh after a library change reads the catalog, and the user can switch projects while

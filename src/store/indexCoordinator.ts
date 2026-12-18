@@ -197,6 +197,9 @@ export class IndexCoordinator {
     { result: Promise<Measured>; settle: (m: Measured) => void }
   >();
   private readonly seen = new Set<string>(); // `${pass}\0${source}` already enqueued
+  /** Transcripts a caller asked for, parked because their file was offline, by {@link txKey}: the
+   *  next sweep puts them back ({@link unpark}). */
+  private readonly parked = new Map<string, TxJob>();
   private readonly attempts = new Map<string, number>();
   private engineAttempts = 0;
   private engineDown = false;
@@ -259,32 +262,46 @@ export class IndexCoordinator {
     // fail both passes, and `seen` is permanent -- one premature sweep would cost that asset its
     // only chance at a proxy and a transcript. Skip until it lands; a later sweep picks it up.
     let pending = new Set<string>();
-    let clips: Awaited<ReturnType<typeof this.store.listClips>> = [];
+    let clips: LibraryClip[] = [];
+    // The library is there but could not be read: what the last read learned stands, rather than a
+    // library that lists nothing (review-230 r2, R2-3), and this sweep queues nothing, since which
+    // media is still being generated is not known; the next sweep queues it.
+    let unread = false;
     const mine = ++this.sweepSeq;
     this.notedDuringSweep = new Map();
     try {
-      clips = await this.store.listClips();
+      let read: LibraryClip[] | null = null;
+      try {
+        read = await this.store.readClips();
+      } catch {
+        unread = true;
+      }
       // A newer sweep read the library after this one did: what this one read is older, and must
       // not replace what the newer one learned (review-230 F2).
       if (this.disposed || mine !== this.sweepSeq) return;
-      this.pathById = new Map();
-      this.nameByPath = new Map();
-      this.rowByAbs = new Map();
-      for (const c of clips) this.learn(c);
-      for (const c of this.notedDuringSweep.values()) this.learn(c);
-      byId = this.pathById;
-      pending = new Set(
-        clips
-          .filter((c) => c.status === "generating" || c.status === "failed")
-          .map((c) => (typeof c.path === "string" ? c.path : "")),
-      );
+      if (read) {
+        clips = read;
+        this.pathById = new Map();
+        this.nameByPath = new Map();
+        this.rowByAbs = new Map();
+        for (const c of clips) this.learn(c);
+        for (const c of this.notedDuringSweep.values()) this.learn(c);
+        byId = this.pathById;
+        pending = new Set(
+          clips
+            .filter((c) => c.status === "generating" || c.status === "failed")
+            .map((c) => (typeof c.path === "string" ? c.path : "")),
+        );
+      }
     } catch {
-      /* no catalog yet — fall back to the ref as given */
+      /* a row that is not one — fall back to the ref as given */
     } finally {
       if (mine === this.sweepSeq) this.notedDuringSweep = null;
     }
     if (this.disposed || mine !== this.sweepSeq) return;
-    for (const tr of timeline?.tracks ?? []) {
+    // What waited for its file to come back is tried again, as the default work just queued is.
+    this.unpark();
+    for (const tr of unread ? [] : (timeline?.tracks ?? [])) {
       for (const c of tr.clips ?? []) {
         if (c.kind === "text") continue;
         const ref = typeof c.media_ref === "string" ? c.media_ref : "";
@@ -400,6 +417,7 @@ export class IndexCoordinator {
     this.txQ.length = 0;
     this.deferredQ.length = 0;
     this.loudQ.length = 0;
+    this.parked.clear();
     this.settleLooks({ error: "the project was closed before its loudness was measured" });
     this.unregister();
     this.unregisterRetry();
@@ -589,14 +607,33 @@ export class IndexCoordinator {
 
   /** A linked file the user moved or deleted is OFFLINE, not failing (UJ-014): the library panel
    *  shows it with Relink, so nothing is attempted, reported or counted against it. Released to the
-   *  next sweep, so Relink (which announces itself and re-sweeps) or a drive coming back picks it up. */
-  private async parkedOffline(key: string, source: string): Promise<boolean> {
+   *  next sweep, so Relink (which announces itself and re-sweeps) or a drive coming back picks it up.
+   *  A transcript a caller asked for is kept for the next sweep to put back (review-230 r2, R2-4):
+   *  a sweep queues only the default work of what is on the timeline, so one asked for in a language,
+   *  for a part, or of a film on no track was made by nothing once its file was back. */
+  private async parkedOffline(key: string, source: string, job?: TxJob): Promise<boolean> {
     // The row the library last told us of, so a job does not read the whole library to ask.
     const known = this.rowOf(source);
     if (!(await this.store.offlineMedia(source, known ? [known] : undefined).catch(() => null)))
       return false;
     this.seen.delete(key);
+    if (job && (job.urgent || job.language || job.window) && !this.disposed)
+      this.parked.set(key, job);
     return true;
+  }
+
+  /** Queue again what was parked offline: a file that is still offline parks it again. */
+  private unpark(): void {
+    if (this.disposed || this.engineDown || this.parked.size === 0) return;
+    const jobs = [...this.parked];
+    this.parked.clear();
+    for (const [key, job] of jobs) {
+      if (this.seen.has(key) || this.txCurrent.has(key)) continue;
+      this.seen.add(key);
+      if (job.urgent) this.txQ.unshift(job);
+      else this.txQ.push(job);
+    }
+    if (this.txQ.length > 0 && !this.txRunning) void this.drainTranscripts();
   }
 
   /** The runner + desktop-only modules a drain needs. Null on the web build (no runner),
@@ -973,7 +1010,7 @@ export class IndexCoordinator {
     const live: TxJob[] = [];
     for (const job of batch)
       if (
-        !(await this.parkedOffline(txKey(job), job.source)) &&
+        !(await this.parkedOffline(txKey(job), job.source, job)) &&
         (await this.hasAudio(ctx, mods, job.source))
       )
         live.push(job);
@@ -1026,7 +1063,7 @@ export class IndexCoordinator {
         engineHit.push(job);
       }
       // Gone between the check and the run: the same fact, found later.
-      else if (!(await this.parkedOffline(txKey(job), job.source)))
+      else if (!(await this.parkedOffline(txKey(job), job.source, job)))
         this.onJobFailed("transcript", txKey(job), outcome.error, job);
     }
     if (engineError) this.onEngineUnavailable(engineError.error, engineHit);

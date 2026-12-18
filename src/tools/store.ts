@@ -426,6 +426,28 @@ export class ProjectStoreAccess {
     }
   }
 
+  /** The library's rows for a view that follows them: {@link listClips} answers a library it cannot
+   *  read with no rows, which a view would show as the library emptied (review-230 r2, R2-3). Here
+   *  only a library that is not there is empty; one there that cannot be read, or that is not a
+   *  library, throws. Sets nothing aside: the editor's open does that, and tells the person. */
+  async readClips(): Promise<LibraryClip[]> {
+    const p = this.catalogPath();
+    if (!(await this.fs.exists(p))) return [];
+    let text: string;
+    try {
+      text = await this.fs.readTextFile(p);
+    } catch (e) {
+      if (!(await this.fs.exists(p))) return [];
+      throw e;
+    }
+    const data = JSON.parse(text) as { clips?: unknown } | null;
+    if (!data || typeof data !== "object" || Array.isArray(data))
+      throw new Error(`${p} is not a library`);
+    if (data.clips == null) return [];
+    if (!Array.isArray(data.clips)) throw new Error(`${p} lists no clips`);
+    return data.clips as LibraryClip[];
+  }
+
   /**
    * Resolve a library id (`media_…`) / filename / alias / project-relative /
    * absolute reference to an absolute path on the shared filesystem, or null

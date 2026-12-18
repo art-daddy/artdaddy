@@ -207,7 +207,8 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [media, setMedia] = useState<{ ref: string; name: string; kind: string }[]>([]);
+  // The project's files, for the @ / Add-context picker to list its media from when it opens.
+  const projectFiles = useRef<FileNode[]>([]);
   const [picker, setPicker] = useState<{
     query: string;
     options: MentionOption[];
@@ -304,10 +305,13 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     void send(first, withFootage);
   }, [projectId, transcriptId, aiReady, closing, streaming, uploading, turns, send, attachments]);
 
-  // Media list for the @ / Add-context picker; follows the library like FileTree does.
+  // The files for the @ / Add-context picker; follows the library like FileTree does. Kept as they come, and their
+  // media listed when the picker opens: listed (and the whole chat drawn again) on every file a folder link added,
+  // they cost a pass over the library per file (review-230 r2 of backlog#740, R2-1).
   useEffect(() => {
+    projectFiles.current = [];
     if (!projectId) return;
-    return followProjectFiles(projectId, { tree: (t) => setMedia(collectMediaRefs(t)) });
+    return followProjectFiles(projectId, { tree: (t) => void (projectFiles.current = t) });
   }, [projectId]);
 
   // Read the LIVE editor state on demand (not via a subscription) so scrubbing
@@ -321,7 +325,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
         playheadFrame: ed.timeline ? frameAtSeconds(ed.playhead, fps) : null,
         selectedRange: ed.selectedRange,
         selectedGap: ed.selectedGap,
-        media,
+        media: collectMediaRefs(projectFiles.current),
       },
       query,
     );

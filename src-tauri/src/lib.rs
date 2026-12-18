@@ -259,21 +259,69 @@ fn probe_media_blocking(
   head_bytes: usize,
   on_progress: tauri::ipc::Channel<ProbeProgress>,
 ) -> Result<MediaProbe, String> {
-  use sha2::{Digest, Sha256};
-  use std::io::Read;
-
   let file = std::fs::File::open(&path).map_err(|e| format!("{path}: {e}"))?;
   let size = file.metadata().map_err(|e| e.to_string())?.len();
-  let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+  let reader = std::io::BufReader::with_capacity(1 << 20, file);
+  hash_reader(reader, size, head_bytes, std::time::Instant::now, |read| {
+    let _ = on_progress.send(ProbeProgress { read, total: size });
+  })
+}
+
+/// The longest a hash that is still reading goes without saying how far it got. A waiting caller
+/// (an outside agent's import, backlog#747) gives up on a film that says nothing for its idle limit,
+/// and the byte step alone is minutes apart on a slow read: 1% of a 256 GiB film read at 4 MiB/s.
+const PROBE_REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// When a hash reports: every `step` bytes (~1%, so a 1.75 GB file sends ~100 messages, not
+/// 1750), and at least every `every` while bytes advance. Never for a read that added nothing, so
+/// a read that has stalled stays silent and the caller's idle limit still ends the wait.
+struct ReadReports {
+  step: u64,
+  every: std::time::Duration,
+  next_at: u64,
+  last_read: u64,
+  last_at: std::time::Instant,
+}
+
+impl ReadReports {
+  fn new(size: u64, every: std::time::Duration, now: std::time::Instant) -> Self {
+    let step = (size / 100).max(8 << 20);
+    ReadReports { step, every, next_at: step, last_read: 0, last_at: now }
+  }
+
+  /// Whether to report `read_total` bytes read, at `now`.
+  fn after_read(&mut self, read_total: u64, now: std::time::Instant) -> bool {
+    if read_total <= self.last_read {
+      return false;
+    }
+    if read_total < self.next_at && now.saturating_duration_since(self.last_at) < self.every {
+      return false;
+    }
+    self.next_at = read_total + self.step;
+    self.last_read = read_total;
+    self.last_at = now;
+    true
+  }
+}
+
+/// The hash, the size and the head of whatever `reader` yields, reporting through `report` as
+/// `ReadReports` says. The clock is a parameter so a test can run a slow read in no time.
+fn hash_reader(
+  mut reader: impl std::io::Read,
+  size: u64,
+  head_bytes: usize,
+  mut now: impl FnMut() -> std::time::Instant,
+  mut report: impl FnMut(u64),
+) -> Result<MediaProbe, String> {
+  use sha2::{Digest, Sha256};
+
   let mut hasher = Sha256::new();
   let mut head = Vec::with_capacity(head_bytes.min(size as usize));
   let mut buf = vec![0u8; 1 << 20];
   let mut read_total: u64 = 0;
-  // Coalesced to ~1% so a 1.75 GB file sends ~100 messages, not 1750.
-  let step = (size / 100).max(8 << 20);
-  let mut next_report = step;
+  let mut reports = ReadReports::new(size, PROBE_REPORT_EVERY, now());
   loop {
-    let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+    let n = std::io::Read::read(&mut reader, &mut buf).map_err(|e| e.to_string())?;
     if n == 0 {
       break;
     }
@@ -283,9 +331,8 @@ fn probe_media_blocking(
     }
     hasher.update(&buf[..n]);
     read_total += n as u64;
-    if read_total >= next_report {
-      next_report = read_total + step;
-      let _ = on_progress.send(ProbeProgress { read: read_total, total: size });
+    if reports.after_read(read_total, now()) {
+      report(read_total);
     }
   }
   let digest = hasher.finalize();
@@ -1652,6 +1699,107 @@ mod tests {
       assert_eq!(paths_exist_blocking(&asked), vec![false, true, true, true, true, false]);
       assert!(paths_exist_blocking(&[]).is_empty());
       std::fs::remove_dir_all(&dir).ok();
+    }
+  }
+
+  /// A film hashed far slower than its byte step (review of backlog#747): while its bytes come in it
+  /// says how far it got at least once a second, and while they do not it says nothing, so the
+  /// caller's idle limit still ends a wait on a read that has stalled. The clock is a fake.
+  mod hash_report {
+    use super::super::{hash_reader, ReadReports, PROBE_REPORT_EVERY};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    /// Yields `chunk` bytes a read until `left` run out; read `i` takes `took[i]` of the shared
+    /// clock, or `each` once those run out.
+    struct SlowFile {
+      clock: Rc<Cell<Instant>>,
+      left: u64,
+      chunk: usize,
+      took: Vec<Duration>,
+      each: Duration,
+      reads: usize,
+    }
+
+    impl std::io::Read for SlowFile {
+      fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+          return Ok(0);
+        }
+        let took = self.took.get(self.reads).copied().unwrap_or(self.each);
+        self.reads += 1;
+        self.clock.set(self.clock.get() + took);
+        let n = (self.chunk as u64).min(self.left).min(buf.len() as u64) as usize;
+        for (i, b) in buf[..n].iter_mut().enumerate() {
+          *b = (i % 251) as u8;
+        }
+        self.left -= n as u64;
+        Ok(n)
+      }
+    }
+
+    /// Hashes `size` bytes through the real loop; every report as (bytes, seconds since the start),
+    /// and the seconds the whole read took.
+    fn hash_slowly(size: u64, chunk: usize, took: Vec<Duration>, each: Duration) -> (Vec<(u64, f64)>, f64) {
+      let start = Instant::now();
+      let clock = Rc::new(Cell::new(start));
+      let file = SlowFile { clock: clock.clone(), left: size, chunk, took, each, reads: 0 };
+      let seen = RefCell::new(Vec::new());
+      let tick = clock.clone();
+      let probe = hash_reader(file, size, 16, move || tick.get(), |read| {
+        seen.borrow_mut().push((read, (clock.get() - start).as_secs_f64()));
+      })
+      .unwrap();
+      assert_eq!(probe.size, size);
+      assert_eq!(probe.head.len(), 16);
+      (seen.into_inner(), (clock.get() - start).as_secs_f64())
+    }
+
+    #[test]
+    fn a_slow_read_under_its_byte_step_reports_at_least_once_a_second() {
+      // 4 MiB at 64 KiB per 300 ms: half of the 8 MiB step, 19.2 s of reading.
+      let (seen, ended) = hash_slowly(4 << 20, 64 << 10, vec![], Duration::from_millis(300));
+      assert!((ended - 19.2).abs() < 1e-6, "{ended}");
+      assert!(!seen.is_empty(), "nothing reported in 19.2 s of reading");
+      let mut last = (0u64, 0.0f64);
+      for &(read, at) in &seen {
+        assert!(read > last.0, "a report that adds nothing: {seen:?}");
+        assert!(at - last.1 <= 1.3 + 1e-9, "silent for {:.1} s: {seen:?}", at - last.1);
+        last = (read, at);
+      }
+      assert!(ended - last.1 <= 1.3 + 1e-9, "silent for the last {:.1} s: {seen:?}", ended - last.1);
+    }
+
+    #[test]
+    fn a_stalled_read_is_silent_until_its_bytes_come() {
+      // Four quick reads, then one that takes 30 s, then quick reads to the end.
+      let mut took = vec![Duration::from_millis(100); 4];
+      took.push(Duration::from_secs(30));
+      let (seen, _) = hash_slowly(4 << 20, 64 << 10, took, Duration::from_millis(100));
+      assert!(!seen.is_empty(), "nothing reported once the stalled read came back");
+      let (first_read, first_at) = seen[0];
+      assert_eq!(first_read, 5 * (64 << 10), "{seen:?}");
+      assert!((first_at - 30.4).abs() < 1e-6, "{seen:?}");
+      assert!(seen.windows(2).all(|w| w[1].0 > w[0].0), "a report that adds nothing: {seen:?}");
+    }
+
+    #[test]
+    fn a_read_that_adds_nothing_is_never_reported_however_long_it_waits() {
+      let t0 = Instant::now();
+      let mut reports = ReadReports::new(1 << 40, PROBE_REPORT_EVERY, t0);
+      assert!(reports.after_read(1 << 20, t0 + Duration::from_secs(2)));
+      for s in [3u64, 60, 600, 6_000] {
+        assert!(!reports.after_read(1 << 20, t0 + Duration::from_secs(s)), "reported at {s} s");
+      }
+      assert!(reports.after_read((1 << 20) + 1, t0 + Duration::from_secs(6_001)));
+    }
+
+    #[test]
+    fn a_fast_read_reports_by_its_byte_step() {
+      let (seen, _) = hash_slowly(40 << 20, 1 << 20, vec![], Duration::ZERO);
+      let mib: Vec<u64> = seen.iter().map(|&(read, _)| read >> 20).collect();
+      assert_eq!(mib, vec![8, 16, 24, 32, 40]);
     }
   }
 

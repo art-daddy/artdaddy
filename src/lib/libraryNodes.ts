@@ -49,45 +49,131 @@ function onDiskCount(nodes: readonly FileNode[]): number {
   return n;
 }
 
-/** Where `node` goes in `nodes`: after every node it does not come before, as a sort of the whole
- *  list that keeps equal names in the order they were listed would put it. */
-function insertSorted(nodes: FileNode[], node: FileNode): void {
-  let at = nodes.length;
-  while (at > 0 && compareNodes(nodes[at - 1], node) > 0) at -= 1;
-  nodes.splice(at, 0, node);
+/** What placing rows in a {@link LibraryTree} cost: the nodes looked at to find where each goes.
+ *  Read by the folder-link test (tools/import.folderLink.test.ts), which bounds it per film. */
+export const libraryTreeWork = { visited: 0 };
+
+/** The project's tree, kept so that the rows the library gains go into it by their keys: a node is
+ *  found by its path in a map and placed by a binary search of the sorted list, so a row costs a
+ *  few looks whatever the size of the library. Found by a pass over the whole list, and placed by
+ *  another, each of a folder's films looked at every node linked before it: 1 + 2 + ... + N over
+ *  the folder (review-230 r2, R2-1). */
+export class LibraryTree {
+  private readonly nodes: FileNode[];
+  /** Each path's node, while the path names one node only. */
+  private readonly byPath = new Map<string, FileNode>();
+  /** Paths more than one node has (a library listing a row twice): found the slow way. */
+  private readonly shared = new Set<string>();
+  private onDisk: number;
+
+  constructor(tree: readonly FileNode[]) {
+    this.nodes = [...tree];
+    for (const n of this.nodes) {
+      if (this.byPath.has(n.path)) this.shared.add(n.path);
+      else this.byPath.set(n.path, n);
+    }
+    for (const p of this.shared) this.byPath.delete(p);
+    this.onDisk = onDiskCount(this.nodes);
+  }
+
+  /** The tree as it is now: a new list each time, for a view that compares lists by identity. */
+  list(): FileNode[] {
+    return this.nodes.slice();
+  }
+
+  /** Add the rows the library gained, as walking the project again would show them. False when only
+   *  that walk can say: a row that is neither linked nor a file directly inside library/, a file name
+   *  the walk hides, or a tree at the walk's limit. The tree is then not to be used again. */
+  add(rows: readonly LibraryClip[], offline: ReadonlySet<string>): boolean {
+    for (const c of rows) {
+      if (!c || typeof c.id !== "string" || !c.id) return false;
+      if (c.external) {
+        const node = linkedNode(c, offline.has(c.id));
+        this.remove(node.path);
+        this.insert(node);
+        continue;
+      }
+      const m = COPIED.exec(String(c.path ?? "").replace(/\\/g, "/"));
+      if (!m) return false;
+      const name = m[1];
+      if (name.startsWith(".") || name === "library.json") return false;
+      const path = `library/${name}`;
+      libraryTreeWork.visited += 1;
+      if (this.byPath.has(path) || this.shared.has(path)) continue;
+      // The walk counts the library folder itself, then everything in it.
+      if (1 + this.onDisk + 1 > MAX_ENTRIES) return false;
+      this.onDisk += 1;
+      this.insert({ name, path, type: "file" });
+    }
+    return true;
+  }
+
+  /** The first node with `path` out of the list, as a walk listing the row again would leave it. */
+  private remove(path: string): void {
+    libraryTreeWork.visited += 1;
+    if (this.shared.has(path)) {
+      const at = this.nodes.findIndex((n) => n.path === path);
+      libraryTreeWork.visited += this.nodes.length;
+      if (at >= 0) this.nodes.splice(at, 1);
+      const left = this.nodes.filter((n) => n.path === path);
+      if (left.length <= 1) {
+        this.shared.delete(path);
+        if (left.length === 1) this.byPath.set(path, left[0]);
+      }
+      return;
+    }
+    const node = this.byPath.get(path);
+    if (!node) return;
+    this.byPath.delete(path);
+    // Nodes that sort equal sit together: search to the first of them, then step to this one.
+    let at = this.firstNotBefore(node);
+    while (at < this.nodes.length && this.nodes[at] !== node) {
+      libraryTreeWork.visited += 1;
+      at += 1;
+    }
+    if (at < this.nodes.length) this.nodes.splice(at, 1);
+  }
+
+  /** `node` after every node it does not come before, as a sort of the whole list that keeps equal
+   *  names in the order they were listed would put it. */
+  private insert(node: FileNode): void {
+    let lo = 0;
+    let hi = this.nodes.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      libraryTreeWork.visited += 1;
+      if (compareNodes(this.nodes[mid], node) > 0) hi = mid;
+      else lo = mid + 1;
+    }
+    this.nodes.splice(lo, 0, node);
+    if (this.byPath.has(node.path) || this.shared.has(node.path)) {
+      this.byPath.delete(node.path);
+      this.shared.add(node.path);
+    } else this.byPath.set(node.path, node);
+  }
+
+  /** The index of the first node that does not come before `node`. */
+  private firstNotBefore(node: FileNode): number {
+    let lo = 0;
+    let hi = this.nodes.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      libraryTreeWork.visited += 1;
+      if (compareNodes(this.nodes[mid], node) < 0) lo = mid + 1;
+      else hi = mid;
+    }
+    return lo;
+  }
 }
 
 /** `tree` with the rows its library gained, as walking the project again would show it, or null
- *  when only that walk can say: a row that is neither linked nor a file directly inside library/,
- *  a file name the walk hides, or a tree at the walk's limit. `offline` holds the ids of the rows
+ *  when only that walk can say (see {@link LibraryTree.add}). `offline` holds the ids of the rows
  *  whose linked file is gone. `tree` itself is left as it was. */
 export function withLibraryRows(
   tree: readonly FileNode[],
   rows: readonly LibraryClip[],
   offline: ReadonlySet<string>,
 ): FileNode[] | null {
-  const out = [...tree];
-  let onDisk: number | null = null;
-  for (const c of rows) {
-    if (!c || typeof c.id !== "string" || !c.id) return null;
-    if (c.external) {
-      const node = linkedNode(c, offline.has(c.id));
-      const at = out.findIndex((n) => n.path === node.path);
-      if (at >= 0) out.splice(at, 1);
-      insertSorted(out, node);
-      continue;
-    }
-    const m = COPIED.exec(String(c.path ?? "").replace(/\\/g, "/"));
-    if (!m) return null;
-    const name = m[1];
-    if (name.startsWith(".") || name === "library.json") return null;
-    const path = `library/${name}`;
-    if (out.some((n) => n.path === path)) continue;
-    // The walk counts the library folder itself, then everything in it.
-    onDisk ??= onDiskCount(out);
-    if (1 + onDisk + 1 > MAX_ENTRIES) return null;
-    onDisk += 1;
-    insertSorted(out, { name, path, type: "file" });
-  }
-  return out;
+  const keyed = new LibraryTree(tree);
+  return keyed.add(rows, offline) ? keyed.list() : null;
 }

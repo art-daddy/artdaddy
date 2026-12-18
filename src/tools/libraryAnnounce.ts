@@ -121,15 +121,28 @@ export function libraryRowsChanged(e: Event, dir: string): LibraryClip[] | null 
   return rows;
 }
 
+/** How long a view whose read failed waits before it reads the library whole again, by itself. */
+export const LIBRARY_RETRY_FIRST_MS = 1_000;
+/** The longest that wait grows to while the reads keep failing. */
+export const LIBRARY_RETRY_MOST_MS = 30_000;
+
 /** One view of a library kept current from its announcements: read whole when that is asked for,
  *  else given the rows the library gained. ONE step runs at a time, in the order asked, so an older
  *  read can never land after a newer one (review-230 F2): rows that arrive while a read waits to
- *  start are covered by it and dropped, rows that arrive while it runs are added after it. A step
- *  that fails leaves the view as it was; stops for good once `live` says no. */
+ *  start are covered by it and dropped, rows that arrive while it runs are added after it.
+ *
+ *  A step that fails leaves the view showing what it showed, but no longer known to be current:
+ *  the rows it failed to add are lost to it, and adding later rows would skip them (review-230 r2,
+ *  R2-3). So the view is marked stale and read whole: at once on the next announcement, and else by
+ *  itself after a wait that starts at a second and doubles to half a minute while the reads keep
+ *  failing. Stops for good once `live` says no or `stop` is called. */
 export class LibraryFollower {
   private wantFull = false;
   private rows: LibraryClip[] = [];
   private running: Promise<void> | null = null;
+  private retry: ReturnType<typeof setTimeout> | null = null;
+  private retryMs = LIBRARY_RETRY_FIRST_MS;
+  private stopped = false;
 
   constructor(
     private readonly steps: {
@@ -139,17 +152,28 @@ export class LibraryFollower {
     },
   ) {}
 
-  /** Read the whole library again. Settles once the view is current. */
+  /** Read the whole library again. Settles once the view is current, or its read failed. */
   full(): Promise<void> {
     this.wantFull = true;
     this.rows = [];
     return this.drain();
   }
 
-  /** Add the rows the library gained. Settles once the view is current. */
+  /** Add the rows the library gained. Settles once the view is current, or its read failed. */
   add(rows: readonly LibraryClip[]): Promise<void> {
     if (!this.wantFull) this.rows.push(...rows);
     return this.drain();
+  }
+
+  /** Follow no more: nothing is read again, a pending retry included. */
+  stop(): void {
+    this.stopped = true;
+    if (this.retry) clearTimeout(this.retry);
+    this.retry = null;
+  }
+
+  private live(): boolean {
+    return !this.stopped && this.steps.live();
   }
 
   private drain(): Promise<void> {
@@ -161,23 +185,39 @@ export class LibraryFollower {
     // The drain is recorded before its first step, so whatever is asked meanwhile joins it.
     await null;
     try {
-      while (this.steps.live() && (this.wantFull || this.rows.length > 0)) {
+      while (this.live() && (this.wantFull || this.rows.length > 0)) {
         try {
           if (this.wantFull) {
             this.wantFull = false;
             this.rows = [];
             await this.steps.full();
+            if (this.retry) clearTimeout(this.retry);
+            this.retry = null;
           } else {
             const rows = this.rows;
             this.rows = [];
             await this.steps.rows(rows);
           }
+          this.retryMs = LIBRARY_RETRY_FIRST_MS;
         } catch {
-          /* the view stays as it was; the next announcement tries again */
+          this.wantFull = true;
+          this.rows = [];
+          this.retryLater();
+          break;
         }
       }
     } finally {
       this.running = null;
     }
+  }
+
+  private retryLater(): void {
+    if (this.retry || !this.live()) return;
+    const wait = this.retryMs;
+    this.retryMs = Math.min(wait * 2, LIBRARY_RETRY_MOST_MS);
+    this.retry = setTimeout(() => {
+      this.retry = null;
+      if (this.live()) void this.drain();
+    }, wait);
   }
 }

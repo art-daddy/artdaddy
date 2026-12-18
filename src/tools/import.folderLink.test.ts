@@ -19,6 +19,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FileNode } from "../api/types";
 import { listProjectFiles } from "../lib/files";
 import { followProjectFiles } from "../lib/libraryFollow";
+import { libraryTreeWork } from "../lib/libraryNodes";
 import { processImportedMedia } from "../preview/mediaProxy";
 import { setProjectStoreFactory, setRunnerFactory, useEditor } from "../store/editor";
 import type { CallProgress } from "../store/liveWait";
@@ -423,6 +424,8 @@ describe("a folder whose films land seconds apart, with the indexer at work", ()
     await useEditor.getState().load("p1");
     let listing: FileNode[] = [];
     const stopListing = followProjectFiles("p1", { tree: (t) => (listing = t) }, () => shown);
+    /** What the counting below undoes, also when the test fails. */
+    const undo: Array<() => void> = [];
     try {
       // The project as it opened: each reader reads it whole once, before the folder.
       await vi.waitFor(() => {
@@ -432,6 +435,40 @@ describe("a folder whose films land seconds apart, with the indexer at work", ()
       // The import writes through a store of its own: its read of the library before each row it adds is the
       // import's own, not what following the library costs.
       const importing = new ProjectStoreAccess(P1, disk);
+      // What the import's own writes cost, counted apart from the readers': the library rows it parsed and wrote
+      // out. Each film's row was written by parsing the whole library and writing it out again, 1 + 2 + ... + 255 rows
+      // over the folder on top of the 300 linked before, twice (review-230 r2 of backlog#740, R2-1).
+      const writer = { parsed: 0, serialized: 0 };
+      const catalog = joinPath(P1, INTERNAL_DIR, "library.json");
+      const rowsIn = (v: unknown): number => {
+        const clips = v && typeof v === "object" && !Array.isArray(v) ? (v as Rec).clips : null;
+        return Array.isArray(clips) ? clips.length : 0;
+      };
+      const readJson = importing.readJson.bind(importing);
+      vi.spyOn(importing, "readJson").mockImplementation(async <T>(p: string, fallback: T) => {
+        const v = await readJson(p, fallback);
+        if (joinPath(p) === catalog) writer.parsed += rowsIn(v);
+        return v;
+      });
+      const stringify = JSON.stringify;
+      const serializing = vi.spyOn(JSON, "stringify").mockImplementation(((
+        value: unknown,
+        replacer?: never,
+        space?: string | number,
+      ) => {
+        writer.serialized += rowsIn(value);
+        return stringify(value, replacer, space);
+      }) as typeof JSON.stringify);
+      undo.push(() => serializing.mockRestore());
+      // And what the readers' own lists cost: the nodes the file list looked at to place each film, and the names
+      // the editor published, each publication counted whole.
+      libraryTreeWork.visited = 0;
+      let namesPublished = 0;
+      undo.push(
+        useEditor.subscribe((s, prev) => {
+          if (s.mediaNames !== prev.mediaNames) namesPublished += Object.keys(s.mediaNames).length;
+        }),
+      );
       vi.useFakeTimers();
       disk.hashMs = SLOW_HASH_MS;
       Object.assign(count, { rows: 0, films: 0, archive: 0 });
@@ -445,6 +482,7 @@ describe("a folder whose films land seconds apart, with the indexer at work", ()
         await vi.advanceTimersByTimeAsync(1_000);
       }
       await vi.advanceTimersByTimeAsync(5_000);
+      undo.forEach((f) => f());
 
       const r = out.reply;
       expect(r.ok, JSON.stringify(r).slice(0, 400)).toBe(true);
@@ -454,6 +492,14 @@ describe("a folder whose films land seconds apart, with the indexer at work", ()
       // Each film asked about a few times in all, and the films linked before not again for each film of the folder.
       expect(count.films).toBeLessThanOrEqual(CHECKS_A_FILM * FILMS);
       expect(count.archive).toBeLessThanOrEqual(CHECKS_A_FILM * LINKED_BEFORE);
+      // The import parsed and wrote out the library whole once, for its first film; every later film's row was
+      // appended to the text it had written.
+      expect.soft(writer.parsed).toBeLessThanOrEqual(LINKED_BEFORE + FILMS);
+      expect.soft(writer.serialized).toBeLessThanOrEqual(LINKED_BEFORE + FILMS);
+      // A film is placed in the file list by a few looks, and its name added to the editor's without publishing
+      // them all again.
+      expect.soft(libraryTreeWork.visited).toBeLessThanOrEqual(40 * FILMS);
+      expect.soft(namesPublished).toBeLessThanOrEqual(LINKED_BEFORE + FILMS);
       const rows = catalogRows(disk);
       expect(rows).toHaveLength(LINKED_BEFORE + FILMS);
       const ids = rows.map((c) => String(c.id)).sort();
@@ -465,6 +511,7 @@ describe("a folder whose films land seconds apart, with the indexer at work", ()
       const indexed = new Set(vi.mocked(processImportedMedia).mock.calls.map((c) => c[2]));
       expect([...indexed].sort()).toEqual(rows.map((c) => String(c.path)).sort());
     } finally {
+      undo.forEach((f) => f());
       stopListing();
     }
   }, 120_000);
