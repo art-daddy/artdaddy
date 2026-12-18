@@ -26,8 +26,9 @@ pub const DEFAULT_PORT: u16 = 19787;
 const PROTOCOL_VERSION: &str = "2025-06-18";
 /// A tool call can legitimately take minutes (render, transcribe), but a wedged bridge must not
 /// hold the connection forever. The limit runs from the call's last sign of progress, not from its
-/// start: a call that keeps reporting (a folder import, file after file) is waited on for as long
-/// as it moves, and one that goes quiet this long is answered with how far it got (backlog#747).
+/// start: a call that keeps reporting (a folder import, file after file, or the bytes of one long
+/// film as they are hashed) is waited on for as long as it moves, and one that goes quiet this long
+/// is answered with how far it got (backlog#747).
 const CALL_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// The in-flight requests to the webview, by bridge id.
@@ -39,13 +40,15 @@ struct Waiting {
   moved: Option<Moved>,
 }
 
-/// The newest progress a call reported, and when its count last changed.
+/// The newest progress a call reported, and when it last moved.
 #[derive(Clone, Debug, PartialEq)]
 struct Moved {
   at: Instant,
   done: u64,
   total: u64,
   unit: String,
+  /// The most work the call has said it did (the bytes an import has hashed); 0 when it says none.
+  work: u64,
 }
 
 /// Longest progress unit kept, in characters ("files", "frames").
@@ -100,6 +103,9 @@ pub struct McpState {
   instructions: Arc<Mutex<Option<String>>>,
   /// Told when the accept thread has closed the listening socket (see `listen`). Present only while the server runs.
   accepting: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
+  /// How long a bridged call may go without moving before it is answered without the webview:
+  /// `CALL_TIMEOUT`, which tests scale down.
+  call_idle: Duration,
 }
 
 impl Default for McpState {
@@ -113,6 +119,7 @@ impl Default for McpState {
       port: Arc::new(AtomicU64::new(DEFAULT_PORT as u64)),
       instructions: Arc::new(Mutex::new(None)),
       accepting: Arc::new(Mutex::new(None)),
+      call_idle: CALL_TIMEOUT,
     }
   }
 }
@@ -129,12 +136,13 @@ impl McpState {
       port: self.port.clone(),
       instructions: self.instructions.clone(),
       accepting: Arc::new(Mutex::new(None)),
+      call_idle: self.call_idle,
     }
   }
 }
 
 /// Ask the webview to answer an MCP method. Blocks the connection thread until the webview
-/// replies via `mcp_reply`, or the call goes quiet for `CALL_TIMEOUT` (see `await_answer`).
+/// replies via `mcp_reply`, or the call goes quiet for `CALL_TIMEOUT` (see `bridge_call`).
 /// `cancel_key` (session + JSON-RPC id) lets a later `notifications/cancelled` find and abort this
 /// exact call. `client` is who is asking, so the app can tell which program is driving it.
 fn ask_webview(
@@ -145,6 +153,32 @@ fn ask_webview(
   cancel_key: Option<String>,
   client: &ClientInfo,
 ) -> Result<Value, String> {
+  bridge_call(
+    state,
+    method,
+    params,
+    cancel_key,
+    client,
+    |request| {
+      app.emit("artdaddy://mcp-request", request).map_err(|e| format!("emit failed: {e}"))
+    },
+    &RealTime,
+  )
+}
+
+/// One bridged call: register it, hand the request to the webview through `emit`, and wait for its
+/// answer for as long as it keeps moving (`state.call_idle` from its last progress, see
+/// `await_answer`, on `clock`: real time in the app). The call is never left registered when it
+/// ends, however it ends.
+fn bridge_call(
+  state: &McpState,
+  method: &str,
+  params: Value,
+  cancel_key: Option<String>,
+  client: &ClientInfo,
+  emit: impl FnOnce(Value) -> Result<(), String>,
+  clock: &dyn Waits,
+) -> Result<Value, String> {
   let id = state.next_id.fetch_add(1, Ordering::SeqCst);
   let (tx, rx) = std::sync::mpsc::channel::<Value>();
   state
@@ -152,26 +186,43 @@ fn ask_webview(
     .lock()
     .map_err(|_| "bridge poisoned")?
     .insert(id, Waiting { reply: tx, moved: None });
+  let forget = |state: &McpState| {
+    if let Ok(mut pending) = state.pending.lock() {
+      pending.remove(&id);
+    }
+    if let Some(key) = &cancel_key {
+      if let Ok(mut in_flight) = state.in_flight.lock() {
+        in_flight.remove(key);
+      }
+    }
+  };
   if let Some(key) = cancel_key.clone() {
-    state.in_flight.lock().map_err(|_| "bridge poisoned")?.insert(key, id);
+    // The lock's result is let go of before `forget` takes the lock again.
+    let registered = match state.in_flight.lock() {
+      Ok(mut in_flight) => {
+        in_flight.insert(key, id);
+        true
+      }
+      Err(_) => false,
+    };
+    if !registered {
+      forget(state);
+      return Err("bridge poisoned".into());
+    }
   }
 
-  app
-    .emit(
-      "artdaddy://mcp-request",
-      json!({ "id": id, "method": method, "params": params, "client": client.to_json() }),
-    )
-    .map_err(|e| format!("emit failed: {e}"))?;
-
-  let out = await_answer(&rx, &state.pending, id, CALL_TIMEOUT, Instant::now());
-  state.pending.lock().map_err(|_| "bridge poisoned")?.remove(&id);
-  if let Some(key) = cancel_key {
-    state.in_flight.lock().map_err(|_| "bridge poisoned")?.remove(&key);
+  let request = json!({ "id": id, "method": method, "params": params, "client": client.to_json() });
+  if let Err(e) = emit(request) {
+    forget(state);
+    return Err(e);
   }
+
+  let out = await_answer(&rx, &state.pending, id, state.call_idle, clock.now(), clock);
+  forget(state);
   match out {
     Ok(v) => bridge_payload(v),
     // The webview never answered: it is closing, reloading, or the tool wedged or never reports.
-    Err(no_answer) => Err(no_answer.message(CALL_TIMEOUT)),
+    Err(no_answer) => Err(no_answer.message(state.call_idle)),
   }
 }
 
@@ -211,47 +262,107 @@ impl NoAnswer {
   }
 }
 
+/// The clock `await_answer` reads and the way it waits for an answer: real time in the app, a
+/// scripted one in tests.
+trait Waits {
+  fn now(&self) -> Instant;
+  fn wait(
+    &self,
+    rx: &std::sync::mpsc::Receiver<Value>,
+    longest: Duration,
+  ) -> Result<Value, std::sync::mpsc::RecvTimeoutError>;
+}
+
+struct RealTime;
+
+impl Waits for RealTime {
+  fn now(&self) -> Instant {
+    Instant::now()
+  }
+
+  fn wait(
+    &self,
+    rx: &std::sync::mpsc::Receiver<Value>,
+    longest: Duration,
+  ) -> Result<Value, std::sync::mpsc::RecvTimeoutError> {
+    rx.recv_timeout(longest)
+  }
+}
+
 /// Wait for the webview's answer to bridged call `id`. The limit `idle` runs from the call's last
 /// progress (from `started` while it has reported none), so a long call that keeps moving is never
-/// cut off, and one that goes quiet is.
+/// cut off, and one that goes quiet is. A call the limit ends is taken off `pending` here, under
+/// the same lock its progress was read under: a report that lands as the limit passes either moved
+/// the limit or finds no call (review-230 of backlog#747).
 fn await_answer(
   rx: &std::sync::mpsc::Receiver<Value>,
   pending: &Pending,
   id: u64,
   idle: Duration,
   started: Instant,
+  clock: &dyn Waits,
 ) -> Result<Value, NoAnswer> {
   use std::sync::mpsc::RecvTimeoutError;
+  let mut last: Option<Moved> = None;
   loop {
-    let moved = pending.lock().ok().and_then(|p| p.get(&id).and_then(|w| w.moved.clone()));
-    let deadline = moved.as_ref().map_or(started, |m| m.at.max(started)) + idle;
-    let now = Instant::now();
-    if now >= deadline {
-      // An answer may have landed just as the limit passed.
-      return rx.try_recv().map_err(|_| NoAnswer::from_last(moved));
-    }
-    match rx.recv_timeout(deadline - now) {
+    // The clock is read BEFORE the progress: a report that lands after it is seen, or waits for
+    // the lock and then finds the call gone.
+    let now = clock.now();
+    let deadline = {
+      let Ok(mut calls) = pending.lock() else {
+        return rx.try_recv().map_err(|_| NoAnswer::from_last(last));
+      };
+      let Some(moved) = calls.get(&id).map(|w| w.moved.clone()) else {
+        // Answered (or dropped unanswered) already: whatever was sent is on its way.
+        drop(calls);
+        return rx.recv().map_err(|_| NoAnswer::from_last(last));
+      };
+      last = moved;
+      let deadline = last.as_ref().map_or(started, |m| m.at.max(started)) + idle;
+      if now >= deadline {
+        calls.remove(&id);
+        drop(calls);
+        // An answer may have landed just before the limit passed.
+        return rx.try_recv().map_err(|_| NoAnswer::from_last(last));
+      }
+      deadline
+    };
+    match clock.wait(rx, deadline - now) {
       Ok(v) => return Ok(v),
       // A report may have moved the limit meanwhile: look again.
       Err(RecvTimeoutError::Timeout) => {}
       // Every remover answers first, so this is a call dropped unanswered: say what is known.
-      Err(RecvTimeoutError::Disconnected) => return Err(NoAnswer::from_last(moved)),
+      Err(RecvTimeoutError::Disconnected) => return Err(NoAnswer::from_last(last)),
     }
   }
 }
 
 /// Record how far bridged call `id` has got. Only a call still waiting is touched, so a report
-/// that lands after the answer leaves nothing behind. The clock restarts only when the count
-/// changes: the same count again is not movement.
-fn note_progress(pending: &Pending, id: u64, done: u64, total: u64, unit: &str, now: Instant) {
+/// that lands after the answer leaves nothing behind. The clock restarts only when the call
+/// moved: its count changed, or its `work` passed the most it had said before (the bytes of one
+/// long film as they are hashed, while its count of files stands still). The same count again,
+/// or work that does not grow, is not movement.
+fn note_progress(
+  pending: &Pending,
+  id: u64,
+  done: u64,
+  total: u64,
+  unit: &str,
+  work: Option<u64>,
+  now: Instant,
+) {
   let Ok(mut calls) = pending.lock() else { return };
   let Some(waiting) = calls.get_mut(&id) else { return };
-  let at = match &waiting.moved {
-    Some(last) if last.done == done && last.total == total => last.at,
-    _ => now,
+  let (at, most) = match &waiting.moved {
+    Some(last) => {
+      let grew = work.is_some_and(|w| w > last.work);
+      let at = if last.done == done && last.total == total && !grew { last.at } else { now };
+      (at, last.work.max(work.unwrap_or(0)))
+    }
+    None => (now, work.unwrap_or(0)),
   };
   let unit: String = unit.trim().chars().take(UNIT_TEXT_MAX).collect();
-  waiting.moved = Some(Moved { at, done, total, unit });
+  waiting.moved = Some(Moved { at, done, total, unit, work: most });
 }
 
 /// Hand `payload` to the connection thread waiting on bridged call `id`; false when none waits.
@@ -276,11 +387,18 @@ pub fn mcp_reply(state: tauri::State<'_, McpState>, id: u64, payload: Value) {
   answer(&state.pending, id, payload);
 }
 
-/// The webview saying how far one bridged request has got (a folder import's files so far), so
-/// the wait for its answer runs from its last progress.
+/// The webview saying how far one bridged request has got (a folder import's files so far, and
+/// the bytes it has hashed as `work`), so the wait for its answer runs from its last progress.
 #[tauri::command]
-pub fn mcp_progress(state: tauri::State<'_, McpState>, id: u64, done: u64, total: u64, unit: String) {
-  note_progress(&state.pending, id, done, total, &unit, Instant::now());
+pub fn mcp_progress(
+  state: tauri::State<'_, McpState>,
+  id: u64,
+  done: u64,
+  total: u64,
+  unit: String,
+  work: Option<u64>,
+) {
+  note_progress(&state.pending, id, done, total, &unit, work, Instant::now());
 }
 
 #[tauri::command]
@@ -895,26 +1013,88 @@ mod tests {
     pending.lock().unwrap().get(&id).and_then(|w| w.moved.clone())
   }
 
+  const WEBVIEW_STEP: Duration = Duration::from_millis(50);
+
+  /// What a webview reports at a step: files done, of how many, and the work done inside the file
+  /// it is on.
+  type Report = fn(u64) -> (u64, u64, Option<u64>);
+
+  /// A webview working on one bridged call, driven by the waiter's own clock: no time passes but
+  /// what the waiter waits, and a wait ends at the webview's next step when that comes first. Every
+  /// `WEBVIEW_STEP` it reports `report(step)`, and at its last step it answers. All of it happens
+  /// on the waiter's thread in one order, so what the waiter decides depends on that order alone,
+  /// never on how busy the machine is: run on a thread in real time, 30 reports 50 ms apart took
+  /// 7.4 s on a loaded machine (18 Dec), and a call that never stopped moving was ended as stalled.
+  struct ScriptedWebview<'a> {
+    pending: &'a Pending,
+    id: std::cell::Cell<u64>,
+    now: std::cell::Cell<Instant>,
+    next: std::cell::Cell<Instant>,
+    step: std::cell::Cell<u64>,
+    steps: u64,
+    report: Report,
+  }
+
+  impl<'a> ScriptedWebview<'a> {
+    fn new(pending: &'a Pending, steps: u64, report: Report) -> Self {
+      let t0 = Instant::now();
+      Self {
+        pending,
+        id: std::cell::Cell::new(0),
+        now: std::cell::Cell::new(t0),
+        next: std::cell::Cell::new(t0 + WEBVIEW_STEP),
+        step: std::cell::Cell::new(0),
+        steps,
+        report,
+      }
+    }
+  }
+
+  impl Waits for ScriptedWebview<'_> {
+    fn now(&self) -> Instant {
+      self.now.get()
+    }
+
+    fn wait(
+      &self,
+      rx: &std::sync::mpsc::Receiver<Value>,
+      longest: Duration,
+    ) -> Result<Value, std::sync::mpsc::RecvTimeoutError> {
+      use std::sync::mpsc::RecvTimeoutError;
+      let until = self.now.get() + longest;
+      let step = self.step.get() + 1;
+      if step > self.steps || self.next.get() > until {
+        // The webview does nothing before the wait ends.
+        self.now.set(until);
+        return rx.try_recv().map_err(|_| RecvTimeoutError::Timeout);
+      }
+      self.now.set(self.next.get());
+      self.next.set(self.next.get() + WEBVIEW_STEP);
+      self.step.set(step);
+      let (done, total, work) = (self.report)(step);
+      note_progress(self.pending, self.id.get(), done, total, "files", work, self.now.get());
+      if step == self.steps {
+        let reply = json!({ "content": [], "isError": false });
+        assert!(answer(self.pending, self.id.get(), reply), "the call was gone before its answer");
+      }
+      rx.try_recv().map_err(|_| RecvTimeoutError::Timeout)
+    }
+  }
+
   #[test]
   fn a_call_that_keeps_reporting_progress_is_waited_on_past_the_limit() {
     // backlog#747: a 255-file folder import was cut off at exactly 600 s with "the editor did not
     // respond" while it went on importing, file after file. The limit runs from the last progress.
     let state = McpState::default();
     let rx = waiting_call(&state.pending, 7);
-    let pending = state.pending.clone();
     let idle = Duration::from_millis(500);
-    let worker = std::thread::spawn(move || {
-      for done in 1..=30u64 {
-        std::thread::sleep(Duration::from_millis(50));
-        note_progress(&pending, 7, done, 30, "files", Instant::now());
-      }
-      assert!(answer(&pending, 7, json!({ "content": [], "isError": false })));
-    });
-    let started = Instant::now();
-    let out = await_answer(&rx, &state.pending, 7, idle, started);
-    worker.join().unwrap();
+    let webview = ScriptedWebview::new(&state.pending, 30, |done| (done, 30, None));
+    webview.id.set(7);
+    let started = webview.now();
+    let out = await_answer(&rx, &state.pending, 7, idle, started, &webview);
     assert_eq!(out, Ok(json!({ "content": [], "isError": false })));
-    assert!(started.elapsed() >= idle * 2, "the answer came after {:?}", started.elapsed());
+    let took = webview.now() - started;
+    assert!(took >= idle * 2, "the answer came after {took:?}");
   }
 
   #[test]
@@ -922,8 +1102,8 @@ mod tests {
     let state = McpState::default();
     let rx = waiting_call(&state.pending, 8);
     let started = Instant::now();
-    note_progress(&state.pending, 8, 3, 10, "files", started);
-    let out = await_answer(&rx, &state.pending, 8, Duration::from_millis(150), started);
+    note_progress(&state.pending, 8, 3, 10, "files", None, started);
+    let out = await_answer(&rx, &state.pending, 8, Duration::from_millis(150), started, &RealTime);
     assert_eq!(out, Err(NoAnswer::Stalled { done: 3, total: 10, unit: "files".into() }));
     let text = out.unwrap_err().message(CALL_TIMEOUT);
     assert!(text.contains("3 of 10 files done") && text.contains("600 s"), "{text}");
@@ -936,7 +1116,7 @@ mod tests {
     let rx = waiting_call(&state.pending, 9);
     let started = Instant::now();
     let idle = Duration::from_millis(150);
-    assert_eq!(await_answer(&rx, &state.pending, 9, idle, started), Err(NoAnswer::Silent));
+    assert_eq!(await_answer(&rx, &state.pending, 9, idle, started, &RealTime), Err(NoAnswer::Silent));
     assert!(started.elapsed() >= idle);
     let text = NoAnswer::Silent.message(CALL_TIMEOUT);
     assert!(text.contains("600 s") && text.contains("reported no progress"), "{text}");
@@ -950,10 +1130,10 @@ mod tests {
     let state = McpState::default();
     let _rx = waiting_call(&state.pending, 10);
     let t0 = Instant::now();
-    note_progress(&state.pending, 10, 3, 10, "files", t0);
-    note_progress(&state.pending, 10, 3, 10, "files", t0 + Duration::from_secs(300));
+    note_progress(&state.pending, 10, 3, 10, "files", None, t0);
+    note_progress(&state.pending, 10, 3, 10, "files", None, t0 + Duration::from_secs(300));
     assert_eq!(last_moved(&state.pending, 10).map(|m| m.at), Some(t0));
-    note_progress(&state.pending, 10, 4, 10, &"x".repeat(10_000), t0 + Duration::from_secs(301));
+    note_progress(&state.pending, 10, 4, 10, &"x".repeat(10_000), None, t0 + Duration::from_secs(301));
     let moved = last_moved(&state.pending, 10).unwrap();
     assert_eq!((moved.at, moved.done, moved.total), (t0 + Duration::from_secs(301), 4, 10));
     assert_eq!(moved.unit.chars().count(), UNIT_TEXT_MAX, "a unit is a word, not a megabyte");
@@ -962,16 +1142,135 @@ mod tests {
   #[test]
   fn progress_for_a_call_no_longer_waiting_leaves_nothing_behind() {
     let state = McpState::default();
-    note_progress(&state.pending, 11, 1, 2, "files", Instant::now());
+    note_progress(&state.pending, 11, 1, 2, "files", None, Instant::now());
     assert!(state.pending.lock().unwrap().is_empty(), "a report created a call nobody waits on");
 
     let rx = waiting_call(&state.pending, 12);
-    note_progress(&state.pending, 12, 1, 2, "files", Instant::now());
+    note_progress(&state.pending, 12, 1, 2, "files", None, Instant::now());
     assert!(answer(&state.pending, 12, json!({ "content": [] })));
     assert_eq!(rx.recv().unwrap(), json!({ "content": [] }), "the answer still arrives");
-    note_progress(&state.pending, 12, 2, 2, "files", Instant::now());
+    note_progress(&state.pending, 12, 2, 2, "files", None, Instant::now());
     assert!(state.pending.lock().unwrap().is_empty(), "a late report revived a finished call");
     assert!(!answer(&state.pending, 12, json!({})), "a second answer found the call again");
+  }
+
+  /// One bridged call the whole way, with the limit scaled down to `idle`: a webview hashing one
+  /// film reports `report(step)` every 50 ms for 1.5 s, and only then answers. What the caller got,
+  /// and after how long on the webview's clock.
+  fn hash_one_film(report: Report, idle: Duration) -> (Result<Value, String>, Duration) {
+    let state = McpState { call_idle: idle, ..McpState::default() };
+    let webview = ScriptedWebview::new(&state.pending, 30, report);
+    let started = webview.now();
+    let emit = |req: Value| -> Result<(), String> {
+      webview.id.set(req["id"].as_u64().unwrap());
+      Ok(())
+    };
+    let client = ClientInfo::default();
+    let out = bridge_call(&state, "tools/call", json!({}), None, &client, emit, &webview);
+    assert!(state.pending.lock().unwrap().is_empty(), "the call stayed registered");
+    (out, webview.now() - started)
+  }
+
+  /// The bytes of the film hashed so far, the film still 0 of 1 files done.
+  fn bytes_grow(step: u64) -> (u64, u64, Option<u64>) {
+    (0, 1, Some(step << 20))
+  }
+
+  /// The same number of bytes again and again.
+  fn bytes_stand(_step: u64) -> (u64, u64, Option<u64>) {
+    (0, 1, Some(1 << 20))
+  }
+
+  #[test]
+  fn one_film_that_keeps_hashing_is_waited_on_and_one_that_stalls_is_not() {
+    // review-230 of backlog#747: a folder's count of files stands still while one long film is
+    // hashed, so a film that took longer to hash than the limit was cut off while it was being read.
+    // The bytes hashed are its movement then; the same number again is not.
+    let idle = Duration::from_millis(400);
+    let (active, took) = hash_one_film(bytes_grow, idle);
+    assert_eq!(active, Ok(json!({ "content": [], "isError": false })), "after {took:?}");
+    assert!(took >= idle * 3, "the answer came after only {took:?}");
+
+    let (stalled, took) = hash_one_film(bytes_stand, idle);
+    let text = stalled.unwrap_err();
+    assert!(text.contains("0 of 1 files done"), "{text}");
+    assert!(took >= idle && took < idle * 2, "a stalled film was waited on for {took:?}");
+  }
+
+  #[test]
+  fn work_that_does_not_pass_its_most_is_not_movement() {
+    let state = McpState::default();
+    let _rx = waiting_call(&state.pending, 14);
+    let t0 = Instant::now();
+    let at = |s: u64| t0 + Duration::from_secs(s);
+    note_progress(&state.pending, 14, 0, 1, "files", Some(5 << 20), at(0));
+    // Less, the same, or no work at all: none of it moved, so the limit still runs from t0.
+    note_progress(&state.pending, 14, 0, 1, "files", Some(4 << 20), at(100));
+    note_progress(&state.pending, 14, 0, 1, "files", Some(5 << 20), at(200));
+    note_progress(&state.pending, 14, 0, 1, "files", None, at(300));
+    assert_eq!(last_moved(&state.pending, 14).map(|m| (m.at, m.work)), Some((t0, 5 << 20)));
+    note_progress(&state.pending, 14, 0, 1, "files", Some(6 << 20), at(400));
+    assert_eq!(last_moved(&state.pending, 14).map(|m| (m.at, m.work)), Some((at(400), 6 << 20)));
+  }
+
+  /// A clock whose first reading lets a report land, the way one can between a waiter's look at the
+  /// call and its look at the clock, and a wait that answers at once.
+  struct ReportAsTheClockIsRead<'a> {
+    pending: &'a Pending,
+    id: u64,
+    now: Instant,
+    reported: std::cell::Cell<bool>,
+  }
+
+  impl Waits for ReportAsTheClockIsRead<'_> {
+    fn now(&self) -> Instant {
+      if !self.reported.replace(true) {
+        note_progress(self.pending, self.id, 4, 10, "files", None, self.now);
+      }
+      self.now
+    }
+
+    fn wait(
+      &self,
+      _rx: &std::sync::mpsc::Receiver<Value>,
+      _longest: Duration,
+    ) -> Result<Value, std::sync::mpsc::RecvTimeoutError> {
+      Ok(json!({ "content": [], "isError": false }))
+    }
+  }
+
+  #[test]
+  fn a_report_that_lands_as_the_limit_passes_is_not_missed() {
+    // review-230 of backlog#747: the wait read the call's progress, let go of it, then read the
+    // clock, so a report that landed between the two was missed and a call that had just moved was
+    // ended as stalled.
+    let state = McpState::default();
+    let rx = waiting_call(&state.pending, 13);
+    let t0 = Instant::now();
+    let idle = Duration::from_secs(600);
+    note_progress(&state.pending, 13, 3, 10, "files", None, t0);
+    let clock = ReportAsTheClockIsRead {
+      pending: &state.pending,
+      id: 13,
+      now: t0 + idle,
+      reported: std::cell::Cell::new(false),
+    };
+    let out = await_answer(&rx, &state.pending, 13, idle, t0, &clock);
+    assert_eq!(out, Ok(json!({ "content": [], "isError": false })));
+  }
+
+  #[test]
+  fn a_call_the_limit_ends_takes_no_later_report_or_answer() {
+    let state = McpState::default();
+    let rx = waiting_call(&state.pending, 15);
+    let t0 = Instant::now();
+    note_progress(&state.pending, 15, 1, 2, "files", None, t0);
+    let idle = Duration::from_millis(50);
+    let out = await_answer(&rx, &state.pending, 15, idle, t0, &RealTime);
+    assert_eq!(out, Err(NoAnswer::Stalled { done: 1, total: 2, unit: "files".into() }));
+    note_progress(&state.pending, 15, 2, 2, "files", None, Instant::now());
+    assert!(state.pending.lock().unwrap().is_empty(), "a late report revived an ended call");
+    assert!(!answer(&state.pending, 15, json!({})), "a late answer found an ended call");
   }
 
   #[test]

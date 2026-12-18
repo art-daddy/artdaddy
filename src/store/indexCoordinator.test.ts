@@ -672,6 +672,33 @@ describe("IndexCoordinator", () => {
     });
   });
 
+  // review-230 F2: two sweeps read the library at different times, and the older reading can land last (its read was
+  // slow). It must not replace what the newer one learned. Here the film was relinked from a slow share to a copy on a
+  // local disk (the share still holds the old file) and a second film was linked: the old file is no longer the film's,
+  // and nothing is built or transcribed from it.
+  it("a sweep that read the library before a newer one did changes nothing when it lands last", async () => {
+    const store = fakeStore();
+    let release!: (rows: unknown[]) => void;
+    store.listClips
+      .mockImplementationOnce(() => new Promise((r) => (release = r)))
+      .mockImplementation(async () => [
+        { id: "media_1", path: "E:/moved/hero.mp4" },
+        { id: "media_2", path: "E:/moved/broll.mp4" },
+      ]);
+    const c = new IndexCoordinator(store, makeRunner, vi.fn(), vi.fn());
+    const timeline = tl([{ media_ref: "media_1" }, { media_ref: "media_2" }]);
+    const older = c.sweep(timeline);
+    await c.sweep(timeline);
+    release([{ id: "media_1", path: "D:/share/hero.mp4" }]);
+    await older;
+    await settle(() => transcribed().length >= 2 && processImportedMedia.mock.calls.length >= 2);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const films = ["E:/moved/broll.mp4", "E:/moved/hero.mp4"];
+    expect(processImportedMedia.mock.calls.map((k) => (k as unknown[])[2]).sort()).toEqual(films);
+    expect(transcribed().sort()).toEqual(films);
+  });
+
   it("the engine-down report carries the END of the error, where the NTSTATUS is", async () => {
     const long = `${"x".repeat(400)} exit code 0xC0000135`;
     ensureTranscript.mockRejectedValue(new FakeEngineDown(long));

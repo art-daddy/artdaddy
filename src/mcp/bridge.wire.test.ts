@@ -26,12 +26,15 @@ const h = vi.hoisted(() => ({
   files: new Map<string, Uint8Array>(),
   /** When set, every tool counts this many files as it runs, as a folder import does. */
   countsFiles: 0,
+  /** When set, each count also says the work done inside the files (an import's bytes hashed). */
+  countsWork: false,
   /** What crossed to Rust as `mcp_progress`, and whether the call's reply had already gone. */
   progress: [] as Array<{
     id: number;
     done: number;
     total: number;
     unit: string;
+    work?: number;
     replied: boolean;
   }>,
 }));
@@ -56,7 +59,14 @@ vi.mock("@tauri-apps/api/event", () => ({
 vi.mock("@tauri-apps/api/core", () => ({
   invoke: async (
     cmd: string,
-    args?: { id?: number; payload?: unknown; done?: number; total?: number; unit?: string },
+    args?: {
+      id?: number;
+      payload?: unknown;
+      done?: number;
+      total?: number;
+      unit?: string;
+      work?: number | null;
+    },
   ) => {
     if (cmd === "mcp_reply") h.replies.push({ id: Number(args?.id), payload: args?.payload });
     if (cmd === "mcp_set_instructions") h.instructionsSent += 1;
@@ -67,6 +77,7 @@ vi.mock("@tauri-apps/api/core", () => ({
         done: Number(args?.done),
         total: Number(args?.total),
         unit: String(args?.unit),
+        ...(typeof args?.work === "number" ? { work: args.work } : {}),
         replied: h.replies.some((r) => r.id === id),
       });
     }
@@ -97,7 +108,12 @@ vi.mock("../tools", async () => {
           if (h.countsFiles) {
             const ctx = getCtx();
             for (let done = 0; done <= h.countsFiles; done++) {
-              ctx?.progress?.({ done, total: h.countsFiles, unit: "files" });
+              ctx?.progress?.({
+                done,
+                total: h.countsFiles,
+                unit: "files",
+                ...(h.countsWork ? { work: done * 1000 } : {}),
+              });
               await Promise.resolve();
             }
           }
@@ -168,6 +184,7 @@ beforeEach(async () => {
   h.result = null;
   h.files.clear();
   h.countsFiles = 0;
+  h.countsWork = false;
   h.progress.length = 0;
   vi.stubGlobal(
     "fetch",
@@ -471,6 +488,20 @@ describe("how far a call has got", () => {
     expect(h.progress).toEqual([
       { id: 51, done: 0, total: 3, unit: "files", replied: false },
       { id: 51, done: 3, total: 3, unit: "files", replied: false },
+    ]);
+  });
+
+  // review-230 F4: one film can hash for longer than Rust waits while the count of files stands still, so the work done
+  // inside the files crosses too, on the same report.
+  it("carries the work the call has done with its count", async () => {
+    h.countsFiles = 3;
+    h.countsWork = true;
+    send({ id: 52, method: "tools/call", params: { name: "export", arguments: {} } });
+    const sent = await repliesFor(52);
+    expect(sent).toHaveLength(1);
+    expect(h.progress).toEqual([
+      { id: 52, done: 0, total: 3, unit: "files", work: 0, replied: false },
+      { id: 52, done: 3, total: 3, unit: "files", work: 3000, replied: false },
     ]);
   });
 });

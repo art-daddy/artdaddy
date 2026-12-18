@@ -4,9 +4,9 @@
 // count-capped) so the two builds render an identical tree.
 import type { FileNode } from "../api/types";
 import { desktopStore } from "./desktop";
+import { compareNodes, linkedNode, MAX_ENTRIES } from "./libraryNodes";
 import { type DirEntry, type FsLike, joinPath, type ProjectStoreAccess } from "../tools/store";
 
-const MAX_ENTRIES = 4000;
 const MAX_DEPTH = 8;
 
 // Only the media `library/` is user-facing (NLE-style); everything else
@@ -39,12 +39,12 @@ export async function walkProjectDir(
       return [];
     }
     // Folders first, then case-insensitive by name (matches the server).
-    entries.sort((a, b) => {
-      if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
-      const an = a.name.toLowerCase();
-      const bn = b.name.toLowerCase();
-      return an < bn ? -1 : an > bn ? 1 : 0;
-    });
+    entries.sort((a, b) =>
+      compareNodes(
+        { type: a.isDirectory ? "dir" : "file", name: a.name },
+        { type: b.isDirectory ? "dir" : "file", name: b.name },
+      ),
+    );
     const out: FileNode[] = [];
     for (const e of entries) {
       if (state.count >= MAX_ENTRIES) break;
@@ -80,25 +80,12 @@ export async function listProjectFiles(
   const onDisk = lib?.children ?? [];
   // Referenced-in-place media (`external`) has NO file under library/ — the user
   // picked it from their own disk and we linked it. A directory walk therefore
-  // cannot see it at all, so the catalog is the only record it exists. Key the
-  // node by media id: resolveRef() maps that back to the external absolute path,
-  // so preview / @mention / drag all keep working.
+  // cannot see it at all, so the catalog is the only record it exists (lib/libraryNodes.ts).
   const rows = (await store.listClips()).filter((c) => c.external);
   // The user can move or delete their own file at any time; say so instead of failing at render
-  // with a path nobody recognises. One check for every row: this runs on each library change.
+  // with a path nobody recognises. One check for every row.
   const offline = await store.offlineIds(rows);
-  const external = rows.map((c): FileNode => ({
-    name: c.filename || c.path.split(/[\\/]/).pop() || c.id,
-    path: c.id,
-    type: "file",
-    offline: offline.has(c.id),
-    ...(typeof c.notes === "string" && c.notes.trim() ? { note: c.notes } : {}),
-  }));
+  const external = rows.map((c) => linkedNode(c, offline.has(c.id)));
   if (!external.length) return onDisk;
-  return [...onDisk, ...external].sort((a, b) => {
-    if (a.type !== b.type) return a.type === "dir" ? -1 : 1;
-    const an = a.name.toLowerCase();
-    const bn = b.name.toLowerCase();
-    return an < bn ? -1 : an > bn ? 1 : 0;
-  });
+  return [...onDisk, ...external].sort(compareNodes);
 }

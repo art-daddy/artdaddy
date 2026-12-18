@@ -1214,6 +1214,76 @@ describe("offline media", () => {
     expect(useProjectNotice.getState().message).toBe(shown);
   });
 
+  // review-230 F2: each library change starts a read of the library, and a read can be slow (a linked file on a share
+  // that stopped answering). An older read that lands last must not take away media a newer one found, nor call a
+  // relinked file offline again; with no further change, nothing would ever put it right.
+  describe("an older read of the library never lands over a newer one", () => {
+    const OLD = "D:/Downloads/hero.mp4";
+    const row = (id: string, path: string) => ({
+      id,
+      path,
+      filename: path.split("/").pop(),
+      kind: "video",
+      external: true,
+    });
+
+    /** p1 open, its film offline at OLD; from now on, asking whether OLD is there waits for `release`. `moved` then relinks
+     *  the film to where it moved and links a second one. */
+    async function opened() {
+      const { store, fs } = seedStore(P1, withClip());
+      fs.files.set(`${P1}/internals/library.json`, lib([row("media_1", OLD)]));
+      useProjectNotice.getState().clear();
+      setProjectStoreFactory(() => store);
+      await useEditor.getState().load("p1");
+      await waitFor(() => expect(useEditor.getState().mediaOffline).toEqual(["media_1"]));
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const exists = fs.exists.bind(fs);
+      fs.exists = async (p: string) => {
+        if (p.replace(/\\/g, "/") === OLD) await gate;
+        return exists(p);
+      };
+      const moved = () => {
+        fs.files.set("E:/moved/hero.mp4", "bytes");
+        fs.files.set("E:/moved/broll.mp4", "bytes");
+        fs.files.set(
+          `${P1}/internals/library.json`,
+          lib([row("media_1", "E:/moved/hero.mp4"), row("media_2", "E:/moved/broll.mp4")]),
+        );
+      };
+      return { moved, release };
+    }
+
+    async function showsTheNewerLibrary() {
+      await waitFor(() => expect(useEditor.getState().mediaNames.media_2).toBe("broll.mp4"));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(useEditor.getState().mediaOffline).toEqual([]);
+      expect(Object.keys(useEditor.getState().mediaNames).sort()).toEqual(["media_1", "media_2"]);
+    }
+
+    it("when two library changes start two reads", async () => {
+      const { moved, release } = await opened();
+      window.dispatchEvent(new CustomEvent("artdaddy:files-changed"));
+      await new Promise((r) => setTimeout(r, 10));
+      moved();
+      window.dispatchEvent(new CustomEvent("artdaddy:files-changed"));
+      await new Promise((r) => setTimeout(r, 10));
+      release();
+      await showsTheNewerLibrary();
+    });
+
+    it("when the same project is opened again while the first opening's read is out", async () => {
+      const { moved, release } = await opened();
+      window.dispatchEvent(new CustomEvent("artdaddy:files-changed"));
+      await new Promise((r) => setTimeout(r, 10));
+      moved();
+      expect(await useEditor.getState().load("p1")).toBe("loaded");
+      await waitFor(() => expect(useEditor.getState().mediaNames.media_2).toBe("broll.mp4"));
+      release();
+      await showsTheNewerLibrary();
+    });
+  });
+
   // The new timeline object is only a nudge to the preview, so it must never land under a drag:
   // the bus defers its own updates for the same reason.
   it("does not swap the timeline under a gesture when the library changes", async () => {

@@ -8,12 +8,18 @@
 // The real import tool, the real editor and the real file list run on a fake clock over a disk where hashing a film
 // takes a tenth of a second, as it does on the desktop. A check of one linked file by itself is counted; a check of
 // many at once is what the desktop answers off the window's thread.
+//
+// The reported folder landed its films seconds apart, too far apart for the once-a-second hold to gather them, so each
+// film was announced alone; the editor, its indexer and the file list must then cost a few rows and checks per film,
+// not a read of everything linked so far (review-230 of backlog#740).
 import { createHash } from "node:crypto";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { FileNode } from "../api/types";
 import { listProjectFiles } from "../lib/files";
+import { followProjectFiles } from "../lib/libraryFollow";
+import { processImportedMedia } from "../preview/mediaProxy";
 import { setProjectStoreFactory, setRunnerFactory, useEditor } from "../store/editor";
 import type { CallProgress } from "../store/liveWait";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
@@ -35,6 +41,16 @@ vi.mock("./dataRoot", async (orig) => ({
   ...(await orig<typeof import("./dataRoot")>()),
   projectsRoot: vi.fn(async () => "/root/projects"),
   projectDirFor: vi.fn(async (id: string) => `/root/projects/${id}`),
+}));
+// The indexer runs for real where it says so below; only what it would make with ffmpeg (a poster, a preview copy) and
+// its pick-up of a crashed window's transcriptions are left out.
+vi.mock("../preview/mediaProxy", async (orig) => ({
+  ...(await orig<typeof import("../preview/mediaProxy")>()),
+  processImportedMedia: vi.fn(async () => false),
+}));
+vi.mock("./transcribe", async (orig) => ({
+  ...(await orig<typeof import("./transcribe")>()),
+  adoptTranscriptions: vi.fn(async () => 0),
 }));
 
 type Rec = Record<string, unknown>;
@@ -73,6 +89,8 @@ class Disk implements FsLike {
   askedManyAtOnce = 0;
   /** How long hashing a film takes, on the clock. */
   hashMs = 0;
+  /** The files hashed, in the order their hashing began. */
+  readonly probed: string[] = [];
 
   private touch(n: string): void {
     for (let i = n.lastIndexOf("/"); i > 0; i = n.lastIndexOf("/", i - 1))
@@ -141,12 +159,20 @@ class Disk implements FsLike {
     if (this.dirs.has(n)) return { isDirectory: true, size: 0 };
     throw new Error("ENOENT");
   }
-  async probeMedia(p: string, headBytes: number): Promise<MediaProbe> {
+  /** Hashes as the desktop does: it says how many bytes it has read, half the file and then all of it. */
+  async probeMedia(
+    p: string,
+    headBytes: number,
+    onRead?: (read: number, total: number) => void,
+  ): Promise<MediaProbe> {
     const n = joinPath(p);
-    if (this.hashMs && n.startsWith(`${FOOTAGE}/`))
-      await new Promise((resolve) => setTimeout(resolve, this.hashMs));
     const b = this.files.get(n);
     if (!b) throw new Error("ENOENT");
+    this.probed.push(n);
+    onRead?.(Math.floor(b.length / 2), b.length);
+    if (this.hashMs && n.startsWith(`${FOOTAGE}/`))
+      await new Promise((resolve) => setTimeout(resolve, this.hashMs));
+    onRead?.(b.length, b.length);
     const sha = sha256(b);
     return { id12: sha.slice(0, 12), sha256: sha, size: b.length, head: b.slice(0, headBytes) };
   }
@@ -188,6 +214,64 @@ const runner: CommandRunner = {
     return { code: 1, stdout: "", stderr: `${program} does not run in this test` };
   },
 };
+
+/** ffprobe as the indexer asks it too: the films have no sound, so a film's transcript and loudness jobs end at that
+ *  question, after asking about the film as on the desktop. */
+const runnerAV: CommandRunner = {
+  async run(program, args) {
+    if (program !== "ffprobe")
+      return { code: 1, stdout: "", stderr: `${program} does not run in this test` };
+    const streams = args.indexOf("-select_streams");
+    if (streams >= 0 && args[streams + 1] === "a") return { code: 0, stdout: "", stderr: "" };
+    if (args.includes("format=duration")) return { code: 0, stdout: "600", stderr: "" };
+    return { code: 0, stdout: PROBE, stderr: "" };
+  },
+};
+
+/** Films linked into the project before, from elsewhere. */
+const ARCHIVE = "E:/archive";
+
+/** What following the library costs its readers: the library rows they read, and the checks of whether a file is
+ *  there, one by one or many at once, of the folder's films and of the films linked before. */
+interface FollowCost {
+  rows: number;
+  films: number;
+  archive: number;
+}
+
+/** `disk` as the editor, its indexer and the file list see it, counting what following the library costs them. */
+function countingView(disk: Disk, count: FollowCost): FsLike {
+  const catalog = joinPath(P1, INTERNAL_DIR, "library.json");
+  const asked = (paths: string[]): void => {
+    for (const p of paths.map((x) => joinPath(x))) {
+      if (p.startsWith(`${FOOTAGE}/`)) count.films += 1;
+      else if (p.startsWith(`${ARCHIVE}/`)) count.archive += 1;
+    }
+  };
+  return new Proxy(disk, {
+    get(target, key) {
+      if (key === "readTextFile")
+        return async (p: string): Promise<string> => {
+          const t = await target.readTextFile(p);
+          if (joinPath(p) === catalog)
+            count.rows += ((JSON.parse(t) as { clips?: unknown[] }).clips ?? []).length;
+          return t;
+        };
+      if (key === "exists")
+        return async (p: string): Promise<boolean> => {
+          asked([p]);
+          return target.exists(p);
+        };
+      if (key === "existsMany")
+        return async (paths: string[]): Promise<boolean[]> => {
+          asked(paths);
+          return target.existsMany(paths);
+        };
+      const v = Reflect.get(target, key, target) as unknown;
+      return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
+    },
+  });
+}
 
 function catalogRows(disk: Disk): Rec[] {
   const raw = disk.texts.get(joinPath(P1, INTERNAL_DIR, "library.json"));
@@ -283,10 +367,114 @@ describe("linking a folder of 255 films into the open project", () => {
   });
 });
 
+// The reported folder landed its films 2 to 99 seconds apart, so each film was announced alone. On each announcement the
+// editor, its indexer and the file list read the whole library again and asked about every film linked so far, the
+// project's earlier films included, and each of the indexer's jobs read it again to ask about its one film: 1 + 2 + ...
+// + 255 rows a reader over the folder, on top of the library the project already had (review-230 of backlog#740).
+describe("a folder whose films land seconds apart, with the indexer at work", () => {
+  /** How long a film takes to hash here: longer than the hold gathers announcements over. */
+  const SLOW_HASH_MS = 2_000;
+  /** Films the project linked before this folder. */
+  const LINKED_BEFORE = 300;
+  /** The most checks of whether a file is there that following the library may cost one film in all, among the
+   *  editor, its indexer and the file list. */
+  const CHECKS_A_FILM = 8;
+
+  it("reads the library whole not once, asks about each film a few times, and shows every film", async () => {
+    const disk = new Disk();
+    for (let i = 1; i <= FILMS; i++) disk.put(film(i), `film ${i}`);
+    const before = Array.from({ length: LINKED_BEFORE }, (_, i) => {
+      const filename = `old-${String(i + 1).padStart(3, "0")}.mp4`;
+      const contents = `archive ${i + 1}`;
+      disk.put(`${ARCHIVE}/${filename}`, contents);
+      return {
+        id: `media_${sha256(text(contents)).slice(0, 12)}`,
+        filename,
+        path: `${ARCHIVE}/${filename}`,
+        kind: "video",
+        external: true,
+        size_bytes: contents.length,
+        added_by: "import_reference",
+        added_at: 1,
+      };
+    });
+    await disk.writeTextFile(
+      joinPath(P1, INTERNAL_DIR, "library.json"),
+      JSON.stringify({ version: 1, clips: before, folders: [] }),
+    );
+    await disk.writeTextFile(
+      joinPath(P1, INTERNAL_DIR, "timeline.json"),
+      JSON.stringify(emptyTimeline()),
+    );
+    registerTestDocument(P1);
+    const count: FollowCost = { rows: 0, films: 0, archive: 0 };
+    const shown = new ProjectStoreAccess(P1, countingView(disk, count));
+    setProjectStoreFactory(() => shown);
+    setRunnerFactory(async () => runnerAV);
+    // What the indexer loads as it starts, loaded now: on the fake clock, a module still loading would hold it back.
+    await Promise.all([
+      import("../preview/mediaProxy"),
+      import("./transcribe"),
+      import("./loudness"),
+      import("../timeline/placement"),
+      import("../preview/resolve"),
+    ]);
+    vi.mocked(processImportedMedia).mockClear();
+    await useEditor.getState().load("p1");
+    let listing: FileNode[] = [];
+    const stopListing = followProjectFiles("p1", { tree: (t) => (listing = t) }, () => shown);
+    try {
+      // The project as it opened: each reader reads it whole once, before the folder.
+      await vi.waitFor(() => {
+        expect(listing).toHaveLength(LINKED_BEFORE);
+        expect(Object.keys(useEditor.getState().mediaNames)).toHaveLength(LINKED_BEFORE);
+      });
+      // The import writes through a store of its own: its read of the library before each row it adds is the
+      // import's own, not what following the library costs.
+      const importing = new ProjectStoreAccess(P1, disk);
+      vi.useFakeTimers();
+      disk.hashMs = SLOW_HASH_MS;
+      Object.assign(count, { rows: 0, films: 0, archive: 0 });
+      const out: { reply?: Rec } = {};
+      void importMediaTool(
+        { source: { path: FOOTAGE } },
+        { store: importing, runner: runnerAV },
+      ).then((r) => (out.reply = r));
+      for (let turns = 0; !out.reply; turns++) {
+        if (turns > FILMS * 3) throw new Error("the folder import never ended");
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      await vi.advanceTimersByTimeAsync(5_000);
+
+      const r = out.reply;
+      expect(r.ok, JSON.stringify(r).slice(0, 400)).toBe(true);
+      expect(r.count).toBe(FILMS);
+      // Not one read of the whole library: each film's row came with its announcement.
+      expect(count.rows).toBeLessThan(LINKED_BEFORE);
+      // Each film asked about a few times in all, and the films linked before not again for each film of the folder.
+      expect(count.films).toBeLessThanOrEqual(CHECKS_A_FILM * FILMS);
+      expect(count.archive).toBeLessThanOrEqual(CHECKS_A_FILM * LINKED_BEFORE);
+      const rows = catalogRows(disk);
+      expect(rows).toHaveLength(LINKED_BEFORE + FILMS);
+      const ids = rows.map((c) => String(c.id)).sort();
+      expect(Object.keys(useEditor.getState().mediaNames).sort()).toEqual(ids);
+      expect(useEditor.getState().mediaOffline).toEqual([]);
+      expect(listing.map((n) => n.path).sort()).toEqual(ids);
+      expect(listing.filter((n) => n.offline)).toEqual([]);
+      // The indexer was at work all along: every film went through it.
+      const indexed = new Set(vi.mocked(processImportedMedia).mock.calls.map((c) => c[2]));
+      expect([...indexed].sort()).toEqual(rows.map((c) => String(c.path)).sort());
+    } finally {
+      stopListing();
+    }
+  }, 120_000);
+});
+
 // An outside agent's wait for its call runs from the call's last word of progress (src-tauri/src/mcp.rs), so a folder
-// import that keeps moving is waited on and one that stops is ended saying how far it got.
+// import that keeps moving is waited on and one that stops is ended saying how far it got. One film can take longer to
+// hash than the agent waits, so the bytes hashed are told as they are read (#747).
 describe("a folder import says how far it is", () => {
-  it("tells its caller each film as it settles, from none to all, a film that fails included", async () => {
+  it("tells its caller each film as it settles, from none to all, a film that fails included, and the bytes hashed as they are read", async () => {
     const disk = new Disk();
     for (let i = 1; i <= 5; i++) disk.put(film(i), `film ${i}`);
     disk.put(`${FOOTAGE}/empty.mp4`, "");
@@ -301,7 +489,34 @@ describe("a folder import says how far it is", () => {
 
     expect(r.ok, JSON.stringify(r)).toBe(true);
     expect((r.failed as Rec[]).map((f) => f.filename)).toEqual(["empty.mp4"]);
-    expect(told).toEqual([0, 1, 2, 3, 4, 5, 6].map((done) => ({ done, total: 6, unit: "files" })));
+    const settles = told
+      .map(({ done, total, unit }) => ({ done, total, unit }))
+      .filter((p, i, all) => i === 0 || p.done !== all[i - 1].done);
+    expect(settles).toEqual(
+      [0, 1, 2, 3, 4, 5, 6].map((done) => ({ done, total: 6, unit: "files" })),
+    );
+    // The first film's half and whole are told before it settles: a long film moves while it is hashed.
+    expect(told.filter((p) => p.done === 0).map((p) => p.work)).toEqual([0, 3, 6]);
+    const work = told.map((p) => p.work ?? -1);
+    expect(work).toEqual([...work].sort((a, b) => a - b));
+    expect(told[told.length - 1]).toEqual({ done: 6, total: 6, unit: "files", work: 30 });
+  });
+
+  it("tells its caller the bytes of one film as they are hashed", async () => {
+    const disk = new Disk();
+    disk.put(film(1), "film 1");
+    const told: CallProgress[] = [];
+
+    const r = await importMediaTool(
+      { source: { path: film(1) } },
+      { store: new ProjectStoreAccess(P1, disk), runner, progress: (p) => told.push(p) },
+    );
+
+    expect(r.ok, JSON.stringify(r)).toBe(true);
+    expect(told).toEqual([
+      { done: 0, total: 1, unit: "files", work: 3 },
+      { done: 0, total: 1, unit: "files", work: 6 },
+    ]);
   });
 
   it("goes on with the folder when whoever asked can no longer be told", async () => {
@@ -321,5 +536,58 @@ describe("a folder import says how far it is", () => {
     expect(r.ok, JSON.stringify(r)).toBe(true);
     expect(r.count).toBe(3);
     expect(catalogRows(disk).map((c) => c.path)).toEqual([film(1), film(2), film(3)]);
+  });
+});
+
+// Stop ended the caller's wait but not the folder: every film left in it was still hashed, each then written or refused
+// one by one, and the answer said the folder linked (review-230 of backlog#740).
+describe("Stop while a folder links", () => {
+  /** `disk`, where Stop is pressed as the hashing of `when` begins. */
+  function stopAt(disk: Disk, when: (path: string) => boolean): AbortSignal {
+    const stop = new AbortController();
+    const probe = disk.probeMedia.bind(disk);
+    disk.probeMedia = async (p, headBytes, onRead) => {
+      if (when(joinPath(p))) stop.abort();
+      return probe(p, headBytes, onRead);
+    };
+    return stop.signal;
+  }
+
+  it.each<[string, boolean]>([
+    ["into the open project", true],
+    ["with no project open", false],
+  ])(
+    "hashes and writes nothing after the film it came during, %s, and says it stopped",
+    async (_where, open) => {
+      const disk = new Disk();
+      for (let i = 1; i <= 4; i++) disk.put(film(i), `film ${i}`);
+      if (open) registerTestDocument(P1);
+      const signal = stopAt(disk, (p) => p === film(2));
+
+      const r = await importMediaTool(
+        { source: { path: FOOTAGE } },
+        { store: new ProjectStoreAccess(P1, disk), runner, signal },
+      );
+
+      expect(r.ok, JSON.stringify(r)).toBe(false);
+      expect(r.error).toBe("cancelled");
+      expect(r.count).toBe(1);
+      expect(disk.probed).toEqual([film(1), film(2)]);
+      expect(catalogRows(disk).map((c) => c.path)).toEqual([film(1)]);
+    },
+  );
+
+  it("links nothing when it comes while the one file is hashed", async () => {
+    const disk = new Disk();
+    disk.put(film(1), "film 1");
+    const signal = stopAt(disk, () => true);
+
+    const r = await importMediaTool(
+      { source: { path: film(1) } },
+      { store: new ProjectStoreAccess(P1, disk), runner, signal },
+    );
+
+    expect(r).toEqual({ ok: false, error: "cancelled" });
+    expect(catalogRows(disk)).toEqual([]);
   });
 });

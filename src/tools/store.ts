@@ -36,8 +36,13 @@ export interface FsLike {
    *  existing in the webview's heap all at once. Optional. */
   appendBytes?(path: string, data: Uint8Array): Promise<void>;
   /** Content-hash id, size and leading bytes of a file on disk, computed WITHOUT
-   *  reading it into the webview. Optional (desktop only). */
-  probeMedia?(path: string, headBytes: number): Promise<MediaProbe>;
+   *  reading it into the webview. Optional (desktop only). `onRead` hears how many bytes are
+   *  hashed as the hash goes. */
+  probeMedia?(
+    path: string,
+    headBytes: number,
+    onRead?: (read: number, total: number) => void,
+  ): Promise<MediaProbe>;
   /** The first `maxBytes` of a file, and nothing past them. Optional (desktop + e2e). */
   readHead?(path: string, maxBytes: number): Promise<Uint8Array>;
   /** `maxBytes` from `offset` on: short or empty past the end. Optional (desktop + e2e). */
@@ -463,14 +468,23 @@ export class ProjectStoreAccess {
 
   /** The LINKED row `ref` names whose file is not on disk: the user moved or deleted it (UJ-014).
    *  The row {@link resolveRef} would pick, or the one an absolute path names exactly. Copied media
-   *  lives in the project, so it is never offline. */
-  async offlineMedia(ref: string): Promise<LibraryClip | null> {
+   *  lives in the project, so it is never offline. `rows` are the rows to pick from when the caller
+   *  already holds the one `ref` names, so the whole library is not read to ask about one file. */
+  async offlineMedia(ref: string, rows?: readonly LibraryClip[]): Promise<LibraryClip | null> {
     const s = (ref ?? "").trim();
     if (!s) return null;
-    const clips = await this.listClips();
-    const row = isAbsolute(s)
-      ? (clips.find((c) => c.external === true && normSep(c.path) === normSep(s)) ?? null)
-      : rowFor(clips, s);
+    if (isAbsolute(s)) {
+      // A file that is on disk is offline under no row, so it is asked about first, without reading
+      // the library: the indexer is told of an imported file before the library announces its row,
+      // and read everything linked to ask about each one (review-230 of backlog#740).
+      const p = normSep(s);
+      if (await this.fs.exists(p)) return null;
+      const row = (rows ?? (await this.listClips())).find(
+        (c) => c.external === true && normSep(c.path) === p,
+      );
+      return row && linkedOnDisk(row) ? row : null;
+    }
+    const row = rowFor(rows ?? (await this.listClips()), s);
     return row && (await this.isOffline(row)) ? row : null;
   }
 
@@ -507,12 +521,16 @@ export class ProjectStoreAccess {
    *    second; filesystems keep different precision) is part of it too. Moved and relinked, it
    *    is still the same file.
    *  - Anything else is its path, size and time. */
-  async fileIdentity(abs: string): Promise<string | null> {
+  async fileIdentity(abs: string, known?: LibraryClip): Promise<string | null> {
     const s = normSep((abs ?? "").trim());
     if (!s || !this.fs.stat) return null;
     const st = await this.fs.stat(s).catch(() => null);
     if (!st || st.isDirectory) return null;
-    const row = (await this.listClips()).find((c) => normSep(clipAbs(this.projectDir, c)) === s);
+    // `known` is the row the caller already holds for `abs`, so the whole library is not read for it.
+    const row =
+      known && normSep(clipAbs(this.projectDir, known)) === s
+        ? known
+        : (await this.listClips()).find((c) => normSep(clipAbs(this.projectDir, c)) === s);
     if (row && !row.external) return `media:${row.id}:${st.size}`;
     if (typeof st.mtimeMs !== "number" || !Number.isFinite(st.mtimeMs)) return null;
     const written = Math.floor(st.mtimeMs / 1000);
@@ -771,10 +789,17 @@ export class ProjectStoreAccess {
     return true;
   }
 
-  /** Hash + measure a file on disk without loading it. Null when unsupported. */
-  async probeMedia(path: string, headBytes = 64 * 1024): Promise<MediaProbe | null> {
+  /** Hash + measure a file on disk without loading it. Null when unsupported. `onRead` hears how
+   *  many bytes are hashed as the hash goes, where the filesystem says. */
+  async probeMedia(
+    path: string,
+    headBytes = 64 * 1024,
+    onRead?: (read: number, total: number) => void,
+  ): Promise<MediaProbe | null> {
     if (!this.fs.probeMedia) return null;
-    return this.fs.probeMedia(path, headBytes);
+    return onRead
+      ? this.fs.probeMedia(path, headBytes, onRead)
+      : this.fs.probeMedia(path, headBytes);
   }
 
   /** The first `maxBytes` of a file, or null when it cannot be read. A filesystem without a head

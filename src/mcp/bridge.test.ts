@@ -585,7 +585,8 @@ describe("a call's progress on its way to Rust", () => {
     const { progressToRust, PROGRESS_EVERY_MS } = await import("./bridge");
     vi.useFakeTimers();
     const start = Date.now();
-    const sent: Array<{ at: number; done: number; total: number; unit: string }> = [];
+    const sent: Array<{ at: number; done: number; total: number; unit: string; work?: number }> =
+      [];
     const tell = progressToRust((p) => {
       sent.push({ at: Date.now() - start, ...p });
       return (send ? send() : Promise.resolve()) as Promise<unknown>;
@@ -627,6 +628,25 @@ describe("a call's progress on its way to Rust", () => {
     expect(sent).toEqual([]);
     tell({ done: 2.7, total: 9.9, unit: "frames" });
     expect(sent).toEqual([{ at: 5_000, done: 2, total: 9, unit: "frames" }]);
+  });
+
+  // review-230 F4: one film can hash for longer than Rust waits while the count of files stands still, so what the call
+  // has done inside a file (the bytes an import has hashed) crosses with the count.
+  it("sends the work done with the count, as a whole number, and no work that is not one", async () => {
+    const { tell, sent } = await sink();
+    tell({ ...files(1, 2), work: 1_048_576.7 });
+    for (const work of [-1, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 60]) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      tell({ ...files(1, 2), work });
+    }
+    expect(sent).toEqual([
+      { at: 0, done: 1, total: 2, unit: "files", work: 1_048_576 },
+      { at: 5_000, done: 1, total: 2, unit: "files" },
+      { at: 10_000, done: 1, total: 2, unit: "files" },
+      { at: 15_000, done: 1, total: 2, unit: "files" },
+      { at: 20_000, done: 1, total: 2, unit: "files" },
+    ]);
+    expect(sent.slice(1).some((s) => "work" in s)).toBe(false);
   });
 
   it("never throws into the call, whether sending throws or fails later", async () => {

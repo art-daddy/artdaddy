@@ -1,7 +1,7 @@
 import type { CommandRunner } from "./command";
 import type { LookDecoder } from "./lookDecode";
 import type { LookReport } from "./lookReport";
-import type { ProjectStoreAccess } from "./store";
+import type { LibraryClip, ProjectStoreAccess } from "./store";
 import type { MutationOrigin } from "../project/MutationGate";
 import type { CallProgress } from "../store/liveWait";
 import type { ExportMode } from "../timeline/exportOptions";
@@ -33,6 +33,10 @@ export interface ClientToolContext {
   /** Work nobody is waiting on: the project's indexer, which took its turn before it started
    *  (`workGate.ts`). Its whisper does not queue among the looks'. Absent: someone is waiting. */
   background?: boolean;
+  /** The library row a file on disk is, as the caller already knows it (the indexer keeps each one it was told of), so a
+   *  job asks about its own file without reading the whole library (review-230 of backlog#740). Absent, or undefined for a
+   *  path: the library is read. */
+  libraryRow?: (abs: string) => LibraryClip | undefined;
   /** What a foreground speech run is for, so the status-bar chip can title it ("captions", "look",
    *  "transcript"). Absent: a look. The background's own runs are titled by `background`. */
   speechPurpose?: "captions" | "look" | "transcript";

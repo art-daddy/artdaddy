@@ -411,10 +411,11 @@ export const PROGRESS_EVERY_MS = 1000;
 
 /** Where a call's progress goes over MCP: to Rust, whose wait for the call's answer runs from the
  *  call's last progress (src-tauri/src/mcp.rs), so a long import that keeps moving is waited on and
- *  one that stops is ended saying how far it got (backlog#747). At most one report per
- *  {@link PROGRESS_EVERY_MS}; one held back goes when that time is up, so Rust's count is never more
- *  than that behind, and the end of a count (done === total) goes at once. Never throws: a report
- *  that cannot cross must never cost the call its answer. */
+ *  one that stops is ended saying how far it got (backlog#747). Its `work` (the bytes an import has
+ *  hashed) crosses too: one film can hash for longer than Rust waits while its count of files stands
+ *  still. At most one report per {@link PROGRESS_EVERY_MS}; one held back goes when that time is up,
+ *  so Rust's count is never more than that behind, and the end of a count (done === total) goes at
+ *  once. Never throws: a report that cannot cross must never cost the call its answer. */
 export function progressToRust(
   send: (progress: CallProgress) => Promise<unknown>,
 ): (progress: CallProgress) => void {
@@ -437,6 +438,8 @@ export function progressToRust(
     const total = Math.floor(told.total);
     if (!(Number.isFinite(total) && total > 0 && done >= 0 && done <= total)) return;
     const p: CallProgress = { done, total, unit: told.unit };
+    const work = Math.floor(Number(told.work));
+    if (Number.isSafeInteger(work) && work >= 0) p.work = work;
     // Clamped: a clock that jumped back must not hold a report for longer than a beat.
     const wait = Math.min(PROGRESS_EVERY_MS, sentAt + PROGRESS_EVERY_MS - Date.now());
     if (done === total || wait <= 0) return go(p);
@@ -513,7 +516,13 @@ async function wire(): Promise<void> {
     inFlight.set(req.id, controller);
     // How far the call has got crosses to Rust, which keeps waiting while it moves (mcp.rs).
     const progress = progressToRust((p) =>
-      invoke("mcp_progress", { id: req.id, done: p.done, total: p.total, unit: p.unit }),
+      invoke("mcp_progress", {
+        id: req.id,
+        done: p.done,
+        total: p.total,
+        unit: p.unit,
+        work: p.work ?? null,
+      }),
     );
     // Never let a rejection escape: Rust is blocking a connection thread on this id, and a
     // missing reply stalls it until the call timeout rather than returning an error.

@@ -1,7 +1,14 @@
 // The library's one announcement: "artdaddy:files-changed", on which the editor's offline list, its
-// indexer, the preview's resolved URLs, the library panel and the chat's file list all re-read the
-// project. Its own module with no imports, so the import doors (store/importJobs.ts) can hold it
-// without loading the project store.
+// indexer, the preview's resolved URLs, the library panel and the chat's file list all follow the
+// project's library. Its own module with no runtime imports, so the import doors
+// (store/importJobs.ts) can hold it without loading the project store.
+//
+// An announcement says what changed when it can: the rows an import added, by project. Each
+// listener then adds those rows to what it already shows instead of reading the whole library
+// again; one that re-read the library on every file of a folder read 1 + 2 + ... + N rows over the
+// folder (review-230 of backlog#740). Any other change (a removal, a relink, a rename, a hand-made
+// event with no detail) is announced as one only a whole re-read can answer.
+import type { LibraryClip } from "./store";
 
 /** TRAILING debounce: changes less than this apart are announced once. Alone it cannot coalesce a
  *  folder import: callers await between files, which land further apart than this, so a 255-file
@@ -12,26 +19,60 @@ export const LIBRARY_CHANGE_QUIET_MS = 50;
  *  most one announcement per this long, however fast the files land. */
 export const BATCH_ANNOUNCE_EVERY_MS = 1000;
 
+/** What an announcement carries: the rows each project's library gained, or `full` when only reading
+ *  the whole library again can say what changed. */
+export interface LibraryChangeDetail {
+  full: boolean;
+  changes: { dir: string; rows: LibraryClip[] }[];
+}
+
 let timer: ReturnType<typeof setTimeout> | null = null;
 let holds = 0;
 let lastAnnounced = Number.NEGATIVE_INFINITY;
+/** What the next announcement says: everything, or the rows gained per project (latest row per id). */
+let pendingFull = false;
+const pendingRows = new Map<string, Map<string, LibraryClip>>();
+
+/** A project folder as announcements compare it: one separator, no trailing one. */
+const dirKey = (dir: string): string =>
+  String(dir ?? "")
+    .replace(/\\/g, "/")
+    .replace(/\/+$/, "");
 
 function announce(): void {
   timer = null;
   lastAnnounced = Date.now();
+  const detail: LibraryChangeDetail = pendingFull
+    ? { full: true, changes: [] }
+    : {
+        full: false,
+        changes: [...pendingRows].map(([dir, rows]) => ({ dir, rows: [...rows.values()] })),
+      };
+  pendingFull = false;
+  pendingRows.clear();
   try {
-    window.dispatchEvent(new CustomEvent("artdaddy:files-changed"));
+    window.dispatchEvent(new CustomEvent("artdaddy:files-changed", { detail }));
   } catch {
     /* non-DOM env (tests) */
   }
 }
 
-/** Tell the UI the library changed. TRAILING debounce, because the listeners re-list the project.
- *  While a batch holds the announcements, a change rides on the announcement already coming (which
- *  fires after the change landed), else on one {@link BATCH_ANNOUNCE_EVERY_MS} after the last; none
- *  is dropped. No-op outside a DOM. */
-export function notifyLibraryChanged(): void {
+/** Tell the UI the library changed: `change` names the rows a project's library GAINED, and nothing
+ *  else changed; with no `change`, listeners re-read the whole library. TRAILING debounce, because
+ *  the listeners re-list the project. While a batch holds the announcements, a change rides on the
+ *  announcement already coming (which fires after the change landed), else on one
+ *  {@link BATCH_ANNOUNCE_EVERY_MS} after the last; none is dropped. No-op outside a DOM. */
+export function notifyLibraryChanged(change?: { dir: string; rows: readonly LibraryClip[] }): void {
   if (typeof window === "undefined") return;
+  if (!change) {
+    pendingFull = true;
+    pendingRows.clear();
+  } else if (!pendingFull) {
+    const key = dirKey(change.dir);
+    const rows = pendingRows.get(key) ?? new Map<string, LibraryClip>();
+    for (const row of change.rows) rows.set(String(row.id), row);
+    pendingRows.set(key, rows);
+  }
   if (holds > 0) {
     if (timer) return;
     const sinceLast = Date.now() - lastAnnounced;
@@ -48,10 +89,10 @@ export function notifyLibraryChanged(): void {
 }
 
 /** Hold the announcements for a batch (a folder import, a multi-file drop). Every file's catalog
- *  write announces, every announcement re-reads the project in several places, and a 255-file
- *  folder froze the window (backlog#740). While held, changes are announced at most once per
- *  {@link BATCH_ANNOUNCE_EVERY_MS} and none is dropped; the last release announces what is left
- *  after the usual quiet time. Holds nest. Returns the release, which is safe to call twice. */
+ *  write announces, and a 255-file folder announced on each one froze the window (backlog#740).
+ *  While held, changes are announced at most once per {@link BATCH_ANNOUNCE_EVERY_MS} and none is
+ *  dropped; the last release announces what is left after the usual quiet time. Holds nest.
+ *  Returns the release, which is safe to call twice. */
 export function holdLibraryAnnouncements(): () => void {
   holds += 1;
   let released = false;
@@ -59,6 +100,84 @@ export function holdLibraryAnnouncements(): () => void {
     if (released) return;
     released = true;
     holds -= 1;
-    if (holds === 0 && timer) notifyLibraryChanged();
+    if (holds === 0 && timer) {
+      clearTimeout(timer);
+      timer = setTimeout(announce, LIBRARY_CHANGE_QUIET_MS);
+    }
   };
+}
+
+/** What an announcement says about the library of the project in `dir`: null when it must be read
+ *  again whole (a change only a re-read can answer, or an event with no detail), else the rows it
+ *  gained, none when the change was another project's. */
+export function libraryRowsChanged(e: Event, dir: string): LibraryClip[] | null {
+  const detail = (e as CustomEvent<unknown>).detail as Partial<LibraryChangeDetail> | null;
+  if (!detail || typeof detail !== "object" || detail.full !== false) return null;
+  if (!Array.isArray(detail.changes)) return null;
+  const key = dirKey(dir);
+  const rows: LibraryClip[] = [];
+  for (const c of detail.changes)
+    if (c && dirKey(c.dir) === key && Array.isArray(c.rows)) rows.push(...c.rows);
+  return rows;
+}
+
+/** One view of a library kept current from its announcements: read whole when that is asked for,
+ *  else given the rows the library gained. ONE step runs at a time, in the order asked, so an older
+ *  read can never land after a newer one (review-230 F2): rows that arrive while a read waits to
+ *  start are covered by it and dropped, rows that arrive while it runs are added after it. A step
+ *  that fails leaves the view as it was; stops for good once `live` says no. */
+export class LibraryFollower {
+  private wantFull = false;
+  private rows: LibraryClip[] = [];
+  private running: Promise<void> | null = null;
+
+  constructor(
+    private readonly steps: {
+      full: () => Promise<void>;
+      rows: (rows: LibraryClip[]) => Promise<void>;
+      live: () => boolean;
+    },
+  ) {}
+
+  /** Read the whole library again. Settles once the view is current. */
+  full(): Promise<void> {
+    this.wantFull = true;
+    this.rows = [];
+    return this.drain();
+  }
+
+  /** Add the rows the library gained. Settles once the view is current. */
+  add(rows: readonly LibraryClip[]): Promise<void> {
+    if (!this.wantFull) this.rows.push(...rows);
+    return this.drain();
+  }
+
+  private drain(): Promise<void> {
+    this.running ??= this.loop();
+    return this.running;
+  }
+
+  private async loop(): Promise<void> {
+    // The drain is recorded before its first step, so whatever is asked meanwhile joins it.
+    await null;
+    try {
+      while (this.steps.live() && (this.wantFull || this.rows.length > 0)) {
+        try {
+          if (this.wantFull) {
+            this.wantFull = false;
+            this.rows = [];
+            await this.steps.full();
+          } else {
+            const rows = this.rows;
+            this.rows = [];
+            await this.steps.rows(rows);
+          }
+        } catch {
+          /* the view stays as it was; the next announcement tries again */
+        }
+      }
+    } finally {
+      this.running = null;
+    }
+  }
 }

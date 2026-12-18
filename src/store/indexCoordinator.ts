@@ -43,7 +43,13 @@ import { classifyTranscriptFailure, isSpeechCancelled } from "../tools/speechFai
 import { cpuOnlyNow } from "../tools/speechBackend";
 import { allowEngineStarts } from "../tools/speechEngineStart";
 import { readPace } from "../tools/speechPace";
-import type { ProjectStoreAccess } from "../tools/store";
+import {
+  clipAbs,
+  isAbsolutePath,
+  joinPath,
+  type LibraryClip,
+  type ProjectStoreAccess,
+} from "../tools/store";
 import type { BatchOutcome, TranscribeWindow } from "../tools/transcribe";
 import {
   batchAudioCapSeconds,
@@ -164,6 +170,14 @@ export class IndexCoordinator {
   /** What the last sweep learned about the library: which path each id names, and what the person calls each file (the rows of the copies being built need both). */
   private pathById = new Map<string, string>();
   private nameByPath = new Map<string, string>();
+  /** The row each file on disk is, by its absolute path: what a job asks about its file, so that no
+   *  job reads the whole library again (review-230 of backlog#740). The first row for a path wins, as
+   *  in the store's own lookups. */
+  private rowByAbs = new Map<string, LibraryClip>();
+  /** Which sweep is the newest: an older one whose read of the library lands later learns nothing. */
+  private sweepSeq = 0;
+  /** The rows the library gained while the newest sweep read it, which that read may predate. */
+  private notedDuringSweep: Map<string, LibraryClip> | null = null;
   /** The sources this coordinator has a row for in the copies-in-progress store, so a closing project takes exactly its own away. */
   private readonly rows = new Set<string>();
   private readonly txQ: TxJob[] = [];
@@ -246,19 +260,19 @@ export class IndexCoordinator {
     // only chance at a proxy and a transcript. Skip until it lands; a later sweep picks it up.
     let pending = new Set<string>();
     let clips: Awaited<ReturnType<typeof this.store.listClips>> = [];
+    const mine = ++this.sweepSeq;
+    this.notedDuringSweep = new Map();
     try {
       clips = await this.store.listClips();
-      byId = new Map(
-        clips.map((c) => [String(c.id ?? ""), typeof c.path === "string" ? c.path : ""]),
-      );
-      this.pathById = byId;
-      this.nameByPath = new Map(
-        clips.flatMap((c) =>
-          typeof c.path === "string" && c.path && typeof c.filename === "string" && c.filename
-            ? ([[c.path, c.filename]] as const)
-            : [],
-        ),
-      );
+      // A newer sweep read the library after this one did: what this one read is older, and must
+      // not replace what the newer one learned (review-230 F2).
+      if (this.disposed || mine !== this.sweepSeq) return;
+      this.pathById = new Map();
+      this.nameByPath = new Map();
+      this.rowByAbs = new Map();
+      for (const c of clips) this.learn(c);
+      for (const c of this.notedDuringSweep.values()) this.learn(c);
+      byId = this.pathById;
       pending = new Set(
         clips
           .filter((c) => c.status === "generating" || c.status === "failed")
@@ -266,8 +280,10 @@ export class IndexCoordinator {
       );
     } catch {
       /* no catalog yet — fall back to the ref as given */
+    } finally {
+      if (mine === this.sweepSeq) this.notedDuringSweep = null;
     }
-    if (this.disposed) return;
+    if (this.disposed || mine !== this.sweepSeq) return;
     for (const tr of timeline?.tracks ?? []) {
       for (const c of tr.clips ?? []) {
         if (c.kind === "text") continue;
@@ -302,6 +318,46 @@ export class IndexCoordinator {
       }
     }
     this.focus(timeline, playheadSeconds);
+  }
+
+  /** What one row says: the path its id names, what the person calls its file, and which row its
+   *  file on disk is. */
+  private learn(c: LibraryClip): void {
+    const id = String(c.id ?? "");
+    const path = typeof c.path === "string" ? c.path : "";
+    this.pathById.set(id, path);
+    if (path && typeof c.filename === "string" && c.filename) this.nameByPath.set(path, c.filename);
+    if (!path) return;
+    const abs = clipAbs(this.store.projectDir, c).replace(/\\/g, "/");
+    if (!this.rowByAbs.has(abs)) this.rowByAbs.set(abs, c);
+  }
+
+  /** The row a job's source names, as the library last told this indexer. */
+  private rowOf(source: string): LibraryClip | undefined {
+    const s = (source ?? "").trim();
+    if (!s) return undefined;
+    const abs = isAbsolutePath(s) ? s : joinPath(this.store.projectDir, s);
+    return this.rowByAbs.get(abs.replace(/\\/g, "/"));
+  }
+
+  /** The rows the library gained (tools/libraryAnnounce.ts): their work is queued as a sweep would
+   *  queue it, without reading the whole library again. */
+  noteRows(rows: readonly LibraryClip[]): void {
+    if (this.disposed) return;
+    for (const c of rows) {
+      this.learn(c);
+      this.notedDuringSweep?.set(String(c.id ?? ""), c);
+    }
+    for (const c of rows) {
+      const p = typeof c.path === "string" ? c.path : "";
+      if (!p || c.status === "generating" || c.status === "failed") continue;
+      if (needsProxy(p)) this.enqueue("proxy", p);
+      if (isIndexable(p)) {
+        this.enqueue("transcript", p);
+        this.enqueue("loudness", p);
+      }
+    }
+    this.focus(this.lastTimeline, this.lastPlayhead);
   }
 
   /** The copy of the clip the person is looking at (under the playhead, else the first on the timeline) is built NEXT, if it is still waiting. The queue is the
@@ -535,7 +591,10 @@ export class IndexCoordinator {
    *  shows it with Relink, so nothing is attempted, reported or counted against it. Released to the
    *  next sweep, so Relink (which announces itself and re-sweeps) or a drive coming back picks it up. */
   private async parkedOffline(key: string, source: string): Promise<boolean> {
-    if (!(await this.store.offlineMedia(source).catch(() => null))) return false;
+    // The row the library last told us of, so a job does not read the whole library to ask.
+    const known = this.rowOf(source);
+    if (!(await this.store.offlineMedia(source, known ? [known] : undefined).catch(() => null)))
+      return false;
     this.seen.delete(key);
     return true;
   }
@@ -695,6 +754,7 @@ export class IndexCoordinator {
       store: this.store,
       runner: ready.runner,
       background: true,
+      libraryRow: (abs: string) => this.rowOf(abs),
     } as ClientToolContext;
     try {
       // A crashed page's transcription still at work holds the whisper turn, but only once this page
@@ -987,6 +1047,7 @@ export class IndexCoordinator {
       store: this.store,
       runner: ready.runner,
       background: true,
+      libraryRow: (abs: string) => this.rowOf(abs),
     } as ClientToolContext;
     try {
       for (let job = this.loudQ.shift(); job !== undefined && !this.disposed;) {

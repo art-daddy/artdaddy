@@ -338,6 +338,31 @@ describe("ProjectStoreAccess offline media (UJ-014)", () => {
     expect(await store.offlineMedia("media_gone")).toBeNull();
   });
 
+  // The indexer is told of an imported file before the library announces its row, and asks this before each of its
+  // jobs: reading the whole library to answer cost every film of a folder a read of everything linked before it
+  // (review-230 of backlog#740).
+  it("answers for a file by its path without reading the library while the file is there", async () => {
+    class ReadCountingFs extends MockFs {
+      libraryReads = 0;
+      override async readTextFile(path: string): Promise<string> {
+        if (path.endsWith("library.json")) this.libraryReads += 1;
+        return super.readTextFile(path);
+      }
+    }
+    const fs = new ReadCountingFs();
+    const { fs: seeded } = library();
+    for (const [k, v] of seeded.files) fs.set(k, v);
+    const store = new ProjectStoreAccess(DIR, fs);
+
+    expect(await store.offlineMedia(HERE)).toBeNull();
+    expect(await store.offlineMedia(HERE.replace(/\//g, "\\"))).toBeNull();
+    expect(fs.libraryReads).toBe(0);
+    // A file that is gone is named by its row, whichever separators ask for it.
+    expect(await store.offlineMedia(GONE.replace(/\//g, "\\"))).toMatchObject({ id: "media_gone" });
+    fs.touch(GONE);
+    expect(await store.offlineMedia(GONE)).toBeNull();
+  });
+
   // Every library change asks this of every linked file. Asked one file at a time, each question was a command the
   // desktop window's own thread waits for, and a folder link froze the window (backlog#740).
   it("asks about every linked file in one call where the filesystem can, and says what the one-row rule says", async () => {

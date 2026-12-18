@@ -292,14 +292,26 @@ export class TauriFs implements FsLike {
   async appendBytes(path: string, data: Uint8Array): Promise<void> {
     await writeFile(path, data, { append: true });
   }
-  async probeMedia(path: string, headBytes: number) {
+  async probeMedia(
+    path: string,
+    headBytes: number,
+    onRead?: (read: number, total: number) => void,
+  ) {
     // Byte progress goes straight to the import-jobs store, keyed by the path the caller
     // already registered. A Channel (not a global event) so concurrent probes can't be
-    // confused for one another, and the store ignores paths nobody is watching.
+    // confused for one another, and the store ignores paths nobody is watching. The caller hears
+    // it too (`onRead`): an outside agent's wait for one long film runs on it (backlog#747).
     const { Channel } = await import("@tauri-apps/api/core");
     const { useImportJobs } = await import("../store/importJobs");
     const onProgress = new Channel<{ read: number; total: number }>();
-    onProgress.onmessage = (m) => useImportJobs.getState().progress(path, m.read, m.total);
+    onProgress.onmessage = (m) => {
+      useImportJobs.getState().progress(path, m.read, m.total);
+      try {
+        onRead?.(m.read, m.total);
+      } catch {
+        /* a caller that cannot hear it must never cost the hash */
+      }
+    };
     const p = await invoke<{ id12: string; sha256: string; size: number; head: number[] }>(
       "probe_media_file",
       {

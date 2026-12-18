@@ -20,7 +20,7 @@ import { getUsage, subscribeUsage } from "../api/usage";
 import { BRAND } from "../brand";
 import { isOutOfCredits, pausedWithPlansOpen } from "../lib/outOfCredits";
 import DiscordCreditsCta from "./DiscordCreditsCta";
-import { listProjectFiles } from "../lib/files";
+import { followProjectFiles } from "../lib/libraryFollow";
 import { onOsDragOver, onOsDrop, webOwnsFileDrops } from "../lib/osDrop";
 import {
   acceptDroppedFiles,
@@ -304,20 +304,10 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     void send(first, withFootage);
   }, [projectId, transcriptId, aiReady, closing, streaming, uploading, turns, send, attachments]);
 
-  // Media list for the @ / Add-context picker; refetched on import (like FileTree).
+  // Media list for the @ / Add-context picker; follows the library like FileTree does.
   useEffect(() => {
     if (!projectId) return;
-    let cancelled = false;
-    const load = () =>
-      listProjectFiles(projectId)
-        .then((t) => !cancelled && setMedia(collectMediaRefs(t)))
-        .catch(() => undefined);
-    void load();
-    window.addEventListener("artdaddy:files-changed", load);
-    return () => {
-      cancelled = true;
-      window.removeEventListener("artdaddy:files-changed", load);
-    };
+    return followProjectFiles(projectId, { tree: (t) => setMedia(collectMediaRefs(t)) });
   }, [projectId]);
 
   // Read the LIVE editor state on demand (not via a subscription) so scrubbing

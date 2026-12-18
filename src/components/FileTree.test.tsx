@@ -367,6 +367,85 @@ describe("FileTree", () => {
       }
     });
   });
+
+  // review-230 of backlog#740: the panel read the whole project again on every file a folder import
+  // added, 1 + 2 + ... + N rows over the folder. The rows an announcement carries go into the tree
+  // shown; only a change the announcement cannot describe reads the project again.
+  describe("following the library while an import adds to it", () => {
+    const DIR = "/root/projects/p1";
+    const added = (dir: string, n: number) =>
+      new CustomEvent("artdaddy:files-changed", {
+        detail: {
+          full: false,
+          changes: [
+            {
+              dir,
+              rows: [
+                {
+                  id: `media_${n}`,
+                  filename: `take-${n}.mp4`,
+                  path: `D:/footage/take-${n}.mp4`,
+                  kind: "video",
+                  external: true,
+                },
+              ],
+            },
+          ],
+        },
+      });
+
+    it("shows each file the import adds without reading the project again, and reads it on any other change", async () => {
+      const before = useEditor.getState();
+      // take-2's file is gone: its tile must say so, like a full read would.
+      const offlineIds = vi.fn(
+        async (rows: { id: string }[]) =>
+          new Set(rows.filter((r) => r.id === "media_2").map((r) => r.id)),
+      );
+      useEditor.setState({
+        projectId: "p1",
+        store: { projectDir: DIR, offlineIds, resolveRef: vi.fn(async () => null) } as never,
+      });
+      try {
+        getFiles.mockResolvedValue(tree);
+        render(<FileTree projectId="p1" />);
+        await screen.findByText("clip.mp4");
+        const reads = getFiles.mock.calls.length;
+        for (const n of [1, 2, 3]) {
+          act(() => {
+            window.dispatchEvent(added(DIR, n));
+          });
+          expect(await screen.findByText(`take-${n}.mp4`)).toBeInTheDocument();
+        }
+        expect(getFiles).toHaveBeenCalledTimes(reads);
+        expect(screen.getByText("clip.mp4")).toBeInTheDocument();
+        const tile = (name: string) => screen.getByText(name).closest("button")!;
+        expect(within(tile("take-2.mp4")).getByText("Media Offline")).toBeInTheDocument();
+        expect(within(tile("take-3.mp4")).queryByText("Media Offline")).not.toBeInTheDocument();
+        // Only the new row is asked about each time, never the whole library.
+        expect(offlineIds.mock.calls.map(([rows]) => rows.map((r) => r.id))).toEqual([
+          ["media_1"],
+          ["media_2"],
+          ["media_3"],
+        ]);
+
+        // Another project's rows are not this one's.
+        await act(async () => {
+          window.dispatchEvent(added("/root/projects/p2", 9));
+          await new Promise((r) => setTimeout(r, 20));
+        });
+        expect(screen.queryByText("take-9.mp4")).not.toBeInTheDocument();
+        expect(getFiles).toHaveBeenCalledTimes(reads);
+
+        // A change it cannot describe (a removal, a relink) reads the project again.
+        act(() => {
+          window.dispatchEvent(new Event("artdaddy:files-changed"));
+        });
+        await waitFor(() => expect(getFiles).toHaveBeenCalledTimes(reads + 1));
+      } finally {
+        useEditor.setState({ projectId: before.projectId, store: before.store });
+      }
+    });
+  });
 });
 
 // The doors into the library the tests above do not open: pasting, the + button where there is no system dialog (the
