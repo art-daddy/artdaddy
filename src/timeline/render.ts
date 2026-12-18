@@ -588,15 +588,47 @@ function effectFilters(
   return out;
 }
 
-/** art-daddy/backlog#771: what a contained clip's transparent bars are padded in: any format with an alpha plane. A list,
- *  not one format: ffmpeg gives a filter the format the filters around it agree on, so a `custom` effect after the bars
- *  keeps the one it had before them (4:2:0 on its way to the compositor; RGB after an RGB grade or when it ends in
- *  `format=rgba`). yuva420p alone aborted a saved `crop=1:150:160:14,format=rgba` and took an odd crop's last column and
- *  row (measured on the bundled ffmpeg). Only formats with alpha: a custom that scales takes any format, and a pad before
- *  it took the source's, its bars opaque black. */
-const BARS_FORMAT = "format=pix_fmts=yuva420p|yuva422p|yuva444p|gbrap|rgba|bgra|argb|abgr|ya8";
-const PLANAR_ALPHA = "yuva420p|yuva422p|yuva444p|gbrap";
-const OPAQUE = "yuv420p|yuv422p|yuv444p|gbrp|rgb24|bgr24|gray";
+/** The YUV formats with alpha and 9 to 16 bits a sample that ffmpeg's pad and blend both take (there is no yuva420p12le). */
+const DEEP_YUVA =
+  "yuva420p9le|yuva422p9le|yuva444p9le|yuva420p10le|yuva422p10le|yuva444p10le|yuva422p12le|yuva444p12le|" +
+  "yuva420p16le|yuva422p16le|yuva444p16le";
+/** art-daddy/backlog#771: what a contained clip's transparent bars are padded in: a format with an alpha plane. A list,
+ *  not one format: ffmpeg gives a filter the format the filters around it agree on, so an RGB grade keeps RGB and a deep
+ *  picture keeps its bits (16 for 10). yuva420p alone took an odd crop's last column and row, and 8-bit formats alone cut a
+ *  10-bit picture to 8 bits (measured on the bundled ffmpeg). Only formats with alpha: a pad before a filter that takes any
+ *  format took the source's, its bars opaque black. No gbrap10le, 12le or 14le: the bundled ffmpeg scrambles a frame it
+ *  converts at the same size from planar RGB to planar RGB with alpha of the same depth (gbrp10le to gbrap10le, up to 16
+ *  bits; 155 levels off on a test picture), so a deep RGB picture takes gbrap16le, which it converts to cleanly (gbrp16le
+ *  itself, to gbrap16le, still meets it). */
+const BARS_FORMAT = `format=pix_fmts=yuva420p|yuva422p|yuva444p|gbrap|rgba|bgra|argb|abgr|ya8|${DEEP_YUVA}|gbrap16le|ya16le`;
+/** art-daddy/backlog#771, reviewed three times: the bars padded just before a `custom` effect take every format with alpha
+ *  the pad does. A custom is ffmpeg text saved against the box in the format it had there, and one that ends in a format of
+ *  its own (`crop=1:150:160:14,format=gbrap10le`) runs in it from the pad on, as the filters between agree on one format;
+ *  a format the list left out put the crop in the list's choice, where a crop one column wide in 4:2:0 rounds to none and
+ *  the export aborted (measured on the bundled ffmpeg). A deep planar-RGB picture the size of its box, before a custom that
+ *  takes any format, still meets the same-depth conversion above. */
+const BARS_BEFORE_CUSTOM = `${BARS_FORMAT}|gbrap10le|gbrap12le|gbrap14le|vuya|ayuv|uyva`;
+/** The formats with alpha blend multiplies in: a deep box's matte keeps its bits. */
+const PLANAR_ALPHA = `yuva420p|yuva422p|yuva444p|gbrap|${DEEP_YUVA}|gbrap16le`;
+/** The formats without alpha the built-in effects after a custom run in, deep ones included. No deep planar RGB: a deep
+ *  RGB box's colour takes 16-bit YUV, as gbrp16le back to gbrap16le meets the same-depth conversion above. */
+const OPAQUE =
+  "yuv420p|yuv422p|yuv444p|gbrp|rgb24|bgr24|gray|yuv420p9le|yuv422p9le|yuv444p9le|yuv420p10le|yuv422p10le|yuv444p10le|" +
+  "yuv420p12le|yuv422p12le|yuv444p12le|yuv420p14le|yuv422p14le|yuv444p14le|yuv420p16le|yuv422p16le|yuv444p16le|" +
+  "gray9le|gray10le|gray12le|gray14le|gray16le";
+
+/** How far from a pixel, in pixels, a built-in effect's filter reads to draw it: a blur's three sigmas, sharpening's and
+ *  clarity's half kernel, denoise's spatial strength four times; 0 for a filter that reads the pixel alone (or, as grain,
+ *  vignette, a chroma key and a grade, its colour and place). */
+function reachOf(filter: string): number {
+  const blur = /^gblur=sigma=([\d.]+)/.exec(filter);
+  if (blur) return 3 * Number(blur[1]);
+  const kernel = /^unsharp=luma_msize_x=(\d+)/.exec(filter);
+  if (kernel) return Math.floor(Number(kernel[1]) / 2);
+  const denoise = /^hqdn3d=(?:luma_spatial=)?([\d.]+)/.exec(filter);
+  if (denoise) return 4 * Number(denoise[1]);
+  return 0;
+}
 
 /** art-daddy/backlog#771: a contained clip's grade and effects from its first `custom` effect on (`customs`: the index in
  *  `preAlpha` of each custom's text), which run on the box with its bars. A custom is raw ffmpeg text and runs as it is.
@@ -604,16 +636,29 @@ const OPAQUE = "yuv420p|yuv422p|yuv444p|gbrp|rgb24|bgr24|gray";
  *  leaves (a chroma key's, else opaque) is multiplied by the box's (blend's `c3_mode=multiply`; the colour is the effects').
  *  Run on the box itself, a chroma key wrote the bars' alpha over, and denoise, vignette, a blur or grain, with no alpha
  *  format, painted them (measured on the bundled ffmpeg). The format before the split: split takes one format for all its
- *  outputs, so the colour branch's could otherwise take the alpha off both. `clip` keeps the labels apart. */
+ *  outputs, so the colour branch's could otherwise take the alpha off both. `clip` keeps the labels apart.
+ *  Reviewed three times: an effect that reads around each pixel (a blur, sharpening, clarity, denoise) read the bars' black
+ *  at the picture's edges, which a blur took to 135 where the picture is 235. Before such a run the bars' colour is the
+ *  picture's, spread out from its edges (its blur weighted by its alpha, in float, which reaches some 60 pixels a sigma
+ *  before it runs out, so the sigma grows with how far the run reads), laid under the picture by its alpha; a run that
+ *  reads each pixel alone keeps the graph it had. The overlay that lays it takes 8-bit formats alone, so such a box (and a
+ *  custom and pad before it that take any format) runs in 8 bits. */
 function onTheBox(preAlpha: readonly string[], customs: readonly number[], clip: number): string[] {
   const out: string[] = [];
   let run: string[] = [];
   const keepBars = (): void => {
     if (run.length === 0) return;
     const n = `${clip}n${out.length}`;
+    const reach = Math.max(...run.map(reachOf));
+    const spread =
+      reach > 0
+        ? `split=3[fxo${n}][fxw${n}][fxi${n}];` +
+          `[fxw${n}]format=pix_fmts=gbrapf32le,premultiply=inplace=1,gblur=sigma=${Math.max(1, Math.ceil(reach / 60))},unpremultiply=inplace=1[fxu${n}];` +
+          `[fxi${n}]alphaextract,negate[fxv${n}];[fxu${n}][fxv${n}]alphamerge[fxf${n}];[fxo${n}][fxf${n}]overlay=format=auto,`
+        : "";
     out.push(
       `${BARS_FORMAT},split=2[fxc${n}][fxm${n}];` +
-        `[fxc${n}]format=pix_fmts=${OPAQUE},${run.join(",")},format=pix_fmts=${PLANAR_ALPHA}[fxg${n}];` +
+        `[fxc${n}]${spread}format=pix_fmts=${OPAQUE},${run.join(",")},format=pix_fmts=${PLANAR_ALPHA}[fxg${n}];` +
         `[fxm${n}]format=pix_fmts=${PLANAR_ALPHA}[fxa${n}];[fxg${n}][fxa${n}]blend=c3_mode=multiply`,
     );
     run = [];
@@ -2405,20 +2450,32 @@ function buildSingleRenderCommand(
           // 320 x 180 box: on the picture alone, 180 x 180, ffmpeg refuses it and the whole export fails), so the bars go in just
           // before it, and it, the effects after it and the glow see the box as they always did: the built-in effects after it keep
           // the bars' alpha (onTheBox), and the glow's bloom leaves the bars out (below). A clip with nothing to run on its
-          // picture keeps its graph.
+          // picture keeps its graph. The pad before a custom takes every format with alpha the pad does (BARS_BEFORE_CUSTOM),
+          // so a custom that ends in a format of its own gets it, a 10-bit one included. `copy` before the pad when a grade,
+          // an effect or a bloom runs before it: the pad hands the filter before it a frame with room for the bars, and lifted
+          // blacks (colorlevels in a format with alpha), given a frame it may not change in place (fps keeps each frame it
+          // passes), wrote that wider frame wrongly: a third of the picture's alpha came out 0 and the frames changed from run
+          // to run (measured on the bundled ffmpeg; CI run 50341033359). With `copy` the grade writes a frame of its own, and
+          // copy copies it whole into the pad's.
           const pad = `pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black@0`;
           const customFrom = r.customs.length > 0 ? r.customs[0] : null;
           if (customFrom === null) {
-            if (glow !== null) barsAfterGlow = [BARS_FORMAT, pad];
-            else if (r.preAlpha.length > 0) graded = [...r.preAlpha, BARS_FORMAT, pad];
+            if (glow !== null) barsAfterGlow = [BARS_FORMAT, "copy", pad];
+            else if (r.preAlpha.length > 0) graded = [...r.preAlpha, BARS_FORMAT, "copy", pad];
             else pixels.push(pad);
           } else {
             glowOnBars = true;
             const onBox = onTheBox(r.preAlpha, r.customs, i);
             if (customFrom > 0)
-              graded = [...r.preAlpha.slice(0, customFrom), BARS_FORMAT, pad, ...onBox];
+              graded = [
+                ...r.preAlpha.slice(0, customFrom),
+                BARS_BEFORE_CUSTOM,
+                "copy",
+                pad,
+                ...onBox,
+              ];
             else {
-              pixels.push(BARS_FORMAT, pad);
+              pixels.push(BARS_BEFORE_CUSTOM, pad);
               graded = onBox;
             }
           }

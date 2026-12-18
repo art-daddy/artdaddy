@@ -11,9 +11,12 @@
 // grade or effect must still change it (a wheel's hue, from the same amount at the neutral hue). A glow must bloom a
 // contained picture as it blooms the same picture with no bars. A `custom` effect is ffmpeg text written against the box
 // with its bars, so it still gets that box, in the format it had there: a fixed-size crop of it keeps rendering, an odd
-// crop keeps its last row and column, and a custom that shrinks or enlarges it is drawn from the box's corner, every
-// pixel of it, as it always was. The built-in effects after a custom keep the bars transparent too (each video effect of
-// the catalog is walked after one), and a glow after a custom blooms the picture alone.
+// crop keeps its last row and column, a crop one column wide that ends in a format of its own (8 or 10 bits) keeps its
+// column, and a custom that shrinks or enlarges it is drawn from the box's corner, every pixel of it, as it always was.
+// The built-in effects after a custom keep the bars transparent too (each video effect of the catalog is walked after
+// one), those that read around each pixel (classed from the registry) draw a white square to its edges as they draw it
+// with no bars, and a glow after a custom blooms the picture alone. Every colour knob draws a contained white square as
+// it draws it with no bars (lifted blacks once drew the layer beneath through it).
 // Run: npx vitest run --config vitest.smoke.config.ts src/timeline/containBars.smoke.e2e.ts
 import { spawn } from "node:child_process";
 import { promises as fsp } from "node:fs";
@@ -503,7 +506,9 @@ it.each([
 // A custom that ends in `format=rgba` gets the box in RGB too: an odd crop keeps its last column and row (in yuva420p, both
 // went) and a crop one column wide renders (in yuva420p, it aborted the export). Each crop keeps the box's picture from where
 // it starts, drawn at the box's corner, against the same clip without the crop (or with only its `format=rgba`, the same
-// colours): its luma when its size is odd, as an odd-sized frame's chroma is resampled at a ratio other than two.
+// colours): its luma when its size is odd, as an odd-sized frame's chroma is resampled at a ratio other than two. Reviewed
+// three times: a saved crop that ends in a 10-bit format with alpha (gbrap10le, yuva444p10le) aborted the export once the
+// bars' formats were 8-bit alone, where before them it drew its column.
 const SAVED_CROPS: Array<{
   name: string;
   make: () => { fields: Any; whole: Any };
@@ -543,6 +548,15 @@ const SAVED_CROPS: Array<{
     kept: { x: 0, y: 0, w: 1, h: 150 },
     from: [160, 14],
   },
+  ...["gbrap10le", "yuva444p10le"].map((format) => ({
+    name: `a crop one column wide that ends in format=${format}`,
+    make: () => ({
+      fields: { effects: [effect("custom", { expr: `crop=1:150:160:14,format=${format}` })] },
+      whole: { effects: [effect("custom", { expr: `format=${format}` })] },
+    }),
+    kept: { x: 0, y: 0, w: 1, h: 150 },
+    from: [160, 14] as [number, number],
+  })),
   {
     name: "an odd crop after a grade",
     make: () => ({
@@ -635,6 +649,78 @@ it.each(GLOWS)(
   },
   120_000,
 );
+
+// art-daddy/backlog#771, reviewed three times: after a custom that leaves the box as it is, an effect that reads the pixels
+// around each one read the bars' black at the picture's edges: a blur took a white square's edge column to 135 where the
+// rest of it is 235. Each such effect after a custom must draw a contained white square as it draws the same square with
+// no bars, every pixel of it and its middle row flat edge to edge, in the export and in a look, at its defaults and at its
+// strongest (a blur of sigma 50 reads 150 pixels, past the 70 of the bars). Every video effect of the catalog is classed,
+// so a new one is walked here or said not to read around its pixels. Denoise passed before the fix too: ffmpeg's hqdn3d
+// leaves an edge of more than a few levels alone, so it reads the bars only beside a picture within a few levels of black.
+const SPATIAL = ["blur", "clarity", "denoise", "sharpen"];
+const NOT_SPATIAL: Record<string, string> = {
+  chroma: "keys each pixel by its own colour",
+  custom: "ffmpeg text, which runs as it is",
+  glow: "blooms the picture alone after a custom (the glow walk above)",
+  grain: "adds noise to each pixel",
+  motion: "mixes each pixel with the same pixel of the frames before it",
+  vignette: "darkens each pixel by where it is",
+};
+it("every video effect is classed as reading around its pixels or not, so the edge walk misses none", () => {
+  expect([...typesFor("video")].sort()).toEqual([...SPATIAL, ...Object.keys(NOT_SPATIAL)].sort());
+});
+/** Each number param of a video effect at its maximum. */
+function strongest(type: string): Record<string, unknown> {
+  const params = allEffects().find((e) => e.kind === "video" && e.id === type)!.params as Param[];
+  return Object.fromEntries(
+    params.filter((p) => p.type === "number").map((p) => [p.key, p.maximum ?? 1]),
+  );
+}
+for (const type of SPATIAL)
+  for (const at of ["at its defaults", "at its strongest"])
+    it(`effect ${type} after a custom effect, ${at}, draws a contained white square to its edges, as with no bars`, async () => {
+      const params = at === "at its strongest" ? strongest(type) : {};
+      const fields = {
+        effects: [effect("custom", { expr: KEEPS_THE_BOX }), effect(type, params)],
+      };
+      const tag = `edge-${type}-${at.replace(/\W+/g, "-")}`;
+      for (const [kind, render] of RENDERS) {
+        const got = await render(scene(fields, whiteSquare), tag);
+        const want = await render(
+          scene({ ...fields, ...UNPADDED }, whiteSquare),
+          `${tag}-unpadded`,
+        );
+        const off = worst(got, want, () => true);
+        const row = [...got.subarray((H / 2) * W + SQUARE.x, (H / 2) * W + SQUARE.x + SQUARE.w)];
+        expect(off.diff, `${kind}: off the square with no bars at ${off.at}`).toBeLessThanOrEqual(
+          1,
+        );
+        expect(
+          Math.max(...row) - Math.min(...row),
+          `${kind}: the middle row's luma, edge to edge: ${row.slice(0, 6)} ... ${row.slice(-6)}`,
+        ).toBeLessThanOrEqual(1);
+      }
+    }, 120_000);
+
+// art-daddy/backlog#771, reviewed three times, then its CI: the filter before the bars' pad wrote the pad's own frame, which
+// is wider than the picture, and lifted blacks (colorlevels, in a format with alpha after round 3) wrote it wrongly when the
+// frame it got was one it could not change in place: a third of the picture's alpha came out 0, so the layer beneath showed
+// through, and the frames changed from run to run (CI run 50341033359, joinSpans.smoke.e2e.ts). The walk above did not see
+// it: such a picture still differs from the layer beneath and from the clip ungraded. A grade works on each pixel alone, so
+// every colour knob must draw a contained white square as it draws the same square graded with no bars, every pixel within
+// 4 levels: after an RGB grade the picture with bars goes to YUV in another place than the one with none, 232 for 235 at
+// most (measured on the bundled ffmpeg, before and after the fix); lifted blacks drew the red beneath, 81 for 235.
+for (const knob of COLOUR_KNOBS)
+  it(`colour ${knob.key} draws a contained white square as it draws it with no bars`, async () => {
+    const { color } = gradeFor(knob.key, knob.type, knob.default);
+    const tag = `square-${knob.key}`;
+    for (const [kind, render] of RENDERS) {
+      const got = await render(scene({ color }, whiteSquare), tag);
+      const want = await render(scene({ color, ...UNPADDED }, whiteSquare), `${tag}-unpadded`);
+      const off = worst(got, want, () => true);
+      expect(off.diff, `${kind}: off the square with no bars at ${off.at}`).toBeLessThanOrEqual(4);
+    }
+  }, 120_000);
 
 /** The alpha the contained layer is drawn with at each pixel: the same frame over a black layer and over a white one
  *  differs by (1 - alpha) times what the two layers differ by, wherever it is drawn, whatever its colours. */
