@@ -109,15 +109,47 @@ $TIPS
 EOF
   fi
 
-  # The files the pushed commits touch, leaving out commits a remote-tracking branch already holds.
+  # The files the pushed commits touch, leaving out commits a remote-tracking branch already holds. git lists them with
+  # -z, each name whole and ended by a NUL. Without -z, git quotes and escapes a name that holds a byte outside ASCII, a
+  # double quote, a backslash or a control character (src/cafe.ts with an accented e came out as "src/caf\303\251.ts"):
+  # no rule below matched it, and the file went unchecked (art-daddy/backlog#845). The rules below read one name a line,
+  # so a name with a line break refuses the push, as does a listing that fails: its empty list would let the checks
+  # below pass without running them. The list goes through a file because a shell variable cannot hold a NUL. git gives
+  # the hooks it runs a PATH with /usr/bin, where tr and rm are; a shell started another way (a test, a run by hand) may
+  # lack it.
+  case ":$PATH:" in
+    *:/usr/bin:*) ;;
+    *) PATH="$PATH:/usr/bin" ;;
+  esac
+  LISTED=$(git rev-parse --git-path "pre-push-changed.$$")
   CHANGED=""
   while read -r tip base; do
     [ -n "$tip" ] || continue
     if git cat-file -e "$base^{commit}" 2>/dev/null; then
-      CHANGED="$CHANGED$(git log --format= --name-only --no-renames "$tip" --not "$base" --remotes </dev/null)$NL"
+      git log --format= --name-only --no-renames -z "$tip" --not "$base" --remotes </dev/null >"$LISTED"
     else
-      CHANGED="$CHANGED$(git log --format= --name-only --no-renames "$tip" --not --remotes </dev/null)$NL"
+      git log --format= --name-only --no-renames -z "$tip" --not --remotes </dev/null >"$LISTED"
     fi
+    # $? is the status of the git log that ran
+    if [ $? -ne 0 ]; then
+      rm -f "$LISTED"
+      echo "[pre-push] could not list the files the commits up to $tip change (git log failed) - push aborted."
+      exit 1
+    fi
+    # the line breaks of the list and then a dot: a lone dot when no name holds one, nothing when tr fails
+    BREAKS=$(LC_ALL=C tr -dc '\n' <"$LISTED" && echo .)
+    FILES=$(LC_ALL=C tr '\000' '\n' <"$LISTED")
+    READ=$?
+    rm -f "$LISTED"
+    if [ "$READ" -ne 0 ] || [ -z "$BREAKS" ]; then
+      echo "[pre-push] could not read the list of the files the commits up to $tip change (tr failed) - push aborted."
+      exit 1
+    fi
+    if [ "$BREAKS" != . ]; then
+      echo "[pre-push] a file the commits up to $tip change has a line break in its name, which this check cannot read - rename it. Push aborted."
+      exit 1
+    fi
+    CHANGED="$CHANGED$FILES$NL"
   done <<EOF
 $TIPS
 EOF

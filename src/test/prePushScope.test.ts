@@ -232,6 +232,23 @@ class Sandbox {
     return git(this.repo, "rev-parse", "HEAD");
   }
 
+  // A commit of a file under a name a file system may refuse (Windows takes no double quote or line break in a name): the
+  // name goes into git's index only, with the content of a committed file, and the working tree never holds it.
+  changeInIndex(message: string, name: string): string {
+    const blob = git(this.repo, "rev-parse", "HEAD:src/feature/lonely.ts");
+    git(
+      this.repo,
+      "-c",
+      "core.protectNTFS=false",
+      "update-index",
+      "--add",
+      "--cacheinfo",
+      `100644,${blob},${name}`,
+    );
+    git(this.repo, "-c", "core.protectNTFS=false", "commit", "-q", "-m", message);
+    return git(this.repo, "rev-parse", "HEAD");
+  }
+
   // The environment of a shell that pushes, with the stand-ins first on PATH.
   env(environment: Record<string, string> = {}): Record<string, string> {
     const env: Record<string, string> = {};
@@ -718,6 +735,90 @@ describe.skipIf(SHELL === null)(
       },
       SLOW,
     );
+
+    // Without -z, git quotes and escapes a name that holds a byte outside ASCII, a double quote, a backslash or a control
+    // character: src/feature/café.ts came out as "src/feature/caf\303\251.ts". No rule of the quick check matched such a
+    // name, so a push that changed only such files passed having checked none of them.
+    describe("a changed file whose name git quotes", () => {
+      const CAFE = "src/feature/caf\u00e9.ts";
+      const CAFE_TEST = "src/feature/caf\u00e9.test.ts";
+      const accented = (box: Sandbox): string =>
+        box.change("accented", {
+          [CAFE]: "export const cafe = 1;\n",
+          [CAFE_TEST]: "export {};\n",
+        });
+
+      it(
+        "outside ASCII, it is formatted, type-checked and tested like any other",
+        () => {
+          const box = sandbox();
+          const tip = accented(box);
+
+          const pushed = box.push([line("refs/heads/work/x", tip)]);
+
+          expect(pushed.status, pushed.output).toBe(0);
+          expect(ran(pushed, "npx prettier")).toEqual([
+            `npx prettier --check ${CAFE_TEST} ${CAFE}`,
+          ]);
+          expect(ran(pushed, "npx tsc")).toHaveLength(1);
+          expect(ran(pushed, "npx vitest run")).toEqual([
+            `npx vitest run --passWithNoTests ${CAFE_TEST}`,
+          ]);
+        },
+        SLOW,
+      );
+
+      it.each([
+        ["the format check", "npx prettier*"],
+        ["the type check", "npx tsc*"],
+        ["its test", "npx vitest run*"],
+      ])(
+        "outside ASCII, a failure of %s refuses the push",
+        (_step, failing) => {
+          const box = sandbox();
+          const tip = accented(box);
+
+          const pushed = box.push([line("refs/heads/work/x", tip)], { HOOK_TEST_FAIL: failing });
+
+          expect(pushed.status, pushed.output).not.toBe(0);
+          expect(pushed.output).toMatch(/FAILED/);
+          expect(pushed.output).not.toContain("quick check passed");
+        },
+        SLOW,
+      );
+
+      it(
+        "with a double quote, it is read whole: the type check runs, and its failure refuses the push",
+        () => {
+          const box = sandbox();
+          const tip = box.changeInIndex("quoted", 'src/feature/say "hi".ts');
+
+          const passed = box.push([line("refs/heads/work/x", tip)]);
+          const failed = box.push([line("refs/heads/work/x", tip)], { HOOK_TEST_FAIL: "npx tsc*" });
+
+          expect(passed.status, passed.output).toBe(0);
+          expect(ran(passed, "npx tsc")).toHaveLength(1);
+          expect(failed.status, failed.output).not.toBe(0);
+          expect(failed.output).toContain("type check FAILED");
+        },
+        SLOW,
+      );
+
+      it(
+        "with a line break, which the check cannot read a name a line, it refuses the push",
+        () => {
+          const box = sandbox();
+          const tip = box.changeInIndex("two lines", "src/feature/two\nlines.ts");
+
+          const pushed = box.push([line("refs/heads/work/x", tip)]);
+
+          expect(pushed.status, pushed.output).not.toBe(0);
+          expect(pushed.output).toContain("line break in its name");
+          expect(ran(pushed, "npx")).toEqual([]);
+        },
+        SLOW,
+      );
+    });
 
     // Two pushes once reached origin with no passing hook, each at the moment the shell running `git push` was stopped:
     // the hook's next write went to a closed pipe, its shell died of SIGPIPE, and Git for Windows took that death for a
