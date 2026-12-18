@@ -267,7 +267,10 @@ impl Supervisor {
       if run.running.remove(&step).is_none() { return; }
       run.last_code = code;
       let succeeded = code == Some(0) && error.is_none();
-      if succeeded { run.done.insert(step); }
+      if succeeded {
+        run.done.insert(step);
+        job.told.remove(&step);
+      }
       if cancelled || run.failure.is_some() { Vec::new() }
       else if succeeded {
         let first_not_done = run.frontier();

@@ -158,7 +158,7 @@ import {
   parseNativeDiagnostics,
   type NativeRunFacts,
 } from "./nativeDiagnostics";
-import { causeOf } from "../api/exportReason";
+import { causeAt, causeOf } from "../api/exportReason";
 import { attempts, type Restarted, type RestartLink } from "./exportAttempts";
 import { checkForExport } from "./exportReads";
 import {
@@ -978,21 +978,23 @@ function namesHardwareEncoder(error: string): boolean {
  *  Method, automatically disabled", art-daddy/backlog#591), and that is not the chip failing. */
 const FAILURE_WORDS = /\b(?:errors?|fail(?:s|ed|ure)?|cannot|can't|could not|unable)\b/i;
 
-/** Whether a worker said, anywhere in what the app process kept of the run, that a hardware encoder failed: a line that names one
- *  with words of a failure. */
+/** Whether a worker said, anywhere in `stderr`, that a hardware encoder failed: a line that names one with words of a failure. */
 function hardwareEncoderFailedIn(stderr: string): boolean {
   return stderr
     .split(/\r?\n/)
     .some((line) => HARDWARE_ENCODER_WORDS.test(line) && FAILURE_WORDS.test(line));
 }
 
-/** What the app process kept of a failed run, for the rule below: all it printed (the failure's own words carry an excerpt of
- *  it, which can leave out the line that names the encoder), its own word on how the worker of the step the run failed on ended
- *  (a failed export's output ends with that step's own, jobs.rs `end_with_own_words`), and the engine the run was on. An export
- *  with no app process (the page ran it) has its excerpt alone. */
+/** What the app process kept of a failed run, for the rule below. `step` is the evidence of the step the app process selected as
+ *  the one the run failed on, alone (jobs.rs `JobView::failed_step_stderr`): all that step printed, which can hold the line that
+ *  names the encoder where the failure's own words carry only an excerpt, and the app process's own word on how that step's
+ *  worker ended and why it failed. What another step said (a segment that ended well beside it, its chip's warning at its start
+ *  among it) is never in it: the job's whole output is the report's, not this rule's (review 187-r3, round 5). `null`: the app
+ *  process ran the export and names no step it failed on (a run it never saw fail, an export it found ended after a restart).
+ *  Absent: no app process ran it (the page did), and the failure's own words are all there is. `engine` is the engine the run
+ *  was on. */
 export interface FailedRunEvidence {
-  readonly stderr?: string;
-  readonly encoder?: NativeRunFacts["encoder"];
+  readonly step?: string | null;
   readonly engine?: string;
 }
 
@@ -1001,23 +1003,25 @@ export interface FailedRunEvidence {
  *  ended with an error before anything else was stopped. A worker that also reads the sources (one pass, a segment) and ended
  *  with an error is told by its words alone. A worker that did not run the chip's encoder (a part of a sequence, the sound, the
  *  join that copies the segments, a step that never started) is never the chip's. */
-function encoderGaveOut(run: FailedRunEvidence): boolean {
-  const end = run.encoder;
+function encoderGaveOut(end: NativeRunFacts["encoder"], engine: string | undefined): boolean {
   if (!end?.chip) return false;
-  return end.ended === "faulted" || (end.ended === "failed" && run.engine === "partition-pipes-v1");
+  return end.ended === "faulted" || (end.ended === "failed" && engine === "partition-pipes-v1");
 }
 
 /** THE rule for a failure the graphics chip can cause, which everything that answers for one reads: the chip set aside, the
  *  export's story, Try again on the processor and the app's own restart on it (the restart's facts carry this answer). It names
  *  the maker of the chip the export ran on when the failure is something a chip can cause and not the disk's, the sources', the
- *  PC's memory, a Cancel or the person's. A failure that is only "the render failed" is the chip's when its cause names the
- *  chip's encoder; when a worker said the chip's encoder failed anywhere in what the app process kept of the run, unless the app
- *  process says the encoder was stopped for something else first (a part, a limit, a Cancel); or when the chip's encoder gave
- *  out by itself (a crash prints nothing). It is never the chip's when the app process says the step the run failed on ran no
- *  chip's encoder (a part, the sound, the join that copies the segments, a step that never started): what the other steps said,
- *  a chip's warning at its start among it, is not that step's failure (review 187-r3, B2). A broken source file or a filter that
- *  cannot be made fails the same way on any encoder and names neither. A file that did not pass its check, or a hang, cannot be
- *  told apart from the chip's fault and is taken as one: the processor is the encode that is known to work. */
+ *  PC's memory, a Cancel or the person's. A failure that is only "the render failed" is the chip's only on the evidence of the
+ *  step it failed on ({@link FailedRunEvidence}): when that step's cause names the chip's encoder; when that step's worker said
+ *  the chip's encoder failed, unless the app process says the encoder was stopped for something else first (a part, a limit, a
+ *  Cancel); or when the chip's encoder gave out by itself (a crash prints nothing). It is never the chip's when the app process
+ *  says the step the run failed on ran no chip's encoder (a part, the sound, the join that copies the segments, a step that never
+ *  started), nor for what another step said, a chip's warning at its start among it: a segment that warned and ended well does not
+ *  make the filter another segment failed in the chip's (review 187-r3, B2 and round 5). A broken source file or a filter that
+ *  cannot be made fails the same way on any encoder and names neither. Without the app process, the failure's own words are read;
+ *  with one that names no failed step, only its own account of why the run failed, the last it told. A file that did not pass its
+ *  check, or a hang, cannot be told apart from the chip's fault and is taken as one: the processor is the encode that is known to
+ *  work. */
 export function chipFailureOf(
   choice: ChoiceFacts | undefined,
   error: string,
@@ -1027,11 +1031,14 @@ export function chipFailureOf(
   const code = failureOf(error).code;
   if (code === "verification_failed" || code === "time_limit") return choice.encoder;
   if (code !== "render_failed" && code !== "unknown") return null;
-  if (run.encoder && !run.encoder.chip) return null;
-  if (namesHardwareEncoder(error)) return choice.encoder;
-  if (run.encoder?.ended !== "stopped" && hardwareEncoderFailedIn(run.stderr ?? ""))
-    return choice.encoder;
-  return encoderGaveOut(run) ? choice.encoder : null;
+  if (run.step === undefined) return namesHardwareEncoder(error) ? choice.encoder : null;
+  if (run.step === null)
+    return causeAt(error) >= 0 && namesHardwareEncoder(error) ? choice.encoder : null;
+  const encoder = parseNativeDiagnostics(run.step).encoder;
+  if (encoder && !encoder.chip) return null;
+  if (causeAt(run.step) >= 0 && namesHardwareEncoder(run.step)) return choice.encoder;
+  if (encoder?.ended !== "stopped" && hardwareEncoderFailedIn(run.step)) return choice.encoder;
+  return encoderGaveOut(encoder, run.engine) ? choice.encoder : null;
 }
 
 /** Say at once that a cancel was asked for this export, whether or not it has stopped yet. */
@@ -2879,11 +2886,12 @@ async function settle(x: Settle): Promise<void> {
       );
     }
   }
-  // What the app process kept of a failed run (all it printed, its own word on how the encoder ended): the one rule for a failure the
-  // graphics chip can cause reads it, for every export that failed, a clip of a call or an export a later page adopted included. And the
-  // decision to start the export again by itself wants it too (the memory it reached, the limit that fired), with how much memory the PC
-  // has now. Read here, while a Cancel still reaches the export, and for any failure of an export this page started: the reasons decide
-  // which of them is theirs (a memory stop, a stop for standing still, a chip), and the others are refused with their own word.
+  // What the app process kept of a failed run (all it printed, its own word on how the encoder ended, and the evidence of the step it
+  // failed on alone): the one rule for a failure the graphics chip can cause reads that step's, for every export that failed, a clip
+  // of a call or an export a later page adopted included. And the decision to start the export again by itself wants the whole of it
+  // (the memory it reached, the limit that fired), with how much memory the PC has now. Read here, while a Cancel still reaches the
+  // export, and for any failure of an export this page started: the reasons decide which of them is theirs (a memory stop, a stop for
+  // standing still, a chip), and the others are refused with their own word.
   const evidence = error && !cancelled ? await readRunEvidence(x) : null;
   const failedRun =
     evidence && x.story && retries.has(x.jobId)
@@ -2909,8 +2917,7 @@ async function settle(x: Settle): Promise<void> {
   const chipFailure =
     error && !cancelled
       ? chipFailureOf(x.meta?.choice, error, {
-          stderr: evidence?.stderr,
-          encoder: evidence?.diagnostics.encoder,
+          step: evidence?.failedStep,
           engine: x.meta?.calibration?.engine,
         })
       : null;
@@ -3058,6 +3065,9 @@ async function settle(x: Settle): Promise<void> {
 interface RunEvidence {
   stderr: string;
   diagnostics: ReturnType<typeof parseNativeDiagnostics>;
+  /** The evidence of the step the app process says the run failed on, alone (`FailedRunEvidence.step`): `null` when it names
+   *  none, absent when no app process ran the export. */
+  failedStep?: string | null;
 }
 
 /** What the app process said about a failed run, and what the PC has now: what a decision to start the export again reads. */
@@ -3066,10 +3076,15 @@ interface FailedRun extends RunEvidence {
 }
 
 async function readRunEvidence(x: Settle): Promise<RunEvidence> {
-  const views = x.supervisor ? await x.supervisor.list().catch(() => [] as JobView[]) : [];
+  if (!x.supervisor) return { stderr: "", diagnostics: parseNativeDiagnostics("") };
+  const views = await x.supervisor.list().catch(() => [] as JobView[]);
   const native = views.find((view) => view.id === x.jobId);
   const stderr = native ? jobStderr(native) : "";
-  return { stderr, diagnostics: parseNativeDiagnostics(stderr) };
+  return {
+    stderr,
+    diagnostics: parseNativeDiagnostics(stderr),
+    failedStep: native?.failed_step_stderr ?? null,
+  };
 }
 
 async function freeBytesNow(destPath: string): Promise<number | null> {

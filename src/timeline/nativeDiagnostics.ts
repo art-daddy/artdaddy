@@ -44,7 +44,8 @@ export interface NativeRunFacts {
    *  it ran a graphics chip's encoder (`chip`: the final encode of an export on a chip, or a segment of one) and how it ended. The
    *  app process prints it once that worker has gone, so a worker's own words never come after it; and a failed export's output
    *  ends with the failed step's own, told again when a step beside it spoke after it, or with one that says the step's worker
-   *  never started (jobs.rs `end_with_own_words`). One that cannot be read leaves this out. */
+   *  never started (jobs.rs `end_with_own_words`). One that cannot be read leaves this out. The rule for a failure of the chip
+   *  reads it from the evidence of the failed step alone (jobs.rs `JobView::failed_step_stderr`, exportQueue.ts `chipFailureOf`). */
   encoder?: { readonly final: boolean; readonly chip: boolean; readonly ended: EncoderEnd };
 }
 

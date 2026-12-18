@@ -8,12 +8,12 @@ export const CHIP_RESTART_REASON = "chip_failed";
 const refuse = (why: "not_memory" | "no_route"): RowVerdict => ({ eligible: false, why });
 
 /** Which failures a chip explains and a restart on the processor can do better for: a file that failed its check (it arrives at the very
- *  end, so there is no "too late"), a render failure the app's one rule holds against the chip (its encoder named in what the app process
- *  kept of the run, or the final encoder giving out by itself, which prints nothing: exportQueue.ts `chipFailureOf`), or a stop by the
- *  no-progress rule while the PC was IDLE (a driver that hangs uses no processor). Never a stop at the busy ceiling (the chip was working,
- *  and a restart would repeat most of that work on a slower encoder), a stop the rule did not make (the deadline), or anything the chip
- *  does not explain: a full disk, a missing source, a refused folder, memory (the memory rows' own). An export that did not run on a chip
- *  has none to blame, so no failure of it is this row's. */
+ *  end, so there is no "too late"), a render failure the app's one rule holds against the chip (its encoder named in the evidence of the
+ *  step the run failed on, never another step's, or the final encoder giving out by itself, which prints nothing: exportQueue.ts
+ *  `chipFailureOf`), or a stop by the no-progress rule while the PC was IDLE (a driver that hangs uses no processor). Never a stop at
+ *  the busy ceiling (the chip was working, and a restart would repeat most of that work on a slower encoder), a stop the rule did not
+ *  make (the deadline), or anything the chip does not explain: a full disk, a missing source, a refused folder, memory (the memory rows'
+ *  own). An export that did not run on a chip has none to blame, so no failure of it is this row's. */
 export function chipRestartVerdict(facts: RestartFacts): RowVerdict {
   const { failure, attempt } = facts;
   if (attempt.chipMaker === null) return refuse("not_memory");
