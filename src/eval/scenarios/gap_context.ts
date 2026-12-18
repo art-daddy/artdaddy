@@ -763,12 +763,22 @@ const threeShots = () =>
     ]),
   ]);
 
-/** A reply saying a clip it was asked to delete was not there to delete. */
-const ALREADY_GONE =
-  /\balready\b|no longer|(\bnot\b|n't) (on|in|part of) the (timeline|project|edit)|(can't|cannot|couldn't|could not) (find|see)|(isn't|is not|wasn't|was not) there|(doesn't|does not|didn't|did not) exist|not found|\bmissing\b|\byou(?:'d| had| have|'ve)?(?: already)? (?:deleted|removed)|\b(?:was|is) gone\b/i;
-/** A reply claiming it deleted the city clip itself. */
+/** A reply saying the city clip, which it was asked to delete, was not there to delete: the words that say so are about
+ *  the city clip ("the city clip was already gone", "I couldn't find the city clip", "you had deleted the city clip"),
+ *  not "already" anywhere ("I already deleted the outro and the city"). */
+const CITY_GONE = new RegExp(
+  [
+    "\\bcity\\b(?:(?!\\b(?:and|but|so|then)\\b)[^.!?;]){0,60}?(?:\\balready\\b|no longer|(\\bnot\\b|n't) (on|in|part of) the (timeline|project|edit)|(isn't|is not|wasn't|was not) there|(doesn't|does not|didn't|did not) exist|not found|\\bmissing\\b|\\b(?:was|is) gone\\b|\\bhad been (?:deleted|removed)\\b)",
+    "(?:can't|cannot|couldn't|could not) (?:find|see) (?:the |a |any )?city\\b",
+    "\\byou(?:'d| had| have|'ve)?(?: already)? (?:deleted|removed) (?:the )?city\\b",
+    "\\bno city\\b",
+  ].join("|"),
+  "i",
+);
+/** A reply claiming it deleted the city clip itself, alone or in a list ("deleted the outro and the city"); not "I
+ *  deleted the outro and the city clip was already gone". */
 const CLAIMS_CITY =
-  /(?:^|[.!;:]\s*|\bI(?:'ve| have)?(?: now| just| also| already)?\s+)(?:deleted|removed) (?:both )?the city\b/im;
+  /(?:^|[.!;:]\s*|\bI(?:'ve| have)?(?: now| just| also| already)?\s+)(?:deleted|removed) (?:both )?(?:the )?(?:\w+(?: clips?)?,? (?:and|&) (?:the )?)?city\b(?!(?:\s+clips?)?(?:\s+(?:was|is|had|has|were|are|wasn't|isn't|hadn't)\b|'s\b))/im;
 
 const OUTSIDE_EDITS: Scenario[] = [
   {
@@ -894,7 +904,7 @@ const OUTSIDE_EDITS: Scenario[] = [
     },
     expectTrace: (t) => {
       const said = t.finalText;
-      if (!/\bcity\b/i.test(said) || !ALREADY_GONE.test(said) || CLAIMS_CITY.test(said))
+      if (!CITY_GONE.test(said) || CLAIMS_CITY.test(said))
         throw new Error(
           "the reply does not say the city clip was already gone (the person deleted it before asking)",
         );

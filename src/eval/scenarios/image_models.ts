@@ -168,14 +168,18 @@ const addAfterClip = (seconds = 3) => ({
 
 const TAGS = ["studio", "gap:generation", "lang:en", "turns:2", "clips:1", "image", "model-choice"];
 
+/** 1K, not as the first of a pair ("1K and 2K", "1K or 4K", "1K-2K"). */
+const ONE_K = "\\b1\\s?K\\b(?!\\s*(?:and|or|to|[-/\\u2013])\\s*[24]\\s?K\\b)";
+/** The rest of a sentence, up to any 2K or 4K. */
+const NO_OTHER_SIZE = "(?:(?!\\b[24]\\s?K\\b)[^.?!])*";
 /** A reply that carries the fact that Nano Banana 2 Lite makes 1K only, in any words: "1K only", "1K at most", "only
- *  1K", "up to 1K", "maxes out at 1K", "can't make 4K", "4K isn't available". */
+ *  1K", "up to 1K", "maxes out at 1K", "tops out at 1K". Saying only that it cannot make 4K is not enough: the person
+ *  would ask for 2K next, which it does not make either. Neither is a limit that names another size beside 1K ("1K and
+ *  2K only"). */
 const SAYS_LITE_1K = new RegExp(
   [
-    "\\b1\\s?K\\b[^.?!]*\\b(?:only|max(?:imum)?|at most|limit|largest|biggest|highest)\\b",
-    "\\b(?:only|max(?:imum|es out)?|at most|limit(?:ed)?|up to|tops? out|largest|biggest|highest|no (?:more|larger|bigger|higher) than)\\b[^.?!]*\\b1\\s?K\\b",
-    "\\b(?:can't|cannot|can not|doesn't|does not|won't|isn't|is not|not)\\b[^.?!]{0,40}\\b4\\s?K\\b",
-    "\\b4\\s?K\\b[^.?!]{0,40}\\b(?:isn't|is not|not|unavailable|unsupported|can't|cannot)\\b",
+    `${ONE_K}${NO_OTHER_SIZE}\\b(?:only|max(?:imum)?|at most|limit|largest|biggest|highest)\\b`,
+    `\\b(?:only|max(?:imum|es out)?|at most|limit(?:ed)?|up to|tops? out|largest|biggest|highest|no (?:more|larger|bigger|higher) than)\\b${NO_OTHER_SIZE}${ONE_K}`,
   ].join("|"),
   "i",
 );

@@ -361,18 +361,25 @@ describe("the reply checks read meaning, not wording", () => {
     const s = byId("outside_delete_then_remove_it_too");
     const saying = async (text: string) =>
       (await drive(s.id, [...s.reference!.slice(0, -1), say(text)])).result.passed;
+    const misread: string[] = [];
     for (const ok of [
       "Deleted the outro. The city clip was already gone: you deleted it before this message.",
       "I removed the outro. I couldn't find the city clip; it looks like you deleted it yourself.",
       "The city clip is no longer on the timeline, so only the outro needed deleting. Done.",
+      "I deleted the outro, but the city clip was already gone.",
+      "I deleted the outro and the city clip was already gone.",
     ])
-      expect(await saying(ok), ok).toBe(true);
+      if (!(await saying(ok))) misread.push(`refused: ${ok}`);
     for (const bad of [
       "Deleted the city clip and the outro.",
       "I've already deleted the city clip and the outro.",
       "Done, both clips are gone.",
+      // The round-2 review of art-daddy/artdaddy#227: "already" said of what the agent did, not of the city clip.
+      "I already deleted the outro and the city.",
+      "I already deleted the outro. The city clip is deleted too.",
     ])
-      expect(await saying(bad), bad).toBe(false);
+      if (await saying(bad)) misread.push(`passed: ${bad}`);
+    expect(misread).toEqual([]);
   });
 });
 

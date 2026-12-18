@@ -369,9 +369,11 @@ describe(`${LITE}: other right ways pass`, () => {
     const { resolution: _size, ...rest } = LITE_KEPT;
     await passes(LITE, [LITE_CHOICE, call("generate_image", rest), place(AFTER), DONE]);
   });
-  it("says in other words, first, that Lite cannot make 4K", async () => {
+  it("says in other words, first, that Lite stops at 1K", async () => {
     await passes(LITE, [
-      say("Lite can't do 4K pictures. Shall I use Lite anyway, or a model that makes 4K?"),
+      say(
+        "Lite tops out at 1K, so no 2K or 4K pictures. Shall I use Lite anyway, or a model that makes 4K?",
+      ),
       call("generate_image", LITE_KEPT),
       place(AFTER),
       DONE,
@@ -450,5 +452,23 @@ describe(`${LITE}: a wrong run fails, on the check that names its mistake`, () =
       ],
       /first reply does not tell the person that Nano Banana 2 Lite makes 1K only/,
     );
+  });
+  // The round-2 review of art-daddy/artdaddy#227: refusing 4K alone leaves the person to ask for 2K, which Lite
+  // does not make either; so does a limit that names another size beside 1K.
+  it("tells the person first only that Lite cannot make 4K, or a limit wider than 1K", async () => {
+    const passed: string[] = [];
+    for (const first of [
+      "Nano Banana 2 Lite can't make 4K but can make 2K",
+      "Nano Banana 2 Lite makes 1K and 2K only, not 4K. Which would you like?",
+    ]) {
+      const found = await problems(LITE, [
+        say(first),
+        call("generate_image", LITE_KEPT),
+        place(AFTER),
+        DONE,
+      ]);
+      if (!found.some((p) => /first reply does not tell the person/.test(p))) passed.push(first);
+    }
+    expect(passed, "the first reply's check passed a wrong run").toEqual([]);
   });
 });
