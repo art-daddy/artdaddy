@@ -672,13 +672,39 @@ test("the harness page refuses a cold pass that is not cold before it queues the
   assert.ok(rule > 0 && rule < refusal && refusal < queued, "the cold-start rule must be applied, and the run stopped, before the cold export is queued");
   assert.doesNotMatch(page, /historySamples\s*!==?\s*0/, "the page must use the shared rule, not its own copy of it");
   assert.match(page, /pageOrigin: location\.origin/, "a result must say which origin its page was served from");
+  // Cold under every identity the queue's door could file the run under (exporterHistory.ts), not only the compiled plan's.
+  const everyIdentity = page.indexOf("startsUnderEveryIdentity(historyBefore");
+  assert.ok(everyIdentity > 0 && everyIdentity < rule, "a cold pass must be cold under every identity the door could admit");
+});
+
+// The queue's door can build the export again before it runs it (render.ts `planned`: as the switches off build it where the four threads are
+// not kept, the frugal build, a gentler rung), and the run is filed under the identity of the build that ran. A pass that read its encoder,
+// threads, history and records from the plan it compiled looked for its repeat's history under the wrong identity (review of
+// art-daddy/artdaddy#190, round 6), so it reads them from the job the app process was handed (exporterHistory.ts `admittedRun`).
+test("the harness page reads what ran, and its history, from the job the app process was handed, not from the plan it compiled", async () => {
+  const page = await readFile(new URL("./exporterNative.ts", import.meta.url), "utf8");
+  assert.match(page, /from "\.\/exporterHistory"/, "the page reads what ran through the shared module");
+  const queued = page.indexOf("const queued = await queueRenderJob(context, { plan, admission: captured, destPath: destination");
+  const read = page.indexOf("render_job");
+  const admitted = page.indexOf("admittedRun(handed)");
+  const result = page.indexOf("const result: Record<string, unknown> = { caseId: definition.id");
+  assert.ok(read > 0 && read < queued, "the job the app process was handed is read while it runs");
+  assert.ok(queued < admitted && admitted < result, "what ran is read after the run and before its result is written");
+  const fields = page.slice(result, page.indexOf("};", result));
+  for (const field of ["encoder: admitted", "encoderThreads: admitted", "calibrationEncoder: admitted", "historySamples: start.", "estimateSeconds: start.",
+    "localCalibration: filed", "calibrationRecords: filed"])
+    assert.ok(fields.includes(field), `the result's ${field.split(":")[0]} is read from what ran`);
+  assert.doesNotMatch(page, /calibrationEncoder = plan\.encoder/, "the compiled plan's encoder is not what the run is filed under");
+  assert.doesNotMatch(page, /estimateExportFromHistory\(/, "the page asks the estimator only through the shared module, under the identity that ran");
+  assert.ok(page.indexOf("check(admitted", admitted) > 0, "a pass whose job could not be read fails, never reports the compiled plan in its place");
 });
 
 // The queue's door plans an export by what its producer can do (render.ts `planned`): only one the app can start again by itself keeps the
-// streamed final's four x264 threads (art-daddy/backlog#596); any other is built on the threads before them, and its run is filed under their
-// history identity. A promise pass measures the Export dialog's export, which can, so it is queued as that one is. Queued without saying so,
-// its run was filed under another identity than the one the page reads, and the repeat found no history of its own (P6 on 889a90f6).
-test("the harness page queues a promise pass as the Export dialog queues its export, so the history identity it reads is the one that runs", async () => {
+// streamed final's four x264 threads (art-daddy/backlog#596); any other is built as the switches off build it, and its run is filed under that
+// build's history identity. A promise pass measures the Export dialog's export, which can, so it is queued as that one is. Queued without saying
+// so, it measured an export the dialog does not run, and its repeat found no history of its own (P6 on 889a90f6). Which identity the run is
+// filed under is read from the job the app process was handed (the test above).
+test("the harness page queues a promise pass as the Export dialog queues its export, so it measures the export the dialog runs", async () => {
   const page = await readFile(new URL("./exporterNative.ts", import.meta.url), "utf8");
   const queued = page.indexOf("const queued = await queueRenderJob(context, { plan, admission: captured, destPath: destination");
   assert.ok(queued > 0, "the promise pass's queue call was not found");
@@ -688,7 +714,7 @@ test("the harness page queues a promise pass as the Export dialog queues its exp
 
 test("the native proof's source set names every harness module a run depends on", async () => {
   const source = await readFile(new URL("./exporterNative.mjs", import.meta.url), "utf8");
-  for (const name of ["exporterVite.mjs", "exporterColdStart.mjs", "exporterQualification.mjs", "exporterConformance.ts"])
+  for (const name of ["exporterVite.mjs", "exporterColdStart.mjs", "exporterQualification.mjs", "exporterConformance.ts", "exporterHistory.ts"])
     assert.ok(source.includes(`"scripts/qa/${name}"`), `${name} is missing from the proof's source set`);
 });
 

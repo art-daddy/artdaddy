@@ -11,11 +11,12 @@ import { buildLeanRenderCommand, buildRenderCommand, queueRenderJob } from "../.
 import { listExportRecords, whenExportEnds, whenExportsSettle, whenExportTelemetrySettles } from "../../src/timeline/exportQueue";
 import { ensureTimeline } from "../../src/timeline/engine";
 import { resolveExportResources } from "../../src/platform/host";
-import { estimateExportFromHistory, type ExportCalibration } from "../../src/timeline/exportOptions";
+import { type ExportCalibration } from "../../src/timeline/exportOptions";
 import { __setExportConfirmationForTests } from "../../src/lib/confirm";
 import { useExportJob } from "../../src/store/exportJob";
 import { coldStartFailure } from "./exporterColdStart.mjs";
 import { CONFORMANCE_ENGINES, conformanceEncoderThreads, conformancePlan, conformanceTimeline } from "./exporterConformance";
+import { admittedRun, comparableUnder, finalEncode, historyUnder, startsUnderEveryIdentity, type HandedJob } from "./exporterHistory";
 
 const params = new URLSearchParams(location.search);
 const root = params.get("root") ?? "";
@@ -249,28 +250,33 @@ async function exercise(): Promise<void> {
     const plan = photos?.plan === "export-dialog-lean" ? await buildLeanRenderCommand(context, timeline, stage, options)
       : buildRenderCommand(timeline, stage, options);
     mark("compiled");
-    // The history identity the product compiled into this plan. The harness never carries its own copy of the encoder policy.
+    // The history identity the product compiled into this plan. The harness never carries its own copy of the encoder policy. It is not the
+    // identity the run is filed under wherever the queue's door builds the export again before it runs it (render.ts `planned`: the threads before
+    // art-daddy/backlog#596 where the old count's peak says four do not fit, the frugal build, a gentler rung), so what ran, and the history this
+    // pass is read against, come from the job the app process was handed (exporterHistory.ts; review of art-daddy/artdaddy#190, round 6).
     check(plan.encoder !== undefined, "The compiled plan carries no encoder history identity");
-    const calibrationEncoder = plan.encoder;
-    const comparable = () => useExportJob.getState().calibrations.filter((sample) => sample.workload.width === definition.width &&
-      sample.workload.height === definition.height && sample.workload.durationSeconds === definition.durationSeconds &&
-      sample.workload.peakMediaLayers === definition.videoLayers && sample.encoder === calibrationEncoder);
-    const historySamples = comparable().length;
-    // The product's own estimator over the real history, asked exactly as the export request asks it.
-    const estimateSeconds = estimateExportFromHistory(plan.workload, plan.output, "medium", plan.selection.backend,
-      useExportJob.getState().calibrations, calibrationEncoder).seconds;
+    const line = { width: definition.width, height: definition.height, durationSeconds: definition.durationSeconds, videoLayers: definition.videoLayers };
+    // What the product had before this pass, read after the run under the identity the door admitted, as the export request asked its estimator.
+    const historyBefore = [...useExportJob.getState().calibrations];
     // A cold export is one the product has nothing to measure from. It does not ask for that (it guesses from the size and asks only when the
     // guess is long), but it must really be cold: that only holds if no earlier run's history reached this page (a web view whose storage
     // outlives the app can carry it over). Say so now, before minutes of encoding, instead of letting a later check fail with a misleading message.
-    const historyAtStart = useExportJob.getState().calibrations.map(describeSample);
-    const notCold = label === "cold" ? coldStartFailure({ historySamples, estimateSeconds }) : null;
-    check(!notCold, `The ${definition.id} cold pass is not cold (${notCold}). An earlier run's history reached this run, so the run is void: ` +
-      JSON.stringify({ origin: location.origin, estimateSeconds, historyAtStart }));
+    // Which identity the door admits is known only once the run is handed over, so a cold pass must be cold under every one it could admit.
+    const historyAtStart = historyBefore.map(describeSample);
+    const warm = label === "cold" ? startsUnderEveryIdentity(historyBefore, line, { workload: plan.workload, output: plan.output, quality: options.quality })
+      .map((start) => ({ ...start, failure: coldStartFailure({ historySamples: start.historySamples, estimateSeconds: start.estimateSeconds }) }))
+      .find((start) => start.failure !== null) : undefined;
+    const notCold = warm?.failure ?? null;
+    check(!notCold, `The ${definition.id} cold pass is not cold (${notCold}, filed under ${warm?.engine} ${warm?.encoder}). An earlier run's ` +
+      "history reached this run, so the run is void: " +
+      JSON.stringify({ origin: location.origin, estimateSeconds: warm?.estimateSeconds ?? null, historyAtStart }));
     const resources = await resolveExportResources(destination);
     mark("resourcesReady");
     const confirmationOffset = preflightRequests.length;
     let promiseId = "";
     let scratchPath: string | undefined;
+    // The job the app process was handed, as it keeps it while the job runs (its delivery's `render_job`, cleared once the follow-ups are done).
+    let handed: HandedJob | undefined;
     let scratchRead: Promise<void> | undefined;
     let scratchError: unknown;
     let readiness: "ready" | "not_ready" | "unknown" = "unknown";
@@ -281,14 +287,19 @@ async function exercise(): Promise<void> {
         if (view.state === "running") mark("running");
       }
       if (view.id !== promiseId || view.state !== "running" || scratchRead) return;
-      scratchRead = invoke<Array<{ id: string; render_scratch?: { path: string } }>>("jobs_export_intents")
-        .then((entries) => { scratchPath = entries.find((entry) => entry.id === promiseId)?.render_scratch?.path; })
+      scratchRead = invoke<Array<{ id: string; render_scratch?: { path: string }; render_job?: HandedJob | null }>>("jobs_export_intents")
+        .then((entries) => {
+          const entry = entries.find((one) => one.id === promiseId);
+          scratchPath = entry?.render_scratch?.path;
+          handed = entry?.render_job ?? undefined;
+        })
         .catch((error: unknown) => { scratchError = error; });
     });
     // Queued as the Export dialog queues the person's export (render.ts `exportTimelineTool`: `restartable`), so the queue's door plans it as it
-    // plans theirs: the streamed final keeps x264's four threads where it keeps them for them (render.ts `planned`, art-daddy/backlog#596), and the
-    // history identity read above is the one that runs. Queued without it, the door builds the threads before #596 and files the run under their
-    // identity: the pass measured an export the dialog does not run, and its repeat found no history of its own. This page offers no retry, so a
+    // plans theirs: the streamed final keeps x264's four threads where it keeps them for them (render.ts `planned`, art-daddy/backlog#596). Queued
+    // without it, the door builds the threads before #596 everywhere: the pass measured an export the dialog does not run. Where the door builds
+    // the export again even so (the old count's peak on this PC says four threads do not fit), the run is filed under the identity of the build
+    // that ran, which is read from the job the app process was handed, never from the plan compiled above. This page offers no retry, so a
     // memory stop fails the pass instead of being started again, as any failure of a promise pass does.
     const queued = await queueRenderJob(context, { plan, admission: captured, destPath: destination, stagePath: stage,
       filename: `${name}.mp4`, quality: "medium" }, { restartable: true });
@@ -314,10 +325,16 @@ async function exercise(): Promise<void> {
       delivery.identity?.sha256 === measured?.sha256 && delivery.identity?.size === measured?.size &&
       linked?.sha256 === measured?.sha256 && linked?.size === measured?.size &&
       records.jobs.find((entry) => entry.id === queued.job_id)?.status === "done";
+    // What ran: the job the app process was handed, its final encode and the identity its run is filed under; read as nothing where the app
+    // started the export again by itself, whose job this pass did not read. The history this pass started from, and the records its run left,
+    // are read under that identity: the repeat pass finds the cold pass's run where the product filed it.
+    const admitted = outcome?.job_id === queued.job_id ? admittedRun(handed) : null;
+    const start = admitted ? historyUnder(historyBefore, line, admitted.identity) : { historySamples: null, estimateSeconds: null };
+    const filed = admitted ? comparableUnder(useExportJob.getState().calibrations, line, admitted.identity.encoder) : [];
+    const compiledFinal = finalEncode(plan.args);
     const result: Record<string, unknown> = { caseId: definition.id, pass: label, profile: input.profile, kind: definition.kind, destination, jobId: queued.job_id,
-      encoder: plan.args[plan.args.lastIndexOf("-c:v") + 1],
-      // The encoder's own thread flag follows its codec; the decoders' flags come before the inputs, so they are not read as the encoder's.
-      encoderThreads: ((at) => at >= 0 ? plan.args[at + 1] : null)(plan.args.indexOf("-threads:v", plan.args.lastIndexOf("-c:v"))), calibrationEncoder,
+      encoder: admitted?.encoder ?? null, encoderThreads: admitted?.encoderThreads ?? null, calibrationEncoder: admitted?.identity.encoder ?? null,
+      compiledEncoder: plan.encoder, compiledEncoderThreads: compiledFinal.encoderThreads,
       readiness,
       state: outcome?.state ?? "missing", error: outcome?.error ?? null, elapsedMs: exportElapsedMs, phaseMs,
       projectFrames: frames, partitions: plan.steps?.length ?? 0, columns, rows, imageHeight,
@@ -325,16 +342,21 @@ async function exercise(): Promise<void> {
       fastEncoderProbe: fastEncoderProbe || null,
       localFastEnabled: !!fastEncoderProbe,
       resources, workload: plan.workload,
-      allowanceSamples: allowance.samples, historySamples, estimateSeconds, pageOrigin: location.origin, historyAtStart,
+      allowanceSamples: allowance.samples, historySamples: start.historySamples, estimateSeconds: start.estimateSeconds,
+      pageOrigin: location.origin, historyAtStart,
       publicationVerified, finalIdentity: delivery?.identity,
       stagingCleaned: !(await exists(stage)), scratchCleaned: !!scratchPath && !(await exists(scratchPath)),
       scratchEvidenceError: scratchError ? String(scratchError) : null,
       preflight: preflightRequests.slice(confirmationOffset),
-      localCalibration: comparable().at(-1) ?? null,
-      calibrationRecords: comparable().length };
+      localCalibration: filed.at(-1) ?? null,
+      calibrationRecords: filed.length };
     const combined = coldPass ? { ...result, coldPass } : result;
     await writeTextFile(joinPath(root, "promise-native-result.json"), JSON.stringify(combined));
     check(outcome?.state === "done", `Promise ${label} export failed: ${JSON.stringify(result)}`);
+    const unread = scratchError ? String(scratchError) : outcome?.job_id !== queued.job_id ? `the app started it again as ${outcome?.job_id}` :
+      !handed ? "its job was not read while it ran" : "its job carried no command or no history identity";
+    check(admitted, `Promise ${label} export: what the app process ran was not read (${unread}), so its history identity is unknown: ` +
+      JSON.stringify(result));
     return combined;
     };
     const coldResult = await runPromiseExport("cold");
