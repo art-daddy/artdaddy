@@ -2,7 +2,7 @@
 // poster (library/thumbnails/<id>.jpg, falling back to an image source), text
 // clips show their text in the clip's own colour. Browser-only (asset-URL
 // resolution + <img>), so it's excluded from unit coverage like ClipWaveform.
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactElement, type SyntheticEvent } from "react";
 
 import { resolveSourceUrl } from "../preview/resolve";
 import { onMediaDerived } from "../preview/mediaDerived";
@@ -11,6 +11,8 @@ import { kindOf, needsPreviewProxy } from "../media/formats";
 import type { Clip } from "../timeline/model";
 import { joinWords } from "../timeline/wordJoin";
 import { INTERNAL_DIR, type ProjectStoreAccess } from "../tools/store";
+import { wordsForThePerson } from "./jobNoteSummary";
+import NotEnoughCreditsLink, { useNotEnoughCreditsOffer } from "./NotEnoughCreditsLink";
 
 /** library/<id>.<ext> -> internals/cache/thumbnails/<id>.jpg (or null if the source
  *  isn't a library clip). Falls back to the generated poster when absent. */
@@ -36,17 +38,47 @@ function clipText(clip: Clip): string {
   return "";
 }
 
+const stop = (e: SyntheticEvent) => e.stopPropagation();
+
+/** A failed clip whose generation was refused for not enough credits, where paid plans are open: the words the job note
+ *  gives and, under them, the same way to plans (a clip a few seconds long is too narrow for both on one line). It sits
+ *  over the clip's name, which would otherwise be drawn across the words. Anything else (another failure, or paid plans
+ *  closed) keeps the generic state, `generic`. */
+function FailedForCredits({ reason, generic }: { reason: string; generic: ReactElement }) {
+  const words = wordsForThePerson(reason);
+  const offered = useNotEnoughCreditsOffer(words);
+  if (!offered) return generic;
+  return (
+    <span className="pointer-events-none absolute inset-0 z-[1] flex flex-col justify-center gap-0.5 overflow-hidden bg-red-950 px-2 text-[11px] font-semibold leading-tight text-red-200">
+      <span className="truncate">
+        Generation failed <span className="font-normal">— {words}</span>
+      </span>
+      {/* The clip drags on pointer down and selects on click: a click on the offer opens plans and does neither. */}
+      <span
+        className="pointer-events-auto self-start whitespace-nowrap"
+        onPointerDown={stop}
+        onClick={stop}
+      >
+        <NotEnoughCreditsLink text={words} />
+      </span>
+    </span>
+  );
+}
+
 export function ClipThumbnail({
   store,
   clip,
   kind,
   status,
+  reason,
 }: {
   store: ProjectStoreAccess | null | undefined;
   clip: Clip;
   kind: string;
   /** "generating" | "failed" when this clip's media is not ready yet. */
   status?: string;
+  /** Why the media failed, as its job recorded it (editor `mediaErrors`). */
+  reason?: string;
 }) {
   const source = typeof clip.media_ref === "string" ? clip.media_ref : "";
   const isText = kind === "text" || clip.kind === "text";
@@ -95,7 +127,7 @@ export function ClipThumbnail({
   // otherwise it reads as an ordinary clip that renders black.
   if (status === "generating" || status === "failed") {
     const failed = status === "failed";
-    return (
+    const generic = (
       <span
         className={`pointer-events-none absolute inset-0 flex items-center truncate px-2 text-[11px] font-semibold ${
           failed ? "bg-red-950/60 text-red-200" : "shimmer bg-black/40 text-white/90"
@@ -104,6 +136,7 @@ export function ClipThumbnail({
         {failed ? "Generation failed" : "Generating\u2026"}
       </span>
     );
+    return failed && reason ? <FailedForCredits reason={reason} generic={generic} /> : generic;
   }
 
   if (isText) {

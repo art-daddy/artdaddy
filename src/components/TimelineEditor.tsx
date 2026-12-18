@@ -318,6 +318,7 @@ export default function TimelineEditor() {
   const selectedRange = useEditor((s) => s.selectedRange);
   const mediaNames = useEditor((s) => s.mediaNames);
   const mediaStatus = useEditor((s) => s.mediaStatus);
+  const mediaErrors = useEditor((s) => s.mediaErrors);
   const mediaOffline = useEditor((s) => s.mediaOffline);
   // A Set because this is read once per drawn clip; `?? []` because a partially-built store
   // (tests, a project mid-load) has no offline list yet and a missing one is not "everything
@@ -1743,6 +1744,7 @@ export default function TimelineEditor() {
                               clip={c}
                               kind={String(tr.kind ?? "")}
                               status={mediaStatus?.[String(c.media_ref ?? "")]}
+                              reason={mediaErrors?.[String(c.media_ref ?? "")]}
                             />
                           )}
                           {tr.kind !== "text" && (
