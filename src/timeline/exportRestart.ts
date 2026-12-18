@@ -87,8 +87,10 @@ export interface RestartFacts {
     readonly stopKind: "idle" | "ceiling" | null;
     readonly stopSeconds: number | null;
     /** The app's one rule for a failure the graphics chip can cause (exportQueue.ts `chipFailureOf`) holds this failure against the
-     *  chip: its encoder is named in what the app process kept of the run, or the final encoder gave out by itself (a crash prints
-     *  nothing). The same answer sets the chip aside and makes Try again use the processor. Absent: it does not. */
+     *  chip: the evidence of the step the run failed on names its encoder or says the final encoder gave out by itself (a crash
+     *  prints nothing), or the page saw the finished file's picture fail its check, or the no-progress rule stopped it while the PC
+     *  was idle. Never what the job's whole output says. The same answer sets the chip aside and makes Try again use the processor,
+     *  and the chip's row restarts nothing without it (chipRestart.ts). Absent: it does not. */
     readonly chipCaused?: boolean;
   };
   readonly attempt: {
