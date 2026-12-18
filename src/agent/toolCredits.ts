@@ -5,6 +5,8 @@
 // (tools/genJobs.ts). A paid tool whose charge the app is not told, or whose record is gone, makes the total unknown: never a
 // smaller number than the chat was charged.
 
+import { isNotRunAnswer } from "../lib/stopped";
+
 /** The paid tools whose order reports what they were charged. */
 export const GENERATION_TOOLS: ReadonlySet<string> = new Set([
   "generate_image",
@@ -49,6 +51,7 @@ function placeholdersOf(result: Record<string, unknown>): string[] {
  *  - A generation that went out counts what its record says it was charged; while it runs it counts nothing yet (nothing is
  *    charged before its result is stored). One that was refused before going out names no placeholder and cost nothing.
  *  - Any other paid tool (a paid look at a picture or a video) is unknown: its answer says nothing of credits.
+ *  - A call the chat answered itself, never run (a new message replaced its approval card), cost nothing.
  *  - A call the chat never heard back from, in a turn that is over, may have been charged: unknown.
  *  - `jobs` null: the project's record cannot be read (yet), so a generation's charge is not known. */
 export function paidToolCredits(
@@ -70,6 +73,7 @@ export function paidToolCredits(
         if (turn.status === "streaming" || turn.status === "awaiting") continue;
         return null;
       }
+      if (isNotRunAnswer(result)) continue;
       if (!GENERATION_TOOLS.has(name)) return null;
       const refs = placeholdersOf(result);
       if (refs.length === 0) continue;

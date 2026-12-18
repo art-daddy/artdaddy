@@ -102,6 +102,8 @@ import {
   unansweredCalls,
 } from "./chatTranscript";
 import { isChatId } from "./chatFiles";
+import { closeReplaced } from "./replacedTurn";
+import { notRunAnswer } from "../lib/stopped";
 import { DEFAULT_EFFORT, DEFAULT_MODEL } from "./chatControls";
 import { undoFlags, localSession } from "./chatSession";
 import { projectConfig } from "./projectConfig";
@@ -691,12 +693,29 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         if (count) persistCurrentSession();
         break;
       }
-      case "turn_paused":
-        set({
+      case "turn_paused": {
+        const canContinue = Boolean((data as Record<string, unknown>)?.can_continue);
+        // Paused at the step cap, nothing runs until the person presses Continue, so the turn is no longer streaming
+        // (no "working..." beside "continue to iterate?"). Continue sets it streaming again. Paused at an approval
+        // gate, the turn stays "awaiting": it waits for the person's OK.
+        set((s) => ({
           session: data as SessionState,
-          canContinue: Boolean((data as Record<string, unknown>)?.can_continue),
-        });
+          canContinue,
+          ...(canContinue
+            ? {
+                turns: withLast(s.turns, (t) =>
+                  t.status === "streaming" ? { ...t, status: "done" } : t,
+                ),
+              }
+            : {}),
+        }));
+        if (canContinue) {
+          // Where the turn has left the timeline so far, and saved as finished: a reload reads it as it was.
+          stampTimelineAfter();
+          persistCurrentSession();
+        }
         break;
+      }
       case "turn_done": {
         const providerSnapshot =
           ((data as Record<string, unknown>)?.provider_snapshot as
@@ -1451,6 +1470,25 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     queueMicrotask(syncJobSink);
   }
 
+  /** End the turn a new message replaces, if it is still live (waiting for the person's OK): "done", with the calls its
+   *  runner never ran answered as not run and its reply's note saying so (store/replacedTurn.ts). Returns the ids it
+   *  answered. The turn's telemetry and the wake for words still hear "abandoned" from supersede(). */
+  function endReplacedTurn(): Set<string> {
+    const last = get().turns.at(-1);
+    if (last?.status !== "streaming" && last?.status !== "awaiting") return new Set();
+    const unrun = currentRunner?.unrunCalls ?? [];
+    let notRun: string[] = [];
+    finishTurn((s) => ({
+      pending: null,
+      turns: withLast(s.turns, (t) => {
+        const out = closeReplaced(t, unrun);
+        notRun = out.notRun;
+        return out.turn;
+      }),
+    }));
+    return new Set(notRun);
+  }
+
   return {
     projectId: null,
     transcriptId: null,
@@ -1595,9 +1633,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     },
 
     send: async (text, attachments = [], opts) => {
-      const { projectId, streaming, closing, switching, turns, pendingMentions } = get();
+      const { projectId, streaming, closing, switching, pendingMentions } = get();
       // closing = admission fence (finding #2); switching = a chat is being put away or opened
       if (!projectId || streaming || closing || switching || !text.trim()) return;
+      // The turn this message replaces (one waiting for the person's OK) ends here, before this one is added: nothing
+      // will run for it any more, and the calls it never ran are answered as not run.
+      const notRun = endReplacedTurn();
+      const { turns } = get();
       const ed = useEditor.getState();
       const clientOwned = Boolean(ed.store) && ed.projectId === projectId;
       const mentions = pendingMentions;
@@ -1635,7 +1677,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // below is rejected by the guard at the top of send() -- otherwise it would
       // slip through (streaming was previously only set inside runTurn) and orphan
       // THIS turn as an eternal "streaming" spinner (RF8).
-      carriedDebt = [...carriedDebt, ...(currentRunner?.takeUnsentResults() ?? [])];
+      // The calls the replaced turn never ran owe the answer its transcript now holds, so the two say the same.
+      carriedDebt = [
+        ...carriedDebt,
+        ...(currentRunner?.takeUnsentResults() ?? []).map((r) =>
+          notRun.has(r.call_id) ? { ...r, result: notRunAnswer() } : r,
+        ),
+      ];
       supersede();
       const host = openToolHost(projectId);
       // Publish THIS turn's execution BEFORE awaiting the host warm-up, so a project

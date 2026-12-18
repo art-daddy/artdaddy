@@ -23,6 +23,32 @@ export function isStoppedAnswer(answer: unknown): boolean {
   );
 }
 
+/** The answer of a call that never ran because the person sent a new message while it waited for their OK. It reads
+ *  like a stopped call (the person's own action), and tells the model it was not run and may be asked for again. */
+export function notRunAnswer(): {
+  ok: false;
+  error: typeof STOPPED_ERROR;
+  not_run: true;
+  reason: string;
+} {
+  return {
+    ok: false,
+    error: STOPPED_ERROR,
+    not_run: true,
+    reason:
+      "the user sent a new message before this call ran; call it again if the new message still needs it",
+  };
+}
+
+/** Whether a call's answer says it never ran (see {@link notRunAnswer}). */
+export function isNotRunAnswer(answer: unknown): boolean {
+  return (
+    typeof answer === "object" &&
+    answer !== null &&
+    (answer as { not_run?: unknown }).not_run === true
+  );
+}
+
 /** Whether what a tool threw is what being aborted looks like: an AbortError, or words that say so
  *  ("signal is aborted without reason", "The user aborted a request", "encode failed: cancelled").
  *  Only meaningful together with the turn's Stop flag: an abort nobody asked for is a failure. */

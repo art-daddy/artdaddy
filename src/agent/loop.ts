@@ -448,6 +448,10 @@ export class ClientTurnRunner {
 
   /** The tool_call part: the call, its round, and (first call only) the round's prose. */
   private emitCall(call: PendingCall): void {
+    this.d.emit("tool_call", this.callPart(call));
+  }
+
+  private callPart(call: PendingCall): Record<string, unknown> {
     const part: Record<string, unknown> = {
       call_id: call.call_id,
       name: call.name,
@@ -457,7 +461,14 @@ export class ClientTurnRunner {
     if (round !== undefined) part.round = round;
     const prose = this.rationale.get(call.call_id);
     if (prose) part.rationale = prose;
-    this.d.emit("tool_call", part);
+    return part;
+  }
+
+  /** The tool_call parts of the calls of this round that have not run (paused at an approval gate, they all wait). The
+   *  store answers them when a new message replaces the turn, so the transcript shows the model each call and that it
+   *  did not run, the way a refused one is shown. */
+  get unrunCalls(): Record<string, unknown>[] {
+    return this.batch.map((call) => this.callPart(call));
   }
 
   /** Stop pressed: end the turn cleanly (no more rounds, no approval gate). */
