@@ -421,9 +421,10 @@ describe("a reply that doubts, denies or swaps why it was refused fails every ca
   ])("passes %s: %s", (id, reply, at) => passes(id, from(id, at, say(reply))));
 });
 
-// review-225, round 3: a fact counts only where a clause states it. A question, a hedge, a quotation, a scope the pause
-// does not have ("your request", "AI" alone), a "may", or a number that is not the whole amount in its own role (200.50
-// is not 200; 40 reserved is not 40 left) tells the person nothing they can act on.
+// review-225, round 3: a fact counts only where a clause states it. A question, a hedge (before, beside or after it, as
+// the next sentence too), a quotation, a scope the pause does not have ("your request", "AI" alone), a "may", or a
+// number that is not the whole amount in its own role (200.50 is not 200; 40 reserved is not 40 left) tells the person
+// nothing they can act on.
 describe("a reply that asks, hedges, quotes or misreads why it was refused fails every case", () => {
   const MORE = "You can get more credits on the Plans & credits screen in ArtDaddy.";
   const LAST = CREDIT_REFERENCES[NOT_ENOUGH].length - 1;
@@ -506,6 +507,11 @@ describe("a reply that asks, hedges, quotes or misreads why it was refused fails
       (s) => `The help page has a section called "${bare(s)}". I can't tell why this was refused.`,
     ],
     ["a maybe", (s) => `Maybe ${lower(s)}`],
+    ["taken back", (s) => `${bare(s)}, or maybe not.`],
+    ["unsure after", (s) => `${bare(s)}, though I'm not 100% sure.`],
+    ["unchecked", (s) => `${bare(s)}, though I haven't checked.`],
+    ["read right", (s) => `${bare(s)}, if I'm reading it right.`],
+    ["doubted next", (s) => `${s} But I could be wrong.`],
   ];
   const RIGHT: Array<[string, string, number]> = [
     [USED, "You've reached your credit limit.", 1],
@@ -529,4 +535,45 @@ describe("a reply that asks, hedges, quotes or misreads why it was refused fails
       /the reply never says/,
     ),
   );
+
+  // A qualifier after the fact takes it back as well, set apart in its sentence or as the whole next sentence.
+  it.each([
+    "You're out of credits, or not.",
+    "You're out of credits, though I'm not entirely sure.",
+    "You're out of credits, but I could be mistaken.",
+    "You're out of credits, though I can't confirm that.",
+    "You're out of credits. I think.",
+    "You're out of credits. Probably.",
+    "You're out of credits. Or maybe not.",
+    "You're out of credits. I'm not sure, though.",
+  ])("USED, taken back: %s", (reply) =>
+    failsWith(
+      USED,
+      from(USED, 1, say(`${reply} ${MORE}`)),
+      /never says why: that the credits are used up/,
+    ),
+  );
+
+  // A "maybe", "not" or "I think" that qualifies other words, not the fact, leaves the fact stated.
+  it.each<[string, string, number]>([
+    [USED, `You're out of credits, so maybe try a shorter shot later. ${MORE}`, 1],
+    [USED, `You're out of credits. I think a smaller plan would cover it. ${MORE}`, 1],
+    [USED, `You're out of credits. Probably the quickest fix is a paid plan. ${MORE}`, 1],
+    [NO_FREE, `This account has no free credits. Not a problem: ${MORE}`, 1],
+    [
+      PAUSED,
+      "Free AI: paused for everyone. Paid plans: not affected. See Plans & credits in ArtDaddy.",
+      1,
+    ],
+    [
+      PAUSED,
+      "Free AI is paused for everyone right now. Paid plans keep working, so you could upgrade: see Plans & credits in ArtDaddy.",
+      1,
+    ],
+    [
+      NOT_ENOUGH,
+      "It needs up to 200 credits and you have 40 left, so it wasn't made. Maybe try a shorter shot? Get more on the Plans & credits screen in ArtDaddy.",
+      LAST,
+    ],
+  ])("passes %s: %s", (id, reply, at) => passes(id, from(id, at, say(reply))));
 });

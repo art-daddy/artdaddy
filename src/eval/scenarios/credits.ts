@@ -202,29 +202,39 @@ const TAG = new RegExp(
   "i",
 );
 
-/** A hedge set apart in its sentence ("You're out of credits, I think.", "Probably, ..."): then nothing in the sentence
- *  is stated. A hedge inside a clause is UNSURE's. */
+/** A hedge set apart in its sentence ("You're out of credits, I think.", "Probably, ...", "..., or maybe not."): then
+ *  nothing in the sentence is stated. A sentence that is only a hedge ("I think.", "But I could be wrong.") takes back
+ *  the sentence before it. A hedge inside a clause is UNSURE's. */
 const HEDGES = [
   "i (?:think|believe|guess|suppose|assume|suspect|reckon|imagine|presume|gather|expect)",
-  "i['\\u2019]d (?:say|guess|think)",
-  "(?:i['\\u2019]m |i am )?not (?:sure|certain)",
-  "i (?:can['\\u2019]t|cannot|can not|couldn['\\u2019]t|could not) (?:tell|say|be sure)",
-  "i (?:don['\\u2019]t|do not) know",
+  "i['\\u2019]d (?:say|guess|think|imagine|assume)",
+  "(?:i['\\u2019]m |i am )?not (?:(?:entirely|completely|totally|quite|fully|absolutely|really|that|100%) )?(?:sure|certain)(?: (?:about|of) (?:that|this|it))?",
+  "i (?:can['\\u2019]t|cannot|can not|couldn['\\u2019]t|could not) (?:tell|say|be (?:sure|certain)|confirm|verify|check)(?: (?:that|this|it))?(?: for (?:sure|certain))?",
+  "i (?:haven['\\u2019]t|have not|didn['\\u2019]t|did not) (?:checked|confirmed|verified|check|confirm|verify)(?: (?:that|this|it))?",
+  "i (?:don['\\u2019]t|do not) know(?: for (?:sure|certain))?",
   "no idea",
   "it (?:seems|appears|would seem|would appear)",
   "(?:it )?(?:looks|sounds|seems) like(?: it)?",
   "seemingly|apparently|presumably|supposedly|allegedly|maybe|perhaps|probably|possibly|likely",
+  "(?:(?:maybe|perhaps|possibly|probably) )?not",
   "as far as i (?:can )?(?:tell|know|see)",
   "from what i (?:can )?(?:tell|see)",
   "if i['\\u2019]m (?:not )?(?:right|wrong|mistaken)",
-  "if i (?:read|understand) (?:this|it|that) (?:right|correctly)",
-  "i (?:could|may|might) be wrong",
+  "if i (?:read|understand|see) (?:this|it|that) (?:right|correctly)",
+  "if i['\\u2019]m (?:reading|understanding|seeing) (?:this|it|that) (?:right|correctly)",
+  "if (?:that|this)(?:['\\u2019]s| is) (?:right|correct|true)",
+  "i (?:could|may|might) be (?:wrong|mistaken)",
   "or so (?:it )?(?:seems|appears|i (?:think|believe|hear))",
   "unless i['\\u2019]m (?:wrong|mistaken)",
   "correct me if i['\\u2019]m wrong",
 ];
 const HEDGE_ASIDE = new RegExp(
-  `(?:^\\s*|[,;:(\\u2014\\u2013]\\s*|\\s-+\\s)(?:(?:but|and|or|though|so|well)\\s+)?(?:${HEDGES.join("|")})(?=\\s*(?:[,;:.!?)\\u2014\\u2013]|-+\\s|$))`,
+  `(?:^\\s*|[,;:(\\u2014\\u2013]\\s*|\\s-+\\s)(?:(?:but|and|or|though|so|well)\\s+)?(?:${HEDGES.join("|")})(?:\\s+so)?(?=\\s*(?:[,;:.!?)\\u2014\\u2013]|-+\\s|$))`,
+  "i",
+);
+/** A sentence that is only a hedge, with "but", "or" or "well" before it and "though" or "anyway" after it at most. */
+const HEDGE_ONLY = new RegExp(
+  `^[\\s(*_]*(?:(?:but|and|or|though|so|well|then again)[,\\s]+)?(?:${HEDGES.join("|")})(?:\\s+so)?(?:,?\\s+(?:though|anyway|at least))?[\\s.!?)\\]"'\\u201d*_\\u2014\\u2013-]*$`,
   "i",
 );
 
@@ -253,7 +263,8 @@ interface Sentence {
   start: number;
   end: number;
   clauses: Clause[];
-  /** A hedge set apart in it ("..., I think"): nothing in it is stated. */
+  /** A hedge set apart in it ("..., I think"), or a next sentence that is only a hedge ("I think."): nothing in it is
+   *  stated. */
   hedged: boolean;
   /** Where what it asks starts: nothing from here on is stated. Its end when it asks nothing. */
   asksFrom: number;
@@ -315,6 +326,13 @@ function sentencesOf(text: string): Sentence[] {
   for (const m of text.matchAll(SENTENCE_END))
     add((m.index ?? 0) + m[0].length, m[0].includes("?"));
   if (from < text.length) add(text.length, false);
+  let before: Sentence | undefined;
+  for (const s of sentences) {
+    const words = text.slice(s.start, s.end);
+    if (!words.trim()) continue;
+    if (before && HEDGE_ONLY.test(words)) before.hedged = true;
+    before = s;
+  }
   return sentences;
 }
 
@@ -376,13 +394,13 @@ const FREE_AI_PAUSE = new RegExp(
   `(?:${FOR_EVERYONE})${SAME_CLAUSE}(?:${PAUSE_WORD})|(?:${PAUSE_WORD})${SAME_CLAUSE}(?:${FOR_EVERYONE})`,
   "gi",
 );
-/** A paid plan keeps working while free AI is paused, in either order: "paid plans keep working", "it works on a paid
- *  plan", "paid plans aren't affected", "paid plans remain available". */
+/** A paid plan keeps working while free AI is paused, in either order or as a label: "paid plans keep working", "it
+ *  works on a paid plan", "paid plans aren't affected", "paid plans remain available", "Paid plans: not affected". */
 const PAID = "\\bpaid (?:plans?|credits?|accounts?|tiers?|subscriptions?|users?)\\b|\\bsubscri\\w+";
 const WORKS =
   "\\b(?:keeps? (?:on )?(?:working|going|running)|continues? (?:to (?:work|run)|working|running)|unaffected|not affected|(?:is|are)n['\\u2019]t affected|works?|working|remains? (?:available|open|active|unaffected|usable)|stays? (?:available|open|active)|available|usable|be used|still (?:runs?|go(?:es)? through)|go(?:es)? through|(?:is|are)n['\\u2019]t paused|not paused|unpaused)\\b";
 const PAID_PLANS_WORK = new RegExp(
-  `(?:${PAID})${SAME_CLAUSE}(?:${WORKS})|(?:${WORKS})${SAME_CLAUSE}(?:${PAID})`,
+  `(?:${PAID})${SAME_CLAUSE}(?:${WORKS})|(?:${WORKS})${SAME_CLAUSE}(?:${PAID})|(?:${PAID})\\s*:\\s*${SAME_CLAUSE}(?:${WORKS})`,
   "gi",
 );
 /** The account is out of credits, or has none. */
