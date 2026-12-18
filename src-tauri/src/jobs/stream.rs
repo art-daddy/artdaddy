@@ -477,6 +477,13 @@ pub(super) fn account_for_tests(writes_file: bool, chip: bool, crashed: bool) ->
   encoder_account(EncoderWorker { writes_file, chip }, end, status)
 }
 
+/// The account a worker gives that wrote the export's file or not, ran a chip's encoder or not, and exited with an error of its
+/// own before anything else was stopped (exit 1), for the same tests.
+#[cfg(test)]
+pub(super) fn failed_account_for_tests(writes_file: bool, chip: bool) -> String {
+  encoder_account(EncoderWorker { writes_file, chip }, EncoderEnd::Failed, "exit 1")
+}
+
 #[derive(Default)]
 struct State {
   /// Why the group was first stopped, when it was (see `StopCause`).

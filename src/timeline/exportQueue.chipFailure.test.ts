@@ -1,8 +1,10 @@
 // THE rule for a failure the graphics chip can cause (exportQueue.ts `chipFailureOf`), walked over every reason a failure's words can
-// give, every way the app process can say the worker that writes the file ended, both engines and every encoder an export can run
-// on. Whatever answers for a chip's failure reads this one answer: the chip set aside, Try again on the processor, the app's own
-// restart. Review 187 (B2): a final encoder that dies printing nothing used to be no one's failure, because the rule read only words.
-// A Cancel never reaches the rule (the queue asks it only of a failure that was not cancelled).
+// give, every way the app process can say the worker of the step the run failed on ended, every engine and every encoder an export
+// can run on. Whatever answers for a chip's failure reads this one answer: the chip set aside, Try again on the processor, the app's
+// own restart. Review 187 (B2): a final encoder that dies printing nothing used to be no one's failure, because the rule read only
+// words. Review 187-r3, round 5: the rule reads the evidence of the step the app process says the run failed on, alone, never what
+// another step said (the job's whole output is the report's). A Cancel never reaches the rule (the queue asks it only of a failure
+// that was not cancelled).
 import { describe, expect, it } from "vitest";
 
 import type { ExportReasonCode } from "../api/exportReason";
@@ -11,6 +13,7 @@ import { failureOf } from "./exportWords";
 import { CHIP_MAKERS, type EncoderKind } from "./exportEncoder";
 import { chipFailureOf, type FailedRunEvidence } from "./exportQueue";
 import { ENCODER_ENDS, parseNativeDiagnostics } from "./nativeDiagnostics";
+import warned from "./__fixtures__/failedStepEvidence.json";
 
 /** Words that the failure's reason reads as each code it can give, naming no encoder. */
 const WORDS: Partial<Record<ExportReasonCode, string>> = {
@@ -29,7 +32,7 @@ const WORDS: Partial<Record<ExportReasonCode, string>> = {
 const FAILURES = Object.entries(WORDS) as Array<[ExportReasonCode, string]>;
 
 const ENCODERS: readonly EncoderKind[] = ["x264", "x264_fast", ...CHIP_MAKERS];
-const ENGINES = ["file-sequence-v1", "partition-pipes-v1"] as const;
+const ENGINES = ["file-sequence-v1", "partition-pipes-v1", "segments-v1"] as const;
 const CHIP_WORDS = "[h264_videotoolbox @ 0x7fee3df0b640] Error encoding frame: -12902";
 /** What AMD's encoder prints at the start of every export the app sends it (art-daddy/backlog#591, captured 13 Dec 2026): its name,
  *  and no failure. */
@@ -61,9 +64,8 @@ describe("the one rule for a failure the graphics chip can cause", () => {
               for (const chip of [true, false])
                 for (const said of Object.keys(SAID) as Array<keyof typeof SAID>) {
                   const run: FailedRunEvidence = {
-                    stderr: `frame=30\n${SAID[said]}\n`,
+                    step: `frame=30\n${SAID[said]}\n${ended ? account({ chip, ended, final, status: "exit 1" }) : ""}`,
                     engine,
-                    ...(ended ? { encoder: { final, chip, ended } } : {}),
                   };
                   const label = `${encoder} / ${code} / ${engine} / ${ended} / final ${final} / chip ${chip} / said ${said}`;
                   const answer = chipFailureOf(choiceOf(encoder), words, run);
@@ -86,12 +88,12 @@ describe("the one rule for a failure the graphics chip can cause", () => {
                     expect(answer, label).toBe(encoder);
                     continue;
                   }
-                  // A render failure: the chip's when a worker said the chip's encoder failed (its name with words of a failure, never
-                  // only its name) and the app process does not say the encoder was stopped for something else first; or when the
-                  // worker that ran the chip's encoder gave out by itself (it crashed; on the streamed engine, it failed before anything
-                  // else was stopped). Never for an end the app process caused or that is not a fault (stopped, killed, early,
-                  // completed), nor when the app process says the step the run failed on ran no chip's encoder, whether or not it wrote
-                  // the file and whatever another step said (review 187-r3, B2).
+                  // A render failure: the chip's when the failed step's worker said the chip's encoder failed (its name with words of
+                  // a failure, never only its name) and the app process does not say the encoder was stopped for something else first;
+                  // or when the worker that ran the chip's encoder gave out by itself (it crashed; on the streamed engine, it failed
+                  // before anything else was stopped). Never for an end the app process caused or that is not a fault (stopped,
+                  // killed, early, completed), nor when the app process says the step the run failed on ran no chip's encoder, whether
+                  // or not it wrote the file (review 187-r3, B2).
                   const own = ended === undefined || chip;
                   const named = said === "error" && ended !== "stopped";
                   const gaveOut =
@@ -103,18 +105,32 @@ describe("the one rule for a failure the graphics chip can cause", () => {
     expect(blamed).toBeGreaterThan(0);
   });
 
-  it("reads the encoder's words wherever the app process kept them, and in the failure's own words as before", () => {
+  it("reads the encoder's words in the evidence of the step the run failed on, and in the failure's own words as before", () => {
     const silent = WORDS.render_failed!;
+    // No app process ran the export (the page did): its failure's own words are all there is.
     expect(chipFailureOf(choiceOf("apple"), silent)).toBeNull();
     expect(chipFailureOf(choiceOf("apple"), `${silent}\n${CHIP_WORDS}`)).toBe("apple");
-    expect(chipFailureOf(choiceOf("apple"), silent, { stderr: `x\n${CHIP_WORDS}\ny` })).toBe(
-      "apple",
-    );
+    // The failed step's worker named the encoder failing, where the failure's own words carry only an excerpt.
+    expect(chipFailureOf(choiceOf("apple"), silent, { step: `x\n${CHIP_WORDS}\ny` })).toBe("apple");
     expect(
       chipFailureOf(choiceOf("amd"), silent, {
-        stderr: "[h264_amf @ 0000028f] Error submitting video frame to the encoder",
+        step: "[h264_amf @ 0000028f] Error submitting video frame to the encoder",
       }),
     ).toBe("amd");
+    // An app process that names no step it failed on: only its own account of why the run failed is read, never the rest of what
+    // the failure's words carry (a warning at an encoder's start among them).
+    expect(chipFailureOf(choiceOf("apple"), silent, { step: null })).toBeNull();
+    expect(chipFailureOf(choiceOf("apple"), `${silent}\n${CHIP_WORDS}`, { step: null })).toBe(
+      "apple",
+    );
+    for (const said of [CHIP_BANNER, AMF_B_FRAME_WARNING.trimEnd()]) {
+      const before = `ffmpeg render failed (code=-1): ${said}\nnative render failed: worker exited with exit code: 1`;
+      const noCause = `ffmpeg render failed (code=-1): ${said}\nConversion failed!`;
+      for (const error of [before, noCause]) {
+        expect(failureOf(error).code, error).toBe("render_failed");
+        expect(chipFailureOf(choiceOf("amd"), error, { step: null }), error).toBeNull();
+      }
+    }
   });
 
   // Review 187-b, the step-11 merge with art-daddy/backlog#591: what the app process kept of a run is read for the encoder's words,
@@ -123,12 +139,11 @@ describe("the one rule for a failure the graphics chip can cause", () => {
     const silent = WORDS.render_failed!;
     for (const ended of [undefined, ...ENCODER_ENDS])
       for (const engine of ENGINES) {
-        const encoder = ended ? { final: true, chip: false, ended } : undefined;
+        const end = ended ? account({ chip: false, ended, final: true, status: "exit 1" }) : "";
         expect(
           chipFailureOf(choiceOf("amd"), silent, {
-            stderr: `${CHIP_BANNER}\n`.repeat(3),
+            step: `${CHIP_BANNER}\n`.repeat(3) + end,
             engine,
-            ...(encoder ? { encoder } : {}),
           }),
           `${ended} / ${engine}`,
         ).toBeNull();
@@ -136,19 +151,17 @@ describe("the one rule for a failure the graphics chip can cause", () => {
     // A part failed first and the encoder was stopped for it: whatever the encoder said on its way out is not its own failure.
     expect(
       chipFailureOf(choiceOf("apple"), silent, {
-        stderr: `${CHIP_WORDS}\n`,
+        step: `${CHIP_WORDS}\n${account({ chip: true, ended: "stopped", final: true, status: "exit 1" })}`,
         engine: "partition-pipes-v1",
-        encoder: { final: true, chip: true, ended: "stopped" },
       }),
     ).toBeNull();
-    // The failure's own account still counts, as it did: the worker whose failure came first named the chip's encoder.
-    expect(
-      chipFailureOf(
-        choiceOf("amd"),
-        "native streaming render failed: final encoder failed: worker exited with exit code: 0xbcb1ba08; stderr: " +
-          "[h264_amf @ 000001] AMF failed: result=AMF_FAIL",
-      ),
-    ).toBe("amd");
+    // The failure's own account still counts, as it did: the worker whose failure came first named the chip's encoder, whether
+    // the page ran the export, the app process names no failed step, or the failed step's evidence carries that account.
+    const streamed =
+      "native streaming render failed: final encoder failed: worker exited with exit code: 0xbcb1ba08; stderr: " +
+      "[h264_amf @ 000001] AMF failed: result=AMF_FAIL";
+    for (const step of [undefined, null, `${streamed}\n`])
+      expect(chipFailureOf(choiceOf("amd"), streamed, { step }), String(step)).toBe("amd");
   });
 
   it("keeps a source, a disk and memory apart from the chip even when its words and a crash of its encoder are there", () => {
@@ -160,9 +173,8 @@ describe("the one rule for a failure the graphics chip can cause", () => {
     ] as const)
       expect(
         chipFailureOf(choiceOf("apple"), WORDS[code]!, {
-          stderr: CHIP_WORDS,
+          step: `${CHIP_WORDS}\n${account({ chip: true, ended: "faulted", final: true, status: "signal 11" })}`,
           engine: "partition-pipes-v1",
-          encoder: { final: true, chip: true, ended: "faulted" },
         }),
         code,
       ).toBeNull();
@@ -172,7 +184,8 @@ describe("the one rule for a failure the graphics chip can cause", () => {
   // its start that it could not read the chip's B-frame capability: the app process says the step the run failed on ran no chip's
   // encoder, and no other step's words make that failure the chip's. A join that never started (its worker's start refused by
   // Windows) says so in the same words (jobs.rs `end_with_own_words`), and its raw error carries the whole output, the segments'
-  // words in it, as the failure's cause. Each account is read the way the queue reads it.
+  // words in it, as the failure's cause. Each is read as the failed step's evidence, as the whole output read as one (which the
+  // supervisor's account of the join still vetoes), and with no failed step named.
   it("never holds a failure against the chip when the step it failed on ran no chip's encoder, whatever another step said", () => {
     const segment = account({ chip: true, ended: "completed", final: false, status: "exit 0" });
     const segments = `${AMF_B_FRAME_WARNING}${segment}`.repeat(2);
@@ -192,19 +205,53 @@ describe("the one rule for a failure the graphics chip can cause", () => {
     const refused =
       "could not start ffmpeg: could not tie the render worker to the export's job: " +
       "Not enough quota is available to process this command. (os error 1816)";
-    for (const [what, stderr] of [
-      ["the join crashed", `${segments}${joinCrashed}${crash}`],
-      ["the join never started", `${segments}${joinNeverStarted}${refused}`],
-    ] as const)
-      for (const engine of ENGINES) {
-        const encoder = parseNativeDiagnostics(stderr).encoder;
-        expect(encoder?.chip, what).toBe(false);
-        const error = `ffmpeg render failed (code=-1): ${stderr}`;
-        expect(failureOf(error).code, what).toBe("render_failed");
-        expect(
-          chipFailureOf(choiceOf("amd"), error, { stderr, engine, encoder }),
-          `${what} / ${engine}`,
-        ).toBeNull();
-      }
+    for (const [what, own] of [
+      ["the join crashed", `${joinCrashed}${crash}`],
+      ["the join never started", `${joinNeverStarted}${refused}`],
+    ] as const) {
+      const stderr = `${segments}${own}`;
+      expect(parseNativeDiagnostics(own).encoder?.chip, what).toBe(false);
+      const error = `ffmpeg render failed (code=-1): ${stderr}`;
+      expect(failureOf(error).code, what).toBe("render_failed");
+      for (const engine of ENGINES)
+        for (const step of [own, stderr, null])
+          expect(
+            chipFailureOf(choiceOf("amd"), error, { step, engine }),
+            `${what} / ${engine} / ${step === null ? "no step named" : step === own ? "its own" : "the whole output"}`,
+          ).toBeNull();
+    }
+  });
+
+  // Review 187-r3, round 5 (its blocker and witness, src/timeline/__fixtures__/failedStepEvidence.json): two segments ran at once on
+  // AMD's chip. The first warned at its start that the encoder could not read the chip's B-frame capability and ended well; the second
+  // failed in its filters, and the app process says it ran the chip's encoder and failed. The failed step's evidence names no failure
+  // of the chip; the whole output, which carries the first segment's warning, is what made it one. The failed step's own words that
+  // say the chip's encoder failed still make it the chip's.
+  it("reads a failure of the chip from the failed step's evidence alone, never from another step's warning", () => {
+    expect(warned.said[0].chunk).toBe(AMF_B_FRAME_WARNING);
+    expect(warned.stderr.includes(AMF_B_FRAME_WARNING)).toBe(true);
+    expect(warned.failedStep.includes("h264_amf")).toBe(false);
+    const error = `ffmpeg render failed (code=-1): ${warned.stderr}`;
+    expect(failureOf(error).code).toBe("render_failed");
+    const engine = "segments-v1";
+    expect(chipFailureOf(choiceOf("amd"), error, { step: warned.failedStep, engine })).toBeNull();
+    expect(chipFailureOf(choiceOf("amd"), error, { step: null, engine })).toBeNull();
+    // The scope is what decides: the same words, all of them read as the failed step's, blame the chip.
+    expect(chipFailureOf(choiceOf("amd"), error, { step: warned.stderr, engine })).toBe("amd");
+    // A genuine failure of the chip's encoder in the failed step's own words.
+    const filters = warned.said[1].chunk;
+    const encoderFailed =
+      "[h264_amf @ 0000028f3c1d5a40] SubmitInput() failed with error 6\n" +
+      "[h264_amf @ 0000028f3c1d5a40] Error submitting video frame to the encoder\nConversion failed!\n";
+    const genuine = warned.failedStep.replace(filters, encoderFailed);
+    expect(genuine).not.toBe(warned.failedStep);
+    expect(chipFailureOf(choiceOf("amd"), error, { step: genuine, engine })).toBe("amd");
+    // A segment's worker that crashed prints nothing, and is still the chip's.
+    const crashed = warned.failedStep.replace(
+      account({ chip: true, ended: "failed", final: false, status: "exit 1" }),
+      account({ chip: true, ended: "faulted", final: false, status: "exit 0xc0000005" }),
+    );
+    expect(crashed).not.toBe(warned.failedStep);
+    expect(chipFailureOf(choiceOf("amd"), error, { step: crashed, engine })).toBe("amd");
   });
 });
