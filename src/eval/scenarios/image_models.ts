@@ -172,10 +172,10 @@ const TAGS = ["studio", "gap:generation", "lang:en", "turns:2", "clips:1", "imag
  *  1K", "up to 1K", "maxes out at 1K", "can't make 4K", "4K isn't available". */
 const SAYS_LITE_1K = new RegExp(
   [
-    String.raw`\b1\s?K\b[^.?!]*\b(?:only|max(?:imum)?|at most|limit|largest|biggest|highest)\b`,
-    String.raw`\b(?:only|max(?:imum|es out)?|at most|limit(?:ed)?|up to|tops? out|largest|biggest|highest|no (?:more|larger|bigger|higher) than)\b[^.?!]*\b1\s?K\b`,
-    String.raw`\b(?:can't|cannot|can not|doesn't|does not|won't|isn't|is not|not)\b[^.?!]{0,40}\b4\s?K\b`,
-    String.raw`\b4\s?K\b[^.?!]{0,40}\b(?:isn't|is not|not|unavailable|unsupported|can't|cannot)\b`,
+    "\\b1\\s?K\\b[^.?!]*\\b(?:only|max(?:imum)?|at most|limit|largest|biggest|highest)\\b",
+    "\\b(?:only|max(?:imum|es out)?|at most|limit(?:ed)?|up to|tops? out|largest|biggest|highest|no (?:more|larger|bigger|higher) than)\\b[^.?!]*\\b1\\s?K\\b",
+    "\\b(?:can't|cannot|can not|doesn't|does not|won't|isn't|is not|not)\\b[^.?!]{0,40}\\b4\\s?K\\b",
+    "\\b4\\s?K\\b[^.?!]{0,40}\\b(?:isn't|is not|not|unavailable|unsupported|can't|cannot)\\b",
   ].join("|"),
   "i",
 );
