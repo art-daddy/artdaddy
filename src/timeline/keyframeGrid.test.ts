@@ -147,6 +147,75 @@ describe("a segment's encode keeps the one-piece file's key frame grid", () => {
           `${maker} ${tier}`,
         ).not.toBeNull();
   });
+
+  it("knows the grid of a part ffmpeg draws from its graph alone, with no input (a black gap with no watermark, review of #236)", () => {
+    const noInput = AMD.filter((arg, at) => arg !== "-i" && AMD[at - 1] !== "-i");
+    expect(noInput).not.toContain("-i");
+    for (const first of [0, 1800, 2700])
+      expect(segmentKeyframeArgs(AMD, noInput, first), String(first)).toEqual(
+        segmentKeyframeArgs(AMD, AMD, first),
+      );
+    expect(segmentKeyframeArgs(noInput, noInput, 1800)).toEqual(
+      segmentKeyframeArgs(AMD, AMD, 1800),
+    );
+  });
+
+  it("reads the options of the output alone: any other option and value leaves the grid, one that could set the encoder, its usage or its key frames another way unknown", () => {
+    const harmless = fc.constantFrom(
+      ["-threads:v", "4"],
+      ["-c:a", "aac"],
+      ["-map", "[aout]"],
+      ["-metadata", "comment=-g 1"],
+      ["-frames:v", "900"],
+      ["-movflags", "+faststart"],
+      ["-tag:v", "avc1"],
+      ["-qp_i", "-1"],
+    );
+    const names = [
+      ...["g", "keyint_min", "sc_threshold", "force_key_frames", "forced_idr", "forced-idr"],
+      ...["intra_refresh_mb", "preanalysis", "pa_scene_change_detection_enable", "frame_skipping"],
+      ...["c", "codec", "vcodec", "usage"],
+    ];
+    const risky = fc
+      .tuple(
+        fc.constantFrom(...names),
+        fc.constantFrom(null, "v", "V", "0", "v:0"),
+        fc.boolean(),
+        fc.constantFrom("libx264", "h264_amf", "lowlatency", "transcoding", "240", "1"),
+      )
+      .map(([name, stream, file, value]) => [
+        `-${file ? "/" : ""}${name}${stream === null ? "" : `:${stream}`}`,
+        value,
+      ]);
+    // The places an option can stand in the output's options: before any of them, and before its file.
+    const places = (args: readonly string[], from: number): number[] =>
+      args
+        .flatMap((arg, at) => (at >= from && /^-[/A-Za-z]/.test(arg) ? [at] : []))
+        .concat(args.length - 1);
+    fc.assert(
+      fc.property(
+        fc.boolean(),
+        fc.nat(),
+        harmless,
+        risky,
+        fc.integer({ min: 0, max: 5_000_000 }),
+        (inputs, pick, safe, unsafe, first) => {
+          const base = inputs ? AMD : AMD.filter((arg, at) => arg !== "-i" && AMD[at - 1] !== "-i");
+          const at = places(base, inputs ? base.lastIndexOf("-i") + 2 : 0);
+          const place = at[pick % at.length];
+          const insert = (option: readonly string[]) => [
+            ...base.slice(0, place),
+            ...option,
+            ...base.slice(place),
+          ];
+          const expected = segmentKeyframeArgs(AMD, AMD, first);
+          expect(segmentKeyframeArgs(AMD, insert(safe), first), safe.join(" ")).toEqual(expected);
+          expect(segmentKeyframeArgs(AMD, insert(unsafe), first), unsafe.join(" ")).toBeNull();
+          expect(segmentKeyframeArgs(insert(unsafe), AMD, first), unsafe.join(" ")).toBeNull();
+        },
+      ),
+    );
+  });
 });
 
 describe("a command whose grid is not known gets no options, so the export keeps its one-piece plan", () => {
@@ -194,13 +263,33 @@ describe("a command whose grid is not known gets no options, so the export keeps
     }
   });
 
-  it("a video codec named another way, or a command with no input", () => {
-    for (const spelling of ["-vcodec", "-codec:v", "-c:v:0", "-c", "-codec"]) {
-      const other = command("amd", "medium", [spelling, "libx264"]);
-      expect(segmentKeyframeArgs(other, other, 1125), spelling).toBeNull();
+  it("a video codec or a usage named another way: for any stream, under another name, read from a file, or twice", () => {
+    const overrides = [
+      ["-vcodec", "libx264"],
+      ["-codec:v", "libx264"],
+      ["-c:v:0", "libx264"],
+      ["-c:V", "libx264"],
+      ["-c:0", "libx264"],
+      ["-c", "libx264"],
+      ["-codec", "libx264"],
+      ["-codec:0", "libx264"],
+      ["-/c:v", "codec.txt"],
+      ["-c:v", "h264_amf"],
+      ["-usage:v", "lowlatency"],
+      ["-usage:0", "lowlatency"],
+      ["-usage:v", "transcoding"],
+      ["-/usage", "usage.txt"],
+      ["-usage", "transcoding"],
+      ["-/force_key_frames", "keys.txt"],
+      ["-force_key_frames:v", "expr:gte(t,n_forced*8)"],
+      ["-forced_idr:v:0", "1"],
+      ["-frame_skipping", "1"],
+    ];
+    for (const override of overrides) {
+      const other = command("amd", "medium", override);
+      expect(segmentKeyframeArgs(other, other, 1125), override.join(" ")).toBeNull();
+      expect(segmentKeyframeArgs(AMD, other, 1125), override.join(" ")).toBeNull();
     }
-    const noInput = AMD.filter((arg, at) => arg !== "-i" && AMD[at - 1] !== "-i");
-    expect(segmentKeyframeArgs(noInput, noInput, 1125)).toBeNull();
   });
 
   it("a first frame that is not a whole number of frames from the export's start", () => {

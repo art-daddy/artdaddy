@@ -97,6 +97,34 @@ function twoClips(
   } as Any as Timeline;
 }
 
+/** `count` cuts of one second from four sources, one after the other from `start` seconds on, with nothing before them and no sound: the
+ *  export of the review of #236 whose first part ffmpeg draws from its graph alone, a black gap with no input. */
+function afterGap(
+  count: number,
+  start: number,
+  canvas: { width: number; height: number; fps: number },
+): Timeline {
+  return {
+    canvas,
+    tracks: [
+      {
+        id: "video",
+        kind: "video",
+        z: 0,
+        clips: Array.from({ length: count }, (_, index) => ({
+          id: `cut${index}`,
+          kind: "video",
+          media_ref: `/clips/source${index % 4}.mp4`,
+          source_in: 10 + index,
+          source_out: 11 + index,
+          timeline_in: start + index,
+          timeline_out: start + index + 1,
+        })),
+      },
+    ],
+  } as Any as Timeline;
+}
+
 const BRAND = {
   watermark: "/brand/watermark.png",
   endcard: "/brand/endcard.mp4",
@@ -113,6 +141,19 @@ const DELIVERABLE = {
 } as const;
 /** 40 cuts of 2 s: 41 sources stream it, and 80 s of frames are two parts of 1,200. */
 const LONG = cuts(40, 2);
+/** The review of #236's export: 320 by 180 at 30 frames a second, 40 one-second cuts from 80 s to 120 s. */
+const GAP = afterGap(40, 80, { width: 320, height: 180, fps: 30 });
+/** Its deliverable with no watermark: with the end card, and with no branding at all. */
+const UNMARKED: Array<[string, Any]> = [
+  [
+    "the end card, no watermark",
+    {
+      ...DELIVERABLE,
+      branding: { endcard: BRAND.endcard, endcardDuration: BRAND.endcardDuration },
+    },
+  ],
+  ["no branding", { ...DELIVERABLE, branding: undefined }],
+];
 
 const build = (timeline: Timeline, options: Any = DELIVERABLE): RenderPlan =>
   buildRenderCommand(timeline, "C:/out/film.partial", options);
@@ -288,20 +329,29 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
       ["40 cuts at 4", cuts(40, 2, { ...VERTICAL, fps: 4 }), DELIVERABLE],
       ["40 cuts at 60", cuts(40, 2, { ...VERTICAL, fps: 60 }), DELIVERABLE],
       ["an hour at 30", cuts(60, 60), DELIVERABLE],
+      ...UNMARKED.map(([label, options]): [string, Timeline, Any] => [
+        `GAP, ${label}`,
+        GAP,
+        options,
+      ]),
     ];
     const offTheGrid: string[] = [];
     for (const [label, timeline, options] of exports) {
       const plan = build(timeline, options);
       expect(plan.segments?.count, label).toBeGreaterThanOrEqual(2);
-      // The delivered file's frames: the video's, then the end card's, which the last segment draws.
-      const total = Number(plan.args[plan.args.indexOf("-frames:v") + 1]);
+      // The delivered file's frames: the video's, then the end card's, which the last segment draws; with no card, the segments'.
+      const branded = plan.args.indexOf("-frames:v");
+      const total =
+        branded >= 0
+          ? Number(plan.args[branded + 1])
+          : plan.segments!.frames.reduce((sum, frames) => sum + frames, 0);
       const segments = plan.steps!.filter((step) => step.role === "segment");
       const forced = new Set<number>();
       let start = 0;
       for (const [index, segment] of segments.entries()) {
         const last = index === segments.length - 1;
         const length = last ? total - start : plan.segments!.frames[index];
-        if (last)
+        if (last && branded >= 0)
           expect(segment.args[segment.args.indexOf("-frames:v") + 1], label).toBe(String(length));
         const at = segment.args.indexOf("-force_key_frames");
         expect(at, `${label}, segment ${index}`).toBeGreaterThan(segment.args.lastIndexOf("-i"));
@@ -322,6 +372,30 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
       );
     }
     expect(offTheGrid.length, "joins that fall off the grid").toBeGreaterThan(0);
+  });
+
+  it("draws a part with no input in segments too, its key frames on the grid: 80 s of black before 40 one-second cuts, unmarked (review of #236)", () => {
+    for (const [label, options] of UNMARKED) {
+      const plan = build(GAP, options);
+      expect(plan.transport, label).toBeUndefined();
+      expect(plan.encoder, label).toBe("chip-amd");
+      expect(plan.segments, label).toEqual({ count: 3, frames: [1800, 900, 900] });
+      const segments = plan.steps!.filter((step) => step.role === "segment");
+      // The first part is a minute of black ffmpeg draws from its graph alone, encoded on the chip like every other.
+      expect(segments[0].args, label).not.toContain("-i");
+      expect(
+        segments.every((segment) => segment.args.includes("h264_amf")),
+        label,
+      ).toBe(true);
+      expect(
+        segments.map((segment) => segment.args[segment.args.indexOf("-force_key_frames") + 1]),
+        label,
+      ).toEqual([
+        "expr:eq(mod(n+0,240),0)",
+        "expr:eq(mod(n+120,240),0)",
+        "expr:eq(mod(n+60,240),0)",
+      ]);
+    }
   });
 });
 

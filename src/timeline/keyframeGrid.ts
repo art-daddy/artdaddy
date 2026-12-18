@@ -32,28 +32,47 @@ const GRIDS: ReadonlyMap<string, GridRule> = new Map([
   ["h264_amf", { byUsage: new Map([["transcoding", 240]]), idr: ["-forced_idr", "1"] }],
 ]);
 
-/** The options that set or move an encoder's key frames: ffmpeg's own, x264's, and AMF's pre-analysis and intra refresh. */
+/** The options that set or move an encoder's key frames, by name: ffmpeg's own, x264's, and AMF's pre-analysis (whose scene detection makes
+ *  IDRs), intra refresh and frame skipping. */
 const SETS_KEYFRAMES =
-  /^-(?:g|keyint_min|sc_threshold|force_key_frames|forced_idr|forced-idr|intra_refresh_mb|preanalysis|pa_[a-z_]+)(?::|$)/;
+  /^(?:g|keyint_min|sc_threshold|force_key_frames|forced_idr|forced-idr|intra_refresh_mb|preanalysis|pa_[a-z_]+|frame_skipping)$/;
 
-/** A video codec named any way but `-c:v`, which the grid would not read. */
-const OTHER_VIDEO_CODEC = /^-(?:c|codec|vcodec|codec:v(?::.*)?|c:v:.*)$/;
+/** The names ffmpeg takes a codec under. */
+const CODEC = /^(?:c|codec|vcodec)$/;
 
-/** The grid of an encode: its encoder, the interval of its usage and the options that force an IDR, read from the options after its last
- *  input (the options of its one output). Null when it names no encoder whose grid is known, a usage that was not measured, a video codec
- *  another way, or an option that sets or moves key frames. */
+/** An option as ffmpeg reads one, `-[/]name[:stream]` (a `/` reads its value from a file), or null for a value. */
+function optionOf(arg: string): { name: string; stream: string | null; file: boolean } | null {
+  const match = /^-(\/?)([A-Za-z][\w-]*)(?::(.*))?$/.exec(arg);
+  return match ? { name: match[2], stream: match[3] ?? null, file: match[1] === "/" } : null;
+}
+
+/** The grid of an encode: its encoder, the interval of its usage and the options that force an IDR, read from the options of its one output:
+ *  those after its last input, or all of them when it has no input (a part ffmpeg draws from its graph alone, a black gap with no watermark:
+ *  ffmpeg reads each option of such a command as its output's or as a global one). Null when it names no encoder whose grid is known or a
+ *  usage that was not measured, when it names either other than once and exactly as render.ts writes them (`-c:v`, `-usage`: a stream
+ *  (`-usage:v`, `-codec:0`, `-c:v:0`), another name (`-vcodec`, `-c`) or a value read from a file could set them another way), or when it
+ *  has an option that sets or moves key frames, for any stream. */
 function gridOf(
   args: readonly string[],
 ): { codec: string; interval: number; idr: readonly string[] } | null {
   const input = args.lastIndexOf("-i");
-  if (input < 0) return null;
-  const options = args.slice(input + 2);
+  const options = input < 0 ? args : args.slice(input + 2);
   let codec: string | undefined;
   let usage: string | undefined;
-  for (const [at, option] of options.entries()) {
-    if (SETS_KEYFRAMES.test(option) || OTHER_VIDEO_CODEC.test(option)) return null;
-    if (option === "-c:v") codec = options[at + 1];
-    if (option === "-usage") usage = options[at + 1];
+  for (const [at, arg] of options.entries()) {
+    const option = optionOf(arg);
+    if (option === null) continue;
+    const { name, stream, file } = option;
+    if (SETS_KEYFRAMES.test(name)) return null;
+    if (CODEC.test(name)) {
+      // The sound's codec, as render.ts names it.
+      if (name === "c" && stream === "a" && !file) continue;
+      if (name !== "c" || stream !== "v" || file || codec !== undefined) return null;
+      codec = options[at + 1];
+    } else if (name === "usage") {
+      if (stream !== null || file || usage !== undefined) return null;
+      usage = options[at + 1];
+    }
   }
   const rule = codec === undefined ? undefined : GRIDS.get(codec);
   const interval = usage === undefined ? undefined : rule?.byUsage.get(usage);
