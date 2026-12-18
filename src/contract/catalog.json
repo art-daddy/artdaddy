@@ -1742,7 +1742,7 @@
             "items": {
               "type": "string"
             },
-            "description": "Optional. On Veo 3.1 and Veo 3.1 Fast, use up to three finished image media_refs from the library, each showing a person, character or product whose look should guide the video. Do not combine with start_frame/end_frame. Reference mode uses 8 seconds and is not supported on Veo 3.1 Lite."
+            "description": "Optional. On Veo 3.1 and Veo 3.1 Fast, use up to three finished image media_refs from the library, all showing the same person, character or product whose look should guide the video. Do not combine with start_frame/end_frame. Reference mode uses 8 seconds and is not supported on Veo 3.1 Lite."
           },
           "negative_prompt": {
             "type": "string",

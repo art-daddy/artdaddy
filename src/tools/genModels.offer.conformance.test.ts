@@ -141,6 +141,15 @@ describe("the levers the generate_video schema offers every model", () => {
   });
 });
 
+describe("the reference images the generate_video schema asks for", () => {
+  // The server runs Veo on Vertex AI, whose guide gives "up to three images of a single person, character, or product".
+  // A text that lets each image show a subject of its own asks for the hero and the rival in one call.
+  it("all show one subject: the same person, character or product", () => {
+    const refsText = param("generate_video", "reference_images").description ?? "";
+    expect(refsText).toMatch(/\b(?:the same|a single|one) (?:person|subject)\b/);
+  });
+});
+
 describe("the reference images the generate_image schema offers every model", () => {
   it("are taken by every image model the schema offers, at least one, as many as list_models says, and no more", async () => {
     const { run, sent } = await load();
