@@ -267,8 +267,8 @@ describe("the profile page", () => {
     expect(takeBillingRequest()).toMatchObject({ version: 1, kind: "open" });
   });
 
-  // An account the server gives no free credits never had any to spend (art-daddy/backlog#800): it is out of credits and
-  // the server's reason says why, never that it reached a limit. From the balance the real server reports for it.
+  // An account the server gives no free credits, with no paid credits on record, is out of credits, never at a limit it
+  // reached (art-daddy/backlog#800), and the balance's reason says why. From the balances the billing server reports.
   it.each(["device_claimed", "grants_paused", "no_device", "unavailable"])(
     "never tells an account with no free credits (%s) that it reached its credit limit",
     (reason) => {
@@ -305,8 +305,8 @@ describe("the profile page", () => {
     expect(screen.queryByText(/Out of credits/)).toBeNull();
   });
 
-  // review-225 (art-daddy/backlog#800): the balance today's servers report carries no reason, and none is needed: refused for
-  // its own credits at a limit of 0 with no paid credits on record is an account with no free credits (metering.NO_GRANT).
+  // review-225 (art-daddy/backlog#800): a balance that gives no reason needs none: refused for its own credits at a limit
+  // of 0 with no paid credits on record, the account is out of credits.
   it("says out of credits for an account with no free credits whose balance gives no reason", () => {
     mocks.usage = usageWith({ used: 0, limit: 0, remaining: 0, over: true, billing: "live" });
     show();
@@ -314,8 +314,8 @@ describe("the profile page", () => {
     expect(screen.queryByText(/Credit limit|reached/)).toBeNull();
   });
 
-  // A plan in good standing whose credits are spent reads a limit of 0 too (the server counts only live paid credit), with
-  // no free grant: it had credits and used them, so it is at its credit limit.
+  // A plan whose paid credits are spent reads a limit of 0 too, with paid credits on record: it had credits and used them,
+  // so it is at its credit limit.
   it("says the credit limit for a subscriber with no free credits whose paid credits are spent", () => {
     mocks.usage = usageWith({
       used: 0,

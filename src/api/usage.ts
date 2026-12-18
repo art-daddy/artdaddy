@@ -29,6 +29,7 @@ import {
   NO_FREE_CREDITS,
   NOT_ENOUGH_CREDITS,
   OUT_OF_CREDITS,
+  OUT_OF_CREDITS_WORDS,
   PLANS_SCREEN,
   REQUEST_NOT_SUBMITTED,
   markOutOfCredits,
@@ -104,11 +105,11 @@ export function formatCredits(value: number): string {
 }
 
 /** What is left to spend, as a person reads it: six figures like formatCredits, but cut rather than rounded, so a balance
- *  is never shown as more than it is (1234.567 left reads 1234.56, never 1234.57; art-daddy/backlog#799). Floating-point
- *  noise in the last digits is washed out first, so 499.79999999999995 still reads 499.8. */
+ *  is never shown as more than it is (1234.567 left reads 1234.56, never 1234.57; art-daddy/backlog#799). The digits cut
+ *  are the value's own, as it arrives, never rounded first: 0.9999999999999999 left reads 0.999999, never 1. */
 export function formatCreditsLeft(value: number): string {
   if (!Number.isFinite(value) || value <= 0) return formatCredits(value);
-  const [digits, exponent] = value.toExponential(14).split("e");
+  const [digits, exponent] = value.toExponential().split("e");
   return String(Number(`${digits.slice(0, 7)}e${exponent}`));
 }
 
@@ -266,10 +267,10 @@ export function markOverLimit(detail: unknown): void {
     limit,
     remaining: globalPaused ? Math.max(0, headroom) : 0,
     globalPaused: globalPaused ? true : undefined,
-    // A refusal says why an account without free credits has none, shown at once. One that says nothing of it (today's
-    // servers send no reason in a 402) keeps the reason the balance gave while it is still the refusal of an account with
-    // no credits at all (review-225, art-daddy/backlog#800); a refusal at a limit above 0 ends it. Kept only where billing
-    // is on (`set` drops it otherwise).
+    // A refusal that says why an account without free credits has none is shown at once. One that says nothing of it
+    // keeps the reason the balance gave, for the profile, while the refusal is still at a limit of 0 with no paid credits
+    // on record; a refusal at a limit above 0 ends it. The words of a refusal never use it (outOfAllCreditsWords). Kept
+    // only where billing is on (`set` drops it otherwise).
     freeGrant:
       parseFreeGrant((detail as { free_grant?: unknown } | null)?.free_grant) ??
       (!globalPaused && withoutAnyCredits(limit, state.wallet) ? state.freeGrant : undefined),
@@ -313,8 +314,8 @@ export class CreditLimitError extends ArtDaddyError {
   detail: unknown;
   /** Whether the server said paid plans were open for the account when the refusal was made: the words are chosen then. */
   private readonly plansOpen: boolean;
-  /** Whether the refusal was for an account with no free credits that never had credits to spend (see noFreeCredits). */
-  private readonly noGrant: boolean;
+  /** Whether the refusal was at a limit of 0 for an account with no paid credits on record (see outOfAllCredits). */
+  private readonly outOfAll: boolean;
   /** `context` is what the caller knows that a 402 does not, e.g. that nothing was submitted. */
   constructor(detail: unknown, context?: string) {
     // `message` is what a tool result carries to the MODEL, so it has to say STOP. Without that
@@ -324,7 +325,7 @@ export class CreditLimitError extends ArtDaddyError {
     const global = isGlobal(detail);
     const reservation = unaffordableReservation(detail);
     const plansOpen = state.billing !== undefined;
-    const noGrant = plansOpen && !global && !reservation && noFreeCredits(detail);
+    const outOfAll = plansOpen && !global && !reservation && outOfAllCredits(detail);
     // What the caller knows and the refusal are sentences of their own, billing on or off (art-daddy/backlog#797). With
     // billing off and nothing said before it, a refusal keeps the words it always had, to the byte.
     const told = context ? `${capital(context)}. ` : "";
@@ -342,30 +343,30 @@ export class CreditLimitError extends ArtDaddyError {
               refusal(
                 global
                   ? "ArtDaddy's shared AI budget is used up for now"
-                  : noGrant
-                    ? "this account has no free credits"
+                  : outOfAll
+                    ? "this account is out of credits"
                     : "the credit limit is reached",
               ) +
               ", so no paid call can succeed right now. Do NOT retry this or any other paid tool — tell the user" +
-              wayOutForTheModel(global, plansOpen, noGrant ? noFreeCreditsWords(detail) : null),
-            plansOpen ? (global ? "paused" : noGrant ? "no_grant" : "limit") : undefined,
+              wayOutForTheModel(global, plansOpen, outOfAll ? outOfAllCreditsWords(detail) : null),
+            plansOpen ? (global ? "paused" : outOfAll ? "out" : "limit") : undefined,
           ),
     );
     this.code = reservation ? "credit_request_unaffordable" : CREDIT_LIMIT;
     this.name = "CreditLimitError";
     this.detail = detail;
     this.plansOpen = plansOpen;
-    this.noGrant = noGrant;
+    this.outOfAll = outOfAll;
   }
 
   /** What a person sees; `message` is aimed at the model. Free credits are one-time, so it
-   *  must never promise they come back on their own. An account that never had credits is out of them, never at a
-   *  limit it reached. */
+   *  must never promise they come back on their own. An account at a limit of 0 with no paid credits on record is out of
+   *  credits, never at a limit it reached. */
   get userMessage(): string {
     const reservation = unaffordableReservation(this.detail);
     if (reservation) return reservationMessage(reservation);
     if (isGlobal(this.detail)) return this.plansOpen ? FREE_AI_PAUSED : CREDITS_PAUSED;
-    return this.plansOpen && !this.noGrant ? CREDIT_LIMIT_REACHED : OUT_OF_CREDITS;
+    return this.plansOpen && !this.outOfAll ? CREDIT_LIMIT_REACHED : OUT_OF_CREDITS;
   }
 }
 
@@ -382,10 +383,10 @@ const WHERE_THE_PLANS_ARE = `${GET_MORE_CREDITS} at the bottom right, or ${PLANS
 
 /** What the model is told to tell the person, chosen when the refusal is made. Where the server says paid plans are open
  *  for the account, the words to say for each case, in quotes: the credits are used up, free AI is paused for everyone,
- *  where a paid plan keeps working, or the account has no free credits (`noGrant`, see noFreeCreditsWords). Each names
+ *  where a paid plan keeps working, or the account is out of credits (`outWords`, see outOfAllCreditsWords). Each names
  *  the plans screen, the one way out every surface offers, and where it is (over MCP this sentence is all a person is
  *  told), and the public page of plans and prices. Otherwise the Discord, exactly as it always was. */
-function wayOutForTheModel(global: boolean, plansOpen: boolean, noGrant: string | null): string {
+function wayOutForTheModel(global: boolean, plansOpen: boolean, outWords: string | null): string {
   if (!plansOpen)
     return (
       ` ${global ? "AI generation is paused for everyone right now" : "they are out of credits"}, tell them they can ` +
@@ -394,7 +395,7 @@ function wayOutForTheModel(global: boolean, plansOpen: boolean, noGrant: string 
   const where = `on the ${PLANS_SCREEN} screen in ArtDaddy (${WHERE_THE_PLANS_ARE}). Plans and prices: ${RULE_PAGES.pricing}`;
   const words = global
     ? `${FREE_AI_PAUSED} Paid plans keep working: you can get more credits ${where}`
-    : `${noGrant ?? CREDIT_LIMIT_WORDS} You can get more credits ${where}`;
+    : `${outWords ?? CREDIT_LIMIT_WORDS} You can get more credits ${where}`;
   return `, in these words or close to them: "${words}", and stop.`;
 }
 
@@ -408,13 +409,10 @@ function notEnoughWords(refusal: ReservationRefusal): string {
   );
 }
 
-/** Whether a refusal for the account's own credits is for one with no free credits that never had credits to spend
- *  (metering.NO_GRANT: its computer already received the one free grant, or the grant waits for this computer). The
- *  refusal is at a limit of 0, which is the free cap the server gives it plus the paid credits it has, and the account
- *  has no paid credits on record (the server reports a wallet for every account that ever had paid credits, so a plan in
- *  good standing whose credits are spent is at its credit limit). The operator's unlimited cap of 0 is never refused for
- *  its own credits. No reason is needed, and none is guessed: today's servers send none in a 402. */
-function noFreeCredits(detail: unknown): boolean {
+/** Whether a refusal for the account's own credits is at a limit of 0 or less while the balance shows no paid credits on
+ *  record. Such an account may never have had credits to spend, so it is told it is out of credits, never that it
+ *  reached its credit limit (art-daddy/backlog#800); one with paid credits on record, all spent, is at its credit limit. */
+function outOfAllCredits(detail: unknown): boolean {
   const d = (detail && typeof detail === "object" ? detail : {}) as { limit?: unknown };
   return withoutAnyCredits(Number(d.limit ?? state.limit), state.wallet);
 }
@@ -423,20 +421,20 @@ function withoutAnyCredits(limit: number, wallet: UsageState["wallet"]): boolean
   return Number.isFinite(limit) && limit <= 0 && wallet === undefined;
 }
 
-/** The words the agent is told to say to an account with no free credits: the server's reason where it is about shared
- *  capacity or a check that could not be made, in the words the account's settings show it, and otherwise only that the
- *  account has none. One free grant per computer is the account settings' to explain, never the agent's (review-225
- *  finding 6), and a refusal that gives no reason gets none made up. */
-function noFreeCreditsWords(detail: unknown): string {
-  const grant =
-    parseFreeGrant((detail as { free_grant?: unknown } | null)?.free_grant) ?? state.freeGrant;
-  return grant && (grant.reason === "grants_paused" || grant.reason === "unavailable")
+/** The words the agent is told to say to an account that is out of credits: the reason the refusal itself gives, where
+ *  it is one the person can act on (free credits are paused, or this account has none), and otherwise only that it is
+ *  out of credits. A reason an earlier balance gave may no longer hold, so it is never repeated here, and a paid call
+ *  just refused is never one to try again (review-225). */
+function outOfAllCreditsWords(detail: unknown): string {
+  const grant = parseFreeGrant((detail as { free_grant?: unknown } | null)?.free_grant);
+  if (!grant || grant.reason === "unavailable") return OUT_OF_CREDITS_WORDS;
+  return grant.reason === "grants_paused"
     ? freeGrantMessage(grant, { canBuy: false, formatDate })
     : NO_FREE_CREDITS;
 }
 
-/** Whether the balance is that of an account refused for its own credits that has no free credits and never had credits
- *  to spend (see noFreeCredits): then it is out of credits, never at a credit limit. Only where paid plans are open. */
+/** Whether the balance is that of an account refused for its own credits at a limit of 0 or less with no paid credits on
+ *  record (see outOfAllCredits): then it is out of credits, never at a credit limit. Only where paid plans are open. */
 export function withoutFreeCredits(usage: UsageState): boolean {
   return (
     usage.billing !== undefined &&

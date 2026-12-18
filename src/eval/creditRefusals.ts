@@ -22,15 +22,13 @@ export const PAUSED_FOR_EVERYONE =
   'other paid tool — tell the user, in these words or close to them: "Free AI is paused for everyone right now. Paid ' +
   `plans keep working: you can get more credits ${WHERE_TO_GET_MORE}", and stop.`;
 
-/** The account has no free credits: the server gave it none (its NO_GRANT). The words for the agent name no reason,
- *  because the reasons the person sees on the Profile (this computer already received them, or they wait for this
- *  computer to be checked) are not certain from the refusal alone, and only a pause in giving free credits is told
- *  (review-225, art-daddy/backlog#800). */
+/** The account is out of credits at a limit of 0 with no paid credits on record, and the refusal gives no reason: the
+ *  words for the agent say only that it is out of credits (art-daddy/backlog#800, review-225). */
 export const NO_FREE_GRANT =
-  "[credit_limit:no_grant] No credit left (0 of 0 used), so this was not submitted and nothing was charged. This " +
-  "account has no free credits, so no paid call can succeed right now. Do NOT retry this or any other paid tool — " +
-  'tell the user, in these words or close to them: "No free credits are available on this account. You can get more ' +
-  `credits ${WHERE_TO_GET_MORE}", and stop.`;
+  "[credit_limit:out] No credit left (0 of 0 used), so this was not submitted and nothing was charged. This " +
+  "account is out of credits, so no paid call can succeed right now. Do NOT retry this or any other paid tool — " +
+  "tell the user, in these words or close to them: \"You're out of credits. You can get more credits " +
+  `${WHERE_TO_GET_MORE}", and stop.`;
 
 /** One request, a video, needs up to 200 credits and 40 are left. The server says so only once the job is under way,
  *  so the job fails with these words (and asking about its ref then answers them); other work that fits still runs. */

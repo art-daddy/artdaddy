@@ -103,9 +103,9 @@ export default function ProfilePage() {
                 <p className="mt-2 text-xs text-red-400">
                   {usage.billing !== undefined ? (
                     // Where paid plans are open: the case as the agent says it, and the way to the plans, which also
-                    // keep working while free AI is paused for everyone. An account the server gives no free credits
-                    // never had any: it is out of credits, never at a limit it reached, and the line below says why
-                    // when the server gives a reason.
+                    // keep working while free AI is paused for everyone. An account at a limit of 0 with no paid
+                    // credits on record is out of credits, never at a limit it reached, and the line below says why
+                    // when the balance gives a reason.
                     <>
                       {usage.globalPaused
                         ? FREE_AI_PAUSED

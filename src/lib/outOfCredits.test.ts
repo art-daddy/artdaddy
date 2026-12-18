@@ -16,7 +16,7 @@ import {
   type CreditRefusalCase,
 } from "./outOfCredits";
 
-const CASES: Array<CreditRefusalCase | undefined> = [undefined, "limit", "paused", "no_grant"];
+const CASES: Array<CreditRefusalCase | undefined> = [undefined, "limit", "paused", "out"];
 const noMarker = fc.string().filter((s) => !s.includes("[credit_limit"));
 
 describe("isOutOfCredits", () => {
@@ -183,7 +183,7 @@ describe("the headline of a refusal already written", () => {
     const headline = {
       limit: CREDIT_LIMIT_REACHED,
       paused: FREE_AI_PAUSED,
-      no_grant: OUT_OF_CREDITS,
+      out: OUT_OF_CREDITS,
     };
     fc.assert(
       fc.property(

@@ -25,9 +25,13 @@ export const NOT_ENOUGH_CREDITS = "You don't have enough credits for this";
 /** The first words the agent is told to say, where paid plans are open, when the account's credits are used up. */
 export const CREDIT_LIMIT_WORDS = "You've reached your credit limit.";
 
-/** The words the agent is told to say, where paid plans are open, for an account with no free credits: never why (one
- *  free grant per computer is explained in the account's own settings, not by the agent; review-225 finding 6). */
+/** The words the agent is told to say, where paid plans are open, when a refusal says this account has no free credits:
+ *  never why, which the account's own settings explain. */
 export const NO_FREE_CREDITS = "No free credits are available on this account.";
+
+/** The words the agent is told to say, where paid plans are open, when the account is out of credits and the refusal
+ *  gives no reason it can act on. */
+export const OUT_OF_CREDITS_WORDS = "You're out of credits.";
 
 /** What every refusal of one request that needs more than is left says, billing on or off: it is whole sentences that
  *  already tell the agent not to try again. */
@@ -35,11 +39,11 @@ export const REQUEST_NOT_SUBMITTED =
   "The request was not submitted and you were not charged. Do NOT retry the same request.";
 
 /** Which refusal a message was written for where paid plans were open for the account: its credits are used up
- *  (`limit`), free AI is paused for everyone (`paused`), or the server gives it no free credits at all and it has none
- *  (`no_grant`). The case rides in the marker, so a card or note shown later keeps the words it was written with,
+ *  (`limit`), free AI is paused for everyone (`paused`), or it is out of credits at a limit of 0 with no paid credits on
+ *  record (`out`). The case rides in the marker, so a card or note shown later keeps the words it was written with,
  *  whatever the balance says by then. Billing off writes the bare marker, exactly as it always did. */
-export type CreditRefusalCase = "limit" | "paused" | "no_grant";
-const MARKED = /\[credit_limit(?::(limit|paused|no_grant))?\]/;
+export type CreditRefusalCase = "limit" | "paused" | "out";
+const MARKED = /\[credit_limit(?::(limit|paused|out))?\]/;
 
 export function markOutOfCredits(text: string, refusal?: CreditRefusalCase): string {
   return `${refusal ? `[${CREDIT_LIMIT}:${refusal}]` : MARK} ${text}`;
@@ -57,11 +61,11 @@ export function isOutOfCredits(text: unknown): boolean {
 }
 
 /** What a person is shown for a refusal for credits that was already written, in the words it was written with: the
- *  case its marker carries where paid plans were open (an account with no free credits is out of credits, never at a
- *  limit it reached), and "Out of credits." for one written while billing was off, as every surface said then. A
- *  refusal stored before the marker carried its case (art-daddy/artdaddy#215) still quotes the words the agent was told
- *  to say where paid plans were open, and keeps the case those words name (review-225). Never the case of the moment: a
- *  pause for everyone that starts or ends later changes nothing in it. Null for any other text. */
+ *  case its marker carries where paid plans were open (an account out of credits is never at a limit it reached), and
+ *  "Out of credits." for one written while billing was off, as every surface said then. A refusal stored before the
+ *  marker carried its case (art-daddy/artdaddy#215) still quotes the words the agent was told to say where paid plans
+ *  were open, and keeps the case those words name (review-225). Never the case of the moment: a pause for everyone that
+ *  starts or ends later changes nothing in it. Null for any other text. */
 export function outOfCreditsHeadline(text: unknown): string | null {
   if (typeof text !== "string" || !isOutOfCredits(text)) return null;
   const refusal = MARKED.exec(text)?.[1] ?? caseOfStoredRefusal(text);

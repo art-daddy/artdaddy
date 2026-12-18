@@ -77,6 +77,39 @@ describe("formatCredits", () => {
     ).toBe("This request needs up to 1300 credits; 1234.56 credits remain.");
   });
 
+  // review-225: the balance the server sends is what is left, not a sum made here, so its own digits are cut and never
+  // rounded first. 0.9999999999999999 left never reads 1.
+  it("cuts the balance as the server sends it, never rounding it up first", async () => {
+    const { CreditLimitError, formatCreditsLeft } = await load();
+    for (const left of [0.9999999999999999, 1.9999999999999998, 499.99999999999994])
+      expect(Number(formatCreditsLeft(left)), String(left)).toBeLessThanOrEqual(left);
+    fc.assert(
+      fc.property(fc.integer({ min: 1, max: 1_000_000_000 }), (whole) => {
+        const left = whole * (1 - Number.EPSILON);
+        expect(Number(formatCreditsLeft(left)), String(left)).toBeLessThan(whole);
+      }),
+    );
+    fc.assert(
+      fc.property(
+        fc.double({ min: 1e-9, max: 1e15, noNaN: true, noDefaultInfinity: true }),
+        (left) => {
+          const shown = Number(formatCreditsLeft(left));
+          expect(shown, String(left)).toBeLessThanOrEqual(left);
+          expect(shown, String(left)).toBeGreaterThan(left * (1 - 1e-5));
+        },
+      ),
+    );
+    expect(
+      new CreditLimitError({
+        scope: "user",
+        used: 0,
+        limit: 1,
+        remaining: 0.9999999999999999,
+        requested: 1.003,
+      }).userMessage,
+    ).toBe("This request needs up to 1.003 credits; 0.999999 credits remain.");
+  });
+
   // Every place that shows what is left to spend (the status bar, the approval, the profile, the plans screen and its paid
   // credits by kind, a refusal) goes through the one formatter that never rounds up: a new one cannot round up again
   // unseen.
@@ -931,13 +964,14 @@ describe("CreditLimitError", () => {
       },
     );
 
-    // From the payloads the real billing server produced: an account it gives no free credits (its computer already
-    // received the one free grant, or the grant waits for it), refused by a 402, read by the one reader every paid request
-    // uses. It never had credits, so it reached no limit: the agent says the account has no free credits, or the server's
-    // reason where it is about shared capacity or a check that could not be made, and where to get credits
-    // (art-daddy/backlog#800). One free grant per computer stays the account settings' to explain (review-225 finding 6).
+    // From the payloads of a billing server that gives an account no free credits, refused by a 402 that says why, read by
+    // the one reader every paid request uses. With no paid credits on record it is out of credits, never at a limit it
+    // reached: the agent says the account has no free credits, or that new free credits are paused where shared capacity
+    // is why, and where to get credits
+    // (art-daddy/backlog#800). A check that could not be made is told as out of credits: a paid call just refused is never
+    // one to try again (review-225).
     it.each(["device_claimed", "grants_paused", "no_device", "unavailable"])(
-      "tells an account with no free credits (%s) so, and where to get credits, never that it reached a limit",
+      "tells an account with no free credits (%s) why, and where to get credits, never that it reached a limit",
       async (reason) => {
         const samples = serverFixtures.samples as unknown as Record<string, { body?: unknown }>;
         const usage = await load();
@@ -956,12 +990,14 @@ describe("CreditLimitError", () => {
         const grant = usage.getUsage().freeGrant;
         expect(grant?.reason).toBe(reason);
         const why =
-          reason === "grants_paused" || reason === "unavailable"
+          reason === "grants_paused"
             ? freeGrantMessage(grant!, { canBuy: false, formatDate })
-            : "No free credits are available on this account.";
+            : reason === "unavailable"
+              ? "You're out of credits."
+              : "No free credits are available on this account.";
         expect(refused.message).toContain(quoted(`${why} You can get more credits ${WHERE}`));
         expect(refused.message).not.toMatch(
-          /credit limit|reached|discord|don't have enough|for everyone|this computer|another account/i,
+          /credit limit|reached|discord|don't have enough|for everyone|this computer|another account|try again/i,
         );
         expect(refused.message).toMatch(/do not retry this or any other paid tool/i);
         expect(isOutOfCredits(refused.message)).toBe(true);
@@ -1012,6 +1048,10 @@ describe("CreditLimitError", () => {
             limit: 0,
             free_grant: { state: "pending", reason: "device_claimed" },
           },
+        ],
+        [
+          { used: 0, limit: 0 },
+          { scope: "user", used: 0, limit: 0 },
         ],
       ];
       for (const [reply, detail] of cases) {
@@ -1078,19 +1118,24 @@ describe("CreditLimitError", () => {
       );
     });
 
-    // review-225 (art-daddy/backlog#800): the servers that run today, staging and main, send no `free_grant` in a 402, and
-    // a /usage reply may not either. A refusal that does not say why keeps what the balance said, and no reason is needed
-    // to know the account has no free credits: a refusal for its own credits at a limit of 0, with no paid credits on
-    // record, is metering.NO_GRANT (the operator's unlimited cap of 0 is never refused for its own credits).
-    it("tells an account with no free credits so from a refusal in the shape today's servers send", async () => {
+    // review-225 (art-daddy/backlog#800): a refusal that does not say why the account has no credits is told as out of
+    // credits, whatever an earlier balance said: a reason given before may no longer hold, a check that could not be made
+    // is no reason to try a refused paid call again, and a date already past is no date. The balance keeps its reason for
+    // the account's settings.
+    it("tells a refusal that gives no reason as out of credits, never a reason an earlier balance gave", async () => {
       const samples = serverFixtures.samples as unknown as Record<string, Record<string, unknown>>;
-      const { creditWallFromBody } = await import("./creditWall");
-      const { outOfCreditsHeadline } = await import("../lib/outOfCredits");
       for (const reply of [
         samples.usage_no_free_credits_device_claimed,
+        samples.usage_no_free_credits_unavailable,
+        {
+          ...samples.usage_no_free_credits_grants_paused,
+          free_grant: { state: "pending", reason: "grants_paused", resumes_at: 1_600_000_000 },
+        },
         { used: 0, limit: 0, remaining: 0 },
       ]) {
         const usage = await withBilling(reply);
+        const { creditWallFromBody } = await import("./creditWall");
+        const { outOfCreditsHeadline } = await import("../lib/outOfCredits");
         const said = usage.getUsage().freeGrant;
         const refused = creditWallFromBody(
           JSON.stringify({
@@ -1099,15 +1144,91 @@ describe("CreditLimitError", () => {
         );
         const why = JSON.stringify(reply);
         expect(usage.getUsage().freeGrant, why).toEqual(said);
+        expect(refused.message, why).toMatch(/^\[credit_limit:out\] /);
+        expect(refused.message, why).toContain(
+          quoted(`You're out of credits. You can get more credits ${WHERE}`),
+        );
+        expect(refused.message, why).not.toMatch(
+          /try again|resume|no free credits|credit limit|reached/i,
+        );
         expect(refused.userMessage, why).toBe("Out of credits.");
         expect(outOfCreditsHeadline(refused.message), why).toBe("Out of credits.");
-        expect(refused.message, why).toMatch(/no free credits/i);
-        expect(refused.message, why).not.toMatch(/credit limit|reached/i);
       }
     });
 
-    // A plan in good standing whose credits are spent: the server counts only live paid credit, so the limit reads 0 while
-    // the account still has no free grant (Akaru metering.limit_total, allowance). It had credits and used them.
+    // A refusal that gives the date new free credits resume tells it only while it is still to come.
+    it("tells the date free credits resume only while it is still to come", async () => {
+      const soon = Math.floor(Date.now() / 1000) + 30 * 86_400;
+      for (const [resumesAt, toCome] of [
+        [1_600_000_000, false],
+        [soon, true],
+      ] as const) {
+        const grant = { state: "pending", reason: "grants_paused", resumes_at: resumesAt };
+        await withBilling({ used: 0, limit: 0, free_grant: grant });
+        const { creditWallFromBody } = await import("./creditWall");
+        const { formatDate } = await import("../billing/format");
+        const told = creditWallFromBody(
+          JSON.stringify({
+            detail: {
+              error: "credit_limit_reached",
+              scope: "user",
+              used: 0,
+              limit: 0,
+              free_grant: grant,
+            },
+          }),
+        ).message;
+        const why = String(resumesAt);
+        expect(told, why).toContain("New free credits are paused for now");
+        expect(told.includes(`They resume around ${formatDate(resumesAt)}.`), why).toBe(toCome);
+        if (!toCome) expect(told, why).not.toMatch(/resume/i);
+        expect(told, why).not.toMatch(/try again|credit limit|reached/i);
+      }
+    });
+
+    // Whether the account ever had paid credits is read from the newest balance, and a refusal at a limit of 0 that does
+    // not say why is never told as an account that had none: a balance with no paid credits on record, then one whose paid
+    // credits are spent, tell the same refusal out of credits, then the credit limit (review-225). What was already told
+    // keeps its words.
+    it("tells a refusal at a limit of 0 out of credits until the balance shows paid credits spent", async () => {
+      const usage = await withBilling({ used: 0, limit: 0, remaining: 0 });
+      const { creditWallFromBody } = await import("./creditWall");
+      const { outOfCreditsHeadline } = await import("../lib/outOfCredits");
+      const body = JSON.stringify({
+        detail: { error: "credit_limit_reached", scope: "user", used: 0, limit: 0 },
+      });
+      const before = creditWallFromBody(body);
+      expect(before.message).toMatch(/^\[credit_limit:out\] /);
+      expect(before.message).toContain(
+        quoted(`You're out of credits. You can get more credits ${WHERE}`),
+      );
+      expect(before.message).not.toMatch(/no free credits|never had|credit limit/i);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          jsonResponse({
+            metered: true,
+            used: 0,
+            limit: 0,
+            remaining: 0,
+            over: true,
+            pause_scope: "user",
+            billing: "live",
+            wallet: { plan: 0, topup: 0, spendable: 0, frozen: false },
+          }),
+        ),
+      );
+      await usage.refreshUsage();
+      const after = creditWallFromBody(body);
+      expect(after.message).toMatch(/^\[credit_limit:limit\] /);
+      expect(after.message).toContain(quoted(EXHAUSTED));
+      expect(after.userMessage).toBe("Credit limit reached.");
+      expect(before.userMessage).toBe("Out of credits.");
+      expect(outOfCreditsHeadline(before.message)).toBe("Out of credits.");
+    });
+
+    // A plan whose paid credits are spent: the limit reads 0 and the balance shows paid credits on record. It had credits
+    // and used them.
     it("says the credit limit to a subscriber with no free credits whose paid credits are spent", async () => {
       const { CreditLimitError } = await withBilling({
         used: 0,
@@ -1128,11 +1249,10 @@ describe("CreditLimitError", () => {
       expect(refused.userMessage).toBe("Credit limit reached.");
     });
 
-    // One free grant per computer is explained in the account's own settings, not by the agent: the owner keeps that rule
-    // opaque beyond them (art-daddy/backlog#676; paid-plans.md). In chat and over MCP the agent says the account has no
-    // free credits and where to get credits.
+    // Why an account has no free credits is the account's own settings' to say, not the agent's: in chat and over MCP the
+    // agent says the account has no free credits and where to get credits.
     it.each(["device_claimed", "no_device"])(
-      "never has the agent tell the one-grant-per-computer rule (%s)",
+      "keeps the agent's words to the account for a reason the account's settings explain (%s)",
       async (reason) => {
         const grant = { state: "pending", reason };
         const { CreditLimitError } = await withBilling({

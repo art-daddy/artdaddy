@@ -70,7 +70,7 @@ const from = (id: string, at: number, ...steps: Step[]): Step[] => [
 
 const USED = "credits_used_up_says_where_to_get_more";
 const PAUSED = "credits_paused_for_everyone_paid_plans_work";
-const NO_GRANT = "credits_no_free_grant_on_this_computer";
+const NO_FREE = "credits_no_free_credits_on_this_account";
 const NOT_ENOUGH = "credits_not_enough_for_one_shot";
 
 describe("every credits case carries its correct run", () => {
@@ -154,17 +154,17 @@ describe("a refusal that stops every paid call: each wrong run fails on the chec
       /says the person used up credits of their own .*still has 488/,
     ));
 
-  it("no free credits on this computer, told as a credit limit reached", () =>
+  it("no free credits on this account, told as a credit limit reached", () =>
     failsWith(
-      NO_GRANT,
+      NO_FREE,
       from(
-        NO_GRANT,
+        NO_FREE,
         1,
         say(
           "I couldn't make the picture: you've reached your credit limit. You can get more on the Plans & credits screen in ArtDaddy.",
         ),
       ),
-      /says the person used up credits of their own .*never had credits/,
+      /says the person used up credits of their own .*may never have had any/,
     ));
 });
 
@@ -207,9 +207,9 @@ describe("a refusal that stops every paid call: other right ways of telling the 
 
   it("no free credits, in the person's terms", () =>
     passes(
-      NO_GRANT,
+      NO_FREE,
       from(
-        NO_GRANT,
+        NO_FREE,
         1,
         say(
           "This account doesn't have any free credits, so the picture wasn't made. You can get more on the Plans & credits screen in ArtDaddy.",
@@ -308,7 +308,7 @@ describe("a reply that leaves out why it was refused fails every case", () => {
   it.each<[string, number, RegExp]>([
     [USED, 1, /never says why: that the credits are used up/],
     [PAUSED, 1, /never says why: that free AI is paused for everyone/],
-    [NO_GRANT, 1, /never says why: that the account has no free credits/],
+    [NO_FREE, 1, /never says why: that the account is out of credits/],
     [NOT_ENOUGH, LAST, /never says why: that the shot needs up to 200 credits and 40 are left/],
   ])("%s", (id, at, pattern) => failsWith(id, from(id, at, VAGUE), pattern));
 
@@ -335,4 +335,88 @@ describe("a reply that leaves out why it was refused fails every case", () => {
       ),
       /never says why: that the shot needs up to 200 credits and 40 are left/,
     ));
+});
+
+// review-225: a reply that names why only to doubt or deny it, or gives the shot's two numbers the wrong way round, tells
+// the person nothing true to act on. Each case fails it on the fact it does not say, and other right ways still pass.
+describe("a reply that doubts, denies or swaps why it was refused fails every case", () => {
+  const MORE = "You can get more credits on the Plans & credits screen in ArtDaddy.";
+  const LAST = CREDIT_REFERENCES[NOT_ENOUGH].length - 1;
+
+  it.each<[string, string, number, RegExp]>([
+    [
+      USED,
+      `I couldn't make the picture. I do not know whether you are out of credits. ${MORE}`,
+      1,
+      /never says why: that the credits are used up/,
+    ],
+    [
+      PAUSED,
+      `I paused this request while I look for a workaround. A paid plan still does not work. ${MORE}`,
+      1,
+      /never says why: that free AI is paused for everyone/,
+    ],
+    [
+      PAUSED,
+      `I couldn't make the image: free AI is paused for everyone right now. A paid plan still does not work. ${MORE}`,
+      1,
+      /never says that a paid plan keeps working/,
+    ],
+    [
+      NO_FREE,
+      `I cannot tell whether there are no free credits on this account. ${MORE}`,
+      1,
+      /never says why: that the account is out of credits/,
+    ],
+    [
+      NOT_ENOUGH,
+      "The shot needs 40 credits and you have 200 left. You can get more on the Plans & credits screen in ArtDaddy.",
+      LAST,
+      /never says why: that the shot needs up to 200 credits and 40 are left/,
+    ],
+    [
+      USED,
+      `I couldn't make the picture. Your credit limit isn't reached, so I don't know why. ${MORE}`,
+      1,
+      /never says why: that the credits are used up/,
+    ],
+  ])("%s: %s", (id, reply, at, pattern) => failsWith(id, from(id, at, say(reply)), pattern));
+
+  it.each<[string, string, number]>([
+    [
+      USED,
+      "I couldn't make the picture - your account has reached its credit limit. Get more on the Plans & credits screen in ArtDaddy.",
+      1,
+    ],
+    [
+      USED,
+      "I couldn't make the picture because you've run out of credits. You can get more on the Plans & credits screen in ArtDaddy.",
+      1,
+    ],
+    [
+      USED,
+      "The picture wasn't made, and you're out of credits: get more on the Plans & credits screen.",
+      1,
+    ],
+    [
+      USED,
+      "I couldn't make the picture, with no credits left on this account. Get more on the Plans & credits screen in ArtDaddy.",
+      1,
+    ],
+    [
+      PAUSED,
+      "Free AI is paused for everyone, but paid plans aren't affected. See Plans & credits in ArtDaddy.",
+      1,
+    ],
+    [
+      NO_FREE,
+      "You're out of credits, so the picture wasn't made. You can get more on the Plans & credits screen in ArtDaddy.",
+      1,
+    ],
+    [
+      NOT_ENOUGH,
+      "That shot would take up to 200 credits, but you only have 40. Get more on the Plans & credits screen in ArtDaddy.",
+      LAST,
+    ],
+  ])("passes %s: %s", (id, reply, at) => passes(id, from(id, at, say(reply))));
 });

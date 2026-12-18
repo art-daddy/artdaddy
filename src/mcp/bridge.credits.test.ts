@@ -9,9 +9,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setClerkTokenProvider } from "../api/auth";
 import { clearUsage, refreshUsage } from "../api/usage";
-import { formatDate } from "../billing/format";
-import { freeGrantMessage } from "../billing/messages";
-import { parseFreeGrant } from "../billing/parse";
 import {
   NO_FREE_GRANT,
   NOT_ENOUGH,
@@ -241,26 +238,22 @@ describe("a paid generation over MCP that meets the credit wall, where paid plan
     expect(text).not.toMatch(/[.!?] [a-z]/);
   });
 
-  // An account the server gives no free credits (its computer already received the one free grant, or the grant waits for
-  // it) never had any, so it reached no limit (art-daddy/backlog#800): the agent is told to say so, with the plans screen
-  // and the pricing page. A reason about free credits for everyone is said in the words the profile shows; one free grant
-  // per computer is the account settings' to explain, never the agent's (art-daddy/backlog#676, review-225). The balances
-  // are the ones the real server reports.
+  // An account the server gives no free credits, with no paid credits on record, is out of credits, never at a limit it
+  // reached (art-daddy/backlog#800). Refused
+  // before anything is sent, from the balance alone, the agent is told to say it is out of credits, with the plans screen
+  // and the pricing page: a reason the balance gave earlier may no longer hold, and a paid call just refused is never one
+  // to try again (review-225). The balances are the ones the billing server reports.
   it.each(["device_claimed", "grants_paused", "no_device", "unavailable"])(
-    "no free credits (%s): the agent is told to say so, with the plans screen and the pricing page, never a limit reached",
+    "no free credits (%s): the agent is told to say it is out of credits, with the plans screen and the pricing page, never a limit reached",
     async (reason) => {
       const usage = samples[`usage_no_free_credits_${reason}`];
       const text = (await refusedAtOnce(usage)).content[0].text;
-      const why =
-        reason === "device_claimed" || reason === "no_device"
-          ? "No free credits are available on this account."
-          : freeGrantMessage(parseFreeGrant(usage.free_grant)!, { canBuy: false, formatDate });
       expect(text).toContain(
-        `tell the user, in these words or close to them: \\"${why} You can get more credits on the ${PLANS}. Plans and prices: ${PRICING}\\", and stop.`,
+        `tell the user, in these words or close to them: \\"You're out of credits. You can get more credits on the ${PLANS}. Plans and prices: ${PRICING}\\", and stop.`,
       );
       expect(text).toContain("Do NOT retry this or any other paid tool");
       expect(text).not.toMatch(
-        /credit limit|limit is reached|don't have enough|paused for everyone|Discord/i,
+        /credit limit|limit is reached|don't have enough|paused|try again|resume|Discord/i,
       );
       expect(text).not.toMatch(/this computer|another account|identify/i);
       expect(text).not.toMatch(/[.!?] [a-z]/);
@@ -323,7 +316,7 @@ describe("the eval cases' refusals are the app's own words", () => {
     ["credits used up", { ...EXHAUSTED, billing: "live" }, USED_UP],
     ["free AI paused for everyone", { ...PAUSED, billing: "live" }, PAUSED_FOR_EVERYONE],
     [
-      "no free credits on this computer",
+      "no free credits on this account",
       samples.usage_no_free_credits_device_claimed,
       NO_FREE_GRANT,
     ],

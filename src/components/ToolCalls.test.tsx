@@ -475,9 +475,9 @@ describe("a call refused for credits while paid plans are open", () => {
     expect(screen.getAllByRole("button", { name: "Get more credits" })).toHaveLength(2);
   });
 
-  // An account the server gives no free credits never had any, so it reached no limit (art-daddy/backlog#800): the card
-  // says it is out of credits and offers the plans, and its own text says the account has no free credits. From the
-  // payloads the real server produced.
+  // An account the server gives no free credits, with no paid credits on record, is out of credits, never at a limit it
+  // reached (art-daddy/backlog#800): the card says it is out of credits and offers the plans, and its own text says what
+  // the refusal says, that the account has no free credits. From the payloads the billing server produced.
   it("says out of credits for an account with no free credits, and why, never a limit it reached", async () => {
     await balance(samples.usage_no_free_credits_device_claimed);
     const reg = new ClientToolRegistry().register("generate_image", () => {
@@ -496,8 +496,8 @@ describe("a call refused for credits while paid plans are open", () => {
     fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
     expect(takeBillingRequest()).toMatchObject({ kind: "open" });
 
-    // The card's own text is the agent's (review-225 finding 6): it says the account has no free credits and where to get
-    // more, and leaves the one-grant-per-computer rule to the account's settings.
+    // The card's own text is the agent's: it says the account has no free credits, as the refusal does, and where to get
+    // more, and leaves why to the account's settings.
     fireEvent.click(screen.getByRole("button", { expanded: false }));
     expect(
       screen.getByText(
