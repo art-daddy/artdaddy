@@ -80,6 +80,9 @@ describe("sweepOwnedMedia (deferred close-time GC)", () => {
     };
     const result = await sweepOwnedMedia(new ProjectStoreAccess(DIR, fs));
     expect(result.removed).toEqual([]);
+    expect(result.kept).toEqual([
+      { file: "media_queued_export.mp4", reason: expect.stringContaining("leased") },
+    ]);
     expect(await has(fs, "media_queued_export.mp4")).toBe(true);
   });
 
@@ -380,6 +383,20 @@ describe("sweepArtifactCache (close-time derived-artifact GC)", () => {
     expect((await sweep(fs)).removed).toEqual([]);
     expect(await hasCache(fs, "gemini/x.mp4")).toBe(true);
   });
+
+  // art-daddy/backlog#824: a file is reported removed only once its folder no longer lists it.
+  for (const [what, remove] of [
+    ["has no way to remove a file", undefined],
+    ["takes a removal and does nothing", async () => undefined],
+  ] as const)
+    it(`reports nothing removed when the file system ${what}`, async () => {
+      const fs = new MockFs();
+      seed(fs, { catalog: { clips: [] }, timeline: { tracks: [] } });
+      cache(fs, "gemini/gem_vid_abc.mp4");
+      (fs as unknown as { remove?: unknown }).remove = remove;
+      expect((await sweep(fs)).removed).toEqual([]);
+      expect(await hasCache(fs, "gemini/gem_vid_abc.mp4")).toBe(true);
+    });
 
   it("keeps an artifact only a put-away chat's checkpoint references, and drops the rest", async () => {
     const fs = new MockFs();

@@ -1204,6 +1204,29 @@ describe("IndexCoordinator", () => {
       expect(measured()).toEqual([["C:/p/library/a.mp4", null, null]]);
       c.dispose();
     });
+
+    it("does not put a file a delete is removing back to be read when the speech engine starts again", async () => {
+      ensureTranscript.mockImplementation((async (...a: unknown[]) => {
+        if (a[1] === "library/a.mp4") throw new FakeEngineDown("0xC0000135");
+        return { path: "t.json", parsed: {}, existed: false };
+      }) as never);
+      const probes = (): number =>
+        sourceDurationSeconds.mock.calls.filter((call) => call[1] === "C:/p/library/a.mp4").length;
+      const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+      c.indexSource("library/a.mp4"); // the engine cannot start for it, so it is kept to be put back later
+      await settle(() => transcribed().includes("library/a.mp4"));
+      await new Promise((r) => setTimeout(r, 30));
+      const before = probes();
+      expect(before).toBeGreaterThan(0);
+      const hold = c.releaseFiles(GONE);
+      c.indexSource("library/b.mp3"); // the engine starts for another file, and what it kept back is put back
+      await settle(() => transcribed().includes("library/b.mp3"));
+      await new Promise((r) => setTimeout(r, 50));
+      expect(probes()).toBe(before); // nothing read the file while the delete removes it
+      expect(transcribed().filter((s) => s === "library/a.mp4")).toHaveLength(1);
+      hold.done();
+      c.dispose();
+    });
   });
 
   // 4i: the indexer's work takes turns app-wide (workGate.ts): nothing starts while an export is

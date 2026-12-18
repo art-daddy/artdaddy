@@ -405,7 +405,7 @@ export class IndexCoordinator {
     for (const k of keys) this.releasing.set(k, (this.releasing.get(k) ?? 0) + 1);
     for (let i = this.proxyQ.length - 1; i >= 0; i--)
       if (hit(this.proxyQ[i])) this.proxyQ.splice(i, 1);
-    for (const q of [this.txQ, this.deferredQ])
+    for (const q of [this.txQ, this.deferredQ, this.droppedByEngine])
       for (let i = q.length - 1; i >= 0; i--) if (hit(q[i].source)) q.splice(i, 1);
     for (let i = this.loudQ.length - 1; i >= 0; i--) {
       const job = this.loudQ[i];
@@ -613,11 +613,12 @@ export class IndexCoordinator {
     if (this.txQ.length > 0 && !this.txRunning) void this.drainTranscripts();
   }
 
-  /** Put back what the failure to start the speech engine kept from running, behind what is queued. */
+  /** Put back what the failure to start the speech engine kept from running, behind what is queued. A file a delete is
+   *  removing is not: reading it would hold it open (art-daddy/backlog#824), and the next sweep finds it if it stays. */
   private requeueDroppedByEngine(): void {
     const queued = new Set(this.txQ.map(txKey));
     for (const job of this.droppedByEngine.splice(0)) {
-      if (queued.has(txKey(job))) continue;
+      if (queued.has(txKey(job)) || this.isReleasing(job.source)) continue;
       queued.add(txKey(job));
       this.txQ.push(job);
     }
@@ -910,12 +911,19 @@ export class IndexCoordinator {
     for (;;) {
       const head = this.txQ[0];
       if (!head || this.disposed || this.engineDown) return [];
+      // A file a delete is removing is never measured: the probe would hold it open (art-daddy/backlog#824).
+      if (this.isReleasing(head.source)) {
+        this.txQ.shift();
+        continue;
+      }
       // A file the person stopped, or the live check did, rides along in nobody's run: the head is checked
       // below (and leaves the queue), and the clips behind it that are kept out are left where they are, to
       // be checked as the head when their turn comes. A batch would otherwise start them again (F2).
       const ahead = this.txQ
         .slice(0, BATCH_LOOKAHEAD)
-        .filter((job, i) => i === 0 || !this.keptOutThisSession(job));
+        .filter(
+          (job, i) => i === 0 || (!this.keptOutThisSession(job) && !this.isReleasing(job.source)),
+        );
       const flags = ahead.map(flagsOf);
       // Only what could share the head's run is worth measuring; the rest stay where they are.
       this.txReading = ahead.map((job) => job.source);

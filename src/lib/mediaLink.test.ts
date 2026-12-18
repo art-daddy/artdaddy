@@ -38,7 +38,19 @@ class DiskFs extends MemFs {
     this.files.set(joinPath(dst), await this.readTextFile(src));
     await this.duringCopy?.();
   }
+  async rename(from: string, to: string): Promise<void> {
+    const value = await this.readTextFile(from);
+    this.files.set(joinPath(to), value);
+    this.files.delete(joinPath(from));
+  }
+  async remove(p: string): Promise<void> {
+    this.files.delete(joinPath(p));
+  }
 }
+
+/** Every file in the project's library folder, temps included. */
+const inLibrary = (fs: DiskFs): string[] =>
+  [...fs.files.keys()].filter((k) => k.startsWith(joinPath(DIR, "library") + "/")).sort();
 
 const linked = (id: string, path: string, filename: string, kind = "video") => ({
   id,
@@ -399,7 +411,9 @@ describe("copyIntoProject", () => {
         path: "library/media_a.mp4",
       });
       await settle();
-      expect(fs.copied).toEqual([["D:/shoot/a.mp4", "C:/proj/library/media_a.mp4"]]);
+      expect(fs.copied.map(([from]) => from)).toEqual(["D:/shoot/a.mp4"]);
+      expect(inLibrary(fs)).toEqual(["C:/proj/library/media_a.mp4"]);
+      expect(fs.files.get("C:/proj/library/media_a.mp4")).toBe("bytes");
       expect(row(fs, "media_a")?.path).toBe("library/media_a.mp4");
       expect(row(fs, "media_a")?.external).toBeUndefined(); // no longer a reference
       expect(row(fs, "media_b")).toMatchObject({ path: "D:/shoot/b.mp4", external: true });
@@ -457,7 +471,8 @@ describe("copyIntoProject", () => {
     expect(fs.copied).toEqual([]);
   });
 
-  it("records nothing when the entry was deleted while its bytes were copied", async () => {
+  // Nothing is left in the library for a rescan to add back: the deleted entry stays deleted (art-daddy/backlog#824).
+  it("records nothing, and leaves no file, when the entry was deleted while its bytes were copied", async () => {
     const { fs, store } = project(
       [linked("media_a", "D:/shoot/a.mp4", "a.mp4")],
       ["D:/shoot/a.mp4"],
@@ -468,6 +483,7 @@ describe("copyIntoProject", () => {
     };
     expect((await copyIntoProject(store, "media_a")).ok).toBe(false);
     expect(rows(fs)).toEqual([]);
+    expect(inLibrary(fs)).toEqual([]);
   });
 
   it("lets two copies of one entry land as one, and both say where it is", async () => {
@@ -485,15 +501,18 @@ describe("copyIntoProject", () => {
     ]);
     expect(rows(fs)).toHaveLength(1);
     expect(row(fs, "media_a")?.external).toBeUndefined();
+    expect(inLibrary(fs)).toEqual(["C:/proj/library/media_a.mp4"]);
   });
 
-  it("lets a failed catalog write through, instead of calling it a closing project", async () => {
+  it("lets a failed catalog write through, instead of calling it a closing project, and leaves no file no entry names", async () => {
     const { fs, store } = project(
       [linked("media_a", "D:/shoot/a.mp4", "a.mp4")],
       ["D:/shoot/a.mp4"],
     );
     fs.failCatalogWrites = true;
     await expect(copyIntoProject(store, "media_a")).rejects.toThrow(/EACCES/);
+    expect(row(fs, "media_a")).toMatchObject({ path: "D:/shoot/a.mp4", external: true });
+    expect(inLibrary(fs)).toEqual([]);
   });
 
   it("is a no-op for media already inside the project", async () => {
@@ -523,6 +542,7 @@ describe("copyIntoProject", () => {
     expect(res.ok).toBe(false);
     expect(String(!res.ok && res.error)).toMatch(/relinked/);
     expect(row(fs, "media_a")).toMatchObject({ path: "E:/moved/a.mp4", external: true });
+    expect(inLibrary(fs)).toEqual([]);
   });
 
   it("records nothing into a project that is closing", async () => {
@@ -534,6 +554,7 @@ describe("copyIntoProject", () => {
     void doc.gate.beginClose();
     expect((await copyIntoProject(store, "media_a")).ok).toBe(false);
     expect(fs.files.get(CATALOG)).toBe(before);
+    expect(inLibrary(fs)).toEqual([]);
   });
 });
 

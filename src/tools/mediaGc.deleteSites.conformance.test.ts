@@ -48,6 +48,10 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
     calls: 1,
     why: "the one removal of a library file a delete reports: it lets the index go of the file, tries again and checks the file is gone; its callers judge what the project names",
   },
+  "src/lib/mediaLink.ts": {
+    calls: 3,
+    why: "a copy into the project's own temp file (2), and the copy its turn moved under the library's name when that turn's catalog write did not land",
+  },
   "src/tools/projectTemps.ts": {
     calls: 1,
     why: "a temp nothing has written for ten minutes, judged by its name, never a finished file",

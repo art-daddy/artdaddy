@@ -1274,6 +1274,48 @@ describe("pending (still-generating) media", () => {
     await expect(finalizePendingClip(store, "media_gen_nope", PNG)).rejects.toThrow(/no pending/i);
   });
 
+  // A paid result is not lost to a project that closes as it lands: its bytes go under the row's name, and the next open
+  // finishes the row (reconcilePendingMedia). A row a delete already took gets no file (art-daddy/backlog#824).
+  it("keeps a generation that lands while its project closes under the row's name, for the next open", async () => {
+    const fs = new MockFs();
+    const doc = registerTestDocument(DIR);
+    const store = new ProjectStoreAccess(DIR, fs);
+    const id = newPendingMediaId();
+    await registerPendingClip(store, { id, filename: "shot.png", kind: "image" });
+    void doc.gate.beginClose();
+
+    await expect(finalizePendingClip(store, id, PNG)).rejects.toBeInstanceOf(ProjectClosingError);
+
+    expect((await rows(fs))[0].status).toBe("generating");
+    expect(await fs.readBytes(joinPath(DIR, `library/${id}.png`))).toEqual(PNG);
+  });
+
+  it("writes nothing for a generation landing in a closing project whose placeholder was deleted after it looked", async () => {
+    const fs = new MockFs();
+    const doc = registerTestDocument(DIR);
+    const store = new ProjectStoreAccess(DIR, fs);
+    const id = newPendingMediaId();
+    await registerPendingClip(store, { id, filename: "shot.png", kind: "image" });
+    const catPath = joinPath(DIR, "internals/library.json");
+    const read = fs.readTextFile.bind(fs);
+    let looked = false;
+    fs.readTextFile = async (p: string): Promise<string> => {
+      const text = await read(p);
+      if (!looked && joinPath(p) === catPath) {
+        looked = true;
+        // Once the generation has looked at its placeholder, a delete takes the row and the project begins to close.
+        fs.files.set(catPath, JSON.stringify({ ...JSON.parse(text), clips: [] }));
+        void doc.gate.beginClose();
+      }
+      return text;
+    };
+
+    await expect(finalizePendingClip(store, id, PNG)).rejects.toBeInstanceOf(ProjectClosingError);
+
+    expect(looked).toBe(true);
+    expect(await fs.exists(joinPath(DIR, `library/${id}.png`))).toBe(false);
+  });
+
   it("is idempotent: registering the same placeholder twice leaves one row", async () => {
     const fs = new MockFs();
     const store = new ProjectStoreAccess(DIR, fs);

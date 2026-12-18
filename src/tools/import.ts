@@ -713,24 +713,48 @@ async function registerLibraryClipInner(
       throw e;
     }
   }
-  // Stage the bytes FIRST (content-addressed, lock-free — no two writers contend on a hash path); the
-  // authoritative catalog row is published through the gated commit below. `wroteBytes` tracks whether
-  // THIS call created the file, so a rejected publish cleans up only its own staged bytes.
+  // The bytes are put in place INSIDE the project's mutation gate, with the catalog row (below). A delete and a rescan
+  // run in the same gate, so neither sees a library file appear under it, and an import never reuses bytes a delete is
+  // removing, nor publishes a row for bytes a delete removed meanwhile (art-daddy/backlog#824). Content-addressed, so
+  // the commit is a rename or a small write and the gate is held briefly. `wroteBytes` tracks whether THIS call
+  // created the file, so a rejected publish cleans up only its own bytes; `bytesSettled`, whether what was spooled has
+  // been used or dropped.
   let wroteBytes = false;
-  if (dest && !(await store.exists(dest))) {
-    // Atomic temp+rename so a crash mid-write never leaves a PARTIAL file (which exists() would treat
-    // as a complete copy, making a re-import skip the corrupt file). An SVG's bytes were read whole to draw it, and
-    // are written from that read: a linked one copied in is never moved away from where the person keeps it.
-    if (svg) {
-      await store.writeBytesAtomic(dest, svg.bytes);
+  let bytesSettled = false;
+  const placeBytes = async (): Promise<void> => {
+    if (dest && !(await store.exists(dest))) {
+      // Atomic temp+rename so a crash mid-write never leaves a PARTIAL file (which exists() would treat
+      // as a complete copy, making a re-import skip the corrupt file). An SVG's bytes were read whole to draw it, and
+      // are written from that read: a linked one copied in is never moved away from where the person keeps it.
+      if (svg) {
+        await store.writeBytesAtomic(dest, svg.bytes);
+        wroteBytes = true;
+        await staged?.discard();
+      } else if (staged) await staged.commit(dest);
+      else await store.writeBytesAtomic(dest, raw!);
+      wroteBytes = true;
+    } else {
+      // Duplicate content, or referenced in place: nothing to copy, so drop what was spooled.
       await staged?.discard();
-    } else if (staged) await staged.commit(dest);
-    else await store.writeBytesAtomic(dest, raw!);
-    wroteBytes = true;
-  } else {
-    // Duplicate content, or referenced in place: nothing to copy, so drop what was spooled.
-    await staged?.discard();
-  }
+    }
+    bytesSettled = true;
+  };
+  // A publish that did not happen leaves no bytes of its own behind. Run in the gate, so no other import can take them
+  // for its own meanwhile; even so, they go only when nothing the project keeps names them, by the one answer the
+  // close sweeps use: the catalog, the timeline and every chat, and none of them damaged or kept aside
+  // (art-daddy/backlog#26). Best-effort: a cleanup failure never masks the original rejection.
+  const dropOwnBytes = async (): Promise<void> => {
+    if (!wroteBytes || !dest) return;
+    try {
+      const refs = await projectReferences(store);
+      const named =
+        refs.names(dest.slice(dest.lastIndexOf("/") + 1)) ||
+        refs.clips.some((c) => c && c.id === id);
+      if (!named) await store.remove(dest);
+    } catch {
+      /* a project file cannot say what it names: the bytes stay for the close sweep */
+    }
+  };
 
   const catPath = joinPath(store.projectDir, INTERNAL_DIR, "library.json");
   // The catalog row is authoritative document state, so its READ-MODIFY-WRITE commits through the
@@ -745,103 +769,95 @@ async function registerLibraryClipInner(
       store.projectDir,
       "library.import",
       async (_doc, gctx) => {
-        const cat = await store.readJson<{
-          version?: number;
-          clips?: Record<string, unknown>[];
-          folders?: unknown[];
-        }>(catPath, { version: 1, clips: [], folders: [] });
-        cat.clips ??= [];
-        const already = cat.clips.find((c) => c && c.id === id);
-        if (source?.kind === "export") {
-          const expected = source.identity as
-            { sha256?: unknown; size?: unknown } | null | undefined;
-          if (
-            !external ||
-            typeof source.job_id !== "string" ||
-            !source.job_id.trim() ||
-            typeof expected?.sha256 !== "string" ||
-            !/^[a-f0-9]{64}$/.test(expected.sha256) ||
-            typeof expected.size !== "number" ||
-            !Number.isSafeInteger(expected.size) ||
-            expected.size < 0
-          )
-            throw new Error("export registration requires its published artifact identity");
-          if (size !== expected.size || id !== `media_${expected.sha256.slice(0, 12)}`)
-            throw new Error("delivered export changed before library registration");
-          const paths = [rel];
-          if (already) {
-            const existing = await store.resolveMediaRef(id);
-            if (!existing) throw new Error("existing export media reference is unavailable");
-            paths.push(existing);
-          }
-          for (const currentPath of new Set(paths)) {
-            let actual: { sha256: string; size: number } | null = await store.probeMedia(
-              currentPath,
-              0,
-            );
-            if (!actual) {
-              const current = await store.readBytes(currentPath);
-              actual = { sha256: await sha256Hex(current), size: current.length };
+        try {
+          await placeBytes();
+          const cat = await store.readJson<{
+            version?: number;
+            clips?: Record<string, unknown>[];
+            folders?: unknown[];
+          }>(catPath, { version: 1, clips: [], folders: [] });
+          cat.clips ??= [];
+          const already = cat.clips.find((c) => c && c.id === id);
+          if (source?.kind === "export") {
+            const expected = source.identity as
+              { sha256?: unknown; size?: unknown } | null | undefined;
+            if (
+              !external ||
+              typeof source.job_id !== "string" ||
+              !source.job_id.trim() ||
+              typeof expected?.sha256 !== "string" ||
+              !/^[a-f0-9]{64}$/.test(expected.sha256) ||
+              typeof expected.size !== "number" ||
+              !Number.isSafeInteger(expected.size) ||
+              expected.size < 0
+            )
+              throw new Error("export registration requires its published artifact identity");
+            if (size !== expected.size || id !== `media_${expected.sha256.slice(0, 12)}`)
+              throw new Error("delivered export changed before library registration");
+            const paths = [rel];
+            if (already) {
+              const existing = await store.resolveMediaRef(id);
+              if (!existing) throw new Error("existing export media reference is unavailable");
+              paths.push(existing);
             }
-            if (actual.sha256 !== expected.sha256 || actual.size !== expected.size)
-              throw new Error(
-                "delivered export media identity changed before library registration",
+            for (const currentPath of new Set(paths)) {
+              let actual: { sha256: string; size: number } | null = await store.probeMedia(
+                currentPath,
+                0,
               );
+              if (!actual) {
+                const current = await store.readBytes(currentPath);
+                actual = { sha256: await sha256Hex(current), size: current.length };
+              }
+              if (actual.sha256 !== expected.sha256 || actual.size !== expected.size)
+                throw new Error(
+                  "delivered export media identity changed before library registration",
+                );
+            }
           }
-        }
-        if (already)
-          return {
-            id,
-            path: String(already.path ?? rel),
-            filename: String(already.filename ?? filename),
-            kind,
-            existed: true,
-          };
+          if (already)
+            return {
+              id,
+              path: String(already.path ?? rel),
+              filename: String(already.filename ?? filename),
+              kind,
+              existed: true,
+            };
 
-        cat.clips.push({
-          id,
-          filename: filename || `${id}${ext}`,
-          path: rel,
-          kind,
-          ...(external ? { external: true } : {}),
-          size_bytes: size,
-          added_by: external ? "import_reference" : "import_media",
-          added_at: Date.now() / 1000,
-          ...(source ? { source } : {}),
-          ...(opts?.notes ? { notes: opts.notes } : {}),
-        });
-        // sessionLive guard: a write for a closed/superseded session is ABANDONED (returns false), not
-        // torn — reject cleanly so the caller maps it + the staged bytes are cleaned below.
-        const committed = await writeLibraryCatalog(store, cat);
-        if (!committed)
-          throw new ProjectClosingError("library.import abandoned — the project session ended");
-        gctx?.markCommitted(); // a real catalog change advances the document revision
-        return { id, path: rel, filename: filename || `${id}${ext}`, kind, existed: false };
+          cat.clips.push({
+            id,
+            filename: filename || `${id}${ext}`,
+            path: rel,
+            kind,
+            ...(external ? { external: true } : {}),
+            size_bytes: size,
+            added_by: external ? "import_reference" : "import_media",
+            added_at: Date.now() / 1000,
+            ...(source ? { source } : {}),
+            ...(opts?.notes ? { notes: opts.notes } : {}),
+          });
+          // sessionLive guard: a write for a closed/superseded session is ABANDONED (returns false), not
+          // torn — reject cleanly so the bytes this call put in place are cleaned below.
+          const committed = await writeLibraryCatalog(store, cat);
+          if (!committed)
+            throw new ProjectClosingError("library.import abandoned — the project session ended");
+          gctx?.markCommitted(); // a real catalog change advances the document revision
+          return { id, path: rel, filename: filename || `${id}${ext}`, kind, existed: false };
+        } catch (e) {
+          // The catalog was NOT written (the bytes could not be put in place, or the sessionLive guard abandoned the
+          // atomic write before its rename).
+          await dropOwnBytes();
+          throw e;
+        }
       },
       { origin: opts?.origin, signal: opts?.signal },
     );
     return entry;
   } catch (e) {
-    // Rejected/abandoned late publish (closing / superseded / aborted / stale session): the catalog was
-    // NOT written (the gate rejects before the commit; the sessionLive guard abandons the atomic write
-    // before its rename), so clean the bytes THIS call staged rather than orphan them (owner Q3).
-    // Re-check references first so a concurrent import of the SAME content-addressed bytes that DID
-    // commit keeps its file; a residual commit landing in that gap is the deferred two-file-atomicity
-    // class (IDEA-CLIENT-PERSIST-001), with the fail-closed close GC as the backstop. The bytes go only
-    // when nothing the project keeps names them, by the one answer the close sweeps use: the catalog,
-    // the timeline and every chat, and none of them damaged or kept aside (art-daddy/backlog#26).
+    // Rejected late publish (closing / superseded / aborted / stale session): the gate rejects before
+    // the commit runs, so nothing was put in place; drop what was spooled rather than orphan it (owner Q3).
     // Best-effort — a cleanup failure never masks the original rejection.
-    if (wroteBytes && dest) {
-      try {
-        const refs = await projectReferences(store);
-        const named =
-          refs.names(dest.slice(dest.lastIndexOf("/") + 1)) ||
-          refs.clips.some((c) => c && c.id === id);
-        if (!named) await store.remove(dest);
-      } catch {
-        /* a project file cannot say what it names: the bytes stay for the close sweep */
-      }
-    }
+    if (!bytesSettled) await staged?.discard().catch(() => undefined);
     throw e;
   }
 }
@@ -942,29 +958,48 @@ export async function finalizePendingClip(
     const reason = missingIndexReason(bytes, bytes.length);
     if (reason) throw new Error(`the generated ${kind} arrived incomplete: ${reason}.`);
   }
-  // Bytes first, catalog second: a crash between them leaves an unreferenced file (harmless,
-  // swept by the media GC) rather than a row promising media that is not there.
-  await store.writeBytesAtomic(joinPath(store.projectDir, rel), bytes);
-  return runProjectMutation(
-    store.projectDir,
-    "library.finalize",
-    async (_doc, gctx) => {
-      const fresh = await readCatalog(store);
-      const target = (fresh.clips ?? []).find((c) => c && c.id === id);
-      if (!target) throw new Error(`no pending media ${id}`);
-      delete target.status;
-      delete target.error;
-      target.size_bytes = bytes.length;
-      // Facts that exist ONLY in the provider's response (generated lyrics, measured duration).
-      // Going async would otherwise drop them, and nothing can recover them from the file.
-      if (opts?.meta)
-        target.source = { ...((target.source as Record<string, unknown>) ?? {}), ...opts.meta };
-      await commitCatalog(store, fresh);
-      gctx?.markCommitted();
-      return { id, path: rel };
-    },
-    { origin: opts?.origin, signal: opts?.signal },
-  );
+  const abs = joinPath(store.projectDir, rel);
+  // The bytes go in INSIDE the gate's turn, once the row is found there, and the row is finished in the same turn: a delete
+  // of the placeholder that ran first leaves no file for a rescan to add back, and one that runs after finds the file with
+  // its row (art-daddy/backlog#824). Bytes first, catalog second: a crash between them leaves the bytes under the row's
+  // name, and the next open finishes the row (reconcilePendingMedia) rather than promising media that is not there.
+  let wrote = false;
+  try {
+    return await runProjectMutation(
+      store.projectDir,
+      "library.finalize",
+      async (_doc, gctx) => {
+        const fresh = await readCatalog(store);
+        const target = (fresh.clips ?? []).find((c) => c && c.id === id);
+        if (!target) throw new Error(`no pending media ${id}`);
+        await store.writeBytesAtomic(abs, bytes);
+        wrote = true;
+        delete target.status;
+        delete target.error;
+        target.size_bytes = bytes.length;
+        // Facts that exist ONLY in the provider's response (generated lyrics, measured duration).
+        // Going async would otherwise drop them, and nothing can recover them from the file.
+        if (opts?.meta)
+          target.source = { ...((target.source as Record<string, unknown>) ?? {}), ...opts.meta };
+        await commitCatalog(store, fresh);
+        gctx?.markCommitted();
+        return { id, path: rel };
+      },
+      { origin: opts?.origin, signal: opts?.signal },
+    );
+  } catch (e) {
+    // A project that is closing turns the row away before its turn, and a paid result is not lost for that: its bytes still
+    // go under the row's name, for the next open to finish. A closing project runs no delete, so the row looked at here is
+    // the one the bytes are for. A catalog that cannot be read cannot say the row is gone, and the bytes go in, as before.
+    if (e instanceof ProjectClosingError && !wrote) {
+      const pending = await readCatalog(store).then(
+        (cat) => (cat.clips ?? []).some((c) => c && c.id === id),
+        () => true,
+      );
+      if (pending) await store.writeBytesAtomic(abs, bytes);
+    }
+    throw e;
+  }
 }
 
 /** Mark a placeholder as failed. The row is KEPT: clips the agent already placed still point at

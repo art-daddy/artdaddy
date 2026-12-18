@@ -707,6 +707,16 @@ export class ProjectStoreAccess {
     return typeof t === "number" && Number.isFinite(t) ? t : null;
   }
 
+  /** A file's size and last-write time (ms, null where the platform does not say) from one look, without opening
+   *  it; null when it is not a file or the platform cannot say. */
+  async fileStamp(path: string): Promise<{ size: number; mtimeMs: number | null } | null> {
+    if (!this.fs.stat) return null;
+    const st = await this.fs.stat(path).catch(() => null);
+    if (!st || st.isDirectory) return null;
+    const t = st.mtimeMs;
+    return { size: st.size, mtimeMs: typeof t === "number" && Number.isFinite(t) ? t : null };
+  }
+
   /** Is this path a directory? A stat where the platform has one; otherwise the weaker
    *  "listing it yields children", which cannot tell an empty folder from a file. */
   async isDirectory(path: string): Promise<boolean> {
@@ -807,6 +817,10 @@ export class ProjectStoreAccess {
   /** True when the fs can delete files (without it {@link remove} does nothing). */
   get canRemove(): boolean {
     return typeof this.fs.remove === "function";
+  }
+  /** True when the fs can list a folder (without it {@link readDir} answers with nothing). */
+  get canListDir(): boolean {
+    return typeof this.fs.readDir === "function";
   }
   /** Delete a file, best-effort (no-op when the fs has no remove). NOT dead-guarded:
    *  the project/library DELETE paths must still be able to clean up. */

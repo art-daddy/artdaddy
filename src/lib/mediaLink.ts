@@ -153,8 +153,10 @@ export async function relinkMedia(
 
 /** Copy a referenced file INTO the project, so the project stops depending on where the
  *  original lives. The id is content-addressed and does not change, so nothing that
- *  points at this media has to be rewritten. The bytes are copied before the catalog's turn at
- *  the gate; refused there, the copy is an unreferenced file the media GC collects. */
+ *  points at this media has to be rewritten. The bytes are copied under a temp name before the
+ *  catalog's turn at the gate, and moved under the library's name in that turn, with the row: a
+ *  delete or a rescan never finds a library file no row names (art-daddy/backlog#824). Refused
+ *  there, the temp is removed; one a crash leaves is cleared by the temp sweep. */
 export async function copyIntoProject(
   store: ProjectStoreAccess,
   mediaId: string,
@@ -169,7 +171,18 @@ export async function copyIntoProject(
   const ext = (/\.[a-z0-9]+$/i.exec(baseName(src)) ?? [""])[0].toLowerCase();
   const rel = `library/${clip.id}${ext}`;
   const dest = joinPath(store.projectDir, rel);
-  if (!(await store.exists(dest))) await store.copyFile(src, dest);
+  // A platform that cannot rename copies straight to the library's name, as before.
+  const temp = store.canRename ? `${dest}.tmp-${Math.random().toString(36).slice(2, 8)}` : null;
+  let copied: string | null = null;
+  if (!(await store.exists(dest))) {
+    try {
+      await store.copyFile(src, temp ?? dest);
+    } catch (e) {
+      if (temp) await store.remove(temp).catch(() => undefined);
+      throw e;
+    }
+    copied = temp ?? dest;
+  }
   try {
     return await runProjectMutation(store.projectDir, "library.copy_in", async (_doc, gctx) => {
       const cat = await readCatalog(store);
@@ -181,14 +194,36 @@ export async function copyIntoProject(
           ok: false,
           error: `'${baseName(src)}' was relinked meanwhile; copy it again`,
         } as const;
+      // Whether THIS turn put the bytes under the library's name, so a turn that records nothing takes them out again.
+      let placed = false;
+      if (!(await store.exists(dest))) {
+        if (!temp || copied !== temp)
+          return {
+            ok: false,
+            error: `the copy of '${baseName(src)}' in the project went missing; copy it again`,
+          } as const;
+        await store.rename(temp, dest);
+        copied = null;
+        placed = true;
+      }
       row.path = rel;
       delete row.external;
-      if (!(await writeLibraryCatalog(store, cat))) return { ok: false, error: CLOSING } as const;
+      let wrote = false;
+      try {
+        wrote = await writeLibraryCatalog(store, cat);
+      } finally {
+        if (!wrote && placed) await store.remove(dest).catch(() => undefined);
+      }
+      if (!wrote) return { ok: false, error: CLOSING } as const;
       gctx?.markCommitted();
       return { ok: true, path: rel } as const;
     });
   } catch (e) {
     if (isMutationRejected(e)) return { ok: false, error: CLOSING };
     throw e;
+  } finally {
+    // A temp the turn did not move into place: the entry was deleted, relinked or already copied in meanwhile, or the
+    // project closed.
+    if (temp && copied === temp) await store.remove(temp).catch(() => undefined);
   }
 }
