@@ -23,6 +23,10 @@ on:
         description: "Expected immutable source commit of that existing artifact"
         type: string
         default: ""
+      authenticode_dry_run:
+        description: "QA only: Authenticode-sign with a throwaway certificate made on the runner (refuses publish)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -32,6 +36,14 @@ jobs:
   build:
     if: inputs.artifact_run_id == ''
     runs-on: windows-latest
+    # Key Vault signs in with this job's own GitHub (OIDC) token, which the vault's identity trusts only from
+    # the windows-signing environment (its rules say which branches may sign). The job runs there only when
+    # it signs with Key Vault; the token GitHub gives it anywhere else is of no use to the vault.
+    environment: ${{ vars.WINDOWS_SIGNING_PROVIDER == 'azure-key-vault' && !inputs.authenticode_dry_run && 'windows-signing' || '' }}
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
     env:
       VITE_API_BASE_URL: https://api.artdaddy.app
       VITE_SENTRY_DSN: ${{ secrets.VITE_SENTRY_DSN }}
@@ -42,6 +54,28 @@ jobs:
         with:
           node-version: 20
           cache: npm
+
+      # Authenticode (Windows code signing) is OFF unless the repository variable WINDOWS_SIGNING_PROVIDER
+      # names a provider; off, this build is unsigned exactly as before. azure-key-vault signs with AzureSignTool
+      # and a certificate whose key stays in an Azure Key Vault HSM; it needs no secret, only four repository
+      # variables that name the vault, the certificate and the identity the job signs in as. esigner is SSL.com's
+      # eSigner cloud signing, with three repository secrets. A provider that is named but not fully set up fails
+      # here, before anything is built, rather than shipping unsigned. Settings and the dry run:
+      # scripts/ci/windowsSigning.*
+      - name: Choose the Authenticode signer
+        id: authenticode
+        env:
+          WINDOWS_SIGNING_PROVIDER: ${{ vars.WINDOWS_SIGNING_PROVIDER }}
+          AUTHENTICODE_DRY_RUN: ${{ inputs.authenticode_dry_run }}
+          PUBLISH: ${{ inputs.publish }}
+          AZURE_KEY_VAULT_URL: ${{ vars.AZURE_KEY_VAULT_URL }}
+          AZURE_KEY_VAULT_CERTIFICATE: ${{ vars.AZURE_KEY_VAULT_CERTIFICATE }}
+          AZURE_KEY_VAULT_TENANT_ID: ${{ vars.AZURE_KEY_VAULT_TENANT_ID }}
+          AZURE_KEY_VAULT_CLIENT_ID: ${{ vars.AZURE_KEY_VAULT_CLIENT_ID }}
+          HAS_ESIGNER_USERNAME: ${{ secrets.ESIGNER_USERNAME != '' }}
+          HAS_ESIGNER_PASSWORD: ${{ secrets.ESIGNER_PASSWORD != '' }}
+          HAS_ESIGNER_TOTP_SECRET: ${{ secrets.ESIGNER_TOTP_SECRET != '' }}
+        run: node scripts/ci/windowsSigning.mjs choose
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -66,6 +100,28 @@ jobs:
       - name: Export suite (real ffmpeg, the shipped sidecars)
         run: npx vitest run --config vitest.smoke.config.ts --maxWorkers=2
 
+      # Installs and checks the chosen signer, proves it on a canary DLL (not with eSigner, which counts every
+      # signing) and leaves tauri's sign command for the build in ARTDADDY_TAURI_SIGN_CONFIG, with the vault's
+      # variables when Key Vault signs. An eSigner secret reaches this step only when eSigner was chosen.
+      - name: Set up the Authenticode signer
+        if: steps.authenticode.outputs.mode != 'off'
+        shell: pwsh
+        env:
+          ARTDADDY_SIGN_MODE: ${{ steps.authenticode.outputs.mode }}
+          AZURE_KEY_VAULT_URL: ${{ vars.AZURE_KEY_VAULT_URL }}
+          AZURE_KEY_VAULT_CERTIFICATE: ${{ vars.AZURE_KEY_VAULT_CERTIFICATE }}
+          AZURE_KEY_VAULT_TENANT_ID: ${{ vars.AZURE_KEY_VAULT_TENANT_ID }}
+          AZURE_KEY_VAULT_CLIENT_ID: ${{ vars.AZURE_KEY_VAULT_CLIENT_ID }}
+          ESIGNER_USERNAME: ${{ steps.authenticode.outputs.mode == 'esigner' && secrets.ESIGNER_USERNAME || '' }}
+          ESIGNER_PASSWORD: ${{ steps.authenticode.outputs.mode == 'esigner' && secrets.ESIGNER_PASSWORD || '' }}
+          ESIGNER_TOTP_SECRET: ${{ steps.authenticode.outputs.mode == 'esigner' && secrets.ESIGNER_TOTP_SECRET || '' }}
+          WINDOWS_SIGNING_TIMESTAMP_URL: ${{ vars.WINDOWS_SIGNING_TIMESTAMP_URL }}
+          WINDOWS_SIGNING_CERT_SHA1: ${{ vars.WINDOWS_SIGNING_CERT_SHA1 }}
+          ESIGNER_MODE: ${{ vars.ESIGNER_MODE }}
+          ESIGNER_CKA_URL: ${{ vars.ESIGNER_CKA_URL }}
+          ESIGNER_CKA_SHA256: ${{ vars.ESIGNER_CKA_SHA256 }}
+        run: ./scripts/ci/windowsSigning.ps1 -Action setup
+
       - name: Build the NSIS installer
         shell: pwsh
         env:
@@ -84,7 +140,10 @@ jobs:
             Write-Host "::error::auto-update needs the TAURI_SIGNING_PRIVATE_KEY repository secret"
             exit 1
           }
-          & npx tauri build --bundles nsis
+          # With a signer set up, tauri merges its sign command (and nothing else) over tauri.conf.json.
+          $authenticode = @()
+          if ($env:ARTDADDY_TAURI_SIGN_CONFIG) { $authenticode = @('--config', $env:ARTDADDY_TAURI_SIGN_CONFIG) }
+          & npx tauri build --bundles nsis @authenticode
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # The signature is the whole point of signing, so assert the FILE rather than the exit code.
@@ -151,7 +210,23 @@ jobs:
             exit 1
           }
 
+      # The installer that is uploaded, and the NSIS plugins it unpacks when it runs, each carry our Authenticode
+      # signature with a timestamp. The summary counts every signing the build made, by kind.
+      - name: The installer and its plugins carry our Authenticode signature
+        if: steps.authenticode.outputs.mode != 'off'
+        shell: pwsh
+        run: |
+          $installer = "${{ steps.verify.outputs.path }}"
+          $facts = Join-Path $env:RUNNER_TEMP 'authenticode\bundle-facts.json'
+          ./scripts/ci/windowsSigning.ps1 -Action facts -Path $installer -WithPlugins -Out $facts
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $required = "$(Split-Path -Leaf $installer),nsis_tauri_utils.dll"
+          node scripts/ci/windowsSigning.mjs verify --facts $facts --log $env:ARTDADDY_SIGN_LOG --required $required --ours '*' --title 'the installer and its NSIS plugins'
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      # A dry run's installer is signed by a throwaway certificate, so it is never kept as a candidate.
       - uses: actions/upload-artifact@v4
+        if: steps.authenticode.outputs.mode != 'dry-run'
         with:
           name: artdaddy-windows-x64
           path: |
@@ -160,6 +235,7 @@ jobs:
           if-no-files-found: error
 
       - name: Install and paint the candidate in the disposable runner
+        id: install
         shell: pwsh
         run: |
           $destination = Join-Path $env:RUNNER_TEMP "ArtDaddyCandidate"
@@ -188,6 +264,29 @@ jobs:
           name: signoff-windows-installed
           path: reports/qa/installed/**
           if-no-files-found: warn
+
+      # tauri signs the app in place and then puts the unsigned build back, and NSIS signs the uninstaller while
+      # it is still a temporary file: the installed copies are the ones to check. Every executable installed must
+      # verify with a timestamp (a vendor's own signature counts); the app and its uninstaller must be ours.
+      - name: Every installed executable carries a valid Authenticode signature
+        if: ${{ !cancelled() && steps.authenticode.outputs.mode != 'off' && steps.install.outcome != 'skipped' }}
+        shell: pwsh
+        run: |
+          $facts = Join-Path $env:RUNNER_TEMP 'authenticode\installed-facts.json'
+          ./scripts/ci/windowsSigning.ps1 -Action facts -Path (Join-Path $env:RUNNER_TEMP 'ArtDaddyCandidate') -Out $facts
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          node scripts/ci/windowsSigning.mjs verify --facts $facts --required 'artdaddy.exe,uninstall.exe' --ours 'artdaddy.exe,uninstall.exe' --title 'the installed app'
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: Authenticode trace of a failed build
+        if: failure() && steps.authenticode.outputs.mode != 'off'
+        shell: pwsh
+        run: |
+          foreach ($file in @('trace.log', 'canary.tsv', 'signed.tsv')) {
+            $path = Join-Path $env:RUNNER_TEMP "authenticode\$file"
+            Write-Host "--- $file"
+            if (Test-Path -LiteralPath $path) { Get-Content -LiteralPath $path } else { Write-Host '(not written)' }
+          }
 
       # A draft release is the safe way to build one: nothing is public until it is published. So the
       # upload is verified on the release itself (size and SHA-256 as GitHub holds them), and the public
