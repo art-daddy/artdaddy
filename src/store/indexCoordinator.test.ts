@@ -87,6 +87,8 @@ const fakeStore = (
       offline.has(r) ? null : /^[A-Za-z]:\//.test(r) ? r : `C:/p/${r}`,
     ),
     offlineMedia: vi.fn(async (r: string) => (offline.has(r) ? { id: r, path: r } : null)),
+    // Every file is on disk but the ones a test takes offline.
+    exists: vi.fn(async (p: string) => !offline.has(p)),
   };
   // The sweep's strict read: the rows a test gives `listClips`, whenever it gives them.
   store.readClips = vi.fn(() => store.listClips());

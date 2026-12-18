@@ -64,6 +64,11 @@ function diskStore() {
       files.delete(path);
     },
     exists: async (path: string) => files.has(path) || catalog.has(path),
+    readText: async (path: string) => {
+      const text = catalog.get(path);
+      if (text === undefined) throw new Error(`no such file: ${path}`);
+      return text;
+    },
     readJson: async (path: string, fallback: unknown) =>
       catalog.has(path) ? JSON.parse(catalog.get(path)!) : fallback,
     writeTextAtomic: async (path: string, text: string) => {

@@ -338,10 +338,10 @@ describe("ProjectStoreAccess offline media (UJ-014)", () => {
     expect(await store.offlineMedia("media_gone")).toBeNull();
   });
 
-  // The indexer is told of an imported file before the library announces its row, and asks this before each of its
-  // jobs: reading the whole library to answer cost every film of a folder a read of everything linked before it
-  // (review-230 of backlog#740).
-  it("answers for a file by its path without reading the library while the file is there", async () => {
+  // The indexer holds the row of each film the library announced, and asks this before each of its jobs: reading the
+  // whole library to answer cost every film of a folder a read of everything linked before it (review-230 of
+  // backlog#740).
+  it("answers from the rows a caller holds without reading the library", async () => {
     class ReadCountingFs extends MockFs {
       libraryReads = 0;
       override async readTextFile(path: string): Promise<string> {
@@ -353,14 +353,61 @@ describe("ProjectStoreAccess offline media (UJ-014)", () => {
     const { fs: seeded } = library();
     for (const [k, v] of seeded.files) fs.set(k, v);
     const store = new ProjectStoreAccess(DIR, fs);
+    const rows = await store.listClips();
+    const here = rows.find((c) => c.id === "media_here")!;
+    const gone = rows.find((c) => c.id === "media_gone")!;
+    fs.libraryReads = 0;
 
-    expect(await store.offlineMedia(HERE)).toBeNull();
-    expect(await store.offlineMedia(HERE.replace(/\//g, "\\"))).toBeNull();
-    expect(fs.libraryReads).toBe(0);
+    expect(await store.offlineMedia(HERE, [here])).toBeNull();
+    expect(await store.offlineMedia(HERE.replace(/\//g, "\\"), [here])).toBeNull();
     // A file that is gone is named by its row, whichever separators ask for it.
-    expect(await store.offlineMedia(GONE.replace(/\//g, "\\"))).toMatchObject({ id: "media_gone" });
+    expect(await store.offlineMedia(GONE.replace(/\//g, "\\"), [gone])).toMatchObject({
+      id: "media_gone",
+    });
+    expect(await store.offlineMedia("media_gone", [gone])).toMatchObject({ id: "media_gone" });
     fs.touch(GONE);
-    expect(await store.offlineMedia(GONE)).toBeNull();
+    expect(await store.offlineMedia(GONE, [gone])).toBeNull();
+    expect(fs.libraryReads).toBe(0);
+  });
+
+  // Every tool that could not resolve a ref asks this with whatever the assistant typed, so a path no linked row names
+  // is never looked for on disk: media by reference (agentRefs.conformance.test.ts). Round 1 of review-230 asked the
+  // disk about any absolute path before its row, and every tool's refusal of a stranger's path touched that path.
+  it("never looks on disk for a path no linked row names, and asks only about a row's own file", async () => {
+    class SeeingFs extends MockFs {
+      seen: string[] = [];
+      override async exists(path: string): Promise<boolean> {
+        this.seen.push(joinPath(path));
+        return super.exists(path);
+      }
+      override async readTextFile(path: string): Promise<string> {
+        this.seen.push(joinPath(path));
+        return super.readTextFile(path);
+      }
+    }
+    const fs = new SeeingFs();
+    const { fs: seeded } = library();
+    for (const [k, v] of seeded.files) fs.set(k, v);
+    fs.touch("D:/Downloads/stranger.mp4"); // there, and no row names it
+    const store = new ProjectStoreAccess(DIR, fs);
+    const catalog = joinPath(DIR, "internals", "library.json");
+    const touched = (): string[] => fs.seen.filter((p) => p !== catalog);
+
+    for (const stranger of [
+      "D:/Downloads/stranger.mp4",
+      "D:\\Downloads\\stranger.mp4",
+      "D:/Downloads/nowhere.mp4",
+      joinPath(DIR, "library/media_copy.mp4"), // copied media by its path on disk: not a link
+      "D:/gen/pending.mp4", // a generating row's: no file YET, by design
+    ]) {
+      fs.seen = [];
+      expect(await store.offlineMedia(stranger), stranger).toBeNull();
+      expect(touched(), stranger).toEqual([]);
+    }
+    // The control: a linked row's own file is asked about, and nothing else.
+    fs.seen = [];
+    expect(await store.offlineMedia(GONE)).toMatchObject({ id: "media_gone" });
+    expect(touched()).toEqual([joinPath(GONE)]);
   });
 
   // Every library change asks this of every linked file. Asked one file at a time, each question was a command the

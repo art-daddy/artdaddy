@@ -612,14 +612,24 @@ export class IndexCoordinator {
    *  a sweep queues only the default work of what is on the timeline, so one asked for in a language,
    *  for a part, or of a film on no track was made by nothing once its file was back. */
   private async parkedOffline(key: string, source: string, job?: TxJob): Promise<boolean> {
-    // The row the library last told us of, so a job does not read the whole library to ask.
-    const known = this.rowOf(source);
-    if (!(await this.store.offlineMedia(source, known ? [known] : undefined).catch(() => null)))
-      return false;
+    if (!(await this.offlineRow(source).catch(() => null))) return false;
     this.seen.delete(key);
     if (job && (job.urgent || job.language || job.window) && !this.disposed)
       this.parked.set(key, job);
     return true;
+  }
+
+  /** The linked row whose file `source` is, when that file is gone. Asked by the row the library
+   *  last told this indexer of, so a job does not read the whole library to ask about its one file.
+   *  A source with no row yet (an imported file is queued before the library announces its row) is
+   *  the file this job is about to read: while it is there it is offline under no row, so only a
+   *  missing one reads the library for its row (review-230 of backlog#740). */
+  private async offlineRow(source: string): Promise<LibraryClip | null> {
+    const known = this.rowOf(source);
+    if (known) return this.store.offlineMedia(source, [known]);
+    const s = (source ?? "").trim();
+    if (isAbsolutePath(s) && (await this.store.exists(s))) return null;
+    return this.store.offlineMedia(source);
   }
 
   /** Queue again what was parked offline: a file that is still offline parks it again. */

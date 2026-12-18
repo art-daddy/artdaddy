@@ -491,22 +491,18 @@ export class ProjectStoreAccess {
   /** The LINKED row `ref` names whose file is not on disk: the user moved or deleted it (UJ-014).
    *  The row {@link resolveRef} would pick, or the one an absolute path names exactly. Copied media
    *  lives in the project, so it is never offline. `rows` are the rows to pick from when the caller
-   *  already holds the one `ref` names, so the whole library is not read to ask about one file. */
+   *  already holds the one `ref` names, so the whole library is not read to ask about one file.
+   *
+   *  The row is found first and only its own file is asked about: a path no linked row names is
+   *  never looked for on disk. Every tool's refusal of a ref it could not resolve asks this, with
+   *  whatever the assistant typed (media by reference: agentRefs.conformance.test.ts). */
   async offlineMedia(ref: string, rows?: readonly LibraryClip[]): Promise<LibraryClip | null> {
     const s = (ref ?? "").trim();
     if (!s) return null;
-    if (isAbsolute(s)) {
-      // A file that is on disk is offline under no row, so it is asked about first, without reading
-      // the library: the indexer is told of an imported file before the library announces its row,
-      // and read everything linked to ask about each one (review-230 of backlog#740).
-      const p = normSep(s);
-      if (await this.fs.exists(p)) return null;
-      const row = (rows ?? (await this.listClips())).find(
-        (c) => c.external === true && normSep(c.path) === p,
-      );
-      return row && linkedOnDisk(row) ? row : null;
-    }
-    const row = rowFor(rows ?? (await this.listClips()), s);
+    const from = rows ?? (await this.listClips());
+    const row = isAbsolute(s)
+      ? from.find((c) => c.external === true && normSep(c.path) === normSep(s))
+      : rowFor(from, s);
     return row && (await this.isOffline(row)) ? row : null;
   }
 
