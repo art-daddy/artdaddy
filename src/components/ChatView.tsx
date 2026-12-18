@@ -87,6 +87,7 @@ import SpeechCardPane from "./SpeechCardPane";
 import { buildRows, type SummaryContext } from "./toolSummary";
 import { STARTER_PROMPTS } from "./starterPrompts";
 import { jobNoteSummary } from "./jobNoteSummary";
+import NotEnoughCreditsLink from "./NotEnoughCreditsLink";
 import { Button, cn } from "./ui";
 import McpChip from "./McpChip";
 import { useProjectNotice } from "../store/projectNotice";
@@ -691,6 +692,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                   <div className="max-w-[90%] rounded-md border border-neutral-800 bg-neutral-900/60 px-3 py-1.5 text-center text-[11px] text-neutral-400">
                     {jobNoteSummary(turn.userText, { paused: creditsPaused, plans: plansOpen })}
                     {isOutOfCredits(turn.userText) && <DiscordCreditsCta className="block" />}
+                    <NotEnoughCreditsLink text={turn.userText} className="block" />
                   </div>
                 </div>
               ) : (

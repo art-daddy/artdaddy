@@ -10,6 +10,7 @@ import {
 } from "../lib/outOfCredits";
 import { useLiveWait, type LiveCall } from "../store/liveWait";
 import DiscordCreditsCta from "./DiscordCreditsCta";
+import NotEnoughCreditsLink from "./NotEnoughCreditsLink";
 import { useNow } from "./liveClock";
 import { rowSummary, type SummaryContext, type ToolCallView } from "./toolSummary";
 import { Spinner } from "./ui";
@@ -94,7 +95,10 @@ export default function ToolCalls({ calls, ctx }: { calls: ToolCallView[]; ctx: 
               <DiscordCreditsCta />
             </>
           ) : (
-            failed[0].error
+            <>
+              {failed[0].error}
+              <NotEnoughCreditsLink text={failed[0].error} className="ml-1" />
+            </>
           )}
         </div>
       )}
@@ -116,6 +120,10 @@ export default function ToolCalls({ calls, ctx }: { calls: ToolCallView[]; ctx: 
               {isOutOfCredits(c.error) && (
                 <DiscordCreditsCta className="mt-1 block text-[11px] text-red-300" />
               )}
+              <NotEnoughCreditsLink
+                text={c.error}
+                className="mt-1 block text-[11px] text-red-300"
+              />
               {c.result && !c.error && (
                 <pre className="mt-1 overflow-x-auto text-[11px] text-neutral-600">
                   {JSON.stringify(c.result, null, 2)}

@@ -70,6 +70,7 @@ import { uploadFiles, importPaths, importFootage, filesFromItems } from "../lib/
 import { recordImport } from "../api/editorEvents";
 import { refusedNotice } from "../agent/refusedFrames";
 import { DISCORD_URL } from "../lib/community";
+import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLink";
 import { toUserMessage } from "../lib/errors";
 import {
   peekFirstFootage,
@@ -958,6 +959,69 @@ describe("ChatView", () => {
       }
     },
   );
+
+  // A request that needed more credits than were left (art-daddy/backlog#846): the note says the words the refusal gives
+  // the person, and beside them the way to more, the plans screen. A note that also says credits ran out keeps the one
+  // offer it had.
+  it("with paid plans open, a background job refused for not enough credits offers Get more credits beside the words", async () => {
+    const usage = await vi.importActual<typeof import("../api/usage")>("../api/usage");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              metered: true,
+              used: 460,
+              limit: 500,
+              remaining: 40,
+              over: false,
+              billing: "live",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    const note = (id: string, ...lines: string[]) => ({
+      id,
+      system: true,
+      userText: `Background work you started earlier has finished:\n${lines.join("\n")}`,
+      attachments: [],
+      parts: [],
+      status: "done" as const,
+    });
+    try {
+      await usage.refreshUsage();
+      usageMock.billing = "live";
+      const notEnough = new usage.CreditLimitError({
+        scope: "user",
+        used: 460,
+        limit: 500,
+        remaining: 40,
+        requested: 200,
+      }).message;
+      state.turns = [note("t1", `- a 4s video FAILED: ${notEnough}`)];
+      const view = render(<ChatView />);
+      const said = screen.getByText(
+        /a 4s video failed — You don't have enough credits for this: it needs up to 200 and you have 40 left/,
+      );
+      fireEvent.click(within(said).getByRole("button", { name: "Get more credits" }));
+      expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+      expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
+      view.unmount();
+
+      const outOf = new usage.CreditLimitError({ used: 500, limit: 500 }).message;
+      state.turns = [
+        note("t2", `- an image FAILED: ${outOf}`, `- a 4s video FAILED: ${notEnough}`),
+      ];
+      render(<ChatView />);
+      expect(screen.getAllByRole("button", { name: /get more credits/i })).toHaveLength(1);
+    } finally {
+      usage.clearUsage();
+      __resetBillingRequests();
+      vi.unstubAllGlobals();
+    }
+  });
 
   // The owner, 11 Dec 2026: the composer's undo and redo are dropped; the per-message Restore Checkpoint and Undo
   // restore stay. A chat saved with a turn the old composer Undo hid (no restore record) shows neither button, and the
