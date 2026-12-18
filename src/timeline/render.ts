@@ -2565,9 +2565,13 @@ function buildSingleRenderCommand(
           to: rng ? Math.min(visible.end, rng.to) : visible.end,
           // A turn runs after the alpha stage, on the masked picture (turnAndFit), so it does not keep a clip off the mask. Nor does a glow
           // (art-daddy/backlog#739): its bloom runs before the alpha stage, on the opaque picture, and keeps its size, its timestamps and its alpha.
+          // Except over grain: `noise` grains the alpha plane too, the bloom carries that alpha through and `alphamerge` would replace it, so a
+          // glowing clip with grain keeps today's `geq`.
           unproven:
             dimConst ||
             !preAlphaIsLeanSafe(r.preAlpha) ||
+            (parseGlow(r.glow) !== null &&
+              r.preAlpha.some((filter) => /^noise(?:=|$)/.test(filter.trim()))) ||
             Math.abs(r.speed - 1) > 1e-6 ||
             r.cropExpr !== null ||
             r.flipH ||

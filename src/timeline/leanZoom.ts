@@ -14,7 +14,9 @@ export const LEAN_MAX_MASK_BOXES = 12000;
 /**
  * The filters a zooming clip may carry between its pre-scale and the alpha stage and still take the mask: each one leaves the picture's size, its
  * alpha plane and its pixel format class alone. `alphamerge` REPLACES the alpha plane, so a filter that writes alpha (`chromakey`) or can resize
- * (`custom` is the agent's raw filter text) must keep today's `geq`; an allow-list, because a deny-list misses the next effect.
+ * (`custom` is the agent's raw filter text) must keep today's `geq`; an allow-list, because a deny-list misses the next effect. One member breaks the
+ * rule: `noise` (grain, `alls`) grains the alpha plane too, so on the mask a grained clip loses that alpha grain; a glowing one keeps the `geq` for it
+ * (render.ts, art-daddy/backlog#739), a grain-only one has taken the mask since Phase 3a.
  */
 const PRE_ALPHA_SAFE = new Set([
   "exposure",
@@ -63,7 +65,7 @@ export interface ZoomMaskRequest {
   /** Shapes the proof does not cover (DESIGN-3a 2.1 item 7): a speed other than 1, a crop or flip, an animated still, a window's frozen frame. A turn
    *  is no longer among them: it runs after the mask, on the masked picture, and its parity is proved by rotatedPhotos.smoke.e2e.ts (art-daddy/backlog#276).
    *  Nor is a glow: it runs before the mask on the opaque picture and leaves its size, timestamps and alpha alone; glowZoom.smoke.e2e.ts proves its
-   *  parity (art-daddy/backlog#739). */
+   *  parity (art-daddy/backlog#739). Except a glow over grain: `noise` grains the alpha plane too, which the bloom carries and the mask would replace. */
   unproven: boolean;
 }
 

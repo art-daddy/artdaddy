@@ -199,8 +199,9 @@ describe("fix 1: the builder", () => {
   });
 
   // art-daddy/backlog#739: a video that zoomed under a glow kept the per-pixel geq on every frame, and its export crawled. The bloom runs before the
-  // alpha stage, on the opaque picture, so the mask merges with the bloom's output; its pixels and its time are proved in glowZoom.smoke.e2e.ts.
-  it("a clip that zooms under a glow takes the mask after the bloom: nothing else in the graph moved", () => {
+  // alpha stage, on the opaque picture, so the mask merges with the bloom's output. A ROUTE CHECK: it reads the graph and proves which route the
+  // plan takes, not its pictures; the pictures (old route against new, frame for frame) and the time are the outcome guards of glowZoom.smoke.e2e.ts.
+  it("route: a clip that zooms under a glow takes the mask after the bloom: nothing else in the graph moved", () => {
     const aperture =
       /,geq=lum='lum\(X,Y\)':cb='cb\(X,Y\)':cr='cr\(X,Y\)':a='alpha\(X,Y\)\*gte\(X,\(W-[^']*'/;
     const mask =
@@ -375,12 +376,27 @@ describe("fix 1: shapes where the mask would change the picture keep today's geq
       "a constant opacity below 1: the opacity mixer changes the pixel format in front of the zoom scale",
       { opacity: 0.5 },
     ],
+    [
+      "a glow over grain: noise grains the alpha plane too, the bloom carries it and alphamerge would replace it (art-daddy/backlog#739)",
+      { glow: 30, effects: [{ type: "grain", params: { grain: 10 } }] },
+    ],
+    [
+      "a glow from the effects list over a custom noise filter that grains every plane",
+      {
+        effects: [
+          { type: "custom", params: { expr: "noise=alls=8:allf=t" } },
+          { type: "glow", params: { intensity: 14, opacity: 0.18 } },
+        ],
+      },
+    ],
   ])("%s", (_what, extra) => {
     const plan = lean(extra);
     expect(plan.filterComplex).toBe(todays(extra).filterComplex);
     expect(plan.lean).toEqual({ ran: [], kept: ["not_proven"] });
   });
 
+  // A route check (which effects take the mask); the glow's pictures are the outcome guards of glowZoom.smoke.e2e.ts. Grain takes the mask
+  // although its noise grains the alpha plane too (leanZoom.ts, PRE_ALPHA_SAFE); under a glow it keeps the geq (the table above).
   it("walks every effect type the builder knows: only the ones that leave size, alpha and format alone take the mask", () => {
     const effects: Array<[string, Record<string, unknown>, boolean]> = [
       ["blur", { radius: 3 }, true],

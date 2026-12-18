@@ -320,7 +320,8 @@ function bothGraphs(s: Scenario, options: Record<string, unknown> = {}) {
 
 const TRANSITIONS = ["crossfade", "wipe-l", "wipe-r", "whip", "dip-to-black", "dip-to-white"];
 const CANVAS = { width: 60, height: 108 };
-/** The look on every clip of art-daddy/backlog#739's film: a glow and a vignette from the effects list. */
+/** The look on every clip of art-daddy/backlog#739's film: a glow and a vignette from the effects list. Its scenario below checks the mask's
+ *  rectangles against a model of ffmpeg's pairing, with no picture; the pictures are the outcome guards of glowZoom.smoke.e2e.ts. */
 const CARD_LOOK = {
   effects: [
     { type: "glow", params: { intensity: 14, opacity: 0.18 } },
