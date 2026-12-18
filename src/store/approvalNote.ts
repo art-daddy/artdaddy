@@ -1,7 +1,8 @@
 // What the chat keeps of an approval card while it waits, so that after the app or the project closes the turn can say
 // what was waiting (art-daddy/backlog#738). For display only: it holds the card's own words (the action, and the price
 // once the card showed one), never a call, so nothing can run from it. A card is not brought back after a reopen; the
-// person's next message starts a new round, and the assistant asks again there if it still needs to.
+// person's next message starts a new round, and the assistant asks again there if it still needs to. The turn says it
+// only where the project's own committed close sealed the note (shownNote); otherwise it says only that it was cut short.
 import type { PendingApproval } from "../api/types";
 import { creditsText, describeApproval } from "../components/approvalCopy";
 
@@ -11,6 +12,9 @@ export interface ApprovalNote {
   turn: string;
   /** Each call the card asked about (its id), worded as the card worded it. */
   calls: { id: string; label: string; credits?: number }[];
+  /** The project whose close put the card down, written only once that close was committed (sealedNote): from then on
+   *  nothing can run the calls listed. Absent while the card waits, and on every note saved before such a close. */
+  closedIn?: string;
 }
 
 /** The note for the calls a card asks about, with the card's label for each. */
@@ -60,12 +64,31 @@ export function withCallBack(
   return { ...note, calls };
 }
 
+/** The note as a committed close leaves it (project/documentRegistry.ts dispose, through store/chat.ts sealNote): the
+ *  close retired the turn whose card it was, so the calls it lists did not run and never can. */
+export function sealedNote(note: ApprovalNote, project: string): ApprovalNote {
+  return { ...note, closedIn: project };
+}
+
+/** The one place that decides whether a reopened turn says what its card was waiting for: only for a note the committed
+ *  close of this same project sealed, and only while no other open copy of the project is known. Anything not proven
+ *  that way (a note saved while its card could still be answered, whatever happened to it since; a note copied into
+ *  another project; a project another copy may hold) gives null, and the turn says only that it was cut short. */
+export function shownNote(
+  note: ApprovalNote | null,
+  at: { project: string | null; heldElsewhere: boolean },
+): ApprovalNote | null {
+  if (!note || !at.project || note.closedIn !== at.project || at.heldElsewhere) return null;
+  return note;
+}
+
 /** A note read back from a chat file, or null when it is not one this build writes: the turn then says only that it was
  *  cut short. Only the fields above are kept. */
 export function readApprovalNote(v: unknown): ApprovalNote | null {
   if (!v || typeof v !== "object") return null;
-  const { v: version, turn, calls } = v as Record<string, unknown>;
+  const { v: version, turn, calls, closedIn } = v as Record<string, unknown>;
   if (version !== 1 || typeof turn !== "string" || !turn) return null;
+  if (closedIn !== undefined && (typeof closedIn !== "string" || !closedIn)) return null;
   if (!Array.isArray(calls) || calls.length === 0) return null;
   const read: ApprovalNote["calls"] = [];
   for (const c of calls as unknown[]) {
@@ -77,7 +100,9 @@ export function readApprovalNote(v: unknown): ApprovalNote | null {
       read.push({ id, label, credits });
     else return null;
   }
-  return { v: 1, turn, calls: read };
+  return closedIn === undefined
+    ? { v: 1, turn, calls: read }
+    : { v: 1, turn, calls: read, closedIn };
 }
 
 /** What a turn says when the app or the project closed while its card waited: what the card asked, and that it did

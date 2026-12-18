@@ -62,8 +62,10 @@ export async function releaseCopiedWork(fs: FsLike, projectDir: string): Promise
     if (changed) await atomicWriteText(fs, catalogFile, JSON.stringify(catalog, null, 2));
   }
 
-  // Nor what the original's chat was waiting for you to allow (store/approvalNote.ts): the copy never had that card, so its turn
-  // says only that it was cut short. A chat file that does not read is left exactly as it was copied.
+  // Nor what the original's chat was waiting for you to allow (store/approvalNote.ts): the copy never had that card. This is a
+  // tidy-up, not what keeps the copy truthful: a note it cannot take off (a chat file that does not read is left exactly as it
+  // was copied) is never said in the copy, because only a note its project's own committed close sealed is said (shownNote),
+  // and a Duplicate is another project. Save As goes on as the same project, where a sealed note is still true.
   const chatFile = joinPath(projectDir, INTERNAL_DIR, "transcript.json");
   let chat: unknown = null;
   try {

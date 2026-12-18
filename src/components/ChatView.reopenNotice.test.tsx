@@ -1,11 +1,14 @@
 // A reply that was waiting for the person's OK (a paid look, a generation) when the app or the project closed says so
 // after the reopen: what the card asked, at the price it showed, and that it did not run (art-daddy/backlog#738). No card
-// comes back and nothing can run from what was kept. It is said only where what was saved proves it: an allowed call runs
-// only once it is off the saved chat, a copy that only read the note neither says it while the copy that asked may still
-// be open nor saves it back, and a close that was cancelled says nothing of it. Driven through the real chat view, the
-// real chat store, the real turn runner, the app's real project open (with its lock) and the real chat file over an
-// in-memory disk; what is asserted is what the chat shows, what is saved, what ran and what was sent. The tools, the model
-// and the price are stubs: nothing here is paid for.
+// comes back and nothing can run from what was kept. It is said only where its fact is proven: the project's own committed
+// close sealed the note of the card it put down (store/approvalNote.ts shownNote), and no other open copy of the project is
+// known. Anything else says only that the reply was cut short: the app dying, a copy that read the chat before the copy
+// that asked ran the call, a lock that does not read, a close that was cancelled, a wait that ended while the chat could
+// not be saved, a copy of the project. An allowed call runs only once it is off the saved chat, and a copy that only read
+// the note never saves it back. Driven through the real chat view, the real chat store, the real turn runner, the app's
+// real project open and close (with its lock) and the real chat file over an in-memory disk; what is asserted is what the
+// chat shows, what is saved, what ran and what was sent. The tools, the model and the price are stubs: nothing here is
+// paid for.
 import { act, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -14,6 +17,8 @@ const h = vi.hoisted(() => ({
   /** While set, a tool that runs waits for it, so the app can die in the middle of one. */
   hold: null as Promise<void> | null,
   store: null as unknown,
+  /** The open project's folder. */
+  dir: "",
 }));
 
 vi.mock("../tools/host", () => ({
@@ -31,11 +36,16 @@ vi.mock("../tools/host", () => ({
   })),
   closeToolHost: vi.fn(),
 }));
-// A reopen goes through the app's own project open (project/documentRegistry.ts), which reads who else holds the project. The
-// editor's half of it is not under test: its project is the one set up below.
+// A reopen and a close go through the app's own project open and close (project/documentRegistry.ts), which read who else
+// holds the project and seal the chat. The editor's half of them is not under test: its project is the one set up below.
 vi.mock("../store/editor", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../store/editor")>()),
   activateEditorProject: vi.fn(async () => "loaded" as const),
+  deactivateEditorProject: vi.fn(),
+}));
+vi.mock("../tools/dataRoot", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../tools/dataRoot")>()),
+  projectDirFor: vi.fn(async () => h.dir),
 }));
 vi.mock("../agent/api", () => ({ inferRound: vi.fn(), inferRoundStreaming: vi.fn() }));
 vi.mock("../agent/attachments", () => ({ collectInferenceAttachments: vi.fn(async () => []) }));
@@ -73,6 +83,7 @@ import { inferRoundStreaming } from "../agent/api";
 import type { RoundResultDTO } from "../agent/types";
 import { quoteHold } from "../api/quote";
 import { storeForProject } from "../lib/desktop";
+import { releaseCopiedWork } from "../project/copiedWork";
 import { makeProjectChildren } from "../project/documentRegistry";
 import { asProjectId, newSessionId } from "../project/types";
 import { useAuth } from "../store/auth";
@@ -91,7 +102,7 @@ import { __resetJobNotes } from "../store/jobNotes";
 import { flushPendingSession, SESSION_REL } from "../store/transcriptFile";
 import { chatDisk, CHAT_DIR } from "../test/chatDisk";
 import { releaseProjectLock } from "../tools/projectLock";
-import { INTERNAL_DIR, joinPath } from "../tools/store";
+import { INTERNAL_DIR, joinPath, ProjectStoreAccess } from "../tools/store";
 import ChatView from "./ChatView";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -125,6 +136,8 @@ const FIND_WAITED =
 const SAVE_FAILED = "This chat could not be saved, so it was left as it is.";
 /** Who has the project open (tools/projectLock.ts). */
 const LOCK = joinPath(CHAT_DIR, INTERNAL_DIR, ".lock");
+/** Where a copy of the project is made (Duplicate, Save As). */
+const COPY_DIR = "C:/proj/chat-p1-copy";
 const waitedLines = () => screen.queryAllByText(/waiting for your approval/);
 const cards = () => screen.queryAllByRole("button", { name: "Allow" });
 
@@ -167,13 +180,15 @@ async function ask(calls: ReturnType<typeof call>[]): Promise<void> {
   }
 }
 
-/** Close the project as the app does (project/documentRegistry.ts): stop the chat, save it, leave. */
+/** Close the project as the app does (project/ProjectDocument.ts through project/documentRegistry.ts): stop the chat,
+ *  save it, and once that save is confirmed, let the project go. */
 async function closeProject(): Promise<void> {
+  const id = asProjectId("p1");
   await act(async () => {
-    quiesceChatProject("p1");
-    await whenChatQuiescent("p1");
-    expect(await saveProjectSessionNow("p1")).toBe(true);
-    deactivateChatProject("p1");
+    quiesceChatProject(id);
+    await whenChatQuiescent(id);
+    expect(await saveProjectSessionNow(id)).toBe(true);
+    await makeProjectChildren(id).dispose({ id, sessionId: newSessionId() });
     await flush();
   });
 }
@@ -203,6 +218,35 @@ function openElsewhere(): void {
   disk.fs.files.set(LOCK, JSON.stringify({ instance: "another-copy", at: Date.now() }));
 }
 
+/** Copy the project as Duplicate and Save As do (tools/project.ts): its files but not its lock, then the copy's release of
+ *  the original's work (project/copiedWork.ts), here while the copy's chat file does not read. */
+async function copyProject(): Promise<void> {
+  for (const [path, content] of [...disk.fs.files])
+    if (path.startsWith(`${CHAT_DIR}/`) && path !== LOCK)
+      disk.fs.files.set(`${COPY_DIR}${path.slice(CHAT_DIR.length)}`, content);
+  const copied = joinPath(COPY_DIR, SESSION_REL);
+  disk.fs.onRead = (path) => {
+    if (path === copied) throw new Error(`EIO: ${path}`);
+  };
+  await releaseCopiedWork(disk.fs, COPY_DIR);
+  disk.fs.onRead = null;
+}
+
+/** Open the copy as the app does, its chat file reading again: as another project (Duplicate) or as this one, gone on in
+ *  the copy's folder (Save As). */
+async function openCopy(project: string): Promise<void> {
+  const store = new ProjectStoreAccess(COPY_DIR, disk.fs);
+  h.store = store;
+  h.dir = COPY_DIR;
+  vi.mocked(storeForProject).mockResolvedValue(store as Any);
+  useEditor.setState({ projectId: project, store: store as Any });
+  const id = asProjectId(project);
+  await act(async () => {
+    expect(await makeProjectChildren(id).open({ id, sessionId: newSessionId() })).toBe("loaded");
+    await settle();
+  });
+}
+
 beforeEach(async () => {
   vi.clearAllMocks();
   resetHistoryModeSupport();
@@ -219,6 +263,7 @@ beforeEach(async () => {
   disk = chatDisk();
   disk.fs.files.set(joinPath(CHAT_DIR, "library/a.mp4"), "the clip");
   h.store = disk.store;
+  h.dir = CHAT_DIR;
   vi.mocked(storeForProject).mockResolvedValue(disk.store);
   useAuth.setState({ status: "unlocked", profile: null, hasStoredSession: true });
   useEditor.setState({
@@ -234,13 +279,17 @@ beforeEach(async () => {
 afterEach(async () => {
   disk.fs.holdWrite = null;
   disk.fs.failWrite = null;
+  disk.fs.onRead = null;
   unhold?.();
   unhold = null;
   await act(async () => {
     deactivateChatProject("p1");
+    deactivateChatProject("p2");
     await flush();
+    await flushPendingSession(COPY_DIR);
   });
   await releaseProjectLock(disk.fs, CHAT_DIR);
+  await releaseProjectLock(disk.fs, COPY_DIR);
   useEditor.setState({ projectId: null, store: null, timeline: null });
   __resetJobNotes();
 });
@@ -259,12 +308,13 @@ describe("a reply that was waiting for approval when its project closed", () => 
     expect(requests).toHaveLength(1);
   });
 
-  it("says so when the app dies instead: what was waiting is saved as soon as the card shows", async () => {
+  it("says only that it was cut short when the app dies instead: nothing then proves the card was not answered since", async () => {
     await ask([look()]);
     await crash();
     await reopen();
 
-    expect(screen.getByText(LOOK_WAITED)).toBeInTheDocument();
+    expect(screen.getByText(GENERIC)).toBeInTheDocument();
+    expect(waitedLines()).toEqual([]);
     expect(cards()).toEqual([]);
     expect(h.runs).toEqual([]);
   });
@@ -372,7 +422,7 @@ describe("a reply that was waiting for approval when its project closed", () => 
     });
     expect(h.runs).toEqual([]);
 
-    // The app dies before the answer is saved: the call never ran, and the reopened chat says so.
+    // The app dies before the answer is saved: the call never ran.
     const onDisk = new Map(disk.fs.files);
     await act(async () => {
       deactivateChatProject("p1");
@@ -384,8 +434,10 @@ describe("a reply that was waiting for approval when its project closed", () => 
     disk.fs.holdWrite = null;
     expect(h.runs).toEqual([]);
 
+    // Nothing proves after the app died that the card was not answered elsewhere: the reopen says only that it was cut short.
     await reopen();
-    expect(screen.getByText(LOOK_WAITED)).toBeInTheDocument();
+    expect(screen.getByText(GENERIC)).toBeInTheDocument();
+    expect(waitedLines()).toEqual([]);
     expect(h.runs).toEqual([]);
   });
 
@@ -400,12 +452,20 @@ describe("a reply that was waiting for approval when its project closed", () => 
       { v: 1, calls: [{ id: "call_1", label: "Watch", credits: "9" }] },
     ],
     ["no calls", { v: 1, calls: [] }],
+    [
+      "a close that is not a project's",
+      { v: 1, calls: [{ id: "call_1", label: "Watch a video" }], closedIn: 7 },
+    ],
+    [
+      "the close of another project",
+      { v: 1, calls: [{ id: "call_1", label: "Watch a video" }], closedIn: "p2" },
+    ],
   ])("kept in a shape this build does not write (%s) reads as cut short", async (_what, note) => {
     await ask([look()]);
     const turn = chat().turns.at(-1)!.id;
     await closeProject();
     const file = savedChat();
-    file.approval_note = { ...note, turn };
+    file.approval_note = { closedIn: "p1", ...note, turn };
     disk.fs.files.set(OPEN, JSON.stringify(file));
     await reopen();
 
@@ -455,7 +515,7 @@ describe("it is said only where what was saved proves it", () => {
     expect(screen.getByText(/A woman is speaking/)).toBeInTheDocument();
   });
 
-  it("says after the app dies that a call whose Allow could not be saved did not run", async () => {
+  it("says after the project closes that a call whose Allow could not be saved did not run", async () => {
     await ask([look()]);
     await act(flush);
     disk.fs.failWrite = writesChat;
@@ -465,15 +525,15 @@ describe("it is said only where what was saved proves it", () => {
     });
     expect(h.runs).toEqual([]);
 
-    await crash();
     disk.fs.failWrite = null;
+    await closeProject();
     await reopen();
     expect(screen.getByText(LOOK_WAITED)).toBeInTheDocument();
     expect(cards()).toEqual([]);
     expect(h.runs).toEqual([]);
   });
 
-  it("runs nothing Autopilot answers that cannot be taken off the saved chat, and the reopen says it did not run", async () => {
+  it("runs nothing Autopilot answers that cannot be taken off the saved chat, and the reopen after the app dies says only that it was cut short", async () => {
     await ask([picture("call_1"), find("call_2")]);
     const release = holdTools();
     let answered!: Promise<void>;
@@ -498,7 +558,8 @@ describe("it is said only where what was saved proves it", () => {
     await crash();
     disk.fs.failWrite = null;
     await reopen();
-    expect(screen.getByText(FIND_WAITED)).toBeInTheDocument();
+    expect(screen.getByText(GENERIC)).toBeInTheDocument();
+    expect(waitedLines()).toEqual([]);
     expect(ran()).toEqual(["generate_image"]);
   });
 
@@ -543,6 +604,124 @@ describe("it is said only where what was saved proves it", () => {
     expect(savedChat().approval_note).toBeUndefined();
   });
 
+  it("is not said when the copy that asked answers its card and leaves between this copy's read of the chat and of the lock", async () => {
+    await ask([look()]);
+    // This copy opens the project from what the copy that asked saved while its card waited.
+    await crash();
+    openElsewhere();
+    let chatReadFirst = false;
+    disk.fs.reads.length = 0;
+    disk.fs.onRead = (path) => {
+      if (path !== LOCK) return;
+      disk.fs.onRead = null;
+      chatReadFirst = disk.fs.reads.includes(OPEN);
+      // The copy that asked takes the note off (its Allow), runs the call and closes, letting the project go.
+      const file = savedChat();
+      delete file.approval_note;
+      disk.fs.files.set(OPEN, JSON.stringify(file));
+      disk.fs.files.delete(LOCK);
+    };
+    await reopen();
+
+    expect(chatReadFirst, "the chat was read before the lock").toBe(true);
+    expect(screen.getByText(GENERIC)).toBeInTheDocument();
+    expect(waitedLines()).toEqual([]);
+    expect(cards()).toEqual([]);
+    expect(h.runs).toEqual([]);
+  });
+
+  it.each([
+    [
+      "does not read",
+      () => {
+        openElsewhere();
+        disk.fs.onRead = (path) => {
+          if (path === LOCK) throw new Error(`EIO: ${path}`);
+        };
+      },
+    ],
+    ["is not a lock", () => disk.fs.files.set(LOCK, "{ not json")],
+    [
+      "is ten minutes old",
+      () =>
+        disk.fs.files.set(
+          LOCK,
+          JSON.stringify({ instance: "another-copy", at: Date.now() - 10 * 60_000 }),
+        ),
+    ],
+  ])(
+    "is not said after the app dies when the project's lock %s: no lock proves the card was not answered",
+    async (_what, lockNow) => {
+      await ask([look()]);
+      await crash();
+      lockNow();
+      await reopen();
+      disk.fs.onRead = null;
+
+      expect(screen.getByText(GENERIC)).toBeInTheDocument();
+      expect(waitedLines()).toEqual([]);
+      expect(cards()).toEqual([]);
+      expect(h.runs).toEqual([]);
+    },
+  );
+
+  it("is not said in a Duplicate made while the card waits, even when the copy's chat did not read as it was copied", async () => {
+    await ask([look()]);
+    await copyProject();
+    expect(disk.fs.json(joinPath(COPY_DIR, SESSION_REL)), "the copy kept the note").toHaveProperty(
+      "approval_note",
+    );
+    // The original stays open, its card still waiting.
+    await openCopy("p2");
+
+    expect(screen.getByText(GENERIC)).toBeInTheDocument();
+    expect(waitedLines()).toEqual([]);
+    expect(cards()).toEqual([]);
+    expect(h.runs).toEqual([]);
+  });
+
+  it.each(["closes", "dies"])(
+    "is not said in a Save As made while the card waits, once the original %s",
+    async (how) => {
+      await ask([look()]);
+      await copyProject();
+      if (how === "closes") await closeProject();
+      else await crash();
+      await openCopy("p1");
+
+      expect(screen.getByText(GENERIC)).toBeInTheDocument();
+      expect(waitedLines()).toEqual([]);
+      expect(cards()).toEqual([]);
+      expect(h.runs).toEqual([]);
+    },
+  );
+
+  it("is not said in a Duplicate of a project whose close sealed it: the copy is another project", async () => {
+    await ask([look()]);
+    await closeProject();
+    await copyProject();
+    await openCopy("p2");
+
+    expect(screen.getByText(GENERIC)).toBeInTheDocument();
+    expect(waitedLines()).toEqual([]);
+    expect(cards()).toEqual([]);
+    expect(h.runs).toEqual([]);
+  });
+
+  it("is said in a Save As of a project whose close sealed it, where it is as true: the calls never ran in either folder", async () => {
+    await ask([look()]);
+    await closeProject();
+    await reopen();
+    expect(screen.getByText(LOOK_WAITED)).toBeInTheDocument();
+    await copyProject();
+    await closeProject();
+    await openCopy("p1");
+
+    expect(screen.getByText(LOOK_WAITED)).toBeInTheDocument();
+    expect(cards()).toEqual([]);
+    expect(h.runs).toEqual([]);
+  });
+
   it("is said by one reopen: the chat that reads it does not save it again, so the next says only that it was cut short", async () => {
     await ask([look()]);
     await closeProject();
@@ -558,36 +737,70 @@ describe("it is said only where what was saved proves it", () => {
     expect(h.runs).toEqual([]);
   });
 
-  it("is not said when a close that could not save is cancelled, and is said after the app dies later", async () => {
-    await ask([look()]);
-    await act(flush);
-    disk.fs.failWrite = writesChat;
-    await act(async () => {
-      quiesceChatProject("p1");
-      await whenChatQuiescent("p1");
-      expect(await saveProjectSessionNow("p1")).toBe(false);
-    });
-    // Keep editing (project/documentRegistry.ts onReopen), with the disk taking writes again.
-    disk.fs.failWrite = null;
-    await act(async () => {
-      resumeChatProject("p1");
-      await flush();
-    });
+  it.each(["the project is closed", "the app dies"])(
+    "is not said after a close that could not save is cancelled, even when %s later",
+    async (later) => {
+      await ask([look()]);
+      await act(flush);
+      disk.fs.failWrite = writesChat;
+      await act(async () => {
+        quiesceChatProject("p1");
+        await whenChatQuiescent("p1");
+        expect(await saveProjectSessionNow("p1")).toBe(false);
+      });
+      // Keep editing (project/documentRegistry.ts onReopen), with the disk taking writes again.
+      disk.fs.failWrite = null;
+      await act(async () => {
+        resumeChatProject("p1");
+        await flush();
+      });
 
-    expect(screen.getByText(GENERIC)).toBeInTheDocument();
-    expect(waitedLines()).toEqual([]);
-    expect(cards()).toEqual([]);
-    expect(h.runs).toEqual([]);
+      expect(screen.getByText(GENERIC)).toBeInTheDocument();
+      expect(waitedLines()).toEqual([]);
+      expect(cards()).toEqual([]);
+      expect(h.runs).toEqual([]);
 
-    // The card was put down and its call never ran: a reopen after the app dies says so.
-    await crash();
-    await reopen();
-    expect(screen.getByText(LOOK_WAITED)).toBeInTheDocument();
-    expect(h.runs).toEqual([]);
-  });
+      // The card was put down by the close that was cancelled, not by what ends the project later.
+      if (later === "the project is closed") await closeProject();
+      else await crash();
+      await reopen();
+      expect(screen.getByText(GENERIC)).toBeInTheDocument();
+      expect(waitedLines()).toEqual([]);
+      expect(cards()).toEqual([]);
+      expect(h.runs).toEqual([]);
+    },
+  );
+
+  it.each([
+    ["Stop", () => chat().stop()],
+    ["Deny", () => chat().deny(undefined, "call_1")],
+    ["a new message", () => chat().send("Leave the intro as it is.")],
+  ])(
+    "is not said when the card ends with %s while the chat cannot be saved, and the app then dies",
+    async (_what, end) => {
+      await ask([look()]);
+      await act(flush);
+      disk.fs.failWrite = writesChat;
+      await act(async () => {
+        await end();
+        await settle();
+      });
+      expect(cards()).toEqual([]);
+      // What is on disk is the chat as the card left it: nothing in it says when the card stopped waiting.
+      expect(savedChat().approval_note).toBeTruthy();
+
+      await crash();
+      disk.fs.failWrite = null;
+      await reopen();
+      expect(screen.getByText(GENERIC)).toBeInTheDocument();
+      expect(waitedLines()).toEqual([]);
+      expect(cards()).toEqual([]);
+      expect(h.runs).toEqual([]);
+    },
+  );
 
   it.each(["allowed", "denied"])(
-    "still says what waits when one call of two was %s before the app died",
+    "still says what waits when one call of two was %s before the close",
     async (answer) => {
       await ask([look("call_1"), find("call_2")]);
       await act(async () => {
@@ -599,7 +812,7 @@ describe("it is said only where what was saved proves it", () => {
       expect(askedIds()).toEqual(["call_2"]);
       expect(cards()).toHaveLength(1);
 
-      await crash();
+      await closeProject();
       await reopen();
       expect(screen.getByText(FIND_WAITED)).toBeInTheDocument();
       expect(cards()).toEqual([]);

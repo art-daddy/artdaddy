@@ -34,6 +34,7 @@ vi.mock("../store/chat", () => ({
   isChatExecutionCurrent: () => true,
   noteChatProjectHolders: () => undefined,
   saveProjectSessionNow: (id: string) => saveSession(id),
+  sealChatProject: async () => false,
 }));
 vi.mock("../timeline/engine", () => ({
   rearmTimelinePersist: vi.fn(),

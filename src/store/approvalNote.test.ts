@@ -7,6 +7,8 @@ import type { PendingApproval } from "../api/types";
 import {
   approvalNote,
   readApprovalNote,
+  sealedNote,
+  shownNote,
   withCallBack,
   withoutCalls,
   withPrice,
@@ -33,19 +35,31 @@ const kept = fc.oneof(
       v: fc.oneof(fc.constant(1), fc.anything()),
       turn: fc.oneof(fc.string({ minLength: 1 }), fc.anything()),
       calls: fc.array(keptCall, { maxLength: 4 }),
+      closedIn: fc.oneof(fc.constantFrom("p1", "p2", ""), fc.string(), fc.anything()),
       pending: fc.anything(),
     },
     { requiredKeys: [] },
   ),
 );
+/** Where a note is read: the project opened, and whether another open copy of it is known. */
+const where = fc.record({
+  project: fc.option(fc.oneof(fc.constantFrom("p1", "p2", ""), fc.string())),
+  heldElsewhere: fc.boolean(),
+});
 
 describe("what is kept of a waiting card", () => {
-  it("is read back as a turn and each call's label and price, or not at all", () => {
+  it("is read back as a turn, each call's label and price and the project whose close sealed it, or not at all", () => {
     fc.assert(
       fc.property(kept, (v) => {
         const note = readApprovalNote(JSON.parse(JSON.stringify(v ?? null)));
         if (note === null) return;
-        expect(Object.keys(note).sort()).toEqual(["calls", "turn", "v"]);
+        if (note.closedIn === undefined)
+          expect(Object.keys(note).sort()).toEqual(["calls", "turn", "v"]);
+        else {
+          expect(Object.keys(note).sort()).toEqual(["calls", "closedIn", "turn", "v"]);
+          expect(typeof note.closedIn).toBe("string");
+          expect(note.closedIn).not.toBe("");
+        }
         expect(note.calls.length).toBeGreaterThan(0);
         for (const c of note.calls) {
           expect(Object.keys(c).every((k) => ["id", "label", "credits"].includes(k))).toBe(true);
@@ -68,12 +82,14 @@ describe("what is kept of a waiting card", () => {
           }),
           { minLength: 1, maxLength: 4, selector: (c) => c.id },
         ),
-        (turn, calls) => {
+        fc.option(fc.string({ minLength: 1 })),
+        (turn, calls, sealedIn) => {
           let note = approvalNote(
             turn,
             calls.map((c) => ({ call_id: c.id, name: c.name, arguments: {} }) as PendingApproval),
           );
           for (const c of calls) if (c.credits !== null) note = withPrice(note, c.id, c.credits);
+          if (sealedIn !== null) note = sealedNote(note, sealedIn);
           expect(readApprovalNote(JSON.parse(JSON.stringify(note)))).toEqual(note);
         },
       ),
@@ -140,6 +156,61 @@ describe("a card's note as its calls are answered", () => {
         const order = calls.map((c) => earlier.calls.findIndex((e) => e.id === c.id));
         expect(order).toEqual([...order].sort((a, b) => a - b));
         expect(withCallBack(back, earlier, id)).toEqual(back);
+      }),
+    );
+  });
+});
+
+describe("where a reopened turn says what its card was waiting for", () => {
+  it("only for a note the close of that same project sealed, while no other open copy of it is known", () => {
+    fc.assert(
+      fc.property(
+        aNote,
+        fc.oneof(fc.constantFrom("p1", "p2", ""), fc.string()),
+        where,
+        (note, sealedIn, at) => {
+          const sealed = sealedNote(note, sealedIn);
+          const proven = sealedIn !== "" && at.project === sealedIn && !at.heldElsewhere;
+          expect(shownNote(sealed, at)).toEqual(proven ? sealed : null);
+        },
+      ),
+    );
+  });
+
+  it("never for a note as the chat keeps it while its card waits, however its calls were priced or answered since", () => {
+    fc.assert(
+      fc.property(
+        fc.string({ minLength: 1 }),
+        fc.uniqueArray(fc.string({ minLength: 1 }), { minLength: 1, maxLength: 4 }),
+        fc.nat(),
+        fc.nat(),
+        where,
+        (turn, ids, i, credits, at) => {
+          const asked = approvalNote(
+            turn,
+            ids.map(
+              (id) => ({ call_id: id, name: "generate_image", arguments: {} }) as PendingApproval,
+            ),
+          );
+          const id = ids[i % ids.length];
+          const priced = withPrice(asked, id, credits);
+          const answered = withoutCalls(priced, [id]);
+          const back = withCallBack(answered, priced, id);
+          for (const note of [asked, priced, answered, back])
+            expect(shownNote(note, at)).toBeNull();
+        },
+      ),
+    );
+  });
+
+  it("for a note read back from a chat file, only where the file says the close of the project opened sealed it", () => {
+    fc.assert(
+      fc.property(kept, where, (v, at) => {
+        const saved = JSON.parse(JSON.stringify(v ?? null));
+        if (shownNote(readApprovalNote(saved), at) === null) return;
+        expect(at.heldElsewhere).toBe(false);
+        expect(at.project).toBeTruthy();
+        expect(saved.closedIn).toBe(at.project);
       }),
     );
   });
