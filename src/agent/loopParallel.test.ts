@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { ClientTurnRunner, type LoopDeps } from "./loop";
 import { agentEventContext } from "../api/agentEvents";
 import { MAX_CONCURRENT_READS } from "./toolEffect";
-import type { RoundResultDTO } from "./types";
+import type { PendingCall, RoundResultDTO, ToolResultItem } from "./types";
 
 const call = (id: string, name: string, args: Record<string, unknown> = {}) => ({
   call_id: id,
@@ -237,5 +237,79 @@ describe("approvals across a batch", () => {
     const asks = h.events.filter((e) => e.event === "awaiting_approval");
     expect(asks).toHaveLength(2);
     expect((asks[1].data.calls as { name: string }[])[0].name).toBe("generate_video");
+  });
+
+  /** A round stops at its card in one app; what the card saved (JSON, as the chat's file holds it) is all that is left. */
+  async function waitingRound(...calls: ReturnType<typeof call>[]) {
+    const first = harness({ mode: "default" });
+    first.rounds.push(toolCalls(...calls));
+    await new ClientTurnRunner(first.deps).start("go");
+    expect(first.started).toEqual([]);
+    const ask = first.events.find((e) => e.event === "awaiting_approval");
+    return JSON.parse(JSON.stringify(ask?.data)) as {
+      round: number;
+      batch: PendingCall[];
+      results: ToolResultItem[];
+    };
+  }
+  const toolCallPart = (h: ReturnType<typeof harness>, id: string) =>
+    h.events.filter((e) => e.event === "tool_call" && e.data.call_id === id).map((e) => e.data);
+  const sentIds = (h: ReturnType<typeof harness>, n: number) =>
+    (vi.mocked(h.deps.infer).mock.calls[n][0].tool_results ?? []).map((r) => r.call_id);
+
+  it("is taken up by a runner in a new app, which runs nothing until the answer and then the round once", async () => {
+    const saved = await waitingRound(
+      { ...call("1", "video_ask", { media_ref: "library/a.mp4" }), rationale: "I will look." },
+      call("2", "get_timeline"),
+    );
+    // A new app counts its rounds from the start again.
+    vi.resetModules();
+    const { ClientTurnRunner: Reopened } = await import("./loop");
+    const h = harness({ mode: "default" });
+    h.rounds.push(toolCalls(call("3", "get_timeline")), textRound);
+    const r = new Reopened(h.deps);
+
+    r.restoreWaiting({ round: saved.round, calls: saved.batch, results: saved.results });
+    await new Promise((res) => setTimeout(res, 20));
+    expect(h.started).toEqual([]);
+    expect(h.deps.infer).not.toHaveBeenCalled();
+
+    await r.approve("1");
+
+    expect(h.started.filter((n) => n === "video_ask")).toHaveLength(1);
+    expect(sentIds(h, 0).sort()).toEqual(["1", "2"]);
+    expect(toolCallPart(h, "1")).toEqual([
+      expect.objectContaining({ round: saved.round, rationale: "I will look." }),
+    ]);
+    expect(toolCallPart(h, "2")).toEqual([expect.objectContaining({ round: saved.round })]);
+    // The next round is told apart from the saved one, though this app had sent none before it.
+    const next = toolCallPart(h, "3");
+    expect(next).toHaveLength(1);
+    expect(next[0].round as number).toBeGreaterThan(saved.round);
+    expect(h.deps.infer).toHaveBeenCalledTimes(2);
+  });
+
+  it("taken up after part of its round ran sends what ran first, and does not repeat the round's prose", async () => {
+    const saved = await waitingRound(call("1", "video_ask"));
+    const h = harness({ mode: "default" });
+    const r = new ClientTurnRunner(h.deps);
+    const ran: ToolResultItem = { call_id: "0", name: "get_timeline", result: { ok: true } };
+
+    r.restoreWaiting({
+      round: saved.round,
+      calls: [{ ...saved.batch[0], rationale: "I will look." }],
+      results: [ran],
+    });
+    await r.deny("not now", "1");
+
+    expect(h.started).toEqual([]);
+    expect(sentIds(h, 0)).toEqual(["0", "1"]);
+    expect(vi.mocked(h.deps.infer).mock.calls[0][0].tool_results?.[1].result).toEqual({
+      ok: false,
+      error: "not now",
+    });
+    expect(toolCallPart(h, "1")).toEqual([
+      { call_id: "1", name: "video_ask", args: {}, round: saved.round },
+    ]);
   });
 });

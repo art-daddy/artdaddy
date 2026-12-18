@@ -102,6 +102,15 @@ import {
   unansweredCalls,
 } from "./chatTranscript";
 import { isChatId } from "./chatFiles";
+import {
+  approvalLostNotice,
+  askedCalls,
+  currentBuild,
+  waitingFate,
+  waitingMediaPresent,
+  waitingRecord,
+  type WaitingApproval,
+} from "./waitingApproval";
 import { DEFAULT_EFFORT, DEFAULT_MODEL } from "./chatControls";
 import { undoFlags, localSession } from "./chatSession";
 import { projectConfig } from "./projectConfig";
@@ -130,6 +139,9 @@ export function resetHistoryModeSupport(): void {
 /** Shown when a chat could not be written to disk before it was replaced: the chat is left as it was. */
 const PUT_AWAY_FAILED = "This chat could not be saved, so it was left as it is.";
 const OPEN_CHAT_FAILED = "That chat could not be opened.";
+/** Shown when the answer to a card saved with the chat could not be written down: nothing ran, and the card is up again. */
+export const ANSWER_NOT_SAVED =
+  "The chat could not be saved, so that step did not run and nothing was charged. Try again.";
 /** Said when a compaction is asked of a server that cannot take one: an older server is sent the chat as it is. */
 export const COMPACT_UNAVAILABLE =
   "This chat can't be compacted on this server. Start a new chat to carry on.";
@@ -167,6 +179,9 @@ interface ChatState {
   /** Every gated call in the CURRENT round, surfaced together. `null` and `[]` both mean
    *  nothing is waiting; each entry is allowed or denied on its own. */
   pending: PendingApproval[] | null;
+  /** The card that waits, as it is saved with the chat so that closing the app or the project does not lose it
+   *  (store/waitingApproval.ts). Cleared, and saved cleared, before an answer runs anything. */
+  waitingApproval: WaitingApproval | null;
   /** True when an autonomous run paused at the loop cap (Cursor-style) and the
    *  user can resume it with the Continue button. */
   canContinue: boolean;
@@ -390,6 +405,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
   }
   let currentRunner: ClientTurnRunner | null = null;
   let currentExec: TurnExecution | null = null;
+  // The execution a reopened card's answer was given (reviveWaiting): its media is looked at again before it runs.
+  let revived: TurnExecution | null = null;
   // A compaction the person asked for while no turn was running ("Compact now"): Stop and a project switch end it. It
   // starts only while the chat is idle (no turn running, no approval waiting) and nothing starts or resumes a turn while
   // it runs, so two compactions never write at once and no answer is left queued behind it for a Stop to miss.
@@ -668,14 +685,30 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         persistCurrentSession();
         break;
       }
-      case "awaiting_approval":
+      case "awaiting_approval": {
+        // The card is saved with the chat, so closing the app or the project does not lose it (store/waitingApproval.ts).
+        // Only the open project's own chat keeps one: a record is trusted only in the project that wrote it.
+        const { projectId, turns } = get();
+        const ed = useEditor.getState();
+        const last = turns[turns.length - 1];
+        const record =
+          projectId && last && ed.store && ed.projectId === projectId
+            ? waitingRecord(data ?? {}, {
+                build: currentBuild(),
+                project: projectId,
+                turn: last.id,
+              })
+            : null;
         set((s) => ({
           pending: ((data as { calls?: PendingApproval[] })?.calls ?? [
             data as PendingApproval,
           ]) as PendingApproval[],
+          waitingApproval: record,
           turns: withLast(s.turns, (t) => ({ ...t, status: "awaiting" })),
         }));
+        if (record) persistCurrentSession();
         break;
+      }
       // The provider refused pictures the app re-sends and the server found which (UJ-046). They are marked wherever the
       // conversation holds them, so no later round sends them, and the person is told once, on the running turn. Persisted with
       // the conversation: the mark must hold after a restart, or the same refusal comes back.
@@ -705,6 +738,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           (s) => ({
             session: data as SessionState,
             pending: null,
+            waitingApproval: null,
             streaming: false,
             canContinue: false,
             providerSnapshot,
@@ -734,6 +768,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         finishTurn(
           (s) => ({
             error: tooLong ? null : String(data?.error ?? "error"),
+            waitingApproval: null,
             // An error round is worth sending again: the provider may have recovered, and a picture it
             // refused is already marked, so the round no longer carries it.
             canRetry: Boolean(currentRunner?.canRetry),
@@ -1285,6 +1320,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           (s) => ({
             streaming: false,
             pending: null,
+            waitingApproval: null,
             canContinue: false,
             turns: withLast(s.turns, (t) =>
               t.status === "streaming" || t.status === "awaiting" ? { ...t, status: "done" } : t,
@@ -1301,6 +1337,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         finishTurn(
           (s) => ({
             streaming: false,
+            waitingApproval: null,
             // A request too long for the window, refused before the model was asked, gets its card in the turn
             // ("Too long for this chat"), not the banner: the same as the refusal that comes as a round.
             error: code === CONTEXT_TOO_LONG ? null : message,
@@ -1329,7 +1366,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
   }
 
   /** The open chat as its file holds it: the turns, the provider chain, the id and the running totals,
-   *  and its last Restore Checkpoint while Undo restore is still on offer. */
+   *  its last Restore Checkpoint while Undo restore is still on offer, and the card that waits. */
   function chatSnapshot(): ClientSession {
     const s = get();
     return {
@@ -1340,6 +1377,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       ...(s.restored ? { restore: s.restored } : {}),
       ...(s.contextEstimate ? { estimate: s.contextEstimate } : {}),
       ...(s.contextMarks ? { marks: s.contextMarks } : {}),
+      ...(s.waitingApproval ? { waitingApproval: s.waitingApproval } : {}),
     };
   }
 
@@ -1451,6 +1489,159 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     queueMicrotask(syncJobSink);
   }
 
+  // ── A card saved with the chat (store/waitingApproval.ts) ─────────────────
+  // A card that waits is saved with the chat, so closing the app or the project puts it down instead of losing it. It is
+  // brought back with its chat (load, or a close called off), gets a runner again at its first answer (reviveWaiting),
+  // and is cleared from the chat's file before its last answer runs anything (answerCard): it can never run twice.
+
+  /** Put a saved card up again: the turn waits for the person, as it did when the card was first asked. */
+  function showWaiting(rec: WaitingApproval): void {
+    set((s) => ({
+      pending: askedCalls(rec),
+      waitingApproval: rec,
+      turns: withLast(s.turns, (t) => ({ ...t, status: "awaiting" })),
+    }));
+    useLiveWait.getState().approvalAsked();
+  }
+
+  /** A saved card that cannot run as it was asked is taken down: nothing runs, nothing is charged, the turn stays cut
+   *  short and says so in one sentence. */
+  function approvalLost(): void {
+    set((s) => ({
+      streaming: false,
+      pending: null,
+      waitingApproval: null,
+      turns: withLast(s.turns, (t) => ({
+        ...t,
+        status: t.status === "awaiting" || t.status === "streaming" ? "interrupted" : t.status,
+        parts: [...t.parts, approvalLostNotice()],
+      })),
+    }));
+    useLiveWait.getState().clear();
+    persistCurrentSession();
+    queueMicrotask(syncJobSink);
+  }
+
+  /** Whether the library files a saved card's calls name are all still there; "unknown" when the project could not be
+   *  read to tell. */
+  async function cardMedia(
+    host: ToolHost,
+    rec: WaitingApproval,
+  ): Promise<"present" | "missing" | "unknown"> {
+    try {
+      await host.ready;
+    } catch {
+      return "unknown";
+    }
+    const store = host.store();
+    if (!store) return "unknown";
+    return (await waitingMediaPresent(store, rec.calls, () => loadTimeline(store)))
+      ? "present"
+      : "missing";
+  }
+
+  /** A card brought back with its chat is taken down at once when a file it names is gone. A look that could not be made
+   *  leaves it up: its answer looks again before anything runs. */
+  async function checkRestored(seq: number, rec: WaitingApproval): Promise<void> {
+    const projectId = get().projectId;
+    if (!projectId) return;
+    const found = await cardMedia(openToolHost(projectId), rec);
+    if (loadSeq !== seq || get().waitingApproval !== rec || found !== "missing") return;
+    if (currentExec) supersede(); // a runner given to an answer of part of the card goes with it
+    approvalLost();
+  }
+
+  /** A card brought back with its chat has no runner until it is answered: give it one now, holding the round as the
+   *  card was saved, waiting for the same answers. Nothing runs before the card's last answer. */
+  function reviveWaiting(projectId: string, rec: WaitingApproval): void {
+    const turns = get().turns;
+    const host = openToolHost(projectId);
+    const telemetry = new TurnTelemetry(turns[turns.length - 1].id, turnLabels(projectId));
+    telemetry.start({ trigger: "user", mode: get().mode, effort: get().effort, attachments: 0 });
+    telemetry.approvalRequested(askedCalls(rec));
+    const exec = newExec(host, telemetry);
+    wakeBeginTurn(exec.wake, exec.token, true); // an answer is not a new message: the chat's notes stay
+    currentRunner = new ClientTurnRunner(
+      buildLoopDeps({ requests: buildRequests(turns.slice(0, -1)) }, exec),
+    );
+    currentRunner.restoreWaiting(rec);
+    revived = exec;
+  }
+
+  /** The commit point of a saved card's last answer: the chat's file must no longer hold the card before anything runs,
+   *  so no reopen can bring it back to run twice. A card brought back with its chat has its files looked at once more
+   *  first. False when nothing may run: the card is then up again (the file could not be written), or gone with its
+   *  sentence. */
+  async function committed(
+    exec: TurnExecution,
+    rec: WaitingApproval,
+    asked: PendingApproval[],
+  ): Promise<boolean> {
+    const halted = () => exec.stopped || exec !== currentExec;
+    if (revived === exec) {
+      const found = await cardMedia(exec.host, rec);
+      if (halted()) return false;
+      if (found !== "present") {
+        supersede();
+        approvalLost();
+        return false;
+      }
+      revived = null; // looked at: a later card of this turn is a live one
+    }
+    const { projectId } = get();
+    const ed = useEditor.getState();
+    const store = projectId && ed.projectId === projectId ? ed.store : null;
+    const saved = store ? await persistSessionNow(store, chatSnapshot()) : false;
+    if (halted()) return false;
+    if (saved) return true;
+    // The file still holds the card: it is up again, and nothing ran.
+    set((s) => ({
+      pending: asked,
+      waitingApproval: rec,
+      error: ANSWER_NOT_SAVED,
+      turns: withLast(s.turns, (t) => ({ ...t, status: "awaiting" })),
+    }));
+    exec.telemetry.approvalRequested(asked);
+    useLiveWait.getState().approvalAsked();
+    persistCurrentSession();
+    return false;
+  }
+
+  /** One answer on the card, Allow or Deny. Only the call answered leaves the card; the last answer runs the round, after
+   *  its commit point when the card was saved with the chat. */
+  async function answerCard(
+    callId: string | undefined,
+    decision: "approved" | "declined",
+    decide: (runner: ClientTurnRunner, id: string) => Promise<void>,
+  ): Promise<void> {
+    // An answer never waits behind a compaction: one that did could start paid work after a Stop meant to end it. None
+    // can run while an approval waits (compactNow refuses); if one did, the approval stays up to be answered after.
+    if (compactOp) return;
+    const { projectId, pending, closing, waitingApproval: rec } = get();
+    if (!projectId || !pending?.length || closing) return;
+    const id = callId ?? pending[0].call_id;
+    if (!currentRunner && rec && pending.some((p) => p.call_id === id))
+      reviveWaiting(projectId, rec);
+    if (!currentRunner || !currentExec) return;
+    const exec = currentExec;
+    const runner = currentRunner;
+    // Only THIS call leaves the bar; the rest stay up until they are answered too.
+    const rest = pending.filter((p) => p.call_id !== id);
+    exec.telemetry.approvalDecided(id, decision);
+    // The last answer to a saved card clears it at once, so a second press or a close meanwhile finds nothing to answer.
+    const commit = rest.length === 0 ? rec : null;
+    set((s) => ({
+      pending: rest,
+      ...(commit ? { waitingApproval: null } : {}),
+      turns: rest.length ? s.turns : withLast(s.turns, (t) => ({ ...t, status: "streaming" })),
+    }));
+    rearm(exec);
+    await runTurn(exec, async () => {
+      if (commit && !(await committed(exec, commit, pending))) return;
+      await decide(runner, id);
+    });
+  }
+
   return {
     projectId: null,
     transcriptId: null,
@@ -1460,6 +1651,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     providerSnapshot: null,
     streaming: false,
     pending: null,
+    waitingApproval: null,
     canContinue: false,
     closing: false,
     switching: false,
@@ -1510,6 +1702,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         turns: [],
         session: null,
         pending: null,
+        // Only forgotten here: the close already saved the card with the chat, and a reopen brings it back.
+        waitingApproval: null,
         canContinue: false,
         streaming: false,
         closing: false,
@@ -1531,6 +1725,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // as Stop does — mark the streaming/awaiting turn done + reset provider continuity — so there's no
       // stuck spinner AND the next message rebuilds context from the transcript instead of the mid-turn
       // response chain the abort invalidated (findings #2/#4). No new turn can start after this point.
+      // A card that waits stays recorded: the close saves it with the chat, and the reopened chat asks again.
       quiesceTurn();
       finishTurn((s) => ({
         closing: true,
@@ -1546,6 +1741,12 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
 
     resume: () => {
       set({ closing: false });
+      // The close was called off: the card it put down is up again, to be answered as before.
+      const { waitingApproval: rec, turns, projectId } = get();
+      if (rec && !currentRunner) {
+        if (waitingFate(rec, turns, projectId) === "restore") showWaiting(rec);
+        else set({ waitingApproval: null });
+      }
       persistCurrentSession();
     },
     whenQuiescent: () => whenOpsIdle(), // close SAVE awaits already-admitted undo/redo/restore (finding #2)
@@ -1563,6 +1764,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         turns: [],
         session: null,
         pending: null,
+        waitingApproval: null,
         canContinue: false,
         streaming: false,
         closing: false,
@@ -1579,7 +1781,14 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       });
       const sess = await loadClientSession(projectId);
       if (loadSeq !== seq) return; // a newer switch superseded this load (even a same-id A->B->A, R6-3)
-      const turns = mapRequests(sess.requests);
+      const read = mapRequests(sess.requests);
+      // The card the chat was put down with comes back only where it can run as it was asked (store/waitingApproval.ts).
+      const waiting = sess.waitingApproval ?? null;
+      const fate = waiting ? waitingFate(waiting, read, projectId) : null;
+      const turns =
+        fate === "lost"
+          ? withLast(read, (t) => ({ ...t, parts: [...t.parts, approvalLostNotice()] }))
+          : read;
       set({
         turns,
         transcriptId: sess.transcriptId ?? crypto.randomUUID(),
@@ -1589,6 +1798,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         contextEstimate: sess.estimate ?? null,
         contextMarks: sess.marks ?? null,
       });
+      if (waiting && fate === "restore") {
+        showWaiting(waiting);
+        void checkRestored(seq, waiting);
+      } else if (fate) {
+        // Its file no longer says a card waits; a card that could not come back says so in the chat.
+        persistCurrentSession();
+      }
       // Deferred a tick: attaching delivers anything that finished while this project was
       // closed, and that starts a turn — which must not run inside load().
       queueMicrotask(syncJobSink);
@@ -1615,6 +1831,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       set((s) => ({
         turns: [...s.turns, turn],
         pending: null,
+        // A card left unanswered for a new message is dropped, as a live one is, and its file no longer holds it.
+        waitingApproval: null,
         pendingMentions: [],
         streaming: true,
         error: null,
@@ -1757,38 +1975,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       await get().send(jobWakePrompt(jobs), [], { system: true });
     },
 
-    approve: async (callId) => {
-      // An answer never waits behind a compaction: one that did could start paid work after a Stop meant to end it. None
-      // can run while an approval waits (compactNow refuses); if one did, the approval stays up to be answered after.
-      if (compactOp) return;
-      const { projectId, pending, closing } = get();
-      if (!projectId || !pending?.length || closing || !currentRunner || !currentExec) return;
-      const id = callId ?? pending[0].call_id;
-      // Only THIS call leaves the bar; the rest stay up until they are answered too.
-      const rest = pending.filter((p) => p.call_id !== id);
-      currentExec.telemetry.approvalDecided(id, "approved");
-      set((s) => ({
-        pending: rest,
-        turns: rest.length ? s.turns : withLast(s.turns, (t) => ({ ...t, status: "streaming" })),
-      }));
-      rearm(currentExec);
-      await runTurn(currentExec, () => currentRunner!.approve(id));
-    },
+    approve: (callId) => answerCard(callId, "approved", (runner, id) => runner.approve(id)),
 
-    deny: async (reason = "user denied this tool call", callId) => {
-      if (compactOp) return; // as approve: an answer never waits behind a compaction
-      const { projectId, pending, closing } = get();
-      if (!projectId || !pending?.length || closing || !currentRunner || !currentExec) return;
-      const id = callId ?? pending[0].call_id;
-      const rest = pending.filter((p) => p.call_id !== id);
-      currentExec.telemetry.approvalDecided(id, "declined");
-      set((s) => ({
-        pending: rest,
-        turns: rest.length ? s.turns : withLast(s.turns, (t) => ({ ...t, status: "streaming" })),
-      }));
-      rearm(currentExec);
-      await runTurn(currentExec, () => currentRunner!.deny(reason, id));
-    },
+    deny: (reason = "user denied this tool call", callId) =>
+      answerCard(callId, "declined", (runner, id) => runner.deny(reason, id)),
 
     undo: async (opts) => {
       if (get().closing || get().switching) return; // admission fence: no new op once close begins
@@ -2022,6 +2212,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             session: localSession([], get().mode),
             providerSnapshot: null,
             pending: null,
+            waitingApproval: null,
             canContinue: false,
             canRetry: false,
             error: null,
@@ -2086,6 +2277,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             session: localSession(turns, get().mode, target.session),
             providerSnapshot: null, // rebuilt from the transcript, like after any restore
             pending: null,
+            waitingApproval: null,
             canContinue: false,
             canRetry: false,
             error: null,
@@ -2130,6 +2322,19 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // Stop stops everything: a compaction asked for by hand, and the turn, running or waiting for an answer.
       const op = compactOp;
       op?.controller.abort();
+      // A card brought back with its chat has no runner until it is answered: Stop takes it down as it does a live one.
+      if (!currentRunner && get().waitingApproval) {
+        finishTurn((s) => ({
+          streaming: false,
+          pending: null,
+          waitingApproval: null,
+          canContinue: false,
+          canRetry: false,
+          providerSnapshot: null,
+          turns: withLast(s.turns, (t) => (t.status === "awaiting" ? { ...t, status: "done" } : t)),
+        }));
+        return;
+      }
       if (!currentRunner || !currentExec) return;
       // Only the compaction was running (the turn before it had ended): the chat is left exactly as it was, with its
       // Continue or Try again still on offer.
@@ -2145,6 +2350,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         (s) => ({
           streaming: false,
           pending: null,
+          waitingApproval: null,
           canContinue: false,
           canRetry: false,
           providerSnapshot: null,
@@ -2451,6 +2657,8 @@ export async function saveProjectSessionNow(projectId: string): Promise<boolean>
     ...(s.restored ? { restore: s.restored } : {}),
     ...(s.contextEstimate ? { estimate: s.contextEstimate } : {}),
     ...(s.contextMarks ? { marks: s.contextMarks } : {}),
+    // The card the close put down goes with the chat, so the reopened chat asks again.
+    ...(s.waitingApproval ? { waitingApproval: s.waitingApproval } : {}),
   };
   // Route through the SAME ordered queue as fire-and-forget writes (latest-wins), so a still-pending
   // older snapshot can't clobber this final one; the returned boolean reports real disk durability.
