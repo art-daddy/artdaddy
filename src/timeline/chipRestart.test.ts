@@ -29,7 +29,8 @@ interface Over {
   flags?: Record<string, boolean>;
 }
 
-/** A failed check of the file a chip made, at the very end of an export on that chip, with every condition for a restart met. */
+/** A failed check of the file a chip made, at the very end of an export on that chip, with every condition for a restart met: the
+ *  app's one rule holds it against the chip (exportQueue.ts `chipFailureOf`). */
 function facts(over: Over = {}): RestartFacts {
   return {
     failure: {
@@ -37,6 +38,7 @@ function facts(over: Over = {}): RestartFacts {
       guard: null,
       stopKind: null,
       stopSeconds: null,
+      chipCaused: true,
       ...over.failure,
     },
     attempt: {
@@ -127,16 +129,20 @@ describe("the graphics chip's row of the table of automatic restarts", () => {
   });
 });
 
-// Which failures restart, written out here and not read from the module: a failed check, a hang while the PC was idle, a render failure
-// the app's one rule holds against the chip: each on an export that ran on a chip. Nothing else.
+// Which failures restart, written out here and not read from the module: a failure the app's one rule holds against the chip, whose
+// words give a reason a chip can be behind (a render failure, a reason nobody named, a failed check, a hang while the PC was idle), on
+// an export that ran on a chip. Nothing else: the words of a failure never restart one the rule does not hold against the chip
+// (review 187-r3, round 7).
 const restartsOn = (
   code: ExportReasonCode,
   stopKind: "idle" | "ceiling" | null,
   chipCaused: boolean,
 ) =>
-  code === "verification_failed" ||
-  (code === "time_limit" && stopKind === "idle") ||
-  ((code === "render_failed" || code === "unknown") && chipCaused);
+  chipCaused &&
+  (code === "render_failed" ||
+    code === "unknown" ||
+    code === "verification_failed" ||
+    (code === "time_limit" && stopKind === "idle"));
 
 describe("which failures the chip answers for", () => {
   const stops = [null, "idle", "ceiling"] as const;
@@ -167,11 +173,14 @@ describe("which failures the chip answers for", () => {
             }
             // the word is the row's own: "no route" where a chip ran the export and a hang stopped it in a way the processor cannot do better
             // for (the busy ceiling, a stop the rule did not make), "not memory" for any other failure and for an export that ran on no chip
-            const word = chipMaker !== null && code === "time_limit" ? "no_route" : "not_memory";
+            const word =
+              chipMaker !== null && code === "time_limit" && stopKind !== "idle"
+                ? "no_route"
+                : "not_memory";
             expect(decision, label).toEqual({ restart: false, why: word });
           }
-    // a failed check (6 spellings of the rest), an idle hang (2), a named render failure of either code (3 + 3): on each of the 4 makers
-    expect(restarted).toBe((6 + 2 + 3 + 3) * 4);
+    // the rule's answer on a render failure, a reason nobody named or a failed check (3 stops each), and on an idle hang: on each of the 4 makers
+    expect(restarted).toBe((3 + 3 + 3 + 1) * 4);
   });
 
   it("does not restart a stop at the busy ceiling, or a time limit the no-progress rule did not give", () => {
@@ -185,6 +194,27 @@ describe("which failures the chip answers for", () => {
     ).toMatchObject({
       restart: true,
     });
+  });
+
+  it("restarts no failure the app's one rule does not hold against the chip, whatever its words say (review 187-r3, round 7)", () => {
+    // A "verification" or a "stalled" can be read from the words of another step, or of a check the page never made: the chip's row
+    // starts nothing on them alone, as the chip is not set aside on them.
+    for (const failure of [
+      { code: "verification_failed" as const, stopKind: null },
+      { code: "time_limit" as const, stopKind: "idle" as const, stopSeconds: 185 },
+      { code: "render_failed" as const, stopKind: null },
+      { code: "unknown" as const, stopKind: null },
+    ]) {
+      expect(decideRestart(facts({ failure })), failure.code).toMatchObject({ restart: true });
+      expect(
+        decideRestart(facts({ failure: { ...failure, chipCaused: false } })),
+        failure.code,
+      ).toEqual({ restart: false, why: "not_memory" });
+      expect(
+        decideRestart(facts({ failure: { ...failure, chipCaused: undefined } })),
+        failure.code,
+      ).toEqual({ restart: false, why: "not_memory" });
+    }
   });
 
   it("does not restart a failure the chip does not explain: a full disk, a missing source, a refused folder, memory, a cancel, a decline", () => {

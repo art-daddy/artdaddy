@@ -17,6 +17,7 @@ import {
   codecOf,
   encoderOf,
   failTheCheckOf,
+  failTheDeliveryOf,
   flush,
   holdTheRestart,
   longProject as measuredProject,
@@ -36,6 +37,7 @@ import { attempts } from "./exportAttempts";
 import { formatActivityMark } from "./exportActivity";
 import {
   __resetExportQueue,
+  adoptExports,
   cancelExport,
   isDestinationReserved,
   listExportRecords,
@@ -824,6 +826,70 @@ describe("a failure the chip does not explain is not restarted", () => {
     expect(restartDecisions()).toEqual([]);
     expect(listExportRecords()[0]).toMatchObject({ state: "failed", canRetry: true });
   });
+
+  // Review 187-r3, round 7: the words of a failure never make it the chip's. The delivery refusing the file the chip made ("export
+  // artifact failed verification") reads as a failed check, but the page's own check of the file's picture passed: nothing the chip
+  // did is in it.
+  it("is not restarted, and the chip not set aside, when the delivery refuses the file the chip made while its picture passed the page's check", async () => {
+    const t = await longProject();
+    const started = await t.exportNow("long");
+    await flush();
+    expect(encoderOf(t.jobs.submitted.at(-1)!)).toBe("amd");
+    const jobsBefore = t.jobs.submitted.length;
+    failTheDeliveryOf(t, started.job_id);
+    t.jobs.exit(started.job_id, 0);
+    await flush(60);
+    expect(t.jobs.submitted).toHaveLength(jobsBefore);
+    expect(listExportRecords()[0]).toMatchObject({
+      job_id: started.job_id,
+      state: "failed",
+      canRetry: true,
+    });
+    expect(listExportRecords()[0].chipFailed).toBeUndefined();
+    expect(restartDecisions()).toEqual([]);
+    expect(markChipSuspect).not.toHaveBeenCalled();
+    expect((await outcomes())[0]).toMatchObject({
+      state: "failed",
+      failure_code: "verification_failed",
+    });
+  });
+
+  // Review 187-r3, round 7, its second witness: an export on the chip that a reloaded page takes over, and that failed outside every
+  // step: the app process refused to recover it (jobs.rs `restore_recovery_failure`, which names no step), or the delivery refused its
+  // file. Its words ("export artifact is empty or not a file") read as a failed check; they are the report's, never the chip's.
+  it.each([
+    ["the app process refused to recover it", "refused"],
+    ["the delivery refused its file", "delivery"],
+  ] as const)(
+    "is not the chip's when a reloaded page took the export over and %s",
+    async (_how, how) => {
+      const t = await longProject();
+      const started = await t.exportNow("long");
+      await flush();
+      expect(encoderOf(t.jobs.submitted.at(-1)!)).toBe("amd");
+      const jobsBefore = t.jobs.submitted.length;
+      t.jobs.pageDied();
+      __resetExportQueue();
+      __resetProjectJobs();
+      if (how === "refused")
+        t.jobs.exit(started.job_id, -1, "export artifact is empty or not a file\n", null);
+      else {
+        failTheDeliveryOf(t, started.job_id, "export artifact is empty or not a file");
+        t.jobs.exit(started.job_id, 0);
+      }
+      expect(t.jobs.view(started.job_id)?.failed_step_stderr).toBeUndefined();
+      expect(await adoptExports({ contextFor: t.nextPage })).toBe(1);
+      await whenExportsSettle();
+      expect(t.jobs.submitted).toHaveLength(jobsBefore);
+      expect(listExportRecords()[0]).toMatchObject({ job_id: started.job_id, state: "failed" });
+      expect(listExportRecords()[0].chipFailed).toBeUndefined();
+      expect(markChipSuspect).not.toHaveBeenCalled();
+      expect((await outcomes())[0]).toMatchObject({
+        state: "failed",
+        failure_code: "verification_failed",
+      });
+    },
+  );
 });
 
 // A chip that hangs used to be stopped by the no-progress rule, and an IDLE stop (a driver that hangs uses no processor) was the chip's to

@@ -1166,11 +1166,11 @@ function reasonProblems(row: AutoRestartReason): string[] {
 // memory rows, with facts a failure only a chip explains would have.
 const CHIP_FAILED = restartRow("chip_failed")!;
 
-/** A failed graphics-chip encode that arrived at the very end of the export. */
+/** A failed graphics-chip encode that arrived at the very end of the export, which the app's one rule holds against the chip. */
 function chipFacts(over: Over = {}): RestartFacts {
   return facts({
     ...over,
-    failure: { code: "verification_failed", guard: null, ...over.failure },
+    failure: { code: "verification_failed", guard: null, chipCaused: true, ...over.failure },
     attempt: { chipMaker: "amd", encoder: "chip-amd", ...over.attempt },
     progress: { producedFraction: 0.97, ...over.progress },
     flags: { chip_restart: true, ...over.flags },
@@ -1381,33 +1381,34 @@ describe("a second reason in the table", () => {
       }
   });
 
-  /** Every (code, limit, chip, extra memory) a failure can have, with facts every row would restart on: how many rows accept
-   *  it, and which rows accept anything at all. */
+  /** Every (code, limit, chip, the chip's rule, extra memory) a failure can have, with facts every row would restart on: how many
+   *  rows accept it, and which rows accept anything at all. */
   function exclusivity(rows: readonly AutoRestartReason[]) {
     const violations: string[] = [];
     const accepted = new Set<string>();
     for (const code of EXPORT_REASON_CODES)
       for (const guard of [...EXPORT_LIMITS, null])
         for (const chipMaker of [null, "amd"] as const)
-          for (const extraMemory of [false, true]) {
-            const eligible = eligibleReasons(
-              ceilingFacts({
-                failure: { code, guard },
-                attempt: {
-                  chipMaker,
-                  encoder: chipMaker === null ? "x264-crf" : "chip-amd",
-                  extraMemory,
-                },
-                flags: { chip_restart: true },
-              }),
-              { rows, table: TABLE },
-            );
-            for (const reason of eligible) accepted.add(reason);
-            if (eligible.length > 1)
-              violations.push(
-                `${code} / ${guard} / ${chipMaker} / ${extraMemory}: ${eligible.join(" + ")}`,
+          for (const chipCaused of [false, true])
+            for (const extraMemory of [false, true]) {
+              const eligible = eligibleReasons(
+                ceilingFacts({
+                  failure: { code, guard, chipCaused },
+                  attempt: {
+                    chipMaker,
+                    encoder: chipMaker === null ? "x264-crf" : "chip-amd",
+                    extraMemory,
+                  },
+                  flags: { chip_restart: true },
+                }),
+                { rows, table: TABLE },
               );
-          }
+              for (const reason of eligible) accepted.add(reason);
+              if (eligible.length > 1)
+                violations.push(
+                  `${code} / ${guard} / ${chipMaker} / ${chipCaused} / ${extraMemory}: ${eligible.join(" + ")}`,
+                );
+            }
     return { violations, accepted };
   }
 

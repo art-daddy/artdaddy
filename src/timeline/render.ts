@@ -5417,6 +5417,9 @@ async function validateRendered(
         ok: false,
         error: `rendered video failed validation (${detail})`,
         stderr_tail: stderrExcerpt([r.stderr, probe.stderr, ...stderrs].filter(Boolean).join("\n")),
+        // The finished file failed the check of its picture (its count, its size, its decode): a thing the page saw, which the one
+        // rule for a failure the graphics chip can cause reads (exportQueue.ts `chipFailureOf`), never a word in a text.
+        checkFailed: true,
         warnings: plan.warnings,
       };
   }
@@ -6612,6 +6615,7 @@ export async function prepareRenderSubmission(
         ok?: boolean;
         error?: string;
         stderr_tail?: string;
+        checkFailed?: boolean;
         warnings?: string[];
       };
       if (switched) throw new ExportRunError(SWITCHED_BEFORE_START);
@@ -6619,6 +6623,7 @@ export async function prepareRenderSubmission(
         throw new ExportRunError(
           String(res.error ?? "render failed"),
           typeof res.stderr_tail === "string" ? res.stderr_tail : undefined,
+          res.checkFailed === true,
         );
       return { warnings: res.warnings ?? [] };
     },

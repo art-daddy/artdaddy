@@ -127,6 +127,9 @@ export const rungOf = (spec: { meta: Record<string, unknown> }): number =>
 export const story = (report: Any): string[] =>
   (report.trace as Any[]).map((e) => (e.v ? `${e.e}:${e.v}` : e.e));
 
+/** The exports whose finished file's picture the page's check finds broken ({@link failTheCheckOf}), for each app process. */
+const brokenPictures = new WeakMap<FakeJobs, Set<string>>();
+
 /** A project of one clip on a fake disk, the app process played by FakeJobs, and the export tool in front of it. */
 export async function setupExport() {
   const fs = new Fs();
@@ -147,6 +150,9 @@ export async function setupExport() {
           | undefined;
         const output = plan?.output ?? { width: 1920, height: 1080, fps: 30 };
         const duration = plan?.duration ?? 2;
+        const frames = Math.ceil(duration * output.fps);
+        // A file whose picture is broken holds every frame and decodes one picture short (failTheCheckOf).
+        const broken = !!jobs && !!spec && brokenPictures.get(jobs)?.has(spec.id) === true;
         return {
           code: 0,
           stdout: JSON.stringify({
@@ -156,8 +162,8 @@ export async function setupExport() {
                 width: output.width,
                 height: output.height,
                 avg_frame_rate: `${output.fps}/1`,
-                nb_read_frames: String(Math.ceil(duration * output.fps)),
-                nb_read_packets: String(Math.ceil(duration * output.fps)),
+                nb_read_frames: String(broken ? frames - 1 : frames),
+                nb_read_packets: String(frames),
                 duration: String(duration),
               },
               ...(plan?.audioExpected ? [{ codec_type: "audio", duration: String(duration) }] : []),
@@ -247,13 +253,25 @@ export function holdTheRestart(t: { jobs: FakeJobs }) {
   return { arm: () => (armed = true), release: () => open() };
 }
 
-/** Makes the delivery owner refuse the first export's check, as it does for a file that is not what the render promised. */
+/** Makes the page's own check of the finished file (render.ts `validateRendered`) find the picture of the first export broken: the file
+ *  holds every frame and one of them does not decode, as a chip's encoder can leave it. Its restart is a new job, and its file passes. */
 export function failTheCheckOf(t: { jobs: FakeJobs }, jobId: string): void {
+  const broken = brokenPictures.get(t.jobs) ?? new Set<string>();
+  broken.add(jobId);
+  brokenPictures.set(t.jobs, broken);
+}
+
+/** Makes the delivery owner refuse the export's file with `message`, as it does for a file that is not the one rendered: a word of the
+ *  delivery about the file, not the page's check of its picture. */
+export function failTheDeliveryOf(
+  t: { jobs: FakeJobs },
+  jobId: string,
+  message = "export artifact failed verification: the file is not the one rendered",
+): void {
   const delivery = t.jobs.delivery!;
   const verify = delivery.verify.bind(delivery);
   delivery.verify = async (id) => {
-    if (id === jobId)
-      throw new Error("export artifact failed verification: the file is not the one rendered");
+    if (id === jobId) throw new Error(message);
     return verify(id);
   };
 }
