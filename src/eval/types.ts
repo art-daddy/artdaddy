@@ -226,7 +226,8 @@ export type CheckId =
   | "craft_main_track_gap"
   | "craft_tiny_clip"
   | "craft_cut_in_word"
-  | "craft_caption_drift";
+  | "craft_caption_drift"
+  | "reply_wording";
 
 /** One check's verdict on a run. `fail` fails the run; `warn` is a signal to read the trace,
  *  never a verdict; `skip` means the check had nothing to judge. */
@@ -479,6 +480,11 @@ interface ScenarioBase {
    *  check that needs both (which clip holds a file is only in the trace when the app names
    *  media by their bytes); absent where a test grades the trace alone. */
   expectTrace?: (trace: Trace, final?: Timeline) => void;
+  /** What the final reply should tell the person, in words code cannot grade: no list of phrases binds a fact to its
+   *  subject, unit or amount. Code never passes or fails a run on these; every run carries them in a `reply_wording`
+   *  warning that says the wording is ungraded (checks.ts checkReplyWording), for the judge to read the reply against.
+   *  A check of the reply kept in `expectTrace` is necessary, never sufficient. */
+  replyFacts?: readonly string[];
   /** Inefficiency threshold (rounds). Default derived if omitted. */
   maxRounds?: number;
   /** Tool errors allowed before Tier 0 fails. DEFAULT 0 — a wasted call is itself a
