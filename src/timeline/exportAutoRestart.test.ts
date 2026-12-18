@@ -2268,6 +2268,145 @@ describe("an export whose final x264 runs four threads (art-daddy/backlog#596)",
         expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
       },
     );
+
+    // Review of art-daddy/artdaddy#190, round 8 (blocking): the app's own restart of a failed export was asked nothing at the hand-over once its
+    // plan was on the old count (render.ts `handOverGate` was null for a plan no switch shapes), so a switch of the restart turned off after the
+    // restart was decided still started it. Whatever the restart's plan, it goes on only while `auto_restart` and its reason's switch are on, read
+    // at the queue's door and again after the supervisor's last wait: once either is off no second job crosses the IPC, the memory stop it was
+    // started for is what shows, nothing else starts by itself, and the person's Try again runs as an export started with the switch off.
+    describe("the app's own restart after the four threads ran short of memory, its switch turned off before it is handed over", () => {
+      /** The 4K export on four threads, handed over through the supervisor and ended by the system for lack of memory after a quarter: the
+       *  restart on the old count is decided. With `turnOff`, its `flag` goes off after that decision: while the restart reads the PC, before the
+       *  queue lets it through (`door`), or while the supervisor prepares the restart's launch, after the queue let it through (`launch`). */
+      async function memoryStop(turnOff?: {
+        flag: "memory_restart" | "auto_restart";
+        when: "door" | "launch";
+      }) {
+        const t = await uhd();
+        const sent = await overIpc(t.jobs);
+        let armed = false;
+        let turned = false;
+        const turn = () => {
+          if (!turnOff || !armed || turned) return;
+          turned = true;
+          __setExportFlag(turnOff.flag, false);
+        };
+        bridge.duringLaunch = () => {
+          if (turnOff?.when === "launch") turn();
+        };
+        const first = await t.exportNow();
+        expect(first.ok, JSON.stringify(first)).not.toBe(false);
+        await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 10_000 });
+        expect(finals(sent), "four threads where they fit").toEqual([
+          { cmd: "jobs_submit_sequence", ...FOUR },
+        ]);
+        let letGo!: () => void;
+        if (turnOff?.when === "door") {
+          pc.hold = new Promise<void>((resolve) => (letGo = resolve));
+          pc.calls = 0;
+          pc.holdCall = 2; // 1: the decision reads the PC; 2: the restart reads it, for its plan or its pre-start check, before the queue lets it through
+        }
+        armed = true;
+        // 60% of the picture made (the parts' share of the bar), well past a quarter
+        useExportJob.getState().update({ fraction: 0.3, step: 0, steps: 2 });
+        t.jobs.exit(sent[0].spec.id, -1, NO_MEMORY);
+        if (turnOff?.when === "door") {
+          await vi.waitFor(
+            () =>
+              expect(pc.calls, "the restart reads the PC for its plan").toBeGreaterThanOrEqual(2),
+            { timeout: 10_000 },
+          );
+          expect(
+            restartDecisions().map((d) => d.record),
+            "decided before the switch went off",
+          ).toEqual(["eligible"]);
+          turn();
+          letGo();
+        }
+        return { t, sent, first: first.job_id as string, turned: () => turned };
+      }
+
+      it("hands the restart on the old count over once while the switches stay on, and delivers the file", async () => {
+        const { t, sent, first } = await memoryStop();
+        await vi.waitFor(() => expect(sent).toHaveLength(2), { timeout: 10_000 });
+        expect(finals(sent)).toEqual([
+          { cmd: "jobs_submit_sequence", ...FOUR },
+          { cmd: "jobs_submit_sequence", ...OLD },
+        ]);
+        expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+        t.jobs.exit(sent[1].spec.id, 0);
+        expect(await whenExportEnds(first)).toMatchObject({
+          job_id: sent[1].spec.id,
+          state: "done",
+        });
+        await whenExportsSettle();
+        expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
+        expect(sent, "the restart crossed once").toHaveLength(2);
+      });
+
+      it.each([
+        ["memory_restart", "door"],
+        ["auto_restart", "door"],
+        ["memory_restart", "launch"],
+        ["auto_restart", "launch"],
+      ] as const)(
+        "sends no second job when %s is turned off at the restart's %s: the memory stop shows, nothing starts by itself, and Try again runs the old count",
+        async (flag, when) => {
+          const { t, sent, first, turned } = await memoryStop({ flag, when });
+          let ended: Any;
+          void whenExportEnds(first).then((r) => (ended = r));
+          await vi.waitFor(
+            () =>
+              expect(
+                ended !== undefined || sent.length > 1,
+                "the restart ended, or was handed over",
+              ).toBe(true),
+            { timeout: 10_000 },
+          );
+          expect(turned(), "the switch went off after the restart was decided").toBe(true);
+          // What is left of a hand-over waits on nothing but the event loop.
+          await flush(40);
+          expect(finals(sent), "no second job crossed the IPC").toEqual([
+            { cmd: "jobs_submit_sequence", ...FOUR },
+          ]);
+          expect(t.jobs.submitted, "nothing more was started").toHaveLength(1);
+          expect(restartDecisions().map((d) => d.record)).toEqual(["eligible", "flag_off"]);
+          // What shows is the memory stop the restart was started for, as with the switch off from the start: one failed export, no attempt.
+          expect(ended).toMatchObject({ state: "failed" });
+          expect(failureOf(ended?.error).code).toBe("memory_limit");
+          const rows = listExportRecords();
+          expect(rows).toHaveLength(1);
+          expect(rows[0]).toMatchObject({ state: "failed", canRetry: true });
+          expect(rows[0].restarting).toBeUndefined();
+          expect(rows[0].attempt).toBeUndefined();
+          expect(failureOf(rows[0].error).code).toBe("memory_limit");
+          const listed = await outcomes();
+          expect(listed).toHaveLength(1);
+          expect(listed[0]).toMatchObject({
+            job_id: first,
+            state: "failed",
+            failure_code: "memory_limit",
+          });
+          expect(listed[0]).not.toHaveProperty("attempt");
+          await whenExportsSettle();
+          expect(sent, "nothing crossed later either").toHaveLength(1);
+          // The person's Try again: as an export started with the switch off.
+          await retryExport(first);
+          await vi.waitFor(() => expect(sent).toHaveLength(2), { timeout: 10_000 });
+          expect(finals(sent)[1], "Try again: as an export started with the switch off").toEqual({
+            cmd: "jobs_submit_sequence",
+            ...OLD,
+          });
+          t.jobs.exit(sent[1].spec.id, 0);
+          await whenExportsSettle();
+          expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
+          expect(
+            restartDecisions().map((d) => d.record),
+            "nothing by itself",
+          ).toEqual(["eligible", "flag_off"]);
+        },
+      );
+    });
   });
 
   // The native exporter QA's conformance step queues a structured clone of the product's plan (scripts/qa/exporterConformance.ts): the queue

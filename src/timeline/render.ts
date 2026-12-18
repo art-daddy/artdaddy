@@ -102,7 +102,7 @@ import {
   segmentsConcat,
   type SegmentFacts,
 } from "./exportSegments";
-import { exportFlag } from "../api/exportFlags";
+import { exportFlag, type ExportFlagName } from "../api/exportFlags";
 import { clipKind, rendersAsStill } from "./helpers";
 import { extOf, kindOf, REPLAYED_STILL_EXTS } from "../media/formats";
 import { isHeifStill, isMadeStill, stillPicture } from "../media/stillPicture";
@@ -168,6 +168,7 @@ import { jobOwnsScratch, jobSupervisor, supervisedRunner } from "../tools/jobSup
 import { projectIdOfDir } from "../tools/dataRoot";
 import {
   ExportRunError,
+  RestartRefusedError,
   exportVia,
   isDestinationReserved,
   submitExport,
@@ -175,6 +176,7 @@ import {
   type ExportSubmission,
   type MovedTo,
 } from "./exportQueue";
+import { restartSwitchedOn } from "./exportRestart";
 import type { ClipAgain } from "./exportItems";
 import { attempts, type RestartLink } from "./exportAttempts";
 import type { ExportStory } from "./exportTrace";
@@ -6346,11 +6348,19 @@ function restartsItself(carry?: Carried): boolean {
   );
 }
 
-/** The server's switches that shaped an export as it was built, read as they stand now ({@link handOverGate}). */
+/** Why the server's switches no longer allow an export to be handed over as it was built ({@link handOverGate}): `restart` for the app's own
+ *  restart of a failed export once its switches are off (nothing is started, and the failure it was started for shows: exportQueue.ts
+ *  `RestartRefusedError`), `switched` once a switch that shaped the plan no longer allows it (it is built again as they stand, or fails with
+ *  nothing started). */
+type HandOverRefusal = "restart" | "switched";
+
+/** The server's switches that shaped an export as it was built, and those that let the app start it by itself, read as they stand now
+ *  ({@link handOverGate}). */
 interface HandOverGate {
-  /** Whether the plan may still be handed to the app process as it was built. */
-  allows: () => boolean;
-  /** The same export built again from the same snapshot as the switches stand, for when they no longer allow it. */
+  /** Why the plan may no longer be handed to the app process as it was built: null while it may. */
+  refusal: () => HandOverRefusal | null;
+  /** The same export built again from the same snapshot as the switches stand, for when they no longer allow it. Throws for the app's own
+   *  restart once its switches are off: there is nothing to build, and the queue's door refuses it. */
   rebuild: () => Promise<Parameters<typeof submitExport>[0]>;
 }
 
@@ -6361,9 +6371,12 @@ interface HandOverGate {
  *  side by side, `renderParallel`, are that one switch), and the switches of the four threads ({@link switchesAllow}: the streamed final's x264
  *  on STREAMED_X264_THREADS, the restart that makes them safe, {@link restartsItself}, and the encoder's choice they shape). Once `segments` is
  *  off the export is built without them ({@link unsegmentedSubmission}, planned again as the switches of the four threads stand); otherwise it
- *  is planned again as those stand. Null for a plan no switch shapes: it runs as it was built. Read on the plan as it was built: a copy is not
- *  known to `rebuilders` or `choicesBefore`, so a structured clone is read for its segments alone and, as it cannot be built again, refused at
- *  the door once they are off. */
+ *  is planned again as those stand. And it reads, whatever the plan's shape, the switches that let the app start an export by itself: the app's
+ *  own restart of a failed export (`carry.restart` of kind `auto`) goes on only while `auto_restart` and its reason's switch are on
+ *  (exportRestart.ts `restartSwitchedOn`, the reading the decision to restart made), so one turned off between that decision and the hand-over
+ *  (while the restart's launch was prepared, say) starts nothing. Null for a plan no switch shapes and no automatic restart: it runs as it was
+ *  built. Read on the plan as it was built: a copy is not known to `rebuilders` or `choicesBefore`, so a structured clone is read for its
+ *  segments alone and, as it cannot be built again, refused at the door once they are off. */
 function handOverGate(
   ctx: ClientToolContext,
   original: Parameters<typeof queueRenderJob>[1],
@@ -6372,14 +6385,23 @@ function handOverGate(
 ): HandOverGate | null {
   const segmented = Boolean(plan.segments);
   const threads = shapedBySwitches(plan);
-  if (!segmented && !threads) return null;
+  const restart = carry?.restart?.kind === "auto" ? carry.restart : null;
+  if (!segmented && !threads && !restart) return null;
   const segmentsAllow = (): boolean => !segmented || exportFlag("segments");
+  const restartAllowed = (): boolean =>
+    !restart ||
+    restartSwitchedOn(restart.meta.reason, (name) => exportFlag(name as ExportFlagName));
   return {
-    allows: () => segmentsAllow() && (!threads || switchesAllow(plan, carry)),
-    rebuild: () =>
-      segmentsAllow()
+    refusal: () => {
+      if (!restartAllowed()) return "restart";
+      return segmentsAllow() && (!threads || switchesAllow(plan, carry)) ? null : "switched";
+    },
+    rebuild: () => {
+      if (!restartAllowed()) return Promise.reject(new RestartRefusedError(RESTART_SWITCHED_OFF));
+      return segmentsAllow()
         ? prepareRenderSubmission(ctx, original, carry)
-        : unsegmentedSubmission(ctx, original, carry),
+        : unsegmentedSubmission(ctx, original, carry);
+    },
   };
 }
 
@@ -6388,6 +6410,12 @@ function handOverGate(
  *  nothing starts it again by itself, and Try again builds it as the switches stand then. */
 const SWITCHED_BEFORE_START =
   "the render was not started: how the app runs this export changed as it was about to start, and nothing ran. Try again starts it the new way.";
+
+/** Why the app's own restart of a failed export did not run ({@link handOverGate}): its switches were turned off as it was about to start. The
+ *  queue shows the failure it was started for in its place (exportQueue.ts `RestartRefusedError`); these words reach only the export's ledger
+ *  and its report, read as a render failure (api/exportReason.ts), never as a memory stop or an interruption. */
+const RESTART_SWITCHED_OFF =
+  "the render was not started again: the app's switch for starting a failed export again by itself was turned off as it was about to start, and nothing ran.";
 
 export async function prepareRenderSubmission(
   ctx: ClientToolContext,
@@ -6542,10 +6570,11 @@ export async function prepareRenderSubmission(
     // snapshot as they stand and goes through this function again (planned, its request fingerprinted afresh, its job described anew): without
     // segments once `segments` is off, today's command; on the threads before art-daddy/backlog#596 once the app can no longer start it again by
     // itself (`restartsItself`: a switch of the restart turned off while a question about the room for the file was up, say); with the choice
-    // made on those threads once a choice they shape (`choiceBefore`) is no longer theirs. Read once more as the render is handed over (`run`
+    // made on those threads once a choice they shape (`choiceBefore`) is no longer theirs. The app's own restart of a failed export is refused
+    // there once its switches are off (`rebuild` throws). Read once more as the render is handed over (`run`
     // below): one turned off after the door is not handed over. An export the app process already holds, queued there behind another or
     // running, runs as it was handed over: that guarantee is for exports not handed over.
-    ...(gate ? { replan: async () => (gate.allows() ? null : gate.rebuild()) } : {}),
+    ...(gate ? { replan: async () => (gate.refusal() === null ? null : gate.rebuild()) } : {}),
     submissionSignal: ctx.signal,
     workload: renderPlan.workload,
     ...(request.outputDirectory ? { outputDirectory: request.outputDirectory } : {}),
@@ -6558,19 +6587,23 @@ export async function prepareRenderSubmission(
       // Not bound to the turn: it is over by the time ffmpeg runs, and Stop, the next message or a
       // project switch must not kill a render nobody cancelled. Only the queue's signal reaches it.
       const base = ctx.detach?.() ?? ctx;
-      // The switches that shaped this export (`handOverGate`: segments, the four threads and the restart they need), read once more as the render
-      // is handed to the app process, after the supervisor's last wait and with nothing awaited between the reading and the hand-over
-      // (jobSupervisor.ts `handOver`, asked by the supervisor once the launch is prepared and its IPC loaded; at the start of the run where no app
-      // process takes it): a plan they no longer allow (a switch turned off after the queue's door, while the export's delivery was prepared,
-      // while it waited behind another or while its launch was prepared) is not handed over, and the export fails with nothing started. Try
-      // again builds it as they stand then, through the door.
-      let switched = false;
+      // The switches that shaped this export (`handOverGate`: segments, the four threads and the restart they need), and those that let the app
+      // start it by itself when it is the app's own restart of a failed export, read once more as the render is handed to the app process, after
+      // the supervisor's last wait and with nothing awaited between the reading and the hand-over (jobSupervisor.ts `handOver`, asked by the
+      // supervisor once the launch is prepared and its IPC loaded; at the start of the run where no app process takes it): a plan they no longer
+      // allow (a switch turned off after the queue's door, while the export's delivery was prepared, while it waited behind another or while its
+      // launch was prepared) is not handed over, and the export fails with nothing started. Try again builds it as they stand then, through the
+      // door. A restart they no longer allow fails as `RestartRefusedError`: the queue shows the failure it was started for, and starts nothing.
+      const stop: { why: "restart" | "switched" | null } = { why: null };
       const allowed = (): boolean => {
-        if (!gate || gate.allows()) return true;
-        switched = true;
-        return false;
+        stop.why = gate ? gate.refusal() : null;
+        return stop.why === null;
       };
-      if (!jobs && !allowed()) throw new ExportRunError(SWITCHED_BEFORE_START);
+      const refused = (): Error =>
+        stop.why === "restart"
+          ? new RestartRefusedError(RESTART_SWITCHED_OFF)
+          : new ExportRunError(SWITCHED_BEFORE_START);
+      if (!jobs && !allowed()) throw refused();
       // Every command this export starts through the page (the checks of the finished file, the explanation of a failure) is the
       // export's own: the app starts it owned by the app and at full speed (command.ts `exportRunner`, round 2 of #160's review).
       // The render itself is the app's job, started by the app's own door (jobs/budget.rs).
@@ -6618,7 +6651,7 @@ export async function prepareRenderSubmission(
         checkFailed?: boolean;
         warnings?: string[];
       };
-      if (switched) throw new ExportRunError(SWITCHED_BEFORE_START);
+      if (stop.why !== null) throw refused();
       if (!res.ok)
         throw new ExportRunError(
           String(res.error ?? "render failed"),

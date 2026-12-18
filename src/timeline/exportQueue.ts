@@ -104,7 +104,7 @@ import {
   type Plan,
   type Rung,
 } from "./exportPlan";
-import { exportFlag, refreshExportFlags } from "../api/exportFlags";
+import { exportFlag, refreshExportFlags, type ExportFlagName } from "../api/exportFlags";
 import { askForAttention } from "../lib/attention";
 import { noProgressQuestionOn } from "./noProgressQuestion";
 import {
@@ -170,6 +170,7 @@ import {
   producedFraction,
   recordOf,
   restartRow,
+  restartSwitchedOn,
   stopFactsOf,
   wasCancelAsked,
   type RestartDecision,
@@ -250,6 +251,21 @@ const deliveryPorts = new Map<string, ExportDeliveryPort>();
 /** The signal of an automatic restart's gap, by the export's public id: a Cancel that reaches the gap fires it, so every
  *  await of the restart's start stops (the retry closure is handed this signal). */
 const restartGaps = new Map<string, AbortController>();
+
+/** The failure an automatic restart was started for, by the id of the attempt that failed, held while the restart is started ({@link
+ *  continueRestart}): the row as it shows that failure and what the assistant is told of it. A restart refused as it was about to start, its
+ *  switches turned off since it was decided (render.ts `handOverGate`, {@link RestartRefusedError}), ran nothing: this failure is then the
+ *  export's outcome, as it would have been with the switches off ({@link settle}). Taken by the restart's own settle, whatever its end. */
+const heldFailures = new Map<string, { row: ExportRecord; failure: SettledJob | null }>();
+
+/** The failure held for the restart `jobId` is ({@link heldFailures}), taken: null when it is no automatic restart or none is held. */
+function takeHeldFailure(jobId: string): { row: ExportRecord; failure: SettledJob | null } | null {
+  const link = attempts.incomingLink(jobId);
+  if (!link || link.kind !== "auto") return null;
+  const held = heldFailures.get(link.from) ?? null;
+  heldFailures.delete(link.from);
+  return held;
+}
 
 /** Exports a Cancel was asked of and that have not settled. Noted at once, before the delivery owner answers, so the
  *  decision to start an export again never misses a Cancel that is still on its way. */
@@ -792,7 +808,10 @@ export function listExportOutcomes(): Array<Record<string, unknown>> {
     const estimating = running !== null && timeLeftNow(running, now).kind === "estimating";
     const failure =
       r.state === "failed" ? failureForAssistant(r.error, r.chipFailed === true) : null;
-    const restartNote = attempt.attempt > 1 ? restartNoteOf(r.job_id) : null;
+    // The attempt the row shows and how it came about, as the card reads them: the row's own, set as it was admitted, which is the chain's
+    // except on a row that shows the failure an automatic restart was started for, the restart refused as it was about to start (settle).
+    const shown = r.attempt ?? 1;
+    const restartNote = shown > 1 ? restartNoteOf(r.restartReason) : null;
     // A running export that is slower than said: the two facts, and what the assistant is to do about them (not cancel and start again).
     const slow = r.state === "running" && !r.cancelling ? helpRowOf3c(r.job_id) : null;
     // What was expected of it, as an assistant may be told (expectationForAssistant): while it is going, and only a time worked out from this PC's own earlier exports.
@@ -819,10 +838,10 @@ export function listExportOutcomes(): Array<Record<string, unknown>> {
       filename: r.filename,
       state: r.state,
       // A restart the app made by itself (or the person's Switch): the same export, a later attempt.
-      ...(attempt.attempt > 1
+      ...(shown > 1
         ? {
-            attempt: attempt.attempt,
-            ...(attempt.restarted ? { restarted: attempt.restarted } : {}),
+            attempt: shown,
+            ...(r.restarted ? { restarted: r.restarted } : {}),
           }
         : {}),
       // The app is starting it again by itself, and the row is waiting for the new attempt.
@@ -1502,7 +1521,9 @@ export interface ExportSpec {
    *  app process as the switches stand then. One the app process holds already (queued there behind another export, or running) runs as it was
    *  handed over, as with every switch that shapes a command. The same switches are read once more as the render is handed over (render.ts
    *  `handOverGate`, read by the spec's `run` after the supervisor's last wait): one turned off after the door hands nothing over, and the
-   *  export fails with nothing started, Try again building it as they stand then. */
+   *  export fails with nothing started, Try again building it as they stand then. The app's own restart of a failed export is also asked whether
+   *  its switches are still on (exportRestart.ts `restartSwitchedOn`), whatever its plan's shape: one turned off refuses it at the door (it throws)
+   *  and at the hand-over ({@link RestartRefusedError}), and the failure it was started for shows. */
   replan?: () => Promise<ExportSpec | null>;
   /** Runs the encode. Rejects with a message on failure. `jobId` names the job everywhere: the
    *  ledger, this queue and the supervisor. */
@@ -1525,6 +1546,17 @@ export class ExportRunError extends Error {
   ) {
     super(message);
     this.name = "ExportRunError";
+  }
+}
+
+/** The app's own restart of a failed export, refused as it was about to start because its switches were turned off after the restart was decided
+ *  (exportRestart.ts `restartSwitchedOn`, read by render.ts `handOverGate` at the queue's door and again as the render is handed over): nothing ran.
+ *  The queue shows the failure the restart was started for, as it would have shown it with the switches off, with the person's Try again, and starts
+ *  nothing else by itself ({@link settle}). */
+export class RestartRefusedError extends ExportRunError {
+  constructor(message: string) {
+    super(message);
+    this.name = "RestartRefusedError";
   }
 }
 
@@ -1758,6 +1790,7 @@ export function __resetExportQueue(): void {
   controllers.clear();
   deliveryPorts.clear();
   restartGaps.clear();
+  heldFailures.clear();
   cancelAsked.clear();
   restartLog.length = 0;
   attempts.reset();
@@ -2586,12 +2619,14 @@ function track(jobId: string, task: Promise<unknown>): void {
 type Ledger = Awaited<ReturnType<typeof openProjectJobs>>;
 
 /** How a run ended, before its file is committed. `checkFailed`: its error is the page's check of the finished file finding
- *  the picture broken ({@link ExportRunError.checkFailed}). */
+ *  the picture broken ({@link ExportRunError.checkFailed}). `restartRefused`: it was the app's own restart of a failed export, refused as it
+ *  was about to start ({@link RestartRefusedError}): nothing ran, and the failure it was started for is what shows ({@link settle}). */
 interface RunOutcome {
   error: string | null;
   cancelled: boolean;
   stderrTail?: string;
   checkFailed?: boolean;
+  restartRefused?: true;
   warnings: string[];
 }
 
@@ -2772,6 +2807,8 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
     if (!run.cancelled && e instanceof ExportRunError) run.stderrTail = e.stderrTail;
     if (!run.cancelled && !stalledOut && e instanceof ExportRunError && e.checkFailed === true)
       run.checkFailed = true;
+    if (!run.cancelled && !stalledOut && e instanceof RestartRefusedError)
+      run.restartRefused = true;
   } finally {
     unfollow?.();
     endWatch();
@@ -2844,6 +2881,11 @@ async function settle(x: Settle): Promise<void> {
   // dismissed while this settle is in flight forgets its chain.
   const publicId = attempts.publicId(x.jobId);
   const restartedAs = attempts.describe(x.jobId).restarted;
+  // The failure held for this attempt when it is the app's own restart of a failed export (continueRestart), taken whatever the end: it is the
+  // export's outcome when the restart was refused as it was about to start (RestartRefusedError, its switches turned off since it was decided),
+  // which ran nothing, chose nothing and cannot have been the chip's fault, so nothing else is started by itself after it.
+  const held = takeHeldFailure(x.jobId);
+  const refused = x.run.restartRefused === true && !x.run.cancelled ? held : null;
   // What the card's feed said when the run ended, read before the feed is closed: the decision to start the export again
   // wants how much of the project had been produced.
   const live = x.story ? liveFeedOf(useExportJob.getState(), x.jobId) : null;
@@ -2941,7 +2983,7 @@ async function settle(x: Settle): Promise<void> {
   // step's own evidence and the events the page saw (its check of the finished file, its stop for standing still), never the job's
   // whole output (review 187-r3, round 7).
   const chipFailure =
-    error && !cancelled
+    error && !cancelled && !refused
       ? chipFailureOf(x.meta?.choice, error, {
           step: evidence?.failedStep,
           engine: x.meta?.calibration?.engine,
@@ -2978,23 +3020,42 @@ async function settle(x: Settle): Promise<void> {
     );
   }
   // From here to the registration of the pending restart nothing is awaited: a Cancel that arrives later finds it.
-  const takeover = failedRun
-    ? startRestart(x, error as string, failedRun, live, cancelRequested, chipFailure !== null)
-    : null;
-  patch(
-    x.jobId,
-    takeover
-      ? // The failure is not shown while the app starts the export again; its report and its cleanup are not deferred.
-        { restarting: takeover.words.gap }
-      : {
-          state: error ? (cancelled ? "cancelled" : "failed") : "done",
-          endedAt: Date.now(),
-          error: error && !cancelled ? error : undefined,
-          ...(chipFailure ? { chipFailed: true as const } : {}),
-          ...(stderrTail ? { stderrTail } : {}),
-          ...(warnings.length ? { warnings } : {}),
-        },
-  );
+  const takeover =
+    failedRun && !refused
+      ? startRestart(x, error as string, failedRun, live, cancelRequested, chipFailure !== null)
+      : null;
+  if (refused) {
+    // The restart ran nothing: the row shows the failure it was started for, as it would have with the restart's switches off, and the person's
+    // Try again is this attempt's own (retryExport reads the row as that failure left it). Nothing else is started by itself.
+    noteRestartDecision(x.jobId, "flag_off");
+    const at = records.findIndex((r) => r.job_id === x.jobId);
+    if (at >= 0) {
+      records[at] = {
+        ...refused.row,
+        job_id: x.jobId,
+        filename: records[at].filename,
+        destPath: records[at].destPath,
+        projectDir: records[at].projectDir,
+        endedAt: Date.now(),
+        canRetry: retries.has(x.jobId) ? (true as const) : undefined,
+      };
+      changed();
+    }
+  } else
+    patch(
+      x.jobId,
+      takeover
+        ? // The failure is not shown while the app starts the export again; its report and its cleanup are not deferred.
+          { restarting: takeover.words.gap }
+        : {
+            state: error ? (cancelled ? "cancelled" : "failed") : "done",
+            endedAt: Date.now(),
+            error: error && !cancelled ? error : undefined,
+            ...(chipFailure ? { chipFailed: true as const } : {}),
+            ...(stderrTail ? { stderrTail } : {}),
+            ...(warnings.length ? { warnings } : {}),
+          },
+    );
 
   // The delivered file enters the library like any other asset, so the ONE thing an agent could
   // not do was look at what it had actually shipped: `inspect_timeline` inspects the timeline, and
@@ -3056,20 +3117,23 @@ async function settle(x: Settle): Promise<void> {
   // the same export (exportAttempts.ts), and is said when it happened.
   const settled: SettledJob | null = cancelled
     ? null
-    : {
-        id: publicId,
-        tool: "export",
-        label: `the export ${x.filename}`,
-        status: error ? "failed" : "done",
-        startedBy: x.startedBy,
-        ...(error
-          ? { error, ...failureForAssistant(error, chipFailure !== null) }
-          : {
-              detail: restartedAs
-                ? `${note} (restarted once ${RESTARTED_PHRASE[restartedAs]})`
-                : note,
-            }),
-      };
+    : refused
+      ? // What the assistant would have been told of the failure the restart was started for, once.
+        refused.failure
+      : {
+          id: publicId,
+          tool: "export",
+          label: `the export ${x.filename}`,
+          status: error ? "failed" : "done",
+          startedBy: x.startedBy,
+          ...(error
+            ? { error, ...failureForAssistant(error, chipFailure !== null) }
+            : {
+                detail: restartedAs
+                  ? `${note} (restarted once ${RESTARTED_PHRASE[restartedAs]})`
+                  : note,
+              }),
+        };
   cancelAsked.delete(x.jobId);
   if (takeover) {
     // The failure waits for the restart: only the final attempt's ending is told.
@@ -3142,8 +3206,7 @@ const RESTARTED_PHRASE: Readonly<Record<Restarted, string>> = {
 };
 
 /** The words the assistant is given about an attempt the app started again: its reason's own. */
-function restartNoteOf(jobId: string): string | null {
-  const reason = attempts.incomingLink(jobId)?.meta.reason;
+function restartNoteOf(reason: string | undefined): string | null {
   return reason ? (restartRow(reason)?.words.assistantNote ?? null) : null;
 }
 
@@ -3259,6 +3322,22 @@ async function continueRestart(
     error: "there is no way to start this export again",
   };
   if (retry && !gap.signal.aborted && !attempts.isPendingCancelled(x.jobId)) {
+    // The failure the restart is started for, as the row would show it without the restart: what shows if the restart is refused as it is about
+    // to start, after this attempt's row has gone (settle, `RestartRefusedError`).
+    const row = records.find((r) => r.job_id === x.jobId);
+    if (row)
+      heldFailures.set(x.jobId, {
+        row: {
+          ...row,
+          restarting: undefined,
+          state: "failed",
+          error,
+          ...(kept.chipFailure ? { chipFailed: true as const } : {}),
+          ...(kept.stderrTail ? { stderrTail: kept.stderrTail } : {}),
+          ...(kept.warnings.length ? { warnings: kept.warnings } : {}),
+        },
+        failure,
+      });
     try {
       // The restart waits on its new attempt through the export's boundary (exportReads.ts `checkForExport`): the gap's Cancel ends the wait
       // at once, and the export ends cancelled below, whatever the new attempt is still waiting on; that attempt stops at its own next check,
@@ -3313,9 +3392,18 @@ async function continueRestart(
     restartGaps.delete(publicId);
     return;
   }
+  heldFailures.delete(x.jobId);
   const cancelled = gap.signal.aborted || attempts.isPendingCancelled(x.jobId);
   if (!cancelled)
-    noteRestartDecision(x.jobId, /edited/.test(result.error ?? "") ? "edited" : "refused_at_door");
+    noteRestartDecision(
+      x.jobId,
+      /edited/.test(result.error ?? "")
+        ? "edited"
+        : // Its switches were turned off before it reached the queue's door (render.ts `handOverGate`, which refused it there).
+          !restartSwitchedOn(decision.reason, (name) => exportFlag(name as ExportFlagName))
+          ? "flag_off"
+          : "refused_at_door",
+    );
   attempts.clearPending(x.jobId);
   restartGaps.delete(publicId);
   patch(x.jobId, {

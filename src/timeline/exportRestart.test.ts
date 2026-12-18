@@ -25,6 +25,7 @@ import {
   producedFraction,
   recordOf,
   restartRow,
+  restartSwitchedOn,
   routeRowProblems,
   stopFactsOf,
   wasCancelAsked,
@@ -1359,6 +1360,29 @@ describe("a second reason in the table", () => {
         });
       }
     }
+  });
+
+  // The switches of a decided restart are read again as it is handed over (render.ts `handOverGate`, review 190-r4, round 8): that reading is the
+  // decision's own, for every row and every setting of the two switches, so a restart starts only while the decision would still make it.
+  it("reads a restart's switches as the decision does, for every row, and finds none on for a reason the table does not have", () => {
+    for (const row of ROWS)
+      for (const master of [true, false])
+        for (const own of [true, false]) {
+          const base = FAVORABLE[row.reason]();
+          const flags = { ...base.request.flags, auto_restart: master, [row.flag]: own };
+          const on = restartSwitchedOn(row.reason, (name) => flags[name]);
+          const named = `${row.reason}: auto_restart ${master}, ${row.flag} ${own}`;
+          expect(on, named).toBe(master && own);
+          expect(
+            decideRestart({ ...base, request: { ...base.request, flags } }, WITH_ALL).restart,
+            `${named}: the decision reads the same`,
+          ).toBe(on);
+        }
+    for (const reason of [undefined, "", "not_a_reason"])
+      expect(
+        restartSwitchedOn(reason, () => true),
+        String(reason),
+      ).toBe(false);
   });
 
   it("never lets a second automatic restart start, whichever reason came first and whichever second", () => {

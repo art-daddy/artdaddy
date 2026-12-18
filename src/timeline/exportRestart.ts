@@ -193,7 +193,8 @@ export type RestartDecision =
   | { readonly restart: false; readonly why: RestartRefusal };
 
 /** What a decision leaves in the local record (a bug report reads it; nothing is sent). `refused_at_door` is the
- *  queue's own: the pre-start check turned a decided restart down. */
+ *  queue's own: the pre-start check turned a decided restart down. The queue notes `flag_off` too, for a decided restart whose switches
+ *  were turned off before it started ({@link restartSwitchedOn}). */
 export const RESTART_RECORDS = [
   "eligible",
   "late",
@@ -718,9 +719,25 @@ const refusal = (why: RestartRefusal): RestartDecision => ({ restart: false, why
 const earlier = (why: RestartRefusal, other: RestartRefusal | null): RestartRefusal =>
   other === null || rank(why) <= rank(other) ? why : other;
 
+/** Whether the switches of a row's restart are on: the master `auto_restart` and the row's own. */
+function rowSwitchedOn(row: AutoRestartReason, flag: (name: string) => unknown): boolean {
+  return Boolean(flag("auto_restart")) && flag(row.flag) === true;
+}
+
+/** Whether an automatic restart for `reason` may still start, as its switches stand (`flag`): the one reading the decision to start it makes
+ *  (`flag_off` below), read again as the new attempt is handed over (render.ts `handOverGate`), so a switch turned off in between starts
+ *  nothing. False for a reason the table does not have. */
+export function restartSwitchedOn(
+  reason: string | undefined,
+  flag: (name: string) => unknown,
+): boolean {
+  const row = reason === undefined ? null : restartRow(reason);
+  return row !== null && rowSwitchedOn(row, flag);
+}
+
 /** What every reason must respect, in the order of REFUSAL_ORDER; the first that applies. */
 function sharedRefusal(row: AutoRestartReason, { request }: RestartFacts): RestartRefusal | null {
-  if (!request.flags.auto_restart || request.flags[row.flag] !== true) return "flag_off";
+  if (!rowSwitchedOn(row, (name) => request.flags[name])) return "flag_off";
   if (request.aborted) return "cancelled";
   if (request.autoRestartsUsed !== 0) return "second";
   if (!request.retryClosureExists) return "no_closure";
