@@ -1263,8 +1263,8 @@ export function rebuildWithin(plan: RenderPlan, ceiling: number): RenderPlan | n
 }
 
 /** The same export built frugal: today's proven command, none of the settings that spend extra memory for speed
- *  (ExportOptions `frugal`), the watermark drawn for every frame as staging 0a8cffaf drew it, everything else as it was. Null
- *  for a plan not made by `buildRenderCommand`. */
+ *  (ExportOptions `frugal`), the watermark drawn for every frame as staging 0a8cffaf drew it, the encoder's choice the one made on the
+ *  threads it runs ({@link choiceOnItsThreads}), everything else as it was. Null for a plan not made by `buildRenderCommand`. */
 export function rebuildFrugal(plan: RenderPlan): RenderPlan | null {
   return rebuilders.get(plan)?.({ frugal: true }) ?? null;
 }
@@ -1275,10 +1275,24 @@ function onThreadsBefore(options: Pick<ExportOptions, "frugal" | "threadsBefore"
   return options.frugal === true || options.threadsBefore === true;
 }
 
+/** The options a build runs: those it was asked, except where it runs the streamed final's x264 on the threads before art-daddy/backlog#596
+ *  ({@link onThreadsBefore}) while its encoder's choice was made on the four threads at x264's normal setting and is another on the threads
+ *  before (ExportOptions `choiceBefore`): there, the choice made on the threads that run. A choice reads the history of the threads it runs on,
+ *  so a build the app moves off the four threads (the planner's frugal build, the app's own restart after a memory stop, built frugal) runs what
+ *  an export started with the switches off runs, its preset included (review of art-daddy/artdaddy#190, round 6). The faster setting's choice
+ *  ran on those threads already and keeps its own: x264's normal setting on them holds more memory than it. Every build passes here. */
+function choiceOnItsThreads(options: ExportOptions): ExportOptions {
+  const before = options.choiceBefore;
+  if (!before || options.faster || !onThreadsBefore(options)) return options;
+  return { ...options, faster: before.faster, choice: before.choice, choiceBefore: undefined };
+}
+
 /** The same export with the streamed final's x264 on the threads it ran before art-daddy/backlog#596 and everything else as it was (ExportOptions
- *  `threadsBefore`): the command before #596. Null for a plan not made by `buildRenderCommand`. */
+ *  `threadsBefore`), the encoder's choice included: the command before #596. Null for a plan not made by `buildRenderCommand`. Read for what it is
+ *  filed under, the old count's runs of this export at the setting the four threads would run (`fourThreadsKept`); an export that runs on those
+ *  threads is built by {@link rebuildSwitchedOff}, its choice made on them. */
 export function rebuildThreadsBefore(plan: RenderPlan): RenderPlan | null {
-  return rebuilders.get(plan)?.({ threadsBefore: true }) ?? null;
+  return rebuilders.get(plan)?.({ threadsBefore: true, choiceBefore: undefined }) ?? null;
 }
 
 /** The encoder's choice on the threads before art-daddy/backlog#596, kept beside a plan whose choice was made while the switches of the four
@@ -1294,8 +1308,8 @@ function shapedBySwitches(plan: RenderPlan): boolean {
 
 /** The same export as it is built while a switch of the four threads is off ({@link extraThreadsSwitchedOn}): the streamed final's x264 on the
  *  threads before art-daddy/backlog#596 (ExportOptions `threadsBefore`) and the encoder's choice made on them (`choiceBefore`), everything else as
- *  it was: what an export started with the switch off runs. The plan itself where the switches shape nothing of it; null for a plan not made by
- *  `buildRenderCommand`. */
+ *  it was: what an export started with the switch off runs, and what the planner hands over wherever the four threads are not kept (`planned`).
+ *  The plan itself where the switches shape nothing of it; null for a plan not made by `buildRenderCommand`. */
 export function rebuildSwitchedOff(plan: RenderPlan): RenderPlan | null {
   if (!shapedBySwitches(plan)) return plan;
   const before = choicesBefore.get(plan);
@@ -1398,9 +1412,10 @@ export function gentlestRung(plan: RenderPlan): Rung {
 export function buildRenderCommand(
   raw: Timeline,
   outPath: string,
-  options: ExportOptions = {},
+  asked: ExportOptions = {},
   window?: FrameWindow,
 ): RenderPlan {
+  const options = choiceOnItsThreads(asked);
   const built = planRenderCommand(raw, outPath, options, window);
   const rung = rungOf(options.rung);
   // A normal rung leaves the plan exactly as it always was; only a gentler one says which it is.
@@ -6162,8 +6177,9 @@ export function calibrationEngineOf(plan: RenderPlan): CalibrationEngine {
  *  not to fit: a peak they reached on this shape on this PC, a stop at a memory limit included, is over what the PC can
  *  give the export now on that same reading (exportPlan.ts `extraMemoryFits`). Nothing measured with them: they run, and a
  *  stop is started again frugal. The streamed final's x264 keeps STREAMED_X264_THREADS (art-daddy/backlog#596) only where they
- *  cannot cost the export its delivery ({@link fourThreadsKept}); elsewhere it runs the threads before #596 and nothing else
- *  changes (ExportOptions `threadsBefore`). Every deliverable is planned here: the export tool's and a clip exported on its own. */
+ *  cannot cost the export its delivery ({@link fourThreadsKept}); elsewhere the export runs what one started with the switches of the
+ *  four threads off runs ({@link rebuildSwitchedOff}): the threads before #596 and the encoder's choice made on them, its preset included,
+ *  and nothing else changes. Every deliverable is planned here: the export tool's and a clip exported on its own. */
 async function planned(
   ctx: ClientToolContext,
   job: Parameters<typeof queueRenderJob>[1],
@@ -6175,12 +6191,16 @@ async function planned(
   const within = (free !== null ? rebuildWithin(job.plan, ceilingBytes(free)) : null) ?? job.plan;
   const history = useExportJob.getState().calibrations;
   const quality = job.quality || "medium";
-  // With a switch of the four threads off, the export is built as one started with it off is, its encoder's choice included.
-  const built = !extraThreadsSwitchedOn()
-    ? (rebuildSwitchedOff(within) ?? within)
-    : fourThreadsKept(within, { quality, history, free, restartable })
+  // With a switch of the four threads off, and wherever they are not kept, the export is built as one started with the switches off is, its
+  // encoder's choice included. The old count with the choice made while they were on was a third command, which neither switch position
+  // runs: an 8K canvas delivered at 4K whose four threads did not fit ran x264's own preset on two threads, where the same export started with
+  // a switch off runs veryfast on them, because the choice read the four threads' history and not the old count's (review of
+  // art-daddy/artdaddy#190, round 6). The preset changes the file, not only the time. The frugal build below, and the app's own restart after
+  // a memory stop (built frugal), take the choice made on the old count from the builder (`choiceOnItsThreads`).
+  const built =
+    extraThreadsSwitchedOn() && fourThreadsKept(within, { quality, history, free, restartable })
       ? within
-      : (rebuildThreadsBefore(within) ?? within);
+      : (rebuildSwitchedOff(within) ?? within);
   const shape = {
     workload: built.workload,
     output: built.output,

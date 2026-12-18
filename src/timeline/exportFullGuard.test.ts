@@ -167,6 +167,7 @@ import {
   encoderOptions,
   intermediateSlices,
   rebuildFrugal,
+  rebuildSwitchedOff,
   rebuildThreadsBefore,
   rebuildWithin,
   spendsExtraMemory,
@@ -3377,11 +3378,18 @@ describe("what the final x264's threads moved: the largepass fixture against the
         hashOf(withThreadsBefore(plan)),
         `${row.key}: the plan with the final x264 on the threads it ran on before`,
       ).toBe(before.hashes[row.key]);
-      // And so does the builder's own build on those threads (ExportOptions `threadsBefore`, render.ts `rebuildThreadsBefore`): what the plan of an
-      // export the app could not start again by itself runs is the command before art-daddy/backlog#596, byte for byte (review of #190, B1).
+      // And so does the builder's own build on those threads (ExportOptions `threadsBefore`, render.ts `rebuildThreadsBefore`), what the old
+      // count's runs of the export are filed under.
       expect(
         hashOf(rebuildThreadsBefore(plan)),
         `${row.key}: the plan built on the threads before`,
+      ).toBe(before.hashes[row.key]);
+      // And the build that runs wherever the four threads are not kept (render.ts `rebuildSwitchedOff`), an export the app could not start again
+      // by itself included: with no choice of the encoder made on other history, the command before art-daddy/backlog#596, byte for byte (review
+      // of #190, B1 and round 6).
+      expect(
+        hashOf(rebuildSwitchedOff(plan)),
+        `${row.key}: the plan as the switches off build it`,
       ).toBe(before.hashes[row.key]);
       const codec = plan.args.lastIndexOf("-c:v");
       if (plan.transport !== "partition-pipes-v1" || plan.args[codec + 1] !== "libx264") continue;

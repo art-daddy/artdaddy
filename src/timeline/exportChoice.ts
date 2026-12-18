@@ -97,8 +97,10 @@ export interface ExportEncoderDecision {
   readonly facts: ChoiceFacts;
   /** The choice the same rule makes on the threads the streamed final's x264 ran before art-daddy/backlog#596, which is what it makes while a
    *  switch of the four threads is off (exportOptions.ts `extraThreadsSwitchedOn`): made only while they are on, and only where it is another
-   *  (the faster setting, the reason, or the estimate its facts record). An export built on those threads because a switch turned off after this
-   *  choice (render.ts `rebuildSwitchedOff`) takes it, so it runs what an export started with the switch off runs. */
+   *  (the faster setting, the reason, or the estimate its facts record). An export the app moves to those threads after this choice takes it,
+   *  so it runs what an export started with the switch off runs: because a switch turned off (render.ts `rebuildSwitchedOff`), because the
+   *  planner does not keep the four threads for it (render.ts `planned`), or because it is built frugal, by the planner or for the app's own
+   *  restart after a memory stop (render.ts `choiceOnItsThreads`, where the choice made on four threads is x264's normal setting). */
   readonly before?: {
     readonly faster?: true;
     readonly reason: ModeReason;

@@ -1944,6 +1944,150 @@ describe("an export whose final x264 runs four threads (art-daddy/backlog#596)",
     await whenExportsSettle();
   });
 
+  // Review of art-daddy/artdaddy#190, round 6 (2): where the four threads are not kept, the export runs the old count as an export started with
+  // the switches off runs it, its encoder's choice included: x264's preset changes the file, not only the time. This PC made the 8K canvas at 4K
+  // in 2 s over the promise on the old count (3,500 MiB) and 2 s under it on four threads (no peak measured): the choice made on four keeps x264's
+  // normal setting, the one made on the old count is the faster setting.
+  describe("where the choice made on four threads is another than the one made on the old count (an 8K canvas delivered at 4K)", () => {
+    /** The final's preset and threads, the encoder id it is remembered under and the choice it records. */
+    const finalOf = (spec: {
+      args: string[];
+      steps?: string[][];
+      meta: Record<string, unknown>;
+    }) => {
+      const commands = [spec.args, ...(spec.steps ?? [])];
+      const final = commands[commands.length - 1];
+      const preset = final.indexOf("-preset", final.lastIndexOf("-c:v"));
+      const choice = (spec.meta.telemetry as Any).choice;
+      return {
+        ...finalX264(spec),
+        preset: preset < 0 ? "x264's own" : final[preset + 1],
+        choice: { encoder: choice.encoder, reason: choice.reason },
+      };
+    };
+    /** What an export started with the switches off runs: the old count, on the faster setting the choice made on it picks. */
+    const FASTER = {
+      threads: OLD.threads,
+      encoder: "x264-fast-threads2",
+      preset: "veryfast",
+      choice: { encoder: "x264_fast", reason: "promise_line" },
+    };
+    /** Four threads, on x264's normal setting, the choice made on them. */
+    const ON_FOUR = { ...FOUR, preset: "x264's own", choice: { encoder: "x264", reason: "none" } };
+    /** The project and this PC's history of it: the old count's run, kept as its build is (untagged: raw frames, nothing a frugal build leaves
+     *  out), and one on four threads, its peak `fourPeak` (none measured: a time and a file only). `exportOn` exports it at 4K with `free` bytes
+     *  free and gives back what the app process was handed, the export cancelled. */
+    async function promiseLine(fourPeak: number | null = null) {
+      const t = await streamedAt(7680, 4320);
+      const at4k = async (name: string) =>
+        (await exportTimelineTool(
+          { name, resolution: "2160p" },
+          agentToolContext(
+            { store: t.store, runner: t.nextPage().runner },
+            new AbortController().signal,
+          ),
+        )) as Any;
+      __setExportFlag("memory_restart", false);
+      const warm = await at4k("warm");
+      await flush();
+      expect(finalX264(t.jobs.submitted[0])).toEqual(OLD);
+      const descriptor = (t.jobs.submitted[0].meta.telemetry as Any).calibration;
+      cancelExport(warm.job_id, "app");
+      await whenExportsSettle();
+      const { workload } = descriptor;
+      const line = Math.max(
+        FAST_DEFAULT_SECONDS,
+        workload.durationSeconds * promiseMultipleOf(promiseLineOf(workload)),
+      );
+      useExportJob.setState({ calibrations: [] });
+      useExportJob.getState().rememberCalibration({
+        ...descriptor,
+        encoder: OLD.encoder,
+        elapsedSeconds: line + 2,
+        finalBytes: 6_000_000,
+        memoryBytes: 3500 * MIB,
+        temporaryBytes: null,
+      });
+      useExportJob.getState().rememberCalibration({
+        ...descriptor,
+        encoder: FOUR.encoder,
+        settings: "extra_memory",
+        elapsedSeconds: line - 2,
+        finalBytes: 6_000_000,
+        memoryBytes: fourPeak,
+        temporaryBytes: null,
+      });
+      expect(useExportJob.getState().calibrations).toHaveLength(2);
+      const exportOn = async (name: string, free: number) => {
+        pc.available = free;
+        const reply = await at4k(name);
+        await flush();
+        expect(reply.ok, JSON.stringify(reply)).not.toBe(false);
+        const spec = t.jobs.submitted[t.jobs.submitted.length - 1];
+        cancelExport(reply.job_id, "app");
+        await whenExportsSettle();
+        return finalOf(spec);
+      };
+      return { t, at4k, exportOn };
+    }
+
+    it("runs the old count with the encoder's choice an export started with the switches off makes, where the old count's peak says four threads do not fit", async () => {
+      const { t, exportOn } = await promiseLine();
+
+      // Started with the switch off, 4,800 MiB free: the faster setting on the old count.
+      expect(await exportOn("off", 4800 * MIB), "started with the switch off").toEqual(FASTER);
+      __setExportFlag("memory_restart", true);
+      // Started with it on, 8 GiB free: the four threads fit, with x264's normal setting, the choice made on them.
+      expect(await exportOn("roomy", 8 * 1024 * MIB), "four threads where they fit").toEqual(
+        ON_FOUR,
+      );
+      // Started with it on, 4,800 MiB free: 3,500 MiB with the 768 MiB four threads may add is over the 3,600 MiB the export is given, so the
+      // old count runs, as the switch off runs it.
+      expect(await exportOn("tight", 4800 * MIB), "the old count, as with the switch off").toEqual(
+        FASTER,
+      );
+      expect(t.jobs.submitted).toHaveLength(4);
+    });
+
+    // The second door to the old count: the planner's frugal build, where a run on four threads measured a peak that does not fit.
+    it("builds the four threads frugal on the old count with the encoder's choice an export started with the switches off makes, where their own peak says they do not fit", async () => {
+      const { t, exportOn } = await promiseLine(4400 * MIB);
+      __setExportFlag("memory_restart", true);
+      expect(await exportOn("roomy", 8 * 1024 * MIB), "four threads where their peak fits").toEqual(
+        ON_FOUR,
+      );
+      // 4,800 MiB free: the 4,400 MiB the four threads reached is over the 3,600 MiB the export is given, so the planner builds it frugal.
+      expect(await exportOn("tight", 4800 * MIB), "built frugal, as with the switch off").toEqual(
+        FASTER,
+      );
+      expect(t.jobs.submitted).toHaveLength(3);
+    });
+
+    // The third: the app's own restart of the four threads after a memory stop, built frugal, an attempt it cannot start again by itself.
+    it("starts the four threads again after a memory stop on the old count with the encoder's choice an export started with the switches off makes", async () => {
+      const { t, at4k } = await promiseLine();
+      __setExportFlag("memory_restart", true);
+      pc.available = 8 * 1024 * MIB;
+      const first = await at4k("restarted");
+      await flush();
+      expect(first.ok, JSON.stringify(first)).not.toBe(false);
+      expect(t.jobs.submitted).toHaveLength(2);
+      expect(finalOf(t.jobs.submitted[1]), "four threads where they fit").toEqual(ON_FOUR);
+      useExportJob.getState().update({ fraction: 0.3, step: 0, steps: 2 });
+      t.jobs.exit(first.job_id, -1, NO_MEMORY);
+      await flush(40);
+      expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+      expect(t.jobs.submitted).toHaveLength(3);
+      expect(
+        finalOf(t.jobs.submitted[2]),
+        "the restart on the old count, as with the switch off",
+      ).toEqual(FASTER);
+      t.jobs.exit(t.jobs.submitted[2].id, 0);
+      expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "done" });
+      await whenExportsSettle();
+    });
+  });
+
   // Review of art-daddy/artdaddy#190 on 721d36ed (1): a switch of the restart turned off after the queue's door, while the export's delivery is
   // prepared, must not hand the four threads over, since nothing could start them again after a memory stop. Nothing is started, nothing starts
   // it again by itself, and Try again builds the export as one started with the switch off.

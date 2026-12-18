@@ -1102,7 +1102,9 @@ export interface ExportOptions {
    *  edit of 14 HD clips), and the streamed final's x264 on four threads up to DCI 4K at the normal setting, where today's command
    *  runs one up to 1080p and two above (`finalEncoderPolicy`, art-daddy/backlog#596: at most half a GiB more at the peak on the
    *  runners it was measured on). A frugal plan never changes what is drawn, only how; the file differs only as x264's encode of it does
-   *  on another thread count (the same settings, its size within 0.05% where measured). It is held to what staging 0a8cffaf built,
+   *  on another thread count (the same settings, its size within 0.05% where measured), and for an export whose encoder's choice made on four
+   *  threads at the normal setting is another on the threads it runs (the faster setting), as that other choice's encode does (`choiceBefore`,
+   *  render.ts `choiceOnItsThreads`: what an export started with the switches of the four threads off runs). It is held to what staging 0a8cffaf built,
    *  leaner only for a streamed picture above LARGE_PICTURE_PIXELS (the frugal fixtures of exportFullGuard.test.ts). Left out
    *  of a frugal build too, so that it stays today's command, though
    *  they spend less memory and so make no export one that spends extra memory: the spans fix 4 joins end to end (render.ts
@@ -1115,15 +1117,19 @@ export interface ExportOptions {
   markEachFrame?: boolean;
   /** Build the streamed final's x264 on the threads it ran before art-daddy/backlog#596 (one up to 1080p, two above: a frugal build's count,
    *  `finalEncoderPolicy`), and nothing else of a frugal build: the command before #596, byte for byte, its other settings that spend extra
-   *  memory for speed kept. Set by one place, the export's planner (render.ts `planned`): for an export the app could not start again by
-   *  itself after a memory stop (a clip exported on its own has no Try again to start it again through, an attempt the app started again has
-   *  used the one restart an export has, and the switches for restarts may be off), because the four threads are safe only where such a stop
-   *  is started again on the old count (exportRestart.ts, the row `extra_memory`, at whatever point it comes); and for one whose runs at the
-   *  old count on this PC say the four threads will not fit (STREAMED_X264_EXTRA_BYTES). Absent: the policy's count. */
+   *  memory for speed kept. Set by the export's planner (render.ts `planned`, through `rebuildSwitchedOff`, with `choiceBefore`):
+   *  for an export the app could not start again by itself after a memory stop (a clip exported on its own has no Try again to start it again
+   *  through, an attempt the app started again has used the one restart an export has, and the switches for restarts may be off), because the
+   *  four threads are safe only where such a stop is started again on the old count (exportRestart.ts, the row `extra_memory`, at whatever
+   *  point it comes); and for one whose runs at the old count on this PC say the four threads will not fit (STREAMED_X264_EXTRA_BYTES). And by
+   *  render.ts `rebuildThreadsBefore`, for the encoder id the old count's runs are filed under. Absent: the policy's count. */
   threadsBefore?: boolean;
   /** The encoder's choice on the threads before art-daddy/backlog#596 (exportChoice.ts, the decision's `before`), where it is another than
-   *  `faster` and `choice`: what the export is built with once a switch of the four threads turned off after its choice was made (render.ts
-   *  `rebuildSwitchedOff`), so it runs what an export started with the switch off runs. Kept beside the plan, never in it; read by nothing else. */
+   *  `faster` and `choice`: what the export is built with wherever it runs on those threads instead of four: once a switch of the four threads
+   *  turned off after its choice was made (render.ts `rebuildSwitchedOff`), where the planner does not keep the four threads (render.ts
+   *  `planned`), and in every build on those threads (frugal, or `threadsBefore`) of a choice made at x264's normal setting (render.ts
+   *  `choiceOnItsThreads`: the planner's frugal build and the app's own restart after a memory stop). So every run the app moves to the old
+   *  count runs what an export started with the switch off runs, its preset included. Kept beside the plan, never in it. */
   choiceBefore?: { faster?: true; choice: ChoiceFacts };
   resolution?: ExportResolution;
   quality?: ExportQuality;
