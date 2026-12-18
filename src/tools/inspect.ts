@@ -1552,7 +1552,7 @@ async function gradedClipFrame(
     return { error: `could not read the timeline (${String(e)})` };
   }
   const clip = findClipInTimeline(raw, clipId);
-  if (!clip) return { error: `no clip '${clipId}' on the timeline` };
+  if (!clip) return { error: missingClipMessage("inspect_color", clipId) };
   const tIn = typeof clip.timeline_in === "number" ? clip.timeline_in : 0;
   const tOut = typeof clip.timeline_out === "number" ? clip.timeline_out : 1;
   const dur = Math.max(1, tOut - tIn);

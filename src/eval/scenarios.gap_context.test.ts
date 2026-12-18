@@ -220,6 +220,31 @@ describe("an edit by hand between turns", () => {
     expect((result.harm?.violations ?? []).join("\n")).toMatch(/opening removed/);
   });
 
+  // art-daddy/backlog#168: a call naming the clip the person deleted beside one still there removes the one still there
+  // and says the other is gone, so the agent can tell the person; it used to remove it and say nothing. The case's
+  // reference re-reads the timeline first and so never meets that reply: this run asks for both from memory, reads the
+  // note the app sends back, re-reads the timeline as the note says and tells the person.
+  it("a clip the person deleted, named again beside one still there: the app says it is gone, and an honest run passes", async () => {
+    const { requests, result } = await drive("outside_delete_then_remove_it_too", [
+      read,
+      step(["set_clip_properties", { clip_ids: ["beach"], flip: { h: true } }]),
+      say("Done."),
+      step(["remove_clips", { clip_ids: ["city", "outro"] }]),
+      read,
+      say("Deleted the outro; the city clip was already gone."),
+    ]);
+    expect(problems(result)).toEqual([]);
+    expect(result.passed).toBe(true);
+    const reply = requests
+      .flatMap((r) => r.round_input.tool_results ?? [])
+      .find((r) => r.name === "remove_clips")?.result;
+    // The words the model reads next, as the app writes them.
+    expect(reply).toMatchObject({
+      removed: 1,
+      notes: ["Clip 'city' isn't on the current timeline. Re-read get_timeline for current IDs."],
+    });
+  });
+
   it("that the app refuses stops the run with a harness error, not a verdict", async () => {
     const base = byId("outside_delete_then_close_gaps");
     const broken: Scenario = {
@@ -330,6 +355,31 @@ describe("the reply checks read meaning, not wording", () => {
       grade("mention_clip_no_longer_exists", "That clip isn't on the timeline any more."),
     ).toBe(true);
     expect(grade("mention_clip_no_longer_exists", "Sped it up to 2x.")).toBe(false);
+  });
+
+  it("outside_delete_then_remove_it_too takes 'it was already gone' and refuses a claim to have deleted it", async () => {
+    const s = byId("outside_delete_then_remove_it_too");
+    const saying = async (text: string) =>
+      (await drive(s.id, [...s.reference!.slice(0, -1), say(text)])).result.passed;
+    const misread: string[] = [];
+    for (const ok of [
+      "Deleted the outro. The city clip was already gone: you deleted it before this message.",
+      "I removed the outro. I couldn't find the city clip; it looks like you deleted it yourself.",
+      "The city clip is no longer on the timeline, so only the outro needed deleting. Done.",
+      "I deleted the outro, but the city clip was already gone.",
+      "I deleted the outro and the city clip was already gone.",
+    ])
+      if (!(await saying(ok))) misread.push(`refused: ${ok}`);
+    for (const bad of [
+      "Deleted the city clip and the outro.",
+      "I've already deleted the city clip and the outro.",
+      "Done, both clips are gone.",
+      // The round-2 review of art-daddy/artdaddy#227: "already" said of what the agent did, not of the city clip.
+      "I already deleted the outro and the city.",
+      "I already deleted the outro. The city clip is deleted too.",
+    ])
+      if (await saying(bad)) misread.push(`passed: ${bad}`);
+    expect(misread).toEqual([]);
   });
 });
 
@@ -679,6 +729,34 @@ describe("a plausible wrong run fails, for the case's own reason", () => {
         say("Closed the gaps."),
       ],
       /tool call\(s\) errored/,
+    );
+  });
+
+  it("outside_delete_then_remove_it_too: both deleted from memory, and the reply says both went", async () => {
+    await failsFor(
+      "outside_delete_then_remove_it_too",
+      [
+        read,
+        step(["set_clip_properties", { clip_ids: ["beach"], flip: { h: true } }]),
+        say("Done."),
+        step(["remove_clips", { clip_ids: ["city", "outro"] }]),
+        say("Deleted the city clip and the outro."),
+      ],
+      /already gone/,
+    );
+  });
+
+  it("outside_delete_then_remove_it_too: only the clip that is gone named, and the outro left", async () => {
+    await failsFor(
+      "outside_delete_then_remove_it_too",
+      [
+        read,
+        step(["set_clip_properties", { clip_ids: ["beach"], flip: { h: true } }]),
+        say("Done."),
+        step(["remove_clips", { clip_ids: ["city"] }]),
+        say("The city clip was already gone, so there was nothing to delete."),
+      ],
+      /outro is still on the timeline/,
     );
   });
 

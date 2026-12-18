@@ -7,6 +7,7 @@
 // Scope: TOP-LEVEL keys only (nested object/array params are the tool's own job,
 // and clampArgs already walks the full schema for ranges).
 import { allTools, liveParamNames, liveRequiredParams } from ".";
+import { clipGone } from "../timeline/errors";
 
 // Params some tools accept that are CLIENT-INJECTED, not model-facing, so they
 // are legitimately absent from the served schema. Keep this list tiny + honest.
@@ -22,9 +23,9 @@ export function toolParams(name: string): string[] {
 }
 
 export function missingClipMessage(tool: string, clipId: string): string {
-  const message = `clip not found on the timeline: ${clipId}. Call get_timeline for valid clip IDs.`;
+  const message = clipGone(clipId);
   return toolParams(tool).includes("media_ref")
-    ? `${message} For a library asset, use media_ref with its library ID or filename; get_project_state lists the library.`
+    ? `${message} Use the library media_ref from get_project_state. Import a local file first with import_media.`
     : `${message} A library asset must be placed on the timeline before this tool can read its clip.`;
 }
 

@@ -20,7 +20,7 @@ describe("params validation reads the bundled contract", () => {
       if (!("clip_id" in tool.parameters.properties)) continue;
       const message = missingClipMessage(tool.name, "missing-clip");
       expect(message).toContain("get_timeline");
-      expect(message.includes("use media_ref"), tool.name).toBe(
+      expect(message.includes("media_ref from get_project_state"), tool.name).toBe(
         "media_ref" in tool.parameters.properties,
       );
     }
