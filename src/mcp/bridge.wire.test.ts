@@ -6,7 +6,7 @@
 // Driven through the real `startMcpServer` (which wires the bridge) and the real host and argument gate; only Tauri's two IPC
 // surfaces, the project store and the tools themselves are stand-ins (the tools record, wait for a Stop, or fail on demand).
 import fc from "fast-check";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ClientToolContext } from "../tools/context";
 
@@ -144,6 +144,18 @@ vi.mock("../tools/tauri", async () => {
 const REQUEST = "artdaddy://mcp-request";
 const CANCEL = "artdaddy://mcp-cancel";
 
+// A run's first call loads its path cold, each module transformed on first use. On a busy machine that load alone outlasted
+// the 5 s wait for a reply (on the code before and after art-daddy/backlog#747 alike), and the calls it left running spilled
+// into the tests after it. Load the path once here, outside the waits; each test still evaluates its own fresh copy after
+// vi.resetModules().
+beforeAll(async () => {
+  await import("./service");
+  await import("../tools/host");
+  await import("../tools/tauri");
+  await import("../agent/documents");
+  await import("../api/agentEvents");
+}, 120_000);
+
 beforeEach(async () => {
   vi.resetModules();
   h.handlers.clear();
@@ -241,7 +253,7 @@ describe("every request gets exactly one reply, on its own id", () => {
     // The export waits for a Stop; the reads behind it must not wait for it, nor take its reply.
     h.exportWaits = true;
     send({ id: 1, method: "tools/call", params: { name: "export", arguments: {} } });
-    await vi.waitFor(() => expect(h.waiting.started).toBe(true));
+    await vi.waitFor(() => expect(h.waiting.started).toBe(true), { timeout: 5_000 });
     send({ id: 2, method: "tools/call", params: { name: "get_timeline", arguments: {} } });
     send({ id: 3, method: "tools/list", params: {} });
     expect(await repliesFor(2)).toHaveLength(1);
@@ -260,7 +272,7 @@ describe("a Stop from the agent", () => {
 
   it("reaches the running tool, which ends, and its call is answered once", async () => {
     send({ id: 7, method: "tools/call", params: { name: "export", arguments: {} } });
-    await vi.waitFor(() => expect(h.waiting.started).toBe(true));
+    await vi.waitFor(() => expect(h.waiting.started).toBe(true), { timeout: 5_000 });
     h.handlers.get(CANCEL)!({ payload: { id: 7 } });
     const sent = await repliesFor(7);
     expect(h.waiting.aborted, "the tool's signal was aborted").toBe(true);
@@ -270,7 +282,7 @@ describe("a Stop from the agent", () => {
 
   it("for a call that is not running changes nothing and stops nobody else", async () => {
     send({ id: 8, method: "tools/call", params: { name: "export", arguments: {} } });
-    await vi.waitFor(() => expect(h.waiting.started).toBe(true));
+    await vi.waitFor(() => expect(h.waiting.started).toBe(true), { timeout: 5_000 });
     for (const id of [9, 0, -1, 7_000_000]) h.handlers.get(CANCEL)!({ payload: { id } });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(h.waiting.aborted, "a Stop for another call stopped this one").toBe(false);
