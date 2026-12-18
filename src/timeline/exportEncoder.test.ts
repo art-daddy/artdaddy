@@ -28,6 +28,24 @@ describe("what each maker's chip is asked to do (the one table the export and th
     });
     // Intel's encoder does not take yuv420p from ffmpeg's filter graph: it wants nv12, which is still 4:2:0.
     expect(chipVideoArgs("intel", "medium")).toMatchObject({ codec: "h264_qsv", pixFmt: "nv12" });
+    expect(chipVideoArgs("apple", "medium")).toMatchObject({
+      codec: "h264_videotoolbox",
+      pixFmt: "nv12",
+    });
+  });
+
+  it("asks a Mac's chip for its hardware encoder only, at a constant quality, with the processor's keyframe interval", () => {
+    for (const tier of TIERS) {
+      const { codec, rate } = chipVideoArgs("apple", tier);
+      expect(codec, tier).toBe("h264_videotoolbox");
+      expect(rate, tier).toContain("-q:v");
+      // VideoToolbox's own interval (12 frames on the measured Mac) made the same picture up to 80% larger; x264 uses 250.
+      expect(rate[rate.indexOf("-g") + 1], tier).toBe("250");
+      // Apple's software encoder never stands in for the chip: an export on a Mac without the hardware fails and is taken
+      // back to the processor, like any chip that fails.
+      expect(rate, tier).not.toContain("-allow_sw");
+      expect(rate, tier).not.toContain("-require_sw");
+    }
   });
 
   it("is the lab's measured ladder for AMD: qp 18, 24, 30 stand for High, Medium, Low", () => {
@@ -62,17 +80,19 @@ describe("what each maker's chip is asked to do (the one table the export and th
       }
   });
 
-  it("never gets better as the tier goes down: High is the lowest quantiser number, Low the highest", () => {
-    const number = (maker: ChipMaker, tier: Tier): number => {
+  it("never gets better as the tier goes down: High asks for the most quality, Low the least", () => {
+    // A quantiser (AMD, NVIDIA, Intel) is lower for better; VideoToolbox's -q:v is a quality, higher for better.
+    const loss = (maker: ChipMaker, tier: Tier): number => {
       const { rate } = chipVideoArgs(maker, tier);
-      const flag = ["-qp_i", "-cq", "-global_quality"].find((candidate) =>
+      const flag = ["-qp_i", "-cq", "-global_quality", "-q:v"].find((candidate) =>
         rate.includes(candidate),
       )!;
-      return Number(rate[rate.indexOf(flag) + 1]);
+      const value = Number(rate[rate.indexOf(flag) + 1]);
+      return flag === "-q:v" ? -value : value;
     };
     for (const maker of CHIP_MAKERS) {
-      expect(number(maker, "high"), maker).toBeLessThan(number(maker, "medium"));
-      expect(number(maker, "medium"), maker).toBeLessThan(number(maker, "low"));
+      expect(loss(maker, "high"), maker).toBeLessThan(loss(maker, "medium"));
+      expect(loss(maker, "medium"), maker).toBeLessThan(loss(maker, "low"));
     }
   });
 
@@ -430,7 +450,7 @@ describe("the one rule that decides the encoder", () => {
 
   const input = fc.record({
     request: fc.constantFrom<ModeRequest>("auto", "full", "fast", "quick"),
-    chip: fc.constantFrom<ChipMaker | null>(null, "amd", "nvidia", "intel"),
+    chip: fc.constantFrom<ChipMaker | null>(null, ...CHIP_MAKERS),
     chipDefaultOn: fc.boolean(),
     fasterX264On: fc.boolean(),
     fullSeconds: fc.option(fc.double({ min: -10, max: Number.POSITIVE_INFINITY, noNaN: true }), {

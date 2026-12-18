@@ -34,6 +34,11 @@ export interface JobView {
   queued_at: number;
   started_at: number | null;
   ended_at: number | null;
+  /** For an export whose render failed, the evidence of the step the app process selected as the one it failed on, alone: all
+   *  that step printed, and what the app process told of its end (jobs.rs `JobView::failed_step_stderr`), kept as the whole
+   *  output is. A failure of the graphics chip is read from it, never from what another step said (exportQueue.ts
+   *  `chipFailureOf`); the whole output stays for the report. Absent for every other job and end. */
+  failed_step_stderr?: string;
 }
 
 export interface JobSpec {

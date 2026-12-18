@@ -86,8 +86,12 @@ export interface RestartFacts {
     /** How the no-progress rule ended the run, when it did. */
     readonly stopKind: "idle" | "ceiling" | null;
     readonly stopSeconds: number | null;
-    /** The failure's own words name the graphics chip's encoder (a render failure only a chip can explain). Absent: they do not. */
-    readonly namesChip?: boolean;
+    /** The app's one rule for a failure the graphics chip can cause (exportQueue.ts `chipFailureOf`) holds this failure against the
+     *  chip: the evidence of the step the run failed on names its encoder or says the final encoder gave out by itself (a crash
+     *  prints nothing), or the page saw the finished file's picture fail its check, or the no-progress rule stopped it while the PC
+     *  was idle. Never what the job's whole output says. The same answer sets the chip aside and makes Try again use the processor,
+     *  and the chip's row restarts nothing without it (chipRestart.ts). Absent: it does not. */
+    readonly chipCaused?: boolean;
   };
   readonly attempt: {
     /** 1 for the first attempt of an export. */
@@ -350,7 +354,7 @@ function readFacts(raw: unknown): RestartFacts {
       stopKind:
         failure.stopKind === "idle" || failure.stopKind === "ceiling" ? failure.stopKind : null,
       stopSeconds: amount(failure.stopSeconds),
-      namesChip: failure.namesChip === true,
+      chipCaused: failure.chipCaused === true,
     },
     attempt: {
       number: count(attempt.number, 1, 1),

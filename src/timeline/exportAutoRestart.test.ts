@@ -26,7 +26,7 @@ import {
   type Way,
 } from "../test/exportReadKit";
 import { FakeJobs } from "../test/fakeJobs";
-import { FAILURE_TEXTS } from "../test/failureTexts";
+import { AMF_B_FRAME_WARNING, FAILURE_TEXTS, H264_SLICES_WARNING } from "../test/failureTexts";
 import { findClipById, MemFs, registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { agentToolContext } from "../tools/agentStore";
 import type { CommandResult, CommandRunner } from "../tools/command";
@@ -34,7 +34,7 @@ import type { ClientToolContext } from "../tools/context";
 import { __resetProjectJobs } from "../tools/genJobs";
 import { __resetJobSupervisor, __setJobSupervisor } from "../tools/jobSupervisor";
 import { joinPath, ProjectStoreAccess } from "../tools/store";
-import { findChip } from "./chipTest";
+import { findChip, markChipSuspect } from "./chipTest";
 import { __resetDecodedFrames } from "./decodedFrames";
 import { ctxApplyOp, ensureTimeline } from "./engine";
 import { chipVideoArgs } from "./exportEncoder";
@@ -65,6 +65,8 @@ import { addClipsTool } from "./placement";
 import { exportTimelineTool } from "./render";
 import { producedFraction } from "./exportRestart";
 import { failureOf } from "./exportWords";
+import ownWords from "./__fixtures__/failedStepOwnWords.json";
+import warned from "./__fixtures__/failedStepEvidence.json";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -426,7 +428,7 @@ describe("the app starts an export again by itself when the PC ran short of memo
       guard: "os",
       stopKind: null,
       stopSeconds: null,
-      namesChip: false,
+      chipCaused: false,
     });
 
     // The assistant holds the first id and sees one export, running, on its second attempt: not a failure and not two.
@@ -2099,6 +2101,226 @@ describe("a long export drawn in segments, when it stops", () => {
     expect(await whenExportEnds(first)).toMatchObject({ state: "done" });
     await whenExportsSettle();
   });
+
+  // The same chip failing a segment by crashing, which prints nothing (art-daddy/artdaddy#187, review 187-b at the merge of staging): the app
+  // process's own word on the segment's end (stream/group.rs) says it ran the chip's encoder and faulted, and the export starts again on the
+  // processor as for the chip's loud failure. The join only copies the segments: its crash is not the chip's, and the chip is not set aside.
+  const encoderWord = (ended: string, final: boolean, chip: boolean, status = "signal 11") =>
+    `native render encoder: ${JSON.stringify({ chip, ended, final, status })}\n`;
+  const CRASH = "native render failed: worker exited with signal: 11 (SIGSEGV)\n";
+
+  it("stopped by a crash of the graphics chip in a segment, which prints nothing, it starts again once by itself on the processor, as for the chip's own words", async () => {
+    const { t, first } = await longEdit();
+    early(t, first);
+    vi.mocked(markChipSuspect).mockClear();
+    t.jobs.exit(first, -1, encoderWord("faulted", false, true) + CRASH);
+    await flush(40);
+    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+    expect(t.jobs.submitted).toHaveLength(2);
+    const again = t.jobs.submitted[1];
+    expect((again.meta.telemetry as Any).choice?.encoder ?? "x264", "on the processor").toBe(
+      "x264",
+    );
+    expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+    expect(handed(t, again)).toBe(STAGING_PROCESSOR);
+    expect(listExportRecords()[0]).toMatchObject({
+      attempt: 2,
+      restarted: "processor",
+      restartReason: "chip_failed",
+    });
+    expect(markChipSuspect).toHaveBeenCalledTimes(1);
+    t.jobs.exit(again.id, 0);
+    expect(await whenExportEnds(first)).toMatchObject({ state: "done" });
+    await whenExportsSettle();
+  });
+
+  it("failed by a crash of its join, which copies the segments on no chip, the chip is not set aside", async () => {
+    const { t, first } = await longEdit();
+    inTheJoin(t, first);
+    vi.mocked(markChipSuspect).mockClear();
+    t.jobs.exit(first, -1, encoderWord("faulted", true, false) + CRASH);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(1);
+    const ended = await whenExportEnds(first);
+    expect(ended).toMatchObject({ state: "failed" });
+    expect(ended?.chipFailed).toBeUndefined();
+    expect(markChipSuspect).not.toHaveBeenCalled();
+    await whenExportsSettle();
+  });
+
+  // Review 187-r3 (B1), its replay: the two segments run side by side, and the second said it ended well after the first said its
+  // worker faulted and before the first's failure was heard. The app process ends the output with the failed segment's own words and
+  // names the evidence of that segment alone as the failed step's, the output and evidence its own tests make of that order
+  // (jobs/parallel_tests.rs, the same fixture), and the export starts again on the processor, once, into the one file, as for any
+  // crash of the chip.
+  it("stopped by a crash of the graphics chip in one segment while the segment beside it ended well, it starts again once by itself on the processor", async () => {
+    const { t, first } = await longEdit();
+    early(t, first);
+    vi.mocked(markChipSuspect).mockClear();
+    t.jobs.exit(first, -1, ownWords.stderr, ownWords.failedStep);
+    await flush(40);
+    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+    expect(t.jobs.submitted).toHaveLength(2);
+    const again = t.jobs.submitted[1];
+    expect((again.meta.telemetry as Any).choice?.encoder ?? "x264", "on the processor").toBe(
+      "x264",
+    );
+    expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+    expect(handed(t, again)).toBe(STAGING_PROCESSOR);
+    expect(listExportRecords()[0]).toMatchObject({
+      attempt: 2,
+      restarted: "processor",
+      restartReason: "chip_failed",
+    });
+    expect(markChipSuspect).toHaveBeenCalledTimes(1);
+    t.jobs.exit(again.id, 0);
+    expect(await whenExportEnds(first)).toMatchObject({ state: "done" });
+    await whenExportsSettle();
+    expect(t.jobs.submitted).toHaveLength(2);
+    expect(await t.fs.exists(DEST)).toBe(true);
+    expect(
+      [...t.fs.files.keys()].filter((key) => key.startsWith("C:/Users/test/Downloads/")),
+    ).toEqual([DEST]);
+  });
+
+  // Review 187-r3 (B2), its replay: each segment warned at its start that it could not read the chip's B-frame capability, encoded on
+  // and ended well; then the join, which copies them on no chip, crashed. A segment's warning is not the join's failure: the evidence of
+  // the step it failed on is the join's own.
+  it("failed by a crash of its join after each segment warned of the chip and ended well, the chip is not set aside", async () => {
+    const { t, first } = await longEdit();
+    inTheJoin(t, first);
+    vi.mocked(markChipSuspect).mockClear();
+    const segment = AMF_B_FRAME_WARNING + encoderWord("completed", false, true, "exit 0");
+    const join = encoderWord("faulted", true, false) + CRASH;
+    t.jobs.exit(first, -1, segment + segment + join, join);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(1);
+    const ended = await whenExportEnds(first);
+    expect(ended).toMatchObject({ state: "failed" });
+    expect(ended?.chipFailed).toBeUndefined();
+    expect(markChipSuspect).not.toHaveBeenCalled();
+    await whenExportsSettle();
+  });
+
+  // Review 187-r3, round 5 (its blocker), its replay: the two segments run side by side on the chip. The first warned at its start that
+  // the encoder could not read the chip's B-frame capability, encoded on and ended well; the second failed in its filters, and the app
+  // process says it ran the chip's encoder and failed. The job's whole output carries the first segment's warning, for the report; the
+  // evidence of the step it failed on is the second segment's alone: the output and evidence the app process's own tests make of that
+  // run (jobs/parallel_tests.rs, the same fixture). A filter that cannot be made fails the same way on any encoder: the export fails
+  // once, is not started again on the processor, and the chip is not set aside.
+  it("failed in a segment's filters while the segment beside it warned of the chip and ended well, it is not started again and the chip is not set aside", async () => {
+    expect(warned.said[0].chunk).toBe(AMF_B_FRAME_WARNING);
+    const { t, first } = await longEdit();
+    early(t, first);
+    vi.mocked(markChipSuspect).mockClear();
+    t.jobs.exit(first, -1, warned.stderr, warned.failedStep);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(1);
+    const ended = await whenExportEnds(first);
+    expect(ended).toMatchObject({ state: "failed" });
+    expect(ended?.chipFailed).toBeUndefined();
+    expect(markChipSuspect).not.toHaveBeenCalled();
+    await whenExportsSettle();
+  });
+
+  // The same run, but the failed segment's own words say the chip's encoder failed: the chip's failure, whatever the segment beside it
+  // warned, and the export starts again once by itself on the processor.
+  it("failed by the chip's encoder in one segment while the segment beside it warned and ended well, it starts again once by itself on the processor", async () => {
+    const { t, first } = await longEdit();
+    early(t, first);
+    vi.mocked(markChipSuspect).mockClear();
+    const filters = warned.said[1].chunk;
+    const encoderFailed =
+      "[h264_amf @ 0000028f3c1d5a40] SubmitInput() failed with error 6\n" +
+      "[h264_amf @ 0000028f3c1d5a40] Error submitting video frame to the encoder\nConversion failed!\n";
+    const failedStep = warned.failedStep.replace(filters, encoderFailed);
+    expect(failedStep).not.toBe(warned.failedStep);
+    t.jobs.exit(first, -1, warned.stderr.replace(filters, encoderFailed), failedStep);
+    await flush(40);
+    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+    expect(t.jobs.submitted).toHaveLength(2);
+    const again = t.jobs.submitted[1];
+    expect(handed(t, again)).toBe(STAGING_PROCESSOR);
+    expect(listExportRecords()[0]).toMatchObject({
+      attempt: 2,
+      restarted: "processor",
+      restartReason: "chip_failed",
+    });
+    expect(markChipSuspect).toHaveBeenCalledTimes(1);
+    t.jobs.exit(again.id, 0);
+    expect(await whenExportEnds(first)).toMatchObject({ state: "done" });
+    await whenExportsSettle();
+  });
+
+  // Review 187-r3, round 7 (its blocker), its replay: both segments decoded a source whose pictures hold more slices than FFmpeg's
+  // decoder was built for, warned "recompile if there are artifacts", decoded on and ended well on the chip; then the join was refused
+  // at its start, because a source changed while a segment ran. The app process says the join never ran, and its error carries no
+  // account of a failure (jobs.rs `end_with_own_words`, the refused start of jobs/parallel_tests.rs). The job's whole output reads as a
+  // check that failed, for the report; the step the export failed on ran no chip's encoder. It fails once, the chip is not set aside,
+  // and the person's Try again keeps the chip.
+  const SEGMENT_WARNED = H264_SLICES_WARNING + encoderWord("completed", false, true, "exit 0");
+  const refusedAtStart = (step: number) =>
+    encoderWord("unknown", step === 4, false, "not started") +
+    `export source changed; recovery refused\nrender step ${step} of 4 failed\n`;
+
+  it("refused at the start of its join after each segment warned of artifacts and ended well, it is not started again, the chip is not set aside and Try again keeps the chip", async () => {
+    const { t, first } = await longEdit();
+    t.jobs.stdout(
+      first,
+      mark(0) +
+        block(0, 82_000, 40, true) +
+        mark(1) +
+        block(1230, 41_000, 6, true) +
+        mark(2) +
+        block(1230, 41_000, 6, true),
+    );
+    vi.mocked(markChipSuspect).mockClear();
+    const join = refusedAtStart(4);
+    t.jobs.exit(first, -1, SEGMENT_WARNED + SEGMENT_WARNED + join, join);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(1);
+    const ended = await whenExportEnds(first);
+    expect(ended).toMatchObject({ state: "failed" });
+    expect(failureOf(ended?.error).code, "the whole output's reading").toBe("verification_failed");
+    expect(ended?.chipFailed).toBeUndefined();
+    expect(markChipSuspect).not.toHaveBeenCalled();
+    await retryExport(first);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(2);
+    const again = t.jobs.submitted[1];
+    expect((again.meta.telemetry as Any).choice?.encoder ?? "x264", "on the chip").toBe("amd");
+    t.jobs.exit(again.id, 0);
+    await whenExportsSettle();
+  });
+
+  // The same warning beside a segment refused at its start, in both orders the app process can hear the two segments end: the segment
+  // beside it ended well first, or was stopped for the refusal. The refused segment never ran the chip's encoder.
+  it.each([
+    ["after the segment beside it ended well", SEGMENT_WARNED],
+    [
+      "and the segment beside it was stopped for it",
+      H264_SLICES_WARNING + encoderWord("stopped", false, true, "exit 0x53544f50"),
+    ],
+  ])(
+    "refused at the start of a segment %s, after a warning of artifacts, it is not started again and the chip is not set aside",
+    async (_order, beside) => {
+      const { t, first } = await longEdit();
+      early(t, first);
+      vi.mocked(markChipSuspect).mockClear();
+      const refused = refusedAtStart(3);
+      t.jobs.exit(first, -1, beside + refused, refused);
+      await flush(40);
+      expect(t.jobs.submitted).toHaveLength(1);
+      const ended = await whenExportEnds(first);
+      expect(ended).toMatchObject({ state: "failed" });
+      expect(failureOf(ended?.error).code, "the whole output's reading").toBe(
+        "verification_failed",
+      );
+      expect(ended?.chipFailed).toBeUndefined();
+      expect(markChipSuspect).not.toHaveBeenCalled();
+      await whenExportsSettle();
+    },
+  );
 
   it.each([
     ["early", early],

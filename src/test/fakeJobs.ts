@@ -152,13 +152,21 @@ export class FakeJobs implements JobSupervisor {
     for (const fn of [...this.stdoutFns]) fn(id, chunk);
   }
 
-  /** The process exits. */
-  exit(id: string, code: number | null, stderr = ""): void {
+  /** The process exits. A job that failed (not cancelled) names, as the app process does, the evidence of the step it failed on
+   *  (`failed_step_stderr`): `failedStep` when the test gives one, or else all of `stderr`, the output of a job of one step.
+   *  `null` names no step, as the app process does when the job failed outside every step (a recovery it refused). */
+  exit(id: string, code: number | null, stderr = "", failedStep?: string | null): void {
     const v = this.jobs.get(id);
     if (!v || v.state === "exited") return;
     v.state = "exited";
     v.code = code;
     v.stderr_head = stderr;
+    const step =
+      failedStep === null
+        ? undefined
+        : (failedStep ?? (code !== 0 && !v.killed ? stderr : undefined));
+    if (step === undefined) delete v.failed_step_stderr;
+    else v.failed_step_stderr = step;
     v.ended_at = Date.now();
     const l = this.lanes.get(v.lane);
     if (l?.running === id) l.running = null;

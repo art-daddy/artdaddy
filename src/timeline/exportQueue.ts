@@ -65,7 +65,13 @@ import {
 import type { HonestEstimate, PcClass, RouteKind } from "./exportTypes3c";
 import type { ChoiceFacts } from "./exportChoice";
 import type { LeanRecord } from "./leanRecord";
-import { CHIP_MAKERS, type ChipMaker, type ModeReason, type SizeClass } from "./exportEncoder";
+import {
+  CHIP_MAKERS,
+  type ChipMaker,
+  type EncoderKind,
+  type ModeReason,
+  type SizeClass,
+} from "./exportEncoder";
 import { askQuestion, hostMounted, type QuestionOutcome } from "../store/exportQuestionHost";
 import {
   AWAITING_STATE,
@@ -113,12 +119,15 @@ import {
 } from "./exportQuestions";
 import type { RenderWorkload } from "./renderPlan";
 import { runProjectMutation } from "../tools/coordinator";
-import type {
-  ExportEncoderKind,
-  ExportEngine,
-  ExportLimit,
-  ExportStarter,
-  ExportTraceValue,
+import {
+  EXPORT_CHIPS,
+  EXPORT_ENCODERS,
+  type ExportChip,
+  type ExportEncoderKind,
+  type ExportEngine,
+  type ExportLimit,
+  type ExportStarter,
+  type ExportTraceValue,
 } from "../api/exportVocabulary";
 import {
   ANSWERER_CODE,
@@ -143,8 +152,14 @@ import {
   timeLeftNow,
   waitingNoteForAssistant,
 } from "./exportWords";
-import { limitThatFired, mibBand, parseNativeDiagnostics } from "./nativeDiagnostics";
-import { causeOf } from "../api/exportReason";
+import {
+  limitThatFired,
+  mibBand,
+  parseNativeDiagnostics,
+  type NativeRunFacts,
+} from "./nativeDiagnostics";
+import { causeAt, causeOf } from "../api/exportReason";
+import { CHIP_CAN_CAUSE } from "./chipRestart";
 import { attempts, type Restarted, type RestartLink } from "./exportAttempts";
 import { checkForExport } from "./exportReads";
 import {
@@ -472,7 +487,7 @@ export interface ExportRecord {
   ladder?: readonly Rung[];
   /** How the encoder was chosen (exportChoice.ts), kept when it is not the processor's normal setting so the card can
    *  say what the export runs on. */
-  encoder?: ExportEncoderKind;
+  encoder?: EncoderKind;
   reason?: ModeReason;
   /** Set only for an export that runs as Fast (the person's choice in the Export dialog); absent is Quality, so the record of a Quality export is what it always was. */
   route?: RouteKind;
@@ -906,12 +921,22 @@ export function exportVia(
   return ctx?.surface === "mcp" ? "mcp" : "menu";
 }
 
+/** The encoders and chips the server's report lists (api/exportVocabulary.ts). The report leaves out one it does not list
+ *  yet (a Mac's chip, until the server learns it first): the export still says the rest. */
+const isReportedEncoder = (encoder: string): encoder is ExportEncoderKind =>
+  (EXPORT_ENCODERS as readonly string[]).includes(encoder);
+const isReportedChip = (chip: string): chip is ExportChip =>
+  (EXPORT_CHIPS as readonly string[]).includes(chip);
+
 /** A chip's maker as the trace says it: 1 AMD, 2 NVIDIA, 3 Intel, and 10 more for the 4K size class at 30 frames a second and 20 more for the one at 60
- *  (the server keeps any whole number, so a class costs nothing there). */
-const MAKER_CODES: Record<ChipMaker, number> = { amd: 1, nvidia: 2, intel: 3 };
+ *  (the server keeps any whole number, so a class costs nothing there). A maker the server's list does not name yet (a Mac's
+ *  chip, until the server and both privacy texts name it) is told as 0: the test's result, class and time still go, its maker does not. */
+const MAKER_CODES: Record<ExportChip, number> = { amd: 1, nvidia: 2, intel: 3 };
 const CLASS_CODES: Record<SizeClass, number> = { hd: 0, uhd: 10, uhd60: 20 };
 export function makerCode(maker: ChipMaker, sizeClass?: SizeClass): number {
-  return MAKER_CODES[maker] + (sizeClass ? CLASS_CODES[sizeClass] : 0);
+  return (
+    (isReportedChip(maker) ? MAKER_CODES[maker] : 0) + (sizeClass ? CLASS_CODES[sizeClass] : 0)
+  );
 }
 
 const isChipEncoder = (encoder: string): encoder is ChipMaker =>
@@ -939,27 +964,98 @@ function recordChoice(story: ExportStory, choice: ChoiceFacts): void {
   }
 }
 
-/** The words a hardware encoder's own errors use: its ffmpeg encoder name, its API, or the library it loads. Read from a
- *  failure's cause (`causeOf`): an encoder that only logged its name before another worker failed did not fail. */
-const HARDWARE_ENCODER_WORDS = /\bh264_(?:amf|nvenc|qsv)\b|\b(?:amf|nvenc|qsv|mfx|nvcuda|cuda)\b/i;
+/** The words a hardware encoder's own errors use: its ffmpeg encoder name, its API, or the library it loads. */
+const HARDWARE_ENCODER_WORDS =
+  /\bh264_(?:amf|nvenc|qsv|videotoolbox)\b|\b(?:amf|nvenc|qsv|mfx|nvcuda|cuda|videotoolbox)\b/i;
 
-/** Whether a failure's cause names a hardware encoder ({@link HARDWARE_ENCODER_WORDS}). */
+/** Whether a failure's cause names a hardware encoder ({@link HARDWARE_ENCODER_WORDS}), read from the app process's account of the
+ *  failure that came first (`causeOf`): an encoder that only logged its name before another worker failed did not fail. */
 function namesHardwareEncoder(error: string): boolean {
   return HARDWARE_ENCODER_WORDS.test(causeOf(error));
 }
 
-/** The maker of the chip an export ran on, when how it failed is something a chip can cause and not the disk's, the
- *  sources', the PC's memory or the person's. A failure that is only "the render failed" is the chip's only when it names
- *  the chip's encoder: a broken source file or a filter that cannot be made fails the same way on any encoder. A file that
- *  did not pass its check, or a hang, cannot be told apart from the chip's fault and is taken as one: the processor is the
- *  encode that is known to work. */
-export function chipFailureOf(choice: ChoiceFacts | undefined, error: string): ChipMaker | null {
+/** Words that say something failed. A hardware encoder that names itself with them says it failed; without them it only says
+ *  something at its start: AMD's encoder warns at every export the app sends it ("VBAQ is not supported by cqp Rate Control
+ *  Method, automatically disabled", art-daddy/backlog#591), and that is not the chip failing. */
+const FAILURE_WORDS = /\b(?:errors?|fail(?:s|ed|ure)?|cannot|can't|could not|unable)\b/i;
+
+/** Whether a worker said, anywhere in `stderr`, that a hardware encoder failed: a line that names one with words of a failure. */
+function hardwareEncoderFailedIn(stderr: string): boolean {
+  return stderr
+    .split(/\r?\n/)
+    .some((line) => HARDWARE_ENCODER_WORDS.test(line) && FAILURE_WORDS.test(line));
+}
+
+/** What the app process and the page kept of a failed run, for the rule below. `step` is the evidence of the step the app
+ *  process selected as the one the run failed on, alone (jobs.rs `JobView::failed_step_stderr`): all that step printed, which can
+ *  hold the line that names the encoder where the failure's own words carry only an excerpt, and the app process's own word on
+ *  how that step's worker ended and why it failed. What another step said (a segment that ended well beside it, its chip's
+ *  warning at its start among it, a decoder's warning that mentions "artifacts") is never in it: the job's whole output is the
+ *  report's and the memory rows', not this rule's (review 187-r3, rounds 5 and 7). `null`: the app process ran the export and
+ *  names no step it failed on (a run it never saw fail, an export it found ended after a restart, a step refused before it
+ *  started with no other account in the job). Absent: no app process ran it (the page did), and the failed command's own words
+ *  are all there is. `engine` is the engine the run was on. `checkFailed`: the run's error is the page's own check of the
+ *  finished file finding its picture broken (render.ts `validateRendered`), a thing the page saw, never a word read in a text.
+ *  `stop`: how the app's own stop for standing still ended the run (exportRestart.ts `stopFactsOf`), null when it did not. */
+export interface FailedRunEvidence {
+  readonly step?: string | null;
+  readonly engine?: string;
+  readonly checkFailed?: boolean;
+  readonly stop?: "idle" | "ceiling" | null;
+}
+
+/** The chip's encoder gave out by itself, as the app process saw the worker that ran it (it prints nothing of its own when it
+ *  crashes): that worker crashed, or, on the streamed engine where the final encoder only encodes what the parts hand it, it
+ *  ended with an error before anything else was stopped. A worker that also reads the sources (one pass, a segment) and ended
+ *  with an error is told by its words alone. A worker that did not run the chip's encoder (a part of a sequence, the sound, the
+ *  join that copies the segments, a step that never started) is never the chip's. */
+function encoderGaveOut(end: NativeRunFacts["encoder"], engine: string | undefined): boolean {
+  if (!end?.chip) return false;
+  return end.ended === "faulted" || (end.ended === "failed" && engine === "partition-pipes-v1");
+}
+
+/** Whether `text` (one step's evidence, or one failure's own account) gives a reason a chip can be behind (chipRestart.ts
+ *  `CHIP_CAN_CAUSE`). A veto only: a reason read from words never blames the chip by itself, here or in the restart. */
+const chipCanCause = (text: string): boolean => CHIP_CAN_CAUSE.has(failureOf(text).code);
+
+/** THE rule for a failure the graphics chip can cause, which everything that answers for one reads: the chip set aside, the
+ *  export's story, Try again on the processor and the app's own restart on it (the restart's facts carry this answer, and the
+ *  chip's row restarts exactly the failures it names: chipRestart.ts). It names the maker of the chip the export ran on from the
+ *  selected failure alone, never from the job's whole output, whose words (an "artifacts" in a decoder's warning, a "stalled" or
+ *  a "verification" in a log) can come from a step that ended well or never ran the chip (review 187-r3, round 7):
+ *  - an event the page saw: the page's own check found the finished file's picture broken (`checkFailed`), or the app stopped the
+ *    export for standing still while the PC was idle (`stop`); a stop at the busy ceiling is a PC working, not a chip that hung;
+ *  - the evidence of the step the app process selected as the one the run failed on ({@link FailedRunEvidence}), when the run
+ *    has one: its cause names the chip's encoder; its worker said the chip's encoder failed, unless the app process says the
+ *    encoder was stopped for something else first (a part, a limit, a Cancel); or the chip's encoder gave out by itself (a crash
+ *    prints nothing). Never when the app process says that step ran no chip's encoder (a part, the sound, the join that copies the
+ *    segments, a step that never started), nor for what another step said (review 187-r3, B2 and round 5);
+ *  - with an app process that names no failed step, only its own account of why the run failed (its cause, the last it told);
+ *    without one, the failed command's own words; either must name the chip's encoder.
+ *  The failure's words, which can carry the whole output, rule the chip out and never in: a reason no chip causes (a full or
+ *  unwritable drive, a source that is gone, the PC's memory, an interrupted app), in them or in the failed step's evidence, or a
+ *  time limit the app's stop while the PC was idle did not give, is never the chip's, the same refusals as the chip's row of the
+ *  restarts. A broken source file or a filter that cannot be made fails the same way on any encoder and names neither. */
+export function chipFailureOf(
+  choice: ChoiceFacts | undefined,
+  error: string,
+  run: FailedRunEvidence = {},
+): ChipMaker | null {
   if (!choice || !isChipEncoder(choice.encoder)) return null;
+  const chip = choice.encoder;
   const code = failureOf(error).code;
-  if (code === "verification_failed" || code === "time_limit") return choice.encoder;
-  if ((code === "render_failed" || code === "unknown") && namesHardwareEncoder(error))
-    return choice.encoder;
-  return null;
+  if (!CHIP_CAN_CAUSE.has(code) || (code === "time_limit" && run.stop !== "idle")) return null;
+  if (run.stop) return run.stop === "idle" ? chip : null;
+  if (run.checkFailed) return chip;
+  if (run.step === undefined) return namesHardwareEncoder(error) ? chip : null;
+  if (run.step === null) return causeAt(error) >= 0 && namesHardwareEncoder(error) ? chip : null;
+  const step = run.step;
+  if (!chipCanCause(step)) return null;
+  const encoder = parseNativeDiagnostics(step).encoder;
+  if (encoder && !encoder.chip) return null;
+  if (causeAt(step) >= 0 && namesHardwareEncoder(step)) return chip;
+  if (encoder?.ended !== "stopped" && hardwareEncoderFailedIn(step)) return chip;
+  return encoderGaveOut(encoder, run.engine) ? chip : null;
 }
 
 /** Say at once that a cancel was asked for this export, whether or not it has stopped yet. */
@@ -1392,6 +1488,9 @@ export interface ExportSpec {
    *  two, so they are one export to the person and to the assistant (exportAttempts.ts). An automatic one never asks the
    *  person anything. */
   restart?: RestartLink;
+  /** How to start this export again (the card's Try again, and the app's own restart): registered with the export as it is
+   *  admitted, so even an export that fails at once has it (see {@link offerExportRetry}). Absent: there is none. */
+  startAgain?: ExportRetry;
   /** What happened to this export so far (see exportTrace.ts). Set by the queue when the request
    *  arrives; a caller leaves it out. */
   story?: ExportStory;
@@ -1411,11 +1510,14 @@ export interface ExportSpec {
 }
 
 /** A background encode failed after producing process diagnostics. Keeping this typed prevents
- *  the queue from flattening stderr into a generic message before it reaches the durable ledger. */
+ *  the queue from flattening stderr into a generic message before it reaches the durable ledger.
+ *  `checkFailed`: the page's own check of the finished file found its picture broken (render.ts `validateRendered`), a thing
+ *  the page saw, which the one rule for a failure the graphics chip can cause reads ({@link chipFailureOf}). */
 export class ExportRunError extends Error {
   constructor(
     message: string,
     readonly stderrTail?: string,
+    readonly checkFailed?: boolean,
   ) {
     super(message);
     this.name = "ExportRunError";
@@ -1622,8 +1724,8 @@ async function reportSettledExport(
       ...(limit ? { limit } : {}),
       ...(choice
         ? {
-            encoder: choice.encoder,
-            ...(choice.chip ? { chip: choice.chip } : {}),
+            ...(isReportedEncoder(choice.encoder) ? { encoder: choice.encoder } : {}),
+            ...(choice.chip && isReportedChip(choice.chip) ? { chip: choice.chip } : {}),
             mode_reason: choice.reason,
           }
         : {}),
@@ -2344,7 +2446,12 @@ async function admitExport(
   }
   deliveryPorts.set(jobId, port);
   controllers.set(jobId, new AbortController());
-  if (spec.batch) batchOf(spec.batch).open++;
+  // One file of a call that delivers several holds one place in that call's one wake. An attempt the app started again by itself
+  // continues the place of the attempt it replaces (whose settle kept it open for it): the call is woken once, when the file
+  // finally lands or fails, whichever attempt delivers it.
+  const continued = spec.restart?.kind === "auto" ? spec.restart.batch : undefined;
+  if (continued !== undefined) spec = { ...spec, batch: continued };
+  else if (spec.batch) batchOf(spec.batch).open++;
   const queuePosition = Math.max(0, reserved.size - 1);
   if (spec.story) {
     stories.set(jobId, spec.story);
@@ -2393,8 +2500,12 @@ async function admitExport(
           ...(spec.restart.meta.reason ? { restartReason: spec.restart.meta.reason } : {}),
         }
       : {}),
+    ...(spec.startAgain ? { canRetry: true as const } : {}),
     startedAt: Date.now(),
   });
+  // Its way to start again is there from its first moment: an export that fails at once is offered Try again, and the app's own
+  // restart, like any other.
+  if (spec.startAgain) retries.set(jobId, spec.startAgain);
   // The attempt this one continues is no longer shown or listed: the new attempt is the export now (the same synchronous run
   // as the link above).
   if (spec.restart) {
@@ -2441,11 +2552,13 @@ function track(jobId: string, task: Promise<unknown>): void {
 
 type Ledger = Awaited<ReturnType<typeof openProjectJobs>>;
 
-/** How a run ended, before its file is committed. */
+/** How a run ended, before its file is committed. `checkFailed`: its error is the page's check of the finished file finding
+ *  the picture broken ({@link ExportRunError.checkFailed}). */
 interface RunOutcome {
   error: string | null;
   cancelled: boolean;
   stderrTail?: string;
+  checkFailed?: boolean;
   warnings: string[];
 }
 
@@ -2624,6 +2737,8 @@ async function encode(spec: ExportSpec, ledger: Ledger, jobId: string, key: stri
           ? e.message
           : String(e);
     if (!run.cancelled && e instanceof ExportRunError) run.stderrTail = e.stderrTail;
+    if (!run.cancelled && !stalledOut && e instanceof ExportRunError && e.checkFailed === true)
+      run.checkFailed = true;
   } finally {
     unfollow?.();
     endWatch();
@@ -2762,12 +2877,17 @@ async function settle(x: Settle): Promise<void> {
       );
     }
   }
-  // The decision to start the export again by itself wants what the app process says about the failed run (the memory it
-  // reached, the limit that fired) and how much memory the PC has now. Read here, while a Cancel still reaches the export,
-  // and for any failure of an export this page started: the reasons decide which of them is theirs (a memory stop, a
-  // stop for standing still, a chip), and the others are refused with their own word.
+  // What the app process kept of a failed run (all it printed, its own word on how the encoder ended, and the evidence of the step it
+  // failed on alone): the one rule for a failure the graphics chip can cause reads that step's, for every export that failed, a clip
+  // of a call or an export a later page adopted included. And the decision to start the export again by itself wants the whole of it
+  // (the memory it reached, the limit that fired), with how much memory the PC has now. Read here, while a Cancel still reaches the
+  // export, and for any failure of an export this page started: the reasons decide which of them is theirs (a memory stop, a stop for
+  // standing still, a chip), and the others are refused with their own word.
+  const evidence = error && !cancelled ? await readRunEvidence(x) : null;
   const failedRun =
-    error && !cancelled && x.story && retries.has(x.jobId) ? await readFailedRun(x) : null;
+    evidence && x.story && retries.has(x.jobId)
+      ? { ...evidence, freeBytes: await freeBytesNow(x.destPath) }
+      : null;
   // From here a page that takes over must not touch the file again.
   if (!publicationPending) await x.supervisor?.commit(x.jobId).catch(() => false);
   // A Cancel that was asked, whether or not the delivery owner has answered yet, is read before the export's controller goes.
@@ -2783,8 +2903,19 @@ async function settle(x: Settle): Promise<void> {
   stories.delete(x.jobId);
   // The run is over (after the stages of checking and saving): the card has no live export any more.
   useExportJob.getState().endLive(x.jobId);
-  // A failure only a chip can explain sets that chip aside for a day and is told once, in the story, before its end.
-  const chipFailure = error && !cancelled ? chipFailureOf(x.meta?.choice, error) : null;
+  // A failure the chip can cause sets that chip aside for a day and is told once, in the story, before its end; Try again and the app's
+  // own restart read the same answer (`chipFailed` on the row, `chipCaused` in the restart's facts). What the rule reads is the failed
+  // step's own evidence and the events the page saw (its check of the finished file, its stop for standing still), never the job's
+  // whole output (review 187-r3, round 7).
+  const chipFailure =
+    error && !cancelled
+      ? chipFailureOf(x.meta?.choice, error, {
+          step: evidence?.failedStep,
+          engine: x.meta?.calibration?.engine,
+          checkFailed: x.run.checkFailed === true && error === x.run.error,
+          stop: stopFactsOf(x.story?.stalledOut, BUSY_RUN_CEILING_SECONDS).stopKind,
+        })
+      : null;
   // What the estimate learns from this run, whatever its end: done, failed or cancelled. A run that stood still while idle is a
   // hang and teaches nothing, whether the app stopped it (no rule does since 2 Dec 2026) or the person stopped it when asked; nor
   // does any run whose time was not the export working, as its watch saw it (art-daddy/backlog#366).
@@ -2815,7 +2946,7 @@ async function settle(x: Settle): Promise<void> {
   }
   // From here to the registration of the pending restart nothing is awaited: a Cancel that arrives later finds it.
   const takeover = failedRun
-    ? startRestart(x, error as string, failedRun, live, cancelRequested)
+    ? startRestart(x, error as string, failedRun, live, cancelRequested, chipFailure !== null)
     : null;
   patch(
     x.jobId,
@@ -2924,25 +3055,40 @@ async function settle(x: Settle): Promise<void> {
   } else if (settled) notifyJobSettled(x.store.projectDir, settled);
 }
 
-/** What the app process said about a failed run, and what the PC has now: what a decision to start the export again reads. */
-interface FailedRun {
+/** What the app process said about a failed run: everything it printed, and the facts read from it. Nothing for an export the
+ *  page ran itself (its failure's own words are all there is). */
+interface RunEvidence {
   stderr: string;
   diagnostics: ReturnType<typeof parseNativeDiagnostics>;
+  /** The evidence of the step the app process says the run failed on, alone (`FailedRunEvidence.step`): `null` when it names
+   *  none, absent when no app process ran the export. */
+  failedStep?: string | null;
+}
+
+/** What the app process said about a failed run, and what the PC has now: what a decision to start the export again reads. */
+interface FailedRun extends RunEvidence {
   freeBytes: number | null;
 }
 
-async function readFailedRun(x: Settle): Promise<FailedRun> {
-  const views = x.supervisor ? await x.supervisor.list().catch(() => [] as JobView[]) : [];
+async function readRunEvidence(x: Settle): Promise<RunEvidence> {
+  if (!x.supervisor) return { stderr: "", diagnostics: parseNativeDiagnostics("") };
+  const views = await x.supervisor.list().catch(() => [] as JobView[]);
   const native = views.find((view) => view.id === x.jobId);
   const stderr = native ? jobStderr(native) : "";
-  let freeBytes: number | null = null;
+  return {
+    stderr,
+    diagnostics: parseNativeDiagnostics(stderr),
+    failedStep: native?.failed_step_stderr ?? null,
+  };
+}
+
+async function freeBytesNow(destPath: string): Promise<number | null> {
   try {
-    const raw = (await resolveExportResources(x.destPath))?.available_memory_bytes;
-    if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) freeBytes = raw;
+    const raw = (await resolveExportResources(destPath))?.available_memory_bytes;
+    return typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : null;
   } catch {
-    freeBytes = null;
+    return null;
   }
-  return { stderr, diagnostics: parseNativeDiagnostics(stderr), freeBytes };
 }
 
 /** A restart that has been decided and registered, and is waiting to be started. */
@@ -2979,13 +3125,15 @@ export function restartWords(
 
 /** The decision to start a failed export again by itself (exportRestart.ts). One synchronous run, nothing awaited: it
  *  builds the facts, decides, notes the decision in the local record and, when the answer is to restart, registers the
- *  pending restart, so a Cancel from here on finds it. Null when the export is not started again. */
+ *  pending restart, so a Cancel from here on finds it. Null when the export is not started again. `chipCaused` is the one
+ *  rule's answer ({@link chipFailureOf}), so the restart and the chip set aside never disagree about a failure. */
 function startRestart(
   x: Settle,
   error: string,
   run: FailedRun,
   live: ReturnType<typeof liveFeedOf>,
   cancelRequested: boolean,
+  chipCaused: boolean,
 ): Takeover | null {
   const record = records.find((r) => r.job_id === x.jobId);
   const limit = limitThatFired(`${error}\n${run.stderr}`, run.diagnostics);
@@ -2994,11 +3142,13 @@ function startRestart(
   const now = Date.now();
   const facts: RestartFacts = {
     failure: {
+      // Read from the words of the failure, which say which reason's rows it is for (a memory stop, a full disk): a word can rule
+      // the chip's row out, never in. Whether the chip caused it is `chipCaused` alone.
       code: failureOf(error).code,
       guard: limit && limit !== "other" ? limit : null,
       // The app's own stop for standing still, told apart by its length: an idle limit is under the busy ceilings.
       ...stopFactsOf(x.story?.stalledOut, BUSY_RUN_CEILING_SECONDS),
-      namesChip: namesHardwareEncoder(error),
+      chipCaused,
     },
     attempt: {
       number: attempts.attemptNumber(x.jobId),
@@ -3107,6 +3257,8 @@ async function continueRestart(
             from: x.jobId,
             snapshot: x.meta?.snapshot_sha256,
             ...(noticesAnswered ? { noticesAnswered } : {}),
+            // One file of a call that delivers several: the new attempt keeps this one's place in the call's one wake.
+            ...(x.batch ? { batch: x.batch } : {}),
             meta: {
               reason: decision.reason,
               restarted: decision.restarted,
@@ -3139,7 +3291,13 @@ async function continueRestart(
     ...(kept.stderrTail ? { stderrTail: kept.stderrTail } : {}),
     ...(kept.warnings.length ? { warnings: kept.warnings } : {}),
   });
-  if (!cancelled && failure) notifyJobSettled(x.store.projectDir, failure);
+  if (x.batch) {
+    // Its place in the call's one wake was kept for the restart: the call is told now, of this failure, once.
+    const b = batchOf(x.batch);
+    b.open--;
+    if (!cancelled && failure) b.notes.push([x.store.projectDir, failure]);
+    flushBatch(x.batch);
+  } else if (!cancelled && failure) notifyJobSettled(x.store.projectDir, failure);
 }
 
 /** What render.ts gives an export job, for a page that did not start it. */
@@ -3375,11 +3533,13 @@ async function finishAdopted(
         ok?: boolean;
         error?: string;
         stderr_tail?: string;
+        checkFailed?: boolean;
         warnings?: string[];
       };
       if (!res.ok) {
         run.error = String(res.error ?? "render failed");
         if (typeof res.stderr_tail === "string") run.stderrTail = res.stderr_tail;
+        if (res.checkFailed === true) run.checkFailed = true;
       } else {
         try {
           if (!port) throw new Error("export delivery owner is missing");

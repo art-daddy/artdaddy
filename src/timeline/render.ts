@@ -163,12 +163,12 @@ import {
   ExportRunError,
   exportVia,
   isDestinationReserved,
-  offerExportRetry,
   submitExport,
   type ExportRetry,
   type ExportSubmission,
   type MovedTo,
 } from "./exportQueue";
+import type { ClipAgain } from "./exportItems";
 import { attempts, type RestartLink } from "./exportAttempts";
 import type { ExportStory } from "./exportTrace";
 import { describeExpectedForAssistant } from "./exportWords";
@@ -5177,11 +5177,32 @@ async function validateRendered(
       "json",
       outPath,
     ];
-    const onlyVideo = (stdout: string): Array<Record<string, unknown>> => {
-      const payload = JSON.parse(stdout) as { streams?: Array<Record<string, unknown>> };
-      return Array.isArray(payload.streams)
-        ? payload.streams.filter((stream) => stream?.codec_type === "video")
-        : [];
+    // What one run of ffprobe said about the file: what it printed, when it ran to its end (exit 0) and printed its list of the
+    // file's streams as asked; otherwise null, and it said nothing about the picture. A start the system refused (the desktop
+    // runner resolves it as code -1, tauri.ts `sidecar_run`), a run that ended with an error (stopped, crashed, or unable to open
+    // the file) or printed nothing that reads as that list, is a check that could not be made (review 187-r3, round 8).
+    const readOut = (
+      result: CommandResult,
+    ): {
+      videos: Array<Record<string, unknown>>;
+      format?: { duration?: string };
+    } | null => {
+      if (result.code !== 0) return null;
+      try {
+        const payload = JSON.parse(result.stdout) as {
+          streams?: unknown;
+          format?: { duration?: string };
+        };
+        if (!Array.isArray(payload?.streams)) return null;
+        return {
+          videos: (payload.streams as Array<Record<string, unknown>>).filter(
+            (stream) => stream?.codec_type === "video",
+          ),
+          format: payload.format,
+        };
+      } catch {
+        return null;
+      }
     };
     try {
       probe = await ctx.runner.run("ffprobe", countArgs, ctx.signal);
@@ -5193,11 +5214,17 @@ async function validateRendered(
       };
     }
     let valid = false;
+    // Whether the run that refused the file read its picture: ffprobe ran to its end and printed what it found, and what it found is
+    // wrong. Only then is the refusal a thing the page saw of the picture (`checkFailed`); a check that could not be made refuses the
+    // file the same, and says nothing of the picture.
+    let seen = false;
     let detail = "ffprobe returned no usable video stream";
     if (probe.code === 0) {
-      try {
-        const payload = JSON.parse(probe.stdout) as { format?: { duration?: string } };
-        const videos = onlyVideo(probe.stdout);
+      const counted = readOut(probe);
+      if (!counted) detail = "ffprobe returned malformed artifact metadata";
+      else {
+        seen = true;
+        const videos = counted.videos;
         const video = videos.length === 1 ? videos[0] : undefined;
         if (videos.length !== 1)
           detail = `ffprobe reported ${videos.length} video streams; expected exactly one`;
@@ -5207,7 +5234,7 @@ async function validateRendered(
             .map(Number);
           const fps = rate.length === 2 && rate[1] > 0 ? rate[0] / rate[1] : NaN;
           const frames = Number(video.nb_read_packets);
-          const duration = Number(video.duration ?? payload.format?.duration);
+          const duration = Number(video.duration ?? counted.format?.duration);
           const expectedFrames = spots.frames;
           valid =
             Number(video.width) === plan.output.width &&
@@ -5220,8 +5247,6 @@ async function validateRendered(
             `ffprobe reported ${video.width}x${video.height}, ${frames} frames, ${fps} fps, ${duration}s; ` +
             `expected ${plan.output.width}x${plan.output.height}, ${expectedFrames} frames at ${plan.output.fps} fps`;
         }
-      } catch {
-        detail = "ffprobe returned malformed artifact metadata";
       }
     } else {
       detail = `ffprobe failed (code=${probe.code}): ${stderrExcerpt(probe.stderr)}`;
@@ -5300,9 +5325,13 @@ async function validateRendered(
         }
         if (decoded.stderr) stderrs.push(decoded.stderr);
         valid = false;
+        seen = false;
         if (decoded.code === 0) {
-          try {
-            const videos = onlyVideo(decoded.stdout);
+          const counts = readOut(decoded);
+          if (!counts) detail = "ffprobe returned malformed decode counts";
+          else {
+            seen = true;
+            const videos = counts.videos;
             // ffprobe leaves the pictures out when it made none.
             const pictures = Number(videos[0]?.nb_read_frames ?? 0);
             const packets = Number(videos[0]?.nb_read_packets);
@@ -5314,8 +5343,6 @@ async function validateRendered(
             detail =
               `ffprobe decoded ${pictures} pictures of the ${packets} frames it read from ${read}` +
               (packets < run.leastPackets ? `, which hold at least ${run.leastPackets}` : "");
-          } catch {
-            detail = "ffprobe returned malformed decode counts";
           }
         } else {
           detail = `ffprobe could not decode ${read} (code=${decoded.code}): ${stderrExcerpt(decoded.stderr)}`;
@@ -5328,6 +5355,11 @@ async function validateRendered(
         ok: false,
         error: `rendered video failed validation (${detail})`,
         stderr_tail: stderrExcerpt([r.stderr, probe.stderr, ...stderrs].filter(Boolean).join("\n")),
+        // The finished file failed the check of its picture (its count, its size, its decode) when ffprobe read the picture and found it
+        // wrong: a thing the page saw, which the one rule for a failure the graphics chip can cause reads (exportQueue.ts
+        // `chipFailureOf`), never a word in a text. A check that could not be made (ffprobe refused its start, ended early, printed
+        // nothing it could be read from) refuses the file all the same, and says nothing of its picture, so nothing of the chip.
+        ...(seen ? { checkFailed: true } : {}),
         warnings: plan.warnings,
       };
   }
@@ -5889,12 +5921,10 @@ export async function exportTimelineTool(
       ...(retrying?.restart ? { restart: retrying.restart } : {}),
       // Only a Fast export says so: the record of a Quality export is what it always was.
       ...(prepared.route?.quick ? { route: "quick" as const } : {}),
+      // If it fails, one click on the chat card starts it again, and the app's own restart starts it the same way: given with the
+      // request, so the export has it from the moment it is admitted, however soon it fails.
+      startAgain: retryOf(callArgs, ctx, moved, retrying?.plain, retrying?.unsegmented),
     },
-  );
-  // If it fails, one click on the chat card starts it again.
-  offerExportRetry(
-    sub.job_id,
-    retryOf(callArgs, ctx, moved, retrying?.plain, retrying?.unsegmented),
   );
 
   // Don't leak the OS Downloads path to the model — return only the filename. When the caller
@@ -5954,13 +5984,16 @@ export async function exportTimelineTool(
  *  card's Save somewhere else replaces it for this and every later try. `staysPlain` says this export was itself started
  *  plain (a Try again of one that ran a lean render path): it has no lean path of its own on its record, so every Try again
  *  after it stays plain, as the folder does. `staysUnsegmented` says the same of an export started again without segments
- *  (exportQueue.ts `startsUnsegmented`): its own plan is not segmented, so its record cannot say so, and no later attempt is drawn in them. */
-function retryOf(
+ *  (exportQueue.ts `startsUnsegmented`): its own plan is not segmented, so its record cannot say so, and no later attempt is drawn in them.
+ *  `clip` says the export is one clip of a call that delivered several files (exportItems.ts): that clip alone is started again, to
+ *  the file it was to be, never the call's other files. */
+export function retryOf(
   args: Args,
   ctx: ClientToolContext,
   placed?: MovedTo,
   staysPlain?: true,
   staysUnsegmented?: true,
+  clip?: ClipAgain,
 ): ExportRetry {
   const request = { ...args };
   const later = ctx.detach?.() ?? ctx;
@@ -5994,6 +6027,7 @@ function retryOf(
         ...(options.plain || staysPlain ? { plain: true as const } : {}),
         ...(options.unsegmented || staysUnsegmented ? { unsegmented: true as const } : {}),
         ...(options.frugal ? { frugal: true as const } : {}),
+        ...(clip ? { clip } : {}),
       },
       folder ? { dir: folder } : undefined,
     );
@@ -6058,6 +6092,8 @@ export interface Carried {
   restart?: RestartLink;
   /** Set only for an export that runs as Fast; absent is Quality. Kept on the record and the spec. */
   route?: RouteKind;
+  /** How to start the export again (the card's Try again, the app's own restart): the queue registers it as the export is admitted. */
+  startAgain?: ExportRetry;
 }
 
 /** The population this PC's measurements of a plan's export are kept under and read from (exportOptions.ts `CalibrationEngine`): its
@@ -6314,6 +6350,7 @@ export async function prepareRenderSubmission(
     ...(carry?.waived?.length ? { waived: carry.waived } : {}),
     ...(carry?.restart ? { restart: carry.restart } : {}),
     ...(carry?.route ? { route: carry.route } : {}),
+    ...(carry?.startAgain ? { startAgain: carry.startAgain } : {}),
     ...(extraMemory ? { extraMemory: true as const } : {}),
     // A long export drawn in segments is handed to the app process only while the server's switch allows them. Read here, at the queue's door
     // (exportQueue.ts `confirmExportRequest`): once it is off, the same export is built again from the same snapshot without them, today's
@@ -6380,12 +6417,14 @@ export async function prepareRenderSubmission(
         ok?: boolean;
         error?: string;
         stderr_tail?: string;
+        checkFailed?: boolean;
         warnings?: string[];
       };
       if (!res.ok)
         throw new ExportRunError(
           String(res.error ?? "render failed"),
           typeof res.stderr_tail === "string" ? res.stderr_tail : undefined,
+          res.checkFailed === true,
         );
       return { warnings: res.warnings ?? [] };
     },
