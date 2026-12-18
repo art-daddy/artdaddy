@@ -25,6 +25,8 @@ import {
   rungOf,
   setupExport,
   SILENT_CRASH,
+  START_REFUSED,
+  stopTheCheckOf,
   story,
   type Any,
   type ExportRig,
@@ -888,6 +890,105 @@ describe("a failure the chip does not explain is not restarted", () => {
         state: "failed",
         failure_code: "verification_failed",
       });
+    },
+  );
+
+  // Review 187-r3, round 8: a check of the finished file that could not be made says nothing of its picture, so nothing of the chip.
+  // The system refused to start the check's ffprobe (the desktop runner answers a refused start with an exit of -1 and nothing printed,
+  // tauri.ts `sidecar_run`; the reviewer's witness is the first row), its run crashed printing nothing, or it ran and printed nothing:
+  // the file is refused all the same and waits for Try again, and the chip that made it is neither set aside nor replaced. The check
+  // reading the picture and finding it broken stays the chip's ("a chip that fails an export ... at the check of the finished file").
+  it.each([
+    ["the system refused to start its count of the frames", "count", START_REFUSED],
+    ["the system refused to start its decode", "decode", START_REFUSED],
+    [
+      "its count of the frames crashed printing nothing",
+      "count",
+      { code: -1073741502, stdout: "", stderr: "" },
+    ],
+    ["its decode printed nothing", "decode", { code: 0, stdout: "", stderr: "" }],
+  ] as const)(
+    "is not restarted, and the chip not set aside, when the page's check of the file the chip made could not be made: %s",
+    async (_how, at, result) => {
+      const t = await longProject();
+      const started = await t.exportNow("long");
+      await flush();
+      expect(encoderOf(t.jobs.submitted.at(-1)!)).toBe("amd");
+      const jobsBefore = t.jobs.submitted.length;
+      const check = stopTheCheckOf(t, started.job_id, at, result);
+      t.jobs.exit(started.job_id, 0);
+      // The run ends one way or the other: failed, or handed on to a second attempt.
+      await until(() =>
+        expect(
+          listExportRecords()[0]?.state === "failed" || t.jobs.submitted.length > jobsBefore,
+        ).toBe(true),
+      );
+      await flush(40);
+      expect({
+        refusedStarts: check.answered,
+        setAside: vi.mocked(markChipSuspect).mock.calls.length,
+        retriedWith: t.jobs.submitted.slice(jobsBefore).map(encoderOf),
+      }).toEqual({ refusedStarts: 1, setAside: 0, retriedWith: [] });
+      expect(listExportRecords().map((r) => r.job_id)).toEqual([started.job_id]);
+      expect(listExportRecords()[0]).toMatchObject({ state: "failed", canRetry: true });
+      expect(listExportRecords()[0].chipFailed).toBeUndefined();
+      expect(restartDecisions()).toEqual([]);
+      const [row] = await outcomes();
+      expect(row).toMatchObject({ state: "failed", failure_code: "render_failed" });
+      expect(row).not.toHaveProperty("chip_failed");
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+      expect(await t.fs.exists(DEST_LONG), "nothing delivered").toBe(false);
+      expect(reported.map((r) => r.status)).toEqual(["failed"]);
+      expect(story(reported[0])).not.toContain("chip_failed:chip");
+    },
+  );
+
+  // The same on an export a reloaded page took over, whose check the page makes too (render.ts `finishRenderJob`): a check that could
+  // not be made sets no chip aside there either, while one that read the picture and found it broken still does (the control). An
+  // export a page took over is never started again by itself.
+  it.each([
+    [
+      "could not be made: the system refused to start its count of the frames",
+      "count",
+      START_REFUSED,
+    ],
+    [
+      "could not be made: its decode printed nothing",
+      "decode",
+      { code: 0, stdout: "", stderr: "" },
+    ],
+    ["read the picture and found it broken", null, null],
+  ] as const)(
+    "is the chip's, on an export a reloaded page took over, only when the page's check %s",
+    async (_how, at, result) => {
+      const t = await longProject();
+      const started = await t.exportNow("long");
+      await flush();
+      expect(encoderOf(t.jobs.submitted.at(-1)!)).toBe("amd");
+      const jobsBefore = t.jobs.submitted.length;
+      t.jobs.pageDied();
+      __resetExportQueue();
+      __resetProjectJobs();
+      const check = at && result ? stopTheCheckOf(t, started.job_id, at, result) : null;
+      if (!check) failTheCheckOf(t, started.job_id);
+      t.jobs.exit(started.job_id, 0);
+      expect(await adoptExports({ contextFor: t.nextPage })).toBe(1);
+      await whenExportsSettle();
+      expect({
+        refusedStarts: check?.answered ?? null,
+        setAside: vi.mocked(markChipSuspect).mock.calls.length,
+        retriedWith: t.jobs.submitted.slice(jobsBefore).map(encoderOf),
+      }).toEqual({ refusedStarts: check ? 1 : null, setAside: check ? 0 : 1, retriedWith: [] });
+      expect(listExportRecords()[0]).toMatchObject({ job_id: started.job_id, state: "failed" });
+      expect(listExportRecords()[0].chipFailed).toBe(check ? undefined : true);
+      expect(await t.fs.exists(DEST_LONG), "nothing delivered").toBe(false);
+      const [row] = await outcomes();
+      expect(row).toMatchObject({ state: "failed" });
+      if (check) {
+        expect(row).toMatchObject({ failure_code: "render_failed" });
+        expect(row).not.toHaveProperty("chip_failed");
+      } else expect(row).toMatchObject({ chip_failed: true });
     },
   );
 });

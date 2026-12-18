@@ -130,6 +130,27 @@ export const story = (report: Any): string[] =>
 /** The exports whose finished file's picture the page's check finds broken ({@link failTheCheckOf}), for each app process. */
 const brokenPictures = new WeakMap<FakeJobs, Set<string>>();
 
+/** What the desktop runner hands back when the system refuses to start a program (tauri.ts `sidecar_run`): no exit code, nothing
+ *  printed, and the refusal in the runner's words. Windows refused the check's ffprobe so, with the file of a successful AMD export
+ *  waiting for it (review 187-r3, round 8). */
+export const START_REFUSED: CommandResult = {
+  code: -1,
+  stdout: "",
+  stderr: "spawn failed: Not enough quota is available to process this command. (os error 1816)",
+};
+
+/** The page's check of an export's finished file, made impossible at one of its runs of ffprobe ({@link stopTheCheckOf}). */
+interface UnmadeCheck {
+  at: "count" | "decode";
+  result: CommandResult;
+  answered: number;
+}
+const unmadeChecks = new WeakMap<FakeJobs, Map<string, UnmadeCheck>>();
+
+/** Which of the check's runs of ffprobe `args` is: the count of the frames reads every packet and decodes none; a decode counts both. */
+const checkRunOf = (args: readonly string[]): UnmadeCheck["at"] | null =>
+  args.includes("-count_frames") ? "decode" : args.includes("-count_packets") ? "count" : null;
+
 /** A project of one clip on a fake disk, the app process played by FakeJobs, and the export tool in front of it. */
 export async function setupExport() {
   const fs = new Fs();
@@ -141,6 +162,11 @@ export async function setupExport() {
     run: async (program, args): Promise<CommandResult> => {
       if (program === "ffprobe") {
         const spec = jobs?.submitted.find((submitted) => submitted.meta.stagePath === args.at(-1));
+        const unmade = jobs && spec ? unmadeChecks.get(jobs)?.get(spec.id) : undefined;
+        if (unmade && checkRunOf(args) === unmade.at) {
+          unmade.answered += 1;
+          return { ...unmade.result };
+        }
         const plan = spec?.meta.plan as
           | {
               duration: number;
@@ -259,6 +285,26 @@ export function failTheCheckOf(t: { jobs: FakeJobs }, jobId: string): void {
   const broken = brokenPictures.get(t.jobs) ?? new Set<string>();
   broken.add(jobId);
   brokenPictures.set(t.jobs, broken);
+}
+
+/** Makes the page's own check of the export's finished file one that cannot be made: its run of ffprobe `at` (the count of the frames,
+ *  or the decode) answers `result` instead of reading the file, a start the system refused unless told otherwise. Nothing is said of
+ *  the file's picture. `answered` is how many runs of the check it answered so. */
+export function stopTheCheckOf(
+  t: { jobs: FakeJobs },
+  jobId: string,
+  at: UnmadeCheck["at"] = "count",
+  result: CommandResult = START_REFUSED,
+): { readonly answered: number } {
+  const unmade: UnmadeCheck = { at, result, answered: 0 };
+  const stopped = unmadeChecks.get(t.jobs) ?? new Map<string, UnmadeCheck>();
+  stopped.set(jobId, unmade);
+  unmadeChecks.set(t.jobs, stopped);
+  return {
+    get answered() {
+      return unmade.answered;
+    },
+  };
 }
 
 /** Makes the delivery owner refuse the export's file with `message`, as it does for a file that is not the one rendered: a word of the
