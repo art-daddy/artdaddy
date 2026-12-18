@@ -17,6 +17,7 @@ import {
   type ChatHistoryEntry,
   type RestoreRecord,
 } from "./chatTranscript";
+import { isWaitingApproval, type WaitingApproval } from "./waitingApproval";
 
 /** Co-located session transcript, relative to the project dir. */
 export const TRANSCRIPT_REL = `${INTERNAL_DIR}/chat/transcript.json`;
@@ -62,6 +63,8 @@ export interface ClientSession {
   estimate?: Calibration | null;
   /** What has been noted once for this chat (its first pass of three quarters of the window). */
   marks?: ChatMarks | null;
+  /** The approval card the chat was waiting on when it was written (store/waitingApproval.ts), so a reopen brings it back. */
+  waitingApproval?: WaitingApproval | null;
 }
 
 /** What is noted once per chat. */
@@ -108,6 +111,7 @@ export async function loadSession(store: ProjectStoreAccess): Promise<ClientSess
       restore?: unknown;
       estimate?: unknown;
       marks?: unknown;
+      waiting_approval?: unknown;
     } | null>(p, null);
     if (data && Array.isArray(data.requests)) {
       return {
@@ -117,6 +121,9 @@ export async function loadSession(store: ProjectStoreAccess): Promise<ClientSess
         session: data.session ?? null,
         ...(isRestoreRecord(data.restore) ? { restore: data.restore } : {}),
         ...contextFields(data),
+        ...(isWaitingApproval(data.waiting_approval)
+          ? { waitingApproval: data.waiting_approval }
+          : {}),
       };
     }
   }
@@ -143,6 +150,7 @@ function sessionJson(session: ClientSession, extra: Record<string, unknown> = {}
       ...(session.restore ? { restore: session.restore } : {}),
       ...(session.estimate ? { estimate: session.estimate } : {}),
       ...(session.marks ? { marks: session.marks } : {}),
+      ...(session.waitingApproval ? { waiting_approval: session.waitingApproval } : {}),
     },
     null,
     2,
@@ -289,7 +297,11 @@ export async function archiveSession(
 ): Promise<boolean> {
   if (!isChatId(id)) return false;
   const title = chatTitle(session.requests.map((r) => r.message?.text ?? ""));
-  const body = sessionJson({ ...session, transcriptId: id }, { title, updated_at: updatedAt });
+  // A card waits only in the open chat: a chat put away never brings one back.
+  const body = sessionJson(
+    { ...session, transcriptId: id, waitingApproval: null },
+    { title, updated_at: updatedAt },
+  );
   const summary = JSON.stringify({ version: 1, id, title, updated_at: updatedAt });
   const live = () => store.sessionLive();
   // Under the project lock, like every other writer of the project folder, so it cannot interleave

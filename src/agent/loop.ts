@@ -319,7 +319,14 @@ export class ClientTurnRunner {
         (c) => !this.shouldAuto(c) && !this.decisions.has(c.call_id),
       );
       if (undecided.length > 0) {
-        this.d.emit("awaiting_approval", { calls: undecided.map(pendingDict) });
+        // The batch, the round and what already ran ride along, so the chat can keep the card when it is put down and
+        // a runner can take it up again after a reopen (restoreWaiting).
+        this.d.emit("awaiting_approval", {
+          calls: undecided.map(pendingDict),
+          round: this.callRound.get(this.batch[0].call_id),
+          batch: this.batch.map(pendingDict),
+          results: this.results.slice(),
+        });
         this.d.emit("turn_paused", this.d.session());
         return; // paused for approval — approve()/deny() resume
       }
@@ -550,6 +557,25 @@ export class ClientTurnRunner {
     this.decisions.set(id, { allowed: false, reason });
     if (this.batch.some((c) => !this.shouldAuto(c) && !this.decisions.has(c.call_id))) return;
     await this.driveBatch();
+  }
+
+  /** Take up a round that was waiting for the person when its chat was put down (store/waitingApproval.ts): the
+   *  calls that have not run, the outputs of those that did, and the round they all came from. Nothing runs here;
+   *  approve() and deny() carry the round on as they would have before the chat was put down. */
+  restoreWaiting(w: { round: number; calls: PendingCall[]; results: ToolResultItem[] }): void {
+    this.batch = w.calls.map((c) => ({ ...c }));
+    this.results = w.results.map((r) => ({ ...r }));
+    this.pendingAtts = [];
+    this.decisions.clear();
+    this.callRound.clear();
+    this.rationale.clear();
+    for (const c of this.batch) this.callRound.set(c.call_id, w.round);
+    // The round's prose rides its first call, unless that call already ran before the chat was put down.
+    const first = this.batch[0];
+    if (!this.results.length && first?.rationale)
+      this.rationale.set(first.call_id, first.rationale);
+    // The next round must be told apart from this one, even in an app that has sent no round yet.
+    roundSeq = Math.max(roundSeq, w.round);
   }
 
   /** Resume an autonomous run paused at the continue-cap. */
