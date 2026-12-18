@@ -22,6 +22,7 @@ import { chatFileId, chatSessionsDir, readChatDir } from "../store/chatFiles";
 import { proxyKey } from "../preview/proxyPaths";
 import { captureError } from "../observability/sentry";
 import { projectIdOfDir } from "./dataRoot";
+import { removeLibraryFiles } from "./libraryRemove";
 import { isTempName } from "./tempNames";
 
 /** Add every clip `media_ref` string in a timeline-shaped value to `into`. Tolerant of `unknown`
@@ -226,7 +227,7 @@ export async function sweepOwnedMedia(store: ProjectStoreAccess): Promise<{ remo
     return { removed: [] };
   }
 
-  const removed: string[] = [];
+  const owned: string[] = [];
   for (const e of entries) {
     if (e.isDirectory) continue;
     // A file still being written, or left by a writer that died: the temp sweep's (projectTemps.ts),
@@ -234,14 +235,16 @@ export async function sweepOwnedMedia(store: ProjectStoreAccess): Promise<{ remo
     if (isTempName(e.name)) continue;
     // A library file is `<id><ext>`; an owned one's id is `media_<hash>`.
     if (!e.name.startsWith("media_") || refs.names(e.name)) continue; // non-owned, or still named -> keep
-    try {
-      await store.remove(joinPath(libDir, e.name));
-      removed.push(e.name);
-    } catch {
-      continue;
-    }
+    owned.push(e.name);
   }
-  return { removed };
+  // Reported removed only once gone: a file something still holds stays for the next close (art-daddy/backlog#824).
+  // The waits are short, because the project is closing.
+  const removals = await removeLibraryFiles(
+    store,
+    owned.map((name) => `library/${name}`),
+    { releaseWaitMs: 1000, retryDelaysMs: [100, 300] },
+  );
+  return { removed: owned.filter((_, i) => removals[i].removed) };
 }
 
 // ── Artifact cache GC ────────────────────────────────────────────────────────

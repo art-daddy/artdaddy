@@ -1,9 +1,11 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ClientToolContext } from "./context";
 import { registerLibraryTools } from "./library";
+import { __resetKeptAfterDelete } from "./libraryRemove";
 import { ClientToolRegistry } from "./registry";
 import { ProjectStoreAccess, joinPath, type FsLike } from "./store";
+import { registerBackgroundTranscriber } from "./transcriptQueue";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { resetImportBatches, withImportBatch } from "../store/importJobs";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
@@ -130,6 +132,18 @@ async function mediaId(bytes: Uint8Array): Promise<string> {
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("")
     .slice(0, 12)}`;
+}
+
+/** Run `p` to its end under fake timers, moving the clock on while it waits (a delete waits for the index and
+ *  between its tries). */
+async function withClock<T>(p: Promise<T>): Promise<T> {
+  let over = false;
+  void p.then(
+    () => (over = true),
+    () => (over = true),
+  );
+  for (let i = 0; i < 400 && !over; i++) await vi.advanceTimersByTimeAsync(50);
+  return p;
 }
 
 // A doc-registering test (the in-memory ref-check) must not leak its resolver/timeline into the
@@ -552,16 +566,236 @@ describe("delete", () => {
     seedTimeline(fs2, "{ broken");
     expect((await runLib(ctxWith(fs2), { action: "delete", id: "media_x" })).ok).toBe(true);
   });
-  it("deletes even when the filesystem cannot remove files", async () => {
-    const fs = new MockFs();
-    seedClipFile(fs);
-    // remove rejects → the best-effort .catch(() => undefined) swallows it.
-    (fs as Any).remove = async () => {
-      throw new Error("EPERM");
-    };
-    const r = await runLib(ctxWith(fs), { action: "delete", id: "media_x" });
+  it("deletes even when the filesystem cannot remove files, and does not say the file is gone", async () => {
+    vi.useFakeTimers();
+    try {
+      const fs = new MockFs();
+      seedClipFile(fs);
+      (fs as Any).remove = async () => {
+        throw new Error("EPERM");
+      };
+      const r = await withClock(runLib(ctxWith(fs), { action: "delete", id: "media_x" }));
+      expect(r.ok).toBe(true);
+      expect((await readCat(fs)).clips).toEqual([]);
+      expect(r.removed_file).toBeNull();
+      expect(r.kept_file).toBe(joinPath(DIR, "library/media_x.mp4"));
+      expect(String(r.kept_reason)).toContain("EPERM");
+    } finally {
+      __resetKeptAfterDelete();
+      vi.useRealTimers();
+    }
+  });
+  it("on a filesystem that cannot remove files, says the file is kept at once instead of trying again", async () => {
+    vi.useFakeTimers();
+    try {
+      const fs = new MockFs();
+      seedClipFile(fs);
+      (fs as Any).remove = undefined;
+      const t0 = Date.now();
+      const r = await withClock(runLib(ctxWith(fs), { action: "delete", id: "media_x" }));
+      expect(Date.now() - t0).toBeLessThan(1000); // no wait for the index, no tries over seconds
+      expect(r.ok).toBe(true);
+      expect(r.removed_file).toBeNull();
+      expect(String(r.kept_reason)).toContain("cannot remove files");
+      expect(await fs.exists(joinPath(DIR, "library/media_x.mp4"))).toBe(true);
+    } finally {
+      __resetKeptAfterDelete();
+      vi.useRealTimers();
+    }
+  });
+});
+
+// art-daddy/backlog#824: on a busy Windows PC the project's index (a probe or a poster, at below-normal priority) or
+// another program can still have a file open when a delete removes it, and Windows refuses (os error 32). The delete
+// said `removed_file` anyway, the file stayed, and the next rescan added the item back.
+describe("a delete while something still holds the file", () => {
+  const OS32 =
+    "The process cannot access the file because it is being used by another process. (os error 32)";
+  /** A disk where some files are open in another program: removing one is refused until it lets go. */
+  class HeldFs extends MockFs {
+    held = new Set<string>();
+    refused = 0;
+    override async remove(p: string): Promise<void> {
+      if (this.held.has(joinPath(p))) {
+        this.refused++;
+        throw new Error(OS32);
+      }
+      return super.remove(p);
+    }
+  }
+  let unregister: (() => void) | null = null;
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    unregister?.();
+    unregister = null;
+    __resetKeptAfterDelete();
+    vi.useRealTimers();
+  });
+
+  /** An unused item whose file holds `bytes`, under its content-hash name. */
+  async function seedTake(
+    fs: HeldFs,
+    bytes: Uint8Array,
+  ): Promise<{ id: string; rel: string; abs: string }> {
+    const id = await mediaId(bytes);
+    const rel = `library/${id}.mp4`;
+    seed(fs, { clips: [{ id, path: rel, kind: "video", filename: "take.mp4" }] });
+    fs.setBytes(joinPath(DIR, rel), bytes);
+    return { id, rel, abs: joinPath(DIR, rel) };
+  }
+
+  it("reports the file kept, with why, while it cannot be removed; a rescan does not add it back, and removes it once it is free", async () => {
+    const fs = new HeldFs();
+    const { id, abs } = await seedTake(fs, new Uint8Array([8, 2, 4]));
+    fs.held.add(abs);
+    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
     expect(r.ok).toBe(true);
+    expect(r.removed_file).toBeNull();
+    expect(r.kept_file).toBe(abs);
+    expect(String(r.kept_reason)).toContain("os error 32");
+    expect(await fs.exists(abs)).toBe(true); // the reply says what is on the disk
+    expect(fs.refused).toBeGreaterThan(1); // it tried again before saying so
+    expect((await readCat(fs)).clips).toEqual([]); // the item is gone from the library all the same
+
+    const scan = await withClock(runLib(ctxWith(fs), { action: "rescan" }));
+    expect(scan.added).toEqual([]);
+    expect(scan.kept_files).toEqual([
+      { file: `${id}.mp4`, reason: expect.stringContaining("os error 32") },
+    ]);
     expect((await readCat(fs)).clips).toEqual([]);
+
+    fs.held.clear();
+    const free = await withClock(runLib(ctxWith(fs), { action: "rescan" }));
+    expect(free.added).toEqual([]);
+    expect(free.kept_files).toBeUndefined();
+    expect(await fs.exists(abs)).toBe(false);
+    expect((await readCat(fs)).clips).toEqual([]);
+  });
+
+  it("asks the project's index to let go of the file first, and reports it removed once it is gone", async () => {
+    const fs = new HeldFs();
+    const { id, rel, abs } = await seedTake(fs, new Uint8Array([5, 5, 1]));
+    fs.held.add(abs); // the index's probe has it open
+    const asked: string[][] = [];
+    let done = 0;
+    unregister = registerBackgroundTranscriber(DIR, {
+      prioritize: () => false,
+      loudness: () => null,
+      release: (names) => {
+        asked.push([...names]);
+        // The probe is stopped and ends a moment later, and with it the hold.
+        const settled = new Promise<void>((resolve) =>
+          setTimeout(() => {
+            fs.held.clear();
+            resolve();
+          }, 120),
+        );
+        return { settled, done: () => void done++ };
+      },
+    });
+    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+    expect(r.removed_file).toBe(abs);
+    expect(r.kept_file).toBeUndefined();
+    expect(await fs.exists(abs)).toBe(false);
+    expect(asked).toHaveLength(1);
+    expect(asked[0]).toEqual(expect.arrayContaining([rel, abs]));
+    expect(fs.refused).toBe(0); // it waited for the index instead of racing it
+    expect(done).toBe(1); // and gave the file back to the index once the removal was over
+  });
+
+  it("does not wait for the index for ever: a file it still reads after the wait is reported kept", async () => {
+    const fs = new HeldFs();
+    const { id, abs } = await seedTake(fs, new Uint8Array([6, 1, 6]));
+    fs.held.add(abs); // a transcription that is not stopped holds it to its end
+    let done = 0;
+    unregister = registerBackgroundTranscriber(DIR, {
+      prioritize: () => false,
+      loudness: () => null,
+      release: () => ({ settled: new Promise<void>(() => undefined), done: () => void done++ }),
+    });
+    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_file).toBeNull();
+    expect(r.kept_file).toBe(abs);
+    expect(await fs.exists(abs)).toBe(true);
+    expect(done).toBe(1);
+  });
+
+  it("tries again while another program holds the file, and reports it removed once it is gone", async () => {
+    const fs = new HeldFs();
+    const { id, abs } = await seedTake(fs, new Uint8Array([3, 9, 3]));
+    fs.held.add(abs);
+    setTimeout(() => fs.held.clear(), 300); // the other program lets go
+    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+    expect(r.removed_file).toBe(abs);
+    expect(r.kept_file).toBeUndefined();
+    expect(fs.refused).toBeGreaterThan(0);
+    expect(await fs.exists(abs)).toBe(false);
+  });
+
+  it("a file a delete left is media again once the project names it again (the same bytes imported again)", async () => {
+    const fs = new HeldFs();
+    const { id, rel, abs } = await seedTake(fs, new Uint8Array([4, 4, 2]));
+    fs.held.add(abs);
+    expect((await withClock(runLib(ctxWith(fs), { action: "delete", id }))).kept_file).toBe(abs);
+    seed(fs, { clips: [{ id, path: rel, kind: "video", filename: "take.mp4" }] }); // imported again
+    fs.held.clear();
+    const scan = await withClock(runLib(ctxWith(fs), { action: "rescan" }));
+    expect(scan.kept_files).toBeUndefined();
+    expect(await fs.exists(abs)).toBe(true);
+    expect((await readCat(fs)).clips.map((c: Any) => c.id)).toEqual([id]);
+  });
+
+  it("delete_folder lists a member's file it could not remove, removes the others, and a rescan does not add it back", async () => {
+    const fs = new HeldFs();
+    const a = new Uint8Array([1, 1, 7]);
+    const b = new Uint8Array([2, 2, 7]);
+    const [ida, idb] = [await mediaId(a), await mediaId(b)];
+    const [absA, absB] = [joinPath(DIR, `library/${ida}.mp4`), joinPath(DIR, `library/${idb}.mp4`)];
+    seed(fs, {
+      clips: [
+        { id: ida, path: `library/${ida}.mp4`, kind: "video", folder: "takes" },
+        { id: idb, path: `library/${idb}.mp4`, kind: "video", folder: "takes" },
+      ],
+      folders: ["takes"],
+    });
+    fs.setBytes(absA, a);
+    fs.setBytes(absB, b);
+    fs.held.add(absB);
+    const r = await withClock(
+      runLib(ctxWith(fs), { action: "delete_folder", folder: "takes", force: true }),
+    );
+    expect(r.ok).toBe(true);
+    expect([...r.removed_clip_ids].sort()).toEqual([ida, idb].sort());
+    expect(r.kept_files).toEqual([
+      { id: idb, file: absB, reason: expect.stringContaining("os error 32") },
+    ]);
+    expect(await fs.exists(absA)).toBe(false);
+    expect(await fs.exists(absB)).toBe(true);
+    const scan = await withClock(runLib(ctxWith(fs), { action: "rescan" }));
+    expect(scan.added).toEqual([]);
+    expect((await readCat(fs)).clips).toEqual([]);
+  });
+
+  it("rescan lists a duplicate it could not remove instead of reporting it removed", async () => {
+    const fs = new HeldFs();
+    const bytes = new Uint8Array([7, 7, 7, 1]);
+    const id = await mediaId(bytes);
+    seed(fs, { clips: [{ id, path: `library/${id}.mp4`, kind: "video" }] });
+    fs.setBytes(joinPath(DIR, `library/${id}.mp4`), bytes);
+    const dup = joinPath(DIR, "library/detail copy.mp4");
+    fs.setBytes(dup, bytes);
+    fs.held.add(dup);
+    const r = await withClock(runLib(ctxWith(fs), { action: "rescan" }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_dup_files).toEqual([]);
+    expect(r.kept_files).toEqual([
+      { file: "detail copy.mp4", reason: expect.stringContaining("os error 32") },
+    ]);
+    expect(await fs.exists(dup)).toBe(true);
+    expect((await readCat(fs)).clips.map((c: Any) => c.id)).toEqual([id]);
   });
 });
 

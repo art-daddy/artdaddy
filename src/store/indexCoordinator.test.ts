@@ -7,7 +7,11 @@ import { useProxyJobs } from "./proxyJobs";
 import type { Timeline } from "../timeline/model";
 import { SPEECH_PACE_KEY } from "../tools/speechPace";
 import { BATCH_LOOKAHEAD, BATCH_MAX_FILES } from "../tools/transcribeBatch";
-import { backgroundLoudness, prioritizeTranscript } from "../tools/transcriptQueue";
+import {
+  backgroundLoudness,
+  prioritizeTranscript,
+  releaseIndexedFiles,
+} from "../tools/transcriptQueue";
 import { setExportsBusy } from "../tools/workGate";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1092,6 +1096,113 @@ describe("IndexCoordinator", () => {
       fail(new Error("whisper-cli failed (code=1)"));
       await new Promise((r) => setTimeout(r, 20));
       expect(reportAppError).not.toHaveBeenCalled();
+    });
+  });
+
+  // art-daddy/backlog#824: a delete asks the index to let go of the file first. Windows refuses to remove a file
+  // another program reads, and the index's ffmpeg runs at below-normal priority, so on a busy PC it held the file
+  // for seconds and the delete said the file was removed when it was not.
+  describe("letting go of a file a delete removes", () => {
+    const GONE = ["library/a.mp4", "C:/p/library/a.mp4"];
+
+    it("stops the poster or copy reading it, says so only once that has ended, and calls it no failure", async () => {
+      const signals: AbortSignal[] = [];
+      const ends: Array<() => void> = [];
+      (processImportedMedia as Any).mockImplementation(
+        (_s: Any, _r: Any, _src: Any, _mark: Any, signal: AbortSignal) =>
+          new Promise((_resolve, reject) => {
+            signals.push(signal);
+            signal.addEventListener("abort", () =>
+              ends.push(() => reject(new Error("ffmpeg was stopped"))),
+            );
+          }),
+      );
+      const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+      c.indexSource("library/a.mp4");
+      await settle(() => signals.length > 0);
+      const hold = releaseIndexedFiles("C:/p", GONE, 5000);
+      let letGo: boolean | null = null;
+      void hold.settled.then((v) => (letGo = v));
+      expect(signals[0].aborted).toBe(true);
+      await new Promise((r) => setTimeout(r, 20));
+      expect(letGo).toBeNull(); // the stopped ffmpeg has not exited yet, so the file may still be open
+      ends.shift()!();
+      await settle(() => letGo !== null);
+      expect(letGo).toBe(true);
+      expect(reportAppError).not.toHaveBeenCalled();
+      hold.done();
+      c.dispose();
+    });
+
+    it("has nothing to wait for when its work on the file ended before the delete", async () => {
+      const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+      c.indexSource("library/a.mp4");
+      await settle(
+        () =>
+          processImportedMedia.mock.calls.length > 0 &&
+          transcribed().length > 0 &&
+          measureLoudness.mock.calls.length > 0,
+      );
+      await new Promise((r) => setTimeout(r, 30)); // each pass has ended and given back its turn
+      const t0 = Date.now();
+      const hold = releaseIndexedFiles("C:/p", GONE, 5000);
+      expect(await hold.settled).toBe(true);
+      expect(Date.now() - t0).toBeLessThan(1000); // at once, not after the 5 s wait
+      hold.done();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(processImportedMedia).toHaveBeenCalledTimes(1);
+      expect(transcribed()).toEqual(["library/a.mp4"]);
+      expect(reportAppError).not.toHaveBeenCalled();
+      c.dispose();
+    });
+
+    it("drops its queued work, and a look waiting for its loudness hears the file was deleted", async () => {
+      const gates: Array<() => void> = [];
+      measureLoudness.mockImplementation(async () => {
+        await new Promise<void>((r) => gates.push(r));
+        return FIGURES;
+      });
+      const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+      c.indexSource("library/first.mp3");
+      await settle(() => gates.length > 0); // first.mp3 is measured now; what comes next waits behind it
+      c.indexSource("library/a.mp4");
+      const look = backgroundLoudness("C:/p", "C:/p/library/a.mp4", 0, 30)!;
+      const hold = c.releaseFiles(GONE);
+      expect(await look.result).toEqual({ error: "the file was deleted" });
+      await hold.settled;
+      gates.shift()!();
+      await new Promise((r) => setTimeout(r, 30));
+      expect(measured().map((m) => m[0])).toEqual(["C:/p/library/first.mp3"]);
+      expect(transcribed()).not.toContain("library/a.mp4");
+      expect(processImportedMedia).not.toHaveBeenCalled();
+      expect(reportAppError).not.toHaveBeenCalled();
+      hold.done();
+      c.dispose();
+    });
+
+    it("queues nothing of it until every delete of it is over, however its name is written, and indexes it again after", async () => {
+      const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+      const odd = c.releaseFiles(["Library\\A.mp4", "C:\\p\\library\\a.mp4\\"]);
+      c.indexSource("library/a.mp4");
+      expect(c.measureSoon("C:/p/library/a.mp4", null, null)).toBeNull();
+      const other = c.releaseFiles(GONE);
+      odd.done();
+      odd.done(); // a second call gives back nothing more: the other delete is still open
+      c.indexSource("library/a.mp4");
+      expect(c.measureSoon("C:/p/library/a.mp4", null, null)).toBeNull();
+      expect(prioritizeTranscript("C:/p", "C:/p/library/a.mp4", "")).toBe(false);
+      await new Promise((r) => setTimeout(r, 30));
+      expect(processImportedMedia).not.toHaveBeenCalled();
+      expect(ensureTranscript).not.toHaveBeenCalled();
+      expect(measureLoudness).not.toHaveBeenCalled();
+      other.done();
+      c.indexSource("library/a.mp4"); // the same bytes imported again
+      await settle(
+        () => processImportedMedia.mock.calls.length > 0 && measureLoudness.mock.calls.length > 0,
+      );
+      expect((processImportedMedia.mock.calls[0] as unknown[])[2]).toBe("library/a.mp4");
+      expect(measured()).toEqual([["C:/p/library/a.mp4", null, null]]);
+      c.dispose();
     });
   });
 

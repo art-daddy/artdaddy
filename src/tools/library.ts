@@ -28,6 +28,7 @@ import type { Timeline } from "../timeline/model";
 import type { ProjectDocument } from "../project/ProjectDocument";
 import { VIDEO_EXTS } from "../media/formats";
 import { writeLibraryCatalog } from "./libraryCatalog";
+import { forgetKeptAfterDelete, keptAfterDelete, removeLibraryFiles } from "./libraryRemove";
 import { projectReferences, type ProjectReferences } from "./mediaGc";
 
 type Result = Record<string, unknown>;
@@ -212,18 +213,22 @@ async function cascadeDelete(
   // only when nothing else the project keeps names them (the timeline, any chat's checkpoints, and
   // none of them damaged or kept aside: the one answer the close sweeps use); otherwise the close
   // sweep collects them once nothing does. External unlinks only (its source file is the user's,
-  // never deleted).
+  // never deleted). The file is reported removed only once it is gone: one something still holds
+  // stays, is reported kept with why, and a rescan removes it instead of adding it back
+  // (art-daddy/backlog#824).
   dropRow();
   await writeCatalog(store, cat);
-  const removedFile =
-    !external && (await unnamedNow(store, row.path)) ? joinPath(store.projectDir, row.path) : null;
-  if (removedFile) await store.remove(removedFile).catch(() => undefined);
+  const owned = !external && (await unnamedNow(store, row.path));
+  const [removal] = owned ? await removeLibraryFiles(store, [row.path], { remember: true }) : [];
   await store.remove(thumb).catch(() => undefined);
   return {
     ok: true,
     id,
     removed_clips: usingClips,
-    removed_file: removedFile,
+    removed_file: removal?.removed ? removal.file : null,
+    ...(removal && !removal.removed
+      ? { kept_file: removal.file, kept_reason: removal.reason ?? "the file could not be removed" }
+      : {}),
     unlinked_external: external,
   };
 }
@@ -422,22 +427,45 @@ async function runLibraryOp(
       await writeCatalog(store, cat);
       // The rows are gone first; an owned member's bytes then go only when nothing else the project
       // keeps names them (the close sweep collects the rest once nothing does). External members
-      // unlink only; never touch the user's original file.
+      // unlink only; never touch the user's original file. A member's file something still holds
+      // stays and is listed in `kept_files` (art-daddy/backlog#824).
       const refs = await projectReferences(store).catch(() => null);
-      for (const m of members) {
-        if (!m.external && refs && !refs.names(fileName(m.path)))
-          await store.remove(joinPath(store.projectDir, m.path)).catch(() => undefined);
+      const owned = members.filter((m) => !m.external && refs && !refs.names(fileName(m.path)));
+      const removals = await removeLibraryFiles(
+        store,
+        owned.map((m) => m.path),
+        { remember: true },
+      );
+      const keptFiles = removals.flatMap((r, i) =>
+        r.removed
+          ? []
+          : [
+              {
+                id: owned[i].id,
+                file: r.file,
+                reason: r.reason ?? "the file could not be removed",
+              },
+            ],
+      );
+      for (const m of members)
         await store
           .remove(joinPath(store.projectDir, INTERNAL_DIR, "cache", "thumbnails", `${m.id}.jpg`))
           .catch(() => undefined);
-      }
-      return { ok: true, folder, removed_clip_ids: removedIds };
+      return {
+        ok: true,
+        folder,
+        removed_clip_ids: removedIds,
+        ...(keptFiles.length ? { kept_files: keptFiles } : {}),
+      };
     }
 
     case "rescan": {
       const dir = joinPath(store.projectDir, "library");
       const added: string[] = [];
       const removedDups: string[] = [];
+      // The files a delete or this rescan meant to remove that something still holds: they stay on the disk, and are
+      // not added back (art-daddy/backlog#824).
+      const keptFiles: { file: string; reason: string }[] = [];
       const existing = new Set(cat.clips.map((c) => c.id));
       let refs: ProjectReferences | null | undefined;
       if (store.canRescanLibrary) {
@@ -449,6 +477,30 @@ async function runLibraryOp(
         }
         for (const e of entries) {
           if (e.isDirectory) continue;
+          // A file a delete this session could not remove is not new media: it goes now if it can, and stays out of
+          // the catalog if not. Once the project names it again (the same bytes imported again), it is media again.
+          if (keptAfterDelete(store.projectDir, e.name)) {
+            if (refs === undefined) refs = await projectReferences(store).catch(() => null);
+            if (!refs) {
+              keptFiles.push({
+                file: e.name,
+                reason: "the project's files cannot say whether anything still names it",
+              });
+              continue;
+            }
+            if (!refs.names(e.name)) {
+              const [again] = await removeLibraryFiles(store, [`library/${e.name}`], {
+                remember: true,
+              });
+              if (!again.removed)
+                keptFiles.push({
+                  file: e.name,
+                  reason: again.reason ?? "the file could not be removed",
+                });
+              continue;
+            }
+            forgetKeptAfterDelete(store.projectDir, e.name);
+          }
           const ext = extOf(e.name);
           if (!VIDEO_EXT.has(ext)) continue;
           let abs = joinPath(dir, e.name);
@@ -467,8 +519,15 @@ async function runLibraryOp(
               // keeps names it (a clip or a chat may point at the name it has).
               if (refs === undefined) refs = await projectReferences(store).catch(() => null);
               if (refs && !refs.names(e.name)) {
-                await store.remove(abs).catch(() => undefined);
-                removedDups.push(e.name);
+                const [dup] = await removeLibraryFiles(store, [`library/${e.name}`], {
+                  remember: true,
+                });
+                if (dup.removed) removedDups.push(e.name);
+                else
+                  keptFiles.push({
+                    file: e.name,
+                    reason: dup.reason ?? "the file could not be removed",
+                  });
               }
               continue;
             } else if (store.canRename) {
@@ -518,6 +577,7 @@ async function runLibraryOp(
         removed_catalog_rows: removedRows,
         removed_dup_files: removedDups,
         offline_external: offlineExternal,
+        ...(keptFiles.length ? { kept_files: keptFiles } : {}),
       };
     }
 

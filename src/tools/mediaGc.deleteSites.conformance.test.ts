@@ -4,8 +4,10 @@
 // is damaged or kept aside. A delete that read fewer sources could remove what another still names:
 // an abandoned import once read only the catalog and deleted bytes a damaged chat still named
 // (art-daddy/backlog#26). Two halves:
-//  - every removal call in src is classified here, file by file, with its count. A new one fails
-//    until it is classified, and a delete that judges what the project names must also join SITES;
+//  - every removal call in src is classified here, file by file, with its count (a library file a
+//    delete reports goes through libraryRemove.ts removeLibraryFiles, which is counted as one). A new
+//    one fails until it is classified, and a delete that judges what the project names must also join
+//    SITES;
 //  - each such delete runs against every reference source damaged in place, kept aside, or naming
 //    its file, and must keep the file; and against a project where nothing else names it, where it
 //    must remove it (so the run really reaches its delete).
@@ -19,6 +21,7 @@ import type { ClientToolContext } from "./context";
 import { endProjectSession } from "./coordinator";
 import { registerLibraryClip } from "./import";
 import { registerLibraryTools } from "./library";
+import { __resetKeptAfterDelete, removeLibraryFiles } from "./libraryRemove";
 import { sweepArtifactCache, sweepOwnedMedia } from "./mediaGc";
 import { ClientToolRegistry } from "./registry";
 import { INTERNAL_DIR, joinPath, ProjectStoreAccess, setAsidePath } from "./store";
@@ -37,9 +40,13 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
     why: "an abandoned import's own bytes; also a download's own temp file (2), a spooled copy the import did not need, a tool execution's own run folder (its output filed, its command failed, or the person stopped it) and that execution's copy for the library when it was not filed",
   },
   "src/tools/library.ts": {
-    calls: 6,
+    calls: 7,
     names: true,
-    why: "an unused item's bytes, a deleted folder's members, a rescan's duplicate; also the thumbnails of items the person deleted (3), rebuilt from their media on demand",
+    why: "an unused item's bytes, a deleted folder's members, a rescan's duplicate, a file a delete could not remove that a rescan finds; also the thumbnails of items the person deleted (3), rebuilt from their media on demand",
+  },
+  "src/tools/libraryRemove.ts": {
+    calls: 1,
+    why: "the one removal of a library file a delete reports: it lets the index go of the file, tries again and checks the file is gone; its callers judge what the project names",
   },
   "src/tools/projectTemps.ts": {
     calls: 1,
@@ -88,10 +95,12 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
 
 const ROOT = join(__dirname, "..", "..");
 
-/** Every `.remove(<something>)` / `.remove?.(<something>)` in the app's source, counted by file
- *  (a DOM element's argument-less `.remove()` is not a delete). Tests and test helpers are not the app. */
+/** Every `.remove(<something>)` / `.remove?.(<something>)` in the app's source, and every call of
+ *  libraryRemove.ts removeLibraryFiles, counted by file (a DOM element's argument-less `.remove()` is
+ *  not a delete). Tests and test helpers are not the app. */
 function removalCalls(): Record<string, number> {
   const found: Record<string, number> = {};
+  const call = /(?:\.remove(?:\?\.)?|(?<!function )\bremoveLibraryFiles)\(\s*[^)\s]/g;
   const walk = (dir: string) => {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, e.name);
@@ -101,7 +110,7 @@ function removalCalls(): Record<string, number> {
         continue;
       }
       if (!/\.tsx?$/.test(e.name) || /\.(test\.tsx?|e2e\.ts|d\.ts)$/.test(e.name)) continue;
-      const n = (readFileSync(path, "utf8").match(/\.remove(?:\?\.)?\(\s*[^)\s]/g) ?? []).length;
+      const n = (readFileSync(path, "utf8").match(call) ?? []).length;
       if (n) found[rel] = n;
     }
   };
@@ -255,6 +264,43 @@ const SITES: Site[] = [
       d.put(target, bytes);
       const store = new ProjectStoreAccess(P, d);
       return { mention: "take-copy", target, run: () => libraryOp(store, { action: "rescan" }) };
+    },
+  },
+  {
+    // A delete another program kept from removing the file left it for the session; a rescan
+    // removes it then, unless the project names it again (art-daddy/backlog#824).
+    name: "a rescan finding a file a delete could not remove",
+    file: "src/tools/library.ts",
+    seed: (d) => {
+      __resetKeptAfterDelete();
+      const bytes = enc("a take another program held while it was deleted");
+      const id = idOf(bytes);
+      d.put(CATALOG, catalog([]));
+      d.put(TIMELINE, emptyTimeline);
+      const target = joinPath(P, "library", `${id}.mp4`);
+      d.put(target, bytes);
+      const store = new ProjectStoreAccess(P, d);
+      return {
+        mention: id,
+        target,
+        run: async () => {
+          const remove = d.remove.bind(d);
+          d.remove = async () => {
+            throw new Error(
+              "The process cannot access the file because it is being used by another process. (os error 32)",
+            );
+          };
+          try {
+            await removeLibraryFiles(store, [`library/${id}.mp4`], {
+              remember: true,
+              retryDelaysMs: [],
+            });
+          } finally {
+            d.remove = remove;
+          }
+          await libraryOp(store, { action: "rescan" });
+        },
+      };
     },
   },
 ];

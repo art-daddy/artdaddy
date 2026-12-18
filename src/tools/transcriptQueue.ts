@@ -47,6 +47,18 @@ export interface BackgroundTranscriber {
   /** Index `source` now, as a file the person imports by hand is: its transcript, its loudness and, for a
    *  picture or video, its copy for the preview. A source indexed before is not queued again. */
   index?(source: string): void;
+  /** A delete is about to remove `names` (paths in the project, or absolute ones): let go of them. Their queued work
+   *  is dropped, the work reading one that can be stopped is stopped, and nothing of them is queued again until
+   *  `done`. */
+  release?(names: readonly string[]): IndexRelease;
+}
+
+/** The index letting go of files a delete removes (art-daddy/backlog#824). */
+export interface IndexRelease {
+  /** Resolves once no work the index started still reads the files. Never rejects. */
+  settled: Promise<void>;
+  /** The removal is over: the files may be indexed again (the same bytes imported again). */
+  done(): void;
 }
 
 const byDir = new Map<string, BackgroundTranscriber>();
@@ -94,6 +106,33 @@ export function indexImportedSource(projectDir: string, source: string): boolean
   if (!index?.index) return false;
   index.index(source);
   return true;
+}
+
+/** Ask `projectDir`'s background index to let go of `names` before a delete removes them, waiting at most `waitMs`.
+ *  `settled` is true once nothing the index runs reads them (at once when there is no index), false when the wait ran
+ *  out first. Call `done` when the removal is over. */
+export function releaseIndexedFiles(
+  projectDir: string,
+  names: readonly string[],
+  waitMs: number,
+): { settled: Promise<boolean>; done: () => void } {
+  const index = byDir.get(keyOf(projectDir));
+  if (!index?.release) return { settled: Promise.resolve(true), done: () => undefined };
+  let hold: IndexRelease;
+  try {
+    hold = index.release(names);
+  } catch {
+    return { settled: Promise.resolve(false), done: () => undefined };
+  }
+  const settled = new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => resolve(false), Math.max(0, waitMs));
+    const end = (): void => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    hold.settled.then(end, end);
+  });
+  return { settled, done: () => hold.done() };
 }
 
 /** Ask `projectDir`'s background index to measure `source` over [start, end) next. Null when

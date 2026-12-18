@@ -804,6 +804,10 @@ export class ProjectStoreAccess {
   get canWriteBytes(): boolean {
     return typeof this.fs.writeBytes === "function";
   }
+  /** True when the fs can delete files (without it {@link remove} does nothing). */
+  get canRemove(): boolean {
+    return typeof this.fs.remove === "function";
+  }
   /** Delete a file, best-effort (no-op when the fs has no remove). NOT dead-guarded:
    *  the project/library DELETE paths must still be able to clean up. */
   async remove(path: string): Promise<void> {
