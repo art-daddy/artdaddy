@@ -1322,7 +1322,8 @@ export function rebuildSwitchedOff(plan: RenderPlan): RenderPlan | null {
 }
 
 /** Whether a plan may still be handed to the app process as it was built, as the switches of the four threads stand now: one that runs them only
- *  while the app can start it again by itself ({@link restartsItself}), one whose choice they shape only while they are on, any other always. */
+ *  while the app can start it again by itself ({@link restartsItself}), one whose choice they shape only while they are on, any other always.
+ *  The four threads' part of {@link handOverGate}, the one answer the queue's door and the hand-over both read. */
 function switchesAllow(plan: RenderPlan, carry?: Carried): boolean {
   if (runsExtraThreads(plan.encoder)) return restartsItself(carry);
   return !choicesBefore.has(plan) || extraThreadsSwitchedOn();
@@ -6330,8 +6331,9 @@ async function unsegmentedSubmission(
 
 /** Whether the app can start an export again by itself after a memory stop (exportRestart.ts): its producer offers the retry the restart runs
  *  through, the chain it joins has not used its one automatic restart (this attempt is not that restart, and a switch does not reset it,
- *  exportAttempts.ts), and the switches for restarts are on now ({@link extraThreadsSwitchedOn}). Read as the export is planned and again at
- *  the queue's door (the spec's `replan`): only such an export runs the streamed final's x264 on STREAMED_X264_THREADS. */
+ *  exportAttempts.ts), and the switches for restarts are on now ({@link extraThreadsSwitchedOn}). Read as the export is planned, again at the
+ *  queue's door and as the render is handed over ({@link handOverGate}): only such an export runs the streamed final's x264 on
+ *  STREAMED_X264_THREADS. */
 function restartsItself(carry?: Carried): boolean {
   return (
     carry?.restartable === true &&
@@ -6341,9 +6343,46 @@ function restartsItself(carry?: Carried): boolean {
   );
 }
 
-/** Why an export failed whose plan the switches of the four threads no longer allowed as it was handed over (`prepareRenderSubmission`'s
- *  `run`): nothing ran. Read as a render failure (api/exportReason.ts), never as a memory stop or an interruption: nothing starts it again
- *  by itself, and Try again builds it as the switches stand then. */
+/** The server's switches that shaped an export as it was built, read as they stand now ({@link handOverGate}). */
+interface HandOverGate {
+  /** Whether the plan may still be handed to the app process as it was built. */
+  allows: () => boolean;
+  /** The same export built again from the same snapshot as the switches stand, for when they no longer allow it. */
+  rebuild: () => Promise<Parameters<typeof submitExport>[0]>;
+}
+
+/** The one answer the queue's door reads (the spec's `replan`, exportQueue.ts `confirmExportRequest`) and the hand-over reads once more
+ *  (`prepareRenderSubmission`'s `run`, asked by the supervisor after its last wait: jobSupervisor.ts `handOver`), so a switch turned off while
+ *  the export waits on anything after the door is read with nothing awaited between the reading and the hand-over. It reads every switch that
+ *  shapes how an export already planned is run: `segments` for an export drawn in segments (its segments, and the app process running them
+ *  side by side, `renderParallel`, are that one switch), and the switches of the four threads ({@link switchesAllow}: the streamed final's x264
+ *  on STREAMED_X264_THREADS, the restart that makes them safe, {@link restartsItself}, and the encoder's choice they shape). Once `segments` is
+ *  off the export is built without them ({@link unsegmentedSubmission}, planned again as the switches of the four threads stand); otherwise it
+ *  is planned again as those stand. Null for a plan no switch shapes: it runs as it was built. Read on the plan as it was built: a copy is not
+ *  known to `rebuilders` or `choicesBefore`, so a structured clone is read for its segments alone and, as it cannot be built again, refused at
+ *  the door once they are off. */
+function handOverGate(
+  ctx: ClientToolContext,
+  original: Parameters<typeof queueRenderJob>[1],
+  plan: RenderPlan,
+  carry?: Carried,
+): HandOverGate | null {
+  const segmented = Boolean(plan.segments);
+  const threads = shapedBySwitches(plan);
+  if (!segmented && !threads) return null;
+  const segmentsAllow = (): boolean => !segmented || exportFlag("segments");
+  return {
+    allows: () => segmentsAllow() && (!threads || switchesAllow(plan, carry)),
+    rebuild: () =>
+      segmentsAllow()
+        ? prepareRenderSubmission(ctx, original, carry)
+        : unsegmentedSubmission(ctx, original, carry),
+  };
+}
+
+/** Why an export failed whose plan the server's switches no longer allowed as it was handed over ({@link handOverGate}, read by
+ *  `prepareRenderSubmission`'s `run`): nothing ran. Read as a render failure (api/exportReason.ts), never as a memory stop or an interruption:
+ *  nothing starts it again by itself, and Try again builds it as the switches stand then. */
 const SWITCHED_BEFORE_START =
   "the render was not started: how the app runs this export changed as it was about to start, and nothing ran. Try again starts it the new way.";
 
@@ -6474,6 +6513,8 @@ export async function prepareRenderSubmission(
     sources: renderPlan.sources.map((source) => ({ ...source })),
   };
   const submittedAt = Date.now();
+  // Read on the plan as it was built (its rebuilds and the choice kept beside it are known only by it, not by a copy).
+  const gate = handOverGate(ctx, original, job.plan, carry);
   return {
     store: ctx.store,
     dependencies: [...renderPlan.dependencies],
@@ -6493,26 +6534,15 @@ export async function prepareRenderSubmission(
     ...(carry?.route ? { route: carry.route } : {}),
     ...(carry?.startAgain ? { startAgain: carry.startAgain } : {}),
     ...(extraMemory ? { extraMemory: true as const } : {}),
-    // A long export drawn in segments is handed to the app process only while the server's switch allows them. Read here, at the queue's door
-    // (exportQueue.ts `confirmExportRequest`): once it is off, the same export is built again from the same snapshot without them, today's
-    // command, and goes through this function again (planned, its request fingerprinted afresh, its job described anew). An export the app
-    // process already holds, queued there behind another or running, runs as it was handed over: that guarantee is for exports not handed over.
-    // The same door for the streamed final's x264 on STREAMED_X264_THREADS (art-daddy/backlog#596): they run only on an export the app can start
-    // again by itself (`restartsItself`), so once that no longer holds (a switch of the restart turned off while a question about the room for
-    // the file was up, say) the export goes through this function again from the same snapshot and is built on the threads before #596; and an
-    // export whose encoder's choice those switches shape (`choiceBefore`) is built again once they are off, with the choice made on those threads.
-    // Read once more as the render is handed over (`run` below): one turned off after the door is not handed over.
-    ...(renderPlan.segments
-      ? {
-          replan: async () =>
-            exportFlag("segments") ? null : unsegmentedSubmission(ctx, original, carry),
-        }
-      : shapedBySwitches(job.plan)
-        ? {
-            replan: async () =>
-              switchesAllow(job.plan, carry) ? null : prepareRenderSubmission(ctx, original, carry),
-          }
-        : {}),
+    // The switches that shaped this export (`handOverGate`: segments, the four threads and the restart they need) are read at the queue's door
+    // (exportQueue.ts `confirmExportRequest`): once one no longer allows the plan as it was built, the same export is built again from the same
+    // snapshot as they stand and goes through this function again (planned, its request fingerprinted afresh, its job described anew): without
+    // segments once `segments` is off, today's command; on the threads before art-daddy/backlog#596 once the app can no longer start it again by
+    // itself (`restartsItself`: a switch of the restart turned off while a question about the room for the file was up, say); with the choice
+    // made on those threads once a choice they shape (`choiceBefore`) is no longer theirs. Read once more as the render is handed over (`run`
+    // below): one turned off after the door is not handed over. An export the app process already holds, queued there behind another or
+    // running, runs as it was handed over: that guarantee is for exports not handed over.
+    ...(gate ? { replan: async () => (gate.allows() ? null : gate.rebuild()) } : {}),
     submissionSignal: ctx.signal,
     workload: renderPlan.workload,
     ...(request.outputDirectory ? { outputDirectory: request.outputDirectory } : {}),
@@ -6525,16 +6555,15 @@ export async function prepareRenderSubmission(
       // Not bound to the turn: it is over by the time ffmpeg runs, and Stop, the next message or a
       // project switch must not kill a render nobody cancelled. Only the queue's signal reaches it.
       const base = ctx.detach?.() ?? ctx;
-      // The switches of the four threads, read once more as the render is handed to the app process, after the supervisor's last wait and with
-      // nothing awaited between the reading and the hand-over (jobSupervisor.ts `handOver`, asked by the supervisor once the launch is prepared
-      // and its IPC loaded; at the start of the run where no app process takes it): a plan they no longer allow (a switch turned off after the
-      // queue's door, while the export's delivery was prepared, while it waited behind another or while its launch was prepared) is not handed
-      // over, and the export fails with nothing started. Try again builds it as they stand then, through the door. Read on the plan as it was
-      // built: a copy of it is not known to `choicesBefore`.
-      const shaped = shapedBySwitches(job.plan);
+      // The switches that shaped this export (`handOverGate`: segments, the four threads and the restart they need), read once more as the render
+      // is handed to the app process, after the supervisor's last wait and with nothing awaited between the reading and the hand-over
+      // (jobSupervisor.ts `handOver`, asked by the supervisor once the launch is prepared and its IPC loaded; at the start of the run where no app
+      // process takes it): a plan they no longer allow (a switch turned off after the queue's door, while the export's delivery was prepared,
+      // while it waited behind another or while its launch was prepared) is not handed over, and the export fails with nothing started. Try
+      // again builds it as they stand then, through the door.
       let switched = false;
       const allowed = (): boolean => {
-        if (!shaped || switchesAllow(job.plan, carry)) return true;
+        if (!gate || gate.allows()) return true;
         switched = true;
         return false;
       };
@@ -6547,7 +6576,7 @@ export async function prepareRenderSubmission(
         ? supervisedRunner(pageRunner, jobs, {
             id: jobId,
             lane: "export",
-            ...(shaped ? { handOver: allowed } : {}),
+            ...(gate ? { handOver: allowed } : {}),
             meta: {
               kind: "export",
               ...(renderPlan.transport ? { renderTransport: renderPlan.transport } : {}),

@@ -330,7 +330,7 @@ async function exercise(): Promise<void> {
     // are read under that identity: the repeat pass finds the cold pass's run where the product filed it.
     const admitted = outcome?.job_id === queued.job_id ? admittedRun(handed) : null;
     const start = admitted ? historyUnder(historyBefore, line, admitted.identity) : { historySamples: null, estimateSeconds: null };
-    const filed = admitted ? comparableUnder(useExportJob.getState().calibrations, line, admitted.identity.encoder) : [];
+    const filed = admitted ? comparableUnder(useExportJob.getState().calibrations, line, admitted.identity) : [];
     const compiledFinal = finalEncode(plan.args);
     const result: Record<string, unknown> = { caseId: definition.id, pass: label, profile: input.profile, kind: definition.kind, destination, jobId: queued.job_id,
       encoder: admitted?.encoder ?? null, encoderThreads: admitted?.encoderThreads ?? null, calibrationEncoder: admitted?.identity.encoder ?? null,

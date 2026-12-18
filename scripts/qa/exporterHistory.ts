@@ -4,11 +4,14 @@
 // of the plan the door ADMITTED (render.ts `prepareRenderSubmission`'s `telemetry.calibration`, which exportQueue.ts remembers and estimates
 // from). So the pass reads its history, its estimate and its record under that identity, and its encoder and thread count from the command the
 // app process was handed: read from the plan the page compiled, a run the door built again was filed under one identity and looked up under
-// another, and the repeat pass looked for the wrong history (review of art-daddy/artdaddy#190, round 6). Importable from the browser page.
+// another, and the repeat pass looked for the wrong history (review of art-daddy/artdaddy#190, round 6). It counts that history by the
+// product's own filter, so only a measurement the product estimates from counts (round 7). Importable from the browser page.
 import { ENCODER_IDS, type ExportEncoder } from "../../src/timeline/exportEncoder";
 import {
   CALIBRATION_ENGINES,
+  EXPORT_SPEED_REVISION,
   estimateExportFromHistory,
+  matchingCalibrations,
   type CalibrationEngine,
   type ExportCalibration,
 } from "../../src/timeline/exportOptions";
@@ -27,6 +30,8 @@ export type HistoryIdentity = Pick<
   "workload" | "output" | "quality" | "engine"
 > & {
   readonly encoder: ExportEncoder;
+  /** The speed revision it is filed under (render.ts files every run under exportOptions.ts `EXPORT_SPEED_REVISION`). */
+  readonly revision: number;
 };
 
 /** What the product had for a run before it started: this line's measurements under the run's identity, and its estimator's measured time. */
@@ -83,38 +88,49 @@ export function admittedRun(job: HandedJob | null | undefined): AdmittedRun | nu
     !identity.output ||
     typeof identity.quality !== "string" ||
     !CALIBRATION_ENGINES.includes(identity.engine as CalibrationEngine) ||
-    !ENCODER_IDS.includes(identity.encoder as ExportEncoder)
+    !ENCODER_IDS.includes(identity.encoder as ExportEncoder) ||
+    typeof identity.revision !== "number"
   )
     return null;
   return { identity: identity as HistoryIdentity, ...finalEncode([job.args, ...steps].at(-1)!) };
 }
 
-/** This line's measurements filed under `encoder`, matched as the product matches an encoder (exportOptions.ts: a measurement that names
- *  none is x264-crf's). */
+/** This line's measurements that the product reads for a run filed under `identity`: its own filter (exportOptions.ts `matchingCalibrations`:
+ *  the same picture, layers, rate, output, quality, population and encoder, under the current speed revision, with a time and a file) under
+ *  the identity's revision, narrowed to this line's picture, length and layers. A run of this line with the same encoder in another population,
+ *  output, quality or revision is not one of them: the product estimates nothing from it, so it never counts as this run's history (review of
+ *  art-daddy/artdaddy#190, round 7: a Standard export counted as a streamed export's sample). */
 export function comparableUnder(
   history: readonly ExportCalibration[],
   line: PromiseLine,
-  encoder: ExportEncoder,
+  identity: HistoryIdentity,
 ): ExportCalibration[] {
-  return history.filter(
+  return matchingCalibrations(
+    identity.workload,
+    identity.output,
+    identity.quality,
+    identity.engine,
+    history,
+    identity.encoder,
+  ).filter(
     (sample) =>
+      sample.revision === identity.revision &&
       sample.workload.width === line.width &&
       sample.workload.height === line.height &&
       sample.workload.durationSeconds === line.durationSeconds &&
-      sample.workload.peakMediaLayers === line.videoLayers &&
-      (sample.encoder ?? "x264-crf") === encoder,
+      sample.workload.peakMediaLayers === line.videoLayers,
   );
 }
 
 /** What the product had, in `history`, for a run filed under `identity`: its estimator asked as the queue asks it at its door (exportQueue.ts
- *  `estimateRead`: the admitted identity's picture, output, quality, population and encoder). */
+ *  `estimateRead`: the admitted identity's picture, output, quality, population and encoder), and this line's measurements it reads. */
 export function historyUnder(
   history: readonly ExportCalibration[],
   line: PromiseLine,
   identity: HistoryIdentity,
 ): HistoryStart {
   return {
-    historySamples: comparableUnder(history, line, identity.encoder).length,
+    historySamples: comparableUnder(history, line, identity).length,
     estimateSeconds: estimateExportFromHistory(
       identity.workload,
       identity.output,
@@ -127,8 +143,8 @@ export function historyUnder(
 }
 
 /** The same, under every identity the queue's door could file a run of this shape under: every encoder (exportEncoder.ts `ENCODER_IDS`) in
- *  every population (exportOptions.ts `CALIBRATION_ENGINES`). Which one it admits is known only once the run is handed over, so a pass that
- *  must start cold has to be cold under each of them. */
+ *  every population (exportOptions.ts `CALIBRATION_ENGINES`), at the current speed revision. Which one it admits is known only once the run is
+ *  handed over, so a pass that must start cold has to be cold under each of them. */
 export function startsUnderEveryIdentity(
   history: readonly ExportCalibration[],
   line: PromiseLine,
@@ -138,7 +154,12 @@ export function startsUnderEveryIdentity(
     ENCODER_IDS.map((encoder) => ({
       engine,
       encoder,
-      ...historyUnder(history, line, { ...shape, engine, encoder }),
+      ...historyUnder(history, line, {
+        ...shape,
+        engine,
+        encoder,
+        revision: EXPORT_SPEED_REVISION,
+      }),
     })),
   );
 }

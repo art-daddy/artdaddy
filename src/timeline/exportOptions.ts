@@ -341,8 +341,8 @@ function ofKind(
 /** The earlier exports a measurement may speak for: the same picture, layers, rate, quality, engine and
  *  encoder, under the current speed revision. The ONE filter, so the estimate and the plan's peak
  *  prediction can never disagree about what matches. A stop ({@link ExportCalibration.stopped}) has no time and no file, so
- *  it is never one of them. */
-function matchingCalibrations(
+ *  it is never one of them. The native exporter QA counts a pass's history with it too (scripts/qa/exporterHistory.ts). */
+export function matchingCalibrations(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
   quality: string,

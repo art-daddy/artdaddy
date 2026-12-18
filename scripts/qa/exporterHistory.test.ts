@@ -126,13 +126,13 @@ describe("a promise pass reads its history under the identity of the job the app
           historySamples: 1,
           estimateSeconds: 40,
         });
-        expect(comparableUnder(history, line, run.identity.encoder)).toEqual(history);
+        expect(comparableUnder(history, line, run.identity)).toEqual(history);
         // Read under the plan the page compiled, as the page read it before, the same history is not there.
         expect(historyUnder(history, line, asCompiled.identity)).toEqual({
           historySamples: 0,
           estimateSeconds: null,
         });
-        expect(comparableUnder(history, line, asCompiled.identity.encoder)).toEqual([]);
+        expect(comparableUnder(history, line, asCompiled.identity)).toEqual([]);
       });
     }
   }
@@ -165,6 +165,52 @@ describe("a promise pass reads its history under the identity of the job the app
     expect(refusals([leftover]).length).toBeGreaterThan(0);
   });
 
+  it("a run of this line with the same encoder that the product estimates nothing from is not its history", () => {
+    // Review of art-daddy/artdaddy#190, round 7: a Standard export filed under the same encoder counted as one sample of a streamed export's
+    // history, though the product estimated no time from it. The count is the product's own filter under the identity the door admitted.
+    const compiled = compile(3840, 2160);
+    const run = admittedRun(handed(compiled))!;
+    const line = lineOf(compiled);
+    const own = recordOf(handed(compiled));
+    expect(historyUnder([own], line, run.identity)).toEqual({
+      historySamples: 1,
+      estimateSeconds: 40,
+    });
+    const others: Array<[string, ExportCalibration]> = [
+      ["a Standard export", { ...own, engine: "file-sequence-v1" }],
+      ["an export drawn in segments", { ...own, engine: "segments-v1" }],
+      ["another quality", { ...own, quality: "high" }],
+      [
+        "another output",
+        { ...own, output: { ...own.output, width: own.output.width / 2, height: own.output.height / 2 } },
+      ],
+      [
+        "another rate",
+        {
+          ...own,
+          workload: { ...own.workload, fps: own.workload.fps * 2 },
+          output: { ...own.output, fps: own.output.fps * 2 },
+        },
+      ],
+      [
+        "more visual layers",
+        { ...own, workload: { ...own.workload, peakVisualLayers: own.workload.peakVisualLayers + 1 } },
+      ],
+      ["an older speed revision", { ...own, revision: EXPORT_SPEED_REVISION - 1 }],
+      [
+        "a stop for memory",
+        { ...own, stopped: true, elapsedSeconds: 0, finalBytes: 0, settings: "extra_memory" },
+      ],
+    ];
+    for (const [what, other] of others) {
+      expect(historyUnder([other], line, run.identity), what).toEqual({
+        historySamples: 0,
+        estimateSeconds: null,
+      });
+      expect(comparableUnder([own, other], line, run.identity), what).toEqual([own]);
+    }
+  });
+
   it("a job with no command or no identity is read as nothing, never as the plan the page compiled", () => {
     const job = handed(compile(1080, 1920));
     const calibration = (job.meta as { telemetry: { calibration: object } }).telemetry.calibration;
@@ -178,6 +224,7 @@ describe("a promise pass reads its history under the identity of the job the app
         ...job,
         meta: { telemetry: { calibration: { ...calibration, encoder: "x264-crf-threads8" } } },
       },
+      { ...job, meta: { telemetry: { calibration: { ...calibration, revision: undefined } } } },
     ])
       expect(admittedRun(unread)).toBeNull();
   });

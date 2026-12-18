@@ -398,6 +398,7 @@ afterEach(async () => {
     "plan_rung",
     "restart_streamed",
     "idle_rule",
+    "segments",
   ] as const)
     __setExportFlag(flag, true);
 });
@@ -450,6 +451,79 @@ async function restarted() {
   await flush(40);
   expect(t.jobs.submitted).toHaveLength(2);
   return { t, first: first.job_id as string, second: t.jobs.submitted[1].id };
+}
+
+/** The app's supervisor over `jobs`, as the desktop app makes it (jobSupervisor.ts: it prepares each launch, `bridge.duringLaunch`, and loads
+ *  its IPC before it hands a job over), its IPC answered by `jobs`, and every submission its IPC sends, in order. */
+async function overIpc(jobs: FakeJobs) {
+  const sent: { cmd: string; spec: JobSpec }[] = [];
+  const delivery = jobs.delivery!;
+  bridge.handle = (cmd, args) => {
+    const id = String(args.id);
+    switch (cmd) {
+      case "jobs_launch_id":
+        return jobs.launchId();
+      case "jobs_export_protocol":
+        return Promise.resolve(EXPORT_PROTOCOL_VERSION);
+      case "jobs_submit":
+      case "jobs_submit_sequence": {
+        // As it crosses to the app process: a copy.
+        const spec = JSON.parse(JSON.stringify(args.spec)) as JobSpec;
+        sent.push({ cmd, spec });
+        return jobs.submit(spec);
+      }
+      case "jobs_kill":
+        return jobs.kill(id);
+      case "jobs_list":
+        return jobs.list();
+      case "jobs_commit":
+        return jobs.commit(id);
+      case "jobs_forget":
+        return jobs.forget(id);
+      case "jobs_stage_render_scratch":
+        return delivery.stageScratch(id, args.files, args.fonts);
+      case "jobs_prepare_export":
+        return delivery.prepare(id, args.projectDir, args.stagePath, args.destPath, args.source);
+      case "jobs_verify_export":
+        return delivery.verify(id);
+      case "jobs_publish_export":
+        return delivery.publish(id);
+      case "jobs_cancel_export":
+        return delivery.cancel(id);
+      case "jobs_fail_export":
+        return delivery.fail(id);
+      case "jobs_complete_export":
+        return delivery.complete(id);
+      case "jobs_copy_export":
+        return delivery.copy(id);
+      case "jobs_export_intents":
+        return delivery.list();
+    }
+    return undefined;
+  };
+  bridge.listen = (event, fn) =>
+    event === "jobs:changed"
+      ? jobs.subscribe((view) => fn({ payload: view }))
+      : event === "jobs:stdout"
+        ? jobs.subscribe(
+            () => undefined,
+            (id, chunk) => fn({ payload: { id, chunk } }),
+          )
+        : () => undefined;
+  // The page finds the app's supervisor only inside the desktop app.
+  const previous = Object.getOwnPropertyDescriptor(window, "__TAURI_INTERNALS__");
+  Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+  try {
+    __resetJobSupervisor();
+    const sup = await jobSupervisor();
+    expect(sup, "the desktop app's own supervisor").not.toBeNull();
+    expect(sup).not.toBe(jobs);
+    __setJobSupervisor(sup);
+  } finally {
+    if (previous) Object.defineProperty(window, "__TAURI_INTERNALS__", previous);
+    else delete (window as Any).__TAURI_INTERNALS__;
+  }
+  return sent;
 }
 
 describe("the app starts an export again by itself when the PC ran short of memory", () => {
@@ -2133,83 +2207,6 @@ describe("an export whose final x264 runs four threads (art-daddy/backlog#596)",
   // makes them safe. Played through the app's own supervisor (jobSupervisor.ts), its IPC answered by FakeJobs: the switches are read after the
   // supervisor's last wait, and a switch off by then sends nothing.
   describe("through the desktop app's own supervisor, its IPC played by FakeJobs", () => {
-    /** The app's supervisor over `jobs`, as the desktop app makes it, and every submission its IPC sends, in order. */
-    async function overIpc(jobs: FakeJobs) {
-      const sent: { cmd: string; spec: JobSpec }[] = [];
-      const delivery = jobs.delivery!;
-      bridge.handle = (cmd, args) => {
-        const id = String(args.id);
-        switch (cmd) {
-          case "jobs_launch_id":
-            return jobs.launchId();
-          case "jobs_export_protocol":
-            return Promise.resolve(EXPORT_PROTOCOL_VERSION);
-          case "jobs_submit":
-          case "jobs_submit_sequence": {
-            // As it crosses to the app process: a copy.
-            const spec = JSON.parse(JSON.stringify(args.spec)) as JobSpec;
-            sent.push({ cmd, spec });
-            return jobs.submit(spec);
-          }
-          case "jobs_kill":
-            return jobs.kill(id);
-          case "jobs_list":
-            return jobs.list();
-          case "jobs_commit":
-            return jobs.commit(id);
-          case "jobs_forget":
-            return jobs.forget(id);
-          case "jobs_stage_render_scratch":
-            return delivery.stageScratch(id, args.files, args.fonts);
-          case "jobs_prepare_export":
-            return delivery.prepare(
-              id,
-              args.projectDir,
-              args.stagePath,
-              args.destPath,
-              args.source,
-            );
-          case "jobs_verify_export":
-            return delivery.verify(id);
-          case "jobs_publish_export":
-            return delivery.publish(id);
-          case "jobs_cancel_export":
-            return delivery.cancel(id);
-          case "jobs_fail_export":
-            return delivery.fail(id);
-          case "jobs_complete_export":
-            return delivery.complete(id);
-          case "jobs_copy_export":
-            return delivery.copy(id);
-          case "jobs_export_intents":
-            return delivery.list();
-        }
-        return undefined;
-      };
-      bridge.listen = (event, fn) =>
-        event === "jobs:changed"
-          ? jobs.subscribe((view) => fn({ payload: view }))
-          : event === "jobs:stdout"
-            ? jobs.subscribe(
-                () => undefined,
-                (id, chunk) => fn({ payload: { id, chunk } }),
-              )
-            : () => undefined;
-      // The page finds the app's supervisor only inside the desktop app.
-      const previous = Object.getOwnPropertyDescriptor(window, "__TAURI_INTERNALS__");
-      Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
-      try {
-        __resetJobSupervisor();
-        const sup = await jobSupervisor();
-        expect(sup, "the desktop app's own supervisor").not.toBeNull();
-        expect(sup).not.toBe(jobs);
-        __setJobSupervisor(sup);
-      } finally {
-        if (previous) Object.defineProperty(window, "__TAURI_INTERNALS__", previous);
-        else delete (window as Any).__TAURI_INTERNALS__;
-      }
-      return sent;
-    }
     const finals = (sent: { cmd: string; spec: JobSpec }[]) =>
       sent.map(({ cmd, spec }) => ({ cmd, ...finalX264(spec) }));
 
@@ -2230,43 +2227,47 @@ describe("an export whose final x264 runs four threads (art-daddy/backlog#596)",
       expect(finals(sent), "sent once").toHaveLength(1);
     });
 
-    it("sends nothing when memory_restart is turned off while the supervisor prepares the launch, and its Try again runs the old count", async () => {
-      const t = await uhd();
-      const sent = await overIpc(t.jobs);
-      let turned = false;
-      bridge.duringLaunch = () => {
-        if (turned) return;
-        turned = true;
-        __setExportFlag("memory_restart", false);
-      };
-      const first = await t.exportNow();
-      expect(first.ok, JSON.stringify(first)).not.toBe(false);
-      await vi.waitFor(
-        () => expect(turned, "the switch went off as the launch was prepared").toBe(true),
-        {
-          timeout: 10_000,
-        },
-      );
-      // What is left of the hand-over once the launch is prepared waits on nothing but the event loop.
-      await flush(40);
-      expect(finals(sent), "nothing was sent to the app process").toEqual([]);
-      expect(t.jobs.submitted, "nothing was started").toHaveLength(0);
-      expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "failed" });
-      expect(listExportRecords()[0]).toMatchObject({
-        job_id: first.job_id,
-        state: "failed",
-        canRetry: true,
-      });
-      expect(restartDecisions(), "nothing starts it again by itself").toEqual([]);
-      await retryExport(first.job_id);
-      await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 10_000 });
-      expect(finals(sent), "Try again: as an export started with the switch off").toEqual([
-        { cmd: "jobs_submit_sequence", ...OLD },
-      ]);
-      t.jobs.exit(sent[0].spec.id, 0);
-      await whenExportsSettle();
-      expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
-    });
+    // Either switch of the restart: the four threads run only while both are on (render.ts `extraThreadsSwitchedOn`).
+    it.each(["memory_restart", "auto_restart"] as const)(
+      "sends nothing when %s is turned off while the supervisor prepares the launch, and its Try again runs the old count",
+      async (flag) => {
+        const t = await uhd();
+        const sent = await overIpc(t.jobs);
+        let turned = false;
+        bridge.duringLaunch = () => {
+          if (turned) return;
+          turned = true;
+          __setExportFlag(flag, false);
+        };
+        const first = await t.exportNow();
+        expect(first.ok, JSON.stringify(first)).not.toBe(false);
+        await vi.waitFor(
+          () => expect(turned, "the switch went off as the launch was prepared").toBe(true),
+          {
+            timeout: 10_000,
+          },
+        );
+        // What is left of the hand-over once the launch is prepared waits on nothing but the event loop.
+        await flush(40);
+        expect(finals(sent), "nothing was sent to the app process").toEqual([]);
+        expect(t.jobs.submitted, "nothing was started").toHaveLength(0);
+        expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "failed" });
+        expect(listExportRecords()[0]).toMatchObject({
+          job_id: first.job_id,
+          state: "failed",
+          canRetry: true,
+        });
+        expect(restartDecisions(), "nothing starts it again by itself").toEqual([]);
+        await retryExport(first.job_id);
+        await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 10_000 });
+        expect(finals(sent), "Try again: as an export started with the switch off").toEqual([
+          { cmd: "jobs_submit_sequence", ...OLD },
+        ]);
+        t.jobs.exit(sent[0].spec.id, 0);
+        await whenExportsSettle();
+        expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
+      },
+    );
   });
 
   // The native exporter QA's conformance step queues a structured clone of the product's plan (scripts/qa/exporterConformance.ts): the queue
@@ -3047,7 +3048,7 @@ describe("a long export drawn in segments, when it stops", () => {
 
   /** 41 cuts of 2 s (82 s at 30 fps): 41 sources, so the Automatic engine streams it in two of its parts, and the chip's export of it is drawn
    *  in segments: its sound, two segments of 1,230 frames, the join. */
-  async function longEdit() {
+  async function longCuts() {
     const t = await setup();
     // A job of several commands writes the file its last command makes: the staged file the export was handed.
     t.jobs.onStart = (spec) => t.fs.writeTextFile(String(spec.meta.stagePath), "a whole video");
@@ -3061,6 +3062,11 @@ describe("a long export drawn in segments, when it stops", () => {
       },
       t.nextPage(),
     );
+    return t;
+  }
+  /** {@link longCuts}, exported and handed to the app process in segments. */
+  async function longEdit() {
+    const t = await longCuts();
     const first = await t.exportNow();
     await flush();
     expect(first.ok, JSON.stringify(first)).toBe(true);
@@ -3517,5 +3523,125 @@ describe("a long export drawn in segments, when it stops", () => {
     expect(handed(t, third)).toBe(STAGING_TRY_AGAIN);
     t.jobs.exit(third.id, 0);
     await whenExportsSettle();
+  });
+
+  // Review of art-daddy/artdaddy#190, round 7 (blocking): the switch of segments was read at the queue's door but not as the render was handed
+  // over, so turned off after the door (while the export's delivery was prepared, or while the app's own supervisor prepared the launch) the
+  // export was still handed over in segments, its segments run side by side. It is read once more at the hand-over, as the switches of the four
+  // threads are (render.ts `handOverGate`): nothing is handed over, nothing starts it again by itself, and the person's Try again is today's
+  // command. An export the app process already holds runs as it was handed over (exportQueue.segmentJobs.test.ts).
+  describe("when the server switches segments off after the queue's door, before the render is handed over", () => {
+    /** What each submission sent through the app's IPC asks of the app process: segments, and how many of them at once. */
+    const shapes = (sent: { cmd: string; spec: JobSpec }[]) =>
+      sent.map(({ cmd, spec }) => ({
+        cmd,
+        stepRoles: (spec.meta.plan as Any).stepRoles,
+        renderParallel: spec.meta.renderParallel,
+      }));
+
+    it("sends it in segments once, through the desktop app's own supervisor, while the switch stays on, and delivers the file", async () => {
+      const t = await longCuts();
+      const sent = await overIpc(t.jobs);
+      let launches = 0;
+      bridge.duringLaunch = () => void launches++;
+      const first = await t.exportNow();
+      expect(first.ok, JSON.stringify(first)).toBe(true);
+      await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 10_000 });
+      expect(launches, "the supervisor prepared the launch").toBeGreaterThan(0);
+      expect(shapes(sent)).toEqual([
+        {
+          cmd: "jobs_submit_sequence",
+          stepRoles: ["audio", "segment", "segment", "join"],
+          renderParallel: { independent: [0, 2], width: 2 },
+        },
+      ]);
+      t.jobs.exit(sent[0].spec.id, 0);
+      expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "done" });
+      await whenExportsSettle();
+      expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
+      expect(sent, "sent once").toHaveLength(1);
+    });
+
+    it("sends nothing when the switch is turned off while the supervisor prepares the launch, and its Try again is today's command", async () => {
+      const t = await longCuts();
+      const sent = await overIpc(t.jobs);
+      let turned = false;
+      bridge.duringLaunch = () => {
+        if (turned) return;
+        turned = true;
+        __setExportFlag("segments", false);
+      };
+      const first = await t.exportNow();
+      expect(first.ok, JSON.stringify(first)).toBe(true);
+      await vi.waitFor(
+        () => expect(turned, "the switch went off as the launch was prepared").toBe(true),
+        { timeout: 10_000 },
+      );
+      // What is left of the hand-over once the launch is prepared waits on nothing but the event loop.
+      await flush(40);
+      expect(shapes(sent), "nothing was sent to the app process").toEqual([]);
+      expect(t.jobs.submitted, "nothing was started").toHaveLength(0);
+      expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "failed" });
+      expect(listExportRecords()[0]).toMatchObject({
+        job_id: first.job_id,
+        state: "failed",
+        canRetry: true,
+      });
+      expect(restartDecisions(), "nothing starts it again by itself").toEqual([]);
+      await retryExport(first.job_id);
+      await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 10_000 });
+      const again = sent[0].spec;
+      expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+      expect(again.meta.renderParallel, "nothing to run side by side").toBeUndefined();
+      expect((again.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
+      t.jobs.exit(again.id, 0);
+      await whenExportsSettle();
+      expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
+      expect(sent, "sent once, by the Try again").toHaveLength(1);
+    });
+
+    it("hands nothing over when the switch is turned off while the export's delivery is prepared, and its Try again is today's command, byte for byte staging's", async () => {
+      const t = await longCuts();
+      const delivery = t.jobs.delivery!;
+      const prepare = delivery.prepare.bind(delivery);
+      let turned = false;
+      delivery.prepare = async (...args) => {
+        if (!turned) {
+          turned = true;
+          __setExportFlag("segments", false);
+        }
+        return prepare(...args);
+      };
+      const first = await t.exportNow();
+      expect(first.ok, JSON.stringify(first)).toBe(true);
+      await vi.waitFor(
+        () => expect(turned, "the switch went off as the delivery was prepared").toBe(true),
+        { timeout: 10_000 },
+      );
+      // What is left of the hand-over once the delivery is prepared waits on nothing the test holds.
+      await flush(40);
+      expect(
+        t.jobs.submitted.map((spec) => (spec.meta.plan as Any).stepRoles),
+        "nothing was handed over",
+      ).toEqual([]);
+      expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "failed" });
+      expect(listExportRecords()[0]).toMatchObject({
+        job_id: first.job_id,
+        state: "failed",
+        canRetry: true,
+      });
+      expect(restartDecisions(), "nothing starts it again by itself").toEqual([]);
+      await retryExport(first.job_id);
+      await flush(40);
+      expect(t.jobs.submitted).toHaveLength(1);
+      const again = t.jobs.submitted[0];
+      expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+      expect(again.meta.renderParallel, "nothing to run side by side").toBeUndefined();
+      expect((again.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
+      expect(handed(t, again)).toBe(STAGING_TRY_AGAIN);
+      t.jobs.exit(again.id, 0);
+      await whenExportsSettle();
+      expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
+    });
   });
 });
