@@ -6,16 +6,20 @@
 // What a segment changes and what it does not (the choice of 10 Dec 2026 for art-daddy/backlog#474: all long videos faster, a difference
 // nobody can see): every segment is today's part, drawn by today's builder over today's frames, and handed to the chip exactly as today's
 // final hands those frames to it; the sound is today's one continuous mix, encoded once. Each segment is its own encode, so it starts on a
-// key frame of its own: from the first join on, every frame is the chip's encode of the same picture with another rhythm of key frames,
-// measured at 45.1 dB PSNR on average and 42.4 dB at the lowest frame against the single encode (AMD, 10 Dec 2026). The frames, their times,
-// the length and the sound are today's. A slideshow, below 4 frames a second, is never segmented (SEGMENT_MIN_FPS; the choice of 11 Dec 2026).
+// key frame of its own; from its first frame on the single encode's grid it keeps that encode's key frames (keyframeGrid.ts,
+// art-daddy/backlog#831), so every key frame of the single encode is a key frame of the joined file, and on AMD every frame from there to the
+// next join is the single encode's own (measured 18 Dec 2026): only the frames from each join to the next grid frame are another encode of the
+// same picture. (0.32.0's segments each counted a grid of their own, so every frame from the first join on was another encode: 45.1 dB PSNR
+// on average and 42.4 dB at the lowest frame against the single encode, AMD, 10 Dec 2026.) The frames, their times, the length and the sound
+// are today's. A slideshow, below 4 frames a second, is never segmented (SEGMENT_MIN_FPS; the choice of 11 Dec 2026).
 
 import type { ChipMaker } from "./exportEncoder";
 import type { FinalEncoderKind } from "./exportOptions";
 import { STREAMED_PART_SECONDS } from "./exportParts";
 
 /** The makers whose chip encodes segments. The picture difference a join makes was measured on AMD only; NVIDIA and Intel encode with other
- *  rate control and B-frames, and join the list once their difference is measured on such a PC. */
+ *  rate control and B-frames, and join the list once their difference is measured on such a PC and their key frame grid is known
+ *  (keyframeGrid.ts: without it no export is drawn in segments). */
 export const SEGMENT_MAKERS: readonly ChipMaker[] = ["amd"];
 
 /** The most the segments and the sound of one export may take in its scratch, in bytes. The app process gives an export's scratch 20 GB,

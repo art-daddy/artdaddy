@@ -6,6 +6,7 @@
 import { describe, expect, it } from "vitest";
 
 import { __setExportFlag, exportFlag } from "../api/exportFlags";
+import { parseAvExpr } from "../test/avExpr";
 import { DECODED_FRAME_FIELD } from "./decodedFrames";
 import { DECODER_SHARE, FFMPEG_AUTO_THREADS, FRAMES_PER_THREAD } from "./decoderBudget";
 import type { ChipMaker } from "./exportEncoder";
@@ -275,6 +276,52 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
     expect(plan.segments?.frames.reduce((sum, frames) => sum + frames, 0)).toBe(2100);
     expect(plan.duration).toBe(streamed.duration);
     expect(plan.output).toEqual(streamed.output);
+  });
+
+  it("forces each segment's key frames onto the streamed final's grid, so the segments joined keep every one of its key frames (#831)", () => {
+    // The AMD chip's IDR period in its transcoding usage, counted from the streamed final's first frame (keyframeGrid.ts).
+    const grid = 240;
+    const exports: Array<[string, Timeline, Any]> = [
+      ["LONG at 30", LONG, DELIVERABLE],
+      ["a section of LONG", LONG, { ...DELIVERABLE, range: { from: 300, to: 2400 } }],
+      ["40 cuts at 25", cuts(40, 2, { ...VERTICAL, fps: 25 }), DELIVERABLE],
+      ["40 cuts at 4", cuts(40, 2, { ...VERTICAL, fps: 4 }), DELIVERABLE],
+      ["40 cuts at 60", cuts(40, 2, { ...VERTICAL, fps: 60 }), DELIVERABLE],
+      ["an hour at 30", cuts(60, 60), DELIVERABLE],
+    ];
+    const offTheGrid: string[] = [];
+    for (const [label, timeline, options] of exports) {
+      const plan = build(timeline, options);
+      expect(plan.segments?.count, label).toBeGreaterThanOrEqual(2);
+      // The delivered file's frames: the video's, then the end card's, which the last segment draws.
+      const total = Number(plan.args[plan.args.indexOf("-frames:v") + 1]);
+      const segments = plan.steps!.filter((step) => step.role === "segment");
+      const forced = new Set<number>();
+      let start = 0;
+      for (const [index, segment] of segments.entries()) {
+        const last = index === segments.length - 1;
+        const length = last ? total - start : plan.segments!.frames[index];
+        if (last)
+          expect(segment.args[segment.args.indexOf("-frames:v") + 1], label).toBe(String(length));
+        const at = segment.args.indexOf("-force_key_frames");
+        expect(at, `${label}, segment ${index}`).toBeGreaterThan(segment.args.lastIndexOf("-i"));
+        expect(segment.args.slice(at + 2)).toEqual([
+          "-forced_idr",
+          "1",
+          "-f",
+          "nut",
+          `seg${index}.nut`,
+        ]);
+        const expression = parseAvExpr(segment.args[at + 1].replace(/^expr:/, ""));
+        for (let n = 0; n < length; n++) if (expression.eval({ n }) !== 0) forced.add(start + n);
+        if (start % grid !== 0) offTheGrid.push(`${label}: ${start}`);
+        start += length;
+      }
+      expect([...forced], label).toEqual(
+        Array.from({ length: Math.ceil(total / grid) }, (_, k) => k * grid),
+      );
+    }
+    expect(offTheGrid.length, "joins that fall off the grid").toBeGreaterThan(0);
   });
 });
 

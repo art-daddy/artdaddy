@@ -12,6 +12,10 @@
 //     against the streamed export's file with ffmpeg's VMAF, PSNR and SSIM, and held to the picture rule (VMAF 98 or higher on average, no frame
 //     below 95) over the frames from the first join on, the whole file's numbers stated beside them. Frames before the first join are the same
 //     encode, so they must be identical.
+//   - The key frames (art-daddy/backlog#831), on any machine and on the chip: the streamed export's are the chip's grid, and every one of them is
+//     a key frame of the segments joined, whose only other key frames are the segments' first. The lossless swap encodes on the chip's grid as
+//     the chip does (an IDR every 240 frames, counted again from a forced one). On the chip, the frames that differ from the streamed export's
+//     lie only between a join and the next frame of the grid.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/exportSegments.smoke.e2e.ts
 import { existsSync, promises as fsp } from "node:fs";
 import os from "node:os";
@@ -37,6 +41,9 @@ const CUTS = 34;
 const EACH = 2;
 
 const chip = chipVideoArgs("amd", "medium");
+/** The chip's key frame grid in its transcoding usage: an IDR every 240 frames from a file's first, counted again from a forced IDR (measured on
+ *  an AMD laptop's chip, 18 Dec 2026; keyframeGrid.ts). */
+const GRID = 240;
 
 /** Whether this PC's AMD chip encodes with the app's own arguments. */
 async function amdWorks(): Promise<boolean> {
@@ -148,15 +155,20 @@ const sequence = (args: readonly string[], seq: readonly string[], from = 0): nu
   return -1;
 };
 
-/** A command with the chip's encode swapped for a lossless one; a command that does not encode on the chip as it is. */
+/** A command with the chip's encode swapped for a lossless one on the chip's key frame grid (a forced key frame an IDR that counts the grid
+ *  again, as the chip's does); a command that does not encode on the chip as it is. */
 function lossless(args: readonly string[]): string[] {
   const out = [...args];
   const at = out.lastIndexOf("-c:v");
   if (at < 0 || out[at + 1] !== chip.codec) return out;
   const rate = sequence(out, chip.rate, at);
   expect(rate, "the chip's own rate control").toBeGreaterThan(at);
-  out.splice(rate, chip.rate.length, "-preset", "ultrafast", "-qp", "0");
+  out.splice(rate, chip.rate.length, "-preset", "ultrafast", "-qp", "0", "-g", String(GRID), "-sc_threshold", "0"); // prettier-ignore
   out[at + 1] = "libx264";
+  // A segment's forced key frames are IDRs by AMF's `forced_idr` (keyframeGrid.ts), x264's `forced-idr`: an ffmpeg with no encoder that takes
+  // `forced_idr` refuses the command.
+  const idr = sequence(out, ["-forced_idr", "1"], at);
+  if (idr >= 0) out[idr] = "-forced-idr";
   return out;
 }
 
@@ -206,6 +218,122 @@ async function duration(file: string): Promise<number> {
   return Number(r.stdout.trim());
 }
 
+/** The video's frame count and its key frames by frame number: the packets the file marks as keys, in the order of their times. */
+async function keyframes(file: string): Promise<{ frames: number; keys: number[] }> {
+  const r = await nodeRunner.run("ffprobe", [
+    "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts,flags", "-of", "csv=p=0", file,
+  ]); // prettier-ignore
+  expect(r.code, r.stderr.slice(-600)).toBe(0);
+  const packets = r.stdout
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((line) => {
+      const [pts, flags = ""] = line.split(",");
+      return { pts: Number(pts), key: flags.includes("K") };
+    });
+  expect(
+    packets.every((packet) => Number.isFinite(packet.pts)),
+    `${file}: every packet's time`,
+  ).toBe(true);
+  packets.sort((x, y) => x.pts - y.pts);
+  return {
+    frames: packets.length,
+    keys: packets.flatMap((packet, frame) => (packet.key ? [frame] : [])),
+  };
+}
+
+/** The segments' first frames, in the export's own frame count. */
+const segmentStarts = (plan: RenderPlan): number[] =>
+  plan.segments!.frames.map((_, index, all) =>
+    all.slice(0, index).reduce((sum, frames) => sum + frames, 0),
+  );
+
+/** The streamed export's key frames are the chip's grid, and every one of them is a key frame of the segments joined, whose only other key
+ *  frames are the segments' first (art-daddy/backlog#831). */
+async function expectGridKept(
+  segmented: string,
+  streamed: string,
+  plan: RenderPlan,
+): Promise<void> {
+  const starts = segmentStarts(plan);
+  expect(
+    starts.some((start) => start % GRID !== 0),
+    "a join that is not a frame of the grid",
+  ).toBe(true);
+  const one = await keyframes(streamed);
+  const joined = await keyframes(segmented);
+  expect(joined.frames, "as many frames").toBe(one.frames);
+  expect(one.keys, "the streamed export's key frames: the grid").toEqual(
+    Array.from({ length: Math.ceil(one.frames / GRID) }, (_, index) => index * GRID),
+  );
+  expect(
+    one.keys.filter((key) => !joined.keys.includes(key)),
+    "the streamed export's key frames the segments joined lack",
+  ).toEqual([]);
+  expect(
+    joined.keys.filter((key) => !one.keys.includes(key) && !starts.includes(key)),
+    "key frames of the segments joined that are neither the streamed export's nor a segment's first",
+  ).toEqual([]);
+}
+
+/** A value made once, when a test first asks for it, for every test that reads it. */
+function once<T>(make: () => Promise<T>): () => Promise<T> {
+  let made: Promise<T> | undefined;
+  return () => {
+    if (made === undefined) made = make();
+    return made;
+  };
+}
+
+/** The lossless runs' plans: the segmented plan as the app plans it on a PC with room (the clips' sources described as the export's load
+ *  describes them, the plan built again under the export's memory ceiling, render.ts `planned`, so each segment's clip decoders take the
+ *  threads the decoder budget gives them), that plan before the ceiling, and the streamed plan. */
+function losslessPlans(): { plain: RenderPlan; segmented: RenderPlan; streamed: RenderPlan } {
+  const dir = path.join(ROOT, "lossless");
+  const described = timeline() as unknown as { tracks: { kind: string; clips: Rec[] }[] };
+  for (const clip of described.tracks[0].clips)
+    clip[DECODED_FRAME_FIELD] = { width: CANVAS.width, height: CANVAS.height, pixFmt: "yuv420p" };
+  const plain = buildRenderCommand(
+    described as unknown as Timeline,
+    path.join(dir, "segmented", "film.mp4"),
+    deliverable(true),
+  );
+  return {
+    plain,
+    segmented: rebuildWithin(plain, ceilingBytes(16 * GIB))!,
+    streamed: buildRenderCommand(
+      timeline(),
+      path.join(dir, "streamed", "film.mp4"),
+      deliverable(false),
+    ),
+  };
+}
+
+/** Both lossless plans run, with their files: `a` the segments joined, `b` the streamed export. */
+const losslessRuns = once(async () => {
+  const dir = path.join(ROOT, "lossless");
+  const { segmented, streamed } = losslessPlans();
+  await runPlan(segmented, path.join(dir, "segmented"), true);
+  await runPlan(streamed, path.join(dir, "streamed"), true);
+  return {
+    segmented,
+    a: path.join(dir, "segmented", "film.mp4"),
+    b: path.join(dir, "streamed", "film.mp4"),
+  };
+});
+
+/** Both plans run on this PC's AMD chip, with their files: `a` the segments joined, `b` the streamed export. */
+const chipRuns = once(async () => {
+  const dir = path.join(ROOT, "chip");
+  const a = path.join(dir, "segmented", "film.mp4");
+  const b = path.join(dir, "streamed", "film.mp4");
+  const segmented = buildRenderCommand(timeline(), a, deliverable(true));
+  const streamed = buildRenderCommand(timeline(), b, deliverable(false));
+  await runPlan(segmented, path.join(dir, "segmented"), false);
+  await runPlan(streamed, path.join(dir, "streamed"), false);
+  return { dir, segmented, a, b };
+});
+
 describe("a long export the AMD chip encodes, in segments", () => {
   it("is planned in today's two parts, as a sound step, two segments and a join", () => {
     const plan = buildRenderCommand(timeline(), path.join(ROOT, "plan.mp4"), deliverable(true));
@@ -221,23 +349,7 @@ describe("a long export the AMD chip encodes, in segments", () => {
   });
 
   it("hands the encoder the streamed export's frames, at its times, with its sound, its clips decoded on the threads a PC with room gives them", async () => {
-    const dir = path.join(ROOT, "lossless");
-    // As the app plans it on a PC with room: the clips' sources described as the export's load describes them, the plan built again under the
-    // export's memory ceiling (render.ts `planned`), so each segment's clip decoders take the threads the decoder budget gives them.
-    const described = timeline() as unknown as { tracks: { kind: string; clips: Rec[] }[] };
-    for (const clip of described.tracks[0].clips)
-      clip[DECODED_FRAME_FIELD] = { width: CANVAS.width, height: CANVAS.height, pixFmt: "yuv420p" };
-    const plain = buildRenderCommand(
-      described as unknown as Timeline,
-      path.join(dir, "segmented", "film.mp4"),
-      deliverable(true),
-    );
-    const segmented = rebuildWithin(plain, ceilingBytes(16 * GIB))!;
-    const streamed = buildRenderCommand(
-      timeline(),
-      path.join(dir, "streamed", "film.mp4"),
-      deliverable(false),
-    );
+    const { plain, segmented } = losslessPlans();
     expect(segmented.segments?.count).toBe(2);
     // Each clip's decoder: one thread as its producer has, and more under the ceiling (none named: ffmpeg's own count).
     const oneThreadClips = (plan: RenderPlan) =>
@@ -257,10 +369,7 @@ describe("a long export the AMD chip encodes, in segments", () => {
     );
     expect(oneThreadClips(segmented).length, "every clip").toBe(CUTS);
     expect(oneThreadClips(segmented), "more threads a clip under the ceiling").not.toContain("1");
-    await runPlan(segmented, path.join(dir, "segmented"), true);
-    await runPlan(streamed, path.join(dir, "streamed"), true);
-    const a = path.join(dir, "segmented", "film.mp4");
-    const b = path.join(dir, "streamed", "film.mp4");
+    const { a, b } = await losslessRuns();
     const pictures = { segmented: await frames(a, "v"), streamed: await frames(b, "v") };
     // The video's frames, then the end card's.
     const expected = CUTS * EACH * CANVAS.fps + Math.ceil(endcardDuration * CANVAS.fps - 1e-6);
@@ -275,16 +384,15 @@ describe("a long export the AMD chip encodes, in segments", () => {
     expect(await duration(a)).toBeCloseTo(await duration(b), 3);
   }, 900_000);
 
+  it("keeps the streamed export's key frames: every one is a key frame of the segments joined, whose only others are the segments' first (#831)", async () => {
+    const { segmented, a, b } = await losslessRuns();
+    await expectGridKept(a, b, segmented);
+  }, 900_000);
+
   it.runIf(REAL)(
     "on this PC's AMD chip: the same frames, times, length and sound, and the picture within the picture rule",
     async () => {
-      const dir = path.join(ROOT, "chip");
-      const a = path.join(dir, "segmented", "film.mp4");
-      const b = path.join(dir, "streamed", "film.mp4");
-      const segmented = buildRenderCommand(timeline(), a, deliverable(true));
-      const streamed = buildRenderCommand(timeline(), b, deliverable(false));
-      await runPlan(segmented, path.join(dir, "segmented"), false);
-      await runPlan(streamed, path.join(dir, "streamed"), false);
+      const { dir, segmented, a, b } = await chipRuns();
       const pictures = { segmented: await frames(a, "v"), streamed: await frames(b, "v") };
       expect(pictures.segmented.length, "as many frames").toBe(pictures.streamed.length);
       expect(await times(a), "every frame at the streamed export's time").toEqual(await times(b));
@@ -318,6 +426,29 @@ describe("a long export the AMD chip encodes, in segments", () => {
         "VMAF at the lowest frame, from the first join on",
       ).toBeGreaterThanOrEqual(PICTURE_RULE.vmafMin);
       expect(existsSync(a)).toBe(true);
+    },
+    900_000,
+  );
+
+  it.runIf(REAL)(
+    "on this PC's AMD chip: the streamed export's key frames kept, and the frames that differ from its own only between a join and the next frame of the grid (#831)",
+    async () => {
+      const { segmented, a, b } = await chipRuns();
+      await expectGridKept(a, b, segmented);
+      const pictures = { segmented: await frames(a, "v"), streamed: await frames(b, "v") };
+      const windows = segmentStarts(segmented)
+        .slice(1)
+        .map((join) => [join, Math.ceil(join / GRID) * GRID] as const);
+      const outside = pictures.segmented.flatMap((sum, index) =>
+        sum === pictures.streamed[index] ||
+        windows.some(([from, to]) => index >= from && index < to)
+          ? []
+          : [index],
+      );
+      expect(
+        outside,
+        "frames that differ outside a join's run to the next frame of the grid",
+      ).toEqual([]);
     },
     900_000,
   );

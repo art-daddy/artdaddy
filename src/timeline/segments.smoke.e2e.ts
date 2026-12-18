@@ -365,6 +365,10 @@ function lossless(spec: JobSpec, maker: ChipMaker, file: string): JobSpec {
     expect(rate, "the chip's own rate control").toBeGreaterThan(at);
     out.splice(rate, chip.rate.length, "-preset", "ultrafast", "-qp", "0");
     out[at + 1] = "libx264";
+    // A segment's forced key frames are IDRs by AMF's `forced_idr` (keyframeGrid.ts), x264's `forced-idr`: an ffmpeg with no encoder that
+    // takes `forced_idr` refuses the command.
+    const idr = tokens(out, ["-forced_idr", "1"], at);
+    if (idr >= 0) out[idr] = "-forced-idr";
     return out;
   };
   copy.args = swap(copy.args);

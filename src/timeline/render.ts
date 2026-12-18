@@ -95,6 +95,7 @@ import {
   segmentsConcat,
   type SegmentFacts,
 } from "./exportSegments";
+import { segmentKeyframeArgs } from "./keyframeGrid";
 import { exportFlag } from "../api/exportFlags";
 import { clipKind, rendersAsStill } from "./helpers";
 import { extOf, kindOf, REPLAYED_STILL_EXTS } from "../media/formats";
@@ -3559,10 +3560,11 @@ function soundThroughEndCard(aout: string, capped: number | null, totalDuration:
 /** A long export the graphics chip encodes, drawn in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): each of today's parts
  *  (`streamedParts` of its streamed plan, the same frames in the same order) is drawn by the builder its producer is drawn by, finished as the
  *  streamed final finishes those frames (the step that drops the colour tags the lossless intermediate drops, the delivery scale, the
- *  watermark, and the end card on the last segment), and encoded by the chip with the export's own settings into a file of its own; the sound
- *  is today's continuous mix, written once; the join copies the segments' video in order, each at its exact length (`segments.ffconcat`), and
- *  finishes and encodes the sound as today's final does. No lossless intermediate is written or read. The lean mask budget is spent part by
- *  part from where the producers started, as theirs is. Null when a segment's command does not fit the command budget: the export then keeps
+ *  watermark, and the end card on the last segment), and encoded by the chip with the export's own settings into a file of its own, its key
+ *  frames forced onto the streamed final's grid (keyframeGrid.ts, art-daddy/backlog#831); the sound is today's continuous mix, written once;
+ *  the join copies the segments' video in order, each at its exact length (`segments.ffconcat`), and finishes and encodes the sound as today's
+ *  final does. No lossless intermediate is written or read. The lean mask budget is spent part by part from where the producers started, as
+ *  theirs is. Null when a segment's command does not fit the command budget or the final's key frame grid is not known: the export then keeps
  *  its streamed plan, whose parts are cut at the same frames. */
 function segmentedChipPlan(
   raw: Timeline,
@@ -3620,9 +3622,12 @@ function segmentedChipPlan(
       prefix,
       sound ? "video" : "all",
     );
+    // The segment's key frames fall on the one-piece file's grid (keyframeGrid.ts): its frames are the export's from `range.from - from` on.
+    const keyframes = segmentKeyframeArgs(streamed.args, segment.args, range.from - from);
+    if (keyframes === null) return null;
     const args = [...segment.args];
     const format = args.lastIndexOf("-f");
-    args.splice(format, 2, "-f", "nut");
+    args.splice(format, 2, ...keyframes, "-f", "nut");
     let staged = graphFromFile(args, segment.assFiles, `${prefix}${GRAPH_FILE}`, true);
     if (commandLength(staged.args) > COMMAND_BUDGET)
       staged = shortInputPaths(staged, segment.stillImages, prefix);
