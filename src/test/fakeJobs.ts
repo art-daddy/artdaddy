@@ -3,6 +3,7 @@
 // before it starts and kills a running one; commit and forget only after the job ended. A test
 // plays the process: it decides what a started job writes, prints and exits with.
 import {
+  HandOverRefused,
   JOB_PROGRAMS,
   type JobSpec,
   type JobSupervisor,
@@ -58,8 +59,10 @@ export class FakeJobs implements JobSupervisor {
     void this.onStart(this.submitted.find((s) => s.id === id)!);
   }
 
-  async submit(spec: JobSpec): Promise<number> {
+  async submit(spec: JobSpec, handOver?: () => boolean): Promise<number> {
     if (this.slowSubmit) await new Promise((r) => setTimeout(r, 0));
+    // Asked after the last wait, as the app's own supervisor asks it (jobSupervisor.ts).
+    if (handOver && !handOver()) throw new HandOverRefused();
     if (!(JOB_PROGRAMS as readonly string[]).includes(spec.program))
       throw new Error(`'${spec.program}' cannot be run as a job`);
     if (this.jobs.has(spec.id)) throw new Error(`job ${spec.id} already exists`);

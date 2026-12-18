@@ -47,8 +47,10 @@ export interface JobSpec {
 
 export interface JobSupervisor {
   readonly delivery?: ExportDeliveryPort;
-  /** Queue the job on its lane; resolves with how many jobs are ahead of it. */
-  submit(spec: JobSpec): Promise<number>;
+  /** Queue the job on its lane; resolves with how many jobs are ahead of it. `handOver`, when given, is asked after the supervisor's last
+   *  wait before the job is handed to the app process, with nothing awaited between its answer and the hand-over: false hands nothing over,
+   *  and the submission rejects with {@link HandOverRefused}. */
+  submit(spec: JobSpec, handOver?: () => boolean): Promise<number>;
   /** Cancel: a queued job never starts, a running one is killed. False once it has ended. */
   kill(id: string): Promise<boolean>;
   list(): Promise<JobView[]>;
@@ -155,7 +157,7 @@ class TauriJobSupervisor implements JobSupervisor {
     })();
     return this.listening;
   }
-  async submit(spec: JobSpec): Promise<number> {
+  async submit(spec: JobSpec, handOver?: () => boolean): Promise<number> {
     await this.listen(); // before the job exists, so its first change cannot be missed
     // Started by the app's rules for the program, as the page's own runner starts it: ffmpeg's, and
     // whisper-cli's DLL folder as its working directory, without which it never loads on Windows.
@@ -166,7 +168,10 @@ class TauriJobSupervisor implements JobSupervisor {
           spec.steps.map(async (args) => (await launchSpec(spec.program, args, spec.cwd)).args),
         )
       : undefined;
-    return this.invoke<number>(steps?.length ? "jobs_submit_sequence" : "jobs_submit", {
+    const { invoke } = await import("@tauri-apps/api/core");
+    // The last wait is behind: what `handOver` answers now is what the app process is handed.
+    if (handOver && !handOver()) throw new HandOverRefused();
+    return invoke<number>(steps?.length ? "jobs_submit_sequence" : "jobs_submit", {
       spec: { ...spec, ...launch, ...(steps ? { steps } : {}) },
     });
   }
@@ -236,19 +241,26 @@ export function __resetJobSupervisor(): void {
 /** What a run reports when its `handOver` refused it ({@link supervisedRunner}): nothing was handed to the app process. */
 export const HAND_OVER_REFUSED = "the render was not handed over: nothing was started";
 
+/** A submission whose `handOver` said no ({@link JobSupervisor.submit}): nothing was handed to the app process. */
+export class HandOverRefused extends Error {
+  constructor() {
+    super(HAND_OVER_REFUSED);
+    this.name = "HandOverRefused";
+  }
+}
+
 /** A runner whose first ffmpeg run becomes job `id` in the supervisor, so the process outlives
  *  the page; anything else (the ffprobe that checks the result) runs on `base` as usual. Resolves
  *  like the runner it replaces: when the process ends, with its code and output, or "cancelled"
- *  once `signal` aborts. If the page dies first, the next page finds the job by its id. `handOver`, when given, is asked as
- *  the job is submitted, with nothing awaited between its answer and the submission: false hands nothing over, and the run
- *  resolves as a process that never started ({@link HAND_OVER_REFUSED}). */
+ *  once `signal` aborts. If the page dies first, the next page finds the job by its id. `handOver`, when given, is asked by the
+ *  supervisor after its last wait before the job is handed over (its launch prepared, its IPC loaded), with nothing awaited between its
+ *  answer and the hand-over: false hands nothing over, and the run resolves as a process that never started ({@link HAND_OVER_REFUSED}). */
 export function supervisedRunner(
   base: CommandRunner,
   sup: JobSupervisor,
   job: { id: string; lane: string; meta: Record<string, unknown>; handOver?: () => boolean },
 ): CommandRunner {
   let used = false;
-  const refused = (): boolean => job.handOver !== undefined && !job.handOver();
   const runner: CommandRunner = {
     runSequence(steps, signal, cwd, onStdout, audio) {
       if (used || !steps.length)
@@ -258,7 +270,6 @@ export function supervisedRunner(
           stderr: "render sequence already submitted or empty",
         });
       used = true;
-      if (refused()) return Promise.resolve({ code: -1, stdout: "", stderr: HAND_OVER_REFUSED });
       return runAsJob(
         sup,
         {
@@ -276,12 +287,12 @@ export function supervisedRunner(
         },
         signal,
         onStdout,
+        job.handOver,
       );
     },
     run(program, args, signal, cwd, onStdout) {
       if (program !== "ffmpeg" || used) return base.run(program, args, signal, cwd, onStdout);
       used = true;
-      if (refused()) return Promise.resolve({ code: -1, stdout: "", stderr: HAND_OVER_REFUSED });
       return runAsJob(
         sup,
         {
@@ -295,6 +306,7 @@ export function supervisedRunner(
         },
         signal,
         onStdout,
+        job.handOver,
       );
     },
   };
@@ -323,12 +335,14 @@ export function stageJobScratch(
 
 /** Run `spec` as a job of the app process and resolve the way a CommandRunner reports a process:
  *  when it ends, with its code and output, or "cancelled" once `signal` aborts (the job is killed).
- *  If the page dies first, the job runs on, and the next page finds it by its id. */
+ *  If the page dies first, the job runs on, and the next page finds it by its id. `handOver` goes to the supervisor's `submit`: refused,
+ *  nothing started, and the run resolves as such a process ({@link HAND_OVER_REFUSED}). */
 export function runAsJob(
   sup: JobSupervisor,
   spec: JobSpec,
   signal?: AbortSignal,
   onStdout?: (chunk: string) => void,
+  handOver?: () => boolean,
 ): Promise<CommandResult> {
   if (signal?.aborted) return Promise.resolve({ code: -1, stdout: "", stderr: "cancelled" });
   return new Promise<CommandResult>((resolve) => {
@@ -356,7 +370,7 @@ export function runAsJob(
     const onAbort = () => void sup.kill(spec.id).catch(() => undefined);
     signal?.addEventListener("abort", onAbort, { once: true });
     sup
-      .submit(spec)
+      .submit(spec, handOver)
       .then(async () => {
         // Cancelled while the job was being handed over: the kill may have reached the
         // supervisor before the job did, so send it again now that the job exists.
@@ -366,7 +380,11 @@ export function runAsJob(
         if (now?.state === "exited") finish(jobResult(now));
       })
       .catch((e) =>
-        finish({ code: -1, stdout: "", stderr: `could not start ${spec.program}: ${String(e)}` }),
+        finish(
+          e instanceof HandOverRefused
+            ? { code: -1, stdout: "", stderr: HAND_OVER_REFUSED }
+            : { code: -1, stdout: "", stderr: `could not start ${spec.program}: ${String(e)}` },
+        ),
       );
   });
 }

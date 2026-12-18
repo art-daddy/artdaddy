@@ -6505,9 +6505,10 @@ export async function prepareRenderSubmission(
       // Not bound to the turn: it is over by the time ffmpeg runs, and Stop, the next message or a
       // project switch must not kill a render nobody cancelled. Only the queue's signal reaches it.
       const base = ctx.detach?.() ?? ctx;
-      // The switches of the four threads, read once more as the render is handed to the app process, with nothing awaited between the reading
-      // and the hand-over (jobSupervisor.ts `handOver`; at the start of the run where no app process takes it): a plan they no longer allow (a
-      // switch turned off after the queue's door, while the export's delivery was prepared or while it waited behind another) is not handed
+      // The switches of the four threads, read once more as the render is handed to the app process, after the supervisor's last wait and with
+      // nothing awaited between the reading and the hand-over (jobSupervisor.ts `handOver`, asked by the supervisor once the launch is prepared
+      // and its IPC loaded; at the start of the run where no app process takes it): a plan they no longer allow (a switch turned off after the
+      // queue's door, while the export's delivery was prepared, while it waited behind another or while its launch was prepared) is not handed
       // over, and the export fails with nothing started. Try again builds it as they stand then, through the door. Read on the plan as it was
       // built: a copy of it is not known to `choicesBefore`.
       const shaped = shapedBySwitches(job.plan);

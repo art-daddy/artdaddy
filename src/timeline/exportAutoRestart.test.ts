@@ -39,7 +39,13 @@ import type { CommandResult, CommandRunner } from "../tools/command";
 import type { ClientToolContext } from "../tools/context";
 import { runProjectMutation } from "../tools/coordinator";
 import { __resetProjectJobs } from "../tools/genJobs";
-import { __resetJobSupervisor, __setJobSupervisor } from "../tools/jobSupervisor";
+import {
+  __resetJobSupervisor,
+  __setJobSupervisor,
+  EXPORT_PROTOCOL_VERSION,
+  jobSupervisor,
+  type JobSpec,
+} from "../tools/jobSupervisor";
 import { joinPath, ProjectStoreAccess } from "../tools/store";
 import { findChip, markChipSuspect } from "./chipTest";
 import { __resetDecodedFrames } from "./decodedFrames";
@@ -95,6 +101,40 @@ vi.mock("./chipTest", async (importOriginal) => {
     ...real,
     findChip: vi.fn(async () => ({ chip: null, events: [] })),
     markChipSuspect: vi.fn(),
+  };
+});
+// The desktop app's IPC, played by a test that drives the app's own supervisor (jobSupervisor.ts): `handle` answers a command it knows (and
+// undefined for one it does not, which goes on as it would anywhere else), `listen` the supervisor's events, and `duringLaunch` is told each
+// time the supervisor prepares a launch of a command (tauri.ts `launchSpec`). All three are cleared before every test.
+const bridge = vi.hoisted(() => ({
+  handle: null as null | ((cmd: string, args: Any) => Promise<unknown> | undefined),
+  listen: null as null | ((event: string, fn: (e: { payload: unknown }) => void) => () => void),
+  duringLaunch: null as null | (() => void),
+}));
+vi.mock("@tauri-apps/api/core", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@tauri-apps/api/core")>();
+  return {
+    ...real,
+    invoke: (cmd: string, args?: Any, options?: Any) =>
+      bridge.handle?.(cmd, args ?? {}) ?? real.invoke(cmd, args, options),
+  };
+});
+vi.mock("@tauri-apps/api/event", async (importOriginal) => {
+  const real = await importOriginal<typeof import("@tauri-apps/api/event")>();
+  return {
+    ...real,
+    listen: async (event: string, fn: Any, options?: Any) =>
+      bridge.listen ? bridge.listen(event, fn) : real.listen(event, fn, options),
+  };
+});
+vi.mock("../tools/tauri", async (importOriginal) => {
+  const real = await importOriginal<typeof import("../tools/tauri")>();
+  return {
+    ...real,
+    launchSpec: async (...args: Parameters<typeof real.launchSpec>) => {
+      bridge.duringLaunch?.();
+      return real.launchSpec(...args);
+    },
   };
 });
 
@@ -160,6 +200,9 @@ beforeEach(() => {
   pc.holdCall = 0;
   pc.hold = null;
   held.send = false;
+  bridge.handle = null;
+  bridge.listen = null;
+  bridge.duringLaunch = null;
 });
 
 class Fs extends MemFs {
@@ -1938,6 +1981,147 @@ describe("an export whose final x264 runs four threads (art-daddy/backlog#596)",
     t.jobs.exit(t.jobs.submitted[0].id, 0);
     await whenExportsSettle();
     expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
+  });
+
+  // Review of art-daddy/artdaddy#190, round 6 (blocking): the hand-over was asked before the app's own supervisor had prepared the launch (the
+  // program's launch rules, the import of its IPC), so the switch turned off in between still sent the four threads, now without the restart that
+  // makes them safe. Played through the app's own supervisor (jobSupervisor.ts), its IPC answered by FakeJobs: the switches are read after the
+  // supervisor's last wait, and a switch off by then sends nothing.
+  describe("through the desktop app's own supervisor, its IPC played by FakeJobs", () => {
+    /** The app's supervisor over `jobs`, as the desktop app makes it, and every submission its IPC sends, in order. */
+    async function overIpc(jobs: FakeJobs) {
+      const sent: { cmd: string; spec: JobSpec }[] = [];
+      const delivery = jobs.delivery!;
+      bridge.handle = (cmd, args) => {
+        const id = String(args.id);
+        switch (cmd) {
+          case "jobs_launch_id":
+            return jobs.launchId();
+          case "jobs_export_protocol":
+            return Promise.resolve(EXPORT_PROTOCOL_VERSION);
+          case "jobs_submit":
+          case "jobs_submit_sequence": {
+            // As it crosses to the app process: a copy.
+            const spec = JSON.parse(JSON.stringify(args.spec)) as JobSpec;
+            sent.push({ cmd, spec });
+            return jobs.submit(spec);
+          }
+          case "jobs_kill":
+            return jobs.kill(id);
+          case "jobs_list":
+            return jobs.list();
+          case "jobs_commit":
+            return jobs.commit(id);
+          case "jobs_forget":
+            return jobs.forget(id);
+          case "jobs_stage_render_scratch":
+            return delivery.stageScratch(id, args.files, args.fonts);
+          case "jobs_prepare_export":
+            return delivery.prepare(
+              id,
+              args.projectDir,
+              args.stagePath,
+              args.destPath,
+              args.source,
+            );
+          case "jobs_verify_export":
+            return delivery.verify(id);
+          case "jobs_publish_export":
+            return delivery.publish(id);
+          case "jobs_cancel_export":
+            return delivery.cancel(id);
+          case "jobs_fail_export":
+            return delivery.fail(id);
+          case "jobs_complete_export":
+            return delivery.complete(id);
+          case "jobs_copy_export":
+            return delivery.copy(id);
+          case "jobs_export_intents":
+            return delivery.list();
+        }
+        return undefined;
+      };
+      bridge.listen = (event, fn) =>
+        event === "jobs:changed"
+          ? jobs.subscribe((view) => fn({ payload: view }))
+          : event === "jobs:stdout"
+            ? jobs.subscribe(
+                () => undefined,
+                (id, chunk) => fn({ payload: { id, chunk } }),
+              )
+            : () => undefined;
+      // The page finds the app's supervisor only inside the desktop app.
+      const previous = Object.getOwnPropertyDescriptor(window, "__TAURI_INTERNALS__");
+      Object.defineProperty(window, "__TAURI_INTERNALS__", { configurable: true, value: {} });
+      try {
+        __resetJobSupervisor();
+        const sup = await jobSupervisor();
+        expect(sup, "the desktop app's own supervisor").not.toBeNull();
+        expect(sup).not.toBe(jobs);
+        __setJobSupervisor(sup);
+      } finally {
+        if (previous) Object.defineProperty(window, "__TAURI_INTERNALS__", previous);
+        else delete (window as Any).__TAURI_INTERNALS__;
+      }
+      return sent;
+    }
+    const finals = (sent: { cmd: string; spec: JobSpec }[]) =>
+      sent.map(({ cmd, spec }) => ({ cmd, ...finalX264(spec) }));
+
+    it("sends the four threads once while the switches stay on, and delivers the file", async () => {
+      const t = await uhd();
+      const sent = await overIpc(t.jobs);
+      let launches = 0;
+      bridge.duringLaunch = () => void launches++;
+      const first = await t.exportNow();
+      expect(first.ok, JSON.stringify(first)).not.toBe(false);
+      await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 10_000 });
+      expect(launches, "the supervisor prepared the launch").toBeGreaterThan(0);
+      expect(finals(sent)).toEqual([{ cmd: "jobs_submit_sequence", ...FOUR }]);
+      t.jobs.exit(sent[0].spec.id, 0);
+      expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "done" });
+      await whenExportsSettle();
+      expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
+      expect(finals(sent), "sent once").toHaveLength(1);
+    });
+
+    it("sends nothing when memory_restart is turned off while the supervisor prepares the launch, and its Try again runs the old count", async () => {
+      const t = await uhd();
+      const sent = await overIpc(t.jobs);
+      let turned = false;
+      bridge.duringLaunch = () => {
+        if (turned) return;
+        turned = true;
+        __setExportFlag("memory_restart", false);
+      };
+      const first = await t.exportNow();
+      expect(first.ok, JSON.stringify(first)).not.toBe(false);
+      await vi.waitFor(
+        () => expect(turned, "the switch went off as the launch was prepared").toBe(true),
+        {
+          timeout: 10_000,
+        },
+      );
+      // What is left of the hand-over once the launch is prepared waits on nothing but the event loop.
+      await flush(40);
+      expect(finals(sent), "nothing was sent to the app process").toEqual([]);
+      expect(t.jobs.submitted, "nothing was started").toHaveLength(0);
+      expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "failed" });
+      expect(listExportRecords()[0]).toMatchObject({
+        job_id: first.job_id,
+        state: "failed",
+        canRetry: true,
+      });
+      expect(restartDecisions(), "nothing starts it again by itself").toEqual([]);
+      await retryExport(first.job_id);
+      await vi.waitFor(() => expect(sent).toHaveLength(1), { timeout: 10_000 });
+      expect(finals(sent), "Try again: as an export started with the switch off").toEqual([
+        { cmd: "jobs_submit_sequence", ...OLD },
+      ]);
+      t.jobs.exit(sent[0].spec.id, 0);
+      await whenExportsSettle();
+      expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
+    });
   });
 
   // The native exporter QA's conformance step queues a structured clone of the product's plan (scripts/qa/exporterConformance.ts): the queue
