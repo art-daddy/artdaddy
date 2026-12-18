@@ -518,12 +518,13 @@ function colorFilters(color: unknown): string[] {
 /** Ordered per-clip effects -> ffmpeg filters (mirrors renderer.py::_compile_effect). `pxScale` is the factor a look drawn
  *  at its own size (FrameWindow `composite`) scales every size in pixels by: the blur's radius, the sharpen and clarity
  *  kernels (odd, 3 at the least) and denoise's spatial strengths (its temporal ones stay). 1, an export's, leaves every
- *  filter as it always was. */
+ *  filter as it always was. `marks.custom` is set to the index in the result where the first `custom` effect's text starts. */
 function effectFilters(
   effects: unknown,
   clipId: unknown,
   warnings: string[],
   pxScale = 1,
+  marks: { custom?: number } = {},
 ): string[] {
   if (!Array.isArray(effects)) return [];
   const out: string[] = [];
@@ -578,6 +579,7 @@ function effectFilters(
     } else if (type === "custom") {
       const raw = String(p.expr ?? p.filter ?? "").trim();
       if (raw) {
+        marks.custom ??= out.length;
         out.push(raw);
         warnings.push(`clip ${clipId}: UNVERIFIED custom effect injected: ${raw}`);
       }
@@ -1071,6 +1073,8 @@ interface VRec {
   sizeH: Animatable | undefined;
   posCenter: boolean;
   preAlpha: string[];
+  /** Where in `preAlpha` the first `custom` effect's filter text starts, or null when the clip has none: a contained clip's bars go in there (art-daddy/backlog#771). */
+  customFrom: number | null;
   glow: unknown;
   blend: BlendKind;
   transition: ResolvedTransition | null;
@@ -1988,6 +1992,9 @@ function buildSingleRenderCommand(
     // resolved — render.ts's old inline scan.
     const holdDur = pc.visibility.holdSec;
     const vfade = (clip.fade ?? {}) as { in?: number; out?: number };
+    const colour = colorFilters(pc.media.color);
+    const marks: { custom?: number } = {};
+    const effectsText = effectFilters(clip.effects, clip.id, warnings, pxScale, marks);
     vrecs.push({
       inputIdx: inputs.length - 1,
       ord: vord,
@@ -2010,10 +2017,8 @@ function buildSingleRenderCommand(
       sizeW: ta.sizeW,
       sizeH: ta.sizeH,
       posCenter: ta.posCenter,
-      preAlpha: [
-        ...colorFilters(pc.media.color),
-        ...effectFilters(clip.effects, clip.id, warnings, pxScale),
-      ],
+      preAlpha: [...colour, ...effectsText],
+      customFrom: marks.custom === undefined ? null : colour.length + marks.custom,
       glow: clip.glow ?? glowFromEffects(clip.effects),
       blend: pc.media.blend,
       transition: pc.transition,
@@ -2319,8 +2324,12 @@ function buildSingleRenderCommand(
     // The per-frame zoom, appended as the clip's LAST filter (UJ-007): grade, effects, glow and
     // rotate size their state on the first frame they see, so they run at one size before it.
     let zoom: string | null = null;
-    // The clip's grade and effects, then the transparent bars of a contained clip that has any of them (below).
+    // The clip's grade and effects, with the transparent bars of a contained clip that has any of them in their place (below).
     let graded: readonly string[] = r.preAlpha;
+    // A contained clip's bars when they go in after its glow's bloom (below), else empty.
+    let barsAfterGlow: readonly string[] = [];
+    // The clip's glow (bloom), or null.
+    const glow = parseGlow(r.glow);
     if (wAnimated || hAnimated) {
       // Animated size (Ken Burns zoom): scale to the per-frame box PRESERVING
       // the source aspect — cover fills the box (crop overflow), contain fits
@@ -2345,22 +2354,29 @@ function buildSingleRenderCommand(
           break;
         case "contain": {
           pixels.push(`scale=${w}:${h}:force_original_aspect_ratio=decrease`);
-          // art-daddy/backlog#771: the bars are added AFTER the clip's grade and effects. Added before, they went through them:
-          // ffmpeg gives the pad the format the filter after it takes, and exposure, temperature, tint, vibrance, levels, wheels,
-          // curves, denoise and vignette take none with an alpha plane, so `black@0` came out opaque black over the layers below
-          // (a chroma key wrote the bars' alpha itself, a blur spread the picture into them, grain its noise). `format=yuva420p`
-          // first: a pad right after an RGB grade took the grade's format and its bars stayed opaque (measured on the bundled
-          // ffmpeg). The preview grades only the picture too (scene.ts fitRects). A clip with neither keeps its graph. After
-          // them the pad never makes the picture smaller: a custom effect can enlarge it, and a pad smaller than its input fails
-          // the whole graph (a picture so enlarged is drawn from its box's corner, as an enlarged one always was).
-          if (r.preAlpha.length === 0)
-            pixels.push(`pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black@0`);
-          else
+          // art-daddy/backlog#771: the bars are added AFTER the clip's grade, its effects and its glow. Added before, they went through
+          // them: ffmpeg gives the pad the format the filter after it takes, and exposure, temperature, tint, vibrance, levels, wheels,
+          // curves, denoise and vignette take none with an alpha plane, so `black@0` came out opaque black over the layers below (a
+          // chroma key wrote the bars' alpha itself, a blur spread the picture into them, grain its noise), and a glow's bloom took
+          // their black in at the picture's edges. `format=yuva420p` first: a pad right after an RGB grade took the grade's format and
+          // its bars stayed opaque (measured on the bundled ffmpeg). The preview grades only the picture too (scene.ts fitRects).
+          // A `custom` effect is raw ffmpeg text written against the box WITH its bars (a `crop=300:150` of a 320 x 180 box: on the
+          // picture alone, 180 x 180, ffmpeg refuses it and the whole export fails), so the bars go in just before it, and it, the
+          // effects after it and the glow see the box as they always did. `format=yuva420p` there too when it comes first: a custom
+          // that scales the box takes any format, so a pad before it took the source's and its bars came out opaque black (measured
+          // on the bundled ffmpeg). A clip with nothing to run on its picture keeps its graph.
+          const pad = `pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black@0`;
+          const onPicture = r.customFrom ?? r.preAlpha.length;
+          if (r.customFrom === null && glow !== null) barsAfterGlow = ["format=yuva420p", pad];
+          else if (onPicture > 0)
             graded = [
-              ...r.preAlpha,
+              ...r.preAlpha.slice(0, onPicture),
               "format=yuva420p",
-              `pad=w='max(ceil(iw/2)*2,${w})':h='max(ceil(ih/2)*2,${h})':x=(ow-iw)/2:y=(oh-ih)/2:color=black@0`,
+              pad,
+              ...r.preAlpha.slice(onPicture),
             ];
+          else if (r.customFrom === 0) pixels.push("format=yuva420p", pad);
+          else pixels.push(pad);
           break;
         }
         default:
@@ -2622,8 +2638,7 @@ function buildSingleRenderCommand(
       return `${lead}${fromPad ? "" : ","}${steps.join(",")}${turnAndFit ? "" : `[v${i}]`}`;
     };
     // Glow (soft bloom) is spliced between the texture stage and the alpha stage:
-    // brighten highlights, blur, screen-blend back, then apply rotate/opacity.
-    const glow = parseGlow(r.glow);
+    // brighten highlights, blur, screen-blend back, then a contained clip's bars (art-daddy/backlog#771, above), then apply rotate/opacity.
     if (glow) {
       chains.push(`${parts.join(",")}[g${i}]`);
       chains.push(`[g${i}]split=2[g${i}a][g${i}b]`);
@@ -2631,7 +2646,7 @@ function buildSingleRenderCommand(
         `[g${i}b]lutyuv=y='if(gt(val,200),val,16)':u=128:v=128,gblur=sigma=${(glow.sig * pxScale).toFixed(4)}[g${i}bl]`,
       );
       chains.push(`[g${i}a][g${i}bl]blend=c0_mode=screen:c0_opacity=${glow.op.toFixed(4)}[g${i}o]`);
-      chains.push(finish(`[g${i}o]`, true, alpha));
+      chains.push(finish(`[g${i}o]`, true, [...barsAfterGlow, ...alpha]));
     } else if (leanMask) {
       // The picture, then its mask stream, merged at the very START of the alpha stage: alphamerge replaces the alpha plane, so anything that touches alpha
       // (opacity, crossfade, fade) must come after it, where it multiplies the aperture exactly as it multiplied the geq's 0 or 1. A turn comes after them all.

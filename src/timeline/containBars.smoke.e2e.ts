@@ -2,12 +2,16 @@
 // effect it carries. The bars are padded transparent (`black@0`); padded before the grade and the effects, they went
 // through them: exposure, temperature, tint, vibrance, levels, wheels, curves, denoise, vignette and a chroma key made
 // them opaque black, a blur spread the picture into them and grain drew its noise on them, in the export and in every
-// look. Every colour knob and every video effect of the catalog (read from the registry, so a new one is walked too)
-// renders a square picture contained in a 16:9 box over a red layer, through buildRenderCommand on the bundled ffmpeg,
-// as an export and as a look at one frame; and a contained photo, held once and graded once, held and graded on every
-// frame, or read for every frame. Every pixel of both bars must be the layer beneath, the picture must be drawn, and
-// its grade or effect must still change it. The bars now come after the effects, so a custom effect that enlarges the
-// picture past its box must still render.
+// look; and a glow's bloom took their black in at the picture's edges. Every colour knob and every video effect of the
+// catalog (read from the registry, so a new one is walked too, and a param that does nothing at its default is walked
+// on its own) renders a picture contained in a 16:9 box over a red layer, with bars left and right of it (a square) and
+// above and below it (a wide picture), through buildRenderCommand on the bundled ffmpeg, as an export and as a look at
+// one frame; and so does a contained photo, held once and graded once, held and graded on every frame, or read for every
+// frame. Every pixel of the bars, up to the picture's edge, must be the layer beneath, the picture must be drawn, and its
+// grade or effect must still change it (a wheel's hue, from the same amount at the neutral hue). A glow must bloom a
+// contained picture as it blooms the same picture with no bars. A `custom` effect is ffmpeg text written against the box
+// with its bars, so it still gets that box: a fixed-size crop of it keeps rendering, and a custom that shrinks or
+// enlarges it is drawn from the box's corner, every pixel of it, as it always was.
 // Run: npx vitest run --config vitest.smoke.config.ts src/timeline/containBars.smoke.e2e.ts
 import { spawn } from "node:child_process";
 import { promises as fsp } from "node:fs";
@@ -30,17 +34,42 @@ type Any = any; // eslint-disable-line @typescript-eslint/no-explicit-any
 const W = 320;
 const H = 180;
 const FPS = 30;
-/** The contained picture is a square, so its box (the canvas) keeps bars of 70 pixels on each side of it. */
-const SIDE = 180;
-const LEFT = (W - SIDE) / 2;
 /** The frame each case reads: past what a temporal effect (motion, denoise) looks back on. */
 const FRAME = 12;
 const dir = path.join(os.tmpdir(), `artdaddy-containbars-${Date.now()}`);
 let ctx: ClientToolContext;
+/** The red layer every contained picture is drawn over. */
 let beneath: string;
-let video: string;
-let photo: string;
+/** A black and a white layer, without loss: a layer's alpha is read from the same frame drawn over each. */
+let blackLayer: string;
+let whiteLayer: string;
+/** A white square, all of it bright enough for a glow's bloom, without loss. */
+let whiteSquare: string;
 let lut: string;
+
+/** Where a picture lands on the canvas, in pixels: [x, x + w) by [y, y + h). */
+interface Rect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+const centred = (w: number, h: number): Rect => ({ x: (W - w) / 2, y: (H - h) / 2, w, h });
+/** The contained pictures: a square keeps bars left and right of it, a wide picture above and below it. Every edge of
+ *  each falls on an even pixel, where the frame's 4:2:0 chroma has one. */
+const SHAPES: Array<Rect & { name: string; tag: string }> = [
+  { name: "a square, bars left and right", tag: "square", ...centred(180, 180) },
+  { name: "a wide picture, bars above and below", tag: "wide", ...centred(320, 100) },
+];
+const SQUARE = SHAPES[0];
+interface Frames {
+  export: Buffer;
+  look: Buffer;
+}
+/** Each shape's picture, as a video and as a photo, and the frames it gives contained with no grade. */
+const pictures = new Map<string, { video: string; photo: string; plain: Frames }>();
+/** The frames of the red layer alone. */
+let under: Frames;
 
 /** The ffmpeg the app ships. */
 function ffmpegPath(): string {
@@ -81,12 +110,13 @@ const layer = (id: string, z: number, media: string, extra: Any = {}): Any => ({
     },
   ],
 });
-/** The red layer, and over it (unless `contained` is null) `media` contained in the canvas with `contained`'s fields. */
-const scene = (contained: Any | null, media = video): Timeline =>
+/** `below` (the red layer unless told), and over it (unless `contained` is null) `media` contained in the canvas with
+ *  `contained`'s fields. */
+const scene = (contained: Any | null, media = "", below = beneath): Timeline =>
   ({
     canvas: { width: W, height: H, fps: FPS },
     tracks: [
-      layer("beneath", 0, beneath, { fit: "stretch" }),
+      layer("beneath", 0, below, { fit: "stretch" }),
       ...(contained ? [layer("contained", 1, media, { fit: "contain", ...contained })] : []),
     ],
   }) as Timeline;
@@ -136,45 +166,63 @@ async function lookFrame(tl: Timeline, tag: string): Promise<Buffer> {
   return fsp.readFile(out);
 }
 
-const PLANES: Array<[name: string, offset: number, width: number, height: number]> = [
-  ["Y", 0, W, H],
-  ["U", W * H, W / 2, H / 2],
-  ["V", (W * H * 5) / 4, W / 2, H / 2],
-];
-/** The columns of the bars and of the picture, kept 2 pixels clear of the picture's edge. */
-const inBars = (x: number): boolean => x < LEFT - 2 || x >= LEFT + SIDE + 2;
-const inPicture = (x: number): boolean => x >= LEFT + 2 && x < LEFT + SIDE - 2;
+/** The export and the look, each read at frame FRAME. */
+const RENDERS: Array<[kind: keyof Frames, render: (tl: Timeline, tag: string) => Promise<Buffer>]> =
+  [
+    ["export", (tl, tag) => exportFrame(tl, tag)],
+    ["look", lookFrame],
+  ];
 
-/** The largest difference between two yuv420p frames over the columns `keep` takes (a chroma sample counts when both
- *  columns it covers are taken), and where it is. */
-function worst(a: Buffer, b: Buffer, keep: (x: number) => boolean): { diff: number; at: string } {
+/** yuv420p: each plane, where it starts, and how many pixels a side one of its samples covers. */
+const PLANES: Array<[name: string, offset: number, sub: number]> = [
+  ["Y", 0, 1],
+  ["U", W * H, 2],
+  ["V", (W * H * 5) / 4, 2],
+];
+type Mask = (x: number, y: number) => boolean;
+const inside =
+  (r: Rect): Mask =>
+  (x, y) =>
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+const outside =
+  (r: Rect): Mask =>
+  (x, y) =>
+    !inside(r)(x, y);
+
+/** The largest difference between frame `a` and frame `b` moved by (dx, dy) (even: chroma moves by whole samples) over
+ *  every pixel `keep` takes, up to its edge (a chroma sample counts when all the pixels it covers are taken), and where
+ *  it is. */
+function worst(a: Buffer, b: Buffer, keep: Mask, dx = 0, dy = 0): { diff: number; at: string } {
   expect(a.length, "frame size").toBe((W * H * 3) / 2);
   expect(b.length, "frame size").toBe((W * H * 3) / 2);
   let diff = 0;
   let at = "nowhere";
-  for (const [name, offset, width, height] of PLANES) {
-    const step = W / width;
-    for (let y = 0; y < height; y++)
+  for (const [name, offset, sub] of PLANES) {
+    const width = W / sub;
+    for (let y = 0; y < H / sub; y++)
       for (let x = 0; x < width; x++) {
-        if (!keep(x * step) || !keep(x * step + step - 1)) continue;
-        const i = offset + y * width + x;
-        const d = Math.abs(a[i] - b[i]);
-        if (d > diff) {
-          diff = d;
-          at = `${name}(${x},${y}) ${a[i]} where beneath is ${b[i]}`;
+        let kept = true;
+        for (let j = 0; j < sub; j++)
+          for (let i = 0; i < sub; i++) kept &&= keep(x * sub + i, y * sub + j);
+        if (!kept) continue;
+        const p = a[offset + y * width + x];
+        const q = b[offset + (y + dy / sub) * width + x + dx / sub];
+        if (Math.abs(p - q) > diff) {
+          diff = Math.abs(p - q);
+          at = `${name}(${x},${y}) ${p} where the other is ${q}`;
         }
       }
   }
   return { diff, at };
 }
 
-/** The share of the picture's pixels whose luma or chroma differs from `b`'s by more than 8. */
-function shareDiffering(a: Buffer, b: Buffer): number {
+/** The share of the pixels `keep` takes whose luma or chroma differs from `b`'s by more than 8. */
+function shareDiffering(a: Buffer, b: Buffer, keep: Mask): number {
   let differing = 0;
   let all = 0;
   for (let y = 0; y < H; y++)
     for (let x = 0; x < W; x++) {
-      if (!inPicture(x)) continue;
+      if (!keep(x, y)) continue;
       all++;
       const c = (y >> 1) * (W / 2) + (x >> 1);
       const d = Math.max(
@@ -187,22 +235,53 @@ function shareDiffering(a: Buffer, b: Buffer): number {
   return differing / all;
 }
 
-/** The three things every case must show, in one of its frames. A quarter of the picture differing from the layer
- *  beneath is enough to say it is drawn: a chroma key takes a third of the test picture off, and some of it is red. */
-function expectContained(kind: string, got: Buffer, under: Buffer, plain: Buffer | null): void {
-  const bars = worst(got, under, inBars);
+/** The three things every case must show, in one of its frames: every pixel of the bars is the layer `below`, the
+ *  picture is drawn, and the grade or effect changes it from `without` (the same clip without them). A quarter of the
+ *  picture differing from the layer beneath is enough to say it is drawn: a chroma key takes a third of the test
+ *  picture off, and some of it is red. */
+function expectContained(
+  kind: string,
+  got: Buffer,
+  below: Buffer,
+  without: Buffer | null,
+  picture: Rect,
+): void {
+  const bars = worst(got, below, outside(picture));
   const where = `${kind}: the bars cover the layer beneath at ${bars.at}`;
   expect(bars.diff, where).toBeLessThanOrEqual(1);
-  expect(shareDiffering(got, under), `${kind}: the picture is drawn`).toBeGreaterThan(0.25);
-  if (plain)
+  expect(
+    shareDiffering(got, below, inside(picture)),
+    `${kind}: the picture is drawn`,
+  ).toBeGreaterThan(0.25);
+  if (without)
     expect(
-      worst(got, plain, inPicture).diff,
+      worst(got, without, inside(picture)).diff,
       `${kind}: the grade or effect reaches the picture`,
     ).toBeGreaterThan(0);
 }
 
-/** A value of each colour knob that changes the picture (exportRange.smoke.e2e.ts picks them the same way), with what it needs. */
-function gradeFor(key: string, type: string, def: unknown): Record<string, unknown> {
+/** A grade as the registry stores it. */
+function graded(patch: Record<string, unknown>): Record<string, unknown> {
+  const resolved = resolveGrade(patch);
+  expect(resolved.error).toBeUndefined();
+  return resolved.grade!;
+}
+
+/** A video effect with `params` (the rest at their defaults), as the registry stores it. */
+function effect(type: string, params: Record<string, unknown> = {}): Record<string, unknown> {
+  const resolved = resolveEffect({ type, params }, "video");
+  expect(resolved.error, type).toBeUndefined();
+  return resolved.effect!;
+}
+
+/** A value of each colour knob that changes the picture (exportRange.smoke.e2e.ts picks them the same way), with what
+ *  it needs to act, and that alone (`without`): a wheel's hue turns its amount, so a hue must change the picture from
+ *  the same amount at the neutral hue, or a hue that went nowhere would pass on its amount. */
+function gradeFor(
+  key: string,
+  type: string,
+  def: unknown,
+): { color: Record<string, unknown>; without: Record<string, unknown> | null } {
   const value =
     key === "lut"
       ? lut
@@ -218,47 +297,77 @@ function gradeFor(key: string, type: string, def: unknown): Record<string, unkno
             ? def + (def > 1 ? def * 0.25 : 0.25)
             : undefined;
   expect(value, `new colour knob ${key} needs a value that changes the picture`).toBeDefined();
-  const context = key.endsWith("Hue") ? { [key.replace(/Hue$/, "Amount")]: 0.35 } : {};
-  const resolved = resolveGrade({ ...context, [key]: value });
-  expect(resolved.error).toBeUndefined();
-  return resolved.grade!;
+  const context = key.endsWith("Hue") ? { [key.replace(/Hue$/, "Amount")]: 0.35 } : null;
+  return { color: graded({ ...context, [key]: value }), without: context && graded(context) };
 }
 
+type Param = { key: string; type: string; default: unknown; maximum: number | null };
 const COLOUR_KNOBS = allEffects()
   .filter((effect) => effect.kind === "color")
-  .flatMap((effect) => effect.params as Array<{ key: string; type: string; default: unknown }>);
-const CASES: Array<{ name: string; fields: () => Any }> = [
+  .flatMap((effect) => effect.params as Param[]);
+/** A video effect's param that does nothing at its default (0) is walked on its own too: at half its maximum, its
+ *  effect's other numbers at 0, so it must reach the picture by itself (clarity's dehaze, under its default sharpening,
+ *  was never walked). */
+const ALONE = allEffects()
+  .filter((effect) => effect.kind === "video")
+  .flatMap((effect) => {
+    const numbers = (effect.params as Param[]).filter((p) => p.type === "number");
+    return numbers
+      .filter((p) => p.default === 0)
+      .map((p) => ({
+        name: `effect ${effect.id}, ${p.key} alone`,
+        type: effect.id,
+        params: Object.fromEntries(numbers.map((q) => [q.key, q === p ? (p.maximum ?? 1) / 2 : 0])),
+      }));
+  });
+/** Every case: the contained clip's fields, and the fields of the same clip without what the case is about (null: no
+ *  grade or effect at all). */
+const CASES: Array<{ name: string; make: () => { fields: Any; without: Any | null } }> = [
   ...COLOUR_KNOBS.map((knob) => ({
     name: `colour ${knob.key}`,
-    fields: () => ({ color: gradeFor(knob.key, knob.type, knob.default) }),
+    make: () => {
+      const { color, without } = gradeFor(knob.key, knob.type, knob.default);
+      return { fields: { color }, without: without && { color: without } };
+    },
   })),
   ...typesFor("video").map((type) => ({
     name: `effect ${type}`,
-    fields: () => {
-      const resolved = resolveEffect(
-        { type, ...(type === "custom" ? { params: { expr: "hue=s=0" } } : {}) },
-        "video",
-      );
-      expect(resolved.error).toBeUndefined();
-      return { effects: [resolved.effect] };
-    },
+    make: () => ({
+      fields: { effects: [effect(type, type === "custom" ? { expr: "hue=s=0" } : {})] },
+      without: null,
+    }),
+  })),
+  ...ALONE.map(({ name, type, params }) => ({
+    name,
+    make: () => ({ fields: { effects: [effect(type, params)] }, without: null }),
   })),
 ];
-
-let under: { export: Buffer; look: Buffer };
-let plain: { export: Buffer; look: Buffer };
+const WALK = SHAPES.flatMap((shape) =>
+  CASES.map((c) => ({ ...c, shape, label: `${c.name}, ${shape.name}` })),
+);
 
 beforeAll(async () => {
   await fsp.mkdir(dir, { recursive: true });
   ctx = mkCtx(dir);
   const enc = ["-c:v", "libx264", "-pix_fmt", "yuv420p"];
-  beneath = path.join(dir, "beneath.mp4");
-  await ff(["-y", "-f", "lavfi", "-i", `color=c=red:s=${W}x${H}:r=${FPS}:d=1`, ...enc, beneath]);
-  const square = `testsrc2=size=${SIDE}x${SIDE}:rate=${FPS}`;
-  video = path.join(dir, "square.mp4");
-  await ff(["-y", "-f", "lavfi", "-i", `${square}:duration=1`, ...enc, video]);
-  photo = path.join(dir, "square.png");
-  await ff(["-y", "-f", "lavfi", "-i", square, "-frames:v", "1", "-pix_fmt", "rgb24", photo]);
+  const lossless = ["-c:v", "libx264", "-qp", "0", "-pix_fmt", "yuv420p"];
+  const solid = async (name: string, colour: string, size: string, codec: string[]) => {
+    const file = path.join(dir, `${name}.mp4`);
+    await ff([
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      `color=c=${colour}:s=${size}:r=${FPS}:d=1`,
+      ...codec,
+      file,
+    ]);
+    return file;
+  };
+  beneath = await solid("beneath", "red", `${W}x${H}`, enc);
+  blackLayer = await solid("black", "black", `${W}x${H}`, lossless);
+  whiteLayer = await solid("white", "white", `${W}x${H}`, lossless);
+  whiteSquare = await solid("white-square", "white", `${SQUARE.w}x${SQUARE.h}`, lossless);
   // A LUT that turns red over (the one exportRange.smoke.e2e.ts grades with).
   lut = path.join(dir, "contain-bars.cube");
   const rows = ['TITLE "Contain bars"', "LUT_3D_SIZE 2", "DOMAIN_MIN 0 0 0", "DOMAIN_MAX 1 1 1"];
@@ -269,53 +378,255 @@ beforeAll(async () => {
     export: await exportFrame(scene(null), "beneath"),
     look: await lookFrame(scene(null), "beneath"),
   };
-  plain = {
-    export: await exportFrame(scene({}), "plain"),
-    look: await lookFrame(scene({}), "plain"),
-  };
-}, 120_000);
+  for (const shape of SHAPES) {
+    const source = `testsrc2=size=${shape.w}x${shape.h}:rate=${FPS}`;
+    const video = path.join(dir, `${shape.tag}.mp4`);
+    await ff(["-y", "-f", "lavfi", "-i", `${source}:duration=1`, ...enc, video]);
+    const photo = path.join(dir, `${shape.tag}.png`);
+    await ff(["-y", "-f", "lavfi", "-i", source, "-frames:v", "1", "-pix_fmt", "rgb24", photo]);
+    const plain = {
+      export: await exportFrame(scene({}, video), `${shape.tag}-plain`),
+      look: await lookFrame(scene({}, video), `${shape.tag}-plain`),
+    };
+    pictures.set(shape.tag, { video, photo, plain });
+  }
+}, 300_000);
 
 afterAll(async () => {
   await fsp.rm(dir, { recursive: true, force: true }).catch(() => undefined);
 });
 
-it("an ungraded contained picture shows the layer beneath through its bars (the control)", () => {
-  expectContained("export", plain.export, under.export, null);
-  expectContained("look", plain.look, under.look, null);
-});
+it.each(SHAPES)(
+  "$name, ungraded, shows the layer beneath through its bars (the control)",
+  (shape) => {
+    const { plain } = pictures.get(shape.tag)!;
+    for (const [kind] of RENDERS) expectContained(kind, plain[kind], under[kind], null, shape);
+  },
+);
 
-it("the walk holds the knob the card was found with, so it cannot pass empty", () => {
+it("the walk holds the knob the card was found with, a wheel's hue and dehaze, so it cannot pass empty", () => {
   expect(CASES.map((c) => c.name)).toEqual(
-    expect.arrayContaining(["colour vibrance", "effect vignette", "effect chroma"]),
+    expect.arrayContaining([
+      "colour vibrance",
+      "colour midsHue",
+      "effect vignette",
+      "effect chroma",
+      "effect glow",
+      "effect clarity, dehaze alone",
+    ]),
   );
 });
 
-it.each(CASES)(
-  "$name: the bars stay transparent in the export and in a look",
+// A loop, not it.each: it.each cuts a $value in a test's name at 40 characters.
+for (const { name, make, shape, label } of WALK)
+  it(`${label}: the bars stay transparent in the export and in a look`, async () => {
+    const { fields, without } = make();
+    const { video, plain } = pictures.get(shape.tag)!;
+    const tag = `${shape.tag}-${name.replace(/\W+/g, "-")}`;
+    for (const [kind, render] of RENDERS) {
+      const base = without ? await render(scene(without, video), `${tag}-without`) : plain[kind];
+      expectContained(kind, await render(scene(fields, video), tag), under[kind], base, shape);
+    }
+  }, 60_000);
+
+it.each([
+  { name: "alone", fields: {} },
+  { name: "after a grade", fields: { color: { vibrance: 1 } } },
+])(
+  "a custom effect that enlarges the box past the canvas still renders, $name, in the export and in a look",
   async ({ name, fields }) => {
-    const tl = scene(fields());
-    const tag = name.replace(/\W+/g, "-");
-    expectContained("export", await exportFrame(tl, tag), under.export, plain.export);
-    expectContained("look", await lookFrame(tl, tag), under.look, plain.look);
+    // A custom effect gets the box with its bars (below), and a pad smaller than its input fails the whole graph.
+    const tl = scene(
+      { ...fields, effects: [effect("custom", { expr: "scale=iw*2+1:ih*2+1" })] },
+      pictures.get(SQUARE.tag)!.video,
+    );
+    for (const [kind, render] of RENDERS)
+      expect(
+        shareDiffering(
+          await render(tl, `custom-enlarges-${name.replace(/\W+/g, "-")}`),
+          under[kind],
+          inside(SQUARE),
+        ),
+        `${kind}: the picture is drawn`,
+      ).toBeGreaterThan(0.25);
   },
   60_000,
 );
 
-it("a custom effect that enlarges the picture past its box still renders, in the export and in a look", async () => {
-  // The bars now come after the effects, and a pad smaller than its input would fail the whole graph.
-  const resolved = resolveEffect(
-    { type: "custom", params: { expr: "scale=iw*2+1:ih*2+1" } },
-    "video",
-  );
-  expect(resolved.error).toBeUndefined();
-  const tl = scene({ effects: [resolved.effect] });
-  const exported = await exportFrame(tl, "custom-enlarges");
-  const looked = await lookFrame(tl, "custom-enlarges");
-  expect(shareDiffering(exported, under.export), "export: the picture is drawn").toBeGreaterThan(
-    0.25,
-  );
-  expect(shareDiffering(looked, under.look), "look: the picture is drawn").toBeGreaterThan(0.25);
-}, 60_000);
+// art-daddy/backlog#771, reviewed: a `custom` effect is ffmpeg text saved against the box with its bars. `crop=300:150`
+// takes 300 x 150 of the 320 x 180 box, centred (ffmpeg moves a 4:2:0 crop's top up to an even row: 14, not 15), and the
+// overlay draws it at the box's corner. Given the 180 x 180 picture alone, ffmpeg refuses it and the whole export fails.
+it.each([
+  { name: "alone", fields: {} },
+  { name: "after a grade", fields: { color: { vibrance: 1 } } },
+])(
+  "a saved custom crop of the box with its bars still renders and keeps its effect, $name",
+  async ({ name, fields }) => {
+    const kept: Rect = { x: 60, y: 0, w: 180, h: 150 };
+    const { video } = pictures.get(SQUARE.tag)!;
+    const tag = `custom-crop-${name.replace(/\W+/g, "-")}`;
+    const cropped = scene(
+      { ...fields, effects: [effect("custom", { expr: "crop=300:150" })] },
+      video,
+    );
+    for (const [kind, render] of RENDERS) {
+      const got = await render(cropped, tag);
+      const uncropped = await render(scene(fields, video), `${tag}-uncropped`);
+      const around = worst(got, under[kind], outside(kept));
+      expect(
+        around.diff,
+        `${kind}: around what it keeps, the layer beneath, at ${around.at}`,
+      ).toBeLessThanOrEqual(1);
+      const picture = worst(got, uncropped, inside(kept), 10, 14);
+      expect(
+        picture.diff,
+        `${kind}: what it keeps is the box's picture, drawn at the box's corner, at ${picture.at}`,
+      ).toBeLessThanOrEqual(1);
+    }
+  },
+  60_000,
+);
+
+// art-daddy/backlog#771, reviewed: a glow blooms a picture's highlights (a blur of them, screened back on), so a
+// contained picture must bloom as the same picture with no bars at all does (stretched into a box of its own size, where
+// the contained one sits). Padded first, the blur took the bars' black in at the picture's edges and the glow faded
+// there; the bars go in after the bloom, and before a turn, which still turns the box about its centre. The grade is
+// one ffmpeg runs in YUV: after an RGB one (vibrance) it blooms in RGB, where white is already full and cannot brighten.
+const UNPADDED = {
+  fit: "stretch",
+  transform: { position: { x: 0.5, y: 0.5 }, scale_x: SQUARE.w / W, scale_y: 1 },
+};
+const GLOWS: Array<{ name: string; fields: () => Any }> = [
+  { name: "the glow effect", fields: () => ({ effects: [effect("glow", { intensity: 100 })] }) },
+  { name: "a clip's own glow", fields: () => ({ glow: { amount: 80, opacity: 0.6 } }) },
+  {
+    name: "a grade, then the glow effect",
+    fields: () => ({ color: { saturation: 1.5 }, effects: [effect("glow", { intensity: 100 })] }),
+  },
+  {
+    name: "the glow effect, turned a quarter",
+    fields: () => ({ effects: [effect("glow", { intensity: 100 })], rotate: 90 }),
+  },
+];
+it.each(GLOWS)(
+  "$name blooms a contained white square evenly to its edges, as it blooms the same square with no bars",
+  async ({ name, fields }) => {
+    const tag = `glow-${name.replace(/\W+/g, "-")}`;
+    for (const [kind, render] of RENDERS) {
+      const got = await render(scene(fields(), whiteSquare), tag);
+      const want = await render(
+        scene({ ...fields(), ...UNPADDED }, whiteSquare),
+        `${tag}-unpadded`,
+      );
+      const off = worst(got, want, () => true);
+      const row = [...got.subarray((H / 2) * W + SQUARE.x, (H / 2) * W + SQUARE.x + SQUARE.w)];
+      expect(off.diff, `${kind}: off the square with no bars at ${off.at}`).toBeLessThanOrEqual(1);
+      expect(
+        Math.max(...row) - Math.min(...row),
+        `${kind}: the middle row's luma, edge to edge: ${row.slice(0, 6)} ... ${row.slice(-6)}`,
+      ).toBeLessThanOrEqual(1);
+      expect(row[SQUARE.w / 2], `${kind}: the glow brightens the white`).toBeGreaterThan(240);
+    }
+  },
+  120_000,
+);
+
+/** The alpha the contained layer is drawn with at each pixel: the same frame over a black layer and over a white one
+ *  differs by (1 - alpha) times what the two layers differ by, wherever it is drawn, whatever its colours. */
+async function mattes(
+  fields: Any,
+  tag: string,
+): Promise<Array<[kind: string, alpha: Float64Array]>> {
+  const { video } = pictures.get(SQUARE.tag)!;
+  const out: Array<[string, Float64Array]> = [];
+  for (const [kind, render] of RENDERS) {
+    const overBlack = await render(scene(fields, video, blackLayer), `${tag}-black`);
+    const overWhite = await render(scene(fields, video, whiteLayer), `${tag}-white`);
+    // Where nothing is drawn, the two layers differ in full.
+    let span = 0;
+    for (let i = 0; i < W * H; i++) span = Math.max(span, overWhite[i] - overBlack[i]);
+    expect(span, `${kind}: the layers show where nothing is drawn`).toBeGreaterThan(200);
+    const alpha = new Float64Array(W * H);
+    for (let i = 0; i < W * H; i++) alpha[i] = 1 - (overWhite[i] - overBlack[i]) / span;
+    out.push([kind, alpha]);
+  }
+  return out;
+}
+
+/** The rectangle around every pixel drawn more than half. */
+function bounds(alpha: Float64Array): Rect {
+  let [x0, y0, x1, y1] = [W, H, -1, -1];
+  for (let y = 0; y < H; y++)
+    for (let x = 0; x < W; x++)
+      if (alpha[y * W + x] > 0.5) {
+        [x0, y0] = [Math.min(x0, x), Math.min(y0, y)];
+        [x1, y1] = [Math.max(x1, x), Math.max(y1, y)];
+      }
+  return { x: x0, y: y0, w: x1 - x0 + 1, h: y1 - y0 + 1 };
+}
+
+// art-daddy/backlog#771, reviewed: a custom that shrinks the box to half its width and one row more than half its height
+// (91 rows, odd). On the box with its bars, the 180 x 180 picture becomes 90 x 91 at column 35 of a 160 x 91 frame that
+// the overlay draws at the box's corner, every row of it; a pad after it took its last row off and moved it to even
+// columns.
+const SHRINK = "scale=iw/2:ih/2+1:flags=neighbor";
+const SHRUNK: Rect = { x: 35, y: 0, w: 90, h: 91 };
+it.each([
+  { name: "alone", fields: {} },
+  { name: "after a grade", fields: { color: { vibrance: 1 } } },
+])(
+  "a custom effect that shrinks the box is drawn whole at the box's corner, $name",
+  async ({ name, fields }) => {
+    const shrunk = { ...fields, effects: [effect("custom", { expr: SHRINK })] };
+    for (const [kind, alpha] of await mattes(shrunk, `shrink-${name.replace(/\W+/g, "-")}`)) {
+      expect(bounds(alpha), `${kind}: where it is drawn`).toEqual(SHRUNK);
+      let [least, most] = [1, 0];
+      for (let y = 0; y < H; y++)
+        for (let x = 0; x < W; x++)
+          if (inside(SHRUNK)(x, y)) least = Math.min(least, alpha[y * W + x]);
+          else most = Math.max(most, alpha[y * W + x]);
+      expect(least, `${kind}: every pixel of it is drawn whole`).toBeGreaterThan(0.99);
+      expect(most, `${kind}: nothing around it is drawn`).toBeLessThan(0.01);
+    }
+  },
+  120_000,
+);
+
+// Turned, the frame the custom made turns about its own centre, which the overlay puts on the box's. ffmpeg's turn repeats
+// the edge of the picture's odd side by a pixel at each end, and the overlay moves a turned picture to the chroma's even
+// grid, so this asks for the whole picture about the centre, not for its exact pixels.
+it("a custom effect that shrinks the box, turned a quarter, is drawn whole about the box's centre", async () => {
+  const turned = { effects: [effect("custom", { expr: SHRINK })], rotate: 90 };
+  for (const [kind, alpha] of await mattes(turned, "shrink-turned")) {
+    let [sum, sx, sy] = [0, 0, 0];
+    for (let y = 0; y < H; y++)
+      for (let x = 0; x < W; x++) {
+        const a = alpha[y * W + x];
+        [sum, sx, sy] = [sum + a, sx + a * (x + 0.5), sy + a * (y + 0.5)];
+      }
+    const at = `(${(sx / sum).toFixed(2)}, ${(sy / sum).toFixed(2)})`;
+    expect(
+      bounds(alpha).w,
+      `${kind}: its ${SHRUNK.h} rows, turned, are as many columns`,
+    ).toBeGreaterThanOrEqual(SHRUNK.h);
+    expect(
+      sum,
+      `${kind}: all ${SHRUNK.w} x ${SHRUNK.h} of its pixels are drawn`,
+    ).toBeGreaterThanOrEqual(SHRUNK.w * SHRUNK.h - 2);
+    expect(
+      sum,
+      `${kind}: nothing but its edge, repeated by the turn, is drawn around it`,
+    ).toBeLessThanOrEqual((SHRUNK.w + 2) * (SHRUNK.h + 2));
+    expect(
+      Math.abs(sx / sum - W / 2),
+      `${kind}: its centre ${at} is the box's, across`,
+    ).toBeLessThanOrEqual(2);
+    expect(
+      Math.abs(sy / sum - H / 2),
+      `${kind}: its centre ${at} is the box's, down`,
+    ).toBeLessThanOrEqual(2);
+  }
+}, 120_000);
 
 /** A contained photo's grade runs in one of three places in its chain: once on the held frame (with its bars), on
  *  every repeat of it, or on every frame read. */
@@ -337,15 +648,16 @@ const PHOTO_CASES: Array<{ name: string; fields: Any; options: ExportOptions; ra
     options: {},
   },
 ];
+const PHOTOS = SHAPES.flatMap((shape) =>
+  PHOTO_CASES.map((c) => ({ ...c, shape, label: `${c.name}, ${shape.name}` })),
+);
 
-it.each(PHOTO_CASES)(
-  "$name: the bars stay transparent",
-  async ({ name, fields, options, ran }) => {
-    const tag = name.replace(/\W+/g, "-");
+for (const { name, fields, options, ran, shape, label } of PHOTOS)
+  it(`${label}: the bars stay transparent`, async () => {
+    const tag = `${shape.tag}-${name.replace(/\W+/g, "-")}`;
+    const { photo } = pictures.get(shape.tag)!;
     const red = await exportFrame(scene(null), `${tag}-beneath`, options);
     const photoPlain = await exportFrame(scene({}, photo), `${tag}-plain`, options);
     const got = await exportFrame(scene(fields, photo), tag, options, ran);
-    expectContained("export", got, red, photoPlain);
-  },
-  60_000,
-);
+    expectContained("export", got, red, photoPlain, shape);
+  }, 60_000);

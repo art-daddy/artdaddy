@@ -2770,12 +2770,11 @@ describe("buildRenderCommand", () => {
     expect(legacy.split(seam)).toHaveLength(2);
     const normalized =
       "[1:a]aresample=48000:async=1:first_pts=0,asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,adelay=0|0";
-    // art-daddy/backlog#771: the contained, graded clip gets its transparent bars after its grade and blur, from a pad that
-    // never makes the picture smaller.
+    // art-daddy/backlog#771: the contained, graded clip gets its transparent bars (the same pad) after its grade and blur,
+    // in yuva420p.
     const bars = ",pad=960:540:(ow-iw)/2:(oh-ih)/2:color=black@0";
     expect(legacy.split(bars)).toHaveLength(2);
-    const barsAfter =
-      ",format=yuva420p,pad=w='max(ceil(iw/2)*2,960)':h='max(ceil(ih/2)*2,540)':x=(ow-iw)/2:y=(oh-ih)/2:color=black@0";
+    const barsAfter = `,format=yuva420p${bars}`;
     const expected = legacy
       .replace(seam, normalized)
       .replace("[a0];", "[a0];[a0]aresample=48000[amix_rate];")
