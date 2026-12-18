@@ -47,15 +47,20 @@ import {
   LARGE_PICTURE_PIXELS,
   crfFor,
   decoderThreads,
+  encoderPeaks,
   exceedsOnePass,
   extraMemoryPeaks,
+  extraThreadsSwitchedOn,
   finalEncoderKind,
   finalEncoderPolicy,
   outputFps,
   outputSize,
+  runsExtraThreads,
   STREAMED_PART_SECONDS,
   STREAMED_SOURCE_INPUTS,
+  STREAMED_X264_EXTRA_BYTES,
   type CalibrationEngine,
+  type ExportCalibration,
   type ExportEncoder,
   type ExportEngine,
   type ExportMode,
@@ -66,6 +71,8 @@ import {
   capThreads,
   ceilingBytes,
   extraMemoryFits,
+  peaksFit,
+  predictPeak,
   rungOf,
   type Ladder,
   type Rung,
@@ -95,7 +102,7 @@ import {
   segmentsConcat,
   type SegmentFacts,
 } from "./exportSegments";
-import { exportFlag } from "../api/exportFlags";
+import { exportFlag, type ExportFlagName } from "../api/exportFlags";
 import { clipKind, rendersAsStill } from "./helpers";
 import { extOf, kindOf, REPLAYED_STILL_EXTS } from "../media/formats";
 import { isHeifStill, isMadeStill, stillPicture } from "../media/stillPicture";
@@ -161,14 +168,16 @@ import { jobOwnsScratch, jobSupervisor, supervisedRunner } from "../tools/jobSup
 import { projectIdOfDir } from "../tools/dataRoot";
 import {
   ExportRunError,
+  RestartRefusedError,
   exportVia,
   isDestinationReserved,
-  offerExportRetry,
   submitExport,
   type ExportRetry,
   type ExportSubmission,
   type MovedTo,
 } from "./exportQueue";
+import { restartSwitchedOn } from "./exportRestart";
+import type { ClipAgain } from "./exportItems";
 import { attempts, type RestartLink } from "./exportAttempts";
 import type { ExportStory } from "./exportTrace";
 import { describeExpectedForAssistant } from "./exportWords";
@@ -1256,10 +1265,70 @@ export function rebuildWithin(plan: RenderPlan, ceiling: number): RenderPlan | n
 }
 
 /** The same export built frugal: today's proven command, none of the settings that spend extra memory for speed
- *  (ExportOptions `frugal`), the watermark drawn for every frame as staging 0a8cffaf drew it, everything else as it was. Null
- *  for a plan not made by `buildRenderCommand`. */
+ *  (ExportOptions `frugal`), the watermark drawn for every frame as staging 0a8cffaf drew it, the encoder's choice the one made on the
+ *  threads it runs ({@link choiceOnItsThreads}), everything else as it was. Null for a plan not made by `buildRenderCommand`. */
 export function rebuildFrugal(plan: RenderPlan): RenderPlan | null {
   return rebuilders.get(plan)?.({ frugal: true }) ?? null;
+}
+
+/** Whether a build runs the streamed final's x264 on the threads before art-daddy/backlog#596: built frugal, or asked for those threads alone
+ *  (ExportOptions `threadsBefore`). The ONE reading, for the plan's encoder id and the final's `-threads:v` both, so the two cannot disagree. */
+function onThreadsBefore(options: Pick<ExportOptions, "frugal" | "threadsBefore">): boolean {
+  return options.frugal === true || options.threadsBefore === true;
+}
+
+/** The options a build runs: those it was asked, except where it runs the streamed final's x264 on the threads before art-daddy/backlog#596
+ *  ({@link onThreadsBefore}) while its encoder's choice was made on the four threads at x264's normal setting and is another on the threads
+ *  before (ExportOptions `choiceBefore`): there, the choice made on the threads that run. A choice reads the history of the threads it runs on,
+ *  so a build the app moves off the four threads (the planner's frugal build, the app's own restart after a memory stop, built frugal) runs what
+ *  an export started with the switches off runs, its preset included (review of art-daddy/artdaddy#190, round 6). The faster setting's choice
+ *  ran on those threads already and keeps its own: x264's normal setting on them holds more memory than it. Every build passes here. */
+function choiceOnItsThreads(options: ExportOptions): ExportOptions {
+  const before = options.choiceBefore;
+  if (!before || options.faster || !onThreadsBefore(options)) return options;
+  return { ...options, faster: before.faster, choice: before.choice, choiceBefore: undefined };
+}
+
+/** The same export with the streamed final's x264 on the threads it ran before art-daddy/backlog#596 and everything else as it was (ExportOptions
+ *  `threadsBefore`), the encoder's choice included: the command before #596. Null for a plan not made by `buildRenderCommand`. Read for what it is
+ *  filed under, the old count's runs of this export at the setting the four threads would run (`fourThreadsKept`); an export that runs on those
+ *  threads is built by {@link rebuildSwitchedOff}, its choice made on them. */
+export function rebuildThreadsBefore(plan: RenderPlan): RenderPlan | null {
+  return rebuilders.get(plan)?.({ threadsBefore: true, choiceBefore: undefined }) ?? null;
+}
+
+/** The encoder's choice on the threads before art-daddy/backlog#596, kept beside a plan whose choice was made while the switches of the four
+ *  threads were on and is another with them off (ExportOptions `choiceBefore`). */
+const choicesBefore = new WeakMap<RenderPlan, NonNullable<ExportOptions["choiceBefore"]>>();
+
+/** Whether the switches of the four threads shape this plan: it runs them, or its encoder's choice is another with the switches off. Only a
+ *  plan `buildRenderCommand` made, which can be built again as they stand: one it cannot build again (a structured clone, as the native
+ *  exporter QA's conformance step queues, scripts/qa/exporterConformance.ts) runs exactly as it was built, as at every other rebuild door. */
+function shapedBySwitches(plan: RenderPlan): boolean {
+  return rebuilders.has(plan) && (runsExtraThreads(plan.encoder) || choicesBefore.has(plan));
+}
+
+/** The same export as it is built while a switch of the four threads is off ({@link extraThreadsSwitchedOn}): the streamed final's x264 on the
+ *  threads before art-daddy/backlog#596 (ExportOptions `threadsBefore`) and the encoder's choice made on them (`choiceBefore`), everything else as
+ *  it was: what an export started with the switch off runs, and what the planner hands over wherever the four threads are not kept (`planned`).
+ *  The plan itself where the switches shape nothing of it; null for a plan not made by `buildRenderCommand`. */
+export function rebuildSwitchedOff(plan: RenderPlan): RenderPlan | null {
+  if (!shapedBySwitches(plan)) return plan;
+  const before = choicesBefore.get(plan);
+  return (
+    rebuilders.get(plan)?.({
+      threadsBefore: true,
+      ...(before ? { faster: before.faster, choice: before.choice, choiceBefore: undefined } : {}),
+    }) ?? null
+  );
+}
+
+/** Whether a plan may still be handed to the app process as it was built, as the switches of the four threads stand now: one that runs them only
+ *  while the app can start it again by itself ({@link restartsItself}), one whose choice they shape only while they are on, any other always.
+ *  The four threads' part of {@link handOverGate}, the one answer the queue's door and the hand-over both read. */
+function switchesAllow(plan: RenderPlan, carry?: Carried): boolean {
+  if (runsExtraThreads(plan.encoder)) return restartsItself(carry);
+  return !choicesBefore.has(plan) || extraThreadsSwitchedOn();
 }
 
 /** Whether an export's command spends extra memory for speed: its frugal build is a different command. Worked out, never
@@ -1296,7 +1365,13 @@ export function rebuildOnProcessor(plan: RenderPlan): RenderPlan | null {
     ? { ...plan.choice, encoder: "x264", reason: "none", adapter: undefined }
     : undefined;
   return (
-    rebuilders.get(plan)?.({ mode: "quality", chip: undefined, faster: undefined, choice }) ?? null
+    rebuilders.get(plan)?.({
+      mode: "quality",
+      chip: undefined,
+      faster: undefined,
+      choice,
+      choiceBefore: undefined,
+    }) ?? null
   );
 }
 
@@ -1340,9 +1415,10 @@ export function gentlestRung(plan: RenderPlan): Rung {
 export function buildRenderCommand(
   raw: Timeline,
   outPath: string,
-  options: ExportOptions = {},
+  asked: ExportOptions = {},
   window?: FrameWindow,
 ): RenderPlan {
+  const options = choiceOnItsThreads(asked);
   const built = planRenderCommand(raw, outPath, options, window);
   const rung = rungOf(options.rung);
   // A normal rung leaves the plan exactly as it always was; only a gentler one says which it is.
@@ -1362,6 +1438,7 @@ export function buildRenderCommand(
       if (!again.warnings.includes(warning)) again.warnings.push(warning);
     return again;
   });
+  if (options.choiceBefore) choicesBefore.set(plan, options.choiceBefore);
   if (options.lean?.opaque)
     unjoined.set(plan, () =>
       buildRenderCommand(
@@ -1531,6 +1608,7 @@ function planRenderCommand(
   const encoder = finalEncoderPolicy(plan.output, selection.backend, options.mode, {
     chip: options.chip,
     faster: options.faster,
+    frugal: onThreadsBefore(options),
   }).encoder;
   if (window) return { ...plan, selection, workload };
   if (stream) {
@@ -3061,18 +3139,20 @@ function buildSingleRenderCommand(
     String(outFps),
   );
   if (options.engine === "partition-pipes-v1") {
+    // The final x264's threads are the policy's (at the normal setting four up to DCI 4K; above it, built frugal or on the threads before, and
+    // at the faster setting, the count before: one up to 1080p, two above and one above 4096x4096, art-daddy/backlog#599), whatever the rung: the
+    // streamed engine has only the normal rung (`ladderOf`), and its gentler command is its frugal build (art-daddy/backlog#596). A producer (not
+    // composed) encodes its part's lossless intermediate, whose threads `sliceIntermediate` sets.
     if (!chip)
       cmd.push(
         "-threads:v",
         String(
-          capThreads(
-            composed
-              ? finalEncoderPolicy({ width: ow, height: oh }, options.engine, options.mode, {
-                  faster: options.faster,
-                }).threads
-              : 1,
-            RUNG_THREAD_CAPS[rungOf(options.rung)].encoder,
-          ),
+          composed
+            ? finalEncoderPolicy({ width: ow, height: oh }, options.engine, options.mode, {
+                faster: options.faster,
+                frugal: onThreadsBefore(options),
+              }).threads
+            : 1,
         ),
       );
   } else if (rungOf(options.rung) > 0 && !chip)
@@ -4769,7 +4849,10 @@ export async function encoderOptions(
   kind: "deliverable" | "working" = "deliverable",
   quick?: { explicit: ExplicitSettings },
 ): Promise<
-  Pick<ExportOptions, "mode" | "chip" | "faster" | "choice" | "resolution" | "fps" | "quality">
+  Pick<
+    ExportOptions,
+    "mode" | "chip" | "faster" | "choice" | "choiceBefore" | "resolution" | "fps" | "quality"
+  >
 > {
   if (kind === "working") return { mode: "quality" };
   const workload = summarizeRenderWorkload(loaded.seconds, options.range, options.maxDurationSec);
@@ -4806,6 +4889,14 @@ export async function encoderOptions(
     ...(decision.chip ? { chip: decision.chip } : {}),
     ...(decision.faster ? { faster: true } : {}),
     choice: { ...decision.facts, ...(shown ? { shown } : {}) },
+    ...(decision.before
+      ? {
+          choiceBefore: {
+            ...(decision.before.faster ? { faster: true as const } : {}),
+            choice: { ...decision.before.facts, ...(shown ? { shown } : {}) },
+          },
+        }
+      : {}),
     ...(composed?.changedSize ? { resolution } : {}),
     ...(composed?.changedFps ? { fps } : {}),
     ...(composed?.changedQuality ? { quality } : {}),
@@ -5177,11 +5268,32 @@ async function validateRendered(
       "json",
       outPath,
     ];
-    const onlyVideo = (stdout: string): Array<Record<string, unknown>> => {
-      const payload = JSON.parse(stdout) as { streams?: Array<Record<string, unknown>> };
-      return Array.isArray(payload.streams)
-        ? payload.streams.filter((stream) => stream?.codec_type === "video")
-        : [];
+    // What one run of ffprobe said about the file: what it printed, when it ran to its end (exit 0) and printed its list of the
+    // file's streams as asked; otherwise null, and it said nothing about the picture. A start the system refused (the desktop
+    // runner resolves it as code -1, tauri.ts `sidecar_run`), a run that ended with an error (stopped, crashed, or unable to open
+    // the file) or printed nothing that reads as that list, is a check that could not be made (review 187-r3, round 8).
+    const readOut = (
+      result: CommandResult,
+    ): {
+      videos: Array<Record<string, unknown>>;
+      format?: { duration?: string };
+    } | null => {
+      if (result.code !== 0) return null;
+      try {
+        const payload = JSON.parse(result.stdout) as {
+          streams?: unknown;
+          format?: { duration?: string };
+        };
+        if (!Array.isArray(payload?.streams)) return null;
+        return {
+          videos: (payload.streams as Array<Record<string, unknown>>).filter(
+            (stream) => stream?.codec_type === "video",
+          ),
+          format: payload.format,
+        };
+      } catch {
+        return null;
+      }
     };
     try {
       probe = await ctx.runner.run("ffprobe", countArgs, ctx.signal);
@@ -5193,11 +5305,17 @@ async function validateRendered(
       };
     }
     let valid = false;
+    // Whether the run that refused the file read its picture: ffprobe ran to its end and printed what it found, and what it found is
+    // wrong. Only then is the refusal a thing the page saw of the picture (`checkFailed`); a check that could not be made refuses the
+    // file the same, and says nothing of the picture.
+    let seen = false;
     let detail = "ffprobe returned no usable video stream";
     if (probe.code === 0) {
-      try {
-        const payload = JSON.parse(probe.stdout) as { format?: { duration?: string } };
-        const videos = onlyVideo(probe.stdout);
+      const counted = readOut(probe);
+      if (!counted) detail = "ffprobe returned malformed artifact metadata";
+      else {
+        seen = true;
+        const videos = counted.videos;
         const video = videos.length === 1 ? videos[0] : undefined;
         if (videos.length !== 1)
           detail = `ffprobe reported ${videos.length} video streams; expected exactly one`;
@@ -5207,7 +5325,7 @@ async function validateRendered(
             .map(Number);
           const fps = rate.length === 2 && rate[1] > 0 ? rate[0] / rate[1] : NaN;
           const frames = Number(video.nb_read_packets);
-          const duration = Number(video.duration ?? payload.format?.duration);
+          const duration = Number(video.duration ?? counted.format?.duration);
           const expectedFrames = spots.frames;
           valid =
             Number(video.width) === plan.output.width &&
@@ -5220,8 +5338,6 @@ async function validateRendered(
             `ffprobe reported ${video.width}x${video.height}, ${frames} frames, ${fps} fps, ${duration}s; ` +
             `expected ${plan.output.width}x${plan.output.height}, ${expectedFrames} frames at ${plan.output.fps} fps`;
         }
-      } catch {
-        detail = "ffprobe returned malformed artifact metadata";
       }
     } else {
       detail = `ffprobe failed (code=${probe.code}): ${stderrExcerpt(probe.stderr)}`;
@@ -5300,9 +5416,13 @@ async function validateRendered(
         }
         if (decoded.stderr) stderrs.push(decoded.stderr);
         valid = false;
+        seen = false;
         if (decoded.code === 0) {
-          try {
-            const videos = onlyVideo(decoded.stdout);
+          const counts = readOut(decoded);
+          if (!counts) detail = "ffprobe returned malformed decode counts";
+          else {
+            seen = true;
+            const videos = counts.videos;
             // ffprobe leaves the pictures out when it made none.
             const pictures = Number(videos[0]?.nb_read_frames ?? 0);
             const packets = Number(videos[0]?.nb_read_packets);
@@ -5314,8 +5434,6 @@ async function validateRendered(
             detail =
               `ffprobe decoded ${pictures} pictures of the ${packets} frames it read from ${read}` +
               (packets < run.leastPackets ? `, which hold at least ${run.leastPackets}` : "");
-          } catch {
-            detail = "ffprobe returned malformed decode counts";
           }
         } else {
           detail = `ffprobe could not decode ${read} (code=${decoded.code}): ${stderrExcerpt(decoded.stderr)}`;
@@ -5328,6 +5446,11 @@ async function validateRendered(
         ok: false,
         error: `rendered video failed validation (${detail})`,
         stderr_tail: stderrExcerpt([r.stderr, probe.stderr, ...stderrs].filter(Boolean).join("\n")),
+        // The finished file failed the check of its picture (its count, its size, its decode) when ffprobe read the picture and found it
+        // wrong: a thing the page saw, which the one rule for a failure the graphics chip can cause reads (exportQueue.ts
+        // `chipFailureOf`), never a word in a text. A check that could not be made (ffprobe refused its start, ended early, printed
+        // nothing it could be read from) refuses the file all the same, and says nothing of its picture, so nothing of the chip.
+        ...(seen ? { checkFailed: true } : {}),
         warnings: plan.warnings,
       };
   }
@@ -5883,18 +6006,18 @@ export async function exportTimelineTool(
     {
       // This request owns where its file goes, so the question about its room can offer another folder.
       movable: true,
+      // It is offered the retry below, which the app's own restart runs through (render.ts `planned`).
+      restartable: true,
       ...(moved?.story ? { story: moved.story } : {}),
       ...(moved?.waived?.length ? { waived: moved.waived } : {}),
       ...(moved && retrying ? { moved: true as const } : {}),
       ...(retrying?.restart ? { restart: retrying.restart } : {}),
       // Only a Fast export says so: the record of a Quality export is what it always was.
       ...(prepared.route?.quick ? { route: "quick" as const } : {}),
+      // If it fails, one click on the chat card starts it again, and the app's own restart starts it the same way: given with the
+      // request, so the export has it from the moment it is admitted, however soon it fails.
+      startAgain: retryOf(callArgs, ctx, moved, retrying?.plain, retrying?.unsegmented),
     },
-  );
-  // If it fails, one click on the chat card starts it again.
-  offerExportRetry(
-    sub.job_id,
-    retryOf(callArgs, ctx, moved, retrying?.plain, retrying?.unsegmented),
   );
 
   // Don't leak the OS Downloads path to the model — return only the filename. When the caller
@@ -5954,13 +6077,16 @@ export async function exportTimelineTool(
  *  card's Save somewhere else replaces it for this and every later try. `staysPlain` says this export was itself started
  *  plain (a Try again of one that ran a lean render path): it has no lean path of its own on its record, so every Try again
  *  after it stays plain, as the folder does. `staysUnsegmented` says the same of an export started again without segments
- *  (exportQueue.ts `startsUnsegmented`): its own plan is not segmented, so its record cannot say so, and no later attempt is drawn in them. */
-function retryOf(
+ *  (exportQueue.ts `startsUnsegmented`): its own plan is not segmented, so its record cannot say so, and no later attempt is drawn in them.
+ *  `clip` says the export is one clip of a call that delivered several files (exportItems.ts): that clip alone is started again, to
+ *  the file it was to be, never the call's other files. */
+export function retryOf(
   args: Args,
   ctx: ClientToolContext,
   placed?: MovedTo,
   staysPlain?: true,
   staysUnsegmented?: true,
+  clip?: ClipAgain,
 ): ExportRetry {
   const request = { ...args };
   const later = ctx.detach?.() ?? ctx;
@@ -5994,6 +6120,7 @@ function retryOf(
         ...(options.plain || staysPlain ? { plain: true as const } : {}),
         ...(options.unsegmented || staysUnsegmented ? { unsegmented: true as const } : {}),
         ...(options.frugal ? { frugal: true as const } : {}),
+        ...(clip ? { clip } : {}),
       },
       folder ? { dir: folder } : undefined,
     );
@@ -6045,6 +6172,11 @@ export async function queueRenderJob(
 
 /** What a request carries to the queue beside the command: not part of the render and not fingerprinted with it. */
 export interface Carried {
+  /** The request's producer offers the retry the app's own restart runs through (the export tool does, render.ts `offerExportRetry` after it
+   *  queues; a clip exported on its own has none). Only such an export may run the streamed final's x264 on STREAMED_X264_THREADS, which a
+   *  memory stop starts again on the old count wherever it comes (render.ts `planned`); absent, the final runs the threads before
+   *  art-daddy/backlog#596, so a producer that does not say so is never given threads only a restart makes safe. */
+  restartable?: true;
   /** The request owns where its file goes (see {@link ExportSpec.movable}). */
   movable?: true;
   /** What happened to the request before it started again at another folder (the one story of both). */
@@ -6058,6 +6190,8 @@ export interface Carried {
   restart?: RestartLink;
   /** Set only for an export that runs as Fast; absent is Quality. Kept on the record and the spec. */
   route?: RouteKind;
+  /** How to start the export again (the card's Try again, the app's own restart): the queue registers it as the export is admitted. */
+  startAgain?: ExportRetry;
 }
 
 /** The population this PC's measurements of a plan's export are kept under and read from (exportOptions.ts `CalibrationEngine`): its
@@ -6077,20 +6211,35 @@ export function calibrationEngineOf(plan: RenderPlan): CalibrationEngine {
  *  frugal (today's proven command, ExportOptions `frugal`) when its settings that spend extra memory for speed are known
  *  not to fit: a peak they reached on this shape on this PC, a stop at a memory limit included, is over what the PC can
  *  give the export now on that same reading (exportPlan.ts `extraMemoryFits`). Nothing measured with them: they run, and a
- *  stop is started again frugal. */
+ *  stop is started again frugal. The streamed final's x264 keeps STREAMED_X264_THREADS (art-daddy/backlog#596) only where they
+ *  cannot cost the export its delivery ({@link fourThreadsKept}); elsewhere the export runs what one started with the switches of the
+ *  four threads off runs ({@link rebuildSwitchedOff}): the threads before #596 and the encoder's choice made on them, its preset included,
+ *  and nothing else changes. Every deliverable is planned here: the export tool's and a clip exported on its own. */
 async function planned(
   ctx: ClientToolContext,
   job: Parameters<typeof queueRenderJob>[1],
+  restartable: boolean,
 ): Promise<{ job: Parameters<typeof queueRenderJob>[1]; decision: RungDecision }> {
   const resources = await resourcesNow(job.destPath, ctx.signal);
   const raw = resources?.available_memory_bytes;
   const free = typeof raw === "number" && Number.isFinite(raw) && raw >= 0 ? raw : null;
-  const built = (free !== null ? rebuildWithin(job.plan, ceilingBytes(free)) : null) ?? job.plan;
+  const within = (free !== null ? rebuildWithin(job.plan, ceilingBytes(free)) : null) ?? job.plan;
   const history = useExportJob.getState().calibrations;
+  const quality = job.quality || "medium";
+  // With a switch of the four threads off, and wherever they are not kept, the export is built as one started with the switches off is, its
+  // encoder's choice included. The old count with the choice made while they were on was a third command, which neither switch position
+  // runs: an 8K canvas delivered at 4K whose four threads did not fit ran x264's own preset on two threads, where the same export started with
+  // a switch off runs veryfast on them, because the choice read the four threads' history and not the old count's (review of
+  // art-daddy/artdaddy#190, round 6). The preset changes the file, not only the time. The frugal build below, and the app's own restart after
+  // a memory stop (built frugal), take the choice made on the old count from the builder (`choiceOnItsThreads`).
+  const built =
+    extraThreadsSwitchedOn() && fourThreadsKept(within, { quality, history, free, restartable })
+      ? within
+      : (rebuildSwitchedOff(within) ?? within);
   const shape = {
     workload: built.workload,
     output: built.output,
-    quality: job.quality || "medium",
+    quality,
     engine: calibrationEngineOf(built),
     encoder: built.encoder ?? ("x264-crf" as const),
   };
@@ -6124,6 +6273,46 @@ async function planned(
       : null;
   const chosen = frugal ?? plan;
   return { job: chosen === job.plan ? job : { ...job, plan: chosen }, decision };
+}
+
+/** Whether an export keeps the streamed final's x264 on STREAMED_X264_THREADS (art-daddy/backlog#596): only where they cannot cost it its
+ *  delivery. They hold more memory than the threads before #596, and the plan cannot see that on a PC that never ran them, so:
+ *  - only an export the app can start again by itself (`restartable`: its producer offers the retry the app's own restart runs through, it
+ *    is not an attempt the app started again, which has used the one restart an export has, and the switches for restarts are on), whose
+ *    memory stop is then started again on the old count wherever it comes (exportRestart.ts, the row `extra_memory`);
+ *  - and, where this PC ran the same export at the old count and never at four, only while those runs' peaks with what the four threads may
+ *    add (STREAMED_X264_EXTRA_BYTES) fit what the PC can give it now, the reading of `extraMemoryFits` given every such run: a run at the
+ *    old count is its own measurement whatever else it spent, so one kept without the tag `extra_memory` (an 8K canvas delivered at 4K,
+ *    whose producers hand their frames over raw, spends nothing a frugal build leaves out) speaks as one kept with it. Runs at four threads
+ *    speak for themselves (the frugal choice of `planned` reads them) once one of them measured its peak: one that measured none (a time and a
+ *    file only) says nothing about their memory, so the old count's runs are read as if it were not there. With nothing measured the four
+ *    threads run, the restart their net.
+ *  True for every plan that does not run them. Pure but for the plan's rebuild. */
+function fourThreadsKept(
+  plan: RenderPlan,
+  on: {
+    quality: string;
+    history: readonly ExportCalibration[];
+    free: number | null;
+    restartable: boolean;
+  },
+): boolean {
+  if (!runsExtraThreads(plan.encoder)) return true;
+  if (!on.restartable) return false;
+  const engine = calibrationEngineOf(plan);
+  const of = (encoder: ExportEncoder) =>
+    [plan.workload, plan.output, on.quality, engine, on.history, encoder] as const;
+  if (
+    on.free === null ||
+    predictPeak(extraMemoryPeaks(...of(plan.encoder ?? "x264-crf")), rungOf(plan.rung)) !== null
+  )
+    return true;
+  const before = rebuildThreadsBefore(plan);
+  if (!before) return true;
+  const withFour = encoderPeaks(...of(before.encoder ?? "x264-crf")).map((sample) =>
+    sample.bytes === null ? sample : { ...sample, bytes: sample.bytes + STREAMED_X264_EXTRA_BYTES },
+  );
+  return peaksFit(withFour, on.free, rungOf(plan.rung));
 }
 
 /** What the PC has for an export now, or null when it cannot be read; never throws. */
@@ -6174,12 +6363,99 @@ async function unsegmentedSubmission(
   return prepareRenderSubmission(ctx, { ...original, plan }, carry);
 }
 
+/** Whether the app can start an export again by itself after a memory stop (exportRestart.ts): its producer offers the retry the restart runs
+ *  through, the chain it joins has not used its one automatic restart (this attempt is not that restart, and a switch does not reset it,
+ *  exportAttempts.ts), and the switches for restarts are on now ({@link extraThreadsSwitchedOn}). Read as the export is planned, again at the
+ *  queue's door and as the render is handed over ({@link handOverGate}): only such an export runs the streamed final's x264 on
+ *  STREAMED_X264_THREADS. */
+function restartsItself(carry?: Carried): boolean {
+  return (
+    carry?.restartable === true &&
+    carry.restart?.kind !== "auto" &&
+    !(carry.restart && attempts.autoRestartsUsed(carry.restart.from) > 0) &&
+    extraThreadsSwitchedOn()
+  );
+}
+
+/** Why the server's switches no longer allow an export to be handed over as it was built ({@link handOverGate}): `restart` for the app's own
+ *  restart of a failed export once its switches are off (nothing is started, and the failure it was started for shows: exportQueue.ts
+ *  `RestartRefusedError`), `switched` once a switch that shaped the plan no longer allows it (it is built again as they stand, or fails with
+ *  nothing started). */
+type HandOverRefusal = "restart" | "switched";
+
+/** The server's switches that shaped an export as it was built, and those that let the app start it by itself, read as they stand now
+ *  ({@link handOverGate}). */
+interface HandOverGate {
+  /** Why the plan may no longer be handed to the app process as it was built: null while it may. */
+  refusal: () => HandOverRefusal | null;
+  /** The same export built again from the same snapshot as the switches stand, for when they no longer allow it. Throws for the app's own
+   *  restart once its switches are off: there is nothing to build, and the queue's door refuses it. */
+  rebuild: () => Promise<Parameters<typeof submitExport>[0]>;
+}
+
+/** The one answer the queue's door reads (the spec's `replan`, exportQueue.ts `confirmExportRequest`) and the hand-over reads once more
+ *  (`prepareRenderSubmission`'s `run`, asked by the supervisor after its last wait: jobSupervisor.ts `handOver`), so a switch turned off while
+ *  the export waits on anything after the door is read with nothing awaited between the reading and the hand-over. It reads every switch that
+ *  shapes how an export already planned is run: `segments` for an export drawn in segments (its segments, and the app process running them
+ *  side by side, `renderParallel`, are that one switch), and the switches of the four threads ({@link switchesAllow}: the streamed final's x264
+ *  on STREAMED_X264_THREADS, the restart that makes them safe, {@link restartsItself}, and the encoder's choice they shape). Once `segments` is
+ *  off the export is built without them ({@link unsegmentedSubmission}, planned again as the switches of the four threads stand); otherwise it
+ *  is planned again as those stand. And it reads, whatever the plan's shape, the switches that let the app start an export by itself: the app's
+ *  own restart of a failed export (`carry.restart` of kind `auto`) goes on only while `auto_restart` and its reason's switch are on
+ *  (exportRestart.ts `restartSwitchedOn`, the reading the decision to restart made), so one turned off between that decision and the hand-over
+ *  (while the restart's launch was prepared, say) starts nothing. Null for a plan no switch shapes and no automatic restart: it runs as it was
+ *  built. Read on the plan as it was built: a copy is not known to `rebuilders` or `choicesBefore`, so a structured clone is read for its
+ *  segments alone and, as it cannot be built again, refused at the door once they are off. */
+function handOverGate(
+  ctx: ClientToolContext,
+  original: Parameters<typeof queueRenderJob>[1],
+  plan: RenderPlan,
+  carry?: Carried,
+): HandOverGate | null {
+  const segmented = Boolean(plan.segments);
+  const threads = shapedBySwitches(plan);
+  const restart = carry?.restart?.kind === "auto" ? carry.restart : null;
+  if (!segmented && !threads && !restart) return null;
+  const segmentsAllow = (): boolean => !segmented || exportFlag("segments");
+  const restartAllowed = (): boolean =>
+    !restart ||
+    restartSwitchedOn(restart.meta.reason, (name) => exportFlag(name as ExportFlagName));
+  return {
+    refusal: () => {
+      if (!restartAllowed()) return "restart";
+      return segmentsAllow() && (!threads || switchesAllow(plan, carry)) ? null : "switched";
+    },
+    rebuild: () => {
+      if (!restartAllowed()) return Promise.reject(new RestartRefusedError(RESTART_SWITCHED_OFF));
+      return segmentsAllow()
+        ? prepareRenderSubmission(ctx, original, carry)
+        : unsegmentedSubmission(ctx, original, carry);
+    },
+  };
+}
+
+/** Why an export failed whose plan the server's switches no longer allowed as it was handed over ({@link handOverGate}, read by
+ *  `prepareRenderSubmission`'s `run`): nothing ran. Read as a render failure (api/exportReason.ts), never as a memory stop or an interruption:
+ *  nothing starts it again by itself, and Try again builds it as the switches stand then. */
+const SWITCHED_BEFORE_START =
+  "the render was not started: how the app runs this export changed as it was about to start, and nothing ran. Try again starts it the new way.";
+
+/** Why the app's own restart of a failed export did not run ({@link handOverGate}): its switches were turned off as it was about to start. The
+ *  queue shows the failure it was started for in its place (exportQueue.ts `RestartRefusedError`); these words reach only the export's ledger
+ *  and its report, read as a render failure (api/exportReason.ts), never as a memory stop or an interruption. */
+const RESTART_SWITCHED_OFF =
+  "the render was not started again: the app's switch for starting a failed export again by itself was turned off as it was about to start, and nothing ran.";
+
 export async function prepareRenderSubmission(
   ctx: ClientToolContext,
   original: Parameters<typeof queueRenderJob>[1],
   carry?: Carried,
 ): Promise<Parameters<typeof submitExport>[0]> {
-  const { job, decision } = await planned(ctx, await onProvenEncoder(ctx, original));
+  const { job, decision } = await planned(
+    ctx,
+    await onProvenEncoder(ctx, original),
+    restartsItself(carry),
+  );
   // Worked out on the plan as it was built (its rebuilds are known only by it, not by a copy): the queue keeps it beside the
   // export, never in the job the app process is handed, for the restart and the plan to read (exportRestart.ts).
   const extraMemory = spendsExtraMemory(job.plan);
@@ -6297,6 +6573,8 @@ export async function prepareRenderSubmission(
     sources: renderPlan.sources.map((source) => ({ ...source })),
   };
   const submittedAt = Date.now();
+  // Read on the plan as it was built (its rebuilds and the choice kept beside it are known only by it, not by a copy).
+  const gate = handOverGate(ctx, original, job.plan, carry);
   return {
     store: ctx.store,
     dependencies: [...renderPlan.dependencies],
@@ -6314,17 +6592,18 @@ export async function prepareRenderSubmission(
     ...(carry?.waived?.length ? { waived: carry.waived } : {}),
     ...(carry?.restart ? { restart: carry.restart } : {}),
     ...(carry?.route ? { route: carry.route } : {}),
+    ...(carry?.startAgain ? { startAgain: carry.startAgain } : {}),
     ...(extraMemory ? { extraMemory: true as const } : {}),
-    // A long export drawn in segments is handed to the app process only while the server's switch allows them. Read here, at the queue's door
-    // (exportQueue.ts `confirmExportRequest`): once it is off, the same export is built again from the same snapshot without them, today's
-    // command, and goes through this function again (planned, its request fingerprinted afresh, its job described anew). An export the app
-    // process already holds, queued there behind another or running, runs as it was handed over: that guarantee is for exports not handed over.
-    ...(renderPlan.segments
-      ? {
-          replan: async () =>
-            exportFlag("segments") ? null : unsegmentedSubmission(ctx, original, carry),
-        }
-      : {}),
+    // The switches that shaped this export (`handOverGate`: segments, the four threads and the restart they need) are read at the queue's door
+    // (exportQueue.ts `confirmExportRequest`): once one no longer allows the plan as it was built, the same export is built again from the same
+    // snapshot as they stand and goes through this function again (planned, its request fingerprinted afresh, its job described anew): without
+    // segments once `segments` is off, today's command; on the threads before art-daddy/backlog#596 once the app can no longer start it again by
+    // itself (`restartsItself`: a switch of the restart turned off while a question about the room for the file was up, say); with the choice
+    // made on those threads once a choice they shape (`choiceBefore`) is no longer theirs. The app's own restart of a failed export is refused
+    // there once its switches are off (`rebuild` throws). Read once more as the render is handed over (`run`
+    // below): one turned off after the door is not handed over. An export the app process already holds, queued there behind another or
+    // running, runs as it was handed over: that guarantee is for exports not handed over.
+    ...(gate ? { replan: async () => (gate.refusal() === null ? null : gate.rebuild()) } : {}),
     submissionSignal: ctx.signal,
     workload: renderPlan.workload,
     ...(request.outputDirectory ? { outputDirectory: request.outputDirectory } : {}),
@@ -6337,6 +6616,23 @@ export async function prepareRenderSubmission(
       // Not bound to the turn: it is over by the time ffmpeg runs, and Stop, the next message or a
       // project switch must not kill a render nobody cancelled. Only the queue's signal reaches it.
       const base = ctx.detach?.() ?? ctx;
+      // The switches that shaped this export (`handOverGate`: segments, the four threads and the restart they need), and those that let the app
+      // start it by itself when it is the app's own restart of a failed export, read once more as the render is handed to the app process, after
+      // the supervisor's last wait and with nothing awaited between the reading and the hand-over (jobSupervisor.ts `handOver`, asked by the
+      // supervisor once the launch is prepared and its IPC loaded; at the start of the run where no app process takes it): a plan they no longer
+      // allow (a switch turned off after the queue's door, while the export's delivery was prepared, while it waited behind another or while its
+      // launch was prepared) is not handed over, and the export fails with nothing started. Try again builds it as they stand then, through the
+      // door. A restart they no longer allow fails as `RestartRefusedError`: the queue shows the failure it was started for, and starts nothing.
+      const stop: { why: "restart" | "switched" | null } = { why: null };
+      const allowed = (): boolean => {
+        stop.why = gate ? gate.refusal() : null;
+        return stop.why === null;
+      };
+      const refused = (): Error =>
+        stop.why === "restart"
+          ? new RestartRefusedError(RESTART_SWITCHED_OFF)
+          : new ExportRunError(SWITCHED_BEFORE_START);
+      if (!jobs && !allowed()) throw refused();
       // Every command this export starts through the page (the checks of the finished file, the explanation of a failure) is the
       // export's own: the app starts it owned by the app and at full speed (command.ts `exportRunner`, round 2 of #160's review).
       // The render itself is the app's job, started by the app's own door (jobs/budget.rs).
@@ -6345,6 +6641,7 @@ export async function prepareRenderSubmission(
         ? supervisedRunner(pageRunner, jobs, {
             id: jobId,
             lane: "export",
+            ...(gate ? { handOver: allowed } : {}),
             meta: {
               kind: "export",
               ...(renderPlan.transport ? { renderTransport: renderPlan.transport } : {}),
@@ -6380,12 +6677,15 @@ export async function prepareRenderSubmission(
         ok?: boolean;
         error?: string;
         stderr_tail?: string;
+        checkFailed?: boolean;
         warnings?: string[];
       };
+      if (stop.why !== null) throw refused();
       if (!res.ok)
         throw new ExportRunError(
           String(res.error ?? "render failed"),
           typeof res.stderr_tail === "string" ? res.stderr_tail : undefined,
+          res.checkFailed === true,
         );
       return { warnings: res.warnings ?? [] };
     },

@@ -216,7 +216,7 @@ const KINDS: readonly Kind[] = [
   {
     name: "the graphics chip fails the check of the finished file",
     phrase: "on the processor",
-    firstErrorHas: "failed verification",
+    firstErrorHas: "failed validation",
     fault: "at the check of the finished file",
   },
   {

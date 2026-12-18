@@ -10,18 +10,23 @@ import { useExportJob } from "../store/exportJob";
 import {
   DEST_LONG,
   DRIVER_ERROR,
+  encoderEnd,
   GIB,
   MEMORY_SHORT,
   amdChip,
   codecOf,
   encoderOf,
   failTheCheckOf,
+  failTheDeliveryOf,
   flush,
   holdTheRestart,
   longProject as measuredProject,
   progressBlock,
   rungOf,
   setupExport,
+  SILENT_CRASH,
+  START_REFUSED,
+  stopTheCheckOf,
   story,
   type Any,
   type ExportRig,
@@ -34,6 +39,7 @@ import { attempts } from "./exportAttempts";
 import { formatActivityMark } from "./exportActivity";
 import {
   __resetExportQueue,
+  adoptExports,
   cancelExport,
   isDestinationReserved,
   listExportRecords,
@@ -132,7 +138,32 @@ const outcomes = async (jobId?: string): Promise<Any[]> =>
 const until = (check: () => void) => vi.waitFor(check, { timeout: 5_000, interval: 20 });
 
 const ENGINES = ["file-sequence-v1", "partition-pipes-v1"] as const;
-const FAULTS = ["after some frames", "at the check of the finished file"] as const;
+const FAULTS = [
+  "after some frames",
+  "at the check of the finished file",
+  "when its encoder dies printing nothing",
+] as const;
+
+/** Fails a started chip export the way the chip fails it: some frames in, with the encoder's own words; at the check of the file it
+ *  made; or some frames in, its encoder dying with nothing printed, so that only the app process's own word says it did (review 187,
+ *  B2). `engine` is the one the attempt ran on: it decides how the app process reports the run. */
+async function failOnChip(
+  t: ExportRig,
+  jobId: string,
+  when: (typeof FAULTS)[number],
+  engine: (typeof ENGINES)[number],
+  error = DRIVER_ERROR,
+  progress = progressBlock(30, 1000),
+): Promise<void> {
+  if (when === "at the check of the finished file") {
+    failTheCheckOf(t, jobId);
+    t.jobs.exit(jobId, 0);
+    return;
+  }
+  t.jobs.stdout(jobId, progress);
+  await flush(5);
+  t.jobs.exit(jobId, -1, when === "after some frames" ? error : SILENT_CRASH[engine]);
+}
 
 /** A long project on the chip, started, and failed the way the chip fails: some frames in, or at the check of the file it made. */
 async function chipFails(
@@ -148,14 +179,7 @@ async function chipFails(
   expect(started.ok, JSON.stringify(started)).toBe(true);
   expect(encoderOf(first), "the first attempt runs on the chip").toBe("amd");
   const jobsBefore = t.jobs.submitted.length;
-  if (when === "after some frames") {
-    t.jobs.stdout(started.job_id, progressBlock(30, 1000));
-    await flush(5);
-    t.jobs.exit(started.job_id, -1, error);
-  } else {
-    failTheCheckOf(t, started.job_id);
-    t.jobs.exit(started.job_id, 0);
-  }
+  await failOnChip(t, started.job_id, when, engine, error);
   return { t, firstId: started.job_id as string, jobsBefore };
 }
 
@@ -290,14 +314,7 @@ describe("a chip the app chose for a short export, with nothing measured, ends i
           reason: "chip_default",
         });
         const jobsBefore = t.jobs.submitted.length;
-        if (when === "after some frames") {
-          t.jobs.stdout(started.job_id, progressBlock(30, 1000));
-          await flush(5);
-          t.jobs.exit(started.job_id, -1, DRIVER_ERROR);
-        } else {
-          failTheCheckOf(t, started.job_id);
-          t.jobs.exit(started.job_id, 0);
-        }
+        await failOnChip(t, started.job_id, when, engine);
 
         await until(() => expect(t.jobs.submitted.length).toBe(jobsBefore + 1));
         await flush(40);
@@ -375,14 +392,15 @@ describe("a 4K export the chip runs in one pass, when the chip stops it", () => 
         "-filter_complex_threads",
       );
       const jobsBefore = t.jobs.submitted.length;
-      if (when === "after some frames") {
-        t.jobs.stdout(started.job_id, progressBlock(15, 500));
-        await flush(5);
-        t.jobs.exit(started.job_id, -1, DRIVER_ERROR);
-      } else {
-        failTheCheckOf(t, started.job_id);
-        t.jobs.exit(started.job_id, 0);
-      }
+      // The first attempt ran in one pass: the app process reports it as the one worker's.
+      await failOnChip(
+        t,
+        started.job_id,
+        when,
+        "file-sequence-v1",
+        DRIVER_ERROR,
+        progressBlock(15, 500),
+      );
 
       await until(() => expect(t.jobs.submitted.length).toBe(jobsBefore + 1));
       await flush(40);
@@ -392,7 +410,9 @@ describe("a 4K export the chip runs in one pass, when the chip stops it", () => 
       expect(second.meta.renderTransport, "on the streamed engine").toBe("partition-pipes-v1");
       const final = second.steps![second.steps!.length - 1];
       expect(final[final.lastIndexOf("-c:v") + 1]).toBe("libx264");
-      // x264 above 1080p on the streamed engine: its encoder pinned to two threads.
+      // x264 above 1080p on the streamed engine: the two threads it had before art-daddy/backlog#596. The four threads the normal setting runs
+      // since are safe only where a memory stop of them can be started again on the old count, and this attempt is the app's own restart: the one
+      // an export has is used (review of art-daddy/artdaddy#190, B1).
       expect(final[final.lastIndexOf("-threads:v") + 1]).toBe("2");
       expect(listExportRecords()[0]).toMatchObject({
         state: "running",
@@ -436,6 +456,10 @@ describe("a 4K export the chip runs in one pass, when the chip stops it", () => 
     const again = t.jobs.submitted.at(-1)!;
     expect(encoderOf(again)).toBe("x264");
     expect(again.meta.renderTransport).toBe("partition-pipes-v1");
+    // A person's Try again is an export of its own, which the app can still start again by itself after a memory stop: its x264 runs the four
+    // threads the normal setting runs up to DCI 4K (art-daddy/backlog#596), where the app's own restart above runs the two it had before.
+    const final = again.steps![again.steps!.length - 1];
+    expect(final[final.lastIndexOf("-threads:v") + 1]).toBe("4");
     t.jobs.exit(again.id, 0);
     await whenExportsSettle();
   });
@@ -482,6 +506,38 @@ describe("one automatic restart, shared with the memory restart", () => {
     await flush(60);
     expect(t.jobs.submitted).toHaveLength(jobsBefore + 2);
     expect(encoderOf(t.jobs.submitted.at(-1)!)).toBe("x264");
+    t.jobs.exit(t.jobs.submitted.at(-1)!.id, 0);
+    await whenExportsSettle();
+    expect(await t.fs.exists(DEST_LONG)).toBe(true);
+  });
+
+  // The system's own kill of the encoder is not a fault of the encoder's (review 187, B2). The app stops no export for memory, and when
+  // it ends a worker itself it says so, so a SIGKILL it did not send is Linux's out-of-memory killer or macOS's memory kill: the PC ran
+  // short of memory (exportReason.ts MEMORY_REFUSED). The memory restart starts it again; the chip is neither blamed nor set aside.
+  it("starts the system's kill of the chip's encoder again as the PC short of memory: on the same chip, which is not blamed", async () => {
+    const t = await longProject();
+    const started = await t.exportNow("long");
+    await flush();
+    expect(encoderOf(t.jobs.submitted.at(-1)!)).toBe("amd");
+    const jobsBefore = t.jobs.submitted.length;
+    t.jobs.exit(
+      started.job_id,
+      -1,
+      encoderEnd("killed", true, "signal 9") +
+        "native render failed: worker exited with signal: 9 (SIGKILL)\n",
+    );
+    await until(() => expect(t.jobs.submitted).toHaveLength(jobsBefore + 1));
+    await flush(40);
+    expect(t.jobs.submitted, "one successor, not two").toHaveLength(jobsBefore + 1);
+    expect(encoderOf(t.jobs.submitted.at(-1)!), "a memory restart keeps the chip").toBe("amd");
+    expect(restartDecisions()).toMatchObject([
+      { record: "eligible", failure: { code: "memory_limit", guard: "os" } },
+    ]);
+    expect(restartDecisions()[0].failure?.chipCaused).not.toBe(true);
+    expect(listExportRecords()).toHaveLength(1);
+    expect(listExportRecords()[0]).toMatchObject({ attempt: 2, restarted: "gentler_setting" });
+    expect(listExportRecords()[0].chipFailed).toBeUndefined();
+    expect(markChipSuspect).not.toHaveBeenCalled();
     t.jobs.exit(t.jobs.submitted.at(-1)!.id, 0);
     await whenExportsSettle();
     expect(await t.fs.exists(DEST_LONG)).toBe(true);
@@ -693,6 +749,22 @@ describe("a failure the chip does not explain is not restarted", () => {
       "native render failed: ffmpeg: Invalid data found when processing input\n",
       "render_failed",
     ],
+    // What the app process says of the encoder keeps every failure that is not the encoder's apart from one that is (review 187, B2):
+    // a part that failed first, the encoder stopped for it; and a part of a sequence (no chip in it) that crashed. The system's own
+    // kill is not a fault of the encoder's either, and it is the PC short of memory, which is started again ("one automatic restart,
+    // shared with the memory restart").
+    [
+      "a part that failed first, the encoder stopped for it",
+      encoderEnd("stopped", true, "signal 9") +
+        "native streaming render failed: producer 2 failed: worker exited with exit status: 1\n",
+      "render_failed",
+    ],
+    [
+      "a part of a sequence that crashed",
+      encoderEnd("faulted", false) +
+        "native render failed: worker exited with signal: 11 (SIGSEGV)\nrender step 1 of 3 failed\n",
+      "render_failed",
+    ],
     // art-daddy/backlog#591: a streamed render's text holds every worker's lines before the app's own account of the failure
     // that came first. AMD's encoder prints this warning at the start of every export the app sends it (artdaddy-ffmpeg 7.1,
     // h264_amf with the app's cqp settings at -loglevel warning, captured 13 Dec 2026), so the encoder's name in a worker's
@@ -703,6 +775,26 @@ describe("a failure the chip does not explain is not restarted", () => {
         "native streaming render failed: producer 2 failed: worker exited with exit code: 0xbebbb1b7; stderr: " +
         "[in#0 @ 0000026a1c2be880] Error opening input: Invalid data found when processing input | Error opening input " +
         "file C:/media/b.mp4. | Error opening input files: Invalid data found when processing input\n",
+      "render_failed",
+    ],
+    // The same on the merged app process, which says how the encoder ended (stopped for the part), and on the one-pass engine,
+    // where the one worker that reads the sources also runs the chip's encoder and ends with its own error: the warning AMD's
+    // encoder prints at its start says nothing of a failure (review 187-b, step-11 merge with art-daddy/backlog#591).
+    [
+      "a source file that broke while the chip's encoder ran, the encoder stopped for it",
+      "[h264_amf @ 0000028ecfad03c0] VBAQ is not supported by cqp Rate Control Method, automatically disabled\n" +
+        encoderEnd("stopped", true, "exit 0x53544f50") +
+        "native streaming render failed: producer 2 failed: worker exited with exit code: 0xbebbb1b7; stderr: " +
+        "[in#0 @ 0000026a1c2be880] Error opening input: Invalid data found when processing input\n",
+      "render_failed",
+    ],
+    [
+      "a source file that broke in the one worker that also ran the chip's encoder",
+      "[h264_amf @ 0000028ecfad03c0] VBAQ is not supported by cqp Rate Control Method, automatically disabled\n" +
+        "[mov,mp4,m4a @ 000001] stream 0, offset 0x30: partial file\n".repeat(12) +
+        encoderEnd("failed", true, "exit 0xbebbb1b7") +
+        "native render failed: worker exited with exit code: 0xbebbb1b7; stderr: " +
+        "[in#0 @ 0000026a1c2be880] Error during demuxing: Invalid data found when processing input | Conversion failed!\n",
       "render_failed",
     ],
   ])("%s", async (_name, error, code) => {
@@ -736,6 +828,169 @@ describe("a failure the chip does not explain is not restarted", () => {
     expect(restartDecisions()).toEqual([]);
     expect(listExportRecords()[0]).toMatchObject({ state: "failed", canRetry: true });
   });
+
+  // Review 187-r3, round 7: the words of a failure never make it the chip's. The delivery refusing the file the chip made ("export
+  // artifact failed verification") reads as a failed check, but the page's own check of the file's picture passed: nothing the chip
+  // did is in it.
+  it("is not restarted, and the chip not set aside, when the delivery refuses the file the chip made while its picture passed the page's check", async () => {
+    const t = await longProject();
+    const started = await t.exportNow("long");
+    await flush();
+    expect(encoderOf(t.jobs.submitted.at(-1)!)).toBe("amd");
+    const jobsBefore = t.jobs.submitted.length;
+    failTheDeliveryOf(t, started.job_id);
+    t.jobs.exit(started.job_id, 0);
+    await flush(60);
+    expect(t.jobs.submitted).toHaveLength(jobsBefore);
+    expect(listExportRecords()[0]).toMatchObject({
+      job_id: started.job_id,
+      state: "failed",
+      canRetry: true,
+    });
+    expect(listExportRecords()[0].chipFailed).toBeUndefined();
+    expect(restartDecisions()).toEqual([]);
+    expect(markChipSuspect).not.toHaveBeenCalled();
+    expect((await outcomes())[0]).toMatchObject({
+      state: "failed",
+      failure_code: "verification_failed",
+    });
+  });
+
+  // Review 187-r3, round 7, its second witness: an export on the chip that a reloaded page takes over, and that failed outside every
+  // step: the app process refused to recover it (jobs.rs `restore_recovery_failure`, which names no step), or the delivery refused its
+  // file. Its words ("export artifact is empty or not a file") read as a failed check; they are the report's, never the chip's.
+  it.each([
+    ["the app process refused to recover it", "refused"],
+    ["the delivery refused its file", "delivery"],
+  ] as const)(
+    "is not the chip's when a reloaded page took the export over and %s",
+    async (_how, how) => {
+      const t = await longProject();
+      const started = await t.exportNow("long");
+      await flush();
+      expect(encoderOf(t.jobs.submitted.at(-1)!)).toBe("amd");
+      const jobsBefore = t.jobs.submitted.length;
+      t.jobs.pageDied();
+      __resetExportQueue();
+      __resetProjectJobs();
+      if (how === "refused")
+        t.jobs.exit(started.job_id, -1, "export artifact is empty or not a file\n", null);
+      else {
+        failTheDeliveryOf(t, started.job_id, "export artifact is empty or not a file");
+        t.jobs.exit(started.job_id, 0);
+      }
+      expect(t.jobs.view(started.job_id)?.failed_step_stderr).toBeUndefined();
+      expect(await adoptExports({ contextFor: t.nextPage })).toBe(1);
+      await whenExportsSettle();
+      expect(t.jobs.submitted).toHaveLength(jobsBefore);
+      expect(listExportRecords()[0]).toMatchObject({ job_id: started.job_id, state: "failed" });
+      expect(listExportRecords()[0].chipFailed).toBeUndefined();
+      expect(markChipSuspect).not.toHaveBeenCalled();
+      expect((await outcomes())[0]).toMatchObject({
+        state: "failed",
+        failure_code: "verification_failed",
+      });
+    },
+  );
+
+  // Review 187-r3, round 8: a check of the finished file that could not be made says nothing of its picture, so nothing of the chip.
+  // The system refused to start the check's ffprobe (the desktop runner answers a refused start with an exit of -1 and nothing printed,
+  // tauri.ts `sidecar_run`; the reviewer's witness is the first row), its run crashed printing nothing, or it ran and printed nothing:
+  // the file is refused all the same and waits for Try again, and the chip that made it is neither set aside nor replaced. The check
+  // reading the picture and finding it broken stays the chip's ("a chip that fails an export ... at the check of the finished file").
+  it.each([
+    ["the system refused to start its count of the frames", "count", START_REFUSED],
+    ["the system refused to start its decode", "decode", START_REFUSED],
+    [
+      "its count of the frames crashed printing nothing",
+      "count",
+      { code: -1073741502, stdout: "", stderr: "" },
+    ],
+    ["its decode printed nothing", "decode", { code: 0, stdout: "", stderr: "" }],
+  ] as const)(
+    "is not restarted, and the chip not set aside, when the page's check of the file the chip made could not be made: %s",
+    async (_how, at, result) => {
+      const t = await longProject();
+      const started = await t.exportNow("long");
+      await flush();
+      expect(encoderOf(t.jobs.submitted.at(-1)!)).toBe("amd");
+      const jobsBefore = t.jobs.submitted.length;
+      const check = stopTheCheckOf(t, started.job_id, at, result);
+      t.jobs.exit(started.job_id, 0);
+      // The run ends one way or the other: failed, or handed on to a second attempt.
+      await until(() =>
+        expect(
+          listExportRecords()[0]?.state === "failed" || t.jobs.submitted.length > jobsBefore,
+        ).toBe(true),
+      );
+      await flush(40);
+      expect({
+        refusedStarts: check.answered,
+        setAside: vi.mocked(markChipSuspect).mock.calls.length,
+        retriedWith: t.jobs.submitted.slice(jobsBefore).map(encoderOf),
+      }).toEqual({ refusedStarts: 1, setAside: 0, retriedWith: [] });
+      expect(listExportRecords().map((r) => r.job_id)).toEqual([started.job_id]);
+      expect(listExportRecords()[0]).toMatchObject({ state: "failed", canRetry: true });
+      expect(listExportRecords()[0].chipFailed).toBeUndefined();
+      expect(restartDecisions()).toEqual([]);
+      const [row] = await outcomes();
+      expect(row).toMatchObject({ state: "failed", failure_code: "render_failed" });
+      expect(row).not.toHaveProperty("chip_failed");
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+      expect(await t.fs.exists(DEST_LONG), "nothing delivered").toBe(false);
+      expect(reported.map((r) => r.status)).toEqual(["failed"]);
+      expect(story(reported[0])).not.toContain("chip_failed:chip");
+    },
+  );
+
+  // The same on an export a reloaded page took over, whose check the page makes too (render.ts `finishRenderJob`): a check that could
+  // not be made sets no chip aside there either, while one that read the picture and found it broken still does (the control). An
+  // export a page took over is never started again by itself.
+  it.each([
+    [
+      "could not be made: the system refused to start its count of the frames",
+      "count",
+      START_REFUSED,
+    ],
+    [
+      "could not be made: its decode printed nothing",
+      "decode",
+      { code: 0, stdout: "", stderr: "" },
+    ],
+    ["read the picture and found it broken", null, null],
+  ] as const)(
+    "is the chip's, on an export a reloaded page took over, only when the page's check %s",
+    async (_how, at, result) => {
+      const t = await longProject();
+      const started = await t.exportNow("long");
+      await flush();
+      expect(encoderOf(t.jobs.submitted.at(-1)!)).toBe("amd");
+      const jobsBefore = t.jobs.submitted.length;
+      t.jobs.pageDied();
+      __resetExportQueue();
+      __resetProjectJobs();
+      const check = at && result ? stopTheCheckOf(t, started.job_id, at, result) : null;
+      if (!check) failTheCheckOf(t, started.job_id);
+      t.jobs.exit(started.job_id, 0);
+      expect(await adoptExports({ contextFor: t.nextPage })).toBe(1);
+      await whenExportsSettle();
+      expect({
+        refusedStarts: check?.answered ?? null,
+        setAside: vi.mocked(markChipSuspect).mock.calls.length,
+        retriedWith: t.jobs.submitted.slice(jobsBefore).map(encoderOf),
+      }).toEqual({ refusedStarts: check ? 1 : null, setAside: check ? 0 : 1, retriedWith: [] });
+      expect(listExportRecords()[0]).toMatchObject({ job_id: started.job_id, state: "failed" });
+      expect(listExportRecords()[0].chipFailed).toBe(check ? undefined : true);
+      expect(await t.fs.exists(DEST_LONG), "nothing delivered").toBe(false);
+      const [row] = await outcomes();
+      expect(row).toMatchObject({ state: "failed" });
+      if (check) {
+        expect(row).toMatchObject({ failure_code: "render_failed" });
+        expect(row).not.toHaveProperty("chip_failed");
+      } else expect(row).toMatchObject({ chip_failed: true });
+    },
+  );
 });
 
 // A chip that hangs used to be stopped by the no-progress rule, and an IDLE stop (a driver that hangs uses no processor) was the chip's to
