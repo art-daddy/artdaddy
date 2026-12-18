@@ -153,9 +153,15 @@ function isolated(ceiling: string): Record<string, string> {
 }
 
 function git(repo: string, ...args: string[]): string {
+  return gitWith(repo, "", ...args);
+}
+
+// git with `input` on its stdin
+function gitWith(repo: string, input: string, ...args: string[]): string {
   const done = spawnSync("git", [...GIT, ...args], {
     cwd: repo,
     env: isolated(dirname(repo)),
+    input,
     encoding: "utf8",
   });
   if (done.status !== 0) throw new Error(`git ${args.join(" ")}: ${done.stderr}`);
@@ -250,6 +256,41 @@ class Sandbox {
     return git(this.repo, "rev-parse", "HEAD");
   }
 
+  // A commit made through git's index alone, which keeps every name exactly as written (Git for Windows reads a backslash
+  // in a path on its command line as a folder separator). A name without a backslash or a line break is also written to
+  // the working tree, or deleted from it for null, as a checkout would do; one with either stays in the index only, on
+  // every system, so that only what is committed can answer for it: Windows holds no file under such a name.
+  commitIndex(message: string, entries: Record<string, string | null>): string {
+    let listing = "";
+    for (const [name, text] of Object.entries(entries)) {
+      const object =
+        text === null
+          ? `0 ${ZEROS}`
+          : `100644 ${gitWith(this.repo, text, "hash-object", "-w", "--stdin")}`;
+      listing += `${object}\t${name}\0`;
+      if (/[\\\n\r]/.test(name)) continue;
+      if (text === null) rmSync(join(this.repo, name), { force: true });
+      else write(this.repo, { [name]: text });
+    }
+    gitWith(
+      this.repo,
+      listing,
+      "-c",
+      "core.protectNTFS=false",
+      "update-index",
+      "-z",
+      "--index-info",
+    );
+    // git skips a name it will not take with a warning, and still succeeds
+    const held = git(this.repo, "ls-files", "-z").split("\0");
+    for (const [name, text] of Object.entries(entries)) {
+      if (held.includes(name) !== (text !== null))
+        throw new Error(`git's index did not take ${JSON.stringify(name)}`);
+    }
+    git(this.repo, "-c", "core.protectNTFS=false", "commit", "-q", "--allow-empty", "-m", message);
+    return git(this.repo, "rev-parse", "HEAD");
+  }
+
   // The environment of a shell that pushes, with the stand-ins first on PATH.
   env(environment: Record<string, string> = {}): Record<string, string> {
     const env: Record<string, string> = {};
@@ -290,7 +331,8 @@ class Sandbox {
           .filter(Boolean)
           .map((entry) => {
             const [name, args, optIn] = entry.split("\t");
-            return { command: `${name} ${args}`.trim(), optIn: optIn ?? "" };
+            // no trim: a carriage return that ends a name handed to a check must stay visible to the assertions
+            return { command: args ? `${name} ${args}` : name, optIn: optIn ?? "" };
           })
       : [];
     return { status: done.status, output: `${done.stdout}${done.stderr}`, calls };
@@ -807,11 +849,16 @@ describe.skipIf(SHELL === null)(
         SLOW,
       );
 
-      it(
-        "with a line break, which the check cannot read a name a line, it refuses the push",
-        () => {
+      // A carriage return too: git's lookup of a name in the pushed tip reads one name a line and drops a carriage return at
+      // a line's end, so scripts/ci/gate.test.mjs<CR> would be judged by what the tip holds as scripts/ci/gate.test.mjs.
+      it.each([
+        ["a line feed", "src/feature/two\nlines.ts"],
+        ["a carriage return", "scripts/ci/gate.test.mjs\r"],
+      ])(
+        "with %s, which the check cannot read a name a line, it refuses the push",
+        (_break, name) => {
           const box = sandbox();
-          const tip = box.changeInIndex("two lines", "src/feature/two\nlines.ts");
+          const tip = box.changeInIndex("two lines", name);
 
           const pushed = box.push([line("refs/heads/work/x", tip)]);
 
@@ -857,6 +904,169 @@ describe.skipIf(SHELL === null)(
 
           expect(pushed.status, pushed.output).not.toBe(0);
           expect(pushed.output).toContain(`${beside} has a backslash in its name`);
+          expect(ran(pushed, "npx")).toEqual([]);
+        },
+        SLOW,
+      );
+    });
+
+    // git lists the old name of a renamed file beside the new one. On Windows a shell asked whether scripts/ci/a\b.test.ts
+    // exists finds scripts/ci/a/b.test.ts, so a rename away from that backslash name was refused for the name it had left,
+    // and a name committed with a backslash passed unchecked wherever Windows found nothing under it; a name with a line
+    // break refused the push whatever had become of it. Each name is judged by what the pushed tip holds under it exactly,
+    // on every system: a file there is checked, or refuses the push when no check can be handed its name; a name the tip no
+    // longer holds is handed to no check.
+    describe("each changed name is judged by what the pushed tip holds under it", () => {
+      const S = "scripts/ci/a/b.test.ts";
+      const P = "scripts/ci/ab.test.ts";
+      const TEST = 'import { it } from "vitest";\n\nit("a", () => {});\n';
+      const TESTED_S = [`npx vitest run --passWithNoTests ${S}`];
+      type Commit = Record<string, string | null>;
+
+      // A git that answers the hook's command matching `command` (a case pattern for its arguments) by running `answer`
+      // instead, and runs every other.
+      const gitAnswering = (
+        box: Sandbox,
+        command: string,
+        answer: string,
+      ): Record<string, string> => {
+        const wrapper = join(box.top, "answering");
+        write(wrapper, {
+          git: `#!/bin/sh
+case "$*" in
+  ${command})
+    ${answer}
+    exit
+    ;;
+esac
+exec "$HOOK_TEST_GIT" "$@"
+`,
+        });
+        chmodSync(join(wrapper, "git"), 0o755);
+        return {
+          PATH: wrapper + delimiter + box.env().PATH,
+          HOOK_TEST_GIT: posix(which("git") as string),
+        };
+      };
+
+      // [what the name holds, the name, what a push whose tip holds it is refused with]
+      describe.each<[string, string, string]>([
+        [
+          "a backslash",
+          "scripts/ci/a\\b.test.ts",
+          "scripts/ci/a\\b.test.ts has a backslash in its name",
+        ],
+        ["a line feed", "scripts/ci/a\nb.test.ts", "line break in its name"],
+        // git's lookup of a name drops a carriage return at a line's end, and a shell on Windows does too: both find S
+        ["a carriage return", `${S}\r`, "line break in its name"],
+      ])("a name with %s", (_kind, odd, refusal) => {
+        // [case, on origin, the pushed commits, the vitest runs of a push that passes (null: it is refused)]
+        it.each<[string, Commit, Commit[], string[] | null]>([
+          [
+            "renamed away: it passes, and the new name is tested",
+            { [odd]: TEST },
+            [{ [odd]: null, [S]: TEST }],
+            TESTED_S,
+          ],
+          [
+            `deleted while ${S} stays: it passes`,
+            { [odd]: TEST, [S]: TEST },
+            [{ [odd]: null }],
+            [],
+          ],
+          [
+            "added and renamed away in one push: it passes, and the new name is tested",
+            {},
+            [{ [odd]: TEST }, { [odd]: null, [S]: TEST }],
+            TESTED_S,
+          ],
+          ["renamed to: it refuses the push", { [P]: TEST }, [{ [P]: null, [odd]: TEST }], null],
+          ["changed: it refuses the push", { [odd]: TEST }, [{ [odd]: `${TEST}\n` }], null],
+          [
+            "deleted and added back in one push: it refuses the push",
+            { [odd]: TEST },
+            [{ [odd]: null }, { [odd]: TEST }],
+            null,
+          ],
+        ])(
+          "%s",
+          (_case, origin, commits, tested) => {
+            const box = sandbox();
+            box.commitIndex("on origin", origin);
+            git(box.repo, "update-ref", "refs/remotes/origin/main", "HEAD");
+            let tip = "";
+            for (const commit of commits) tip = box.commitIndex("pushed", commit);
+
+            const pushed = box.push([line("refs/heads/work/x", tip)]);
+
+            // a line feed in a name the hook hands on splits the stand-in's record of the call in two
+            expect(
+              commands(pushed).filter(
+                (call) =>
+                  !STAND_INS.includes(call.split(" ")[0]) ||
+                  [..."\\\r\u0002"].some((byte) => call.includes(byte)),
+              ),
+              "a check was handed a name with a backslash or a line break",
+            ).toEqual([]);
+            if (tested === null) {
+              expect(pushed.status, pushed.output).not.toBe(0);
+              expect(pushed.output).toContain(refusal);
+              expect(ran(pushed, "npx")).toEqual([]);
+            } else {
+              expect(pushed.status, pushed.output).toBe(0);
+              expect(pushed.output).not.toContain("in its name");
+              expect(ran(pushed, "npx vitest run")).toEqual(tested);
+            }
+          },
+          SLOW,
+        );
+      });
+
+      // The lookup answers "blob", "tree", "<oid> submodule" or "<name> missing" for each name, in order. One that fails,
+      // falls short or answers anything else refuses the push: an empty answer would pass it with nothing checked.
+      it.each([
+        ["fails", "exit 1", "(git cat-file failed)"],
+        ["answers for no name", "cat >/dev/null", "did not answer for every file"],
+        [
+          "answers something else",
+          "while IFS= read -r name; do echo unknown; done",
+          "(git cat-file answered 'unknown')",
+        ],
+      ])(
+        "when git's lookup of the names in the pushed tip %s, it refuses the push before any check",
+        (_case, answer, refusal) => {
+          const box = sandbox();
+          const tip = box.change("work", { "src/feature/thing.ts": "export const thing = 2;\n" });
+
+          const pushed = box.push(
+            [line("refs/heads/work/x", tip)],
+            gitAnswering(box, '"cat-file --batch-check="*', answer),
+          );
+
+          expect(pushed.status, pushed.output).not.toBe(0);
+          expect(pushed.output).toContain(refusal);
+          expect(ran(pushed, "npx")).toEqual([]);
+        },
+        SLOW,
+      );
+
+      // Whether the tip still holds a changed name with a line break is read from the list of every name it holds.
+      it(
+        "when git's list of the names the pushed tip holds fails, a changed name with a line break refuses the push",
+        () => {
+          const box = sandbox();
+          const odd = "scripts/ci/a\nb.test.ts";
+          box.commitIndex("on origin", { [odd]: TEST });
+          git(box.repo, "update-ref", "refs/remotes/origin/main", "HEAD");
+          const tip = box.commitIndex("deleted", { [odd]: null });
+
+          const pushed = box.push(
+            [line("refs/heads/work/x", tip)],
+            gitAnswering(box, '"ls-tree "*', "exit 1"),
+          );
+
+          expect(pushed.status, pushed.output).not.toBe(0);
+          expect(pushed.output).toContain("(git ls-tree failed)");
           expect(ran(pushed, "npx")).toEqual([]);
         },
         SLOW,
