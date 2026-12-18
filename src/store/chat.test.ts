@@ -68,7 +68,9 @@ const runnerDeny = vi.fn(async (_r: string, _id?: string) => {});
 const runnerContinue = vi.fn(async () => {});
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let lastDeps: any = null;
-vi.mock("../agent/loop", () => ({
+// The rest of the module is its own: the approval card's wording reads its gate (components/approvalCopy.ts).
+vi.mock("../agent/loop", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../agent/loop")>()),
   ClientTurnRunner: class {
     pending: unknown = null;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
