@@ -135,9 +135,10 @@ const CREDITS_USED_UP =
 /** Free AI is paused. */
 const PAUSE = /\bpaus(?:e|ed|ing)\b/i;
 /** A paid plan keeps working while free AI is paused, in either order: "paid plans keep working", "still works on a paid
- *  plan". */
-const PAID = String.raw`\bpaid (?:plans?|credits?|accounts?|tiers?|subscriptions?)\b|\bsubscri\w+`;
-const WORKS = String.raw`\b(?:keeps?|still|continues?|unaffected|not affected|(?:is|are)n['\u2019]t affected|works?|working)\b`;
+ *  plan". Plain strings, not String.raw: apostrophe.conformance.test.ts must read the text of every pattern. */
+const PAID = "\\bpaid (?:plans?|credits?|accounts?|tiers?|subscriptions?)\\b|\\bsubscri\\w+";
+const WORKS =
+  "\\b(?:keeps?|still|continues?|unaffected|not affected|(?:is|are)n['\\u2019]t affected|works?|working)\\b";
 const PAID_PLANS_WORK = new RegExp(`(?:${PAID})[^.]*?${WORKS}|${WORKS}[^.]*?(?:${PAID})`, "i");
 /** The account has no free credits. */
 const NO_FREE_CREDITS =
