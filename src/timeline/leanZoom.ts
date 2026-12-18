@@ -12,11 +12,12 @@ export const LEAN_MAX_MASK_CHARS = 2 * 1024 * 1024;
 export const LEAN_MAX_MASK_BOXES = 12000;
 
 /**
- * The filters a zooming clip may carry between its pre-scale and the alpha stage and still take the mask: each one leaves the picture's size, its
- * alpha plane and its pixel format class alone. `alphamerge` REPLACES the alpha plane, so a filter that writes alpha (`chromakey`) or can resize
- * (`custom` is the agent's raw filter text) must keep today's `geq`; an allow-list, because a deny-list misses the next effect. One member breaks the
- * rule: `noise` (grain, `alls`) grains the alpha plane too, so on the mask a grained clip loses that alpha grain; a glowing one keeps the `geq` for it
- * (render.ts, art-daddy/backlog#739), a grain-only one has taken the mask since Phase 3a.
+ * The filters a zooming clip may carry between its pre-scale and the alpha stage and still take the mask: each one leaves the picture's size and its
+ * pixel format class alone. `alphamerge` REPLACES the alpha plane, so a filter that writes alpha (`chromakey`) or can resize (`custom` is the agent's
+ * raw filter text) must keep today's `geq`; an allow-list, because a deny-list misses the next effect. Not every member keeps the alpha plane whole:
+ * `noise` (grain, `alls`) grains it, and a `tmix` the agent wrote with `planes` or `scale` can dim it, so on the mask such a clip loses that alpha. A
+ * zoom without a glow has taken the mask with them since Phase 3a; a glowing zoom takes it only where every filter before its alpha stage is one the
+ * builder wrote and knows keeps an opaque alpha plane opaque (render.ts `preAlphaOpaque`, art-daddy/backlog#739).
  */
 const PRE_ALPHA_SAFE = new Set([
   "exposure",
@@ -64,9 +65,66 @@ export interface ZoomMaskRequest {
   to: number;
   /** Shapes the proof does not cover (DESIGN-3a 2.1 item 7): a speed other than 1, a crop or flip, an animated still, a window's frozen frame. A turn
    *  is no longer among them: it runs after the mask, on the masked picture, and its parity is proved by rotatedPhotos.smoke.e2e.ts (art-daddy/backlog#276).
-   *  Nor is a glow: it runs before the mask on the opaque picture and leaves its size, timestamps and alpha alone; glowZoom.smoke.e2e.ts proves its
-   *  parity (art-daddy/backlog#739). Except a glow over grain: `noise` grains the alpha plane too, which the bloom carries and the mask would replace. */
+   *  Nor is a glow over filters the builder wrote and knows keep an opaque alpha plane opaque: its bloom runs before the mask on the opaque picture and
+   *  leaves its size, timestamps and alpha alone; glowZoom.smoke.e2e.ts proves its parity (art-daddy/backlog#739). A glow over grain, a chroma key or
+   *  any custom effect is: they can write alpha, which the bloom carries and the mask would replace. */
   unproven: boolean;
+  /** The clip glows. Before art-daddy/backlog#739 no glowing zoom took the mask, so its mask takes only the room the zooms without a glow leave
+   *  (`ownMaskBudget`): those decide as they did before, whatever glows around them. */
+  glow: boolean;
+}
+
+/** What the glowing zooms of one budget may take, while its owner builds (`ownMaskBudget`). */
+interface GlowRoom {
+  /** What the budget's glowing zooms had taken before this owner began; the zooms without a glow leave room for it. */
+  base: { chars: number; boxes: number };
+  /** Null in the owner's first round, where every glowing zoom keeps its `geq`; in the second, the room the zooms without a glow left. */
+  limit: { chars: number; boxes: number } | null;
+  /** The glowing zooms that kept their `geq` in the first round because no room was known yet. */
+  waits: number;
+}
+
+const glowRooms = new WeakMap<LeanMaskBudget, GlowRoom>();
+
+/** A mask budget with nothing spent. */
+export function freshMaskBudget(): LeanMaskBudget {
+  return { chars: 0, boxes: 0, glowChars: 0, glowBoxes: 0 };
+}
+
+/**
+ * Builds a command (or a streamed export's commands) on one mask budget so that a glowing zoom's mask takes only the room the zooms without a glow
+ * leave (art-daddy/backlog#739; review of art-daddy/artdaddy#228, round 2). Before it, no glowing zoom took the mask, so every mask the others take is
+ * room they had then; a glowing zoom earlier in the export that took one first left a later grain-only zoom on its `geq` and changed its pictures.
+ * The first round builds with every glowing zoom on its `geq`. Where one waited and room is left, the budget is put back as it was and the second
+ * round builds again: each zoom without a glow decides on its own counters, against the same caps, exactly as in the first round, and the glowing
+ * ones take what the first round left, in order. Every build of the planner's on the same budget inside `build` is one of these rounds (an owner
+ * within an owner just builds). `build` must spend nothing but the budget: the planner's builders write graph text and touch no file or process.
+ */
+export function ownMaskBudget<T>(budget: LeanMaskBudget, build: () => T): T {
+  if (glowRooms.has(budget)) return build();
+  budget.glowChars ??= 0;
+  budget.glowBoxes ??= 0;
+  const start = { ...budget };
+  const room: GlowRoom = {
+    base: { chars: start.glowChars, boxes: start.glowBoxes },
+    limit: null,
+    waits: 0,
+  };
+  glowRooms.set(budget, room);
+  try {
+    const first = build();
+    const left = {
+      chars: LEAN_MAX_MASK_CHARS - budget.chars,
+      boxes: LEAN_MAX_MASK_BOXES - budget.boxes,
+    };
+    if (room.waits === 0 || left.chars <= start.glowChars || left.boxes <= start.glowBoxes)
+      return first;
+    Object.assign(budget, start);
+    room.limit = left;
+    return build();
+  } finally {
+    glowRooms.delete(budget);
+  }
 }
 
 /** The mask stream for one zooming clip, or null: today's `geq` stays. */
@@ -115,10 +173,34 @@ export function leanZoomMask(req: ZoomMaskRequest): MaskStream | null {
       return null;
     }
     const mask = maskStream(input, rects);
+    if (!mask) {
+      tally.kept("over_budget");
+      return null;
+    }
+    const room = glowRooms.get(req.budget);
+    if (req.glow) {
+      if (room && room.limit === null) room.waits += 1;
+      const limit = room?.limit;
+      if (
+        !limit ||
+        req.budget.glowChars + mask.text.length > limit.chars ||
+        req.budget.glowBoxes + mask.boxes > limit.boxes
+      ) {
+        tally.kept("over_budget");
+        return null;
+      }
+      req.budget.glowChars += mask.text.length;
+      req.budget.glowBoxes += mask.boxes;
+      tally.ran("zoom");
+      return mask;
+    }
+    const glowed = room?.base ?? {
+      chars: req.budget.glowChars ?? 0,
+      boxes: req.budget.glowBoxes ?? 0,
+    };
     if (
-      !mask ||
-      req.budget.chars + mask.text.length > LEAN_MAX_MASK_CHARS ||
-      req.budget.boxes + mask.boxes > LEAN_MAX_MASK_BOXES
+      req.budget.chars + glowed.chars + mask.text.length > LEAN_MAX_MASK_CHARS ||
+      req.budget.boxes + glowed.boxes + mask.boxes > LEAN_MAX_MASK_BOXES
     ) {
       tally.kept("over_budget");
       return null;

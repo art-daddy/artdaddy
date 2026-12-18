@@ -112,7 +112,13 @@ import {
 import type { Animatable, Clip, Timeline } from "./model";
 import { validateTimeline } from "./validate";
 import { LeanTally, mergeLeanRecords, type LeanRecord } from "./leanRecord";
-import { leanZoomMask, preAlphaIsLeanSafe, type LeanMaskBudget } from "./leanZoom";
+import {
+  freshMaskBudget,
+  leanZoomMask,
+  ownMaskBudget,
+  preAlphaIsLeanSafe,
+  type LeanMaskBudget,
+} from "./leanZoom";
 import {
   dipLayerPlan,
   fadeEnable,
@@ -427,7 +433,10 @@ function curveStr(v: unknown): string | null {
 
 /** Static colour grade -> ffmpeg filters (mirrors renderer.py::_parse_color for
  *  the common knobs). Values are used in ffmpeg's native ranges. Primaries, then
- *  levels, colour wheels, tone curves, and a LUT last (on top of the grade). */
+ *  levels, colour wheels, tone curves, and a LUT last (on top of the grade). Each
+ *  one leaves an opaque alpha plane opaque, so a glowing zoom with a grade may take
+ *  the lean mask (`VRec.preAlphaOpaque`; glowZoom.smoke.e2e.ts renders every knob
+ *  against the `geq`). */
 function colorFilters(color: unknown): string[] {
   if (!color || typeof color !== "object") return [];
   const c = color as Record<string, unknown>;
@@ -518,15 +527,23 @@ function colorFilters(color: unknown): string[] {
 /** Ordered per-clip effects -> ffmpeg filters (mirrors renderer.py::_compile_effect). `pxScale` is the factor a look drawn
  *  at its own size (FrameWindow `composite`) scales every size in pixels by: the blur's radius, the sharpen and clarity
  *  kernels (odd, 3 at the least) and denoise's spatial strengths (its temporal ones stay). 1, an export's, leaves every
- *  filter as it always was. */
+ *  filter as it always was. `keepsOpaque`: every filter is one written here that leaves an opaque alpha plane opaque
+ *  (glowZoom.smoke.e2e.ts renders each against the `geq`), so a glowing zoom may take the lean mask (art-daddy/backlog#739).
+ *  Grain's `noise` grains the alpha plane, a chroma key writes it, and a custom effect is the agent's text, which can do
+ *  either whatever filter it names. */
 function effectFilters(
   effects: unknown,
   clipId: unknown,
   warnings: string[],
   pxScale = 1,
-): string[] {
-  if (!Array.isArray(effects)) return [];
+): { filters: string[]; keepsOpaque: boolean } {
   const out: string[] = [];
+  let keepsOpaque = true;
+  const add = (filter: string, opaque: boolean): void => {
+    out.push(filter);
+    if (!opaque) keepsOpaque = false;
+  };
+  if (!Array.isArray(effects)) return { filters: out, keepsOpaque };
   const kernel = (size: number): number =>
     pxScale === 1 ? size : Math.max(3, Math.min(23, 2 * Math.round((size * pxScale - 1) / 2) + 1));
   for (const fx of effects) {
@@ -536,54 +553,58 @@ function effectFilters(
     const type = String(e.type ?? "");
     const p = (e.params ?? {}) as Record<string, unknown>;
     const num = (k: string, d: number): number => (isNum(p[k]) ? (p[k] as number) : d);
-    if (type === "blur") out.push(`gblur=sigma=${(num("radius", 8) * pxScale).toFixed(4)}`);
+    if (type === "blur") add(`gblur=sigma=${(num("radius", 8) * pxScale).toFixed(4)}`, true);
     else if (type === "denoise") {
       const strength = num("strength", 4);
       // hqdn3d derives the other three from the first: chroma 3/4 of it, temporal 3/2 of it, chroma temporal 9/8 of it.
-      out.push(
+      add(
         pxScale === 1
           ? `hqdn3d=${strength.toFixed(4)}`
           : `hqdn3d=luma_spatial=${(strength * pxScale).toFixed(4)}:chroma_spatial=${(strength * 0.75 * pxScale).toFixed(4)}:luma_tmp=${(strength * 1.5).toFixed(4)}:chroma_tmp=${(strength * 1.125).toFixed(4)}`,
+        true,
       );
     } else if (type === "sharpen")
-      out.push(
+      add(
         `unsharp=luma_msize_x=${kernel(5)}:luma_msize_y=${kernel(5)}:luma_amount=${num("sharpness", 1).toFixed(4)}`,
+        true,
       );
-    else if (type === "grain") out.push(`noise=alls=${num("grain", 15).toFixed(4)}:allf=t`);
+    else if (type === "grain") add(`noise=alls=${num("grain", 15).toFixed(4)}:allf=t`, false);
     else if (type === "vignette") {
       const a = Math.max(0, Math.min(1, num("vignette", 0.3)));
-      out.push(`vignette=angle=${(a * (Math.PI / 2)).toFixed(4)}`);
+      add(`vignette=angle=${(a * (Math.PI / 2)).toFixed(4)}`, true);
     } else if (type === "motion") {
       // Temporal motion blur: average N consecutive frames (video only; a no-op on stills).
       const frames = Math.max(2, Math.min(12, Math.round(num("frames", 3))));
-      out.push(`tmix=frames=${frames}`);
+      add(`tmix=frames=${frames}`, true);
     } else if (type === "clarity") {
       const cl = num("clarity", 0);
       const dh = num("dehaze", 0);
       if (cl !== 0)
-        out.push(
+        add(
           `unsharp=luma_msize_x=${kernel(7)}:luma_msize_y=${kernel(7)}:luma_amount=${(cl * 1.5).toFixed(4)}`,
+          true,
         );
       if (dh !== 0)
-        out.push(
+        add(
           `eq=contrast=${(1 + dh * 0.3).toFixed(4)}:saturation=${(1 + dh * 0.2).toFixed(4)}`,
+          true,
         );
     } else if (type === "chroma") {
       const col = String(p.color ?? "#00FF00").replace(/^#/, "") || "00FF00";
       const sim = Math.max(0, Math.min(1, num("similarity", 0.3)));
       const bl = Math.max(0, Math.min(1, num("blend", 0.1)));
-      out.push(`chromakey=0x${col}:${sim.toFixed(4)}:${bl.toFixed(4)}:threads=1`);
+      add(`chromakey=0x${col}:${sim.toFixed(4)}:${bl.toFixed(4)}:threads=1`, false);
     } else if (type === "glow") {
       // Rendered as a bloom sub-graph via the clip.glow path (glowFromEffects), not a comma filter.
     } else if (type === "custom") {
       const raw = String(p.expr ?? p.filter ?? "").trim();
       if (raw) {
-        out.push(raw);
+        add(raw, false);
         warnings.push(`clip ${clipId}: UNVERIFIED custom effect injected: ${raw}`);
       }
     } else warnings.push(`clip ${clipId}: unknown effect '${type}' skipped`);
   }
-  return out;
+  return { filters: out, keepsOpaque };
 }
 
 /** Ordered per-clip AUDIO effects -> ffmpeg afilters, applied in a canonical
@@ -1071,6 +1092,9 @@ interface VRec {
   sizeH: Animatable | undefined;
   posCenter: boolean;
   preAlpha: string[];
+  /** Every filter of `preAlpha` is one the builder wrote and knows leaves an opaque alpha plane opaque (`colorFilters`, `effectFilters`): only then
+   *  may a glowing zoom take the lean mask, which replaces the alpha its bloom carries (art-daddy/backlog#739). */
+  preAlphaOpaque: boolean;
   glow: unknown;
   blend: BlendKind;
   transition: ResolvedTransition | null;
@@ -1436,11 +1460,25 @@ function streamedByOneProducer(
   }
 }
 
+/** A mask budget handed in (`LeanOptions.budget`) is spent by every command the plan builds and keeps; its glowing zooms take only the room the
+ *  others leave in all of them (`ownMaskBudget`). Without one, each builder below spends a budget of its own. */
 function planRenderCommand(
   raw: Timeline,
   outPath: string,
   options: ExportOptions = {},
   window?: FrameWindow,
+): RenderPlan {
+  const budget = options.lean?.budget;
+  return budget
+    ? ownMaskBudget(budget, () => planRenderCommandOnce(raw, outPath, options, window))
+    : planRenderCommandOnce(raw, outPath, options, window);
+}
+
+function planRenderCommandOnce(
+  raw: Timeline,
+  outPath: string,
+  options: ExportOptions,
+  window: FrameWindow | undefined,
 ): RenderPlan {
   // What the lean masks have spent before this build, so a command built again below spends from the same start (leanOptions.ts `budget`).
   const budget = options.lean?.budget;
@@ -1645,6 +1683,26 @@ function buildSingleRenderCommand(
   filePrefix = "",
   pass: "all" | "video" | "audio" = "all",
 ): CompiledRenderPlan | AudioRenderPlan {
+  // Its lean masks spend the budget handed in, or one of its own; its glowing zooms take only the room the others leave (`ownMaskBudget`).
+  const lean = options.lean;
+  if (!lean)
+    return buildSingleRenderCommandOnce(raw, outPath, options, window, composed, filePrefix, pass);
+  const budget = lean.budget ?? freshMaskBudget();
+  const spending: ExportOptions = lean.budget ? options : { ...options, lean: { ...lean, budget } };
+  return ownMaskBudget(budget, () =>
+    buildSingleRenderCommandOnce(raw, outPath, spending, window, composed, filePrefix, pass),
+  );
+}
+
+function buildSingleRenderCommandOnce(
+  raw: Timeline,
+  outPath: string,
+  options: ExportOptions,
+  window: FrameWindow | undefined,
+  composed: ComposedRenderInput | undefined,
+  filePrefix: string,
+  pass: "all" | "video" | "audio",
+): CompiledRenderPlan | AudioRenderPlan {
   const timeline = toSecondsView(raw);
   assertSourcesResolved(timeline);
   const canvas = timeline.canvas;
@@ -1699,7 +1757,7 @@ function buildSingleRenderCommand(
   // The lean render paths (leanOptions.ts) are off for a look (a frame window) and for the audio pass; everything else sees them only when the caller passed the option.
   const lean = options.lean && !win && pass !== "audio" ? options.lean : null;
   const leanTally = new LeanTally();
-  const leanBudget: LeanMaskBudget = lean?.budget ?? { chars: 0, boxes: 0 };
+  const leanBudget: LeanMaskBudget = lean?.budget ?? freshMaskBudget();
   // A clip exported on its own reads each picture once too (art-daddy/backlog#315), without the other lean paths; a look's window never does.
   const holdPictures = !win && pass !== "audio" && options.holdPictures === true;
   const inputs: Input[] = [];
@@ -1988,6 +2046,8 @@ function buildSingleRenderCommand(
     // resolved — render.ts's old inline scan.
     const holdDur = pc.visibility.holdSec;
     const vfade = (clip.fade ?? {}) as { in?: number; out?: number };
+    const grade = colorFilters(pc.media.color);
+    const fx = effectFilters(clip.effects, clip.id, warnings, pxScale);
     vrecs.push({
       inputIdx: inputs.length - 1,
       ord: vord,
@@ -2010,10 +2070,8 @@ function buildSingleRenderCommand(
       sizeW: ta.sizeW,
       sizeH: ta.sizeH,
       posCenter: ta.posCenter,
-      preAlpha: [
-        ...colorFilters(pc.media.color),
-        ...effectFilters(clip.effects, clip.id, warnings, pxScale),
-      ],
+      preAlpha: [...grade, ...fx.filters],
+      preAlphaOpaque: fx.keepsOpaque,
       glow: clip.glow ?? glowFromEffects(clip.effects),
       blend: pc.media.blend,
       transition: pc.transition,
@@ -2564,14 +2622,14 @@ function buildSingleRenderCommand(
           from: rng ? Math.max(visible.first, rng.from) : visible.first,
           to: rng ? Math.min(visible.end, rng.to) : visible.end,
           // A turn runs after the alpha stage, on the masked picture (turnAndFit), so it does not keep a clip off the mask. Nor does a glow
-          // (art-daddy/backlog#739): its bloom runs before the alpha stage, on the opaque picture, and keeps its size, its timestamps and its alpha.
-          // Except over grain: `noise` grains the alpha plane too, the bloom carries that alpha through and `alphamerge` would replace it, so a
-          // glowing clip with grain keeps today's `geq`.
+          // (art-daddy/backlog#739) over filters this builder wrote and knows keep an opaque alpha plane opaque (`preAlphaOpaque`): its bloom
+          // runs before the alpha stage, on the opaque picture, and keeps its size, its timestamps and its alpha. Over grain, a chroma key or a
+          // custom effect the alpha can arrive written (`noise` grains it, a custom `tmix` can dim it), the bloom carries it through and
+          // `alphamerge` would replace it, so such a glowing clip keeps today's `geq`.
           unproven:
             dimConst ||
             !preAlphaIsLeanSafe(r.preAlpha) ||
-            (parseGlow(r.glow) !== null &&
-              r.preAlpha.some((filter) => /^noise(?:=|$)/.test(filter.trim()))) ||
+            (parseGlow(r.glow) !== null && !r.preAlphaOpaque) ||
             Math.abs(r.speed - 1) > 1e-6 ||
             r.cropExpr !== null ||
             r.flipH ||
@@ -2579,6 +2637,7 @@ function buildSingleRenderCommand(
             (!!inp.loop?.graph && inp.leanStill !== true) ||
             inp.frozenFrame !== undefined ||
             margin > 0,
+          glow: parseGlow(r.glow) !== null,
         });
       }
       if (!leanMask)
@@ -3372,7 +3431,23 @@ function firstPictureLines(asked: readonly boolean[]): string[] {
   ];
 }
 
+/** The streamed export's parts spend one mask budget, handed in or their own; its glowing zooms take only the room the others leave in all of them
+ *  (`ownMaskBudget`). */
 function segmentedRenderPlan(
+  raw: Timeline,
+  outPath: string,
+  options: ExportOptions,
+  original: CompiledRenderPlan,
+): CompiledRenderPlan {
+  const lean = options.lean;
+  if (!lean) return segmentedRenderPlanOnce(raw, outPath, options, original);
+  const budget = lean.budget ?? freshMaskBudget();
+  return ownMaskBudget(budget, () =>
+    segmentedRenderPlanOnce(raw, outPath, { ...options, lean: { ...lean, budget } }, original),
+  );
+}
+
+function segmentedRenderPlanOnce(
   raw: Timeline,
   outPath: string,
   options: ExportOptions,
@@ -3393,7 +3468,7 @@ function segmentedRenderPlan(
   const leanRecords: Array<LeanRecord | undefined> = [];
   // One mask budget for the whole export (DESIGN-3a 2.1 item 6): the parts spend from the same object, and a part that is rebuilt gives back what its first build spent.
   const leanForParts: LeanOptions | undefined = options.lean
-    ? { ...options.lean, budget: options.lean.budget ?? { chars: 0, boxes: 0 } }
+    ? { ...options.lean, budget: options.lean.budget ?? freshMaskBudget() }
     : undefined;
   const persistentAudio = options.engine === "partition-pipes-v1" && original.audioExpected;
   // The slices each accepted part cut its lossless intermediate into (0 for a part left unsliced): the final reads the fewest.
@@ -3577,13 +3652,27 @@ function segmentedChipPlan(
   options: ExportOptions,
   streamed: CompiledRenderPlan,
 ): CompiledRenderPlan | null {
+  const lean = options.lean;
+  if (!lean) return segmentedChipPlanOnce(raw, outPath, options, streamed);
+  const budget = lean.budget ?? freshMaskBudget();
+  return ownMaskBudget(budget, () =>
+    segmentedChipPlanOnce(raw, outPath, { ...options, lean: { ...lean, budget } }, streamed),
+  );
+}
+
+function segmentedChipPlanOnce(
+  raw: Timeline,
+  outPath: string,
+  options: ExportOptions,
+  streamed: CompiledRenderPlan,
+): CompiledRenderPlan | null {
   const ranges = streamedParts.get(streamed);
   if (!ranges || ranges.length < 2) return null;
   const timeline = toSecondsView(raw);
   const { fps, from, frames } = streamedWindow(timeline, options);
   const sound = streamed.audio !== undefined;
   const leanForParts: LeanOptions | undefined = options.lean
-    ? { ...options.lean, budget: options.lean.budget ?? { chars: 0, boxes: 0 } }
+    ? { ...options.lean, budget: options.lean.budget ?? freshMaskBudget() }
     : undefined;
   const files: { name: string; content: string }[] = [];
   const fonts = new Set<string>();

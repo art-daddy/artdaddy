@@ -1,11 +1,16 @@
 // art-daddy/backlog#739: a video that zooms (fit cover, scale keyframes) under a glow kept today's per-pixel `geq` for its zoom's
 // aperture, an expression of the eased zoom evaluated for every pixel of every frame at the picture's pre-scaled size, and its export
 // crawled at a fiftieth of real time. The glow's bloom runs before the alpha stage, on the opaque picture, so such a clip now takes the
-// exact mask stream any other zoom takes, merged with the bloom's output. Not over grain: its noise grains the alpha plane too, which the
-// mask would replace, so a glowing clip with grain keeps the geq.
+// exact mask stream any other zoom takes, merged with the bloom's output. Only where every filter before it is one the builder writes and
+// keeps an opaque alpha plane opaque: grain's noise grains the alpha plane too, and a custom effect is text the builder does not know
+// (`tmix=planes=8` dims the alpha plane), so the mask, which replaces that plane, would change the picture; such a clip keeps the geq.
+// And a glowing zoom's mask only takes what the zooms without a glow leave of the mask budget, which they spend as before.
 //
 // Each shape below is planned as the export plans it (the lean switches as they stand, ffmpeg's answers, the second build), with the zoom
-// switch on and off. Off keeps the geq for every zoom, as every glowing one did before this fix. Two kinds of test, kept apart:
+// switch on and off. Off keeps the geq for every zoom. Staging kept it for every glowing zoom and gave the mask to a zoom without a glow; no
+// such zoom here carries grain or a custom effect, on which the two can differ, so off's picture is staging's. Where one does (an export
+// with room for one of two masks, which staging gave the grain-only zoom), a test of its own compares the plan with room for one with the
+// plan with room for both. Two kinds of test, kept apart:
 // - OUTCOME GUARDS render. Each command's picture just before the encoder (its inputs and graph, its mapped video to framemd5; never the
 //   encoded file, which the encoder's threads change from run to run) goes through the shipped ffmpeg: the switch on gives the switch
 //   off's pictures bit for bit, every frame is there and moves, a mask merged one frame early gives other pictures (so the comparison can
@@ -42,6 +47,8 @@ const ROOT = joinPath(os.tmpdir(), `artdaddy-glow-zoom-${Date.now()}`);
 const OUT = joinPath(ROOT, "out.mp4");
 const CENTRE = { x: 0.5, y: 0.5 };
 const media = { film30: "", port30: "", still: "", land25: "", land30: "" };
+/** A small LUT that is not the identity: warmer, its blacks lifted. */
+const LUT = joinPath(ROOT, "warm.cube");
 
 beforeAll(async () => {
   await fsp.mkdir(ROOT, { recursive: true });
@@ -56,6 +63,14 @@ beforeAll(async () => {
   await make("still", "still.jpg", "testsrc2=s=480x360:d=1", ["-frames:v", "1"]);
   await make("land25", "land25.mp4", "testsrc2=s=320x180:r=25:d=3", video);
   await make("land30", "land30.mp4", "testsrc2=s=320x180:r=30:d=3", video);
+  const corners = [0, 1].flatMap((b) =>
+    [0, 1].flatMap((g) =>
+      [0, 1].map((r) =>
+        [0.08 + 0.9 * r, 0.04 + 0.86 * g, 0.02 + 0.7 * b].map((v) => v.toFixed(4)).join(" "),
+      ),
+    ),
+  );
+  await fsp.writeFile(LUT, `LUT_3D_SIZE 2\n${corners.join("\n")}\n`);
 }, 60_000);
 afterAll(async () => {
   await fsp.rm(ROOT, { recursive: true, force: true }).catch(() => undefined);
@@ -122,7 +137,9 @@ interface Shape {
   frames: number[];
   /** The masks the switch on draws, over all commands (a clip across a segment cut is drawn on both sides). */
   masks: number;
-  /** Planned for an export whose earlier masks left room for this shape's first mask and not for its second. */
+  /** Those merged with a bloom's output (all of them unless said). */
+  afterBloom?: number;
+  /** Planned for an export whose earlier masks left room for one of this shape's two masks and not for both. */
   budget?: true;
   /** What else this shape's route must show. */
   route?: (on: RenderPlan, off: RenderPlan) => void;
@@ -169,6 +186,86 @@ const zoom25 = (id: string, at: number) => ({
   fit: "cover",
   transform: { position: CENTRE, ...stretch(1, 1.1, 25, "ease-in-out") },
 });
+/** Clips on a track above a video that fills the canvas for `frames` frames: where a clip's alpha is not whole, the video shows through. */
+const overVideo = (frames: number, clips: object[]): Timeline =>
+  ({
+    units: "frames",
+    canvas: { width: 96, height: 54, fps: 30 },
+    tracks: [
+      {
+        id: "under",
+        kind: "video",
+        z: 0,
+        clips: [
+          {
+            id: "u",
+            kind: "video",
+            media_ref: media.land30,
+            source_in: 0,
+            source_out: frames,
+            timeline_in: 0,
+            timeline_out: frames,
+          },
+        ],
+      },
+      { id: "v", kind: "video", z: 1, clips },
+    ],
+  }) as unknown as Timeline;
+/** A picture in picture: a glowing cover zoom at about half the canvas, its box's width and height moving the opposite way, over the video below
+ *  (`overVideo`), with these effects before its glow. */
+const pip = (id: string, at: number, n: number, effects: object[], extra: object = {}) => ({
+  id,
+  kind: "video",
+  media_ref: media.land30,
+  source_in: 89 - at - n,
+  source_out: 89 - at,
+  timeline_in: at,
+  timeline_out: at + n,
+  fit: "cover",
+  transform: { position: CENTRE, ...stretch(0.5, 0.6, n, "ease-in-out") },
+  effects: [...effects, { type: "glow", params: { intensity: 30, opacity: 0.3 } }],
+  ...extra,
+});
+/** Every knob of the grade, and the LUT last. */
+const GRADE = () => ({
+  exposure: 0.2,
+  brightness: 0.05,
+  contrast: 1.1,
+  saturation: 1.2,
+  gamma: 1.05,
+  temperature: 5600,
+  tint: 0.1,
+  vibrance: 0.3,
+  blacks: 0.1,
+  whites: -0.1,
+  shadowsHue: 200,
+  shadowsAmount: 0.2,
+  midsHue: 30,
+  midsAmount: 0.1,
+  highsHue: 50,
+  highsAmount: 0.2,
+  shadowsLum: 0.1,
+  highsGain: 0.9,
+  midsGamma: 1.1,
+  highlights: -0.2,
+  shadows: 0.2,
+  masterCurve: [
+    [0, 0],
+    [0.5, 0.55],
+    [1, 1],
+  ],
+  redCurve: [
+    [0, 0],
+    [1, 0.95],
+  ],
+  lut: LUT,
+});
+/** A custom effect under a glow keeps the geq whatever its text: the builder did not write it, so it cannot know the alpha plane leaves it whole. */
+const customKeeps = (on: RenderPlan) => {
+  expect(on.lean?.kept).toContain("not_proven");
+  expect(on.filterComplex).not.toContain("[leanpic");
+  expect(count(on, APERTURE)).toBe(1);
+};
 
 /** The shape of the film the card was found on: a portrait project, a cover clip that eases in by 5%, a glow and a vignette from the
  *  effects list. */
@@ -360,6 +457,52 @@ const SHAPES: Shape[] = [
     },
   },
   {
+    // Review of art-daddy/artdaddy#228, round 2: `planes=8:scale=0.25` makes tmix halve the alpha plane alone, so the clip shows at about
+    // half strength over the video; the mask, which replaces that plane, would show it whole.
+    name: "a custom tmix that dims the alpha plane, under a glow, keeps the geq: a zooming picture in picture over video (landscape, 30 fps)",
+    timeline: () =>
+      overVideo(24, [
+        pip("p", 0, 24, [
+          { type: "custom", params: { expr: "tmix=frames=2:planes=8:scale=0.25" } },
+        ]),
+      ]),
+    frames: [24],
+    masks: 0,
+    route: customKeeps,
+  },
+  {
+    // The control: this custom text keeps the alpha plane whole, and still keeps the geq.
+    name: "a custom gblur under a glow keeps the geq too: a zooming picture in picture over video (landscape, 30 fps)",
+    timeline: () =>
+      overVideo(24, [pip("p", 0, 24, [{ type: "custom", params: { expr: "gblur=sigma=2" } }])]),
+    frames: [24],
+    masks: 0,
+    route: customKeeps,
+  },
+  {
+    // Each effect the builder writes and counts as keeping an opaque alpha plane opaque (render.ts, `effectFilters`), at a strong setting, and
+    // every knob of the grade with a LUT: each glowing zoom takes the mask, and its pictures are the geq's over the video below.
+    name: "every effect the builder counts as keeping alpha whole, and a full grade with a LUT, under a glow over video (landscape, 30 fps)",
+    timeline: () =>
+      overVideo(84, [
+        pip("blur", 0, 12, [{ type: "blur", params: { radius: 24 } }]),
+        pip("denoise", 12, 12, [{ type: "denoise", params: { strength: 12 } }]),
+        pip("sharpen", 24, 12, [{ type: "sharpen", params: { sharpness: 2.5 } }]),
+        pip("vignette", 36, 12, [{ type: "vignette", params: { vignette: 1 } }]),
+        pip("motion", 48, 12, [{ type: "motion", params: { frames: 7 } }]),
+        pip("clarity", 60, 12, [{ type: "clarity", params: { clarity: 1, dehaze: 1 } }]),
+        pip("grade", 72, 12, [], { color: GRADE() }),
+      ]),
+    frames: [84],
+    masks: 7,
+    route: (on) => {
+      expect(on.lean?.kept ?? []).not.toContain("not_proven");
+      expect(count(on, APERTURE)).toBe(0);
+      for (const filter of ["gblur=", "hqdn3d=", "unsharp=", "vignette=", "tmix=", "eq=", "lut3d="])
+        expect(on.filterComplex, filter).toContain(filter);
+    },
+  },
+  {
     // More sources than one command takes (32), so Automatic streams it, and 80 s, over one part, so the engine halves it at frame 240
     // (clip 20's start, inside its wipe): each half is a segment of its own, drawn by a command of its own (exportSegments.ts).
     name: "a segmented export (Automatic, Fast, the AMD chip) cut inside a wipe between two glowing zooms (6 fps)",
@@ -407,7 +550,9 @@ const SHAPES: Shape[] = [
     },
   },
   {
-    name: "the mask budget: a glowing zoom takes the last of it, so the zoom-only clip after it keeps the geq",
+    // Review of art-daddy/artdaddy#228, round 2: staging never gave a glowing zoom a mask, so the zoom-only clip took this room; the glowing
+    // zoom takes only what the zooms without a glow leave.
+    name: "the mask budget: the zoom-only clip keeps the mask staging gave it, and the glowing zoom before it, left too little, keeps the geq",
     timeline: () =>
       inFrames(96, 54, 25, [
         { ...zoom25("g", 0), effects: [{ type: "glow", params: { intensity: 25 } }] },
@@ -415,15 +560,23 @@ const SHAPES: Shape[] = [
       ]),
     frames: [50],
     masks: 1,
+    afterBloom: 0,
     budget: true,
     route: (on) => {
       expect(on.lean?.kept).toContain("over_budget");
-      expect(on.filterComplex).toContain("[leanpic0][leanmask0]alphamerge");
-      expect(on.filterComplex).not.toContain("[leanpic1]");
+      expect(on.filterComplex).toContain("[leanpic1][leanmask1]alphamerge");
+      expect(on.filterComplex).not.toContain("[leanpic0]");
       expect(count(on, APERTURE)).toBe(1);
     },
   },
 ];
+
+/** A fresh mask budget, and one that earlier masks of the export have spent but for `room` characters. */
+const freshBudget = (): LeanMaskBudget => ({ chars: 0, boxes: 0, glowChars: 0, glowBoxes: 0 });
+const spentBut = (room: number): LeanMaskBudget => ({
+  ...freshBudget(),
+  chars: LEAN_MAX_MASK_CHARS - room,
+});
 
 const plans = new Map<Shape, Promise<{ on: RenderPlan; off: RenderPlan }>>();
 /** A shape's plans with the zoom switch on and off, made once. */
@@ -435,10 +588,10 @@ function plansOf(shape: Shape): Promise<{ on: RenderPlan; off: RenderPlan }> {
         const t = shape.timeline();
         let budget: (() => LeanMaskBudget) | undefined;
         if (shape.budget) {
-          // What all of the shape's masks take from a fresh budget; an export with one character less than that left fits the first only.
-          const fresh = { chars: 0, boxes: 0 };
+          // What all of the shape's masks take from a fresh budget; an export with one character less than that left fits one only.
+          const fresh = freshBudget();
           await exportPlan(t, true, shape.options, fresh);
-          budget = () => ({ chars: LEAN_MAX_MASK_CHARS - fresh.chars + 1, boxes: 0 });
+          budget = () => spentBut(fresh.chars + fresh.glowChars - 1);
         }
         return {
           on: await exportPlan(t, true, shape.options, budget?.()),
@@ -539,7 +692,7 @@ describe("art-daddy/backlog#739 outcome guards: the pictures before the encoder,
     180_000,
   );
 
-  it.each(SHAPES)(
+  it.each(SHAPES.filter((shape) => shape.masks > 0))(
     "$name: a mask merged one frame early gives other pictures, so the comparison can fail",
     async (shape) => {
       const { on: plan } = await plansOf(shape);
@@ -573,19 +726,67 @@ describe("art-daddy/backlog#739 route checks: which graph the plan builds (nothi
   );
 
   it.each(SHAPES)(
-    "$name: the glowing zooms take the mask in place of the geq, merged after the bloom",
+    "$name: each mask stands where the switch off draws the geq, merged after the bloom where the clip glows",
     async (shape) => {
       const { on, off } = await plansOf(shape);
-      expect(on.lean?.ran).toContain("zoom");
+      if (shape.masks > 0) expect(on.lean?.ran).toContain("zoom");
+      else expect(on.lean?.ran ?? []).not.toContain("zoom");
       expect(count(on, MASK)).toBe(shape.masks);
       expect(count(off, MASK)).toBe(0);
       // one for one: each mask stands where the switch off draws the geq, and the blooms are the same
       expect(count(on, MASK) + count(on, APERTURE)).toBe(count(off, APERTURE));
       expect(count(on, BLOOM)).toBeGreaterThan(0);
       expect(count(on, BLOOM)).toBe(count(off, BLOOM));
-      expect(count(on, AFTER_BLOOM)).toBe(shape.masks);
+      expect(count(on, AFTER_BLOOM)).toBe(shape.afterBloom ?? shape.masks);
       shape.route?.(on, off);
     },
     60_000,
   );
+});
+
+/** Review of art-daddy/artdaddy#228, round 2: an export whose earlier masks left room for one of its two masks. Staging, which never gave a
+ *  glowing zoom a mask, gave it to the grain-only zoom; the glowing zoom before that one must not take it. Over grain the mask and the geq give
+ *  other pictures (noise grains the alpha plane, which the mask replaces: photoShrink.smoke.e2e.ts), so taken room would change the grain-only
+ *  zoom's pictures, frames 24 to 47. */
+const EVICTION = (): Timeline =>
+  inFrames(96, 54, 30, [
+    {
+      ...clip24("g", 0, 10, 1, 1.1),
+      effects: [{ type: "glow", params: { intensity: 35, opacity: 0.3 } }],
+    },
+    { ...clip24("n", 24, 34, 1.1, 1), effects: [{ type: "grain", params: { grain: 10 } }] },
+  ]);
+let eviction: Promise<{ roomy: RenderPlan; tight: RenderPlan; off: RenderPlan }> | undefined;
+/** Its plans, made once: with room for both masks, with one character less than that, and with the zoom switch off. */
+function evictionPlans(): Promise<{ roomy: RenderPlan; tight: RenderPlan; off: RenderPlan }> {
+  if (!eviction)
+    eviction = (async () => {
+      const t = EVICTION();
+      const fresh = freshBudget();
+      const roomy = await exportPlan(t, true, {}, fresh);
+      const tight = await exportPlan(t, true, {}, spentBut(fresh.chars + fresh.glowChars - 1));
+      return { roomy, tight, off: await exportPlan(t, false) };
+    })();
+  return eviction;
+}
+
+describe("art-daddy/backlog#739: a glowing zoom takes no mask room a zoom without a glow had", () => {
+  it("outcome guard: with room for one of the two masks the pictures are those with room for both, and the switch off's differ", async () => {
+    const { roomy, tight, off } = await evictionPlans();
+    const wide = await render(roomy, "evict-roomy");
+    expect(wide.frames).toHaveLength(1);
+    expect(wide.frames[0].length).toBeGreaterThanOrEqual(47);
+    expect((await render(tight, "evict-tight")).frames).toEqual(wide.frames);
+    // the comparison can fail: on the grain-only zoom the geq gives other pictures than its mask
+    expect((await render(off, "evict-off")).frames).not.toEqual(wide.frames);
+  }, 180_000);
+
+  it("route check: the grain-only zoom keeps its mask and the glowing zoom before it keeps the geq; with room for both, both take one", async () => {
+    const { roomy, tight } = await evictionPlans();
+    expect(count(roomy, MASK)).toBe(2);
+    expect(tight.filterComplex).toContain("[leanpic1][leanmask1]alphamerge");
+    expect(tight.filterComplex).not.toContain("[leanpic0]");
+    expect(tight.lean?.kept).toContain("over_budget");
+    expect(count(tight, APERTURE)).toBe(1);
+  }, 60_000);
 });
