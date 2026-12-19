@@ -33,6 +33,8 @@ import {
   fileIdentity,
   forgetKeptAfterDelete,
   keptAfterDelete,
+  nameKey,
+  presenceOf,
   removeLibraryFiles,
   sameFile,
 } from "./libraryRemove";
@@ -509,6 +511,8 @@ async function runLibraryOp(
       // not added back (art-daddy/backlog#824).
       const keptFiles: { file: string; reason: string }[] = [];
       const existing = new Set(cat.clips.map((c) => c.id));
+      // Files this rescan put under their canonical name: a later copy of the same bytes has that one to stay.
+      const placed = new Set<string>();
       let refs: ProjectReferences | null | undefined;
       if (store.canRescanLibrary) {
         let entries: { name: string; isDirectory: boolean }[] = [];
@@ -556,43 +560,77 @@ async function runLibraryOp(
           const ext = extOf(e.name);
           if (!VIDEO_EXT.has(ext)) continue;
           let abs = joinPath(dir, e.name);
+          // What the file held, from one read between two looks at it: a file that changed while it was read is left
+          // for the next rescan, and its hash is bound to when it was written (art-daddy/backlog#824).
+          const before = await store.fileStamp(abs).catch(() => null);
           let bytes: Uint8Array;
           try {
             bytes = await store.readBytes(abs);
           } catch {
             continue;
           }
+          const after = await store.fileStamp(abs).catch(() => null);
+          if (
+            (before === null) !== (after === null) ||
+            (before &&
+              after &&
+              (before.size !== after.size ||
+                before.mtimeMs !== after.mtimeMs ||
+                before.size !== bytes.length))
+          )
+            continue;
           const sha = await sha256Hex(bytes);
           const cid = `media_${sha.slice(0, 12)}`;
           const canonical = `${cid}${ext}`;
           if (e.name !== canonical) {
             const canonAbs = joinPath(dir, canonical);
-            if (await store.exists(canonAbs)) {
-              // The same bytes under another name: this copy goes only when nothing the project
-              // keeps names it (a clip or a chat may point at the name it has).
-              if (refs === undefined) refs = await projectReferences(store).catch(() => null);
-              if (refs && !refs.names(e.name)) {
-                const rel = `library/${e.name}`;
-                const [dup] = await removeLibraryFiles(store, [rel], {
-                  remember: true,
-                  known: new Map([[rel, { size: bytes.length, sha256: sha, mtimeMs: null }]]),
-                });
-                if (dup.removed) removedDups.push(e.name);
-                else
-                  keptFiles.push({
-                    file: e.name,
-                    reason: dup.reason ?? "the file could not be removed",
+            // A duplicate needs another copy that stays: a separate entry of the folder under the canonical name (not
+            // this file spelled otherwise, which a disk that ignores case finds under either name), holding the same
+            // bytes. Only then may this copy go, and only when nothing the project keeps names it (a clip or a chat
+            // may point at the name it has).
+            const separate =
+              placed.has(canonical) || entries.some((x) => !x.isDirectory && x.name === canonical);
+            if (separate) {
+              const other = await fileIdentity(store, canonAbs);
+              if (other?.sha256 === sha && other.size === bytes.length) {
+                if (refs === undefined) refs = await projectReferences(store).catch(() => null);
+                if (refs && !refs.names(e.name)) {
+                  const rel = `library/${e.name}`;
+                  const [dup] = await removeLibraryFiles(store, [rel], {
+                    remember: true,
+                    known: new Map([
+                      [rel, { size: bytes.length, sha256: sha, mtimeMs: before?.mtimeMs ?? null }],
+                    ]),
                   });
+                  if (dup.removed) removedDups.push(e.name);
+                  else
+                    keptFiles.push({
+                      file: e.name,
+                      reason: dup.reason ?? "the file could not be removed",
+                    });
+                }
               }
               continue;
-            } else if (store.canRename) {
+            }
+            const there = await presenceOf(store, canonAbs);
+            if (
+              there.state === "present" &&
+              !there.folder &&
+              nameKey(e.name) === nameKey(canonical)
+            ) {
+              // This very file, which the disk also finds under the canonical spelling: no copy to remove.
+              abs = canonAbs;
+            } else if (there.state === "absent" && store.canRename) {
               try {
                 await store.rename(abs, canonAbs);
                 abs = canonAbs;
+                placed.add(canonical);
               } catch {
                 continue;
               }
             } else {
+              // Nothing to rename it with, or something under the canonical name the folder did not list, or a look the
+              // disk refused: left as it is for the next rescan.
               continue;
             }
           }
@@ -618,10 +656,15 @@ async function runLibraryOp(
           // means "offline" (drive unplugged), NOT gone. Keep the row + flag it.
           keep.push(row);
           if (await store.isOffline(row)) offlineExternal.push(row.id);
-        } else if (row.path && (await store.exists(clipAbs(store.projectDir, row)))) {
-          keep.push(row);
+        } else if (
+          !row.path ||
+          (await presenceOf(store, clipAbs(store.projectDir, row))).state === "absent"
+        ) {
+          // A genuinely-orphaned copy: the disk proves nothing is under its name. One the disk refused a look at,
+          // or a listing left out, keeps its row (art-daddy/backlog#824).
+          removedRows.push(row.id);
         } else {
-          removedRows.push(row.id); // a genuinely-orphaned copy
+          keep.push(row);
         }
       }
       cat.clips = keep;

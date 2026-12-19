@@ -56,7 +56,10 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
     calls: 1,
     why: "a temp nothing has written for ten minutes, judged by its name, never a finished file",
   },
-  "src/tools/store.ts": { calls: 5, why: "an atomic write's own temp file, and remove() itself" },
+  "src/tools/store.ts": {
+    calls: 7,
+    why: "an atomic write's own temp file, and remove() and removeFile() themselves (removeFile falls back to remove where the platform has no file-only removal)",
+  },
   "src/tools/appCache.ts": { calls: 2, why: "the app-wide cache, outside every project" },
   "src/tools/workFolder.ts": {
     calls: 1,
@@ -99,12 +102,13 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
 
 const ROOT = join(__dirname, "..", "..");
 
-/** Every `.remove(<something>)` / `.remove?.(<something>)` in the app's source, and every call of
- *  libraryRemove.ts removeLibraryFiles, counted by file (a DOM element's argument-less `.remove()` is
- *  not a delete). Tests and test helpers are not the app. */
+/** Every `.remove(<something>)` / `.remove?.(<something>)`, every file-only `.removeFile(<something>)`
+ *  (store.ts) in the app's source, and every call of libraryRemove.ts removeLibraryFiles, counted by
+ *  file (a DOM element's argument-less `.remove()` is not a delete). Tests and test helpers are not the
+ *  app. */
 function removalCalls(): Record<string, number> {
   const found: Record<string, number> = {};
-  const call = /(?:\.remove(?:\?\.)?|(?<!function )\bremoveLibraryFiles)\(\s*[^)\s]/g;
+  const call = /(?:\.remove(?:File)?(?:\?\.)?|(?<!function )\bremoveLibraryFiles)\(\s*[^)\s]/g;
   const walk = (dir: string) => {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, e.name);

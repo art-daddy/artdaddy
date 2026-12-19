@@ -303,6 +303,10 @@ export class TauriFs implements FsLike {
   async remove(path: string): Promise<void> {
     await invoke("remove_file", { path });
   }
+  async removeFile(path: string): Promise<void> {
+    // The command refuses a folder under the name instead of removing it with what it holds (lib.rs remove_path).
+    await invoke("remove_file", { path, fileOnly: true });
+  }
   async trash(path: string): Promise<void> {
     // Native command (lib.rs) -> the cross-platform `trash` crate -> OS Recycle Bin / Trash.
     await invoke("trash_path", { path });

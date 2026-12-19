@@ -22,7 +22,7 @@ import { chatFileId, chatSessionsDir, readChatDir } from "../store/chatFiles";
 import { proxyKey } from "../preview/proxyPaths";
 import { captureError } from "../observability/sentry";
 import { projectIdOfDir } from "./dataRoot";
-import { removeLibraryFiles } from "./libraryRemove";
+import { NAMED_AGAIN, presenceOf, removeLibraryFiles } from "./libraryRemove";
 import { isTempName } from "./tempNames";
 
 /** Add every clip `media_ref` string in a timeline-shaped value to `into`. Tolerant of `unknown`
@@ -158,19 +158,23 @@ export async function projectReferences(store: ProjectStoreAccess): Promise<Proj
   // One blob, so a content-hash id substring-match keeps its file. Over-keeping (a coincidental id
   // match) is harmless; under-keeping would delete live media. A name that is not a content id
   // (`take.mp4`) is too short for a substring match: a reference names it only by that name, as
-  // the last segment of its path or without its extension.
-  const blob = [...refs].join("\n");
+  // the last segment of its path or without its extension. Names compare the way Windows and macOS
+  // compare them (either case, either form of an accented letter): a folder can list a file spelled
+  // otherwise than a reference names it, and it is the same file (art-daddy/backlog#824).
+  const fold = (s: string): string => s.normalize("NFC").toLowerCase();
+  const blob = fold([...refs].join("\n"));
   const lastSegments = new Set(
-    [...refs].map((r) => r.slice(r.replace(/\\/g, "/").lastIndexOf("/") + 1)),
+    [...refs].map((r) => fold(r.slice(r.replace(/\\/g, "/").lastIndexOf("/") + 1))),
   );
   return {
     clips,
-    mentions: (text) => blob.includes(text),
+    mentions: (text) => blob.includes(fold(text)),
     names: (name) => {
-      const id = name.replace(/\.[a-z0-9]+$/i, "");
-      return name.startsWith("media_")
+      const n = fold(name);
+      const id = n.replace(/\.[a-z0-9]+$/i, "");
+      return n.startsWith("media_")
         ? blob.includes(id)
-        : lastSegments.has(name) || lastSegments.has(id);
+        : lastSegments.has(n) || lastSegments.has(id);
     },
   };
 }
@@ -240,14 +244,19 @@ export async function sweepOwnedMedia(
     owned.push(e.name);
   }
   // Reported removed only once gone: a file something still holds stays for the next close, and is reported kept with
-  // why (art-daddy/backlog#824). The waits are short, because the project is closing.
+  // why (art-daddy/backlog#824). The waits are short, because the project is closing. What the project names is read
+  // again after every wait, right before each try (libraryRemove.ts): another session that opens the project as this
+  // one closes can name a file meanwhile, and it stays.
   const removals = await removeLibraryFiles(
     store,
     owned.map((name) => `library/${name}`),
     { releaseWaitMs: 1000, retryDelaysMs: [100, 300] },
   );
+  // A file the project names again meanwhile is media again, not an orphan the sweep could not remove.
   const kept = removals.flatMap((r, i) =>
-    r.removed ? [] : [{ file: owned[i], reason: r.reason ?? "the file could not be removed" }],
+    r.removed || r.reason === NAMED_AGAIN
+      ? []
+      : [{ file: owned[i], reason: r.reason ?? "the file could not be removed" }],
   );
   reportKeptOrphans(kept, store);
   return { removed: owned.filter((_, i) => removals[i].removed), kept };
@@ -346,22 +355,19 @@ export async function sweepArtifactCache(
       if (refs.mentions(e.name)) continue; // a checkpoint/timeline/catalog can still reach it
       if (assetDerived && liveKeys.some((k) => e.name.includes(k))) continue; // still-live asset
       try {
-        await store.remove(joinPath(subDir, e.name));
+        await store.removeFile(joinPath(subDir, e.name));
         tried.push(e.name);
       } catch {
         continue;
       }
     }
     if (!tried.length) continue;
-    // Reported removed only once its folder no longer lists it: a file system without a way to remove a file takes
-    // the removal and does nothing (art-daddy/backlog#824).
-    let left: Set<string>;
-    try {
-      left = new Set((await store.readDir(subDir)).map((e) => e.name));
-    } catch {
-      continue;
+    // Reported removed only once the disk proves it gone: a file system without a way to remove a file takes the
+    // removal and does nothing, and the desktop's listing leaves out an entry it could not read (art-daddy/backlog#824).
+    for (const name of tried) {
+      const p = await presenceOf(store, joinPath(subDir, name));
+      if (p.state === "absent") removed.push(`${sub.name}/${name}`);
     }
-    for (const name of tried) if (!left.has(name)) removed.push(`${sub.name}/${name}`);
   }
   return { removed };
 }
