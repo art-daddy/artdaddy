@@ -234,15 +234,11 @@ async function cascadeDelete(
   // none of them damaged or kept aside: the one answer the close sweeps use); otherwise the close
   // sweep collects them once nothing does. External unlinks only (its source file is the user's,
   // never deleted). The file is reported removed only once it is gone: one something still holds
-  // stays, and the reply says so, with why (art-daddy/backlog#824). Its id lets a refused removal be
-  // tried once more, while what the file holds still gives that id.
+  // stays, and the reply says so, with why (art-daddy/backlog#824).
   dropRow();
   await writeCatalog(store, cat);
   const why = external ? LINKED_KEPT : await keptBecause(store, row.path);
-  const [removal] =
-    why === null
-      ? await removeLibraryFiles(store, [row.path], { ids: new Map([[row.path, row.id]]) })
-      : [];
+  const [removal] = why === null ? await removeLibraryFiles(store, [row.path]) : [];
   await store.remove(thumb).catch(() => undefined);
   return {
     ok: true,
@@ -467,7 +463,6 @@ async function runLibraryOp(
       const removals = await removeLibraryFiles(
         store,
         owned.map((m) => m.path),
-        { ids: new Map(owned.map((m): [string, string] => [m.path, m.id])) },
       );
       const keptFiles = [
         ...members.flatMap((m) => {

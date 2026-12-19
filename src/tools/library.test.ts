@@ -5,7 +5,6 @@ import { registerLibraryClip } from "./import";
 import { registerLibraryTools } from "./library";
 import { ClientToolRegistry } from "./registry";
 import { ProjectStoreAccess, joinPath, type FsLike, type MediaProbe } from "./store";
-import { registerBackgroundTranscriber } from "./transcriptQueue";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { resetImportBatches, withImportBatch } from "../store/importJobs";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
@@ -134,15 +133,15 @@ async function mediaId(bytes: Uint8Array): Promise<string> {
     .slice(0, 12)}`;
 }
 
-/** The real `setImmediate` and clock, taken before a test fakes the timers: a delete hashes the file it keeps
- *  (WebCrypto), and that settles on the real event loop, which the fake clock alone never lets run. */
+/** The real `setImmediate` and clock, taken before a test fakes the timers: a delete hashes a file to tell it from
+ *  another (WebCrypto), and that settles on the real event loop, which the fake clock alone never lets run. */
 const realImmediate = globalThis.setImmediate;
 const realNow = performance.now.bind(performance);
 
-/** Run `p` to its end under fake timers, moving the clock on while it waits (a delete waits for the index before its one
- *  more try). While nothing waits on the clock, real work (hashing) runs and the clock stands still. Bounded
- *  by the fake time it moves (20 s) and by real time, never by a count of turns of the event loop: on a busy machine
- *  the hashing outlasts any such count, and the rest of the delete then waits on a clock nobody moves. */
+/** Run `p` to its end under fake timers, moving the clock on whenever it waits on a timer. While nothing waits on the
+ *  clock, real work (hashing) runs and the clock stands still. Bounded by the fake time it moves (20 s) and by real
+ *  time, never by a count of turns of the event loop: on a busy machine the hashing outlasts any such count, and
+ *  whatever waits on a timer after it then waits on a clock nobody moves. */
 async function withClock<T>(p: Promise<T>): Promise<T> {
   let over = false;
   void p.then(
@@ -684,13 +683,10 @@ describe("a delete while something still holds the file", () => {
       return { id12: sha256.slice(0, 12), sha256, size: bytes.length, head: bytes.slice(0, head) };
     }
   }
-  let unregister: (() => void) | null = null;
   beforeEach(() => {
     vi.useFakeTimers();
   });
   afterEach(() => {
-    unregister?.();
-    unregister = null;
     vi.useRealTimers();
   });
 
@@ -706,17 +702,19 @@ describe("a delete while something still holds the file", () => {
     return { id, rel, abs: joinPath(DIR, rel) };
   }
 
-  it("reports the file kept, with why, after one more try inside the delete; nothing removes it after the delete returns", async () => {
+  it("reports the file kept, with why, after one try; nothing removes it after the delete returns", async () => {
     const fs = new HeldFs();
     const { id, abs } = await seedTake(fs, new Uint8Array([8, 2, 4]));
     fs.held.add(abs);
+    const t0 = Date.now();
     const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+    expect(Date.now() - t0).toBeLessThan(1000); // nothing waits for what holds the file
     expect(r.ok).toBe(true);
     expect(r.removed_file).toBeNull();
     expect(r.kept_file).toBe(abs);
     expect(String(r.kept_reason)).toContain("os error 32");
     expect(await fs.exists(abs)).toBe(true); // the reply says what is on the disk
-    expect(fs.refused).toBe(2); // one try at once, and one more once what it holds proved it the item's file
+    expect(fs.refused).toBe(1); // one try, at once, as on staging, and never again
     expect((await readCat(fs)).clips).toEqual([]); // the item is gone from the library all the same
 
     // The other program lets go later: nothing the delete left behind removes the file then, and a rescan finds it
@@ -730,90 +728,28 @@ describe("a delete while something still holds the file", () => {
     expect(await fs.exists(abs)).toBe(true);
   });
 
-  it("tries at once, and when the file system refuses, asks the project's index to let go of the file and reports it removed once it is gone", async () => {
+  it("does not try again a file whose hold ends right after the refusal: it is reported kept, and stays", async () => {
     const fs = new HeldFs();
-    const { id, rel, abs } = await seedTake(fs, new Uint8Array([5, 5, 1]));
+    const bytes = new Uint8Array([5, 5, 1]);
+    const { id, abs } = await seedTake(fs, bytes);
     fs.held.add(abs); // the index's probe has it open
-    const asked: string[][] = [];
-    let done = 0;
-    unregister = registerBackgroundTranscriber(DIR, {
-      prioritize: () => false,
-      loudness: () => null,
-      release: (names) => {
-        asked.push([...names]);
-        // The probe is stopped and ends a moment later, and with it the hold.
-        const settled = new Promise<void>((resolve) =>
-          setTimeout(() => {
-            fs.held.clear();
-            resolve();
-          }, 120),
-        );
-        return { settled, done: () => void done++ };
-      },
-    });
-    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
-    expect(r.removed_file).toBe(abs);
-    expect(r.kept_file).toBeUndefined();
-    expect(await fs.exists(abs)).toBe(false);
-    expect(asked).toHaveLength(1);
-    expect(asked[0]).toEqual(expect.arrayContaining([rel, abs]));
-    expect(fs.refused).toBe(1); // one try at once, as always; the next once the index had let go
-    expect(done).toBe(1); // and gave the file back to the index once the removal was over
-  });
-
-  it("does not wait for the index for ever: a file it still reads after the wait is reported kept", async () => {
-    const fs = new HeldFs();
-    const { id, abs } = await seedTake(fs, new Uint8Array([6, 1, 6]));
-    fs.held.add(abs); // a transcription that is not stopped holds it to its end
-    let done = 0;
-    unregister = registerBackgroundTranscriber(DIR, {
-      prioritize: () => false,
-      loudness: () => null,
-      release: () => ({ settled: new Promise<void>(() => undefined), done: () => void done++ }),
-    });
+    const remove = fs.remove.bind(fs);
+    fs.remove = async (p: string): Promise<void> => {
+      try {
+        return await remove(p);
+      } finally {
+        fs.held.clear(); // and ends a moment after the first try
+      }
+    };
     const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
     expect(r.ok).toBe(true);
     expect(r.removed_file).toBeNull();
     expect(r.kept_file).toBe(abs);
-    expect(await fs.exists(abs)).toBe(true);
-    expect(done).toBe(1);
+    expect(String(r.kept_reason)).toContain("os error 32");
+    expect(fs.refused).toBe(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fs.bytes.get(abs)).toEqual(bytes);
   });
-
-  it.each([
-    ["cannot hash (the platform has no native hash)", "none"],
-    ["cannot read to hash once it was refused", "throws"],
-  ])(
-    "does not try again a refused file it %s: it is reported kept, with why, and stays",
-    async (_how, probe) => {
-      const fs = new HeldFs();
-      const bytes = new Uint8Array([3, 9, 3]);
-      const { id, abs } = await seedTake(fs, bytes);
-      fs.held.add(abs);
-      if (probe === "none") (fs as Any).probeMedia = undefined;
-      else
-        fs.probeMedia = async (p: string, head: number): Promise<MediaProbe> => {
-          if (fs.refused > 0) throw new Error("Access is denied. (os error 5)");
-          return HeldFs.prototype.probeMedia.call(fs, p, head);
-        };
-      unregister = registerBackgroundTranscriber(DIR, {
-        prioritize: () => false,
-        loudness: () => null,
-        // The index lets go at once: only the hash stands between the refusal and another try.
-        release: () => {
-          fs.held.clear();
-          return { settled: Promise.resolve(), done: () => undefined };
-        },
-      });
-      const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
-      expect(r.ok).toBe(true);
-      expect(r.removed_file).toBeNull();
-      expect(r.kept_file).toBe(abs);
-      expect(String(r.kept_reason)).toContain("os error 32");
-      expect(String(r.kept_reason)).toContain("not tried again");
-      expect(fs.refused).toBe(1);
-      expect(fs.bytes.get(abs)).toEqual(bytes);
-    },
-  );
 
   it("does not try again a removal the file system took: the same video saved under the name right after it stays", async () => {
     const fs = new HeldFs();
@@ -1005,7 +941,7 @@ describe("a delete while something still holds the file", () => {
     }
   }
 
-  it("leaves alone a file that changed while it was being removed: it is another file by then", async () => {
+  it("leaves alone a file that changed after its try was refused: it is another file by then", async () => {
     const fs = new StampFs();
     const { id, abs } = await seedTake(fs, new Uint8Array([9, 1, 9]));
     fs.held.add(abs);
@@ -1019,8 +955,9 @@ describe("a delete while something still holds the file", () => {
     expect(r.ok).toBe(true);
     expect(r.removed_file).toBeNull();
     expect(r.kept_file).toBe(abs);
-    expect(String(r.kept_reason)).toContain("changed");
+    expect(String(r.kept_reason)).toContain("os error 32");
     expect(fs.bytes.get(abs)).toEqual(other);
+    expect(fs.refused).toBe(1);
   });
 
   it("a rescan removes as a duplicate only the file it read: another video saved under the name after its read stays, and is media", async () => {
@@ -1171,9 +1108,46 @@ describe("a delete while something still holds the file", () => {
     expect(r.removed_file).toBeNull();
     expect(r.kept_file).toBe(abs);
     expect(String(r.kept_reason)).toContain("os error 32");
-    expect(String(r.kept_reason)).toContain("not tried again");
     expect(fs.bytes.get(abs)).toEqual(other);
     expect(fs.refused).toBe(1);
+  });
+
+  // Review round 5 of art-daddy/artdaddy#232: after a refused first try, the delete hashed the file, found the item's own
+  // bytes, and then removed the name by a separate call; another video saved under the name between the two went.
+  it("a delete tries a refused file once: another video saved under the name after the refusal stays, whenever it lands", async () => {
+    const fs = new TimedFs();
+    const { id, abs } = await seedTake(fs, new Uint8Array([8, 2, 4, 1]));
+    fs.held.add(abs); // the index has it open
+    const other = new Uint8Array([3, 5, 0, 7]); // the same size, and the disk gives it the same write time
+    let saved = false;
+    const save = (): void => {
+      if (saved) return;
+      saved = true;
+      fs.setBytes(abs, other);
+    };
+    let unlinks = 0;
+    const remove = fs.remove.bind(fs);
+    fs.remove = async (p: string): Promise<void> => {
+      if (joinPath(p) !== abs) return remove(p); // the item's thumbnail
+      unlinks++;
+      if (unlinks === 1) {
+        try {
+          return await remove(p);
+        } finally {
+          fs.held.clear(); // refused, and the index lets go right after
+        }
+      }
+      save(); // any later try: the other video lands after the delete's look at the file, before its removal
+      return remove(p);
+    };
+    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+    save(); // or after the delete, when nothing tries again
+    expect(fs.bytes.get(abs)).toEqual(other);
+    expect(unlinks).toBe(1);
+    expect(r.ok).toBe(true);
+    expect(r.removed_file).toBeNull();
+    expect(r.kept_file).toBe(abs);
+    expect(String(r.kept_reason)).toContain("os error 32");
   });
 
   it("a delete never removes a folder under the file's name: it is reported kept, and what the folder holds stays", async () => {
@@ -1256,19 +1230,20 @@ describe("a delete while something still holds the file", () => {
         await pause(10);
       }
     }
-    /** The project's index, reading every file a delete asks it to let go of until `letGo`. */
-    function indexHolding(): { asked: () => boolean; letGo: () => void } {
-      let asked = false;
-      let letGo: () => void = () => undefined;
-      unregister = registerBackgroundTranscriber(DIR, {
-        prioritize: () => false,
-        loudness: () => null,
-        release: () => {
-          asked = true;
-          return { settled: new Promise<void>((r) => (letGo = r)), done: () => undefined };
-        },
-      });
-      return { asked: () => asked, letGo: () => letGo() };
+    /** Makes the removal of `abs` slow, as on a busy disk: it waits until `finish`. */
+    function slowRemoval(fs: HeldFs, abs: string): { started: () => boolean; finish: () => void } {
+      let started = false;
+      let finish: () => void = () => undefined;
+      const gate = new Promise<void>((r) => (finish = r));
+      const remove = fs.remove.bind(fs);
+      fs.remove = async (p: string): Promise<void> => {
+        if (joinPath(p) === abs) {
+          started = true;
+          await gate;
+        }
+        return remove(p);
+      };
+      return { started: () => started, finish: () => finish() };
     }
     /** A disk whose writes into the library wait while `gate` is set: an import caught putting its bytes in place. */
     class GatedFs extends HeldFs {
@@ -1288,10 +1263,9 @@ describe("a delete while something still holds the file", () => {
       const bytes = new Uint8Array([1, 3, 5, 7]);
       const { id, abs } = await seedTake(fs, bytes);
       registerTestDocument(DIR);
-      fs.held.add(abs); // the index has it open
-      const index = indexHolding();
+      const removal = slowRemoval(fs, abs);
       const deleting = runLib(ctxWith(fs), { action: "delete", id });
-      await until(index.asked);
+      await until(removal.started);
       const importing = registerLibraryClip(
         new ProjectStoreAccess(DIR, fs),
         bytes,
@@ -1299,8 +1273,7 @@ describe("a delete while something still holds the file", () => {
         "video",
       );
       await pause(100);
-      fs.held.clear();
-      index.letGo();
+      removal.finish();
       const [del, entry] = await Promise.all([deleting, importing]);
       expect(del.removed_file).toBe(abs);
       expect(entry).toMatchObject({ id, existed: false });
@@ -1339,10 +1312,9 @@ describe("a delete while something still holds the file", () => {
       const fs = new HeldFs();
       const { id, abs } = await seedTake(fs, new Uint8Array([9, 9, 1]));
       registerTestDocument(DIR);
-      fs.held.add(abs);
-      const index = indexHolding();
+      const removal = slowRemoval(fs, abs);
       const deleting = runLib(ctxWith(fs), { action: "delete", id });
-      await until(index.asked);
+      await until(removal.started);
       const scanning = runLib(ctxWith(fs), { action: "rescan" });
       await pause(50);
       const fresh = new Uint8Array([3, 1, 4, 1]);
@@ -1354,8 +1326,7 @@ describe("a delete while something still holds the file", () => {
         "video",
       );
       await pause(100);
-      fs.held.clear();
-      index.letGo();
+      removal.finish();
       const [del, scan, entry] = await Promise.all([deleting, scanning, importing]);
       expect(del.removed_file).toBe(abs);
       expect(scan.added).toEqual([]);

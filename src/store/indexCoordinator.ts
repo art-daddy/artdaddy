@@ -21,8 +21,6 @@
 // progress run to their end: they write only to the app-wide cache (and whisper's scratch to the
 // app's work folder), so a file half transcribed when the user switched projects is not
 // transcribed again from the start next time, and nothing they do touches the closed project.
-// A delete of a library file asks the index to let go of that file first (`releaseFiles`,
-// art-daddy/backlog#824): Windows refuses to delete a file a probe or a transcode has open.
 //
 // The transcript pass was removed once, because its 465 MiB model was buffered whole in the
 // webview and killed macOS at project open. The download streams to disk and reports progress
@@ -57,7 +55,6 @@ import {
 import {
   registerBackgroundTranscriber,
   type BackgroundLoudness,
-  type IndexRelease,
   type QueueStatus,
 } from "../tools/transcriptQueue";
 import { backgroundTurn, exportsBusyNow, lookActiveNow, onExportsBusy } from "../tools/workGate";
@@ -92,25 +89,6 @@ const isIndexable = (p: string): boolean => {
 };
 /** What the person calls a file: the last part of its path. */
 const fileNameOf = (p: string): string => p.replace(/\\/g, "/").split("/").pop() || p;
-/** One file however it is written: either slash, no trailing one, any case (Windows paths ignore it). */
-const fileKey = (p: string): string => p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
-/** Why a job a delete stopped or dropped has no result. */
-const DELETED = "the file was deleted";
-
-/** A job reading one file now, with a stop of its own so a delete of that file can end it (art-daddy/backlog#824). */
-interface Run {
-  source: string;
-  stop: AbortController;
-  /** Resolves once the job has ended, stopped or not. */
-  ended: Promise<void>;
-}
-
-/** A {@link Run} for `source`, and how to say it has ended. */
-function startRun(source: string): { run: Run; end: () => void } {
-  let end!: () => void;
-  const ended = new Promise<void>((r) => (end = r));
-  return { run: { source, stop: new AbortController(), ended }, end };
-}
 
 type Pass = "proxy" | "transcript" | "loudness";
 
@@ -206,19 +184,6 @@ export class IndexCoordinator {
   >();
   private readonly seen = new Set<string>(); // `${pass}\0${source}` already enqueued
   private readonly attempts = new Map<string, number>();
-  /** The files deletes are removing now, by {@link fileKey}, with how many deletes hold each: nothing of them is
-   *  queued or started until those deletes are over (art-daddy/backlog#824). */
-  private readonly releasing = new Map<string, number>();
-  /** The posters and copies being made now, each with its own stop. */
-  private readonly proxyRuns = new Set<Run>();
-  /** The loudness measurement running now, with its own stop. */
-  private loudRun: Run | null = null;
-  /** The loudness job that has left the queue and waits for its turn; a delete of its file sets this back to null. */
-  private loudWaiting: LoudJob | null = null;
-  /** The files the transcript pass reads now (their lengths, their sound, their transcription), and the end of the
-   *  turn it reads them in. The transcription itself is never stopped (see the top), so a delete can only wait for it. */
-  private txReading: readonly string[] = [];
-  private txTurn: Promise<void> | null = null;
   private engineAttempts = 0;
   private engineDown = false;
   /** The transcript jobs on the status bar's list of failures, by {@link txKey}: what Retry puts back. */
@@ -257,7 +222,6 @@ export class IndexCoordinator {
       loudness: (source, start, end) => this.measureSoon(source, start, end),
       status: (source, language, window) => this.transcriptStatus(source, language, window),
       index: (source) => this.indexSource(source),
-      release: (names) => this.releaseFiles(names),
     });
     this.unregisterRetry = registerSpeechRetrier(this.owner, (failure) =>
       this.retryFailure(failure),
@@ -393,62 +357,6 @@ export class IndexCoordinator {
     this.rows.clear();
   }
 
-  /** A delete is about to remove `names` (paths in the project, or absolute ones): let go of them, so the removal is
-   *  not refused because this index has the file open (Windows refuses to delete a file another program reads, and
-   *  at below-normal priority on a busy PC a probe or a poster holds it for seconds: art-daddy/backlog#824). Their
-   *  queued work leaves the queues, the poster or copy and the loudness measurement reading one are stopped, and
-   *  nothing of them is queued until `done`. `settled` resolves once nothing this index started still reads them;
-   *  a transcription in progress is not stopped (see the top), so the delete decides how long to wait for it. */
-  releaseFiles(names: readonly string[]): IndexRelease {
-    const keys = [...new Set(names.map(fileKey).filter(Boolean))];
-    const hit = (source: string): boolean => keys.includes(fileKey(source));
-    for (const k of keys) this.releasing.set(k, (this.releasing.get(k) ?? 0) + 1);
-    for (let i = this.proxyQ.length - 1; i >= 0; i--)
-      if (hit(this.proxyQ[i])) this.proxyQ.splice(i, 1);
-    for (const q of [this.txQ, this.deferredQ, this.droppedByEngine])
-      for (let i = q.length - 1; i >= 0; i--) if (hit(q[i].source)) q.splice(i, 1);
-    for (let i = this.loudQ.length - 1; i >= 0; i--) {
-      const job = this.loudQ[i];
-      if (!hit(job.source)) continue;
-      this.loudQ.splice(i, 1);
-      const look = this.looks.get(loudKey(job));
-      if (look) {
-        this.looks.delete(loudKey(job));
-        look.settle({ error: DELETED });
-      }
-    }
-    if (this.loudWaiting && hit(this.loudWaiting.source)) this.loudWaiting = null;
-    // The same bytes imported again are indexed again: what was done for the deleted file is forgotten.
-    const sourceOf = (key: string): string => key.split("\u0000")[1] ?? "";
-    for (const key of [...this.seen]) if (hit(sourceOf(key))) this.seen.delete(key);
-    for (const key of [...this.attempts.keys()]) if (hit(sourceOf(key))) this.attempts.delete(key);
-    const waits: Promise<void>[] = [];
-    for (const run of [...this.proxyRuns, ...(this.loudRun ? [this.loudRun] : [])]) {
-      if (!hit(run.source)) continue;
-      run.stop.abort();
-      waits.push(run.ended);
-    }
-    if (this.txTurn && this.txReading.some(hit)) waits.push(this.txTurn);
-    let open = true;
-    return {
-      settled: Promise.all(waits).then(() => undefined),
-      done: () => {
-        if (!open) return;
-        open = false;
-        for (const k of keys) {
-          const n = (this.releasing.get(k) ?? 1) - 1;
-          if (n > 0) this.releasing.set(k, n);
-          else this.releasing.delete(k);
-        }
-      },
-    };
-  }
-
-  /** Is a delete removing `source` now? */
-  private isReleasing(source: string): boolean {
-    return this.releasing.size > 0 && this.releasing.has(fileKey(source));
-  }
-
   /** Transcribe `source` (in `language`, "" = the default), the whole file or only `window`, NEXT:
    *  a caller asked for it and is not waiting, so it goes to the front of the one-at-a-time queue,
    *  even if the sweep transcribed it once already (its cache may have been swept). False when
@@ -458,7 +366,7 @@ export class IndexCoordinator {
     language: string,
     window?: TranscribeWindow | null,
   ): boolean {
-    if (this.disposed || this.engineDown || this.isReleasing(source)) return false;
+    if (this.disposed || this.engineDown) return false;
     const job: TxJob = { source, language, window: window ?? null, urgent: true };
     const key = txKey(job);
     if (this.txCurrent.has(key)) return true;
@@ -500,7 +408,7 @@ export class IndexCoordinator {
   /** Measure `source` over [start, end) NEXT, for a look that does not wait for it. A look that
    *  asks again before it has run is handed the same measurement, to wait on. */
   measureSoon(source: string, start: number | null, end: number | null): BackgroundLoudness | null {
-    if (this.disposed || this.isReleasing(source)) return null;
+    if (this.disposed) return null;
     const job: LoudJob = { source, start, end };
     const key = loudKey(job);
     const waiting = this.looks.get(key);
@@ -525,7 +433,7 @@ export class IndexCoordinator {
 
   private enqueue(pass: Pass, source: string): void {
     const key = `${pass}\u0000${source}`;
-    if (this.seen.has(key) || this.isReleasing(source)) return;
+    if (this.seen.has(key)) return;
     if (pass === "transcript" && this.engineDown) return; // this machine cannot transcribe
     this.seen.add(key);
     if (pass === "proxy") {
@@ -613,12 +521,11 @@ export class IndexCoordinator {
     if (this.txQ.length > 0 && !this.txRunning) void this.drainTranscripts();
   }
 
-  /** Put back what the failure to start the speech engine kept from running, behind what is queued. A file a delete is
-   *  removing is not: reading it would hold it open (art-daddy/backlog#824), and the next sweep finds it if it stays. */
+  /** Put back what the failure to start the speech engine kept from running, behind what is queued. */
   private requeueDroppedByEngine(): void {
     const queued = new Set(this.txQ.map(txKey));
     for (const job of this.droppedByEngine.splice(0)) {
-      if (queued.has(txKey(job)) || this.isReleasing(job.source)) continue;
+      if (queued.has(txKey(job))) continue;
       queued.add(txKey(job));
       this.txQ.push(job);
     }
@@ -688,7 +595,6 @@ export class IndexCoordinator {
     runner: CommandRunner,
     mods: IndexModules,
     markImporting: () => void,
-    signal: AbortSignal,
   ): Promise<void> {
     // A copy of a VIDEO that is really being made gets a row (what, how far, how long is left) the moment the job decides it needs one: a
     // poster-only video, one the preview plays as it is, and a still's quick stand-in (which only raises the overlay flag) never show a "preparing" line.
@@ -705,7 +611,7 @@ export class IndexCoordinator {
         runner,
         source,
         markImporting,
-        signal,
+        this.ac.signal,
         {
           onCopy: begin,
           // The poster is on disk and the copy is minutes away: show the picture now.
@@ -731,28 +637,6 @@ export class IndexCoordinator {
   /** Two workers keep independent posters/proxies moving without unbounded ffmpeg fan-out. */
   private static readonly PROXY_WORKERS = 2;
 
-  /** Make `src`'s poster and copy, with a stop of its own: closing the project stops it, and so does a delete of
-   *  the file ({@link releaseFiles}), which is no failure. */
-  private async proxyJob(src: string, ready: Ready, markImporting: () => void): Promise<void> {
-    if (this.isReleasing(src)) return;
-    const key = `proxy\u0000${src}`;
-    const { run, end } = startRun(src);
-    const closing = (): void => run.stop.abort();
-    this.ac.signal.addEventListener("abort", closing, { once: true });
-    if (this.ac.signal.aborted) run.stop.abort();
-    this.proxyRuns.add(run);
-    try {
-      if (!(await this.parkedOffline(key, src)) && !run.stop.signal.aborted)
-        await this.runProxy(src, ready.runner, ready.mods, markImporting, run.stop.signal);
-    } catch (e) {
-      if (!run.stop.signal.aborted) this.onJobFailed("proxy", key, e);
-    } finally {
-      this.ac.signal.removeEventListener("abort", closing);
-      this.proxyRuns.delete(run);
-      end();
-    }
-  }
-
   private async drainProxies(): Promise<void> {
     this.proxyRunning = true;
     const ready = await this.ready();
@@ -770,7 +654,12 @@ export class IndexCoordinator {
       await Promise.all(
         Array.from({ length: IndexCoordinator.PROXY_WORKERS }, async () => {
           for (let src = this.proxyQ.shift(); src !== undefined && !this.disposed;) {
-            await this.proxyJob(src, ready, markImporting);
+            try {
+              if (!(await this.parkedOffline(`proxy\u0000${src}`, src)))
+                await this.runProxy(src, ready.runner, ready.mods, markImporting);
+            } catch (e) {
+              this.onJobFailed("proxy", `proxy\u0000${src}`, e);
+            }
             src = this.proxyQ.shift();
           }
         }),
@@ -829,19 +718,13 @@ export class IndexCoordinator {
           waiting();
         }
         if (!release) break;
-        let endTurn!: () => void;
-        this.txTurn = new Promise<void>((r) => (endTurn = r));
         try {
           // Chosen once the turn is held, so a transcript somebody asked for while this waited goes first.
           const batch = await this.takeBatch(ctx, ready.mods);
           for (const job of batch) this.txCurrent.add(txKey(job));
-          this.txReading = batch.map((job) => job.source);
           await this.runJobs(ctx, ready.mods, batch);
         } finally {
           this.txCurrent.clear();
-          this.txReading = [];
-          this.txTurn = null;
-          endTurn();
           release();
         }
       }
@@ -911,28 +794,19 @@ export class IndexCoordinator {
     for (;;) {
       const head = this.txQ[0];
       if (!head || this.disposed || this.engineDown) return [];
-      // A file a delete is removing is never measured: the probe would hold it open (art-daddy/backlog#824).
-      if (this.isReleasing(head.source)) {
-        this.txQ.shift();
-        continue;
-      }
       // A file the person stopped, or the live check did, rides along in nobody's run: the head is checked
       // below (and leaves the queue), and the clips behind it that are kept out are left where they are, to
       // be checked as the head when their turn comes. A batch would otherwise start them again (F2).
       const ahead = this.txQ
         .slice(0, BATCH_LOOKAHEAD)
-        .filter(
-          (job, i) => i === 0 || (!this.keptOutThisSession(job) && !this.isReleasing(job.source)),
-        );
+        .filter((job, i) => i === 0 || !this.keptOutThisSession(job));
       const flags = ahead.map(flagsOf);
       // Only what could share the head's run is worth measuring; the rest stay where they are.
-      this.txReading = ahead.map((job) => job.source);
       const seconds = await Promise.all(
         ahead.map((job, i) =>
           couldShare(flags[0], flags[i]) ? this.lengthOf(ctx, mods, job) : null,
         ),
       );
-      this.txReading = [];
       if (this.disposed || this.engineDown) return [];
       // A clip somebody asked for while the lengths were being read goes first, and alone.
       if (this.txQ[0] !== head) continue;
@@ -1039,14 +913,10 @@ export class IndexCoordinator {
     const live: TxJob[] = [];
     for (const job of batch)
       if (
-        !this.isReleasing(job.source) &&
         !(await this.parkedOffline(txKey(job), job.source)) &&
         (await this.hasAudio(ctx, mods, job.source))
       )
         live.push(job);
-    // A file a delete is removing is not started: the transcription could not be stopped once it had.
-    for (let i = live.length - 1; i >= 0; i--)
-      if (this.isReleasing(live[i].source)) live.splice(i, 1);
     if (live.length === 0) return;
     const language = live[0].language || undefined;
     let outcomes: BatchOutcome[];
@@ -1112,7 +982,7 @@ export class IndexCoordinator {
       this.settleLooks({ error: "loudness cannot be measured here" });
       return;
     }
-    // No signal of closing's: closing the project does not stop the measurement in progress (see the top).
+    // No signal: closing the project does not stop the measurement in progress (see the top).
     const ctx = {
       store: this.store,
       runner: ready.runner,
@@ -1124,25 +994,12 @@ export class IndexCoordinator {
         this.loudCurrent = key;
         // One background measurement in the app at a time, none while an export is queued or
         // running or a look's whisper runs (workGate.ts). Closed while it waits: dropped.
-        this.loudWaiting = job;
         const release = await backgroundTurn("loudness", this.ac.signal);
-        // A delete of the file while this waited for its turn dropped it: it had left the queue already.
-        const dropped = this.loudWaiting !== job;
-        this.loudWaiting = null;
         if (!release) break;
         let got: Measured;
-        // Its own stop, never closing's: the measurement in progress runs to its end when the project closes (see the
-        // top), and only a delete of its file stops it.
-        const { run, end } = startRun(job.source);
-        this.loudRun = run;
         try {
-          got =
-            dropped || this.isReleasing(job.source)
-              ? { error: DELETED }
-              : await this.measure({ ...ctx, signal: run.stop.signal }, ready.mods, job, key);
+          got = await this.measure(ctx, ready.mods, job, key);
         } finally {
-          this.loudRun = null;
-          end();
           release();
         }
         this.loudCurrent = null;
@@ -1161,26 +1018,21 @@ export class IndexCoordinator {
   }
 
   /** One job's figures, or why there are none. Only a measurement that FAILED is a failure: an
-   *  offline file is parked, a file with no sound has nothing to measure, and one a delete stopped
-   *  (`ctx.signal`) is gone. */
+   *  offline file is parked, and a file with no sound has nothing to measure. */
   private async measure(
     ctx: ClientToolContext,
     mods: IndexModules,
     job: LoudJob,
     key: string,
   ): Promise<Measured> {
-    const stopped = (): boolean => ctx.signal?.aborted === true;
     try {
       if (await this.parkedOffline(key, job.source)) return { error: "the file is offline" };
       if (!(await this.hasAudio(ctx, mods, job.source))) return { error: "the file has no sound" };
-      if (stopped()) return { error: DELETED };
       const abs = (await this.store.resolveRef(job.source)) ?? job.source;
       const got = await mods.measureLoudness(ctx, abs, job.start, job.end);
-      if (stopped()) return { error: DELETED };
       if ("error" in got) this.onJobFailed("loudness", key, got.error);
       return got;
     } catch (e) {
-      if (stopped()) return { error: DELETED };
       this.onJobFailed("loudness", key, e);
       return { error: `loudness could not be measured: ${String(e)}` };
     }
