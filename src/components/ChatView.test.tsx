@@ -798,6 +798,51 @@ describe("ChatView", () => {
       render(<ChatView />);
       expect(screen.queryByTestId("status-line")).toBeNull();
     });
+
+    // backlog#840: the store ends a reply a new message replaced, and one paused for Continue; the line is drawn only
+    // while something runs.
+    it("is not shown for a reply a new message replaced, nor beside Continue, and is for a tool that runs", () => {
+      const notRun = "You sent a new message, so I did not run this.";
+      state.turns = [
+        {
+          id: "t1",
+          userText: "what is in the beach clip?",
+          attachments: [],
+          parts: [
+            { kind: "tool_call", call_id: "c1", name: "video_ask", args: {} },
+            {
+              kind: "tool_result",
+              call_id: "c1",
+              name: "video_ask",
+              ok: false,
+              error: "cancelled",
+              not_run: true,
+            },
+            { kind: "notice", code: "not_run", text: notRun },
+          ],
+          status: "done",
+        },
+        { id: "t2", userText: "trim it", attachments: [], parts: [], status: "done" },
+      ];
+      const replaced = render(<ChatView />);
+      expect(screen.getByText(notRun)).toBeInTheDocument();
+      expect(screen.queryByTestId("status-line")).toBeNull();
+      replaced.unmount();
+
+      state.canContinue = true;
+      state.turns = [runningTurn("done")];
+      const paused = render(<ChatView />);
+      expect(screen.getByRole("button", { name: /Continue/ })).toBeInTheDocument();
+      expect(screen.queryByTestId("status-line")).toBeNull();
+      paused.unmount();
+
+      state.canContinue = false;
+      state.streaming = true;
+      state.turns = [runningTurn("streaming")];
+      useLiveWait.getState().callStarted("c1", "add_captions", Date.now());
+      render(<ChatView />);
+      expect(screen.getByTestId("status-line").textContent).toContain("Captioning the audio…");
+    });
   });
 
   it("lights the composer halo only while the agent is working", () => {
