@@ -37,7 +37,7 @@ The first time you start ArtDaddy it downloads the speech-recognition model that
 
 Your account
 
-Signing in stores your email address and display name, handled by Clerk. We use the email to identify your credit balance and to contact you about the product.
+Signing in stores your email address and display name, handled by Clerk. Clerk also keeps, for each sign-in, the IP address it came from, the approximate location (city and country) worked out from that address, and the browser and type of device used. We use the email to identify your credit balance and to contact you about the product.
 
 To keep you signed in, the app saves a sign-in token on your computer, in your system's credential store (Keychain on macOS, Credential Manager on Windows, the Secret Service keyring on Linux). On Linux with no keyring service, it is saved instead in a file only your user account can read, in the app's settings folder. Signing out deletes it.
 
@@ -94,7 +94,9 @@ Rating a reply or choosing "Report this problem" uploads that conversation, your
 
 The website
 
-artdaddy.app sets no cookies and stores no IP addresses. A visitor is counted as a salted hash that is regenerated every day, so visits cannot be linked to a person or followed across days. We record the page, the referring site, and coarse browser and operating-system buckets. The page that returns you to the app after a payment is not counted, and it never reads the payment details the payment page adds to its address.
+Browsing artdaddy.app sets no cookies. Cloudflare, which serves the website, sees your IP address, as any website's host does; our own count of visits stores no IP addresses. A visitor is counted as a salted hash that is regenerated every day, so visits cannot be linked to a person or followed across days. We record the page, the referring site, and coarse browser and operating-system buckets. The page that returns you to the app after a payment is not counted, and it never reads the payment details the payment page adds to its address.
+
+Signing in does use cookies. A page on artdaddy.app where you sign in, such as the one the app opens in your browser, sets them as soon as it opens, even if you do not go on to sign in. Some are set by Clerk, our sign-in provider: they keep that browser signed in and let Clerk check that the sign-in is still valid; the longest of them are set to last ten years, though your browser may end them sooner. The others are set by Cloudflare, which Clerk uses to protect its sign-in service from automated traffic and from too many requests; they end after 30 minutes without use, or when you close the browser. These cookies are needed to sign you in and to keep signing in secure, and none of them is used for analytics or advertising.
 
 
 WHO ELSE PROCESSES YOUR DATA
