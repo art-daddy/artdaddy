@@ -2,6 +2,7 @@ import { render, screen, fireEvent } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 
 import { refusedNotice } from "../agent/refusedFrames";
+import { CUT_LINE } from "../agent/cutReply";
 import MessagePart from "./MessagePart";
 
 describe("MessagePart", () => {
@@ -15,6 +16,33 @@ describe("MessagePart", () => {
   it("renders assistant text", () => {
     render(<MessagePart part={{ kind: "text", text: "hello" }} />);
     expect(screen.getByText("hello")).toBeInTheDocument();
+  });
+
+  // art-daddy/Akaru#70 (art-daddy/backlog#627): a reply the server cut at its length limit, after its own continuations,
+  // says so in one short line under it. Any other reply, and the text a failed round kept, says nothing more.
+  it("says under a reply cut at its length limit that it was cut", () => {
+    render(
+      <MessagePart
+        part={{
+          kind: "text",
+          text: "The plan: the hook, then",
+          finish_reason: "max_output_tokens",
+        }}
+      />,
+    );
+    expect(screen.getByText("The plan: the hook, then")).toBeInTheDocument();
+    expect(screen.getByText(CUT_LINE)).toBeInTheDocument();
+  });
+
+  it.each([
+    ["a whole reply", { kind: "text", text: "Done." }],
+    ["a reply that ended as usual", { kind: "text", text: "Done.", finish_reason: "stop" }],
+    ["a reply from an older server", { kind: "text", text: "Done.", finish_reason: "" }],
+    ["the text a failed round kept", { kind: "text", text: "Here is the cut", cut: true }],
+  ])("adds no line under %s", (_what, part) => {
+    render(<MessagePart part={part} />);
+    expect(screen.getByText(part.text)).toBeInTheDocument();
+    expect(screen.queryByText(CUT_LINE)).toBeNull();
   });
 
   it("renders nothing for empty text", () => {

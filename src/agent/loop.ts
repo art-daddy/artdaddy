@@ -19,6 +19,7 @@ import { scrubAbsolutePaths } from "./scrubPaths";
 import { MAX_CONCURRENT_READS, toolEffect } from "./toolEffect";
 import { refusedFramesOf } from "./refusedFrames";
 import { CONTEXT_TOO_LONG, refusalCost } from "./compaction";
+import { CUT_AT_CAP } from "./cutReply";
 import {
   createToolTrace,
   flushAgentEvents,
@@ -261,6 +262,11 @@ export class ClientTurnRunner {
         ...(tooLong && extra.by_app === true ? { by_app: true } : {}),
         ...(cost && cost.credits !== null ? { credits: cost.credits } : {}),
         ...(cost?.ran ? { ran: true } : {}),
+        // What the round showed before it failed, as the server recorded it: the store keeps it with the turn when it
+        // is longer than what reached the app. An older server sends "".
+        ...(typeof rr.final_text === "string" && rr.final_text.trim()
+          ? { final_text: rr.final_text }
+          : {}),
       });
       return;
     }
@@ -277,7 +283,12 @@ export class ClientTurnRunner {
     }
     if (rr.kind === "text") {
       if (rr.final_text) {
-        this.d.emit("text", { text: rr.final_text });
+        // A reply the server cut at its length limit says so (an older server never does): it is the turn's answer,
+        // but not a whole one, so it takes the place of nothing the turn kept (store/chat.ts).
+        this.d.emit("text", {
+          text: rr.final_text,
+          ...(rr.finish_reason === CUT_AT_CAP ? { finish_reason: CUT_AT_CAP } : {}),
+        });
         recordAgentOutput(rr.final_text, this.d.eventContext());
       }
       this.d.emit("turn_done", this.d.session());
