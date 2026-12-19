@@ -70,6 +70,7 @@ import { uploadFiles, importPaths, importFootage, filesFromItems } from "../lib/
 import { recordImport } from "../api/editorEvents";
 import { refusedNotice } from "../agent/refusedFrames";
 import { DISCORD_URL } from "../lib/community";
+import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLink";
 import { toUserMessage } from "../lib/errors";
 import {
   peekFirstFootage,
@@ -78,7 +79,7 @@ import {
   takeFirstPrompt,
 } from "../store/firstPrompt";
 import { useEditor } from "../store/editor";
-import { __resetComposer, useComposer } from "../store/composer";
+import { __resetComposer, plansOpened, useComposer } from "../store/composer";
 import { clearModelDownload, reportModelDownload } from "../store/modelDownload";
 import {
   __resetWakeHost,
@@ -98,6 +99,7 @@ import { useCompatibility } from "../update/compatibility";
 import { composeModelText } from "../agent/compose";
 import { __resetDocuments } from "../agent/documents";
 import type { Attachment } from "../api/types";
+import { endBilling, grantBilling } from "../test/billingKit";
 import { makePdf } from "../test/pdfWriter";
 import { ProjectDisk } from "../test/projectDisk";
 import { agentToolContext } from "../tools/agentStore";
@@ -958,6 +960,332 @@ describe("ChatView", () => {
       }
     },
   );
+
+  // A request that needed more credits than were left (art-daddy/backlog#846): the note says the words the refusal gives
+  // the person, and beside them the way to more, the plans screen. A note that also says credits ran out keeps the one
+  // offer it had.
+  it("with paid plans open, a background job refused for not enough credits offers Get more credits beside the words", async () => {
+    const usage = await vi.importActual<typeof import("../api/usage")>("../api/usage");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              metered: true,
+              used: 460,
+              limit: 500,
+              remaining: 40,
+              over: false,
+              billing: "live",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    const note = (id: string, ...lines: string[]) => ({
+      id,
+      system: true,
+      userText: `Background work you started earlier has finished:\n${lines.join("\n")}`,
+      attachments: [],
+      parts: [],
+      status: "done" as const,
+    });
+    try {
+      await usage.refreshUsage();
+      usageMock.billing = "live";
+      const notEnough = new usage.CreditLimitError({
+        scope: "user",
+        used: 460,
+        limit: 500,
+        remaining: 40,
+        requested: 200,
+      }).message;
+      state.turns = [note("t1", `- a 4s video FAILED: ${notEnough}`)];
+      const view = render(<ChatView />);
+      const said = screen.getByText(
+        /a 4s video failed — You don't have enough credits for this: it needs up to 200 and you have 40 left/,
+      );
+      fireEvent.click(within(said).getByRole("button", { name: "Get more credits" }));
+      expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+      expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
+      view.unmount();
+
+      const outOf = new usage.CreditLimitError({ used: 500, limit: 500 }).message;
+      state.turns = [
+        note("t2", `- an image FAILED: ${outOf}`, `- a 4s video FAILED: ${notEnough}`),
+      ];
+      render(<ChatView />);
+      expect(screen.getAllByRole("button", { name: /get more credits/i })).toHaveLength(1);
+    } finally {
+      usage.clearUsage();
+      __resetBillingRequests();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // The owner's words of 19 Dec (art-daddy/backlog#846, round 4): "put the "Get more credits" button in the agent's
+  // response as well instead of pointing like: bottom right, top right etc. show the same button as on the top right
+  // within the chat itself". Under the agent's reply to a refusal for credits, once the reply has finished; never where
+  // paid plans are closed. Through the REAL refusals' words.
+  describe("Get more credits under the agent's reply to a refusal for credits", () => {
+    const OFFER = { name: "Get more credits" };
+    const REPLY = "You've run out of credits, so I couldn't make the picture.";
+    /** A turn in which a paid tool was refused with `error`, and the agent replied. */
+    const refusedTurn = (error: string, status = "done") => ({
+      id: "t1",
+      userText: "make an opening picture of a paper boat",
+      attachments: [],
+      parts: [
+        { kind: "tool_call", call_id: "c1", name: "generate_image", args: { prompt: "a boat" } },
+        { kind: "tool_result", call_id: "c1", name: "generate_image", ok: false, error },
+        { kind: "text", text: REPLY },
+      ],
+      status,
+    });
+    /** Every offer on the screen, and the last of them, which comes after the reply's words. */
+    const offersUnderTheReply = () => {
+      const offers = screen.getAllByRole("button", OFFER);
+      const last = offers[offers.length - 1];
+      expect(
+        screen.getByText(REPLY).compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      return { offers, last };
+    };
+
+    afterEach(() => {
+      endBilling();
+      __resetBillingRequests();
+    });
+
+    it("credits used up: the top bar's button under the reply, as well as the tool card's, and it opens the plans screen", async () => {
+      const { CreditLimitError } =
+        await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      grantBilling("live");
+      usageMock.billing = "live";
+      usageMock.over = true;
+      state.turns = [refusedTurn(new CreditLimitError({ used: 500, limit: 500 }).message)];
+      render(<ChatView />);
+      const { offers, last } = offersUnderTheReply();
+      expect(offers).toHaveLength(2);
+      expect(last).toHaveTextContent(/^Get more credits$/);
+      fireEvent.click(last);
+      expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+    });
+
+    it("a request that needed more credits than were left: the same", async () => {
+      const usage = await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                metered: true,
+                used: 460,
+                limit: 500,
+                remaining: 40,
+                over: false,
+                billing: "live",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+        ),
+      );
+      try {
+        await usage.refreshUsage();
+        usageMock.billing = "live";
+        const notEnough = new usage.CreditLimitError({
+          scope: "user",
+          used: 460,
+          limit: 500,
+          remaining: 40,
+          requested: 200,
+        }).message;
+        state.turns = [refusedTurn(notEnough)];
+        render(<ChatView />);
+        const { offers, last } = offersUnderTheReply();
+        expect(offers).toHaveLength(2);
+        fireEvent.click(last);
+        expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+      } finally {
+        usage.clearUsage();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("a background job refused for credits: under the agent's reply to its note, as well as the note's own", async () => {
+      const { CreditLimitError } =
+        await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      grantBilling("live");
+      usageMock.billing = "live";
+      usageMock.over = true;
+      const error = new CreditLimitError({ used: 500, limit: 500 }).message;
+      state.turns = [
+        {
+          id: "t1",
+          system: true,
+          userText: `Background work you started earlier has finished:\n- an image FAILED: ${error}`,
+          attachments: [],
+          parts: [{ kind: "text", text: REPLY }],
+          status: "done",
+        },
+      ];
+      render(<ChatView />);
+      const { offers, last } = offersUnderTheReply();
+      expect(offers).toHaveLength(2);
+      fireEvent.click(last);
+      expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+    });
+
+    it("not while the reply is still being written, not for a failure that is not about credits, and never with paid plans closed", async () => {
+      const { CreditLimitError } =
+        await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      const outOf = new CreditLimitError({ used: 500, limit: 500 }).message;
+      usageMock.billing = "live";
+      usageMock.over = true;
+      state.turns = [refusedTurn(outOf, "streaming")];
+      const writing = render(<ChatView />);
+      expect(screen.getAllByRole("button", OFFER)).toHaveLength(1); // the tool card's own
+      writing.unmount();
+
+      state.turns = [refusedTurn("The image model could not make this picture.")];
+      const other = render(<ChatView />);
+      expect(screen.queryByRole("button", OFFER)).toBeNull();
+      other.unmount();
+
+      usageMock.billing = undefined;
+      state.turns = [refusedTurn(outOf)];
+      render(<ChatView />);
+      expect(screen.queryByRole("button", OFFER)).toBeNull();
+    });
+  });
+
+  // Review of art-daddy/artdaddy#235: Get more credits opens Plans & credits in place of the project, which takes the
+  // chat box with it, and Back brings a new box. What the person had typed, attached and pointed at is there again.
+  it("keeps an unsent draft across Get more credits and Back: the text, a file attached and a chip", async () => {
+    const usage = await vi.importActual<typeof import("../api/usage")>("../api/usage");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              metered: true,
+              used: 460,
+              limit: 500,
+              remaining: 40,
+              over: false,
+              billing: "live",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (uploadFiles as any).mockResolvedValue([{ id: "media_x", name: "x.png" }]);
+    const draft = "Keep the lighthouse shot, but put the title behind it.";
+    const chip = { kind: "playhead", frame: 10, fps: 30, timecode: "00:00:00:10" };
+    try {
+      await usage.refreshUsage();
+      usageMock.billing = "live";
+      const notEnough = new usage.CreditLimitError({
+        scope: "user",
+        used: 460,
+        limit: 500,
+        remaining: 40,
+        requested: 200,
+      }).message;
+      state.turns = [
+        {
+          id: "t1",
+          system: true,
+          userText: `Background work you started earlier has finished:\n- a 4s video FAILED: ${notEnough}`,
+          attachments: [],
+          parts: [],
+          status: "done" as const,
+        },
+      ];
+      state.pendingMentions = [chip];
+      const project = render(<ChatView />);
+      const input = project.container.querySelector('input[type="file"]') as HTMLInputElement;
+      fireEvent.change(input, {
+        target: { files: [new File(["x"], "x.png", { type: "image/png" })] },
+      });
+      expect(await screen.findByText("x.png")).toBeInTheDocument();
+      fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
+        target: { value: draft },
+      });
+      fireEvent.click(
+        within(
+          screen.getByText(
+            /a 4s video failed — You don't have enough credits for this: it needs up to 200 and you have 40 left/,
+          ),
+        ).getByRole("button", { name: "Get more credits" }),
+      );
+      expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+      // The plans screen replaces the project's: the box goes, the screen opens (src/billing/BillingPage.tsx says so),
+      // and the project comes back with no chips in its chat.
+      project.unmount();
+      plansOpened();
+      state.pendingMentions = [];
+      vi.mocked(state.addMention).mockClear();
+
+      render(<ChatView />);
+      expect(screen.getByPlaceholderText(/Message the editor/)).toHaveValue(draft);
+      expect(screen.getByText("x.png")).toBeInTheDocument();
+      expect(state.addMention).toHaveBeenCalledWith(chip);
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      expect(state.send).toHaveBeenCalledWith(draft, [
+        expect.objectContaining({ path: "media_x", caption: "x.png" }),
+      ]);
+    } finally {
+      usage.clearUsage();
+      __resetBillingRequests();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("gives a kept draft back to its own project's box only, and keeps nothing once it is sent", () => {
+    const box = () => screen.getByPlaceholderText(/Message the editor/);
+    const first = render(<ChatView />);
+    fireEvent.change(box(), { target: { value: "Trim the intro to five seconds" } });
+    first.unmount();
+    plansOpened();
+    state.projectId = "p2";
+    state.transcriptId = "chat-p2";
+    const other = render(<ChatView />);
+    expect(box(), "another project's box starts empty").toHaveValue("");
+    other.unmount();
+
+    state.projectId = "p1";
+    state.transcriptId = "chat-p1";
+    const again = render(<ChatView />);
+    fireEvent.change(box(), { target: { value: "Add a fade at the end" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(state.send).toHaveBeenCalledWith("Add a fade at the end", []);
+    again.unmount();
+    plansOpened();
+    render(<ChatView />);
+    expect(box(), "a sent message does not come back as a draft").toHaveValue("");
+  });
+
+  // Review of art-daddy/artdaddy#235, round 2: only a visit to Plans & credits brings a draft back. The profile and Back,
+  // or the chat pane hidden and shown, make the box again with nothing in it, as they always have, billing on or off.
+  it("starts a box made again without a visit to Plans & credits empty, as it always has", () => {
+    const box = () => screen.getByPlaceholderText(/Message the editor/);
+    const first = render(<ChatView />);
+    fireEvent.change(box(), { target: { value: "Trim the intro to five seconds" } });
+    first.unmount();
+    const again = render(<ChatView />);
+    expect(box()).toHaveValue("");
+    // A visit to Plans & credits before the box last said what it held does not count for it.
+    plansOpened();
+    fireEvent.change(box(), { target: { value: "Add a fade at the end" } });
+    again.unmount();
+    render(<ChatView />);
+    expect(box()).toHaveValue("");
+  });
 
   // The owner, 11 Dec 2026: the composer's undo and redo are dropped; the per-message Restore Checkpoint and Undo
   // restore stay. A chat saved with a turn the old composer Undo hid (no restore record) shows neither button, and the

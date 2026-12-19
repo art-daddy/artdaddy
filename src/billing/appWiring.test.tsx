@@ -87,17 +87,19 @@ function showApp(path = "/") {
 }
 
 describe("billing in the app", () => {
-  it("a request to show billing while billing is off does nothing, now or later, and asks the billing service nothing", async () => {
+  it("a request to show billing while billing is off does nothing, now or later, and asks the billing service nothing for it", async () => {
     await serve(samples.usage_billing_off as Record<string, unknown>);
     showApp();
     act(() => void requestBillingScreen("return"));
     await settle();
     expect(screen.getByText("shell:none")).toBeInTheDocument();
     expect(billingRequestVersion()).toBe(0);
+    expect(asked.filter((p) => p.startsWith("/billing"))).toEqual([]);
     await serve(samples.usage_free_account as Record<string, unknown>);
     expect(where()).toBe("/");
     expect(screen.queryByRole("heading", { name: "Plans & credits" })).toBeNull();
-    expect(asked.filter((p) => p.startsWith("/billing"))).toEqual([]);
+    // Once billing opened, the top bar asked what the account is (whether it has a plan), and nothing else was asked.
+    expect(asked.filter((p) => p.startsWith("/billing"))).toEqual(["/billing/state"]);
   });
 
   it("once billing is open, a request brings the billing screen forward, once", async () => {

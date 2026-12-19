@@ -114,6 +114,9 @@ export interface EditorState {
   mediaNames: Record<string, string>;
   /** media id -> "generating" | "failed" for library rows that are not ready. Absent = ready. */
   mediaStatus: Record<string, string>;
+  /** media id -> why its generation failed, as the job recorded it on the library row (failPendingClip), for failed rows
+   *  that recorded a reason. Collected in the same pass as `mediaStatus`, so the two cannot disagree. */
+  mediaErrors: Record<string, string>;
   /** Library ids whose REFERENCED source file is gone. Referenced media lives outside the
    *  project, so the user can move or delete it at any time and nothing here would know.
    *  One place computes it so the library, the timeline and the stage cannot disagree about
@@ -288,6 +291,7 @@ async function refreshMediaNames(
   try {
     const names: Record<string, string> = {};
     const status: Record<string, string> = {};
+    const errors: Record<string, string> = {};
     const offline: string[] = [];
     for (const c of await store.listClips()) {
       const id = String(c.id ?? "");
@@ -300,9 +304,11 @@ async function refreshMediaNames(
       if (name) names[id] = name;
       const st = typeof c.status === "string" ? c.status : "";
       if (st === "generating" || st === "failed") status[id] = st;
+      if (st === "failed" && typeof c.error === "string" && c.error) errors[id] = c.error;
       if (await store.isOffline(c)) offline.push(id);
     }
-    if (current()) set({ mediaNames: names, mediaStatus: status, mediaOffline: offline });
+    if (current())
+      set({ mediaNames: names, mediaStatus: status, mediaErrors: errors, mediaOffline: offline });
     return offline.length;
   } catch {
     /* catalog unreadable — labels fall back to the ref */
@@ -362,6 +368,7 @@ const editorCreator: StateCreator<EditorState> = (set, get) => {
     clipboard: null,
     mediaNames: {},
     mediaStatus: {},
+    mediaErrors: {},
     mediaOffline: [],
     refreshMedia: () => {
       const store = get().store;
@@ -404,6 +411,7 @@ const editorCreator: StateCreator<EditorState> = (set, get) => {
         dirty: false,
         mediaNames: {},
         mediaStatus: {},
+        mediaErrors: {},
         mediaOffline: [],
         _unsub: null,
         _pending: null,

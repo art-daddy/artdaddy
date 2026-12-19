@@ -29,6 +29,7 @@ import { frameAtSeconds } from "../timeline/frames";
 import { summarizeRenderWorkload, type RenderWorkload } from "../timeline/renderPlan";
 import ExportDialog, { type ExportSettings } from "./ExportDialog";
 import { DiscordIcon } from "./DiscordIcon";
+import { TopBarGetMoreCredits } from "./GetMoreCreditsButton";
 import RecordDialog from "./RecordDialog";
 import { useRecordPanel } from "../store/recordPanel";
 import ImportProgress from "./ImportProgress";
@@ -647,6 +648,7 @@ export default function MenuBar() {
               Unsaved
             </span>
           )}
+          <TopBarGetMoreCredits />
           <AccountMenu />
         </div>
       </div>
