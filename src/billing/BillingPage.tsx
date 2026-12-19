@@ -13,6 +13,8 @@ import { formatCredits, getUsage, refreshUsage, subscribeUsage } from "../api/us
 import { Button, Spinner, cn } from "../components/ui";
 import { PLANS_SCREEN } from "../lib/outOfCredits";
 import { plansOpened } from "../store/composer";
+import { bestValuePlan, shownPriceCents } from "./bestValue";
+import DowngradeDialog from "./DowngradeDialog";
 import {
   formatDate,
   formatMoney,
@@ -135,7 +137,7 @@ function PaidPrice({ plan, plans, launch }: { plan: PlanInfo; plans: PlansView; 
   return (
     <>
       <p className="mt-2 text-ink">
-        <span className="text-2xl font-bold">{formatUsd(intro ?? plan.price_cents)}</span>
+        <span className="text-2xl font-bold">{formatUsd(shownPriceCents(plan, launch))}</span>
         <span className="text-sm">/month</span>
       </p>
       {intro !== null && (
@@ -177,29 +179,83 @@ type Offer = {
   onPress: () => void;
 } | null;
 
+const BEST_VALUE_WHY = "Most credits per dollar";
+
+/** The owner's "(i) Best Value" tag, at the top of the column with the most credits per dollar at the price shown
+ *  (./bestValue.ts). The (i) says why, to a pointer over the tag and to the keyboard on the (i). */
+function BestValueTag() {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="absolute -top-3 left-3 z-10">
+      <span
+        className="inline-flex items-center gap-1 rounded-full border border-brand/60 bg-raised px-2 py-0.5 text-[11px] font-semibold leading-4 text-ink"
+        onMouseEnter={() => setOpen(true)}
+        onMouseLeave={() => setOpen(false)}
+      >
+        <span
+          role="img"
+          aria-label={BEST_VALUE_WHY}
+          tabIndex={0}
+          onFocus={() => setOpen(true)}
+          onBlur={() => setOpen(false)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setOpen(false);
+          }}
+          className="inline-flex cursor-help rounded-full text-brand outline-none focus-visible:ring-1 focus-visible:ring-brand"
+        >
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 16 16"
+            className="h-3.5 w-3.5"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+          >
+            <circle cx="8" cy="8" r="6.25" />
+            <path d="M8 7.25v4" strokeLinecap="round" />
+            <circle cx="8" cy="4.75" r="0.9" fill="currentColor" stroke="none" />
+          </svg>
+        </span>
+        Best Value
+      </span>
+      {open && (
+        <span
+          role="tooltip"
+          className="absolute left-0 top-full mt-1 w-max max-w-[14rem] rounded-md border border-edge bg-raised px-2 py-1 text-xs font-normal text-ink shadow-lg"
+        >
+          {BEST_VALUE_WHY}
+        </span>
+      )}
+    </div>
+  );
+}
+
 /** One column of the plans: the name, the price, what it includes and, at its foot, "Current plan" or one button. The
  *  button shows its word; its name says where it goes ("Upgrade to Pro"). Upgrade is the page's call to act; Downgrade
- *  and Change are quiet. */
+ *  and Change are quiet. The Best Value plan carries its tag at the top. */
 function PlanColumn({
   name,
   price,
   lines,
   offer,
   busy,
+  best = false,
 }: {
   name: string;
   price: ReactNode;
   lines: PlanInfo["includes"];
   offer: Offer;
   busy: boolean;
+  best?: boolean;
 }) {
   return (
     <li
       className={cn(
-        "flex min-w-0 flex-col rounded-lg border bg-surface p-4",
+        "relative flex min-w-0 flex-col rounded-lg border bg-surface p-4",
         offer === null ? "border-brand/30" : "border-edge",
       )}
     >
+      {best && <BestValueTag />}
       <h3 className="text-base font-semibold text-ink">{name}</h3>
       {price}
       <PlanLines label={name} lines={lines} />
@@ -374,6 +430,9 @@ export default function BillingPage({
   // nothing and listens for nothing, and the app leaves it (src/App.tsx).
   const grant = useSyncExternalStore(subscribeUsage, billingGrant);
   const s = store();
+  // The move down the person is being asked about: a lower plan's key, or null for Free. Nothing is sent while it is
+  // asked; it belongs to the grant it was asked under.
+  const [asking, setAsking] = useState<{ to: string | null } | null>(null);
 
   // Opening the page is the moment the balance needs to be current.
   useEffect(() => {
@@ -391,7 +450,10 @@ export default function BillingPage({
   useEffect(() => {
     if (!grant) return;
     void store.getState().load();
-    return () => store.getState().reset();
+    return () => {
+      store.getState().reset();
+      setAsking(null);
+    };
   }, [store, grant]);
 
   // Back from the browser: look again at once. Only while billing is open.
@@ -468,13 +530,24 @@ export default function BillingPage({
   // The clock is read once per render, in milliseconds; the server's times are epoch seconds.
   const standing = standingNote(state, now() / 1000);
   const sub = state.subscription;
-  const currentRank = plans.plans.find((p) => p.key === sub?.plan)?.rank;
+  const current = plans.plans.find((p) => p.key === sub?.plan) ?? null;
+  const currentRank = current?.rank;
   const ordered = [...plans.plans].sort((a, b) => a.rank - b.rank);
+  // Where another plan stands from the account's: a plan the list cannot place against it is a plain Change.
+  const direction = (plan: PlanInfo): "Upgrade" | "Downgrade" | "Change" =>
+    currentRank === undefined || plan.rank === currentRank
+      ? "Change"
+      : plan.rank > currentRank
+        ? "Upgrade"
+        : "Downgrade";
 
   // The plans side by side, like the website's pricing page: Free first and always there, then the server's plans by
-  // rank. An account without a plan is on Free, and buys a plan. A subscriber previews a change to another paid plan
-  // before anything changes; moving to Free is cancelling the plan at the end of its period, which billing does.
+  // rank. An account without a plan is on Free, and buys a plan. A subscriber previews a change up (or one the screen
+  // cannot place) before anything changes; a move down is asked about first (./DowngradeDialog.tsx). Moving to Free is
+  // cancelling the plan at the end of its period, which billing does.
   const plansGrid = (title: string, start: boolean, after?: ReactNode) => {
+    const launch = start && state.launch_eligible;
+    const best = bestValuePlan(plans.plans, launch);
     const offerOf = (plan: PlanInfo): Offer => {
       if (start) {
         return {
@@ -484,9 +557,16 @@ export default function BillingPage({
         };
       }
       if (plan.key === sub?.plan) return null;
+      const word = direction(plan);
+      if (word === "Downgrade") {
+        return {
+          word,
+          working: working(`change:${plan.key}`),
+          onPress: () => setAsking({ to: plan.key }),
+        };
+      }
       return {
-        word:
-          currentRank === undefined ? "Change" : plan.rank > currentRank ? "Upgrade" : "Downgrade",
+        word,
         working: working(`preview:${plan.key}`),
         onPress: () => void store.getState().previewChange(plan.key),
       };
@@ -494,7 +574,7 @@ export default function BillingPage({
     return (
       <section className="mt-6">
         <h2 className="text-sm font-semibold text-ink">{title}</h2>
-        <ul className="mt-3 grid grid-cols-4 gap-3">
+        <ul className="mt-5 grid grid-cols-4 gap-3">
           <PlanColumn
             name={plans.free?.label ?? "Free"}
             price={<p className="mt-2 text-2xl font-bold text-ink">{formatUsd(0)}</p>}
@@ -505,7 +585,7 @@ export default function BillingPage({
                 : {
                     word: "Downgrade",
                     working: working("portal"),
-                    onPress: () => void store.getState().openPortal(),
+                    onPress: () => setAsking({ to: null }),
                   }
             }
             busy={busy}
@@ -514,12 +594,11 @@ export default function BillingPage({
             <PlanColumn
               key={plan.key}
               name={plan.label}
-              price={
-                <PaidPrice plan={plan} plans={plans} launch={start && state.launch_eligible} />
-              }
+              price={<PaidPrice plan={plan} plans={plans} launch={launch} />}
               lines={plan.includes}
               offer={offerOf(plan)}
               busy={busy}
+              best={plan.key === best}
             />
           ))}
         </ul>
@@ -527,6 +606,21 @@ export default function BillingPage({
       </section>
     );
   };
+
+  // The question about a move down, while it still stands: the account still has a plan it can change, and a lower
+  // plan is still lower than it. When it no longer stands it is dropped, not shown.
+  const asked =
+    asking === null
+      ? undefined
+      : asking.to === null
+        ? null
+        : plans.plans.find((p) => p.key === asking.to);
+  const askingStands =
+    asking !== null &&
+    sub !== null &&
+    state.can_change_plan &&
+    (asked === null || (asked !== undefined && direction(asked) === "Downgrade"));
+  if (asking !== null && !askingStands) setAsking(null);
 
   return frame(
     <>
@@ -551,7 +645,8 @@ export default function BillingPage({
         </Banner>
       )}
 
-      <Section title="Credits">
+      {/* Not called by the screen's own name: the title alone carries that. */}
+      <Section title="Your credits">
         <Row label="Available now" value={formatCredits(usage.remaining)} />
         {state.wallet && (
           <>
@@ -679,6 +774,23 @@ export default function BillingPage({
         </button>
         .
       </p>
+
+      {askingStands && sub && (
+        <DowngradeDialog
+          from={current}
+          fromLabel={planLabel(sub.plan, plans.plans)}
+          to={asked ?? null}
+          free={{ label: plans.free?.label ?? "Free", includes: plans.free?.includes ?? [] }}
+          renewsAt={sub.renews_at}
+          busy={busy}
+          onKeep={() => setAsking(null)}
+          onDowngrade={() => {
+            setAsking(null);
+            if (asked) void store.getState().downgrade(asked.key);
+            else void store.getState().openPortal();
+          }}
+        />
+      )}
     </>,
   );
 }

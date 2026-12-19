@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setClerkTokenProvider } from "../api/auth";
 import { clearUsage, refreshUsage } from "../api/usage";
+import { PLANS_SCREEN } from "../lib/outOfCredits";
 import { useAuth } from "../store/auth";
 import type { ClientToolContext } from "../tools/context";
 import { __resetProjectJobs, whenGenerationsSettle } from "../tools/genJobs";
@@ -121,8 +122,9 @@ async function balance(usage: Record<string, unknown>): Promise<void> {
 
 const paidCalls = (): string[] => h.calls.filter((c) => /^POST .*\/ai\//.test(c));
 
-const PLANS =
-  "Plans & credits screen in ArtDaddy (Get more credits at the bottom right, or Plans & credits in the account menu at the top right)";
+const PLANS = `${PLANS_SCREEN} screen in ArtDaddy (Get more credits at the bottom right, or ${PLANS_SCREEN} in the account menu at the top right)`;
+/** The words that would send a person to the billing screen, which the words where paid plans are not open never say. */
+const NAMES_THE_SCREEN = [`${PLANS_SCREEN} screen`, `${PLANS_SCREEN} in the account menu`];
 const PRICING = "https://artdaddy.app/pricing";
 const DISCORD = "join the ArtDaddy Discord";
 
@@ -196,7 +198,7 @@ describe("a paid generation over MCP that meets the credit wall, where paid plan
     const { then } = await refusedForThisRequest({ ...SOME_LEFT, billing: "live" });
     const text = then.content[0].text;
     expect(text).toContain(
-      `Tell the user, in these words or close to them: \\"You don't have enough credits for this: it needs up to 200 and you have 40 left. You can get more on the Plans & credits screen in ArtDaddy, or see plans and prices at ${PRICING}\\".`,
+      `Tell the user, in these words or close to them: \\"You don't have enough credits for this: it needs up to 200 and you have 40 left. You can get more on the ${PLANS_SCREEN} screen in ArtDaddy, or see plans and prices at ${PRICING}\\".`,
     );
     expect(text).toContain("The request was not submitted and you were not charged");
     expect(text).toContain("Do NOT retry the same request");
@@ -220,7 +222,8 @@ describe("the same over MCP where paid plans are not open: the words it always h
   it("credits used up: out of credits, and the Discord", async () => {
     const text = (await refusedAtOnce(EXHAUSTED)).content[0].text;
     expect(text).toContain(`tell the user they are out of credits, tell them they can ${DISCORD}`);
-    expect(text).not.toMatch(/Plans & credits|pricing|don't have enough/i);
+    for (const words of NAMES_THE_SCREEN) expect(text).not.toContain(words);
+    expect(text).not.toMatch(/pricing|don't have enough/i);
   });
 
   it("one request needs more than is left: a smaller or cheaper request, and nothing to buy", async () => {
@@ -228,7 +231,8 @@ describe("the same over MCP where paid plans are not open: the words it always h
     expect(text).toContain(
       "Ask the user to approve a smaller or cheaper request before substituting anything",
     );
-    expect(text).not.toMatch(/Plans & credits|pricing|Tell the user, in these words/i);
+    for (const words of NAMES_THE_SCREEN) expect(text).not.toContain(words);
+    expect(text).not.toMatch(/pricing|Tell the user, in these words/i);
   });
 
   it("paused for everyone: AI generation is paused for everyone, and the Discord", async () => {
@@ -236,6 +240,7 @@ describe("the same over MCP where paid plans are not open: the words it always h
     expect(text).toContain(
       `tell the user AI generation is paused for everyone right now, tell them they can ${DISCORD}`,
     );
-    expect(text).not.toMatch(/Plans & credits|pricing|Free AI/i);
+    for (const words of NAMES_THE_SCREEN) expect(text).not.toContain(words);
+    expect(text).not.toMatch(/pricing|Free AI/i);
   });
 });

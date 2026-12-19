@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
 import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLink";
 import { DISCORD_URL } from "../lib/community";
+import { PLANS_SCREEN } from "../lib/outOfCredits";
 import { resetLiveWait, useLiveWait } from "../store/liveWait";
 import { ClientToolRegistry } from "../tools/registry";
 import ToolCalls from "./ToolCalls";
@@ -408,7 +409,11 @@ describe("a call refused for credits while paid plans are open", () => {
 
     fireEvent.click(screen.getByRole("button", { expanded: false }));
     expect(
-      screen.getByText(/You've reached your credit limit\. .*Plans & credits/),
+      screen.getByText(
+        (text) =>
+          text.includes("You've reached your credit limit. ") &&
+          text.includes(`on the ${PLANS_SCREEN} screen`),
+      ),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
     expect(screen.queryByText(/discord/i)).toBeNull();
@@ -427,7 +432,13 @@ describe("a call refused for credits while paid plans are open", () => {
     expect(takeBillingRequest()).toMatchObject({ kind: "open" });
 
     fireEvent.click(screen.getByRole("button", { expanded: false }));
-    expect(screen.getByText(/Paid plans keep working: .*Plans & credits/)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        (text) =>
+          text.includes("Paid plans keep working: ") &&
+          text.includes(`on the ${PLANS_SCREEN} screen`),
+      ),
+    ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
     expect(screen.queryByText(/discord|their own credits/i)).toBeNull();
   });

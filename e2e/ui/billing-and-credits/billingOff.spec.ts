@@ -8,6 +8,7 @@ import path from "node:path";
 
 import { expect, test, type AgentRig } from "../agent-and-models/lib/qa";
 import { QA_DEVICE_HASH } from "../agent-and-models/lib/qaShell";
+import { PLANS_SCREEN } from "../../../src/lib/outOfCredits";
 
 const OVER = {
   metered: true,
@@ -45,12 +46,13 @@ async function openMenu(qa: AgentRig): Promise<void> {
   await expect(qa.page.getByRole("menuitem", { name: "Profile" })).toBeVisible();
 }
 
-/** Nothing on screen offers to sell credits. */
+/** Nothing on screen offers to sell credits, or leads to the billing screen by its name. */
 async function nothingForSale(qa: AgentRig): Promise<void> {
   const forSale = /\b(buy|upgrade|top.?up|subscribe|checkout|pricing|plans?|get more credits)\b/i;
-  await expect(qa.page.getByRole("button", { name: forSale })).toHaveCount(0);
-  await expect(qa.page.getByRole("menuitem", { name: forSale })).toHaveCount(0);
-  await expect(qa.page.getByRole("link", { name: forSale })).toHaveCount(0);
+  for (const role of ["button", "menuitem", "link"] as const) {
+    await expect(qa.page.getByRole(role, { name: forSale })).toHaveCount(0);
+    await expect(qa.page.getByRole(role, { name: PLANS_SCREEN, exact: true })).toHaveCount(0);
+  }
 }
 
 /** No billing request went out, no request carried the computer's hash, and the desktop was asked for neither a
@@ -99,7 +101,9 @@ test.describe("billing off", () => {
         await expect(qa.page.getByRole("button", { name: "File", exact: true })).toBeVisible({
           timeout: 90_000,
         });
-        await expect(qa.page.getByRole("heading", { name: /plans/i })).toHaveCount(0);
+        await expect(qa.page.getByRole("heading", { name: PLANS_SCREEN, exact: true })).toHaveCount(
+          0,
+        );
         await nothingForSale(qa);
         nothingSentForBilling(qa);
       });
@@ -128,8 +132,8 @@ test.describe("billing on (controls: the lane sees billing when a server opens i
     await expect(readout(qa).getByRole("button", { name: /discord/i })).toHaveCount(0);
 
     await openMenu(qa);
-    await qa.page.getByRole("menuitem", { name: "Plans & credits" }).click();
-    await expect(qa.page.getByRole("heading", { name: "Plans & credits" })).toBeVisible();
+    await qa.page.getByRole("menuitem", { name: PLANS_SCREEN, exact: true }).click();
+    await expect(qa.page.getByRole("heading", { name: PLANS_SCREEN, exact: true })).toBeVisible();
     await expect(qa.page.getByText("Test mode")).toBeVisible();
     await expect(qa.page.getByRole("heading", { name: "Choose a plan" })).toBeVisible({
       timeout: 15_000,

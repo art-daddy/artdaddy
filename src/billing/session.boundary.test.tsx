@@ -52,6 +52,7 @@ import { signOutDesktop } from "../api/desktopAuth";
 import { __resetDeviceHash } from "../api/device";
 import { identityChanged, identityEpoch } from "../api/identity";
 import { clearUsage, getUsage, refreshUsage } from "../api/usage";
+import { PLANS_SCREEN } from "../lib/outOfCredits";
 import { useAuth } from "../store/auth";
 import BillingNavigator from "./BillingNavigator";
 import BillingPage from "./BillingPage";
@@ -297,7 +298,7 @@ describe("finding 1: billing switched off while its screen is open", () => {
     server(A).usage = { ...samples.usage_billing_off };
     await readUsage();
     await waitFor(() => expect(screen.getByTestId("where").textContent).toBe("/"));
-    expect(screen.queryByRole("heading", { name: "Plans & credits" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: PLANS_SCREEN })).toBeNull();
     expect(screen.queryByText(/aren't available right now/)).toBeNull();
     const mark = seen.length;
     fireEvent.focus(window);

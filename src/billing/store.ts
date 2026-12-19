@@ -87,6 +87,10 @@ export interface BillingStore {
   previewChange: (plan: string) => Promise<void>;
   dismissPreview: () => void;
   confirmChange: () => Promise<void>;
+  /** A move to a lower plan the person has already confirmed (the downgrade dialog). The server's preview decides: the
+   *  change is made only when it says this is a downgrade with nothing to pay; anything else is shown as that preview,
+   *  with its price, to be confirmed there. */
+  downgrade: (plan: string) => Promise<void>;
   keepPlan: () => Promise<void>;
   openPortal: () => Promise<void>;
   continueUpgrade: () => Promise<void>;
@@ -346,6 +350,23 @@ export function createBillingStore(deps: BillingDeps) {
       return "Your upgrade is being processed. Your new credits arrive when the payment lands.";
     };
 
+    /** Make a change of plan the person has confirmed, under the work's grant. */
+    const change = async (w: Work, plan: string): Promise<void> => {
+      const a: Awaiting = { key: changeIntent(plan), account: account(w), id: "" };
+      a.id = intentId(w.grant, a.account, a.key);
+      // A failure keeps the id: the server says to read the billing status and never to use a new one. There is no way
+      // to ask the server about one change by its id, so an unconfirmed change keeps its id for good and the person is
+      // asked to check again later; the same id can never make a second change.
+      const view = await fresh(w, deps.api.changePlan(w.grant, a.id, plan));
+      if (view.state !== "ready")
+        throw new BillingError(409, "billing_change_unresolved", `change is ${view.state}`);
+      ended(w, a); // the server made this change: the next change to this plan is a new decision
+      set({ preview: null });
+      if (view.payment_link) await openAndWait(w, view.payment_link);
+      else set({ notice: describeChange(view) });
+      await reread(w);
+    };
+
     // A grant that ends (sign-out, a change of server, billing closing) takes everything shown with it, at once.
     onBillingRevoked(() => get().reset());
 
@@ -444,22 +465,24 @@ export function createBillingStore(deps: BillingDeps) {
       confirmChange: async () => {
         const preview = get().preview;
         if (!preview) return;
-        await run(`change:${preview.to_plan}`, async (w) => {
-          const a: Awaiting = { key: changeIntent(preview.to_plan), account: account(w), id: "" };
-          a.id = intentId(w.grant, a.account, a.key);
-          // A failure keeps the id: the server says to read the billing status and never to use a new one. There is
-          // no way to ask the server about one change by its id, so an unconfirmed change keeps its id for good and
-          // the person is asked to check again later; the same id can never make a second change.
-          const view = await fresh(w, deps.api.changePlan(w.grant, a.id, preview.to_plan));
-          if (view.state !== "ready")
-            throw new BillingError(409, "billing_change_unresolved", `change is ${view.state}`);
-          ended(w, a); // the server made this change: the next change to this plan is a new decision
-          set({ preview: null });
-          if (view.payment_link) await openAndWait(w, view.payment_link);
-          else set({ notice: describeChange(view) });
-          await reread(w);
-        });
+        await run(`change:${preview.to_plan}`, (w) => change(w, preview.to_plan));
       },
+
+      downgrade: (plan) =>
+        run(`change:${plan}`, async (w) => {
+          // The screen's ranks say "lower", but only the server knows what the move costs: whatever it does not call a
+          // downgrade with nothing to pay is shown with its price, never made from here.
+          const preview = await fresh(w, deps.api.previewChange(w.grant, plan));
+          if (
+            preview.kind !== "downgrade" ||
+            preview.to_plan !== plan ||
+            preview.collect !== "none"
+          ) {
+            set({ preview });
+            return;
+          }
+          await change(w, plan);
+        }),
 
       keepPlan: () =>
         run("keep", async (w) => {

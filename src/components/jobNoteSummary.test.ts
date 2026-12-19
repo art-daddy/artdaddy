@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { jobNoteSummary } from "./jobNoteSummary";
 import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
+import { PLANS_SCREEN } from "../lib/outOfCredits";
 import { jobWakePrompt } from "../store/chat";
 import type { SettledJob } from "../store/jobNotes";
 
@@ -110,7 +111,7 @@ describe("job note summary", () => {
       const out = jobNoteSummary(wakeFor(new CreditLimitError(refusal).message), { plans: true });
       expect(out).toBe(
         "a bed ready · a video failed — You don't have enough credits for this: it needs up to 200 and you have 40 " +
-          "left. You can get more on the Plans & credits screen in ArtDaddy, or see plans and prices at " +
+          `left. You can get more on the ${PLANS_SCREEN} screen in ArtDaddy, or see plans and prices at ` +
           "https://artdaddy.app/pricing",
       );
       expect(out).not.toMatch(/tell the user|do not retry|credit limit/i);
