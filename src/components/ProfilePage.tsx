@@ -9,7 +9,6 @@ import { BRAND } from "../brand";
 import { formatDate } from "../billing/format";
 import { freeGrantMessage } from "../billing/messages";
 import { useAuth } from "../store/auth";
-import { BrandingSection } from "./BrandingSwitches";
 import DiscordCreditsCta from "./DiscordCreditsCta";
 import {
   CREDIT_LIMIT_REACHED,
@@ -129,7 +128,13 @@ export default function ProfilePage() {
           )}
         </section>
 
-        <BrandingSection />
+        {/* The Settings page holds the watermark and end card switches (art-daddy/backlog#910), so it is offered only where paid plans
+            are open: with billing off this page is what it was before billing existed (src/billing/billingOff.test.tsx). */}
+        {usage.billing && (
+          <Button className="mt-4" onClick={() => navigate("/settings")}>
+            Settings
+          </Button>
+        )}
 
         <section className="mt-4 rounded-lg border border-edge bg-surface p-4">
           <h2 className="text-sm font-semibold text-ink">About</h2>

@@ -1,17 +1,20 @@
 // The paid-plan branding switches (art-daddy/backlog#12) in the REAL app, judged on the delivered files' pixels: what a person
-// with each kind of account sees on the profile page and in the Export dialog (its quick view and its classic 0.28.0 view, which
-// offer no switch to anyone: art-daddy/backlog#910), what the app asks the server, and what their exported video carries.
+// with each kind of account sees on the Settings page, which the profile's Settings button opens, and in the Export dialog (its
+// quick view and its classic 0.28.0 view, which offer no switch to anyone: art-daddy/backlog#910 and the owner's decisions of
+// 19 Dec 2026), what the app asks the server, and what their exported video carries.
 //
-//   free          billing open, no plan: no switches anywhere, though the profile asks; the export has the full mark and the end card
-//   paid          a plan: both switches on the profile, both ticked, and none in the dialog; the export has the mark at half size
-//                 and the end card; the watermark turned off on the profile, then the end card, both remembered across File > Exit
-//                 and a new start; the mark turned back on there
-//   billing-off   billing off and no plan (every account today): nothing asked, nothing drawn, the full branding; then an account
-//                 whose plan stands while billing is switched off: its saved choice keeps applying (decided on 14 Dec 2026), with
-//                 nothing asked or drawn once the app knows
-//   plan-ended    a plan, the watermark off on the profile; the plan ends while the dialog is open: the export has the full mark
-//                 and the end card again, no switch is drawn anywhere, the choice stays saved, and comes back as it was with a new
-//                 plan
+//   free          billing open, no plan: the profile asks nothing; its Settings page shows both switches ticked and locked, with
+//                 "Paid plans can turn these off." and See plans, which opens Plans & credits; a click on a locked one changes
+//                 nothing; none in the dialog; the export has the full mark and the end card
+//   paid          a plan: both switches on the Settings page, both ticked, and none in the dialog; the export has the mark at half
+//                 size and the end card; the watermark turned off on the Settings page, then the end card, both remembered across
+//                 File > Exit and a new start; the mark turned back on there
+//   billing-off   billing off and no plan (every account today): nothing asked, nothing drawn, no Settings button on the profile,
+//                 the full branding; then an account whose plan stands while billing is switched off: its saved choice keeps
+//                 applying (decided on 14 Dec 2026), with nothing asked or drawn once the app knows
+//   plan-ended    a plan, the watermark off on the Settings page; the plan ends while the dialog is open: the export has the full
+//                 mark and the end card again, no switch is drawn in the dialog, the Settings page shows both locked on, the
+//                 choice stays saved, and comes back as it was with a new plan
 //
 //   node --experimental-websocket e2e/desktop/export/run.mjs branding
 //
@@ -51,9 +54,11 @@ const BASE_KEY = "artdaddy.api_base";
 const ROW = `${DIALOG} [role="group"][aria-label="Branding"]`;
 const SECTION = 'section[aria-label="Export branding"]';
 const SECTION_LINE = "What your exported videos carry while your plan is active. The full branding returns when it ends.";
-/** How many times one opening of the profile asks for the policy: the page is the development bundle, and React's StrictMode
+/** A free account's line under its locked switches, and its See plans, word for word. */
+const LOCKED_LINE = "Paid plans can turn these off. See plans";
+/** How many times one opening of the Settings page asks for the policy: the page is the development bundle, and React's StrictMode
  *  (src/main.tsx) mounts each component twice there on purpose, so an opening asks twice. The shipped build asks once. An opening
- *  of the export dialog asks nothing. */
+ *  of the profile or of the export dialog asks nothing. */
 const ASKS_PER_OPENING = readFileSync(path.join(root, "src", "main.tsx"), "utf8").includes("<React.StrictMode>") ? 2 : 1;
 /** How long a view is watched after the app's last answer before "nothing more was asked or drawn" is believed. */
 const SETTLE_MS = 1500;
@@ -62,7 +67,7 @@ const MARK_DIFF = 24;
 /** The moment of the footage a frame is read at. */
 const AT = 1.5;
 /** The waits a person feels, in the shared timing file. No budget has these yet: compare by hand. */
-const SECTION_PAID = "branding: the profile's Export branding section drawn for a paid account (real app)";
+const SECTION_PAID = "branding: the Settings page's Export branding section drawn for a paid account (real app)";
 const START_AFTER_EXIT = "branding: app start after File > Exit, launch to the menu (real app)";
 
 const q = (v) => JSON.stringify(v);
@@ -330,10 +335,37 @@ async function leaveProfile(t) {
   await sleep(500);
 }
 
-/** The boxes `where` draws, in order, and whether each is ticked; null when it draws none. */
+const headingIs = (level, text) => `[...document.querySelectorAll('h${level}')].some((h) => h.textContent.trim() === ${q(text)})`;
+/** Whether the open page offers a Settings button (the profile does only while paid plans are open). */
+const SETTINGS_BUTTON = "[...document.querySelectorAll('button')].some((b) => b.textContent.trim() === 'Settings')";
+const settingsButton = (t) => t.d.eval(SETTINGS_BUTTON);
+
+/** The profile's Settings button, to the page the switches are on. Resolves with the moment it was clicked. */
+async function settingsFromProfile(t) {
+  const t0 = performance.now();
+  await t.d.clickText("Settings", { sel: "button", ms: 20_000 });
+  await t.d.waitFor(headingIs(1, "Settings"), 20_000);
+  return t0;
+}
+
+/** Account menu > Profile > Settings, as a person opens it. Resolves with the moment Settings was clicked. */
+async function openSettings(t, key) {
+  await openProfile(t, key);
+  return settingsFromProfile(t);
+}
+
+/** The Settings page's Go back, to the profile, and the profile's, to the open project. */
+async function leaveSettings(t) {
+  await t.d.click('button[aria-label="Go back"]');
+  await t.d.waitFor(headingIs(2, "Credits"), 20_000);
+  await leaveProfile(t);
+}
+
+/** The boxes `where` draws, in order, whether each is ticked and whether it is locked; null when it draws none. */
 function switches(t, where) {
   return t.d.eval(`(() => { const el = document.querySelector(${q(where)}); if (!el) return null;
-    return [...el.querySelectorAll('label')].map((l) => ({ label: l.textContent.trim(), on: l.querySelector('input[type=checkbox]')?.checked ?? null })); })()`);
+    return [...el.querySelectorAll('label')].map((l) => { const box = l.querySelector('input[type=checkbox]');
+      return { label: l.textContent.trim(), on: box?.checked ?? null, locked: box?.disabled ?? null }; }); })()`);
 }
 
 /** The boxes `where` draws once it draws any (null when none come within `ms`). */
@@ -344,9 +376,21 @@ async function waitSwitches(t, where, ms = 30_000) {
   return drawn ? switches(t, where) : null;
 }
 
-const shown = (list) => (list === null ? "no switches" : list.map((b) => `${b.label} ${b.on ? "ticked" : "unticked"}`).join(", "));
+const shown = (list) =>
+  list === null ? "no switches" : list.map((b) => `${b.label} ${b.on ? "ticked" : "unticked"}${b.locked ? " and locked" : ""}`).join(", ");
+/** `want` is [label, ticked, locked] for each box in order; a box is not locked unless it says so. */
 const same = (list, want) =>
-  Array.isArray(list) && list.length === want.length && want.every(([label, on], i) => list[i].label === label && list[i].on === on);
+  Array.isArray(list) &&
+  list.length === want.length &&
+  want.every(([label, on, locked = false], i) => list[i].label === label && list[i].on === on && list[i].locked === locked);
+
+/** A free account's Settings page: both boxes ticked and locked, then the line and See plans, and no paid plan's hint. */
+async function expectLockedView(t, what) {
+  const boxes = await waitSwitches(t, SECTION);
+  t.check(`${what}: Watermark and End card shown ticked and locked`, same(boxes, [["Watermark", true, true], ["End card", true, true]]), shown(boxes));
+  const words = await t.d.eval(`(() => { const s = document.querySelector(${q(SECTION)}); return s ? [...s.querySelectorAll('p')].map((p) => p.textContent.replace(/\\s+/g, ' ').trim()) : null; })()`);
+  t.check(`${what}: the line under them and See plans, word for word, and nothing else`, q(words) === q([LOCKED_LINE]), q(words));
+}
 
 /** Click a box's label, as a person does, and wait for it to say `want`. */
 async function toggle(t, where, label, want, what) {
@@ -648,12 +692,31 @@ export const scenarios = [
         await expectNotAsked(t, from, "free, classic view");
         await expectNothingDrawn(t, "free, classic view");
         await closeDialog(t);
-        // The profile page.
+        // The profile page asks nothing and draws nothing; its Settings page shows both on and locked, with the way to the plans.
         from = s.seen.length;
         await openProfile(t, "free");
-        await expectAsked(t, "free", from, ASKS_PER_OPENING, "free, profile, as it opened");
+        await expectNotAsked(t, from, "free, profile");
         await expectNothingDrawn(t, "free, profile");
-        await leaveProfile(t);
+        from = s.seen.length;
+        await settingsFromProfile(t);
+        await expectLockedView(t, "free, Settings page");
+        await expectAsked(t, "free", from, ASKS_PER_OPENING, "free, Settings page, as it opened");
+        await t.shot("free-settings-locked");
+        // A click on a locked box's name, as a person tries it: nothing changes and nothing is saved.
+        await t.d.clickText("Watermark", { sel: `${SECTION} label` });
+        await sleep(SETTLE_MS);
+        const tried = await switches(t, SECTION);
+        t.check("free, Settings page: a click on Watermark changes nothing", same(tried, [["Watermark", true, true], ["End card", true, true]]), shown(tried));
+        t.check("free: the click saved nothing for this account", (await saved(t, uid)).mine === null);
+        // See plans opens Plans & credits; its Go back comes back to the Settings page.
+        await t.d.clickText("See plans", { sel: `${SECTION} button` });
+        const plans = await t.d.waitFor(headingIs(1, "Plans & credits"), 20_000).catch(() => false);
+        t.check("free, Settings page: See plans opens Plans & credits", plans === true);
+        await t.d.click('button[aria-label="Go back"]');
+        const settings = await t.d.waitFor(headingIs(1, "Settings"), 20_000).catch(() => false);
+        t.check("free: Plans & credits' Go back comes back to the Settings page", settings === true);
+        await expectLockedView(t, "free, Settings page again");
+        await leaveSettings(t);
         // The quick view, from the File menu, and the export.
         await setView(t, "quick");
         from = s.seen.length;
@@ -692,20 +755,25 @@ export const scenarios = [
         await t.shot("paid-quick-view");
         await exportAndLook(t, "paid", "paid-both-on", { mark: "half", card: true });
 
-        // The profile page: both switches, both ticked; the watermark turned off there with a click.
+        // The profile page asks nothing and draws nothing; its Settings page: both switches, both ticked; the watermark turned off
+        // there with a click.
         from = s.seen.length;
-        const clicked = await openProfile(t, "paid");
+        await openProfile(t, "paid");
+        await expectNotAsked(t, from, "paid, profile");
+        await expectNothingDrawn(t, "paid, profile");
+        from = s.seen.length;
+        const clicked = await settingsFromProfile(t);
         const section = await waitSwitches(t, SECTION);
         if (section) timed(t, SECTION_PAID, performance.now() - clicked);
-        t.check("paid, profile: the Export branding section offers Watermark and End card, both ticked", same(section, [["Watermark", true], ["End card", true]]), shown(section));
+        t.check("paid, Settings page: the Export branding section offers Watermark and End card, both ticked", same(section, [["Watermark", true], ["End card", true]]), shown(section));
         const words = await t.d.eval(`(() => { const s = document.querySelector(${q(SECTION)}); return s ? { heading: s.querySelector('h2')?.textContent.trim(), line: s.querySelector('p')?.textContent.replace(/\\s+/g, ' ').trim() } : null; })()`);
-        t.check("paid, profile: the section's heading and line, word for word", words?.heading === "Exports" && words?.line === SECTION_LINE, q(words));
-        await t.shot("paid-profile-section");
-        await expectAsked(t, "paid", from, ASKS_PER_OPENING, "paid, profile, as it opened");
-        await toggle(t, SECTION, "Watermark", false, "paid, profile");
+        t.check("paid, Settings page: the section's heading and line, word for word", words?.heading === "Exports" && words?.line === SECTION_LINE, q(words));
+        await t.shot("paid-settings-section");
+        await expectAsked(t, "paid", from, ASKS_PER_OPENING, "paid, Settings page, as it opened");
+        await toggle(t, SECTION, "Watermark", false, "paid, Settings page");
         const off = await saved(t, uid);
         t.check("paid: the choice is saved for this account: watermark off, end card on", savedIs(off, false, true), q(off.all));
-        await leaveProfile(t);
+        await leaveSettings(t);
         // The export from the quick view (File menu), which still offers no switch.
         from = s.seen.length;
         await openDialog(t, "menu");
@@ -713,16 +781,16 @@ export const scenarios = [
         await expectNothingDrawn(t, "paid, quick view, the watermark off");
         await exportAndLook(t, "paid", "paid-watermark-off", { mark: "none", card: true });
 
-        // The profile page shows the same choice; the end card turned off there.
+        // The Settings page shows the same choice; the end card turned off there.
         from = s.seen.length;
-        await openProfile(t, "paid");
+        await openSettings(t, "paid");
         const chosen = await waitSwitches(t, SECTION);
-        t.check("paid, profile: the section shows Watermark unticked and End card ticked, as chosen", same(chosen, [["Watermark", false], ["End card", true]]), shown(chosen));
-        await expectAsked(t, "paid", from, ASKS_PER_OPENING, "paid, profile again, as it opened");
-        await toggle(t, SECTION, "End card", false, "paid, profile");
+        t.check("paid, Settings page: the section shows Watermark unticked and End card ticked, as chosen", same(chosen, [["Watermark", false], ["End card", true]]), shown(chosen));
+        await expectAsked(t, "paid", from, ASKS_PER_OPENING, "paid, Settings page again, as it opened");
+        await toggle(t, SECTION, "End card", false, "paid, Settings page");
         const both = await saved(t, uid);
         t.check("paid: saved: watermark off, end card off", savedIs(both, false, false), q(both.all));
-        await leaveProfile(t);
+        await leaveSettings(t);
 
         // Quit and start again: the choice is remembered. The classic view this time, which the app also keeps across a start.
         await setView(t, "classic");
@@ -732,11 +800,11 @@ export const scenarios = [
         const kept = await saved(t, uid);
         t.check("paid: after the new start the choice is still saved: watermark off, end card off", savedIs(kept, false, false), q(kept.all));
         from = s.seen.length;
-        await openProfile(t, "paid");
+        await openSettings(t, "paid");
         const again = await waitSwitches(t, SECTION);
-        t.check("paid, profile after the new start: Watermark and End card both unticked, as left", same(again, [["Watermark", false], ["End card", false]]), shown(again));
-        await expectAsked(t, "paid", from, ASKS_PER_OPENING, "paid, profile after the new start, as it opened");
-        await leaveProfile(t);
+        t.check("paid, Settings page after the new start: Watermark and End card both unticked, as left", same(again, [["Watermark", false], ["End card", false]]), shown(again));
+        await expectAsked(t, "paid", from, ASKS_PER_OPENING, "paid, Settings page after the new start, as it opened");
+        await leaveSettings(t);
         from = s.seen.length;
         await openDialog(t, "button");
         t.check("paid: after the new start the dialog draws its classic view", (await viewOf(t)) === "classic", await viewOf(t));
@@ -745,13 +813,13 @@ export const scenarios = [
         await t.shot("paid-classic-view-after-restart");
         await exportAndLook(t, "paid", "paid-both-off", { mark: "none", card: false });
 
-        // The watermark turned back on on the profile: the half mark again from the classic view, still no end card.
-        await openProfile(t, "paid");
+        // The watermark turned back on on the Settings page: the half mark again from the classic view, still no end card.
+        await openSettings(t, "paid");
         await waitSwitches(t, SECTION);
-        await toggle(t, SECTION, "Watermark", true, "paid, profile");
+        await toggle(t, SECTION, "Watermark", true, "paid, Settings page");
         const back = await saved(t, uid);
         t.check("paid: saved: watermark on, end card off", savedIs(back, true, false), q(back.all));
-        await leaveProfile(t);
+        await leaveSettings(t);
         await openDialog(t, "menu");
         await expectNothingDrawn(t, "paid, classic view, the watermark back on");
         await exportAndLook(t, "paid", "paid-watermark-back", { mark: "half", card: false });
@@ -771,7 +839,8 @@ export const scenarios = [
         const u = await t.d.eval(`import('/src/api/usage.ts').then((m) => { const u = m.getUsage(); return { metered: u.metered, billing: u.billing ?? null }; })`);
         t.check("billing off: the app holds no billing for this account (its /usage reply leaves it out)", u.metered === true && u.billing === null, q(u));
 
-        // Nothing asked or drawn: the quick view (File menu), the classic view (the menu bar's button), the profile page.
+        // Nothing asked or drawn: the quick view (File menu), the classic view (the menu bar's button), the profile page, which offers
+        // no Settings button.
         await setView(t, "quick");
         const journey = s.seen.length;
         let from = s.seen.length;
@@ -792,6 +861,8 @@ export const scenarios = [
         await openProfile(t, "off");
         await expectNotAsked(t, from, "billing off, profile");
         await expectNothingDrawn(t, "billing off, profile");
+        t.check("billing off, profile: no Settings button", (await settingsButton(t)) === false);
+        await t.shot("off-profile");
         await leaveProfile(t);
         keep(t, "billing-off-openings.json", s.seen.slice(journey));
         t.note(`what the app asked while the dialog (both views) and the profile were opened with billing off: ${summary(s.seen.slice(journey))}`);
@@ -801,17 +872,18 @@ export const scenarios = [
         await openDialog(t, "menu");
         await exportAndLook(t, "off", "off-no-plan", { mark: "full", card: true, sameAs: true });
 
-        // A plan that stands while billing is switched off: the choice made on the profile while billing was open keeps applying.
+        // A plan that stands while billing is switched off: the choice made on the Settings page while billing was open keeps
+        // applying.
         const kid = s.accounts.kept.userId;
         await signIn(t, "kept");
-        await openProfile(t, "kept");
+        await openSettings(t, "kept");
         const offered = await waitSwitches(t, SECTION);
-        t.check("billing open, on a plan: the profile offers the switches, both ticked", same(offered, [["Watermark", true], ["End card", true]]), shown(offered));
+        t.check("billing open, on a plan: the Settings page offers the switches, both ticked", same(offered, [["Watermark", true], ["End card", true]]), shown(offered));
         await toggle(t, SECTION, "Watermark", false, "billing open, on a plan");
         await toggle(t, SECTION, "End card", false, "billing open, on a plan");
         const chose = await saved(t, kid);
         t.check("billing open, on a plan: saved: watermark off, end card off", savedIs(chose, false, false), q(chose.all));
-        await leaveProfile(t);
+        await leaveSettings(t);
         from = s.seen.length;
         await openDialog(t, "menu");
         await expectNotAsked(t, from, "billing open, on a plan, quick view");
@@ -819,19 +891,23 @@ export const scenarios = [
         await closeDialog(t);
         s.set("kept", { billing: null });
         t.note("the server now leaves billing out of this account's /usage (billing switched off); its plan stands");
-        // The app learns it at its next read of /usage, which opening the profile makes.
+        // The app learns it at its next read of /usage, which opening the profile makes; the profile then drops its Settings button.
         from = s.seen.length;
         await openProfile(t, "kept");
         const closed = await t.d
           .waitFor(`import('/src/api/usage.ts').then((m) => m.getUsage().billing === undefined && m.getUsage().metered === true)`, 20_000)
           .catch(() => false);
         await sleep(SETTLE_MS);
-        const first = await t.d.eval(`({ section: !!document.querySelector(${q(SECTION)}), ever: [...(window.__qaWmSeen ?? [])] })`);
+        const first = await t.d.eval(`({ settings: ${SETTINGS_BUTTON}, section: !!document.querySelector(${q(SECTION)}), ever: [...(window.__qaWmSeen ?? [])] })`);
         t.note(
           `the first opening of the profile after the server switched billing off, before the app had read it: ${s.policyAsks(from).length} ` +
             `policy request(s), drawn on the way: ${q(first.ever)}`,
         );
-        t.check("billing switched off: the app reads it, and the profile then has no Export branding section", closed && !first.section, q({ closed, ...first }));
+        t.check(
+          "billing switched off: the app reads it, and the profile then has no Settings button and no Export branding section",
+          closed && !first.settings && !first.section,
+          q({ closed, ...first }),
+        );
         await leaveProfile(t);
         // From then on, nothing asked or drawn.
         await setView(t, "quick");
@@ -850,6 +926,7 @@ export const scenarios = [
         await openProfile(t, "kept");
         await expectNotAsked(t, from, "billing switched off, profile");
         await expectNothingDrawn(t, "billing switched off, profile");
+        t.check("billing switched off, profile: no Settings button", (await settingsButton(t)) === false);
         await leaveProfile(t);
         // The export: the saved choice still applies while the plan stands: no mark, no end card.
         await setView(t, "quick");
@@ -869,16 +946,16 @@ export const scenarios = [
         const s = await prepare(t, "ends");
         const uid = s.accounts.ends.userId;
         await reference(t, "ends");
-        // On a plan: both switches ticked on the profile (the other accounts' choices on this computer are not this one's); the
+        // On a plan: both switches ticked on the Settings page (the other accounts' choices on this computer are not this one's); the
         // watermark turned off there.
         let from = s.seen.length;
-        await openProfile(t, "ends");
+        await openSettings(t, "ends");
         const offered = await waitSwitches(t, SECTION);
         const others = await saved(t, uid);
         t.check("plan ended, on the plan: this account starts with both switches ticked", same(offered, [["Watermark", true], ["End card", true]]), `${shown(offered)}; saved on this computer: ${q(others.all)}`);
-        await expectAsked(t, "ends", from, ASKS_PER_OPENING, "on the plan, profile, as it opened");
+        await expectAsked(t, "ends", from, ASKS_PER_OPENING, "on the plan, Settings page, as it opened");
         await toggle(t, SECTION, "Watermark", false, "on the plan");
-        await leaveProfile(t);
+        await leaveSettings(t);
         await setView(t, "quick");
         from = s.seen.length;
         await openDialog(t, "menu");
@@ -896,7 +973,8 @@ export const scenarios = [
         await sleep(SETTLE_MS);
         await exportAndLook(t, "ends", "ends-after-plan", { mark: "full", card: true, sameAs: true });
 
-        // Afterwards: nothing to switch in either view or on the profile, and the choice stays saved.
+        // Afterwards: nothing to switch in either view; the Settings page shows both on and locked, as for any free account; and the
+        // choice stays saved.
         from = s.seen.length;
         await openDialog(t, "menu");
         await expectNotAsked(t, from, "plan ended, quick view");
@@ -910,19 +988,19 @@ export const scenarios = [
         await expectNothingDrawn(t, "plan ended, classic view");
         await closeDialog(t);
         from = s.seen.length;
-        await openProfile(t, "ends");
-        await expectAsked(t, "ends", from, ASKS_PER_OPENING, "plan ended, profile, as it opened");
-        await expectNothingDrawn(t, "plan ended, profile");
-        await leaveProfile(t);
+        await openSettings(t, "ends");
+        await expectLockedView(t, "plan ended, Settings page");
+        await expectAsked(t, "ends", from, ASKS_PER_OPENING, "plan ended, Settings page, as it opened");
+        await leaveSettings(t);
         const kept = await saved(t, uid);
         t.check("plan ended: the choice stays saved on this computer (watermark off, end card on), though it no longer applies", savedIs(kept, false, true), q(kept.all));
 
-        // A plan again: the switches come back on the profile as they were left.
+        // A plan again: the switches come back on the Settings page as they were left.
         s.set("ends", { plan: true });
-        await openProfile(t, "ends");
+        await openSettings(t, "ends");
         const back = await waitSwitches(t, SECTION);
         t.check("a plan again: the switches come back as left: Watermark unticked, End card ticked", same(back, [["Watermark", false], ["End card", true]]), shown(back));
-        await leaveProfile(t);
+        await leaveSettings(t);
       } finally {
         await keepEvidence(t);
       }

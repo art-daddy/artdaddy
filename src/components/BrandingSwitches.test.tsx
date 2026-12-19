@@ -1,7 +1,8 @@
-// The two branding switches of a paid plan (art-daddy/backlog#12), as the person meets them: a section of the account page, and nowhere in
-// the export window (art-daddy/backlog#910). An export reads the saved choice when it starts, so what the account page says is what an
-// export carries. Only the server's answers are faked (the export policy, and the /usage reply that says whether paid plans are open); the
-// account store, the usage store and the saved switches are the app's own.
+// The two branding switches of a paid plan (art-daddy/backlog#12), as the person meets them: a section of the Settings page, which the
+// profile opens, and nowhere in the export window (art-daddy/backlog#910 and the owner's decisions of 19 Dec 2026). A free account sees
+// both on and locked there, with the way to the plans. An export reads the saved choice when it starts, so what the Settings page says is
+// what an export carries. Only the server's answers are faked (the export policy, and the /usage reply that says whether paid plans are
+// open); the account store, the usage store, the billing requests and the saved switches are the app's own.
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ExportPolicy } from "../api/auth";
 import { identityChanged } from "../api/identity";
 import { refreshUsage } from "../api/usage";
+import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLink";
 import { useAuth } from "../store/auth";
 import { brandingSwitchesFor, useBrandingSwitches } from "../store/brandingSwitches";
 import { useExportJob } from "../store/exportJob";
@@ -82,6 +84,9 @@ function answer(policy: ExportPolicy | null): () => Promise<void> {
 }
 
 const boxes = () => screen.queryAllByRole("checkbox") as HTMLInputElement[];
+/** Each switch drawn: its name, whether it is ticked, and whether the person can change it. */
+const drawn = () =>
+  boxes().map((box) => [box.closest("label")?.textContent, box.checked, !box.disabled]);
 const named = (name: string) => screen.getByRole("checkbox", { name }) as HTMLInputElement;
 const nothingDrawn = () => {
   expect(boxes()).toEqual([]);
@@ -104,6 +109,7 @@ afterEach(() => {
   cleanup();
   useAuth.setState({ profile: null });
   useExportJob.getState().reset();
+  __resetBillingRequests();
 });
 
 describe("a paid plan's branding switches", () => {
@@ -127,7 +133,6 @@ describe("a paid plan's branding switches", () => {
   });
 
   it.each<[string, ExportPolicy | null]>([
-    ["a free account", FREE],
     ["no answer from the server", null],
     [
       "an older server's answer, which names no switch",
@@ -162,17 +167,23 @@ describe("a paid plan's branding switches", () => {
     expect(boxes().map((box) => box.closest("label")?.textContent)).toEqual(["End card"]);
   });
 
-  it("are gone when the plan ends, and the choice is where the person left it when a plan starts again", async () => {
+  it("are locked on when the plan ends, whatever was chosen, and are where the person left them when a plan starts again", async () => {
     useBrandingSwitches.getState().set("user_a", { watermark: false, endCard: false });
     const ended = answer(FREE);
     const first = render(<BrandingSection />);
     await ended();
-    expect(boxes()).toEqual([]);
+    expect(drawn()).toEqual([
+      ["Watermark", true, false],
+      ["End card", true, false],
+    ]);
     first.unmount();
     const again = answer(PAID);
     render(<BrandingSection />);
     await again();
-    expect(boxes().map((box) => box.checked)).toEqual([false, false]);
+    expect(drawn()).toEqual([
+      ["Watermark", false, true],
+      ["End card", false, true],
+    ]);
   });
 
   it("never draws an answer that came for the account signed in before", async () => {
@@ -194,11 +205,100 @@ describe("a paid plan's branding switches", () => {
       "user_a",
       "user_b",
     ]);
-    expect(boxes()).toEqual([]);
+    // The free account's own answer: both locked on, never the paid switches of the account before.
+    expect(drawn()).toEqual([
+      ["Watermark", true, false],
+      ["End card", true, false],
+    ]);
   });
 });
 
-// The switches are the account page's alone (art-daddy/backlog#910): the export window offers no way to turn the watermark or the end card
+// A free account (the owner's decision of 19 Dec 2026, his pick A): both switches are shown on but locked, with the line "Paid plans can
+// turn these off" and a "See plans" link that opens Plans & credits. Nothing on it changes what an export carries.
+describe("a free account's branding switches", () => {
+  it("are both shown on and locked, and a click changes nothing and saves nothing", async () => {
+    const answered = answer(FREE);
+    const user = userEvent.setup();
+    render(<BrandingSection />);
+    await answered();
+    const page = screen.getByRole("region", { name: "Export branding" });
+    expect(drawn()).toEqual([
+      ["Watermark", true, false],
+      ["End card", true, false],
+    ]);
+    await user.click(named("Watermark"));
+    await user.click(screen.getByText("End card"));
+    expect(drawn()).toEqual([
+      ["Watermark", true, false],
+      ["End card", true, false],
+    ]);
+    expect(useBrandingSwitches.getState().saved).toEqual({});
+    expect(brandingSwitchesFor("user_a")).toEqual({ watermark: true, endCard: true });
+    expect(within(page).getByText("Paid plans can turn these off.")).toBeInTheDocument();
+  });
+
+  it("are on whatever the account chose while it had a plan", async () => {
+    useBrandingSwitches.getState().set("user_a", { watermark: false, endCard: false });
+    const answered = answer(FREE);
+    render(<BrandingSection />);
+    await answered();
+    expect(drawn()).toEqual([
+      ["Watermark", true, false],
+      ["End card", true, false],
+    ]);
+  });
+
+  it("offer the plans: See plans asks for the Plans & credits screen", async () => {
+    const answered = answer(FREE);
+    const user = userEvent.setup();
+    render(<BrandingSection />);
+    await answered();
+    expect(takeBillingRequest()).toBeNull();
+    await user.click(screen.getByRole("button", { name: "See plans" }));
+    expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+  });
+
+  it("show only the end card, locked, to a free account let off the watermark", async () => {
+    const answered = answer({ ...FREE, watermark: false });
+    render(<BrandingSection />);
+    await answered();
+    expect(drawn()).toEqual([["End card", true, false]]);
+    expect(screen.getByText("Paid plans can turn this off.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "See plans" })).toBeInTheDocument();
+  });
+
+  // The owner's rule (19 Dec 2026): anything a person reads is normal white text; small grey type only for secondary hints. Read here from
+  // the classes that draw each piece of text, the nearest on it or above it; the real browser's colours and sizes are checked by
+  // e2e/ui/billing-and-credits/branding.spec.ts.
+  it("are named, and say why they are locked, in normal white text", async () => {
+    const answered = answer(FREE);
+    render(<BrandingSection />);
+    await answered();
+    const nearest = (element: Element, kind: RegExp): string | undefined => {
+      for (let at: Element | null = element; at; at = at.parentElement) {
+        const found = [...at.classList].find((name) => kind.test(name));
+        if (found) return found;
+      }
+      return undefined;
+    };
+    for (const text of [
+      named("Watermark").closest("label")!,
+      named("End card").closest("label")!,
+      screen.getByText("Paid plans can turn these off."),
+      screen.getByRole("button", { name: "See plans" }),
+    ]) {
+      expect(nearest(text, /^text-(xs|sm|base|lg|[2-9]?xl)$/), text.textContent!).not.toBe(
+        "text-xs",
+      );
+      expect(
+        nearest(text, /^text-(ink|ink-dim|white|accent|neutral-\d+|red-\d+|amber-\d+)$/),
+        text.textContent!,
+      ).toBe("text-ink");
+    }
+  });
+});
+
+// The switches are the Settings page's alone (art-daddy/backlog#910): the export window offers no way to turn the watermark or the end card
 // off, in either of its views, and adds nothing in their place.
 describe("where the switches are", () => {
   /** No control in `where` turns the watermark or the end card off, and no Branding row is there. */
@@ -215,7 +315,7 @@ describe("where the switches are", () => {
     ["the export window's settings", false],
     ["the export window's Quality | Fast view", true],
   ])(
-    "are not in %s for a paid account, whose account page has them, and the window asks nothing of them",
+    "are not in %s for a paid account, whose Settings page has them, and the window asks nothing of them",
     async (_view, quickRoute) => {
       const answered = answer(PAID);
       const alone = render(exportWindow(quickRoute));
@@ -244,21 +344,35 @@ describe("where the switches are", () => {
   it.each<[string, boolean]>([
     ["the export window's settings", false],
     ["the export window's Quality | Fast view", true],
-  ])("are in neither %s nor the account page for a free account", async (_view, quickRoute) => {
-    const answered = answer(FREE);
-    render(
-      <>
-        {exportWindow(quickRoute)}
-        <BrandingSection />
-      </>,
-    );
-    await answered();
-    expect(screen.getByRole("dialog", { name: "export video" })).toBeInTheDocument();
-    nothingDrawn();
-  });
+  ])(
+    "are not in %s for a free account, whose Settings page shows them locked on",
+    async (_view, quickRoute) => {
+      const answered = answer(FREE);
+      render(
+        <>
+          {exportWindow(quickRoute)}
+          <BrandingSection />
+        </>,
+      );
+      await answered();
+      noSwitchIn(screen.getByRole("dialog", { name: "export video" }));
+      expect(
+        within(screen.getByRole("region", { name: "Export branding" }))
+          .getAllByRole("checkbox")
+          .map((box) => [
+            box.closest("label")?.textContent,
+            (box as HTMLInputElement).checked,
+            (box as HTMLInputElement).disabled,
+          ]),
+      ).toEqual([
+        ["Watermark", true, true],
+        ["End card", true, true],
+      ]);
+    },
+  );
 });
 
-// What an export carries is what the account page says: the export reads the saved choice and the account's policy when it starts. Checked
+// What an export carries is what the Settings page says: the export reads the saved choice and the account's policy when it starts. Checked
 // on the render the export builds, as src/timeline/branding.test.ts does; the pixels are proved by src/timeline/branding.smoke.e2e.ts.
 describe("what an export carries", () => {
   const CLIP = {
@@ -296,7 +410,7 @@ describe("what an export carries", () => {
     return { branding, reads: plan.args.filter((_, index) => plan.args[index - 1] === "-i") };
   }
 
-  it("leaves out the watermark a paid account turned off on its account page, and keeps the end card", async () => {
+  it("leaves out the watermark a paid account turned off on its Settings page, and keeps the end card", async () => {
     const answered = answer(PAID);
     const user = userEvent.setup();
     expect((await exportNow()).reads).toEqual(["/m/a.mp4", WATERMARK, END_CARD]);
@@ -309,12 +423,15 @@ describe("what an export carries", () => {
     expect(exported.branding?.watermark).toBeNull();
   });
 
-  it("keeps the full watermark and the end card on a free account, whatever was saved while it had a plan", async () => {
+  it("keeps the full watermark and the end card on a free account, as its locked switches say, whatever was saved while it had a plan", async () => {
     useBrandingSwitches.getState().set("user_a", { watermark: false, endCard: false });
     const answered = answer(FREE);
     render(<BrandingSection />);
     await answered();
-    nothingDrawn();
+    expect(drawn()).toEqual([
+      ["Watermark", true, false],
+      ["End card", true, false],
+    ]);
     cleanup();
     const exported = await exportNow();
     expect(exported.reads).toEqual(["/m/a.mp4", WATERMARK, END_CARD]);
@@ -336,7 +453,7 @@ describe("only while paid plans are open", () => {
       { ...OPEN, metered: false },
     ],
   ])(
-    "nothing is asked and nothing drawn, in the export window's two views or on the account page, for %s",
+    "nothing is asked and nothing drawn, in the export window's two views or on the Settings page, for %s",
     async (_case, reply) => {
       await usageSays(reply);
       const answered = answer(PAID);
@@ -356,7 +473,7 @@ describe("only while paid plans are open", () => {
     },
   );
 
-  it("appear on the account page, and never in the export window, when paid plans open while both are up, and are asked for only then", async () => {
+  it("appear on the Settings page, and never in the export window, when paid plans open while both are up, and are asked for only then", async () => {
     await usageSays(METERED);
     const answered = answer(PAID);
     render(

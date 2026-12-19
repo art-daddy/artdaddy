@@ -1,7 +1,9 @@
 // A paid plan's two export switches, the watermark and the end card (art-daddy/backlog#12), the way a person meets them in the
-// real bundle: an "Export branding" section on the profile page, and nothing in the export dialog, in its quick view or in its
-// classic (0.28.0) view (art-daddy/backlog#910). Driven by clicks (the menu bar's Export button, File > Export Video, the account
-// menu, the boxes), judged on the screen, on what the app keeps on this computer and on what it asks the server.
+// real bundle: an "Export branding" section on the Settings page, which the profile's Settings button opens, and nothing in the
+// export dialog, in its quick view or in its classic (0.28.0) view (art-daddy/backlog#910 and the owner's decisions of 19 Dec 2026).
+// A free account sees both there, ticked and locked, with "Paid plans can turn these off." and See plans, which opens Plans &
+// credits. Driven by clicks (the menu bar's Export button, File > Export Video, the account menu, the profile's Settings button, the
+// boxes), judged on the screen, on what the app keeps on this computer and on what it asks the server.
 //
 // The account is always the fake server's `qa_user`. What kind of account it is comes from two answers: /usage (paid plans open for
 // it or not, `qa.server.usage`) and GET /exports/policy (free, paid, let off the watermark, an older server, another account's
@@ -10,8 +12,8 @@
 // payment provider, and nothing is exported: the exported frames are the real-app lane's.
 //
 // Each test that expects no switches also shows, in the same test, that this lane sees them when they are there (a paid answer, or
-// billing opening, on the profile), so it cannot pass by seeing nothing. The export dialog offers none for any account, and opening
-// it asks nothing of the policy.
+// billing opening, on the Settings page), so it cannot pass by seeing nothing. The export dialog and the profile offer none for any
+// account, and opening either asks nothing of the policy.
 import { readFileSync } from "node:fs";
 import { performance } from "node:perf_hooks";
 
@@ -26,16 +28,18 @@ const ACCOUNT = "qa_user";
 const SAVED_KEY = "artdaddy:export-branding";
 /** Where the app keeps the server's last answer about the export behaviours (src/api/exportFlags.ts). */
 const FLAGS_KEY = "artdaddy.exportFlags.v1";
-/** The profile section's line, word for word. */
+/** The section's hint for a paid plan, word for word: a secondary hint, which the owner's text rule lets be small and grey. */
 const SECTION_LINE =
   "What your exported videos carry while your plan is active. The full branding returns when it ends.";
+/** A free account's line under its locked switches, word for word, before its See plans. */
+const LOCKED_LINE = "Paid plans can turn these off.";
 /** How long a view is watched after the server's answer reached the app before "nothing was drawn" is believed. A paid answer is
  *  drawn within a few hundred milliseconds in this lane (the paid steps below wait for it the same way). */
 const SETTLE_MS = 1_000;
-/** How many times one opening of the profile asks for the policy. The page here is the development bundle, and with React's
+/** How many times one opening of the Settings page asks for the policy. The page here is the development bundle, and with React's
  *  StrictMode on (src/main.tsx) it mounts each component twice on purpose: an opening asks twice, at once, and keeps the second
  *  answer. The shipped build mounts once, so there an opening asks once. Read from the checkout, so a change there is a change
- *  here. An opening of the export dialog asks nothing. */
+ *  here. An opening of the profile or of the export dialog asks nothing. */
 const ASKS_PER_OPENING = readFileSync("src/main.tsx", "utf8").includes("<React.StrictMode>")
   ? 2
   : 1;
@@ -257,10 +261,14 @@ const box = (where: Locator, name: "Watermark" | "End card"): Locator =>
   where.getByRole("checkbox", { name, exact: true });
 const exportButton = (qa: AgentRig): Locator =>
   qa.page.getByRole("button", { name: "Export video", exact: true });
+const settingsHeading = (qa: AgentRig): Locator =>
+  qa.page.getByRole("heading", { name: "Settings", exact: true, level: 1 });
+const goBack = (qa: AgentRig): Locator =>
+  qa.page.getByRole("button", { name: "Go back", exact: true });
 
 /** The scenario name of the timed wait, with the browser in it (e2e/lib/timing.ts). */
-const drawnOnProfile = (): string =>
-  `branding: the profile's Export branding switches drawn for a paid account [${test.info().project.name}]`;
+const drawnOnSettings = (): string =>
+  `branding: the Settings page's Export branding switches drawn for a paid account [${test.info().project.name}]`;
 
 /** The dialog draws `view`: the quick view has the Advanced settings door, the classic one its Quality list on the front. */
 async function expectView(dialog: Locator, view: View): Promise<void> {
@@ -307,12 +315,36 @@ async function openProfile(qa: AgentRig): Promise<void> {
 
 /** The profile's Go back, to the open project. */
 async function leaveProfile(qa: AgentRig): Promise<void> {
-  await qa.page.getByRole("button", { name: "Go back", exact: true }).click();
+  await goBack(qa).click();
   await expect(qa.composer).toBeEnabled({ timeout: 30_000 });
 }
 
-/** The boxes `where` offers, in order, and whether each is ticked. */
-async function expectSwitches(where: Locator, on: Partial<Switches>): Promise<void> {
+/** The profile's Settings button, to the page the switches are on. The profile draws it only while paid plans are open. */
+async function settingsFromProfile(qa: AgentRig): Promise<void> {
+  await qa.page.getByRole("button", { name: "Settings", exact: true }).click();
+  await expect(settingsHeading(qa)).toBeVisible();
+}
+
+/** Account menu > Profile > Settings. */
+async function openSettings(qa: AgentRig): Promise<void> {
+  await openProfile(qa);
+  await settingsFromProfile(qa);
+}
+
+/** The Settings page's Go back, to the profile, and the profile's, to the open project. */
+async function leaveSettings(qa: AgentRig): Promise<void> {
+  await goBack(qa).click();
+  await expect(qa.page.getByRole("heading", { name: "Credits", exact: true })).toBeVisible();
+  await leaveProfile(qa);
+}
+
+/** The boxes `where` offers, in order, whether each is ticked, and whether the person can change it: a paid plan's can be changed,
+ *  a free account's are `locked`. */
+async function expectSwitches(
+  where: Locator,
+  on: Partial<Switches>,
+  locked = false,
+): Promise<void> {
   const offered = (["Watermark", "End card"] as const).filter(
     (name) => on[name === "Watermark" ? "watermark" : "endCard"] !== undefined,
   );
@@ -322,11 +354,68 @@ async function expectSwitches(where: Locator, on: Partial<Switches>): Promise<vo
     const ticked = on[name === "Watermark" ? "watermark" : "endCard"];
     if (ticked) await expect(box(where, name)).toBeChecked();
     else await expect(box(where, name)).not.toBeChecked();
+    if (locked) await expect(box(where, name)).toBeDisabled();
+    else await expect(box(where, name)).toBeEnabled();
   }
 }
 
-/** The policy has been asked for `openings` openings of the profile in all and every answer has reached the app, and nothing of the
- *  switches is drawn: not now, and not at any moment since the view was opened. */
+/** The owner's text rule (19 Dec 2026): anything a person reads is normal white text; small grey type only for secondary hints. Each
+ *  of `texts` is drawn near-white (every colour channel at least 230 of 255; the grey of the hints is 163) and at least 14 pixels
+ *  high (the hints are 12). */
+async function expectReadable(texts: Locator[]): Promise<void> {
+  for (const text of texts) {
+    const drawn = await text.evaluate((el) => {
+      const style = getComputedStyle(el);
+      return {
+        words: (el.textContent ?? "").trim(),
+        color: style.color,
+        px: parseFloat(style.fontSize),
+      };
+    });
+    const rgb = (drawn.color.match(/[\d.]+/g) ?? []).slice(0, 3).map(Number);
+    expect(rgb, `"${drawn.words}" is drawn in ${drawn.color}`).toHaveLength(3);
+    expect(Math.min(...rgb), `"${drawn.words}" is drawn in ${drawn.color}`).toBeGreaterThanOrEqual(
+      230,
+    );
+    expect(drawn.px, `"${drawn.words}" is ${drawn.px}px high`).toBeGreaterThanOrEqual(14);
+  }
+}
+
+/** What a person reads on the Settings page, its section's hint for a paid plan aside: the page's heading and Go back, the section's
+ *  heading, each box's name, a free account's line and its See plans. */
+async function settingsWords(qa: AgentRig): Promise<Locator[]> {
+  const section = sectionOf(qa);
+  return [
+    settingsHeading(qa),
+    goBack(qa),
+    section.getByRole("heading", { name: "Exports", exact: true }),
+    ...(await section.locator("label").all()),
+    ...(await section.locator("p").filter({ hasNotText: SECTION_LINE }).all()),
+    ...(await section.getByRole("button").all()),
+  ];
+}
+
+/** A free account's view on the Settings page: both boxes ticked and locked, then the line that paid plans can turn them off and See
+ *  plans, and not the paid plan's hint; all of it in normal white text. */
+async function expectLockedView(qa: AgentRig): Promise<void> {
+  const section = sectionOf(qa);
+  await expectSwitches(section, { watermark: true, endCard: true }, true);
+  await expect(section.locator("p")).toHaveText([`${LOCKED_LINE} See plans`]);
+  await expect(section.getByRole("button")).toHaveText(["See plans"]);
+  await expectReadable(await settingsWords(qa));
+}
+
+/** The policy has been asked for `openings` openings of the Settings page in all, every answer has reached the app, and the page shows
+ *  a free account's view. */
+async function expectLocked(qa: AgentRig, desk: PolicyDesk, openings: number): Promise<void> {
+  await expect
+    .poll(() => desk.policyAnswered, { message: "the app asked for the export policy" })
+    .toBe(openings * ASKS_PER_OPENING);
+  await expectLockedView(qa);
+}
+
+/** The policy has been asked for `openings` openings of the Settings page in all and every answer has reached the app, and nothing of
+ *  the switches is drawn: not now, and not at any moment since the view was opened. */
 async function expectNoSwitches(qa: AgentRig, desk: PolicyDesk, openings: number): Promise<void> {
   const asks = openings * ASKS_PER_OPENING;
   await expect
@@ -346,7 +435,7 @@ async function expectNothingDrawn(qa: AgentRig): Promise<void> {
 
 /** Open the export dialog in `view` as a person does, and see that it offers no switch, whatever kind of account this is
  *  (art-daddy/backlog#910): nothing of them is drawn in it, not now and not at any moment since it opened, and opening it asked
- *  nothing of the policy. Watched as long as a paid answer takes to be drawn on the profile. */
+ *  nothing of the policy. Watched as long as a paid answer takes to be drawn on the Settings page. */
 async function expectDialogWithout(
   qa: AgentRig,
   desk: PolicyDesk,
@@ -408,7 +497,7 @@ const usageAnswered = (qa: AgentRig): number =>
 // The scenarios -----------------------------------------------------------------------------------------------------------------
 
 test.describe("export branding switches (art-daddy/backlog#12, art-daddy/backlog#910)", () => {
-  test("a free account, billing open: no switches on the profile, though the app asks, and none in either view of the export dialog", async ({
+  test("a free account, billing open: both switches ticked and locked on the Settings page, with See plans; none on the profile or in either view of the export dialog", async ({
     qa,
     desk,
   }) => {
@@ -424,26 +513,51 @@ test.describe("export branding switches (art-daddy/backlog#12, art-daddy/backlog
     await closeDialog(qa);
 
     await openProfile(qa);
-    await expectNoSwitches(qa, desk, 1);
-    await leaveProfile(qa);
+    await qa.page.waitForTimeout(SETTLE_MS);
+    await expectNothingDrawn(qa);
+    expect(desk.policyAsks, "an opening of the profile asks nothing").toEqual([]);
+    await settingsFromProfile(qa);
+    await expectLocked(qa, desk, 1);
+
+    await test.step("a click on a box or on its name changes nothing and saves nothing", async () => {
+      for (const label of ["Watermark", "End card"] as const) {
+        // Forced past Playwright's wait for an enabled box: a person's click lands either way, and the browser decides.
+        await box(sectionOf(qa), label).click({ force: true });
+        await sectionOf(qa).locator("label", { hasText: label }).click({ force: true });
+      }
+      await expectLockedView(qa);
+      expect(await savedChoice(qa)).toBeNull();
+    });
+
+    await test.step("See plans opens Plans & credits, and its Go back comes back to the Settings page", async () => {
+      await sectionOf(qa).getByRole("button", { name: "See plans", exact: true }).click();
+      await expect(
+        qa.page.getByRole("heading", { name: "Plans & credits", exact: true }),
+      ).toBeVisible();
+      await expect(settingsHeading(qa)).toHaveCount(0);
+      await goBack(qa).click();
+      await expect(settingsHeading(qa)).toBeVisible();
+      await expectLocked(qa, desk, 2);
+      await leaveSettings(qa);
+    });
 
     await restart(qa, desk, name, "quick");
     await expectDialogWithout(qa, desk, "quick", "menu");
     await closeDialog(qa);
-    await openProfile(qa);
-    await expectNoSwitches(qa, desk, 2);
-    await leaveProfile(qa);
-    expect(desk.sessions()).toEqual(Array.from({ length: 2 * ASKS_PER_OPENING }, () => true));
+    await openSettings(qa);
+    await expectLocked(qa, desk, 3);
+    await leaveSettings(qa);
+    expect(desk.sessions()).toEqual(Array.from({ length: 3 * ASKS_PER_OPENING }, () => true));
     expect(await savedChoice(qa)).toBeNull();
 
-    // Control: the same account on a paid plan, in the same app, gets them on the profile.
+    // Control: the same account on a paid plan, in the same app, can change them there.
     desk.policy = PAID;
-    await openProfile(qa);
+    await openSettings(qa);
     await expectSwitches(sectionOf(qa), { watermark: true, endCard: true });
-    await leaveProfile(qa);
+    await leaveSettings(qa);
   });
 
-  test("a paid plan: both switches ticked on the profile and none in either view of the export dialog; one turned off stays off after a restart", async ({
+  test("a paid plan: both switches ticked on the Settings page and none on the profile or in either view of the export dialog; one turned off stays off after a restart", async ({
     qa,
     desk,
   }) => {
@@ -458,26 +572,32 @@ test.describe("export branding switches (art-daddy/backlog#12, art-daddy/backlog
     await qa.openProject(name);
     await viewTaken(qa, desk);
 
-    await test.step("the classic view offers none; the profile offers both, both ticked", async () => {
+    await test.step("the classic view offers none, nor the profile; the Settings page offers both, both ticked", async () => {
       await expectDialogWithout(qa, desk, "classic");
       await closeDialog(qa);
       await openProfile(qa);
+      await qa.page.waitForTimeout(SETTLE_MS);
+      await expectNothingDrawn(qa);
+      expect(desk.policyAsks, "an opening of the profile asks nothing").toEqual([]);
+      await settingsFromProfile(qa);
       const section = sectionOf(qa);
       await expect(section.getByRole("heading", { name: "Exports", exact: true })).toBeVisible();
       await expect(section.getByText(SECTION_LINE, { exact: true })).toBeVisible();
       await expectSwitches(section, { watermark: true, endCard: true });
-      await leaveProfile(qa);
+      await expect(section.getByText(LOCKED_LINE)).toHaveCount(0);
+      await expect(section.getByRole("button")).toHaveCount(0);
+      await expectReadable(await settingsWords(qa));
+      await leaveSettings(qa);
       expect(await savedChoice(qa)).toEqual(other);
     });
 
-    await test.step("the quick view offers none; the watermark turned off on the profile is saved", async () => {
+    await test.step("the quick view offers none; the watermark turned off on the Settings page is saved", async () => {
       await restart(qa, desk, name, "quick");
       await expectDialogWithout(qa, desk, "quick");
       await closeDialog(qa);
-      await forgetBrandingSeen(qa.page);
-      await qa.page.locator('button[aria-haspopup="menu"]', { hasText: "QA" }).click();
-      await measure(drawnOnProfile(), async () => {
-        await qa.page.getByRole("menuitem", { name: "Profile", exact: true }).click();
+      await openProfile(qa);
+      await measure(drawnOnSettings(), async () => {
+        await qa.page.getByRole("button", { name: "Settings", exact: true }).click();
         await expect(box(sectionOf(qa), "End card")).toBeVisible();
       });
       await expectSwitches(sectionOf(qa), { watermark: true, endCard: true });
@@ -487,14 +607,14 @@ test.describe("export branding switches (art-daddy/backlog#12, art-daddy/backlog
         ...other,
         [ACCOUNT]: { watermark: false, endCard: true },
       });
-      await leaveProfile(qa);
+      await leaveSettings(qa);
     });
 
-    await test.step("after a restart: still off on the profile and still nothing in the dialog; the end card turned off on the profile is saved", async () => {
+    await test.step("after a restart: still off on the Settings page and still nothing in the dialog; the end card turned off there is saved", async () => {
       await restart(qa, desk, name, "quick");
       await expectDialogWithout(qa, desk, "quick", "menu");
       await closeDialog(qa);
-      await openProfile(qa);
+      await openSettings(qa);
       await expectSwitches(sectionOf(qa), { watermark: false, endCard: true });
       await box(sectionOf(qa), "End card").click();
       await expectSwitches(sectionOf(qa), { watermark: false, endCard: false });
@@ -502,16 +622,16 @@ test.describe("export branding switches (art-daddy/backlog#12, art-daddy/backlog
         ...other,
         [ACCOUNT]: { watermark: false, endCard: false },
       });
-      await leaveProfile(qa);
+      await leaveSettings(qa);
       await expectDialogWithout(qa, desk, "quick");
       await closeDialog(qa);
     });
 
-    await test.step("the classic view after another restart offers none; the watermark turned back on on the profile with the keyboard is saved", async () => {
+    await test.step("the classic view after another restart offers none; the watermark turned back on on the Settings page with the keyboard is saved", async () => {
       await restart(qa, desk, name, "classic");
       await expectDialogWithout(qa, desk, "classic", "menu");
       await closeDialog(qa);
-      await openProfile(qa);
+      await openSettings(qa);
       await expectSwitches(sectionOf(qa), { watermark: false, endCard: false });
       await box(sectionOf(qa), "Watermark").focus();
       await qa.page.keyboard.press("Space");
@@ -520,13 +640,13 @@ test.describe("export branding switches (art-daddy/backlog#12, art-daddy/backlog
         ...other,
         [ACCOUNT]: { watermark: true, endCard: false },
       });
-      await leaveProfile(qa);
+      await leaveSettings(qa);
     });
 
     expect(desk.policyAsks.every((ask) => ask.signedIn)).toBe(true);
   });
 
-  test("billing off, every way: nothing asked and nothing drawn in either view or on the profile, though a paid answer and a saved choice wait; the switches come back on the profile once billing opens", async ({
+  test("billing off, every way: nothing asked and nothing drawn in either view or on the profile, which offers no Settings button, though a paid answer and a saved choice wait; the switches come back on the Settings page once billing opens", async ({
     qa,
     desk,
   }) => {
@@ -567,6 +687,7 @@ test.describe("export branding switches (art-daddy/backlog#12, art-daddy/backlog
         ).toBeVisible();
         await qa.page.waitForTimeout(SETTLE_MS);
         await expectNothingDrawn(qa);
+        await expect(qa.page.getByRole("button", { name: "Settings", exact: true })).toHaveCount(0);
         await leaveProfile(qa);
 
         read = usageAnswered(qa);
@@ -580,11 +701,11 @@ test.describe("export branding switches (art-daddy/backlog#12, art-daddy/backlog
       });
     }
 
-    await test.step("control: the server opens billing, and the profile opened again shows the switches as saved; the dialog still offers none", async () => {
+    await test.step("control: the server opens billing, and the profile opened again offers its Settings button, where the switches are as saved; the dialog still offers none", async () => {
       qa.server.usage = BILLING_OPEN;
-      await openProfile(qa);
+      await openSettings(qa);
       await expectSwitches(sectionOf(qa), { watermark: false, endCard: false });
-      await leaveProfile(qa);
+      await leaveSettings(qa);
       expect(desk.sessions()).toEqual(Array.from({ length: ASKS_PER_OPENING }, () => true));
       await expectDialogWithout(qa, desk, "classic");
       await closeDialog(qa);
@@ -592,7 +713,7 @@ test.describe("export branding switches (art-daddy/backlog#12, art-daddy/backlog
     });
   });
 
-  test("a plan that ends takes the switches off the profile and keeps the choice; a plan that starts again brings it back as it was; the dialog offers none throughout", async ({
+  test("a plan that ends locks the switches on, on the Settings page, and keeps the choice; a plan that starts again brings it back as it was; the dialog offers none throughout", async ({
     qa,
     desk,
   }) => {
@@ -602,20 +723,20 @@ test.describe("export branding switches (art-daddy/backlog#12, art-daddy/backlog
     await qa.openProject("sweep_qa_wm_plan_ended");
     const kept = { [ACCOUNT]: { watermark: false, endCard: true } };
 
-    await openProfile(qa);
+    await openSettings(qa);
     await expectSwitches(sectionOf(qa), { watermark: true, endCard: true });
     await box(sectionOf(qa), "Watermark").click();
     await expectSwitches(sectionOf(qa), { watermark: false, endCard: true });
-    await leaveProfile(qa);
+    await leaveSettings(qa);
     expect(await savedChoice(qa)).toEqual(kept);
     await expectDialogWithout(qa, desk, "quick");
     await closeDialog(qa);
 
-    await test.step("the plan ends: the server answers as for a free account", async () => {
+    await test.step("the plan ends: the server answers as for a free account, and both show on and locked, as its exports carry them", async () => {
       desk.policy = FREE;
-      await openProfile(qa);
-      await expectNoSwitches(qa, desk, 2);
-      await leaveProfile(qa);
+      await openSettings(qa);
+      await expectLocked(qa, desk, 2);
+      await leaveSettings(qa);
       await expectDialogWithout(qa, desk, "quick", "menu");
       await closeDialog(qa);
       expect(await savedChoice(qa)).toEqual(kept);
@@ -623,15 +744,15 @@ test.describe("export branding switches (art-daddy/backlog#12, art-daddy/backlog
 
     await test.step("a plan starts again: the watermark is still off", async () => {
       desk.policy = PAID;
-      await openProfile(qa);
+      await openSettings(qa);
       await expectSwitches(sectionOf(qa), { watermark: false, endCard: true });
-      await leaveProfile(qa);
+      await leaveSettings(qa);
       await expectDialogWithout(qa, desk, "quick");
       await closeDialog(qa);
     });
   });
 
-  test("edge answers: an account let off the watermark gets only the end card on the profile; an older server, another account's answer and a failing policy route draw nothing and break nothing", async ({
+  test("edge answers: an account let off the watermark gets only the end card on the Settings page; an older server, another account's answer and a failing policy route draw nothing and break nothing", async ({
     qa,
     desk,
   }) => {
@@ -641,10 +762,10 @@ test.describe("export branding switches (art-daddy/backlog#12, art-daddy/backlog
     desk.policy = EXEMPT;
     await qa.openProject(name);
 
-    await test.step("let off the watermark: the end card alone on the profile, nothing in the dialog", async () => {
-      await openProfile(qa);
+    await test.step("let off the watermark: the end card alone on the Settings page, nothing in the dialog", async () => {
+      await openSettings(qa);
       await expectSwitches(sectionOf(qa), { endCard: true });
-      await leaveProfile(qa);
+      await leaveSettings(qa);
       await expectDialogWithout(qa, desk, "quick");
       await closeDialog(qa);
     });
@@ -658,36 +779,36 @@ test.describe("export branding switches (art-daddy/backlog#12, art-daddy/backlog
     for (const [what, answer] of nothing) {
       await test.step(what, async () => {
         desk.policy = answer;
-        await openProfile(qa);
+        await openSettings(qa);
         await expectNoSwitches(qa, desk, ++openings);
-        await expect(qa.page.getByRole("heading", { name: "About", exact: true })).toBeVisible();
-        await leaveProfile(qa);
+        await expect(settingsHeading(qa)).toBeVisible();
+        await leaveSettings(qa);
         const dialog = await expectDialogWithout(qa, desk, "quick");
         await expect(dialog.getByRole("button", { name: "Export", exact: true })).toBeEnabled();
         await closeDialog(qa);
       });
     }
 
-    await test.step("control: a paid answer in the same app draws both on the profile", async () => {
+    await test.step("control: a paid answer in the same app draws both on the Settings page", async () => {
       desk.policy = PAID;
-      await openProfile(qa);
+      await openSettings(qa);
       await expectSwitches(sectionOf(qa), { watermark: true, endCard: true });
-      await leaveProfile(qa);
+      await leaveSettings(qa);
     });
 
-    await test.step("let off the watermark, after a restart: nothing in the classic view, the end card alone on the profile", async () => {
+    await test.step("let off the watermark, after a restart: nothing in the classic view, the end card alone on the Settings page", async () => {
       desk.policy = EXEMPT;
       await restart(qa, desk, name, "classic");
       await expectDialogWithout(qa, desk, "classic");
       await closeDialog(qa);
-      await openProfile(qa);
+      await openSettings(qa);
       await expectSwitches(sectionOf(qa), { endCard: true });
-      await leaveProfile(qa);
+      await leaveSettings(qa);
     });
     expect(desk.policyAsks.every((ask) => ask.signedIn)).toBe(true);
   });
 
-  test("while billing is open each opening of the profile asks for the policy as it opens, with the session, and no more while it stays open; an opening of the export dialog asks nothing; with billing off, nothing at all", async ({
+  test("while billing is open each opening of the Settings page asks for the policy as it opens, with the session, and no more while it stays open; an opening of the profile or of the export dialog asks nothing; with billing off, nothing at all", async ({
     qa,
     desk,
   }) => {
@@ -700,16 +821,19 @@ test.describe("export branding switches (art-daddy/backlog#12, art-daddy/backlog
       qa.page.getByTestId("status-bar").getByText("488 cr left", { exact: true }),
     ).toBeVisible({ timeout: 15_000 });
     await qa.page.waitForTimeout(SETTLE_MS);
-    expect(desk.policyAsks, "nothing is asked before the profile is opened").toEqual([]);
+    expect(desk.policyAsks, "nothing is asked before the Settings page is opened").toEqual([]);
 
-    /** One opening of the profile: drawn, held open a moment, left. Its asks are one mount's, each with the session, made as it
-     *  opened. */
+    /** One opening of the Settings page from the profile: the profile held open a moment, asking nothing; the page drawn, held open a
+     *  moment, left. Its asks are one mount's, each with the session, made as it opened. */
     const once = async (): Promise<void> => {
       const before = desk.policyAsks.length;
       await openProfile(qa);
+      await qa.page.waitForTimeout(SETTLE_MS);
+      expect(desk.policyAsks, "an opening of the profile asks nothing").toHaveLength(before);
+      await settingsFromProfile(qa);
       await expect(sectionOf(qa)).toBeVisible();
       await qa.page.waitForTimeout(SETTLE_MS);
-      await leaveProfile(qa);
+      await leaveSettings(qa);
       const asks = desk.policyAsks.slice(before);
       expect(
         asks.map((ask) => ask.signedIn),
@@ -735,7 +859,7 @@ test.describe("export branding switches (art-daddy/backlog#12, art-daddy/backlog
     const opened = 3 * ASKS_PER_OPENING;
     expect(desk.policyAsks).toHaveLength(opened);
 
-    await test.step("billing off: the same openings ask nothing", async () => {
+    await test.step("billing off: the same openings ask nothing, and the profile offers no Settings button", async () => {
       qa.server.usage = BALANCE;
       const read = usageAnswered(qa);
       await restart(qa, desk, name, "quick");
@@ -745,6 +869,7 @@ test.describe("export branding switches (art-daddy/backlog#12, art-daddy/backlog
       await openProfile(qa);
       await qa.page.waitForTimeout(SETTLE_MS);
       await expectNothingDrawn(qa);
+      await expect(qa.page.getByRole("button", { name: "Settings", exact: true })).toHaveCount(0);
       await leaveProfile(qa);
       expect(desk.policyAsks).toHaveLength(opened);
     });
