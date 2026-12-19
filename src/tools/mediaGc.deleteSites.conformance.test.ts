@@ -21,7 +21,6 @@ import type { ClientToolContext } from "./context";
 import { endProjectSession } from "./coordinator";
 import { registerLibraryClip } from "./import";
 import { registerLibraryTools } from "./library";
-import { __resetKeptAfterDelete, removeLibraryFiles } from "./libraryRemove";
 import { sweepArtifactCache, sweepOwnedMedia } from "./mediaGc";
 import { ClientToolRegistry } from "./registry";
 import { INTERNAL_DIR, joinPath, ProjectStoreAccess, setAsidePath } from "./store";
@@ -40,17 +39,13 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
     why: "an abandoned import's own bytes; also a download's own temp file (2), a spooled copy the import did not need, a tool execution's own run folder (its output filed, its command failed, or the person stopped it) and that execution's copy for the library when it was not filed",
   },
   "src/tools/library.ts": {
-    calls: 7,
+    calls: 6,
     names: true,
-    why: "an unused item's bytes, a deleted folder's members, a rescan's duplicate, a file a delete could not remove that a rescan finds; also the thumbnails of items the person deleted (3), rebuilt from their media on demand",
+    why: "an unused item's bytes, a deleted folder's members, a rescan's duplicate (each through libraryRemove.ts removeLibraryFiles); also the thumbnails of items the person deleted (3), rebuilt from their media on demand",
   },
   "src/tools/libraryRemove.ts": {
     calls: 1,
-    why: "the one removal of a library file a delete reports: it lets the index go of the file, tries again and checks the file is gone; its callers judge what the project names",
-  },
-  "src/lib/mediaLink.ts": {
-    calls: 3,
-    why: "a copy into the project's own temp file (2), and the copy its turn moved under the library's name when that turn's catalog write did not land",
+    why: "the one removal those three library.ts deletes share, of the file the caller names, tried again only inside the same call; its callers judge what the project names",
   },
   "src/tools/projectTemps.ts": {
     calls: 1,
@@ -272,43 +267,6 @@ const SITES: Site[] = [
       d.put(target, bytes);
       const store = new ProjectStoreAccess(P, d);
       return { mention: "take-copy", target, run: () => libraryOp(store, { action: "rescan" }) };
-    },
-  },
-  {
-    // A delete another program kept from removing the file left it for the session; a rescan
-    // removes it then, unless the project names it again (art-daddy/backlog#824).
-    name: "a rescan finding a file a delete could not remove",
-    file: "src/tools/library.ts",
-    seed: (d) => {
-      __resetKeptAfterDelete();
-      const bytes = enc("a take another program held while it was deleted");
-      const id = idOf(bytes);
-      d.put(CATALOG, catalog([]));
-      d.put(TIMELINE, emptyTimeline);
-      const target = joinPath(P, "library", `${id}.mp4`);
-      d.put(target, bytes);
-      const store = new ProjectStoreAccess(P, d);
-      return {
-        mention: id,
-        target,
-        run: async () => {
-          const remove = d.remove.bind(d);
-          d.remove = async () => {
-            throw new Error(
-              "The process cannot access the file because it is being used by another process. (os error 32)",
-            );
-          };
-          try {
-            await removeLibraryFiles(store, [`library/${id}.mp4`], {
-              remember: true,
-              retryDelaysMs: [],
-            });
-          } finally {
-            d.remove = remove;
-          }
-          await libraryOp(store, { action: "rescan" });
-        },
-      };
     },
   },
 ];

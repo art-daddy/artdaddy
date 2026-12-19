@@ -1,33 +1,32 @@
 // Removing a library file a delete reports (art-daddy/backlog#824). Windows refuses to remove a file another program
 // has open, and the app's own background index (a probe, a poster, a loudness measurement, at below-normal priority
 // since #208) can hold a just-imported file for seconds on a busy PC. A delete that swallowed that refusal said
-// `removed_file` while the file stayed, and the next rescan added the item back.
-// So the index lets go of the files first (a bounded wait), the removal is tried again a few times, and a file counts
-// as removed only once the disk proves it gone: the file system says there is nothing under its name (NotFound). A
-// refused look proves nothing, and neither does a folder listing that leaves the file out: the desktop's listing drops
-// an entry it could not read. Where the platform has no look at one path (test stand-ins), a removal the file system
-// took and a folder that no longer lists the file count instead, and never after a refusal.
-// A file is removed only while it is still the file the delete found: its size and write time (its hash where the
-// caller read it, or where the platform gives no write time) from before the first try, checked again right before
-// every try. A file that changed, a folder under its name and a file that cannot be told are left as they are. What
-// the project names is read again right before each file's try too (after every wait, and after every removal before
-// it): a file something names meanwhile stays.
-// One that stays is reported as kept, with why, and is remembered for this session with what it was when found: a
-// rescan removes that file again instead of adding it back, and takes a different file under the same name for the
-// new media it is.
-// Every caller runs where this app puts no library file in place meanwhile: inside the project's mutation gate, where
-// import.ts puts an import's bytes in place too (library.ts), or at close, when the gate takes nothing new
-// (mediaGc.ts). Another app on the same project folder is not fenced out (the project lock is advisory): the look
-// right before each try is the guard, and one call to the file system still separates it from the removal. That call
-// removes a file only: on the desktop it refuses a folder put under the name meanwhile (lib.rs remove_path).
+// `removed_file` while the file stayed.
+// A file counts as removed only once the file system says there is nothing under its name (NotFound). A refused look
+// proves nothing, and neither does a folder listing that leaves the file out: the desktop's listing drops an entry it
+// could not read. Where the platform has no look at one path (test stand-ins), a removal the file system took and a
+// folder that no longer lists the file count instead, and never after a refusal.
+// Each file is tried once, at once, as before. Only a file the file system refused, or that could not be looked at, is
+// tried again, inside the same call: once the index has let go of it (a bounded wait), then a few times over about
+// three seconds. Nothing is removed after the call returns: a file that stays is reported kept, with why, and is left
+// as it is.
+// Every try removes only the file the delete found, under the exact name it was given. Right before each try, what the
+// project names is read again (a file named meanwhile stays), and the file is looked at again: one whose size or write
+// time changed (its hash, where the caller read one or the platform gives no write time), a folder under its name and
+// a file that cannot be told are left as they are. The removal takes a file only: on the desktop it refuses a folder
+// put under the name after the look (lib.rs remove_path). One call to the file system still separates the look from
+// the removal.
+// The callers run inside the project's mutation gate (library.ts), where an import of this app puts its bytes in place
+// too (import.ts): no import puts a file under the name while a delete tries again.
 import { projectReferences } from "./mediaGc";
 import { isAbsolutePath, joinPath, type ProjectStoreAccess } from "./store";
 import { releaseIndexedFiles } from "./transcriptQueue";
 
-/** How long a delete waits for the index to let go of its files. */
-export const RELEASE_WAIT_MS = 5000;
-/** The waits between tries at removing a file something still holds: six tries over about three seconds. */
-export const RETRY_DELAYS_MS: readonly number[] = [100, 200, 400, 800, 1500];
+/** How long a delete waits for the index to let go of a file the file system refused to remove. */
+const RELEASE_WAIT_MS = 5000;
+/** The waits before the last tries at a file something still holds: seven tries in all (one at once, one once the index
+ *  has let go, then these five over about three seconds). */
+const RETRY_DELAYS_MS: readonly number[] = [100, 200, 400, 800, 1500];
 
 /** What a file held: enough to tell it from another file put under its name. */
 export interface FileIdentity {
@@ -51,14 +50,8 @@ export interface FileRemoval {
 }
 
 export interface RemoveOptions {
-  /** How long to wait for the index to let go of the files (default {@link RELEASE_WAIT_MS}). */
-  releaseWaitMs?: number;
-  /** The waits between tries (default {@link RETRY_DELAYS_MS}); empty: one try. */
-  retryDelaysMs?: readonly number[];
-  /** Remember a file that stays, with what it held, so a rescan of this project removes it instead of adding it back. */
-  remember?: boolean;
   /** What the caller read in a file, by its entry in `rels` (its hash, and when it was written where the platform
-   *  says): the file is removed only while it still holds that, and is remembered as it is. */
+   *  says): the file is removed only while it still holds that. */
   known?: ReadonlyMap<string, FileIdentity>;
 }
 
@@ -96,7 +89,7 @@ const UNTOLD_NOW =
   "what is under the file's name could not be told from another file, so it was left as it is";
 /** Why a file stays that something the project keeps names again (another session, or the same bytes imported again):
  *  it is media again, not a file a delete could not remove. */
-export const NAMED_AGAIN =
+const NAMED_AGAIN =
   "something the project keeps names this file again, so it is not unused: it was left as it is";
 const CANNOT_SAY_NOW =
   "one of the project's files cannot be read now, so nothing can show that the file is no longer needed: it was left as it is";
@@ -175,15 +168,6 @@ export async function fileIdentity(
   return { size, sha256, mtimeMs: before?.mtimeMs ?? null };
 }
 
-/** Are `a` and `b` the same file: true only when both hashes are known and equal; false when their sizes or write
- *  times differ; null when what is known of them cannot tell (a size and a write time do not say what a file holds). */
-export function sameFile(a: FileIdentity, b: FileIdentity): boolean | null {
-  if (a.size !== b.size) return false;
-  if (a.sha256 !== null && b.sha256 !== null) return a.sha256 === b.sha256;
-  if (a.mtimeMs !== null && b.mtimeMs !== null && a.mtimeMs !== b.mtimeMs) return false;
-  return null;
-}
-
 /** What a file is when a delete finds it: its size and write time from one look where the platform says both, else
  *  what it holds; null when neither can be told (or nothing is there). */
 async function identityFound(
@@ -200,7 +184,7 @@ type BeforeTry =
   | { next: "try" }
   | { next: "gone" }
   | { next: "wait"; reason: string }
-  | { next: "leave"; reason: string; forget: boolean };
+  | { next: "leave"; reason: string };
 
 /** Right before a try: is what is under `file`'s name still the file the delete found (`was`)? A file the disk proves
  *  gone needs no try; one that cannot be looked at now waits for the next try; a folder, a file that changed and one
@@ -214,13 +198,13 @@ async function checkBeforeTry(
   if (p.state === "absent") return p.proven ? { next: "gone" } : { next: "try" };
   if (p.state === "unknown")
     return { next: "wait", reason: `could not check the file before removing it: ${p.why}` };
-  if (p.folder) return { next: "leave", reason: FOLDER, forget: true };
-  if (!was) return { next: "leave", reason: UNTOLD_NOW, forget: false };
+  if (p.folder) return { next: "leave", reason: FOLDER };
+  if (!was) return { next: "leave", reason: UNTOLD_NOW };
   if (
     (p.size !== null && p.size !== was.size) ||
     (p.mtimeMs !== null && was.mtimeMs !== null && p.mtimeMs !== was.mtimeMs)
   )
-    return { next: "leave", reason: CHANGED, forget: true };
+    return { next: "leave", reason: CHANGED };
   if (was.sha256 !== null) {
     const now = await fileIdentity(store, file);
     if (!now || now.sha256 === null)
@@ -230,12 +214,12 @@ async function checkBeforeTry(
       };
     return now.size === was.size && now.sha256 === was.sha256
       ? { next: "try" }
-      : { next: "leave", reason: CHANGED, forget: true };
+      : { next: "leave", reason: CHANGED };
   }
   // Told by its size and write time only: both must be known now to tell it from another file.
   return p.mtimeMs !== null && was.mtimeMs !== null
     ? { next: "try" }
-    : { next: "leave", reason: UNTOLD_NOW, forget: false };
+    : { next: "leave", reason: UNTOLD_NOW };
 }
 
 /** What to do with `file` right before a try: what the project names is read first (mediaGc.ts projectReferences),
@@ -250,9 +234,9 @@ async function beforeTry(
   try {
     named = (await projectReferences(store)).names(baseName(file));
   } catch {
-    return { next: "leave", reason: CANNOT_SAY_NOW, forget: false };
+    return { next: "leave", reason: CANNOT_SAY_NOW };
   }
-  if (named) return { next: "leave", reason: NAMED_AGAIN, forget: true };
+  if (named) return { next: "leave", reason: NAMED_AGAIN };
   return checkBeforeTry(store, file, was);
 }
 
@@ -300,25 +284,12 @@ async function confirmGone(
   }
 }
 
-/** What to remember of a file that stays: what it was when found. One found by its size and write time alone is hashed
- *  now, and that is kept only while it is still the file found (the same size and write time before and after). */
-async function rememberedIdentity(
-  store: ProjectStoreAccess,
-  file: string,
-  was: FileIdentity | null,
-): Promise<FileIdentity | null> {
-  if (!was || was.sha256 !== null || was.mtimeMs === null) return was;
-  const now = await fileIdentity(store, file);
-  return now && now.sha256 !== null && now.size === was.size && now.mtimeMs === was.mtimeMs
-    ? now
-    : was;
-}
-
-/** Remove the library files `rels` (in the project, or absolute) for a delete, and say which are really gone. The
- *  project's background index lets go of them first (at most `releaseWaitMs`), each is tried again while something
- *  still holds it, and one counts as removed only once the disk proves it gone. Before every try, what the project
- *  names is read again and each file is looked at again: one named meanwhile, one that is not the file found, and one
- *  that cannot be told are left as they are. Never throws: a file that stays comes back with `removed: false` and
+/** Remove the library files `rels` (in the project, or absolute) for a delete, and say which are really gone. Each is
+ *  tried once, at once. One the file system refused, or that could not be looked at, is tried again inside this call:
+ *  once the project's background index has let go of it (at most {@link RELEASE_WAIT_MS}), then after each of
+ *  {@link RETRY_DELAYS_MS}. Before every try, what the project names is read again and the file is looked at again: one
+ *  named meanwhile, one that is not the file found and one that cannot be told are left as they are. A file counts as
+ *  removed only once the disk proves it gone. Never throws: a file that stays comes back with `removed: false` and
  *  why. */
 export async function removeLibraryFiles(
   store: ProjectStoreAccess,
@@ -337,45 +308,45 @@ export async function removeLibraryFiles(
   // its size and write time, else its hash.
   const found = new Map<FileRemoval, FileIdentity | null>();
   for (const r of out) found.set(r, opts.known?.get(r.rel) ?? (await identityFound(store, r.file)));
-  // Left as they are on purpose (another file, a folder, named again): not tried again, and not remembered.
-  const leftAlone = new Set<FileRemoval>();
-  const hold = canRemove
-    ? releaseIndexedFiles(
-        store.projectDir,
-        out.flatMap((r) => [r.rel, r.file]),
-        opts.releaseWaitMs ?? RELEASE_WAIT_MS,
-      )
-    : { settled: Promise.resolve(true), done: () => undefined };
-  try {
-    // Whether the index let go in time or not, the removal is tried: the tries say what is true.
-    await hold.settled.catch(() => false);
-    const delays = opts.retryDelaysMs ?? RETRY_DELAYS_MS;
-    let left = out;
-    for (let round = 0; ; round++) {
-      const tried: FileRemoval[] = [];
-      const waiting: FileRemoval[] = [];
-      const refusals = new Map<FileRemoval, string | null>();
-      for (const r of left) {
-        // What the project names, read again right before each file: after every wait and every removal before it.
-        const next = await beforeTry(store, r.file, found.get(r) ?? null);
-        if (next.next === "gone") {
-          r.removed = true;
-          delete r.reason;
-        } else if (next.next === "leave") {
-          r.reason = next.reason;
-          if (next.forget) leftAlone.add(r);
-        } else if (next.next === "wait") {
-          r.reason = next.reason;
-          waiting.push(r);
-        } else {
-          refusals.set(r, await attempt(store, r.file, canRemove));
-          tried.push(r);
-        }
+  /** One try at each of `files`; what is left to try again: the ones the file system refused or that could not be
+   *  looked at. */
+  const tryEach = async (files: readonly FileRemoval[]): Promise<FileRemoval[]> => {
+    const tried: FileRemoval[] = [];
+    const waiting: FileRemoval[] = [];
+    const refusals = new Map<FileRemoval, string | null>();
+    for (const r of files) {
+      // What the project names, read again right before each file: after every wait and every removal before it.
+      const next = await beforeTry(store, r.file, found.get(r) ?? null);
+      if (next.next === "gone") {
+        r.removed = true;
+        delete r.reason;
+      } else if (next.next === "try") {
+        refusals.set(r, await attempt(store, r.file, canRemove));
+        tried.push(r);
+      } else {
+        r.reason = next.reason;
+        if (next.next === "wait") waiting.push(r);
       }
-      await confirmGone(store, tried, refusals);
-      left = [...waiting, ...tried.filter((r) => !r.removed)];
-      if (left.length === 0 || !canRemove || round >= delays.length) break;
-      await sleep(delays[round]);
+    }
+    await confirmGone(store, tried, refusals);
+    return [...waiting, ...tried.filter((r) => !r.removed)];
+  };
+  let left = await tryEach(out);
+  if (left.length === 0 || !canRemove) return out;
+  // Something still holds a file: the index lets go of it first (in time or not, the tries say what is true), then it
+  // is tried again a few times. All of it before this call returns.
+  const hold = releaseIndexedFiles(
+    store.projectDir,
+    left.flatMap((r) => [r.rel, r.file]),
+    RELEASE_WAIT_MS,
+  );
+  try {
+    await hold.settled.catch(() => false);
+    left = await tryEach(left);
+    for (const ms of RETRY_DELAYS_MS) {
+      if (left.length === 0) break;
+      await sleep(ms);
+      left = await tryEach(left);
     }
   } finally {
     try {
@@ -384,57 +355,5 @@ export async function removeLibraryFiles(
       /* an index that cannot take the files back holds nothing of them */
     }
   }
-  for (const r of out) {
-    if (r.removed || leftAlone.has(r)) forgetKeptAfterDelete(store.projectDir, r.file);
-    else if (opts.remember)
-      rememberKept(
-        store.projectDir,
-        r.file,
-        await rememberedIdentity(store, r.file, found.get(r) ?? null),
-      );
-  }
   return out;
-}
-
-// ── The files a delete could not remove, this session ──────────────────────────────────────────
-// In memory only: after a restart a rescan may find such a file again and add it back, and the close sweep
-// (mediaGc.ts sweepOwnedMedia) removes an owned one nothing names. Kept by project and by the file's name as Windows
-// and macOS compare names (either case, either form of an accented letter: the folder may list it spelled otherwise
-// than the delete named it), with what it held: another file put under that name later is not the one the delete
-// meant.
-
-const kept = new Map<string, Map<string, FileIdentity | null>>();
-const dirKey = (dir: string): string => joinPath(dir).toLowerCase();
-
-function rememberKept(projectDir: string, file: string, identity: FileIdentity | null): void {
-  const k = dirKey(projectDir);
-  const names = kept.get(k) ?? new Map<string, FileIdentity | null>();
-  names.set(nameKey(file), identity);
-  kept.set(k, names);
-}
-
-/** The file a delete in this session could not remove under the library file name `name` (a file name or path) of
- *  `projectDir`: what it held (null when it could not be told), or undefined when no delete left one there. */
-export function keptAfterDelete(
-  projectDir: string,
-  name: string,
-): { identity: FileIdentity | null } | undefined {
-  const names = kept.get(dirKey(projectDir));
-  const n = nameKey(name);
-  return names?.has(n) ? { identity: names.get(n) ?? null } : undefined;
-}
-
-/** `name` of `projectDir` is no longer one a delete left behind: it is gone, it is another file now, or the project
- *  names it again. */
-export function forgetKeptAfterDelete(projectDir: string, name: string): void {
-  const k = dirKey(projectDir);
-  const names = kept.get(k);
-  if (!names) return;
-  names.delete(nameKey(name));
-  if (names.size === 0) kept.delete(k);
-}
-
-/** Tests only: forget every file a delete left behind. */
-export function __resetKeptAfterDelete(): void {
-  kept.clear();
 }

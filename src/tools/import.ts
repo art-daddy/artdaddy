@@ -958,48 +958,29 @@ export async function finalizePendingClip(
     const reason = missingIndexReason(bytes, bytes.length);
     if (reason) throw new Error(`the generated ${kind} arrived incomplete: ${reason}.`);
   }
-  const abs = joinPath(store.projectDir, rel);
-  // The bytes go in INSIDE the gate's turn, once the row is found there, and the row is finished in the same turn: a delete
-  // of the placeholder that ran first leaves no file for a rescan to add back, and one that runs after finds the file with
-  // its row (art-daddy/backlog#824). Bytes first, catalog second: a crash between them leaves the bytes under the row's
-  // name, and the next open finishes the row (reconcilePendingMedia) rather than promising media that is not there.
-  let wrote = false;
-  try {
-    return await runProjectMutation(
-      store.projectDir,
-      "library.finalize",
-      async (_doc, gctx) => {
-        const fresh = await readCatalog(store);
-        const target = (fresh.clips ?? []).find((c) => c && c.id === id);
-        if (!target) throw new Error(`no pending media ${id}`);
-        await store.writeBytesAtomic(abs, bytes);
-        wrote = true;
-        delete target.status;
-        delete target.error;
-        target.size_bytes = bytes.length;
-        // Facts that exist ONLY in the provider's response (generated lyrics, measured duration).
-        // Going async would otherwise drop them, and nothing can recover them from the file.
-        if (opts?.meta)
-          target.source = { ...((target.source as Record<string, unknown>) ?? {}), ...opts.meta };
-        await commitCatalog(store, fresh);
-        gctx?.markCommitted();
-        return { id, path: rel };
-      },
-      { origin: opts?.origin, signal: opts?.signal },
-    );
-  } catch (e) {
-    // A project that is closing turns the row away before its turn, and a paid result is not lost for that: its bytes still
-    // go under the row's name, for the next open to finish. A closing project runs no delete, so the row looked at here is
-    // the one the bytes are for. A catalog that cannot be read cannot say the row is gone, and the bytes go in, as before.
-    if (e instanceof ProjectClosingError && !wrote) {
-      const pending = await readCatalog(store).then(
-        (cat) => (cat.clips ?? []).some((c) => c && c.id === id),
-        () => true,
-      );
-      if (pending) await store.writeBytesAtomic(abs, bytes);
-    }
-    throw e;
-  }
+  // Bytes first, catalog second: a crash between them leaves an unreferenced file (harmless,
+  // swept by the media GC) rather than a row promising media that is not there.
+  await store.writeBytesAtomic(joinPath(store.projectDir, rel), bytes);
+  return runProjectMutation(
+    store.projectDir,
+    "library.finalize",
+    async (_doc, gctx) => {
+      const fresh = await readCatalog(store);
+      const target = (fresh.clips ?? []).find((c) => c && c.id === id);
+      if (!target) throw new Error(`no pending media ${id}`);
+      delete target.status;
+      delete target.error;
+      target.size_bytes = bytes.length;
+      // Facts that exist ONLY in the provider's response (generated lyrics, measured duration).
+      // Going async would otherwise drop them, and nothing can recover them from the file.
+      if (opts?.meta)
+        target.source = { ...((target.source as Record<string, unknown>) ?? {}), ...opts.meta };
+      await commitCatalog(store, fresh);
+      gctx?.markCommitted();
+      return { id, path: rel };
+    },
+    { origin: opts?.origin, signal: opts?.signal },
+  );
 }
 
 /** Mark a placeholder as failed. The row is KEPT: clips the agent already placed still point at

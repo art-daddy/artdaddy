@@ -29,15 +29,7 @@ import type { Timeline } from "../timeline/model";
 import type { ProjectDocument } from "../project/ProjectDocument";
 import { VIDEO_EXTS } from "../media/formats";
 import { writeLibraryCatalog } from "./libraryCatalog";
-import {
-  fileIdentity,
-  forgetKeptAfterDelete,
-  keptAfterDelete,
-  nameKey,
-  presenceOf,
-  removeLibraryFiles,
-  sameFile,
-} from "./libraryRemove";
+import { fileIdentity, nameKey, presenceOf, removeLibraryFiles } from "./libraryRemove";
 import { projectReferences, type ProjectReferences } from "./mediaGc";
 
 type Result = Record<string, unknown>;
@@ -116,8 +108,6 @@ const CANNOT_SAY =
   "one of the project's files cannot be read, or was kept aside damaged, so nothing can show that the file is no longer needed";
 const KEPT_FOR_UNDO =
   "kept so undo can bring the item back; it is removed when the project closes if nothing names it then";
-const UNTOLD =
-  "a delete could not remove a file under this name, and this file cannot be told apart from that one: it stays out of the library";
 
 /** Why the library file at `rel` must stay, by the one answer the close sweeps use (mediaGc.ts projectReferences):
  *  something the project keeps names it, or one of the project's files cannot say; null when nothing does. */
@@ -241,13 +231,11 @@ async function cascadeDelete(
   // none of them damaged or kept aside: the one answer the close sweeps use); otherwise the close
   // sweep collects them once nothing does. External unlinks only (its source file is the user's,
   // never deleted). The file is reported removed only once it is gone: one something still holds
-  // stays, is reported kept with why, and a rescan removes it instead of adding it back
-  // (art-daddy/backlog#824).
+  // stays, and the reply says so, with why (art-daddy/backlog#824).
   dropRow();
   await writeCatalog(store, cat);
   const why = external ? LINKED_KEPT : await keptBecause(store, row.path);
-  const [removal] =
-    why === null ? await removeLibraryFiles(store, [row.path], { remember: true }) : [];
+  const [removal] = why === null ? await removeLibraryFiles(store, [row.path]) : [];
   await store.remove(thumb).catch(() => undefined);
   return {
     ok: true,
@@ -472,7 +460,6 @@ async function runLibraryOp(
       const removals = await removeLibraryFiles(
         store,
         owned.map((m) => m.path),
-        { remember: true },
       );
       const keptFiles = [
         ...members.flatMap((m) => {
@@ -507,8 +494,7 @@ async function runLibraryOp(
       const dir = joinPath(store.projectDir, "library");
       const added: string[] = [];
       const removedDups: string[] = [];
-      // The files a delete or this rescan meant to remove that something still holds: they stay on the disk, and are
-      // not added back (art-daddy/backlog#824).
+      // The duplicates this rescan could not remove: they stay on the disk, with why (art-daddy/backlog#824).
       const keptFiles: { file: string; reason: string }[] = [];
       const existing = new Set(cat.clips.map((c) => c.id));
       // Files this rescan put under their canonical name: a later copy of the same bytes has that one to stay.
@@ -523,40 +509,6 @@ async function runLibraryOp(
         }
         for (const e of entries) {
           if (e.isDirectory) continue;
-          // A file a delete this session could not remove is not new media: it goes now if it can, and stays out of
-          // the catalog if not. Only that file, told by what it held: another file put under its name since is new
-          // media. One the project names again (the same bytes imported again) is media again, whatever it holds.
-          const left = keptAfterDelete(store.projectDir, e.name);
-          if (left) {
-            if (refs === undefined) refs = await projectReferences(store).catch(() => null);
-            if (refs?.names(e.name)) {
-              forgetKeptAfterDelete(store.projectDir, e.name);
-            } else {
-              const now = await fileIdentity(store, joinPath(dir, e.name));
-              const same = now && left.identity ? sameFile(left.identity, now) : null;
-              if (same === false) {
-                forgetKeptAfterDelete(store.projectDir, e.name);
-              } else if (same === null || !now) {
-                keptFiles.push({ file: e.name, reason: UNTOLD });
-                continue;
-              } else if (!refs) {
-                keptFiles.push({ file: e.name, reason: CANNOT_SAY });
-                continue;
-              } else {
-                const rel = `library/${e.name}`;
-                const [again] = await removeLibraryFiles(store, [rel], {
-                  remember: true,
-                  known: new Map([[rel, now]]),
-                });
-                if (!again.removed)
-                  keptFiles.push({
-                    file: e.name,
-                    reason: again.reason ?? "the file could not be removed",
-                  });
-                continue;
-              }
-            }
-          }
           const ext = extOf(e.name);
           if (!VIDEO_EXT.has(ext)) continue;
           let abs = joinPath(dir, e.name);
@@ -597,7 +549,6 @@ async function runLibraryOp(
                 if (refs && !refs.names(e.name)) {
                   const rel = `library/${e.name}`;
                   const [dup] = await removeLibraryFiles(store, [rel], {
-                    remember: true,
                     known: new Map([
                       [rel, { size: bytes.length, sha256: sha, mtimeMs: before?.mtimeMs ?? null }],
                     ]),

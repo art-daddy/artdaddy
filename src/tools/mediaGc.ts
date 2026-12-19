@@ -22,7 +22,6 @@ import { chatFileId, chatSessionsDir, readChatDir } from "../store/chatFiles";
 import { proxyKey } from "../preview/proxyPaths";
 import { captureError } from "../observability/sentry";
 import { projectIdOfDir } from "./dataRoot";
-import { NAMED_AGAIN, presenceOf, removeLibraryFiles } from "./libraryRemove";
 import { isTempName } from "./tempNames";
 
 /** Add every clip `media_ref` string in a timeline-shaped value to `into`. Tolerant of `unknown`
@@ -158,23 +157,19 @@ export async function projectReferences(store: ProjectStoreAccess): Promise<Proj
   // One blob, so a content-hash id substring-match keeps its file. Over-keeping (a coincidental id
   // match) is harmless; under-keeping would delete live media. A name that is not a content id
   // (`take.mp4`) is too short for a substring match: a reference names it only by that name, as
-  // the last segment of its path or without its extension. Names compare the way Windows and macOS
-  // compare them (either case, either form of an accented letter): a folder can list a file spelled
-  // otherwise than a reference names it, and it is the same file (art-daddy/backlog#824).
-  const fold = (s: string): string => s.normalize("NFC").toLowerCase();
-  const blob = fold([...refs].join("\n"));
+  // the last segment of its path or without its extension.
+  const blob = [...refs].join("\n");
   const lastSegments = new Set(
-    [...refs].map((r) => fold(r.slice(r.replace(/\\/g, "/").lastIndexOf("/") + 1))),
+    [...refs].map((r) => r.slice(r.replace(/\\/g, "/").lastIndexOf("/") + 1)),
   );
   return {
     clips,
-    mentions: (text) => blob.includes(fold(text)),
+    mentions: (text) => blob.includes(text),
     names: (name) => {
-      const n = fold(name);
-      const id = n.replace(/\.[a-z0-9]+$/i, "");
-      return n.startsWith("media_")
+      const id = name.replace(/\.[a-z0-9]+$/i, "");
+      return name.startsWith("media_")
         ? blob.includes(id)
-        : lastSegments.has(n) || lastSegments.has(id);
+        : lastSegments.has(name) || lastSegments.has(id);
     },
   };
 }
@@ -205,20 +200,18 @@ function collectFrameRefs(response: unknown, into: Set<string>): void {
 
 /** Close-time GC of ORPHANED owned media. Removes `library/<id><ext>` files that no PERSISTED
  *  reference — the catalog, the current on-disk timeline, or any chat checkpoint (before/after) —
- *  can restore. Best-effort: a missing library dir / fs without directory listing is a no-op. Returns
- *  the file names removed, each proven gone, and the orphans that stay, with why (for the log/tests). */
-export async function sweepOwnedMedia(
-  store: ProjectStoreAccess,
-): Promise<{ removed: string[]; kept: { file: string; reason: string }[] }> {
-  if (!store.canRescanLibrary) return { removed: [], kept: [] }; // needs readDir + readBytes
+ *  can restore. Best-effort: individual removals swallow errors, and a missing library dir / fs
+ *  without directory listing is a no-op. Returns the file names removed (for logging/tests). */
+export async function sweepOwnedMedia(store: ProjectStoreAccess): Promise<{ removed: string[] }> {
+  if (!store.canRescanLibrary) return { removed: [] }; // needs readDir + readBytes
   const libDir = joinPath(store.projectDir, "library");
   let entries: { name: string; isDirectory: boolean }[];
   try {
     entries = await store.readDir(libDir);
   } catch {
-    return { removed: [], kept: [] }; // no library dir yet
+    return { removed: [] }; // no library dir yet
   }
-  if (!entries.length) return { removed: [], kept: [] };
+  if (!entries.length) return { removed: [] };
 
   // Every PERSISTED reference. FAIL-CLOSED (blocker 2 / owner Q4): when a reference source EXISTS but
   // is corrupt or unreadable, or a damaged copy of one is kept aside, no owned file can be proven an
@@ -230,10 +223,10 @@ export async function sweepOwnedMedia(
     refs = await projectReferences(store);
   } catch (e) {
     reportKeptEverything(e, "project.gc.sweep", store);
-    return { removed: [], kept: [] };
+    return { removed: [] };
   }
 
-  const owned: string[] = [];
+  const removed: string[] = [];
   for (const e of entries) {
     if (e.isDirectory) continue;
     // A file still being written, or left by a writer that died: the temp sweep's (projectTemps.ts),
@@ -241,40 +234,14 @@ export async function sweepOwnedMedia(
     if (isTempName(e.name)) continue;
     // A library file is `<id><ext>`; an owned one's id is `media_<hash>`.
     if (!e.name.startsWith("media_") || refs.names(e.name)) continue; // non-owned, or still named -> keep
-    owned.push(e.name);
+    try {
+      await store.remove(joinPath(libDir, e.name));
+      removed.push(e.name);
+    } catch {
+      continue;
+    }
   }
-  // Reported removed only once gone: a file something still holds stays for the next close, and is reported kept with
-  // why (art-daddy/backlog#824). The waits are short, because the project is closing. What the project names is read
-  // again after every wait, right before each try (libraryRemove.ts): another session that opens the project as this
-  // one closes can name a file meanwhile, and it stays.
-  const removals = await removeLibraryFiles(
-    store,
-    owned.map((name) => `library/${name}`),
-    { releaseWaitMs: 1000, retryDelaysMs: [100, 300] },
-  );
-  // A file the project names again meanwhile is media again, not an orphan the sweep could not remove.
-  const kept = removals.flatMap((r, i) =>
-    r.removed || r.reason === NAMED_AGAIN
-      ? []
-      : [{ file: owned[i], reason: r.reason ?? "the file could not be removed" }],
-  );
-  reportKeptOrphans(kept, store);
-  return { removed: owned.filter((_, i) => removals[i].removed), kept };
-}
-
-/** Report the orphans a close sweep could not remove: path-free (how many, and the system's error codes; a reason can
- *  quote a path) and keyed by the project's id. They stay for the next close (art-daddy/backlog#824). */
-function reportKeptOrphans(kept: readonly { reason: string }[], store: ProjectStoreAccess): void {
-  if (!kept.length) return;
-  const codes = [
-    ...new Set(kept.map((k) => /os error \d+/i.exec(k.reason)?.[0] ?? "no system error code")),
-  ];
-  captureError(new Error("the close sweep kept unused library files it could not remove"), {
-    scope: "project.gc.kept",
-    projectId: projectIdOfDir(store.projectDir),
-    kept: kept.length,
-    codes: codes.join(", "),
-  });
+  return { removed };
 }
 
 // ── Artifact cache GC ────────────────────────────────────────────────────────
@@ -339,34 +306,26 @@ export async function sweepArtifactCache(
     if (!sub.isDirectory) continue; // stray top-level file: leave it, we didn't put it there
     if (CACHE_KEEP_ALWAYS.has(sub.name)) continue;
     const assetDerived = CACHE_ASSET_DERIVED.has(sub.name);
-    const subDir = joinPath(cacheDir, sub.name);
     let entries: { name: string; isDirectory: boolean }[];
     try {
-      entries = await store.readDir(subDir);
+      entries = await store.readDir(joinPath(cacheDir, sub.name));
     } catch {
       continue;
     }
-    const tried: string[] = [];
     for (const e of entries) {
       if (e.isDirectory) continue; // one level deep; scratch folders are the temp sweep's
       // A temp is not its asset's artifact: a half-built proxy carries the asset's key, and was kept
       // for as long as the asset lived. The temp sweep (projectTemps.ts) removes it once stale.
       if (isTempName(e.name)) continue;
+      const rel = `${sub.name}/${e.name}`;
       if (refs.mentions(e.name)) continue; // a checkpoint/timeline/catalog can still reach it
       if (assetDerived && liveKeys.some((k) => e.name.includes(k))) continue; // still-live asset
       try {
-        await store.removeFile(joinPath(subDir, e.name));
-        tried.push(e.name);
+        await store.remove(joinPath(cacheDir, rel));
+        removed.push(rel);
       } catch {
         continue;
       }
-    }
-    if (!tried.length) continue;
-    // Reported removed only once the disk proves it gone: a file system without a way to remove a file takes the
-    // removal and does nothing, and the desktop's listing leaves out an entry it could not read (art-daddy/backlog#824).
-    for (const name of tried) {
-      const p = await presenceOf(store, joinPath(subDir, name));
-      if (p.state === "absent") removed.push(`${sub.name}/${name}`);
     }
   }
   return { removed };
