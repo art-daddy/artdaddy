@@ -6377,7 +6377,10 @@ describe("the rung an export is built at", () => {
         run: async (program, args, ...options) => {
           if (program === "ffmpeg") argv = args;
           // The export's load asks each video source for its decoded frame (decodedFrames.ts): this one is 1080p at 8 bits.
-          if (program === "ffprobe" && args.includes("stream=width,height,pix_fmt"))
+          if (
+            program === "ffprobe" &&
+            args.some((arg) => arg.startsWith("stream=width,height,pix_fmt"))
+          )
             return {
               code: 0,
               stdout: JSON.stringify({
