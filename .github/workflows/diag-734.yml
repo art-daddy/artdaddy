@@ -1,0 +1,105 @@
+# TEMPORARY (art-daddy/backlog#734): red-first evidence for the Windows real-browser lane's open-timeouts, run on
+# GitHub's own windows-latest runner because the lab PC's Windows 11 kernel does not show the bug. Lives only on the
+# branch work/b734-win-browser-diag and is never merged.
+#
+#   probe: the runner's kernel and the lane's Chrome, with and without TcpPortRandomizationWin (SO_RANDOMIZE_PORT):
+#          how many fresh loopback connects fail with WSAENOBUFS / net::ERR_NO_BUFFER_SPACE, and whether the local
+#          ports are random; then e2e/ui/loopbackPorts.spec.ts against staging's playwright.config.ts (must fail) and
+#          against the fix (must pass).
+#   lane:  the Windows browser job of ci.yml, unchanged, on the fix: one more run of the lane.
+name: diag-734 (temporary)
+
+on:
+  push:
+    branches: [work/b734-win-browser-diag]
+  workflow_dispatch:
+
+jobs:
+  probe:
+    name: loopback connect probe (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - name: Runner image, OS build, browsers and the TCP port settings
+        shell: pwsh
+        run: |
+          "ImageOS=$env:ImageOS ImageVersion=$env:ImageVersion"
+          $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+          "OS: $($cv.ProductName) $($cv.DisplayVersion) build $($cv.CurrentBuild).$($cv.UBR)"
+          "Chrome: $((Get-Item 'C:\Program Files\Google\Chrome\Application\chrome.exe').VersionInfo.ProductVersion)"
+          "Edge: $((Get-Item 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe').VersionInfo.ProductVersion)"
+          netsh int ipv4 show dynamicport tcp
+          netsh int ipv4 show excludedportrange protocol=tcp
+          python --version
+      - name: Kernel - 100,000 connects with SO_RANDOMIZE_PORT, then 100,000 without
+        run: python scripts/ci/diag734/connectprobe.py 100000
+      - run: npm ci
+      - run: npm i --no-save @playwright/test@1.61.1
+      - run: npx playwright install chromium
+      - name: The lane's Chrome - 100,000 fresh loopback connections as the lane launches it, then with the fix
+        run: node scripts/ci/diag734/chromeprobe.js 100000 default,fixed 24
+      - name: Chrome keeps only the last --disable-features (shadowed)
+        run: node scripts/ci/diag734/chromeprobe.js 3000 shadowed 24
+      - name: Edge (WebView2's engine) - 50,000 fresh loopback connections, default switches
+        env:
+          PROBE_CHANNEL: msedge
+        run: node scripts/ci/diag734/chromeprobe.js 50000 default 24
+      - name: Guard spec RED - against staging's playwright.config.ts (235a2ef4), it must fail
+        shell: bash
+        run: |
+          git show 235a2ef4:playwright.config.ts > playwright.staging.config.ts
+          if npx playwright test -c playwright.staging.config.ts e2e/ui/loopbackPorts.spec.ts --project chromium --reporter=list; then
+            echo "::error::loopbackPorts.spec.ts passed against staging's config: it does not catch the randomized ports"
+            exit 1
+          fi
+          echo "RED as expected"
+      - name: Guard spec GREEN - against the fix
+        run: npx playwright test e2e/ui/loopbackPorts.spec.ts --project chromium --reporter=list
+
+  lane:
+    name: real-browser UI + compositor pixels (windows-latest), copy on the fix
+    timeout-minutes: 200
+    runs-on: windows-latest
+    env:
+      ARTDADDY_E2E_SKIP_SIDECARS: "whisper-cli,yt-dlp,artdaddy-browser"
+      ARTDADDY_BROWSER_STEP_MINUTES: "180"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm i --no-save @playwright/test@1.61.1
+      - run: npx playwright install --with-deps chromium webkit
+      - run: node scripts/fetch-sidecars.mjs --only ffmpeg,ffprobe
+      - name: Folder for the browser results and times
+        run: |
+          node -e "require('node:fs').mkdirSync('reports/qa/browser', { recursive: true })"
+      - name: Real browser UI and compositor pixels
+        timeout-minutes: 180
+        env:
+          PLAYWRIGHT_JSON_OUTPUT_NAME: reports/qa/browser/results.json
+          ARTDADDY_TIMING_FILE: reports/qa/browser/timing.jsonl
+        run: npm run e2e:ui -- --reporter=list,json,./scripts/ci/browserHangWatch.mjs
+      - name: Report browser tests that passed only on a retry
+        if: always()
+        continue-on-error: true
+        run: node scripts/ci/browserFlakeReport.mjs reports/qa/browser/results.json
+      - name: Preserve real browser results and failure artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diag734-browser-windows-latest-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: |
+            reports/qa/browser/**
+            test-results/**
+          if-no-files-found: warn
+          retention-days: 7
