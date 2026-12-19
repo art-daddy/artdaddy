@@ -630,35 +630,61 @@ function reachOf(filter: string): number {
   return 0;
 }
 
+/** The formats a contained clip's bands are cut in (barsFill): 4:4:4 with alpha, which lut and fillborders take as they
+ *  are. gbrap10le and 12le stay in theirs: the bundled ffmpeg, converting back from 16 bits to them, gave alpha 0 as 2 of
+ *  1023 (measured). */
+const BAND_FORMATS = "yuva444p|gbrap|yuva444p16le|gbrap16le|gbrap10le|gbrap12le";
+
+/** art-daddy/backlog#771, reviewed four times: the bars padded before a `custom` effect when a built-in effect after it
+ *  reads around each pixel (a blur, sharpening, clarity, denoise; `reach`, how far they read in all, reachOf). Black bars
+ *  there took a blur of the picture's edges to their black (135 where the picture is 235). Only the bars' rectangles are
+ *  filled: each edge line of the picture, its alpha set to 0, is repeated `k` pixels out (fillborders), the picture goes
+ *  between them unchanged (hstack, then vstack), and the whole is padded and cropped to the box with the picture where the
+ *  pad puts it. So the picture's own pixels and alpha pass as they are, translucent ones included, the bars stay clear, and
+ *  a picture that fills its box crops every band off: the frame the pad gives, bit for bit (measured on the bundled
+ *  ffmpeg). The plan does not know a video's size, so such a clip still carries the text. The bands are cut in formats of
+ *  their own (BAND_FORMATS, with `scale` either side), so the custom still gets the pad's format. `k`: twice the reach (a
+ *  gaussian blur's tail beyond three sigmas) and at most half the box, the widest a bar is; beyond it the bars stay black.
+ *  Left as they are: a custom that sets the bars' alpha shows the bands where it showed black; a custom that crops, scales
+ *  or moves the picture moves the bands with it; a picture with an odd width or height in 4:2:0 or 4:2:2 keeps the last
+ *  column or row the pad drops; lut tops a deep planar-RGB band at 255/256 of white; gbrap14le, which lut and fillborders
+ *  do not take, leaves the bands' alpha at 32 of 16383; ffmpeg's blur only nears a repeated edge at a picture's right and
+ *  bottom edges, where the bands repeat it exactly, so detail on those edges blurs as on the left and top ones and not as
+ *  on the same picture with no bars (a white column beside black at sigma 1: 189, with no bars 176). */
+function barsFill(w: number, h: number, reach: number, clip: number): string {
+  const k = 2 * Math.ceil(Math.min(2 * reach + 2, Math.max(w, h) / 2 + 2) / 2);
+  const cut = `scale,format=pix_fmts=${BAND_FORMATS},lut=c0=val:c1=val:c2=val:c3=0`;
+  const across = `pad=${2 * k - 1}:ih:${k - 1}:0,fillborders=left=${k - 1}:right=${k - 1},crop=${k}:ih:0:0,scale`;
+  const down = `pad=iw:${2 * k - 1}:0:${k - 1},fillborders=top=${k - 1}:bottom=${k - 1},crop=iw:${k}:0:0,scale`;
+  const n = clip;
+  return (
+    `split=3[bfl${n}][bfp${n}][bfr${n}];` +
+    `[bfl${n}]crop=1:ih:0:0:exact=1,${cut},${across}[bfa${n}];` +
+    `[bfr${n}]crop=1:ih:iw-1:0:exact=1,${cut},${across}[bfb${n}];` +
+    `[bfa${n}][bfp${n}][bfb${n}]hstack=inputs=3,split=3[bft${n}][bfh${n}][bfu${n}];` +
+    `[bft${n}]crop=iw:1:0:0:exact=1,${cut},${down}[bfc${n}];` +
+    `[bfu${n}]crop=iw:1:0:ih-1:exact=1,${cut},${down}[bfd${n}];` +
+    `[bfc${n}][bfh${n}][bfd${n}]vstack=inputs=3,` +
+    `pad=${w + 2 * k}:${h + 2 * k}:(ow-iw)/2:(oh-ih)/2:color=black@0,crop=${w}:${h}:${k}:${k}`
+  );
+}
+
 /** art-daddy/backlog#771: a contained clip's grade and effects from its first `custom` effect on (`customs`: the index in
  *  `preAlpha` of each custom's text), which run on the box with its bars. A custom is raw ffmpeg text and runs as it is.
  *  Each run of built-in effects between them keeps the bars' alpha: it works on the colour alone, and the alpha that
  *  leaves (a chroma key's, else opaque) is multiplied by the box's (blend's `c3_mode=multiply`; the colour is the effects').
  *  Run on the box itself, a chroma key wrote the bars' alpha over, and denoise, vignette, a blur or grain, with no alpha
  *  format, painted them (measured on the bundled ffmpeg). The format before the split: split takes one format for all its
- *  outputs, so the colour branch's could otherwise take the alpha off both. `clip` keeps the labels apart.
- *  Reviewed three times: an effect that reads around each pixel (a blur, sharpening, clarity, denoise) read the bars' black
- *  at the picture's edges, which a blur took to 135 where the picture is 235. Before such a run the bars' colour is the
- *  picture's, spread out from its edges (its blur weighted by its alpha, in float, which reaches some 60 pixels a sigma
- *  before it runs out, so the sigma grows with how far the run reads), laid under the picture by its alpha; a run that
- *  reads each pixel alone keeps the graph it had. The overlay that lays it takes 8-bit formats alone, so such a box (and a
- *  custom and pad before it that take any format) runs in 8 bits. */
+ *  outputs, so the colour branch's could otherwise take the alpha off both. `clip` keeps the labels apart. */
 function onTheBox(preAlpha: readonly string[], customs: readonly number[], clip: number): string[] {
   const out: string[] = [];
   let run: string[] = [];
   const keepBars = (): void => {
     if (run.length === 0) return;
     const n = `${clip}n${out.length}`;
-    const reach = Math.max(...run.map(reachOf));
-    const spread =
-      reach > 0
-        ? `split=3[fxo${n}][fxw${n}][fxi${n}];` +
-          `[fxw${n}]format=pix_fmts=gbrapf32le,premultiply=inplace=1,gblur=sigma=${Math.max(1, Math.ceil(reach / 60))},unpremultiply=inplace=1[fxu${n}];` +
-          `[fxi${n}]alphaextract,negate[fxv${n}];[fxu${n}][fxv${n}]alphamerge[fxf${n}];[fxo${n}][fxf${n}]overlay=format=auto,`
-        : "";
     out.push(
       `${BARS_FORMAT},split=2[fxc${n}][fxm${n}];` +
-        `[fxc${n}]${spread}format=pix_fmts=${OPAQUE},${run.join(",")},format=pix_fmts=${PLANAR_ALPHA}[fxg${n}];` +
+        `[fxc${n}]format=pix_fmts=${OPAQUE},${run.join(",")},format=pix_fmts=${PLANAR_ALPHA}[fxg${n}];` +
         `[fxm${n}]format=pix_fmts=${PLANAR_ALPHA}[fxa${n}];[fxg${n}][fxa${n}]blend=c3_mode=multiply`,
     );
     run = [];
@@ -2449,7 +2475,8 @@ function buildSingleRenderCommand(
           // (scene.ts fitRects). A `custom` effect is raw ffmpeg text written against the box WITH its bars (a `crop=300:150` of a
           // 320 x 180 box: on the picture alone, 180 x 180, ffmpeg refuses it and the whole export fails), so the bars go in just
           // before it, and it, the effects after it and the glow see the box as they always did: the built-in effects after it keep
-          // the bars' alpha (onTheBox), and the glow's bloom leaves the bars out (below). A clip with nothing to run on its
+          // the bars' alpha (onTheBox), those that read around each pixel read the picture's edges repeated into the bars, not
+          // their black (barsFill), and the glow's bloom leaves the bars out (below). A clip with nothing to run on its
           // picture keeps its graph. The pad before a custom takes every format with alpha the pad does (BARS_BEFORE_CUSTOM),
           // so a custom that ends in a format of its own gets it, a 10-bit one included. `copy` before the pad when a grade,
           // an effect or a bloom runs before it: the pad hands the filter before it a frame with room for the bars, and lifted
@@ -2466,16 +2493,22 @@ function buildSingleRenderCommand(
           } else {
             glowOnBars = true;
             const onBox = onTheBox(r.preAlpha, r.customs, i);
+            const reach = r.preAlpha.reduce(
+              (sum, filter, k) =>
+                k > customFrom && !r.customs.includes(k) ? sum + reachOf(filter) : sum,
+              0,
+            );
+            const bars = reach > 0 ? barsFill(w, h, reach, i) : pad;
             if (customFrom > 0)
               graded = [
                 ...r.preAlpha.slice(0, customFrom),
                 BARS_BEFORE_CUSTOM,
                 "copy",
-                pad,
+                bars,
                 ...onBox,
               ];
             else {
-              pixels.push(BARS_BEFORE_CUSTOM, pad);
+              pixels.push(BARS_BEFORE_CUSTOM, bars);
               graded = onBox;
             }
           }

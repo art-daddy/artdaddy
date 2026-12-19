@@ -15,8 +15,9 @@
 // column, and a custom that shrinks or enlarges it is drawn from the box's corner, every pixel of it, as it always was.
 // The built-in effects after a custom keep the bars transparent too (each video effect of the catalog is walked after
 // one), those that read around each pixel (classed from the registry) draw a light grey square to its edges as they draw
-// it with no bars, and a glow after a custom blooms the picture alone. Every colour knob draws a contained white square as
-// it draws it with no bars (lifted blacks once drew the layer beneath through it).
+// it with no bars, and draw stripes that a custom leaves translucent, with bars or none, as they draw them with no bars
+// (only the bars are filled), and a glow after a custom blooms the picture alone. Every colour knob draws a contained
+// white square as it draws it with no bars (lifted blacks once drew the layer beneath through it).
 // Run: npx vitest run --config vitest.smoke.config.ts src/timeline/containBars.smoke.e2e.ts
 import { spawn } from "node:child_process";
 import { promises as fsp } from "node:fs";
@@ -53,6 +54,11 @@ let whiteSquare: string;
 /** A light grey square (luma 181), without loss: no effect at its strongest takes it to full white, where an edge drawn
  *  wrong could not show. */
 let greySquare: string;
+/** Black and white stripes (columns 3 and 4 of every 8 white), without loss, the size of the canvas and a square: detail
+ *  that a blur of the picture laid under it would smear. The square's run from its right edge (mirrored), so its first
+ *  column is white beside black (TRANSLUCENT says why that edge). */
+let stripes: string;
+let stripeSquare: string;
 let lut: string;
 
 /** Where a picture lands on the canvas, in pixels: [x, x + w) by [y, y + h). */
@@ -385,6 +391,22 @@ beforeAll(async () => {
   whiteLayer = await solid("white", "white", `${W}x${H}`, lossless);
   whiteSquare = await solid("white-square", "white", `${SQUARE.w}x${SQUARE.h}`, lossless);
   greySquare = await solid("grey-square", "0xC0C0C0", `${SQUARE.w}x${SQUARE.h}`, lossless);
+  const striped = async (name: string, size: string, mirrored = false) => {
+    const file = path.join(dir, `${name}.mp4`);
+    const lines = "geq=lum='16+219*between(mod(X,8),3,4)':cb=128:cr=128";
+    await ff([
+      "-y",
+      "-f",
+      "lavfi",
+      "-i",
+      `color=c=black:s=${size}:r=${FPS}:d=1,${lines}${mirrored ? ",hflip" : ""}`,
+      ...lossless,
+      file,
+    ]);
+    return file;
+  };
+  stripes = await striped("stripes", `${W}x${H}`);
+  stripeSquare = await striped("stripe-square", `${SQUARE.w}x${SQUARE.h}`, true);
   // A LUT that turns red over (the one exportRange.smoke.e2e.ts grades with).
   lut = path.join(dir, "contain-bars.cube");
   const rows = ['TITLE "Contain bars"', "LUT_3D_SIZE 2", "DOMAIN_MIN 0 0 0", "DOMAIN_MAX 1 1 1"];
@@ -704,6 +726,65 @@ for (const type of SPATIAL)
         ).toBeLessThanOrEqual(1);
       }
     }, 120_000);
+
+// art-daddy/backlog#771, reviewed four times: the fill that gave the edge walk above the picture's edges in the bars was laid
+// under every pixel by what its alpha leaves (a blur of the picture), so a custom that leaves the picture itself translucent
+// had its detail blurred before the effect, bars or none: black and white stripes at alpha 64 of 255, a blur of radius 0.1
+// after the custom, drawn over red with no bars at all, came out 66 67 75 106 106 75 67 66 across a white pair where they
+// are 65 65 65 119 119 65 65 65 (the bundled ffmpeg). Only the bars are filled now (barsFill), from the picture's edge lines:
+// a translucent clip that fills its box draws as the same clip stretched, and a translucent picture with bars (its alpha a
+// quarter of the box's, so the bars stay clear) draws as the same picture with no bars, every pixel of it, its edges
+// included, in the export and in a look. Its white column beside black is its left edge: ffmpeg's blur repeats a picture's
+// left and top edges past them exactly but only nears that at its right and bottom ones, and the fill repeats every edge
+// exactly. Such a column, opaque, at sigma 1, is 189 with its edge repeated, 176 at ffmpeg's right edge and 139 beside
+// black bars (measured on the bundled ffmpeg), so stripes that ended white at the right edge drew 4 levels off the picture
+// with no bars there.
+const TRANSLUCENT: Array<{
+  name: string;
+  media: () => string;
+  alpha: string;
+  radius: number;
+  without: Any;
+  row: [from: number, to: number];
+}> = [
+  {
+    name: "a translucent clip that fills its box, blurred after a custom, draws as the same clip stretched",
+    media: () => stripes,
+    alpha: "64",
+    radius: 0.1,
+    without: { fit: "stretch" },
+    row: [120, 128],
+  },
+  {
+    name: "a translucent picture with bars, blurred after a custom, draws as the same picture with no bars, its edges included",
+    media: () => stripeSquare,
+    alpha: "'alpha(X,Y)/4'",
+    radius: 1,
+    without: UNPADDED,
+    row: [SQUARE.x - 2, SQUARE.x + 6],
+  },
+];
+for (const { name, media, alpha, radius, without, row } of TRANSLUCENT)
+  it(
+    name,
+    async () => {
+      const custom = `format=yuva444p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a=${alpha}`;
+      const fields = { effects: [effect("custom", { expr: custom }), effect("blur", { radius })] };
+      const tag = `translucent-${alpha.replace(/\W+/g, "-")}`;
+      const luma = (frame: Buffer): string =>
+        [...frame.subarray((H / 2) * W + row[0], (H / 2) * W + row[1])].join(" ");
+      for (const [kind, render] of RENDERS) {
+        const got = await render(scene(fields, media()), tag);
+        const want = await render(scene({ ...fields, ...without }, media()), `${tag}-without`);
+        const off = worst(got, want, () => true);
+        expect(
+          off.diff,
+          `${kind}: off the clip with no bars at ${off.at}; the middle row's luma from column ${row[0]}: ${luma(got)}, with no bars ${luma(want)}`,
+        ).toBeLessThanOrEqual(1);
+      }
+    },
+    120_000,
+  );
 
 // art-daddy/backlog#771, reviewed three times, then its CI: the filter before the bars' pad wrote the pad's own frame, which
 // is wider than the picture, and lifted blacks (colorlevels, in a format with alpha after round 3) wrote it wrongly when the
