@@ -8,12 +8,18 @@ import { GET_MORE_CREDITS, isOutOfCredits } from "../lib/outOfCredits";
 // refusal made while paid plans are open says them.
 const NOT_ENOUGH = "You don't have enough credits";
 
+/** Does `text` refuse a request for not enough credits (one that needs more than is left), and not also say credits ran
+ *  out? Only a refusal made while paid plans are open says these words. */
+export function saysNotEnoughCredits(text: string | undefined): boolean {
+  return !!text?.includes(NOT_ENOUGH) && !isOutOfCredits(text);
+}
+
 /** Whether "Get more credits" is offered beside `text`: a refusal for not enough credits (a request that needs more than is
  *  left), made while paid plans are open. A text that also says credits ran out already carries that offer
  *  (`DiscordCreditsCta`), so the way out is offered once. */
 export function useNotEnoughCreditsOffer(text: string | undefined): boolean {
   const plansOpen = useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
-  return plansOpen && !!text?.includes(NOT_ENOUGH) && !isOutOfCredits(text);
+  return plansOpen && saysNotEnoughCredits(text);
 }
 
 /** "Get more credits" beside a refusal for not enough credits, opening the plans screen as the out-of-credits offer does.

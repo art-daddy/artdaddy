@@ -99,6 +99,7 @@ import { useCompatibility } from "../update/compatibility";
 import { composeModelText } from "../agent/compose";
 import { __resetDocuments } from "../agent/documents";
 import type { Attachment } from "../api/types";
+import { endBilling, grantBilling } from "../test/billingKit";
 import { makePdf } from "../test/pdfWriter";
 import { ProjectDisk } from "../test/projectDisk";
 import { agentToolContext } from "../tools/agentStore";
@@ -1021,6 +1022,143 @@ describe("ChatView", () => {
       __resetBillingRequests();
       vi.unstubAllGlobals();
     }
+  });
+
+  // The owner's words of 19 Dec (art-daddy/backlog#846, round 4): "put the "Get more credits" button in the agent's
+  // response as well instead of pointing like: bottom right, top right etc. show the same button as on the top right
+  // within the chat itself". Under the agent's reply to a refusal for credits, once the reply has finished; never where
+  // paid plans are closed. Through the REAL refusals' words.
+  describe("Get more credits under the agent's reply to a refusal for credits", () => {
+    const OFFER = { name: "Get more credits" };
+    const REPLY = "You've run out of credits, so I couldn't make the picture.";
+    /** A turn in which a paid tool was refused with `error`, and the agent replied. */
+    const refusedTurn = (error: string, status = "done") => ({
+      id: "t1",
+      userText: "make an opening picture of a paper boat",
+      attachments: [],
+      parts: [
+        { kind: "tool_call", call_id: "c1", name: "generate_image", args: { prompt: "a boat" } },
+        { kind: "tool_result", call_id: "c1", name: "generate_image", ok: false, error },
+        { kind: "text", text: REPLY },
+      ],
+      status,
+    });
+    /** Every offer on the screen, and the last of them, which comes after the reply's words. */
+    const offersUnderTheReply = () => {
+      const offers = screen.getAllByRole("button", OFFER);
+      const last = offers[offers.length - 1];
+      expect(
+        screen.getByText(REPLY).compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      return { offers, last };
+    };
+
+    afterEach(() => {
+      endBilling();
+      __resetBillingRequests();
+    });
+
+    it("credits used up: the top bar's button under the reply, as well as the tool card's, and it opens the plans screen", async () => {
+      const { CreditLimitError } =
+        await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      grantBilling("live");
+      usageMock.billing = "live";
+      usageMock.over = true;
+      state.turns = [refusedTurn(new CreditLimitError({ used: 500, limit: 500 }).message)];
+      render(<ChatView />);
+      const { offers, last } = offersUnderTheReply();
+      expect(offers).toHaveLength(2);
+      expect(last).toHaveTextContent(/^Get more credits$/);
+      fireEvent.click(last);
+      expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+    });
+
+    it("a request that needed more credits than were left: the same", async () => {
+      const usage = await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                metered: true,
+                used: 460,
+                limit: 500,
+                remaining: 40,
+                over: false,
+                billing: "live",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+        ),
+      );
+      try {
+        await usage.refreshUsage();
+        usageMock.billing = "live";
+        const notEnough = new usage.CreditLimitError({
+          scope: "user",
+          used: 460,
+          limit: 500,
+          remaining: 40,
+          requested: 200,
+        }).message;
+        state.turns = [refusedTurn(notEnough)];
+        render(<ChatView />);
+        const { offers, last } = offersUnderTheReply();
+        expect(offers).toHaveLength(2);
+        fireEvent.click(last);
+        expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+      } finally {
+        usage.clearUsage();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("a background job refused for credits: under the agent's reply to its note, as well as the note's own", async () => {
+      const { CreditLimitError } =
+        await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      grantBilling("live");
+      usageMock.billing = "live";
+      usageMock.over = true;
+      const error = new CreditLimitError({ used: 500, limit: 500 }).message;
+      state.turns = [
+        {
+          id: "t1",
+          system: true,
+          userText: `Background work you started earlier has finished:\n- an image FAILED: ${error}`,
+          attachments: [],
+          parts: [{ kind: "text", text: REPLY }],
+          status: "done",
+        },
+      ];
+      render(<ChatView />);
+      const { offers, last } = offersUnderTheReply();
+      expect(offers).toHaveLength(2);
+      fireEvent.click(last);
+      expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+    });
+
+    it("not while the reply is still being written, not for a failure that is not about credits, and never with paid plans closed", async () => {
+      const { CreditLimitError } =
+        await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      const outOf = new CreditLimitError({ used: 500, limit: 500 }).message;
+      usageMock.billing = "live";
+      usageMock.over = true;
+      state.turns = [refusedTurn(outOf, "streaming")];
+      const writing = render(<ChatView />);
+      expect(screen.getAllByRole("button", OFFER)).toHaveLength(1); // the tool card's own
+      writing.unmount();
+
+      state.turns = [refusedTurn("The image model could not make this picture.")];
+      const other = render(<ChatView />);
+      expect(screen.queryByRole("button", OFFER)).toBeNull();
+      other.unmount();
+
+      usageMock.billing = undefined;
+      state.turns = [refusedTurn(outOf)];
+      render(<ChatView />);
+      expect(screen.queryByRole("button", OFFER)).toBeNull();
+    });
   });
 
   // Review of art-daddy/artdaddy#235: Get more credits opens Plans & credits in place of the project, which takes the

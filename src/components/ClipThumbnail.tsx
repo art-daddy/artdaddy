@@ -59,6 +59,10 @@ const stop = (e: SyntheticEvent) => e.stopPropagation();
  *  that needs more credits than are left. The whole of what the job note says is the clip's tooltip. */
 const NOT_ENOUGH_HEADLINE = "Not enough credits.";
 
+/** What a failed clip says while free AI is paused for everyone (the owner's words for a clip, 19 Dec); its tooltip keeps
+ *  the whole sentence. */
+const PAUSED_HEADLINE = "Free AI paused.";
+
 /** A failed clip whose generation was refused for credits, where paid plans are open: the case in the words the other
  *  surfaces use (credit limit reached, free AI paused for everyone, or not enough credits for this request) and, under
  *  it, Get more credits. The whole of what the person is told is the tooltip over both, so a clip too short for the
@@ -78,12 +82,13 @@ export function CreditRefusedClip({
   const outOfCredits = plans && isOutOfCredits(reason);
   if (!notEnough && !outOfCredits) return otherwise;
   // Said as the job note says it: the pause for everyone while it lasts, otherwise the credit limit.
-  const headline = notEnough ? NOT_ENOUGH_HEADLINE : paused ? FREE_AI_PAUSED : CREDIT_LIMIT_REACHED;
+  const said = notEnough ? NOT_ENOUGH_HEADLINE : paused ? FREE_AI_PAUSED : CREDIT_LIMIT_REACHED;
+  const headline = said === FREE_AI_PAUSED ? PAUSED_HEADLINE : said;
   return (
     <span className="pointer-events-none absolute inset-0 z-[1] flex flex-col justify-center overflow-hidden bg-red-950 px-2 text-[11px] leading-[14px] text-red-200">
       <span
         className="pointer-events-auto flex min-w-0 flex-col items-start"
-        title={notEnough ? words : (wordsToSay(reason) ?? headline)}
+        title={notEnough ? words : (wordsToSay(reason) ?? said)}
       >
         <span className="max-w-full truncate font-semibold">{headline}</span>
         {/* The clip drags on pointer down and selects on click: a click on the offer opens plans and does neither. */}

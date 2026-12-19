@@ -70,11 +70,12 @@ import { plainFailure } from "../timeline/exportWords";
 import { __setExportFlag } from "../api/exportFlags";
 import { SECTIONS, SHORTCUTS, shortcutLabels } from "../timeline/shortcuts";
 import { useChat } from "../store/chat";
-import { clearUsage, markOverLimit, refreshUsage } from "../api/usage";
+import { creditWallFromBody } from "../api/creditWall";
+import { clearUsage, refreshUsage } from "../api/usage";
 import BillingNavigator from "../billing/BillingNavigator";
 import { __resetBillingRequests } from "../billing/returnLink";
+import { useBilling } from "../billing/store";
 import { samples } from "../test/billingKit";
-import StatusBar from "./StatusBar";
 
 type ToolReply = {
   ok: boolean;
@@ -692,125 +693,230 @@ describe("Help → Report a Problem…", () => {
   });
 });
 
-// The way to more credits beside the profile button (art-daddy/backlog#846): there while paid plans are open and the
-// account can make no paid call, which are the states in which the status bar offers its own way out, and never while
-// plans are closed. Through the REAL balance as /usage sets it, from the payloads the server produced.
+// The way to more credits beside the profile button (art-daddy/backlog#846). The owner's words of 19 Dec (round 4): "if a
+// user doesn't have an active subscription, then the "Get more credits" button stays permanently on the top right bar. If
+// there is an active subscription, then the button only shows up if the user runs out of credits". An active subscription
+// is what the account says (`can_topup`: a plan that is active, or whose renewal is being retried); running out is the
+// credits used up, free AI paused, or a request refused for needing more than is left, until the credits rise again. Never
+// while paid plans are closed. Through the REAL balance as /usage sets it and the REAL account as /billing/state says it,
+// from the payloads the server produced.
 describe("Get more credits beside the profile button", () => {
   const OFFER = { name: "Get more credits" };
   const FREE = samples.usage_free_account;
   const USED_UP = { ...FREE, used: 750, remaining: 0, over: true, pause_scope: "user" };
   const PAUSED = { ...FREE, used: 120, remaining: 630, over: true, pause_scope: "global" };
   const SOME_LEFT = { ...FREE, used: 710, remaining: 40 };
+  const SUBSCRIBER = samples.usage_subscriber;
+  const NO_PAID = { frozen: false, plan: 0, spendable: 0, topup: 0 };
+  // A paid account's limit is its free credits and what its wallet can spend, so it falls as paid credits are used.
+  const SUB_USED_UP = {
+    ...SUBSCRIBER,
+    used: 750,
+    limit: 750,
+    remaining: 0,
+    over: true,
+    pause_scope: "user",
+    wallet: NO_PAID,
+  };
+  const SUB_SOME_LEFT = {
+    ...SUBSCRIBER,
+    used: 750,
+    limit: 790,
+    remaining: 40,
+    wallet: { frozen: false, plan: 40, spendable: 40, topup: 0 },
+  };
 
-  async function balance(reply: Record<string, unknown>): Promise<void> {
+  /** The account /billing/state answers with; null answers with an error. */
+  let account: Record<string, unknown> | null = null;
+  let reply: Record<string, unknown> = FREE;
+  const asked: string[] = [];
+
+  const json = (body: unknown) =>
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { "Content-Type": "application/json" },
+    });
+
+  beforeEach(() => {
+    account = null;
+    asked.length = 0;
     vi.stubGlobal(
       "fetch",
-      vi.fn(
-        async () =>
-          new Response(JSON.stringify(reply), {
-            status: 200,
-            headers: { "Content-Type": "application/json" },
-          }),
-      ),
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input instanceof Request ? input.url : input);
+        asked.push(url);
+        if (url.endsWith("/billing/state"))
+          return account === null ? new Response("{}", { status: 503 }) : json(account);
+        return json(reply);
+      }),
     );
-    await act(async () => {
-      await refreshUsage();
-    });
-  }
+  });
 
   afterEach(() => {
     act(() => clearUsage());
+    useBilling.getState().reset();
     __resetBillingRequests();
     vi.unstubAllGlobals();
     authState.profile = null;
   });
 
-  it.each([
-    ["used up", USED_UP],
-    ["paused for everyone", PAUSED],
-  ])(
-    "credits %s: it sits left of the profile button and opens the plans screen",
-    async (_, reply) => {
-      authState.status = "unlocked";
-      authState.profile = {
-        display_name: "QA Person",
-        email: "qa@example.com",
-        image_url: "",
-        user_id: "u1",
-      };
-      await balance(reply);
-      render(
-        <MemoryRouter initialEntries={["/p/test"]}>
-          <MenuBar />
-          <BillingNavigator />
-          <Loc />
-        </MemoryRouter>,
-      );
-      const offer = screen.getByRole("button", OFFER);
-      expect(offer.nextElementSibling).toContainElement(
-        screen.getByRole("button", { name: /QA Person/ }),
-      );
-      fireEvent.click(offer);
-      await waitFor(() => expect(screen.getByTestId("loc")).toHaveTextContent("/billing"));
-    },
-  );
+  const settle = () =>
+    act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    });
 
-  it("is there exactly when the status bar offers its way out, for every balance the server sends, and never with plans closed", async () => {
-    const replies: Record<string, Record<string, unknown>> = {
+  async function balance(next: Record<string, unknown>): Promise<void> {
+    reply = next;
+    await act(async () => {
+      await refreshUsage();
+    });
+    await settle();
+  }
+
+  /** The server refuses one request for needing 200 credits with `remaining` left. */
+  function refuse(used: number, limit: number, remaining: number): void {
+    act(
+      () =>
+        void creditWallFromBody(
+          JSON.stringify({
+            detail: {
+              error: "credit_limit_reached",
+              scope: "user",
+              used,
+              limit,
+              remaining,
+              requested: 200,
+            },
+          }),
+        ),
+    );
+  }
+
+  const accountReads = () => asked.filter((url) => url.includes("/billing")).length;
+
+  it.each([
+    ["no plan, with credits", FREE, samples.state_new, null, true],
+    ["no plan, its credits used up", USED_UP, samples.state_new, null, true],
+    [
+      "no plan, refused a request for needing more than is left",
+      SOME_LEFT,
+      samples.state_new,
+      [710, 750, 40],
+      true,
+    ],
+    ["free AI paused for everyone", PAUSED, samples.state_new, null, true],
+    ["a plan, with credits", SUBSCRIBER, samples.state_subscribed, null, false],
+    ["a plan, its credits used up", SUB_USED_UP, samples.state_subscribed, null, true],
+    [
+      "a plan, refused a request for needing more than is left",
+      SUB_SOME_LEFT,
+      samples.state_subscribed,
+      [750, 790, 40],
+      true,
+    ],
+    [
+      "a plan whose renewal is being retried, with credits",
+      SUBSCRIBER,
+      samples.state_past_due,
+      null,
+      false,
+    ],
+    ["paid plans closed", samples.usage_billing_off, samples.state_new, null, false],
+  ] as const)("%s: shown is %s", async (_, usage, state, refused, shown) => {
+    account = state;
+    await balance(usage);
+    renderBar();
+    await settle();
+    if (refused) refuse(refused[0], refused[1], refused[2]);
+    expect(screen.queryByRole("button", OFFER) !== null).toBe(shown);
+    // Signed out: nothing of it stays.
+    act(() => clearUsage());
+    expect(screen.queryByRole("button", OFFER)).toBeNull();
+  });
+
+  it("sits left of the profile button and opens the plans screen", async () => {
+    authState.status = "unlocked";
+    authState.profile = {
+      display_name: "QA Person",
+      email: "qa@example.com",
+      image_url: "",
+      user_id: "u1",
+    };
+    account = samples.state_new;
+    await balance(FREE);
+    render(
+      <MemoryRouter initialEntries={["/p/test"]}>
+        <MenuBar />
+        <BillingNavigator />
+        <Loc />
+      </MemoryRouter>,
+    );
+    const offer = await screen.findByRole("button", OFFER);
+    expect(offer.nextElementSibling).toContainElement(
+      screen.getByRole("button", { name: /QA Person/ }),
+    );
+    fireEvent.click(offer);
+    await waitFor(() => expect(screen.getByTestId("loc")).toHaveTextContent("/billing"));
+  });
+
+  it("never with paid plans closed, for every balance the server sends, and the account is never asked for", async () => {
+    account = samples.state_new;
+    const replies = {
       ...Object.fromEntries(Object.entries(samples).filter(([name]) => name.startsWith("usage_"))),
       used_up: USED_UP,
       paused: PAUSED,
       some_left: SOME_LEFT,
     };
-    let offered = 0;
     for (const [name, open] of Object.entries(replies)) {
       const closed = Object.fromEntries(
         Object.entries(open).filter(([key]) => !["billing", "wallet", "free_grant"].includes(key)),
       );
-      for (const [state, reply] of [
-        [name, open],
-        [`${name}, plans closed`, closed],
-      ] as const) {
-        await balance(reply);
-        const top = render(
-          <MemoryRouter>
-            <MenuBar />
-          </MemoryRouter>,
-        );
-        const inTop = within(top.container).queryByRole("button", OFFER) !== null;
-        top.unmount();
-        const bar = render(<StatusBar />);
-        await act(async () => {}); // the status bar reads the balance again when it appears
-        const inBar =
-          within(bar.container).queryByRole("button", { name: /Get more credits/ }) !== null;
-        bar.unmount();
-        expect(inTop, state).toBe(inBar);
-        if (reply === closed) expect(inTop, state).toBe(false);
-        if (inTop) offered += 1;
-        act(() => clearUsage());
-      }
+      await balance(closed);
+      const top = renderBar();
+      await settle();
+      expect(screen.queryByRole("button", OFFER), name).toBeNull();
+      top.unmount();
     }
-    // used up, paused, and the four ways an account has no free credits yet: the walk saw the button at all
-    expect(offered).toBeGreaterThanOrEqual(6);
+    expect(accountReads()).toBe(0);
   });
 
-  it("is not there for one request that needs more than is left, and goes as soon as paid calls run again", async () => {
-    await balance(SOME_LEFT);
+  it("a plan's refusal for needing more than is left keeps it there until the credits rise", async () => {
+    account = samples.state_subscribed;
+    await balance(SUB_SOME_LEFT);
     renderBar();
-    act(() =>
-      markOverLimit({
-        error: "credit_limit_reached",
-        scope: "user",
-        used: 710,
-        limit: 750,
-        remaining: 40,
-        requested: 200,
-      }),
-    );
+    await settle();
     expect(screen.queryByRole("button", OFFER)).toBeNull();
-    await balance(USED_UP);
+    refuse(750, 790, 40);
     expect(screen.getByRole("button", OFFER)).toBeInTheDocument();
-    await balance(FREE);
+    await balance({ ...SUB_SOME_LEFT, used: 760, remaining: 30 }); // a little more spent: still short
+    expect(screen.getByRole("button", OFFER)).toBeInTheDocument();
+    await balance({ ...SUB_SOME_LEFT, limit: 1290, remaining: 540 }); // credits bought: more than before
     expect(screen.queryByRole("button", OFFER)).toBeNull();
+  });
+
+  it("follows the account: a plan bought hides it, and a plan that ended brings it back", async () => {
+    account = samples.state_new;
+    await balance(FREE);
+    renderBar();
+    expect(await screen.findByRole("button", OFFER)).toBeInTheDocument();
+    account = samples.state_subscribed; // paid for in the browser: the balance shows the plan's credits
+    await balance(SUBSCRIBER);
+    expect(screen.queryByRole("button", OFFER)).toBeNull();
+    account = samples.state_returning; // the plan ended: its credits went with it
+    await balance({ ...SUBSCRIBER, limit: 750, remaining: 750, wallet: NO_PAID });
+    expect(screen.getByRole("button", OFFER)).toBeInTheDocument();
+  });
+
+  it("is not shown before the account is known, and a read that failed is tried again with the next balance", async () => {
+    account = null;
+    await balance(FREE);
+    renderBar();
+    await settle();
+    expect(accountReads()).toBe(1);
+    expect(screen.queryByRole("button", OFFER)).toBeNull();
+    account = samples.state_new;
+    await balance({ ...FREE, used: 1, remaining: 749 });
+    expect(accountReads()).toBe(2);
+    expect(screen.getByRole("button", OFFER)).toBeInTheDocument();
   });
 });

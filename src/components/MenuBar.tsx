@@ -1,13 +1,11 @@
 // Premiere-style top menu bar (File / Edit / View / Window / Help). Lives above
 // the routed workspace, so it uses the URL (not route params) for the active
 // project and drives the projects + editor stores. New/Open/About open modals.
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useLocation } from "react-router-dom";
 
 import { apiBase, defaultApiBase, isApiBaseOverridden, setApiBase } from "../api/config";
 import { exportFlag } from "../api/exportFlags";
-import { getUsage, subscribeUsage } from "../api/usage";
-import { requestBillingScreen } from "../billing/returnLink";
 import { BRAND, PACKAGE_EXT } from "../brand";
 import AccountMenu from "./AccountMenu";
 import { useContractVersion } from "../contract/useContractVersion";
@@ -16,7 +14,6 @@ import { openDiscord } from "../lib/community";
 import { desktopStore } from "../lib/desktop";
 import { lastExportDir, rememberExportDir, savedToPath } from "../lib/exportDir";
 import { copyIntoProject } from "../lib/mediaLink";
-import { GET_MORE_CREDITS } from "../lib/outOfCredits";
 import { importFileByReference, MEDIA_EXTS, uploadFiles } from "../lib/upload";
 import { platform } from "../platform";
 import { useChat } from "../store/chat";
@@ -32,6 +29,7 @@ import { frameAtSeconds } from "../timeline/frames";
 import { summarizeRenderWorkload, type RenderWorkload } from "../timeline/renderPlan";
 import ExportDialog, { type ExportSettings } from "./ExportDialog";
 import { DiscordIcon } from "./DiscordIcon";
+import { TopBarGetMoreCredits } from "./GetMoreCreditsButton";
 import RecordDialog from "./RecordDialog";
 import { useRecordPanel } from "../store/recordPanel";
 import ImportProgress from "./ImportProgress";
@@ -650,7 +648,7 @@ export default function MenuBar() {
               Unsaved
             </span>
           )}
-          <GetMoreCreditsButton />
+          <TopBarGetMoreCredits />
           <AccountMenu />
         </div>
       </div>
@@ -742,24 +740,6 @@ function ExportBadge({ onClick }: { onClick: () => void }): JSX.Element | null {
     >
       <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" aria-hidden />
       {fraction === null ? "Exporting…" : `Exporting ${Math.round(fraction * 100)}%`}
-    </button>
-  );
-}
-
-/** "Get more credits" beside the profile button while paid plans are open and the account can make no paid call: its
- *  credits are used up, or free AI is paused for everyone. These are the states in which the status bar offers its
- *  own way out, and like it this opens the plans screen. Where paid plans are closed it is never there. */
-function GetMoreCreditsButton(): JSX.Element | null {
-  const usage = useSyncExternalStore(subscribeUsage, getUsage);
-  if (!usage.metered || usage.billing === undefined || !(usage.over || usage.globalPaused))
-    return null;
-  return (
-    <button
-      type="button"
-      onClick={() => requestBillingScreen("open")}
-      className="rounded bg-accent px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-indigo-500"
-    >
-      {GET_MORE_CREDITS}
     </button>
   );
 }

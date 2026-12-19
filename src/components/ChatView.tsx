@@ -20,6 +20,7 @@ import { getUsage, subscribeUsage } from "../api/usage";
 import { BRAND } from "../brand";
 import { isOutOfCredits, pausedWithPlansOpen } from "../lib/outOfCredits";
 import DiscordCreditsCta from "./DiscordCreditsCta";
+import GetMoreCreditsButton from "./GetMoreCreditsButton";
 import { listProjectFiles } from "../lib/files";
 import { onOsDragOver, onOsDrop, webOwnsFileDrops } from "../lib/osDrop";
 import {
@@ -38,7 +39,7 @@ import { compactNow, provideCompactNow } from "../store/compactNow";
 import { openCompactDialog } from "../store/compactDialog";
 import { LONG_WINDOW } from "../store/contextSize";
 import { attachDocument, isDocumentPath, provideDocumentReader } from "../store/documentReader";
-import { chatTitle, restoreOffer } from "../store/chatTranscript";
+import { chatTitle, restoreOffer, type Turn } from "../store/chatTranscript";
 import { useAuth } from "../store/auth";
 import { useEditor } from "../store/editor";
 import { onProjectJobsChanged, openedProjectJobs } from "../tools/genJobs";
@@ -84,10 +85,10 @@ import StatusLine from "./StatusLine";
 import ToolCalls from "./ToolCalls";
 import ExportCard from "./ExportCard";
 import SpeechCardPane from "./SpeechCardPane";
-import { buildRows, type SummaryContext } from "./toolSummary";
+import { buildRows, type SummaryContext, type TranscriptRow } from "./toolSummary";
 import { STARTER_PROMPTS } from "./starterPrompts";
 import { jobNoteSummary } from "./jobNoteSummary";
-import NotEnoughCreditsLink from "./NotEnoughCreditsLink";
+import NotEnoughCreditsLink, { saysNotEnoughCredits } from "./NotEnoughCreditsLink";
 import { Button, cn } from "./ui";
 import McpChip from "./McpChip";
 import { useProjectNotice } from "../store/projectNotice";
@@ -96,6 +97,22 @@ import { pickAttachPaths } from "./attachDialog";
 
 const COMPOSER_MIN_HEIGHT = 40;
 const COMPOSER_MAX_HEIGHT = 220;
+
+/** Does this finished turn reply to a refusal for credits, in the agent's own words? A tool refused for credits, or the
+ *  app's note of a background job refused for them, and then the agent's reply: the top bar's "Get more credits" follows
+ *  that reply (art-daddy/backlog#846). */
+function answersCreditRefusal(turn: Turn, rows: TranscriptRow[]): boolean {
+  if (turn.status !== "done") return false;
+  const refusal = (text: string | undefined) =>
+    !!text && (isOutOfCredits(text) || saysNotEnoughCredits(text));
+  let refused = turn.system === true && refusal(turn.userText);
+  for (const row of rows) {
+    if (row.kind === "tools") refused ||= row.calls.some((c) => !c.ok && refusal(c.error));
+    else if (refused && row.part.kind === "text" && String(row.part.text ?? "").trim() !== "")
+      return true;
+  }
+  return false;
+}
 
 /** Flatten the project file tree to library media refs for the @ picker. */
 function collectMediaRefs(nodes: FileNode[]): { ref: string; name: string; kind: string }[] {
@@ -613,6 +630,14 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   const undoableId =
     streaming || switching || closing ? null : (undoableCompaction(turns)?.id ?? null);
   const lastVisibleId = visibleTurns.at(-1)?.id;
+  // Each turn's rows: shown below, and read for whether the turn answers a refusal for credits.
+  const turnRows = visibleTurns.map((turn) =>
+    buildRows(
+      shownParts(turn, setAside ?? null).filter((p) => !isHiddenCompaction(p)),
+      summaryCtx,
+      turn.status === "streaming" || turn.status === "awaiting",
+    ),
+  );
 
   // "Start a new chat" on the "Too long for this chat" card: the message that did not fit goes to the new chat's
   // composer, so nothing has to be typed again.
@@ -679,7 +704,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
             </div>
           </div>
         )}
-        {visibleTurns.map((turn) => (
+        {visibleTurns.map((turn, n) => (
           <div key={turn.id} className="group space-y-2">
             {turn.checkpoint && (
               <div className="flex justify-center opacity-60 transition-opacity group-hover:opacity-100">
@@ -736,11 +761,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                   className="mt-1 h-[26px] w-[26px] shrink-0 self-start rounded-[7px]"
                 />
                 <div className="min-w-0 flex-1 space-y-2">
-                  {buildRows(
-                    shownParts(turn, setAside ?? null).filter((p) => !isHiddenCompaction(p)),
-                    summaryCtx,
-                    turn.status === "streaming" || turn.status === "awaiting",
-                  ).map((row) => {
+                  {turnRows[n].map((row) => {
                     if (row.kind === "tools")
                       return <ToolCalls key={row.key} calls={row.calls} ctx={summaryCtx} />;
                     const compaction = compactionOf(row.part);
@@ -758,6 +779,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                       return <TooLongNotice key={row.key} part={row.part} model={windowModel} />;
                     return <MessagePart key={row.key} part={row.part} />;
                   })}
+                  {answersCreditRefusal(turn, turnRows[n]) && <GetMoreCreditsButton />}
                   {compacting && turn.id === lastVisibleId ? (
                     <CompactingLine since={compacting.startedAt} />
                   ) : (

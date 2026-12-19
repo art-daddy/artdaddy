@@ -135,13 +135,8 @@ describe("ClipThumbnail when its generation was refused for credits", () => {
 
   it.each([
     ["credits used up", USED_UP, { used: 500, limit: 500 }, "Credit limit reached.", LIMIT_WORDS],
-    [
-      "free AI paused for everyone",
-      PAUSED,
-      { scope: "global" },
-      "Free AI is paused for everyone right now.",
-      PAUSED_WORDS,
-    ],
+    // The owner's words for a clip (19 Dec): "Free AI paused."; the whole sentence stays its tooltip.
+    ["free AI paused for everyone", PAUSED, { scope: "global" }, "Free AI paused.", PAUSED_WORDS],
   ])(
     "%s: says the case the job note says, the words in its tooltip, and Get more credits",
     async (_, reply, detail, headline, words) => {
@@ -162,7 +157,7 @@ describe("ClipThumbnail when its generation was refused for credits", () => {
     render(
       <ClipThumbnail store={store} clip={clip} kind="image" status="failed" reason={reason} />,
     );
-    expect(screen.getByText("Free AI is paused for everyone right now.")).toBeTruthy();
+    expect(screen.getByText("Free AI paused.")).toBeTruthy();
     expect(screen.queryByText("Credit limit reached.")).toBeNull();
   });
 
