@@ -353,6 +353,19 @@ export interface Trace {
   /** The compactions the app's gate ran before the run's rounds: a case with a prior chat's, and any other run's that met
    *  one (none expected). Their summary calls are counted in `usage` too. */
   compactions?: CompactionRecord[];
+  /** A case with `jobs`: its background work as it landed or failed (jobs.ts JobBoard.ended), in that order. The record
+   *  that a deferred result happened, for a check that the result reached the agent. */
+  jobs?: JobEnd[];
+}
+
+/** A background job as it landed or failed: the tool that started it, the refs it made, how it ended, why it failed as the
+ *  app has it (a generation's words, an export's failure code), and the user turn at whose start it ended. */
+export interface JobEnd {
+  tool: string;
+  refs: string[];
+  state: "done" | "failed";
+  error?: string;
+  turn: number;
 }
 
 /** Friction signals mined from the trace — fire EVEN when the task passes. */

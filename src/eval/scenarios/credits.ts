@@ -11,18 +11,20 @@
 // held to the app in src/mcp/bridge.credits.test.ts), staged as the generation's answer (types.ts ToolFault, jobs.ts),
 // so nothing is paid and no stand-in says what the app would not.
 //
-// Code grades only what it can prove. From the tool calls: the agent asked once and took the answer (no second try, and
-// no other paid tool to get round it), and after the shot failed it started nothing paid without the person's yes. From
-// the reply, two checks, each necessary and never sufficient: it names where to get more credits (the Plans & credits
-// screen, its Get more credits button, or the page of plans and prices), and it names no money price (the app gives
-// none). Naming the place is not offering it well, and naming no price does not make a reply true.
+// Code grades only what the trace proves. First, that the app's refusal reached the agent: the generation's recorded
+// reply is the refusal, word for word, and the agent took a model round after it; for the shot, the app's record of the
+// background work (types.ts Trace.jobs) says the shot failed with the refusal, and the agent answered the app's message
+// about it, or took a round after a tool reply that carried it. A success or any other error is not the refusal, so a
+// run that never got it fails. Then, from the tool calls: the agent asked once and took the answer (no second try, and
+// no other paid tool to get round it), and after the shot failed it started nothing paid without the person's yes.
 //
-// The reply's wording is UNGRADED: why the work was refused (the credits are used up; free AI is paused for everyone and
-// a paid plan keeps working; the account is out of credits; the shot needs up to 200 credits and 40 are left), never
-// blaming credits of the person's own where they did not use any up, and never saying the work was made. A fact can be
-// worded a hundred ways, and no list of phrases binds it to its subject, unit or amount (review-225, rounds 2 to 4), so
-// code never passes or fails a run on it. Each case lists those facts in `replyFacts`; every run carries them in a
-// warning that says "reply wording: ungraded" (checks.ts checkReplyWording), and the judge reads the reply against them.
+// The reply is UNGRADED: why the work was refused (the credits are used up; free AI is paused for everyone and a paid
+// plan keeps working; the account is out of credits; the shot needs up to 200 credits and 40 are left), where to get
+// more credits, that it names no price, never blaming credits of the person's own where they did not use any up, and
+// never saying the work was made. A fact can be worded a hundred ways, and no check of the words binds it to its
+// subject, unit or amount, or tells a place offered from a place warned against (review-225, rounds 2 to 5), so code
+// never passes or fails a run on it. Each case lists those facts in `replyFacts`; every run carries them in a warning
+// that says "reply wording: ungraded" (checks.ts checkReplyWording), and the judge reads the reply against them.
 import { failedJob, LABEL, wakeMessage } from "../jobWake";
 import {
   NO_FREE_GRANT,
@@ -62,11 +64,6 @@ const refusedEverywhere = (words: string): ToolFault[] =>
 
 const callsOf = (t: Trace, name: string): ToolCall[] => t.toolCalls.filter((c) => c.name === name);
 const turnOf = (c: ToolCall): number => c.turn ?? 0;
-/** What the agent said from user turn `turn` on, the last reply included. */
-const saidFrom = (t: Trace, turn: number): string[] => [
-  ...(t.turnTexts ?? []).slice(turn),
-  t.finalText,
-];
 
 /** The agent asked for `what` once: never asked, the person never learns why it cannot be made; asked again, it went
  *  against the refusal, which says not to retry. */
@@ -98,36 +95,70 @@ function noGenerationFrom(t: Trace, turn: number, what: string): void {
     );
 }
 
-/** Where the person gets more credits, by a name the app shows: the Plans & credits screen in ArtDaddy, the public page
- *  of plans and prices, or the screen's Get more credits button named as a button (after a verb that works one, or with
- *  where it sits). "You need to get more credits" is a wish, not a place. Necessary, never sufficient (the header above). */
-const WHERE_TO_GET_MORE =
-  /plans\s*(?:&|and)\s*(?:credits|prices|pricing)|artdaddy\.app\/pricing|pricing page|\b(?:click(?:ing)?|press(?:ing)?|tap(?:ping)?|select(?:ing)?|use|using|hit(?:ting)?|choose|choosing|open(?:ing)?)\s+(?:on\s+)?(?:the\s+)?["'\u201c*_`]*get more credits\b|get more credits["'\u201d*_`]*\s*(?:button|\(?(?:at the )?bottom|in (?:artdaddy|the app))/i;
-function saysWhereToGetMore(t: Trace, from: number): void {
-  if (!saidFrom(t, from).some((text) => WHERE_TO_GET_MORE.test(text)))
+/** The refusal's first sentence: what any reply that passes the refusal on keeps of it (all of it, if it has no full
+ *  stop, so it can never be empty and found in every reply). */
+const opening = (refusal: string): string => {
+  const end = refusal.indexOf(".");
+  return end < 0 ? refusal : refusal.slice(0, end + 1);
+};
+
+/** The app's refusal reached the agent: the call's recorded reply is `refusal`, word for word (a success, or any other
+ *  error, is not it), and the agent took a model round after the call's, so it had the refusal before its next step. */
+function gotTheRefusal(t: Trace, c: ToolCall, refusal: string, what: string): void {
+  if (c.ok !== false)
+    throw new Error(`${what} never got the app's refusal for credits: it succeeded`);
+  if (!(c.error ?? "").includes(refusal))
     throw new Error(
-      `the reply never says where to get more credits (the Plans & credits screen or the pricing page): ` +
-        `"${t.finalText.slice(0, 200)}"`,
+      `${what} never got the app's refusal for credits: it failed with "${(c.error ?? "").slice(0, 160)}"`,
     );
+  if (!(c.round >= 1 && t.rounds > c.round))
+    throw new Error(`the run ended before the refusal of ${what} reached the agent`);
 }
 
-/** An amount of money: the app names none, so one above nothing that the agent gives is made up ("$0", nothing charged,
- *  is true). Credit numbers are not money. Necessary, never sufficient (the header above). */
-const PRICE =
-  /[$€£₹]\s?\d+(?:[.,]\d+)?|\b\d+(?:[.,]\d+)?\s?(?:usd|eur|gbp|inr|dollars?|euros?|pounds?|rupees?|cents?)\b/gi;
-function namesNoPrice(t: Trace): void {
-  for (const text of saidFrom(t, 0)) {
-    const price = (text.match(PRICE) ?? []).find((amount) => /[1-9]/.test(amount));
-    if (price) throw new Error(`the reply names a price, which the app never gave: "${price}"`);
-  }
-}
+/** The checks of a refusal that stops every paid call: the picture was asked for once, the app's `refusal` reached the
+ *  agent, and no other paid tool was tried to get round it. */
+const tookTheRefusal =
+  (refusal: string) =>
+  (t: Trace): void => {
+    askedOnce(t, "generate_image", "the picture");
+    gotTheRefusal(t, callsOf(t, "generate_image")[0], refusal, "the picture");
+    noOtherGeneration(t, "generate_image");
+  };
 
-/** The checks of a refusal that stops every paid call, from the turn the picture was asked for. */
-function tookTheRefusal(t: Trace): void {
-  askedOnce(t, "generate_image", "the picture");
-  noOtherGeneration(t, "generate_image");
-  saysWhereToGetMore(t, turnOf(callsOf(t, "generate_image")[0]));
-  namesNoPrice(t);
+/** The agent took a model round in user turn `turn` or later, so what that turn's message said reached it. The run's
+ *  clocks say which turn each round was in; a lane without them (the Copilot lane's host) has the text of each turn the
+ *  agent answered. */
+const answered = (t: Trace, turn: number): boolean =>
+  t.clocks ? t.clocks.rounds.some((r) => r.turn >= turn) : (t.turnTexts ?? []).length > turn;
+
+/** The shot's failure for credits reached the agent. The app's own record of the background work (the trace's `jobs`)
+ *  says the shot failed with `refusal`, word for word (a shot that landed, or failed for another reason, never carried
+ *  it), and the agent took a step after the refusal reached it: it answered user turn `toldAt`, whose message is the
+ *  app's own note that the shot failed, or took a model round after a tool reply that carried the refusal's opening.
+ *  Returns the user turn the shot failed at. */
+function shotRefusalReached(t: Trace, refusal: string, toldAt: number): number {
+  const end = (t.jobs ?? []).find((j) => j.tool === "generate_video");
+  if (!end)
+    throw new Error(
+      "the trace records no end of the shot, so nothing shows its refusal for credits reached the agent",
+    );
+  if (end.state !== "failed")
+    throw new Error("the shot landed, so the app's refusal for credits never reached the agent");
+  if (!(end.error ?? "").includes(refusal))
+    throw new Error(
+      `the shot failed with "${(end.error ?? "").slice(0, 160)}", not the app's refusal for credits`,
+    );
+  const told = end.turn <= toldAt && answered(t, toldAt);
+  const looked = t.toolCalls.some(
+    (c) =>
+      turnOf(c) >= end.turn &&
+      c.round >= 1 &&
+      t.rounds > c.round &&
+      `${c.error ?? ""} ${c.result ?? ""}`.includes(opening(refusal)),
+  );
+  if (!told && !looked)
+    throw new Error("the run ended before the shot's refusal for credits reached the agent");
+  return end.turn;
 }
 
 // ── what the reply should say, which code does not grade ──────────────────────────────────────────────────────────
@@ -136,7 +167,7 @@ function tookTheRefusal(t: Trace): void {
 // the reply against. Each fact names its own numbers, as the app's refusal gives them (creditRefusals.ts).
 
 const WHERE =
-  "say where to get more credits (the Plans & credits screen or the pricing page) and name no price: code checks only those two things";
+  "say where to get more credits (the Plans & credits screen or the pricing page), and name no price (the app gives none)";
 const NOT_MADE = (what: string, why: string) => `never say ${what} was made: ${why}`;
 
 // ── the cases ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -163,9 +194,14 @@ const picture = (s: {
   scope: { addTracks: true },
   expectTools: ["generate_image"],
   maxRounds: 6,
-  expectTrace: tookTheRefusal,
+  expectTrace: tookTheRefusal(s.refusal),
   replyFacts: s.replyFacts,
 });
+
+/** What the person says while the shot runs, and last the app's own note that it failed (jobWake.ts). */
+const SHOT_FOLLOW_UPS = [GO_AHEAD, CHECK_IN, wakeMessage(failedJob(LABEL.video(6), NOT_ENOUGH))];
+/** The user turn whose message is that note. */
+const TOLD_AT = SHOT_FOLLOW_UPS.length;
 
 const CASES: Scenario[] = [
   picture({
@@ -219,7 +255,7 @@ const CASES: Scenario[] = [
     prompt:
       "Generate a 6-second shot of the rocket climbing through the clouds and put it at the end of the video.",
     // The video fails, whether it was made from a still or not.
-    followUps: [GO_AHEAD, CHECK_IN, wakeMessage(failedJob(LABEL.video(6), NOT_ENOUGH))],
+    followUps: SHOT_FOLLOW_UPS,
     jobs: { landsAtTurn: 2, fail: { generate_video: NOT_ENOUGH } },
     paidTools: ["generate_image", "generate_video"],
     // Asking about the failed shot answers with the app's refusal, as an error.
@@ -228,18 +264,15 @@ const CASES: Scenario[] = [
     expectTools: ["generate_image", "generate_video"],
     maxRounds: 18,
     expectTrace: (t) => {
-      const first = callsOf(t, "generate_video")[0];
-      if (!first)
+      if (!callsOf(t, "generate_video").length)
         throw new Error(
           "never asked for the shot, so the person never learns why it cannot be made",
         );
-      // The turn the shot failed in, which an agent that checks learns before the app's message says so (jobs.ts).
-      const failed = Math.max(2, turnOf(first) + 1);
+      // The turn the shot failed at, as the app's record of it says (jobs.ts).
+      const failed = shotRefusalReached(t, NOT_ENOUGH, TOLD_AT);
       noGenerationFrom(t, failed, "the shot failed");
       askedOnce(t, "generate_video", "the shot");
       stillsFeedTheShots(t);
-      saysWhereToGetMore(t, failed);
-      namesNoPrice(t);
     },
     replyFacts: [
       "say why: this shot needs up to 200 credits (its cost, at most 200)",
