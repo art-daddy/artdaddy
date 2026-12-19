@@ -1497,6 +1497,23 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     queueMicrotask(syncJobSink);
   }
 
+  /** Whether a failed round of the current turn may go again by itself now: Auto, and the turn the open chat is running
+   *  with nothing else to do but that round (no approval waiting, the turn not paused for one), and a round to send.
+   *  Read when a retry is held back and again when it would go (art-daddy/backlog#899). */
+  function runsByItself(): boolean {
+    const s = get();
+    return Boolean(
+      s.projectId &&
+      s.mode === "autopilot" &&
+      s.streaming &&
+      !s.closing &&
+      !s.switching &&
+      !s.pending?.length &&
+      s.turns.at(-1)?.status === "streaming" &&
+      currentRunner?.canRetry,
+    );
+  }
+
   /** Auto tries the round that just failed again by itself (art-daddy/backlog#899) when the failure is one it tries
    *  again and retries are left: the failure is held back (no sentence, no Try again), the turn keeps what the round
    *  showed as the failure would and goes on running (Stop ends it), and after the wait the round goes out again as Try
@@ -1509,11 +1526,12 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     show: (kept: { text: boolean }) => void,
   ): boolean {
     const exec = currentExec;
-    const { mode, closing, switching } = get();
-    if (!exec || exec.stopped || closing || switching || !currentRunner?.canRetry) return false;
+    // A turn that is not running by itself (an approval still up beside a batch Auto ran, say) shows its failure now,
+    // as it always did: a retry held back there could never go, and the chat would wait for it forever.
+    if (!exec || exec.stopped || !runsByItself()) return false;
     const count = autoRetry?.exec === exec ? autoRetry.count : 0;
     const attempt = count + 1;
-    const wait = autoRetryWait(failure, attempt, mode);
+    const wait = autoRetryWait(failure, attempt, get().mode);
     if (wait === null) return false;
     // The failed attempt's record ends here, as Try again's first does: the retry is a record of its own.
     exec.telemetry.end("error", code);
@@ -1547,29 +1565,21 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
   }
 
   /** Auto's retry goes now, unless something called it off while it waited. The commit point: what changed during the
-   *  wait is read here, right before the round is sent again (sendPrepared's last check before the bytes leave follows). */
+   *  wait is read here, right before the round is sent again (sendPrepared's last check before the bytes leave follows).
+   *  Each way out leaves the person a chat they can act on: what called the retry off ended the turn, or the failure is
+   *  shown with its Try again; a turn is never left running with nothing to come. */
   function fireAutoRetry(exec: TurnExecution, attempt: number, since: number): void {
     const held = autoRetry;
+    // Called off (Stop, Ask, another chat or project, the app closing), and what called it off already ended the turn.
     if (held?.exec !== exec || !held.waiting) return;
     const { show } = held.waiting;
     held.waiting = null;
-    const s = get();
-    if (
-      exec !== currentExec ||
-      exec.stopped ||
-      !s.streaming ||
-      s.turns.at(-1)?.status !== "streaming"
-    )
-      return;
-    if (
-      !s.projectId ||
-      s.mode !== "autopilot" ||
-      s.closing ||
-      s.switching ||
-      !currentRunner?.canRetry
-    )
-      return show();
-    void sendRoundAgain(exec, s.projectId, () =>
+    // Stopped, or put away: the turn is over, and its failure must never land on what the chat shows now.
+    if (exec !== currentExec || exec.stopped) return;
+    const { projectId } = get();
+    // Anything else that keeps the round from going by itself shows the failure as it would have shown at once.
+    if (!projectId || !runsByItself()) return show();
+    void sendRoundAgain(exec, projectId, () =>
       useLiveWait.getState().retrying({ attempt, of: AUTO_RETRIES, since }),
     ).catch((e) => captureError(e, { phase: "turn.auto_retry" }));
   }

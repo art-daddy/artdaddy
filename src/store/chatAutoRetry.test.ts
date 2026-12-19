@@ -11,6 +11,8 @@
 //     during the wait, leaving the project, another project opened (its own turn running) and Ask chosen during the
 //     wait: nothing more is sent;
 //   - the count starts again after a round that answers; a timeout, or a failure nobody could explain, gets one retry;
+//   - a turn Auto cannot carry on by itself (an approval card still up beside a batch Auto ran), and a retry that finds
+//     the turn so when its wait ends: the failure shows with Try again, and the chat is never left running;
 //   - Ask is unchanged; each try is its own record of the turn, said to be a retry.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -23,9 +25,10 @@ vi.mock("../tools/host", () => ({
   openToolHost: vi.fn((id: string) => ({
     projectId: id,
     ready: Promise.resolve(),
-    has: (name: string) => name === "get_timeline",
+    has: (name: string) => name === "get_timeline" || name === "get_page_image",
     run: vi.fn(async (name: string) => {
       journey.log.push(`tool ${name}`);
+      if (name === "get_page_image") return { ok: true, media_ref: "media_page" };
       return { ok: true, timeline: { tracks: [] } };
     }),
     store: () => null,
@@ -97,6 +100,15 @@ const toolCall = (call_id: string) => ({
   provider_snapshot: {},
   history_mode: "client",
   context,
+});
+/** A round that asks for two web pages at once: in Ask, each waits for the person's Allow. */
+const twoPages = () => ({
+  ...toolCall("page-0"),
+  pending_calls: ["page-0", "page-1"].map((call_id, i) => ({
+    call_id,
+    name: "get_page_image",
+    arguments: { url: `https://example.invalid/reference-${i}` },
+  })),
 });
 /** The AI service's own failure of the round (an error round), by its code; none when it sent none. */
 const failed = (code?: string) => ({
@@ -557,6 +569,72 @@ describe("calling a retry off", () => {
     expect(lastTurn().status).toBe("done");
     expect(errorsShown()).toEqual([]);
   });
+});
+
+describe("a turn Auto cannot carry on by itself", () => {
+  it("Auto chosen with two approval cards up and one allowed: both pages run, and a failure after them shows at once, with Try again", async () => {
+    rounds.length = 0;
+    freshChat("default");
+    script = [twoPages(), failed("provider_unavailable"), answer("Both pages are in.")];
+    await chat().send("Capture both reference pages.");
+    expect(chat().pending?.map((p) => p.call_id)).toEqual(["page-0", "page-1"]);
+
+    chat().setControls({ mode: "autopilot" });
+    await chat().approve("page-0");
+    // Auto ran the other page too, and the round after them failed: a card is still up, so the turn is not running by
+    // itself and nothing is held back.
+    expect(toolsRun()).toEqual(["tool get_page_image", "tool get_page_image"]);
+    expect(rounds).toHaveLength(2);
+    expect(chat()).toMatchObject({ streaming: false, canRetry: true });
+    expect(lastTurn().status).toBe("error");
+    expect(errorsShown()).toHaveLength(1);
+    expect(retryLine()).toBeNull();
+    await wait(AGES);
+    expect(rounds).toHaveLength(2);
+    expect(chat().streaming).toBe(false);
+
+    await chat().retry(); // the person's Try again
+    expect(rounds).toHaveLength(3);
+    expect(lastTurn().status).toBe("done");
+    expect(texts(lastTurn().parts)).toContain("Both pages are in.");
+  });
+
+  // What made the turn unable to go on by itself came after the retry was held back, by a way that did not call it off:
+  // the retry finds it when its wait ends, and shows the failure it held back instead of leaving the chat running.
+  it.each([
+    [
+      "an approval card is up",
+      () => useChat.setState({ pending: [toolCall("late").pending_calls[0]] as Any }),
+    ],
+    [
+      "the turn waits for an approval",
+      () =>
+        useChat.setState((s) => ({
+          turns: s.turns.map((t, i) =>
+            i === s.turns.length - 1 ? { ...t, status: "awaiting" as const } : t,
+          ),
+        })),
+    ],
+    ["Ask is on", () => useChat.setState({ mode: "default" })],
+  ])(
+    "%s when the wait ends: the retry never goes, and the failure shows with Try again",
+    async (_what, change) => {
+      script = [failed("provider_unavailable"), answer("never")];
+      await chat().send("Make the title pop.");
+      expect(retryLine()).toMatchObject({ attempt: 1, of: 3 });
+      change();
+
+      await wait(2_000);
+      expect(rounds).toHaveLength(1);
+      expect(chat()).toMatchObject({ streaming: false, canRetry: true });
+      expect(chat().error).not.toBeNull();
+      expect(lastTurn().status).toBe("error");
+      expect(errorsShown()).toHaveLength(1);
+      expect(retryLine()).toBeNull();
+      await wait(AGES);
+      expect(rounds).toHaveLength(1);
+    },
+  );
 });
 
 describe("Ask", () => {
