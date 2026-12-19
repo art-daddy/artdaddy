@@ -13,7 +13,7 @@
 //             the LAST switch the ports stay random here, which is what a lone switch of ours would do to
 //             Playwright's own list (it comes before ours)
 //
-//   node chromeprobe.js <fetches per arm> [arms comma-separated] [concurrency]
+//   node chromeprobe.cjs <fetches per arm> [arms comma-separated] [concurrency]
 //   PLAYWRIGHT_CORE=<path to playwright-core> (default: require("playwright-core"))
 //   PROBE_CHANNEL=chrome (default) | bundled (Playwright's own Chromium; headless, so its headless shell)
 "use strict";

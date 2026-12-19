@@ -43,15 +43,19 @@ jobs:
       - run: npm ci
       - run: npm i --no-save @playwright/test@1.61.1
       - run: npx playwright install chromium
-      - name: The lane's Chrome - 100,000 fresh loopback connections as the lane launches it, then with the fix
-        run: node scripts/ci/diag734/chromeprobe.js 100000 default,fixed 24
+      - name: The lane's Chrome - 200,000 fresh loopback connections as the lane launches it, then with the fix
+        continue-on-error: true
+        run: node scripts/ci/diag734/chromeprobe.cjs 200000 default,fixed 24
       - name: Chrome keeps only the last --disable-features (shadowed)
-        run: node scripts/ci/diag734/chromeprobe.js 3000 shadowed 24
+        continue-on-error: true
+        run: node scripts/ci/diag734/chromeprobe.cjs 3000 shadowed 24
       - name: Edge (WebView2's engine) - 50,000 fresh loopback connections, default switches
+        continue-on-error: true
         env:
           PROBE_CHANNEL: msedge
-        run: node scripts/ci/diag734/chromeprobe.js 50000 default 24
+        run: node scripts/ci/diag734/chromeprobe.cjs 50000 default 24
       - name: Guard spec RED - against staging's playwright.config.ts (235a2ef4), it must fail
+        if: ${{ !cancelled() }}
         shell: bash
         run: |
           git show 235a2ef4:playwright.config.ts > playwright.staging.config.ts
@@ -61,6 +65,7 @@ jobs:
           fi
           echo "RED as expected"
       - name: Guard spec GREEN - against the fix
+        if: ${{ !cancelled() }}
         run: npx playwright test e2e/ui/loopbackPorts.spec.ts --project chromium --reporter=list
 
   lane:
