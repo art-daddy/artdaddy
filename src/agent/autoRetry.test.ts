@@ -2,12 +2,15 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
 import { RateLimitError, SessionExpiredError, SessionRenewalUnavailableError } from "../api/http";
+import { OrderFailedError } from "../api/orders";
 import { StreamStalledError } from "../api/sse";
 import { CreditLimitError } from "../api/usage";
 import { ArtDaddyError } from "../lib/errors";
+import { MutationConflictError, ProjectClosingError } from "../project/MutationGate";
 import { ClientUpdateRequiredError } from "../update/updater";
 import { RoundTimeoutError } from "./api";
 import {
+  APP_CODE_RETRIES,
   AUTO_RETRIES,
   autoRetryWait,
   ERROR_ROUND_RETRIES,
@@ -107,6 +110,10 @@ describe("Auto's retries of a failed turn (art-daddy/backlog#899)", () => {
     ["a request too large", http(413), 0],
     ["a refusal without a code", http(400), 0],
     ["a Stop", aborted(), 0],
+    // The app's own errors that are never a round's request's: if one ended a turn it would fail the same way.
+    ["the project closing under the turn", thrown(new ProjectClosingError()), 0],
+    ["a change that lost to another", thrown(new MutationConflictError()), 0],
+    ["a generation order that failed", thrown(new OrderFailedError("It failed.")), 0],
   ];
   it.each(cases.map(([what, failure, budget]) => [what, budget, failure] as const))(
     "%s: %i retries",
@@ -125,6 +132,11 @@ describe("Auto's retries of a failed turn (art-daddy/backlog#899)", () => {
   it("never tries again an error round whose code nobody has decided", () => {
     for (const code of ["brand_new_failure", "constructor", "toString", "__proto__", ""])
       expect(retriesFor(errorRound(code))).toBe(0);
+  });
+
+  it("never tries again an error of the app's own whose code nobody has decided", () => {
+    for (const code of ["brand_new_failure", "constructor", "toString", "__proto__", ""])
+      expect(retriesFor(thrown(new Coded(code))), code).toBe(0);
   });
 
   it("never reads an inherited name as a decision", () => {
@@ -168,9 +180,115 @@ describe("the table walks every code and status (conformance)", () => {
     }
   });
 
-  it("gives every error round it decides 0, 1 or 3 retries", () => {
-    for (const [code, budget] of Object.entries(ERROR_ROUND_RETRIES))
+  it("gives every error round and app code it decides 0, 1 or 3 retries", () => {
+    for (const [code, budget] of [
+      ...Object.entries(ERROR_ROUND_RETRIES),
+      ...Object.entries(APP_CODE_RETRIES),
+    ])
       expect([0, 1, AUTO_RETRIES], code).toContain(budget);
+  });
+});
+
+// Every typed error the app throws (ArtDaddyError, lib/errors.ts), read from the app's source: a new one is not tried
+// again by itself until someone decides its code in autoRetry.ts.
+describe("every code of the app's own errors is decided (conformance)", () => {
+  const sources = import.meta.glob(
+    [
+      "../**/*.ts",
+      "../**/*.tsx",
+      "!../**/*.test.ts",
+      "!../**/*.test.tsx",
+      "!../**/*.e2e.ts",
+      "!../test/**",
+    ],
+    { query: "?raw", import: "default", eager: true },
+  ) as Record<string, string>;
+
+  /** The body of the class whose declaration ends at `from`: its first "{" to the "}" that closes it. */
+  function bodyAt(text: string, from: number): string {
+    const open = text.indexOf("{", from);
+    let depth = 0;
+    for (let i = open; i < text.length; i++) {
+      if (text[i] === "{") depth++;
+      else if (text[i] === "}" && --depth === 0) return text.slice(open, i + 1);
+    }
+    return text.slice(open);
+  }
+
+  /** How a class declares its code: a word written in it (`readonly code = "a_word"`), a code set when each error is
+   *  made, or none (its parent's). */
+  type Code = { word: string } | "set when made" | "inherited";
+  /** Every class in the app that extends another: its parent and its code. */
+  const classes = new Map<string, { base: string; code: Code }>();
+  for (const text of Object.values(sources))
+    for (const m of text.matchAll(/\bclass\s+(\w+)(?:\s*<[^{]*?>)?\s+extends\s+(\w+)/g)) {
+      const body = bodyAt(text, (m.index ?? 0) + m[0].length);
+      const word = /\breadonly\s+code\s*=\s*(["'])([^"'`]*)\1/.exec(body)?.[2];
+      const declared = /\breadonly\s+code\b|\bthis\.code\s*=[^=]/.test(body);
+      const code: Code = word !== undefined ? { word } : declared ? "set when made" : "inherited";
+      classes.set(m[1], { base: m[2], code });
+    }
+
+  /** The app's typed errors: every class that extends ArtDaddyError, or one that does. */
+  const family = new Set(["ArtDaddyError"]);
+  let size = 0;
+  while (size !== family.size) {
+    size = family.size;
+    for (const [name, { base }] of classes) if (family.has(base)) family.add(name);
+  }
+  family.delete("ArtDaddyError");
+
+  /** An error class's code: its own, or that of the nearest parent that declares one. ArtDaddyError's is abstract, so a
+   *  class that reaches it without one has none the scan can read (a getter, say). */
+  function codeOf(name: string): Code | "none" {
+    const declared = classes.get(name);
+    if (name === "ArtDaddyError" || !declared) return "none";
+    return declared.code === "inherited" ? codeOf(declared.base) : declared.code;
+  }
+  /** Each error class whose code is a word written in it, with the word. */
+  const words = new Map<string, string>();
+  for (const name of family) {
+    const code = codeOf(name);
+    if (typeof code === "object") words.set(name, code.word);
+  }
+
+  it("reads the app's error classes, not nothing", () => {
+    expect(Object.keys(sources).length).toBeGreaterThan(100);
+    expect(words.get("RateLimitError")).toBe("rate_limited");
+    expect(words.get("SessionRenewalUnavailableError")).toBe("session_renewal_unavailable");
+    expect(words.get("PendingPlacementError")).toBe("op"); // its parent's, OpError's
+    expect(codeOf("RoundHttpError")).toBe("set when made");
+  });
+
+  it("decides the code of every error class that writes one", () => {
+    const decided = new Set([...NEVER_RETRIED, ...Object.keys(APP_CODE_RETRIES)]);
+    const undecided = [...words].filter(([, word]) => !decided.has(word));
+    expect(undecided, "decide each code in APP_CODE_RETRIES (autoRetry.ts)").toEqual([]);
+  });
+
+  it("lists only codes the app's error classes write, and none it never tries again", () => {
+    const written = new Set(words.values());
+    for (const code of Object.keys(APP_CODE_RETRIES)) {
+      expect(written.has(code), `no error class writes ${code}`).toBe(true);
+      expect(NEVER_RETRIED.has(code), code).toBe(false);
+    }
+  });
+
+  it("knows every error class whose code is set when it is made", () => {
+    // RoundHttpError carries the server's code: decided by the server's table, or by its status. CreditLimitError is out
+    // of credits or not enough for the request: never tried again. The orders', billing's and transcription's errors
+    // (and the transcription's subclasses, whose code is its) carry the codes of their own routes, never a round's: none
+    // is listed, so Auto never tries one again.
+    const setWhenMade = [...family].filter((name) => classes.get(name)?.code === "set when made");
+    expect(setWhenMade.sort()).toEqual([
+      "BillingError",
+      "CreditLimitError",
+      "OrderFailedError",
+      "RoundHttpError",
+      "TranscriptionFailure",
+    ]);
+    const unread = [...family].filter((name) => codeOf(name) === "none");
+    expect(unread, 'write each code as `readonly code = "a_word"`').toEqual([]);
   });
 });
 
@@ -196,7 +314,9 @@ describe("properties", () => {
       .map(([status, code]) => http(status, code)),
     fc.constantFrom(...typed).map(thrown),
     fc.string().map((m) => thrown(new TypeError(m))),
-    fc.string().map((m) => thrown(new Coded(m))),
+    fc
+      .oneof(fc.constantFrom(...Object.keys(APP_CODE_RETRIES), ...NEVER_RETRIED), fc.string())
+      .map((code) => thrown(new Coded(code))),
     fc.anything().map(thrown),
   );
   const anyAttempt = fc.oneof(fc.integer({ min: -3, max: 8 }), fc.double());

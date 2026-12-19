@@ -5,8 +5,8 @@
 // and checked by the server like any other request, credits included. So it is sent only for a failure Try again is
 // offered for, and never for one the person has to act on or that would only fail the same way: out of credits, an
 // update, a sign-in, a refusal of the content, a chat too long for the model, a request the service refused. Every
-// server code and status is decided here, and the conformance test (autoRetry.test.ts) fails on a code nobody decided.
-// Ask ("default") never tries again by itself.
+// server code and status, and every code of the app's own errors, is decided here, and the conformance tests
+// (autoRetry.test.ts) fail on a code nobody decided. Ask ("default") never tries again by itself.
 import { ArtDaddyError } from "../lib/errors";
 import { CREDIT_LIMIT } from "../lib/outOfCredits";
 import { describeTurnFailure, RoundHttpError } from "./failureCopy";
@@ -52,8 +52,32 @@ export const NEVER_RETRIED: ReadonlySet<string> = new Set([
   "client_update_required",
 ]);
 
-/** The app's own busy error: our server's 429 that outlasted the waits inside the try (api/http.ts). */
-const BUSY: ReadonlySet<string> = new Set(["rate_limited"]);
+/** The app's own errors (lib/errors.ts), by their code. A code not listed is not tried again until someone decides it
+ *  here: the conformance test reads every error class in the app and fails on a code nobody decided. */
+export const APP_CODE_RETRIES: Readonly<Record<string, number>> = {
+  // The session could not be renewed for now (our server could not be reached to renew it): it passes.
+  session_renewal_unavailable: 3,
+  // Our server's 429 that outlasted the waits inside the try (api/http.ts): busy is not tried again.
+  rate_limited: 0,
+  // Never the failure of a round's request: a tool's failure is its answer to the model (agent/loop.ts), and these belong
+  // to the project, the media, the generation orders, billing and the app's other routes. One that ended a turn would be
+  // the app's own fault, which fails the same way.
+  http: 0,
+  project_closing: 0,
+  mutation_conflict: 0,
+  mutation_aborted: 0,
+  op: 0,
+  media_offline: 0,
+  speech_deferred: 0,
+  job_record_failed: 0,
+  job_record_unreadable: 0,
+  order_not_found: 0,
+  order_expired: 0,
+  order_collected: 0,
+  order_wait_suspended: 0,
+  order_result_unreadable: 0,
+  billing_bad_reply: 0,
+};
 
 /** The AI service's own failure of a round (an error round), by its code. A code not listed is not tried again until
  *  someone decides it here. */
@@ -105,8 +129,10 @@ export function retriesFor(failure: RoundFailure): number {
   const name = (error as { name?: unknown } | null)?.name;
   if (name === "RoundTimeoutError") return 1; // each try may take 10 minutes
   if (name === "StreamStalledError") return 3; // a dropped stream
-  if (error instanceof ArtDaddyError)
-    return NEVER_RETRIED.has(error.code) || BUSY.has(error.code) ? 0 : 3;
+  if (error instanceof ArtDaddyError) {
+    if (NEVER_RETRIED.has(error.code)) return 0;
+    return own(APP_CODE_RETRIES, error.code) ? APP_CODE_RETRIES[error.code] : 0;
+  }
   if (error instanceof TypeError && NO_CONNECTION.test(error.message)) return 3;
   // "We couldn't tell why": it may be the app's own fault, which fails the same way each time. One retry covers a fluke.
   return 1;
