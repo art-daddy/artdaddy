@@ -110,7 +110,7 @@ test.describe("billing off", () => {
 test.describe("billing on (controls: the lane sees billing when a server opens it)", () => {
   test.setTimeout(120_000);
 
-  test("the way in appears, the plans come from the server, and Choose hands the payment page to the desktop side", async ({
+  test("the way in appears, the plans come from the server, and Upgrade hands the payment page to the desktop side", async ({
     qa,
   }) => {
     qa.server.usage = { ...OVER, billing: "test" };
@@ -139,7 +139,7 @@ test.describe("billing on (controls: the lane sees billing when a server opens i
     }
     await expect(qa.page.getByText(/do not include tax/)).toBeVisible();
 
-    await qa.page.getByRole("button", { name: "Choose Starter" }).click();
+    await qa.page.getByRole("button", { name: "Upgrade to Starter" }).click();
     await expect(qa.page.getByText(/Waiting for your payment/)).toBeVisible({ timeout: 15_000 });
     const opened = qa.shell.calls.filter((c) => c.cmd === "open_billing_link");
     expect(opened).toHaveLength(1);
