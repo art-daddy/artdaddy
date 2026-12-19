@@ -2,8 +2,23 @@
 // poster (library/thumbnails/<id>.jpg, falling back to an image source), text
 // clips show their text in the clip's own colour. Browser-only (asset-URL
 // resolution + <img>), so it's excluded from unit coverage like ClipWaveform.
-import { useEffect, useState } from "react";
+import {
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type ReactElement,
+  type SyntheticEvent,
+} from "react";
 
+import { getUsage, subscribeUsage } from "../api/usage";
+import { requestBillingScreen } from "../billing/returnLink";
+import {
+  CREDIT_LIMIT_REACHED,
+  FREE_AI_PAUSED,
+  GET_MORE_CREDITS,
+  isOutOfCredits,
+  pausedWithPlansOpen,
+} from "../lib/outOfCredits";
 import { resolveSourceUrl } from "../preview/resolve";
 import { onMediaDerived } from "../preview/mediaDerived";
 import { imageProxyRel, posterRel } from "../preview/proxyPaths";
@@ -11,6 +26,8 @@ import { kindOf, needsPreviewProxy } from "../media/formats";
 import type { Clip } from "../timeline/model";
 import { joinWords } from "../timeline/wordJoin";
 import { INTERNAL_DIR, type ProjectStoreAccess } from "../tools/store";
+import { wordsForThePerson, wordsToSay } from "./jobNoteSummary";
+import { useNotEnoughCreditsOffer } from "./NotEnoughCreditsLink";
 
 /** library/<id>.<ext> -> internals/cache/thumbnails/<id>.jpg (or null if the source
  *  isn't a library clip). Falls back to the generated poster when absent. */
@@ -36,17 +53,75 @@ function clipText(clip: Clip): string {
   return "";
 }
 
+const stop = (e: SyntheticEvent) => e.stopPropagation();
+
+/** What a failed clip says of the case when it fits a clip a few seconds long, where the refusal is for one request
+ *  that needs more credits than are left. The whole of what the job note says is the clip's tooltip. */
+const NOT_ENOUGH_HEADLINE = "Not enough credits.";
+
+/** What a failed clip says while free AI is paused for everyone (the owner's words for a clip, 19 Dec); its tooltip keeps
+ *  the whole sentence. */
+const PAUSED_HEADLINE = "Free AI paused.";
+
+/** A failed clip whose generation was refused for credits, where paid plans are open: the case in the words the other
+ *  surfaces use (credit limit reached, free AI paused for everyone, or not enough credits for this request) and, under
+ *  it, Get more credits. The whole of what the person is told is the tooltip over both, so a clip too short for the
+ *  case still says it. It sits over the clip's name, which would otherwise be drawn across the words. Anything else
+ *  (another failure, or paid plans closed) draws `otherwise`: the failed clip it always was. */
+export function CreditRefusedClip({
+  reason,
+  otherwise = null,
+}: {
+  reason: string;
+  otherwise?: ReactElement | null;
+}) {
+  const plans = useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
+  const paused = useSyncExternalStore(subscribeUsage, () => pausedWithPlansOpen(getUsage()));
+  const words = wordsForThePerson(reason);
+  const notEnough = useNotEnoughCreditsOffer(words);
+  const outOfCredits = plans && isOutOfCredits(reason);
+  if (!notEnough && !outOfCredits) return otherwise;
+  // Said as the job note says it: the pause for everyone while it lasts, otherwise the credit limit.
+  const said = notEnough ? NOT_ENOUGH_HEADLINE : paused ? FREE_AI_PAUSED : CREDIT_LIMIT_REACHED;
+  const headline = said === FREE_AI_PAUSED ? PAUSED_HEADLINE : said;
+  return (
+    <span className="pointer-events-none absolute inset-0 z-[1] flex flex-col justify-center overflow-hidden bg-red-950 px-2 text-[11px] leading-[14px] text-red-200">
+      <span
+        className="pointer-events-auto flex min-w-0 flex-col items-start"
+        title={notEnough ? words : (wordsToSay(reason) ?? said)}
+      >
+        <span className="max-w-full truncate font-semibold">{headline}</span>
+        {/* The clip drags on pointer down and selects on click: a click on the offer opens plans and does neither. */}
+        <button
+          type="button"
+          onPointerDown={stop}
+          onClick={(e) => {
+            e.stopPropagation();
+            requestBillingScreen("open");
+          }}
+          className="max-w-full truncate font-medium underline underline-offset-2 hover:opacity-80"
+        >
+          {GET_MORE_CREDITS}
+        </button>
+      </span>
+    </span>
+  );
+}
+
 export function ClipThumbnail({
   store,
   clip,
   kind,
   status,
+  reason,
 }: {
   store: ProjectStoreAccess | null | undefined;
   clip: Clip;
   kind: string;
   /** "generating" | "failed" when this clip's media is not ready yet. */
   status?: string;
+  /** Why the media failed, as its job recorded it (editor `mediaErrors`). */
+  reason?: string;
 }) {
   const source = typeof clip.media_ref === "string" ? clip.media_ref : "";
   const isText = kind === "text" || clip.kind === "text";
@@ -95,7 +170,7 @@ export function ClipThumbnail({
   // otherwise it reads as an ordinary clip that renders black.
   if (status === "generating" || status === "failed") {
     const failed = status === "failed";
-    return (
+    const generic = (
       <span
         className={`pointer-events-none absolute inset-0 flex items-center truncate px-2 text-[11px] font-semibold ${
           failed ? "bg-red-950/60 text-red-200" : "shimmer bg-black/40 text-white/90"
@@ -104,6 +179,7 @@ export function ClipThumbnail({
         {failed ? "Generation failed" : "Generating\u2026"}
       </span>
     );
+    return failed && reason ? <CreditRefusedClip reason={reason} otherwise={generic} /> : generic;
   }
 
   if (isText) {

@@ -11,6 +11,7 @@ import { useLocation, useNavigate } from "react-router-dom";
 import { formatCredits, getUsage, refreshUsage, subscribeUsage } from "../api/usage";
 import { Button, Spinner, cn } from "../components/ui";
 import { PLANS_SCREEN } from "../lib/outOfCredits";
+import { plansOpened } from "../store/composer";
 import {
   formatDate,
   formatMoney,
@@ -330,6 +331,11 @@ export default function BillingPage({
   useEffect(() => {
     void refreshUsage();
   }, []);
+  // The screen this page replaced starts from its unsent draft after Back (src/store/composer.ts). Only a page that shows:
+  // without the grant it is blank and the app leaves it.
+  useEffect(() => {
+    if (grant) plansOpened();
+  }, [grant]);
 
   // What is shown belongs to the grant it was read under. When the grant ends (a sign-out, a change of server, billing
   // closing) or the page goes, it is dropped, so a later visitor never sees this account's plan, and an answer still

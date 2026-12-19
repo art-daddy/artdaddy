@@ -80,6 +80,7 @@ describe("with billing closed, the store does nothing at all", () => {
     const h = harness();
     endBilling();
     await h.s().load();
+    await h.s().readState();
     await h.s().refresh({ force: true });
     await h.s().buyPlan("pro");
     await h.s().buyTopup(20);
@@ -556,6 +557,84 @@ describe("reading the account", () => {
     h.api.refresh.mockResolvedValueOnce(STATE_SUBSCRIBED);
     await h.s().refresh({ force: true });
     expect(h.s().state).toEqual(STATE_SUBSCRIBED);
+  });
+});
+
+// The top bar's read of whether the account has a plan (art-daddy/backlog#846, round 4): the fast read alone, with the plans
+// screen closed. It shows the account and nothing else: no balance is re-read for it, nothing is said on the screen, and
+// it never asks the server to look at Dodo (only the plans screen does that).
+describe("the top bar's read of the account", () => {
+  it("shows the account, without telling the balance or asking Dodo", async () => {
+    const h = harness();
+    h.api.state.mockResolvedValue(STATE_SUBSCRIBED);
+    await h.s().readState();
+    expect(h.s().state).toEqual(STATE_SUBSCRIBED);
+    expect(h.s()).toMatchObject({ plans: null, loading: false, error: null, busy: null });
+    expect(h.api.state).toHaveBeenCalledWith(h.grant);
+    expect(h.api.refresh).not.toHaveBeenCalled();
+    expect(h.api.plans).not.toHaveBeenCalled();
+    expect(h.onChanged).not.toHaveBeenCalled();
+  });
+
+  it("a failed read says nothing and keeps what was shown", async () => {
+    const h = harness();
+    h.api.state.mockResolvedValueOnce(STATE_NEW);
+    await h.s().readState();
+    h.api.state.mockRejectedValueOnce(new BillingError(0, "network", "down"));
+    await h.s().readState();
+    expect(h.s().state).toEqual(STATE_NEW);
+    expect(h.s().error).toBeNull();
+  });
+
+  it("shares a read that is already out", async () => {
+    const h = harness();
+    const gate = deferred<BillingState>();
+    h.api.state.mockReturnValueOnce(gate.promise);
+    const a = h.s().readState();
+    const b = h.s().readState();
+    gate.resolve(STATE_SUBSCRIBED);
+    await Promise.all([a, b]);
+    expect(h.api.state).toHaveBeenCalledTimes(1);
+    expect(h.s().state).toEqual(STATE_SUBSCRIBED);
+  });
+
+  it("leaves the account to the plans screen while it is open or opening, and never overwrites what it read", async () => {
+    const h = harness();
+    h.api.state.mockResolvedValue(STATE_SUBSCRIBED);
+    h.api.refresh.mockResolvedValue(STATE_SUBSCRIBED);
+    const gate = deferred<BillingState>();
+    h.api.state.mockReturnValueOnce(gate.promise); // the screen's own read
+    const opening = h.s().load();
+    await h.s().readState(); // while the screen is loading
+    gate.resolve(STATE_SUBSCRIBED);
+    await opening;
+    await h.s().readState(); // while the screen is open
+    expect(h.api.state).toHaveBeenCalledTimes(1);
+
+    const late = harness();
+    const out = deferred<BillingState>();
+    late.api.state.mockReturnValueOnce(out.promise);
+    const reading = late.s().readState();
+    late.api.state.mockResolvedValue(STATE_SUBSCRIBED);
+    late.api.refresh.mockResolvedValue(STATE_SUBSCRIBED);
+    await late.s().load(); // the screen opened while the top bar's read was out
+    out.resolve(STATE_NEW);
+    await reading;
+    expect(late.s().state).toEqual(STATE_SUBSCRIBED);
+  });
+
+  it("drops an answer that lands after the grant ended or the screen was reset", async () => {
+    for (const end of [endBilling, (h: ReturnType<typeof harness>) => h.s().reset()]) {
+      const h = harness();
+      const gate = deferred<BillingState>();
+      h.api.state.mockReturnValueOnce(gate.promise);
+      const reading = h.s().readState();
+      end(h);
+      gate.resolve(STATE_SUBSCRIBED);
+      await reading;
+      expect(h.s().state).toBeNull();
+      expect(mocks.captureError).not.toHaveBeenCalled();
+    }
   });
 });
 

@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const h = vi.hoisted(() => ({ state: {} as any }));
@@ -25,6 +25,8 @@ vi.mock("../lib/dragSource", () => ({
 }));
 
 import TimelineEditor from "./TimelineEditor";
+import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
+import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLink";
 import { useChat } from "../store/chat";
 
 const timeline = {
@@ -985,6 +987,87 @@ describe("fade knobs never sit on the trim handles", () => {
     ptr("pointerup", {});
     expect(h.state.trimClip).toHaveBeenCalled();
     expect(h.state.setClipProperties).not.toHaveBeenCalled();
+  });
+});
+
+// Review of art-daddy/artdaddy#235: a voiceover or music whose generation was refused for credits drew only its empty
+// waveform, so nothing on the clip said why. Where paid plans are open it says so as a failed picture does, through the
+// REAL balance as /usage sets it and the REAL refusal; anywhere else, and for any other failure, it is as it always was.
+describe("an audio clip refused for credits", () => {
+  const NOT_ENOUGH = { scope: "user", used: 460, limit: 500, remaining: 40, requested: 200 };
+
+  async function balance(reply: Record<string, unknown>): Promise<void> {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              metered: true,
+              used: 460,
+              limit: 500,
+              remaining: 40,
+              over: false,
+              ...reply,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    await act(async () => {
+      await refreshUsage();
+    });
+  }
+
+  function failed(reason: string): void {
+    h.state.mediaStatus = { "m.mp3": "failed" };
+    h.state.mediaErrors = { "m.mp3": reason };
+  }
+
+  afterEach(() => {
+    act(() => clearUsage());
+    __resetBillingRequests();
+    vi.unstubAllGlobals();
+  });
+
+  it("with paid plans open: says so and offers Get more credits, which opens plans and neither drags nor selects the clip", async () => {
+    await balance({ billing: "live" });
+    failed(new CreditLimitError(NOT_ENOUGH).message);
+    render(<TimelineEditor />);
+    const clip = screen.getByTitle("m.mp3");
+    expect(within(clip).getByText("Not enough credits.")).toBeInTheDocument();
+    const offer = within(clip).getByRole("button", { name: "Get more credits" });
+    fireEvent.pointerDown(offer, { clientX: 0 });
+    ptr("pointermove", { clientX: 40 });
+    ptr("pointerup", {});
+    fireEvent.click(offer);
+    expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+    expect(h.state.moveClip).not.toHaveBeenCalled();
+    expect(h.state.select).not.toHaveBeenCalled();
+  });
+
+  it("is still the clip: pressing on what it says drags it", async () => {
+    await balance({ billing: "live" });
+    failed(new CreditLimitError(NOT_ENOUGH).message);
+    render(<TimelineEditor />);
+    fireEvent.pointerDown(screen.getByText("Not enough credits."), { clientX: 0 });
+    ptr("pointermove", { clientX: 40 });
+    ptr("pointerup", {});
+    expect(h.state.moveClip).toHaveBeenCalled();
+  });
+
+  it.each([
+    ["with paid plans closed", {}, NOT_ENOUGH],
+    ["for another failure", { billing: "live" }, null],
+  ])("%s, it is the audio clip it always was", async (_, reply, detail) => {
+    await balance(reply);
+    const plain = render(<TimelineEditor />);
+    const before = screen.getByTitle("m.mp3").innerHTML;
+    plain.unmount();
+    failed(detail ? new CreditLimitError(detail).message : "The music model could not make this.");
+    render(<TimelineEditor />);
+    expect(screen.getByTitle("m.mp3").innerHTML).toBe(before);
+    expect(screen.queryByRole("button", { name: /get more credits/i })).toBeNull();
   });
 });
 

@@ -78,6 +78,10 @@ export interface BillingStore {
   /** Ask the server (which asks Dodo) what the account is. `quiet` keeps a failure off the screen;
    *  `force` skips this side's pause between reads (the server keeps its own). */
   refresh: (options?: { quiet?: boolean; force?: boolean }) => Promise<void>;
+  /** The top bar's read of the account while the plans screen is closed: the fast read alone. It shows the account and
+   *  nothing else (no balance re-read, no words on the screen, never Dodo), and leaves the account to the plans screen
+   *  while that is open or opening. */
+  readState: () => Promise<void>;
   buyPlan: (plan: string) => Promise<void>;
   buyTopup: (usd: number) => Promise<void>;
   previewChange: (plan: string) => Promise<void>;
@@ -152,6 +156,7 @@ export function createBillingStore(deps: BillingDeps) {
   return create<BillingStore>()((set, get) => {
     let lastRefreshAt = -Infinity;
     let refreshing: Promise<void> | null = null;
+    let readingState: Promise<void> | null = null;
     /** Bumped by `reset`: what was asked before it must not reach what is shown after it. */
     let epoch = 0;
     /** The grant what is shown belongs to. */
@@ -396,6 +401,25 @@ export function createBillingStore(deps: BillingDeps) {
         return reading;
       },
 
+      readState: async () => {
+        const w = begin();
+        if (w === null) return;
+        if (readingState) return readingState;
+        if (get().loading || get().plans !== null) return;
+        const reading = (async () => {
+          try {
+            const state = await fresh(w, deps.api.state(w.grant));
+            if (!get().loading && get().plans === null) set({ state });
+          } catch (e) {
+            if (!(e instanceof StaleReply)) report(e, "state");
+          } finally {
+            if (w.mine === epoch) readingState = null;
+          }
+        })();
+        readingState = reading;
+        return reading;
+      },
+
       buyPlan: (plan) =>
         run(`plan:${plan}`, (w) =>
           checkout(w, planIntent(plan), (id) =>
@@ -462,6 +486,7 @@ export function createBillingStore(deps: BillingDeps) {
       reset: () => {
         epoch += 1;
         refreshing = null;
+        readingState = null;
         lastRefreshAt = -Infinity;
         session = null;
         awaiting = null;
