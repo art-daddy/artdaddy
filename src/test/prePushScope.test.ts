@@ -57,7 +57,12 @@ function which(command: string): string | null {
 
 function posixShell(): string | null {
   const sh = which("sh");
-  if (sh) return sh;
+  if (sh) {
+    // Git for Windows' bin\sh.exe (the sh on PATH on GitHub's Windows runners) is a launcher: it starts usr\bin\sh.exe
+    // with Git's own folders ahead of the PATH it is given, and mingw64\bin's real git then beats a stand-in git.
+    const beside = join(dirname(dirname(sh)), "usr", "bin", "sh.exe");
+    return process.platform === "win32" && existsSync(beside) ? beside : sh;
+  }
   const git = which("git");
   if (!git) return null;
   const gitRoot = dirname(dirname(git));
