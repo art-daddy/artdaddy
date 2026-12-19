@@ -1,12 +1,14 @@
 // The lane's Chrome on Windows must not randomize its local TCP ports (art-daddy/backlog#734).
 //
-// Chrome's TcpPortRandomizationWin gives every new connection a random local port, and on GitHub's Windows runner
-// about one such connect in 16,384 fails with net::ERR_NO_BUFFER_SPACE (Chromium issue 572515601): about every second
-// Windows run of this lane lost a test to it. playwright.config.ts turns the feature off. The first test checks that it
-// is off in the browser the lane really launched, by its effect: the page opens fresh connections to a local server
-// that notes the port each one came from, and Windows hands unrandomized ports out one after another (a random pick
-// from the 16,384 lands within 64 of the one before less than 1% of the time). The second checks the switch itself:
-// Chrome keeps only the last --disable-features, so ours must still name everything Playwright's own list does.
+// Chrome's TcpPortRandomizationWin gives every new connection a random local port, and on GitHub's
+// Windows runner about one such connect in 18,000 fails with net::ERR_NO_BUFFER_SPACE (Chromium
+// issue 572515601): about one Windows run of this lane in seven lost a test to it.
+// playwright.config.ts turns the feature off. The first test checks that it is off in the browser
+// the lane really launched, by its effect: the page opens fresh connections to a local server that
+// notes the port each one came from, and Windows hands unrandomized ports out one after another (a
+// random pick from the 16,384 lands within 64 of the one before less than 1% of the time). The
+// second checks the switch itself: Chrome keeps only the last --disable-features, so ours must
+// still name everything Playwright's own list does.
 import http from "node:http";
 import net, { type AddressInfo } from "node:net";
 
