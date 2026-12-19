@@ -164,9 +164,8 @@ describe("job note summary", () => {
       await refreshUsage();
       const out = jobNoteSummary(wakeFor(new CreditLimitError(refusal).message));
       expect(out).toBe(
-        "a bed ready · a video failed — You don't have enough credits for this: it needs up to 200 and you have 40 " +
-          "left. You can get more on the Plans & credits screen in ArtDaddy, or see plans and prices at " +
-          "https://artdaddy.app/pricing",
+        "a bed ready · a video failed — You don't have enough credits for this. It needs up to 200 and you have 40 " +
+          "left. Get more credits on the Credits page",
       );
       expect(out).not.toMatch(/tell the user|do not retry|credit limit/i);
     } finally {

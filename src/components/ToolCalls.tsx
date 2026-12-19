@@ -1,5 +1,6 @@
 import { useState } from "react";
 
+import { forThePerson } from "../lib/forThePerson";
 import { isOutOfCredits, outOfCreditsHeadline } from "../lib/outOfCredits";
 import { useLiveWait, type LiveCall } from "../store/liveWait";
 import DiscordCreditsCta from "./DiscordCreditsCta";
@@ -33,6 +34,12 @@ export default function ToolCalls({ calls, ctx }: { calls: ToolCallView[]; ctx: 
   const interrupted = !running && !failed.length && calls.some((c) => c.interrupted);
   const waiting = !running && !failed.length && !interrupted && calls.some((c) => c.pending);
   const summary = rowSummary(calls, ctx);
+  // What the person reads of a failure is what its reply says to them, never what it tells the model to do
+  // (art-daddy/backlog#886): the reply itself still carries both, for the model and over MCP.
+  const failure = failed[0];
+  const outOfCredits = isOutOfCredits(failure?.error);
+  const firstSaid =
+    failure?.error && !outOfCredits ? forThePerson(failure.error, failure.name) : null;
 
   return (
     <div className="text-xs">
@@ -73,45 +80,48 @@ export default function ToolCalls({ calls, ctx }: { calls: ToolCallView[]; ctx: 
         </div>
       )}
 
-      {/* The first failure's real message, without expanding: a summary that only said
+      {/* The first failure's own words, without expanding: a summary that only said
           "Couldn't export the video" would leave the user with nowhere to go. A call refused for credits says the case
           its refusal was written for, as the chat's plate does, whatever the balance says later. */}
-      {!open && failed.length > 0 && failed[0].error && (
+      {!open && (outOfCredits || firstSaid) && (
         <div className="mt-0.5 pl-5 text-red-300/80">
-          {isOutOfCredits(failed[0].error) ? (
+          {outOfCredits ? (
             <>
-              {outOfCreditsHeadline(failed[0].error)} <DiscordCreditsCta />
+              {outOfCreditsHeadline(failure?.error)} <DiscordCreditsCta />
             </>
           ) : (
-            failed[0].error
+            firstSaid
           )}
         </div>
       )}
 
       {open && (
         <div className="mt-1 space-y-2 border-l border-edge pl-3">
-          {calls.map((c, i) => (
-            <div key={i}>
-              <div className="flex items-center gap-2">
-                <code className="text-accent">{c.name}</code>
-                <span className="text-neutral-500">{c.text}</span>
+          {calls.map((c, i) => {
+            const said = c.error ? forThePerson(c.error, c.name) : null;
+            return (
+              <div key={i}>
+                <div className="flex items-center gap-2">
+                  <code className="text-accent">{c.name}</code>
+                  <span className="text-neutral-500">{c.text}</span>
+                </div>
+                {Object.keys(c.args).length > 0 && (
+                  <pre className="mt-1 overflow-x-auto text-[11px] text-neutral-500">
+                    {JSON.stringify(c.args, null, 2)}
+                  </pre>
+                )}
+                {said && <div className="mt-1 text-[11px] text-red-300">{said}</div>}
+                {isOutOfCredits(c.error) && (
+                  <DiscordCreditsCta className="mt-1 block text-[11px] text-red-300" />
+                )}
+                {c.result && !c.error && (
+                  <pre className="mt-1 overflow-x-auto text-[11px] text-neutral-600">
+                    {JSON.stringify(c.result, null, 2)}
+                  </pre>
+                )}
               </div>
-              {Object.keys(c.args).length > 0 && (
-                <pre className="mt-1 overflow-x-auto text-[11px] text-neutral-500">
-                  {JSON.stringify(c.args, null, 2)}
-                </pre>
-              )}
-              {c.error && <div className="mt-1 text-[11px] text-red-300">{c.error}</div>}
-              {isOutOfCredits(c.error) && (
-                <DiscordCreditsCta className="mt-1 block text-[11px] text-red-300" />
-              )}
-              {c.result && !c.error && (
-                <pre className="mt-1 overflow-x-auto text-[11px] text-neutral-600">
-                  {JSON.stringify(c.result, null, 2)}
-                </pre>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
       )}
     </div>

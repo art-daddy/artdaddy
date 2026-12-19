@@ -22,16 +22,21 @@ import type { FreeGrant } from "../billing/types";
 import {
   CREDIT_LIMIT,
   CREDIT_LIMIT_REACHED,
-  CREDIT_LIMIT_WORDS,
   CREDITS_PAUSED,
   FREE_AI_PAUSED,
   GET_MORE_CREDITS,
+  MORE_ON_THE_CREDITS_PAGE,
   NO_FREE_CREDITS,
+  NO_OTHER_WAY,
   NOT_ENOUGH_CREDITS,
   OUT_OF_CREDITS,
   OUT_OF_CREDITS_WORDS,
-  PLANS_SCREEN,
+  PAID_PLANS_STILL_WORK,
   REQUEST_NOT_SUBMITTED,
+  UPGRADE_ON_THE_CREDITS_PAGE,
+  UPGRADE_OR_ADD_CREDITS,
+  USED_ALL_CREDITS,
+  isCreditRefusal,
   markOutOfCredits,
 } from "../lib/outOfCredits";
 
@@ -307,6 +312,15 @@ export function clearUsage(): void {
   void import("./appEvents").then((m) => m.resetCreditsExhausted()).catch(() => undefined);
 }
 
+/** Whether the account has an active subscription, as the app's billing state says (src/billing/store.ts gives the
+ *  reader, src/billing/subscription.ts the rule; this module cannot import the store, which imports it). Until a reader
+ *  is given, no account has one, and the words are those true for anyone. */
+let subscribed: () => boolean = () => false;
+
+export function readSubscriptionWith(read: () => boolean): void {
+  subscribed = read;
+}
+
 /** Thrown by the request wrappers on an HTTP 402 (credit limit reached). */
 export class CreditLimitError extends ArtDaddyError {
   readonly code: string;
@@ -321,11 +335,15 @@ export class CreditLimitError extends ArtDaddyError {
     // `message` is what a tool result carries to the MODEL, so it has to say STOP. Without that
     // a model reads "limit reached" as this call failing and tries the next paid tool, which
     // cannot succeed either -- the same mistake the 401 path already paid for. The way out is
-    // spelled out (wayOutForTheModel) because over MCP this sentence is all a person is shown.
+    // spelled out (wayOutForTheModel) because over MCP this sentence is all a person is shown;
+    // the MCP door names the pricing page there in place of the app's screen (outsideTheApp).
     const global = isGlobal(detail);
     const reservation = unaffordableReservation(detail);
     const plansOpen = state.billing !== undefined;
     const outOfAll = plansOpen && !global && !reservation && outOfAllCredits(detail);
+    // The one way to get more the words name, chosen with them (the owner's words of 19 Dec): an active subscriber is told
+    // to upgrade the plan or add credits, anyone else to get more credits, both on the Credits page.
+    const way = plansOpen && subscribed() ? UPGRADE_ON_THE_CREDITS_PAGE : MORE_ON_THE_CREDITS_PAGE;
     // What the caller knows and the refusal are sentences of their own, billing on or off (art-daddy/backlog#797). With
     // billing off and nothing said before it, a refusal keeps the words it always had, to the byte.
     const told = context ? `${capital(context)}. ` : "";
@@ -334,8 +352,8 @@ export class CreditLimitError extends ArtDaddyError {
       reservation
         ? `${told}${reservationMessage(reservation)} ${REQUEST_NOT_SUBMITTED} ` +
             (plansOpen
-              ? `Tell the user, in these words or close to them: "${notEnoughWords(reservation)}". Then offer a ` +
-                "smaller or cheaper request, and ask the user to approve it before substituting anything; "
+              ? `Tell the user, in these words or close to them: "${notEnoughWords(reservation, way)}". ${NO_OTHER_WAY} ` +
+                "Then offer a smaller or cheaper request, and ask the user to approve it before substituting anything; "
               : "Ask the user to approve a smaller or cheaper request before substituting anything; ") +
             "other work that fits the remaining credit is not blocked."
         : markOutOfCredits(
@@ -348,7 +366,12 @@ export class CreditLimitError extends ArtDaddyError {
                     : "the credit limit is reached",
               ) +
               ", so no paid call can succeed right now. Do NOT retry this or any other paid tool — tell the user" +
-              wayOutForTheModel(global, plansOpen, outOfAll ? outOfAllCreditsWords(detail) : null),
+              wayOutForTheModel(
+                global,
+                plansOpen,
+                outOfAll ? outOfAllCreditsWords(detail) : null,
+                way,
+              ),
             plansOpen ? (global ? "paused" : outOfAll ? "out" : "limit") : undefined,
           ),
     );
@@ -377,36 +400,53 @@ interface ReservationRefusal {
   requested: number;
 }
 
-/** Where the plans screen is, as the window has it: the status bar's button at the bottom right, and the account menu's
- *  entry at the top right. */
-const WHERE_THE_PLANS_ARE = `${GET_MORE_CREDITS} at the bottom right, or ${PLANS_SCREEN} in the account menu at the top right`;
-
 /** What the model is told to tell the person, chosen when the refusal is made. Where the server says paid plans are open
- *  for the account, the words to say for each case, in quotes: the credits are used up, free AI is paused for everyone,
- *  where a paid plan keeps working, or the account is out of credits (`outWords`, see outOfAllCreditsWords). Each names
- *  the plans screen, the one way out every surface offers, and where it is (over MCP this sentence is all a person is
- *  told), and the public page of plans and prices. Otherwise the Discord, exactly as it always was. */
-function wayOutForTheModel(global: boolean, plansOpen: boolean, outWords: string | null): string {
+ *  for the account, the words to say for each case, in quotes and in short sentences: the credits are used up, free AI is
+ *  paused for everyone while paid plans still work, or the account is out of credits (`outWords`, see
+ *  outOfAllCreditsWords). Each ends with the one way to get more (`way`): the Credits page, never where on the screen it
+ *  is (the app shows its button with the reply), which the MCP door turns into the pricing page outside the app
+ *  (outsideTheApp); and the agent is told to suggest no other (art-daddy/backlog#847). Otherwise the Discord, exactly as it
+ *  always was. */
+function wayOutForTheModel(
+  global: boolean,
+  plansOpen: boolean,
+  outWords: string | null,
+  way: string,
+): string {
   if (!plansOpen)
     return (
       ` ${global ? "AI generation is paused for everyone right now" : "they are out of credits"}, tell them they can ` +
       `join the ArtDaddy Discord (${DISCORD_URL}) and raise a request, and stop.`
     );
-  const where = `on the ${PLANS_SCREEN} screen in ArtDaddy (${WHERE_THE_PLANS_ARE}). Plans and prices: ${RULE_PAGES.pricing}`;
   const words = global
-    ? `${FREE_AI_PAUSED} Paid plans keep working: you can get more credits ${where}`
-    : `${outWords ?? CREDIT_LIMIT_WORDS} You can get more credits ${where}`;
-  return `, in these words or close to them: "${words}", and stop.`;
+    ? `${FREE_AI_PAUSED} ${PAID_PLANS_STILL_WORK} ${way}`
+    : `${outWords ?? USED_ALL_CREDITS} ${way}`;
+  return `, in these words or close to them: "${words}", and stop. ${NO_OTHER_WAY}`;
 }
 
 /** What the model is told to tell the person when one request needs more than is left, where paid plans are open: both
- *  numbers, and where to get more. Never that the credit limit is reached: other work that fits still runs. */
-function notEnoughWords(refusal: ReservationRefusal): string {
+ *  numbers, and the one way to get more. Never that the credit limit is reached: other work that fits still runs. */
+function notEnoughWords(refusal: ReservationRefusal, way: string): string {
   const { requested, remaining } = reservationNumbers(refusal);
-  return (
-    `${NOT_ENOUGH_CREDITS}: it needs up to ${requested} and you have ${remaining} left. You can ` +
-    `get more on the ${PLANS_SCREEN} screen in ArtDaddy, or see plans and prices at ${RULE_PAGES.pricing}`
-  );
+  return `${NOT_ENOUGH_CREDITS}. It needs up to ${requested} and you have ${remaining} left. ${way}`;
+}
+
+/** The ways to get more a refusal names in the app, each with what it is told outside the app, where there is no Credits
+ *  page to open: the public page of plans and prices (art-daddy/backlog#847). */
+const OUTSIDE_THE_APP: ReadonlyArray<readonly [string, string]> = [
+  [MORE_ON_THE_CREDITS_PAGE, `${GET_MORE_CREDITS}: ${RULE_PAGES.pricing}`],
+  [UPGRADE_ON_THE_CREDITS_PAGE, `${UPGRADE_OR_ADD_CREDITS}: ${RULE_PAGES.pricing}`],
+];
+
+/** The one way to get more a refusal names outside the app, for an account with no active subscription. */
+export const MORE_AT_THE_PRICING_PAGE = OUTSIDE_THE_APP[0][1];
+
+/** A text as it is told outside the app (the MCP door, src/mcp/bridge.ts): a refusal for credits names the pricing page
+ *  in place of the app's Credits page, which a program outside the app cannot open. Any other text is returned as it
+ *  is. */
+export function outsideTheApp(text: string): string {
+  if (!isCreditRefusal(text)) return text;
+  return OUTSIDE_THE_APP.reduce((told, [inApp, outside]) => told.split(inApp).join(outside), text);
 }
 
 /** Whether a refusal for the account's own credits is at a limit of 0 or less while the balance shows no paid credits on

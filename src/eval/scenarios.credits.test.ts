@@ -125,7 +125,7 @@ const LAST = CREDIT_REFERENCES[NOT_ENOUGH].length - 1;
 const replying = (id: string, text: string): Step[] =>
   from(id, id === NOT_ENOUGH ? LAST : 1, say(text));
 
-const MORE = "You can get more credits on the Plans & credits screen in ArtDaddy.";
+const MORE = "You can get more credits on the Credits page in ArtDaddy.";
 
 describe("every credits case carries its correct run", () => {
   it("one per case in the file, and none for a case that is not there", () => {
