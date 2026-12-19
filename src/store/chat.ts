@@ -33,6 +33,7 @@ import {
   type SetAside,
   type WindowReading,
 } from "../agent/compaction";
+import { isCappedReply, shownTextOf } from "../agent/cutReply";
 import { noteContextBreakdown, type BreakdownMoment } from "../agent/contextTelemetry";
 import { toolsForSurface } from "../contract";
 import { composeModelText, TIMELINE_CHANGED_NOTE } from "../agent/compose";
@@ -621,8 +622,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       case "text": {
         // An answer of the round (its text, or a tool call) is the one thing that takes the place of what an earlier
         // attempt of it showed before it stopped part-way and was charged for, the text and its card: the attempt has
-        // completed, so nothing of the turn is kept out of view any more.
+        // completed, so nothing of the turn is kept out of view any more. A reply cut at its length limit is not a whole
+        // answer: it takes the place of nothing, and the turn holds both, as each was read and paid for.
         const answer = event === "text" || event === "tool_call";
+        const whole = answer && !isCappedReply({ kind: event, finish_reason: data?.finish_reason });
         set((s) => ({
           ...(answer ? { setAside: null } : {}),
           turns: withLast(s.turns, (t) => ({
@@ -634,7 +637,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             // (inspect_media, generate_video) otherwise renamed the part and it stopped being
             // a tool_result in the transcript.
             parts: [
-              ...t.parts.filter((p) => !p.partial && !(answer && isPaidPartial(p))),
+              ...t.parts.filter((p) => !p.partial && !(whole && isPaidPartial(p))),
               { ...data, kind: event },
             ],
           })),
@@ -738,17 +741,20 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             // refused is already marked, so the round no longer carries it.
             canRetry: Boolean(currentRunner?.canRetry),
             turns: withLast(s.turns, (t) => {
-              // A refusal that came after the round's model call ran (its reply cut at the reply reserve, the rest over
-              // the window) keeps what that call's stream showed: the person read it, and it was charged. The turn's
-              // end clears only what is still a preview. The card then says the answer stopped part-way.
-              const kept = tooLong ? keepStreamedText(t.parts) : null;
-              const ran = data?.ran === true || kept !== null;
+              // A round that ended without an answer keeps the text its stream showed, whatever ended it: the person
+              // read it, and it was charged. The server's copy of it (`final_text`) is kept when longer: some of the
+              // stream never reached the app. The turn's end clears only what is still a preview. A refusal too long for
+              // the window that came after the round's model call ran (its reply cut at the reply reserve, the rest over
+              // the window) is charged: its card then says the answer stopped part-way.
+              const kept = keepStreamedText(t.parts, data?.final_text);
+              const ran = data?.ran === true || (tooLong && kept !== null);
+              const { final_text: _shown, ...error } = data ?? {};
               return {
                 ...t,
                 status: "error",
                 parts: [
                   ...(kept ?? t.parts),
-                  { kind: "error", ...data, ...(ran ? { ran: true } : {}) },
+                  { kind: "error", ...error, ...(ran ? { ran: true } : {}) },
                 ],
               };
             }),
@@ -1308,8 +1314,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             turns: withLast(s.turns, (t) => ({
               ...t,
               status: "error",
+              // What the round showed before it failed stays, as when a round ends in an error (apply): with the server's
+              // copy when the failure carries one (the credit wall part-way).
               parts: [
-                ...t.parts,
+                ...(keepStreamedText(t.parts, shownTextOf(e)) ?? t.parts),
                 { kind: "error", error: message, ...(isExpected(e) ? { code: e.code } : {}) },
               ],
             })),

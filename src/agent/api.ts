@@ -18,6 +18,7 @@ import type { CompactRequestBody } from "./compactor";
 import { catalogIdentity } from "../contract";
 import { ClientUpdateRequiredError } from "../update/updater";
 import { RoundHttpError, serverCodeOf } from "./failureCopy";
+import { withShownText } from "./cutReply";
 
 async function postJson<T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const res = await authedFetch(
@@ -335,7 +336,8 @@ async function streamRound(
   const terminal = result as RoundResultDTO;
   if (terminal.credit_limit) {
     markOverLimit(terminal.credit_limit);
-    throw new CreditLimitError(terminal.credit_limit);
+    // The credit wall can stop a round part-way: what it showed goes with the refusal, for the turn to keep.
+    throw withShownText(new CreditLimitError(terminal.credit_limit), terminal.final_text);
   }
   return withRequestId(terminal, res);
 }

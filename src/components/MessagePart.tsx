@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { ReactNode } from "react";
 
 import type { TranscriptPart } from "../api/types";
+import { CUT_LINE, isCappedReply } from "../agent/cutReply";
 import { CREDIT_LIMIT } from "../lib/outOfCredits";
 import DiscordCreditsCta from "./DiscordCreditsCta";
 
@@ -25,7 +26,19 @@ export default function MessagePart({ part }: { part: TranscriptPart }) {
   if (kind === "text" || kind === "final") {
     const text = String(part.text ?? "");
     if (!text) return null;
-    return <div className="whitespace-pre-wrap break-words text-sm text-neutral-200">{text}</div>;
+    const body = (
+      <div className="whitespace-pre-wrap break-words text-sm text-neutral-200">{text}</div>
+    );
+    if (!isCappedReply(part)) return body;
+    // The server cut this reply at the length limit for one reply, after its own continuations: the person is told.
+    return (
+      <div>
+        {body}
+        <p data-testid="cut-line" className="mt-1 text-[11px] text-neutral-500">
+          {CUT_LINE}
+        </p>
+      </div>
+    );
   }
   if (kind === "tool_call" || kind === "tool_result") {
     // ChatView folds these into a ToolCalls row (buildRows), which owns the summary and

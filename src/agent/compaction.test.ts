@@ -1559,6 +1559,36 @@ describe("keepStreamedText: the text a refused round's stream showed", () => {
     );
   });
 
+  // art-daddy/Akaru#70: the server's copy of that text (the `final_text` of the frame that ended the round). It starts
+  // with what the server streamed, of which the app may have missed the end; an older server's is "".
+  it("keeps the server's copy only when it goes on from what the app showed, and never a word less than the app showed", () => {
+    const arbText = fc.string({ maxLength: 12 });
+    fc.assert(
+      fc.property(
+        fc.array(arbText, { maxLength: 4 }),
+        arbText,
+        fc.boolean(),
+        (deltas, more, goesOn) => {
+          const own = deltas.join("");
+          const copy = goesOn ? `${own.trim()}${more}` : more;
+          const kept = keepStreamedText(
+            deltas.map((text) => ({ kind: "text", text, partial: true })),
+            copy,
+          );
+          const text = String(kept?.find((p) => isCutReply(p))?.text ?? "");
+          // Never a word less than the person read, nor in another order.
+          expect(text.trim().startsWith(own.trim())).toBe(true);
+          const theirs = copy.trim();
+          // All of a copy that goes on from it (the app missed the end of the stream); never one in other words, nor
+          // one that says less.
+          if (theirs.length > own.trim().length && theirs.startsWith(own.trim()))
+            expect(text).toBe(theirs);
+          else expect(text.trim()).toBe(own.trim());
+        },
+      ),
+    );
+  });
+
   it("never sends what it kept to the model, and keeps it in the chat's file", () => {
     const kept = keepStreamedText([{ kind: "text", text: "Here is the plan.", partial: true }])!;
     const turns = [
