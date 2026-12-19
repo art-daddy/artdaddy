@@ -1675,7 +1675,7 @@ function drawsAlike(
 /** The segmented plan (`segmentedChipPlan`) and where its parts are cut. Where every clip the export draws is read alike (`drawsAlike`), on the
  *  streamed final's key frame grid (`keyframeInterval`): the streamed engine's parts, a part that is cut again cut at the frame of the grid
  *  nearest its middle (`segmentedRenderPlan` with the grid), so every segment starts on a key frame of the one-piece file and its pictures are
- *  the one-piece file's from its first frame on (art-daddy/backlog#831; the decision of 18 Dec 2026 on door bar 8 of art-daddy/backlog#170).
+ *  the one-piece file's from its first frame on (art-daddy/backlog#831; the decision of 18 Dec 2026 on door bar 8 of art-daddy/artdaddy#174).
  *  Everywhere else, or where that cut fails, at today's parts, the streamed plan's own (the old cut): each segment draws exactly the clips its
  *  producer draws, so ffmpeg settles every command as today, and only the frames at the joins may differ from the one-piece file's. Either way
  *  the segments' key frames are forced onto the grid. Its segments spend the lean mask budget from where the streamed plan's producers started

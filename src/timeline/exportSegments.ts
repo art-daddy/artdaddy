@@ -10,7 +10,7 @@
 // art-daddy/backlog#831), so the joined file's key frames are the single encode's. Where every clip the export draws is read alike (the same
 // colour, said for certain, and nothing drawn through a clip of its own: render.ts `drawsAlike`), the parts are cut on that grid
 // (`segmentedOnTheSameBudget`): each segment starts on a frame of the grid, where the single encode starts a group of pictures too, and on AMD
-// its frames are the single encode's own (the decision of 18 Dec 2026 on door bar 8 of art-daddy/backlog#170; exportSegments.smoke.e2e.ts
+// its frames are the single encode's own (the decision of 18 Dec 2026 on door bar 8 of art-daddy/artdaddy#174; exportSegments.smoke.e2e.ts
 // compares them). Everywhere else they are today's parts (the old cut): ffmpeg settles a command's colour from the clips it draws, so a part
 // drawn over other clips than today's may draw a clip otherwise (116 of 248 frames, review of art-daddy/artdaddy#236 round 2), and only the
 // frames from each join to the next grid frame are another encode. (0.32.0's segments were cut at the middle and each counted a grid of its
