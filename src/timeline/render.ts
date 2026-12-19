@@ -1538,8 +1538,9 @@ function planRenderCommand(
     const streamOptions: ExportOptions = { ...options, engine: "partition-pipes-v1" };
     const beforeParts = budget ? { ...budget } : null;
     const streamed = segmentedRenderPlan(raw, outPath, streamOptions, plan);
-    // A long export the graphics chip encodes is drawn in parts cut on its key frame grid and each part is encoded into a segment of its own,
-    // joined by copying (exportSegments.ts): only where the rule admits it, and only where every segment's command can be built. Everywhere
+    // A long export the graphics chip encodes is drawn in parts and each part is encoded into a segment of its own, its key frames forced onto
+    // the streamed final's grid, joined by copying (exportSegments.ts): cut on that grid where every clip it draws is read alike, else at
+    // today's parts (`segmentedOnTheSameBudget`); only where the rule admits it, and only where every segment's command can be built. Everywhere
     // else the plan is today's streamed one, byte for byte.
     const segmented =
       segmentRefusal(segmentFacts(raw, streamOptions, policy, streamed)) === null
@@ -1590,14 +1591,98 @@ function segmentFacts(
   };
 }
 
-/** The segmented plan, its parts cut on the streamed final's key frame grid (`keyframeInterval`): the streamed engine's parts, a part that is
- *  cut again cut at the frame of the grid nearest its middle (`segmentedRenderPlan` with the grid), so every segment starts on a key frame of
- *  the one-piece file and its pictures are the one-piece file's from its first frame on (art-daddy/backlog#831; the decision of 18 Dec
- *  2026 on door bar 8 of art-daddy/backlog#170). Its segments spend the lean mask budget from where the streamed plan's producers
- *  started (`before`), as producers over the same parts do, and leave it where those leave it: a segment is drawn by the builder its producer
- *  is drawn by, so it must decide every mask as that producer decides it. Null, with the budget where the streamed plan's producers left it,
- *  when the grid is not known, a part that must be cut again holds no frame of the grid, a segment cannot be built, or the segments did not
- *  spend exactly what the producers over the same parts spent: the export then keeps its streamed plan. */
+/** The names ffprobe gives a colour fact a stream does not say for certain. */
+const DOUBTFUL_COLOUR = new Set(["unknown", "unspecified", "reserved"]);
+
+/** Whether `value` holds a keyframe list anywhere: a transform that moves or zooms. */
+const keyframed = (value: unknown): boolean =>
+  Array.isArray(value) ||
+  (typeof value === "object" && value !== null && Object.values(value).some(keyframed));
+
+/** Whether moving the joins of an export's parts can change none of its pictures (review of art-daddy/artdaddy#236 round 2). ffmpeg settles one
+ *  command's colour range, matrix and depth from the clips it draws, so a part drawn over other clips than today's may draw a clip otherwise: in
+ *  BT.709 full range then 10-bit BT.2020 PQ, 116 of 248 frames were not the one-piece file's. True only where every clip the export draws is a
+ *  video clip whose source the export's probe read (`decoded_frame`, decodedFrames.ts) with its pixel format, range, matrix, primaries,
+ *  transfer and chroma siting each said for certain, the same six for every clip, drawn through nothing of its own (no grade, no effect, no
+ *  glow, no blend but normal, not a still, no zoom or move, whose lean mask each command decides for itself), and where, with a caption
+ *  anywhere, a clip is drawn on every frame of the export (a caption is drawn in the colour its part settles, and a part that shows no clip may
+ *  settle otherwise; black is black however it settles). Anything else, or anything this does not know, is false. `raw` is the render's copy
+ *  of the timeline. */
+function drawsAlike(
+  raw: Timeline,
+  options: Pick<ExportOptions, "range" | "maxDurationSec">,
+): boolean {
+  const timeline = toSecondsView(raw);
+  const gate = outputGate(timeline);
+  let look: string | null = null;
+  let captions = false;
+  const shown: Array<{ from: number; to: number }> = [];
+  for (const track of gate.tracks)
+    for (const clip of track.clips ?? []) {
+      // Exactly the clips the render draws (renderPlan.ts `resolveRenderPlan`).
+      if (!clipPlays(clip)) continue;
+      const kind = String(clip.kind ?? "video");
+      if (kind === "audio" || !gate.admits(track, kind)) continue;
+      if (kind === "text") {
+        const rawAss = (clip as Record<string, unknown>).raw_ass;
+        if (typeof rawAss === "string" && rawAss.trim()) return false;
+        captions = true;
+        continue;
+      }
+      if (kind !== "video" || clipKind(clip) !== "video") return false;
+      if (rendersAsStill(clip, kindOf(String(clip.media_ref ?? "")))) return false;
+      const own = clip as Record<string, unknown>;
+      const grade = own.color;
+      if (grade !== undefined && grade !== null) {
+        if (typeof grade !== "object" || Object.keys(grade).length > 0) return false;
+      }
+      const effects = own.effects;
+      if (effects !== undefined && effects !== null) {
+        if (!Array.isArray(effects) || effects.length > 0) return false;
+      }
+      if (parseGlow(own.glow) !== null) return false;
+      if (own.blend !== undefined && own.blend !== null && own.blend !== "normal") return false;
+      if (keyframed(own.transform)) return false;
+      const facts = frameFactsOf(own[DECODED_FRAME_FIELD]);
+      if (!facts) return false;
+      const said = [
+        facts.pixFmt,
+        facts.range,
+        facts.space,
+        facts.primaries,
+        facts.transfer,
+        facts.chroma,
+      ];
+      if (said.some((fact) => typeof fact !== "string" || !fact || DOUBTFUL_COLOUR.has(fact)))
+        return false;
+      const key = said.join("|");
+      if (look !== null && look !== key) return false;
+      look = key;
+      shown.push({ from: Number(clip.timeline_in) || 0, to: Number(clip.timeline_out) || 0 });
+    }
+  if (!captions) return true;
+  const { fps, from, frames } = streamedWindow(timeline, options);
+  let reached = from;
+  for (const { first, end } of shown
+    .map((span) => framesOf(span, fps))
+    .sort((a, b) => a.first - b.first)) {
+    if (first > reached) break;
+    reached = Math.max(reached, end);
+  }
+  return reached >= from + frames;
+}
+
+/** The segmented plan (`segmentedChipPlan`) and where its parts are cut. Where every clip the export draws is read alike (`drawsAlike`), on the
+ *  streamed final's key frame grid (`keyframeInterval`): the streamed engine's parts, a part that is cut again cut at the frame of the grid
+ *  nearest its middle (`segmentedRenderPlan` with the grid), so every segment starts on a key frame of the one-piece file and its pictures are
+ *  the one-piece file's from its first frame on (art-daddy/backlog#831; the decision of 18 Dec 2026 on door bar 8 of art-daddy/backlog#170).
+ *  Everywhere else, or where that cut fails, at today's parts, the streamed plan's own (the old cut): each segment draws exactly the clips its
+ *  producer draws, so ffmpeg settles every command as today, and only the frames at the joins may differ from the one-piece file's. Either way
+ *  the segments' key frames are forced onto the grid. Its segments spend the lean mask budget from where the streamed plan's producers started
+ *  (`before`), as producers over the same parts do, and leave it where those leave it: a segment is drawn by the builder its producer is drawn
+ *  by, so it must decide every mask as that producer decides it. Null, with the budget where the streamed plan's producers left it, when the
+ *  grid is not known, a segment cannot be built, or the segments of the old cut did not spend exactly what the streamed plan's producers spent:
+ *  the export then keeps its streamed plan. */
 function segmentedOnTheSameBudget(
   raw: Timeline,
   outPath: string,
@@ -1606,28 +1691,49 @@ function segmentedOnTheSameBudget(
   streamed: CompiledRenderPlan,
   before: LeanMaskBudget | null,
 ): CompiledRenderPlan | null {
-  const grid = keyframeInterval(streamed.args);
-  if (grid === null) return null;
   const budget = options.lean?.budget;
   const after = budget ? { ...budget } : null;
   const restart = (): void => {
     if (budget && before) Object.assign(budget, before);
   };
-  const giveUp = (): null => {
+  const putBack = (): void => {
     if (budget && after) Object.assign(budget, after);
+  };
+  /** The segments over `ranges`, kept only where they spent exactly what producers over the same parts spent (`spent`). */
+  const over = (
+    ranges: ReadonlyArray<{ from: number; to: number }> | undefined,
+    spent: LeanMaskBudget | null,
+  ): CompiledRenderPlan | null => {
+    if (!ranges) return null;
+    try {
+      restart();
+      const segmented = segmentedChipPlan(raw, outPath, options, streamed, ranges);
+      if (segmented && (!budget || JSON.stringify(budget) === JSON.stringify(spent)))
+        return segmented;
+    } catch {
+      // Not built: the next cut, or the streamed plan.
+    }
+    putBack();
     return null;
   };
-  try {
-    restart();
-    const ranges = streamedParts.get(segmentedRenderPlan(raw, outPath, options, original, grid));
-    const spent = budget ? { ...budget } : null;
-    restart();
-    const segmented = ranges ? segmentedChipPlan(raw, outPath, options, streamed, ranges) : null;
-    const same = !budget || JSON.stringify(budget) === JSON.stringify(spent);
-    return segmented && same ? segmented : giveUp();
-  } catch {
-    return giveUp();
+  const grid = keyframeInterval(streamed.args);
+  if (grid === null) return null;
+  if (drawsAlike(raw, options)) {
+    let onGrid: ReadonlyArray<{ from: number; to: number }> | undefined;
+    let spent: LeanMaskBudget | null = null;
+    try {
+      restart();
+      // Throws where a part that must be cut again holds no frame of the grid.
+      onGrid = streamedParts.get(segmentedRenderPlan(raw, outPath, options, original, grid));
+      spent = budget ? { ...budget } : null;
+    } catch {
+      onGrid = undefined;
+    }
+    putBack();
+    const segmented = over(onGrid, spent);
+    if (segmented) return segmented;
   }
+  return over(streamedParts.get(streamed), after);
 }
 
 export function buildAudioRenderCommand(
@@ -3593,9 +3699,9 @@ function soundThroughEndCard(aout: string, capped: number | null, totalDuration:
   return `[${aout}]asetpts=N/SR/TB${capped !== null ? `,atrim=duration=${capped.toFixed(6)}` : ""},apad=whole_dur=${totalDuration.toFixed(9)},atrim=duration=${totalDuration.toFixed(9)}[abrand]`;
 }
 
-/** A long export the graphics chip encodes, drawn in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): each of its parts (`ranges`,
- *  the parts of a streamed plan of the same export cut on the streamed final's key frame grid, `segmentedOnTheSameBudget`) is drawn by the
- *  builder its producer is drawn by, finished as the streamed final finishes those frames (the step that drops the colour tags the lossless
+/** A long export the graphics chip encodes, drawn in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): each of its parts (`ranges`:
+ *  today's parts, or those cut on the streamed final's key frame grid where every clip is read alike, `segmentedOnTheSameBudget`) is drawn by
+ *  the builder its producer is drawn by, finished as the streamed final finishes those frames (the step that drops the colour tags the lossless
  *  intermediate drops, the delivery scale, the watermark, and the end card on the last segment), and encoded by the chip with the export's own
  *  settings into a file of its own, its key frames forced onto the streamed final's grid (keyframeGrid.ts, art-daddy/backlog#831); the sound
  *  is today's continuous mix, written once; the join copies the segments' video in order, each at its exact length (`segments.ffconcat`), and
@@ -4970,8 +5076,8 @@ export async function loadForRender(
     };
 
   const extraWarnings: string[] = await resolveExportSources(ctx, seconds);
-  // What each video source decodes to, for the decoder budget of the export's command (decodedFrames.ts): a deliverable only, the one build that
-  // is planned under a memory ceiling.
+  // What each video source decodes to, for the decoder budget of the export's command, and its colour, which a segmented export reads to cut
+  // its parts on the key frame grid (decodedFrames.ts, `drawsAlike`): a deliverable only, the one build that is planned under a memory ceiling.
   if (kind === "deliverable") {
     const frames = readDeadline();
     try {

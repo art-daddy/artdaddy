@@ -71,6 +71,87 @@ describe("the decoded frames of an export's sources", () => {
       expect(parseFrameProbe(junk), junk).toBeNull();
   });
 
+  it("reads a source's colour as the probe states it, and nothing it leaves out (render.ts `drawsAlike`)", () => {
+    expect(
+      parseFrameProbe(
+        JSON.stringify({
+          streams: [
+            {
+              width: 3840,
+              height: 2160,
+              pix_fmt: "yuv420p10le",
+              color_range: "tv",
+              color_space: "bt2020nc",
+              color_transfer: "smpte2084",
+              color_primaries: "bt2020",
+              chroma_location: "left",
+            },
+          ],
+        }),
+      ),
+    ).toStrictEqual({
+      width: 3840,
+      height: 2160,
+      pixFmt: "yuv420p10le",
+      range: "tv",
+      space: "bt2020nc",
+      primaries: "bt2020",
+      transfer: "smpte2084",
+      chroma: "left",
+    });
+    // An untagged source: ffprobe's JSON leaves out what is unknown.
+    expect(
+      parseFrameProbe(
+        JSON.stringify({
+          streams: [{ width: 640, height: 360, pix_fmt: "yuv420p", chroma_location: "left" }],
+        }),
+      ),
+    ).toStrictEqual({ width: 640, height: 360, pixFmt: "yuv420p", chroma: "left" });
+  });
+
+  it("keeps on the render's copy the colour ffprobe gives when asked as the export asks", async () => {
+    const stream = {
+      codec_name: "hevc",
+      width: 3840,
+      height: 2160,
+      pix_fmt: "yuv420p10le",
+      color_range: "tv",
+      color_space: "bt2020nc",
+      color_transfer: "smpte2084",
+      color_primaries: "bt2020",
+      chroma_location: "left",
+    };
+    // ffprobe answers only the entries it is asked for.
+    const runner: CommandRunner = {
+      run: async (_program, args) => {
+        const asked = args[args.indexOf("-show_entries") + 1].replace(/^stream=/, "").split(",");
+        const answer = Object.fromEntries(
+          Object.entries(stream).filter(([key]) => asked.includes(key)),
+        );
+        return { code: 0, stdout: JSON.stringify({ streams: [answer] }), stderr: "" };
+      },
+    };
+    const timeline = {
+      canvas: { width: 1920, height: 1080, fps: 30 },
+      tracks: [{ id: "v", kind: "video", clips: [clip("1", "/hdr.mov")] }],
+    } as Any as Timeline;
+    await noteDecodedFrames(
+      { store: { byteSize: async () => 1000 } as Any, runner },
+      timeline,
+      OPEN_READ,
+    );
+    expect(timeline.tracks[0].clips![0][DECODED_FRAME_FIELD]).toStrictEqual({
+      width: 3840,
+      height: 2160,
+      pixFmt: "yuv420p10le",
+      range: "tv",
+      space: "bt2020nc",
+      primaries: "bt2020",
+      transfer: "smpte2084",
+      chroma: "left",
+    });
+  });
+
   it("keeps each video clip's frame on the render's copy, one probe a source, and leaves stills, sound and unreadable sources without one", async () => {
     const { ctx, probed } = pc({
       "/a.mp4": { width: 1920, height: 1080, pix_fmt: "yuv420p" },

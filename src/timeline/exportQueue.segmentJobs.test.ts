@@ -279,8 +279,7 @@ describe("the job the app process is handed for a long export the AMD chip encod
 });
 
 /** The output of the segmented job as the app process prints it, one step after another: the sound at 40 times real time, each segment's
- *  pictures (today's two parts of 1,230 cut on the key frame grid of 240 frames: 1,200 and 1,260; render.ts `segmentedOnTheSameBudget`), the
- *  join. Each item says which step it is from and how many pictures the segments have made after it. */
+ *  1,230 pictures, the join. Each item says which step it is from and how many pictures the segments have made after it. */
 function output(): Array<{ text: string; step: number; pictures: number }> {
   const out: Array<{ text: string; step: number; pictures: number }> = [
     { text: mark(0), step: 0, pictures: 0 },
@@ -288,18 +287,15 @@ function output(): Array<{ text: string; step: number; pictures: number }> {
   for (const s of [41, 82])
     out.push({ text: block(0, s * 1000, 40, s === 82), step: 0, pictures: 0 });
   let made = 0;
-  for (const [step, pictures] of [
-    [1, 1200],
-    [2, 1260],
-  ]) {
+  for (const step of [1, 2]) {
     out.push({ text: mark(step), step, pictures: made });
-    for (const frame of [300, 600, 900, pictures])
+    for (const frame of [300, 600, 900, 1230])
       out.push({
-        text: block(frame, (frame / FPS) * 1000, 6, frame === pictures),
+        text: block(frame, (frame / FPS) * 1000, 6, frame === 1230),
         step,
         pictures: made + frame,
       });
-    made += pictures;
+    made += 1230;
   }
   out.push({ text: mark(3), step: 3, pictures: made });
   for (const s of [41, 82])

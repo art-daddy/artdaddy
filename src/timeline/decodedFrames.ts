@@ -1,7 +1,10 @@
 // The decoded frame of each video source an export reads (art-daddy/backlog#474, fix 3): what the decoder budget (decoderBudget.ts) counts per
 // thread. One ffprobe of a source's first video stream, read when a deliverable is loaded (render.ts `loadForRender`) and kept on the render's
 // copy of each clip that plays it, the way a still's facts are (`still_facts`). Never refuses an export: a probe that fails or says nothing leaves
-// the clip without facts, and the budget then counts the largest frame it assumes (decoderBudget.ts `UNKNOWN_FRAME_BYTES`).
+// the clip without facts, and the budget then counts the largest frame it assumes (decoderBudget.ts `UNKNOWN_FRAME_BYTES`). The same probe reads
+// the stream's colour (range, matrix, primaries, transfer, chroma siting): a long export the chip encodes in segments cuts them on its key frame
+// grid only where every clip it draws was read with the same colour (render.ts `drawsAlike`, review of art-daddy/artdaddy#236 round 2); a clip
+// without them keeps the segments at today's parts.
 import type { ClientToolContext } from "../tools/context";
 import { frameFactsOf, type DecodedFrameFacts } from "./decoderBudget";
 import { STOPPED_COMMAND, readForExport, type ReadStop } from "./exportReads";
@@ -42,8 +45,17 @@ export function parseFrameProbe(stdout: string): DecodedFrameFacts | null {
     const streams = (JSON.parse(stdout) as { streams?: unknown }).streams;
     const first = Array.isArray(streams) ? streams[0] : null;
     if (!first || typeof first !== "object") return null;
-    const { width, height, pix_fmt: pixFmt } = first as Record<string, unknown>;
-    return frameFactsOf({ width, height, pixFmt });
+    const stream = first as Record<string, unknown>;
+    return frameFactsOf({
+      width: stream.width,
+      height: stream.height,
+      pixFmt: stream.pix_fmt,
+      range: stream.color_range,
+      space: stream.color_space,
+      primaries: stream.color_primaries,
+      transfer: stream.color_transfer,
+      chroma: stream.chroma_location,
+    });
   } catch {
     return null;
   }
@@ -75,7 +87,7 @@ export async function readDecodedFrame(
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=width,height,pix_fmt",
+            "stream=width,height,pix_fmt,color_range,color_space,color_primaries,color_transfer,chroma_location",
             "-of",
             "json",
             path,

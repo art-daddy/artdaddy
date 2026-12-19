@@ -8,7 +8,8 @@
 //   - today's frame count, every frame's time, today's length and today's sound, sample for sample;
 //   - today's frames exactly, every one: each segment is cut on today's key frame grid (240 frames on AMD, keyframeGrid.ts) and keeps it, so
 //     the chip's encode of a segment is today's encode of the same frames (art-daddy/backlog#831; the decision of 18 Dec 2026 on door
-//     bar 8: the file must be today's, so the joins move onto the grid). The picture rule of 14 Nov 2026 (a VMAF of 98 or more on
+//     bar 8: the file must be today's, so the joins move onto the grid where every clip is read alike, render.ts `drawsAlike`, as this
+//     project's are; elsewhere today's parts keep their cut, review of #236 round 2). The picture rule of 14 Nov 2026 (a VMAF of 98 or more on
 //     average with no frame below 95 against today's file, from the first join on, the whole file's numbers beside them,
 //     src/test/pictureRule.ts) is measured and held beside it;
 //   - every export the rule leaves alone: today's job, command for command, and today's file: byte for byte, or every encoded packet of its
@@ -151,8 +152,10 @@ afterAll(async () => {
 
 const sources: Record<string, string> = {};
 
-/** A moving pattern with grain and a tone, 640x360 at `fps`, made once per rate. Tagged as a camera's file is (BT.709, standard range): the
- *  watermark and the end card are converted with what the picture's tags say. */
+/** A moving pattern with grain and a tone, 640x360 at `fps`, made once per rate. Tagged in full as a camera's file is (BT.709, standard range):
+ *  the watermark and the end card are converted with what the picture's tags say, and the joins move onto the grid only where every clip's
+ *  colour is known for certain (render.ts `drawsAlike`); the encoder's own options alone leave the primaries and the transfer out of what the
+ *  export's load reads. */
 async function pattern(fps: number, seconds: number): Promise<string> {
   const key = `pattern-${fps}-${seconds}`;
   if (sources[key]) return sources[key];
@@ -161,6 +164,7 @@ async function pattern(fps: number, seconds: number): Promise<string> {
     "-y", "-v", "error",
     "-f", "lavfi", "-i", `testsrc2=s=640x360:r=${fps}:d=${seconds},noise=alls=6:allf=t`,
     "-f", "lavfi", "-i", `sine=frequency=440:sample_rate=48000:duration=${seconds}`,
+    "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p", "-g", String(fps),
     "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
     "-c:a", "aac", "-b:a", "128k", "-shortest", file,

@@ -1,14 +1,15 @@
 // Long exports in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): the plan a long export the AMD chip encodes gets, against
-// today's streamed plan of the same export. The rules held here are the ones the owner's choice A keeps: the segments are today's parts, cut on
-// the streamed final's key frame grid (art-daddy/backlog#831), each drawn by its producer's own graph and finished by the streamed final's own
-// chain; the sound is today's command; the delivered file's frames, length and sound are the streamed final's; and every export outside the
-// rule, a frugal build and a rebuild on the processor are today's plans. The frames themselves are compared on real ffmpeg in
-// exportSegments.smoke.e2e.ts; the whole table of exports in the guard.
+// today's streamed plan of the same export. The rules held here are the ones the owner's choice A keeps: the segments are today's parts, each
+// drawn by its producer's own graph and finished by the streamed final's own chain, their key frames forced onto the streamed final's key
+// frame grid, and cut on that grid only where moving a join cannot change a picture (art-daddy/backlog#831, review of #236 round 2); the sound
+// is today's command; the delivered file's frames, length and sound are the streamed final's; and every export outside the rule, a frugal
+// build and a rebuild on the processor are today's plans. The frames themselves are compared on real ffmpeg in exportSegments.smoke.e2e.ts;
+// the whole table of exports in the guard.
 import { describe, expect, it } from "vitest";
 
 import { __setExportFlag, exportFlag } from "../api/exportFlags";
 import { parseAvExpr } from "../test/avExpr";
-import { DECODED_FRAME_FIELD } from "./decodedFrames";
+import { DECODED_FRAME_FIELD, parseFrameProbe } from "./decodedFrames";
 import { DECODER_SHARE, FFMPEG_AUTO_THREADS, FRAMES_PER_THREAD } from "./decoderBudget";
 import type { ChipMaker } from "./exportEncoder";
 import { deliveredPicture, dialogCalibrationEngine } from "./exportOptions";
@@ -71,9 +72,10 @@ function cuts(count: number, each: number, canvas = VERTICAL): Timeline {
   } as Any as Timeline;
 }
 
-/** Two clips of `seconds` each from two sources, one after the other, with no sound: the chip smoke's projects of two looks across a part's end
- *  (chipOnePass.smoke.e2e.ts `twoLooks`, two 31-second clips at one frame a second on a 4K canvas). */
-function twoClips(
+/** `count` clips of `seconds` each from sources of their own, one after the other, with no sound: the review of #236 round 2's projects of
+ *  looks across a part's end. */
+function inRow(
+  count: number,
   seconds: number,
   canvas: { width: number; height: number; fps: number },
 ): Timeline {
@@ -84,7 +86,7 @@ function twoClips(
         id: "video",
         kind: "video",
         z: 0,
-        clips: [0, 1].map((index) => ({
+        clips: Array.from({ length: count }, (_, index) => ({
           id: `look${index}`,
           kind: "video",
           media_ref: `/clips/look${index}.mp4`,
@@ -92,6 +94,92 @@ function twoClips(
           source_out: seconds,
           timeline_in: index * seconds,
           timeline_out: (index + 1) * seconds,
+        })),
+      },
+    ],
+  } as Any as Timeline;
+}
+
+/** Two clips of `seconds` each from two sources, one after the other, with no sound: the chip smoke's projects of two looks across a part's end
+ *  (chipOnePass.smoke.e2e.ts `twoLooks`, two 31-second clips at one frame a second on a 4K canvas). */
+const twoClips = (seconds: number, canvas: { width: number; height: number; fps: number }) =>
+  inRow(2, seconds, canvas);
+
+/** What the shipped ffprobe says of the chip smoke's looks (chipOnePass.smoke.e2e.ts `LOOKS`), as the export's probe asks it
+ *  (decodedFrames.ts `readDecodedFrame`): BT.709 in standard range, BT.709 in full range, and 10-bit BT.2020 with PQ. */
+const PROBED = {
+  "bt709-tv": {
+    pix_fmt: "yuv420p",
+    color_range: "tv",
+    color_space: "bt709",
+    color_transfer: "bt709",
+    color_primaries: "bt709",
+    chroma_location: "left",
+  },
+  "bt709-pc": {
+    pix_fmt: "yuvj420p",
+    color_range: "pc",
+    color_space: "bt709",
+    color_transfer: "bt709",
+    color_primaries: "bt709",
+    chroma_location: "left",
+  },
+  hdr10: {
+    pix_fmt: "yuv420p10le",
+    color_range: "tv",
+    color_space: "bt2020nc",
+    color_transfer: "smpte2084",
+    color_primaries: "bt2020",
+    chroma_location: "left",
+  },
+} as const;
+type Look = keyof typeof PROBED | Record<string, unknown> | null;
+
+/** A copy of `timeline` whose video clips' sources the export's probe read, in turn, as `looks` says (null: not read, as a probe past its
+ *  deadline leaves a clip), the way an export's load keeps them on its copy (render.ts `loadForRender`). */
+function seen(timeline: Timeline, ...looks: Look[]): Timeline {
+  const copy = structuredClone(timeline) as Any;
+  let index = 0;
+  for (const track of copy.tracks)
+    for (const clip of track.clips) {
+      if (clip.kind !== "video") continue;
+      const look = looks[index++ % looks.length];
+      if (look === null) continue;
+      const stream = typeof look === "string" ? PROBED[look] : look;
+      clip[DECODED_FRAME_FIELD] = parseFrameProbe(
+        JSON.stringify({ streams: [{ width: 3840, height: 2160, ...stream }] }),
+      );
+    }
+  return copy as Timeline;
+}
+
+/** 80 s of one clip, then `each` seconds of each of 40 clips from 80 s on, then 2 s of one clip, at 30 frames a second: the 40 clips are more
+ *  sources than one producer reads, so the streamed engine cuts that part again. Of a fifth of a second they fill the 240 frames from 80 s on,
+ *  one cell of the key frame grid; of two fifths, two cells. */
+function cluster(each: number): Timeline {
+  return {
+    canvas: { width: 320, height: 180, fps: 30 },
+    tracks: [
+      {
+        id: "video",
+        kind: "video",
+        z: 0,
+        clips: [
+          { media: 0, from: 0, to: 80 },
+          ...Array.from({ length: 40 }, (_, index) => ({
+            media: index % 4,
+            from: 80 + index * each,
+            to: 80 + (index + 1) * each,
+          })),
+          { media: 1, from: 80 + 40 * each, to: 82 + 40 * each },
+        ].map(({ media, from, to }, index) => ({
+          id: `clip${index}`,
+          kind: "video",
+          media_ref: `/clips/source${media}.mp4`,
+          source_in: 10,
+          source_out: 10 + to - from,
+          timeline_in: from,
+          timeline_out: to,
         })),
       },
     ],
@@ -160,6 +248,28 @@ const build = (timeline: Timeline, options: Any = DELIVERABLE): RenderPlan =>
   buildRenderCommand(timeline, "C:/out/film.partial", options);
 const streamedOf = (timeline: Timeline, options: Any = DELIVERABLE): RenderPlan =>
   build(timeline, { ...options, segments: false });
+
+/** The review of #236 round 2's deliverable: its 4K projects delivered at 480p, with no branding. */
+const WITNESS = { ...DELIVERABLE, resolution: "480p", branding: undefined };
+/** The frames of each of the streamed plan's parts: today's parts, where the old cut cuts the segments. */
+function todaysParts(timeline: Timeline, options: Any = DELIVERABLE): number[] {
+  const streamed = streamedOf(timeline, options);
+  return streamed.steps!.map((step) => Math.round(step.duration * streamed.output.fps));
+}
+/** The key frames each segment of a plan forces (keyframeGrid.ts `segmentKeyframeArgs`). */
+const forcedKeys = (plan: RenderPlan): string[] =>
+  plan
+    .steps!.filter((step) => step.role === "segment")
+    .map((step) => step.args[step.args.indexOf("-force_key_frames") + 1]);
+/** The keys forced on the 240-frame grid by segments of these frames. */
+const onTheGrid = (frames: number[]): string[] => {
+  let start = 0;
+  return frames.map((length) => {
+    const key = `expr:eq(mod(n+${start % 240},240),0)`;
+    start += length;
+    return key;
+  });
+};
 
 /** A staged command's filter graph: the file it reads it from (`-/filter_complex <name>`), else its inline graph. */
 function graphOf(plan: RenderPlan, args: string[]): string {
@@ -257,15 +367,15 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
   });
 
   it("starts each of an hour's segments, as ffmpeg reads the plan's list, within half a microsecond of its first frame's time", () => {
-    // An hour is cut on the key frame grid of 240 frames into parts of at most a minute: at 30 frames a second 66 parts of 960 and 1,680
-    // frames, at 18 frames a second 78 of 480, 720 and 960, whose lengths (26.666... s) are no whole number of microseconds. The concat
-    // demuxer keeps whole microseconds of each duration (av_parse_time drops the further digits) and starts each segment at their sum: with
-    // the lengths written to nine places LONG's join drifted a tick of its time base by segment 17 (review of #170, P4).
+    // An hour of clips read alike is cut on the key frame grid of 240 frames into parts of at most a minute: at 30 frames a second 66 parts of
+    // 960 and 1,680 frames, at 18 frames a second 78 of 480, 720 and 960, whose lengths (26.666... s) are no whole number of microseconds. The
+    // concat demuxer keeps whole microseconds of each duration (av_parse_time drops the further digits) and starts each segment at their sum:
+    // with the lengths written to nine places LONG's join drifted a tick of its time base by segment 17 (review of #170, P4).
     for (const [fps, count] of [
       [30, 66],
       [18, 78],
     ]) {
-      const plan = build(cuts(60, 60, { ...VERTICAL, fps }));
+      const plan = build(seen(cuts(60, 60, { ...VERTICAL, fps }), "bt709-tv"));
       const frames = plan.segments!.frames;
       expect(frames, `${fps}`).toHaveLength(count);
       const list = plan.assFiles.find((one) => one.name === "segments.ffconcat")!.content;
@@ -326,7 +436,7 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
     expect(plan.output).toEqual(streamed.output);
   });
 
-  it("cuts every segment on the streamed final's key frame grid and forces its key frames onto it, so the segments joined have exactly its key frames (#831)", () => {
+  it("cuts every segment of an export whose clips are read alike on the streamed final's key frame grid and forces its key frames onto it, so the segments joined have exactly its key frames (#831)", () => {
     // The AMD chip's IDR period in its transcoding usage, counted from the streamed final's first frame (keyframeGrid.ts).
     const grid = 240;
     const exports: Array<[string, Timeline, Any]> = [
@@ -346,7 +456,9 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
     const offTheGrid: string[] = [];
     // The exports whose streamed parts (today's) have a join off the grid: there the segments are not cut where today's parts are.
     const movedFromToday: string[] = [];
-    for (const [label, timeline, options] of exports) {
+    for (const [label, unread, options] of exports) {
+      // Every clip's source read by the export's probe as BT.709 in standard range.
+      const timeline = seen(unread, "bt709-tv");
       const plan = build(timeline, options);
       expect(plan.segments?.count, label).toBeGreaterThanOrEqual(2);
       // The delivered file's frames: the video's, then the end card's, which the last segment draws; with no card, the segments'.
@@ -389,6 +501,11 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
           break;
         }
       }
+      // Its clips not read (a probe past its deadline, a project the load never probed), the same export keeps the old cut: today's parts,
+      // their key frames forced onto the same grid.
+      const old = build(unread, options);
+      expect(old.segments?.frames, `${label}, not read`).toEqual(todaysParts(unread, options));
+      expect(forcedKeys(old), `${label}, not read`).toEqual(onTheGrid(old.segments!.frames));
     }
     expect(offTheGrid, "joins off the grid").toEqual([]);
     expect(movedFromToday, "exports whose streamed parts join off the grid").toEqual(
@@ -398,10 +515,15 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
 
   it("draws a part with no input in segments too, its key frames on the grid: 80 s of black before 40 one-second cuts, unmarked (review of #236)", () => {
     for (const [label, options] of UNMARKED) {
-      const plan = build(GAP, options);
+      // Today's parts are 1,800, 900 and 900 frames; with every clip read alike, cut on the grid, every segment starts on a grid frame. Not
+      // read, the old cut: today's parts.
+      expect(build(GAP, options).segments, `${label}, not read`).toEqual({
+        count: 3,
+        frames: [1800, 900, 900],
+      });
+      const plan = build(seen(GAP, "bt709-tv"), options);
       expect(plan.transport, label).toBeUndefined();
       expect(plan.encoder, label).toBe("chip-amd");
-      // Today's parts are 1,800, 900 and 900 frames; cut on the grid, every segment starts on a grid frame.
       expect(plan.segments, label).toEqual({ count: 3, frames: [1680, 960, 960] });
       const segments = plan.steps!.filter((step) => step.role === "segment");
       // The first part is 56 s of black ffmpeg draws from its graph alone, encoded on the chip like every other.
@@ -415,6 +537,196 @@ describe("a long export the AMD chip encodes is drawn in segments", () => {
         label,
       ).toEqual(Array(3).fill("expr:eq(mod(n+0,240),0)"));
     }
+  });
+});
+
+describe("a join moves onto the grid only where no picture can change (review of #236 round 2)", () => {
+  // ffmpeg settles one command's range, matrix and depth from the clips it draws, so a part drawn over other clips than today's may draw a
+  // clip otherwise: in BT.709 full range then 10-bit BT.2020 PQ, 116 of 248 frames before the first join were not the one-piece file's. The
+  // segments are cut on the grid only where every clip the export draws is read alike and drawn through nothing of its own; everywhere else
+  // at today's parts (the old cut), their key frames still forced onto the grid. The frames are compared on real ffmpeg in
+  // exportSegments.smoke.e2e.ts.
+  const fourKAt4 = { width: 3840, height: 2160, fps: 4 };
+  /** The review's first witness: 31 s of one look, then 31 s of another. */
+  const ONE = twoClips(31, fourKAt4);
+  /** Its second: four clips of 30.5 s, today's parts of 122 frames, on both sides of the grid's join at 240. */
+  const TWO = inRow(4, 30.5, fourKAt4);
+  /** The frames of a plan's segments and the key frames they force. */
+  const cutOf = (timeline: Timeline, options: Any = WITNESS) => {
+    const plan = build(timeline, options);
+    return { frames: plan.segments?.frames, keys: plan.segments ? forcedKeys(plan) : undefined };
+  };
+  const at = (frames: number[]) => ({ frames, keys: onTheGrid(frames) });
+  /** ONE read alike as BT.709 in standard range, then changed by `change` (its tracks and its second clip). */
+  const changed = (change: (timeline: Any, clip: Any) => void): Timeline => {
+    const timeline = seen(ONE, "bt709-tv") as Any;
+    change(timeline, timeline.tracks[0].clips[1]);
+    return timeline;
+  };
+  const withTitle = (timeline: Any, title: Any = {}) =>
+    timeline.tracks.push({
+      id: "titles",
+      kind: "text",
+      z: 4,
+      clips: [
+        { id: "title", kind: "text", text: "Hello", timeline_in: 2, timeline_out: 6, ...title },
+      ],
+    });
+  const tv = PROBED["bt709-tv"];
+
+  it("keeps the old cut for the review's two witnesses: BT.709 in full range then 10-bit BT.2020 PQ, and four clips of three looks across join 240", () => {
+    expect(todaysParts(ONE, WITNESS)).toEqual([124, 124]);
+    expect(cutOf(seen(ONE, "bt709-pc", "hdr10"))).toEqual(at([124, 124]));
+    expect(todaysParts(TWO, WITNESS)).toEqual([122, 122, 122, 122]);
+    expect(cutOf(seen(TWO, "bt709-tv", "bt709-pc", "bt709-pc", "hdr10"))).toEqual(
+      at([122, 122, 122, 122]),
+    );
+  });
+
+  it("moves the joins onto the grid where every clip is read with the same colour: each of the three looks alone", () => {
+    for (const look of ["bt709-tv", "bt709-pc", "hdr10"] as const) {
+      expect(cutOf(seen(ONE, look)), look).toEqual(at([240, 8]));
+      expect(cutOf(seen(TWO, look)), look).toEqual(at([240, 240, 8]));
+    }
+  });
+
+  it("keeps the old cut where a colour fact is not known for certain or two clips' differ", () => {
+    const doubtful: Array<[string, Timeline]> = [
+      ["no clip read", ONE],
+      ["the second clip not read", seen(ONE, "bt709-tv", null)],
+      ["no pixel format said", seen(ONE, { ...tv, pix_fmt: undefined })],
+      ["no range said", seen(ONE, { ...tv, color_range: undefined })],
+      ["no transfer said", seen(ONE, { ...tv, color_transfer: undefined })],
+      ["the primaries unknown", seen(ONE, { ...tv, color_primaries: "unknown" })],
+      ["the matrix reserved", seen(ONE, { ...tv, color_space: "reserved" })],
+      ["the chroma siting unspecified", seen(ONE, { ...tv, chroma_location: "unspecified" })],
+      ["the pixel formats apart", seen(ONE, "bt709-tv", { ...tv, pix_fmt: "yuv422p" })],
+      ["the ranges apart", seen(ONE, "bt709-tv", { ...tv, color_range: "pc" })],
+      ["the transfers apart", seen(ONE, "bt709-tv", { ...tv, color_transfer: "smpte2084" })],
+      ["the chroma sitings apart", seen(ONE, "bt709-tv", { ...tv, chroma_location: "topleft" })],
+    ];
+    for (const [label, timeline] of doubtful)
+      expect(cutOf(timeline), label).toEqual(at([124, 124]));
+  });
+
+  it("keeps the old cut where a clip is drawn through something of its own: a grade, a LUT, an effect, a glow, a blend, a zoom, a move, a still, a raw ASS caption", () => {
+    const treated: Array<[string, Timeline]> = [
+      ["a grade", changed((_, clip) => (clip.color = { saturation: 1.2 }))],
+      ["a LUT", changed((_, clip) => (clip.color = { lut: "/luts/film.cube" }))],
+      [
+        "an effect",
+        changed((_, clip) => (clip.effects = [{ type: "blur", params: { radius: 4 } }])),
+      ],
+      ["a glow", changed((_, clip) => (clip.glow = 40))],
+      ["a blend", changed((_, clip) => (clip.blend = "screen"))],
+      [
+        "a zoom",
+        changed(
+          (_, clip) =>
+            (clip.transform = {
+              scale: [
+                { t: 0, v: 1 },
+                { t: 60, v: 1.3 },
+              ],
+            }),
+        ),
+      ],
+      [
+        "a move",
+        changed(
+          (_, clip) =>
+            (clip.transform = {
+              position: {
+                x: [
+                  { t: 0, v: 0.4 },
+                  { t: 60, v: 0.6 },
+                ],
+                y: 0.5,
+              },
+            }),
+        ),
+      ],
+      [
+        "a still",
+        changed((_, clip) => Object.assign(clip, { kind: "image", media_ref: "/s.png" })),
+      ],
+      ["a still stored as video", changed((_, clip) => (clip.media_ref = "/clips/still.jpg"))],
+      ["a raw ASS caption", changed((timeline) => withTitle(timeline, { raw_ass: "{\\an5}Hi" }))],
+    ];
+    for (const [label, timeline] of treated) {
+      expect(cutOf(timeline).frames, `${label}: drawn in segments`).toBeDefined();
+      expect(cutOf(timeline), label).toEqual(at(todaysParts(timeline, WITNESS)));
+    }
+    // What the export does not draw changes nothing: an empty grade, no effects, a normal blend, a raw caption left blank (assCaption.ts draws
+    // the clip's own text then), a glowing HDR clip disabled, a graded HDR clip on a hidden track.
+    const hdr = (seen(ONE, "hdr10") as Any).tracks[0].clips[0];
+    const unseen: Array<[string, Timeline]> = [
+      ["an empty grade", changed((_, clip) => (clip.color = {}))],
+      ["no effects", changed((_, clip) => (clip.effects = []))],
+      ["a normal blend", changed((_, clip) => (clip.blend = "normal"))],
+      ["a blank raw caption", changed((timeline) => withTitle(timeline, { raw_ass: "  " }))],
+      [
+        "a glowing HDR clip disabled",
+        changed((timeline) =>
+          timeline.tracks.push({
+            id: "over",
+            kind: "video",
+            z: 2,
+            clips: [{ ...hdr, id: "off", disabled: true, glow: 40 }],
+          }),
+        ),
+      ],
+      [
+        "a graded HDR clip on a hidden track",
+        changed((timeline) =>
+          timeline.tracks.push({
+            id: "hidden",
+            kind: "video",
+            z: 3,
+            hidden: true,
+            clips: [{ ...hdr, id: "graded", color: { saturation: 2 } }],
+          }),
+        ),
+      ],
+    ];
+    for (const [label, timeline] of unseen) expect(cutOf(timeline), label).toEqual(at([240, 8]));
+    // A transform that holds still is drawn alike in any part: on the grid.
+    expect(
+      cutOf(changed((_, clip) => (clip.transform = { scale: 0.8, position: { x: 0.4, y: 0.5 } }))),
+      "a transform that holds still",
+    ).toEqual(at([240, 8]));
+  });
+
+  it("moves the joins with a caption only where every frame of the export shows a clip under it", () => {
+    // Over the two clips: on the grid.
+    expect(cutOf(changed((timeline) => withTitle(timeline)))).toEqual(at([240, 8]));
+    // GAP shows no clip for its first 80 s. Black is black however a part settles, so with no caption its joins move; a caption, though, is
+    // drawn as the part it falls in settles, and a part with no clip may settle otherwise than one with clips: with a caption anywhere, over
+    // the black or over the clips, the old cut.
+    const options = UNMARKED[1][1];
+    expect(cutOf(seen(GAP, "bt709-tv"), options)).toEqual(at([1680, 960, 960]));
+    for (const [from, to] of [
+      [10, 14],
+      [90, 94],
+    ]) {
+      const titled = seen(GAP, "bt709-tv") as Any;
+      withTitle(titled, { timeline_in: from, timeline_out: to });
+      expect(todaysParts(titled, options), `${from} s`).toEqual([1800, 900, 900]);
+      expect(cutOf(titled, options), `${from} s`).toEqual(at([1800, 900, 900]));
+    }
+  });
+
+  it("takes the old cut where a part the grid cuts again holds no frame of it: 40 clips of a fifth of a second filling one cell of the grid", () => {
+    // Of a fifth of a second the 40 clips fill the 240 frames from 80 s on, one cell of the grid, which the grid cannot cut: the export keeps
+    // today's parts (round 2 kept today's streamed plan, which the Export dialog did not read). Of two fifths they fill two cells.
+    for (const timeline of [cluster(0.2), seen(cluster(0.2), "bt709-tv")]) {
+      const plan = build(timeline);
+      expect(plan.encoder).toBe("chip-amd");
+      expect(cutOf(timeline, DELIVERABLE)).toEqual(at(todaysParts(timeline)));
+      expect(plan.segments!.frames.length).toBeGreaterThan(1);
+    }
+    expect(cutOf(seen(cluster(0.4), "bt709-tv"), DELIVERABLE)).toEqual(at([1440, 720, 480, 300]));
+    expect(cutOf(cluster(0.4), DELIVERABLE)).toEqual(at(todaysParts(cluster(0.4))));
   });
 });
 
@@ -442,44 +754,6 @@ describe("everything outside the rule keeps today's plan", () => {
     ];
     for (const options of variants) today(LONG, options);
     expect(today(LONG, { ...DELIVERABLE, segments: false }).transport).toBe("partition-pipes-v1");
-  });
-
-  it("a part it must cut again that holds no frame of the key frame grid: 40 clips of a fifth of a second filling one cell of the grid", () => {
-    // 80 s of one clip, then `each` seconds of each of 40 clips from 80 s on, then 2 s of one clip, at 30 frames a second: the 40 clips are
-    // more sources than one producer reads. Of a fifth of a second they fill the 240 frames from 80 s on, one cell of the grid, which cannot
-    // be cut on the grid, so the export keeps today's streamed plan; of two fifths they fill two cells, and the export is drawn in segments.
-    const cluster = (each: number): Timeline =>
-      ({
-        canvas: { width: 320, height: 180, fps: 30 },
-        tracks: [
-          {
-            id: "video",
-            kind: "video",
-            z: 0,
-            clips: [
-              { media: 0, from: 0, to: 80 },
-              ...Array.from({ length: 40 }, (_, index) => ({
-                media: index % 4,
-                from: 80 + index * each,
-                to: 80 + (index + 1) * each,
-              })),
-              { media: 1, from: 80 + 40 * each, to: 82 + 40 * each },
-            ].map(({ media, from, to }, index) => ({
-              id: `clip${index}`,
-              kind: "video",
-              media_ref: `/clips/source${media}.mp4`,
-              source_in: 10,
-              source_out: 10 + to - from,
-              timeline_in: from,
-              timeline_out: to,
-            })),
-          },
-        ],
-      }) as Any as Timeline;
-    const refused = today(cluster(0.2), DELIVERABLE);
-    expect(refused.transport).toBe("partition-pipes-v1");
-    expect(refused.encoder).toBe("chip-amd");
-    expect(build(cluster(0.4)).segments).toEqual({ count: 4, frames: [1440, 720, 480, 300] });
   });
 
   it("an export the streamed engine draws in one part, a minute or less it draws in two, and one it does not stream", () => {
@@ -743,6 +1017,9 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
       twoClips(31, fourK(4)),
       { ...DELIVERABLE, resolution: "480p" },
     ],
+    // 40 of its 42 clips fill one cell of the key frame grid, which the grid cannot cut: drawn in segments at today's parts, which the dialog
+    // reads as it reads every segmented export (round 2 streamed it whole while the dialog read the segments' runs).
+    ["320 by 180, 42 sources, 82 s, 40 in one cell of the grid, AMD", cluster(0.2), DELIVERABLE],
   ];
 
   it.each(rows)("%s", (_name, timeline, options) => {
@@ -883,6 +1160,7 @@ describe("the Export dialog reads a segmented export's own runs exactly where th
       "HD, 33 sources, 64 s, AMD",
       "HD, 30 cuts and 3 songs, 90 s, AMD",
       "HD, 41 sources, 80 s at 4, AMD",
+      "320 by 180, 42 sources, 82 s, 40 in one cell of the grid, AMD",
     ];
     const segmented = rows.filter(([, timeline, options]) => build(timeline, options).segments);
     expect(segmented.map(([name]) => name).sort()).toEqual([...byPicture, ...bySources].sort());
