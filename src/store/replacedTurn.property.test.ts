@@ -18,28 +18,24 @@ const MANY = "You sent a new message, so I did not run these.";
 const ID = fc.constantFrom("c1", "c2", "c3", "c4");
 const NAME = fc.constantFrom("video_ask", "get_timeline", "generate_image");
 
-/** A part of a reply, and whether it is what an answer showed before it stopped part-way after its model call was
- *  charged: the text it wrote (`cut`), or the card of a "too long" answer whose call ran. */
-const replyPart: fc.Arbitrary<{ part: TranscriptPart; paid: boolean }> = fc.oneof(
-  fc.record({ id: ID, name: NAME }).map(({ id, name }) => ({
-    part: { kind: "tool_call", call_id: id, name, args: { at: 1 } },
-    paid: false,
-  })),
-  fc.record({ id: ID, name: NAME }).map(({ id, name }) => ({
-    part: { kind: "tool_result", call_id: id, name, ok: true },
-    paid: false,
-  })),
-  fc.boolean().map((cut) => ({
-    part: cut ? { kind: "text", text: "Half a sent", cut: true } : { kind: "text", text: "Done." },
-    paid: cut,
-  })),
+/** A part of a reply, among them what an answer showed before it stopped part-way after its model call was charged:
+ *  the text it wrote (`cut`), and the card of a "too long" answer whose call ran. */
+const replyPart: fc.Arbitrary<TranscriptPart> = fc.oneof(
+  fc
+    .record({ id: ID, name: NAME })
+    .map(({ id, name }) => ({ kind: "tool_call", call_id: id, name, args: { at: 1 } })),
+  fc
+    .record({ id: ID, name: NAME })
+    .map(({ id, name }) => ({ kind: "tool_result", call_id: id, name, ok: true })),
+  fc
+    .boolean()
+    .map((cut) =>
+      cut ? { kind: "text", text: "Half a sent", cut: true } : { kind: "text", text: "Done." },
+    ),
   fc
     .record({ ran: fc.boolean(), field: fc.constantFrom("error_code", "code") })
-    .map(({ ran, field }) => ({
-      part: { kind: "error", [field]: CONTEXT_TOO_LONG, ran },
-      paid: ran,
-    })),
-  fc.constant({ part: { kind: "notice", code: "compacted", text: "Compacted." }, paid: false }),
+    .map(({ ran, field }) => ({ kind: "error", [field]: CONTEXT_TOO_LONG, ran })),
+  fc.constant({ kind: "notice", code: "compacted", text: "Compacted." }),
 );
 
 /** A call the runner had not run: mostly one of the reply's ids, now and then one without an id. */
@@ -64,18 +60,17 @@ const cases = fc
       id: "t1",
       userText: "what is in the beach clip?",
       attachments: [],
-      parts: parts.map((p) => p.part),
+      parts,
       status,
     } as Turn,
-    paid: parts.map((p) => p.paid),
     unrun,
   }));
 
 const RUNS = { numRuns: 500 };
 const idOf = (p: Part) => String(p.call_id ?? "");
-const answersOf = (parts: readonly Part[], id: string) =>
+const answersOf = <P extends Part>(parts: readonly P[], id: string) =>
   parts.filter((p) => p.kind === "tool_result" && idOf(p) === id);
-const callsOf = (parts: readonly Part[], id: string) =>
+const callsOf = <P extends Part>(parts: readonly P[], id: string) =>
   parts.filter((p) => p.kind === "tool_call" && idOf(p) === id);
 
 describe("closeReplaced: a reply a new message replaced", () => {
@@ -132,18 +127,19 @@ describe("closeReplaced: a reply a new message replaced", () => {
     );
   });
 
-  it("keeps what the reply showed, drops only an answer that stopped part-way and was paid for, and ends on one note", () => {
+  it("keeps all the reply showed, an answer that stopped part-way and was paid for included, and ends on one note", () => {
     fc.assert(
-      fc.property(cases, ({ turn, paid, unrun }) => {
+      fc.property(cases, ({ turn, unrun }) => {
         const { turn: out, notRun } = closeReplaced(turn, unrun);
+        // The person read that answer and paid for it, and a call that never ran is no answer to take its place
+        // (chatCompaction.journey.test.ts holds the same through the store).
+        expect(out.parts.slice(0, turn.parts.length)).toEqual(turn.parts);
+        const added = out.parts.slice(turn.parts.length);
         if (!notRun.length) {
-          // Nothing to answer: the reply is as it was, a paid answer that stopped part-way included, with no note.
-          expect(out.parts).toEqual(turn.parts);
+          // Nothing to answer: the reply is as it was, with no note.
+          expect(added).toEqual([]);
           return;
         }
-        const kept = turn.parts.filter((_, i) => !paid[i]);
-        expect(out.parts.slice(0, kept.length)).toEqual(kept);
-        const added = out.parts.slice(kept.length);
         // After it: only the calls it did not run and their answers, then the note, once.
         for (const p of added.slice(0, -1)) {
           expect(["tool_call", "tool_result"]).toContain(p.kind);

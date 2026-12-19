@@ -2,7 +2,6 @@
 // it is no longer waiting, each call it never ran is answered as not run (the model sees the call and that it did
 // not run, as it sees a refused one), and the reply says so once, in a note.
 import type { TranscriptPart } from "../api/types";
-import { isPaidPartial } from "../agent/compaction";
 import { notRunAnswer } from "../lib/stopped";
 import type { Turn } from "./chatTranscript";
 
@@ -14,8 +13,8 @@ export function notRunNotice(count: number): string {
 }
 
 /** End a replaced turn: "done", with every call of `unrun` (the runner's tool_call parts of the calls that have not
- *  run) answered as not run, and one note when any was. A call the turn already answered is left as it is. Returns
- *  the call ids it answered. */
+ *  run) answered as not run, and one note when any was. A call the turn already answered is left as it is, and so is
+ *  everything else the turn showed. Returns the call ids it answered. */
 export function closeReplaced(
   turn: Turn,
   unrun: readonly Record<string, unknown>[],
@@ -44,10 +43,11 @@ export function closeReplaced(
     notRun.push(id);
   }
   if (!notRun.length) return { turn: { ...turn, status: "done" }, notRun };
-  // An answer of the round takes the place of what an earlier attempt of it showed before it stopped part-way, as a
-  // tool call the round answered does.
+  // What an earlier attempt of the round showed before it stopped part-way and was paid for stays: the person read it
+  // and paid for it, and a call that never ran is not an answer that takes its place (agent/compaction.ts,
+  // isPaidPartial).
   const parts = [
-    ...turn.parts.filter((p) => !isPaidPartial(p)),
+    ...turn.parts,
     ...added,
     { kind: "notice", code: "not_run", text: notRunNotice(notRun.length) },
   ];
