@@ -116,6 +116,9 @@ async function open(
 }
 
 const rowValue = (label: string) => screen.getByText(label).nextElementSibling?.textContent;
+// The plans stand side by side, a column each, headed by the plan's name.
+const columnOf = (name: string) =>
+  screen.getByRole("heading", { name, level: 3 }).closest("li") as HTMLElement;
 
 describe("the screen exists only where billing does", () => {
   it("shows nothing and asks the server nothing when billing is not open", async () => {
@@ -169,7 +172,7 @@ describe("the screen exists only where billing does", () => {
 
   it("stops listening for the window and stops the payment look-ups the moment billing goes away", async () => {
     const { h } = await open(STATE_NEW, { pollDelay: () => 10 });
-    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Pro" }));
     await screen.findByText(/Waiting for your payment/);
     endBilling();
     setUsage(usageWith({ billing: undefined }));
@@ -256,33 +259,30 @@ describe("choosing a plan", () => {
   it("lists every plan the server has with its price and credits", async () => {
     await open(STATE_NEW);
     for (const label of ["Starter", "Pro", "Max"]) {
-      expect(screen.getByRole("button", { name: `Choose ${label}` })).toBeEnabled();
+      expect(screen.getByRole("button", { name: `Upgrade to ${label}` })).toBeEnabled();
     }
     for (const credits of ["3000", "6500", "18000"]) {
       expect(screen.getByText(`${credits} credits each month`)).toBeInTheDocument();
     }
-    expect(
-      screen.getByText("$12/month for your first 3 months, then $15/month"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("$63/month for your first 3 months, then $79/month"),
-    ).toBeInTheDocument();
+    expect(columnOf("Starter")).toHaveTextContent("$12/month");
+    expect(columnOf("Starter")).toHaveTextContent("for your first 3 months, then $15/month");
+    expect(columnOf("Max")).toHaveTextContent("$63/month");
+    expect(columnOf("Max")).toHaveTextContent("for your first 3 months, then $79/month");
   });
 
   it("states the introductory price only where the server says it applies", async () => {
     const first = await open(STATE_NEW);
-    expect(
-      screen.getByText("$23/month for your first 3 months, then $29/month"),
-    ).toBeInTheDocument();
+    expect(columnOf("Pro")).toHaveTextContent("$23/month");
+    expect(columnOf("Pro")).toHaveTextContent("for your first 3 months, then $29/month");
     first.unmount();
     await open(stateOf("state_returning"));
     expect(screen.queryByText(/first 3 months/)).toBeNull();
-    expect(screen.getByText("$29/month")).toBeInTheDocument();
+    expect(columnOf("Pro")).toHaveTextContent("$29/month");
   });
 
   it("opens the payment page and says it is waiting for the payment", async () => {
     const { h } = await open(STATE_NEW);
-    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Pro" }));
     expect(await screen.findByText(/Waiting for your payment/)).toBeInTheDocument();
     expect(mocks.openLink).not.toHaveBeenCalledWith(expect.stringContaining("artdaddy.app"));
     expect(h.openLink).toHaveBeenCalledWith(READY.checkout_url, h.grant);
@@ -290,18 +290,21 @@ describe("choosing a plan", () => {
       h.grant,
       expect.objectContaining({ kind: "plan", plan: "pro" }),
     );
+    expect(h.api.previewChange).not.toHaveBeenCalled();
   });
 
   it("cannot be pressed twice while it is being made", async () => {
     const { h } = await open(STATE_NEW);
     const gate = deferred<CheckoutView>();
     h.api.createCheckout.mockReturnValueOnce(gate.promise);
-    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Choose Max" })).toBeDisabled());
-    for (const button of screen.getAllByRole("button", { name: /^Choose / })) {
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Pro" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Upgrade to Max" })).toBeDisabled(),
+    );
+    for (const button of screen.getAllByRole("button", { name: /^Upgrade to / })) {
       expect(button).toBeDisabled();
     }
-    fireEvent.click(screen.getByRole("button", { name: "Choose Max" }));
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Max" }));
     expect(h.api.createCheckout).toHaveBeenCalledTimes(1);
     await act(async () => gate.resolve(READY));
   });
@@ -311,7 +314,7 @@ describe("choosing a plan", () => {
     h.api.createCheckout.mockRejectedValueOnce(
       new BillingError(409, "billing_plan_exists", "has one"),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Pro" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(/already have a plan/);
     expect(screen.queryByText(/Waiting for your payment/)).toBeNull();
   });
@@ -319,7 +322,7 @@ describe("choosing a plan", () => {
   it("tells the person when the browser could not be opened, and does not wait for a payment", async () => {
     const { h } = await open(STATE_NEW);
     h.openLink.mockResolvedValue(false);
-    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Pro" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(/couldn't open your browser/);
     expect(screen.queryByText(/Waiting for your payment/)).toBeNull();
   });
@@ -333,21 +336,21 @@ describe("choosing a plan", () => {
   });
 });
 
-// art-daddy/backlog#855: under each plan, what it includes, and a free entry before the plans, in
-// the server's words and order. An older server sends neither, and the lists then look exactly as
-// they did before.
-describe("what each plan includes", () => {
+// art-daddy/backlog#855 and the owner's layout of 19 Dec 2026: the plans side by side like the website's pricing page,
+// Free first and always there, each with what it includes in the server's words and order. The plan the account is on
+// reads "Current plan" with nothing to press; a plan above it offers Upgrade, a plan below it Downgrade.
+describe("the plans, side by side", () => {
   type Raw = Record<string, unknown>;
   const section = (title: string) =>
     screen.getByRole("heading", { name: title }).closest("section") as HTMLElement;
-  // The rows of a list of plans, top to bottom.
-  const rowsOf = (title: string) =>
-    Array.from(within(section(title)).getAllByRole("list")[0].children) as HTMLElement[];
-  const rowOf = (button: string) =>
-    screen.getByRole("button", { name: button }).closest("li") as HTMLElement;
-  // The lines a row lists, top to bottom, as a screen reader reads them: the tick beside each is decoration.
-  const linesIn = (row: HTMLElement) =>
-    within(row)
+  // The columns' names, left to right.
+  const namesIn = (title: string) =>
+    within(section(title))
+      .getAllByRole("heading", { level: 3 })
+      .map((heading) => heading.textContent);
+  // The lines a column lists, top to bottom, as a screen reader reads them: the tick beside each is decoration.
+  const linesIn = (column: HTMLElement) =>
+    within(column)
       .queryAllByRole("listitem")
       .map((item) =>
         Array.from(item.childNodes)
@@ -358,16 +361,106 @@ describe("what each plan includes", () => {
       );
   const textsOf = (entry: { includes: readonly { text: string }[] }) =>
     entry.includes.map((line) => line.text);
+  const BY_RANK = [...PLANS.plans].sort((a, b) => a.rank - b.rank);
+  const FREE = PLANS.free?.label ?? "Free";
+  const COLUMNS = [FREE, ...BY_RANK.map((plan) => plan.label)];
+  const keyOf = (label: string) => PLANS.plans.find((plan) => plan.label === label)!.key;
+  const onPlan = (key: string): BillingState => ({
+    ...STATE_SUBSCRIBED,
+    subscription: { ...STATE_SUBSCRIBED.subscription!, plan: key },
+  });
+  // What each column offers, left to right: "current" for the account's own plan, else the word on its one button,
+  // whose name for a screen reader says where it goes.
+  const offers = () =>
+    COLUMNS.map((name) => {
+      const column = columnOf(name);
+      const buttons = within(column).queryAllByRole("button");
+      if (buttons.length === 0) {
+        return within(column).queryByText("Current plan") ? "current" : "nothing";
+      }
+      expect(buttons, name).toHaveLength(1);
+      const word = buttons[0].textContent ?? "";
+      expect(buttons[0], name).toHaveAccessibleName(`${word} to ${name}`);
+      return word;
+    });
+
+  it("shows Free and every plan the server has, side by side: Free first, then the plans by rank", async () => {
+    expect(COLUMNS).toEqual(["Free", "Starter", "Pro", "Max"]);
+    const first = await open(STATE_NEW);
+    expect(namesIn("Choose a plan")).toEqual(COLUMNS);
+    first.unmount();
+    await open(STATE_SUBSCRIBED);
+    expect(namesIn("Change plan")).toEqual(COLUMNS);
+  });
+
+  it("marks the account's own plan, with nothing to press, and offers Upgrade above it and Downgrade below it", async () => {
+    const cases: Array<[string, BillingState, string[]]> = [
+      ["no plan", STATE_NEW, ["current", "Upgrade", "Upgrade", "Upgrade"]],
+      ["Starter", onPlan(keyOf("Starter")), ["Downgrade", "current", "Upgrade", "Upgrade"]],
+      ["Pro", onPlan(keyOf("Pro")), ["Downgrade", "Downgrade", "current", "Upgrade"]],
+      ["Max", onPlan(keyOf("Max")), ["Downgrade", "Downgrade", "Downgrade", "current"]],
+    ];
+    for (const [name, state, expected] of cases) {
+      const { unmount } = await open(state);
+      expect(offers(), name).toEqual(expected);
+      expect(screen.getAllByText("Current plan"), name).toHaveLength(1);
+      unmount();
+    }
+  });
+
+  it("sends Downgrade on Free to billing, where a plan is cancelled at the end of its period, and changes nothing itself", async () => {
+    const { h } = await open(onPlan(keyOf("Starter")));
+    fireEvent.click(screen.getByRole("button", { name: `Downgrade to ${FREE}` }));
+    await waitFor(() =>
+      expect(h.openLink).toHaveBeenCalledWith(
+        (samples.portal as { portal_url: string }).portal_url,
+        h.grant,
+      ),
+    );
+    expect(h.api.previewChange).not.toHaveBeenCalled();
+    expect(h.api.changePlan).not.toHaveBeenCalled();
+    expect(h.api.createCheckout).not.toHaveBeenCalled();
+  });
+
+  it("shows, for Downgrade on a lower paid plan, when the switch happens, before anything is changed", async () => {
+    const { h } = await open(onPlan(keyOf("Max")));
+    h.api.previewChange.mockResolvedValue({
+      ...PREVIEW_DOWNGRADE,
+      from_plan: keyOf("Max"),
+      to_plan: keyOf("Pro"),
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Downgrade to Pro" }));
+    const panel = await screen.findByRole("group", { name: "Confirm plan change" });
+    expect(h.api.previewChange).toHaveBeenCalledWith(h.grant, keyOf("Pro"));
+    expect(panel).toHaveTextContent(/Your plan will switch to Pro on/);
+    expect(panel).toHaveTextContent(/You keep Max and its credits until then/);
+    expect(h.api.changePlan).not.toHaveBeenCalled();
+    expect(h.openLink).not.toHaveBeenCalled();
+  });
+
+  it("offers a plain Change on every plan when the account's plan is not in the list, as it cannot say up or down", async () => {
+    await open(onPlan("a-plan-we-never-sold"));
+    expect(offers()).toEqual(["Downgrade", "Change", "Change", "Change"]);
+    expect(screen.queryByText("Current plan")).toBeNull();
+  });
+
+  it("shows Free's lines and $0, and no credits line: the server sends none for it", async () => {
+    await open(STATE_NEW);
+    const free = columnOf(FREE);
+    expect(linesIn(free)).toEqual(textsOf(PLANS.free!));
+    expect(free).toHaveTextContent("$0");
+    expect(within(free).queryByText(/credits each month/)).toBeNull();
+  });
 
   it("lists under each plan the lines the server sent for it, in its order, below its credits", async () => {
     await open(STATE_NEW);
     for (const plan of PLANS.plans) {
-      const row = rowOf(`Choose ${plan.label}`);
-      expect(linesIn(row)).toEqual(textsOf(plan));
-      const credits = within(row).getByText(
+      const column = columnOf(plan.label);
+      expect(linesIn(column)).toEqual(textsOf(plan));
+      const credits = within(column).getByText(
         `${formatCredits(plan.monthly_credits)} credits each month`,
       );
-      const lines = within(row).getByRole("list");
+      const lines = within(column).getByRole("list");
       expect(
         credits.compareDocumentPosition(lines) & Node.DOCUMENT_POSITION_FOLLOWING,
       ).toBeTruthy();
@@ -388,62 +481,43 @@ describe("what each plan includes", () => {
     });
     await open(STATE_NEW, { plans: varied });
     for (const plan of varied.plans) {
-      const row = rowOf(`Choose ${plan.label}`);
-      expect(linesIn(row)).toEqual(textsOf(plan));
-      expect(row.querySelector("b")).toBeNull();
+      const column = columnOf(plan.label);
+      expect(linesIn(column)).toEqual(textsOf(plan));
+      expect(column.querySelector("b")).toBeNull();
     }
   });
 
-  it("puts the free entry first, with its lines and nothing to press, as the plan of an account without one", async () => {
-    await open(STATE_NEW);
-    const [free, ...paid] = rowsOf("Choose a plan");
-    const entry = PLANS.free!;
-    expect(within(free).getByText(entry.label)).toBeInTheDocument();
-    expect(linesIn(free)).toEqual(textsOf(entry));
-    expect(within(free).queryByRole("button")).toBeNull();
-    expect(free).toHaveTextContent("Current plan");
-    // The server sends no price or credits for it, and the app never makes one up.
-    expect(free.textContent).not.toMatch(/\d|\$/);
-    const ordered = [...PLANS.plans].sort((a, b) => a.rank - b.rank);
-    expect(paid).toHaveLength(ordered.length);
-    ordered.forEach((plan, i) => {
-      expect(within(paid[i]).getByRole("button", { name: `Choose ${plan.label}` })).toBeEnabled();
-    });
-  });
-
-  it("shows a subscriber the free entry first too, with nothing to press, and their own plan with its lines", async () => {
+  it("shows a subscriber the same lines, Free's included", async () => {
     await open(STATE_SUBSCRIBED);
-    const [free, ...paid] = rowsOf("Change plan");
-    const entry = PLANS.free!;
-    expect(within(free).getByText(entry.label)).toBeInTheDocument();
-    expect(linesIn(free)).toEqual(textsOf(entry));
-    expect(within(free).queryByRole("button")).toBeNull();
-    expect(free).not.toHaveTextContent("Current plan");
-    const plan = PLANS.plans.find((p) => p.key === STATE_SUBSCRIBED.subscription!.plan)!;
-    const own = paid.find((row) => within(row).queryByText("Current plan"))!;
-    expect(within(own).getByText(plan.label)).toBeInTheDocument();
-    expect(linesIn(own)).toEqual(textsOf(plan));
+    expect(linesIn(columnOf(FREE))).toEqual(textsOf(PLANS.free!));
+    for (const plan of PLANS.plans) {
+      expect(linesIn(columnOf(plan.label)), plan.label).toEqual(textsOf(plan));
+    }
   });
 
-  it("shows an older server's plans exactly as before: no lines and no free entry", async () => {
+  it("still shows Free first, named Free, beside an older server's plans, which come with no lines", async () => {
     const { free: _free, ...older } = samples.plans;
     const reply = parsePlans({
       ...older,
       plans: (older.plans as Raw[]).map(({ includes: _includes, ...plan }) => plan),
     });
-    // Both snapshots were taken from the app before the lists (client staging aa6ee9a6), which ignores both fields.
     const first = await open(STATE_NEW, { plans: reply });
-    expect(section("Choose a plan").outerHTML).toMatchSnapshot("no plan");
+    expect(namesIn("Choose a plan")).toEqual(["Free", "Starter", "Pro", "Max"]);
+    expect(offers()).toEqual(["current", "Upgrade", "Upgrade", "Upgrade"]);
+    for (const name of COLUMNS) {
+      expect(within(columnOf(name)).queryByRole("list"), name).toBeNull();
+    }
     first.unmount();
     await open(STATE_SUBSCRIBED, { plans: reply });
-    expect(section("Change plan").outerHTML).toMatchSnapshot("a subscriber");
+    expect(namesIn("Change plan")).toEqual(["Free", "Starter", "Pro", "Max"]);
+    expect(offers()).toEqual(["Downgrade", "Downgrade", "current", "Upgrade"]);
   });
 });
 
 describe("a payment in progress", () => {
   it("keeps looking by itself, and stops, with a note, when the account changes", async () => {
     const { h } = await open(STATE_NEW, { pollDelay: () => 5 });
-    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Pro" }));
     await screen.findByText(/Waiting for your payment/);
     h.api.refresh.mockClear();
     await waitFor(() => expect(h.api.refresh.mock.calls.length).toBeGreaterThanOrEqual(2));
@@ -462,7 +536,7 @@ describe("a payment in progress", () => {
 
   it("lets the person look at once, or stop waiting", async () => {
     const { h } = await open(STATE_NEW, { pollDelay: () => 60_000 });
-    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Pro" }));
     await screen.findByText(/Waiting for your payment/);
     h.api.refresh.mockClear();
     fireEvent.click(screen.getByRole("button", { name: "Check now" }));
@@ -539,11 +613,16 @@ describe("the credits", () => {
 
 describe("changing plan", () => {
   it("offers a subscriber changes, never a second plan", async () => {
-    await open(STATE_SUBSCRIBED);
-    expect(screen.queryByRole("button", { name: /^Choose / })).toBeNull();
+    const { h } = await open(STATE_SUBSCRIBED);
+    expect(screen.queryByRole("heading", { name: "Choose a plan" })).toBeNull();
     expect(screen.getByRole("button", { name: "Upgrade to Max" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Downgrade to Starter" })).toBeInTheDocument();
     expect(screen.getByText("Current plan")).toBeInTheDocument();
+    // Upgrade, the word a person without a plan presses to buy one, here only changes the plan they have.
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Max" }));
+    await screen.findByRole("group", { name: "Confirm plan change" });
+    expect(h.api.previewChange).toHaveBeenCalledWith(h.grant, "max");
+    expect(h.api.createCheckout).not.toHaveBeenCalled();
   });
 
   it("labels each button with what it does, in words that stand alone (the plan is named beside it)", async () => {

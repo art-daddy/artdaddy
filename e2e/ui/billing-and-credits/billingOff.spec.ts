@@ -139,7 +139,7 @@ test.describe("billing on (controls: the lane sees billing when a server opens i
     }
     await expect(qa.page.getByText(/do not include tax/)).toBeVisible();
 
-    await qa.page.getByRole("button", { name: "Choose Starter" }).click();
+    await qa.page.getByRole("button", { name: "Upgrade to Starter" }).click();
     await expect(qa.page.getByText(/Waiting for your payment/)).toBeVisible({ timeout: 15_000 });
     const opened = qa.shell.calls.filter((c) => c.cmd === "open_billing_link");
     expect(opened).toHaveLength(1);

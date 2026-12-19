@@ -308,7 +308,7 @@ describe("finding 1: billing switched off while its screen is open", () => {
   it("the look a started payment keeps taking stops: no timer reads billing after it closed", async () => {
     await readUsage();
     await showBillingPage(() => 20);
-    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Pro" }));
     expect(await screen.findByText(/Waiting for your payment/)).toBeInTheDocument();
     server(A).usage = { ...samples.usage_billing_off };
     await readUsage();
@@ -405,7 +405,7 @@ describe("finding 2: a change of server ends billing at once", () => {
   it("an open billing screen sends nothing to either server after the change, by focus or by timer", async () => {
     await readUsage();
     await showBillingPage(() => 20);
-    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Pro" }));
     expect(await screen.findByText(/Waiting for your payment/)).toBeInTheDocument();
     server(B).down = true;
     const mark = seen.length;
