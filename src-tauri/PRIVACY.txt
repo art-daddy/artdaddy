@@ -1,6 +1,6 @@
 ARTDADDY PRIVACY POLICY
 
-Last reviewed 22 December 2026. The current version is always at https://artdaddy.app/privacy
+Last reviewed 24 December 2026. The current version is always at https://artdaddy.app/privacy
 
 ArtDaddy is a desktop application. Your footage, your projects and your edits stay on your computer. The only things that leave are the AI requests you explicitly make, plus the data described in full below.
 
@@ -96,6 +96,8 @@ The website
 
 Browsing artdaddy.app sets no cookies. Cloudflare, which serves the website, sees your IP address, as any website's host does; our own count of visits stores no IP addresses. A visitor is counted as a salted hash that is regenerated every day, so visits cannot be linked to a person or followed across days. We record the page, the referring site, and coarse browser and operating-system buckets. The page that returns you to the app after a payment is not counted, and it never reads the payment details the payment page adds to its address.
 
+We also use Cloudflare Web Analytics, which counts visits to the website and measures how quickly its pages load. A script on the website's pages reports the address of the page you are on and of the page that linked you to it, when the page loaded and how it performed (such as how quickly it appeared, how much its content moved about and how quickly it responded to you), and an ID made in your browser for that one page view. Cloudflare also records the country you visited from and your browser, operating system and type of device. The script sets no cookies and stores nothing in your browser. Web Analytics does not record the part of an address after a question mark, and it does not keep your IP address: it receives it with each report, as with any request, and discards it at the Cloudflare data centre nearest to you. Cloudflare does not follow you from one website to another. It keeps every report for 7 days and about a tenth of them after that, and we can look at them for six months.
+
 Signing in does use cookies. A page on artdaddy.app where you sign in, such as the one the app opens in your browser, sets them as soon as it opens, even if you do not go on to sign in. Some are set by Clerk, our sign-in provider: they keep that browser signed in and let Clerk check that the sign-in is still valid; the longest of them are set to last ten years, though your browser may end them sooner. The others are set by Cloudflare, which Clerk uses to protect its sign-in service from automated traffic and from too many requests; they end after 30 minutes without use, or when you close the browser. These cookies are needed to sign you in and to keep signing in secure, and none of them is used for analytics or advertising.
 
 
@@ -105,10 +107,10 @@ WHO ELSE PROCESSES YOUR DATA
 - Microsoft Azure OpenAI: the agent when a GPT model is selected; GPT-Image generation.
 - Microsoft (MAI): MAI image generation.
 - Microsoft Azure: hosting, the usage database and our payment records.
-- Clerk: sign-in, email address and display name.
+- Clerk: sign-in, email address and display name, and for each sign-in its IP address, approximate location, browser and type of device.
 - Dodo Payments: selling plans and top-ups as our Merchant of Record: checkout, tax, receipts and the billing portal; it receives your email address and name from us, and the payment and billing details you enter at checkout.
 - Sentry: crash and error reports, including alerts about payments that need our attention.
-- Cloudflare: serving the artdaddy.app website, and serving the speech-recognition model download from models.artdaddy.app when Hugging Face is unavailable.
+- Cloudflare: serving the artdaddy.app website and measuring visits to it (Cloudflare Web Analytics), and serving the speech-recognition model download from models.artdaddy.app when Hugging Face is unavailable.
 - Hugging Face: serving the one-time download of the speech-recognition model.
 - GitHub: hosting the source code and the release downloads.
 
