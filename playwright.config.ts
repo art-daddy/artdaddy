@@ -4,6 +4,44 @@ import { browserRunPolicy } from "./src/test/browserRunPolicy";
 
 const policy = browserRunPolicy(process.env, process.platform);
 
+// Chrome on Windows gives each new TCP connection a RANDOM local port (its feature TcpPortRandomizationWin, on by
+// default in Chrome 149 and later at least, on Windows 11 22H2 and later and on Windows Server 2025), and on GitHub's
+// Windows runner about one such connect in 16,384 fails with WSAENOBUFS, which the page sees as
+// net::ERR_NO_BUFFER_SPACE (Chromium issue 572515601; Chrome retries it itself only from Chrome 161). This lane makes
+// thousands of fresh loopback connections a run (every test's new context fetches the dev server's modules again and
+// talks to its own fake server), so about every second Windows run lost one of them: a module of the app (a blank
+// page) or the compatibility check (the "not verified" screen), and that test timed out waiting for the File button
+// (art-daddy/backlog#734). Chrome keeps only the LAST --disable-features it is given and Playwright passes its own
+// list before ours, so ours repeats Playwright's (1.61.1, the version ci.yml installs) and adds the one feature.
+// e2e/ui/loopbackPorts.spec.ts fails when the ports are random again or the two lists drift apart.
+const PLAYWRIGHT_DISABLED_FEATURES = [
+  "AvoidUnnecessaryBeforeUnloadCheckSync",
+  "BoundaryEventDispatchTracksNodeRemoval",
+  "DestroyProfileOnBrowserClose",
+  "DialMediaRouteProvider",
+  "GlobalMediaControls",
+  "HttpsUpgrades",
+  "LensOverlay",
+  "MediaRouter",
+  "PaintHolding",
+  "ThirdPartyStoragePartitioning",
+  "Translate",
+  "AutoDeElevate",
+  "RenderDocument",
+  "OptimizationHints",
+  "msForceBrowserSignIn",
+  "msEdgeUpdateLaunchServicesPreferredVersion",
+];
+const CHROMIUM_ARGS = [
+  // GPU-less runners (macOS CI) get WebGL2 only from SwiftShader, which Chrome no longer picks unasked.
+  "--enable-unsafe-swiftshader",
+  ...(process.platform === "win32"
+    ? [
+        `--disable-features=${[...PLAYWRIGHT_DISABLED_FEATURES, "TcpPortRandomizationWin"].join(",")}`,
+      ]
+    : []),
+];
+
 // Real-browser lane. happy-dom has no WebGL, no layout and no real pointer input,
 // so three whole classes of bug are invisible to the unit suite:
 //   * the app white-screens on boot (a bad import / CSP / bundle split),
@@ -51,10 +89,9 @@ export default defineConfig({
       name: "chromium",
       use: {
         ...devices["Desktop Chrome"],
-        // GPU-less runners (macOS CI) get WebGL2 only from SwiftShader, which Chrome no longer picks unasked.
         launchOptions: {
           channel: process.env.CI ? "chrome" : undefined,
-          args: ["--enable-unsafe-swiftshader"],
+          args: CHROMIUM_ARGS,
         },
       },
     },
