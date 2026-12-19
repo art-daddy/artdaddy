@@ -31,7 +31,7 @@ import { maxNudge, renewalProcessing } from "./nudges";
 import { openBillingLink, RULE_PAGES } from "./openLink";
 import { billingGrant } from "./session";
 import { useBilling } from "./store";
-import type { BillingState, PlanInfo, PlanPreviewView, PlansView } from "./types";
+import type { BillingState, FreeTier, PlanInfo, PlanPreviewView, PlansView } from "./types";
 
 type BillingHook = typeof useBilling;
 
@@ -133,6 +133,39 @@ function priceLine(plan: PlanInfo, plans: PlansView, launch: boolean): string {
   return `${formatUsd(plan.launch_price_cents)}/month for ${first}, then ${regular}`;
 }
 
+/** What a plan, or the free entry, includes: the server's lines in its order, shown as plain text. */
+function PlanLines({ label, lines }: { label: string; lines: PlanInfo["includes"] }) {
+  if (lines.length === 0) return null;
+  return (
+    <ul aria-label={`${label} includes`} className="mt-1.5 space-y-0.5">
+      {lines.map((line, i) => (
+        <li key={`${i}:${line.id}`} className="flex gap-1.5 text-xs text-ink-dim">
+          <span aria-hidden="true" className="font-bold text-brand">
+            ✓
+          </span>
+          <span>{line.text}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** The free entry, before the paid plans: no price and nothing to buy. It is the plan of an account
+ *  without one. */
+function FreeOption({ free, current }: { free: FreeTier; current: boolean }) {
+  return (
+    <li className="flex items-center justify-between gap-4 rounded-md border border-edge px-3 py-2">
+      <div className="min-w-0">
+        <div className="text-sm font-medium text-ink">{free.label}</div>
+        <PlanLines label={free.label} lines={free.includes} />
+      </div>
+      {current && (
+        <span className="shrink-0 whitespace-nowrap text-xs text-ink-dim">Current plan</span>
+      )}
+    </li>
+  );
+}
+
 function PlanOption({
   plan,
   plans,
@@ -158,6 +191,7 @@ function PlanOption({
         <div className="text-xs text-ink-dim">
           {formatCredits(plan.monthly_credits)} credits each month
         </div>
+        <PlanLines label={plan.label} lines={plan.includes} />
       </div>
       {action === null ? (
         <span className="shrink-0 whitespace-nowrap text-xs text-ink-dim">Current plan</span>
@@ -515,6 +549,7 @@ export default function BillingPage({
       {state.can_start_plan && (
         <Section title="Choose a plan">
           <ul className="space-y-2">
+            {plans.free && <FreeOption free={plans.free} current={!sub} />}
             {ordered.map((plan) => (
               <PlanOption
                 key={plan.key}
@@ -534,6 +569,7 @@ export default function BillingPage({
       {sub && state.can_change_plan && (
         <Section title="Change plan">
           <ul className="space-y-2">
+            {plans.free && <FreeOption free={plans.free} current={false} />}
             {ordered.map((plan) => (
               <PlanOption
                 key={plan.key}
