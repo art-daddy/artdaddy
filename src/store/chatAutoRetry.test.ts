@@ -8,7 +8,8 @@
 //     exactly as Ask shows it at once, with Try again;
 //   - out of credits on a retry, and a stated refusal after a passing failure: shown at once, never sent again by itself;
 //   - Stop during the wait, Stop after the retry left (and a call that ignores the Stop and then fails), the app closed
-//     during the wait, leaving the project and Ask chosen during the wait: nothing more is sent;
+//     during the wait, leaving the project, another project opened (its own turn running) and Ask chosen during the
+//     wait: nothing more is sent;
 //   - the count starts again after a round that answers; a timeout, or a failure nobody could explain, gets one retry;
 //   - Ask is unchanged; each try is its own record of the turn, said to be a retry.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -58,6 +59,7 @@ import { CreditLimitError } from "../api/usage";
 import { resetHistoryModeSupport, useChat } from "./chat";
 import { useEditor } from "./editor";
 import { resetLiveWait, useLiveWait } from "./liveWait";
+import { loadClientSession, persistSessionSoon } from "./transcriptFile";
 
 type Body = { round_input: Record<string, unknown>; transcript: { requests: unknown[] } };
 /** One round the server answers: its result, words streamed before a failure thrown instead, or a call the test ends. */
@@ -472,25 +474,62 @@ describe("calling a retry off", () => {
     expect(rounds).toHaveLength(2);
   });
 
-  it("the app closed during the wait: nothing more is sent, even when the close is called off", async () => {
+  it("the app closed during the wait: nothing more is sent or written, and the failure never lands, even when the close is called off", async () => {
     script = [failed("provider_unavailable"), answer("never")];
     await chat().send("Make the title pop.");
     chat().quiesce();
     expect(chat().streaming).toBe(false);
     expect(lastTurn().status).toBe("interrupted");
+    // The close saves the chat as it now is: nothing may write it again behind the save.
+    const writes = () => (persistSessionSoon as Any).mock.calls.length;
+    const written = writes();
     await wait(AGES);
     expect(rounds).toHaveLength(1);
+    expect(writes()).toBe(written);
+    expect(lastTurn().status).toBe("interrupted");
+    expect(errorsShown()).toEqual([]);
+    expect(chat().error).toBeNull();
     chat().resume();
     await wait(AGES);
     expect(rounds).toHaveLength(1);
+    expect(lastTurn().status).toBe("interrupted");
+    expect(errorsShown()).toEqual([]);
+    expect(chat().error).toBeNull();
   });
 
-  it("leaving the project during the wait: nothing more is sent", async () => {
+  it("leaving the project during the wait: nothing more is sent, and the failure never lands in the empty chat", async () => {
     script = [failed("provider_unavailable"), answer("never")];
     await chat().send("Make the title pop.");
     chat().deactivate();
     await wait(AGES);
     expect(rounds).toHaveLength(1);
+    expect(chat()).toMatchObject({ projectId: null, turns: [], streaming: false, error: null });
+    expect(retryLine()).toBeNull();
+  });
+
+  it("another project opened during the wait: the old round is never sent, and its failure never lands in the new chat", async () => {
+    script = [failed("provider_unavailable"), answer("never")];
+    await chat().send("Make the title pop.");
+    (loadClientSession as Any).mockResolvedValueOnce({ requests: [], providerSnapshot: null });
+    useEditor.setState({ projectId: "p2" });
+    await chat().load("p2");
+    await settle();
+    // The new project's first message is still being answered when the old retry would have gone, and long after.
+    script = [
+      (signal) =>
+        new Promise((_resolve, reject) =>
+          signal?.addEventListener("abort", () => reject(abortError())),
+        ),
+    ];
+    void chat().send("Hello.");
+    await wait(AGES);
+    expect(rounds).toHaveLength(2);
+    expect(chat().projectId).toBe("p2");
+    expect(chat().turns.map((t) => t.userText)).toEqual(["Hello."]);
+    expect(lastTurn().status).toBe("streaming");
+    expect(errorsShown()).toEqual([]);
+    expect(chat().error).toBeNull();
+    expect(retryLine()).toBeNull();
   });
 
   it("Ask chosen during the wait: the failure shows as Ask shows it, with Try again, and only the person sends it", async () => {
@@ -521,10 +560,17 @@ describe("calling a retry off", () => {
 
 describe("Ask", () => {
   it("is unchanged: a failure shows at once with Try again, and nothing is sent by itself", async () => {
-    const seen = await seenAfter("default", [failed("provider_unavailable"), answer("never")]);
-    expect(seen.requests).toBe(1);
-    expect(seen.shown).toMatchObject({ status: "error", canRetry: true, streaming: false });
-    expect(seen.shown.retryLine).toBeNull();
+    rounds.length = 0;
+    freshChat("default");
+    script = [failed("provider_unavailable"), answer("never")];
+    await chat().send("Make the title pop.");
+    // At once: no wait, no line, the turn over.
+    expect(lastTurn().status).toBe("error");
+    expect(chat()).toMatchObject({ canRetry: true, streaming: false });
+    expect(retryLine()).toBeNull();
+    await wait(AGES);
+    expect(rounds).toHaveLength(1);
+    expect(lastTurn().status).toBe("error");
   });
 });
 
