@@ -47,6 +47,7 @@ import {
   stateOf,
 } from "../test/billingKit";
 import BillingPage, { POLL_GIVE_UP_MS, pollDelayMs, standingNote } from "./BillingPage";
+import { CONFIRM_ARM_MS } from "./ConfirmButton";
 import { BillingError } from "./errors";
 import { formatDate, formatUsd } from "./format";
 import { __resetIntents } from "./intents";
@@ -121,6 +122,11 @@ const rowValue = (label: string) => screen.getByText(label).nextElementSibling?.
 // The plans stand side by side, a column each, headed by the plan's name.
 const columnOf = (name: string) =>
   screen.getByRole("heading", { name, level: 3 }).closest("li") as HTMLElement;
+// An answer to a billing question takes no press until a moment after it appears (./ConfirmButton.tsx).
+const pastTheWait = () =>
+  act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, CONFIRM_ARM_MS + 100));
+  });
 
 describe("the screen exists only where billing does", () => {
   it("shows nothing and asks the server nothing when billing is not open", async () => {
@@ -602,6 +608,7 @@ describe("the plans, side by side", () => {
         to_plan: keyOf("Pro"),
       });
       fireEvent.click(screen.getByRole("button", { name: "Downgrade to Pro" }));
+      await pastTheWait();
       fireEvent.click(within(dialogTo("Pro")).getByRole("button", { name: "Downgrade" }));
       expect(screen.queryByRole("dialog")).toBeNull();
       expect(
@@ -629,6 +636,7 @@ describe("the plans, side by side", () => {
         total_amount: 1200,
       });
       fireEvent.click(screen.getByRole("button", { name: "Downgrade to Pro" }));
+      await pastTheWait();
       fireEvent.click(within(dialogTo("Pro")).getByRole("button", { name: "Downgrade" }));
       const panel = await screen.findByRole("group", { name: "Confirm plan change" });
       expect(panel).toHaveTextContent(/12\.00/);
@@ -641,6 +649,7 @@ describe("the plans, side by side", () => {
       const before = sent(h);
       fireEvent.click(screen.getByRole("button", { name: `Downgrade to ${FREE}` }));
       expect(sent(h)).toEqual(before);
+      await pastTheWait();
       fireEvent.click(within(dialogTo(FREE)).getByRole("button", { name: "Downgrade" }));
       await waitFor(() => expect(h.openLink).toHaveBeenCalledWith(PORTAL_URL, h.grant));
       expect(screen.queryByRole("dialog")).toBeNull();
@@ -940,6 +949,7 @@ describe("changing plan", () => {
     expect(panel).toHaveTextContent(/tax included/);
     expect(panel).toHaveTextContent(/11500 credits/);
     expect(h.api.changePlan).not.toHaveBeenCalled();
+    await pastTheWait();
     fireEvent.click(within(panel).getByRole("button", { name: "Continue to payment" }));
     await waitFor(() => expect(h.openLink).toHaveBeenCalledWith(UPGRADE.payment_link, h.grant));
     expect(screen.queryByRole("group", { name: "Confirm plan change" })).toBeNull();
@@ -991,6 +1001,7 @@ describe("changing plan", () => {
   it("shows a scheduled switch and lets the person keep their plan", async () => {
     const { h } = await open(stateOf("state_scheduled_downgrade"));
     expect(screen.getByText(/Your plan switches to Starter on/)).toBeInTheDocument();
+    await pastTheWait();
     fireEvent.click(screen.getByRole("button", { name: "Keep my current plan" }));
     expect(await screen.findByText("Your plan will stay as it is.")).toBeInTheDocument();
     expect(h.api.cancelScheduledChange).toHaveBeenCalledTimes(1);
@@ -1013,6 +1024,274 @@ describe("changing plan", () => {
     await open(stateOf("state_cancelling"));
     expect(screen.getByText("Ends on")).toBeInTheDocument();
     expect(screen.queryByText("Renews on")).toBeNull();
+  });
+});
+
+// The #243 review's F1 (20 Dec 2026): a double-click on "Downgrade to Pro" asked the question with its first click and
+// answered it with its second, as the question's Downgrade had appeared under the pointer, and the plan moved with
+// nobody agreeing to it. No part of the gesture that asks a billing question may answer it: not the rest of a
+// double-click, not a press begun before the answer was ready, not a key held from the asking. Every answer that changes
+// the plan or starts a payment is here (the top-up's and Keep my current plan's question is the screen they appear on);
+// the upgrade that charges a saved payment method at once costs the most.
+describe("a billing question is answered only on purpose", () => {
+  type Harness = Awaited<ReturnType<typeof open>>["h"];
+  const keyOf = (label: string) => PLANS.plans.find((plan) => plan.label === label)!.key;
+  const onPlan = (key: string): BillingState => ({
+    ...STATE_SUBSCRIBED,
+    subscription: { ...STATE_SUBSCRIBED.subscription!, plan: key },
+  });
+  const FREE = PLANS.free?.label ?? "Free";
+  // A press of the main mouse button as the browser reports it, in two halves; `count` is the click count the browser
+  // gives it, 2 for the second click of a double-click.
+  const pressDown = (el: HTMLElement, count = 1) => {
+    fireEvent.pointerDown(el, { button: 0 });
+    fireEvent.mouseDown(el, { button: 0, detail: count });
+  };
+  const letGo = (el: HTMLElement, count = 1) => {
+    fireEvent.pointerUp(el, { button: 0 });
+    fireEvent.mouseUp(el, { button: 0, detail: count });
+    fireEvent.click(el, { button: 0, detail: count });
+  };
+  const press = (el: HTMLElement, count = 1) => {
+    pressDown(el, count);
+    letGo(el, count);
+  };
+  // Enter on whatever has the keyboard, which the browser reports as a click with no count.
+  const key = (el: Element | null) => {
+    const target = el instanceof HTMLElement ? el : document.body;
+    fireEvent.keyDown(target, { key: "Enter" });
+    fireEvent.click(target);
+  };
+  // Everything an answer can set going: a preview or a change of plan, Manage billing, a checkout, the browser.
+  const going = (h: Harness) => ({
+    previewChange: h.api.previewChange.mock.calls.length,
+    changePlan: h.api.changePlan.mock.calls.length,
+    cancelScheduledChange: h.api.cancelScheduledChange.mock.calls.length,
+    portal: h.api.portal.mock.calls.length,
+    createCheckout: h.api.createCheckout.mock.calls.length,
+    openLink: h.openLink.mock.calls.length,
+  });
+  const settle = () =>
+    act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+  type Question = {
+    name: string;
+    state: BillingState;
+    /** The button whose press asks it; none for the top-up, which is asked as the screen opens. */
+    asker?: string;
+    replies?: (h: Harness) => void;
+    answer: () => Promise<HTMLElement>;
+    /** How many times the answer has been acted on. */
+    acted: (h: Harness) => number;
+  };
+  const inDialog = (to: string) => async () =>
+    within(await screen.findByRole("dialog", { name: `Downgrade to ${to}?` })).getByRole("button", {
+      name: "Downgrade",
+    });
+  const inPanel = (word: string) => async () =>
+    within(await screen.findByRole("group", { name: "Confirm plan change" })).getByRole("button", {
+      name: word,
+    });
+  const upgradeTo =
+    (to: string, collect: "payment_link" | "saved_method" | "none") => (h: Harness) => {
+      h.api.previewChange.mockResolvedValue({
+        ...PREVIEW_UPGRADE,
+        collect,
+        from_plan: keyOf("Pro"),
+        to_plan: keyOf(to),
+      });
+      h.api.changePlan.mockResolvedValue({
+        ...UPGRADE,
+        from_plan: keyOf("Pro"),
+        to_plan: keyOf(to),
+        payment_link: collect === "payment_link" ? UPGRADE.payment_link : null,
+      });
+    };
+  const changes = (h: Harness) => h.api.changePlan.mock.calls.length;
+  const QUESTIONS: Question[] = [
+    {
+      name: "Downgrade from Max to Pro",
+      state: onPlan(keyOf("Max")),
+      asker: "Downgrade to Pro",
+      replies: (h) => {
+        h.api.previewChange.mockResolvedValue({
+          ...PREVIEW_DOWNGRADE,
+          from_plan: keyOf("Max"),
+          to_plan: keyOf("Pro"),
+        });
+        h.api.changePlan.mockResolvedValue({
+          ...DOWNGRADE,
+          from_plan: keyOf("Max"),
+          to_plan: keyOf("Pro"),
+        });
+      },
+      answer: inDialog("Pro"),
+      acted: changes,
+    },
+    {
+      name: `Downgrade from Pro to ${FREE}, which opens Manage billing to end the plan`,
+      state: onPlan(keyOf("Pro")),
+      asker: `Downgrade to ${FREE}`,
+      answer: inDialog(FREE),
+      acted: (h) => h.api.portal.mock.calls.length,
+    },
+    {
+      name: "Upgrade now, charged to the saved payment method at once",
+      state: onPlan(keyOf("Pro")),
+      asker: "Upgrade to Max",
+      replies: upgradeTo("Max", "saved_method"),
+      answer: inPanel("Upgrade now"),
+      acted: changes,
+    },
+    {
+      name: "Upgrade now, with nothing to pay",
+      state: onPlan(keyOf("Pro")),
+      asker: "Upgrade to Max",
+      replies: upgradeTo("Max", "none"),
+      answer: inPanel("Upgrade now"),
+      acted: changes,
+    },
+    {
+      name: "Continue to payment",
+      state: onPlan(keyOf("Pro")),
+      asker: "Upgrade to Max",
+      replies: upgradeTo("Max", "payment_link"),
+      answer: inPanel("Continue to payment"),
+      acted: changes,
+    },
+    {
+      name: "Switch plan, where a move the screen cannot place is confirmed",
+      state: onPlan("a-plan-we-never-sold"),
+      asker: "Change to Starter",
+      replies: (h) => {
+        h.api.previewChange.mockResolvedValue({
+          ...PREVIEW_DOWNGRADE,
+          from_plan: "a-plan-we-never-sold",
+          to_plan: keyOf("Starter"),
+        });
+        h.api.changePlan.mockResolvedValue({
+          ...DOWNGRADE,
+          from_plan: "a-plan-we-never-sold",
+          to_plan: keyOf("Starter"),
+        });
+      },
+      answer: inPanel("Switch plan"),
+      acted: changes,
+    },
+    {
+      name: "Add credits",
+      state: onPlan(keyOf("Pro")),
+      answer: async () => screen.getByRole("button", { name: "Add credits" }),
+      acted: (h) => h.api.createCheckout.mock.calls.length,
+    },
+    {
+      name: "Keep my current plan, which appears once a downgrade is made",
+      state: stateOf("state_scheduled_downgrade"),
+      answer: async () => screen.getByRole("button", { name: "Keep my current plan" }),
+      acted: (h) => h.api.cancelScheduledChange.mock.calls.length,
+    },
+  ];
+
+  it.each(QUESTIONS.map((q): [string, Question] => [q.name, q]))(
+    "%s: the rest of the gesture that asked, a press begun before the answer was ready and a key answer nothing; a press after answers once",
+    async (_name, q) => {
+      const { h } = await open(q.state);
+      q.replies?.(h);
+      if (q.asker) press(screen.getByRole("button", { name: q.asker }));
+      const answer = await q.answer();
+      const asked = going(h);
+      // The second and third clicks of the gesture that asked, a click and a key, while the answer has just appeared.
+      press(answer, 2);
+      press(answer, 3);
+      press(answer);
+      key(answer);
+      await settle();
+      expect(going(h), "while the answer has just appeared").toEqual(asked);
+      expect(answer, "a screen reader hears it is not ready").toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      // A press begun then and let go once the answer is ready is still part of it.
+      pressDown(answer);
+      await pastTheWait();
+      letGo(answer);
+      await settle();
+      expect(going(h), "a press begun before the answer was ready").toEqual(asked);
+      expect(answer).toBeInTheDocument();
+      expect(answer).not.toHaveAttribute("aria-disabled");
+      // A press made once it is ready answers it, once.
+      press(answer);
+      await waitFor(() => expect(q.acted(h)).toBe(1));
+      await settle();
+      expect(q.acted(h)).toBe(1);
+    },
+  );
+
+  it("gives a key held from asking about a downgrade to Keep, which keeps the plan, before the wait and after it", async () => {
+    const { h } = await open(onPlan(keyOf("Max")));
+    const asker = screen.getByRole("button", { name: "Downgrade to Pro" });
+    act(() => asker.focus());
+    const before = going(h);
+    key(asker);
+    const dialog = screen.getByRole("dialog", { name: "Downgrade to Pro?" });
+    expect(within(dialog).getByRole("button", { name: "Keep Max" })).toHaveFocus();
+    key(document.activeElement);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(asker).toHaveFocus();
+    key(document.activeElement);
+    expect(screen.getByRole("dialog", { name: "Downgrade to Pro?" })).toBeInTheDocument();
+    await pastTheWait();
+    key(document.activeElement);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await settle();
+    expect(going(h)).toEqual(before);
+  });
+
+  it("leaves the keyboard where it was when an upgrade's price is shown, so a key held from asking cannot buy it", async () => {
+    const { h } = await open(onPlan(keyOf("Pro")));
+    upgradeTo("Max", "saved_method")(h);
+    const asker = screen.getByRole("button", { name: "Upgrade to Max" });
+    act(() => asker.focus());
+    key(asker);
+    const buy = await inPanel("Upgrade now")();
+    expect(buy).not.toHaveFocus();
+    key(document.activeElement);
+    await pastTheWait();
+    expect(buy).not.toHaveFocus();
+    key(document.activeElement);
+    await settle();
+    expect(h.api.changePlan).not.toHaveBeenCalled();
+  });
+
+  it("waits again when the question changes in place: a press meant for one plan's price cannot buy another's", async () => {
+    const { h } = await open(onPlan(keyOf("Starter")));
+    h.api.previewChange.mockImplementation(async (_grant, plan) => ({
+      ...PREVIEW_UPGRADE,
+      collect: "saved_method",
+      from_plan: keyOf("Starter"),
+      to_plan: plan,
+    }));
+    h.api.changePlan.mockImplementation(async (_grant, _id, plan) => ({
+      ...UPGRADE,
+      payment_link: null,
+      from_plan: keyOf("Starter"),
+      to_plan: plan,
+    }));
+    press(screen.getByRole("button", { name: "Upgrade to Pro" }));
+    await screen.findByText(/to move from Starter to Pro\./);
+    await pastTheWait();
+    press(screen.getByRole("button", { name: "Upgrade to Max" }));
+    await screen.findByText(/to move from Starter to Max\./);
+    const buy = await inPanel("Upgrade now")();
+    press(buy);
+    await settle();
+    expect(h.api.changePlan).not.toHaveBeenCalled();
+    await pastTheWait();
+    press(buy);
+    await waitFor(() => expect(h.api.changePlan).toHaveBeenCalledTimes(1));
+    expect(h.api.changePlan.mock.calls[0][2]).toBe(keyOf("Max"));
   });
 });
 
@@ -1222,6 +1501,7 @@ describe("adding credits", () => {
     fireEvent.change(input, { target: { value: "25" } });
     expect(screen.getByText("4375 credits")).toBeInTheDocument();
     h.api.createCheckout.mockResolvedValueOnce(READY);
+    await pastTheWait();
     fireEvent.click(screen.getByRole("button", { name: "Add credits" }));
     await waitFor(() =>
       expect(h.api.createCheckout).toHaveBeenCalledWith(
@@ -1308,6 +1588,7 @@ describe("the next plan up, beside the top-up", () => {
     expect(hint()).not.toBeNull();
     const buy = screen.getByRole("button", { name: "Add credits" });
     expect(buy).toBeEnabled();
+    await pastTheWait();
     fireEvent.click(buy);
     await waitFor(() =>
       expect(h.api.createCheckout).toHaveBeenCalledWith(

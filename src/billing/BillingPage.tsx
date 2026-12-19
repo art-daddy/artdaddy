@@ -4,7 +4,8 @@
 // exist follows the server's `can_*` flags, every price and credit amount is the server's (the
 // Free column's $0 aside: Free is the plan of an account without one), and a payment is only
 // believed once the server's own state has changed. The two quiet hints (./nudges) only compare
-// numbers the server published, and say "about".
+// numbers the server published, and say "about". Every button that changes the plan or starts a
+// payment once its question is on screen takes only a press made on purpose (./ConfirmButton).
 import { useEffect, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -14,6 +15,7 @@ import { Button, Spinner, cn } from "../components/ui";
 import { PLANS_SCREEN } from "../lib/outOfCredits";
 import { plansOpened } from "../store/composer";
 import { bestValuePlan, shownPriceCents } from "./bestValue";
+import ConfirmButton from "./ConfirmButton";
 import DowngradeDialog from "./DowngradeDialog";
 import {
   formatDate,
@@ -315,13 +317,14 @@ function TopupBox({
             ? `Whole dollars, $${info.min_usd} to $${info.max_usd}`
             : `${formatCredits(topupCredits(usd, info))} credits`}
         </p>
-        <Button
+        <ConfirmButton
           variant="primary"
           disabled={usd === null || busy}
-          onClick={() => usd !== null && onBuy(usd)}
+          question="topup"
+          onConfirm={() => usd !== null && onBuy(usd)}
         >
           {working ? <Spinner /> : "Add credits"}
-        </Button>
+        </ConfirmButton>
       </div>
       {nudge && (
         <p className="mt-2 text-xs text-ink">
@@ -398,9 +401,14 @@ function PreviewPanel({
     >
       <p className="text-xs text-ink">{text}</p>
       <div className="mt-3 flex gap-2">
-        <Button variant="primary" disabled={busy} onClick={onConfirm}>
+        <ConfirmButton
+          variant="primary"
+          disabled={busy}
+          question={JSON.stringify(preview)}
+          onConfirm={onConfirm}
+        >
           {working ? <Spinner /> : confirm}
-        </Button>
+        </ConfirmButton>
         <Button variant="ghost" disabled={busy} onClick={onCancel}>
           Cancel
         </Button>
@@ -681,13 +689,14 @@ export default function BillingPage({
                   : " at your next renewal"}
                 .
               </p>
-              <Button
+              <ConfirmButton
                 className="mt-2"
                 disabled={busy}
-                onClick={() => void store.getState().keepPlan()}
+                question={`keep ${sub.plan}, not ${sub.scheduled_plan}`}
+                onConfirm={() => void store.getState().keepPlan()}
               >
                 {working("keep") ? <Spinner /> : "Keep my current plan"}
-              </Button>
+              </ConfirmButton>
             </div>
           )}
         </Section>

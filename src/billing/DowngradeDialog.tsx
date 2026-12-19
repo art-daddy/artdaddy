@@ -1,9 +1,10 @@
 // The question asked before a move to a lower plan (the owner, 19 Dec 2026: "when downgrading: show a dialog to the user
 // telling them what all they will lose, and ask them to confirm again"). Nothing is sent while it is open: Keep, Escape
-// and a click outside keep the plan, and only Downgrade goes on. Everything it says comes from the server's plan list and
-// the account's state, and only what the billing code settles is said: a move to a lower paid plan happens at the next
-// renewal, when the lower plan's credits replace the plan credits; a plan cancelled for Free keeps its plan credits to
-// the end of the period paid for; top-up credits stay either way.
+// and a click outside keep the plan, and only Downgrade goes on, and only when pressed on purpose (./ConfirmButton.tsx).
+// Everything it says comes from the server's plan list and the account's state, and only what the billing code settles
+// is said: a move to a lower paid plan happens at the next renewal, when the lower plan's credits replace the plan
+// credits; a plan cancelled for Free keeps its plan credits to the end of the period paid for; top-up credits stay either
+// way.
 import { useEffect, useId, useRef, useState } from "react";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 
@@ -11,6 +12,7 @@ import { formatCredits } from "../api/usage";
 import { Button } from "../components/ui";
 import { useAskForAttention } from "../components/useAttention";
 import { lostLines } from "./bestValue";
+import ConfirmButton from "./ConfirmButton";
 import { formatDate } from "./format";
 import type { PlanInfo, PlanLine } from "./types";
 
@@ -150,9 +152,14 @@ export default function DowngradeDialog({
           </div>
         </div>
         <div className="mt-6 flex items-center justify-end gap-2">
-          <Button variant="quiet" disabled={busy} onClick={onDowngrade}>
+          <ConfirmButton
+            variant="quiet"
+            disabled={busy}
+            question={`${fromLabel} to ${toLabel}`}
+            onConfirm={onDowngrade}
+          >
             Downgrade
-          </Button>
+          </ConfirmButton>
           <Button variant="primary" data-keep="" onClick={onKeep}>
             {`Keep ${fromLabel}`}
           </Button>
