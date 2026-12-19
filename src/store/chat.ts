@@ -33,7 +33,7 @@ import {
   type SetAside,
   type WindowReading,
 } from "../agent/compaction";
-import { isCappedReply, shownTextOf } from "../agent/cutReply";
+import { CONTINUE_PROMPT, isCappedReply, shownTextOf, turnToContinue } from "../agent/cutReply";
 import { noteContextBreakdown, type BreakdownMoment } from "../agent/contextTelemetry";
 import { toolsForSurface } from "../contract";
 import { composeModelText, TIMELINE_CHANGED_NOTE } from "../agent/compose";
@@ -232,12 +232,16 @@ interface ChatState {
   send: (text: string, attachments?: Attachment[], opts?: { system?: boolean }) => Promise<void>;
   /** Wake the agent for background work that finished while it was idle. */
   resumeForJobs: (jobs: SettledJob[]) => Promise<void>;
+  /** "Continue" under a reply cut at its length limit: the app asks the agent, in a message of its own, to carry on
+   *  where the reply stopped. A new round the server admits like any message; no call is sent again. Nothing happens
+   *  unless the chat's newest turn is such a reply and nothing runs. */
+  continueReply: () => Promise<void>;
   approve: (callId?: string) => Promise<void>;
   deny: (reason?: string, callId?: string) => Promise<void>;
   undo: (opts?: RewindOpts) => Promise<void>;
   redo: (opts?: RewindOpts) => Promise<void>;
   /** Resolves the prompt that was rolled back, so the composer can offer it again. Null when there was
-   *  nothing to restore, or the person has first to agree (see `rewind`). */
+   *  nothing to restore, the message was the app's own, or the person has first to agree (see `rewind`). */
   restoreTo: (turnId: string, opts?: RewindOpts) => Promise<RestoredPrompt | null>;
   /** Undo the last Restore Checkpoint: the timeline it replaced and the turns it hid come back. */
   undoRestore: (opts?: RewindOpts) => Promise<boolean>;
@@ -1765,6 +1769,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       await get().send(jobWakePrompt(jobs), [], { system: true });
     },
 
+    continueReply: async () => {
+      // The same way in as a finished job's wake: a message of the app's own, so the chat shows a note, never these
+      // words as the person's. It carries what earlier turns still owe, as every message does, and runs no call again.
+      if (get().pending?.length || !turnToContinue(get().turns)) return;
+      await get().send(CONTINUE_PROMPT, [], { system: true });
+    },
+
     approve: async (callId) => {
       // An answer never waits behind a compaction: one that did could start paid work after a Stop meant to end it. None
       // can run while an approval waits (compactNow refuses); if one did, the approval stays up to be answered after.
@@ -1932,6 +1943,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         awareness.reset();
         const store = ed.store;
         await withProjectLock(store.projectDir, () => persistSession(store, chatSnapshot()));
+        // A message of the app's own (a finished job's wake, "Continue") is never the person's to send again: its words
+        // are the agent's, and a composer must not offer them as theirs.
+        if (turns[i].system) return null;
         return { text: turns[i].userText, attachments: turns[i].attachments };
       });
     },

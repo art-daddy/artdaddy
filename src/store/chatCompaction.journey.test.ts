@@ -70,6 +70,7 @@ import {
   utf8Length,
 } from "../agent/compaction";
 import { chatCredits } from "../agent/contextWindow";
+import { CONTINUE_PROMPT, turnToContinue } from "../agent/cutReply";
 import { RoundHttpError } from "../agent/failureCopy";
 import type { TranscriptPart } from "../api/types";
 import { TooLongNotice } from "../components/TooLongCard";
@@ -2032,6 +2033,85 @@ describe("the text a round showed before it ended without a whole answer", () =>
       expect(lastTurn().parts.at(-1)).toEqual({ kind: "text", text: "Done." });
     },
   );
+});
+
+// art-daddy/backlog#70: "Continue" under a reply cut at its length limit. The app asks the agent, in a message of its own,
+// to carry on: one new round, which the server admits like any message, holding the cut reply; nothing already handed out
+// (a tool call that ran) is sent or run again (art-daddy/artdaddy#238), and the person's own words are never invented.
+describe("Continue under a reply cut at its length limit", () => {
+  const CAPPED = "The whole plan: the hook, then three beats, each";
+  const REST = " with its own title card, then the logo.";
+
+  /** A message whose first step adds a title and whose answer the server cut at its length limit. Its turn. */
+  async function cutAfterATool(): Promise<string> {
+    script = [
+      toolRound("c1", "add_text_clips", { text: "Winter Blend" }, 60_000),
+      { ...textRound(CAPPED, 61_000), finish_reason: "max_output_tokens" },
+    ];
+    await useChat.getState().send("Add the title, then plan the teaser.");
+    expect(journey.log.filter((e) => e === "tool add_text_clips")).toHaveLength(1);
+    expect(turnToContinue(useChat.getState().turns)?.id).toBe(lastTurn().id);
+    return lastTurn().id;
+  }
+
+  it("carries on in one new round that holds the cut reply, in the app's words, running nothing again", async () => {
+    const cutId = await cutAfterATool();
+    const mark = journey.log.length;
+    script = [textRound(REST, 62_000)];
+    await useChat.getState().continueReply();
+
+    expect(since(mark)).toEqual(["round"]);
+    const sent = rounds.at(-1)!;
+    expect(sent.round_input.user_text).toContain(CONTINUE_PROMPT);
+    expect(sent.round_input.tool_results ?? []).toEqual([]);
+    const cut = sent.transcript.requests.find((r) => r.id === cutId);
+    expect(cut?.response).toContainEqual(
+      expect.objectContaining({ kind: "text", text: CAPPED, finish_reason: "max_output_tokens" }),
+    );
+    // The chat shows the app's note and the rest of the reply; the file says the app wrote the message.
+    const turn = lastTurn();
+    expect(turn).toMatchObject({ system: true, userText: CONTINUE_PROMPT, status: "done" });
+    expect(texts(turn.parts)).toEqual([REST]);
+    const saved = writes().at(-1) as Any;
+    expect(saved.requests.at(-1).message).toMatchObject({ text: CONTINUE_PROMPT, from_app: true });
+    expect(turnToContinue(useChat.getState().turns)).toBeNull();
+    await reopenLast();
+    expect(lastTurn()).toMatchObject({ system: true, userText: CONTINUE_PROMPT });
+    expect(turnToContinue(useChat.getState().turns)).toBeNull();
+  });
+
+  it("sends one round for a second press while the first runs", async () => {
+    await cutAfterATool();
+    const mark = journey.log.length;
+    script = [textRound(REST, 62_000)];
+    await Promise.all([useChat.getState().continueReply(), useChat.getState().continueReply()]);
+    expect(since(mark)).toEqual(["round"]);
+    expect(useChat.getState().turns.filter((t) => t.userText === CONTINUE_PROMPT)).toHaveLength(1);
+  });
+
+  it("is offered again after a restart, and sends nothing when the newest reply is not a cut one", async () => {
+    await cutAfterATool();
+    await reopenLast();
+    expect(turnToContinue(useChat.getState().turns)?.id).toBe(lastTurn().id);
+    // The person wrote something else instead: the cut reply is no longer the newest, and Continue does nothing.
+    script = [textRound("Sure, the music first.", 62_000)];
+    await useChat.getState().send("Do the music first.");
+    const mark = journey.log.length;
+    const before = useChat.getState().turns.length;
+    await useChat.getState().continueReply();
+    expect(since(mark)).toEqual([]);
+    expect(useChat.getState().turns).toHaveLength(before);
+  });
+
+  it("hands nothing to the composer when the turn it started is restored away, and is offered again", async () => {
+    const cutId = await cutAfterATool();
+    script = [textRound(REST, 62_000)];
+    await useChat.getState().continueReply();
+    const continued = lastTurn().id;
+    expect(await useChat.getState().restoreTo(continued, { confirmed: true })).toBeNull();
+    expect(useChat.getState().turns.find((t) => t.id === continued)?.undone).toBe(true);
+    expect(turnToContinue(useChat.getState().turns)?.id).toBe(cutId);
+  });
 });
 
 // The rule under every case above: whatever the server answers, one message costs at most one summary and two requests,

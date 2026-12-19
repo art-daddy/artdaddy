@@ -30,11 +30,12 @@ export default function MessagePart({ part }: { part: TranscriptPart }) {
       <div className="whitespace-pre-wrap break-words text-sm text-neutral-200">{text}</div>
     );
     if (!isCappedReply(part)) return body;
-    // The server cut this reply at the length limit for one reply, after its own continuations: the person is told.
+    // The server cut this reply at the length limit for one reply, after its own continuations: the person is told, in
+    // the reply's own type (text for the person is never the small grey of the app's notes).
     return (
       <div>
         {body}
-        <p data-testid="cut-line" className="mt-1 text-[11px] text-neutral-500">
+        <p data-testid="cut-line" className="mt-2 text-sm text-neutral-200">
           {CUT_LINE}
         </p>
       </div>

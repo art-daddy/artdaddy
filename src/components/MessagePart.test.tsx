@@ -34,6 +34,28 @@ describe("MessagePart", () => {
     expect(screen.getByText(CUT_LINE)).toBeInTheDocument();
   });
 
+  // The owner, 19 Dec 2026: "user facing text must be in normal white letters and agent facing/internal/thinking etc.
+  // should be in the small grey ones". The cut line speaks to the person, so it is set like the reply it sits under.
+  it("sets the cut line in the reply's own size and colour, not the small grey of the app's notes", () => {
+    render(
+      <MessagePart
+        part={{
+          kind: "text",
+          text: "The plan: the hook, then",
+          finish_reason: "max_output_tokens",
+        }}
+      />,
+    );
+    const type = (el: HTMLElement) =>
+      el.className
+        .split(/\s+/)
+        .filter((c) => c.startsWith("text-"))
+        .sort();
+    expect(type(screen.getByText(CUT_LINE))).toEqual(
+      type(screen.getByText("The plan: the hook, then")),
+    );
+  });
+
   it.each([
     ["a whole reply", { kind: "text", text: "Done." }],
     ["a reply that ended as usual", { kind: "text", text: "Done.", finish_reason: "stop" }],
