@@ -1275,6 +1275,67 @@ describe("offline media", () => {
     }
   });
 
+  // review-230 r4, should-fix 4: a check that found a file there, and was still waiting while the film was removed
+  // from the library, handed it to the indexer's retry all the same, which ran work again for a film the project no
+  // longer has. A check hands back only what the library still links, at the same place, when the check ends.
+  it("does not hand the indexer a film the library dropped while the check ran", async () => {
+    const back = vi.spyOn(IndexCoordinator.prototype, "filesBack");
+    try {
+      const { store, fs } = seedStore(P1, withClip());
+      const CATALOG = `${P1}/internals/library.json`;
+      const hero = {
+        id: "media_1",
+        path: "D:/Downloads/hero.mp4",
+        filename: "hero.mp4",
+        external: true,
+      };
+      const broll = {
+        id: "media_2",
+        path: "D:/Downloads/broll.mp4",
+        filename: "broll.mp4",
+        external: true,
+      };
+      fs.files.set(hero.path, "bytes");
+      fs.files.set(broll.path, "bytes");
+      fs.files.set(CATALOG, lib([hero, broll]));
+      setProjectStoreFactory(() => store);
+      await useEditor.getState().load("p1");
+      await waitFor(() => expect(useEditor.getState().mediaNames.media_2).toBe("broll.mp4"));
+      // The check the window's focus starts waits, once it found both files there, until it is let go.
+      const ask = store.offlineIds.bind(store);
+      let armed = false;
+      let waiting = false;
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      vi.spyOn(store, "offlineIds").mockImplementation(async (rows) => {
+        const mine = armed;
+        armed = false;
+        const gone = await ask(rows);
+        if (mine) {
+          waiting = true;
+          await released;
+        }
+        return gone;
+      });
+      back.mockClear();
+      armed = true;
+      window.dispatchEvent(new Event("focus"));
+      await waitFor(() => expect(waiting).toBe(true));
+
+      // Meanwhile hero is removed from the library, and the editor reads the library again.
+      fs.files.set(CATALOG, lib([broll]));
+      window.dispatchEvent(
+        new CustomEvent("artdaddy:files-changed", { detail: { full: true, changes: [] } }),
+      );
+      await waitFor(() => expect(useEditor.getState().mediaNames.media_1).toBeUndefined());
+      release();
+      await waitFor(() => expect(back).toHaveBeenCalled());
+      expect(back.mock.calls.flatMap(([rows]) => rows.map((c) => c.id))).toEqual(["media_2"]);
+    } finally {
+      back.mockRestore();
+    }
+  });
+
   // review-230 r2, R2-3: a film whose add failed was lost to the editor for good: once a later film was added, its
   // name and whether it was offline were never learnt, with nothing left to read the library again.
   it("names a film whose add failed once the next film is added", async () => {

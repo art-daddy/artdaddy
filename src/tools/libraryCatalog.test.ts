@@ -145,3 +145,110 @@ describe("a row appended to the library", () => {
     expect(clips.map((c) => c.id)).toEqual(["media_0", "media_2"]);
   });
 });
+
+// An append read the library twice, and a read that failed was taken for an empty library: the film was written as the
+// library's only row, and every film linked before it was gone from the project (review-230 r4 of backlog#740, blocker
+// 1). Another program holding the file for a moment (a virus scan, a sync client, another window's write) is enough.
+// The rule: an append that cannot read the library writes nothing and says so; one that can keeps every film it read.
+describe("an append to a library that cannot be read", () => {
+  /** A disk whose reads of the library fail from the `failFrom`-th on (the first is 1), as a file another program
+   *  holds open does; with `known` false it cannot say whether the library is there either. */
+  class FlakyDisk extends MemFs {
+    reads = 0;
+    failFrom = Number.POSITIVE_INFINITY;
+    known = true;
+    async readTextFile(p: string): Promise<string> {
+      if (p.endsWith("/library.json") && ++this.reads >= this.failFrom)
+        throw Object.assign(new Error(`EBUSY: resource busy or locked, open '${p}'`), {
+          code: "EBUSY",
+        });
+      return super.readTextFile(p);
+    }
+    async existsSure(p: string): Promise<boolean> {
+      if (!this.known) throw new Error(`could not tell whether '${p}' is there`);
+      return super.exists(p);
+    }
+  }
+  const film = (name: string): LibraryClip => ({
+    id: `media_${name}`,
+    filename: `${name}.mp4`,
+    path: `D:/films/${name}.mp4`,
+    kind: "video",
+    external: true,
+  });
+  const idsOn = (disk: MemFs, path: string): unknown[] =>
+    (JSON.parse(disk.files.get(path)!) as { clips: LibraryClip[] }).clips.map((c) => c.id);
+  /** What the append came to: whether it landed, or what it threw. */
+  const appended = (store: ProjectStoreAccess, row: LibraryClip): Promise<unknown> =>
+    openLibraryForAppend(store).then(
+      (library) => library.append(row),
+      (e: unknown) => e,
+    );
+  let dirs = 0;
+  /** A project of its own, so no test starts with a library another test appended to. */
+  const project = (disk: FlakyDisk, clips: LibraryClip[] | null) => {
+    const dir = `C:/unreadable-${++dirs}`;
+    const path = joinPath(dir, INTERNAL_DIR, "library.json");
+    if (clips) disk.files.set(path, JSON.stringify({ version: 1, clips, folders: [] }, null, 2));
+    return { store: new ProjectStoreAccess(dir, disk), path };
+  };
+
+  it("keeps every film another window added when the library cannot be read a second time", async () => {
+    const disk = new FlakyDisk();
+    const { store, path } = project(disk, []);
+    expect(await appended(store, film("a"))).toBe(true);
+    // Another window links b, writing the library its own way.
+    disk.files.set(
+      path,
+      JSON.stringify({ version: 1, clips: [film("a"), film("b")], folders: [] }, null, 2),
+    );
+    disk.reads = 0;
+    disk.failFrom = 2;
+
+    expect(await appended(store, film("c"))).toBe(true);
+    expect(idsOn(disk, path)).toEqual(["media_a", "media_b", "media_c"]);
+  });
+
+  it.each([
+    ["it never appended to here", "never"],
+    ["as this window last wrote it", "same"],
+    ["changed by another window since this window wrote it", "foreign"],
+    ["whose presence the disk cannot tell either", "unknown"],
+  ] as const)(
+    "refuses, writes nothing and says so, for a library %s; the next append once it reads keeps every film",
+    async (_case, how) => {
+      const disk = new FlakyDisk();
+      const { store, path } = project(disk, [film("seed")]);
+      if (how !== "never" && how !== "unknown") expect(await appended(store, film("a"))).toBe(true);
+      if (how === "foreign")
+        disk.files.set(
+          path,
+          JSON.stringify({ version: 1, clips: [film("seed"), film("a"), film("b")] }),
+        );
+      const had = idsOn(disk, path);
+      const before = new Map(disk.files);
+      disk.reads = 0;
+      disk.failFrom = 1;
+      disk.known = how !== "unknown";
+
+      const r = await appended(store, film("c"));
+      expect.soft(new Map(disk.files), "nothing on disk changed").toEqual(before);
+      expect(r, "the append was refused").toBeInstanceOf(Error);
+      expect((r as Error).message).toMatch(/could not read the project's library/i);
+      expect((r as Error).message).toMatch(/nothing was changed/i);
+
+      disk.failFrom = Number.POSITIVE_INFINITY;
+      disk.known = true;
+      expect(await appended(store, film("c"))).toBe(true);
+      expect(idsOn(disk, path)).toEqual([...had, "media_c"]);
+    },
+  );
+
+  it("starts the library of a project that has none, when the disk is sure it is not there", async () => {
+    const disk = new FlakyDisk();
+    const { store, path } = project(disk, null);
+    disk.failFrom = 1;
+    expect(await appended(store, film("a"))).toBe(true);
+    expect(idsOn(disk, path)).toEqual(["media_a"]);
+  });
+});
