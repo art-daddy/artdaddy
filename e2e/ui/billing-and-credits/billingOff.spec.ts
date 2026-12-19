@@ -110,7 +110,7 @@ test.describe("billing off", () => {
 test.describe("billing on (controls: the lane sees billing when a server opens it)", () => {
   test.setTimeout(120_000);
 
-  test("the way in appears, the plans come from the server, and Choose hands the payment page to the desktop side", async ({
+  test("the way in appears, the plans come from the server, and Upgrade hands the payment page to the desktop side", async ({
     qa,
   }) => {
     qa.server.usage = { ...OVER, billing: "test" };
