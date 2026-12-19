@@ -16,8 +16,10 @@
 // a file that cannot be told are left as they are. The removal takes a file only: on the desktop it refuses a folder
 // put under the name after the look (lib.rs remove_path). One call to the file system still separates the look from
 // the removal.
-// The callers run inside the project's mutation gate (library.ts), where an import of this app puts its bytes in place
-// too (import.ts): no import puts a file under the name while a delete tries again.
+// The callers run inside the project's mutation gate (library.ts), where an import (import.ts registerLibraryClip) puts
+// its bytes in place too: no import puts a file under the name while a delete tries again. A generation landing
+// (import.ts finalizePendingClip) and a copy-in (mediaLink.ts copyIntoProject) still write before the gate, as they did
+// before: a file that appears under the name after the delete found none, or that changed, is left as it is.
 import { projectReferences } from "./mediaGc";
 import { isAbsolutePath, joinPath, type ProjectStoreAccess } from "./store";
 import { releaseIndexedFiles } from "./transcriptQueue";
