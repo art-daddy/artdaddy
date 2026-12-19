@@ -14,8 +14,8 @@
 // crop keeps its last row and column, a crop one column wide that ends in a format of its own (8 or 10 bits) keeps its
 // column, and a custom that shrinks or enlarges it is drawn from the box's corner, every pixel of it, as it always was.
 // The built-in effects after a custom keep the bars transparent too (each video effect of the catalog is walked after
-// one), those that read around each pixel (classed from the registry) draw a white square to its edges as they draw it
-// with no bars, and a glow after a custom blooms the picture alone. Every colour knob draws a contained white square as
+// one), those that read around each pixel (classed from the registry) draw a light grey square to its edges as they draw
+// it with no bars, and a glow after a custom blooms the picture alone. Every colour knob draws a contained white square as
 // it draws it with no bars (lifted blacks once drew the layer beneath through it).
 // Run: npx vitest run --config vitest.smoke.config.ts src/timeline/containBars.smoke.e2e.ts
 import { spawn } from "node:child_process";
@@ -50,6 +50,9 @@ let blackLayer: string;
 let whiteLayer: string;
 /** A white square, all of it bright enough for a glow's bloom, without loss. */
 let whiteSquare: string;
+/** A light grey square (luma 181), without loss: no effect at its strongest takes it to full white, where an edge drawn
+ *  wrong could not show. */
+let greySquare: string;
 let lut: string;
 
 /** Where a picture lands on the canvas, in pixels: [x, x + w) by [y, y + h). */
@@ -381,6 +384,7 @@ beforeAll(async () => {
   blackLayer = await solid("black", "black", `${W}x${H}`, lossless);
   whiteLayer = await solid("white", "white", `${W}x${H}`, lossless);
   whiteSquare = await solid("white-square", "white", `${SQUARE.w}x${SQUARE.h}`, lossless);
+  greySquare = await solid("grey-square", "0xC0C0C0", `${SQUARE.w}x${SQUARE.h}`, lossless);
   // A LUT that turns red over (the one exportRange.smoke.e2e.ts grades with).
   lut = path.join(dir, "contain-bars.cube");
   const rows = ['TITLE "Contain bars"', "LUT_3D_SIZE 2", "DOMAIN_MIN 0 0 0", "DOMAIN_MAX 1 1 1"];
@@ -652,11 +656,13 @@ it.each(GLOWS)(
 
 // art-daddy/backlog#771, reviewed three times: after a custom that leaves the box as it is, an effect that reads the pixels
 // around each one read the bars' black at the picture's edges: a blur took a white square's edge column to 135 where the
-// rest of it is 235. Each such effect after a custom must draw a contained white square as it draws the same square with
-// no bars, every pixel of it and its middle row flat edge to edge, in the export and in a look, at its defaults and at its
-// strongest (a blur of sigma 50 reads 150 pixels, past the 70 of the bars). Every video effect of the catalog is classed,
-// so a new one is walked here or said not to read around its pixels. Denoise passed before the fix too: ffmpeg's hqdn3d
-// leaves an edge of more than a few levels alone, so it reads the bars only beside a picture within a few levels of black.
+// rest of it is 235. Each such effect after a custom must draw a contained square as it draws the same square with no
+// bars, every pixel of it and its middle row flat edge to edge, in the export and in a look, at its defaults and at its
+// strongest (a blur of sigma 50 reads 150 pixels, past the 70 of the bars). The square is light grey: at its strongest
+// clarity raises the contrast, which takes a white square to full white whether its edge is drawn right or wrong. Every
+// video effect of the catalog is classed, so a new one is walked here or said not to read around its pixels. Denoise
+// passed before the fix too: ffmpeg's hqdn3d leaves an edge of more than a few levels alone, so it reads the bars only
+// beside a picture within a few levels of black.
 const SPATIAL = ["blur", "clarity", "denoise", "sharpen"];
 const NOT_SPATIAL: Record<string, string> = {
   chroma: "keys each pixel by its own colour",
@@ -678,18 +684,15 @@ function strongest(type: string): Record<string, unknown> {
 }
 for (const type of SPATIAL)
   for (const at of ["at its defaults", "at its strongest"])
-    it(`effect ${type} after a custom effect, ${at}, draws a contained white square to its edges, as with no bars`, async () => {
+    it(`effect ${type} after a custom effect, ${at}, draws a contained grey square to its edges, as with no bars`, async () => {
       const params = at === "at its strongest" ? strongest(type) : {};
       const fields = {
         effects: [effect("custom", { expr: KEEPS_THE_BOX }), effect(type, params)],
       };
       const tag = `edge-${type}-${at.replace(/\W+/g, "-")}`;
       for (const [kind, render] of RENDERS) {
-        const got = await render(scene(fields, whiteSquare), tag);
-        const want = await render(
-          scene({ ...fields, ...UNPADDED }, whiteSquare),
-          `${tag}-unpadded`,
-        );
+        const got = await render(scene(fields, greySquare), tag);
+        const want = await render(scene({ ...fields, ...UNPADDED }, greySquare), `${tag}-unpadded`);
         const off = worst(got, want, () => true);
         const row = [...got.subarray((H / 2) * W + SQUARE.x, (H / 2) * W + SQUARE.x + SQUARE.w)];
         expect(off.diff, `${kind}: off the square with no bars at ${off.at}`).toBeLessThanOrEqual(
