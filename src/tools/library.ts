@@ -108,6 +108,9 @@ const CANNOT_SAY =
   "one of the project's files cannot be read, or was kept aside damaged, so nothing can show that the file is no longer needed";
 const KEPT_FOR_UNDO =
   "kept so undo can bring the item back; it is removed when the project closes if nothing names it then";
+/** Why a rescan leaves a duplicate: the copy under the canonical name went, or changed, after the rescan read it. */
+const ONLY_COPY =
+  "the copy under the canonical name is gone or changed since the rescan read it, so this file may be the only copy: it was left as it is";
 
 /** Why the library file at `rel` must stay, by the one answer the close sweeps use (mediaGc.ts projectReferences):
  *  something the project keeps names it, or one of the project's files cannot say; null when nothing does. */
@@ -231,11 +234,15 @@ async function cascadeDelete(
   // none of them damaged or kept aside: the one answer the close sweeps use); otherwise the close
   // sweep collects them once nothing does. External unlinks only (its source file is the user's,
   // never deleted). The file is reported removed only once it is gone: one something still holds
-  // stays, and the reply says so, with why (art-daddy/backlog#824).
+  // stays, and the reply says so, with why (art-daddy/backlog#824). Its id lets a refused removal be
+  // tried once more, while what the file holds still gives that id.
   dropRow();
   await writeCatalog(store, cat);
   const why = external ? LINKED_KEPT : await keptBecause(store, row.path);
-  const [removal] = why === null ? await removeLibraryFiles(store, [row.path]) : [];
+  const [removal] =
+    why === null
+      ? await removeLibraryFiles(store, [row.path], { ids: new Map([[row.path, row.id]]) })
+      : [];
   await store.remove(thumb).catch(() => undefined);
   return {
     ok: true,
@@ -460,6 +467,7 @@ async function runLibraryOp(
       const removals = await removeLibraryFiles(
         store,
         owned.map((m) => m.path),
+        { ids: new Map(owned.map((m): [string, string] => [m.path, m.id])) },
       );
       const keptFiles = [
         ...members.flatMap((m) => {
@@ -548,10 +556,23 @@ async function runLibraryOp(
                 if (refs === undefined) refs = await projectReferences(store).catch(() => null);
                 if (refs && !refs.names(e.name)) {
                   const rel = `library/${e.name}`;
+                  // Tried once, as before, and only while the copy that stays is still there, as it was read, right
+                  // before the removal: without it, this copy may be the only one.
                   const [dup] = await removeLibraryFiles(store, [rel], {
                     known: new Map([
                       [rel, { size: bytes.length, sha256: sha, mtimeMs: before?.mtimeMs ?? null }],
                     ]),
+                    lastCheck: async () => {
+                      const now = await presenceOf(store, canonAbs);
+                      return now.state === "present" &&
+                        !now.folder &&
+                        (now.size === null || now.size === other.size) &&
+                        (now.mtimeMs === null ||
+                          other.mtimeMs === null ||
+                          now.mtimeMs === other.mtimeMs)
+                        ? null
+                        : ONLY_COPY;
+                    },
                   });
                   if (dup.removed) removedDups.push(e.name);
                   else

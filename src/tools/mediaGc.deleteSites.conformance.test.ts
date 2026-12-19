@@ -45,7 +45,7 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
   },
   "src/tools/libraryRemove.ts": {
     calls: 1,
-    why: "the one try the three library.ts deletes share: a wrapper over their removals, not a removal of its own. Of the file the caller names, tried again only inside the same call; its callers judge what the project names",
+    why: "the one try the three library.ts deletes share: a wrapper over their removals, not a removal of its own. Of the file the caller names; a delete's refused file is tried once more only inside the same call, while its content hash gives the item's id, and a rescan's duplicate is tried once; its callers judge what the project names",
   },
   "src/tools/projectTemps.ts": {
     calls: 1,

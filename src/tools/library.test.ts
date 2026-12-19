@@ -4,7 +4,7 @@ import type { ClientToolContext } from "./context";
 import { registerLibraryClip } from "./import";
 import { registerLibraryTools } from "./library";
 import { ClientToolRegistry } from "./registry";
-import { ProjectStoreAccess, joinPath, type FsLike } from "./store";
+import { ProjectStoreAccess, joinPath, type FsLike, type MediaProbe } from "./store";
 import { registerBackgroundTranscriber } from "./transcriptQueue";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { resetImportBatches, withImportBatch } from "../store/importJobs";
@@ -139,8 +139,8 @@ async function mediaId(bytes: Uint8Array): Promise<string> {
 const realImmediate = globalThis.setImmediate;
 const realNow = performance.now.bind(performance);
 
-/** Run `p` to its end under fake timers, moving the clock on while it waits (a delete waits for the index and
- *  between its tries). While nothing waits on the clock, real work (hashing) runs and the clock stands still. Bounded
+/** Run `p` to its end under fake timers, moving the clock on while it waits (a delete waits for the index before its one
+ *  more try). While nothing waits on the clock, real work (hashing) runs and the clock stands still. Bounded
  *  by the fake time it moves (20 s) and by real time, never by a count of turns of the event loop: on a busy machine
  *  the hashing outlasts any such count, and the rest of the delete then waits on a clock nobody moves. */
 async function withClock<T>(p: Promise<T>): Promise<T> {
@@ -663,7 +663,8 @@ describe("delete", () => {
 describe("a delete while something still holds the file", () => {
   const OS32 =
     "The process cannot access the file because it is being used by another process. (os error 32)";
-  /** A disk where some files are open in another program: removing one is refused until it lets go. */
+  /** A disk where some files are open in another program: removing one is refused until it lets go. It hashes a file
+   *  as the desktop does (store.probeMedia), from what the file holds now. */
   class HeldFs extends MockFs {
     held = new Set<string>();
     refused = 0;
@@ -673,6 +674,14 @@ describe("a delete while something still holds the file", () => {
         throw new Error(OS32);
       }
       return super.remove(p);
+    }
+    async probeMedia(p: string, head: number): Promise<MediaProbe> {
+      const bytes = await this.readBytes(p);
+      const d = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
+      const sha256 = Array.from(new Uint8Array(d))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+      return { id12: sha256.slice(0, 12), sha256, size: bytes.length, head: bytes.slice(0, head) };
     }
   }
   let unregister: (() => void) | null = null;
@@ -697,7 +706,7 @@ describe("a delete while something still holds the file", () => {
     return { id, rel, abs: joinPath(DIR, rel) };
   }
 
-  it("reports the file kept, with why, after a few tries inside the delete; nothing removes it after the delete returns", async () => {
+  it("reports the file kept, with why, after one more try inside the delete; nothing removes it after the delete returns", async () => {
     const fs = new HeldFs();
     const { id, abs } = await seedTake(fs, new Uint8Array([8, 2, 4]));
     fs.held.add(abs);
@@ -707,8 +716,7 @@ describe("a delete while something still holds the file", () => {
     expect(r.kept_file).toBe(abs);
     expect(String(r.kept_reason)).toContain("os error 32");
     expect(await fs.exists(abs)).toBe(true); // the reply says what is on the disk
-    expect(fs.refused).toBeGreaterThan(1); // it tried again before saying so
-    expect(fs.refused).toBeLessThanOrEqual(7); // a few times, not for ever
+    expect(fs.refused).toBe(2); // one try at once, and one more once what it holds proved it the item's file
     expect((await readCat(fs)).clips).toEqual([]); // the item is gone from the library all the same
 
     // The other program lets go later: nothing the delete left behind removes the file then, and a rescan finds it
@@ -771,25 +779,41 @@ describe("a delete while something still holds the file", () => {
     expect(done).toBe(1);
   });
 
-  it("tries again while another program holds the file, and reports it removed once it is gone", async () => {
-    const fs = new HeldFs();
-    const { id, abs } = await seedTake(fs, new Uint8Array([3, 9, 3]));
-    fs.held.add(abs);
-    const remove = fs.remove.bind(fs);
-    fs.remove = async (p: string): Promise<void> => {
-      try {
-        return await remove(p);
-      } catch (e) {
-        if (fs.refused === 1) setTimeout(() => fs.held.clear(), 300); // the other program lets go a moment later
-        throw e;
-      }
-    };
-    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
-    expect(r.removed_file).toBe(abs);
-    expect(r.kept_file).toBeUndefined();
-    expect(fs.refused).toBeGreaterThan(0);
-    expect(await fs.exists(abs)).toBe(false);
-  });
+  it.each([
+    ["cannot hash (the platform has no native hash)", "none"],
+    ["cannot read to hash once it was refused", "throws"],
+  ])(
+    "does not try again a refused file it %s: it is reported kept, with why, and stays",
+    async (_how, probe) => {
+      const fs = new HeldFs();
+      const bytes = new Uint8Array([3, 9, 3]);
+      const { id, abs } = await seedTake(fs, bytes);
+      fs.held.add(abs);
+      if (probe === "none") (fs as Any).probeMedia = undefined;
+      else
+        fs.probeMedia = async (p: string, head: number): Promise<MediaProbe> => {
+          if (fs.refused > 0) throw new Error("Access is denied. (os error 5)");
+          return HeldFs.prototype.probeMedia.call(fs, p, head);
+        };
+      unregister = registerBackgroundTranscriber(DIR, {
+        prioritize: () => false,
+        loudness: () => null,
+        // The index lets go at once: only the hash stands between the refusal and another try.
+        release: () => {
+          fs.held.clear();
+          return { settled: Promise.resolve(), done: () => undefined };
+        },
+      });
+      const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+      expect(r.ok).toBe(true);
+      expect(r.removed_file).toBeNull();
+      expect(r.kept_file).toBe(abs);
+      expect(String(r.kept_reason)).toContain("os error 32");
+      expect(String(r.kept_reason)).toContain("not tried again");
+      expect(fs.refused).toBe(1);
+      expect(fs.bytes.get(abs)).toEqual(bytes);
+    },
+  );
 
   it("does not try again a removal the file system took: the same video saved under the name right after it stays", async () => {
     const fs = new HeldFs();
@@ -857,6 +881,62 @@ describe("a delete while something still holds the file", () => {
     ]);
     expect(await fs.exists(dup)).toBe(true);
     expect((await readCat(fs)).clips.map((c: Any) => c.id)).toEqual([id]);
+  });
+
+  // Review round 4 of art-daddy/artdaddy#232, blocker 2: a rescan tried a refused duplicate again after the copy under
+  // the canonical name had gone, and removed the last copy of the video.
+  it("a rescan tries a duplicate once: a refused one stays, with why, even once the other copy is gone", async () => {
+    const fs = new HeldFs();
+    const bytes = new Uint8Array([7, 7, 7, 2]);
+    const id = await mediaId(bytes);
+    const canon = joinPath(DIR, `library/${id}.mp4`);
+    seed(fs, { clips: [{ id, path: `library/${id}.mp4`, kind: "video" }] });
+    fs.setBytes(canon, bytes);
+    const dup = joinPath(DIR, "library/detail copy.mp4");
+    fs.setBytes(dup, bytes);
+    fs.held.add(dup);
+    const remove = fs.remove.bind(fs);
+    fs.remove = async (p: string): Promise<void> => {
+      try {
+        return await remove(p);
+      } catch (e) {
+        fs.bytes.delete(canon); // the copy under the canonical name goes meanwhile, and the hold lets go
+        fs.held.clear();
+        throw e;
+      }
+    };
+    const r = await withClock(runLib(ctxWith(fs), { action: "rescan" }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_dup_files).toEqual([]);
+    expect(r.kept_files).toEqual([
+      { file: "detail copy.mp4", reason: expect.stringContaining("os error 32") },
+    ]);
+    expect(fs.bytes.get(dup)).toEqual(bytes); // the last copy of the video
+    expect(fs.refused).toBe(1);
+  });
+
+  it("a rescan leaves a duplicate whose other copy went after the rescan read it: it may be the only copy", async () => {
+    const fs = new HeldFs();
+    const bytes = new Uint8Array([7, 7, 7, 5]);
+    const id = await mediaId(bytes);
+    const canon = joinPath(DIR, `library/${id}.mp4`);
+    seed(fs, { clips: [{ id, path: `library/${id}.mp4`, kind: "video" }] });
+    fs.setBytes(canon, bytes);
+    const dup = joinPath(DIR, "library/detail copy.mp4");
+    fs.setBytes(dup, bytes);
+    const probe = fs.probeMedia.bind(fs);
+    fs.probeMedia = async (p: string, head: number): Promise<MediaProbe> => {
+      const got = await probe(p, head);
+      if (joinPath(p) === dup) fs.bytes.delete(canon); // the other copy goes while the rescan checks this one
+      return got;
+    };
+    const r = await withClock(runLib(ctxWith(fs), { action: "rescan" }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_dup_files).toEqual([]);
+    expect(r.kept_files).toEqual([
+      { file: "detail copy.mp4", reason: expect.stringContaining("only copy") },
+    ]);
+    expect(fs.bytes.get(dup)).toEqual(bytes);
   });
 
   /** A disk that refuses a file it may not touch, and then says the file is not there, as the desktop says of a path
@@ -931,8 +1011,8 @@ describe("a delete while something still holds the file", () => {
     fs.held.add(abs);
     const other = new Uint8Array([2, 6, 2, 6]);
     fs.onRefused = (n) => {
-      if (n !== 2) return;
-      fs.setBytes(abs, other); // another video saved under the name between two tries, and the hold let go
+      if (n !== 1) return;
+      fs.setBytes(abs, other); // another video saved under the name once the first try was refused, and the hold let go
       fs.held.clear();
     };
     const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
@@ -1072,6 +1152,28 @@ describe("a delete while something still holds the file", () => {
       { file: "detail copy.mp4", reason: expect.stringContaining("changed") },
     ]);
     expect(fs.bytes.get(dup)).toEqual(other);
+  });
+
+  // Review round 4 of art-daddy/artdaddy#232, blocker 1: the one more try took a same size and write time for the file
+  // the delete meant, and removed another video saved under the name with both.
+  it("a delete does not try again a refused file whose content is another video of the same size and write time", async () => {
+    const fs = new TimedFs();
+    const { id, abs } = await seedTake(fs, new Uint8Array([8, 2, 4, 1]));
+    fs.held.add(abs);
+    const other = new Uint8Array([3, 5, 0, 7]);
+    fs.onRefused = (n) => {
+      if (n !== 1) return;
+      fs.setBytes(abs, other); // saved under the name with the same size and write time, and the hold let go
+      fs.held.clear();
+    };
+    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_file).toBeNull();
+    expect(r.kept_file).toBe(abs);
+    expect(String(r.kept_reason)).toContain("os error 32");
+    expect(String(r.kept_reason)).toContain("not tried again");
+    expect(fs.bytes.get(abs)).toEqual(other);
+    expect(fs.refused).toBe(1);
   });
 
   it("a delete never removes a folder under the file's name: it is reported kept, and what the folder holds stays", async () => {
