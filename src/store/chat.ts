@@ -475,10 +475,14 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     return currentExec;
   }
   /** Re-arm the CURRENT turn for a resume (approve/deny/continue, or after Stop):
-   *  a fresh controller + cleared stop flag, SAME identity. */
+   *  a fresh controller + cleared stop flag, SAME identity. Not while an action of the turn still runs (an answer to a
+   *  second card while the first answer's calls run): those calls listen to the controller they started with, and a
+   *  fresh one would leave Stop unable to reach them. */
   function rearm(exec: TurnExecution): void {
-    exec.controller = new AbortController();
-    exec.stopped = false;
+    if (exec.inflight === 0) {
+      exec.controller = new AbortController();
+      exec.stopped = false;
+    }
     // A turn that ended by Stop or an error was dropped by the wake for words; taken up again, it is live once more.
     wakeResumeTurn(exec.wake, exec.token);
   }
@@ -656,22 +660,33 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         // attempt of it showed before it stopped part-way and was charged for, the text and its card: the attempt has
         // completed, so nothing of the turn is kept out of view any more.
         const answer = event === "text" || event === "tool_call";
-        set((s) => ({
-          ...(answer ? { setAside: null } : {}),
-          turns: withLast(s.turns, (t) => ({
-            ...t,
-            // Authoritative parts supersede everything streamed for this round: the round
-            // result is the record, the deltas were a preview of it. ALL partials go, not
-            // just this kind -- a tool-call round streams prose that never becomes a part.
-            // `kind` is written AFTER the payload: a tool result reporting its own `kind`
-            // (inspect_media, generate_video) otherwise renamed the part and it stopped being
-            // a tool_result in the transcript.
-            parts: [
-              ...t.parts.filter((p) => !p.partial && !(answer && isPaidPartial(p))),
-              { ...data, kind: event },
-            ],
-          })),
-        }));
+        // A call that starts running is asked about no more (Autopilot, switched on while its card waited, runs it): its
+        // card goes, so no Allow or Deny can be given for a call that is already running.
+        const started = event === "tool_call" ? String(data?.call_id ?? "") : null;
+        set((s) => {
+          const left =
+            started !== null && s.pending?.some((p) => p.call_id === started)
+              ? s.pending.filter((p) => p.call_id !== started)
+              : null;
+          return {
+            ...(answer ? { setAside: null } : {}),
+            ...(left ? { pending: left } : {}),
+            turns: withLast(s.turns, (t) => ({
+              ...t,
+              ...(left && !left.length ? { status: "streaming" as const } : {}),
+              // Authoritative parts supersede everything streamed for this round: the round
+              // result is the record, the deltas were a preview of it. ALL partials go, not
+              // just this kind -- a tool-call round streams prose that never becomes a part.
+              // `kind` is written AFTER the payload: a tool result reporting its own `kind`
+              // (inspect_media, generate_video) otherwise renamed the part and it stopped being
+              // a tool_result in the transcript.
+              parts: [
+                ...t.parts.filter((p) => !p.partial && !(answer && isPaidPartial(p))),
+                { ...data, kind: event },
+              ],
+            })),
+          };
+        });
         // A crash mid-turn used to leave only the user's message on disk: the transcript
         // was written when the turn STARTED and again when it ENDED, so every reasoning
         // block and tool call in between died with the process. Each event carries a whole
@@ -1952,6 +1967,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       const { projectId, pending, closing } = get();
       if (!projectId || !pending?.length || closing || !currentRunner || !currentExec) return;
       const id = callId ?? pending[0].call_id;
+      // Only a call whose card is up takes a Deny: one that is running already (its card went) cannot be refused.
+      if (!pending.some((p) => p.call_id === id)) return;
       const rest = pending.filter((p) => p.call_id !== id);
       currentExec.telemetry.approvalDecided(id, "declined");
       // A refused call never runs, so what the note says of it stays true: it leaves with the next write, not before.

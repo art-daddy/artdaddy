@@ -175,6 +175,14 @@ export class ClientTurnRunner {
   // Per call of the current round: its round marker, and the round's prose (first call only).
   private callRound = new Map<string, number>();
   private rationale = new Map<string, string>();
+  // One drive at a time. An answer, a Continue or a retry that comes while the batch runs starts no second drive over it:
+  // it is recorded, and the running drive reads it at its next step. Two drives over one batch ran an allowed call twice
+  // (two paid calls for one Allow) and asked again for a call that had already run (art-daddy/backlog#738, review 3).
+  private driving = false;
+  // An answer came while a drive ran.
+  private late = false;
+  // The calls of this round that were run or answered: none is run, asked for or decided again, by any drive.
+  private answered = new Set<string>();
 
   constructor(private readonly d: LoopDeps) {}
 
@@ -196,16 +204,41 @@ export class ClientTurnRunner {
    *  provider rejects the whole request. The message travels as an extra text because a
    *  round carrying tool results ignores `user_text` (both providers append extras). */
   async start(userText: string, carried: ToolResultItem[] = []): Promise<void> {
-    this.pendingAtts = [];
-    this.d.emit("turn_start", {});
-    const input: RoundInput = carried.length
-      ? { tool_results: carried, extra_texts: userText ? [userText] : [] }
-      : { user_text: userText };
-    try {
+    await this.drive(async () => {
+      this.pendingAtts = [];
+      this.d.emit("turn_start", {});
+      const input: RoundInput = carried.length
+        ? { tool_results: carried, extra_texts: userText ? [userText] : [] }
+        : { user_text: userText };
       await this.runRound(input, []);
+    });
+  }
+
+  /** The one way a drive starts (a turn, an answer, Continue, a retry). While one runs, another does not start. */
+  private async drive(work: () => Promise<void>): Promise<void> {
+    if (this.driving) return;
+    this.driving = true;
+    try {
+      await work();
+      // An answer that landed after this drive last looked at the batch (it had just stopped at the card) is read here,
+      // still inside this drive, so it is never left with nothing to run it.
+      while (this.late) {
+        this.late = false;
+        if (this.batch.length && !this.d.stopped() && !this.undecided().length)
+          await this.runBatch();
+      }
     } finally {
+      this.driving = false;
+      this.late = false;
       void flushAgentEvents();
     }
+  }
+
+  /** The gated calls of this round still waiting for an answer: never one that ran or was answered. */
+  private undecided(): PendingCall[] {
+    return this.batch.filter(
+      (c) => !this.shouldAuto(c) && !this.decisions.has(c.call_id) && !this.answered.has(c.call_id),
+    );
   }
 
   /** Outputs owed for tool calls the model emitted that we never answered — Stop, or the
@@ -290,6 +323,7 @@ export class ClientTurnRunner {
     this.batch = (rr.pending_calls ?? []).slice();
     this.callRound.clear();
     this.rationale.clear();
+    this.answered.clear();
     for (const c of this.batch) this.callRound.set(c.call_id, round);
     const first = this.batch[0];
     if (first?.rationale) this.rationale.set(first.call_id, first.rationale);
@@ -315,9 +349,7 @@ export class ClientTurnRunner {
       // Ask for EVERY approval this round needs in one go. A round with three paid reads
       // used to interrupt the user three times; now it asks once and each call still
       // carries its own Allow/Deny.
-      const undecided = this.batch.filter(
-        (c) => !this.shouldAuto(c) && !this.decisions.has(c.call_id),
-      );
+      const undecided = this.undecided();
       if (undecided.length > 0) {
         this.d.emit("awaiting_approval", { calls: undecided.map(pendingDict) });
         this.d.emit("turn_paused", this.d.session());
@@ -392,14 +424,12 @@ export class ClientTurnRunner {
   /** Send the round that failed again, exactly as it was: the same input and pictures, nothing
    *  retyped. What the round carried rides it again, so it is no longer owed to a later message. */
   async retry(): Promise<void> {
-    const last = this.lastRound;
-    if (!last) return;
-    this.results = this.results.filter((r) => !last.sent.includes(r));
-    try {
+    await this.drive(async () => {
+      const last = this.lastRound;
+      if (!last) return;
+      this.results = this.results.filter((r) => !last.sent.includes(r));
       await this.runRound(last.input, last.atts, last.sent);
-    } finally {
-      void flushAgentEvents();
-    }
+    });
   }
 
   /** Merge the app's note for this round into its LAST output. A note rides inside a tool output,
@@ -432,6 +462,7 @@ export class ClientTurnRunner {
   /** Answer a call the user refused, truthfully, without running it. */
   private recordDenial(call: PendingCall, reason?: string): void {
     const result = { ok: false, error: reason || "user denied this tool call" };
+    this.answered.add(call.call_id);
     this.emitCall(call);
     this.d.emit("tool_result", {
       ...result,
@@ -466,6 +497,8 @@ export class ClientTurnRunner {
   }
 
   private async runCall(call: PendingCall): Promise<void> {
+    // From here on the call is answered, whatever comes back: no drive runs it or asks about it again.
+    this.answered.add(call.call_id);
     this.emitCall(call);
     const trace = createToolTrace(
       call.name,
@@ -536,25 +569,39 @@ export class ClientTurnRunner {
   /** User allowed a pending call. Resumes once every gated call this round has an answer,
    *  so the batch runs in one pass rather than stopping again at the next one. */
   async approve(callId?: string): Promise<void> {
-    const id = callId ?? this.batch.find((c) => !this.shouldAuto(c))?.call_id;
-    if (!id) return;
-    this.decisions.set(id, { allowed: true });
-    if (this.batch.some((c) => !this.shouldAuto(c) && !this.decisions.has(c.call_id))) return;
-    await this.driveBatch();
+    await this.decide(callId, { allowed: true });
   }
 
   /** User refused a pending call: it is answered truthfully rather than run. */
   async deny(reason = "user denied this tool call", callId?: string): Promise<void> {
-    const id = callId ?? this.batch.find((c) => !this.shouldAuto(c))?.call_id;
-    if (!id) return;
-    this.decisions.set(id, { allowed: false, reason });
-    if (this.batch.some((c) => !this.shouldAuto(c) && !this.decisions.has(c.call_id))) return;
-    await this.driveBatch();
+    await this.decide(callId, { allowed: false, reason });
+  }
+
+  /** An answer to a call of this round. A call that already ran, or was answered, takes none: an Allow or a Deny that
+   *  comes for a call already running (its card was still up when an Autopilot drive started it) changes nothing. While a
+   *  drive runs, the answer is only recorded: that drive reads it, and no second drive starts over the same batch. */
+  private async decide(
+    callId: string | undefined,
+    decision: { allowed: boolean; reason?: string },
+  ): Promise<void> {
+    const id =
+      callId ??
+      this.batch.find((c) => !this.shouldAuto(c) && !this.answered.has(c.call_id))?.call_id;
+    if (!id || this.answered.has(id) || !this.batch.some((c) => c.call_id === id)) return;
+    this.decisions.set(id, decision);
+    if (this.driving) {
+      this.late = true;
+      return;
+    }
+    if (this.undecided().length) return;
+    await this.drive(() => this.runBatch());
   }
 
   /** Resume an autonomous run paused at the continue-cap. */
   async continueRun(): Promise<void> {
-    this.autoSteps = 0;
-    await this.driveBatch();
+    await this.drive(async () => {
+      this.autoSteps = 0;
+      await this.runBatch();
+    });
   }
 }

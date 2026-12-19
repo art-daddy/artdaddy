@@ -14,8 +14,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
   runs: [] as { name: string; args: Record<string, unknown> }[],
+  /** Every run of a tool, by the call it ran for, with the signal it was given. */
+  started: [] as { id: string; signal?: AbortSignal }[],
   /** While set, a tool that runs waits for it, so the app can die in the middle of one. */
   hold: null as Promise<void> | null,
+  /** While set, the n-th run (from 0) of a call waits for what this gives for "<call_id>#<n>". */
+  gate: null as ((run: string) => Promise<void> | undefined) | null,
   store: null as unknown,
   /** The open project's folder. */
   dir: "",
@@ -27,11 +31,22 @@ vi.mock("../tools/host", () => ({
     ready: Promise.resolve(),
     // Without get_project_state the app's own read of the project is skipped: every run counted is one the model asked for.
     has: (name: string) => name !== "get_project_state",
-    run: vi.fn(async (name: string, args: Record<string, unknown>) => {
-      h.runs.push({ name, args });
-      if (h.hold) await h.hold;
-      return { ok: true, answer: `ran ${name}` };
-    }),
+    run: vi.fn(
+      async (
+        name: string,
+        args: Record<string, unknown>,
+        opts?: { trace?: { callId?: string }; signal?: AbortSignal },
+      ) => {
+        h.runs.push({ name, args });
+        const id = opts?.trace?.callId ?? name;
+        const n = h.started.filter((s) => s.id === id).length;
+        h.started.push({ id, signal: opts?.signal });
+        const gated = h.gate?.(`${id}#${n}`);
+        if (gated) await gated;
+        if (h.hold) await h.hold;
+        return { ok: true, answer: `ran ${name}` };
+      },
+    ),
     store: () => h.store,
   })),
   closeToolHost: vi.fn(),
@@ -252,7 +267,9 @@ beforeEach(async () => {
   resetHistoryModeSupport();
   __resetJobNotes();
   h.runs = [];
+  h.started = [];
   h.hold = null;
+  h.gate = null;
   script = [];
   requests = [];
   vi.mocked(inferRoundStreaming).mockImplementation(async (body: Any) => {
@@ -829,5 +846,134 @@ describe("it is said only where what was saved proves it", () => {
     expect(cards()).toEqual([]);
     expect(h.runs).toEqual([]);
     expect(requests).toHaveLength(1);
+  });
+});
+
+// An answer that comes while the calls an earlier answer started still run starts no second run of the reply's calls: a
+// second run called an allowed paid look again, asked again about a look that had already run, and a close then sealed
+// that card as "did not run, nothing charged" (art-daddy/backlog#738 review 3, art-daddy/backlog#877).
+describe("one run of a reply's calls at a time", () => {
+  /** Hold these runs ("<call_id>#<n>", n from 0) until they are let go; every other run goes at once. */
+  function holdRuns(...runs: string[]) {
+    const go = new Map<string, () => void>();
+    const waits = new Map(runs.map((run) => [run, new Promise<void>((r) => go.set(run, r))]));
+    h.gate = (run) => waits.get(run);
+    const releaseAll = () => {
+      for (const r of go.values()) r();
+    };
+    unhold = releaseAll;
+    return { release: (run: string) => go.get(run)?.(), releaseAll };
+  }
+  const startedIds = () => h.started.map((s) => s.id).sort();
+  /** The call ids of the last turn's parts of this kind, as the chat holds them. */
+  const partIds = (kind: string) =>
+    chat()
+      .turns.at(-1)!
+      .parts.filter((p: Any) => p.kind === kind)
+      .map((p: Any) => p.call_id)
+      .sort();
+  const threeLooks = () => [
+    look("call_1"),
+    find("call_2"),
+    call("call_3", "video_ask", { media_ref: "library/a.mp4", question: "What is said?" }),
+  ];
+
+  it("runs each look once, asks nothing again and says nothing false after a reopen, when a Deny comes for a running look and Ask comes back before it returns", async () => {
+    await ask(threeLooks());
+    const held = holdRuns("call_1#0", "call_2#0", "call_1#1");
+    let first!: Promise<void>;
+    let second!: Promise<void>;
+    await act(async () => {
+      chat().setControls({ mode: "autopilot" });
+      first = chat().approve("call_1"); // Autopilot runs the three looks at once
+      await vi.waitFor(() => expect(startedIds()).toEqual(["call_1", "call_2", "call_3"]));
+      await settle();
+    });
+    await act(async () => {
+      // A Deny for the second look as its card was before it started: a click that raced the card going.
+      second = chat().deny(undefined, "call_2");
+      await settle();
+      chat().setControls({ mode: "default" });
+      held.release("call_1#1"); // a second run of the first look, had one started
+      await settle();
+    });
+    expect.soft(startedIds()).toEqual(["call_1", "call_2", "call_3"]);
+    expect.soft(askedIds() ?? []).toEqual([]);
+    expect.soft(cards()).toEqual([]);
+
+    // The project closes while the first two looks still run, and opens again.
+    await closeProject();
+    await reopen();
+    expect.soft(waitedLines()).toEqual([]);
+    expect.soft(screen.queryByText(GENERIC)).toBeInTheDocument();
+    expect.soft(cards()).toEqual([]);
+    // The reopened chat holds each look once, and the answer of the one that finished once.
+    expect.soft(partIds("tool_call")).toEqual(["call_1", "call_2", "call_3"]);
+    expect.soft(partIds("tool_result").filter((id) => id === "call_3")).toEqual(["call_3"]);
+
+    await act(async () => {
+      held.releaseAll();
+      await Promise.all([first, second]);
+      await settle();
+    });
+    expect(startedIds()).toEqual(["call_1", "call_2", "call_3"]);
+    expect(cards()).toEqual([]);
+    expect(requests).toHaveLength(1);
+  });
+
+  it.each<[string, () => Promise<void>]>([
+    ["Allow", () => chat().approve("call_2")],
+    ["Deny", () => chat().deny(undefined, "call_2")],
+  ])(
+    "lets Stop reach the running look after %s on the picture's card while it runs, and runs nothing more",
+    async (_answer, answer) => {
+      await ask([look("call_1"), picture("call_2")]);
+      const held = holdRuns("call_1#0");
+      let first!: Promise<void>;
+      let second!: Promise<void>;
+      await act(async () => {
+        chat().setControls({ mode: "autopilot" });
+        first = chat().approve("call_1"); // the look runs alone: the picture is a write, and its card stays up
+        await vi.waitFor(() => expect(startedIds()).toEqual(["call_1"]));
+        await settle();
+      });
+      expect(cards()).toHaveLength(1);
+      await act(async () => {
+        second = answer();
+        await settle();
+        await chat().stop();
+      });
+      expect.soft(h.started[0].signal?.aborted).toBe(true);
+
+      await act(async () => {
+        held.releaseAll();
+        await Promise.all([first, second]);
+        await settle();
+      });
+      expect(startedIds()).toEqual(["call_1"]);
+      expect(cards()).toEqual([]);
+      expect(requests).toHaveLength(1);
+    },
+  );
+
+  it("runs each look once when two cards are allowed one right after the other in Autopilot", async () => {
+    await ask([look("call_1"), find("call_2")]);
+    const held = holdRuns("call_1#0", "call_2#0");
+    let first!: Promise<void>;
+    let second!: Promise<void>;
+    await act(async () => {
+      chat().setControls({ mode: "autopilot" });
+      first = chat().approve("call_1");
+      second = chat().approve("call_2");
+      await vi.waitFor(() => expect(h.started.length).toBeGreaterThanOrEqual(2));
+      await settle();
+      held.releaseAll();
+      await Promise.all([first, second]);
+      await settle();
+    });
+
+    expect(startedIds()).toEqual(["call_1", "call_2"]);
+    expect(cards()).toEqual([]);
+    expect(requests).toHaveLength(2);
   });
 });
