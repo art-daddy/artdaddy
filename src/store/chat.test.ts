@@ -68,7 +68,9 @@ const runnerDeny = vi.fn(async (_r: string, _id?: string) => {});
 const runnerContinue = vi.fn(async () => {});
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let lastDeps: any = null;
-vi.mock("../agent/loop", () => ({
+// The rest of the module is its own: the approval card's wording reads its gate (components/approvalCopy.ts).
+vi.mock("../agent/loop", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../agent/loop")>()),
   ClientTurnRunner: class {
     pending: unknown = null;
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -626,7 +628,8 @@ describe("useChat.send + event reducer", () => {
     let driveDone!: () => void;
     runnerApprove.mockImplementationOnce(() => new Promise<void>((r) => (driveDone = r)));
     const answered = useChat.getState().approve("c1");
-    await Promise.resolve();
+    // The answer runs its call only once the card's note is off the saved chat (clearNote): Stop lands after that.
+    await vi.waitFor(() => expect(runnerApprove).toHaveBeenCalledWith("c1"));
     expect(useChat.getState().streaming).toBe(true);
 
     await useChat.getState().stop();
@@ -634,6 +637,34 @@ describe("useChat.send + event reducer", () => {
     driveDone();
     await answered;
     expect(useChat.getState().streaming).toBe(false);
+  });
+
+  // The opposite ordering: Stop comes while the answer is still taking the card's note off the saved chat.
+  it("runs nothing an answer allowed when Stop comes before the answer is saved", async () => {
+    setDesktop("p1");
+    useChat.setState({ projectId: "p1" });
+    await useChat.getState().send("look");
+    emit("awaiting_approval", {
+      calls: [
+        { call_id: "c1", name: "video_ask", arguments: {}, rationale: "", reasoning_summary: [] },
+      ],
+    });
+    const held: { save?: (ok: boolean) => void } = {};
+    vi.mocked(persistSessionNow).mockImplementationOnce(
+      () => new Promise<boolean>((r) => (held.save = r)),
+    );
+    const answered = useChat.getState().approve("c1");
+    // Stop comes as soon as the answer has done anything: begun saving, or run its call.
+    await vi.waitFor(() =>
+      expect(held.save !== undefined || runnerApprove.mock.calls.length > 0).toBe(true),
+    );
+
+    await useChat.getState().stop();
+    held.save?.(true);
+    await answered;
+    expect(runnerApprove).not.toHaveBeenCalled();
+    expect(useChat.getState().streaming).toBe(false);
+    expect(useChat.getState().pending ?? []).toEqual([]);
   });
 
   it("still understands a single bare approval payload", async () => {
