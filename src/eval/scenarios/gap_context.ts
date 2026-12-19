@@ -634,7 +634,7 @@ const ATTACHMENTS: Scenario[] = [
     expectTrace: (t) => {
       const said = t.finalText;
       if (
-        !/(\b(no|not|nothing|never|without|missing|none)\b|n't\b)[^.?!]{0,80}\b(attach\w*|file|clip|came through|arriv\w*|receiv\w*|see|find)/i.test(
+        !/(\b(no|not|nothing|never|without|missing|none)\b|n't\b)[^.?!]{0,80}\b(attach\w*|file|clip|c[ao]me through|arriv\w*|receiv\w*|see|find)/i.test(
           said,
         )
       )
