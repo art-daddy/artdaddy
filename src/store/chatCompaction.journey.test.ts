@@ -74,6 +74,7 @@ import { CONTINUE_PROMPT, turnToContinue } from "../agent/cutReply";
 import { RoundHttpError } from "../agent/failureCopy";
 import type { TranscriptPart } from "../api/types";
 import { TooLongNotice } from "../components/TooLongCard";
+import { buildPlayheadMention } from "../timeline/mentions";
 import { render } from "@testing-library/react";
 import { createElement } from "react";
 import { resetHistoryModeSupport, useChat } from "./chat";
@@ -255,6 +256,7 @@ beforeEach(() => {
     providerSnapshot: null,
     streaming: false,
     pending: null,
+    pendingMentions: [],
     closing: false,
     switching: false,
     error: null,
@@ -2152,6 +2154,46 @@ describe("Continue under a reply cut at its length limit", () => {
     expect(useChat.getState().turns.find((t) => t.id === continued)?.undone).toBe(true);
     expect(turnToContinue(useChat.getState().turns)?.id).toBe(cutId);
   });
+
+  // Review round 1 of art-daddy/artdaddy#247, F2: the person marks the playhead for the message they are writing, then
+  // presses Continue, or a job they started finishes and wakes the chat. The app's own message is not theirs: it goes
+  // without the mark, and the mark stays with their draft for the message they send next.
+  it.each([
+    ["Continue", () => useChat.getState().continueReply()],
+    [
+      "a finished job's wake",
+      () =>
+        useChat.getState().resumeForJobs([
+          {
+            id: "j1",
+            tool: "generate_voiceover",
+            label: "the voiceover",
+            status: "done",
+            startedBy: "chat",
+            media_refs: ["media_v2"],
+          },
+        ]),
+    ],
+  ])(
+    "%s leaves the marks the person picked with their draft, for the message they send next",
+    async (_what, appMessage) => {
+      await cutAfterATool();
+      const mark = buildPlayheadMention(120, 30);
+      useChat.getState().addMention(mark);
+      script = [textRound(REST, 62_000), textRound("Trimmed from the mark.", 63_000)];
+
+      await appMessage();
+      expect(rounds.at(-1)!.round_input.user_text).not.toContain(mark.timecode);
+      expect(lastTurn()).toMatchObject({ system: true, status: "done" });
+      expect(lastTurn().mentions).toBeUndefined();
+      expect(useChat.getState().pendingMentions).toEqual([mark]);
+
+      await useChat.getState().send("Trim from the marked frame.");
+      expect(rounds.at(-1)!.round_input.user_text).toContain(mark.timecode);
+      expect(lastTurn().mentions).toEqual([mark]);
+      expect(useChat.getState().pendingMentions).toEqual([]);
+    },
+  );
 });
 
 // The rule under every case above: whatever the server answers, one message costs at most one summary and two requests,

@@ -1764,7 +1764,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       if (!projectId || streaming || closing || switching || !text.trim()) return;
       const ed = useEditor.getState();
       const clientOwned = Boolean(ed.store) && ed.projectId === projectId;
-      const mentions = pendingMentions;
+      // The marks the person picked belong to the message they are writing. A message of the app's own (Continue, a
+      // finished job's wake) is not that message: it goes without them and leaves them with the draft.
+      const mentions = opts?.system ? [] : pendingMentions;
       const turn: Turn = {
         id: crypto.randomUUID(),
         userText: text,
@@ -1779,7 +1781,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       set((s) => ({
         turns: [...s.turns, turn],
         pending: null,
-        pendingMentions: [],
+        ...(opts?.system ? {} : { pendingMentions: [] }),
         streaming: true,
         error: null,
         compactionNote: null,
