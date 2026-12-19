@@ -143,7 +143,7 @@ export default defineConfig({
             testMatch: "rotation.spec.ts",
             use: {
               ...devices["Desktop Chrome"],
-              launchOptions: { args: ["--enable-unsafe-swiftshader"] },
+              launchOptions: { args: CHROMIUM_ARGS },
             },
           },
         ]
