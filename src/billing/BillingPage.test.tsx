@@ -49,6 +49,7 @@ import { BillingError } from "./errors";
 import { formatDate, formatUsd } from "./format";
 import { __resetIntents } from "./intents";
 import { SUPPORT } from "./messages";
+import { parsePlans } from "./parse";
 import type { BillingState, CheckoutView, PlanInfo } from "./types";
 
 const usageWith = (extra: Partial<UsageState> = {}): UsageState => ({
@@ -88,10 +89,16 @@ afterEach(() => {
 
 async function open(
   state: BillingState = STATE_NEW,
-  options: { usage?: UsageState; pollDelay?: (n: number) => number; now?: number } = {},
+  options: {
+    usage?: UsageState;
+    pollDelay?: (n: number) => number;
+    now?: number;
+    plans?: typeof PLANS;
+  } = {},
 ) {
   mocks.usage = options.usage ?? usageWith();
   const h = harness();
+  if (options.plans) h.api.plans.mockResolvedValue(options.plans);
   h.api.state.mockResolvedValue(state);
   h.api.refresh.mockResolvedValue(state);
   const view = render(
@@ -291,6 +298,113 @@ describe("choosing a plan", () => {
     expect(screen.queryByText("Change plan")).toBeNull();
     expect(screen.queryByText("Add credits")).toBeNull();
     expect(screen.getByRole("status")).toHaveTextContent(/Buying is paused/);
+  });
+});
+
+// art-daddy/backlog#855: under each plan, what it includes, and a free entry before the plans, in
+// the server's words and order. An older server sends neither, and the lists then look exactly as
+// they did before.
+describe("what each plan includes", () => {
+  type Raw = Record<string, unknown>;
+  const section = (title: string) =>
+    screen.getByRole("heading", { name: title }).closest("section") as HTMLElement;
+  // The rows of a list of plans, top to bottom.
+  const rowsOf = (title: string) =>
+    Array.from(within(section(title)).getAllByRole("list")[0].children) as HTMLElement[];
+  const rowOf = (button: string) =>
+    screen.getByRole("button", { name: button }).closest("li") as HTMLElement;
+  // The lines a row lists, top to bottom, as a screen reader reads them: the tick beside each is decoration.
+  const linesIn = (row: HTMLElement) =>
+    within(row)
+      .queryAllByRole("listitem")
+      .map((item) =>
+        Array.from(item.childNodes)
+          .filter((node) => !(node instanceof Element && node.getAttribute("aria-hidden")))
+          .map((node) => node.textContent)
+          .join("")
+          .trim(),
+      );
+  const textsOf = (entry: { includes: readonly { text: string }[] }) =>
+    entry.includes.map((line) => line.text);
+
+  it("lists under each plan the lines the server sent for it, in its order, below its credits", async () => {
+    await open(STATE_NEW);
+    for (const plan of PLANS.plans) {
+      const row = rowOf(`Choose ${plan.label}`);
+      expect(linesIn(row)).toEqual(textsOf(plan));
+      const credits = within(row).getByText(
+        `${formatCredits(plan.monthly_credits)} credits each month`,
+      );
+      const lines = within(row).getByRole("list");
+      expect(
+        credits.compareDocumentPosition(lines) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    }
+  });
+
+  it("gives each plan its own lines when the plans' lists differ, and shows the words as plain text", async () => {
+    // The captured reply gives every paid plan the same four lines, which cannot tell one plan's list from another's.
+    const lines = ((samples.plans.plans as Raw[])[0].includes as Raw[]).slice();
+    const own = [
+      lines.slice(0, 1),
+      [...lines].reverse(),
+      [...lines.slice(2), { id: "markup", text: "Export <b>fast</b> & *more*" }],
+    ];
+    const varied = parsePlans({
+      ...samples.plans,
+      plans: (samples.plans.plans as Raw[]).map((plan, i) => ({ ...plan, includes: own[i] })),
+    });
+    await open(STATE_NEW, { plans: varied });
+    for (const plan of varied.plans) {
+      const row = rowOf(`Choose ${plan.label}`);
+      expect(linesIn(row)).toEqual(textsOf(plan));
+      expect(row.querySelector("b")).toBeNull();
+    }
+  });
+
+  it("puts the free entry first, with its lines and nothing to press, as the plan of an account without one", async () => {
+    await open(STATE_NEW);
+    const [free, ...paid] = rowsOf("Choose a plan");
+    const entry = PLANS.free!;
+    expect(within(free).getByText(entry.label)).toBeInTheDocument();
+    expect(linesIn(free)).toEqual(textsOf(entry));
+    expect(within(free).queryByRole("button")).toBeNull();
+    expect(free).toHaveTextContent("Current plan");
+    // The server sends no price or credits for it, and the app never makes one up.
+    expect(free.textContent).not.toMatch(/\d|\$/);
+    const ordered = [...PLANS.plans].sort((a, b) => a.rank - b.rank);
+    expect(paid).toHaveLength(ordered.length);
+    ordered.forEach((plan, i) => {
+      expect(within(paid[i]).getByRole("button", { name: `Choose ${plan.label}` })).toBeEnabled();
+    });
+  });
+
+  it("shows a subscriber the free entry first too, with nothing to press, and their own plan with its lines", async () => {
+    await open(STATE_SUBSCRIBED);
+    const [free, ...paid] = rowsOf("Change plan");
+    const entry = PLANS.free!;
+    expect(within(free).getByText(entry.label)).toBeInTheDocument();
+    expect(linesIn(free)).toEqual(textsOf(entry));
+    expect(within(free).queryByRole("button")).toBeNull();
+    expect(free).not.toHaveTextContent("Current plan");
+    const plan = PLANS.plans.find((p) => p.key === STATE_SUBSCRIBED.subscription!.plan)!;
+    const own = paid.find((row) => within(row).queryByText("Current plan"))!;
+    expect(within(own).getByText(plan.label)).toBeInTheDocument();
+    expect(linesIn(own)).toEqual(textsOf(plan));
+  });
+
+  it("shows an older server's plans exactly as before: no lines and no free entry", async () => {
+    const { free: _free, ...older } = samples.plans;
+    const reply = parsePlans({
+      ...older,
+      plans: (older.plans as Raw[]).map(({ includes: _includes, ...plan }) => plan),
+    });
+    // Both snapshots were taken from the app before the lists (client staging aa6ee9a6), which ignores both fields.
+    const first = await open(STATE_NEW, { plans: reply });
+    expect(section("Choose a plan").outerHTML).toMatchSnapshot("no plan");
+    first.unmount();
+    await open(STATE_SUBSCRIBED, { plans: reply });
+    expect(section("Change plan").outerHTML).toMatchSnapshot("a subscriber");
   });
 });
 
