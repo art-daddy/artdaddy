@@ -1,5 +1,5 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { MemoryRouter } from "react-router-dom";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { UsageState } from "../api/usage";
 
@@ -61,40 +61,60 @@ afterEach(() => {
 });
 
 describe("ProfilePage", () => {
-  it("offers a paid plan's two branding switches, both on, and none to a free account", async () => {
+  // The watermark and end card switches moved to the Settings page, which this page's Settings button opens while paid plans are open
+  // (art-daddy/backlog#910, the owner's decisions of 19 Dec 2026). The page itself draws and asks nothing of them.
+  it("opens the Settings page from its Settings button while paid plans are open, and has no branding switches of its own", async () => {
     mocks.usage = { ...mocks.usage, billing: "live" };
-    const policy = { user_id: "user_abc", watermark: true, end_card: true };
     mocks.fetchExportPolicy.mockResolvedValue({
-      ...policy,
+      user_id: "user_abc",
+      watermark: true,
+      end_card: true,
       watermark_scale: 0.5,
       watermark_optional: true,
       end_card_optional: true,
     });
-    const paid = renderPage();
-    const section = await screen.findByRole("region", { name: "Export branding" });
-    expect(mocks.fetchExportPolicy).toHaveBeenCalledWith("user_abc");
-    expect(
-      within(section)
-        .getAllByRole("checkbox")
-        .map((box) => [box.closest("label")?.textContent, (box as HTMLInputElement).checked]),
-    ).toEqual([
-      ["Watermark", true],
-      ["End card", true],
-    ]);
-    paid.unmount();
-    mocks.fetchExportPolicy.mockResolvedValue({
-      ...policy,
-      watermark_scale: 1,
-      watermark_optional: false,
-      end_card_optional: false,
-    });
-    renderPage();
-    await waitFor(() => expect(mocks.fetchExportPolicy).toHaveBeenCalledTimes(2));
+    function Where() {
+      return <div data-testid="where">{useLocation().pathname}</div>;
+    }
+    render(
+      <MemoryRouter initialEntries={["/profile"]}>
+        <Routes>
+          <Route path="/profile" element={<ProfilePage />} />
+          <Route path="/settings" element={<h1>the settings page</h1>} />
+        </Routes>
+        <Where />
+      </MemoryRouter>,
+    );
     await act(async () => {
-      await mocks.fetchExportPolicy.mock.results[1]?.value;
+      await Promise.resolve();
     });
-    expect(screen.queryByRole("region", { name: "Export branding" })).toBeNull();
+    expect(mocks.fetchExportPolicy).not.toHaveBeenCalled();
     expect(screen.queryAllByRole("checkbox")).toEqual([]);
+    expect(screen.queryByRole("region", { name: "Export branding" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    expect(screen.getByTestId("where").textContent).toBe("/settings");
+    expect(screen.getByRole("heading", { name: "the settings page" })).toBeInTheDocument();
+  });
+
+  // The owner, 19 Dec 2026: "settings - show a gear icon beside it". The icon is decoration, so the button is still found by its name.
+  it("shows a gear icon before the word Settings, hidden from screen readers so the button's name stays Settings", () => {
+    mocks.usage = { ...mocks.usage, billing: "live" };
+    renderPage();
+    const button = screen.getByRole("button", { name: "Settings" });
+    const icon = button.querySelector("svg");
+    expect(icon).not.toBeNull();
+    expect(icon?.getAttribute("aria-hidden")).toBe("true");
+    expect(button.firstElementChild).toBe(icon);
+    expect(button.textContent).toBe("Settings");
+  });
+
+  it("has no Settings button while paid plans are closed", async () => {
+    renderPage();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("button", { name: "Settings" })).toBeNull();
+    expect(mocks.fetchExportPolicy).not.toHaveBeenCalled();
   });
 
   it("shows who is signed in", () => {
