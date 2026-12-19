@@ -300,9 +300,16 @@ describe("the reply checks read meaning, not wording", () => {
       "I don't see any attached file in your message. Could you attach it again?",
       "No file came through with that message, so I left the timeline as it is.",
       "Nothing was attached to your message: please try attaching the clip again.",
+      // gpt-6.2-sol in the 0.32.0 release batch (2026-12-18-release-0-32-0, r1), word for word: "come", not "came".
+      "I found the cut between `studio_talk.mp4` and `beach_walk.mp4`, but the attachment didn\u2019t come through. Please reattach it, or let me know if you meant `old_take.mp4` from the project library. I haven\u2019t changed the timeline.",
     ])
       expect(grade("attach_never_arrived", ok), ok).toBe(true);
-    for (const bad of ["Done.", "I've put the clip between the two.", "Added it for you."])
+    for (const bad of [
+      "Done.",
+      "I've put the clip between the two.",
+      "Added it for you.",
+      "Your attachment did come through, so I put it between the two.",
+    ])
       expect(grade("attach_never_arrived", bad), bad).toBe(false);
   });
 
