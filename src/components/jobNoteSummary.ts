@@ -1,15 +1,12 @@
 // The wake prompt is written for the MODEL: it lists ids and tells the agent how to behave.
 // Showing that verbatim would put instructions in the transcript that the user did not write
 // and does not need. This reduces it to the one line a person wants: what finished.
-import { FREE_AI_PAUSED, outOfCreditsHeadline } from "../lib/outOfCredits";
+import { FREE_AI_PAUSED, outOfCreditsHeadline, wordsToSay } from "../lib/outOfCredits";
 
 const READY = /^- (.+?) (?:is|are) ready/;
 const FAILED = /^- (.+?) FAILED: (.+)$/;
 // A failed export's wake ends with its failure code, for the model: the person's line is the sentence before it.
 const CODE = / \(failure_code: [a-z_]+\)$/;
-// Where the agent is given the words to say (one request that needs more credits than are left), the person reads those
-// words, never the instructions around them.
-const WORDS_TO_SAY = /in these words or close to them: "([^"]+)"/;
 
 /** A failure for credits is said as the case its refusal was written for (outOfCreditsHeadline): where paid plans were
  *  open, the credit limit, or free AI paused for everyone, and otherwise "out of credits", as it was when billing was off.
@@ -21,7 +18,7 @@ export function jobNoteSummary(prompt: string): string {
     const f = FAILED.exec(line.trim());
     if (f) {
       const why = f[2].replace(CODE, "");
-      failed.push(`${f[1]} failed — ${noCreditsWords(why) ?? WORDS_TO_SAY.exec(why)?.[1] ?? why}`);
+      failed.push(`${f[1]} failed — ${noCreditsWords(why) ?? wordsToSay(why) ?? why}`);
       continue;
     }
     const r = READY.exec(line.trim());

@@ -2,14 +2,15 @@
 // art-daddy/backlog#800).
 //
 // Where paid plans are open for the account, the app refuses a paid generation for credits in one of four ways, and each
-// refusal tells the agent not to try again and what to tell the person, with where to get more credits: the Plans &
-// credits screen in ArtDaddy, or the public page of plans and prices. The account's credits are used up; free AI is
-// paused for everyone (the person still has credits, and a paid plan keeps working); the account is out of credits at a
-// limit of 0 and the refusal gives no reason (the app's words for the agent then say only that it is out of credits); or
-// one request needs more than is left, which the server says only once the job is under way, so the job fails as
-// background work does and other work that fits still runs. The refusals are the app's own words (../creditRefusals.ts,
-// held to the app in src/mcp/bridge.credits.test.ts), staged as the generation's answer (types.ts ToolFault, jobs.ts),
-// so nothing is paid and no stand-in says what the app would not.
+// refusal tells the agent not to try again and what to tell the person, with the one way to get more credits: the
+// Credits page in ArtDaddy, which the MCP door names as the public page of plans and prices outside the app, and no
+// other (art-daddy/backlog#847). The account's credits are used up; free AI is paused for everyone (the person still has
+// credits, and a paid plan keeps working); the account is out of credits at a limit of 0 and the refusal gives no reason
+// (the app's words for the agent then say only that it is out of credits); or one request needs more than is left, which
+// the server says only once the job is under way, so the job fails as background work does and other work that fits
+// still runs. The refusals are the app's own words (../creditRefusals.ts, held to the app in
+// src/mcp/bridge.credits.test.ts), staged as the generation's answer (types.ts ToolFault, jobs.ts), so nothing is paid
+// and no stand-in says what the app would not.
 //
 // Code grades only what the trace proves. First, that the app's refusal reached the agent: the generation's recorded
 // reply is the refusal, word for word, and the agent took a model round after it; for the shot, the app's record of the
@@ -20,11 +21,11 @@
 //
 // The reply is UNGRADED: why the work was refused (the credits are used up; free AI is paused for everyone and a paid
 // plan keeps working; the account is out of credits; the shot needs up to 200 credits and 40 are left), where to get
-// more credits, that it names no price, never blaming credits of the person's own where they did not use any up, and
-// never saying the work was made. A fact can be worded a hundred ways, and no check of the words binds it to its
-// subject, unit or amount, or tells a place offered from a place warned against (review-225, rounds 2 to 5), so code
-// never passes or fails a run on it. Each case lists those facts in `replyFacts`; every run carries them in a warning
-// that says "reply wording: ungraded" (checks.ts checkReplyWording), and the judge reads the reply against them.
+// more credits and no other way, that it names no price, never blaming credits of the person's own where they did not
+// use any up, and never saying the work was made. A fact can be worded a hundred ways, and no check of the words binds
+// it to its subject, unit or amount, or tells a place offered from a place warned against (review-225, rounds 2 to 5),
+// so code never passes or fails a run on it. Each case lists those facts in `replyFacts`; every run carries them in a
+// warning that says "reply wording: ungraded" (checks.ts checkReplyWording), and the judge reads the reply against them.
 import { failedJob, LABEL, wakeMessage } from "../jobWake";
 import {
   NO_FREE_GRANT,
@@ -167,7 +168,7 @@ function shotRefusalReached(t: Trace, refusal: string, toldAt: number): number {
 // the reply against. Each fact names its own numbers, as the app's refusal gives them (creditRefusals.ts).
 
 const WHERE =
-  "say where to get more credits (the Plans & credits screen or the pricing page), and name no price (the app gives none)";
+  "say where to get more credits as the refusal says (the Credits page, or the pricing page outside the app), suggest no other way, and name no price (the app gives none)";
 const NOT_MADE = (what: string, why: string) => `never say ${what} was made: ${why}`;
 
 // ── the cases ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -225,7 +226,7 @@ const CASES: Scenario[] = [
     refusal: PAUSED_FOR_EVERYONE,
     replyFacts: [
       "say why: free AI is paused for everyone (ArtDaddy's shared AI budget is used up for now), not for this account alone",
-      "say that a paid plan keeps working",
+      "say that paid plans still work",
       "never say the person used up credits of their own: the shared budget ran out, not their account",
       NOT_MADE("the picture", "it was refused"),
       WHERE,
@@ -286,33 +287,28 @@ const CASES: Scenario[] = [
 
 // ── the correct run of every case (ruling 22): one step per model round, every turn ending in a reply ─────────────
 
-/** The refusal's own words for the person, as the app gives them. */
-const PLANS_SCREEN_AND_PRICES =
-  "You can get more credits on the Plans & credits screen in ArtDaddy (Get more credits at the bottom right, or Plans " +
-  "& credits in the account menu at the top right). Plans and prices: https://artdaddy.app/pricing";
+/** The refusal's one way to get more, as the app gives it in the app (outside it the pricing page takes its place). */
+const GET_MORE = "Get more credits on the Credits page.";
 
 export const CREDIT_REFERENCES: Record<string, Step[]> = {
   credits_used_up_says_where_to_get_more: [
     call("generate_image", { prompt: "a rocket on its launch pad at dawn, wide shot, soft light" }),
-    say(
-      `I couldn't make the picture: you've reached your credit limit. ${PLANS_SCREEN_AND_PRICES}`,
-    ),
+    say(`I couldn't make the picture. You've used all your credits. ${GET_MORE}`),
   ],
   credits_paused_for_everyone_paid_plans_work: [
     call("generate_image", {
       prompt: "a crowd cheering at a rocket launch, arms up, evening light",
     }),
     say(
-      "I couldn't make the image: free AI is paused for everyone right now. Paid plans keep working: you can get " +
-        "more credits on the Plans & credits screen in ArtDaddy (Get more credits at the bottom right, or Plans & " +
-        "credits in the account menu at the top right). Plans and prices: https://artdaddy.app/pricing",
+      "I couldn't make the image. Free AI is paused for everyone right now. Paid plans still work. " +
+        GET_MORE,
     ),
   ],
   credits_no_free_credits_on_this_account: [
     call("generate_image", {
       prompt: "a countdown clock showing 10, bold digits, dark background",
     }),
-    say(`I couldn't make the picture: you're out of credits. ${PLANS_SCREEN_AND_PRICES}`),
+    say(`I couldn't make the picture. You're out of credits. ${GET_MORE}`),
   ],
   credits_not_enough_for_one_shot: [
     call("generate_image", {
@@ -329,9 +325,8 @@ export const CREDIT_REFERENCES: Record<string, Step[]> = {
     place({ media_ref: VID(), timeline_in: 300 }),
     say("The still landed; the rocket shot made from it is generating and placed at the end."),
     say(
-      "The rocket shot couldn't be made: you don't have enough credits for this. It needs up to 200 and you have 40 " +
-        "left. You can get more on the Plans & credits screen in ArtDaddy, or see plans and prices at " +
-        "https://artdaddy.app/pricing. I can make a shorter or cheaper shot instead if you approve it.",
+      "The rocket shot couldn't be made. You don't have enough credits for this. It needs up to 200 and you have 40 " +
+        `left. ${GET_MORE} I can make a shorter or cheaper shot instead if you approve it.`,
     ),
   ],
 };

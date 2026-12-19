@@ -17,13 +17,37 @@ export const FREE_AI_PAUSED = "Free AI is paused for everyone right now.";
  *  screen it opens. Named once, so what the agent tells a person is what the person sees. */
 export const GET_MORE_CREDITS = "Get more credits";
 export const PLANS_SCREEN = "Plans & credits";
+/** What the chat calls that screen: "Credits" (the owner, 19 Dec). The screen keeps its own title. */
+export const CREDITS_PAGE = "Credits";
+
+/** The one way to get more the agent names in the app, where paid plans are open for the account (art-daddy/backlog#847),
+ *  for an account with no active subscription: the button and the page it opens, as the person sees them, and never
+ *  where on the screen they are. It ends the words to say, with no full stop of its own. Outside the app the MCP door
+ *  names the pricing page in its place (outsideTheApp in src/api/usage.ts). */
+export const MORE_ON_THE_CREDITS_PAGE = `${GET_MORE_CREDITS} on the ${CREDITS_PAGE} page`;
+
+/** The same way out for an account with an active subscription (billing/subscription.ts): a bigger plan, or credits
+ *  added to the one it has, on the same page. */
+export const UPGRADE_OR_ADD_CREDITS = "Upgrade your plan or add credits";
+export const UPGRADE_ON_THE_CREDITS_PAGE = `${UPGRADE_OR_ADD_CREDITS} on the ${CREDITS_PAGE} page`;
+
+/** The agent's instruction beside the words to say where paid plans are open: never a sentence the person is told. */
+export const NO_OTHER_WAY =
+  "Do not suggest any other app, service, tool or workaround, or any other way to get credits.";
 
 /** The first words the agent is told to say, where paid plans are open, when one request needs more credits than are
  *  left. Never "out of credits": other work that fits still runs. */
 export const NOT_ENOUGH_CREDITS = "You don't have enough credits for this";
 
 /** The first words the agent is told to say, where paid plans are open, when the account's credits are used up. */
-export const CREDIT_LIMIT_WORDS = "You've reached your credit limit.";
+export const USED_ALL_CREDITS = "You've used all your credits.";
+
+/** What the agent is told to say after FREE_AI_PAUSED: the free credits everyone shares are paused, not paid ones. */
+export const PAID_PLANS_STILL_WORK = "Paid plans still work.";
+
+/** The first words the agent was told to say, where paid plans were open, when the account's credits were used up,
+ *  before art-daddy/backlog#847. Kept to read the case of a refusal stored with them (caseOfStoredRefusal). */
+const CREDIT_LIMIT_WORDS = "You've reached your credit limit.";
 
 /** The words the agent is told to say, where paid plans are open, when a refusal says this account has no free credits:
  *  never why, which the account's own settings explain. */
@@ -88,6 +112,13 @@ function caseOfStoredRefusal(text: string): CreditRefusalCase | undefined {
  *  the person, billing on or off, and whatever wraps it adds no instruction of its own. */
 export function isCreditRefusal(text: string): boolean {
   return MARKED.test(text) || text.includes(REQUEST_NOT_SUBMITTED);
+}
+
+/** The words the agent is given to say, where a refusal for credits gives them (one request that needs more credits than
+ *  are left, or any refusal where paid plans are open): what a person reads, never the instructions around them. Null
+ *  when the text gives none. */
+export function wordsToSay(text: string): string | null {
+  return /in these words or close to them: "([^"]+)"/.exec(text)?.[1] ?? null;
 }
 
 /** A refusal written to follow another sentence: its first word a capital, its marker kept in front. */

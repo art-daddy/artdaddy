@@ -910,17 +910,90 @@ describe("CreditLimitError", () => {
     }
   });
 
+  // art-daddy/backlog#847 rewrites the words only where paid plans are open. With billing off, every refusal keeps its words
+  // to the byte with what the caller knows said first as well, as 2a61a136 wrote them: the Discord where every paid call is
+  // refused, and a smaller request where one request needs more than is left.
+  it("keeps every refusal's words to the byte while billing is off, after what the caller knows too", async () => {
+    const discord =
+      "so no paid call can succeed right now. Do NOT retry this or any other paid tool — tell the user they are " +
+      "out of credits, tell them they can join the ArtDaddy Discord (https://discord.gg/cQqZfchard) and raise a " +
+      "request, and stop.";
+    const frozen: Array<[unknown, string | undefined, string]> = [
+      [
+        { used: 500, limit: 500 },
+        "The requested image was not submitted",
+        `[credit_limit] The requested image was not submitted. The credit limit is reached, ${discord}`,
+      ],
+      [
+        {
+          scope: "user",
+          used: 0,
+          limit: 0,
+          free_grant: { state: "pending", reason: "device_claimed" },
+        },
+        "no credit left (0 of 0 used), so this was not submitted and nothing was charged",
+        "[credit_limit] No credit left (0 of 0 used), so this was not submitted and nothing was charged. The credit " +
+          `limit is reached, ${discord}`,
+      ],
+      [
+        { scope: "global" },
+        "the shared AI budget is paused, so this was not submitted and nothing was charged",
+        "[credit_limit] The shared AI budget is paused, so this was not submitted and nothing was charged. ArtDaddy's " +
+          "shared AI budget is used up for now, so no paid call can succeed right now. Do NOT retry this or any other " +
+          "paid tool — tell the user AI generation is paused for everyone right now, tell them they can join the " +
+          "ArtDaddy Discord (https://discord.gg/cQqZfchard) and raise a request, and stop.",
+      ],
+      [
+        { used: 460, limit: 500, remaining: 40, requested: 200, scope: "user" },
+        "The requested video was not submitted",
+        "The requested video was not submitted. This request needs up to 200 credits; 40 credits remain. The request " +
+          "was not submitted and you were not charged. Do NOT retry the same request. Ask the user to approve a smaller " +
+          "or cheaper request before substituting anything; other work that fits the remaining credit is not blocked.",
+      ],
+    ];
+    // A subscription the billing state still holds changes nothing while billing is off.
+    for (const said of [{}, { billing: "off" }])
+      for (const held of [null, "state_subscribed"]) {
+        const usage = await load();
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(async () =>
+            jsonResponse({
+              metered: true,
+              used: 500,
+              limit: 500,
+              remaining: 0,
+              over: true,
+              ...said,
+            }),
+          ),
+        );
+        await usage.refreshUsage();
+        const { useBilling } = await import("../billing/store");
+        const { parseBillingState } = await import("../billing/parse");
+        const samples = serverFixtures.samples as unknown as Record<string, unknown>;
+        useBilling.setState({ state: held ? parseBillingState(samples[held]) : null });
+        for (const [detail, context, words] of frozen)
+          expect(
+            new usage.CreditLimitError(detail, context).message,
+            JSON.stringify({ said, held }),
+          ).toBe(words);
+      }
+  });
+
   // With paid plans open for the account, the agent is given the words for each case (art-daddy/backlog#612, the
   // owner's choices of 16 Dec): the credit limit, one request that needs more than is left, and free AI paused for
-  // everyone. Over MCP these sentences are all a person is told, so each says where to get more.
+  // everyone. Each names one way to get more, the app's Credits page, in short sentences, and the agent is told to suggest
+  // no other (art-daddy/backlog#847); the MCP door names the pricing page in its place (src/mcp/bridge.ts).
   describe("with paid plans open for the account", () => {
-    const WHERE =
-      "on the Plans & credits screen in ArtDaddy (Get more credits at the bottom right, or Plans & credits in the " +
-      "account menu at the top right). Plans and prices: https://artdaddy.app/pricing";
-    const EXHAUSTED = `You've reached your credit limit. You can get more credits ${WHERE}`;
-    const PAUSED = `Free AI is paused for everyone right now. Paid plans keep working: you can get more credits ${WHERE}`;
+    const MORE = "Get more credits on the Credits page";
+    const UPGRADE = "Upgrade your plan or add credits on the Credits page";
+    const EXHAUSTED = `You've used all your credits. ${MORE}`;
+    const PAUSED = `Free AI is paused for everyone right now. Paid plans still work. ${MORE}`;
+    const NO_OTHER_WAY =
+      "Do not suggest any other app, service, tool or workaround, or any other way to get credits.";
     const quoted = (words: string) =>
-      `tell the user, in these words or close to them: "${words}", and stop.`;
+      `tell the user, in these words or close to them: "${words}", and stop. ${NO_OTHER_WAY}`;
 
     async function withBilling(reply: Record<string, unknown> = {}): Promise<UsageModule> {
       const usage = await load();
@@ -944,7 +1017,7 @@ describe("CreditLimitError", () => {
     }
 
     it.each(["live", "test"])(
-      "when the credits are used up, says the credit limit and where to get more, and never Discord (billing %s)",
+      "when the credits are used up, says so and where to get more, and never Discord (billing %s)",
       async (billing) => {
         const { CreditLimitError } = await withBilling({ billing });
         const { isOutOfCredits } = await import("../lib/outOfCredits");
@@ -995,7 +1068,7 @@ describe("CreditLimitError", () => {
             : reason === "unavailable"
               ? "You're out of credits."
               : "No free credits are available on this account.";
-        expect(refused.message).toContain(quoted(`${why} You can get more credits ${WHERE}`));
+        expect(refused.message).toContain(quoted(`${why} ${MORE}`));
         expect(refused.message).not.toMatch(
           /credit limit|reached|discord|don't have enough|for everyone|this computer|another account|try again/i,
         );
@@ -1006,7 +1079,7 @@ describe("CreditLimitError", () => {
       },
     );
 
-    it("still says the credit limit to a subscriber with no free credits who spent what they bought", async () => {
+    it("still tells a subscriber with no free credits who spent what they bought that the credits are used up", async () => {
       const grant = { state: "pending", reason: "device_claimed" };
       const { CreditLimitError } = await withBilling({
         used: 6500,
@@ -1065,6 +1138,145 @@ describe("CreditLimitError", () => {
       }
     });
 
+    // art-daddy/backlog#847, the owner's words of 18 Dec: "just add one link - either taking the user to the in app credits
+    // page or the web one", in sentences that are not "too verbose". In the app that is the Credits page, as the chat calls
+    // it (his words of 19 Dec: "Credits" in the chat, the page keeps its title), named once and never where on the screen
+    // it is: the app shows its button with the reply; never an address, the Discord or any other service. Not to suggest
+    // any other way is the agent's instruction, never a sentence the person is told.
+    it("names one way to get more, once, in short sentences, and tells the agent to suggest no other, in every case", async () => {
+      const soon = Math.floor(Date.now() / 1000) + 30 * 86_400;
+      const noFree = (reason: string, more: Record<string, unknown> = {}) => {
+        const grant = { state: "pending", reason, ...more };
+        return [
+          { used: 0, limit: 0, free_grant: grant },
+          { scope: "user", used: 0, limit: 0, free_grant: grant },
+        ] as [Record<string, unknown>, unknown];
+      };
+      const cases: Array<[Record<string, unknown>, unknown]> = [
+        [{}, { used: 500, limit: 500 }],
+        [{}, null],
+        [{ used: 120, remaining: 380, pause_scope: "global" }, { scope: "global" }],
+        [
+          { used: 460, remaining: 40, over: false },
+          { used: 460, limit: 500, remaining: 40, requested: 200, scope: "user" },
+        ],
+        noFree("device_claimed"),
+        noFree("no_device"),
+        noFree("unavailable"),
+        noFree("grants_paused", { resumes_at: soon }),
+        [
+          { used: 0, limit: 0 },
+          { scope: "user", used: 0, limit: 0 },
+        ],
+      ];
+      const times = (text: string, part: string) => text.split(part).length - 1;
+      for (const [reply, detail] of cases) {
+        const { CreditLimitError } = await withBilling(reply);
+        for (const context of [undefined, "The requested video was not submitted"]) {
+          const told = new CreditLimitError(detail, context).message;
+          const why = JSON.stringify({ detail, context });
+          const words = /in these words or close to them: "([^"]+)"/.exec(told)?.[1] ?? "";
+          expect(words, why).not.toBe("");
+          expect(words.endsWith(MORE), why).toBe(true);
+          expect(times(told, MORE), why).toBe(1);
+          expect(times(told, "Credits page"), why).toBe(1);
+          expect(told, why).not.toContain("Plans & credits");
+          expect(told, why).not.toMatch(
+            /https?:|www\.|\.app\b|@|discord|raise a request|contact|support|e-?mail|website|account menu/i,
+          );
+          // Where on the screen it is, never: the app puts the button with the reply.
+          expect(told, why).not.toMatch(
+            /\b(top|bottom|upper|lower)[ -]?(right|left)\b|corner|top bar|menu bar|status bar|side ?bar|\babove\b|\bbelow\b/i,
+          );
+          expect(times(told, NO_OTHER_WAY), why).toBe(1);
+          expect(words, why).not.toMatch(/suggest|workaround/i);
+          for (const sentence of words.split(/(?<=[.!?])\s+/))
+            expect(sentence.split(/\s+/).length, `${why}: ${sentence}`).toBeLessThanOrEqual(15);
+        }
+      }
+    });
+
+    // The offer of something smaller stays where one request needs more than is left (the owner's answer of 18 Dec, 14:19
+    // IST): asked first, never substituted.
+    it("still offers a smaller or cheaper request, asked first, where one request needs more than is left", async () => {
+      const { CreditLimitError } = await withBilling({ used: 460, remaining: 40, over: false });
+      const detail = { used: 460, limit: 500, remaining: 40, requested: 200, scope: "user" };
+      for (const context of [undefined, "The requested video was not submitted"]) {
+        const told = new CreditLimitError(detail, context).message;
+        expect(told).toMatch(
+          /"\. Do not suggest [^"]+\. Then offer a smaller or cheaper request, and ask the user to approve it before substituting anything; other work that fits the remaining credit is not blocked\.$/,
+        );
+      }
+    });
+
+    // The owner's words of 19 Dec: "if the user has an active subscription and runs outta credits/not enough credits left -
+    // then the agent should tell them to upgrade their subscription on that same page". An active subscription is exactly
+    // one the server offers a top-up to (`can_topup`: a plan active or past due, on an account that is not blocked), read
+    // when the refusal is made from the one billing state the app keeps (src/billing/store.ts), so the agent's words and the
+    // Credits page never disagree. Every account state the billing server produces, in every case; a state not read yet is
+    // no subscription, and still gets the words that are true for anyone.
+    it("tells an active subscriber to upgrade the plan or add credits, and anyone else to get more, on the Credits page", async () => {
+      const subscribed: Record<string, boolean> = {
+        state_new: false,
+        state_returning: false,
+        state_blocked: false,
+        state_subscribed: true,
+        state_past_due: true,
+        state_cancelling: true,
+        state_frozen: true,
+        state_with_topup: true,
+        state_pending_upgrade: true,
+        state_scheduled_downgrade: true,
+        state_after_cancelling_the_change: true,
+      };
+      const samples = serverFixtures.samples as unknown as Record<string, unknown>;
+      expect(Object.keys(subscribed).sort()).toEqual(
+        Object.keys(samples)
+          .filter((name) => name.startsWith("state_"))
+          .sort(),
+      );
+      const noFree = { state: "pending", reason: "device_claimed" };
+      const cases: Array<[Record<string, unknown>, unknown, string]> = [
+        [{}, { used: 500, limit: 500 }, "You've used all your credits."],
+        [
+          { used: 120, remaining: 380, pause_scope: "global" },
+          { scope: "global" },
+          "Free AI is paused for everyone right now. Paid plans still work.",
+        ],
+        [
+          { used: 460, remaining: 40, over: false },
+          { used: 460, limit: 500, remaining: 40, requested: 200, scope: "user" },
+          "You don't have enough credits for this. It needs up to 200 and you have 40 left.",
+        ],
+        [
+          { used: 0, limit: 0, free_grant: noFree },
+          { scope: "user", used: 0, limit: 0, free_grant: noFree },
+          "No free credits are available on this account.",
+        ],
+      ];
+      for (const [reply, detail, said] of cases) {
+        const { CreditLimitError } = await withBilling(reply);
+        const { useBilling } = await import("../billing/store");
+        const { parseBillingState } = await import("../billing/parse");
+        for (const name of [null, ...Object.keys(subscribed)]) {
+          useBilling.setState({ state: name ? parseBillingState(samples[name]) : null });
+          const way = name && subscribed[name] ? UPGRADE : MORE;
+          const why = `${name}: ${said}`;
+          for (const context of [undefined, "The requested video was not submitted"]) {
+            const told = new CreditLimitError(detail, context).message;
+            expect(/in these words or close to them: "([^"]+)"/.exec(told)?.[1], why).toBe(
+              `${said} ${way}`,
+            );
+            expect(told, why).not.toContain(way === UPGRADE ? MORE : UPGRADE);
+          }
+        }
+        // Once the state is emptied (a sign-out ends it), the next refusal is told as to anyone.
+        useBilling.setState({ state: parseBillingState(samples.state_subscribed) });
+        useBilling.getState().reset();
+        expect(new CreditLimitError(detail).message).toContain(`${said} ${MORE}"`);
+      }
+    });
+
     // One request that needs more than is left is not the credit limit: other work that fits still runs, so the words
     // give both numbers and where to get more, and the agent offers something smaller.
     it("for one request that needs more than is left, gives both numbers and never says the credit limit", async () => {
@@ -1076,10 +1288,10 @@ describe("CreditLimitError", () => {
         new CreditLimitError(detail, "The requested video was not submitted").message,
       ]) {
         expect(told).toContain(
-          "Tell the user, in these words or close to them: \"You don't have enough credits for this: it needs up to " +
-            "200 and you have 40 left. You can get more on the Plans & credits screen in ArtDaddy, or see plans and " +
-            'prices at https://artdaddy.app/pricing". Then offer a smaller or cheaper request, and ask the user to ' +
-            "approve it before substituting anything",
+          "Tell the user, in these words or close to them: \"You don't have enough credits for this. It needs up to " +
+            '200 and you have 40 left. Get more credits on the Credits page". Do not suggest any other app, ' +
+            "service, tool or workaround, or any other way to get credits. Then offer a smaller or cheaper request, and " +
+            "ask the user to approve it before substituting anything",
         );
         expect(told).toMatch(/not submitted/);
         expect(told).toMatch(/not charged/);
@@ -1145,9 +1357,7 @@ describe("CreditLimitError", () => {
         const why = JSON.stringify(reply);
         expect(usage.getUsage().freeGrant, why).toEqual(said);
         expect(refused.message, why).toMatch(/^\[credit_limit:out\] /);
-        expect(refused.message, why).toContain(
-          quoted(`You're out of credits. You can get more credits ${WHERE}`),
-        );
+        expect(refused.message, why).toContain(quoted(`You're out of credits. ${MORE}`));
         expect(refused.message, why).not.toMatch(
           /try again|resume|no free credits|credit limit|reached/i,
         );
@@ -1199,9 +1409,7 @@ describe("CreditLimitError", () => {
       });
       const before = creditWallFromBody(body);
       expect(before.message).toMatch(/^\[credit_limit:out\] /);
-      expect(before.message).toContain(
-        quoted(`You're out of credits. You can get more credits ${WHERE}`),
-      );
+      expect(before.message).toContain(quoted(`You're out of credits. ${MORE}`));
       expect(before.message).not.toMatch(/no free credits|never had|credit limit/i);
       vi.stubGlobal(
         "fetch",
@@ -1229,7 +1437,7 @@ describe("CreditLimitError", () => {
 
     // A plan whose paid credits are spent: the limit reads 0 and the balance shows paid credits on record. It had credits
     // and used them.
-    it("says the credit limit to a subscriber with no free credits whose paid credits are spent", async () => {
+    it("tells a subscriber with no free credits whose paid credits are spent that the credits are used up", async () => {
       const { CreditLimitError } = await withBilling({
         used: 0,
         limit: 0,
@@ -1269,7 +1477,7 @@ describe("CreditLimitError", () => {
         }).message;
         expect(told).not.toMatch(/computer|another account|identify/i);
         expect(told).toMatch(/no free credits/i);
-        expect(told).toContain(`You can get more credits ${WHERE}`);
+        expect(told).toContain(MORE);
       },
     );
 
