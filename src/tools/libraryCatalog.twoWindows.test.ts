@@ -2,7 +2,11 @@
 // a film to the library as another window had left it announced only the row it added, and its views added that row
 // to what they showed, the library from before the other window's change: window A showed a and seed while window B
 // had replaced seed with b, and once A appended c the disk held a, b and c while A showed a, c and seed (review-230
-// r4 of backlog#740, blocker 2). The rule: after each window's own write, its views show what the disk holds.
+// r4 of backlog#740, blocker 2). Review r5 found two more orderings with the same end: A's library panel, hidden and
+// opened again after B linked b, then B's removal of b that left the library byte for byte what A had written; and B
+// linking b and removing seed after A's append of c landed but before A announced it. Each time A's panel showed a
+// film the library no longer held, which nothing could open, or missed one it did. The rule: after each window's own
+// write, its views show what the disk holds, and every film they show is one its store finds.
 import { describe, expect, it, vi } from "vitest";
 
 import * as followOne from "../lib/libraryFollow";
@@ -53,6 +57,7 @@ interface AppWindow {
   name: string;
   events: Events;
   catalog: Modules["catalog"];
+  follow: Modules["follow"];
   store: storeOne.ProjectStoreAccess;
   /** The ids its file list shows. */
   shown: string[];
@@ -61,9 +66,13 @@ interface AppWindow {
   stop: () => void;
 }
 
+/** The windows acting, the innermost last: one window can act while another's write is landing. */
+const acting: AppWindow[] = [];
+
 /** Run `act` as `w`: the events are `w`'s while it runs and until `w`'s file list has been told what it did. */
 async function within(w: AppWindow, act: () => Promise<unknown>): Promise<void> {
   const told = w.told;
+  acting.push(w);
   vi.stubGlobal("window", w.events);
   try {
     await act();
@@ -75,22 +84,17 @@ async function within(w: AppWindow, act: () => Promise<unknown>): Promise<void> 
       },
     );
   } finally {
-    vi.unstubAllGlobals();
+    acting.pop();
+    const outer = acting[acting.length - 1];
+    if (outer) vi.stubGlobal("window", outer.events);
+    else vi.unstubAllGlobals();
   }
 }
 
-async function open(name: string, mods: Modules, disk: MemFs): Promise<AppWindow> {
-  const w: AppWindow = {
-    name,
-    events: new Events(),
-    catalog: mods.catalog,
-    store: new mods.store.ProjectStoreAccess(DIR, disk),
-    shown: [],
-    told: 0,
-    stop: () => {},
-  };
+/** Open `w`'s file list, as the library panel does when it is shown: it reads the library and follows it. */
+async function show(w: AppWindow): Promise<void> {
   await within(w, async () => {
-    w.stop = mods.follow.followProjectFiles(
+    w.stop = w.follow.followProjectFiles(
       "p1",
       {
         tree: (t) => {
@@ -103,7 +107,72 @@ async function open(name: string, mods: Modules, disk: MemFs): Promise<AppWindow
       () => w.store,
     );
   });
+}
+
+async function open(name: string, mods: Modules, disk: MemFs): Promise<AppWindow> {
+  const w: AppWindow = {
+    name,
+    events: new Events(),
+    catalog: mods.catalog,
+    follow: mods.follow,
+    store: new mods.store.ProjectStoreAccess(DIR, disk),
+    shown: [],
+    told: 0,
+    stop: () => {},
+  };
+  await show(w);
   return w;
+}
+
+/** A window's own copy of the code, as each window of the app runs one. */
+async function fresh(): Promise<Modules> {
+  vi.resetModules();
+  return {
+    catalog: await import("./libraryCatalog"),
+    follow: await import("../lib/libraryFollow"),
+    store: await import("./store"),
+  };
+}
+
+/** A disk on which something can happen the moment a write of the library lands, before the window that wrote it
+ *  does anything more: before it announces the write. */
+class LandingDisk extends MemFs {
+  private landing: (() => Promise<void>) | null = null;
+  /** Run `act` once, as soon as the next write of the library has landed. */
+  onceLanded(act: () => Promise<void>): void {
+    this.landing = act;
+  }
+  override async writeTextFile(p: string, c: string): Promise<void> {
+    await super.writeTextFile(p, c);
+    const act = this.landing;
+    if (!act || storeOne.joinPath(p) !== CATALOG) return;
+    this.landing = null;
+    await act();
+  }
+}
+
+/** A library holding `seed`, with every film's file on disk. */
+function diskWithSeed<D extends MemFs>(disk: D): D {
+  for (const name of ["seed", "a", "b", "c", "d"]) disk.files.set(film(name).path, "bytes");
+  disk.files.set(
+    CATALOG,
+    JSON.stringify({ version: 1, clips: [film("seed")], folders: [] }, null, 2),
+  );
+  return disk;
+}
+
+/** After `w`'s own write: the library on disk holds `held`, in that order; `w` shows those films, and they are what
+ *  `w`'s store resolves of every film it shows or the disk holds. */
+async function agreed(w: AppWindow, disk: MemFs, held: string[], when: string): Promise<void> {
+  expect(onDisk(disk), `the library on disk ${when}`).toEqual(held);
+  const resolved: string[] = [];
+  for (const id of new Set([...w.shown, ...held]))
+    if ((await w.store.resolveMediaRef(id)) !== null) resolved.push(id);
+  const sorted = [...held].sort();
+  expect(
+    { shown: w.shown, resolved: resolved.sort() },
+    `${w.name}'s file list and what its store resolves ${when}`,
+  ).toEqual({ shown: sorted, resolved: sorted });
 }
 
 /** `w` links the film `name`, as a folder link adds each film. */
@@ -168,6 +237,52 @@ describe("two windows on one library", () => {
       await within(one, () => link(one, "d"));
       expect(onDisk(disk)).toEqual(ids("a", "b", "c", "d"));
       expect.soft(one.shown, "window 1 once it linked d").toEqual(ids("a", "b", "c", "d"));
+    } finally {
+      one.stop();
+      two.stop();
+    }
+  });
+
+  it("shows the library on disk after its own write, when its panel was opened again and the other window undid a change byte for byte", async () => {
+    const disk = diskWithSeed(new MemFs());
+    const one = await open("window 1", await fresh(), disk);
+    const two = await open("window 2", await fresh(), disk);
+    try {
+      await within(one, () => link(one, "a"));
+      const written = disk.files.get(CATALOG);
+      await within(two, () => link(two, "b"));
+      // Window 1's library panel is hidden and opened again: it reads the library as window 2 left it.
+      one.stop();
+      await show(one);
+      expect(one.shown, "window 1's panel, opened again").toEqual(ids("a", "b", "seed"));
+      await within(two, () => unlink(two, "b"));
+      expect(disk.files.get(CATALOG), "the library once window 2 removed b").toBe(written);
+      await within(one, () => link(one, "c"));
+      await agreed(one, disk, ids("seed", "a", "c"), "once window 1 linked c");
+    } finally {
+      one.stop();
+      two.stop();
+    }
+  });
+
+  it("shows the library on disk after its own write, when the other window wrote between that write and its announcement", async () => {
+    const disk = diskWithSeed(new LandingDisk());
+    const one = await open("window 1", await fresh(), disk);
+    const two = await open("window 2", await fresh(), disk);
+    try {
+      await within(one, () => link(one, "a"));
+      expect(one.shown, "window 1 once it linked a").toEqual(ids("a", "seed"));
+      let between = false;
+      disk.onceLanded(async () => {
+        await within(two, async () => {
+          await link(two, "b");
+          await unlink(two, "seed");
+        });
+        between = true;
+      });
+      await within(one, () => link(one, "c"));
+      expect(between, "window 2 linked b and removed seed before window 1 announced c").toBe(true);
+      await agreed(one, disk, ids("a", "c", "b"), "once window 1 linked c");
     } finally {
       one.stop();
       two.stop();
