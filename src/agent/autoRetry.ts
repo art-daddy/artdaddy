@@ -78,11 +78,11 @@ const own = (table: Readonly<Record<string, number>>, key: string): boolean =>
   Object.prototype.hasOwnProperty.call(table, key);
 
 /** An HTTP answer without a code decided above, by its status. */
-export function statusRetries(status: number): number {
-  if (status === 404 || status === 405) return 3; // the service is being updated: an update finishes
-  if (status === 408 || status === 502 || status === 503 || status === 504) return 3; // a restart or an overload
-  if (status >= 400 && status < 500) return 0; // 413 and every other refusal fail the same way
-  return 3; // a fault of the service, which may pass
+function statusRetries(status: number): number {
+  // The service being updated (404, 405) or a timeout (408): an update finishes, a timeout passes.
+  if (status === 404 || status === 405 || status === 408) return 3;
+  // 413 and every other refusal fail the same way; a fault of the service (502, 503, 504 and the rest) may pass.
+  return status >= 400 && status < 500 ? 0 : 3;
 }
 
 function isAbort(error: unknown): boolean {
@@ -97,9 +97,9 @@ export function retriesFor(failure: RoundFailure): number {
   // Stop is not a failure; and what Try again is not offered for is never sent again by itself.
   if (isAbort(error) || !describeTurnFailure(error).retryable) return 0;
   if (error instanceof RoundHttpError) {
-    const code = error.serverCode;
-    if (code !== null && NEVER_RETRIED.has(code)) return 0;
-    if (code !== null && own(SERVER_CODE_RETRIES, code)) return SERVER_CODE_RETRIES[code];
+    // Its code is the server's, or http_<status> when it sent none, which no table lists.
+    if (NEVER_RETRIED.has(error.code)) return 0;
+    if (own(SERVER_CODE_RETRIES, error.code)) return SERVER_CODE_RETRIES[error.code];
     return statusRetries(error.status);
   }
   const name = (error as { name?: unknown } | null)?.name;
@@ -115,7 +115,6 @@ export function retriesFor(failure: RoundFailure): number {
 /** The wait before Auto's retry `attempt` (1 for the first since the round last answered) of `failure` in `mode`, or
  *  null when it is not sent: not in Auto, not a failure Auto tries again, or its retries are used up. */
 export function autoRetryWait(failure: RoundFailure, attempt: number, mode: string): number | null {
-  if (mode !== "autopilot" || !Number.isInteger(attempt) || attempt < 1) return null;
-  if (attempt > Math.min(AUTO_RETRIES, retriesFor(failure))) return null;
-  return AUTO_RETRY_WAITS_MS[attempt - 1] ?? null;
+  if (mode !== "autopilot" || attempt > Math.min(AUTO_RETRIES, retriesFor(failure))) return null;
+  return AUTO_RETRY_WAITS_MS[attempt - 1] ?? null; // a wait only for retry 1, 2 or 3: none for 0, -1 or 1.5
 }
