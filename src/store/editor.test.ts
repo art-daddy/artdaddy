@@ -1178,9 +1178,8 @@ describe("offline media", () => {
     expect(useProjectNotice.getState().message).toBeNull();
   });
 
-  // review-230 r2, R2-4: the library is followed from what it announces, and the film an import adds says
-  // nothing about the files already linked, so a file that walked away or came back while nothing re-read the
-  // whole library was shown as it had been. They are asked about again when the window comes to the front.
+  // review-230 r2, R2-4: a linked file that walked away or came back while nothing changed the library was shown as it
+  // had been. The linked files are asked about again when the window comes to the front.
   it("sees a linked file walk away and come back with no change to the library", async () => {
     const { store, fs } = seedStore(P1, withClip());
     const CATALOG = `${P1}/internals/library.json`;
@@ -1324,9 +1323,7 @@ describe("offline media", () => {
 
       // Meanwhile hero is removed from the library, and the editor reads the library again.
       fs.files.set(CATALOG, lib([broll]));
-      window.dispatchEvent(
-        new CustomEvent("artdaddy:files-changed", { detail: { full: true, changes: [] } }),
-      );
+      window.dispatchEvent(new CustomEvent("artdaddy:files-changed"));
       await waitFor(() => expect(useEditor.getState().mediaNames.media_1).toBeUndefined());
       release();
       await waitFor(() => expect(back).toHaveBeenCalled());
@@ -1336,9 +1333,9 @@ describe("offline media", () => {
     }
   });
 
-  // review-230 r2, R2-3: a film whose add failed was lost to the editor for good: once a later film was added, its
+  // review-230 r2, R2-3: a film the editor's read failed on was lost to it for good: once a later film was added, its
   // name and whether it was offline were never learnt, with nothing left to read the library again.
-  it("names a film whose add failed once the next film is added", async () => {
+  it("names a film a failed read missed once the next film is added", async () => {
     const { store, fs } = seedStore(P1, withClip());
     const CATALOG = `${P1}/internals/library.json`;
     const film = (n: number) => ({
@@ -1353,11 +1350,7 @@ describe("offline media", () => {
       fs.files.set(row.path, "bytes");
       rows.push(row);
       fs.files.set(CATALOG, lib(rows));
-      window.dispatchEvent(
-        new CustomEvent("artdaddy:files-changed", {
-          detail: { full: false, changes: [{ dir: P1, rows: [row] }] },
-        }),
-      );
+      window.dispatchEvent(new CustomEvent("artdaddy:files-changed"));
     };
     fs.files.set("D:/Downloads/film-1.mp4", "bytes");
     fs.files.set(CATALOG, lib(rows));

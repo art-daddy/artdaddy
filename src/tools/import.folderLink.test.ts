@@ -10,8 +10,8 @@
 // many at once is what the desktop answers off the window's thread.
 //
 // The reported folder landed its films seconds apart, too far apart for the once-a-second hold to gather them, so each
-// film was announced alone; the editor, its indexer and the file list must then cost a few rows and checks per film,
-// not a read of everything linked so far (review-230 of backlog#740).
+// film was announced alone, and on each announcement the editor, its indexer and the file list read the project whole,
+// as they do for any change to it (what that costs over a big library is backlog#884).
 import { createHash } from "node:crypto";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -19,7 +19,6 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FileNode } from "../api/types";
 import { listProjectFiles } from "../lib/files";
 import { followProjectFiles } from "../lib/libraryFollow";
-import { libraryTreeWork, type ShownTree, treeNodes } from "../lib/libraryNodes";
 import { processImportedMedia } from "../preview/mediaProxy";
 import { setProjectStoreFactory, setRunnerFactory, useEditor } from "../store/editor";
 import type { CallProgress } from "../store/liveWait";
@@ -29,7 +28,6 @@ import { emptyTimeline } from "../timeline/model";
 import type { CommandRunner } from "./command";
 import type { ClientToolContext } from "./context";
 import { importMediaTool } from "./import";
-import { libraryAppendWork } from "./libraryCatalog";
 import {
   INTERNAL_DIR,
   ProjectStoreAccess,
@@ -233,48 +231,6 @@ const runnerAV: CommandRunner = {
 /** Films linked into the project before, from elsewhere. */
 const ARCHIVE = "E:/archive";
 
-/** What following the library costs its readers: the library rows they read, and the checks of whether a file is
- *  there, one by one or many at once, of the folder's films and of the films linked before. */
-interface FollowCost {
-  rows: number;
-  films: number;
-  archive: number;
-}
-
-/** `disk` as the editor, its indexer and the file list see it, counting what following the library costs them. */
-function countingView(disk: Disk, count: FollowCost): FsLike {
-  const catalog = joinPath(P1, INTERNAL_DIR, "library.json");
-  const asked = (paths: string[]): void => {
-    for (const p of paths.map((x) => joinPath(x))) {
-      if (p.startsWith(`${FOOTAGE}/`)) count.films += 1;
-      else if (p.startsWith(`${ARCHIVE}/`)) count.archive += 1;
-    }
-  };
-  return new Proxy(disk, {
-    get(target, key) {
-      if (key === "readTextFile")
-        return async (p: string): Promise<string> => {
-          const t = await target.readTextFile(p);
-          if (joinPath(p) === catalog)
-            count.rows += ((JSON.parse(t) as { clips?: unknown[] }).clips ?? []).length;
-          return t;
-        };
-      if (key === "exists")
-        return async (p: string): Promise<boolean> => {
-          asked([p]);
-          return target.exists(p);
-        };
-      if (key === "existsMany")
-        return async (paths: string[]): Promise<boolean[]> => {
-          asked(paths);
-          return target.existsMany(paths);
-        };
-      const v = Reflect.get(target, key, target) as unknown;
-      return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
-    },
-  });
-}
-
 function catalogRows(disk: Disk): Rec[] {
   const raw = disk.texts.get(joinPath(P1, INTERNAL_DIR, "library.json"));
   return raw ? ((JSON.parse(raw) as { clips?: Rec[] }).clips ?? []) : [];
@@ -369,22 +325,16 @@ describe("linking a folder of 255 films into the open project", () => {
   });
 });
 
-// The reported folder landed its films 2 to 99 seconds apart, so each film was announced alone. On each announcement the
-// editor, its indexer and the file list read the whole library again and asked about every film linked so far, the
-// project's earlier films included, and each of the indexer's jobs read it again to ask about its one film: 1 + 2 + ...
-// + 255 rows a reader over the folder, on top of the library the project already had (review-230 of backlog#740).
+// The reported folder landed its films 2 to 99 seconds apart, so each film was announced alone, here over a project
+// that already linked 300 films and with the indexer at work. On each announcement the editor, its indexer and the file
+// list read the project whole; when the folder ends, all three hold the library on disk (review-230 of backlog#740).
 describe("a folder whose films land seconds apart, with the indexer at work", () => {
   /** How long a film takes to hash here: longer than the hold gathers announcements over. */
   const SLOW_HASH_MS = 2_000;
   /** Films the project linked before this folder. */
   const LINKED_BEFORE = 300;
-  /** The readers that follow the library: the editor, its indexer and the file list. */
-  const READERS = 3;
-  /** The most checks of whether a file is there that following the library may cost one film in all, among the
-   *  editor, its indexer and the file list. */
-  const CHECKS_A_FILM = 8;
 
-  it("reads the library whole once at most, asks about each film a few times, and shows every film", async () => {
+  it("shows every film in the editor and the file list, none of them offline, and indexes each one", async () => {
     const disk = new Disk();
     for (let i = 1; i <= FILMS; i++) disk.put(film(i), `film ${i}`);
     const before = Array.from({ length: LINKED_BEFORE }, (_, i) => {
@@ -411,9 +361,8 @@ describe("a folder whose films land seconds apart, with the indexer at work", ()
       JSON.stringify(emptyTimeline()),
     );
     registerTestDocument(P1);
-    const count: FollowCost = { rows: 0, films: 0, archive: 0 };
-    const shown = new ProjectStoreAccess(P1, countingView(disk, count));
-    setProjectStoreFactory(() => shown);
+    const store = new ProjectStoreAccess(P1, disk);
+    setProjectStoreFactory(() => store);
     setRunnerFactory(async () => runnerAV);
     // What the indexer loads as it starts, loaded now: on the fake clock, a module still loading would hold it back.
     await Promise.all([
@@ -426,102 +375,28 @@ describe("a folder whose films land seconds apart, with the indexer at work", ()
     vi.mocked(processImportedMedia).mockClear();
     await useEditor.getState().load("p1");
     let listing: readonly FileNode[] = [];
-    // The node slots the file list was told that it had not been told before: a block it already holds is the same
-    // object and costs nothing, a new block costs its nodes, and the list of blocks its length. A view told one list
-    // (as before review-230 r3) is told every node again each time.
-    let published = 0;
-    let held = new Set<unknown>();
-    const told = (t: ShownTree): void => {
-      if (Array.isArray(t)) {
-        published += t.length;
-        listing = t as readonly FileNode[];
-        return;
-      }
-      published += t.blocks.length;
-      for (const b of t.blocks) if (!held.has(b)) published += b.nodes.length;
-      held = new Set(t.blocks);
-      listing = treeNodes(t);
-    };
-    const stopListing = followProjectFiles("p1", { tree: told }, () => shown);
-    /** What the counting below undoes, also when the test fails. */
-    const undo: Array<() => void> = [];
+    const stopListing = followProjectFiles("p1", { tree: (t) => void (listing = t) }, () => store);
     try {
-      // The project as it opened: each reader reads it whole once, before the folder.
+      // The project as it opened.
       await vi.waitFor(() => {
         expect(listing).toHaveLength(LINKED_BEFORE);
         expect(Object.keys(useEditor.getState().mediaNames)).toHaveLength(LINKED_BEFORE);
       });
-      // The import writes through a store of its own: its read of the library before each row it adds is the
-      // import's own, not what following the library costs.
-      const importing = new ProjectStoreAccess(P1, disk);
-      // What the import's own writes cost, counted apart from the readers': the library rows it parsed and wrote
-      // out. Each film's row was written by parsing the whole library and writing it out again, 1 + 2 + ... + 255 rows
-      // over the folder on top of the 300 linked before, twice (review-230 r2 of backlog#740, R2-1).
-      const writer = { serialized: 0 };
-      libraryAppendWork.parsed = 0;
-      const rowsIn = (v: unknown): number => {
-        const clips = v && typeof v === "object" && !Array.isArray(v) ? (v as Rec).clips : null;
-        return Array.isArray(clips) ? clips.length : 0;
-      };
-      const stringify = JSON.stringify;
-      const serializing = vi.spyOn(JSON, "stringify").mockImplementation(((
-        value: unknown,
-        replacer?: never,
-        space?: string | number,
-      ) => {
-        writer.serialized += rowsIn(value);
-        return stringify(value, replacer, space);
-      }) as typeof JSON.stringify);
-      undo.push(() => serializing.mockRestore());
-      // And what the readers' own lists cost: the nodes the file list looked at to place each film, and the names
-      // the editor published, each publication counted whole.
-      libraryTreeWork.visited = 0;
-      libraryTreeWork.copied = 0;
-      published = 0;
-      let namesPublished = 0;
-      undo.push(
-        useEditor.subscribe((s, prev) => {
-          if (s.mediaNames !== prev.mediaNames) namesPublished += Object.keys(s.mediaNames).length;
-        }),
-      );
       vi.useFakeTimers();
       disk.hashMs = SLOW_HASH_MS;
-      Object.assign(count, { rows: 0, films: 0, archive: 0 });
       const out: { reply?: Rec } = {};
-      void importMediaTool(
-        { source: { path: FOOTAGE } },
-        { store: importing, runner: runnerAV },
-      ).then((r) => (out.reply = r));
+      void importMediaTool({ source: { path: FOOTAGE } }, { store, runner: runnerAV }).then(
+        (r) => (out.reply = r),
+      );
       for (let turns = 0; !out.reply; turns++) {
         if (turns > FILMS * 3) throw new Error("the folder import never ended");
         await vi.advanceTimersByTimeAsync(1_000);
       }
       await vi.advanceTimersByTimeAsync(5_000);
-      undo.forEach((f) => f());
 
       const r = out.reply;
       expect(r.ok, JSON.stringify(r).slice(0, 400)).toBe(true);
       expect(r.count).toBe(FILMS);
-      // The library read whole once at most by each reader, for the folder's first film: that film's row was appended
-      // to a library this window had not written, so it was announced as a change to read whole (libraryCatalog.ts,
-      // review-230 r4, blocker 2). Every later film's row came with its announcement; read whole for each film, it was
-      // 1 + 2 + ... + 255 rows over the 300 linked before, for each reader.
-      expect(count.rows).toBeLessThanOrEqual(READERS * (LINKED_BEFORE + FILMS));
-      // Each film asked about a few times in all, and the films linked before not again for each film of the folder.
-      expect(count.films).toBeLessThanOrEqual(CHECKS_A_FILM * FILMS);
-      expect(count.archive).toBeLessThanOrEqual(CHECKS_A_FILM * LINKED_BEFORE);
-      // The import parsed and wrote out the library whole once, for its first film; every later film's row was
-      // appended to the text it had written.
-      expect.soft(libraryAppendWork.parsed).toBeLessThanOrEqual(LINKED_BEFORE + FILMS);
-      expect.soft(writer.serialized).toBeLessThanOrEqual(LINKED_BEFORE + FILMS);
-      // A film is placed in the file list by a few looks, and its name added to the editor's without publishing
-      // them all again.
-      expect.soft(libraryTreeWork.visited).toBeLessThanOrEqual(40 * FILMS);
-      expect.soft(namesPublished).toBeLessThanOrEqual(LINKED_BEFORE + FILMS);
-      // And the file list told of each film by the block it went into, not by every node again: told whole, it was
-      // 1 + 2 + ... + 255 nodes over the 300 linked before, 109,140 in all (review-230 r3, finding 1).
-      expect.soft(published).toBeLessThanOrEqual(120 * FILMS);
-      expect.soft(libraryTreeWork.copied).toBeLessThanOrEqual(120 * FILMS);
       const rows = catalogRows(disk);
       expect(rows).toHaveLength(LINKED_BEFORE + FILMS);
       const ids = rows.map((c) => String(c.id)).sort();
@@ -533,7 +408,6 @@ describe("a folder whose films land seconds apart, with the indexer at work", ()
       const indexed = new Set(vi.mocked(processImportedMedia).mock.calls.map((c) => c[2]));
       expect([...indexed].sort()).toEqual(rows.map((c) => String(c.path)).sort());
     } finally {
-      undo.forEach((f) => f());
       stopListing();
     }
   }, 120_000);

@@ -10,7 +10,6 @@
 import { describe, expect, it, vi } from "vitest";
 
 import * as followOne from "../lib/libraryFollow";
-import { treeNodes } from "../lib/libraryNodes";
 import { MemFs } from "../test/timelineKit";
 import * as catalogOne from "./libraryCatalog";
 import * as storeOne from "./store";
@@ -99,9 +98,7 @@ async function show(w: AppWindow): Promise<void> {
       {
         tree: (t) => {
           w.told += 1;
-          w.shown = treeNodes(t)
-            .map((n) => n.path)
-            .sort();
+          w.shown = t.map((n) => n.path).sort();
         },
       },
       () => w.store,

@@ -185,8 +185,6 @@ export class IndexCoordinator {
   private rowByAbs = new Map<string, LibraryClip>();
   /** Which sweep is the newest: an older one whose read of the library lands later learns nothing. */
   private sweepSeq = 0;
-  /** The rows the library gained while the newest sweep read it, which that read may predate. */
-  private notedDuringSweep: Map<string, LibraryClip> | null = null;
   /** The sources this coordinator has a row for in the copies-in-progress store, so a closing project takes exactly its own away. */
   private readonly rows = new Set<string>();
   private readonly txQ: TxJob[] = [];
@@ -278,7 +276,6 @@ export class IndexCoordinator {
     // media is still being generated is not known; the next sweep queues it.
     let unread = false;
     const mine = ++this.sweepSeq;
-    this.notedDuringSweep = new Map();
     try {
       let read: LibraryClip[] | null = null;
       try {
@@ -295,7 +292,6 @@ export class IndexCoordinator {
         this.nameByPath = new Map();
         this.rowByAbs = new Map();
         for (const c of clips) this.learn(c);
-        for (const c of this.notedDuringSweep.values()) this.learn(c);
         byId = this.pathById;
         pending = new Set(
           clips
@@ -305,8 +301,6 @@ export class IndexCoordinator {
       }
     } catch {
       /* a row that is not one — fall back to the ref as given */
-    } finally {
-      if (mine === this.sweepSeq) this.notedDuringSweep = null;
     }
     if (this.disposed || mine !== this.sweepSeq) return;
     // What waited for its file to come back is tried again, as the default work just queued is.
@@ -365,26 +359,6 @@ export class IndexCoordinator {
     if (!s) return undefined;
     const abs = isAbsolutePath(s) ? s : joinPath(this.store.projectDir, s);
     return this.rowByAbs.get(abs.replace(/\\/g, "/"));
-  }
-
-  /** The rows the library gained (tools/libraryAnnounce.ts): their work is queued as a sweep would
-   *  queue it, without reading the whole library again. */
-  noteRows(rows: readonly LibraryClip[]): void {
-    if (this.disposed) return;
-    for (const c of rows) {
-      this.learn(c);
-      this.notedDuringSweep?.set(String(c.id ?? ""), c);
-    }
-    for (const c of rows) {
-      const p = typeof c.path === "string" ? c.path : "";
-      if (!p || c.status === "generating" || c.status === "failed") continue;
-      if (needsProxy(p)) this.enqueue("proxy", p);
-      if (isIndexable(p)) {
-        this.enqueue("transcript", p);
-        this.enqueue("loudness", p);
-      }
-    }
-    this.focus(this.lastTimeline, this.lastPlayhead);
   }
 
   /** The copy of the clip the person is looking at (under the playhead, else the first on the timeline) is built NEXT, if it is still waiting. The queue is the

@@ -753,8 +753,8 @@ async function registerLibraryClipInner(
   // signal fence rejects a superseded/Stopped agent publish; and the write honors sessionLive so a
   // stale store (a zombie job whose session ended post-eviction, past the drain window) is abandoned
   // even on the no-document fallback. registerLibraryClip never nests inside a lease, so no self-deadlock.
-  // The one change is a row appended, so it is appended to the catalog as last written when nothing
-  // else changed it, not parsed and written out whole again (libraryCatalog.ts, openLibraryForAppend).
+  // The catalog is read once for the append, and one that cannot be read refuses it with nothing
+  // written (libraryCatalog.ts, openLibraryForAppend; review-230 r4 of backlog#740, blocker 1).
   try {
     const entry = await runProjectMutation(
       store.projectDir,
@@ -821,9 +821,7 @@ async function registerLibraryClipInner(
           ...(opts?.notes ? { notes: opts.notes } : {}),
         };
         // sessionLive guard: a write for a closed/superseded session is ABANDONED (returns false), not
-        // torn — reject cleanly so the caller maps it + the staged bytes are cleaned below. The one
-        // change is the row appended, so the announcement carries it where the views can add it
-        // (libraryCatalog.ts, openLibraryForAppend).
+        // torn — reject cleanly so the caller maps it + the staged bytes are cleaned below.
         const committed = await library.append(row);
         if (!committed)
           throw new ProjectClosingError("library.import abandoned — the project session ended");

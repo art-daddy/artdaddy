@@ -27,11 +27,7 @@ import { setEditorContextSnapshot } from "../tools/editorContext";
 import { projectDirFor } from "../tools/dataRoot";
 import { INTERNAL_DIR, ProjectStoreAccess, setAsideCopies, type LibraryClip } from "../tools/store";
 import { libraryCatalogPath } from "../tools/libraryCatalog";
-import {
-  LibraryFollower,
-  libraryRowsChanged,
-  notifyLibraryChanged,
-} from "../tools/libraryAnnounce";
+import { LibraryFollower, notifyLibraryChanged } from "../tools/libraryAnnounce";
 import { useProjectNotice } from "./projectNotice";
 import { IndexCoordinator } from "./indexCoordinator";
 import { countHandEdits, makeEditorCommands } from "./editorCommands";
@@ -285,20 +281,14 @@ interface MediaFollow {
  *  is gone, by the store's offline rule. The offline list rides the names' pass because it needs the
  *  same catalog rows, and two passes are two answers that can disagree.
  *
- *  Read whole when the library changed in a way only a re-read can say, else added to from the rows
- *  the library gained (tools/libraryAnnounce.ts): re-read whole on every film of a folder link, it
- *  read 1 + 2 + ... + N rows over the folder (review-230 of backlog#740). A row is added by its key:
- *  a map is copied only when a row changes what it holds, and a name nothing on screen shows yet is
- *  added to the names in place, since only a ref on screen is ever looked up there; copying every
- *  name for each film was the same 1 + 2 + ... + N again (review-230 r2, R2-1). One read at a time,
- *  so an older read never lands over a newer one, and `live` guards each commit, so a read that a
- *  newer load superseded lands nowhere. A read that fails leaves what is shown and is made again
- *  (tools/libraryAnnounce.ts); labels fall back to the raw ref meanwhile. `after` runs each time the
- *  offline list was brought up to date. */
+ *  Read whole on every announcement of a change (tools/libraryAnnounce.ts), one read at a time, so
+ *  an older read never lands over a newer one (review-230 of backlog#740, finding 2), and `live`
+ *  guards each commit, so a read that a newer load superseded lands nowhere. A read that fails
+ *  leaves what is shown and is made again (tools/libraryAnnounce.ts); labels fall back to the raw
+ *  ref meanwhile. `after` runs each time the offline list was brought up to date. */
 function followMedia(
   store: ProjectStoreAccess,
   live: () => boolean,
-  get: () => EditorState,
   set: (partial: Partial<EditorState>) => void,
   after: () => void = () => {},
 ): MediaFollow {
@@ -312,9 +302,8 @@ function followMedia(
     const st = typeof c.status === "string" ? c.status : "";
     return st === "generating" || st === "failed" ? st : "";
   };
-  /** The linked rows shown, by id, and the ids shown offline: what this follower last published. */
+  /** The linked rows shown, by id: what this follower last published. */
   let linked = new Map<string, LibraryClip>();
-  let offlineShown = new Set<string>();
   const follower = new LibraryFollower({
     live,
     full: async () => {
@@ -341,63 +330,16 @@ function followMedia(
         else nextLinked.delete(id);
       }
       linked = nextLinked;
-      offlineShown = offline;
       set({ mediaNames: names, mediaStatus: status, mediaOffline: [...offline] });
       after();
-    },
-    rows: async (rows) => {
-      const gone = await store.offlineIds(rows);
-      if (!live()) return;
-      const s = get();
-      // Names of rows nothing on screen shows go into the names shown, in place (see above).
-      const inPlace = !namesShown(rows, s);
-      let names: Record<string, string> | null = null;
-      let status: Record<string, string> | null = null;
-      let offline: Set<string> | null = null;
-      for (const c of rows) {
-        const id = String(c?.id ?? "");
-        if (!id) continue;
-        const name = nameOf(c);
-        const namesNow = names ?? s.mediaNames;
-        if (name ? namesNow[id] !== name : id in namesNow) {
-          if (!names && !inPlace) names = { ...s.mediaNames };
-          const into = names ?? s.mediaNames;
-          if (name) into[id] = name;
-          else delete into[id];
-        }
-        const st = statusOf(c);
-        if ((status ?? s.mediaStatus)[id] !== (st || undefined)) {
-          status ??= { ...s.mediaStatus };
-          if (st) status[id] = st;
-          else delete status[id];
-        }
-        const isGone = gone.has(c.id);
-        if ((offline ?? offlineShown).has(id) !== isGone) {
-          offline ??= new Set(offlineShown);
-          if (isGone) offline.add(id);
-          else offline.delete(id);
-        }
-        if (c.external) linked.set(id, c);
-        else linked.delete(id);
-      }
-      const patch: Partial<EditorState> = {};
-      if (names) patch.mediaNames = names;
-      if (status) patch.mediaStatus = status;
-      if (offline) {
-        offlineShown = offline;
-        patch.mediaOffline = [...offline];
-      }
-      if (names || status || offline) set(patch);
-      if (offline) after();
     },
   });
   return { follower, linked: () => [...linked.values()] };
 }
 
 /** How often an open project asks whether its linked files are still where they were, while it is
- *  on screen. A file that went or came back without a change to its row was noticed by the next
- *  whole re-read of the library, and once an import stopped re-reading the library, by nothing
- *  (review-230 r2, R2-4). */
+ *  on screen. A file that goes or comes back without a change to its row is noticed by no
+ *  announcement (review-230 r2, R2-4). */
 export const LINKED_CHECK_EVERY_MS = 60_000;
 
 /** Ask whether `linked` files are where they were: when the window gets the focus, when it is shown
@@ -474,29 +416,6 @@ function watchLinkedFiles(
   };
 }
 
-/** Whether the timeline or a media tab names one of `rows` by any form a ref resolves by (its id, a
- *  file name or alias, its stored path's name or that name's stem; tools/store.ts rowFor): only such
- *  a ref can have been resolved, and remembered as missing, before the row came. */
-function namesShown(rows: readonly LibraryClip[], s: EditorState): boolean {
-  const base = (p: string): string => p.split(/[\\/]/).pop() ?? p;
-  const stem = (b: string): string => b.replace(/\.[^./\\]+$/, "");
-  const shown = new Set<string>();
-  const show = (ref: unknown): void => {
-    if (typeof ref !== "string" || !ref) return;
-    shown.add(ref);
-    shown.add(base(ref));
-    shown.add(stem(base(ref)));
-  };
-  for (const t of s.timeline?.tracks ?? []) for (const c of t.clips ?? []) show(c.media_ref);
-  for (const t of s.mediaTabs) show(t.ref);
-  if (shown.size === 0) return false;
-  return rows.some((r) => {
-    const b = base(String(r.path ?? ""));
-    return [r.id, r.filename, ...(r.aliases ?? []), b, stem(b)].some(
-      (v) => typeof v === "string" && v !== "" && shown.has(v),
-    );
-  });
-}
 const offlineNotice = (n: number): string =>
   `${n} media ${n === 1 ? "file is" : "files are"} offline — the source moved or was deleted. Relink from the library panel.`;
 
@@ -558,7 +477,7 @@ const editorCreator: StateCreator<EditorState> = (set, get) => {
       if (media?.store === store) void media.follow.follower.full();
       else {
         // A store no load follows (yet): read it once, and follow it no further.
-        const once = followMedia(store, () => get().store === store, get, set).follower;
+        const once = followMedia(store, () => get().store === store, set).follower;
         void once.full().finally(() => once.stop());
       }
       // Media that just landed was skipped by every earlier sweep (it had no file), so this is
@@ -657,7 +576,6 @@ const editorCreator: StateCreator<EditorState> = (set, get) => {
         const follow = followMedia(
           store,
           () => loadSeq === seq,
-          get,
           set,
           () => {
             // The open-time notice must stay true after a relink; one that replaced it is not ours.
@@ -670,27 +588,14 @@ const editorCreator: StateCreator<EditorState> = (set, get) => {
           },
         );
         const { follower } = follow;
-        const onFilesChanged = (e: Event) => {
+        const onFilesChanged = () => {
           if (get().projectId !== projectId) return;
-          // What the library gained, when that is all that changed: only those rows are read
-          // (tools/libraryAnnounce.ts).
-          const added = libraryRowsChanged(e, store.projectDir);
-          if (added === null) {
-            // A relink changes the file a ref names, and the preview memoised its URLs and audio
-            // by ref (UJ-014): forget them, then hand it a new timeline object to resolve again.
-            clearSourceUrlCache();
-            previewAudio()?.forgetUnresolved();
-            void index.sweep(get().timeline, get().playhead);
-            void follower.full();
-          } else {
-            if (added.length === 0) return; // another project's library
-            index.noteRows(added);
-            void follower.add(added);
-            // A new row changes what a ref resolves to only for a ref that names it.
-            if (!namesShown(added, get())) return;
-            clearSourceUrlCache();
-            previewAudio()?.forgetUnresolved();
-          }
+          // A relink changes the file a ref names, and the preview memoised its URLs and audio
+          // by ref (UJ-014): forget them, then hand it a new timeline object to resolve again.
+          clearSourceUrlCache();
+          previewAudio()?.forgetUnresolved();
+          void index.sweep(get().timeline, get().playhead);
+          void follower.full();
           const cur = get().timeline;
           if (cur && !get().gestureActive) set({ timeline: { ...cur } });
         };

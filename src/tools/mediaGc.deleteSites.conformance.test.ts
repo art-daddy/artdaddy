@@ -55,7 +55,6 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
   "src/tools/projectLock.ts": { calls: 1, why: "the project's own lock file" },
   "src/store/transcriptFile.ts": { calls: 2, why: "a chat the person deleted, and its summary" },
   "src/store/speechWake.ts": { calls: 1, why: "an entry of an in-memory list, not a file" },
-  "src/lib/libraryNodes.ts": { calls: 1, why: "a node of an in-memory tree, not a file" },
   "src/media/recordSave.ts": { calls: 4, why: "a recording's own raw and converted files" },
   "src/media/seenPicture.ts": {
     calls: 1,

@@ -22,17 +22,11 @@ vi.mock("../lib/upload", async (io) => {
   const actual = await io<typeof import("../lib/upload")>();
   return { ...actual, uploadFiles: vi.fn(async () => []), importPaths: vi.fn(async () => []) };
 });
-// Passed through, and counted: a tile asks it each time it is drawn.
-vi.mock("../media/formats", async (io) => {
-  const actual = await io<typeof import("../media/formats")>();
-  return { ...actual, kindOf: vi.fn(actual.kindOf) };
-});
 
 import { activeDrag } from "../lib/dragSource";
 import { listProjectFiles } from "../lib/files";
 import { relinkMedia } from "../lib/mediaLink";
 import { importPaths, uploadFiles } from "../lib/upload";
-import { kindOf } from "../media/formats";
 import { useEditor } from "../store/editor";
 import { useProjectNotice } from "../store/projectNotice";
 import { useProxyJobs } from "../store/proxyJobs";
@@ -370,124 +364,6 @@ describe("FileTree", () => {
         expect(relinkMedia).toHaveBeenCalledWith({}, "media_gone", "E:/moved/New Jeans.jpg");
       } finally {
         useEditor.setState({ store: null });
-      }
-    });
-  });
-
-  // review-230 of backlog#740: the panel read the whole project again on every file a folder import
-  // added, 1 + 2 + ... + N rows over the folder. The rows an announcement carries go into the tree
-  // shown; only a change the announcement cannot describe reads the project again.
-  describe("following the library while an import adds to it", () => {
-    const DIR = "/root/projects/p1";
-    const added = (dir: string, n: number) =>
-      new CustomEvent("artdaddy:files-changed", {
-        detail: {
-          full: false,
-          changes: [
-            {
-              dir,
-              rows: [
-                {
-                  id: `media_${n}`,
-                  filename: `take-${n}.mp4`,
-                  path: `D:/footage/take-${n}.mp4`,
-                  kind: "video",
-                  external: true,
-                },
-              ],
-            },
-          ],
-        },
-      });
-
-    it("shows each file the import adds without reading the project again, and reads it on any other change", async () => {
-      const before = useEditor.getState();
-      // take-2's file is gone: its tile must say so, like a full read would.
-      const offlineIds = vi.fn(
-        async (rows: { id: string }[]) =>
-          new Set(rows.filter((r) => r.id === "media_2").map((r) => r.id)),
-      );
-      useEditor.setState({
-        projectId: "p1",
-        store: { projectDir: DIR, offlineIds, resolveRef: vi.fn(async () => null) } as never,
-      });
-      try {
-        getFiles.mockResolvedValue(tree);
-        render(<FileTree projectId="p1" />);
-        await screen.findByText("clip.mp4");
-        const reads = getFiles.mock.calls.length;
-        for (const n of [1, 2, 3]) {
-          act(() => {
-            window.dispatchEvent(added(DIR, n));
-          });
-          expect(await screen.findByText(`take-${n}.mp4`)).toBeInTheDocument();
-        }
-        expect(getFiles).toHaveBeenCalledTimes(reads);
-        expect(screen.getByText("clip.mp4")).toBeInTheDocument();
-        const tile = (name: string) => screen.getByText(name).closest("button")!;
-        expect(within(tile("take-2.mp4")).getByText("Media Offline")).toBeInTheDocument();
-        expect(within(tile("take-3.mp4")).queryByText("Media Offline")).not.toBeInTheDocument();
-        // Only the new row is asked about each time, never the whole library.
-        expect(offlineIds.mock.calls.map(([rows]) => rows.map((r) => r.id))).toEqual([
-          ["media_1"],
-          ["media_2"],
-          ["media_3"],
-        ]);
-
-        // Another project's rows are not this one's.
-        await act(async () => {
-          window.dispatchEvent(added("/root/projects/p2", 9));
-          await new Promise((r) => setTimeout(r, 20));
-        });
-        expect(screen.queryByText("take-9.mp4")).not.toBeInTheDocument();
-        expect(getFiles).toHaveBeenCalledTimes(reads);
-
-        // A change it cannot describe (a removal, a relink) reads the project again.
-        act(() => {
-          window.dispatchEvent(new Event("artdaddy:files-changed"));
-        });
-        await waitFor(() => expect(getFiles).toHaveBeenCalledTimes(reads + 1));
-      } finally {
-        useEditor.setState({ projectId: before.projectId, store: before.store });
-      }
-    });
-
-    // review-230 r3, finding 1: told the whole tree again for each file, the panel drew every tile of the library
-    // again for each film a folder linked. Only the block the file went into is drawn again.
-    it("draws again only the tiles beside a file the import adds, not every tile of the library", async () => {
-      const before = useEditor.getState();
-      useEditor.setState({
-        projectId: "p1",
-        store: {
-          projectDir: DIR,
-          offlineIds: vi.fn(async () => new Set<string>()),
-          resolveRef: vi.fn(async () => null),
-        } as never,
-      });
-      try {
-        getFiles.mockResolvedValue(
-          Array.from({ length: 300 }, (_, i) => ({
-            name: `old-${String(i).padStart(3, "0")}.mp4`,
-            path: `media_old_${i}`,
-            type: "file",
-          })),
-        );
-        render(<FileTree projectId="p1" />);
-        await screen.findByText("old-299.mp4");
-        // A tile asks what kind its file is each time it is drawn.
-        vi.mocked(kindOf).mockClear();
-        for (const n of [1, 2, 3, 4, 5]) {
-          act(() => {
-            window.dispatchEvent(added(DIR, n));
-          });
-          expect(await screen.findByText(`take-${n}.mp4`)).toBeInTheDocument();
-        }
-        // At most a block of 2 x 32 tiles and the new one for each file; drawn whole, it was 301 to 305 tiles a file.
-        expect(vi.mocked(kindOf).mock.calls.length).toBeLessThanOrEqual(5 * 65);
-        expect(screen.getByText("old-000.mp4")).toBeInTheDocument();
-        expect(screen.getByText("old-299.mp4")).toBeInTheDocument();
-      } finally {
-        useEditor.setState({ projectId: before.projectId, store: before.store });
       }
     });
   });

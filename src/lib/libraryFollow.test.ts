@@ -1,16 +1,14 @@
-// The library panel and the chat's file list follow the library from its announcements, adding the rows an
-// import adds to what they already show. A step that failed was forgotten: a film whose add failed stayed out
-// of the list while later films came in (A, a failed B and C showed A and C), and a read of the whole library
-// that failed showed it emptied (review-230 r2 of backlog#740, R2-3). The rule: what is shown is never less
-// than the library last read, and once reading works again it is the library on disk, with no announcement
-// beyond the ones the imports made.
+// The library panel and the chat's file list follow the library from its announcements, reading it again on each.
+// A read that failed was forgotten: a film it missed stayed out of the list while later films came in (A, a failed
+// B and C showed A and C), and a read of the whole library that failed showed it emptied (review-230 r2 of
+// backlog#740, R2-3). The rule: what is shown is never less than the library last read, and once reading works
+// again it is the library on disk, with no announcement beyond the ones the imports made.
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { FileNode } from "../api/types";
 import { MemFs } from "../test/timelineKit";
 import { INTERNAL_DIR, joinPath, type LibraryClip, ProjectStoreAccess } from "../tools/store";
 import { followProjectFiles } from "./libraryFollow";
-import { type ShownTree, treeNodes } from "./libraryNodes";
 
 const DIR = "C:/proj";
 const CATALOG = joinPath(DIR, INTERNAL_DIR, "library.json");
@@ -52,15 +50,11 @@ const film = (name: string): LibraryClip => ({
   external: true,
 });
 
-/** The nodes a view was told, in order: by blocks, or as one list (how the red run on code before
- *  review-230 r3 tells them). */
-const nodesOf = (tree: ShownTree | undefined): readonly FileNode[] =>
-  !tree ? [] : Array.isArray(tree) ? (tree as readonly FileNode[]) : treeNodes(tree);
+const ids = (tree: readonly FileNode[] | undefined): string[] =>
+  (tree ?? []).map((n) => n.path).sort();
 
-const ids = (tree: ShownTree | undefined): string[] =>
-  nodesOf(tree)
-    .map((n) => n.path)
-    .sort();
+/** The library changed, as every write of it announces (tools/libraryAnnounce.ts). */
+const announce = (): void => void window.dispatchEvent(new Event("artdaddy:files-changed"));
 
 let stops: Array<() => void> = [];
 afterEach(() => {
@@ -78,7 +72,7 @@ function followed(...films: LibraryClip[]) {
     disk.files.set(CATALOG, JSON.stringify({ version: 1, clips: library, folders: [] }, null, 2));
   for (const f of films) disk.files.set(joinPath(f.path), "bytes");
   write();
-  const trees: ShownTree[] = [];
+  const trees: FileNode[][] = [];
   const failures: unknown[] = [];
   stops.push(
     followProjectFiles(
@@ -93,23 +87,18 @@ function followed(...films: LibraryClip[]) {
     trees,
     failures,
     shown: () => ids(trees.at(-1)),
-    /** An import adds `f` to the library and announces the one row, as registerLibraryClip does. */
-    imported(f: LibraryClip, announce = true) {
+    /** An import adds `f` to the library and announces it, as registerLibraryClip does. */
+    imported(f: LibraryClip, announced = true) {
       disk.files.set(joinPath(f.path), "bytes");
       library.push(f);
       write();
-      if (announce)
-        window.dispatchEvent(
-          new CustomEvent("artdaddy:files-changed", {
-            detail: { full: false, changes: [{ dir: DIR, rows: [f] }] },
-          }),
-        );
+      if (announced) announce();
     },
   };
 }
 
 describe("the project's file list, following the library", () => {
-  it("shows a film whose add failed once the next film is added, with no other announcement", async () => {
+  it("shows a film a failed read missed once the next film is added, with no other announcement", async () => {
     const p = followed(film("a"));
     await vi.waitFor(() => expect(p.shown()).toEqual(["media_a"]));
     const offline = vi
@@ -123,7 +112,7 @@ describe("the project's file list, following the library", () => {
     });
   });
 
-  it("shows a film whose add failed by itself when no further film comes", async () => {
+  it("shows a film a failed read missed by itself when no further film comes", async () => {
     const p = followed(film("a"));
     await vi.waitFor(() => expect(p.shown()).toEqual(["media_a"]));
     vi.spyOn(p.store, "offlineIds").mockRejectedValueOnce(
@@ -138,9 +127,7 @@ describe("the project's file list, following the library", () => {
     await vi.waitFor(() => expect(p.shown()).toEqual(["media_a"]));
     const before = p.trees.length;
     p.disk.catalogReadsFailing = 1;
-    window.dispatchEvent(
-      new CustomEvent("artdaddy:files-changed", { detail: { full: true, changes: [] } }),
-    );
+    announce();
     await vi.waitFor(() => expect(p.disk.catalogReadsFailing).toBe(0));
     p.imported(film("b"), false);
     await vi.waitFor(() => expect(p.shown()).toEqual(["media_a", "media_b"]), { timeout: 4000 });
@@ -154,9 +141,7 @@ describe("the project's file list, following the library", () => {
     await vi.waitFor(() => expect(p.shown()).toEqual(["media_a"]));
     const before = p.trees.length;
     p.disk.denied = true;
-    window.dispatchEvent(
-      new CustomEvent("artdaddy:files-changed", { detail: { full: true, changes: [] } }),
-    );
+    announce();
     await vi.waitFor(() => expect(p.failures.length).toBeGreaterThan(0));
     p.disk.denied = false;
     p.imported(film("b"), false);
