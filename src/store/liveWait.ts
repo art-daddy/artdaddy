@@ -49,6 +49,14 @@ export interface SpeechWait {
   tool: string;
 }
 
+/** Auto is trying a failed round again by itself (art-daddy/backlog#899): retry `attempt` of `of`, since `since` (the
+ *  start of the wait before it). */
+export interface LiveRetry {
+  attempt: number;
+  of: number;
+  since: number;
+}
+
 interface LiveWaitState {
   round: LiveRound | null;
   /** The live round's request while it is out, else null. */
@@ -59,6 +67,8 @@ interface LiveWaitState {
   speechWaits: SpeechWait[];
   /** When the turn began waiting for the person's answer to an approval, else null. */
   approvalSince: number | null;
+  /** Auto's retry of a failed round, from the wait before it until the round answers, else null. */
+  retry: LiveRetry | null;
   roundStarted: (now?: number) => void;
   roundSent: () => void;
   /** The request's body is going out on the streaming route, the one route that can tell a server that has not answered from a model that is thinking. */
@@ -77,6 +87,10 @@ interface LiveWaitState {
   speechWaitStarted: (id: number, tool: string) => void;
   speechWaitEnded: (id: number) => void;
   approvalAsked: (now?: number) => void;
+  /** Auto is waiting to try a failed round again, or has sent it and it has not answered yet. */
+  retrying: (retry: LiveRetry) => void;
+  /** The retried round answered. */
+  retryEnded: () => void;
   /** The turn stopped to ask the person (an approval, or the continue cap): nothing is running. */
   pausedForInput: () => void;
   /** The turn is over, or retired. */
@@ -85,13 +99,14 @@ interface LiveWaitState {
 
 const empty = (): Pick<
   LiveWaitState,
-  "round" | "request" | "calls" | "speechWaits" | "approvalSince"
+  "round" | "request" | "calls" | "speechWaits" | "approvalSince" | "retry"
 > => ({
   round: null,
   request: null,
   calls: [],
   speechWaits: [],
   approvalSince: null,
+  retry: null,
 });
 
 export const useLiveWait = create<LiveWaitState>((set) => ({
@@ -158,7 +173,9 @@ export const useLiveWait = create<LiveWaitState>((set) => ({
         : s,
     ),
   approvalAsked: (now = Date.now()) => set({ approvalSince: now }),
-  pausedForInput: () => set({ round: null, request: null, calls: [] }),
+  retrying: (retry) => set({ retry: { ...retry } }),
+  retryEnded: () => set((s) => (s.retry ? { retry: null } : s)),
+  pausedForInput: () => set({ round: null, request: null, calls: [], retry: null }),
   clear: () => set(empty()),
 }));
 

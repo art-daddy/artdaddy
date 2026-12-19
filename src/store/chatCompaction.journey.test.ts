@@ -1407,6 +1407,8 @@ describe("on every kind of round", () => {
   });
 
   it("the round after Try again", async () => {
+    // Ask: the failure shows at once, with Try again (Auto sends it again by itself, art-daddy/backlog#899).
+    useChat.setState({ mode: "default" });
     await lastCounted77();
     script = [failedRound];
     await useChat.getState().send("Add a title that says Winter Blend.");
@@ -1676,6 +1678,7 @@ describe("an answer that stopped part-way and was paid for, while the round is t
   });
 
   it("is still in the chat, its file and the reopened chat after the connection drops before the answer sent again ends", async () => {
+    useChat.setState({ mode: "default" }); // Ask: the failure shows at once (Auto would send it again, backlog#899)
     const { turnId, from } = await paidAnswer();
     sentAgain(REPLACEMENT.slice(0, 1), dropped());
     await useChat.getState().compactAndRetry();
@@ -1787,10 +1790,41 @@ describe("an answer that stopped part-way and was paid for, while the round is t
   });
 
   it("is kept when the answer sent again ends in an error from the AI service", async () => {
+    useChat.setState({ mode: "default" }); // Ask: the failure shows at once (Auto would send it again, backlog#899)
     const { turnId, from } = await paidAnswer();
     sentAgain(REPLACEMENT.slice(0, 1), failedRound);
     await useChat.getState().compactAndRetry();
 
+    expect(lastTurn().status).toBe("error");
+    expect(lastTurn().parts.at(-1)).toMatchObject({
+      kind: "error",
+      error: "The AI service had a problem.",
+    });
+    await keptEverywhere(turnId, from);
+  });
+
+  // art-daddy/backlog#899: Auto sends the round again by itself, up to 3 times, 2, 5 and 10 s after each failure.
+  it("is kept, and back in view while Auto waits to send the answer again, when every attempt fails", async () => {
+    const { turnId, from } = await paidAnswer();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      sentAgain(REPLACEMENT.slice(0, 1), failedRound);
+      script = [failedRound, failedRound, failedRound, textRound("never", 60_000)];
+      const sent = rounds.length;
+      await useChat.getState().compactAndRetry();
+      expect(rounds).toHaveLength(sent + 1);
+
+      // Waiting: no attempt runs, so the paid answer is in view again; the failure is not shown, and the turn still runs.
+      expect(lastTurn().status).toBe("streaming");
+      expect(lastTurn().parts.filter((p) => p.kind === "error" && !isTooLongPart(p))).toEqual([]);
+      holdsPaidAnswer(onScreen(turnId), "on screen while Auto waits");
+      for (const waited of [2_000, 5_000, 10_000]) await vi.advanceTimersByTimeAsync(waited);
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(rounds).toHaveLength(sent + 4);
+      expect(compactions()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
     expect(lastTurn().status).toBe("error");
     expect(lastTurn().parts.at(-1)).toMatchObject({
       kind: "error",
@@ -1851,6 +1885,7 @@ describe("an answer that stopped part-way and was paid for, while the round is t
   });
 
   it("is kept by Undo after the answer sent again failed: Undo of the compaction, then Undo and Redo of the message", async () => {
+    useChat.setState({ mode: "default" }); // Ask: the failure shows at once (Auto would send it again, backlog#899)
     const { turnId, from } = await paidAnswer();
     sentAgain(REPLACEMENT.slice(0, 1), dropped());
     await useChat.getState().compactAndRetry();
@@ -1904,6 +1939,11 @@ describe("the text a round showed before it ended without a whole answer", () =>
     expect(texts(onScreen(id)), "on screen in the reopened chat").toEqual([text]);
   }
 
+  // Ask: a failure shows at once, as these check (Auto first sends the round again by itself, art-daddy/backlog#899;
+  // store/chatAutoRetry.test.ts).
+  beforeEach(() => {
+    useChat.setState({ mode: "default" });
+  });
   afterEach(() => {
     vi.unstubAllGlobals();
   });
