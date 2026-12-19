@@ -1,16 +1,17 @@
 // The paid-plan branding switches (art-daddy/backlog#12) in the REAL app, judged on the delivered files' pixels: what a person
-// with each kind of account sees in the Export dialog (its quick view and its classic 0.28.0 view) and on the profile page,
-// what the app asks the server, and what their exported video carries.
+// with each kind of account sees on the profile page and in the Export dialog (its quick view and its classic 0.28.0 view, which
+// offer no switch to anyone: art-daddy/backlog#910), what the app asks the server, and what their exported video carries.
 //
-//   free          billing open, no plan: no switches anywhere, though the app asks; the export has the full mark and the end card
-//   paid          a plan: both switches, both ticked; the export has the mark at half size and the end card; the watermark turned
-//                 off in the dialog, the end card on the profile page, both remembered across File > Exit and a new start; the
-//                 mark turned back on in the classic view
+//   free          billing open, no plan: no switches anywhere, though the profile asks; the export has the full mark and the end card
+//   paid          a plan: both switches on the profile, both ticked, and none in the dialog; the export has the mark at half size
+//                 and the end card; the watermark turned off on the profile, then the end card, both remembered across File > Exit
+//                 and a new start; the mark turned back on there
 //   billing-off   billing off and no plan (every account today): nothing asked, nothing drawn, the full branding; then an account
 //                 whose plan stands while billing is switched off: its saved choice keeps applying (decided on 14 Dec 2026), with
 //                 nothing asked or drawn once the app knows
-//   plan-ended    a plan, the watermark off; the plan ends while the dialog is open: the export has the full mark and the end
-//                 card again, no switch is drawn anywhere, the choice stays saved, and comes back as it was with a new plan
+//   plan-ended    a plan, the watermark off on the profile; the plan ends while the dialog is open: the export has the full mark
+//                 and the end card again, no switch is drawn anywhere, the choice stays saved, and comes back as it was with a new
+//                 plan
 //
 //   node --experimental-websocket e2e/desktop/export/run.mjs branding
 //
@@ -46,11 +47,13 @@ const SECONDS = 3;
 /** Where the app keeps each account's switches, the server's last word on the dialog's view, and the server address. */
 const SAVED_KEY = "artdaddy:export-branding";
 const BASE_KEY = "artdaddy.api_base";
+/** The dialog's Branding row, as the app drew it before art-daddy/backlog#910: never drawn now, and looked for as such. */
 const ROW = `${DIALOG} [role="group"][aria-label="Branding"]`;
 const SECTION = 'section[aria-label="Export branding"]';
 const SECTION_LINE = "What your exported videos carry while your plan is active. The full branding returns when it ends.";
-/** How many times one opening of the dialog or the profile asks for the policy: the page is the development bundle, and React's
- *  StrictMode (src/main.tsx) mounts each component twice there on purpose, so an opening asks twice. The shipped build asks once. */
+/** How many times one opening of the profile asks for the policy: the page is the development bundle, and React's StrictMode
+ *  (src/main.tsx) mounts each component twice there on purpose, so an opening asks twice. The shipped build asks once. An opening
+ *  of the export dialog asks nothing. */
 const ASKS_PER_OPENING = readFileSync(path.join(root, "src", "main.tsx"), "utf8").includes("<React.StrictMode>") ? 2 : 1;
 /** How long a view is watched after the app's last answer before "nothing more was asked or drawn" is believed. */
 const SETTLE_MS = 1500;
@@ -59,7 +62,6 @@ const MARK_DIFF = 24;
 /** The moment of the footage a frame is read at. */
 const AT = 1.5;
 /** The waits a person feels, in the shared timing file. No budget has these yet: compare by hand. */
-const DRAWN_PAID = "branding: the export dialog's Branding switches drawn for a paid account (real app)";
 const SECTION_PAID = "branding: the profile's Export branding section drawn for a paid account (real app)";
 const START_AFTER_EXIT = "branding: app start after File > Exit, launch to the menu (real app)";
 
@@ -638,12 +640,12 @@ export const scenarios = [
       try {
         const s = await prepare(t, "free");
         const uid = s.accounts.free.userId;
-        // The classic view, from the menu bar's button.
+        // The classic view, from the menu bar's button: nothing asked, nothing drawn.
         await setView(t, "classic");
         let from = s.seen.length;
         await openDialog(t, "button");
         t.check("free: the dialog draws its classic view", (await viewOf(t)) === "classic", await viewOf(t));
-        await expectAsked(t, "free", from, ASKS_PER_OPENING, "free, classic view, as it opened");
+        await expectNotAsked(t, from, "free, classic view");
         await expectNothingDrawn(t, "free, classic view");
         await closeDialog(t);
         // The profile page.
@@ -657,7 +659,7 @@ export const scenarios = [
         from = s.seen.length;
         await openDialog(t, "menu");
         t.check("free: the dialog draws its quick view", (await viewOf(t)) === "quick", await viewOf(t));
-        await expectAsked(t, "free", from, ASKS_PER_OPENING, "free, quick view, as it opened");
+        await expectNotAsked(t, from, "free, quick view");
         await expectNothingDrawn(t, "free, quick view");
         await t.shot("free-quick-view");
         const look = await exportAndLook(t, "free", "free", { mark: "full", card: true });
@@ -680,36 +682,43 @@ export const scenarios = [
         await reference(t, "paid");
         t.check("paid: nothing is saved for this account on this computer yet", (await saved(t, uid)).mine === null);
 
-        // The quick view, opened with one click on the menu bar's Export video button: both switches, both ticked.
+        // The quick view, opened with one click on the menu bar's Export video button: no switch, and nothing asked.
         await setView(t, "quick");
         let from = s.seen.length;
-        const opened = await openDialog(t, "button");
-        const row = await waitSwitches(t, ROW);
-        if (row) timed(t, DRAWN_PAID, performance.now() - opened, { view: "quick" });
+        await openDialog(t, "button");
         t.check("paid: the dialog draws its quick view", (await viewOf(t)) === "quick", await viewOf(t));
-        t.check("paid, quick view: the Branding row offers Watermark and End card, both ticked", same(row, [["Watermark", true], ["End card", true]]), shown(row));
-        await t.shot("paid-quick-row");
-        await expectAsked(t, "paid", from, ASKS_PER_OPENING, "paid, quick view, as it opened");
+        await expectNotAsked(t, from, "paid, quick view");
+        await expectNothingDrawn(t, "paid, quick view");
+        await t.shot("paid-quick-view");
         await exportAndLook(t, "paid", "paid-both-on", { mark: "half", card: true });
 
-        // The watermark turned off with a click in the quick view (opened from the File menu).
-        await openDialog(t, "menu");
-        await waitSwitches(t, ROW);
-        await toggle(t, ROW, "Watermark", false, "paid, quick view");
-        const off = await saved(t, uid);
-        t.check("paid: the choice is saved for this account: watermark off, end card on", savedIs(off, false, true), q(off.all));
-        await exportAndLook(t, "paid", "paid-watermark-off", { mark: "none", card: true });
-
-        // The profile page shows the same choice; the end card turned off there.
+        // The profile page: both switches, both ticked; the watermark turned off there with a click.
         from = s.seen.length;
         const clicked = await openProfile(t, "paid");
         const section = await waitSwitches(t, SECTION);
         if (section) timed(t, SECTION_PAID, performance.now() - clicked);
-        t.check("paid, profile: the Export branding section shows Watermark unticked and End card ticked, as chosen in the dialog", same(section, [["Watermark", false], ["End card", true]]), shown(section));
+        t.check("paid, profile: the Export branding section offers Watermark and End card, both ticked", same(section, [["Watermark", true], ["End card", true]]), shown(section));
         const words = await t.d.eval(`(() => { const s = document.querySelector(${q(SECTION)}); return s ? { heading: s.querySelector('h2')?.textContent.trim(), line: s.querySelector('p')?.textContent.replace(/\\s+/g, ' ').trim() } : null; })()`);
         t.check("paid, profile: the section's heading and line, word for word", words?.heading === "Exports" && words?.line === SECTION_LINE, q(words));
         await t.shot("paid-profile-section");
         await expectAsked(t, "paid", from, ASKS_PER_OPENING, "paid, profile, as it opened");
+        await toggle(t, SECTION, "Watermark", false, "paid, profile");
+        const off = await saved(t, uid);
+        t.check("paid: the choice is saved for this account: watermark off, end card on", savedIs(off, false, true), q(off.all));
+        await leaveProfile(t);
+        // The export from the quick view (File menu), which still offers no switch.
+        from = s.seen.length;
+        await openDialog(t, "menu");
+        await expectNotAsked(t, from, "paid, quick view, the watermark off");
+        await expectNothingDrawn(t, "paid, quick view, the watermark off");
+        await exportAndLook(t, "paid", "paid-watermark-off", { mark: "none", card: true });
+
+        // The profile page shows the same choice; the end card turned off there.
+        from = s.seen.length;
+        await openProfile(t, "paid");
+        const chosen = await waitSwitches(t, SECTION);
+        t.check("paid, profile: the section shows Watermark unticked and End card ticked, as chosen", same(chosen, [["Watermark", false], ["End card", true]]), shown(chosen));
+        await expectAsked(t, "paid", from, ASKS_PER_OPENING, "paid, profile again, as it opened");
         await toggle(t, SECTION, "End card", false, "paid, profile");
         const both = await saved(t, uid);
         t.check("paid: saved: watermark off, end card off", savedIs(both, false, false), q(both.all));
@@ -723,20 +732,28 @@ export const scenarios = [
         const kept = await saved(t, uid);
         t.check("paid: after the new start the choice is still saved: watermark off, end card off", savedIs(kept, false, false), q(kept.all));
         from = s.seen.length;
+        await openProfile(t, "paid");
+        const again = await waitSwitches(t, SECTION);
+        t.check("paid, profile after the new start: Watermark and End card both unticked, as left", same(again, [["Watermark", false], ["End card", false]]), shown(again));
+        await expectAsked(t, "paid", from, ASKS_PER_OPENING, "paid, profile after the new start, as it opened");
+        await leaveProfile(t);
+        from = s.seen.length;
         await openDialog(t, "button");
-        const again = await waitSwitches(t, ROW);
         t.check("paid: after the new start the dialog draws its classic view", (await viewOf(t)) === "classic", await viewOf(t));
-        t.check("paid, classic view after the new start: Watermark and End card both unticked, as left", same(again, [["Watermark", false], ["End card", false]]), shown(again));
-        await t.shot("paid-classic-row-after-restart");
-        await expectAsked(t, "paid", from, ASKS_PER_OPENING, "paid, classic view, as it opened");
+        await expectNotAsked(t, from, "paid, classic view after the new start");
+        await expectNothingDrawn(t, "paid, classic view after the new start");
+        await t.shot("paid-classic-view-after-restart");
         await exportAndLook(t, "paid", "paid-both-off", { mark: "none", card: false });
 
-        // The watermark turned back on in the classic view: the half mark again, still no end card.
-        await openDialog(t, "menu");
-        await waitSwitches(t, ROW);
-        await toggle(t, ROW, "Watermark", true, "paid, classic view");
+        // The watermark turned back on on the profile: the half mark again from the classic view, still no end card.
+        await openProfile(t, "paid");
+        await waitSwitches(t, SECTION);
+        await toggle(t, SECTION, "Watermark", true, "paid, profile");
         const back = await saved(t, uid);
         t.check("paid: saved: watermark on, end card off", savedIs(back, true, false), q(back.all));
+        await leaveProfile(t);
+        await openDialog(t, "menu");
+        await expectNothingDrawn(t, "paid, classic view, the watermark back on");
         await exportAndLook(t, "paid", "paid-watermark-back", { mark: "half", card: false });
       } finally {
         await keepEvidence(t);
@@ -784,16 +801,21 @@ export const scenarios = [
         await openDialog(t, "menu");
         await exportAndLook(t, "off", "off-no-plan", { mark: "full", card: true, sameAs: true });
 
-        // A plan that stands while billing is switched off: the choice made while billing was open keeps applying.
+        // A plan that stands while billing is switched off: the choice made on the profile while billing was open keeps applying.
         const kid = s.accounts.kept.userId;
         await signIn(t, "kept");
-        await openDialog(t, "menu");
-        const row = await waitSwitches(t, ROW);
-        t.check("billing open, on a plan: the switches are offered, both ticked", same(row, [["Watermark", true], ["End card", true]]), shown(row));
-        await toggle(t, ROW, "Watermark", false, "billing open, on a plan");
-        await toggle(t, ROW, "End card", false, "billing open, on a plan");
+        await openProfile(t, "kept");
+        const offered = await waitSwitches(t, SECTION);
+        t.check("billing open, on a plan: the profile offers the switches, both ticked", same(offered, [["Watermark", true], ["End card", true]]), shown(offered));
+        await toggle(t, SECTION, "Watermark", false, "billing open, on a plan");
+        await toggle(t, SECTION, "End card", false, "billing open, on a plan");
         const chose = await saved(t, kid);
         t.check("billing open, on a plan: saved: watermark off, end card off", savedIs(chose, false, false), q(chose.all));
+        await leaveProfile(t);
+        from = s.seen.length;
+        await openDialog(t, "menu");
+        await expectNotAsked(t, from, "billing open, on a plan, quick view");
+        await expectNothingDrawn(t, "billing open, on a plan, quick view");
         await closeDialog(t);
         s.set("kept", { billing: null });
         t.note("the server now leaves billing out of this account's /usage (billing switched off); its plan stands");
@@ -847,38 +869,44 @@ export const scenarios = [
         const s = await prepare(t, "ends");
         const uid = s.accounts.ends.userId;
         await reference(t, "ends");
-        // On a plan: both switches ticked (the other accounts' choices on this computer are not this one's); the watermark off.
-        await setView(t, "quick");
+        // On a plan: both switches ticked on the profile (the other accounts' choices on this computer are not this one's); the
+        // watermark turned off there.
         let from = s.seen.length;
-        await openDialog(t, "menu");
-        const row = await waitSwitches(t, ROW);
+        await openProfile(t, "ends");
+        const offered = await waitSwitches(t, SECTION);
         const others = await saved(t, uid);
-        t.check("plan ended, on the plan: this account starts with both switches ticked", same(row, [["Watermark", true], ["End card", true]]), `${shown(row)}; saved on this computer: ${q(others.all)}`);
-        await expectAsked(t, "ends", from, ASKS_PER_OPENING, "on the plan, quick view, as it opened");
-        await toggle(t, ROW, "Watermark", false, "on the plan");
+        t.check("plan ended, on the plan: this account starts with both switches ticked", same(offered, [["Watermark", true], ["End card", true]]), `${shown(offered)}; saved on this computer: ${q(others.all)}`);
+        await expectAsked(t, "ends", from, ASKS_PER_OPENING, "on the plan, profile, as it opened");
+        await toggle(t, SECTION, "Watermark", false, "on the plan");
+        await leaveProfile(t);
+        await setView(t, "quick");
+        from = s.seen.length;
+        await openDialog(t, "menu");
+        await expectNotAsked(t, from, "on the plan, quick view");
+        await expectNothingDrawn(t, "on the plan, quick view");
         await exportAndLook(t, "ends", "ends-on-plan", { mark: "none", card: true });
 
         // The plan ends while the dialog is open.
+        from = s.seen.length;
         await openDialog(t, "button");
-        const before = await waitSwitches(t, ROW);
-        t.check("on the plan: the dialog shows Watermark unticked and End card ticked", same(before, [["Watermark", false], ["End card", true]]), shown(before));
+        await expectNotAsked(t, from, "on the plan, quick view again");
+        await expectNothingDrawn(t, "on the plan, quick view again");
         s.set("ends", { plan: false });
         t.note("the server now says this account has no plan (its policy is a free account's), while the dialog is open");
         await sleep(SETTLE_MS);
-        t.note(`the open dialog still shows: ${shown(await switches(t, ROW))} (drawn from the answer before the plan ended; an open view is not refreshed: art-daddy/backlog#645)`);
         await exportAndLook(t, "ends", "ends-after-plan", { mark: "full", card: true, sameAs: true });
 
         // Afterwards: nothing to switch in either view or on the profile, and the choice stays saved.
         from = s.seen.length;
         await openDialog(t, "menu");
-        await expectAsked(t, "ends", from, ASKS_PER_OPENING, "plan ended, quick view, as it opened");
+        await expectNotAsked(t, from, "plan ended, quick view");
         await expectNothingDrawn(t, "plan ended, quick view");
         await closeDialog(t);
         await setView(t, "classic");
         from = s.seen.length;
         await openDialog(t, "button");
         t.check("plan ended: the dialog draws its classic view", (await viewOf(t)) === "classic", await viewOf(t));
-        await expectAsked(t, "ends", from, ASKS_PER_OPENING, "plan ended, classic view, as it opened");
+        await expectNotAsked(t, from, "plan ended, classic view");
         await expectNothingDrawn(t, "plan ended, classic view");
         await closeDialog(t);
         from = s.seen.length;
@@ -889,13 +917,12 @@ export const scenarios = [
         const kept = await saved(t, uid);
         t.check("plan ended: the choice stays saved on this computer (watermark off, end card on), though it no longer applies", savedIs(kept, false, true), q(kept.all));
 
-        // A plan again: the switches come back as they were left.
+        // A plan again: the switches come back on the profile as they were left.
         s.set("ends", { plan: true });
-        await setView(t, "quick");
-        await openDialog(t, "menu");
-        const back = await waitSwitches(t, ROW);
+        await openProfile(t, "ends");
+        const back = await waitSwitches(t, SECTION);
         t.check("a plan again: the switches come back as left: Watermark unticked, End card ticked", same(back, [["Watermark", false], ["End card", true]]), shown(back));
-        await closeDialog(t);
+        await leaveProfile(t);
       } finally {
         await keepEvidence(t);
       }

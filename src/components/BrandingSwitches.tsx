@@ -1,9 +1,10 @@
-// The two switches a paid plan offers (art-daddy/backlog#12): the corner watermark and the end card. They exist only while paid plans are
+// The two switches a paid plan offers (art-daddy/backlog#12): the corner watermark and the end card. They are a section of the account page
+// and nowhere else; the export window offers no way to turn either off (art-daddy/backlog#910). They exist only while paid plans are
 // open for this account, as the newest /usage reply says (src/api/usage.ts): with billing off nothing of them is asked or drawn, so the app
 // is what it was before billing existed (src/billing/billingOff.test.tsx). Then each is drawn only while the account's export policy says
 // the person may turn it off, and both are on until the person turns one off. The choice is kept on this computer for each account
-// (store/brandingSwitches.ts). An export asks for the policy again when it starts, so a plan that has ended brings the full branding back
-// whatever is ticked here.
+// (store/brandingSwitches.ts). An export reads it, and asks for the policy again, when it starts, so a plan that has ended brings the full
+// branding back whatever is ticked here.
 import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { fetchExportPolicy, type ExportPolicy } from "../api/auth";
@@ -76,28 +77,6 @@ function Boxes({ offer }: { offer: NonNullable<ReturnType<typeof useOffer>> }): 
  *  that opens again draws them only from a new answer. */
 function useBillingOpen(): boolean {
   return useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
-}
-
-/** The export dialog's row. */
-export default function BrandingSwitches(): JSX.Element | null {
-  return useBillingOpen() ? <Row /> : null;
-}
-
-function Row(): JSX.Element | null {
-  const offer = useOffer();
-  if (!offer) return null;
-  return (
-    <div
-      role="group"
-      aria-label="Branding"
-      className="flex items-center gap-3 text-xs text-neutral-400"
-    >
-      <span className="w-20 shrink-0">Branding</span>
-      <div className="flex min-h-9 min-w-0 flex-1 flex-wrap items-center gap-x-4 gap-y-1 text-sm text-neutral-100">
-        <Boxes offer={offer} />
-      </div>
-    </div>
-  );
 }
 
 /** The account page's section. */
