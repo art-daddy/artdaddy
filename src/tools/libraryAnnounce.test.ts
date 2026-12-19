@@ -10,8 +10,10 @@ import {
   LIBRARY_CHANGE_QUIET_MS as QUIET,
   LIBRARY_RETRY_FIRST_MS,
   LIBRARY_RETRY_MOST_MS,
+  type LibraryCommit,
   LibraryFollower,
   holdLibraryAnnouncements,
+  libraryRowsChanged,
   notifyLibraryChanged,
 } from "./libraryAnnounce";
 import type { LibraryClip } from "./store";
@@ -332,5 +334,37 @@ describe("a view kept current from the announcements", () => {
     await vi.advanceTimersByTimeAsync(10 * LIBRARY_RETRY_MOST_MS);
     await v.follower.full();
     expect(v.reads).toHaveLength(1);
+  });
+});
+
+// review-230 r4, blocker 2: rows appended to a library the views were not shown (one another window wrote since) were
+// added to what they showed, so a film the other window linked stayed missing and one it removed stayed listed.
+describe("what an announced commit tells the views", () => {
+  const DIR = "D:/projects/revisions";
+  const row = (id: string): LibraryClip => ({ id, path: `D:/films/${id}.mp4`, external: true });
+
+  it("hands them the rows only when they were appended to the revision last announced, else has them read it whole", () => {
+    const heard: Array<string[] | null> = [];
+    const listen: EventListener = (e) => {
+      const rows = libraryRowsChanged(e, DIR);
+      heard.push(rows && rows.map((c) => String(c.id)));
+    };
+    window.addEventListener("artdaddy:files-changed", listen);
+    try {
+      const commit = (c: LibraryCommit): void => {
+        notifyLibraryChanged(c);
+        vi.advanceTimersByTime(QUIET);
+      };
+      commit({ dir: DIR, wrote: 1, base: 0, rows: [row("a")] }); // nothing of this library announced before
+      commit({ dir: DIR, wrote: 2, base: 1, rows: [row("b")] });
+      commit({ dir: DIR, wrote: 4, base: 3, rows: [row("c")] }); // revision 3 was never announced
+      commit({ dir: DIR, wrote: 5, base: 4, rows: [row("d")] });
+      commit({ dir: DIR, wrote: 6 }); // a commit that is not an append
+      commit({ dir: DIR, wrote: 7, base: 6, rows: [row("e")] });
+      commit({ dir: DIR, wrote: 8, rows: [row("f")] }); // rows that name no revision
+      expect(heard).toEqual([null, ["b"], null, ["d"], null, ["e"], null]);
+    } finally {
+      window.removeEventListener("artdaddy:files-changed", listen);
+    }
   });
 });

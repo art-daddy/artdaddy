@@ -8,6 +8,14 @@
 // again; one that re-read the library on every file of a folder read 1 + 2 + ... + N rows over the
 // folder (review-230 of backlog#740). Any other change (a removal, a relink, a rename, a hand-made
 // event with no detail) is announced as one only a whole re-read can answer.
+//
+// Rows are only handed to the views when they were appended to the revision the views were last
+// told of. Every commit names the revision it wrote, and an append the one it appended to; a view
+// hears only its own window's announcements, in order, so the window's last announced revision is
+// the one its views show. An append to anything else (a library another window or program wrote
+// since, which no announcement here told) is announced as a change to read whole: added to what
+// the views showed, its rows had left a film the other window linked missing, and a film it
+// removed still listed (review-230 r4 of backlog#740, blocker 2).
 import type { LibraryClip } from "./store";
 
 /** TRAILING debounce: changes less than this apart are announced once. Alone it cannot coalesce a
@@ -26,12 +34,25 @@ export interface LibraryChangeDetail {
   changes: { dir: string; rows: LibraryClip[] }[];
 }
 
+/** A commit of the library of the project in `dir`, as its writer announces it: `wrote` is the
+ *  revision the commit made (numbered by the writer, rising in this window). A commit whose one
+ *  change is `rows` appended names them, and `base`, the revision it appended them to. */
+export interface LibraryCommit {
+  dir: string;
+  wrote: number;
+  base?: number;
+  rows?: readonly LibraryClip[];
+}
+
 let timer: ReturnType<typeof setTimeout> | null = null;
 let holds = 0;
 let lastAnnounced = Number.NEGATIVE_INFINITY;
 /** What the next announcement says: everything, or the rows gained per project (latest row per id). */
 let pendingFull = false;
 const pendingRows = new Map<string, Map<string, LibraryClip>>();
+/** By project, the revision of the last commit this window announced: what its views were told, or
+ *  are about to be. */
+const tips = new Map<string, number>();
 
 /** A project folder as announcements compare it: one separator, no trailing one. */
 const dirKey = (dir: string): string =>
@@ -57,21 +78,26 @@ function announce(): void {
   }
 }
 
-/** Tell the UI the library changed: `change` names the rows a project's library GAINED, and nothing
- *  else changed; with no `change`, listeners re-read the whole library. TRAILING debounce, because
- *  the listeners re-list the project. While a batch holds the announcements, a change rides on the
- *  announcement already coming (which fires after the change landed), else on one
- *  {@link BATCH_ANNOUNCE_EVERY_MS} after the last; none is dropped. No-op outside a DOM. */
-export function notifyLibraryChanged(change?: { dir: string; rows: readonly LibraryClip[] }): void {
+/** Tell the UI the library changed. `change` is a commit of a project's library: when its one change
+ *  is rows appended to the revision this window last announced for that project, the views add
+ *  those rows; else, and with no `change` at all, every view reads the library whole again.
+ *  TRAILING debounce, because the listeners re-list the project. While a batch holds the
+ *  announcements, a change rides on the announcement already coming (which fires after the change
+ *  landed), else on one {@link BATCH_ANNOUNCE_EVERY_MS} after the last; none is dropped. No-op
+ *  outside a DOM. */
+export function notifyLibraryChanged(change?: LibraryCommit): void {
   if (typeof window === "undefined") return;
-  if (!change) {
+  const key = change ? dirKey(change.dir) : "";
+  const rows =
+    change?.rows && change.base !== undefined && change.base === tips.get(key) ? change.rows : null;
+  if (change) tips.set(key, change.wrote);
+  if (!rows) {
     pendingFull = true;
     pendingRows.clear();
   } else if (!pendingFull) {
-    const key = dirKey(change.dir);
-    const rows = pendingRows.get(key) ?? new Map<string, LibraryClip>();
-    for (const row of change.rows) rows.set(String(row.id), row);
-    pendingRows.set(key, rows);
+    const pending = pendingRows.get(key) ?? new Map<string, LibraryClip>();
+    for (const row of rows) pending.set(String(row.id), row);
+    pendingRows.set(key, pending);
   }
   if (holds > 0) {
     if (timer) return;

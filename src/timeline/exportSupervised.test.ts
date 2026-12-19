@@ -1707,14 +1707,17 @@ describe("an export outlives a crash of the page", () => {
           await replaceAtCatalogRead(file);
           return result;
         });
-      // A library this window last appended to is read as text, not parsed (libraryCatalog.ts).
+      // An append reads the library once, as text (libraryCatalog.ts); a library not there yet is a
+      // read that fails, and the bytes are replaced at it all the same.
       const readText = registerStore.readText.bind(registerStore);
       const catalogText = vi
         .spyOn(registerStore, "readText")
         .mockImplementation(async (file: string) => {
-          const result = await readText(file);
-          await replaceAtCatalogRead(file);
-          return result;
+          try {
+            return await readText(file);
+          } finally {
+            await replaceAtCatalogRead(file);
+          }
         });
       t.jobs.exit(submitted.job_id, 0);
       if (adopted)

@@ -822,7 +822,8 @@ async function registerLibraryClipInner(
         };
         // sessionLive guard: a write for a closed/superseded session is ABANDONED (returns false), not
         // torn — reject cleanly so the caller maps it + the staged bytes are cleaned below. The one
-        // change is the row appended, so the announcement carries it (libraryAnnounce.ts).
+        // change is the row appended, so the announcement carries it where the views can add it
+        // (libraryCatalog.ts, openLibraryForAppend).
         const committed = await library.append(row);
         if (!committed)
           throw new ProjectClosingError("library.import abandoned — the project session ended");

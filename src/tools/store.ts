@@ -151,8 +151,9 @@ const mb = (n: number): string => `${(n / (1024 * 1024)).toFixed(1)} MB`;
 
 const SET_ASIDE = ".corrupt-";
 
-/** Where {@link readJsonOrRecover} keeps a damaged file: `<path>.corrupt-<time>`. Only it makes
- *  this name, and {@link setAsideOriginal} is the one reader of it. */
+/** Where a damaged file is kept ({@link keepDamagedAside}, for {@link readJsonOrRecover} and an
+ *  append to the library): `<path>.corrupt-<time>`. Only it makes this name, and
+ *  {@link setAsideOriginal} is the one reader of it. */
 export function setAsidePath(path: string, now: number = Date.now()): string {
   return `${path}${SET_ASIDE}${now}`;
 }
@@ -239,14 +240,21 @@ export async function readJsonOrRecover<T>(fs: FsLike, path: string, fallback: T
   try {
     return JSON.parse(raw) as T;
   } catch {
-    const backup = setAsidePath(path);
-    try {
-      if (fs.rename) await fs.rename(path, backup);
-      else await fs.writeTextFile(backup, raw);
-    } catch {
-      /* best-effort preservation; never block the caller */
-    }
+    await keepDamagedAside(fs, path, raw);
     return fallback;
+  }
+}
+
+/** Keep the bytes `raw` of a damaged file aside at {@link setAsidePath}, so a newer build or the
+ *  person can recover them: moved there when the filesystem can rename, else copied. Best-effort:
+ *  it never throws, and never blocks the caller. */
+export async function keepDamagedAside(fs: FsLike, path: string, raw: string): Promise<void> {
+  const backup = setAsidePath(path);
+  try {
+    if (fs.rename) await fs.rename(path, backup);
+    else await fs.writeTextFile(backup, raw);
+  } catch {
+    /* best-effort preservation; never block the caller */
   }
 }
 
@@ -915,6 +923,11 @@ export class ProjectStoreAccess {
    *  file (wraps {@link readJsonOrRecover} so callers never touch the raw fs). */
   readJson<T>(path: string, fallback: T): Promise<T> {
     return readJsonOrRecover<T>(this.fs, path, fallback);
+  }
+  /** Keep the bytes `raw` of a file under the project that is not JSON aside, as {@link readJson}
+   *  does ({@link keepDamagedAside}). */
+  keepDamagedAside(path: string, raw: string): Promise<void> {
+    return keepDamagedAside(this.fs, path, raw);
   }
   /** The raw filesystem, exposed SOLELY for the ProjectRegistry bootstrap — a persistence class that
    *  needs a full FsLike for global-registry + project-dir ops and lives in a module this store can't

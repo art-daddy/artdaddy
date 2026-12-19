@@ -4,10 +4,10 @@
 // writing it out whole would have made, whatever it held, whatever wrote it in between, and the row found under an id
 // is the one a search of its rows would find.
 import fc from "fast-check";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 
 import { endProjectSession } from "./coordinator";
-import { openLibraryForAppend, writeLibraryCatalog } from "./libraryCatalog";
+import { libraryAppendWork, openLibraryForAppend, writeLibraryCatalog } from "./libraryCatalog";
 import { INTERNAL_DIR, joinPath, type LibraryClip, ProjectStoreAccess } from "./store";
 import { MemFs, registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 
@@ -104,22 +104,27 @@ describe("a row appended to the library", () => {
 
   it("parses the library once over a run of appends nothing else wrote in between, and again after a write that did", async () => {
     const fs = new MemFs();
-    fs.files.set(CATALOG, JSON.stringify({ version: 1, clips: [], folders: [] }));
-    registerTestDocument(DIR);
-    const store = new ProjectStoreAccess(DIR, fs);
-    const parsed = vi.spyOn(store, "readJson");
-    const row = (i: number): LibraryClip => ({
+    const row = (i: number | string): LibraryClip => ({
       id: `media_${i}`,
       path: `D:/f/${i}.mp4`,
       external: true,
     });
+    const held = ["a", "b", "c"].map(row);
+    fs.files.set(CATALOG, JSON.stringify({ version: 1, clips: held, folders: [] }));
+    registerTestDocument(DIR);
+    const store = new ProjectStoreAccess(DIR, fs);
+    libraryAppendWork.parsed = 0;
     for (let i = 0; i < 50; i++) await (await openLibraryForAppend(store)).append(row(i));
-    expect(parsed).toHaveBeenCalledTimes(1);
+    // The three rows it held, once: the fifty it gained were spliced in, never parsed.
+    expect(libraryAppendWork.parsed).toBe(3);
     fs.files.set(CATALOG, JSON.stringify(JSON.parse(fs.files.get(CATALOG)!)));
     await (await openLibraryForAppend(store)).append(row(50));
-    expect(parsed).toHaveBeenCalledTimes(2);
+    expect(libraryAppendWork.parsed).toBe(3 + 53);
     const clips = (JSON.parse(fs.files.get(CATALOG)!) as { clips: LibraryClip[] }).clips;
-    expect(clips.map((c) => c.id)).toEqual(Array.from({ length: 51 }, (_, i) => `media_${i}`));
+    expect(clips.map((c) => c.id)).toEqual([
+      ...held.map((c) => c.id),
+      ...Array.from({ length: 51 }, (_, i) => `media_${i}`),
+    ]);
   });
 
   it("writes nothing for a project whose session ended, and the next append still lands on what is on disk", async () => {
