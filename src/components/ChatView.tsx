@@ -20,7 +20,7 @@ import { getUsage, subscribeUsage } from "../api/usage";
 import { BRAND } from "../brand";
 import { isOutOfCredits, pausedWithPlansOpen } from "../lib/outOfCredits";
 import DiscordCreditsCta from "./DiscordCreditsCta";
-import { listProjectFiles } from "../lib/files";
+import { followProjectFiles } from "../lib/libraryFollow";
 import { onOsDragOver, onOsDrop, webOwnsFileDrops } from "../lib/osDrop";
 import {
   acceptDroppedFiles,
@@ -207,7 +207,8 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [media, setMedia] = useState<{ ref: string; name: string; kind: string }[]>([]);
+  // The project's files, for the @ / Add-context picker to list its media from when it opens.
+  const projectFiles = useRef<FileNode[]>([]);
   const [picker, setPicker] = useState<{
     query: string;
     options: MentionOption[];
@@ -304,20 +305,13 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     void send(first, withFootage);
   }, [projectId, transcriptId, aiReady, closing, streaming, uploading, turns, send, attachments]);
 
-  // Media list for the @ / Add-context picker; refetched on import (like FileTree).
+  // The files for the @ / Add-context picker; follows the library like FileTree does. Kept in a ref and their media
+  // listed when the picker opens, so a change to the library does not draw the whole chat again (review-230 r2 of
+  // backlog#740, R2-1).
   useEffect(() => {
+    projectFiles.current = [];
     if (!projectId) return;
-    let cancelled = false;
-    const load = () =>
-      listProjectFiles(projectId)
-        .then((t) => !cancelled && setMedia(collectMediaRefs(t)))
-        .catch(() => undefined);
-    void load();
-    window.addEventListener("artdaddy:files-changed", load);
-    return () => {
-      cancelled = true;
-      window.removeEventListener("artdaddy:files-changed", load);
-    };
+    return followProjectFiles(projectId, { tree: (t) => void (projectFiles.current = t) });
   }, [projectId]);
 
   // Read the LIVE editor state on demand (not via a subscription) so scrubbing
@@ -331,7 +325,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
         playheadFrame: ed.timeline ? frameAtSeconds(ed.playhead, fps) : null,
         selectedRange: ed.selectedRange,
         selectedGap: ed.selectedGap,
-        media,
+        media: collectMediaRefs(projectFiles.current),
       },
       query,
     );

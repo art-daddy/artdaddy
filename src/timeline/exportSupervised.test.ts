@@ -1688,21 +1688,36 @@ describe("an export outlives a crash of the page", () => {
             });
           return receipt;
         });
+      const replaceAtCatalogRead = async (file: string) => {
+        if (
+          phase === "catalog-read" &&
+          registrationRead &&
+          joinPath(file) === joinPath(`${DIR}/internals/library.json`) &&
+          !replaced
+        ) {
+          replaced = true;
+          await t.fs.writeTextFile(DEST, "unrelated replacement bytes");
+        }
+      };
       const readJson = registerStore.readJson.bind(registerStore);
       const catalogRead = vi
         .spyOn(registerStore, "readJson")
         .mockImplementation(async <Value>(file: string, fallback: Value) => {
           const result = await readJson<Value>(file, fallback);
-          if (
-            phase === "catalog-read" &&
-            registrationRead &&
-            joinPath(file) === joinPath(`${DIR}/internals/library.json`) &&
-            !replaced
-          ) {
-            replaced = true;
-            await t.fs.writeTextFile(DEST, "unrelated replacement bytes");
-          }
+          await replaceAtCatalogRead(file);
           return result;
+        });
+      // An append reads the library once, as text (libraryCatalog.ts); a library not there yet is a
+      // read that fails, and the bytes are replaced at it all the same.
+      const readText = registerStore.readText.bind(registerStore);
+      const catalogText = vi
+        .spyOn(registerStore, "readText")
+        .mockImplementation(async (file: string) => {
+          try {
+            return await readText(file);
+          } finally {
+            await replaceAtCatalogRead(file);
+          }
         });
       t.jobs.exit(submitted.job_id, 0);
       if (adopted)
@@ -1723,6 +1738,7 @@ describe("an export outlives a crash of the page", () => {
       mediaRead.mockRestore();
       mediaProbe?.mockRestore();
       catalogRead.mockRestore();
+      catalogText.mockRestore();
       await t.fs.writeTextFile(DEST, "a whole video");
       await adoptExports({ contextFor: t.nextPage });
       await whenExportsSettle();

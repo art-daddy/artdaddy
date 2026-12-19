@@ -25,8 +25,9 @@ import type { Clip, Timeline } from "../timeline/model";
 import type { CommandRunner } from "../tools/command";
 import { setEditorContextSnapshot } from "../tools/editorContext";
 import { projectDirFor } from "../tools/dataRoot";
-import { INTERNAL_DIR, ProjectStoreAccess, setAsideCopies } from "../tools/store";
+import { INTERNAL_DIR, ProjectStoreAccess, setAsideCopies, type LibraryClip } from "../tools/store";
 import { libraryCatalogPath } from "../tools/libraryCatalog";
+import { LibraryFollower, notifyLibraryChanged } from "../tools/libraryAnnounce";
 import { useProjectNotice } from "./projectNotice";
 import { IndexCoordinator } from "./indexCoordinator";
 import { countHandEdits, makeEditorCommands } from "./editorCommands";
@@ -268,46 +269,151 @@ function linkGroupIds(timeline: Timeline | null, clipId: string): string[] {
   return linkGroupIdsOf(timeline, clipId);
 }
 
-/** Load the library catalog's human names (id -> filename) into state, so clip
- *  labels can show "interview.mov" for a clip whose media_ref is a bare id.
- *  `current` guards the commit: a slower refresh must not land on a project that
- *  superseded it. Failures are non-fatal — labels fall back to the raw ref.
+/** What {@link followMedia} follows a library with: its follower, and the linked rows it shows, by
+ *  id, which the check on linked files asks about ({@link watchLinkedFiles}). */
+interface MediaFollow {
+  follower: LibraryFollower;
+  linked: () => LibraryClip[];
+}
+
+/** The library as the editor shows it: each clip's human name (so a clip whose media_ref is a bare
+ *  id shows "interview.mov"), the clips still generating or failed, and the linked clips whose file
+ *  is gone, by the store's offline rule. The offline list rides the names' pass because it needs the
+ *  same catalog rows, and two passes are two answers that can disagree.
  *
- *  Also collects the linked clips whose file is gone, by the store's offline rule. It rides this
- *  pass rather than getting its own because it needs the same catalog rows, and two passes are
- *  two answers that can disagree.
- *
- *  Returns how many are offline, so a caller that just OPENED a project can say so. Nothing
- *  else should: the state is refreshed after every import too, and a toast on each one would
- *  be noise about a fact the library panel already shows. */
-async function refreshMediaNames(
+ *  Read whole on every announcement of a change (tools/libraryAnnounce.ts), one read at a time, so
+ *  an older read never lands over a newer one (review-230 of backlog#740, finding 2), and `live`
+ *  guards each commit, so a read that a newer load superseded lands nowhere. A read that fails
+ *  leaves what is shown and is made again (tools/libraryAnnounce.ts); labels fall back to the raw
+ *  ref meanwhile. `after` runs each time the offline list was brought up to date. */
+function followMedia(
   store: ProjectStoreAccess,
-  current: () => boolean,
+  live: () => boolean,
   set: (partial: Partial<EditorState>) => void,
-): Promise<number> {
-  try {
-    const names: Record<string, string> = {};
-    const status: Record<string, string> = {};
-    const offline: string[] = [];
-    for (const c of await store.listClips()) {
-      const id = String(c.id ?? "");
-      if (!id) continue;
-      const name =
-        String(c.filename ?? "").trim() ||
-        String(c.path ?? "")
-          .split(/[\\/]/)
-          .pop();
-      if (name) names[id] = name;
-      const st = typeof c.status === "string" ? c.status : "";
-      if (st === "generating" || st === "failed") status[id] = st;
-      if (await store.isOffline(c)) offline.push(id);
+  after: () => void = () => {},
+): MediaFollow {
+  const nameOf = (c: LibraryClip): string =>
+    String(c.filename ?? "").trim() ||
+    String(c.path ?? "")
+      .split(/[\\/]/)
+      .pop() ||
+    "";
+  const statusOf = (c: LibraryClip): string => {
+    const st = typeof c.status === "string" ? c.status : "";
+    return st === "generating" || st === "failed" ? st : "";
+  };
+  /** The linked rows shown, by id: what this follower last published. */
+  let linked = new Map<string, LibraryClip>();
+  const follower = new LibraryFollower({
+    live,
+    full: async () => {
+      const clips = await store.readClips();
+      // Every linked file in one check (backlog#740).
+      const gone = await store.offlineIds(clips);
+      if (!live()) return;
+      const names: Record<string, string> = {};
+      const status: Record<string, string> = {};
+      const offline = new Set<string>();
+      const nextLinked = new Map<string, LibraryClip>();
+      for (const c of clips) {
+        const id = String(c?.id ?? "");
+        if (!id) continue;
+        const name = nameOf(c);
+        if (name) names[id] = name;
+        else delete names[id];
+        const st = statusOf(c);
+        if (st) status[id] = st;
+        else delete status[id];
+        if (gone.has(c.id)) offline.add(id);
+        else offline.delete(id);
+        if (c.external) nextLinked.set(id, c);
+        else nextLinked.delete(id);
+      }
+      linked = nextLinked;
+      set({ mediaNames: names, mediaStatus: status, mediaOffline: [...offline] });
+      after();
+    },
+  });
+  return { follower, linked: () => [...linked.values()] };
+}
+
+/** How often an open project asks whether its linked files are still where they were, while it is
+ *  on screen. A file that goes or comes back without a change to its row is noticed by no
+ *  announcement (review-230 r2, R2-4). */
+export const LINKED_CHECK_EVERY_MS = 60_000;
+
+/** Ask whether `linked` files are where they were: when the window gets the focus, when it is shown
+ *  again, and every {@link LINKED_CHECK_EVERY_MS} while it is shown; one check at a time, a check
+ *  asked for meanwhile running once after it. Every file found is handed to `back`, the indexer's
+ *  retry, whether or not its badge changed: work that found its file gone may be waiting for it
+ *  (review-230 r3, finding 2). Only while the library still links it there, though: a film removed
+ *  or relinked while the check ran is not handed back (review-230 r4, finding 4). When a file went
+ *  or came back, the library is announced as changed, so every view reads it again and the indexer
+ *  sweeps. Returns the stop. */
+function watchLinkedFiles(
+  store: ProjectStoreAccess,
+  linked: () => LibraryClip[],
+  shown: () => readonly string[],
+  live: () => boolean,
+  back: (rows: readonly LibraryClip[]) => void,
+): () => void {
+  let checking = false;
+  let again = false;
+  let stopped = false;
+  const check = async (): Promise<void> => {
+    if (stopped || !live()) return;
+    if (checking) {
+      again = true;
+      return;
     }
-    if (current()) set({ mediaNames: names, mediaStatus: status, mediaOffline: offline });
-    return offline.length;
+    checking = true;
+    try {
+      do {
+        again = false;
+        const rows = linked();
+        if (rows.length === 0) continue;
+        const gone = await store.offlineIds(rows);
+        if (stopped || !live()) return;
+        const still = new Map(linked().map((c) => [String(c.id), c.path]));
+        back(rows.filter((c) => !gone.has(c.id) && still.get(String(c.id)) === c.path));
+        // Compared over the rows asked about: one the library gained meanwhile is not news.
+        const asked = new Set(rows.map((c) => String(c.id)));
+        const was = new Set(shown().filter((id) => asked.has(id)));
+        if (gone.size !== was.size || [...gone].some((id) => !was.has(id))) {
+          notifyLibraryChanged();
+          return;
+        }
+      } while (again && !stopped);
+    } catch {
+      /* asked again on the next focus or tick */
+    } finally {
+      checking = false;
+    }
+  };
+  const hidden = (): boolean => typeof document !== "undefined" && document.hidden === true;
+  const onFocus = (): void => void check();
+  const onVisible = (): void => {
+    if (!hidden()) void check();
+  };
+  const tick = setInterval(() => {
+    if (!hidden()) void check();
+  }, LINKED_CHECK_EVERY_MS);
+  try {
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisible);
   } catch {
-    /* catalog unreadable — labels fall back to the ref */
-    return 0;
+    /* non-DOM env (tests) */
   }
+  return () => {
+    stopped = true;
+    clearInterval(tick);
+    try {
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisible);
+    } catch {
+      /* non-DOM */
+    }
+  };
 }
 
 const offlineNotice = (n: number): string =>
@@ -341,6 +447,8 @@ const editorCreator: StateCreator<EditorState> = (set, get) => {
   // superseded it, while NEVER superseding a DIFFERENT project's instance (registry
   // below). A bare projectId check can't tell two activations of one id apart (R6-3).
   let loadSeq = 0;
+  /** The current load's library follower and the store it reads (followMedia above). */
+  let media: { store: ProjectStoreAccess; follow: MediaFollow } | null = null;
   return {
     projectId: null,
     store: null,
@@ -365,9 +473,13 @@ const editorCreator: StateCreator<EditorState> = (set, get) => {
     mediaOffline: [],
     refreshMedia: () => {
       const store = get().store;
-      const pid = get().projectId;
       if (!store) return;
-      void refreshMediaNames(store, () => get().projectId === pid, set);
+      if (media?.store === store) void media.follow.follower.full();
+      else {
+        // A store no load follows (yet): read it once, and follow it no further.
+        const once = followMedia(store, () => get().store === store, set).follower;
+        void once.full().finally(() => once.stop());
+      }
       // Media that just landed was skipped by every earlier sweep (it had no file), so this is
       // its first chance at a proxy.
       void get()._index?.sweep(get().timeline, get().playhead);
@@ -378,6 +490,7 @@ const editorCreator: StateCreator<EditorState> = (set, get) => {
 
     load: async (projectId) => {
       const seq = ++loadSeq; // this activation's generation (see loadSeq above)
+      media = null;
       get()._unsub?.();
       get()._index?.dispose();
       // Clear store + timeline at the START (not only at the commit below): projectId
@@ -460,6 +573,21 @@ const editorCreator: StateCreator<EditorState> = (set, get) => {
         // attach / paste) fires "artdaddy:files-changed"; re-sweep so the new library
         // asset gets its proxy right away instead of on the next reload.
         let offlineNoticeShown: string | null = null;
+        const follow = followMedia(
+          store,
+          () => loadSeq === seq,
+          set,
+          () => {
+            // The open-time notice must stay true after a relink; one that replaced it is not ours.
+            const notice = useProjectNotice.getState();
+            if (offlineNoticeShown === null || notice.message !== offlineNoticeShown) return;
+            const n = get().mediaOffline.length;
+            offlineNoticeShown = n > 0 ? offlineNotice(n) : null;
+            if (offlineNoticeShown) notice.notify(offlineNoticeShown);
+            else notice.clear();
+          },
+        );
+        const { follower } = follow;
         const onFilesChanged = () => {
           if (get().projectId !== projectId) return;
           // A relink changes the file a ref names, and the preview memoised its URLs and audio
@@ -467,15 +595,7 @@ const editorCreator: StateCreator<EditorState> = (set, get) => {
           clearSourceUrlCache();
           previewAudio()?.forgetUnresolved();
           void index.sweep(get().timeline, get().playhead);
-          void refreshMediaNames(store, () => get().projectId === projectId, set).then((n) => {
-            // The open-time notice must stay true after a relink; one that replaced it is not ours.
-            const notice = useProjectNotice.getState();
-            if (get().projectId !== projectId || offlineNoticeShown === null) return;
-            if (notice.message !== offlineNoticeShown) return;
-            offlineNoticeShown = n > 0 ? offlineNotice(n) : null;
-            if (offlineNoticeShown) notice.notify(offlineNoticeShown);
-            else notice.clear();
-          });
+          void follower.full();
           const cur = get().timeline;
           if (cur && !get().gestureActive) set({ timeline: { ...cur } });
         };
@@ -484,8 +604,18 @@ const editorCreator: StateCreator<EditorState> = (set, get) => {
         } catch {
           /* non-DOM env (tests) */
         }
+        // A linked file that goes or comes back changes no row, so no announcement says it.
+        const unwatch = watchLinkedFiles(
+          store,
+          follow.linked,
+          () => get().mediaOffline,
+          () => loadSeq === seq,
+          (rows) => index.filesBack(rows),
+        );
         const unsubAll = () => {
           unsub();
+          follower.stop();
+          unwatch();
           try {
             window.removeEventListener("artdaddy:files-changed", onFilesChanged);
           } catch {
@@ -507,16 +637,18 @@ const editorCreator: StateCreator<EditorState> = (set, get) => {
           return "superseded";
         }
         set({ store, timeline, loading: false, _unsub: unsubAll, _index: index });
+        media = { store, follow };
         if (timeline) void index.sweep(timeline, get().playhead);
         // Say it ONCE, on open. Referenced media can walk away between sessions with nothing
         // to notice: the library panel does show it, but only to someone who thinks to look
         // there, and a user who does not hits a clip that plays as black and reads it as the
         // app losing their work. A damaged library file comes first: it is why media is missing,
         // and it is said on every open while its copy is kept aside.
-        void refreshMediaNames(store, () => loadSeq === seq, set).then(async (offline) => {
+        void follower.full().then(async () => {
           if (loadSeq !== seq) return;
           const damaged = await keptAsideLibrary(store);
           if (loadSeq !== seq) return;
+          const offline = get().mediaOffline.length;
           if (damaged) useProjectNotice.getState().notify(damagedLibraryNotice(damaged));
           else if (offline > 0) {
             offlineNoticeShown = offlineNotice(offline);
@@ -682,6 +814,7 @@ const editorCreator: StateCreator<EditorState> = (set, get) => {
 
     dispose: () => {
       loadSeq++; // retire any in-flight load()/reload() so it can't reinstall its store/index after teardown (R7-2)
+      media = null;
       const prev = get().store;
       if (prev) void closeProjectSession(prev.projectDir); // end the editing session (bump the session gen + drop undo stacks synchronously; drain in the background) so a reopen starts fresh and no commit races the close (R11 f/u #10)
       get()._unsub?.();
@@ -784,13 +917,16 @@ function useEditorHook<T>(selector: (s: EditorState) => T): T {
 }
 type EditorSetState = StoreApi<EditorState>["setState"];
 /** The active-project editor view: `useEditor(sel)` subscribes reactively;
- *  `useEditor.getState()/.setState()` read/write the ACTUAL active instance (not a mirror). */
+ *  `useEditor.getState()/.setState()` read/write the ACTUAL active instance (not a mirror), and
+ *  `useEditor.subscribe()` hears every change of the instance active when it is called. */
 export const useEditor = Object.assign(useEditorHook, {
   getState: (): EditorState => activeEditorStore().getState(),
   setState: ((...args: Parameters<EditorSetState>) =>
     (activeEditorStore().setState as (...a: Parameters<EditorSetState>) => void)(
       ...args,
     )) as EditorSetState,
+  subscribe: (listener: (s: EditorState, prev: EditorState) => void): (() => void) =>
+    activeEditorStore().subscribe(listener),
 });
 
 /** Make `projectId` the active project: point the view at its instance and load its

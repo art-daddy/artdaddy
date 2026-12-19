@@ -9,7 +9,13 @@
 import { isWebUrl } from "../../scripts/webUrl.mjs";
 import type { ClientToolContext } from "./context";
 import type { ClientToolRegistry } from "./registry";
-import { INTERNAL_DIR, joinPath, type DirEntry, type ProjectStoreAccess } from "./store";
+import {
+  INTERNAL_DIR,
+  joinPath,
+  type DirEntry,
+  type LibraryClip,
+  type ProjectStoreAccess,
+} from "./store";
 import { isMutationRejected, runProjectMutation } from "./coordinator";
 import {
   MutationAbortedError,
@@ -34,7 +40,13 @@ import { ImportRefusal, importDoor, importReasonOf } from "../media/importReason
 import { reportMediaImport } from "../api/appEvents";
 import { recordImport, type ImportReason } from "../api/editorEvents";
 import { projectIdOfDir } from "./dataRoot";
-import { writeLibraryCatalog } from "./libraryCatalog";
+import {
+  holdLibraryAnnouncements,
+  openLibraryForAppend,
+  writeLibraryCatalog,
+} from "./libraryCatalog";
+import type { CallProgress } from "../store/liveWait";
+import { stoppedAnswer } from "../lib/stopped";
 import { projectReferences } from "./mediaGc";
 import { indexImportedSource, transcriptQueueStatus, type QueueStatus } from "./transcriptQueue";
 import {
@@ -374,8 +386,9 @@ export async function stageByPath(
   store: ProjectStoreAccess,
   path: string,
   owned: boolean,
+  onRead?: (read: number, total: number) => void,
 ): Promise<StagedFile> {
-  const probe = await store.probeMedia(path, HEAD_BYTES);
+  const probe = await store.probeMedia(path, HEAD_BYTES, onRead);
   if (!probe) throw new Error("this platform cannot import without loading the file");
   return {
     id12: probe.id12,
@@ -400,8 +413,9 @@ export async function stageByPath(
 export async function fileForLibrary(
   store: ProjectStoreAccess,
   path: string,
+  onRead?: (read: number, total: number) => void,
 ): Promise<Uint8Array | StagedFile> {
-  return store.canStreamImport ? stageByPath(store, path, false) : store.readBytes(path);
+  return store.canStreamImport ? stageByPath(store, path, false, onRead) : store.readBytes(path);
 }
 
 /** Where ONE execution of a tool writes its output: a folder of its own in the project's cache, made
@@ -732,7 +746,6 @@ async function registerLibraryClipInner(
     await staged?.discard();
   }
 
-  const catPath = joinPath(store.projectDir, INTERNAL_DIR, "library.json");
   // The catalog row is authoritative document state, so its READ-MODIFY-WRITE commits through the
   // SHARED project-mutation executor (the AUTHORITY document's MutationGate) — the SAME boundary as
   // timeline + library_op edits — NOT a private lock. During close the gate REJECTS it (blocker 1: a
@@ -740,18 +753,15 @@ async function registerLibraryClipInner(
   // signal fence rejects a superseded/Stopped agent publish; and the write honors sessionLive so a
   // stale store (a zombie job whose session ended post-eviction, past the drain window) is abandoned
   // even on the no-document fallback. registerLibraryClip never nests inside a lease, so no self-deadlock.
+  // The catalog is read once for the append, and one that cannot be read refuses it with nothing
+  // written (libraryCatalog.ts, openLibraryForAppend; review-230 r4 of backlog#740, blocker 1).
   try {
     const entry = await runProjectMutation(
       store.projectDir,
       "library.import",
       async (_doc, gctx) => {
-        const cat = await store.readJson<{
-          version?: number;
-          clips?: Record<string, unknown>[];
-          folders?: unknown[];
-        }>(catPath, { version: 1, clips: [], folders: [] });
-        cat.clips ??= [];
-        const already = cat.clips.find((c) => c && c.id === id);
+        const library = await openLibraryForAppend(store);
+        const already = library.find(id);
         if (source?.kind === "export") {
           const expected = source.identity as
             { sha256?: unknown; size?: unknown } | null | undefined;
@@ -798,7 +808,7 @@ async function registerLibraryClipInner(
             existed: true,
           };
 
-        cat.clips.push({
+        const row: LibraryClip = {
           id,
           filename: filename || `${id}${ext}`,
           path: rel,
@@ -809,10 +819,10 @@ async function registerLibraryClipInner(
           added_at: Date.now() / 1000,
           ...(source ? { source } : {}),
           ...(opts?.notes ? { notes: opts.notes } : {}),
-        });
+        };
         // sessionLive guard: a write for a closed/superseded session is ABANDONED (returns false), not
         // torn — reject cleanly so the caller maps it + the staged bytes are cleaned below.
-        const committed = await writeLibraryCatalog(store, cat);
+        const committed = await library.append(row);
         if (!committed)
           throw new ProjectClosingError("library.import abandoned — the project session ended");
         gctx?.markCommitted(); // a real catalog change advances the document revision
@@ -1079,6 +1089,15 @@ function joinExternal(dir: string, name: string): string {
   return `${dir.replace(/[\\/]+$/, "")}/${name}`;
 }
 
+/** Tell a caller how far its call has got. A watcher that cannot be told must never cost the import. */
+function tellCaller(progress: ((p: CallProgress) => void) | undefined, p: CallProgress): void {
+  try {
+    progress?.(p);
+  } catch {
+    /* never cost the import */
+  }
+}
+
 /** import_media `source.path`: LINK a local file — or every media file in a local
  *  directory — into the library IN PLACE (read-only reference, never copied). Bytes
  *  are read ONLY to compute the content-hash id; the recorded path stays the external
@@ -1091,7 +1110,13 @@ async function importFromPath(
   args: Args,
   mime: string,
   note: string | undefined,
-  opts?: { origin?: MutationOrigin; signal?: AbortSignal },
+  opts?: {
+    origin?: MutationOrigin;
+    signal?: AbortSignal;
+    /** Told as each file of a folder settles and as the bytes of a file are hashed (tools/context.ts
+     *  `progress`). */
+    progress?: (progress: CallProgress) => void;
+  },
 ): Promise<Result> {
   if (!(await store.exists(path))) return { ok: false, error: `no file or directory at '${path}'` };
   const provenance =
@@ -1120,19 +1145,26 @@ async function importFromPath(
     }
     // Referenced in place, so the bytes are never copied — they only need hashing for a stable
     // media_ref, which the native probe does by streaming. `readBytes` is the fallback for
-    // platforms with no probe, and its own ceiling refuses anything media-sized.
+    // platforms with no probe, and its own ceiling refuses anything media-sized. The bytes hashed
+    // are told as they go: one film can take longer to hash than an outside agent waits (#747).
+    if (opts?.signal?.aborted) return stoppedAnswer();
     let src: Uint8Array | StagedFile;
     try {
-      src = await fileForLibrary(store, path);
+      src = await fileForLibrary(store, path, (read) =>
+        tellCaller(opts?.progress, { done: 0, total: 1, unit: "files", work: read }),
+      );
     } catch (e) {
+      if (opts?.signal?.aborted) return stoppedAnswer();
       return { ok: false, error: `could not read '${path}': ${(e as Error)?.message ?? e}` };
     }
+    if (opts?.signal?.aborted) return stoppedAnswer();
     if (src instanceof Uint8Array && !src.length)
       return { ok: false, error: `linked file '${path}' was empty` };
     let entry: LibEntry;
     try {
       entry = await registerLibraryClip(store, src, filename, kind, provenance, path, opts);
     } catch (e) {
+      if (opts?.signal?.aborted) return stoppedAnswer();
       if (isMutationRejected(e))
         return { ok: false, error: "link: not written — the project is closing" };
       throw e;
@@ -1180,26 +1212,80 @@ async function importFromPath(
   const imported: Result[] = [];
   const libEntries: LibEntry[] = [];
   const failed: { filename: string; error: string }[] = [];
-  for (const e of mediaFiles) {
-    const child = joinExternal(path, e.name);
-    try {
-      const src = await fileForLibrary(store, child);
-      if ((isStaged(src) ? src.size : src.length) === 0) {
-        failed.push({ filename: e.name, error: "empty file" });
-        continue;
+  // Each file's catalog write announces, and every announcement re-reads the project in the
+  // editor, the library panel and the chat: held to one a second for the folder (backlog#740).
+  // Each file is reported as it settles, and the bytes hashed as they go, so a caller's wait can
+  // tell a long folder, or one long film, from a stuck one (backlog#747).
+  const total = mediaFiles.length;
+  let settled = 0;
+  /** Bytes hashed: of the files settled, and of the one being hashed. Only ever grows. */
+  let hashed = 0;
+  let reading = 0;
+  const tell = (): void =>
+    tellCaller(opts?.progress, { done: settled, total, unit: "files", work: hashed + reading });
+  const onRead = (read: number): void => {
+    if (!(read > reading)) return;
+    reading = read;
+    tell();
+  };
+  // Stop ends the folder where it is: no file after it is hashed or written, what is already in the
+  // library stays there, and the answer is Stop's (lib/stopped.ts), not one failure per file left.
+  let stopped = false;
+  const stopping = (): boolean => (stopped ||= opts?.signal?.aborted === true);
+  const release = holdLibraryAnnouncements();
+  try {
+    tell();
+    for (const e of mediaFiles) {
+      if (stopping()) break;
+      const child = joinExternal(path, e.name);
+      reading = 0;
+      try {
+        const src = await fileForLibrary(store, child, onRead);
+        if (stopping()) break;
+        const size = isStaged(src) ? src.size : src.length;
+        reading = Math.max(reading, size);
+        if (size === 0) failed.push({ filename: e.name, error: "empty file" });
+        else {
+          const kind = kindOf(extOf(e.name))!;
+          const entry = await registerLibraryClip(
+            store,
+            src,
+            e.name,
+            kind,
+            provenance,
+            child,
+            opts,
+          );
+          libEntries.push(entry);
+          imported.push({
+            media_ref: entry.id,
+            filename: entry.filename,
+            kind: entry.kind,
+            existed: entry.existed,
+          });
+        }
+      } catch (err) {
+        if (stopping()) break; // Stop's own abort: this file did not fail
+        failed.push({ filename: e.name, error: String(err) });
       }
-      const kind = kindOf(extOf(e.name))!;
-      const entry = await registerLibraryClip(store, src, e.name, kind, provenance, child, opts);
-      libEntries.push(entry);
-      imported.push({
-        media_ref: entry.id,
-        filename: entry.filename,
-        kind: entry.kind,
-        existed: entry.existed,
-      });
-    } catch (err) {
-      failed.push({ filename: e.name, error: String(err) });
+      hashed += reading;
+      reading = 0;
+      settled += 1;
+      tell();
     }
+  } finally {
+    release();
+  }
+  if (stopped) {
+    return {
+      ...stoppedAnswer(),
+      imported,
+      count: imported.length,
+      ...(failed.length ? { failed } : {}),
+      note:
+        `Stopped after ${settled} of ${total} files: ${imported.length} linked into the library stay ` +
+        `there, and the rest of '${path}' was not linked.`,
+    };
   }
   if (!imported.length) {
     return {
@@ -1261,6 +1347,7 @@ export async function importMediaTool(args: Args, ctx: ClientToolContext | null)
     return importFromPath(ctx.store, pathIn, args, mime, linkNote, {
       origin: ctx.origin,
       signal: ctx.signal,
+      progress: ctx.progress,
     });
   }
   // url/bytes are alternative COPY sources (path was handled above). Keep the most concrete USABLE
