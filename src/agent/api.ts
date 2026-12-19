@@ -318,20 +318,28 @@ async function streamRound(
   if (!res.body) throw new Error("no response body for the inference stream");
 
   let result: RoundResultDTO | null = null;
-  await readSSE(
-    res.body,
-    ({ event, data }) => {
-      if (event === "delta") onDelta(data as RoundDelta);
-      else if (event === "timing") {
-        try {
-          observer?.timing?.(data);
-        } catch {
-          /* a stopwatch must never cost a round its answer */
-        }
-      } else if (event === "result") result = data as RoundResultDTO;
-    },
-    { idleMs: STREAM_IDLE_MS },
-  );
+  try {
+    await readSSE(
+      res.body,
+      ({ event, data }) => {
+        if (event === "delta") onDelta(data as RoundDelta);
+        else if (event === "timing") {
+          try {
+            observer?.timing?.(data);
+          } catch {
+            /* a stopwatch must never cost a round its answer */
+          }
+        } else if (event === "result") result = data as RoundResultDTO;
+      },
+      { idleMs: STREAM_IDLE_MS },
+    );
+  } catch (e) {
+    // The round's whole answer arrived before the connection failed (it dropped, stalled or ran out of time after the
+    // last frame): the server has settled the round, so its answer stands, a credit refusal included. Reported as the
+    // connection's failure instead, the round was sent again by Auto or Try again and paid for twice
+    // (art-daddy/backlog#899). Only the person's own Stop still ends it. A failure before that frame is still a failure.
+    if (!result || userSignal?.aborted) throw e;
+  }
   if (!result) throw new Error("the inference stream ended without a result");
   const terminal = result as RoundResultDTO;
   if (terminal.credit_limit) {
