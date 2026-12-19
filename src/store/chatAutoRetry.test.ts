@@ -384,6 +384,7 @@ describe("what Auto never sends again by itself", () => {
 
   it.each([
     ["a refusal of the content", () => failed("content_policy")],
+    ["a chat too long for the model", () => failed("context_too_long")],
     ["the AI service's own rate limit", () => failed("provider_busy")],
     ["our server still busy after the app's own waits", () => thrown(new RateLimitError())],
     [
