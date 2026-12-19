@@ -50,6 +50,7 @@ import { formatDate, formatUsd } from "./format";
 import { __resetIntents } from "./intents";
 import { SUPPORT } from "./messages";
 import type { BillingState, CheckoutView, PlanInfo } from "./types";
+import { __resetComposer, keepHomeDraft, keptHomeDraft } from "../store/composer";
 
 const usageWith = (extra: Partial<UsageState> = {}): UsageState => ({
   metered: true,
@@ -210,6 +211,37 @@ describe("the screen exists only where billing does", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent(/couldn't reach the server/);
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
     expect(await screen.findByText("Credits")).toBeInTheDocument();
+  });
+});
+
+// Review of art-daddy/artdaddy#235: the page opens in place of the screen the person was typing on (a project's chat box,
+// or the prompt on Home), and that screen starts from its unsent draft after Back. Without billing the page shows
+// nothing, and nothing comes back.
+describe("the draft of the screen it opened in place of", () => {
+  const draft = { text: "A trailer for the trip", footage: [], aspect: "9:16" };
+  afterEach(__resetComposer);
+
+  it("comes back once the page has shown", async () => {
+    keepHomeDraft(draft);
+    expect(keptHomeDraft()).toBeNull();
+    const page = await open();
+    page.unmount();
+    expect(keptHomeDraft()).toEqual(draft);
+  });
+
+  it("does not come back from a page that showed nothing because billing is not open", async () => {
+    keepHomeDraft(draft);
+    mocks.usage = usageWith({ billing: undefined });
+    const h = harness();
+    endBilling();
+    const page = render(
+      <MemoryRouter>
+        <BillingPage store={h.store} />
+      </MemoryRouter>,
+    );
+    await act(async () => {});
+    page.unmount();
+    expect(keptHomeDraft()).toBeNull();
   });
 });
 

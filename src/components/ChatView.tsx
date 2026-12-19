@@ -32,7 +32,7 @@ import {
   MEDIA_RE,
 } from "../lib/upload";
 import { useChat } from "../store/chat";
-import { isDraft, useComposer } from "../store/composer";
+import { isDraft, keepDraft, keptDraft, useComposer } from "../store/composer";
 import { effortsFor } from "../store/chatControls";
 import { compactNow, provideCompactNow } from "../store/compactNow";
 import { openCompactDialog } from "../store/compactDialog";
@@ -87,6 +87,7 @@ import SpeechCardPane from "./SpeechCardPane";
 import { buildRows, type SummaryContext } from "./toolSummary";
 import { STARTER_PROMPTS } from "./starterPrompts";
 import { jobNoteSummary } from "./jobNoteSummary";
+import NotEnoughCreditsLink from "./NotEnoughCreditsLink";
 import { Button, cn } from "./ui";
 import McpChip from "./McpChip";
 import { useProjectNotice } from "../store/projectNotice";
@@ -197,8 +198,10 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   const openSignIn = () => void startDesktopSignIn();
   const verifyAuth = useAuth((s) => s.verify);
   const aiReady = aiStatus === "unlocked";
-  const [text, setText] = useState("");
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  // What this project's box held when Plans & credits opened in its place (store/composer.ts): it starts there.
+  const [kept] = useState(() => (projectId ? keptDraft(projectId) : null));
+  const [text, setText] = useState(kept?.text ?? "");
+  const [attachments, setAttachments] = useState<Attachment[]>(kept?.attachments ?? []);
   const [uploading, setUploading] = useState(false);
   // The documents the reader is reading now (store/documentReader.ts), by name: each shows on its chip until it is
   // attached, and nothing is sent before they are.
@@ -217,12 +220,20 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   const [reportingTurn, setReportingTurn] = useState<string | null>(null);
 
   // The wake for words the assistant was told were not ready must not start a turn while a draft sits in the box (text,
-  // a file attached, or a chip added), so the box says here whether it holds one. Cleared when the pane goes: nothing is
-  // left to protect.
+  // a file attached, or a chip added), so the box says here whether it holds one. Cleared when the pane goes: the draft
+  // waits in store/composer.ts and no box is left to protect.
   useEffect(() => {
     useComposer.getState().setDraft(isDraft(text, attachments.length + pendingMentions.length));
   }, [text, attachments.length, pendingMentions.length]);
   useEffect(() => () => useComposer.getState().setDraft(false), []);
+  // The kept draft's chips go back where chips live (the chat store, which a reopened project starts empty), before the
+  // box first says what it holds below.
+  useEffect(() => {
+    for (const m of kept?.mentions ?? []) addMention(m);
+  }, [kept, addMention]);
+  useEffect(() => {
+    if (projectId) keepDraft(projectId, { text, attachments, mentions: pendingMentions });
+  }, [projectId, text, attachments, pendingMentions]);
   const projectDir = useEditor((s) => s.store?.projectDir ?? null);
 
   useLayoutEffect(() => {
@@ -691,6 +702,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                   <div className="max-w-[90%] rounded-md border border-neutral-800 bg-neutral-900/60 px-3 py-1.5 text-center text-[11px] text-neutral-400">
                     {jobNoteSummary(turn.userText, { paused: creditsPaused, plans: plansOpen })}
                     {isOutOfCredits(turn.userText) && <DiscordCreditsCta className="block" />}
+                    <NotEnoughCreditsLink text={turn.userText} className="block" />
                   </div>
                 </div>
               ) : (
