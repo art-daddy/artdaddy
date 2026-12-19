@@ -4,7 +4,14 @@ import { useEffect, useSyncExternalStore } from "react";
 import { useNavigate } from "react-router-dom";
 
 import { signOutDesktop } from "../api/desktopAuth";
-import { formatCredits, getUsage, refreshUsage, subscribeUsage } from "../api/usage";
+import {
+  formatCredits,
+  formatCreditsLeft,
+  getUsage,
+  refreshUsage,
+  subscribeUsage,
+  withoutFreeCredits,
+} from "../api/usage";
 import { BRAND } from "../brand";
 import { formatDate } from "../billing/format";
 import { freeGrantMessage } from "../billing/messages";
@@ -89,16 +96,22 @@ export default function ProfilePage() {
           <h2 className="text-sm font-semibold text-ink">Credits</h2>
           {usage.metered ? (
             <div className="mt-2">
-              <Row label="Remaining" value={formatCredits(usage.remaining)} />
+              <Row label="Remaining" value={formatCreditsLeft(usage.remaining)} />
               <Row label="Used" value={formatCredits(usage.used)} />
               <Row label="Limit" value={formatCredits(usage.limit)} />
               {usage.over && (
                 <p className="mt-2 text-xs text-red-400">
                   {usage.billing !== undefined ? (
                     // Where paid plans are open: the case as the agent says it, and the way to the plans, which also
-                    // keep working while free AI is paused for everyone.
+                    // keep working while free AI is paused for everyone. An account at a limit of 0 with no paid
+                    // credits on record is out of credits, never at a limit it reached, and the line below says why
+                    // when the balance gives a reason.
                     <>
-                      {usage.globalPaused ? FREE_AI_PAUSED : CREDIT_LIMIT_REACHED}{" "}
+                      {usage.globalPaused
+                        ? FREE_AI_PAUSED
+                        : withoutFreeCredits(usage)
+                          ? OUT_OF_CREDITS
+                          : CREDIT_LIMIT_REACHED}{" "}
                       <DiscordCreditsCta />
                     </>
                   ) : usage.globalPaused ? (

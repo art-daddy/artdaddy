@@ -58,6 +58,7 @@ import DiscordCreditsCta from "../components/DiscordCreditsCta";
 import ProfilePage from "../components/ProfilePage";
 import StatusBar from "../components/StatusBar";
 import { endBilling, grantBilling } from "../test/billingKit";
+import serverFixtures from "./fixtures/server.json";
 import { __resetBillingRequests, billingRequestVersion, takeBillingRequest } from "./returnLink";
 
 const usageWith = (extra: Partial<UsageState> = {}): UsageState => ({
@@ -264,5 +265,69 @@ describe("the profile page", () => {
     expect(screen.queryByText(/Credit limit|Out of credits|AI generation is paused/)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
     expect(takeBillingRequest()).toMatchObject({ version: 1, kind: "open" });
+  });
+
+  // An account the server gives no free credits, with no paid credits on record, is out of credits, never at a limit it
+  // reached (art-daddy/backlog#800), and the balance's reason says why. From the balances the billing server reports.
+  it.each(["device_claimed", "grants_paused", "no_device", "unavailable"])(
+    "never tells an account with no free credits (%s) that it reached its credit limit",
+    (reason) => {
+      const samples = serverFixtures.samples as unknown as Record<string, Record<string, unknown>>;
+      const sample = samples[`usage_no_free_credits_${reason}`];
+      mocks.usage = usageWith({
+        used: Number(sample.used),
+        limit: Number(sample.limit),
+        remaining: Number(sample.remaining),
+        over: sample.over === true,
+        billing: "test",
+        freeGrant: sample.free_grant as UsageState["freeGrant"],
+      });
+      show();
+      expect(screen.queryByText(/Credit limit|reached/)).toBeNull();
+      expect(screen.getByText(/Out of credits\./)).toBeInTheDocument();
+      expect(screen.getByText(/free credits/i)).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
+      expect(takeBillingRequest()).toMatchObject({ version: 1, kind: "open" });
+    },
+  );
+
+  it("still says the credit limit for a subscriber with no free credits who spent what they bought", () => {
+    mocks.usage = usageWith({
+      used: 6500,
+      limit: 6500,
+      remaining: 0,
+      over: true,
+      billing: "live",
+      freeGrant: { state: "pending", reason: "device_claimed", resumes_at: null },
+    });
+    show();
+    expect(screen.getByText(/Credit limit reached\./)).toBeInTheDocument();
+    expect(screen.queryByText(/Out of credits/)).toBeNull();
+  });
+
+  // review-225 (art-daddy/backlog#800): a balance that gives no reason needs none: refused for its own credits at a limit
+  // of 0 with no paid credits on record, the account is out of credits.
+  it("says out of credits for an account with no free credits whose balance gives no reason", () => {
+    mocks.usage = usageWith({ used: 0, limit: 0, remaining: 0, over: true, billing: "live" });
+    show();
+    expect(screen.getByText(/Out of credits\./)).toBeInTheDocument();
+    expect(screen.queryByText(/Credit limit|reached/)).toBeNull();
+  });
+
+  // A plan whose paid credits are spent reads a limit of 0 too, with paid credits on record: it had credits and used them,
+  // so it is at its credit limit.
+  it("says the credit limit for a subscriber with no free credits whose paid credits are spent", () => {
+    mocks.usage = usageWith({
+      used: 0,
+      limit: 0,
+      remaining: 0,
+      over: true,
+      billing: "live",
+      wallet: { plan: 0, topup: 0, spendable: 0, frozen: false },
+      freeGrant: { state: "pending", reason: "device_claimed", resumes_at: null },
+    });
+    show();
+    expect(screen.getByText(/Credit limit reached\./)).toBeInTheDocument();
+    expect(screen.queryByText(/Out of credits/)).toBeNull();
   });
 });

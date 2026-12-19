@@ -100,6 +100,7 @@ import { __resetDocuments } from "../agent/documents";
 import type { Attachment } from "../api/types";
 import { makePdf } from "../test/pdfWriter";
 import { ProjectDisk } from "../test/projectDisk";
+import { SAVED_NO_GRANT_REFUSAL } from "../test/savedRefusals";
 import { agentToolContext } from "../tools/agentStore";
 import { readFileTool } from "../tools/read/readFile";
 import { ProjectStoreAccess } from "../tools/store";
@@ -878,40 +879,106 @@ describe("ChatView", () => {
     open.mockRestore();
   });
 
-  // With paid plans open (art-daddy/backlog#612): the note says the case, the credit limit or free AI paused for
-  // everyone, and its way out is the plans screen, which also keeps working during the pause.
-  it("with paid plans open, a background job's note says the credit limit or the pause for everyone, and offers the plans screen", async () => {
-    const { CreditLimitError } =
-      await vi.importActual<typeof import("../api/usage")>("../api/usage");
-    const note = (id: string, error: string) => ({
-      id,
-      system: true,
-      userText: `Background work you started earlier has finished:\n- an image FAILED: ${error}`,
-      attachments: [],
-      parts: [],
-      status: "done" as const,
-    });
-    usageMock.billing = "live";
-    usageMock.over = true;
-    state.turns = [note("t1", new CreditLimitError({ used: 500, limit: 500 }).message)];
-    const view = render(<ChatView />);
-    expect(screen.getByText(/an image failed — credit limit reached/)).toBeInTheDocument();
-    expect(screen.queryByText(/out of credits/i)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
-    view.unmount();
-
-    usageMock.globalPaused = true;
+  // A note an earlier build saved keeps the refusal it was written with (src/test/savedRefusals.ts): it still says out of
+  // credits and carries the way out, the Discord or, where paid plans are open, the plans screen.
+  it("reads a background job's refusal saved with the marker an earlier build wrote as out of credits, with the offer", () => {
     state.turns = [
-      note("t2", new CreditLimitError({ scope: "global", used: 9000, limit: 9000 }).message),
+      {
+        id: "t1",
+        system: true,
+        userText: `Background work you started earlier has finished:\n- an image FAILED: ${SAVED_NO_GRANT_REFUSAL}`,
+        attachments: [],
+        parts: [],
+        status: "done",
+      },
     ];
-    render(<ChatView />);
-    expect(
-      screen.getByText(/an image failed — Free AI is paused for everyone right now/),
-    ).toBeInTheDocument();
-    expect(screen.queryByText(/out of credits|credit limit/i)).not.toBeInTheDocument();
+    const view = render(<ChatView />);
+    expect(screen.getByText(/an image failed — out of credits/)).toBeInTheDocument();
+    expect(screen.queryByText(/do not retry|no free credits/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /join our discord/i })).toBeInTheDocument();
+    usageMock.billing = "live";
+    view.rerender(<ChatView />);
+    expect(screen.getByText(/an image failed — out of credits/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
+  });
+
+  // With paid plans open (art-daddy/backlog#612): each note says the case its refusal was made for, the credit limit or
+  // free AI paused for everyone, and its way out is the plans screen, which also keeps working during the pause. A note
+  // keeps the words it was written with (art-daddy/backlog#798): whatever the balance says when it is shown, a pause that
+  // starts or ends later changes nothing in either. The REAL errors, made under the balance a /usage reply set.
+  it("with paid plans open, each background job's note says the case it was refused for, offers the plans screen, and keeps its words when a pause for everyone starts or ends", async () => {
+    const usage = await vi.importActual<typeof import("../api/usage")>("../api/usage");
+    const refusedWhile = async (reply: Record<string, unknown>, detail: unknown) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                metered: true,
+                used: 500,
+                limit: 500,
+                remaining: 0,
+                over: true,
+                pause_scope: "user",
+                billing: "live",
+                ...reply,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+        ),
+      );
+      await usage.refreshUsage();
+      return new usage.CreditLimitError(detail).message;
+    };
+    try {
+      const whilePaused = await refusedWhile(
+        { used: 120, remaining: 380, pause_scope: "global" },
+        { scope: "global", used: 9000, limit: 9000 },
+      );
+      const atTheLimit = await refusedWhile({}, { used: 500, limit: 500 });
+      state.turns = [
+        {
+          id: "t1",
+          system: true,
+          userText: `Background work you started earlier has finished:\n- an image FAILED: ${whilePaused}`,
+          attachments: [],
+          parts: [],
+          status: "done",
+        },
+        {
+          id: "t2",
+          system: true,
+          userText: `Background work you started earlier has finished:\n- a clip FAILED: ${atTheLimit}`,
+          attachments: [],
+          parts: [],
+          status: "done",
+        },
+      ];
+      usageMock.billing = "live";
+      usageMock.over = true;
+      const view = render(<ChatView />);
+      const said = () => {
+        expect(
+          screen.getByText(/an image failed — Free AI is paused for everyone right now/),
+        ).toBeInTheDocument();
+        expect(screen.getByText(/a clip failed — credit limit reached/)).toBeInTheDocument();
+        expect(screen.queryByText(/out of credits/i)).not.toBeInTheDocument();
+        expect(screen.getAllByRole("button", { name: "Get more credits" })).toHaveLength(2);
+        expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
+      };
+      said();
+      usageMock.globalPaused = true; // a pause for everyone starts
+      view.rerender(<ChatView />);
+      said();
+      usageMock.globalPaused = undefined; // and ends
+      usageMock.over = false;
+      view.rerender(<ChatView />);
+      said();
+    } finally {
+      usage.clearUsage();
+      vi.unstubAllGlobals();
+    }
   });
 
   // The banner shows the REAL error's sentence as the error says it where paid plans are open: the credit limit, or

@@ -8,7 +8,13 @@ import { useEffect, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 
-import { formatCredits, getUsage, refreshUsage, subscribeUsage } from "../api/usage";
+import {
+  formatCredits,
+  formatCreditsLeft,
+  getUsage,
+  refreshUsage,
+  subscribeUsage,
+} from "../api/usage";
 import { Button, Spinner, cn } from "../components/ui";
 import { PLANS_SCREEN } from "../lib/outOfCredits";
 import {
@@ -441,13 +447,13 @@ export default function BillingPage({
       )}
 
       <Section title="Credits">
-        <Row label="Available now" value={formatCredits(usage.remaining)} />
+        <Row label="Available now" value={formatCreditsLeft(usage.remaining)} />
         {state.wallet && (
           <>
-            <Row label="Plan credits" value={formatCredits(state.wallet.plan)} />
-            <Row label="Top-up credits" value={formatCredits(state.wallet.topup)} />
+            <Row label="Plan credits" value={formatCreditsLeft(state.wallet.plan)} />
+            <Row label="Top-up credits" value={formatCreditsLeft(state.wallet.topup)} />
             {state.wallet.operator > 0 && (
-              <Row label="Credits from ArtDaddy" value={formatCredits(state.wallet.operator)} />
+              <Row label="Credits from ArtDaddy" value={formatCreditsLeft(state.wallet.operator)} />
             )}
           </>
         )}
