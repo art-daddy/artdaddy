@@ -2770,6 +2770,14 @@ describe("buildRenderCommand", () => {
     expect(legacy.split(seam)).toHaveLength(2);
     const normalized =
       "[1:a]aresample=48000:async=1:first_pts=0,asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,adelay=0|0";
+    // art-daddy/backlog#771: the contained, graded clip gets its transparent bars (the same pad) after its grade and blur,
+    // in a format with alpha (a list: ffmpeg keeps the one the filters around it agree on), copied into the pad's frame.
+    const bars = ",pad=960:540:(ow-iw)/2:(oh-ih)/2:color=black@0";
+    expect(legacy.split(bars)).toHaveLength(2);
+    const barsAfter =
+      ",format=pix_fmts=yuva420p|yuva422p|yuva444p|gbrap|rgba|bgra|argb|abgr|ya8|yuva420p9le|yuva422p9le|yuva444p9le|" +
+      "yuva420p10le|yuva422p10le|yuva444p10le|yuva422p12le|yuva444p12le|yuva420p16le|yuva422p16le|yuva444p16le|" +
+      `gbrap16le|ya16le,copy${bars}`;
     const expected = legacy
       .replace(seam, normalized)
       .replace("[a0];", "[a0];[a0]aresample=48000[amix_rate];")
@@ -2780,10 +2788,12 @@ describe("buildRenderCommand", () => {
       .replace(
         "overlay=x=672:y=162:",
         "overlay=x='round((672.000000)+((960)-overlay_w)/2)':y='round((162.000000)+((540)-overlay_h)/2)':",
-      );
+      )
+      .replace(bars, "")
+      .replace("gblur=sigma=5.0000", `gblur=sigma=5.0000${barsAfter}`);
     expect(
       plan.filterComplex,
-      "reviewed audio normalization, mix-rate boundary and centre-preserving unclipped rotation",
+      "reviewed audio normalization, mix-rate boundary, centre-preserving unclipped rotation and bars after the grade",
     ).toBe(expected);
   });
 
@@ -3636,6 +3646,94 @@ describe("buildRenderCommand", () => {
     expect(plan.filterComplex).toContain("hflip");
     expect(plan.warnings.some((w) => w.includes("custom effect"))).toBe(true);
     expect(plan.warnings.some((w) => w.includes("unknown effect"))).toBe(true);
+  });
+
+  // art-daddy/backlog#771, reviewed four times: a contained clip's bars go in just before its first `custom` effect. An
+  // effect after the custom that reads around each pixel must read the picture's edges in the bars, not their black, as far
+  // as it reads; a clip with no such effect keeps the plain pad it had before. The pixels are containBars.smoke.e2e.ts's.
+  describe("a contained clip's bars before a custom effect (art-daddy/backlog#771)", () => {
+    const BEFORE_CUSTOM =
+      "format=pix_fmts=yuva420p|yuva422p|yuva444p|gbrap|rgba|bgra|argb|abgr|ya8|yuva420p9le|yuva422p9le|yuva444p9le|" +
+      "yuva420p10le|yuva422p10le|yuva444p10le|yuva422p12le|yuva444p12le|yuva420p16le|yuva422p16le|yuva444p16le|" +
+      "gbrap16le|ya16le|gbrap10le|gbrap12le|gbrap14le|vuya|ayuv|uyva";
+    const PAD = "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black@0";
+    const custom = { type: "custom", params: { expr: "hue=s=1" } };
+    const graphOf = (fields: Any): string =>
+      buildRenderCommand(
+        tl([
+          {
+            media_ref: "/v.mp4",
+            source_in: 0,
+            source_out: 2,
+            timeline_in: 0,
+            timeline_out: 2,
+            fit: "contain",
+            ...fields,
+          },
+        ]),
+        "/o.mp4",
+      ).filterComplex;
+
+    it("with no effect after the custom that reads around each pixel, its bars are the plain pad", () => {
+      const cases: Array<[name: string, fields: Any, bars: string]> = [
+        ["the custom alone", { effects: [custom] }, `${BEFORE_CUSTOM},${PAD},`],
+        [
+          "a vignette after it",
+          { effects: [custom, { type: "vignette", params: { vignette: 0.5 } }] },
+          `${BEFORE_CUSTOM},${PAD},`,
+        ],
+        [
+          "a blur before it",
+          { effects: [{ type: "blur", params: { radius: 4 } }, custom] },
+          `gblur=sigma=4.0000,${BEFORE_CUSTOM},copy,${PAD},hue=s=1`,
+        ],
+        [
+          "a grade before it and grain after it",
+          { color: { vibrance: 0.5 }, effects: [custom, { type: "grain", params: { grain: 20 } }] },
+          `${BEFORE_CUSTOM},copy,${PAD},hue=s=1,`,
+        ],
+      ];
+      for (const [name, fields, bars] of cases) {
+        const graph = graphOf(fields);
+        expect(graph, `${name}: the plain pad`).toContain(bars);
+        expect(graph, `${name}: nothing repeated into the bars`).not.toContain("fillborders");
+      }
+    });
+
+    it("an effect after the custom that reads around each pixel reads the picture's edges in the bars, as far as it reads", () => {
+      // How far each one's filter reads from a pixel: a blur three sigmas, sharpening and clarity half their kernel.
+      // Denoise's filter is recursive, with no fixed reach: its bars are filled, that is all this asks.
+      const cases: Array<[name: string, effect: Any, reads: number]> = [
+        ["a faint blur", { type: "blur", params: { radius: 0.1 } }, 0.3],
+        ["a blur", { type: "blur", params: { radius: 6 } }, 18],
+        ["sharpening", { type: "sharpen" }, 2],
+        ["clarity", { type: "clarity", params: { clarity: 0.4 } }, 3],
+        ["denoise", { type: "denoise" }, 1],
+      ];
+      const sites: Array<[site: string, fields: Any]> = [
+        ["the custom first", {}],
+        ["after a grade", { color: { vibrance: 0.5 } }],
+      ];
+      for (const [name, effect, reads] of cases)
+        for (const [site, fields] of sites) {
+          const what = `${name}, ${site}`;
+          const graph = graphOf({ ...fields, effects: [custom, effect] });
+          const filled =
+            /,pad=(\d+):(\d+):\(ow-iw\)\/2:\(oh-ih\)\/2:color=black@0,crop=1920:1080:(\d+):(\d+),/.exec(
+              graph,
+            );
+          expect(filled, `${what}: the box, edges and all, cropped to its bars`).not.toBeNull();
+          const [wide, high, left, top] = filled!.slice(1).map(Number);
+          expect([wide, high], `${what}: the picture's place in its box is the pad's`).toEqual([
+            1920 + 2 * left,
+            1080 + 2 * top,
+          ]);
+          expect(left, `${what}: the edges repeat as far as it reads`).toBeGreaterThanOrEqual(
+            reads,
+          );
+          expect(graph, `${what}: not the plain pad`).not.toContain(PAD);
+        }
+    });
   });
 
   it("emits levels, colour wheels, and tone curves", () => {
