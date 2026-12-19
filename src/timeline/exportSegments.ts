@@ -7,8 +7,9 @@
 // nobody can see): every segment is one of today's parts, drawn by today's builder over its frames and handed to the chip exactly as today's
 // final hands those frames to it; the sound is today's one continuous mix, encoded once. Each segment is its own encode, so it starts on a key
 // frame of its own; it keeps the single encode's key frames from its first frame of the single encode's grid on (keyframeGrid.ts,
-// art-daddy/backlog#831), so the joined file's key frames are the single encode's. Where every clip the export draws is read alike (the same
-// colour, said for certain, and nothing drawn through a clip of its own: render.ts `drawsAlike`), the parts are cut on that grid
+// art-daddy/backlog#831), so the joined file's key frames are the single encode's. Where every clip the export draws is read alike during the
+// export's own preparation (the same colour, read from its file and said for certain, and nothing drawn through a clip of its own: render.ts
+// `joinsMayMove`, never what an earlier export kept: review of art-daddy/artdaddy#236 round 3), the parts are cut on that grid
 // (`segmentedOnTheSameBudget`): each segment starts on a frame of the grid, where the single encode starts a group of pictures too, and on AMD
 // its frames are the single encode's own (the decision of 18 Dec 2026 on door bar 8 of art-daddy/artdaddy#174; exportSegments.smoke.e2e.ts
 // compares them). Everywhere else they are today's parts (the old cut): ffmpeg settles a command's colour from the clips it draws, so a part

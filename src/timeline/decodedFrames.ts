@@ -2,12 +2,21 @@
 // thread. One ffprobe of a source's first video stream, read when a deliverable is loaded (render.ts `loadForRender`) and kept on the render's
 // copy of each clip that plays it, the way a still's facts are (`still_facts`). Never refuses an export: a probe that fails or says nothing leaves
 // the clip without facts, and the budget then counts the largest frame it assumes (decoderBudget.ts `UNKNOWN_FRAME_BYTES`). The same probe reads
-// the stream's colour (range, matrix, primaries, transfer, chroma siting): a long export the chip encodes in segments cuts them on its key frame
-// grid only where every clip it draws was read with the same colour (render.ts `drawsAlike`, review of art-daddy/artdaddy#236 round 2); a clip
-// without them keeps the segments at today's parts.
+// the stream's colour (range, matrix, primaries, transfer, chroma siting). The load's answers are kept for the next export while the file keeps
+// its size, so they only say which sources may be worth reading again: a long export the chip encodes in segments cuts them on its key frame
+// grid only where every clip it draws was read with the same colour during its own preparation (`readFramesNow`, never the cache; render.ts
+// `joinsMayMove`, review of art-daddy/artdaddy#236 round 3: a linked file replaced in place by one of the same size kept the old file's
+// answer). A clip without them keeps the segments at today's parts.
 import type { ClientToolContext } from "../tools/context";
+import type { CommandRunner } from "../tools/command";
 import { frameFactsOf, type DecodedFrameFacts } from "./decoderBudget";
-import { STOPPED_COMMAND, readForExport, type ReadStop } from "./exportReads";
+import {
+  READ_DEADLINE_MS,
+  STOPPED_COMMAND,
+  readDeadline,
+  readForExport,
+  type ReadStop,
+} from "./exportReads";
 import { clipKind } from "./helpers";
 import type { Clip, Timeline } from "./model";
 
@@ -72,14 +81,24 @@ export async function readDecodedFrame(
   const stamp = await stampOf(ctx, path);
   const hit = stamp === null ? undefined : known.get(path);
   if (hit && hit.stamp === stamp) return hit.facts;
-  let facts: DecodedFrameFacts | null = null;
   // Only an answer is kept: a probe that failed is asked again next time, as a slower probe is better than a wrong one.
-  let answered = false;
+  const { answered, facts } = await probeFrame(ctx.runner, path, stop);
+  if (stamp !== null && answered) known.set(path, { stamp, facts });
+  return facts;
+}
+
+/** One ffprobe of `path`'s first video stream, a read of the export's preparation under `stop`: answered when ffprobe answered (its facts,
+ *  null when it said nothing usable), not when it failed, threw or was stopped. */
+async function probeFrame(
+  runner: CommandRunner,
+  path: string,
+  stop: ReadStop,
+): Promise<{ answered: boolean; facts: DecodedFrameFacts | null }> {
   try {
     const run = await readForExport(
       stop,
       (signal) =>
-        ctx.runner.run(
+        runner.run(
           "ffprobe",
           [
             "-v",
@@ -96,15 +115,47 @@ export async function readDecodedFrame(
         ),
       { ...STOPPED_COMMAND },
     );
-    if (run.code === 0) {
-      facts = parseFrameProbe(run.stdout);
-      answered = true;
-    }
+    if (run.code === 0) return { answered: true, facts: parseFrameProbe(run.stdout) };
   } catch {
-    facts = null;
+    // Not answered.
   }
-  if (stamp !== null && answered) known.set(path, { stamp, facts });
-  return facts;
+  return { answered: false, facts: null };
+}
+
+/** The decoded frame and colour of each of `paths`, read from the file now: one probe a source, three at a time, never answered from the
+ *  cache and never kept in it. What a join of a long export's segments moves on (render.ts `joinsMayMove`): the cache knows a file by its
+ *  path and size, and a linked file replaced in place by one of the same size would answer what the old file was (review of
+ *  art-daddy/artdaddy#236 round 3). The reads are reads of the export's preparation (exportReads.ts `readForExport`) under one stop, their
+ *  deadline `deadlineMs` from now or the export's Cancel (`cancel`, required), whichever comes first: no probe is waited for past it, and an
+ *  answer that comes after it is left out. A source whose probe failed, said nothing or did not answer in time is not in the map. Never
+ *  throws. */
+export async function readFramesNow(
+  runner: CommandRunner,
+  paths: readonly string[],
+  cancel: AbortSignal | undefined,
+  deadlineMs: number = READ_DEADLINE_MS,
+): Promise<Map<string, DecodedFrameFacts>> {
+  const distinct = [...new Set(paths)];
+  const facts = new Map<string, DecodedFrameFacts>();
+  const deadline = readDeadline(deadlineMs);
+  const stop: ReadStop = { deadline: deadline.signal, cancel };
+  const over = (): boolean => stop.deadline.aborted || stop.cancel?.aborted === true;
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      if (over()) return;
+      const path = distinct[next++];
+      if (path === undefined) return;
+      const read = await probeFrame(runner, path, stop);
+      if (read.facts && !over()) facts.set(path, read.facts);
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: Math.min(3, distinct.length) }, worker));
+    return facts;
+  } finally {
+    deadline.done();
+  }
 }
 
 /** Keeps each video clip's decoded frame on the render's copy of the timeline (`decoded_frame`): one probe a source, three at a time, after the

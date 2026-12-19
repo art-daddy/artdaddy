@@ -18,12 +18,16 @@
 //     does (an IDR every 240 frames, counted again from a forced one). On the chip, every frame of the segments joined decodes to the streamed
 //     export's (the decision of 18 Dec 2026 on door bar 8: the joins on the grid). The same again for an export whose first
 //     part has no input (the review of #236): black, unmarked, that ffmpeg draws from its graph alone, before 40 one-second cuts.
-//   - The joins move onto the grid only where every clip's source is read alike (render.ts `drawsAlike`), as the export's load reads them with
-//     the shipped ffprobe: the sources are tagged in full, and each timeline is read before it is planned. The review of #236 round 2's two
-//     witnesses are not read alike (4K at 4 frames a second delivered at 480p: 31 s of BT.709 in full range then 31 s of 10-bit BT.2020 PQ,
-//     and four clips of 30.5 s in three looks), so they keep today's parts (the old cut), and every frame handed to the encoder is the streamed
-//     export's; on the chip, the frames before the first join are, and the rest is held to the picture rule. Two clips of one look, either of
-//     those, join on the grid with every frame the streamed export's.
+//   - The joins move onto the grid only where every clip's source is read alike during the export's own preparation (render.ts `joinsMayMove`,
+//     decodedFrames.ts `readFramesNow`) with the shipped ffprobe: the sources are tagged in full, and each timeline's sources are read again as
+//     the export's boundary reads them before it is planned. The review of #236 round 2's two witnesses are not read alike (4K at 4 frames a
+//     second delivered at 480p: 31 s of BT.709 in full range then 31 s of 10-bit BT.2020 PQ, and four clips of 30.5 s in three looks), so they
+//     keep today's parts (the old cut), and every frame handed to the encoder is the streamed export's; on the chip, the frames before the
+//     first join are, and the rest is held to the picture rule. Two clips of one look, either of those, join on the grid with every frame the
+//     streamed export's.
+//   - A linked file replaced in place by one of exactly its size (the review of #236 round 3): the second export's load answers from what the
+//     first read, yet the plan built at the export's door reads each source again, once, and keeps today's parts, every frame the streamed
+//     export's; on the chip, the frames before the first join are, and the rest is held to the picture rule.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/exportSegments.smoke.e2e.ts
 import { existsSync, promises as fsp } from "node:fs";
 import os from "node:os";
@@ -32,12 +36,19 @@ import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { ff, nodeRunner } from "../tools/__e2e";
+import type { CommandRunner } from "../tools/command";
 import { PICTURE_RULE, scoresAcrossJoin } from "../test/pictureRule";
-import { noteDecodedFrames } from "./decodedFrames";
+import { DECODED_FRAME_FIELD, noteDecodedFrames, readFramesNow } from "./decodedFrames";
+import type { DecodedFrameFacts } from "./decoderBudget";
 import { chipVideoArgs } from "./exportEncoder";
 import { GIB, ceilingBytes } from "./exportPlan";
 import type { Timeline } from "./model";
-import { buildRenderCommand, rebuildWithin, type RenderPlan } from "./render";
+import {
+  buildLeanRenderCommand,
+  buildRenderCommand,
+  rebuildWithin,
+  type RenderPlan,
+} from "./render";
 
 type Rec = Record<string, unknown>;
 
@@ -106,6 +117,17 @@ async function read(timeline: Timeline): Promise<Timeline> {
     { deadline: new AbortController().signal, cancel: undefined },
   );
   return timeline;
+}
+
+/** What the export's async boundary reads again of `timeline`'s video sources, with the shipped ffprobe, before the joins of its segments may
+ *  move onto the grid (render.ts `joinsMayMove`, decodedFrames.ts `readFramesNow`): a plan built with it moves them only by that read. */
+async function fresh(timeline: Timeline): Promise<ReadonlyMap<string, DecodedFrameFacts>> {
+  const sources = (timeline.tracks ?? []).flatMap((track) =>
+    (track.clips ?? []).flatMap((clip) =>
+      clip.kind === "video" && typeof clip.media_ref === "string" ? [clip.media_ref] : [],
+    ),
+  );
+  return readFramesNow(nodeRunner, sources, undefined);
 }
 
 /** Whether this PC's AMD chip encodes with the app's own arguments. */
@@ -194,8 +216,9 @@ function timeline(): Timeline {
 const readTimeline = once(() => read(timeline()));
 const described = async (): Promise<Timeline> => structuredClone(await readTimeline());
 
-/** The options a deliverable gets on a PC whose AMD chip passed its test, its sources answered as decoding without see-through areas. */
-function deliverable(segments: boolean): Rec {
+/** The options a deliverable gets on a PC whose AMD chip passed its test, its sources answered as decoding without see-through areas and, given
+ *  `colour`, read again as the export's boundary reads them (`fresh`). */
+function deliverable(segments: boolean, colour?: ReadonlyMap<string, DecodedFrameFacts>): Rec {
   return {
     engine: "auto",
     mode: "fast",
@@ -209,6 +232,7 @@ function deliverable(segments: boolean): Rec {
       grade: true,
       decoders: true,
       opaque: new Map([[pattern, true]]),
+      ...(colour ? { colour } : {}),
     },
     branding: {
       watermark: path.join(BRAND, "watermark-16x9.png"),
@@ -382,10 +406,11 @@ async function losslessPlans(): Promise<{
   streamed: RenderPlan;
 }> {
   const dir = path.join(ROOT, "lossless");
+  const loaded = await described();
   const plain = buildRenderCommand(
-    await described(),
+    loaded,
     path.join(dir, "segmented", "film.mp4"),
-    deliverable(true),
+    deliverable(true, await fresh(loaded)),
   );
   return {
     plain,
@@ -416,7 +441,8 @@ const chipRuns = once(async () => {
   const dir = path.join(ROOT, "chip");
   const a = path.join(dir, "segmented", "film.mp4");
   const b = path.join(dir, "streamed", "film.mp4");
-  const segmented = buildRenderCommand(await described(), a, deliverable(true));
+  const loaded = await described();
+  const segmented = buildRenderCommand(loaded, a, deliverable(true, await fresh(loaded)));
   const streamed = buildRenderCommand(timeline(), b, deliverable(false));
   await runPlan(segmented, path.join(dir, "segmented"), false);
   await runPlan(streamed, path.join(dir, "streamed"), false);
@@ -425,10 +451,11 @@ const chipRuns = once(async () => {
 
 describe("a long export the AMD chip encodes, in segments", () => {
   it("is planned in today's two parts cut on the key frame grid, as a sound step, two segments and a join", async () => {
+    const loaded = await described();
     const plan = buildRenderCommand(
-      await described(),
+      loaded,
       path.join(ROOT, "plan.mp4"),
-      deliverable(true),
+      deliverable(true, await fresh(loaded)),
     );
     expect(plan.segments).toEqual({ count: 2, frames: [960, 1080] });
     expect(plan.steps?.map((step) => step.role)).toEqual(["audio", "segment", "segment"]);
@@ -561,9 +588,9 @@ function gapTimeline(): Timeline {
   } as unknown as Timeline;
 }
 
-function gapDeliverable(segments: boolean): Rec {
+function gapDeliverable(segments: boolean, colour?: ReadonlyMap<string, DecodedFrameFacts>): Rec {
   return {
-    ...deliverable(segments),
+    ...deliverable(segments, colour),
     branding: { endcard: path.join(BRAND, "endcard-16x9.mp4"), endcardDuration },
   };
 }
@@ -575,7 +602,8 @@ const gapRuns = (swap: boolean) =>
     const dir = path.join(ROOT, swap ? "gap-lossless" : "gap-chip");
     const a = path.join(dir, "segmented", "film.mp4");
     const b = path.join(dir, "streamed", "film.mp4");
-    const segmented = buildRenderCommand(await read(gapTimeline()), a, gapDeliverable(true));
+    const loaded = await read(gapTimeline());
+    const segmented = buildRenderCommand(loaded, a, gapDeliverable(true, await fresh(loaded)));
     const streamed = buildRenderCommand(gapTimeline(), b, gapDeliverable(false));
     await runPlan(segmented, path.join(dir, "segmented"), swap);
     await runPlan(streamed, path.join(dir, "streamed"), swap);
@@ -636,9 +664,14 @@ function inRow(sources: readonly string[], seconds: number): Timeline {
   } as unknown as Timeline;
 }
 
-/** The review of #236 round 2's deliverable: delivered at 480p with no branding, its sources answered as decoding without see-through areas. */
-function witnessDeliverable(sources: readonly string[], segments: boolean): Rec {
-  const options = deliverable(segments);
+/** The review of #236 round 2's deliverable: delivered at 480p with no branding, its sources answered as decoding without see-through areas
+ *  and, given `colour`, read again as the export's boundary reads them (`fresh`). */
+function witnessDeliverable(
+  sources: readonly string[],
+  segments: boolean,
+  colour?: ReadonlyMap<string, DecodedFrameFacts>,
+): Rec {
+  const options = deliverable(segments, colour);
   return {
     ...options,
     resolution: "480p",
@@ -657,7 +690,11 @@ const lookRuns = (name: string, kinds: readonly Look[], seconds: number, swap: b
     const timeline = await read(inRow(sources, seconds));
     const a = path.join(dir, "segmented", "film.mp4");
     const b = path.join(dir, "streamed", "film.mp4");
-    const segmented = buildRenderCommand(timeline, a, witnessDeliverable(sources, true));
+    const segmented = buildRenderCommand(
+      timeline,
+      a,
+      witnessDeliverable(sources, true, await fresh(timeline)),
+    );
     const streamed = buildRenderCommand(timeline, b, witnessDeliverable(sources, false));
     await runPlan(segmented, path.join(dir, "segmented"), swap);
     await runPlan(streamed, path.join(dir, "streamed"), swap);
@@ -772,4 +809,180 @@ describe("an export whose clips are read alike joins on the grid, every frame th
       900_000,
     );
   }
+});
+
+/** The ffprobe fields of the export's read of a source's frame (decodedFrames.ts), its colour among them: a probe that asks them is that read. */
+const FRAME_FIELDS =
+  "stream=width,height,pix_fmt,color_range,color_space,color_primaries,color_transfer,chroma_location";
+
+/** The shipped ffprobe as the app runs it, keeping the path of every read of a source's frame it runs. */
+function counting(): { runner: CommandRunner; reads: string[] } {
+  const reads: string[] = [];
+  return {
+    reads,
+    runner: {
+      run: (program, args, signal, cwd) => {
+        if (program === "ffprobe" && args.includes(FRAME_FIELDS)) reads.push(args[args.length - 1]);
+        return nodeRunner.run(program, args, signal, cwd);
+      },
+    },
+  };
+}
+
+/** `timeline` loaded as an export loads it (render.ts `loadForRender`): its video clips' sources read by decodedFrames.ts `noteDecodedFrames`,
+ *  with `runner`, the answers kept as the app keeps them. */
+async function load(timeline: Timeline, runner: CommandRunner): Promise<Timeline> {
+  await noteDecodedFrames(
+    {
+      store: { byteSize: async (file: string) => (await fsp.stat(file)).size },
+      runner,
+    } as unknown as Parameters<typeof noteDecodedFrames>[0],
+    timeline,
+    { deadline: new AbortController().signal, cancel: undefined },
+  );
+  return timeline;
+}
+
+/** The review of #236 round 3's two sources: 31 s of a 320 by 180 test pattern at 4 frames a second, stored without loss with its chroma sited
+ *  left, in BT.709 full range (`left`) and in 10-bit BT.2020 PQ (`hdr`), each padded to one size with an MP4 free box (space a reader skips: no
+ *  picture or colour fact of the file changes). */
+const sameSize = once(async () => {
+  const make = async (name: string, hdr: boolean): Promise<string> => {
+    const file = path.join(ROOT, name);
+    const [pixFmt, matrix, space, transfer, range] = hdr
+      ? ["yuv420p10le", "bt2020", "bt2020nc", "smpte2084", "tv"]
+      : ["yuv420p", "bt709", "bt709", "bt709", "pc"];
+    await ff([
+      "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=4:d=31",
+      "-vf", `scale=out_color_matrix=${matrix}:out_range=${range},format=${pixFmt},setparams=color_primaries=${matrix}:color_trc=${transfer}:colorspace=${space}:range=${range}:chroma_location=left`,
+      "-c:v", "libx264", "-preset", "ultrafast", "-qp", "0", "-pix_fmt", pixFmt, file,
+    ]); // prettier-ignore
+    return file;
+  };
+  const left = await make("same-size-bt709-pc.mp4", false);
+  const hdr = await make("same-size-hdr10.mp4", true);
+  const size = Math.max((await fsp.stat(left)).size, (await fsp.stat(hdr)).size) + 32;
+  for (const file of [left, hdr]) {
+    const padding = Buffer.alloc(size - (await fsp.stat(file)).size);
+    padding.writeUInt32BE(padding.length);
+    padding.write("free", 4);
+    await fsp.appendFile(file, padding);
+  }
+  return { left, hdr, size };
+});
+
+/** The review of #236 round 3's project, 31 s of `left` then 31 s of a file linked at a path of its own, exported once while the linked file
+ *  is a copy of `left` (its load reads both and keeps the answers), then again after the linked file is replaced in place by `hdr`, of
+ *  exactly its size: the second export's load, as it is loaded. */
+const replacedScene = once(async () => {
+  const { left, hdr, size } = await sameSize();
+  const linked = path.join(ROOT, "same-size-linked.mp4");
+  await fsp.copyFile(left, linked);
+  await load(inRow([left, linked], 31), nodeRunner);
+  await fsp.copyFile(hdr, linked);
+  const again = counting();
+  const timeline = await load(inRow([left, linked], 31), again.runner);
+  const probed = await nodeRunner.run("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", FRAME_FIELDS, "-of", "json", linked]); // prettier-ignore
+  const stream = (JSON.parse(probed.stdout) as { streams: Rec[] }).streams[0];
+  return {
+    left,
+    linked,
+    size,
+    timeline,
+    loadReads: again.reads.length,
+    replaced: { size: (await fsp.stat(linked)).size, transfer: stream.color_transfer },
+  };
+});
+
+/** The second export planned as the export's door plans a deliverable (render.ts `buildLeanRenderCommand`), in segments and streamed whole,
+ *  and run both ways, every chip encode swapped for a lossless one (`swap`) or on this PC's chip: `a` the segments joined, `b` the streamed
+ *  export, and the reads of a source's frame the plan in segments made. */
+const replacedRuns = (swap: boolean) =>
+  once(async () => {
+    const { left, linked, timeline } = await replacedScene();
+    const dir = path.join(ROOT, `replaced-${swap ? "lossless" : "chip"}`);
+    const a = path.join(dir, "segmented", "film.mp4");
+    const b = path.join(dir, "streamed", "film.mp4");
+    const planning = counting();
+    const ctx = { runner: planning.runner, signal: undefined };
+    const segmented = await buildLeanRenderCommand(
+      ctx,
+      timeline,
+      a,
+      witnessDeliverable([left, linked], true),
+    );
+    const reads = [...planning.reads];
+    const streamed = await buildLeanRenderCommand(
+      ctx,
+      timeline,
+      b,
+      witnessDeliverable([left, linked], false),
+    );
+    await runPlan(segmented, path.join(dir, "segmented"), swap);
+    await runPlan(streamed, path.join(dir, "streamed"), swap);
+    return { dir, segmented, reads, a, b };
+  });
+
+describe("a linked file replaced in place by one of the same size is read again before a join moves (review of #236 round 3)", () => {
+  const lossless = replacedRuns(true);
+  const onChip = replacedRuns(false);
+
+  it("hands the encoder the streamed export's frames: the replaced file's colour read again, the segments cut at today's parts", async () => {
+    const scene = await replacedScene();
+    // The review's case: the file replaced keeps its size, so the second export's load answers from what the first read, BT.709.
+    expect(scene.replaced, "the replaced file").toEqual({
+      size: scene.size,
+      transfer: "smpte2084",
+    });
+    expect(scene.loadReads, "the second load's reads of a source's frame").toBe(0);
+    const clips = (scene.timeline.tracks ?? [])[0].clips ?? [];
+    const kept = (clips[1] as Rec)[DECODED_FRAME_FIELD] as Rec | undefined;
+    expect(kept?.transfer, "what the second load kept for the replaced file").toBe("bt709");
+    const { segmented, reads, a, b } = await lossless();
+    const pictures = { segmented: await frames(a, "v"), streamed: await frames(b, "v") };
+    const differ = differing(pictures.segmented, pictures.streamed);
+    console.log(
+      `[segments, replaced in place] ${JSON.stringify({ cut: segmented.segments, differ: differ.length, first: differ[0], last: differ.at(-1), reads })}`,
+    );
+    expect(pictures.streamed.length, "the streamed export's frames").toBe(248);
+    expect(pictures.segmented.length, "as many frames").toBe(248);
+    expect(differ, "the frames handed to the encoder that differ").toEqual([]);
+    expect(segmented.segments, "the old cut").toEqual({ count: 2, frames: [124, 124] });
+    expect(
+      [...reads].sort(),
+      "the reads of a source's frame while the export was planned: each source once",
+    ).toEqual([scene.left, scene.linked].sort());
+  }, 900_000);
+
+  it.runIf(REAL)(
+    "on this PC's AMD chip: the frames before the first join the streamed export's, and the picture within the picture rule",
+    async () => {
+      const { dir, segmented, a, b } = await onChip();
+      const pictures = { segmented: await frames(a, "v"), streamed: await frames(b, "v") };
+      expect(pictures.segmented.length, "as many frames").toBe(pictures.streamed.length);
+      const first = segmented.segments!.frames[0];
+      const before = differing(pictures.segmented.slice(0, first), pictures.streamed);
+      const measured = await scoresAcrossJoin(b, a, dir, first);
+      const entry = {
+        frames: pictures.segmented.length,
+        segments: segmented.segments,
+        differ: differing(pictures.segmented, pictures.streamed).length,
+        beforeFirstJoin: before.length,
+        ...measured,
+      };
+      console.log(`[segments, AMD, replaced in place] ${JSON.stringify(entry)}`);
+      await fsp.writeFile(path.join(OUT, "chip-replaced.json"), JSON.stringify(entry, null, 2));
+      expect(before, "the frames before the first join that differ").toEqual([]);
+      expect(segmented.segments, "the old cut").toEqual({ count: 2, frames: [124, 124] });
+      const after = measured.afterFirstJoin;
+      expect(after.vmaf.mean, "VMAF on average, from the first join on").toBeGreaterThanOrEqual(
+        PICTURE_RULE.vmafMean,
+      );
+      expect(
+        after.vmaf.min,
+        "VMAF at the lowest frame, from the first join on",
+      ).toBeGreaterThanOrEqual(PICTURE_RULE.vmafMin);
+    },
+    900_000,
+  );
 });

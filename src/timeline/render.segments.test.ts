@@ -1,22 +1,35 @@
 // Long exports in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): the plan a long export the AMD chip encodes gets, against
 // today's streamed plan of the same export. The rules held here are the ones the owner's choice A keeps: the segments are today's parts, each
 // drawn by its producer's own graph and finished by the streamed final's own chain, their key frames forced onto the streamed final's key
-// frame grid, and cut on that grid only where moving a join cannot change a picture (art-daddy/backlog#831, review of #236 round 2); the sound
-// is today's command; the delivered file's frames, length and sound are the streamed final's; and every export outside the rule, a frugal
-// build and a rebuild on the processor are today's plans. The frames themselves are compared on real ffmpeg in exportSegments.smoke.e2e.ts;
-// the whole table of exports in the guard.
-import { describe, expect, it } from "vitest";
+// frame grid, and cut on that grid only where moving a join cannot change a picture (art-daddy/backlog#831, review of #236 round 2) by the
+// colour read from the files during the export's own preparation (round 3); the sound is today's command; the delivered file's frames, length
+// and sound are the streamed final's; and every export outside the rule, a frugal build and a rebuild on the processor are today's plans. The
+// frames themselves are compared on real ffmpeg in exportSegments.smoke.e2e.ts; the whole table of exports in the guard.
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { __setExportFlag, exportFlag } from "../api/exportFlags";
 import { parseAvExpr } from "../test/avExpr";
-import { DECODED_FRAME_FIELD, parseFrameProbe } from "./decodedFrames";
-import { DECODER_SHARE, FFMPEG_AUTO_THREADS, FRAMES_PER_THREAD } from "./decoderBudget";
+import type { CommandRunner } from "../tools/command";
+import {
+  DECODED_FRAME_FIELD,
+  __resetDecodedFrames,
+  noteDecodedFrames,
+  parseFrameProbe,
+} from "./decodedFrames";
+import {
+  DECODER_SHARE,
+  FFMPEG_AUTO_THREADS,
+  FRAMES_PER_THREAD,
+  frameFactsOf,
+  type DecodedFrameFacts,
+} from "./decoderBudget";
 import type { ChipMaker } from "./exportEncoder";
 import { deliveredPicture, dialogCalibrationEngine } from "./exportOptions";
 import { GIB, ceilingBytes } from "./exportPlan";
 import { SEGMENTS_AT_ONCE } from "./exportSegments";
 import type { Timeline } from "./model";
 import {
+  buildLeanRenderCommand,
   buildRenderCommand,
   calibrationEngineOf,
   ladderOf,
@@ -244,8 +257,31 @@ const UNMARKED: Array<[string, Any]> = [
   ["no branding", { ...DELIVERABLE, branding: undefined }],
 ];
 
+/** What the async boundary of a deliverable reads again before the joins of its segments may move (render.ts `joinsMayMove`, decodedFrames.ts
+ *  `readFramesNow`), for files unchanged since the export's load: the frame and colour the load kept on each source's first clip. */
+function freshlyRead(timeline: Timeline): Map<string, DecodedFrameFacts> {
+  const read = new Map<string, DecodedFrameFacts>();
+  for (const track of timeline.tracks ?? [])
+    for (const clip of (track.clips ?? []) as Any[]) {
+      const facts = frameFactsOf(clip[DECODED_FRAME_FIELD]);
+      if (facts && typeof clip.media_ref === "string" && !read.has(clip.media_ref))
+        read.set(clip.media_ref, facts);
+    }
+  return read;
+}
+
+/** A deliverable's plan as its export builds it once the files are read again (`freshlyRead`), unless `options.lean` says what was read. */
 const build = (timeline: Timeline, options: Any = DELIVERABLE): RenderPlan =>
-  buildRenderCommand(timeline, "C:/out/film.partial", options);
+  buildRenderCommand(
+    timeline,
+    "C:/out/film.partial",
+    typeof options.lean === "object" &&
+      options.lean !== null &&
+      !options.lean.plain &&
+      !("colour" in options.lean)
+      ? { ...options, lean: { ...options.lean, colour: freshlyRead(timeline) } }
+      : options,
+  );
 const streamedOf = (timeline: Timeline, options: Any = DELIVERABLE): RenderPlan =>
   build(timeline, { ...options, segments: false });
 
@@ -544,8 +580,9 @@ describe("a join moves onto the grid only where no picture can change (review of
   // ffmpeg settles one command's range, matrix and depth from the clips it draws, so a part drawn over other clips than today's may draw a
   // clip otherwise: in BT.709 full range then 10-bit BT.2020 PQ, 116 of 248 frames before the first join were not the one-piece file's. The
   // segments are cut on the grid only where every clip the export draws is read alike and drawn through nothing of its own; everywhere else
-  // at today's parts (the old cut), their key frames still forced onto the grid. The frames are compared on real ffmpeg in
-  // exportSegments.smoke.e2e.ts.
+  // at today's parts (the old cut), their key frames still forced onto the grid. Here every file is unchanged since the export's load, so the
+  // export's own read of it (`build`) finds what the load kept; a file changed since is the next block's. The frames are compared on real
+  // ffmpeg in exportSegments.smoke.e2e.ts.
   const fourKAt4 = { width: 3840, height: 2160, fps: 4 };
   /** The review's first witness: 31 s of one look, then 31 s of another. */
   const ONE = twoClips(31, fourKAt4);
@@ -727,6 +764,166 @@ describe("a join moves onto the grid only where no picture can change (review of
     }
     expect(cutOf(seen(cluster(0.4), "bt709-tv"), DELIVERABLE)).toEqual(at([1440, 720, 480, 300]));
     expect(cutOf(cluster(0.4), DELIVERABLE)).toEqual(at(todaysParts(cluster(0.4))));
+  });
+});
+
+describe("a join moves only by the colour read from the file during this export's preparation (review of #236 round 3)", () => {
+  // The export's load keeps what it reads of each file for the next export while the file keeps its size (decodedFrames.ts), so a linked
+  // file replaced in place by one of the same size, BT.709 by 10-bit BT.2020 PQ, kept the old file's answer: the joins moved by it, and 116
+  // of 248 frames were not the one-piece file's. The load's answers only nominate now: where every clip is alike by them, the export's async
+  // boundary reads those files again (`colourAsks`, decodedFrames.ts `readFramesNow`), and the joins move only by that read (`colour`). The
+  // frames are compared on real ffmpeg in exportSegments.smoke.e2e.ts.
+  afterEach(__resetDecodedFrames);
+  const ONE = twoClips(31, { width: 3840, height: 2160, fps: 4 });
+  const SOURCES = ["/clips/look0.mp4", "/clips/look1.mp4"];
+  const [FIRST, SECOND] = SOURCES;
+  const OUT = "C:/out/film.partial";
+  const streamOf = (look: keyof typeof PROBED) => ({ width: 3840, height: 2160, ...PROBED[look] });
+  const read = (look: keyof typeof PROBED): DecodedFrameFacts =>
+    parseFrameProbe(JSON.stringify({ streams: [streamOf(look)] }))!;
+  /** The review of #236 round 2's deliverable with what this export's preparation read of each file (`colour`; undefined: nothing read)
+   *  and the list its builder asks on (`asks`; undefined: a caller that asks nothing). */
+  const reading = (
+    colour: Record<string, keyof typeof PROBED> | undefined,
+    asks?: string[],
+  ): Any => ({
+    ...WITNESS,
+    lean: {
+      ...WITNESS.lean,
+      colour: colour && new Map(Object.entries(colour).map(([path, look]) => [path, read(look)])),
+      ...(asks ? { colourAsks: asks } : {}),
+    },
+  });
+  const ALIKE = { [FIRST]: "bt709-tv", [SECOND]: "bt709-tv" } as const;
+  const REPLACED = { [FIRST]: "bt709-tv", [SECOND]: "hdr10" } as const;
+  const framesOf = (timeline: Timeline, options: Any) => build(timeline, options).segments?.frames;
+  /** A PC whose ffprobe answers the frame probe of an export (decodedFrames.ts) with `files` (path -> look; another path fails), or keeps it
+   *  unanswered until it is told to stop (`hold`), and fails every other command; `probes` lists the frame probes it was asked. */
+  function pcWith(files: Record<string, keyof typeof PROBED>, hold = false) {
+    const probes: string[] = [];
+    const runner: CommandRunner = {
+      run: (program, args, signal) => {
+        const entries = args[args.indexOf("-show_entries") + 1] ?? "";
+        if (program !== "ffprobe" || !entries.includes("color_transfer"))
+          return Promise.resolve({ code: 1, stdout: "", stderr: "not on this PC" });
+        const path = args[args.length - 1];
+        probes.push(path);
+        if (hold)
+          return new Promise((resolve) =>
+            signal?.addEventListener("abort", () =>
+              resolve({ code: null, stdout: "", stderr: "stopped" }),
+            ),
+          );
+        const look = files[path];
+        return Promise.resolve(
+          look
+            ? { code: 0, stdout: JSON.stringify({ streams: [streamOf(look)] }), stderr: "" }
+            : { code: 1, stdout: "", stderr: `${path}: No such file or directory` },
+        );
+      },
+    };
+    return { runner, probes };
+  }
+  const lean = (
+    runner: CommandRunner,
+    timeline: Timeline,
+    signal?: AbortSignal,
+    options: Any = WITNESS,
+  ): Promise<RenderPlan> => buildLeanRenderCommand({ runner, signal }, timeline, OUT, options);
+
+  it("keeps the old cut where only the load read the files, and asks for the files the joins would move by", () => {
+    const asks: string[] = [];
+    expect(framesOf(seen(ONE, "bt709-tv"), reading(undefined, asks))).toEqual([124, 124]);
+    expect(asks).toEqual(SOURCES);
+    expect(
+      framesOf(seen(ONE, "bt709-tv"), reading(undefined)),
+      "a caller that asks nothing",
+    ).toEqual([124, 124]);
+    // Where the load's answers already differ nothing is asked: the old cut, whatever a read would find.
+    const none: string[] = [];
+    expect(framesOf(seen(ONE, "bt709-tv", "hdr10"), reading(undefined, none))).toEqual([124, 124]);
+    expect(none).toEqual([]);
+  });
+
+  it("moves the joins only where this export's read finds every file alike, whatever the load kept", () => {
+    // The review's case: the load kept BT.709 for both files, and the second is 10-bit BT.2020 PQ now.
+    expect(framesOf(seen(ONE, "bt709-tv"), reading(REPLACED))).toEqual([124, 124]);
+    // A file this export could not read, or not in time, is not in its read: the old cut.
+    expect(framesOf(seen(ONE, "bt709-tv"), reading({ [FIRST]: "bt709-tv" }))).toEqual([124, 124]);
+    expect(framesOf(seen(ONE, "bt709-tv"), reading({}))).toEqual([124, 124]);
+    // Read alike now: on the grid, whether the load read the files alike, apart or not at all.
+    for (const [label, loaded] of [
+      ["alike", seen(ONE, "bt709-tv")],
+      ["apart", seen(ONE, "bt709-tv", "hdr10")],
+      ["not read", ONE],
+    ] as const)
+      expect(framesOf(loaded, reading(ALIKE)), label).toEqual([240, 8]);
+  });
+
+  it("keeps the decision in every rebuild of the plan: within a memory ceiling, on a gentler rung", () => {
+    for (const [colour, frames] of [
+      [ALIKE, [240, 8]],
+      [REPLACED, [124, 124]],
+    ] as const) {
+      const plan = build(seen(ONE, "bt709-tv"), reading(colour));
+      expect(plan.segments?.frames).toEqual(frames);
+      expect(rebuildWithin(plan, ceilingBytes(8 * GIB))?.segments?.frames).toEqual(frames);
+      expect(rebuildAtRung(plan, 2)?.segments?.frames).toEqual(frames);
+    }
+  });
+
+  it("the export's boundary reads each nominated file once and moves the joins only by that read", async () => {
+    const same = pcWith(ALIKE);
+    expect((await lean(same.runner, seen(ONE, "bt709-tv"))).segments?.frames).toEqual([240, 8]);
+    expect([...same.probes].sort()).toEqual(SOURCES);
+    const replaced = pcWith(REPLACED);
+    expect((await lean(replaced.runner, seen(ONE, "bt709-tv"))).segments?.frames).toEqual([
+      124, 124,
+    ]);
+    const gone = pcWith({ [FIRST]: "bt709-tv" });
+    expect((await lean(gone.runner, seen(ONE, "bt709-tv"))).segments?.frames).toEqual([124, 124]);
+    // The load's answers apart, or a plan the chip does not encode in segments: nothing is read again.
+    const apart = pcWith(ALIKE);
+    expect((await lean(apart.runner, seen(ONE, "bt709-tv", "hdr10"))).segments?.frames).toEqual([
+      124, 124,
+    ]);
+    const processor = pcWith(ALIKE);
+    const onTheProcessor = { ...WITNESS, mode: "quality", chip: undefined };
+    expect(
+      (await lean(processor.runner, seen(ONE, "bt709-tv"), undefined, onTheProcessor)).segments,
+    ).toBeUndefined();
+    expect([...apart.probes, ...processor.probes]).toEqual([]);
+  });
+
+  it("keeps the old cut when the export is cancelled during the read", async () => {
+    const held = pcWith(ALIKE, true);
+    const cancel = new AbortController();
+    const planned = lean(held.runner, seen(ONE, "bt709-tv"), cancel.signal);
+    await vi.waitFor(() => expect(held.probes).toHaveLength(2));
+    cancel.abort();
+    expect((await planned).segments?.frames).toEqual([124, 124]);
+  });
+
+  it("the review's case end to end: the load answers from its cache for a file replaced in place by one of the same size", async () => {
+    const files: Record<string, keyof typeof PROBED> = { ...ALIKE };
+    const { runner, probes } = pcWith(files);
+    const store = { byteSize: async () => 1_780_166 } as Any;
+    const load = async (): Promise<Timeline> => {
+      const copy = structuredClone(ONE);
+      await noteDecodedFrames({ store, runner }, copy, {
+        deadline: new AbortController().signal,
+        cancel: undefined,
+      });
+      return copy;
+    };
+    expect((await lean(runner, await load())).segments?.frames, "before").toEqual([240, 8]);
+    files[SECOND] = "hdr10";
+    probes.length = 0;
+    const loaded = await load();
+    expect(probes, "the load asked nothing: the size is the same").toEqual([]);
+    expect(frameFactsOf(loaded.tracks[0].clips![1][DECODED_FRAME_FIELD])?.transfer).toBe("bt709");
+    expect((await lean(runner, loaded)).segments?.frames, "after").toEqual([124, 124]);
+    expect([...probes].sort(), "the export read both files again").toEqual(SOURCES);
   });
 });
 
