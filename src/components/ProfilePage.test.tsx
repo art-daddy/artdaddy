@@ -96,6 +96,18 @@ describe("ProfilePage", () => {
     expect(screen.getByRole("heading", { name: "the settings page" })).toBeInTheDocument();
   });
 
+  // The owner, 19 Dec 2026: "settings - show a gear icon beside it". The icon is decoration, so the button is still found by its name.
+  it("shows a gear icon before the word Settings, hidden from screen readers so the button's name stays Settings", () => {
+    mocks.usage = { ...mocks.usage, billing: "live" };
+    renderPage();
+    const button = screen.getByRole("button", { name: "Settings" });
+    const icon = button.querySelector("svg");
+    expect(icon).not.toBeNull();
+    expect(icon?.getAttribute("aria-hidden")).toBe("true");
+    expect(button.firstElementChild).toBe(icon);
+    expect(button.textContent).toBe("Settings");
+  });
+
   it("has no Settings button while paid plans are closed", async () => {
     renderPage();
     await act(async () => {
