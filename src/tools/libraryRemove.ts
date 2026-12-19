@@ -8,8 +8,8 @@
 // folder that no longer lists the file count instead, and never after a refusal.
 // Each file is tried once, at once, as before. Only a file the file system refused, or that could not be looked at, is
 // tried again, inside the same call: once the index has let go of it (a bounded wait), then a few times over about
-// three seconds. Nothing is removed after the call returns: a file that stays is reported kept, with why, and is left
-// as it is.
+// three seconds. A removal the file system took ends the tries at its file, whatever the look after it says. Nothing
+// is removed after the call returns: a file that stays is reported kept, with why, and is left as it is.
 // Every try removes only the file the delete found, under the exact name it was given. Right before each try, what the
 // project names is read again (a file named meanwhile stays), and the file is looked at again: one whose size or write
 // time changed (its hash, where the caller read one or the platform gives no write time), a folder under its name and
@@ -290,9 +290,9 @@ async function confirmGone(
  *  tried once, at once. One the file system refused, or that could not be looked at, is tried again inside this call:
  *  once the project's background index has let go of it (at most {@link RELEASE_WAIT_MS}), then after each of
  *  {@link RETRY_DELAYS_MS}. Before every try, what the project names is read again and the file is looked at again: one
- *  named meanwhile, one that is not the file found and one that cannot be told are left as they are. A file counts as
- *  removed only once the disk proves it gone. Never throws: a file that stays comes back with `removed: false` and
- *  why. */
+ *  named meanwhile, one that is not the file found and one that cannot be told are left as they are. A removal the
+ *  file system took is not tried again. A file counts as removed only once the disk proves it gone. Never throws: a
+ *  file that stays comes back with `removed: false` and why. */
 export async function removeLibraryFiles(
   store: ProjectStoreAccess,
   rels: readonly string[],
@@ -331,7 +331,8 @@ export async function removeLibraryFiles(
       }
     }
     await confirmGone(store, tried, refusals);
-    return [...waiting, ...tried.filter((r) => !r.removed)];
+    // A removal the file system took is never tried again: what is under the name after it may be another file.
+    return [...waiting, ...tried.filter((r) => !r.removed && refusals.get(r) !== null)];
   };
   let left = await tryEach(out);
   if (left.length === 0 || !canRemove) return out;

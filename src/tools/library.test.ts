@@ -791,6 +791,27 @@ describe("a delete while something still holds the file", () => {
     expect(await fs.exists(abs)).toBe(false);
   });
 
+  it("does not try again a removal the file system took: the same video saved under the name right after it stays", async () => {
+    const fs = new HeldFs();
+    const bytes = new Uint8Array([4, 4, 2]);
+    const { id, abs } = await seedTake(fs, bytes);
+    let removals = 0; // of the video's file; the delete also removes the item's thumbnail
+    const remove = fs.remove.bind(fs);
+    fs.remove = async (p: string): Promise<void> => {
+      await remove(p);
+      if (joinPath(p) !== abs) return;
+      removals++;
+      if (removals === 1) fs.setBytes(abs, bytes); // a generation of the same video lands under the name at once
+    };
+    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_file).toBeNull();
+    expect(r.kept_file).toBe(abs);
+    expect(String(r.kept_reason)).toContain("still on the disk");
+    expect(fs.bytes.get(abs)).toEqual(bytes);
+    expect(removals).toBe(1);
+  });
+
   it("delete_folder lists a member's file it could not remove, with why, and removes the others", async () => {
     const fs = new HeldFs();
     const a = new Uint8Array([1, 1, 7]);

@@ -45,7 +45,7 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
   },
   "src/tools/libraryRemove.ts": {
     calls: 1,
-    why: "the one removal those three library.ts deletes share, of the file the caller names, tried again only inside the same call; its callers judge what the project names",
+    why: "the one try the three library.ts deletes share: a wrapper over their removals, not a removal of its own. Of the file the caller names, tried again only inside the same call; its callers judge what the project names",
   },
   "src/tools/projectTemps.ts": {
     calls: 1,
@@ -53,7 +53,7 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
   },
   "src/tools/store.ts": {
     calls: 7,
-    why: "an atomic write's own temp file, and remove() and removeFile() themselves (removeFile falls back to remove where the platform has no file-only removal)",
+    why: "an atomic write's own temp file (4), and remove() itself; removeFile() and its fallback to remove() where the platform has no file-only removal (2) are wrappers over the three library.ts deletes' removals through libraryRemove.ts, their only caller, not removals of their own",
   },
   "src/tools/appCache.ts": { calls: 2, why: "the app-wide cache, outside every project" },
   "src/tools/workFolder.ts": {
