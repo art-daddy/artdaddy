@@ -1470,18 +1470,22 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     queueMicrotask(syncJobSink);
   }
 
-  /** End the turn a new message replaces, if it is still live (waiting for the person's OK): "done", with the calls its
-   *  runner never ran answered as not run and its reply's note saying so (store/replacedTurn.ts). Returns the ids it
-   *  answered. The turn's telemetry and the wake for words still hear "abandoned" from supersede(). */
+  /** End the turn a new message replaces. A live one (waiting for the person's OK) ends "done", with the calls its runner
+   *  never ran answered as not run and its reply's note saying so; and, live or not, each call its runner handed to a
+   *  tool that never answered (Stop does not end a tool that ignores it) is answered as one that may have run, never as
+   *  not run (store/replacedTurn.ts). Returns the ids it answered as not run. The turn's telemetry and the wake for words
+   *  still hear "abandoned" from supersede(). */
   function endReplacedTurn(): Set<string> {
     const last = get().turns.at(-1);
-    if (last?.status !== "streaming" && last?.status !== "awaiting") return new Set();
-    const unrun = currentRunner?.unrunCalls ?? [];
+    const live = last?.status === "streaming" || last?.status === "awaiting";
+    const started = currentRunner?.startedCalls ?? [];
+    if (!live && !started.length) return new Set();
+    const unrun = live ? (currentRunner?.unrunCalls ?? []) : [];
     let notRun: string[] = [];
     finishTurn((s) => ({
       pending: null,
       turns: withLast(s.turns, (t) => {
-        const out = closeReplaced(t, unrun);
+        const out = closeReplaced(t, unrun, started);
         notRun = out.notRun;
         return out.turn;
       }),
