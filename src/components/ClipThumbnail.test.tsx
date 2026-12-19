@@ -53,13 +53,19 @@ describe("ClipThumbnail while its media is still being made", () => {
   });
 });
 
-// Review of art-daddy/artdaddy#235: a clip already on the timeline whose generation was refused because it needed more
-// credits than were left said only "Generation failed". Where paid plans are open it says the words the job note says,
-// with the same way to more; anywhere else it is the failed clip it always was. Through the REAL balance as /usage sets
-// it and the REAL refusal.
+// Review of art-daddy/artdaddy#235: a clip already on the timeline whose generation was refused for credits said only
+// "Generation failed". Where paid plans are open it says the case in a few words a clip a few seconds long has room for
+// (the job note's words for it), the whole of what the person is told as its tooltip, and Get more credits under it;
+// anywhere else it is the failed clip it always was. Through the REAL balance as /usage sets it and the REAL refusals.
 describe("ClipThumbnail when its generation was refused for credits", () => {
   const NOT_ENOUGH = { scope: "user", used: 460, limit: 500, remaining: 40, requested: 200 };
-  const WORDS = /You don't have enough credits for this: it needs up to 200 and you have 40 left/;
+  const WORDS = /^You don't have enough credits for this: it needs up to 200 and you have 40 left/;
+  const LIMIT_WORDS =
+    /^You've reached your credit limit\. You can get more credits on the Plans & credits screen/;
+  const PAUSED_WORDS = /^Free AI is paused for everyone right now\. Paid plans keep working/;
+  const LIVE = { billing: "live" };
+  const USED_UP = { ...LIVE, used: 500, remaining: 0, over: true };
+  const PAUSED = { ...LIVE, over: true, pause_scope: "global" };
 
   async function balance(reply: Record<string, unknown>): Promise<void> {
     vi.stubGlobal(
@@ -84,6 +90,12 @@ describe("ClipThumbnail when its generation was refused for credits", () => {
     });
   }
 
+  /** The refusal the server gives under the balance `reply`: its words are chosen as it is made. */
+  async function refusal(reply: Record<string, unknown>, detail: unknown): Promise<string> {
+    await balance(reply);
+    return new CreditLimitError(detail).message;
+  }
+
   /** The failed clip as a failure with no reason draws it: what every failed clip looked like before. */
   function plainFailed(): string {
     const { container, unmount } = render(
@@ -100,24 +112,19 @@ describe("ClipThumbnail when its generation was refused for credits", () => {
     vi.unstubAllGlobals();
   });
 
-  it("with paid plans open: the words and Get more credits, which opens plans and neither drags nor selects the clip", async () => {
-    await balance({ billing: "live" });
+  it("not enough for this request: says so, the words in its tooltip, and Get more credits, which opens plans and neither drags nor selects the clip", async () => {
+    const reason = await refusal(LIVE, NOT_ENOUGH);
     const drag = vi.fn();
     const select = vi.fn();
     render(
       <div onPointerDown={drag} onClick={select}>
-        <ClipThumbnail
-          store={store}
-          clip={clip}
-          kind="image"
-          status="failed"
-          reason={new CreditLimitError(NOT_ENOUGH).message}
-        />
+        <ClipThumbnail store={store} clip={clip} kind="image" status="failed" reason={reason} />
       </div>,
     );
-    expect(screen.getByText("Generation failed")).toBeTruthy();
-    expect(screen.getByText(WORDS)).toBeTruthy();
-    expect(screen.queryByText(/Tell the user/)).toBeNull();
+    const said = screen.getByTitle(WORDS);
+    expect(said).toHaveTextContent(/^Not enough credits\.Get more credits$/);
+    expect(said.title).not.toMatch(/Tell the user|Do NOT/);
+    expect(screen.queryByText("Generation failed")).toBeNull();
     const offer = screen.getByRole("button", { name: "Get more credits" });
     fireEvent.pointerDown(offer);
     fireEvent.click(offer);
@@ -126,8 +133,73 @@ describe("ClipThumbnail when its generation was refused for credits", () => {
     expect(select).not.toHaveBeenCalled();
   });
 
-  it("with paid plans closed: exactly the failed clip it always was", async () => {
-    await balance({});
+  it.each([
+    ["credits used up", USED_UP, { used: 500, limit: 500 }, "Credit limit reached.", LIMIT_WORDS],
+    [
+      "free AI paused for everyone",
+      PAUSED,
+      { scope: "global" },
+      "Free AI is paused for everyone right now.",
+      PAUSED_WORDS,
+    ],
+  ])(
+    "%s: says the case the job note says, the words in its tooltip, and Get more credits",
+    async (_, reply, detail, headline, words) => {
+      const reason = await refusal(reply, detail);
+      render(
+        <ClipThumbnail store={store} clip={clip} kind="image" status="failed" reason={reason} />,
+      );
+      expect(screen.getByTitle(words)).toHaveTextContent(`${headline}Get more credits`);
+      expect(screen.queryByText("Generation failed")).toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
+      expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+    },
+  );
+
+  it("says the case as it is now: a refusal for the person's own limit, while free AI is paused for everyone, says the pause", async () => {
+    const reason = await refusal(USED_UP, { used: 500, limit: 500 });
+    await balance(PAUSED);
+    render(
+      <ClipThumbnail store={store} clip={clip} kind="image" status="failed" reason={reason} />,
+    );
+    expect(screen.getByText("Free AI is paused for everyone right now.")).toBeTruthy();
+    expect(screen.queryByText("Credit limit reached.")).toBeNull();
+  });
+
+  it("a refusal made before paid plans opened says the case, never what the agent was told", async () => {
+    const reason = await refusal(
+      { used: 500, remaining: 0, over: true },
+      { used: 500, limit: 500 },
+    );
+    await balance(USED_UP);
+    render(
+      <ClipThumbnail store={store} clip={clip} kind="image" status="failed" reason={reason} />,
+    );
+    expect(screen.getByTitle("Credit limit reached.")).toHaveTextContent(
+      "Credit limit reached.Get more credits",
+    );
+    expect(document.body.innerHTML).not.toMatch(/Discord|Do NOT|tell the user/i);
+  });
+
+  it.each([
+    ["not enough for this request", NOT_ENOUGH, {}],
+    ["credits used up", { used: 500, limit: 500 }, { used: 500, remaining: 0, over: true }],
+    ["paused for everyone", { scope: "global" }, { over: true, pause_scope: "global" }],
+  ])(
+    "with paid plans closed, %s is exactly the failed clip it always was",
+    async (_, detail, reply) => {
+      const reason = await refusal(reply, detail);
+      const before = plainFailed();
+      const { container } = render(
+        <ClipThumbnail store={store} clip={clip} kind="image" status="failed" reason={reason} />,
+      );
+      expect(container.innerHTML).toBe(before);
+      expect(screen.queryByRole("button", { name: /get more credits/i })).toBeNull();
+    },
+  );
+
+  it("with paid plans open, another failure keeps the failed clip it always was", async () => {
+    await balance(LIVE);
     const before = plainFailed();
     const { container } = render(
       <ClipThumbnail
@@ -135,23 +207,8 @@ describe("ClipThumbnail when its generation was refused for credits", () => {
         clip={clip}
         kind="image"
         status="failed"
-        reason={new CreditLimitError(NOT_ENOUGH).message}
+        reason="The image model could not make this picture."
       />,
-    );
-    expect(container.innerHTML).toBe(before);
-    expect(screen.queryByRole("button", { name: /get more credits/i })).toBeNull();
-  });
-
-  it.each([
-    ["another failure", "The image model could not make this picture."],
-    ["credits used up (the button by the profile offers more then)", "OUT_OF_CREDITS"],
-  ])("with paid plans open, %s keeps the failed clip it always was", async (_, why) => {
-    await balance({ billing: "live" });
-    const before = plainFailed();
-    const reason =
-      why === "OUT_OF_CREDITS" ? new CreditLimitError({ used: 500, limit: 500 }).message : why;
-    const { container } = render(
-      <ClipThumbnail store={store} clip={clip} kind="image" status="failed" reason={reason} />,
     );
     expect(container.innerHTML).toBe(before);
     expect(screen.queryByRole("button", { name: /get more credits/i })).toBeNull();

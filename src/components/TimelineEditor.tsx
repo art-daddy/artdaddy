@@ -40,7 +40,7 @@ import {
   importFileByReference,
   uploadFiles,
 } from "../lib/upload";
-import { ClipThumbnail } from "./ClipThumbnail";
+import { ClipThumbnail, CreditRefusedClip } from "./ClipThumbnail";
 import { ClipWaveform } from "./ClipWaveform";
 import { AudioMeter } from "./AudioMeter";
 import { cn } from "./ui";
@@ -1747,6 +1747,13 @@ export default function TimelineEditor() {
                               reason={mediaErrors?.[String(c.media_ref ?? "")]}
                             />
                           )}
+                          {/* A voiceover or music refused for credits says so as a failed picture does (any other
+                              audio keeps its waveform alone). */}
+                          {tr.kind === "audio" &&
+                            mediaStatus?.[String(c.media_ref ?? "")] === "failed" &&
+                            !!mediaErrors?.[String(c.media_ref ?? "")] && (
+                              <CreditRefusedClip reason={mediaErrors[String(c.media_ref ?? "")]} />
+                            )}
                           {tr.kind !== "text" && (
                             <span className="pointer-events-none relative block truncate px-2">
                               {/* The clip still occupies its span and still exports — it just

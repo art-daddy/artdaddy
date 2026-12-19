@@ -79,7 +79,7 @@ import {
   takeFirstPrompt,
 } from "../store/firstPrompt";
 import { useEditor } from "../store/editor";
-import { __resetComposer, useComposer } from "../store/composer";
+import { __resetComposer, plansOpened, useComposer } from "../store/composer";
 import { clearModelDownload, reportModelDownload } from "../store/modelDownload";
 import {
   __resetWakeHost,
@@ -1086,8 +1086,10 @@ describe("ChatView", () => {
         ).getByRole("button", { name: "Get more credits" }),
       );
       expect(takeBillingRequest()).toMatchObject({ kind: "open" });
-      // The plans screen replaces the project's: the box goes, and the project comes back with no chips in its chat.
+      // The plans screen replaces the project's: the box goes, the screen opens (src/billing/BillingPage.tsx says so),
+      // and the project comes back with no chips in its chat.
       project.unmount();
+      plansOpened();
       state.pendingMentions = [];
       vi.mocked(state.addMention).mockClear();
 
@@ -1111,6 +1113,7 @@ describe("ChatView", () => {
     const first = render(<ChatView />);
     fireEvent.change(box(), { target: { value: "Trim the intro to five seconds" } });
     first.unmount();
+    plansOpened();
     state.projectId = "p2";
     state.transcriptId = "chat-p2";
     const other = render(<ChatView />);
@@ -1124,8 +1127,26 @@ describe("ChatView", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     expect(state.send).toHaveBeenCalledWith("Add a fade at the end", []);
     again.unmount();
+    plansOpened();
     render(<ChatView />);
     expect(box(), "a sent message does not come back as a draft").toHaveValue("");
+  });
+
+  // Review of art-daddy/artdaddy#235, round 2: only a visit to Plans & credits brings a draft back. The profile and Back,
+  // or the chat pane hidden and shown, make the box again with nothing in it, as they always have, billing on or off.
+  it("starts a box made again without a visit to Plans & credits empty, as it always has", () => {
+    const box = () => screen.getByPlaceholderText(/Message the editor/);
+    const first = render(<ChatView />);
+    fireEvent.change(box(), { target: { value: "Trim the intro to five seconds" } });
+    first.unmount();
+    const again = render(<ChatView />);
+    expect(box()).toHaveValue("");
+    // A visit to Plans & credits before the box last said what it held does not count for it.
+    plansOpened();
+    fireEvent.change(box(), { target: { value: "Add a fade at the end" } });
+    again.unmount();
+    render(<ChatView />);
+    expect(box()).toHaveValue("");
   });
 
   // The owner, 11 Dec 2026: the composer's undo and redo are dropped; the per-message Restore Checkpoint and Undo

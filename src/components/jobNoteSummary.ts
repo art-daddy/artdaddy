@@ -11,10 +11,15 @@ const CODE = / \(failure_code: [a-z_]+\)$/;
 // words, never the instructions around them.
 const WORDS_TO_SAY = /in these words or close to them: "([^"]+)"/;
 
+/** The words the agent is given to say for a failure, or null where it is given none. */
+export function wordsToSay(why: string): string | null {
+  return WORDS_TO_SAY.exec(why)?.[1] ?? null;
+}
+
 /** What a person reads of a failure: where the agent is given the words to say, those words; otherwise the failure as it
  *  is. The job note and a failed clip on the timeline say the same. */
 export function wordsForThePerson(why: string): string {
-  return WORDS_TO_SAY.exec(why)?.[1] ?? why;
+  return wordsToSay(why) ?? why;
 }
 
 /** `plans`: paid plans are open for the account, so a failure for credits is said as the case the agent names: the

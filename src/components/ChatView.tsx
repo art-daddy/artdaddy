@@ -198,7 +198,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   const openSignIn = () => void startDesktopSignIn();
   const verifyAuth = useAuth((s) => s.verify);
   const aiReady = aiStatus === "unlocked";
-  // What this project's box held when it last went away (Plans & credits, the profile, the pane hidden): it starts there.
+  // What this project's box held when Plans & credits opened in its place (store/composer.ts): it starts there.
   const [kept] = useState(() => (projectId ? keptDraft(projectId) : null));
   const [text, setText] = useState(kept?.text ?? "");
   const [attachments, setAttachments] = useState<Attachment[]>(kept?.attachments ?? []);
