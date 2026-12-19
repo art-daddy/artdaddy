@@ -401,7 +401,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
   // it runs, so two compactions never write at once and no answer is left queued behind it for a Stop to miss.
   let compactOp: { controller: AbortController; done: Promise<void> } | null = null;
   // Auto's retries of a turn's failed round (art-daddy/backlog#899): the turn, how many it has sent in a row since its
-  // round last answered, and the one waiting to go, with how to show the failure it holds back if it is called off.
+  // round last answered (a retry is counted when it goes, so one called off before it went is not), and the one waiting
+  // to go, with how to show the failure it holds back if it is called off.
   let autoRetry: {
     exec: TurnExecution;
     count: number;
@@ -1551,7 +1552,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     }));
     persistCurrentSession();
     const timer = setTimeout(() => fireAutoRetry(exec, attempt, since), wait);
-    autoRetry = { exec, count: attempt, waiting: { timer, show: () => show(kept) } };
+    autoRetry = { exec, count, waiting: { timer, show: () => show(kept) } };
     return true;
   }
 
@@ -1579,6 +1580,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     const { projectId } = get();
     // Anything else that keeps the round from going by itself shows the failure as it would have shown at once.
     if (!projectId || !runsByItself()) return show();
+    held.count = attempt; // it goes: only now is it one of the turn's retries
     void sendRoundAgain(exec, projectId, () =>
       useLiveWait.getState().retrying({ attempt, of: AUTO_RETRIES, since }),
     ).catch((e) => captureError(e, { phase: "turn.auto_retry" }));

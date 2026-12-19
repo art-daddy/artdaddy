@@ -9,7 +9,7 @@
 //   - out of credits on a retry, and a stated refusal after a passing failure: shown at once, never sent again by itself;
 //   - Stop during the wait, Stop after the retry left (and a call that ignores the Stop and then fails), the app closed
 //     during the wait, leaving the project, another project opened (its own turn running) and Ask chosen during the
-//     wait: nothing more is sent;
+//     wait: nothing more is sent; a retry called off before it went is not one of the 3;
 //   - the count starts again after a round that answers; a timeout, or a failure nobody could explain, gets one retry;
 //   - a turn Auto cannot carry on by itself (an approval card still up beside a batch Auto ran), and a retry that finds
 //     the turn so when its wait ends: the failure shows with Try again, and the chat is never left running;
@@ -568,6 +568,21 @@ describe("calling a retry off", () => {
     expect(rounds).toHaveLength(2);
     expect(lastTurn().status).toBe("done");
     expect(errorsShown()).toEqual([]);
+  });
+
+  it("a retry called off before it went is not counted: back in Auto, a Try again that fails still gets all 3 retries", async () => {
+    script = Array.from({ length: 6 }, () => failed("provider_unavailable"));
+    await chat().send("Make the title pop.");
+    expect(retryLine()).toMatchObject({ attempt: 1, of: 3 });
+    chat().setControls({ mode: "default" }); // called off: retry 1 never left
+    chat().setControls({ mode: "autopilot" });
+
+    await chat().retry(); // the person's Try again, which fails too
+    expect(rounds).toHaveLength(2);
+    expect(retryLine()).toMatchObject({ attempt: 1, of: 3 });
+    await wait(AGES);
+    expect(rounds).toHaveLength(5); // the two tries the person sent, and Auto's 3 retries
+    expect(lastTurn().status).toBe("error");
   });
 });
 
