@@ -1589,6 +1589,14 @@ impl Supervisor {
   #[cfg(test)]
   fn with_verify_beat(mut self, beat: std::time::Duration) -> Self { self.verify_beat = beat; self }
 
+  /// A smaller allowance for what exports write (their scratch and their pending output), for a test whose real files must not
+  /// fit it. Set before any export is admitted: nothing is charged to the allowance it replaces.
+  #[cfg(test)]
+  fn with_workspace_bytes(mut self, bytes: u64) -> Self {
+    self.workspace = Workspace::with_admission_headroom(bytes, EXPORT_ADMISSION_HEADROOM_BYTES);
+    self
+  }
+
   /// Joins this supervisor's export work to the keep-awake tracker. Production reaches it only through `supervisor_with_awake`.
   fn with_awake(mut self, awake: Arc<awake::ExportAwake>) -> Self { self.awake = Some(awake); self }
 
@@ -8481,13 +8489,15 @@ mod tests {
   #[test]
   #[ignore = "invoked by exportRange.smoke.e2e.ts with a private real-ffmpeg fixture"]
   fn render_sequence_real_artifact() {
-    /// The shipped ffmpeg, the streams' registry, and whether the fixture is one command (no steps).
+    /// The shipped ffmpeg, the streams' registry, and whether each command it starts runs as the app runs it (see `spawn`).
     struct RealSpawner(String, stream::Registry, bool);
     impl Spawner for RealSpawner {
       fn identity(&self, _: &str) -> Result<ArtifactIdentity, String> { artifact_identity(Path::new(&self.0)) }
       fn spawn(&self, spec: &JobSpec, on_event: Arc<dyn Fn(ProcEvent) + Send + Sync>, workspace: Arc<Workspace>) -> Result<u32, String> {
         // A one-command export (the Automatic engine's one pass) runs as the app runs it (`ShellSpawner::spawn`): through the native
-        // worker, which measures its memory (art-daddy/backlog#599). The steps of a sequence run as they always did here.
+        // worker, which measures its memory (art-daddy/backlog#599). So does every step of a case that sets its own allowance (below),
+        // so its final file is held to the room left for it as the app holds it (`FinalOutput`, art-daddy/backlog#604). The steps of
+        // any other sequence run as they always did here.
         if self.2 { return stream::spawn_single(Path::new(&self.0), spec, on_event, self.1.clone(), workspace); }
         let (mut capture, args) = match ScratchOutput::capture(spec, workspace)? {
           Some((capture, args)) => (Some(capture), args),
@@ -8573,14 +8583,20 @@ mod tests {
     let single = spec.steps.is_empty();
     assert!(single || fixture.is_some(), "a sequence fixture needs its input directory");
     let journal = tempfile::tempdir().unwrap();
+    // A case whose real files must not fit asks for a smaller allowance than the app's (art-daddy/backlog#604: a long export's parts
+    // bigger than counted), and its steps run as the app runs them (`RealSpawner`); every other case runs with the app's own.
+    let allowance = std::env::var("ARTDADDY_QA_RENDER_WORKSPACE_BYTES").ok()
+      .map(|bytes| bytes.parse::<u64>().expect("private fixture allowance must be bytes"));
     let (sender, receiver) = std::sync::mpsc::channel();
-    let supervisor = Supervisor::new(Arc::new(RealSpawner(binary, Arc::default(), single)), Arc::new(move |notice| {
+    let supervisor = Supervisor::new(Arc::new(RealSpawner(binary, Arc::default(), single || allowance.is_some())), Arc::new(move |notice| {
       if let Notice::Changed(view) = notice {
         if view.state == JobState::Exited {
           sender.send(view).unwrap();
         }
       }
-    })).with_export_work_root(journal.path().join("work")).unwrap();
+    }));
+    let supervisor = match allowance { Some(bytes) => supervisor.with_workspace_bytes(bytes), None => supervisor }
+      .with_export_work_root(journal.path().join("work")).unwrap();
     let supervisor = match &fixture { Some(fixture) => supervisor.with_export_font_root(fixture.join("fonts")), None => supervisor }
       .with_export_root(journal.path().join("journal")).unwrap();
     let stage = PathBuf::from(spec.steps.last().unwrap_or(&spec.args).last().expect("the export's final output"));

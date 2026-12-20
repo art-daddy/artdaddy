@@ -86,6 +86,7 @@ describe("the graphics chip's row of the table of automatic restarts", () => {
       "memory_ceiling",
       "extra_memory",
       "chip_failed",
+      "segments_scratch",
     ]);
     expect(CHIP_RESTART_ROW).toMatchObject({
       restarted: "processor",
@@ -221,6 +222,37 @@ describe("which failures the chip answers for", () => {
       override: { rung: 1 },
     });
     expect(decideRestart(stop)).not.toHaveProperty("override.processor");
+  });
+
+  it("leaves the files of an export drawn in segments that did not fit to the segments' row, whatever the words name", () => {
+    for (const code of ["verification_failed", "render_failed", "unknown"] as const)
+      for (const [guard, outputCap] of [
+        ["scratch", false],
+        ["scratch", true],
+        [null, true],
+      ] as const) {
+        const over: Over = {
+          failure: { code, guard, outputCap, namesChip: true },
+          attempt: { segmented: true },
+        };
+        const given = facts(over);
+        expect(eligibleReasons(given), `${code} ${guard} ${outputCap}`).toEqual([
+          "segments_scratch",
+        ]);
+        // with the segments' switch off the chip's row still does not take it
+        expect(decideRestart(given)).toEqual({ restart: false, why: "flag_off" });
+        expect(decideRestart(facts({ ...over, flags: { segments: true } }))).toMatchObject({
+          restart: true,
+          reason: "segments_scratch",
+          override: { unsegmented: true },
+        });
+      }
+    // the same failure of an export made in one piece is still the chip's
+    expect(
+      decideRestart(
+        facts({ failure: { code: "verification_failed", guard: null, outputCap: true } }),
+      ),
+    ).toMatchObject({ restart: true, reason: "chip_failed" });
   });
 
   it("makes no failure eligible for two reasons: the table's order is never needed", () => {

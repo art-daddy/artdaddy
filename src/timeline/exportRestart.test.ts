@@ -1043,6 +1043,15 @@ describe("facts that cannot be read", () => {
     [["machine", "failedPeakBytes"], NOT_AN_AMOUNT],
     [["machine", "limitBytes"], NOT_AN_AMOUNT],
     [["workload"], NOT_A_SECTION],
+    // the segments' facts (art-daddy/backlog#604): nothing a memory stop needs, whatever they hold
+    [
+      ["attempt", "segmented"],
+      [true, ...NOT_TRUE],
+    ],
+    [
+      ["failure", "outputCap"],
+      [true, ...NOT_TRUE],
+    ],
   ];
 
   it("refuse with the word of the fact that cannot be read, and never throw", () => {
@@ -1129,6 +1138,18 @@ function chipFacts(over: Over = {}): RestartFacts {
   });
 }
 
+/** A long export drawn in segments whose segments' writes were refused at the space set aside for them, half way through
+ *  (art-daddy/backlog#604): segmentsRestart.ts. */
+function segmentsFacts(over: Over = {}): RestartFacts {
+  return facts({
+    ...over,
+    failure: { code: "render_failed", guard: "scratch", ...over.failure },
+    attempt: { segmented: true, ...over.attempt },
+    progress: { producedFraction: 0.5, ...over.progress },
+    flags: { segments: true, ...over.flags },
+  });
+}
+
 const ROWS: readonly AutoRestartReason[] = AUTO_RESTART_REASONS;
 const WITH_ALL: DecideOptions = { rows: ROWS, table: TABLE };
 // The chip row has no first-quarter rule and its route is a certain one, so it has two conditions fewer; an export that ran on no chip is
@@ -1141,6 +1162,13 @@ const BREAKS_CHIP: Partial<Record<RestartRefusal, Over>> = {
   no_closure: { request: { retryClosureExists: false } },
   edited: { request: { snapshotUnchanged: false } },
 };
+// The segments' row has no first-quarter rule and its route (one piece) always changes the command, so it has the chip row's
+// conditions; an export that was not drawn in segments is not its failure at all.
+const BREAKS_SEGMENTS: Partial<Record<RestartRefusal, Over>> = {
+  ...BREAKS_CHIP,
+  not_memory: { attempt: { segmented: false } },
+  flag_off: { flags: { segments: false } },
+};
 // Facts every row restarts on. A row added to the table needs an entry here, and then the walks below hold it to
 // everything every other row is held to.
 const FAVORABLE: Record<string, () => RestartFacts> = {
@@ -1148,6 +1176,7 @@ const FAVORABLE: Record<string, () => RestartFacts> = {
   memory_ceiling: () => ceilingFacts(),
   extra_memory: () => extraFacts(),
   chip_failed: () => chipFacts(),
+  segments_scratch: () => segmentsFacts(),
 };
 
 describe("the table of reasons", () => {
@@ -1281,6 +1310,77 @@ describe("a second reason in the table", () => {
     });
   });
 
+  it("starts an export whose segments did not fit again in one piece, at any point of it, and says what it did", () => {
+    for (const producedFraction of [0, 0.3, 0.5, 0.9, 1, Number.NaN])
+      expect(
+        decideRestart(segmentsFacts({ progress: { producedFraction } }), WITH_ALL),
+        String(producedFraction),
+      ).toEqual({
+        restart: true,
+        reason: "segments_scratch",
+        override: { unsegmented: true },
+        restarted: "in_one_piece",
+        routeM: 30,
+        failedRungN: 0,
+      });
+    // the joined export reaching the room the segments left it, with no limit named, is the same failure
+    expect(
+      decideRestart(segmentsFacts({ failure: { guard: null, outputCap: true } }), WITH_ALL),
+    ).toMatchObject({ restart: true, reason: "segments_scratch" });
+    // on a chip too, whatever its words name: the chip did not make the files bigger than the space, and the chip is kept
+    const onChip = segmentsFacts({
+      failure: { code: "verification_failed", namesChip: true },
+      attempt: { chipMaker: "amd", encoder: "chip-amd" },
+      flags: { chip_restart: true },
+    });
+    expect(decideRestart(onChip, WITH_ALL)).toMatchObject({
+      reason: "segments_scratch",
+      override: { unsegmented: true },
+    });
+    expect(decideRestart(onChip, WITH_ALL)).not.toHaveProperty("override.processor");
+    // and with the segments' switch off, the chip's row does not take it in its place
+    expect(
+      decideRestart(
+        {
+          ...onChip,
+          request: { ...onChip.request, flags: { ...onChip.request.flags, segments: false } },
+        },
+        WITH_ALL,
+      ),
+    ).toEqual({
+      restart: false,
+      why: "flag_off",
+    });
+  });
+
+  it("holds the segments' row to the same order of refusals, with its own switch", () => {
+    expect(walkOrder((over) => segmentsFacts(over), BREAKS_SEGMENTS, WITH_ALL)).toBe(2 ** 6 - 1);
+    expect(decideRestart(segmentsFacts({ flags: { auto_restart: false } }), WITH_ALL)).toEqual({
+      restart: false,
+      why: "flag_off",
+    });
+  });
+
+  it("leaves to the other rows every failure but its own: another limit, or an export made in one piece", () => {
+    expect(decideRestart(segmentsFacts({ attempt: { segmented: false } }), WITH_ALL)).toEqual({
+      restart: false,
+      why: "not_memory",
+    });
+    expect(
+      decideRestart(
+        segmentsFacts({ attempt: { segmented: false }, failure: { guard: null, outputCap: true } }),
+        WITH_ALL,
+      ),
+    ).toEqual({ restart: false, why: "not_memory" });
+    for (const guard of EXPORT_LIMITS.filter((limit) => limit !== "scratch"))
+      for (const outputCap of [false, true])
+        expect(
+          eligibleReasons(segmentsFacts({ failure: { guard, outputCap } }), WITH_ALL),
+          `${guard} ${outputCap}`,
+        ).not.toContain("segments_scratch");
+    expect(eligibleReasons(segmentsFacts({ failure: { guard: null } }), WITH_ALL)).toEqual([]);
+  });
+
   it("walks every row: each has facts it restarts on, and each is held to the same checks", () => {
     for (const row of ROWS) {
       const make = FAVORABLE[row.reason];
@@ -1333,33 +1433,36 @@ describe("a second reason in the table", () => {
       }
   });
 
-  /** Every (code, limit, chip, extra memory) a failure can have, with facts every row would restart on: how many rows accept
-   *  it, and which rows accept anything at all. */
+  /** Every (code, limit, chip, extra memory, segments, joined export at its room) a failure can have, with facts every row would
+   *  restart on: how many rows accept it, and which rows accept anything at all. */
   function exclusivity(rows: readonly AutoRestartReason[]) {
     const violations: string[] = [];
     const accepted = new Set<string>();
     for (const code of EXPORT_REASON_CODES)
       for (const guard of [...EXPORT_LIMITS, null])
         for (const chipMaker of [null, "amd"] as const)
-          for (const extraMemory of [false, true]) {
-            const eligible = eligibleReasons(
-              ceilingFacts({
-                failure: { code, guard },
-                attempt: {
-                  chipMaker,
-                  encoder: chipMaker === null ? "x264-crf" : "chip-amd",
-                  extraMemory,
-                },
-                flags: { chip_restart: true },
-              }),
-              { rows, table: TABLE },
-            );
-            for (const reason of eligible) accepted.add(reason);
-            if (eligible.length > 1)
-              violations.push(
-                `${code} / ${guard} / ${chipMaker} / ${extraMemory}: ${eligible.join(" + ")}`,
-              );
-          }
+          for (const extraMemory of [false, true])
+            for (const segmented of [false, true])
+              for (const outputCap of [false, true]) {
+                const eligible = eligibleReasons(
+                  ceilingFacts({
+                    failure: { code, guard, outputCap },
+                    attempt: {
+                      chipMaker,
+                      encoder: chipMaker === null ? "x264-crf" : "chip-amd",
+                      extraMemory,
+                      segmented,
+                    },
+                    flags: { chip_restart: true, segments: true },
+                  }),
+                  { rows, table: TABLE },
+                );
+                for (const reason of eligible) accepted.add(reason);
+                if (eligible.length > 1)
+                  violations.push(
+                    `${code} / ${guard} / ${chipMaker} / ${extraMemory} / ${segmented} / ${outputCap}: ${eligible.join(" + ")}`,
+                  );
+              }
     return { violations, accepted };
   }
 
@@ -1424,6 +1527,20 @@ describe("a second reason in the table", () => {
       routeM: 20,
     });
     expect(decideRestart(spent, stand(yes({ frugal: true })))).toEqual(NO_ROUTE); // not declared
+    // one piece changes something only for an export drawn in segments, and only as `true`
+    const pieceRow = { override: ["unsegmented" as const] };
+    const inSegments = chipFacts({ attempt: { segmented: true } });
+    expect(decideRestart(chip, stand(yes({ unsegmented: true }), pieceRow))).toEqual(NO_ROUTE);
+    expect(decideRestart(inSegments, stand(yes({ unsegmented: false }), pieceRow))).toEqual(
+      NO_ROUTE,
+    );
+    expect(decideRestart(inSegments, stand(yes({ unsegmented: 1 }), pieceRow))).toEqual(NO_ROUTE);
+    expect(decideRestart(inSegments, stand(yes({ unsegmented: true }), pieceRow))).toMatchObject({
+      restart: true,
+      override: { unsegmented: true },
+      routeM: 30,
+    });
+    expect(decideRestart(inSegments, stand(yes({ unsegmented: true })))).toEqual(NO_ROUTE); // not declared
   });
 
   it("answers for a row that throws, answers with nonsense, or tries to change the facts", () => {
@@ -1535,6 +1652,7 @@ const factsOver: fc.Arbitrary<Over> = fc.record({
       },
       { weight: 1, arbitrary: fc.constantFrom<ExportLimit | null>(...EXPORT_LIMITS, null) },
     ),
+    outputCap: fc.constantFrom(false, false, false, true),
   }),
   attempt: fc.record({
     rung: fc.constantFrom<Rung>(0, 0, 0, 1, 2),
@@ -1547,6 +1665,7 @@ const factsOver: fc.Arbitrary<Over> = fc.record({
       STREAMED,
     ),
     chipMaker: fc.constantFrom<"amd" | null>(null, "amd"),
+    segmented: fc.constantFrom(false, false, false, true),
   }),
   progress: fc.record({
     producedFraction: fc.oneof(
@@ -1575,6 +1694,7 @@ const factsOver: fc.Arbitrary<Over> = fc.record({
     restart_streamed: mostly(3),
     plan_rung: mostly(8),
     chip_restart: mostly(8),
+    segments: mostly(8),
   }),
   workload: fc.constantFrom<RestartWorkload | null>(HEAVY, HEAVY, HEAVY, LIGHT, null),
 });
@@ -1625,9 +1745,11 @@ const ONE_BREAK: readonly RestartFacts[] = [
   facts(),
   ceilingFacts(),
   chipFacts(),
+  segmentsFacts(),
   ...ORDER.map((why) => facts(BREAKS[why])),
   ...ORDER.map((why) => ceilingFacts(BREAKS_CEILING[why])),
   ...ORDER.flatMap((why) => (BREAKS_CHIP[why] ? [chipFacts(BREAKS_CHIP[why])] : [])),
+  ...ORDER.flatMap((why) => (BREAKS_SEGMENTS[why] ? [segmentsFacts(BREAKS_SEGMENTS[why])] : [])),
 ];
 const scenarios: fc.Arbitrary<{ given: RestartFacts; table: readonly RouteRow[] }> = fc.oneof(
   fc.tuple(factsOver, tables).map(([over, table]) => ({ given: facts(over), table })),
@@ -1659,7 +1781,14 @@ describe("for any facts", () => {
         expect(given.request.flags[row.flag]).toBe(true);
         for (const key of Object.keys(decision.override))
           expect(row.override as readonly string[]).toContain(key);
-        if (row.reason !== "chip_failed") {
+        if (row.reason === "segments_scratch") {
+          // only an export drawn in segments, only when what it wrote did not fit, at any point of it
+          expect(given.attempt.segmented).toBe(true);
+          expect(
+            given.failure.guard === "scratch" ||
+              (given.failure.outputCap === true && given.failure.guard === null),
+          ).toBe(true);
+        } else if (row.reason !== "chip_failed") {
           const produced = given.progress.producedFraction;
           expect(produced >= 0 && produced < FIRST_QUARTER, `produced ${produced}`).toBe(true);
           expect(given.failure.code).toBe("memory_limit");
