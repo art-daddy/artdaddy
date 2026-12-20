@@ -1,12 +1,12 @@
-// Long exports in segments (art-daddy/backlog#474, phase 3): the rule that decides which exports are drawn in segments, the scratch they are
-// counted at, and the list the join reads. Each is asserted as the rule, not as the arithmetic: an export is segmented exactly when every
-// condition holds, any one condition failing keeps today's path and says which, more frames or a bigger picture never take less scratch, and
-// the list gives every segment back with its own frames, in order, whatever their lengths, and starts each, as ffmpeg reads it, within half a
-// microsecond of its first frame's time however many there are.
+// Long exports in segments (art-daddy/backlog#474, phase 3, and the processor's in art-daddy/backlog#606): the rule that decides which exports
+// are drawn in segments, the scratch they are counted at, and the list the join reads. Each is asserted as the rule, not as the arithmetic: an
+// export is segmented exactly when every condition holds, any one condition failing keeps today's path and says which, more frames or a bigger
+// picture never take less scratch, and the list gives every segment back with its own frames, in order, whatever their lengths, and starts
+// each, as ffmpeg reads it, within half a microsecond of its first frame's time however many there are.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
-import { CHIP_MAKERS } from "./exportEncoder";
+import { CHIP_MAKERS, ENCODER_IDS, type ExportEncoder } from "./exportEncoder";
 import { STREAMED_PART_SECONDS } from "./exportOptions";
 import {
   SEGMENT_BITS_PER_PIXEL,
@@ -33,6 +33,8 @@ const L10: SegmentFacts = {
   switchedOff: false,
   encoder: "chip",
   maker: "amd",
+  encoderId: "chip-amd",
+  processors: 16,
   fps: 30,
   canvasFps: 30,
   outFps: 30,
@@ -40,6 +42,16 @@ const L10: SegmentFacts = {
   width: 1080,
   height: 1920,
   sound: true,
+};
+
+/** The same edit made by the processor of a PC with 16 logical processors: x264 at the normal setting on the streamed engine's four threads
+ *  (art-daddy/backlog#606). */
+const X264: SegmentFacts = {
+  ...L10,
+  encoder: "processor",
+  maker: null,
+  encoderId: "x264-crf-threads4",
+  processors: 16,
 };
 
 /** Every way one condition can fail, with the word the rule must give for it. */
@@ -83,6 +95,30 @@ const BREAKS: ReadonlyArray<[SegmentRefusal, Partial<SegmentFacts>]> = [
   ["scratch", { width: 7680, height: 4320, frames: 30 * 60 * 30 }],
 ];
 
+/** Every way the processor's file fails a condition of its own (art-daddy/backlog#606), from X264, with the word the rule must give for it. */
+const X264_BREAKS: ReadonlyArray<[SegmentRefusal, Partial<SegmentFacts>]> = [
+  // Only x264 at the normal setting on the streamed engine's four threads: the encode whose join was measured. The threads before
+  // art-daddy/backlog#596 (a frugal build, the switches of the four threads off, a start the app cannot repeat) and the faster setting are not.
+  ["processor", { encoderId: "x264-crf" }],
+  ["processor", { encoderId: "x264-crf-threads2" }],
+  ["processor", { encoderId: "x264-fast" }],
+  ["processor", { encoderId: "x264-fast-threads2" }],
+  ["processor", { encoderId: "chip-amd" }],
+  ["processor", { encoder: "processor-large", width: 8192, height: 4096 }],
+  // Two encodes of four threads each need the processors the clips' decoders and the drawing run on beside them.
+  ["processors", { processors: 15 }],
+  ["processors", { processors: 12 }],
+  ["processors", { processors: 8 }],
+  ["processors", { processors: 4 }],
+  ["processors", { processors: 0 }],
+  ["processors", { processors: Number.NaN }],
+  // Above 1080p's pixels the processor's join was not measured.
+  ["picture", { width: 1920, height: 1088 }],
+  ["picture", { width: 1088, height: 1920 }],
+  ["picture", { width: 2560, height: 1440 }],
+  ["picture", { width: 3840, height: 2160, frames: 6_000 }],
+];
+
 /** Any export at all: most of them refused for several reasons at once. */
 const anyFactsArb: fc.Arbitrary<SegmentFacts> = fc.record({
   policy: fc.constantFrom("auto", "file-sequence-v1", "partition-pipes-v1"),
@@ -95,6 +131,8 @@ const anyFactsArb: fc.Arbitrary<SegmentFacts> = fc.record({
   switchedOff: fc.boolean(),
   encoder: fc.constantFrom("chip" as const, "processor" as const, "processor-large" as const),
   maker: fc.constantFrom(null, ...CHIP_MAKERS),
+  encoderId: fc.constantFrom<ExportEncoder>(...ENCODER_IDS),
+  processors: fc.constantFrom(0, 1, 2, 4, 6, 8, 12, 15, 16, 20, 24, 32, 64, Number.NaN),
   fps: fc.constantFrom(0, 1, 2, 3, 4, 23.976, 24, 25, 29.97, 30, 50, 60, 120),
   canvasFps: fc.constantFrom(0, 1, 2, 3, 3.99, 4, 23.976, 24, 25, 29.97, 30, 50, 59.94, 60, 120),
   outFps: fc.constantFrom(1, 2, 3, 4, 24, 25, 30, 50, 60, 120),
@@ -104,7 +142,8 @@ const anyFactsArb: fc.Arbitrary<SegmentFacts> = fc.record({
   sound: fc.boolean(),
 });
 
-/** An export the design admits, of any whole rate from 4 frames a second, length over a minute, picture, number of parts and sound. */
+/** An export the design admits, of any whole rate from 4 frames a second, length over a minute, picture, number of parts and sound: the AMD
+ *  chip's file on any PC, or the processor's on four threads on a PC with 16 logical processors or more, at 1080p's pixels or fewer. */
 const admittedArb: fc.Arbitrary<SegmentFacts> = fc
   .record({
     fps: fc.constantFrom(4, 5, 24, 25, 30, 50, 60, 120),
@@ -113,16 +152,23 @@ const admittedArb: fc.Arbitrary<SegmentFacts> = fc
     width: fc.integer({ min: 16, max: 1920 }),
     height: fc.integer({ min: 16, max: 1920 }),
     sound: fc.boolean(),
+    made: fc.constantFrom("chip" as const, "processor" as const),
+    cores: fc.integer({ min: 0, max: 240 }),
   })
-  .map(({ fps, minutes, ...rest }) => ({
-    ...L10,
+  .map(({ fps, minutes, made, cores, ...rest }) => ({
+    ...(made === "chip" ? L10 : X264),
     ...rest,
+    processors: made === "chip" ? cores : 16 + cores,
     fps,
     canvasFps: fps,
     outFps: fps,
     frames: Math.floor(minutes * 60 * fps) + 1,
   }))
-  .filter((facts) => segmentScratchBytes(facts) <= SEGMENT_SCRATCH_BYTES);
+  .filter(
+    (facts) =>
+      segmentScratchBytes(facts) <= SEGMENT_SCRATCH_BYTES &&
+      (facts.encoder === "chip" || facts.width * facts.height <= 1920 * 1080),
+  );
 
 const FIELDS = Object.keys(L10) as (keyof SegmentFacts)[];
 
@@ -148,8 +194,14 @@ function admitted(facts: SegmentFacts): boolean {
     facts.streamed &&
     facts.parts > 1 &&
     facts.frames > facts.fps * 60 &&
-    facts.encoder === "chip" &&
-    facts.maker === "amd" &&
+    // The AMD chip's file on any PC, or the processor's x264 at the normal setting on four threads, on a PC with 16 logical processors or more,
+    // at 1920 x 1080's pixels or fewer (art-daddy/backlog#606).
+    (facts.encoder === "chip"
+      ? facts.maker === "amd"
+      : facts.encoder === "processor" &&
+        facts.encoderId === "x264-crf-threads4" &&
+        facts.processors >= 16 &&
+        facts.width * facts.height <= 1920 * 1080) &&
     Number.isInteger(facts.canvasFps) &&
     facts.canvasFps > 0 &&
     facts.fps === facts.canvasFps &&
@@ -161,16 +213,29 @@ function admitted(facts: SegmentFacts): boolean {
 }
 
 describe("which exports are drawn in segments", () => {
-  it("takes the research's 10- and 60-minute edits on an AMD chip", () => {
+  it("takes the research's 10- and 60-minute edits on an AMD chip, and on the processor of a PC with 16 logical processors", () => {
     expect(segmentRefusal(L10)).toBeNull();
     expect(
       segmentRefusal({ ...L10, parts: 64, frames: 108_000, width: 1920, height: 1080 }),
     ).toBeNull();
+    expect(segmentRefusal(X264)).toBeNull();
+    expect(
+      segmentRefusal({ ...X264, parts: 64, frames: 108_000, width: 1920, height: 1080 }),
+    ).toBeNull();
+    expect(segmentRefusal({ ...X264, processors: 32 })).toBeNull();
+    // The chip's file does not ask how many processors the PC has.
+    expect(segmentRefusal({ ...L10, processors: 0 })).toBeNull();
   });
 
   it("keeps today's path for each condition that fails, and names that condition", () => {
     for (const [word, change] of BREAKS)
       expect(segmentRefusal({ ...L10, ...change }), JSON.stringify(change)).toBe(word);
+    for (const [word, change] of X264_BREAKS)
+      expect(segmentRefusal({ ...X264, ...change }), `x264 ${JSON.stringify(change)}`).toBe(word);
+    // Every condition that is not about the encoder or the scratch reads the processor's file as it reads the chip's.
+    for (const [word, change] of BREAKS)
+      if (word !== "processor" && word !== "maker" && word !== "scratch")
+        expect(segmentRefusal({ ...X264, ...change }), `x264 ${JSON.stringify(change)}`).toBe(word);
   });
 
   it("segments exactly when every condition holds, for an export at the rule's edges and for any export", () => {
@@ -192,25 +257,47 @@ describe("which exports are drawn in segments", () => {
     );
   });
 
-  it("never segments what the processor encodes, a maker not measured, a frugal build, a look or an export of a minute or less, whatever else holds", () => {
+  it("never segments the processor's file off four threads, below 16 logical processors or above 1080p's pixels, a chip maker not measured, a frugal build, a look or an export of a minute or less, whatever else holds", () => {
+    const others = ENCODER_IDS.filter((id) => id !== "x264-crf-threads4");
     fc.assert(
-      fc.property(admittedArb, (facts) => {
-        expect(segmentRefusal(facts)).toBeNull();
-        const minute = facts.fps * STREAMED_PART_SECONDS;
-        const anyOf = [
-          { ...facts, encoder: "processor" as const },
-          { ...facts, encoder: "processor-large" as const },
-          { ...facts, maker: "nvidia" as const },
-          { ...facts, maker: "intel" as const },
-          { ...facts, frugal: true },
-          { ...facts, look: true },
-          { ...facts, parts: 1 },
-          { ...facts, lean: "plain" as const },
-          { ...facts, frames: minute },
-          { ...facts, frames: 1 + (facts.frames % minute) },
-        ];
-        for (const one of anyOf) expect(segmentRefusal(one), JSON.stringify(one)).not.toBeNull();
-      }),
+      fc.property(
+        admittedArb,
+        fc.integer({ min: 0, max: 15 }),
+        fc.constantFrom(...others),
+        (facts, few, other) => {
+          expect(segmentRefusal(facts)).toBeNull();
+          const minute = facts.fps * STREAMED_PART_SECONDS;
+          const processor: SegmentFacts = {
+            ...facts,
+            encoder: "processor",
+            maker: null,
+            encoderId: "x264-crf-threads4",
+            processors: Math.max(16, facts.processors),
+          };
+          const chip: SegmentFacts = { ...facts, encoder: "chip", encoderId: "chip-amd" };
+          const named: ReadonlyArray<[SegmentRefusal, SegmentFacts]> = [
+            ["processor", { ...facts, encoder: "processor-large" }],
+            ["processor", { ...processor, encoderId: other }],
+            ["processors", { ...processor, processors: few }],
+            ["picture", { ...processor, width: 1920, height: 1088 }],
+            ["maker", { ...chip, maker: "nvidia" }],
+            ["maker", { ...chip, maker: "intel" }],
+            ["maker", { ...chip, maker: "apple" }],
+            ["maker", { ...chip, maker: null }],
+          ];
+          for (const [word, one] of named)
+            expect(segmentRefusal(one), JSON.stringify(one)).toBe(word);
+          const anyOf = [
+            { ...facts, frugal: true },
+            { ...facts, look: true },
+            { ...facts, parts: 1 },
+            { ...facts, lean: "plain" as const },
+            { ...facts, frames: minute },
+            { ...facts, frames: 1 + (facts.frames % minute) },
+          ];
+          for (const one of anyOf) expect(segmentRefusal(one), JSON.stringify(one)).not.toBeNull();
+        },
+      ),
       { numRuns: 500 },
     );
   });

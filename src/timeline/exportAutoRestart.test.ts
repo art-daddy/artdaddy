@@ -3853,4 +3853,255 @@ describe("a long export drawn in segments, when it stops", () => {
       expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
     });
   });
+
+  // art-daddy/backlog#606: where the processor encodes it, the same edit is drawn in segments only on a PC of 16 logical processors or more
+  // (exportSegments.ts SEGMENT_X264_MIN_PROCESSORS, read at the export's door), each segment's x264 on the streamed final's four threads, two
+  // side by side; anywhere else, and on every way back, the app process is handed what #190's head hands it.
+  describe("where the processor's x264 encodes it (art-daddy/backlog#606)", () => {
+    const MIB = 1024 ** 2;
+    /** The PC reports `count` logical processors to the page (navigator.hardwareConcurrency, as exportOptions.ts `logicalProcessors` reads it). */
+    const reportProcessors = (count: number) =>
+      Object.defineProperty(navigator, "hardwareConcurrency", {
+        configurable: true,
+        get: () => count,
+      });
+    /** The threads each command's x264 runs on, in order: null for a command that runs none (the sound, the join). */
+    const x264Threads = (spec: { args: string[]; steps?: string[][] }) =>
+      [spec.args, ...(spec.steps ?? [])].map((command) => {
+        const codec = command.indexOf("libx264");
+        return codec < 0 ? null : command[command.indexOf("-threads:v", codec) + 1];
+      });
+    const SEGMENTED = ["audio", "segment", "segment", "join"];
+    /** What #190's head (b8b1fa2f) hands the app process for this edit on the processor, captured on its code by the same journeys on 16
+     *  logical processors: the first export (streamed, its final x264 on four threads), its restart after the PC ran short of memory (frugal,
+     *  on the old count), the person's Try again after a failure no memory explains (the first export's command again), and the first export
+     *  with the switches of the four threads off (the old count: what staging hands over after the chip's failure). */
+    const B190_FIRST = "98c68b9ce26f1ba541287123da3182f83d306c31275a61a55d73c1e595061e7f";
+    const B190_FRUGAL = "6121ff2eb56eb087982302a764bc59549fcebb7fe550fc64bc7f80da08350dc2";
+    const B190_TRY_AGAIN = "98c68b9ce26f1ba541287123da3182f83d306c31275a61a55d73c1e595061e7f";
+    const B190_THREADS_OFF = "566c90dc990e7d6568b2b0ef4f3999588afba2eed4b187e773ad9a265dccc84c";
+    /** The graphics chip the describe around this one finds. */
+    let amd: Any;
+
+    beforeEach(() => {
+      amd = vi.mocked(findChip).getMockImplementation();
+      vi.mocked(findChip).mockImplementation(async () => ({ chip: null, events: [] }));
+      reportProcessors(16);
+    });
+    afterEach(() => {
+      delete (navigator as Any).hardwareConcurrency;
+    });
+
+    it("on a PC of 16 logical processors, is drawn in two segments side by side, each on x264's four threads, joined by copying their pictures; the file is delivered and the run learned as segments", async () => {
+      const { t, first } = await longEdit();
+      const spec = t.jobs.submitted[0];
+      expect(x264Threads(spec), "the sound, two segments on four threads each, the join").toEqual([
+        null,
+        "4",
+        "4",
+        null,
+      ]);
+      const join = spec.steps!.at(-1)!;
+      expect(join[join.indexOf("-c:v") + 1], "the join copies the segments' pictures").toBe("copy");
+      expect(spec.meta.renderParallel, "two at once").toEqual({ independent: [0, 2], width: 2 });
+      expect((spec.meta.telemetry as Any).calibration).toMatchObject({
+        engine: "segments-v1",
+        encoder: "x264-crf-threads4",
+      });
+      t.jobs.exit(first, 0, resident(2500 * MIB));
+      expect(await whenExportEnds(first)).toMatchObject({ state: "done" });
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+      expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
+      expect(useExportJob.getState().calibrations).toEqual([
+        expect.objectContaining({
+          engine: "segments-v1",
+          encoder: "x264-crf-threads4",
+          memoryBytes: 2500 * MIB,
+        }),
+      ]);
+    });
+
+    it.each([
+      [
+        "8 logical processors (what a Mac's or a Linux PC's web view reports)",
+        8,
+        null,
+        B190_FIRST,
+        "4",
+      ],
+      ["15 logical processors", 15, null, B190_FIRST, "4"],
+      ["16 logical processors, segments switched off", 16, "segments", B190_FIRST, "4"],
+      [
+        "16 logical processors, the switches of the four threads off",
+        16,
+        "memory_restart",
+        B190_THREADS_OFF,
+        "1",
+      ],
+    ] as const)(
+      "on a PC of %s, is handed over as #190's head hands it, byte for byte, never in segments, and delivered",
+      async (_pc, count, off, expected, threads) => {
+        reportProcessors(count);
+        if (off) __setExportFlag(off, false);
+        const t = await longCuts();
+        const first = await t.exportNow();
+        await flush();
+        expect(first.ok, JSON.stringify(first)).toBe(true);
+        const spec = t.jobs.submitted[0];
+        expect((spec.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+        expect(spec.meta.renderParallel, "nothing side by side").toBeUndefined();
+        expect((spec.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
+        expect(x264Threads(spec).at(-1), "its final x264's threads").toBe(threads);
+        expect(handed(t, spec)).toBe(expected);
+        t.jobs.exit(first.job_id, 0);
+        expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "done" });
+        await whenExportsSettle();
+        expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
+      },
+    );
+
+    // A memory stop of a run on four threads is started again wherever it comes (exportRestart.ts, the row `extra_memory`), the chip's
+    // segments only before a quarter of their pictures: two segments hold two x264s, and the restart is the command before #596 and #606.
+    it.each([
+      ["early", early],
+      [
+        "past a quarter of its pictures",
+        (t: Awaited<ReturnType<typeof setup>>, id: string) => {
+          early(t, id);
+          late(t, id);
+        },
+      ],
+    ])(
+      "stopped %s because the PC ran short of memory, it starts again once by itself as #190's own restart, byte for byte: streamed, on the old count",
+      async (_when, upTo) => {
+        const { t, first } = await longEdit();
+        upTo(t, first);
+        t.jobs.exit(first, -1, SHORT);
+        await flush(40);
+        expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+        expect(t.jobs.submitted).toHaveLength(2);
+        const again = t.jobs.submitted[1];
+        expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+        expect((again.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
+        expect(handed(t, again)).toBe(B190_FRUGAL);
+        expect(listExportRecords()[0]).toMatchObject({
+          state: "running",
+          attempt: 2,
+          restarted: "gentler_setting",
+          restartReason: "extra_memory",
+        });
+        t.jobs.exit(again.id, 0);
+        expect(await whenExportEnds(first)).toMatchObject({ state: "done" });
+        await whenExportsSettle();
+        expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
+      },
+    );
+
+    it("failed for a reason no memory explains, is not started again, and the person's Try again is #190's, byte for byte, never in segments", async () => {
+      const { t, first } = await longEdit();
+      early(t, first);
+      t.jobs.exit(first, -1, FILTER_ERROR);
+      await flush(40);
+      expect(t.jobs.submitted).toHaveLength(1);
+      expect(listExportRecords()[0]).toMatchObject({
+        job_id: first,
+        state: "failed",
+        canRetry: true,
+      });
+      await retryExport(first);
+      await flush(40);
+      expect(t.jobs.submitted).toHaveLength(2);
+      const again = t.jobs.submitted[1];
+      expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+      expect(handed(t, again)).toBe(B190_TRY_AGAIN);
+      t.jobs.exit(again.id, 0);
+      await whenExportsSettle();
+      expect(await t.fs.exists(DEST), "the file is delivered").toBe(true);
+    });
+
+    it("drawn in segments on the graphics chip and stopped by it, starts again on the processor as on any PC: streamed, byte for byte staging's", async () => {
+      vi.mocked(findChip).mockImplementation(amd);
+      const { t, first } = await longEdit();
+      expect((t.jobs.submitted[0].meta.telemetry as Any).calibration.encoder).toBe("chip-amd");
+      early(t, first);
+      t.jobs.exit(first, -1, DRIVER_ERROR);
+      await flush(40);
+      expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+      expect(t.jobs.submitted).toHaveLength(2);
+      const again = t.jobs.submitted[1];
+      expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+      expect(handed(t, again)).toBe(STAGING_PROCESSOR);
+      t.jobs.exit(again.id, 0);
+      expect(await whenExportEnds(first)).toMatchObject({ state: "done" });
+      await whenExportsSettle();
+    });
+
+    // Two segments hold two x264s at once: kept only while what this PC measured says they fit three quarters of what it has free now
+    // (render.ts `segmentsKept`), read from its own runs in segments, else its streamed runs on four threads twice over, else its runs on the
+    // old count with what four threads may add, twice over. Where they do not fit, the export is the streamed one on four threads.
+    const handedAs = async (t: Awaited<ReturnType<typeof setup>>, name: string, free: number) => {
+      pc.available = free;
+      const job = await t.exportNow(name);
+      await flush();
+      expect(job.ok, JSON.stringify(job)).toBe(true);
+      const spec = t.jobs.submitted.at(-1)!;
+      const shape = {
+        stepRoles: (spec.meta.plan as Any).stepRoles,
+        threads: x264Threads(spec),
+      };
+      t.jobs.exit(job.job_id, 0);
+      await whenExportsSettle();
+      return shape;
+    };
+    const STREAMED_ON_FOUR = { stepRoles: undefined, threads: [null, null, "4"] };
+    const IN_SEGMENTS = { stepRoles: SEGMENTED, threads: [null, "4", "4", null] };
+
+    it("is drawn in segments again only while this PC's own run in segments fits what it has free, else as the streamed export on four threads", async () => {
+      const { t, first } = await longEdit();
+      t.jobs.exit(first, 0, resident(3000 * MIB));
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+      // three quarters of 3,900 MiB is 2,925, under the 3,000 its two segments held; of 4,100 MiB, 3,075
+      expect(await handedAs(t, "tight", 3900 * MIB)).toEqual(STREAMED_ON_FOUR);
+      expect(await handedAs(t, "roomy", 4100 * MIB)).toEqual(IN_SEGMENTS);
+    });
+
+    it("where it never ran in segments, reads this PC's run of the streamed export on four threads twice over", async () => {
+      reportProcessors(8);
+      const t = await longCuts();
+      const before = await t.exportNow("before");
+      await flush();
+      expect(
+        (t.jobs.submitted[0].meta.plan as Any).stepRoles,
+        "8 processors: streamed",
+      ).toBeUndefined();
+      t.jobs.exit(before.job_id, 0, resident(1600 * MIB));
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+      reportProcessors(16);
+      // two of its 1,600 MiB: 3,200, over three quarters of 4,200 MiB (3,150), under those of 4,300 MiB (3,225)
+      expect(await handedAs(t, "tight", 4200 * MIB)).toEqual(STREAMED_ON_FOUR);
+      expect(await handedAs(t, "roomy", 4300 * MIB)).toEqual(IN_SEGMENTS);
+    });
+
+    it("where it ran only on the old count, reads that run with what four threads may add, twice over", async () => {
+      __setExportFlag("memory_restart", false);
+      const t = await longCuts();
+      const before = await t.exportNow("before");
+      await flush();
+      expect(x264Threads(t.jobs.submitted[0]), "the old count, streamed").toEqual([
+        null,
+        null,
+        "1",
+      ]);
+      t.jobs.exit(before.job_id, 0, resident(1000 * MIB));
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+      __setExportFlag("memory_restart", true);
+      // (1,000 + 768) x 2 = 3,536 MiB: over three quarters of 4,700 MiB (3,525), under those of 4,720 MiB (3,540)
+      expect(await handedAs(t, "tight", 4700 * MIB)).toEqual(STREAMED_ON_FOUR);
+      expect(await handedAs(t, "roomy", 4720 * MIB)).toEqual(IN_SEGMENTS);
+    });
+  });
 });
