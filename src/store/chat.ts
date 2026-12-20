@@ -406,7 +406,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
   let autoRetry: {
     exec: TurnExecution;
     count: number;
-    waiting: { timer: ReturnType<typeof setTimeout>; show: () => void } | null;
+    waiting: { timer: ReturnType<typeof setTimeout>; since: number; show: () => void } | null;
   } | null = null;
   // Results a retired runner still owed the provider, held until a turn starts with them.
   // Taken BEFORE supersede() drops the runner: taking them after (as send() did) always got
@@ -1526,6 +1526,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     serverText: unknown,
     show: (kept: { text: boolean }) => void,
   ): boolean {
+    // The newest failure takes the place of a wait still held (two rounds of a turn can be out at once).
+    cancelAutoRetry();
     const exec = currentExec;
     // A turn that is not running by itself (an approval still up beside a batch Auto ran, say) shows its failure now,
     // as it always did: a retry held back there could never go, and the chat would wait for it forever.
@@ -1551,8 +1553,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       }),
     }));
     persistCurrentSession();
-    const timer = setTimeout(() => fireAutoRetry(exec, attempt, since), wait);
-    autoRetry = { exec, count, waiting: { timer, show: () => show(kept) } };
+    // The wait's own timer is its name: only the wait still held when its timer fires may send.
+    const timer = setTimeout(() => fireAutoRetry(timer), wait);
+    autoRetry = { exec, count, waiting: { timer, since, show: () => show(kept) } };
     return true;
   }
 
@@ -1566,21 +1569,24 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
   }
 
   /** Auto's retry goes now, unless something called it off while it waited. The commit point: what changed during the
-   *  wait is read here, right before the round is sent again (sendPrepared's last check before the bytes leave follows).
+   *  wait is read here, right before the round is sent again (sendPrepared's last check before the bytes leave follows),
+   *  and the cap is checked and the count raised by one in the same step as the send.
    *  Each way out leaves the person a chat they can act on: what called the retry off ended the turn, or the failure is
    *  shown with its Try again; a turn is never left running with nothing to come. */
-  function fireAutoRetry(exec: TurnExecution, attempt: number, since: number): void {
+  function fireAutoRetry(timer: ReturnType<typeof setTimeout>): void {
     const held = autoRetry;
-    // Called off (Stop, Ask, another chat or project, the app closing), and what called it off already ended the turn.
-    if (held?.exec !== exec || !held.waiting) return;
-    const { show } = held.waiting;
+    // Called off (Stop, Ask, another chat or project, the app closing), and what called it off already ended the turn;
+    // or replaced by a newer failure's wait, or cleared when a round answered. Either way, nothing at all.
+    if (held?.waiting?.timer !== timer) return;
+    const { show, since } = held.waiting;
     held.waiting = null;
+    const { exec } = held;
     // Stopped, or put away: the turn is over, and its failure must never land on what the chat shows now.
     if (exec !== currentExec || exec.stopped) return;
     const { projectId } = get();
     // Anything else that keeps the round from going by itself shows the failure as it would have shown at once.
-    if (!projectId || !runsByItself()) return show();
-    held.count = attempt; // it goes: only now is it one of the turn's retries
+    if (!projectId || !runsByItself() || held.count >= AUTO_RETRIES) return show();
+    const attempt = ++held.count; // it goes: only now is it one of the turn's retries, and never a 4th
     void sendRoundAgain(exec, projectId, () =>
       useLiveWait.getState().retrying({ attempt, of: AUTO_RETRIES, since }),
     ).catch((e) => captureError(e, { phase: "turn.auto_retry" }));
@@ -2316,8 +2322,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
 
     stop: async () => {
       // A retry Auto is waiting to send goes with the turn: nothing more is sent (art-daddy/backlog#899).
+      // Its count stays with the turn (only a round that answers starts it again): a Try again after Stop buys no 4th.
       cancelAutoRetry();
-      autoRetry = null;
       // Stop stops everything: a compaction asked for by hand, and the turn, running or waiting for an answer.
       const op = compactOp;
       op?.controller.abort();
