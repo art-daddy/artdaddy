@@ -20,13 +20,16 @@
 //   them), and the card's shape, and the card's shape with grain under its glow, cost under half the processor time.
 // - ROUTE CHECKS read the plans and render nothing: which clips took the mask in place of the geq, where, and why another did not. They
 //   catch a silent return to the geq, and prove nothing about pixels.
+// And a recording whose frame size changes mid-stream (a phone turned during a take; review of art-daddy/artdaddy#250): the probe measures its
+// first frame, so its mask is drawn at that size, and a merge with a picture of any other size made the whole export fail. Its guards export
+// the file as the export tool does and read it back, against the plain recipe's file.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/glowZoom.smoke.e2e.ts
 import { promises as fsp } from "node:fs";
 import os from "node:os";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
-import { ff, nodeRunner } from "../tools/__e2e";
+import { ff, mkCtx, nodeRunner } from "../tools/__e2e";
 import { joinPath } from "../tools/store";
 import type { ExportOptions } from "./exportOptions";
 import {
@@ -43,6 +46,7 @@ import {
   buildRenderCommand,
   graphFromFile,
   opaqueSources,
+  runRenderPlan,
   type RenderPlan,
 } from "./render";
 
@@ -118,16 +122,17 @@ const graphs = (plan: RenderPlan): string[] => [
 ];
 const count = (plan: RenderPlan, pattern: RegExp): number =>
   graphs(plan).reduce((n, graph) => n + (graph.match(pattern)?.length ?? 0), 0);
-/** A clip that took the mask: its picture merged with its mask stream. */
-const MASK = /\[leanpic\d+\]\[leanmask\d+\]alphamerge/g;
+/** A clip that took the mask: its picture merged with its mask stream, fitted to the picture's size. */
+const MASK = /\[leanpic\d+\]\[leanfit\d+\]alphamerge/g;
 /** Where a mask stream starts in project time. */
 const MASK_START = /setpts=PTS\+\d+\[leanmask\d+\]/g;
-/** A clip that kept today's per-pixel aperture. */
-const APERTURE = /gte\(X,\(W-/g;
+/** A clip that kept today's per-pixel aperture on every frame. A masked clip keeps it too, off while the picture is the size the mask was drawn
+ *  for (`enable`), so a recording that changes its frame size mid-stream has an aperture at any other size (review of art-daddy/artdaddy#250). */
+const APERTURE = /gte\(X,\(W-[^']*'(?!:enable='not\(eq\(w,)/g;
 /** A glow's bloom. */
 const BLOOM = /blend=c0_mode=screen/g;
 /** The bloom's output is the picture its mask merges with (copied first where the merge keeps the alpha the clip carries). */
-const AFTER_BLOOM = /\[g\d+o\]format=yuva420p(?:,split=2)?\[leanpic\d+\]/g;
+const AFTER_BLOOM = /\[g\d+o\]format=yuva420p,split=[23]\[leanpic\d+\]/g;
 /** A mask merged through the darken blend: the picture's own copy keeps every plane but alpha, and alpha is the lower of the two
  *  (art-daddy/backlog#867). */
 const CARRY = /\[leankeep\d+\]\[leanmasked\d+\]blend=c3_mode=darken/g;
@@ -138,7 +143,10 @@ const early = (text: string): string =>
  *  clip carries. */
 const plainMerge = (text: string): string =>
   text
-    .replace(/,split=2\[leanpic(\d+)\]\[leankeep\d+\]/g, "[leanpic$1]")
+    .replace(
+      /,split=3\[leanpic(\d+)\]\[leankeep\d+\]\[leanref(\d+)\]/g,
+      ",split=2[leanpic$1][leanref$2]",
+    )
     .replace(/\[leankeep\d+\]\[leanmasked(\d+)\]blend=c3_mode=darken/g, "[leanmasked$1]null");
 
 interface Shape {
@@ -490,7 +498,7 @@ const SHAPES: Shape[] = [
     route: (on) => {
       expect(on.lean?.kept ?? []).not.toContain("not_proven");
       expect(on.filterComplex).toContain("[leankeep0][leanmasked0]blend=c3_mode=darken");
-      expect(on.filterComplex).toContain("[leanpic1][leanmask1]alphamerge,");
+      expect(on.filterComplex).toMatch(/\[leanpic1\]\[leanfit1\]alphamerge=enable='[^']*',/);
       expect(count(on, APERTURE)).toBe(0);
     },
   },
@@ -541,9 +549,14 @@ const SHAPES: Shape[] = [
     written: true,
     route: (on) => {
       carries(on);
-      // the opacity's and the fade's geq, then the turn, run after the merge
+      // the opacity's and the fade's geq, then the aperture's (off while the picture has the size the mask was drawn for: review of
+      // art-daddy/artdaddy#250), then the turn, run after the merge
       const after = on.filterComplex.slice(on.filterComplex.indexOf("blend=c3_mode=darken"));
-      expect(after.match(/geq=/g)).toHaveLength(2);
+      expect(after.match(/geq=/g)).toHaveLength(3);
+      expect(
+        after.match(/gte\(X,\(W-[^']*':enable='not\(eq\(w,\d+\)\*eq\(h,\d+\)\)'/g),
+      ).toHaveLength(1);
+      expect(after.match(APERTURE)).toBeNull();
       expect(after).toContain("rotate=");
     },
   },
@@ -632,7 +645,7 @@ const SHAPES: Shape[] = [
     budget: true,
     route: (on) => {
       expect(on.lean?.kept).toContain("over_budget");
-      expect(on.filterComplex).toContain("[leanpic1][leanmask1]alphamerge");
+      expect(on.filterComplex).toContain("[leanpic1][leanfit1]alphamerge");
       expect(on.filterComplex).not.toContain("[leanpic0]");
       expect(count(on, APERTURE)).toBe(1);
     },
@@ -874,9 +887,298 @@ describe("art-daddy/backlog#739: a glowing zoom takes no mask room a zoom withou
   it("route check: the grain-only zoom keeps its mask and the glowing zoom before it keeps the geq; with room for both, both take one", async () => {
     const { roomy, tight } = await evictionPlans();
     expect(count(roomy, MASK)).toBe(2);
-    expect(tight.filterComplex).toContain("[leanpic1][leanmask1]alphamerge");
+    expect(tight.filterComplex).toContain("[leanpic1][leanfit1]alphamerge");
     expect(tight.filterComplex).not.toContain("[leanpic0]");
     expect(tight.lean?.kept).toContain("over_budget");
     expect(count(tight, APERTURE)).toBe(1);
   }, 60_000);
+});
+
+/** Review of art-daddy/artdaddy#250, round 1: a recording whose frame size and shape change mid-stream, as a phone turned during a take
+ *  writes it. The probe measures the file's first frame and the mask is drawn at that size, so a merge with a picture of another size (a trim
+ *  past the change, or a change inside the trimmed range) failed the whole export: alphamerge could not configure its output, and no frame
+ *  after the change was written. Staging's zooms without a glow failed so (Phase 3a), and art-daddy/artdaddy#228's glowing zooms with them.
+ *  Each merge now runs only while the picture has the size its mask was drawn for, and today's aperture geq at any other size. The sizes of
+ *  each source's sections, in order: */
+const TURNS = {
+  l2p: ["160x90", "90x160"],
+  p2l: ["90x160", "160x90"],
+  aba: ["160x90", "90x160", "160x90"],
+} as const;
+const turned: Record<keyof typeof TURNS, string> = { l2p: "", p2l: "", aba: "" };
+
+/** The size of the frame the decoder hands on at `atS` seconds. */
+async function decodedSize(file: string, atS: number): Promise<string | undefined> {
+  const r = await nodeRunner.run("ffmpeg", [
+    ...["-hide_banner", "-v", "info", "-ss", atS.toFixed(2), "-i", file],
+    ...["-frames:v", "1", "-vf", "showinfo", "-f", "null", "-"],
+  ]);
+  return /\bs:(\d+x\d+)\b/.exec(r.stderr)?.[1];
+}
+
+/** A recording whose sections, `secs` seconds each at 30 fps, have these sizes in turn: each section coded with its own parameter sets, the
+ *  streams joined and stored as avc3, which keeps those sets in the stream, so the one file decodes at each size in turn. */
+async function sections(name: string, sizes: readonly string[], secs: number): Promise<string> {
+  const pieces: Buffer[] = [];
+  for (const [k, size] of sizes.entries()) {
+    const part = joinPath(ROOT, `${name}-${k}.h264`);
+    await ff([
+      ...["-y", "-f", "lavfi", "-i", `testsrc2=s=${size}:r=30:d=${secs}`, "-c:v", "libx264"],
+      ...["-pix_fmt", "yuv420p", "-preset", "ultrafast", "-tune", "zerolatency"],
+      ...["-x264-params", "keyint=1:repeat-headers=1", "-f", "h264", part],
+    ]);
+    pieces.push(await fsp.readFile(part));
+  }
+  const stream = joinPath(ROOT, `${name}.h264`);
+  await fsp.writeFile(stream, Buffer.concat(pieces));
+  const file = joinPath(ROOT, `${name}.mp4`);
+  await ff([
+    ...["-y", "-fflags", "+genpts", "-r", "30", "-f", "h264", "-i", stream],
+    ...["-c", "copy", "-tag:v", "avc3", file],
+  ]);
+  // a file that decodes at one size would test nothing below
+  for (const [k, size] of sizes.entries())
+    expect(await decodedSize(file, k * secs + 0.1), `${name}, section ${k}`).toBe(size);
+  return file;
+}
+
+/** A mask merged with its picture, however the merge's inputs are named. */
+const MERGES = /alphamerge/g;
+const GLOW = { type: "glow", params: { intensity: 80, opacity: 0.6 } };
+const GRAIN = { type: "grain", params: { grain: 20 } };
+/** Text the builder does not know, which halves the alpha plane alone. */
+const TMIX = { type: "custom", params: { expr: "tmix=frames=2:planes=8:scale=0.25" } };
+interface Turn {
+  name: string;
+  source: keyof typeof TURNS;
+  /** The trim's first source frame; the clip runs 12 frames. */
+  from: number;
+  effects: object[];
+}
+const TURN_CASES: Turn[] = [
+  {
+    name: "the review's case: landscape to portrait, trimmed into the portrait section, with grain and a glow",
+    source: "l2p",
+    from: 21,
+    effects: [GRAIN, GLOW],
+  },
+  {
+    name: "portrait to landscape, trimmed into the landscape section, with grain and a glow",
+    source: "p2l",
+    from: 21,
+    effects: [GRAIN, GLOW],
+  },
+  {
+    name: "landscape to portrait inside the trimmed range, with grain and a glow",
+    source: "l2p",
+    from: 12,
+    effects: [GRAIN, GLOW],
+  },
+  {
+    name: "landscape to portrait, trimmed into the portrait section, with a custom effect and a glow",
+    source: "l2p",
+    from: 21,
+    effects: [TMIX, GLOW],
+  },
+  {
+    name: "portrait to landscape inside the trimmed range, with a custom effect and a glow",
+    source: "p2l",
+    from: 12,
+    effects: [TMIX, GLOW],
+  },
+  {
+    name: "landscape to portrait, trimmed into the portrait section, with a glow alone (art-daddy/artdaddy#228's merge)",
+    source: "l2p",
+    from: 21,
+    effects: [GLOW],
+  },
+  {
+    name: "landscape to portrait, trimmed into the portrait section, with no glow (staging's merge)",
+    source: "l2p",
+    from: 21,
+    effects: [],
+  },
+  {
+    name: "landscape, portrait, landscape: both changes inside the trimmed range, with a glow",
+    source: "aba",
+    from: 3,
+    effects: [GLOW],
+  },
+];
+/** The case's clip, as the review's replay drew it: 12 frames of the trim, fit cover, zooming in from 0.8 to 1.11 of the canvas. */
+const turnTimeline = (c: Turn, effects: object[] = c.effects): Timeline =>
+  inFrames(96, 54, 30, [
+    {
+      id: "turned",
+      kind: "video",
+      media_ref: turned[c.source],
+      source_in: c.from,
+      source_out: c.from + 12,
+      timeline_in: 0,
+      timeline_out: 12,
+      fit: "cover",
+      transform: {
+        position: CENTRE,
+        scale_x: [
+          { t: 0, v: 0.8 },
+          { t: 12, v: 1.11 },
+        ],
+        scale_y: [
+          { t: 0, v: 0.8 },
+          { t: 12, v: 1.11 },
+        ],
+      },
+      effects: JSON.parse(JSON.stringify(effects)) as object[],
+    },
+  ]);
+
+/** A rectangle of the delivered 96x54 frame, its ends excluded. At the zoom's smallest (frame 0, 0.8 of the canvas) the clip's box spans 9.6
+ *  to 86.4 across and 5.4 to 48.6 down: the corners outside it are clear, so the black canvas shows there, and its middle glows. */
+type Rect = readonly [x0: number, y0: number, x1: number, y1: number];
+const CLEAR: Rect[] = [
+  [0, 0, 6, 3],
+  [90, 51, 96, 54],
+];
+const MIDDLE: Rect = [14, 8, 82, 46];
+/** The delivered frame in twelve 24x18 tiles. */
+const TILES: Rect[] = [0, 18, 36].flatMap((y) =>
+  [0, 24, 48, 72].map((x): Rect => [x, y, x + 24, y + 18]),
+);
+const samples = ([x0, y0, x1, y1]: Rect): number[] => {
+  const at: number[] = [];
+  for (let y = y0; y < y1; y++)
+    for (let x = x0; x < x1; x++) for (let c = 0; c < 3; c++) at.push((y * 96 + x) * 3 + c);
+  return at;
+};
+/** A rectangle's mean level, 0 to 255. */
+const level = (frame: Buffer, rect: Rect): number => {
+  const at = samples(rect);
+  return at.reduce((sum, i) => sum + frame[i], 0) / at.length;
+};
+
+/** What ffprobe reads of a delivered file's video: its size, its frames (counted by decoding them) and its length. */
+async function delivered(
+  file: string,
+): Promise<{ size: string; frames: number; durationS: number }> {
+  const r = await nodeRunner.run("ffprobe", [
+    ...["-v", "error", "-count_frames", "-select_streams", "v:0"],
+    ...["-show_entries", "stream=width,height,nb_read_frames,duration", "-of", "json", file],
+  ]);
+  expect(r.code, r.stderr.slice(-400)).toBe(0);
+  const [video] = (JSON.parse(r.stdout) as { streams: Record<string, string | number>[] }).streams;
+  return {
+    size: `${video.width}x${video.height}`,
+    frames: Number(video.nb_read_frames),
+    durationS: Number(video.duration),
+  };
+}
+/** Every frame of a delivered file, decoded to rgb24. */
+async function rgbFrames(file: string): Promise<Buffer[]> {
+  const raw = `${file}.rgb`;
+  await ff(["-y", "-v", "error", "-i", file, "-f", "rawvideo", "-pix_fmt", "rgb24", raw]);
+  const bytes = await fsp.readFile(raw);
+  const size = 96 * 54 * 3;
+  expect(bytes.length % size).toBe(0);
+  return Array.from({ length: bytes.length / size }, (_, k) =>
+    bytes.subarray(k * size, (k + 1) * size),
+  );
+}
+const meanOf = (values: number[]): number => values.reduce((a, b) => a + b, 0) / values.length;
+
+describe("review of art-daddy/artdaddy#250: a recording whose frame size changes mid-stream exports as the plain recipe exports it", () => {
+  beforeAll(async () => {
+    turned.l2p = await sections("l2p", TURNS.l2p, 0.6);
+    turned.p2l = await sections("p2l", TURNS.p2l, 0.6);
+    turned.aba = await sections("aba", TURNS.aba, 0.2);
+  }, 60_000);
+
+  it.each(TURN_CASES)(
+    "$name: the export delivers a file as long as the plain recipe's, every frame at its levels, its clear corners clear and its middle glowing",
+    async (c) => {
+      const k = TURN_CASES.indexOf(c);
+      const file = (arm: string) => joinPath(ROOT, `turn${k}-${arm}.mp4`);
+      const t = turnTimeline(c);
+      // the export's own plan, and the plain recipe's: the one Try again builds
+      const on = await buildLeanRenderCommand(
+        { runner: nodeRunner, signal: undefined },
+        t,
+        file("on"),
+        {},
+      );
+      const plain = buildRenderCommand(t, file("plain"), { lean: { plain: true } });
+      // the clip takes the mask: given the geq, nothing here would test a merge
+      expect(count(on, MERGES)).toBe(1);
+      expect(count(plain, MERGES)).toBe(0);
+      const ctx = mkCtx(ROOT);
+      const ran = await runRenderPlan(ctx, on);
+      expect(ran.code, ran.stderr.slice(-900)).toBe(0);
+      const control = await runRenderPlan(ctx, plain);
+      expect(control.code, control.stderr.slice(-900)).toBe(0);
+      const got = await delivered(file("on"));
+      const want = await delivered(file("plain"));
+      expect(got.size).toBe("96x54");
+      expect(got.frames).toBeGreaterThanOrEqual(12);
+      expect(got.frames).toBe(want.frames);
+      expect(got.durationS).toBeGreaterThan(11.5 / 30);
+      expect(got.durationS).toBeCloseTo(want.durationS, 3);
+      const frames = await rgbFrames(file("on"));
+      const wanted = await rgbFrames(file("plain"));
+      expect(frames).toHaveLength(got.frames);
+      for (const corner of CLEAR)
+        expect(level(frames[0], corner), `corner ${corner.join(",")}`).toBeLessThan(24);
+      // Every frame's tiles at the plain recipe's levels, not every sample: an encoded file can change from run to run (measured: one of three
+      // exports of one plan decoded to other pictures, and a frame sat 3 levels from plain's in the mean of its samples' differences while the
+      // pictures before the encoder were equal), which hardly moves a tile's mean. With the aperture dropped at another size (a mutant), a tile
+      // moved past 6 levels in seven of the eight cases; the next test, the pictures before the encoder bit for bit, caught all eight.
+      frames.forEach((frame, n) =>
+        TILES.forEach((tile) =>
+          expect(
+            Math.abs(level(frame, tile) - level(wanted[n], tile)),
+            `frame ${n}, tile ${tile.join(",")}`,
+          ).toBeLessThan(6),
+        ),
+      );
+      if (c.effects.includes(GLOW)) {
+        // the comparison sees the glow: the same export without it has a darker middle
+        const bare = buildRenderCommand(
+          turnTimeline(
+            c,
+            c.effects.filter((effect) => effect !== GLOW),
+          ),
+          file("bare"),
+          { lean: { plain: true } },
+        );
+        const unlit = await runRenderPlan(ctx, bare);
+        expect(unlit.code, unlit.stderr.slice(-900)).toBe(0);
+        const dark = await rgbFrames(file("bare"));
+        expect(meanOf(frames.map((frame) => level(frame, MIDDLE)))).toBeGreaterThan(
+          meanOf(dark.map((frame) => level(frame, MIDDLE))) + 2,
+        );
+      }
+    },
+    180_000,
+  );
+
+  it.each(TURN_CASES)(
+    "$name: the pictures before the encoder are the plain recipe's, bit for bit, every frame, and they move",
+    async (c) => {
+      const k = TURN_CASES.indexOf(c);
+      const t = turnTimeline(c);
+      const on = await buildLeanRenderCommand(
+        { runner: nodeRunner, signal: undefined },
+        t,
+        OUT,
+        {},
+      );
+      const plain = buildRenderCommand(t, OUT, { lean: { plain: true } });
+      expect(count(on, MERGES)).toBe(1);
+      const got = await render(on, `turn${k}-on`);
+      const want = await render(plain, `turn${k}-plain`);
+      expect(got.frames).toHaveLength(1);
+      expect(got.frames[0].length).toBeGreaterThanOrEqual(12);
+      expect(new Set(got.frames[0].map((line) => line.split(",").pop())).size).toBeGreaterThan(10);
+      expect(got.frames).toEqual(want.frames);
+    },
+    180_000,
+  );
 });

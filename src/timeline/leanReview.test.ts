@@ -866,7 +866,10 @@ describe("EVIDENCE (questions 5, 6, 8): the async boundary", () => {
     expect(plan.lean).toEqual({ ran: ["zoom"], kept: [] });
     expect(countOf(plan.filterComplex, "alphamerge")).toBe(2);
     expect(countOf(plan.filterComplex, "color=c=white:s=98x132:")).toBe(2);
-    expect(plan.filterComplex).not.toContain("gte(X,(W-");
+    // each merge takes its mask only at the size ffmpeg reported, and each aperture geq is off exactly there (review of art-daddy/artdaddy#250)
+    expect(countOf(plan.filterComplex, "alphamerge=enable='eq(w,98)*eq(h,132)'")).toBe(2);
+    expect(countOf(plan.filterComplex, "gte(X,(W-")).toBe(2);
+    expect(countOf(plan.filterComplex, ":enable='not(eq(w,98)*eq(h,132))'")).toBe(2);
   });
 
   it("a probe that fails, throws or answers nonsense leaves that clip on 0.27.0's graph, counted as unknown, and the other clip on the mask", async () => {
@@ -877,7 +880,9 @@ describe("EVIDENCE (questions 5, 6, 8): the async boundary", () => {
     const plan = await buildLeanRenderCommand({ runner, signal: undefined }, two(), OUT, {});
     expect(plan.lean).toEqual({ ran: ["zoom"], kept: ["unknown_source"] });
     expect(countOf(plan.filterComplex, "alphamerge")).toBe(1);
-    expect(countOf(plan.filterComplex, "gte(X,(W-")).toBe(1);
+    // the unknown clip's aperture geq runs on every frame; the masked clip's only off the mask's size
+    expect(countOf(plan.filterComplex, "gte(X,(W-")).toBe(2);
+    expect(countOf(plan.filterComplex, ":enable='not(eq(w,98)*eq(h,132))'")).toBe(1);
     const none = fakeRunner(() => ({
       code: 1,
       stderr: "Invalid data found when processing input",
@@ -1258,16 +1263,20 @@ describe("EVIDENCE (question 3): the alpha stage keeps 0.27.0's order, with the 
     const alphaStage = (graph: string, which: "lean" | "base"): string[] => {
       const chain = graph.split(";").find((c) => c.endsWith("[v1]") && c.includes("geq="))!;
       const stage =
-        which === "lean" ? chain.split("alphamerge,")[1] : chain.split("format=yuva420p,")[1];
-      return splitTop(stage.replace(/\[v1\]$/, ""), ",").map((f) => f.slice(0, f.indexOf("=")));
+        which === "lean"
+          ? chain.split(/alphamerge=enable='[^']*',/)[1]
+          : chain.split("format=yuva420p,")[1];
+      return splitTop(stage.replace(/\[v1\]$/, ""), ",");
     };
-    const aperture = (f: string): boolean => f === "geq";
+    const names = (stage: string[]): string[] => stage.map((f) => f.slice(0, f.indexOf("=")));
     const baseStage = alphaStage(base.filterComplex, "base");
     const leanStage = alphaStage(plan.filterComplex, "lean");
-    // 0.27.0: opacity geq, crossfade geq, fade geq, APERTURE geq, zoom scale. lean: the same without the aperture geq (the mask came first).
-    expect(baseStage).toEqual(["geq", "geq", "geq", "geq", "scale"]);
-    expect(leanStage).toEqual(["geq", "geq", "geq", "scale"]);
-    expect(baseStage.filter(aperture)).toHaveLength(leanStage.filter(aperture).length + 1);
+    // 0.27.0: opacity geq, crossfade geq, fade geq, APERTURE geq, zoom scale. lean: the same filters, the same text, after the mask: only the aperture geq
+    // carries an `enable` that keeps it off while the picture is the size the mask was drawn for (review of art-daddy/artdaddy#250)
+    expect(names(baseStage)).toEqual(["geq", "geq", "geq", "geq", "scale"]);
+    expect(leanStage).toEqual(
+      baseStage.map((f, k) => (k === 3 ? `${f}:enable='not(eq(w,96)*eq(h,130))'` : f)),
+    );
   });
 });
 describe("BUG (fixed): the mask replaces an alpha plane that an earlier effect wrote (chroma key)", () => {

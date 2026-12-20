@@ -50,6 +50,14 @@ export function preAlphaIsLeanSafe(filters: readonly string[]): boolean {
 /** What the builder has spent so far in one command. */
 export type { LeanMaskBudget };
 
+/** A zooming clip's mask stream and the picture size it was drawn for: the size the probe read on the file's first frame. A recording can
+ *  change its frame size mid-stream, and an export trimmed past the change decodes pictures of another size, so the builder merges the mask
+ *  only where the picture arrives at this size and cuts the aperture with today's `geq` elsewhere (review of art-daddy/artdaddy#250). */
+export interface ZoomMask extends MaskStream {
+  width: number;
+  height: number;
+}
+
 export interface ZoomMaskRequest {
   lean: LeanOptions;
   tally: LeanTally;
@@ -130,7 +138,7 @@ export function ownMaskBudget<T>(budget: LeanMaskBudget, build: () => T): T {
 }
 
 /** The mask stream for one zooming clip, or null: today's `geq` stays. */
-export function leanZoomMask(req: ZoomMaskRequest): MaskStream | null {
+export function leanZoomMask(req: ZoomMaskRequest): ZoomMask | null {
   const { lean, tally } = req;
   try {
     if (lean.plain === true) return null;
@@ -194,7 +202,7 @@ export function leanZoomMask(req: ZoomMaskRequest): MaskStream | null {
       req.budget.glowChars += mask.text.length;
       req.budget.glowBoxes += mask.boxes;
       tally.ran("zoom");
-      return mask;
+      return { ...mask, width: input.width, height: input.height };
     }
     const glowed = room?.base ?? {
       chars: req.budget.glowChars ?? 0,
@@ -210,7 +218,7 @@ export function leanZoomMask(req: ZoomMaskRequest): MaskStream | null {
     req.budget.chars += mask.text.length;
     req.budget.boxes += mask.boxes;
     tally.ran("zoom");
-    return mask;
+    return { ...mask, width: input.width, height: input.height };
   } catch {
     tally.kept("error");
     return null;

@@ -2599,7 +2599,7 @@ function buildSingleRenderCommandOnce(
         `geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*(${fadeExpr})'` +
           (lean ? fadeEnable(lean, leanTally, r.tin, r.tout, r.fadeIn, r.fadeOut, fps) : ""),
       );
-    let leanMask: { text: string } | null = null;
+    let leanMask: { text: string; fits: string } | null = null;
     if (coverAperture) {
       const boxWidth = r.sizeW !== undefined ? compileAnim(r.sizeW, "T", r.tin) : String(w);
       const boxHeight = r.sizeH !== undefined ? compileAnim(r.sizeH, "T", r.tin) : String(h);
@@ -2608,11 +2608,15 @@ function buildSingleRenderCommandOnce(
       const coverScale = `max((${targetWidth})/W,(${targetHeight})/H)`;
       const apertureWidth = `((${targetWidth})/(${coverScale}))`;
       const apertureHeight = `((${targetHeight})/(${coverScale}))`;
+      const aperture =
+        `geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*` +
+        `gte(X,(W-(${apertureWidth}))/2)*lt(X,(W+(${apertureWidth}))/2)*` +
+        `gte(Y,(H-(${apertureHeight}))/2)*lt(Y,(H+(${apertureHeight}))/2)'`;
       // Fix 1 (Phase 3a): the aperture as an exact mask stream merged FIRST into the alpha plane (leanMasks.ts), where the lean path is on and
       // the shape is proven; every other clip keeps today's per-pixel `geq` below, byte for byte.
       if (lean && preScale !== null) {
         const visible = framesOf(r.span, fps);
-        leanMask = leanZoomMask({
+        const mask = leanZoomMask({
           lean,
           tally: leanTally,
           budget: leanBudget,
@@ -2640,13 +2644,13 @@ function buildSingleRenderCommandOnce(
             margin > 0,
           glow: parseGlow(r.glow) !== null,
         });
+        if (mask) leanMask = { text: mask.text, fits: `eq(w,${mask.width})*eq(h,${mask.height})` };
       }
-      if (!leanMask)
-        alpha.push(
-          `geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*` +
-            `gte(X,(W-(${apertureWidth}))/2)*lt(X,(W+(${apertureWidth}))/2)*` +
-            `gte(Y,(H-(${apertureHeight}))/2)*lt(Y,(H+(${apertureHeight}))/2)'`,
-        );
+      // The mask was drawn for the size the probe read on the file's first frame; a recording that changes its frame size mid-stream reaches the merge
+      // at another size where the export is trimmed past the change (or runs across it, where ffmpeg rebuilds the graph). The merge takes the mask only
+      // while the picture has that size (timeline `w`/`h` are the picture link's); at any other size it passes the picture on and today's `geq`, in its
+      // place and off while the sizes match, cuts the aperture: the clip's alpha stage is then today's, filter for filter (review of art-daddy/artdaddy#250).
+      alpha.push(leanMask ? `${aperture}:enable='not(${leanMask.fits})'` : aperture);
     }
     if (rotationFilter && !zoom) alpha.push(rotationFilter);
     if (zoom && !rotationFilter) alpha.push(zoom);
@@ -2690,19 +2694,26 @@ function buildSingleRenderCommandOnce(
       // lose: the mask merges into a copy, and a darken blend keeps the lower alpha of the two, the carried one inside the aperture (the mask is 255 there) and
       // 0 outside, the geq's alpha(X,Y) times 0 or 1; its other planes copy the picture's (normal at opacity 1). Before the mask's first frame alphamerge
       // passes the picture on, and the lower of two equal planes is that plane (art-daddy/backlog#867; glowZoom.smoke.e2e.ts renders it against the geq).
+      // The mask reaches the merge at the picture's size, whatever the picture's size turns out to be (alphamerge fails its whole export on two sizes): a
+      // `scale` reads that size from the picture's first frame (one frame, so it never waits for the picture to reach the mask's first frame, which in a
+      // streamed part comes later) and, at the size the mask was drawn for, passes each mask frame on as it is. At any other size the merge and the darken
+      // pass the picture on and the aperture `geq` cuts it (above; review of art-daddy/artdaddy#250).
       const carry = glow !== null && !r.preAlphaOpaque;
       chains.push(
         carry
-          ? `${picture}${alpha[0]},split=2[leanpic${i}][leankeep${i}]`
-          : `${picture}${glow ? "" : ","}${alpha[0]}[leanpic${i}]`,
+          ? `${picture}${alpha[0]},split=3[leanpic${i}][leankeep${i}][leanref${i}]`
+          : `${picture}${glow ? "" : ","}${alpha[0]},split=2[leanpic${i}][leanref${i}]`,
       );
       chains.push(`${leanMask.text}[leanmask${i}]`);
+      chains.push(`[leanref${i}]trim=end_frame=1[leansize${i}]`);
+      chains.push(`[leanmask${i}][leansize${i}]scale=w=rw:h=rh[leanfit${i}]`);
+      const merge = `[leanpic${i}][leanfit${i}]alphamerge=enable='${leanMask.fits}'`;
       if (carry) {
-        chains.push(`[leanpic${i}][leanmask${i}]alphamerge[leanmasked${i}]`);
+        chains.push(`${merge}[leanmasked${i}]`);
         chains.push(
           finish(`[leankeep${i}][leanmasked${i}]blend=c3_mode=darken`, false, alpha.slice(1)),
         );
-      } else chains.push(finish(`[leanpic${i}][leanmask${i}]alphamerge`, false, alpha.slice(1)));
+      } else chains.push(finish(merge, false, alpha.slice(1)));
     } else {
       chains.push(finish(picture, glow !== null, alpha));
     }

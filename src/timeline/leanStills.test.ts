@@ -270,7 +270,8 @@ describe("the builder: a picture is read once and its fitted frame is repeated",
     const plan = buildRenderCommand(t, OUT, { lean: { zoom: true, stills: true, probed } } as Any);
     expect(plan.lean).toEqual({ ran: ["zoom", "stills"], kept: ["flag_off"] });
     expect(plan.filterComplex).toContain("alphamerge");
-    expect(plan.filterComplex).not.toContain("gte(X,(W-");
+    // today's aperture geq stays only where the picture is not the size the mask was drawn for (review of art-daddy/artdaddy#250)
+    expect(plan.filterComplex).not.toMatch(/gte\(X,\(W-[^']*'(?!:enable='not\(eq\(w,)/);
     expect(plan.filterComplex).toContain("loop=loop=-1:size=1:start=0");
 
     const apng = project([zooming("cover", 2, { still_reader: "apng" })]);
