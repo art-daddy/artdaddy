@@ -3,7 +3,7 @@
 //      object it hands to onStart is turned into the tool call the menu bar makes (callOf) and the real tool runs it on a fresh project of that canvas, with the dialog's route slot;
 //  (B) the twin of each case, typed by hand from the owner's table: the same tool, the settings as a person types them, no slot, and the encoder asked for the way a typed export asks for it.
 //      Fast draws the whole timeline at the size it delivers from the start (art-daddy/backlog#609), so where its picture is smaller than the project the command it equals is the typed
-//      export of the project's small twin: the same project on a canvas of that size, at its own rate.
+//      export of the project's small twin: the same project on a canvas of that size, at its own rate, with each fixed fit rounded to even as a picture drawn small rounds it (drawnTwin.ts).
 // The two artifacts are what the app process was handed for each (`submitted[i].args` and `steps`, and the plan's output) and the export's record. Every expected picture, rate and crf is written
 // out from the owner's table below (never computed with the code under test). Nothing runs ffmpeg, reaches a vendor or uses the network.
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
@@ -21,6 +21,7 @@ import type { ExportSettings } from "../components/ExportDialog";
 import { processorName, resolveExportResources, runCapabilityProbe } from "../platform/host";
 import { useEditor } from "../store/editor";
 import { amd, harness } from "../test/chipHarness";
+import { drawnTwin } from "../test/drawnTwin";
 import {
   after,
   callOf,
@@ -468,16 +469,19 @@ async function bothWays(settings: ExportSettings, row: Row, chip: boolean, engin
 }
 
 /** The typed export of the project's small twin: the same project on a canvas of the size Fast delivers, at the project's own rate, with the typed rate and quality, and the encoder asked for
- *  the way a typed export asks for it. Fast draws the whole timeline at that size from the start (art-daddy/backlog#609), so this is the command it must equal. */
+ *  the way a typed export asks for it. Fast draws the whole timeline at that size from the start (art-daddy/backlog#609), so this, with each fixed fit rounded to even as a picture drawn
+ *  small rounds it (drawnTwin.ts), is the command it must equal. */
 async function smallTwin(row: Row, chip: boolean, engine: ExportEngine) {
   const [, rate, quality] = row.typed;
-  return observe({
-    canvas: { w: row.want.width, h: row.want.height, fps: row.canvas.fps },
-    args: { resolution: "source", fps: rate, quality },
-    mode: chip ? "fast" : "quality",
-    chip,
-    engine,
-  });
+  return drawnTwin(
+    await observe({
+      canvas: { w: row.want.width, h: row.want.height, fps: row.canvas.fps },
+      args: { resolution: "source", fps: rate, quality },
+      mode: chip ? "fast" : "quality",
+      chip,
+      engine,
+    }),
+  );
 }
 /** A picture's size as a command or a staged graph names it. */
 const sizeIn = (w: number, h: number) => new RegExp(`\\b${w}[x:]${h}\\b`);
@@ -640,10 +644,10 @@ describe("C. the flags of the slot are the dialog's word on what the person set,
     const rate = callOf(await dialogGives(UHD60, ["fast", "rate:24 fps"]));
     const ran = await observe({ canvas: HD30, ...rate });
     expect(ran.output).toEqual(pic(1280, 720, 24));
-    // Drawn at the size it delivers: the typed export it equals is the one of the project's small twin, 1280x720 at the project's 30.
+    // Drawn at the size it delivers: the typed export it equals is the one of the project's small twin, 1280x720 at the project's 30, each fit rounded to even (drawnTwin.ts).
     const typed = { resolution: "source", fps: 24, quality: "medium" };
     const twin = { w: 1280, h: 720, fps: 30 };
-    const byHand = await observe({ canvas: twin, args: typed, mode: "quality" });
+    const byHand = drawnTwin(await observe({ canvas: twin, args: typed, mode: "quality" }));
     expect(withoutPreset(ran.command)).toEqual(byHand.command);
     expect(ran.staged).toEqual(byHand.staged);
     const size = callOf(await dialogGives(UHD60, ["fast", "size:480p"]));
@@ -663,11 +667,13 @@ describe("C. the flags of the slot are the dialog's word on what the person set,
     const call = callOf(settings);
     const ran = await observe({ canvas: HD30, ...call });
     expect(ran.output).toEqual(pic(1280, 720, 30));
-    const byHand = await observe({
-      canvas: { w: 1280, h: 720, fps: 30 },
-      args: { resolution: "source", fps: 30, quality: "medium" },
-      mode: "quality",
-    });
+    const byHand = drawnTwin(
+      await observe({
+        canvas: { w: 1280, h: 720, fps: 30 },
+        args: { resolution: "source", fps: 30, quality: "medium" },
+        mode: "quality",
+      }),
+    );
     expect(withoutPreset(ran.command)).toEqual(byHand.command);
     expect(ran.staged).toEqual(byHand.staged);
   });
@@ -794,12 +800,14 @@ describe("E. a call with no Fast slot never takes Fast: a chat or MCP call that 
         if (chip) expect(fast.codec, where).toBe("h264_amf");
         else {
           const twin = { w: 1920, h: 1080, fps: UHD60.fps };
-          const small = await observe({
-            canvas: twin,
-            args: { ...shown, resolution: "source" },
-            chip,
-            surface,
-          });
+          const small = drawnTwin(
+            await observe({
+              canvas: twin,
+              args: { ...shown, resolution: "source" },
+              chip,
+              surface,
+            }),
+          );
           expect(withoutPreset(fast.command), where).toEqual(small.command);
           expect(fast.staged, where).toEqual(small.staged);
           expect(after(fast.command, "-preset"), where).toBe("veryfast");

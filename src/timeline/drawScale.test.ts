@@ -8,6 +8,7 @@ import { describe, expect, it } from "vitest";
 
 import { allEffects } from "../contract";
 import schema from "../contract/timeline.schema.json";
+import { drawnFit } from "../test/drawnTwin";
 import { ANIM_PROPS, writeAnim } from "./animProps";
 import {
   ANIM_DRAW_RULES,
@@ -94,16 +95,17 @@ function timeline(canvas: typeof UHD, clips: Any[], tracks: Any[] = []): Timelin
 interface Three {
   /** The 4K timeline drawn small for a 1080p export (Fast). */
   a: RenderPlan;
-  /** The same timeline on a 1080p canvas: its twin. */
+  /** The same timeline on a 1080p canvas: its twin, with each fixed fit rounded to even as a timeline drawn small rounds it (drawnTwin.ts). */
   b: RenderPlan;
   /** The 4K timeline drawn at the canvas and made smaller at the end (Quality at 1080p). */
   c: RenderPlan;
 }
 const DRAWN_SMALL = { drawSmall: true, resolution: "1080p" } as const;
 function three(clips: Any[], tracks: Any[] = []): Three {
+  const twin = buildRenderCommand(timeline(HD, clips, tracks), "/o.mp4", { resolution: "1080p" });
   return {
     a: buildRenderCommand(timeline(UHD, clips, tracks), "/o.mp4", DRAWN_SMALL),
-    b: buildRenderCommand(timeline(HD, clips, tracks), "/o.mp4", { resolution: "1080p" }),
+    b: { ...twin, args: twin.args.map(drawnFit) },
     c: buildRenderCommand(timeline(UHD, clips, tracks), "/o.mp4", { resolution: "1080p" }),
   };
 }

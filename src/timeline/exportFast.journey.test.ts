@@ -19,6 +19,7 @@ import {
   type Any,
 } from "../test/chipExportKit";
 import { amd, harness } from "../test/chipHarness";
+import { drawnTwin } from "../test/drawnTwin";
 import { resetTestDocuments } from "../test/timelineKit";
 import { agentToolContext } from "../tools/agentStore";
 import { _resetAppCaches } from "../tools/appCache";
@@ -422,13 +423,15 @@ describe.each(TWINS)(
           expect([shortOf(fast.output), fast.output.fps], where).toEqual([wantShort, wantRate]);
           const twin = { w: fast.output.width, h: fast.output.height, fps: canvas.fps };
           expect(Math.abs(twin.w / twin.h - canvas.w / canvas.h), where).toBeLessThan(0.01);
-          const small = await observe({
+          const typedTwin = await observe({
             canvas: twin,
             args: { ...typed, resolution: "source" },
             mode,
             chip,
             engine,
           });
+          // Drawn smaller than the project, each fixed fit rounds to even pixels (drawnTwin.ts): the twin's command with its fits so rounded.
+          const small = wantShort < Math.min(canvas.w, canvas.h) ? drawnTwin(typedTwin) : typedTwin;
           expect(small.output, where).toEqual(fast.output);
           expect(fast.staged, where).toEqual(small.staged);
           if (chip) {
@@ -466,7 +469,10 @@ describe("2b. the faster setting's own switch", () => {
     for (const engine of ENGINES) {
       const fast = await observe({ canvas: HD30, slot: FAST, engine });
       const small = { w: 1280, h: 720, fps: 30 };
-      const byHand = await observe({ canvas: small, args: typed, mode: "quality", engine });
+      // Drawn at 1280x720 from the start, so each fixed fit rounds to even pixels (drawnTwin.ts).
+      const byHand = drawnTwin(
+        await observe({ canvas: small, args: typed, mode: "quality", engine }),
+      );
       expect(fast.command, engine).toEqual(byHand.command);
       expect(fast.staged, engine).toEqual(byHand.staged);
       expect(after(fast.command, "-preset"), engine).toBeUndefined();

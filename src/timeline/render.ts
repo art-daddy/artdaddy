@@ -2392,16 +2392,23 @@ function buildSingleRenderCommand(
       };
       zoom = `scale=w='max(2,round((${sizeAnim.wBox})/2)*2)':h='max(2,round((${sizeAnim.hBox})/2)*2)':force_original_aspect_ratio=${foar}:force_divisible_by=2:eval=frame`;
     } else {
+      // Drawn smaller than the canvas (`composite`), a box is its canvas box rounded to even pixels, so its shape is the canvas box's
+      // only to the pixel, and the fit rounds to even as well: a picture that fills its box at the canvas fills it drawn small (a
+      // 1280x720 clip on Fast's 854x480 is 854 wide, not 853 and a black column at the edge: art-daddy/backlog#609).
+      const even = composite ? ":force_divisible_by=2" : "";
       switch (fit) {
         case "stretch":
           pixels.push(`scale=${w}:${h}`);
           break;
         case "cover":
-          pixels.push(`scale=${w}:${h}:force_original_aspect_ratio=increase`, `crop=${w}:${h}`);
+          pixels.push(
+            `scale=${w}:${h}:force_original_aspect_ratio=increase${even}`,
+            `crop=${w}:${h}`,
+          );
           break;
         case "contain":
           pixels.push(
-            `scale=${w}:${h}:force_original_aspect_ratio=decrease`,
+            `scale=${w}:${h}:force_original_aspect_ratio=decrease${even}`,
             `pad=${w}:${h}:(ow-iw)/2:(oh-ih)/2:color=black@0`,
           );
           break;
