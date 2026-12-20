@@ -961,6 +961,9 @@ export interface ExportOptions {
   chip?: ChipMaker;
   /** The processor's faster setting (x264 `veryfast`), chosen for a slow export on a PC with no usable chip. */
   faster?: boolean;
+  /** This export alone is made without the graphics chip: no chip is looked for, offered or used, as if the person's Graphics chip switch were Off (the `export` tool's
+   *  `advanced.graphics_chip` 'off', exportToolArgs.ts). Absent: the app's own rule, which reads that switch itself. */
+  chipOff?: boolean;
   /** How the encoder was chosen (exportChoice.ts): carried onto the plan, and onto every rebuild of it. */
   choice?: ChoiceFacts;
   /** How gentle the export runs (exportPlan.ts): 0, the default, is today's command; 1 and 2 use fewer decoder
@@ -1018,8 +1021,9 @@ export interface ExportOptions {
   /** Draw the whole timeline at the delivered size from the start (art-daddy/backlog#609): every frame is drawn on a canvas of
    *  `outputSize(canvas, resolution)`, as if the project had been made at that size, instead of drawn at the project's size and shrunk at
    *  the end. Every pixel-valued setting is scaled by the one factor (drawScale.ts holds the rule for each). Set by one place, `prepareRender`
-   *  for a Fast export; absent (Quality, the chat's and MCP's exports, a working render) is today's plan, byte for byte. A size that would not
-   *  shrink, or a clip with a hand-written ffmpeg effect, draws at the project's size as before (render.ts `drawnComposite`). */
+   *  for a Fast export (the Export window's, or the `export` tool's `mode` 'fast' from the chat or MCP); absent (Quality, a clip on its own, a
+   *  working render) is today's plan, byte for byte. A size that would not shrink, or a clip with a hand-written ffmpeg effect, draws at the
+   *  project's size as before (render.ts `drawnComposite`). */
   drawSmall?: boolean;
   /** Set by render.ts alone, on the build of ONE segment of a segmented export: the part drawn as its producer draws it, then finished as the
    *  streamed final finishes it (the step that drops the colour tags the lossless intermediate drops, the delivery scale, the watermark, and the

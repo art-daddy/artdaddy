@@ -37,8 +37,9 @@ export const pic = (width: number, height: number, fps: number): Picture => ({
   fps,
 });
 
-/** The tool call the menu bar makes of the settings the dialog hands over (`exportVideo` in MenuBar.tsx: the arguments, the dialog's own pick of the encoder as `exportMode`, and the
- *  route as the slot only where the settings carry one). The menu bar's own mapping is held to this one by MenuBar.fastWire.test.tsx. */
+/** The tool call the menu bar makes of the settings the dialog hands over, as the exporter gets it behind the tool's door (`exportVideo` in MenuBar.tsx calls the tool in the window's names,
+ *  which the door turns into these arguments; the dialog's own pick of the encoder goes as `exportMode`, and the route as the slot only where the settings carry one). The menu bar's own
+ *  call, read through the door, is held to this one by MenuBar.fastWire.test.tsx. */
 export function callOf(settings: ExportSettings) {
   return {
     args: {

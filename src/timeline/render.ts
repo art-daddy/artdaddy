@@ -172,6 +172,7 @@ import {
 } from "./exportQueue";
 import { attempts, type RestartLink } from "./exportAttempts";
 import type { ExportStory } from "./exportTrace";
+import { CHIP_OFF_ARG } from "./exportToolArgs";
 import { describeExpectedForAssistant } from "./exportWords";
 import type { ExportQuestionKind } from "./exportQuestions";
 import { sourceHasAudio } from "./placement";
@@ -4856,6 +4857,7 @@ export async function encoderOptions(
     settings: { resolution, quality, fps },
     history: useExportJob.getState().calibrations,
     signal: ctx.signal,
+    ...(options.chipOff ? { chipOff: true } : {}),
   });
   // The row is shown only in the Export dialog, and only where the dialog drew it: an export from the chat or MCP never saw it, and the dialog leaves it out
   // where the Graphics chip row is drawn (ExportDialog.tsx tells the store which it was when Export is pressed). An export that did not start in the dialog
@@ -5907,6 +5909,8 @@ export async function exportTimelineTool(
       resolution: args.resolution as ExportOptions["resolution"],
       quality: args.quality as ExportOptions["quality"],
       fps: typeof args.fps === "number" ? args.fps : undefined,
+      // The call asked for this export without the graphics chip (the tool's `advanced.graphics_chip` 'off'); a Try again keeps it, as it keeps the call.
+      ...(args[CHIP_OFF_ARG] === "off" ? { chipOff: true } : {}),
       // A Try again after the graphics chip failed asks for the processor, whatever the app would have chosen.
       ...(retrying?.processor ? { mode: "quality" as const } : {}),
       // A Try again after an export that ran a lean render path builds 0.27.0's recipe (leanOptions.ts `plain`).
@@ -5998,6 +6002,9 @@ export async function exportTimelineTool(
     queue_position: sub.queue_position,
     format: "mp4",
     saved_to: dest.filename,
+    // The Export window's choice this export runs as, and the size of the file it makes: Fast's own, or the one the call named.
+    mode: prepared.route?.quick ? "fast" : "quality",
+    size: `${prepared.plan.output.width}x${prepared.plan.output.height}`,
     duration_s: round3(total),
     ...(prepared.branding
       ? {

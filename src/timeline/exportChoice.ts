@@ -54,6 +54,8 @@ export interface ChoiceInput {
   readonly waitMs?: number;
   /** A look for the Export dialog, not an export: the chip's untold test results are left for the export that follows. */
   readonly preview?: boolean;
+  /** This export alone is made without the graphics chip (ExportOptions `chipOff`): no chip is looked for, as for a person's Full. */
+  readonly chipOff?: boolean;
 }
 
 /** What an export records about how its encoder was chosen: plain data, kept with the plan, the job and the report. */
@@ -126,9 +128,9 @@ export async function decideExportEncoder(
   const picture = deliveredPicture(input.workload, settings);
   const sizeClass = sizeClassOf(picture.width, picture.height, picture.fps);
 
-  // A person's Full never needs a chip, so none is tested for it.
+  // A person's Full never needs a chip, so none is tested for it; nor does an export asked for without one.
   let found: ChipLookup = { chip: null, events: [] };
-  if (input.request !== "full" && sizeClass !== null) {
+  if (input.request !== "full" && input.chipOff !== true && sizeClass !== null) {
     const asked = lookup(
       sizeClass,
       { allowRun: input.allowRun ?? true, signal: input.signal },

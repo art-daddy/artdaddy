@@ -204,7 +204,7 @@ describe("the Export dialog of a shipped build, the parked Fast choice forced on
     const [name, args, options] = runTool.mock.calls[0];
     await waitFor(() => expect(useExportJob.getState().phase).toBe("done"));
     expect(name).toBe("export");
-    expect(args).toEqual({ resolution: "720p", quality: "medium" });
+    expect(args).toEqual({ mode: "fast", advanced: { resolution: "720p", file_size: "balanced" } });
     expect(options.exportRoute).toEqual({
       route: "quick",
       explicit: { size: false, fps: false, quality: false },
@@ -219,7 +219,7 @@ describe("the Export dialog of a shipped build, the parked Fast choice forced on
     await again.click(screen.getByRole("button", { name: "Export" }));
     await waitFor(() => expect(runTool).toHaveBeenCalledTimes(1));
     const [, qualityArgs, qualityOptions] = runTool.mock.calls[0];
-    expect(qualityArgs).toEqual({ resolution: "source", quality: "medium" });
+    expect(qualityArgs).toEqual({ advanced: { resolution: "source", file_size: "balanced" } });
     expect(qualityOptions.exportRoute).toBeUndefined();
   });
 
@@ -253,7 +253,7 @@ describe("the Export dialog of a shipped build as it is: the Fast choice is offe
     const [name, args, options] = runTool.mock.calls[0];
     await waitFor(() => expect(useExportJob.getState().phase).toBe("done"));
     expect(name).toBe("export");
-    expect(args).toEqual({ resolution: "source", quality: "medium" });
+    expect(args).toEqual({ advanced: { resolution: "source", file_size: "balanced" } });
     expect(options.exportRoute).toBeUndefined();
     expect(options.exportMode).toBeUndefined();
   });

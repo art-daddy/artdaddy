@@ -1,6 +1,7 @@
 // The one consistency test between the real menu bar and the reference mapping the Fast dialog journeys use (`callOf` in src/test/fastDialogKit.ts): the journeys turn the object the settings view hands to
 // onStart into the call of the `export` tool with that mapping, so the mapping has to be the menu bar's own. Here the real menu bar runs the same Fast pick (the tool host is a fake, as in
-// MenuBar.quickRoute.test.tsx) and what it hands the host is compared with the mapping of the same settings view's object, and with the call written out by hand.
+// MenuBar.quickRoute.test.tsx) and what it hands the host, read at the tool's door as the registry reads it (src/test/exportDoor.ts), is compared with the mapping of the same settings view's object, and
+// with the call written out by hand in the window's own names.
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
@@ -77,6 +78,7 @@ import MenuBar from "./MenuBar";
 import ExportSettingsView from "./ExportSettingsView";
 import type { ExportSettings } from "./ExportDialog";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
+import { behindDoor } from "../test/exportDoor";
 import { callOf } from "../test/fastDialogKit";
 import { useExportJob } from "../store/exportJob";
 import { decideExportEncoder, type ExportEncoderDecision } from "../timeline/exportChoice";
@@ -182,10 +184,16 @@ describe("the real menu bar makes the tool call of the Fast journeys' reference 
     await picks(user);
     await user.click(screen.getByRole("button", { name: "Export" }));
     await waitFor(() => expect(runTool).toHaveBeenCalledTimes(1));
-    const [name, args, options] = runTool.mock.calls[0];
+    const [name, call, options] = runTool.mock.calls[0];
     await waitFor(() => expect(useExportJob.getState().phase).toBe("done"));
 
     expect(name).toBe("export");
+    // The call in the window's names: Fast, and the Advanced settings as the window shows them.
+    expect(call).toEqual({
+      mode: "fast",
+      advanced: { resolution: "480p", file_size: "balanced", frame_rate: 24 },
+    });
+    const args = behindDoor(call, options);
     expect(args).toEqual(reference.args);
     expect(options.exportRoute).toEqual(reference.slot);
     expect(options.exportMode).toBe(reference.mode);

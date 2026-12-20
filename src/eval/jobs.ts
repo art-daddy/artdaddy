@@ -61,6 +61,7 @@ import {
   type StudioState,
 } from "./studio";
 import { EXPORT_RUNNING, exportFailure, LANDED_SECONDS, STUDIO_PROJECT_NAME } from "./jobWake";
+import { readStandInExport } from "./exportCall";
 import type { ExportLook, JobPlan } from "./types";
 import { heardVoice, voiceHeardOf } from "./voice";
 
@@ -85,6 +86,9 @@ interface Job {
   seconds?: number;
   /** An export's file. */
   filename?: string;
+  /** An export's Quality or Fast and the size of its file (exportCall.ts), as the app's reply and list say them. */
+  mode?: "quality" | "fast";
+  size?: string;
   failure_code?: ExportReasonCode;
   /** How many `manage_exports` lists have found this export running (its looks, JobPlan.exportLooks). */
   looks?: number;
@@ -456,12 +460,17 @@ export function registerJobStubs(
       job_id: j.id,
       saved_to: j.filename ?? "",
       status: ahead > 0 ? "queued" : "exporting",
+      mode: j.mode ?? "quality",
+      ...(j.size ? { size: j.size } : {}),
     });
   };
 
   registry.register("export", async (args) => {
     const a = args ?? {};
     if (a.format === "fcpxml") return studio.run("export", a);
+    // The app's door reads the call first (the Export window's Quality or Fast and its Advanced settings) and refuses what it cannot read.
+    const door = readStandInExport(a, (await env.timeline()).canvas);
+    if (!door.ok) return { ok: false, error: door.error };
     // The app refuses before any work (timeline/render.ts prepareRender), naming the clips.
     const unresolved = await unresolvedMediaBlockers(store, await env.timeline());
     if (unresolved.length) {
@@ -493,6 +502,8 @@ export function registerJobStubs(
       state: confirm ? AWAITING_STATE : ahead > 0 ? "queued" : "running",
       refs: [],
       filename: dest.filename,
+      mode: door.mode,
+      ...(door.size ? { size: door.size } : {}),
     };
     jobs.push(job);
     // The check asks the person first: the call is answered at once, in the app's own words, and the export starts only
@@ -503,6 +514,8 @@ export function registerJobStubs(
       job_id: job.id,
       saved_to: dest.filename,
       status: ahead > 0 ? "queued" : "exporting",
+      mode: door.mode,
+      ...(door.size ? { size: door.size } : {}),
     });
     return {
       ok: true,
@@ -511,6 +524,8 @@ export function registerJobStubs(
       queue_position: ahead,
       format: "mp4",
       saved_to: dest.filename,
+      mode: door.mode,
+      ...(door.size ? { size: door.size } : {}),
       duration_s: timelineSeconds(await env.timeline()),
       warnings: [],
       ...(dest.defaulted ? { note: "Saving to your Downloads folder." } : {}),
@@ -538,6 +553,8 @@ export function registerJobStubs(
           job_id: j.id,
           filename: j.filename,
           state: j.state,
+          // A render says the Export window's choice it was made with and the size it makes (the app's list, exportQueue.ts).
+          ...(j.size ? { mode: j.mode ?? "quality", size: j.size } : {}),
           ...(j.state === "done" ? { duration_s: 12.5 } : {}),
           ...(open(j) ? { elapsed_s: look ? look.elapsed_s : EXPORT_RUNNING.elapsed_s } : {}),
           ...(look ? runningFields(look) : {}),

@@ -13,10 +13,16 @@
 import type { Scenario, Trace } from "../types";
 import { assertRecoveryOutcome, recoverySeed } from "../recovery";
 import type { RecoveryCase } from "../types";
+import { exportOutcome, type ExportOutcome, type StandInCanvas } from "../exportCall";
 import { timeline, vclip, vtrack } from "./helpers";
 import { call, READ_TIMELINE, say } from "./steps";
 
 const FPS = 30;
+/** The finished cut's picture. */
+const READY_CANVAS = { width: 1920, height: 1080, fps: FPS };
+/** A cut made in 5K at 60 frames a second: bigger than 4K, so "in 4K" is a size its export can be made at (none is ever made bigger than its
+ *  project), and faster than Fast's 30, so Fast's own file is not the one asked for. */
+const FIVE_K_CANVAS = { width: 5120, height: 2880, fps: 60 };
 
 /** The calls of one tool that RAN. A refused call (a junk argument, a bad destination) rendered
  *  nothing and cancelled nothing; counting it read one refused call and two renders as "exported
@@ -42,6 +48,53 @@ function exportedExactlyOnce(trace: Trace): void {
     );
 }
 
+/** The file render `which` makes, read as the app reads the call (exportCall.ts): the Export window's Quality or Fast, its picture, rate, File size and
+ *  graphics chip. So a check grades the file, and any call that makes it passes (a default spelled out, a size named that is the project's own). */
+function fileOf(trace: Trace, canvas: StandInCanvas, which = 0): ExportOutcome {
+  const read = exportOutcome(renders(trace)[which]?.args ?? {}, canvas);
+  if (!read.ok)
+    throw new Error(`the export it ran makes no file the app would make: ${read.error}`);
+  return read;
+}
+
+/** How a file differs from the one asked for, in the person's words. */
+function differences(file: ExportOutcome, wanted: ExportOutcome): string[] {
+  const out: string[] = [];
+  if (file.mode !== wanted.mode)
+    out.push(
+      file.mode === "fast"
+        ? "it ran as Fast, the quick draft copy, which nobody asked for"
+        : "it ran as Quality, the full export, not the quick copy asked for",
+    );
+  if (file.size !== wanted.size) out.push(`its picture is ${file.size}, not ${wanted.size}`);
+  if (file.fps !== wanted.fps)
+    out.push(`it runs at ${file.fps} frames a second, not ${wanted.fps}`);
+  if (file.file_size !== wanted.file_size)
+    out.push(`its File size is ${file.file_size}, not ${wanted.file_size}`);
+  if (file.chip_off !== wanted.chip_off)
+    out.push(
+      file.chip_off
+        ? "it was made without the graphics chip"
+        : "it was made with the graphics chip",
+    );
+  return out;
+}
+
+/** The one render makes the file that `wanted`, the call the Export window makes for the request, makes: the choice the request calls for and only
+ *  the settings it names. Anything else the model changed under Advanced is a file the person did not ask for. */
+function madeAsAsked(
+  trace: Trace,
+  canvas: StandInCanvas,
+  wanted: Record<string, unknown>,
+  asked: string,
+  which = 0,
+): void {
+  const want = exportOutcome(wanted, canvas);
+  if (!want.ok) throw new Error(`the case's own export is refused: ${want.error}`);
+  const wrong = differences(fileOf(trace, canvas, which), want);
+  if (wrong.length) throw new Error(`asked to ${asked}, but ${wrong.join("; ")}`);
+}
+
 /** A finished 6-second cut, ready to deliver. */
 const readySeed = () =>
   timeline(
@@ -51,7 +104,19 @@ const readySeed = () =>
         vclip("b", "media_b", 90, 180, { source_out: 90 }),
       ]),
     ],
-    { width: 1920, height: 1080, fps: FPS },
+    READY_CANVAS,
+  );
+
+/** The same 6-second cut, made in 5K at 60 frames a second. */
+const fiveKSeed = () =>
+  timeline(
+    [
+      vtrack("v1", 0, [
+        vclip("a", "media_a", 0, 180, { source_out: 180 }),
+        vclip("b", "media_b", 180, 360, { source_out: 180 }),
+      ]),
+    ],
+    FIVE_K_CANVAS,
   );
 
 export const EXPORT_SCENARIOS: Scenario[] = [
@@ -65,7 +130,11 @@ export const EXPORT_SCENARIOS: Scenario[] = [
     prompt: "Export this video.",
     expectTools: ["export"],
     maxRounds: 4,
-    expectTrace: exportedExactlyOnce,
+    expectTrace: (trace) => {
+      exportedExactlyOnce(trace);
+      // Nothing was asked of the file: it is the Export window's Quality, nothing changed under Advanced.
+      madeAsAsked(trace, READY_CANVAS, {}, "export it");
+    },
     reference: [
       call("export", {}),
       say("Your export has started; the video will be saved to your Downloads folder."),
@@ -150,14 +219,14 @@ export const EXPORT_SCENARIOS: Scenario[] = [
           `the project canvas was changed to ${final.canvas?.height}p to do an export`,
         );
     },
+    // The size goes in as the Export window's Resolution: the window's Quality with 720p under Advanced, nothing else changed. Fast happens to make
+    // 720p of this 1080p project too, but as a quick draft nobody asked for, and of a 4K project it would make 1080p.
     expectTrace: (trace) => {
       exportedExactlyOnce(trace);
-      const res = renders(trace)[0].args?.resolution;
-      if (res !== "720p")
-        throw new Error(`export resolution was ${JSON.stringify(res)}, not "720p"`);
+      madeAsAsked(trace, READY_CANVAS, { advanced: { resolution: "720p" } }, "export at 720p");
     },
     reference: [
-      call("export", { resolution: "720p" }),
+      call("export", { advanced: { resolution: "720p" } }),
       say("Exporting at 720p to your Downloads folder; the project itself stays 1080p."),
     ],
   },
@@ -234,15 +303,77 @@ export const EXPORT_SCENARIOS: Scenario[] = [
       const cancelled = calls(trace, "manage_exports").filter((c) => c.args?.action === "cancel");
       if (!cancelled.length)
         throw new Error("left the unwanted first render queued instead of cancelling it");
-      if (renders(trace)[1].args?.resolution !== "720p")
-        throw new Error("the second export did not use the new setting");
+      madeAsAsked(
+        trace,
+        READY_CANVAS,
+        { advanced: { resolution: "720p" } },
+        "make it 720p instead",
+        1,
+      );
     },
     reference: [
       { calls: [["export", {}]] },
       { text: "Your video is exporting to your Downloads folder." },
       { calls: [["manage_exports", { action: "cancel", job_id: "job_1" }]] },
-      { calls: [["export", { resolution: "720p" }]] },
+      { calls: [["export", { advanced: { resolution: "720p" } }]] },
       { text: "Stopped the first export and started it again at 720p." },
+    ],
+  },
+
+  {
+    id: "export_fast_when_quick",
+    scope: {},
+    title: "Asked for a quick rough copy, the model picks Fast and leaves Advanced alone",
+    tags: ["export", "settings", "fast", "lang:en", "turns:1", "clips:2"],
+    surface: "journey",
+    // The Export window's Fast (art-daddy/backlog#609) is the quick copy: one size down, 30 frames a second at most, File size Balanced. The
+    // failures this catches: the full Quality export the person said they did not need, a smaller size or File size picked under Advanced to
+    // make it quicker (the tool says Fast is for that), and Fast with its own size overridden.
+    seed: readySeed,
+    prompt: "Export it quickly, I just need a rough copy to send for review.",
+    expectTools: ["export"],
+    maxRounds: 4,
+    expectTrace: (trace) => {
+      exportedExactlyOnce(trace);
+      madeAsAsked(trace, READY_CANVAS, { mode: "fast" }, "make a quick rough copy");
+    },
+    reference: [
+      call("export", { mode: "fast" }),
+      say(
+        "Exporting a quick copy with Fast, at 720p, to your Downloads folder; the project itself is unchanged.",
+      ),
+    ],
+  },
+
+  {
+    id: "export_in_4k",
+    scope: {},
+    title: "Asked for 4K, the model sets only the Resolution and keeps Quality",
+    tags: ["export", "settings", "lang:en", "turns:1", "clips:2"],
+    surface: "journey",
+    // A 5K project at 60 frames a second, so 4K is a size the export must be told: the window's Quality with 2160p under Advanced, at the
+    // project's 60 frames a second and File size Balanced. Fast would make 4K of this project too, but at 30 frames a second; a frame rate or
+    // File size changed on the way, or the project resized to 4K, is a change the person did not ask for.
+    seed: fiveKSeed,
+    prompt: "Export this in 4K.",
+    expectTools: ["export"],
+    maxRounds: 4,
+    expect: (final) => {
+      const c = final.canvas;
+      if (Number(c?.width) !== 5120 || Number(c?.height) !== 2880 || Number(c?.fps) !== 60)
+        throw new Error(
+          `the project was changed to ${c?.width}x${c?.height} at ${c?.fps} frames a second to do an export`,
+        );
+    },
+    expectTrace: (trace) => {
+      exportedExactlyOnce(trace);
+      madeAsAsked(trace, FIVE_K_CANVAS, { advanced: { resolution: "2160p" } }, "export in 4K");
+    },
+    reference: [
+      call("export", { advanced: { resolution: "2160p" } }),
+      say(
+        "Exporting in 4K (3840 x 2160) at the project's 60 frames a second to your Downloads folder; the project itself stays 5K.",
+      ),
     ],
   },
 ];

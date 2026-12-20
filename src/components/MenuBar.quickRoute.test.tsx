@@ -77,6 +77,7 @@ vi.mock("../timeline/exportChoice", async (importOriginal) => ({
 import MenuBar from "./MenuBar";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { useExportJob } from "../store/exportJob";
+import { behindDoor } from "../test/exportDoor";
 import { decideExportEncoder, type ExportEncoderDecision } from "../timeline/exportChoice";
 import { emptyTimeline } from "../timeline/model";
 
@@ -298,8 +299,10 @@ describe("Export from the new view runs the export tool as the 0.28.0 dialog doe
     await pick(user);
     await user.click(screen.getByRole("button", { name: "Export" }));
     await waitFor(() => expect(runTool).toHaveBeenCalledTimes(1));
-    const [name, args, options] = runTool.mock.calls[0];
+    const [name, call, options] = runTool.mock.calls[0];
     expect(name).toBe("export");
+    // What the exporter is handed for the call the menu bar made (its arguments in the window's names, read at the tool's door).
+    const args = behindDoor(call, options);
     await waitFor(() => expect(useExportJob.getState().phase).toBe("done"));
     view.unmount();
     return { args, options };
@@ -420,8 +423,9 @@ async function exportedOn(
   await waitFor(() => expect(useExportJob.getState().phase).toBe("done"));
   await settle();
   expect(runTool, "one press of Export is one call of the tool").toHaveBeenCalledTimes(1);
-  const [name, args, options] = runTool.mock.calls[0];
+  const [name, call, options] = runTool.mock.calls[0];
   expect(name).toBe("export");
+  const args = behindDoor(call, options);
   view.unmount();
   return { args, options, rows };
 }

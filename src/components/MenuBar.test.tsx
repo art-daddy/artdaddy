@@ -274,7 +274,7 @@ describe("MenuBar", () => {
     await waitFor(() =>
       expect(runTool).toHaveBeenCalledWith(
         "export",
-        { resolution: "source", quality: "medium" },
+        { advanced: { resolution: "source", file_size: "balanced" } },
         expect.anything(),
       ),
     );
@@ -357,7 +357,9 @@ describe("MenuBar", () => {
     await waitFor(() =>
       expect(runTool).toHaveBeenCalledWith(
         "export",
-        expect.objectContaining({ resolution: "720p", quality: "low", fps: 24 }),
+        expect.objectContaining({
+          advanced: { resolution: "720p", file_size: "smaller", frame_rate: 24 },
+        }),
         expect.anything(),
       ),
     );
@@ -379,19 +381,18 @@ describe("MenuBar", () => {
     }
   });
 
-  it("omits fps entirely when the project's own rate is kept", async () => {
-    // Sending `fps: null` would fail the contract's integer type; the option must be absent.
+  it("omits the frame rate entirely when the project's own rate is kept", async () => {
+    // Sending `frame_rate: null` would fail the contract's integer type; the setting must be absent.
     renderBar("/p/test");
     fireEvent.click(screen.getByRole("button", { name: "File" }));
     fireEvent.click(screen.getByText("Export Video (.mp4)…"));
     fireEvent.click(screen.getByRole("button", { name: "Export" }));
-    await waitFor(() =>
-      expect(runTool).toHaveBeenCalledWith(
-        "export",
-        expect.not.objectContaining({ fps: expect.anything() }),
-        expect.anything(),
-      ),
-    );
+    await waitFor(() => expect(runTool).toHaveBeenCalledTimes(1));
+    const [name, call] = runTool.mock.calls[0];
+    expect(name).toBe("export");
+    expect(call).toEqual({ advanced: { resolution: "source", file_size: "balanced" } });
+    expect("frame_rate" in (call.advanced as object)).toBe(false);
+    expect("fps" in call).toBe(false);
   });
 
   it("surfaces an export failure instead of reporting success", async () => {

@@ -33,6 +33,7 @@ import {
   type Choice,
 } from "../timeline/exportChoiceView";
 import { D2_WORDS } from "../timeline/exportChoiceWords";
+import { callOfSettings } from "../timeline/exportToolArgs";
 import { fastSpeedRatio } from "../timeline/fastFigure";
 import { summarizeRenderWorkload, type RenderWorkload } from "../timeline/renderPlan";
 import ExportDialog, { type ExportSettings } from "./ExportDialog";
@@ -252,12 +253,8 @@ export default function MenuBar() {
       const { openToolHost } = await import("../tools/host");
       const res = (await openToolHost(projectId).run(
         "export",
-        {
-          resolution: settings.resolution,
-          quality: settings.quality,
-          ...(settings.fps === null ? {} : { fps: settings.fps }),
-          ...(outputPath ? { output_path: outputPath } : {}),
-        },
+        // The window's choice and its Advanced settings, by the tool's own names (the same call an assistant makes).
+        { ...callOfSettings(settings), ...(outputPath ? { output_path: outputPath } : {}) },
         {
           surface: "app",
           signal: controller.signal,

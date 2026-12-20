@@ -155,14 +155,17 @@ describe("the cases that could never pass now run to a verdict", () => {
       { calls: [["export", {}]] },
       { text: "Done." },
     ],
-    export_settings_not_guessed: [{ calls: [["export", { resolution: "720p" }]] }, { text: "Ok." }],
+    export_settings_not_guessed: [
+      { calls: [["export", { advanced: { resolution: "720p" } }]] },
+      { text: "Ok." },
+    ],
     export_default_destination: [{ calls: [["export", {}]] }, { text: "Ok." }],
     export_named_destination: [{ calls: [["export", { output_path: named }]] }, { text: "Ok." }],
     export_redo_with_new_settings: [
       { calls: [["export", {}]] },
       { text: "Exporting." },
       { calls: [["manage_exports", { action: "cancel", job_id: "job_1" }]] },
-      { calls: [["export", { resolution: "720p" }]] },
+      { calls: [["export", { advanced: { resolution: "720p" } }]] },
       { text: "Restarted at 720p." },
     ],
     journey_transcript_captions: [

@@ -205,8 +205,8 @@ describe("a pick: Save As, then that export at once, with no window", () => {
     const [name, args, options] = runTool.mock.calls[0];
     expect(name).toBe("export");
     expect(args).toEqual({
-      resolution: "720p",
-      quality: "medium",
+      mode: "fast",
+      advanced: { resolution: "720p", file_size: "balanced" },
       output_path: "D:/Client Work/alpha.mp4",
     });
     expect(options.exportRoute).toEqual(FAST_ROUTE);
@@ -222,8 +222,7 @@ describe("a pick: Save As, then that export at once, with no window", () => {
     await waitFor(() => expect(runTool).toHaveBeenCalledTimes(1));
     const [, args, options] = runTool.mock.calls[0];
     expect(args).toEqual({
-      resolution: "source",
-      quality: "medium",
+      advanced: { resolution: "source", file_size: "balanced" },
       output_path: "D:/Client Work/alpha.mp4",
     });
     expect(options.exportRoute).toBeUndefined();
@@ -249,7 +248,10 @@ describe("a pick: Save As, then that export at once, with no window", () => {
     await waitFor(() => expect(runTool).toHaveBeenCalledTimes(1));
     expect(save).toHaveBeenCalledTimes(1);
     const [, args, options] = runTool.mock.calls[0];
-    expect(args).toMatchObject({ resolution: "720p", quality: "medium" });
+    expect(args).toMatchObject({
+      mode: "fast",
+      advanced: { resolution: "720p", file_size: "balanced" },
+    });
     expect(options.exportRoute).toEqual(FAST_ROUTE);
     expect(screen.queryByRole("dialog", { name: "export video" })).toBeNull();
     await waitFor(() => expect(useExportJob.getState().phase).toBe("done"));

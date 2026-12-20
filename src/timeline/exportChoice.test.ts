@@ -169,6 +169,22 @@ describe("the encoder an export gets", () => {
     expect(asked).toEqual([]);
   });
 
+  it("makes an export asked for without the graphics chip (the export tool's advanced.graphics_chip 'off') on the processor, and looks for no chip, whatever was asked", async () => {
+    for (const request of ["auto", "fast"] as const) {
+      // the premise: this PC's chip passed, and the same export without the ask is made on it
+      const control = lookupWith(verdict("amd"));
+      expect((await decideExportEncoder(input({ request }), control.lookup)).chip, request).toBe(
+        "amd",
+      );
+      const { lookup, asked } = lookupWith(verdict("amd"));
+      const decision = await decideExportEncoder(input({ request, chipOff: true }), lookup);
+      expect(decision.mode, request).toBe("quality");
+      expect(decision.chip, request).toBeUndefined();
+      expect(decision.facts.adapter, request).toBeUndefined();
+      expect(asked, request).toEqual([]);
+    }
+  });
+
   it("gives Fast to the person who picked it whatever the history says, and the processor when no chip can serve", async () => {
     const withChip = await decideExportEncoder(
       input({ request: "fast" }),

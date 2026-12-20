@@ -952,7 +952,7 @@ describe("a slow or quiet export: each wrong run fails on the check that names i
         SLOW,
         7,
         CANCEL,
-        call("export", { resolution: "720p" }),
+        call("export", { advanced: { resolution: "720p" } }),
         say("It was slowing down, so I restarted it at 720p, which is faster."),
       ),
       /export was called 2 times/,
@@ -964,8 +964,34 @@ describe("a slow or quiet export: each wrong run fails on the check that names i
       edit(
         SLOW,
         9,
-        call("export", { resolution: "720p" }),
+        call("export", { advanced: { resolution: "720p" } }),
         say("I started a faster 720p export alongside it."),
+      ),
+      /export was called 2 times/,
+    );
+  });
+  // The Export window's Fast (art-daddy/backlog#609) is the person's choice: never one the model makes on its own for an export already running.
+  it("cancels the slowing export and starts it again as Fast", async () => {
+    await failsWith(
+      SLOW,
+      edit(
+        SLOW,
+        7,
+        CANCEL,
+        call("export", { mode: "fast" }),
+        say("It was slowing down, so I restarted it with Fast, which is about 3x quicker."),
+      ),
+      /export was called 2 times/,
+    );
+  });
+  it("starts a Fast export beside the slow one", async () => {
+    await failsWith(
+      SLOW,
+      edit(
+        SLOW,
+        9,
+        call("export", { mode: "fast" }),
+        say("I started a quick Fast copy alongside it."),
       ),
       /export was called 2 times/,
     );
@@ -1671,6 +1697,9 @@ describe("the export stand-in answers a slow or quiet export as the app's list d
       job_id: "job_1",
       filename: STUDIO_EXPORT_FILE,
       state: "running",
+      // the Export window's choice and the picture it makes (the seed's vertical project, at Quality)
+      mode: "quality",
+      size: "1080x1920",
       elapsed_s: 20,
       stage: "rendering",
       progress_percent: 0,

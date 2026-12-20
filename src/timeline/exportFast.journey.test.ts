@@ -29,7 +29,7 @@ import { __resetJobSupervisor, type JobSpec } from "../tools/jobSupervisor";
 import { __resetWorkGate } from "../tools/workGate";
 import { CHIP_PREF_KEY } from "./chipPref";
 import { findChip, markChipSuspect } from "./chipTest";
-import { exportTool } from "./exportItems";
+import { exportTool, exportToolCall } from "./exportItems";
 import type { ExportEngine } from "./exportOptions";
 import {
   __resetExportQueue,
@@ -154,7 +154,10 @@ async function until(done: () => boolean, what: string): Promise<void> {
   if (!done()) throw new Error(`never happened: ${what}`);
 }
 
-async function world(canvas: Canvas, options: { chip?: boolean; engine?: ExportEngine } = {}) {
+async function world(
+  canvas: Canvas,
+  options: { chip?: boolean; engine?: ExportEngine; door?: boolean } = {},
+) {
   if (current) await finish(current);
   const t = await setupExport();
   current = t;
@@ -163,8 +166,8 @@ async function world(canvas: Canvas, options: { chip?: boolean; engine?: ExportE
   if (set.ok === false) throw new Error(`the canvas was not set: ${JSON.stringify(set)}`);
   vi.mocked(findChip).mockResolvedValue({ chip: options.chip ? amdChip() : null, events: [] });
   useExportJob.getState().setEngine(options.engine ?? "file-sequence-v1");
-  /** One call of the `export` tool as the dialog makes it. The slot goes in before the context is made, as the host does, so a Try again (which runs on the
-   *  detached context) carries it. */
+  /** One call of the `export` tool as the dialog makes it, or with `door` as an agent's call reaches it (`exportToolCall`, which reads `mode` and `advanced`). The slot
+   *  goes in before the context is made, as the host does, so a Try again (which runs on the detached context) carries it. */
   const call = async (
     args: Record<string, unknown>,
     slot?: unknown,
@@ -175,7 +178,7 @@ async function world(canvas: Canvas, options: { chip?: boolean; engine?: ExportE
       { ...base, ...extra, ...(slot === undefined ? {} : { exportRoute: route }) },
       new AbortController().signal,
     );
-    const reply = (await exportTool(args, ctx)) as Any;
+    const reply = (await (options.door ? exportToolCall : exportTool)(args, ctx)) as Any;
     expect(reply.ok, JSON.stringify(reply)).toBe(true);
     return reply;
   };
@@ -253,6 +256,8 @@ interface Run {
   switch?: "shipped" | "off" | "on";
   /** Real milliseconds the run takes before it ends: an export that ends in the millisecond it started has no time to measure, and the app learns nothing from it. */
   takesMs?: number;
+  /** The call goes through the tool's door, as an agent's does (`exportToolCall`): `args` are the tool's own (`mode`, `advanced`). */
+  door?: boolean;
 }
 
 /** One export of a fresh project, from the call to its end: what the app process was handed, the reply, the record while it ran and after, the assistant's list row and
@@ -570,7 +575,10 @@ describe("4. what Fast leaves on the record, in the assistant's list and in the 
       expect(Object.keys(quality.row).filter((key) => !(key in fast.row))).toEqual([]);
       if (chip) expect(quality.row.encoder).toBe("graphics_chip");
       expect(fast.row.encoder).toBe(chip ? "graphics_chip" : "faster_setting");
-      for (const word of ["route", "quick", "quick_offer", "mode", "setting"])
+      // The `export` tool's own two words (art-daddy/backlog#609), on Quality's row as on Fast's: the window's choice and the size it makes.
+      expect([fast.row.mode, quality.row.mode]).toEqual(["fast", "quality"]);
+      expect([fast.row.size, quality.row.size]).toEqual(["1920x1080", "3840x2160"]);
+      for (const word of ["route", "quick", "quick_offer", "setting"])
         expect(fast.row, word).not.toHaveProperty(word);
       if (chip) {
         const byHand = await observe({ canvas: UHD60, args: typed, mode: "fast", chip });
@@ -927,5 +935,138 @@ describe("9. the person's Graphics chip Off wins in Fast (the real chip lookup, 
     const off = await fastWith(harness([amd]), "off");
     expect([off.codec, off.preset]).toEqual(["libx264", undefined]);
     expect(off.output).toEqual(pic(1280, 720, 30));
+  });
+});
+
+describe("10. an agent's call through the tool's door: the Export window's choice (`mode`) and its Advanced settings (`advanced`), read by exportToolCall", () => {
+  const door = (run: Omit<Run, "door">) => observe({ ...run, door: true });
+
+  it("mode 'fast' and nothing else is the window's Fast, byte for byte: one size down, 30 a second at most, Balanced; the reply and the list row say Fast and the size", async () => {
+    for (const chip of [false, true]) {
+      const where = chip ? "chip" : "processor";
+      const agent = await door({ canvas: UHD60, args: { mode: "fast" }, chip });
+      const dialog = await observe({ canvas: UHD60, slot: FAST, chip });
+      expect(agent.command, where).toEqual(dialog.command);
+      expect(agent.staged, where).toEqual(dialog.staged);
+      expect([agent.output, agent.codec], where).toEqual([
+        FAST_PICTURE,
+        chip ? "h264_amf" : "libx264",
+      ]);
+      expect(agent.reply, where).toMatchObject({ mode: "fast", size: "1920x1080" });
+      expect(agent.row, where).toMatchObject({ mode: "fast", size: "1920x1080" });
+      expect(agent.done.route, where).toBe("quick");
+    }
+  });
+
+  it("a plain call is Quality: the project's own picture and rate and the encoder's own quality (Balanced); the reply and the row say Quality and the size", async () => {
+    const agent = await door({ canvas: UHD60, args: {} });
+    const plain = await observe({ canvas: UHD60 });
+    expect(agent.command).toEqual(plain.command);
+    expect(agent.reply).toEqual(plain.reply);
+    expect([agent.output, agent.codec, after(agent.command, "-crf")]).toEqual([
+      OWN_PICTURE,
+      "libx264",
+      undefined,
+    ]);
+    expect(agent.reply).toMatchObject({ mode: "quality", size: "3840x2160" });
+    expect(agent.row).toMatchObject({ mode: "quality", size: "3840x2160" });
+    expect(agent.done).not.toHaveProperty("route");
+  });
+
+  it("File size is the window's three, Larger, Balanced and Smaller (crf 18, 23 and 28); Fast keeps Balanced", async () => {
+    const sizes = [
+      ["larger", "18"],
+      ["balanced", "23"],
+      ["smaller", "28"],
+    ] as const;
+    for (const [file_size, crf] of sizes) {
+      const agent = await door({ canvas: HD30, args: { advanced: { file_size } } });
+      expect([agent.output, after(agent.command, "-crf")], file_size).toEqual([
+        pic(1920, 1080, 30),
+        crf,
+      ]);
+    }
+    const fast = await door({
+      canvas: HD30,
+      args: { mode: "fast", advanced: { file_size: "Balanced" } },
+    });
+    expect([fast.output, after(fast.command, "-crf")]).toEqual([pic(1280, 720, 30), "23"]);
+  });
+
+  it("a Resolution or Frame rate the call names wins over Fast's own, 'source' included; in Quality it is what is made", async () => {
+    const cases: [Record<string, unknown>, ReturnType<typeof pic>, string][] = [
+      [{ mode: "fast", advanced: { resolution: "source" } }, pic(3840, 2160, 30), "fast"],
+      [{ mode: "fast", advanced: { frame_rate: 60 } }, pic(1920, 1080, 60), "fast"],
+      [
+        { mode: "fast", advanced: { resolution: "720p", frame_rate: 24 } },
+        pic(1280, 720, 24),
+        "fast",
+      ],
+      [{ advanced: { resolution: "1080p" } }, pic(1920, 1080, 60), "quality"],
+      [{ advanced: { frame_rate: 30 } }, pic(3840, 2160, 30), "quality"],
+    ];
+    for (const [args, output, mode] of cases) {
+      const where = JSON.stringify(args);
+      const agent = await door({ canvas: UHD60, args });
+      expect(agent.output, where).toEqual(output);
+      expect(agent.reply, where).toMatchObject({ mode, size: `${output.width}x${output.height}` });
+      expect(agent.row, where).toMatchObject({ mode, size: `${output.width}x${output.height}` });
+    }
+  });
+
+  it("Graphics chip 'off' makes this export on the processor and no chip is looked for, in Quality and in Fast; 'auto', and the next export that says nothing, are on the chip that passed", async () => {
+    const quality = await door({
+      canvas: HD30,
+      args: { advanced: { graphics_chip: "off" } },
+      chip: true,
+    });
+    expect([quality.codec, quality.output]).toEqual(["libx264", pic(1920, 1080, 30)]);
+    const fast = await door({
+      canvas: HD30,
+      args: { mode: "fast", advanced: { graphics_chip: "OFF" } },
+      chip: true,
+    });
+    expect([fast.codec, after(fast.command, "-preset"), fast.output]).toEqual([
+      "libx264",
+      "veryfast",
+      pic(1280, 720, 30),
+    ]);
+    expect(vi.mocked(findChip).mock.calls, "no chip was looked for").toEqual([]);
+    for (const args of [{ advanced: { graphics_chip: "auto" } }, {}, { mode: "fast" }])
+      expect((await door({ canvas: HD30, args, chip: true })).codec, JSON.stringify(args)).toBe(
+        "h264_amf",
+      );
+  });
+
+  it("an export asked for without the chip is still without it at the person's Try again, and Fast keeps Fast's picture", async () => {
+    const t = await world(UHD60, { chip: true, door: true });
+    const first = await t.call({ mode: "fast", advanced: { graphics_chip: "off" } });
+    const one = await t.handedOver(first.job_id);
+    expect([codecOf(one), outputOf(one)]).toEqual(["libx264", FAST_PICTURE]);
+    await t.failWith(first.job_id, GRAPH_REFUSED);
+    await retryExport(first.job_id);
+    const two = await t.nth(1);
+    expect([codecOf(two), outputOf(two)]).toEqual(["libx264", FAST_PICTURE]);
+    expect(recordOf(two.id)).toMatchObject({ state: "running", route: "quick" });
+    expect(vi.mocked(findChip).mock.calls, "no chip was looked for").toEqual([]);
+  });
+
+  it("the exporter's older names, a File size Fast does not keep and Fast for separate files are refused at the door, and nothing reaches the app process", async () => {
+    const t = await world(UHD60, { door: true });
+    const ctx = agentToolContext({ ...t.base }, new AbortController().signal);
+    for (const args of [
+      { resolution: "720p" },
+      { quality: "high" },
+      { fps: 24 },
+      { mode: "fast", advanced: { file_size: "smaller" } },
+      { mode: "fast", clip_ids: ["c1"] },
+    ])
+      expect(await exportToolCall(args, ctx), JSON.stringify(args)).toMatchObject({
+        ok: false,
+        error: expect.stringMatching(/^export: [\s\S]+ Nothing was exported\.$/),
+      });
+    await flush(20);
+    expect(t.jobs.submitted).toEqual([]);
+    expect(listExportRecords()).toEqual([]);
   });
 });

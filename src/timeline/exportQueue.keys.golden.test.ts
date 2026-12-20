@@ -22,15 +22,29 @@ const keysOf = (row: Any): string[] => Object.keys(row).sort();
 const rowOf = (id: string): Any => listExportOutcomes().find((r) => r.job_id === id);
 
 /** The frozen key sets of a Quality export (the normal route, no graphics chip, the normal setting). */
+// Every set moved on purpose for art-daddy/backlog#609 (20 Dec 2026): a row of a render whose picture is known says the Export window's choice it was made with
+// (`mode`) and the picture it makes (`size`), in every state, as the `export` reply does; it is where an assistant tells a Fast export from a Quality one. Nothing
+// else moved.
 const FROZEN = {
-  waiting: ["elapsed_s", "expected_s", "filename", "job_id", "queue_position", "state"],
-  preparing: ["elapsed_s", "expected_s", "filename", "job_id", "stage", "state"],
+  waiting: [
+    "elapsed_s",
+    "expected_s",
+    "filename",
+    "job_id",
+    "mode",
+    "queue_position",
+    "size",
+    "state",
+  ],
+  preparing: ["elapsed_s", "expected_s", "filename", "job_id", "mode", "size", "stage", "state"],
   rendering: [
     "elapsed_s",
     "expected_s",
     "filename",
     "job_id",
+    "mode",
     "progress_percent",
+    "size",
     "stage",
     "state",
     "time_left_s",
@@ -40,28 +54,42 @@ const FROZEN = {
     "expected_s",
     "filename",
     "job_id",
+    "mode",
     "note",
     "progress_percent",
     "projected_total_s",
+    "size",
     "slower_than_expected",
     "stage",
     "state",
     "time_left_s",
   ],
-  // The one set that moved on purpose (decision of 19 Nov 2026): an assistant is not told a time the app marks as a guess, so a row whose expectation is a guess
-  // has neither `expected_s` nor `expected_guessed` (before it had both). Every other set is as it was captured.
+  // Moved on purpose before (decision of 19 Nov 2026): an assistant is not told a time the app marks as a guess, so a row whose expectation is a guess
+  // has neither `expected_s` nor `expected_guessed` (before it had both).
   renderingWithAGuess: [
     "elapsed_s",
     "filename",
     "job_id",
+    "mode",
     "progress_percent",
+    "size",
     "stage",
     "state",
     "time_left_s",
   ],
-  checking: ["elapsed_s", "expected_s", "filename", "job_id", "stage", "state"],
-  done: ["duration_s", "filename", "job_id", "media_ref", "state"],
-  failed: ["duration_s", "error", "failure", "failure_code", "filename", "job_id", "state"],
+  checking: ["elapsed_s", "expected_s", "filename", "job_id", "mode", "size", "stage", "state"],
+  done: ["duration_s", "filename", "job_id", "media_ref", "mode", "size", "state"],
+  failed: [
+    "duration_s",
+    "error",
+    "failure",
+    "failure_code",
+    "filename",
+    "job_id",
+    "mode",
+    "size",
+    "state",
+  ],
 };
 
 describe("the assistant's export list: which fields a Quality export has in each state", () => {

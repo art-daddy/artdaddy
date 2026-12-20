@@ -476,6 +476,9 @@ export interface ExportRecord {
   reason?: ModeReason;
   /** Set only for an export that runs as Fast (the person's choice in the Export dialog); absent is Quality, so the record of a Quality export is what it always was. */
   route?: RouteKind;
+  /** The delivered picture's width x height in pixels ("1920x1080"), for a render admitted in this session: an assistant's list says it, with the Export
+   *  window's choice it was made with (`route`). Absent for a library copy and for an export adopted after a restart, whose choice is not known. */
+  size?: string;
   /** The export failed in a way a chip can cause, and it ran on one: Try again runs it on the processor. */
   chipFailed?: true;
   /** Its plan ran a lean render path (leanRecord.ts, Phase 3a) or joined spans (fix 4, `LeanRecord.joined`): when it fails, Try again builds 0.27.0's recipe
@@ -812,6 +815,8 @@ export function listExportOutcomes(): Array<Record<string, unknown>> {
         : {}),
       // The app is starting it again by itself, and the row is waiting for the new attempt.
       ...(r.restarting ? { restarting: true } : {}),
+      // A render says the Export window's choice it was made with and the size it makes (the `export` reply's own two words).
+      ...(r.size ? { mode: r.route === "quick" ? "fast" : "quality", size: r.size } : {}),
       ...(r.mediaRef ? { media_ref: r.mediaRef } : {}),
       ...(r.error ? { error: r.error } : {}),
       ...(r.warnings?.length ? { warnings: r.warnings } : {}),
@@ -2397,6 +2402,7 @@ async function admitExport(
       ? { estimate: admission.honest.estimate, estimateClass: admission.honest.pcClass }
       : {}),
     ...(spec.route ? { route: spec.route } : {}),
+    ...(spec.meta ? { size: `${spec.meta.width}x${spec.meta.height}` } : {}),
     ...(spec.restart
       ? {
           attempt: attempts.attemptNumber(jobId),
