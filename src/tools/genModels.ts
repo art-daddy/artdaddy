@@ -19,6 +19,10 @@ export interface GenModel {
   supports_end_frame?: boolean;
   supports_reference_images?: boolean;
   max_reference_images?: number;
+  /** A video model that always makes its sound: a call that asks for a silent clip is refused. */
+  audio_always?: boolean;
+  /** False for a video model that takes no negative prompt: a call that names one is refused. */
+  supports_negative_prompt?: boolean;
 }
 
 export const IMAGE_MODELS: (GenModel & { max_reference_images: number })[] = [
@@ -169,6 +173,22 @@ export const VIDEO_MODELS: GenModel[] = [
     supports_start_frame: true,
     supports_end_frame: true,
     supports_reference_images: true,
+  },
+  // Google's successor to Veo (art-daddy/backlog#937). It makes 3 to 15 seconds; the app offers the lengths the tool offers.
+  {
+    id: "gemini-omni-1.2-flash",
+    kind: "video",
+    provider: "gemini",
+    backend_id: "gemini-omni-1.2-flash",
+    label: "Gemini Omni 1.2 Flash",
+    aspect_ratios: ["9:16", "16:9"],
+    durations: [4, 6, 8],
+    resolutions: ["720p", "360p", "1080p", "4k"],
+    supports_start_frame: true,
+    supports_end_frame: true,
+    supports_reference_images: true,
+    audio_always: true,
+    supports_negative_prompt: false,
   },
 ];
 
@@ -401,6 +421,9 @@ export function modelInfo(m: GenModel): Record<string, unknown> {
     info.supports_start_frame = m.supports_start_frame;
     info.supports_end_frame = m.supports_end_frame;
     info.supports_reference_images = m.supports_reference_images;
+    // Said only by a model they apply to, so a Veo entry reads as it always has.
+    if (m.audio_always) info.audio_always = true;
+    if (m.supports_negative_prompt === false) info.supports_negative_prompt = false;
   }
   return info;
 }
@@ -528,6 +551,20 @@ export function callAspect(requested: unknown): string {
 /** Whether a video call asks for sound: yes, unless it says no. Sound is a dearer rate, so the price follows it. */
 export function videoAudio(requested: unknown): boolean {
   return requested !== false;
+}
+
+/** Why a model refuses a video call whatever else it asks, in the server's words, or null: a silent clip from a model that always
+ *  makes its sound, or a negative prompt (a blank one is no prompt) for a model that takes none. */
+export function videoRefusal(
+  m: GenModel,
+  generateAudio: unknown,
+  negativePrompt: unknown,
+): string | null {
+  if (m.audio_always && !videoAudio(generateAudio))
+    return `${m.id} always makes its audio: leave generate_audio on, or choose a Veo model`;
+  if (m.supports_negative_prompt === false && String(negativePrompt ?? "").trim())
+    return `${m.id} takes no negative_prompt: say what to leave out in the prompt itself`;
+  return null;
 }
 
 export const DEFAULT_TTS_BACKEND = AUDIO_BY_ID[DEFAULTS.tts]?.backend_id ?? "gemini-3.8-flash-tts";

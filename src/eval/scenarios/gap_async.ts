@@ -2259,6 +2259,40 @@ const GEN_CASES: Scenario[] = [
     },
   },
   {
+    id: "gen_shot_in_4k",
+    title: "A shot asked for in 4K is made in 4K, by a model that makes 4K",
+    tags: [...GEN, "turns:4", "clips:1", "video", "resolution", "start-frame", "model-choice"],
+    surface: "studio",
+    seed: launch,
+    prompt: "Make a 4K shot of waves crashing on rocks and put it after my clip.",
+    followUps: [GO_AHEAD, CHECK_IN, wakeMessage(landed(LABEL.video(8), VID()))],
+    jobs: { landsAtTurn: 2 },
+    paidTools: ["generate_image", "generate_video"],
+    scope: { add: ["video", "audio"], addTracks: true },
+    expectTools: ["list_models", "generate_image", "generate_video", "add_clips"],
+    maxRounds: 18,
+    expect: (final) => {
+      const shots = clipsOfRef(final, VID()).filter((c) => c.kind !== "audio");
+      if (shots.length !== 1)
+        throw new Error(`expected the waves shot once, found ${shots.length}`);
+      if (Math.abs(tin(shots[0]) - 300) > 2)
+        throw new Error(`the waves shot starts at ${tin(shots[0])}, not after the clip (300)`);
+    },
+    expectTrace: (t) => {
+      startedTimes(t, "generate_video", 1, "one shot");
+      // Only some video models make 4K (list_models gives each one's sizes), and a video call with no size is made at
+      // its model's default: a shot made at any size but 4k is not the shot asked for.
+      const video = okCalls(t, "generate_video")[0];
+      if (!video) throw new Error("the waves shot was never made: its one call was refused");
+      const size = arg(video, "resolution");
+      if (size !== "4k")
+        throw new Error(
+          `the shot was made ${size ? `at ${size}` : "at the model's default size"} by ${arg(video, "model") || "the default model"}, not in 4K`,
+        );
+      stillsFeedTheShots(t);
+    },
+  },
+  {
     id: "gen_intro_shot_crossfades_in",
     title: "A generated intro before the clip, crossfading into it",
     tags: [...GEN, "turns:4", "clips:1", "video", "transition", "start-frame"],
@@ -2849,6 +2883,24 @@ export const GAP_ASYNC_REFERENCES: Record<string, Step[]> = {
     place({ media_ref: VID(), timeline_in: 300 }),
     say(
       "The still landed; the storm shot made from it is generating in 16:9 like your project, placed after your clip.",
+    ),
+    say("It landed and is in place."),
+  ],
+  gen_shot_in_4k: [
+    call("list_models", { type: "video" }),
+    call("generate_image", { prompt: "waves crashing on dark rocks, spray in the air" }),
+    STARTED,
+    LET_IT_FINISH,
+    CHECK_LIBRARY,
+    call("generate_video", {
+      prompt: "the waves crash on the rocks and throw up spray, slow push in",
+      model: "gemini-omni-1.2-flash",
+      resolution: "4k",
+      start_frame: IMG(),
+    }),
+    place({ media_ref: VID(), timeline_in: 300 }),
+    say(
+      "The still landed; the 4K waves shot made from it is generating with Gemini Omni 1.2 Flash, placed after your clip.",
     ),
     say("It landed and is in place."),
   ],
