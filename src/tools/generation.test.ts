@@ -779,6 +779,47 @@ describe("generate_video — model & param resolution", () => {
     await runTool("generate_video", { prompt: "x", duration: 0 }, ctxWith());
     expect(lastCall().body.args.duration).toBe(8);
   });
+
+  // Gemini Omni always makes its sound and takes no negative prompt; the server refuses both after the person approved the price,
+  // so the tool refuses them first, in the server's words, and spends nothing.
+  it("refuses a silent clip or a negative prompt on gemini-omni-1.2-flash before anything is sent", async () => {
+    videoOk();
+    const model = "gemini-omni-1.2-flash";
+    const silent = await runTool(
+      "generate_video",
+      { prompt: "x", model, generate_audio: false },
+      ctxWith(),
+    );
+    expect(silent).toMatchObject({ ok: false });
+    expect(String(silent.error)).toContain(`${model} always makes its audio`);
+    const negative = await runTool(
+      "generate_video",
+      { prompt: "x", model, negative_prompt: "shaky" },
+      ctxWith(),
+    );
+    expect(negative).toMatchObject({ ok: false });
+    expect(String(negative.error)).toContain(`${model} takes no negative_prompt`);
+    expect(proxy).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+  });
+
+  it("makes a gemini-omni-1.2-flash clip with its sound, sending no blank negative prompt", async () => {
+    videoOk();
+    const r = await runTool(
+      "generate_video",
+      { prompt: "x", model: "gemini-omni-1.2-flash", negative_prompt: "  ", resolution: "4k" },
+      ctxWith(),
+    );
+    expect(r).toMatchObject({ ok: true, model: "gemini-omni-1.2-flash" });
+    const { body } = lastCall();
+    expect(body.args).toMatchObject({
+      provider: "gemini",
+      backend_id: "gemini-omni-1.2-flash",
+      resolution: "4k",
+      generate_audio: true,
+    });
+    expect(body.args).not.toHaveProperty("negative_prompt");
+  });
 });
 
 // ── generate_video: submission & proxy responses ────────────────────────────

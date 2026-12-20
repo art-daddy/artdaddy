@@ -34,7 +34,6 @@ import { registerLibraryTools } from "../tools/library";
 import { ClientToolRegistry } from "../tools/registry";
 import { unresolvedRefError } from "../tools/refState";
 import { joinPath, type LibraryClip, type ProjectStoreAccess } from "../tools/store";
-import { videoSeconds } from "../tools/genModels";
 import { clipSourceSpanSeconds, clipSpanToFrames } from "../timeline/helpers";
 import { exportDestination, unresolvedMediaBlockers } from "../timeline/render";
 import {
@@ -57,6 +56,7 @@ import {
   registerStudioStubs,
   runLibraryOf,
   studioImageCall,
+  studioVideoCall,
   timelineSeconds,
   type StudioState,
 } from "./studio";
@@ -281,18 +281,20 @@ export function registerJobStubs(
 
   registry.register("generate_video", async (args) => {
     const a = args ?? {};
+    // What the app refuses before it spends anything is refused here too, in its words (studio.ts studioVideoCall).
+    const made = studioVideoCall(a);
+    if (!made.ok) return made;
     const references = Array.isArray(a.reference_images) ? a.reference_images.map(String) : [];
     // A frame that has not landed cannot be animated yet: the app says so as it is (tools/generation.ts).
     for (const ref of [str(a.start_frame), str(a.end_frame), ...references]) {
       const refused = await notLanded(ref);
       if (refused) return refused;
     }
-    const seconds = videoSeconds(a.duration, references.length > 0);
     const ref = nextRef("video");
-    await start("generate_video", [ref], "video", str(a.prompt, "a video"), seconds);
+    await start("generate_video", [ref], "video", str(a.prompt, "a video"), made.seconds);
     return {
       ok: true,
-      model: str(a.model, "veo-video"),
+      model: made.model,
       kind: "video",
       status: "generating",
       media_ref: ref,

@@ -246,7 +246,8 @@ function rows(): Row[] {
         ...(duration === undefined ? {} : { duration }),
       });
     }
-    // Resolution and sound are what move a video's price once its length is set (720p and 1080p, with and without audio).
+    // Resolution and sound are what move a video's price once its length is set (720p and 1080p, with and without audio). A
+    // model that always makes its sound refuses a silent clip, so nothing is sent and nothing is quoted.
     for (const resolution of [undefined, null, "", ...(m.resolutions ?? [])]) {
       for (const generate_audio of [undefined, null, true, false]) {
         add(
@@ -259,9 +260,18 @@ function rows(): Row[] {
             ...(resolution === undefined ? {} : { resolution }),
             ...(generate_audio === undefined ? {} : { generate_audio }),
           },
+          !(m.audio_always && generate_audio === false),
         );
       }
     }
+    // A negative prompt does not move the price, but a model that takes none refuses one (a blank one is no prompt).
+    for (const negative_prompt of ["shaky", "   "])
+      add(
+        `video ${m.id} negative_prompt=${JSON.stringify(negative_prompt)}`,
+        "generate_video",
+        { prompt: "a van", model: m.id, negative_prompt },
+        !negative_prompt.trim() || m.supports_negative_prompt !== false,
+      );
     // A resolution the model does not offer is refused by the tool, so nothing is sent and nothing is quoted.
     add(
       `video ${m.id} resolution="4K" (not offered)`,
@@ -395,6 +405,26 @@ describe("what an image's quote measures is what the server measures", () => {
         const args = { prompt: "a red car", model: m.id, ...asked };
         expect(await paidCall("generate_image", args), `${m.id}: the tool refused`).toBeNull();
         expect(holdInputs("generate_image", args), `${m.id} ${JSON.stringify(asked)}`).toBeNull();
+      }
+    }
+  });
+});
+
+describe("a video call its model refuses is quoted as nothing", () => {
+  it("a silent clip from a model that always makes its sound, or a negative prompt for one that takes none", async () => {
+    const refusing = VIDEO_MODELS.filter(
+      (m) => m.audio_always || m.supports_negative_prompt === false,
+    );
+    expect(refusing.length).toBeGreaterThan(0);
+    for (const m of refusing) {
+      const refused = [
+        ...(m.audio_always ? [{ generate_audio: false }] : []),
+        ...(m.supports_negative_prompt === false ? [{ negative_prompt: "shaky" }] : []),
+      ];
+      for (const asked of refused) {
+        const args = { prompt: "a van", model: m.id, ...asked };
+        expect(await paidCall("generate_video", args), `${m.id}: the tool refused`).toBeNull();
+        expect(holdInputs("generate_video", args), `${m.id} ${JSON.stringify(asked)}`).toBeNull();
       }
     }
   });
