@@ -42,6 +42,7 @@ import {
   whenExportsSettle,
   whenExportTelemetrySettles,
 } from "./exportQueue";
+import { drawnWorkload } from "./exportRoute";
 import { setCanvasTool } from "./ops";
 import { addClipsTool } from "./placement";
 
@@ -207,7 +208,19 @@ function scrub<T>(value: T, ids: readonly string[] = []): T {
 }
 const commandOf = (spec: JobSpec): Cmd =>
   scrub({ args: spec.args, steps: spec.steps ?? [] }, [spec.id]);
-const textOf = (cmd: Cmd): string => [cmd.args, ...cmd.steps].flat().join(" ");
+/** The files the export staged beside its commands, by name: a filter graph a command reads from a file (as the streamed engine's always do) and a
+ *  caption script. The command only names them; what it draws is in them. */
+const stagedOf = (files: ReadonlyMap<string, string>, spec: JobSpec): Record<string, string> => {
+  const dir = spec.cwd ? `${spec.cwd}/` : null;
+  if (!dir) return {};
+  const staged = [...files]
+    .filter(([path]) => path.startsWith(dir) && /\.(ffgraph|ass)$/.test(path))
+    .map(([path, content]) => [path.slice(dir.length), content] as const)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return scrub(Object.fromEntries(staged), [spec.id]);
+};
+const textOf = (cmd: Cmd, staged: Record<string, string> = {}): string =>
+  [cmd.args, ...cmd.steps, Object.values(staged)].flat().join(" ");
 const outputOf = (spec: JobSpec) => (spec.meta.plan as { output: ReturnType<typeof pic> }).output;
 /** The value after `flag` in the command's last part: the one encode that makes the delivered file (a streamed export's first parts only make the pieces). */
 const after = (cmd: Cmd, flag: string): string | undefined => {
@@ -238,6 +251,8 @@ interface Run {
   engine?: ExportEngine;
   /** The switch `quick_route`: as a shipped build has it (the hold on for the other names, the Fast choice not held), off on the server, or on with the hold lifted (the unit suite's state). */
   switch?: "shipped" | "off" | "on";
+  /** Real milliseconds the run takes before it ends: an export that ends in the millisecond it started has no time to measure, and the app learns nothing from it. */
+  takesMs?: number;
 }
 
 /** One export of a fresh project, from the call to its end: what the app process was handed, the reply, the record while it ran and after, the assistant's list row and
@@ -253,17 +268,21 @@ async function observe(run: Run) {
   const seen = {
     reply: scrub(reply, [reply.job_id]),
     command,
+    staged: stagedOf(t.fs.files, spec),
     output: outputOf(spec),
     codec: after(command, "-c:v"),
     running: { ...recordOf(reply.job_id) },
     row: { ...listExportOutcomes().find((r) => r.job_id === reply.job_id)! },
   };
+  if (run.takesMs) await new Promise((resolve) => setTimeout(resolve, run.takesMs));
   t.jobs.exit(reply.job_id, 0);
   expect((await whenExportEnds(reply.job_id))?.state).toBe("done");
   await whenExportsSettle();
   await whenExportTelemetrySettles();
   const done = { ...recordOf(reply.job_id) };
-  const out = { ...seen, done, report: reported.at(-1)! };
+  // What this PC learned from the run: the measurements the Export dialog's next estimate reads.
+  const learned = [...useExportJob.getState().calibrations];
+  const out = { ...seen, done, learned, report: reported.at(-1)! };
   await finish(t);
   return out;
 }
@@ -277,10 +296,15 @@ describe("1. the picture Fast makes of a canvas (the real tool, no chip)", () =>
       // The picture keeps its shape, and the command itself says what the plan says.
       expect(Math.abs(seen.output.width / seen.output.height - w / h), engine).toBeLessThan(0.01);
       expect(after(seen.command, "-r"), engine).toBe(String(rate));
-      if (short < Math.min(w, h))
-        expect(textOf(seen.command), engine).toContain(
-          `scale=${seen.output.width}:${seen.output.height}`,
+      // Smaller than the project: drawn at the size it delivers from the start, so the project's own size is named nowhere and nothing is made smaller at the end.
+      if (short < Math.min(w, h)) {
+        const text = textOf(seen.command, seen.staged);
+        expect(text, engine).not.toMatch(new RegExp(`\\b${w}[x:]${h}\\b`));
+        expect(text, engine).toMatch(
+          new RegExp(`\\b${seen.output.width}[x:]${seen.output.height}\\b`),
         );
+        expect(text, engine).not.toContain("flags=lanczos[scaled]");
+      }
       expect(seen.running.route, engine).toBe("quick");
     }
   });
@@ -308,6 +332,47 @@ describe("1. the picture Fast makes of a canvas (the real tool, no chip)", () =>
       expect(after(seen.command, "-crf"), engine).toBe(crf);
     }
   });
+
+  // The Export dialog's estimate of Fast reads this PC's measurements at the size Fast draws (exportRoute.ts `drawnWorkload`), so a Fast run must be
+  // learned there, and a Quality run of the same project where the dialog prices Quality: the project's own size.
+  it("a Fast run is learned at the size it drew, where the dialog prices Fast; a Quality run at the project's size", async () => {
+    const sizeOf = (w: { width: number; height: number }) => ({ width: w.width, height: w.height });
+    for (const chip of [false, true])
+      for (const engine of ENGINES) {
+        const where = `${chip ? "chip" : "processor"}, ${engine}`;
+        const fast = await observe({ canvas: UHD60, slot: FAST, chip, engine, takesMs: 20 });
+        const quality = await observe({ canvas: UHD60, chip, engine, takesMs: 20 });
+        expect([fast.learned.length, quality.learned.length], where).toEqual([1, 1]);
+        const [f] = fast.learned;
+        const [q] = quality.learned;
+        expect(sizeOf(q.workload), where).toEqual({ width: 3840, height: 2160 });
+        expect(sizeOf(f.workload), where).toEqual(sizeOf(fast.output));
+        expect(f.workload, where).toEqual(drawnWorkload(q.workload, "1080p"));
+        expect(f.output, where).toEqual(fast.output);
+      }
+  });
+
+  it("the next Fast export of the project is estimated from the Fast run this PC learned; a Quality export is not", async () => {
+    for (const chip of [false, true]) {
+      const t = await world(UHD60, { chip });
+      const first = await t.call({}, FAST);
+      await t.handedOver(first.job_id);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      t.jobs.exit(first.job_id, 0);
+      expect((await whenExportEnds(first.job_id))?.state).toBe("done");
+      await whenExportsSettle();
+      expect(useExportJob.getState().calibrations, "the Fast run was learned").toHaveLength(1);
+      const again = await t.call({}, FAST);
+      expect(recordOf(again.job_id).expected?.guessed, "Fast again").toBe(false);
+      await t.handedOver(again.job_id);
+      t.jobs.exit(again.job_id, 0);
+      await whenExportEnds(again.job_id);
+      await whenExportsSettle();
+      const quality = await t.call({});
+      expect(recordOf(quality.job_id).expected?.guessed, "Quality").toBe(true);
+      await finish(t);
+    }
+  });
 });
 
 // For each canvas, from the table: the preset that names Fast's own size for it, with that short side and Fast's rate (nothing set); then a size (and the short side it gives),
@@ -322,55 +387,83 @@ const TWINS: Twin[] = [
 ];
 const CRF: Record<string, string> = { high: "18", medium: "23", low: "28" };
 
-describe.each(TWINS)("2. Fast is the export typed by hand: %s", (_label, canvas, ...spec) => {
-  const [[preset, short, rate], [size, sizeShort], fps, quality, own] = spec;
-  // What the person sets, which of the size (s), the rate (f) and the quality (q) that is, and the short side and the rate that result.
-  const rows: [string, Record<string, unknown>, string, number, number][] = [
-    ["nothing set", {}, "", short, rate],
-    ["size set", { resolution: size }, "s", sizeShort, rate],
-    ["rate set", { fps }, "f", short, fps],
-    ["quality set", { quality }, "q", short, rate],
-    ["all three set", { resolution: size, fps, quality }, "sfq", sizeShort, fps],
-    ["same as the project", { resolution: "source" }, "s", own, rate],
-  ];
-  it.each(rows)("%s", async (_name, args, set, wantShort, wantRate) => {
-    // The same settings typed: Fast's own size and rate and Medium where the person set nothing, and what the person set where they did.
-    const typed = { resolution: preset, fps: rate, quality: "medium", ...args };
-    for (const chip of [true, false])
-      for (const engine of ENGINES) {
-        const where = `${chip ? "chip" : "processor"}, ${engine}`;
-        const mode = chip ? "fast" : "quality";
-        // The two artifacts: the command Fast handed the app process, and the one the same tool hands it with no slot, the settings typed and the matching encoder door
-        // (the chip: the dialog's Fast mode; the processor: the dialog's Quality mode, plain libx264, to which Fast adds the faster setting's `-preset veryfast`).
-        const fast = await observe({ canvas, args, slot: fastSlot(setOf(set)), chip, engine });
-        const byHand = await observe({ canvas, args: typed, mode, chip, engine });
-        expect(fast.output, where).toEqual(byHand.output);
-        expect([shortOf(fast.output), fast.output.fps], where).toEqual([wantShort, wantRate]);
-        if (chip) {
-          expect(fast.command, where).toEqual(byHand.command);
-          expect([fast.codec, byHand.codec], where).toEqual(["h264_amf", "h264_amf"]);
-        } else {
-          expect(withoutPreset(fast.command), where).toEqual(byHand.command);
-          expect(after(fast.command, "-preset"), where).toBe("veryfast");
-          expect(after(byHand.command, "-preset"), where).toBeUndefined();
-          expect([fast.codec, byHand.codec], where).toEqual(["libx264", "libx264"]);
-          expect(after(fast.command, "-crf"), where).toBe(CRF[String(typed.quality)]);
+describe.each(TWINS)(
+  "2. Fast is the export typed by hand of its small twin: %s",
+  (_label, canvas, ...spec) => {
+    const [[preset, short, rate], [size, sizeShort], fps, quality, own] = spec;
+    // What the person sets, which of the size (s), the rate (f) and the quality (q) that is, and the short side and the rate that result.
+    const rows: [string, Record<string, unknown>, string, number, number][] = [
+      ["nothing set", {}, "", short, rate],
+      ["size set", { resolution: size }, "s", sizeShort, rate],
+      ["rate set", { fps }, "f", short, fps],
+      ["quality set", { quality }, "q", short, rate],
+      ["all three set", { resolution: size, fps, quality }, "sfq", sizeShort, fps],
+      ["same as the project", { resolution: "source" }, "s", own, rate],
+    ];
+    it.each(rows)("%s", async (_name, args, set, wantShort, wantRate) => {
+      // The same settings typed: Fast's own size and rate and Medium where the person set nothing, and what the person set where they did.
+      const typed = { resolution: preset, fps: rate, quality: "medium", ...args };
+      for (const chip of [true, false])
+        for (const engine of ENGINES) {
+          const where = `${chip ? "chip" : "processor"}, ${engine}`;
+          const mode = chip ? "fast" : "quality";
+          // Three artifacts: the command Fast handed the app process; the one the same tool hands it with no slot, the settings typed and the matching encoder door
+          // (the chip: the dialog's Fast mode; the processor: the dialog's Quality mode, plain libx264, to which Fast adds the faster setting's `-preset veryfast`);
+          // and that typed export of the small twin, the same project on a canvas of the size Fast delivers at the project's own rate. Fast draws the whole
+          // timeline at the size it delivers from the start (art-daddy/backlog#609), so it delivers the typed export's file and draws the twin's picture.
+          const fast = await observe({ canvas, args, slot: fastSlot(setOf(set)), chip, engine });
+          const byHand = await observe({ canvas, args: typed, mode, chip, engine });
+          expect(fast.output, where).toEqual(byHand.output);
+          expect([shortOf(fast.output), fast.output.fps], where).toEqual([wantShort, wantRate]);
+          const twin = { w: fast.output.width, h: fast.output.height, fps: canvas.fps };
+          expect(Math.abs(twin.w / twin.h - canvas.w / canvas.h), where).toBeLessThan(0.01);
+          const small = await observe({
+            canvas: twin,
+            args: { ...typed, resolution: "source" },
+            mode,
+            chip,
+            engine,
+          });
+          expect(small.output, where).toEqual(fast.output);
+          expect(fast.staged, where).toEqual(small.staged);
+          if (chip) {
+            expect(fast.command, where).toEqual(small.command);
+            expect([fast.codec, small.codec], where).toEqual(["h264_amf", "h264_amf"]);
+          } else {
+            expect(withoutPreset(fast.command), where).toEqual(small.command);
+            expect(after(fast.command, "-preset"), where).toBe("veryfast");
+            expect(after(small.command, "-preset"), where).toBeUndefined();
+            expect([fast.codec, small.codec], where).toEqual(["libx264", "libx264"]);
+            expect(after(fast.command, "-crf"), where).toBe(CRF[String(typed.quality)]);
+            expect(after(byHand.command, "-crf"), where).toBe(CRF[String(typed.quality)]);
+          }
+          // Equal is no proof if both are empty: the command names the picture, the rate and the quality.
+          expect(fast.command.args.length, where).toBeGreaterThan(10);
+          expect(after(fast.command, "-r"), where).toBe(String(wantRate));
+          // Smaller than the project: the project's own size is named nowhere in Fast's command, while the typed export at the project's canvas draws it.
+          if (wantShort < Math.min(canvas.w, canvas.h)) {
+            const own = new RegExp(`\\b${canvas.w}[x:]${canvas.h}\\b`);
+            expect(textOf(fast.command, fast.staged), where).not.toMatch(own);
+            expect(textOf(byHand.command, byHand.staged), where).toMatch(own);
+          } else {
+            expect(withoutPreset(fast.command), where).toEqual(withoutPreset(byHand.command));
+            expect(fast.staged, where).toEqual(byHand.staged);
+          }
         }
-        // Equal is no proof if both are empty: the command names the picture, the rate and the quality.
-        expect(fast.command.args.length, where).toBeGreaterThan(10);
-        expect(after(fast.command, "-r"), where).toBe(String(wantRate));
-      }
-  });
-});
+    });
+  },
+);
 
 describe("2b. the faster setting's own switch", () => {
-  it("with it off, Fast without a chip is plain libx264, the command typed by hand; a chip is still used", async () => {
+  it("with it off, Fast without a chip is plain libx264, the command typed by hand of its small twin; a chip is still used", async () => {
     __setExportFlag("faster_x264", false);
-    const typed = { resolution: "720p", fps: 30, quality: "medium" };
+    const typed = { resolution: "source", fps: 30, quality: "medium" };
     for (const engine of ENGINES) {
       const fast = await observe({ canvas: HD30, slot: FAST, engine });
-      const byHand = await observe({ canvas: HD30, args: typed, mode: "quality", engine });
+      const small = { w: 1280, h: 720, fps: 30 };
+      const byHand = await observe({ canvas: small, args: typed, mode: "quality", engine });
       expect(fast.command, engine).toEqual(byHand.command);
+      expect(fast.staged, engine).toEqual(byHand.staged);
       expect(after(fast.command, "-preset"), engine).toBeUndefined();
       expect([fast.codec, fast.output], engine).toEqual(["libx264", pic(1280, 720, 30)]);
     }

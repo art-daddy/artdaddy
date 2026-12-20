@@ -1015,6 +1015,12 @@ export interface ExportOptions {
   /** Long exports in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): false keeps today's streamed plan for an export the rule would
    *  draw in segments (the export's door passes the server's switch here). Absent: segments wherever `segmentRefusal` admits them. */
   segments?: boolean;
+  /** Draw the whole timeline at the delivered size from the start (art-daddy/backlog#609): every frame is drawn on a canvas of
+   *  `outputSize(canvas, resolution)`, as if the project had been made at that size, instead of drawn at the project's size and shrunk at
+   *  the end. Every pixel-valued setting is scaled by the one factor (drawScale.ts holds the rule for each). Set by one place, `prepareRender`
+   *  for a Fast export; absent (Quality, the chat's and MCP's exports, a working render) is today's plan, byte for byte. A size that would not
+   *  shrink, or a clip with a hand-written ffmpeg effect, draws at the project's size as before (render.ts `drawnComposite`). */
+  drawSmall?: boolean;
   /** Set by render.ts alone, on the build of ONE segment of a segmented export: the part drawn as its producer draws it, then finished as the
    *  streamed final finishes it (the step that drops the colour tags the lossless intermediate drops, the delivery scale, the watermark, and the
    *  end card on the last segment) and encoded by the chip into its own file. */

@@ -1310,6 +1310,9 @@ export interface ExportSpec {
   origin?: MutationOrigin;
   submissionSignal?: AbortSignal;
   workload?: RenderWorkload;
+  /** The size a Fast export draws its whole timeline at (render.ts RenderPlan `drawn`, art-daddy/backlog#609); absent on every other export.
+   *  Its run is learned at this size (render.ts `calibrationWorkloadOf`) and its estimate is read there ({@link calibratedWorkloadOf}). */
+  drawn?: { width: number; height: number };
   outputDirectory?: string;
   /** What is being delivered, for the export metric. Describes the PLANNED artifact, so it is
    *  still reportable when the encode fails and no file exists to measure. */
@@ -1703,6 +1706,14 @@ function workloadOf(spec: ExportSpec): RenderWorkload {
   );
 }
 
+/** The workload an export's estimate is read under: its own ({@link workloadOf}) at the size it draws its timeline at (ExportSpec `drawn`, a
+ *  Fast export drawn at its delivered size), which is the size its run is learned under (render.ts `calibrationWorkloadOf`). Every other export
+ *  reads {@link workloadOf}, as before. The check of what ArtDaddy was tested with still reads the project's own numbers ({@link workloadOf}). */
+function calibratedWorkloadOf(spec: ExportSpec): RenderWorkload {
+  const own = workloadOf(spec);
+  return spec.drawn ? { ...own, width: spec.drawn.width, height: spec.drawn.height } : own;
+}
+
 /** What an export is estimated to take and to use, from this PC's own history where it has some and a guess where it has
  *  not. The ONE reading of the estimate: the pre-start check and the expectation the export is admitted with both come
  *  from here, so what a person was told before it started and what the card says while it runs cannot disagree. Nothing
@@ -1718,7 +1729,7 @@ function estimateRead(spec: ExportSpec): {
     const none = { memoryBytes: null, temporaryBytes: null, finalBytes: null, seconds: null };
     return { estimates: none, read: NOT_ADMITTED_3C, legacy: none };
   }
-  const workload = workloadOf(spec);
+  const workload = calibratedWorkloadOf(spec);
   const legacy = estimateExport(
     workload,
     descriptor.output,
@@ -1792,7 +1803,7 @@ async function measurePreflight(
             const captured = rungOf(spec.meta?.plan?.rung);
             return planRung({
               samples: peakSamples(
-                workload,
+                calibratedWorkloadOf(spec),
                 descriptor.output,
                 descriptor.quality,
                 descriptor.engine,
