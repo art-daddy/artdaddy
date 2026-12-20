@@ -4,7 +4,7 @@
 // to the menu bar; the tool host is a fake, so what is checked is what the export tool is handed.
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 const ed = {
   selection: null as string | null,
@@ -14,8 +14,8 @@ const ed = {
   playhead: 2,
   timeline: null as unknown,
   store: {
-    projectDir: "C:/Users/me/AppData/Akaru/projects/Alpha Cut",
-    downloadDir: async () => "C:/Users/test/Downloads",
+    projectDir: "C:/Users/user/AppData/Akaru/projects/Alpha Cut",
+    downloadDir: async () => "C:/Users/user/Downloads",
   },
   undo: vi.fn(),
   redo: vi.fn(),
@@ -104,6 +104,16 @@ function projectOf(width: number, height: number, fps: number) {
   ];
   return timeline;
 }
+
+// A pick loads the exporter's modules on first use (MenuBar.tsx imports them when clicked). Loaded once here, so the first pick's wait
+// is for the pick and not for a cold load of render.ts, which took over a second when this file ran alone.
+beforeAll(async () => {
+  await Promise.all([
+    import("../timeline/render"),
+    import("../tools/store"),
+    import("../timeline/exportQueue"),
+  ]);
+}, 120_000);
 
 beforeEach(() => {
   ed.timeline = projectOf(1920, 1080, 30) as never;
