@@ -3713,6 +3713,45 @@ describe("buildRenderCommand", () => {
     expect(plan.filterComplex).toContain("blend=c0_mode=screen:c0_opacity=");
   });
 
+  // art-daddy/backlog#869 (glowAfterGrade.smoke.e2e.ts measures the pixels): after a filter not known to keep YUV the glow
+  // blooms in YUV, and a custom effect's text cannot hide an RGB filter behind a YUV one; after YUV filters alone, or none,
+  // the glow keeps the graph it had.
+  it("blooms in YUV after any filter not known to keep YUV, and keeps its graph after the YUV ones", () => {
+    const glowGraph = (fields: Record<string, unknown>): string =>
+      buildRenderCommand(
+        tl([
+          {
+            media_ref: "/a.mp4",
+            source_in: 0,
+            source_out: 2,
+            timeline_in: 0,
+            timeline_out: 2,
+            glow: 50,
+            ...fields,
+          },
+        ]),
+        "/o.mp4",
+      ).filterComplex;
+    const custom = (expr: string) => ({ effects: [{ type: "custom", params: { expr } }] });
+    for (const fields of [
+      { color: { vibrance: 0.3 } },
+      { color: { exposure: 0.1, brightness: 0.1 } },
+      custom("colorchannelmixer=rr=1"),
+      custom("eq=contrast=1.1,colorchannelmixer=rr=1"),
+      custom("eq=contrast=1.1[x];[x]lutrgb=r=val"),
+    ])
+      expect(glowGraph(fields), JSON.stringify(fields)).toContain(
+        "[g0]format=pix_fmts=yuv420p|yuva420p,split=2[g0a]",
+      );
+    for (const fields of [
+      {},
+      { color: { brightness: 0.1, contrast: 1.1 } },
+      { effects: [{ type: "blur", params: { radius: 4 } }] },
+      custom("eq=contrast='1.1'"),
+    ])
+      expect(glowGraph(fields), JSON.stringify(fields)).toContain("[g0]split=2[g0a]");
+  });
+
   it("renders a non-normal blend as a masked-blend sub-graph", () => {
     const plan = buildRenderCommand(
       tl([
