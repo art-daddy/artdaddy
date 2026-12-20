@@ -1,9 +1,11 @@
 // The billing screen: what the account has, what it can buy, and how to change it.
 //
 // It shows what the server says (./store) and decides nothing about money itself: which buttons
-// exist follows the server's `can_*` flags, every price and credit amount is the server's, and a
-// payment is only believed once the server's own state has changed. The two quiet hints
-// (./nudges) only compare numbers the server published, and say "about".
+// exist follows the server's `can_*` flags, every price and credit amount is the server's (the
+// Free column's $0 aside: Free is the plan of an account without one), and a payment is only
+// believed once the server's own state has changed. The two quiet hints (./nudges) only compare
+// numbers the server published, and say "about". Every button that changes the plan or starts a
+// payment once its question is on screen takes only a press made on purpose (./ConfirmButton).
 import { useEffect, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
@@ -12,6 +14,9 @@ import { formatCredits, getUsage, refreshUsage, subscribeUsage } from "../api/us
 import { Button, Spinner, cn } from "../components/ui";
 import { PLANS_SCREEN } from "../lib/outOfCredits";
 import { plansOpened } from "../store/composer";
+import { bestValuePlan, shownPriceCents } from "./bestValue";
+import ConfirmButton from "./ConfirmButton";
+import DowngradeDialog from "./DowngradeDialog";
 import {
   formatDate,
   formatMoney,
@@ -125,53 +130,154 @@ function Banner({ tone, children }: { tone: "error" | "warn" | "info"; children:
   );
 }
 
-function priceLine(plan: PlanInfo, plans: PlansView, launch: boolean): string {
-  const regular = `${formatUsd(plan.price_cents)}/month`;
-  if (!launch || plan.launch_price_cents === null) return regular;
+/** A paid plan's price and credits. While the introductory price applies it is the price shown, and the line under it
+ *  says for how long and what the plan costs after. */
+function PaidPrice({ plan, plans, launch }: { plan: PlanInfo; plans: PlansView; launch: boolean }) {
+  const intro = launch ? plan.launch_price_cents : null;
   const first =
     plans.launch_cycles === 1 ? "your first month" : `your first ${plans.launch_cycles} months`;
-  return `${formatUsd(plan.launch_price_cents)}/month for ${first}, then ${regular}`;
+  return (
+    <>
+      <p className="mt-2 text-ink">
+        <span className="text-2xl font-bold">{formatUsd(shownPriceCents(plan, launch))}</span>
+        <span className="text-sm">/month</span>
+      </p>
+      {intro !== null && (
+        <p className="mt-1 text-[13px] leading-snug text-ink">
+          for {first}, then {formatUsd(plan.price_cents)}/month
+        </p>
+      )}
+      <p className="mt-3 text-sm font-semibold text-ink">
+        {formatCredits(plan.monthly_credits)} credits each month
+      </p>
+    </>
+  );
 }
 
-function PlanOption({
-  plan,
-  plans,
-  launch,
-  action,
-  busy,
-  working,
-  onChoose,
-}: {
-  plan: PlanInfo;
-  plans: PlansView;
-  launch: boolean;
-  action: string | null;
-  busy: boolean;
+/** What a plan, or Free, includes: the server's lines in its order, shown as plain text. */
+function PlanLines({ label, lines }: { label: string; lines: PlanInfo["includes"] }) {
+  if (lines.length === 0) return null;
+  return (
+    <ul
+      aria-label={`${label} includes`}
+      className="mt-4 space-y-2 border-t border-edge pt-4 text-sm leading-normal text-ink"
+    >
+      {lines.map((line, i) => (
+        <li key={`${i}:${line.id}`} className="flex gap-2">
+          <span aria-hidden="true" className="font-bold text-brand">
+            ✓
+          </span>
+          <span className="min-w-0">{line.text}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** What a column offers: null on the account's own plan, which has nothing to press. */
+type Offer = {
+  word: "Upgrade" | "Downgrade" | "Change";
   working: boolean;
-  onChoose: () => void;
+  onPress: () => void;
+} | null;
+
+const BEST_VALUE_WHY = "Most credits per dollar";
+
+/** The owner's "(i) Best Value" tag, at the top of the column with the most credits per dollar at the price shown
+ *  (./bestValue.ts). The (i) says why, to a pointer over the tag and to the keyboard on the (i). */
+function BestValueTag() {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="absolute -top-3 left-3 z-10">
+      <span
+        className="inline-flex items-center gap-1 rounded-full border border-brand/60 bg-raised px-2 py-0.5 text-[11px] font-semibold leading-4 text-ink"
+        onMouseEnter={() => setOpen(true)}
+        onMouseLeave={() => setOpen(false)}
+      >
+        <span
+          role="img"
+          aria-label={BEST_VALUE_WHY}
+          tabIndex={0}
+          onFocus={() => setOpen(true)}
+          onBlur={() => setOpen(false)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") setOpen(false);
+          }}
+          className="inline-flex cursor-help rounded-full text-brand outline-none focus-visible:ring-1 focus-visible:ring-brand"
+        >
+          <svg
+            aria-hidden="true"
+            viewBox="0 0 16 16"
+            className="h-3.5 w-3.5"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="1.5"
+          >
+            <circle cx="8" cy="8" r="6.25" />
+            <path d="M8 7.25v4" strokeLinecap="round" />
+            <circle cx="8" cy="4.75" r="0.9" fill="currentColor" stroke="none" />
+          </svg>
+        </span>
+        Best Value
+      </span>
+      {open && (
+        <span
+          role="tooltip"
+          className="absolute left-0 top-full mt-1 w-max max-w-[14rem] rounded-md border border-edge bg-raised px-2 py-1 text-xs font-normal text-ink shadow-lg"
+        >
+          {BEST_VALUE_WHY}
+        </span>
+      )}
+    </div>
+  );
+}
+
+/** One column of the plans: the name, the price, what it includes and, at its foot, "Current plan" or one button. The
+ *  button shows its word; its name says where it goes ("Upgrade to Pro"). Upgrade is the page's call to act; Downgrade
+ *  and Change are quiet. The Best Value plan carries its tag at the top. */
+function PlanColumn({
+  name,
+  price,
+  lines,
+  offer,
+  busy,
+  best = false,
+}: {
+  name: string;
+  price: ReactNode;
+  lines: PlanInfo["includes"];
+  offer: Offer;
+  busy: boolean;
+  best?: boolean;
 }) {
   return (
-    <li className="flex items-center justify-between gap-4 rounded-md border border-edge px-3 py-2">
-      <div className="min-w-0">
-        <div className="text-sm font-medium text-ink">{plan.label}</div>
-        <div className="text-xs text-ink-dim">{priceLine(plan, plans, launch)}</div>
-        <div className="text-xs text-ink-dim">
-          {formatCredits(plan.monthly_credits)} credits each month
-        </div>
-      </div>
-      {action === null ? (
-        <span className="shrink-0 whitespace-nowrap text-xs text-ink-dim">Current plan</span>
-      ) : (
-        <Button
-          variant="primary"
-          className="shrink-0 whitespace-nowrap"
-          disabled={busy}
-          onClick={onChoose}
-          aria-label={`${action} ${plan.label}`}
-        >
-          {working ? <Spinner /> : action.replace(/ to$/, "")}
-        </Button>
+    <li
+      className={cn(
+        "relative flex min-w-0 flex-col rounded-lg border bg-surface p-4",
+        offer === null ? "border-brand/30" : "border-edge",
       )}
+    >
+      {best && <BestValueTag />}
+      <h3 className="text-base font-semibold text-ink">{name}</h3>
+      {price}
+      <PlanLines label={name} lines={lines} />
+      <div className="mt-auto pt-4">
+        {offer === null ? (
+          <p className="rounded-md border border-dashed border-neutral-700 py-[5px] text-center text-sm font-medium text-ink">
+            Current plan
+          </p>
+        ) : (
+          <Button
+            variant={offer.word === "Upgrade" ? "primary" : "quiet"}
+            className="w-full whitespace-nowrap"
+            disabled={busy}
+            onClick={offer.onPress}
+            aria-label={`${offer.word} to ${name}`}
+          >
+            {offer.working ? <Spinner /> : offer.word}
+          </Button>
+        )}
+      </div>
     </li>
   );
 }
@@ -211,13 +317,14 @@ function TopupBox({
             ? `Whole dollars, $${info.min_usd} to $${info.max_usd}`
             : `${formatCredits(topupCredits(usd, info))} credits`}
         </p>
-        <Button
+        <ConfirmButton
           variant="primary"
           disabled={usd === null || busy}
-          onClick={() => usd !== null && onBuy(usd)}
+          question="topup"
+          onConfirm={() => usd !== null && onBuy(usd)}
         >
           {working ? <Spinner /> : "Add credits"}
-        </Button>
+        </ConfirmButton>
       </div>
       {nudge && (
         <p className="mt-2 text-xs text-ink">
@@ -288,15 +395,20 @@ function PreviewPanel({
   }
   return (
     <div
-      className="mt-3 rounded-md border border-edge bg-bg p-3"
+      className="mt-3 rounded-md border border-edge bg-surface p-3"
       role="group"
       aria-label="Confirm plan change"
     >
       <p className="text-xs text-ink">{text}</p>
       <div className="mt-3 flex gap-2">
-        <Button variant="primary" disabled={busy} onClick={onConfirm}>
+        <ConfirmButton
+          variant="primary"
+          disabled={busy}
+          question={JSON.stringify(preview)}
+          onConfirm={onConfirm}
+        >
           {working ? <Spinner /> : confirm}
-        </Button>
+        </ConfirmButton>
         <Button variant="ghost" disabled={busy} onClick={onCancel}>
           Cancel
         </Button>
@@ -326,6 +438,9 @@ export default function BillingPage({
   // nothing and listens for nothing, and the app leaves it (src/App.tsx).
   const grant = useSyncExternalStore(subscribeUsage, billingGrant);
   const s = store();
+  // The move down the person is being asked about: a lower plan's key, or null for Free. Nothing is sent while it is
+  // asked; it belongs to the grant it was asked under.
+  const [asking, setAsking] = useState<{ to: string | null } | null>(null);
 
   // Opening the page is the moment the balance needs to be current.
   useEffect(() => {
@@ -343,7 +458,10 @@ export default function BillingPage({
   useEffect(() => {
     if (!grant) return;
     void store.getState().load();
-    return () => store.getState().reset();
+    return () => {
+      store.getState().reset();
+      setAsking(null);
+    };
   }, [store, grant]);
 
   // Back from the browser: look again at once. Only while billing is open.
@@ -377,7 +495,7 @@ export default function BillingPage({
 
   const frame = (children: ReactNode) => (
     <div className="h-full overflow-auto bg-bg">
-      <div className="mx-auto w-full max-w-2xl px-8 py-10">
+      <div className="mx-auto w-full max-w-4xl px-8 py-10">
         <button onClick={back} className="text-xs text-ink-dim hover:text-ink" aria-label="Go back">
           ← Back
         </button>
@@ -420,8 +538,97 @@ export default function BillingPage({
   // The clock is read once per render, in milliseconds; the server's times are epoch seconds.
   const standing = standingNote(state, now() / 1000);
   const sub = state.subscription;
-  const currentRank = plans.plans.find((p) => p.key === sub?.plan)?.rank;
+  const current = plans.plans.find((p) => p.key === sub?.plan) ?? null;
+  const currentRank = current?.rank;
   const ordered = [...plans.plans].sort((a, b) => a.rank - b.rank);
+  // Where another plan stands from the account's: a plan the list cannot place against it is a plain Change.
+  const direction = (plan: PlanInfo): "Upgrade" | "Downgrade" | "Change" =>
+    currentRank === undefined || plan.rank === currentRank
+      ? "Change"
+      : plan.rank > currentRank
+        ? "Upgrade"
+        : "Downgrade";
+
+  // The plans side by side, like the website's pricing page: Free first and always there, then the server's plans by
+  // rank. An account without a plan is on Free, and buys a plan. A subscriber previews a change up (or one the screen
+  // cannot place) before anything changes; a move down is asked about first (./DowngradeDialog.tsx). Moving to Free is
+  // cancelling the plan at the end of its period, which billing does.
+  const plansGrid = (title: string, start: boolean, after?: ReactNode) => {
+    const launch = start && state.launch_eligible;
+    const best = bestValuePlan(plans.plans, launch);
+    const offerOf = (plan: PlanInfo): Offer => {
+      if (start) {
+        return {
+          word: "Upgrade",
+          working: working(`plan:${plan.key}`),
+          onPress: () => void store.getState().buyPlan(plan.key),
+        };
+      }
+      if (plan.key === sub?.plan) return null;
+      const word = direction(plan);
+      if (word === "Downgrade") {
+        return {
+          word,
+          working: working(`change:${plan.key}`),
+          onPress: () => setAsking({ to: plan.key }),
+        };
+      }
+      return {
+        word,
+        working: working(`preview:${plan.key}`),
+        onPress: () => void store.getState().previewChange(plan.key),
+      };
+    };
+    return (
+      <section className="mt-6">
+        <h2 className="text-sm font-semibold text-ink">{title}</h2>
+        <ul className="mt-5 grid grid-cols-4 gap-3">
+          <PlanColumn
+            name={plans.free?.label ?? "Free"}
+            price={<p className="mt-2 text-2xl font-bold text-ink">{formatUsd(0)}</p>}
+            lines={plans.free?.includes ?? []}
+            offer={
+              start
+                ? null
+                : {
+                    word: "Downgrade",
+                    working: working("portal"),
+                    onPress: () => setAsking({ to: null }),
+                  }
+            }
+            busy={busy}
+          />
+          {ordered.map((plan) => (
+            <PlanColumn
+              key={plan.key}
+              name={plan.label}
+              price={<PaidPrice plan={plan} plans={plans} launch={launch} />}
+              lines={plan.includes}
+              offer={offerOf(plan)}
+              busy={busy}
+              best={plan.key === best}
+            />
+          ))}
+        </ul>
+        {after}
+      </section>
+    );
+  };
+
+  // The question about a move down, while it still stands: the account still has a plan it can change, and a lower
+  // plan is still lower than it. When it no longer stands it is dropped, not shown.
+  const asked =
+    asking === null
+      ? undefined
+      : asking.to === null
+        ? null
+        : plans.plans.find((p) => p.key === asking.to);
+  const askingStands =
+    asking !== null &&
+    sub !== null &&
+    state.can_change_plan &&
+    (asked === null || (asked !== undefined && direction(asked) === "Downgrade"));
+  if (asking !== null && !askingStands) setAsking(null);
 
   return frame(
     <>
@@ -446,7 +653,8 @@ export default function BillingPage({
         </Banner>
       )}
 
-      <Section title="Credits">
+      {/* Not called by the screen's own name: the title alone carries that. */}
+      <Section title="Your credits">
         <Row label="Available now" value={formatCredits(usage.remaining)} />
         {state.wallet && (
           <>
@@ -458,7 +666,7 @@ export default function BillingPage({
           </>
         )}
         {usage.freeGrant && (
-          <p className="mt-2 text-xs text-ink-dim">
+          <p className="mt-2 text-xs text-ink">
             {freeGrantMessage(usage.freeGrant, { canBuy: state.can_start_plan, formatDate })}
           </p>
         )}
@@ -481,13 +689,14 @@ export default function BillingPage({
                   : " at your next renewal"}
                 .
               </p>
-              <Button
+              <ConfirmButton
                 className="mt-2"
                 disabled={busy}
-                onClick={() => void store.getState().keepPlan()}
+                question={`keep ${sub.plan}, not ${sub.scheduled_plan}`}
+                onConfirm={() => void store.getState().keepPlan()}
               >
                 {working("keep") ? <Spinner /> : "Keep my current plan"}
-              </Button>
+              </ConfirmButton>
             </div>
           )}
         </Section>
@@ -512,50 +721,14 @@ export default function BillingPage({
         </Section>
       )}
 
-      {state.can_start_plan && (
-        <Section title="Choose a plan">
-          <ul className="space-y-2">
-            {ordered.map((plan) => (
-              <PlanOption
-                key={plan.key}
-                plan={plan}
-                plans={plans}
-                launch={state.launch_eligible}
-                action="Choose"
-                busy={busy}
-                working={working(`plan:${plan.key}`)}
-                onChoose={() => void store.getState().buyPlan(plan.key)}
-              />
-            ))}
-          </ul>
-        </Section>
-      )}
+      {state.can_start_plan && plansGrid("Choose a plan", true)}
 
-      {sub && state.can_change_plan && (
-        <Section title="Change plan">
-          <ul className="space-y-2">
-            {ordered.map((plan) => (
-              <PlanOption
-                key={plan.key}
-                plan={plan}
-                plans={plans}
-                launch={false}
-                action={
-                  plan.key === sub.plan
-                    ? null
-                    : currentRank === undefined
-                      ? "Change to"
-                      : plan.rank > currentRank
-                        ? "Upgrade to"
-                        : "Downgrade to"
-                }
-                busy={busy}
-                working={working(`preview:${plan.key}`)}
-                onChoose={() => void store.getState().previewChange(plan.key)}
-              />
-            ))}
-          </ul>
-          {s.preview && (
+      {sub &&
+        state.can_change_plan &&
+        plansGrid(
+          "Change plan",
+          false,
+          s.preview && (
             <PreviewPanel
               preview={s.preview}
               plans={plans.plans}
@@ -564,9 +737,8 @@ export default function BillingPage({
               onConfirm={() => void store.getState().confirmChange()}
               onCancel={() => store.getState().dismissPreview()}
             />
-          )}
-        </Section>
-      )}
+          ),
+        )}
 
       {state.can_topup && (
         <Section title="Add credits">
@@ -611,6 +783,23 @@ export default function BillingPage({
         </button>
         .
       </p>
+
+      {askingStands && sub && (
+        <DowngradeDialog
+          from={current}
+          fromLabel={planLabel(sub.plan, plans.plans)}
+          to={asked ?? null}
+          free={{ label: plans.free?.label ?? "Free", includes: plans.free?.includes ?? [] }}
+          renewsAt={sub.renews_at}
+          busy={busy}
+          onKeep={() => setAsking(null)}
+          onDowngrade={() => {
+            setAsking(null);
+            if (asked) void store.getState().downgrade(asked.key);
+            else void store.getState().openPortal();
+          }}
+        />
+      )}
     </>,
   );
 }

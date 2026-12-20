@@ -10,6 +10,7 @@ vi.mock("../preview/resolve", () => ({
 
 import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
 import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLink";
+import { PLANS_SCREEN } from "../lib/outOfCredits";
 import { ClipThumbnail } from "./ClipThumbnail";
 import type { Clip } from "../timeline/model";
 
@@ -60,8 +61,9 @@ describe("ClipThumbnail while its media is still being made", () => {
 describe("ClipThumbnail when its generation was refused for credits", () => {
   const NOT_ENOUGH = { scope: "user", used: 460, limit: 500, remaining: 40, requested: 200 };
   const WORDS = /^You don't have enough credits for this: it needs up to 200 and you have 40 left/;
-  const LIMIT_WORDS =
-    /^You've reached your credit limit\. You can get more credits on the Plans & credits screen/;
+  const LIMIT_WORDS = new RegExp(
+    `^You've reached your credit limit\\. You can get more credits on the ${PLANS_SCREEN} screen`,
+  );
   const PAUSED_WORDS = /^Free AI is paused for everyone right now\. Paid plans keep working/;
   const LIVE = { billing: "live" };
   const USED_UP = { ...LIVE, used: 500, remaining: 0, over: true };

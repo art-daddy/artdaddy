@@ -774,6 +774,96 @@ describe("changing plan", () => {
   });
 });
 
+describe("a move to a lower plan, once the person has confirmed it", () => {
+  it("asks the server what the move is and, as it is a downgrade, makes it, once", async () => {
+    const h = await loaded(STATE_SUBSCRIBED);
+    h.api.previewChange.mockResolvedValue(PREVIEW_DOWNGRADE);
+    h.api.changePlan.mockResolvedValue(DOWNGRADE);
+    await h.s().downgrade("starter");
+    expect(h.api.previewChange).toHaveBeenCalledWith(h.grant, "starter");
+    expect(h.api.changePlan).toHaveBeenCalledTimes(1);
+    expect(h.api.changePlan.mock.calls[0][2]).toBe("starter");
+    expect(h.api.previewChange.mock.invocationCallOrder[0]).toBeLessThan(
+      h.api.changePlan.mock.invocationCallOrder[0],
+    );
+    expect(h.openLink).not.toHaveBeenCalled();
+    expect(h.s().preview).toBeNull();
+    expect(h.s().notice).toMatch(/switch to Starter on /);
+    expect(h.s().busy).toBeNull();
+  });
+
+  it("makes no change unless the server calls the move a downgrade to that plan with nothing to pay: it shows that preview instead", async () => {
+    const answers = [
+      { ...PREVIEW_UPGRADE, from_plan: "pro", to_plan: "starter" },
+      {
+        ...PREVIEW_DOWNGRADE,
+        collect: "saved_method" as const,
+        total_amount: 500,
+        currency: "USD",
+      },
+      { ...PREVIEW_DOWNGRADE, to_plan: "max" },
+    ];
+    for (const answer of answers) {
+      const h = await loaded(STATE_SUBSCRIBED);
+      h.api.previewChange.mockResolvedValue(answer);
+      await h.s().downgrade("starter");
+      expect(h.api.changePlan, JSON.stringify(answer)).not.toHaveBeenCalled();
+      expect(h.openLink).not.toHaveBeenCalled();
+      expect(h.s().preview).toEqual(answer);
+    }
+  });
+
+  it("makes no change when the preview fails, and says why", async () => {
+    const h = await loaded(STATE_SUBSCRIBED);
+    h.api.previewChange.mockRejectedValueOnce(new BillingError(0, "network", "down"));
+    await h.s().downgrade("starter");
+    expect(h.api.changePlan).not.toHaveBeenCalled();
+    expect(h.s().error).toMatch(/couldn't reach the server/);
+  });
+
+  it("sends no change when billing goes away while the server is answering the preview", async () => {
+    const h = await loaded(STATE_SUBSCRIBED);
+    const answer = deferred<typeof PREVIEW_DOWNGRADE>();
+    h.api.previewChange.mockReturnValueOnce(answer.promise);
+    const going = h.s().downgrade("starter");
+    endBilling();
+    answer.resolve(PREVIEW_DOWNGRADE);
+    await going;
+    expect(h.api.changePlan).not.toHaveBeenCalled();
+    expect(h.s().notice).toBeNull();
+  });
+
+  it("is one action at a time: a second press while the first is out sends nothing more", async () => {
+    const h = await loaded(STATE_SUBSCRIBED);
+    const answer = deferred<typeof PREVIEW_DOWNGRADE>();
+    h.api.previewChange.mockReturnValueOnce(answer.promise);
+    h.api.changePlan.mockResolvedValue(DOWNGRADE);
+    const first = h.s().downgrade("starter");
+    await h.s().downgrade("starter");
+    answer.resolve(PREVIEW_DOWNGRADE);
+    await first;
+    expect(h.api.previewChange).toHaveBeenCalledTimes(1);
+    expect(h.api.changePlan).toHaveBeenCalledTimes(1);
+  });
+
+  it("a downgrade the server could not confirm keeps its id, the one a confirmed preview would send", async () => {
+    const h = await loaded(STATE_SUBSCRIBED);
+    h.api.previewChange.mockResolvedValue(PREVIEW_DOWNGRADE);
+    h.api.changePlan
+      .mockRejectedValueOnce(new BillingError(409, "billing_change_unresolved", "unknown"))
+      .mockResolvedValue(DOWNGRADE);
+    await h.s().downgrade("starter");
+    expect(h.s().error).toMatch(/check your plan again later/);
+    await h.s().previewChange("starter");
+    await h.s().confirmChange();
+    await h.s().downgrade("starter");
+    const ids = h.api.changePlan.mock.calls.map((c) => c[1]);
+    // the same id can never make a second change: it is only given up once the server made the change
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[2]).not.toBe(ids[1]);
+  });
+});
+
 describe("the billing portal", () => {
   it("opens the page the server made", async () => {
     const h = await loaded(STATE_SUBSCRIBED);

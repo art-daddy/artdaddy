@@ -57,6 +57,7 @@ import AccountMenu from "../components/AccountMenu";
 import DiscordCreditsCta from "../components/DiscordCreditsCta";
 import ProfilePage from "../components/ProfilePage";
 import StatusBar from "../components/StatusBar";
+import { PLANS_SCREEN } from "../lib/outOfCredits";
 import { endBilling, grantBilling } from "../test/billingKit";
 import { __resetBillingRequests, billingRequestVersion, takeBillingRequest } from "./returnLink";
 
@@ -195,13 +196,13 @@ describe("the account menu", () => {
   it("has no plans entry for an account that cannot buy", () => {
     openMenu();
     expect(screen.getByRole("menuitem", { name: "Profile" })).toBeInTheDocument();
-    expect(screen.queryByRole("menuitem", { name: /plans/i })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: PLANS_SCREEN })).toBeNull();
   });
 
   it("has one for an account that can, and it opens the billing screen", () => {
     mocks.usage = usageWith({ billing: "live" });
     openMenu();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Plans & credits" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: PLANS_SCREEN }));
     expect(screen.getByTestId("where").textContent).toBe("/billing");
     expect(screen.queryByRole("menu")).toBeNull();
   });
@@ -218,14 +219,14 @@ describe("the profile page", () => {
 
   it("has no billing way in for an account that cannot buy, and says nothing about free credits it holds", () => {
     show();
-    expect(screen.queryByRole("button", { name: "Plans & credits" })).toBeNull();
+    expect(screen.queryByRole("button", { name: PLANS_SCREEN })).toBeNull();
     expect(screen.queryByText(/free credits/i)).toBeNull();
   });
 
   it("opens the billing screen for an account that can buy", () => {
     mocks.usage = usageWith({ billing: "test" });
     show();
-    fireEvent.click(screen.getByRole("button", { name: "Plans & credits" }));
+    fireEvent.click(screen.getByRole("button", { name: PLANS_SCREEN }));
     expect(screen.getByTestId("where").textContent).toBe("/billing");
   });
 
@@ -245,7 +246,7 @@ describe("the profile page", () => {
     });
     show();
     expect(screen.queryByText(/free credits/i)).toBeNull();
-    expect(screen.queryByRole("button", { name: "Plans & credits" })).toBeNull();
+    expect(screen.queryByRole("button", { name: PLANS_SCREEN })).toBeNull();
   });
 
   it("says the credit limit is reached, with its offer, where billing is open", () => {
