@@ -69,30 +69,37 @@ const dialog = (props: Props = {}) => (
 const settle = () =>
   act(async () => void (await new Promise((resolve) => setTimeout(resolve, 20))));
 
-const resolutionBox = () => screen.getByRole("combobox", { name: "resolution" });
 const door = () => screen.getByRole("button", { name: "Advanced settings" });
-/** The region behind the door is mounted and hidden while the door is closed: read it by label, which does not look at what is hidden. */
-const qualityBox = () => screen.getByLabelText("quality");
+/** The region behind the door is mounted and hidden while the door is closed, Resolution included where the choice row is drawn: read its lists by label, which does not look at what is hidden. */
+const resolutionBox = () => screen.getByLabelText("resolution");
+const fileSizeBox = () => screen.getByLabelText("file size");
 const rateBox = () => screen.getByLabelText("frame rate");
+/** Opens the door unless it is open: every list a person changes is behind it. */
+async function openDoor(user: ReturnType<typeof userEvent.setup>) {
+  if (door().getAttribute("aria-expanded") !== "true") await user.click(door());
+}
+/** The asks of the window's look at the encoder. The speed figure's asks (`allowRun: false`, fastFigure.ts) are previews that test no chip, and are not the look's. */
+const looks = () =>
+  vi.mocked(decideExportEncoder).mock.calls.filter(([ask]) => ask.allowRun !== false);
 
 /** Everything a person can change, put to something else, with the door opened: what a fresh opening must not remember. */
 async function changeEverything(user: ReturnType<typeof userEvent.setup>) {
+  await openDoor(user);
   await user.selectOptions(resolutionBox(), "720p");
-  await user.click(door());
-  await user.selectOptions(qualityBox(), "High");
+  await user.selectOptions(fileSizeBox(), "Larger");
   await user.selectOptions(rateBox(), "24 fps");
   // Else the cases below say nothing about forgetting: the picks and the open door are on screen first.
   expect(resolutionBox()).toHaveDisplayValue("720p");
-  expect(qualityBox()).toHaveDisplayValue("High");
+  expect(fileSizeBox()).toHaveDisplayValue("Larger");
   expect(rateBox()).toHaveDisplayValue("24 fps");
   expect(door()).toHaveAttribute("aria-expanded", "true");
 }
 
-/** What an opening starts from: the project's own size and rate, Medium quality, the door closed. */
+/** What an opening starts from: the project's own size and rate, File size Balanced, the door closed. */
 function expectFreshOpening() {
   expect(resolutionBox()).toHaveDisplayValue("Same as project (1920 x 1080)");
   expect(rateBox()).toHaveDisplayValue("Same as project (30 fps)");
-  expect(qualityBox()).toHaveDisplayValue("Medium");
+  expect(fileSizeBox()).toHaveDisplayValue("Balanced");
   expect(door()).toHaveAttribute("aria-expanded", "false");
 }
 
@@ -106,12 +113,14 @@ describe("the Export dialog is the 0.28.0 one unless the menu bar hands it quick
     expect(screen.queryByRole("button", { name: "Advanced settings" })).toBeNull();
   });
 
-  it("draws the new view with quickRoute: the dialog's title and box around a Resolution row, one door, one Cancel and one Export, and nothing of the 0.28.0 settings", () => {
+  it("draws the new view with quickRoute: the dialog's title and box around the Quality | Fast row, one door with Resolution behind it, one Cancel and one Export, and nothing of the 0.28.0 settings", () => {
     render(dialog());
     expect(screen.getByRole("dialog", { name: "export video" })).toBeInTheDocument();
     expect(screen.getAllByRole("heading", { name: "Export video" })).toHaveLength(1);
-    expect(door()).toBeInTheDocument();
-    expect(resolutionBox()).toBeInTheDocument();
+    expect(screen.getByRole("radiogroup", { name: "export choice" })).toBeVisible();
+    expect(door()).toBeVisible();
+    expect(screen.queryByRole("combobox", { name: "resolution" })).toBeNull();
+    expect(resolutionBox()).not.toBeVisible();
     expect(screen.getAllByRole("button", { name: "Export" })).toHaveLength(1);
     expect(screen.getAllByRole("button", { name: "Cancel" })).toHaveLength(1);
 
@@ -126,12 +135,12 @@ describe("the Export dialog is the 0.28.0 one unless the menu bar hands it quick
     expect(screen.queryByRole("radiogroup", { name: "export mode" })).toBeNull();
   });
 
-  it("asks the app about the encoder once for an opening: the view's own look, not that and the dialog's", async () => {
+  it("asks the app about the encoder once for an opening: the view's own look, not that and the dialog's (the speed figure's previews aside)", async () => {
     render(dialog());
     await waitFor(() => expect(decideExportEncoder).toHaveBeenCalled());
     await settle();
-    expect(decideExportEncoder).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(decideExportEncoder).mock.calls[0][0]).toMatchObject({
+    expect(looks()).toHaveLength(1);
+    expect(looks()[0][0]).toMatchObject({
       request: "auto",
       preview: true,
       waitMs: Infinity,
@@ -159,8 +168,8 @@ describe("the Export dialog is the 0.28.0 one unless the menu bar hands it quick
     vi.mocked(decideExportEncoder).mockClear();
     render(dialog());
     await settle();
-    expect(decideExportEncoder).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(decideExportEncoder).mock.calls[0][0]).toEqual(wanted);
+    expect(looks()).toHaveLength(1);
+    expect(looks()[0][0]).toEqual(wanted);
   });
 
   it("Cancel is the dialog's own door: it asks the host to hide the dialog and starts nothing", async () => {
@@ -230,7 +239,7 @@ describe("Export from the new view hands the host what the 0.28.0 dialog hands i
     expect(decideExportEncoder).not.toHaveBeenCalled();
   });
 
-  it("with the person's picks: the size, the quality and the rate they chose, the same object", async () => {
+  it("with the person's picks: the size, the file size and the rate they chose, the same object", async () => {
     const onStartLegacy = vi.fn();
     const legacyView = render(dialog({ quickRoute: false, onStart: onStartLegacy }));
     await settle();
@@ -245,9 +254,9 @@ describe("Export from the new view hands the host what the 0.28.0 dialog hands i
     const user = userEvent.setup();
     render(dialog({ onStart }));
     await settle();
+    await openDoor(user);
     await user.selectOptions(resolutionBox(), "720p");
-    await user.click(door());
-    await user.selectOptions(qualityBox(), "Low");
+    await user.selectOptions(fileSizeBox(), "Smaller");
     await user.selectOptions(rateBox(), "24 fps");
     await settle();
     await user.click(screen.getByRole("button", { name: "Export" }));
@@ -379,11 +388,12 @@ describe("Escape, with the new view", () => {
     fireEvent.keyDown(window, { key: "Escape" });
     expect(onCancel).toHaveBeenCalledTimes(1);
 
-    resolutionBox().focus();
-    await user.keyboard("{Escape}");
+    await user.click(door());
+    await user.keyboard("{Escape}"); // the focus is on the open door
     expect(onCancel).toHaveBeenCalledTimes(2);
 
-    await user.click(door());
+    resolutionBox().focus();
+    expect(resolutionBox()).toHaveFocus();
     await user.keyboard("{Escape}");
     expect(onCancel).toHaveBeenCalledTimes(3);
     expect(onStart).not.toHaveBeenCalled();
@@ -414,7 +424,7 @@ describe("Escape, with the new view", () => {
 });
 
 // The Quality | Fast row: what the view hands the host for each choice, and what the dialog does around a Fast that was picked (an opening, a render, Escape, no prop). Fast starts on its own values for this
-// project (1920 x 1080 at 30: 720p, the project's own rate, Medium) and marks as the person's exactly what they touched.
+// project (1920 x 1080 at 30: 720p, the project's own rate, File size Balanced, which Fast keeps) and marks as the person's exactly what they touched.
 const fastRadio = () => screen.getByRole("radio", { name: "Fast" });
 const qualityRadio = () => screen.getByRole("radio", { name: "Quality" });
 const choiceRow = () => screen.queryByRole("radiogroup", { name: "export choice" });
@@ -422,15 +432,16 @@ const FAST_OWN = { resolution: "720p", quality: "medium", fps: null, mode: null 
 const NOTHING_TOUCHED = { size: false, fps: false, quality: false };
 
 describe("the Quality | Fast row, with the real view", () => {
-  it("is drawn first in the settings, Quality checked and Fast not, before the Resolution row and the door; the 0.28.0 Mode row is not drawn", () => {
+  it("is drawn above the door, Quality checked and Fast not, with Resolution behind the door; the 0.28.0 Mode row is not drawn", () => {
     render(dialog());
     const row = choiceRow()!;
     expect(within(row).getAllByRole("radio")).toHaveLength(2);
     expect(within(row).getByRole("radio", { name: "Quality" })).toBeChecked();
     expect(within(row).getByRole("radio", { name: "Fast" })).not.toBeChecked();
     const FOLLOWING = 4; // Node.DOCUMENT_POSITION_FOLLOWING
-    expect(row.compareDocumentPosition(resolutionBox()) & FOLLOWING).toBeTruthy();
     expect(row.compareDocumentPosition(door()) & FOLLOWING).toBeTruthy();
+    expect(door().compareDocumentPosition(resolutionBox()) & FOLLOWING).toBeTruthy();
+    expect(resolutionBox().closest("#export-advanced")).not.toBeNull();
     expect(screen.queryByRole("radiogroup", { name: "export mode" })).toBeNull();
   });
 
@@ -442,7 +453,8 @@ describe("the Quality | Fast row, with the real view", () => {
     await user.click(fastRadio());
     expect(resolutionBox()).toHaveDisplayValue("720p");
     expect(rateBox()).toHaveDisplayValue("Same as project (30 fps)");
-    expect(qualityBox()).toHaveDisplayValue("Medium");
+    expect(fileSizeBox()).toHaveDisplayValue("Balanced");
+    expect(fileSizeBox()).toBeDisabled();
     await user.click(screen.getByRole("button", { name: "Export" }));
     expect(onStart).toHaveBeenCalledTimes(1);
     expect(onStart.mock.calls[0][0]).toStrictEqual({
@@ -455,39 +467,42 @@ describe("the Quality | Fast row, with the real view", () => {
   it.each([
     {
       name: "the size",
-      pick: async (user: ReturnType<typeof userEvent.setup>) =>
-        user.selectOptions(resolutionBox(), "480p"),
+      pick: async (user: ReturnType<typeof userEvent.setup>) => {
+        await openDoor(user);
+        await user.selectOptions(resolutionBox(), "480p");
+      },
       sent: { resolution: "480p", quality: "medium", fps: null, mode: null },
       explicit: { size: true, fps: false, quality: false },
     },
     {
-      name: "the quality",
+      name: "the file size, which Fast keeps on Balanced: the locked list takes no pick",
       pick: async (user: ReturnType<typeof userEvent.setup>) => {
-        await user.click(door());
-        await user.selectOptions(qualityBox(), "High");
+        await openDoor(user);
+        await user.selectOptions(fileSizeBox(), "Larger").catch(() => undefined);
+        expect(fileSizeBox()).toHaveDisplayValue("Balanced");
       },
-      sent: { resolution: "720p", quality: "high", fps: null, mode: null },
-      explicit: { size: false, fps: false, quality: true },
+      sent: { resolution: "720p", quality: "medium", fps: null, mode: null },
+      explicit: NOTHING_TOUCHED,
     },
     {
       name: "the frame rate",
       pick: async (user: ReturnType<typeof userEvent.setup>) => {
-        await user.click(door());
+        await openDoor(user);
         await user.selectOptions(rateBox(), "24 fps");
       },
       sent: { resolution: "720p", quality: "medium", fps: 24, mode: null },
       explicit: { size: false, fps: true, quality: false },
     },
     {
-      name: "all three",
+      name: "every list",
       pick: async (user: ReturnType<typeof userEvent.setup>) => {
+        await openDoor(user);
         await user.selectOptions(resolutionBox(), "480p");
-        await user.click(door());
-        await user.selectOptions(qualityBox(), "Low");
+        await user.selectOptions(fileSizeBox(), "Smaller").catch(() => undefined);
         await user.selectOptions(rateBox(), "25 fps");
       },
-      sent: { resolution: "480p", quality: "low", fps: 25, mode: null },
-      explicit: { size: true, fps: true, quality: true },
+      sent: { resolution: "480p", quality: "medium", fps: 25, mode: null },
+      explicit: { size: true, fps: true, quality: false },
     },
   ])(
     "marks as the person's exactly what they touched on Fast: $name",
@@ -521,6 +536,7 @@ describe("the Quality | Fast row, with the real view", () => {
 
     onStart.mockClear();
     await user.click(fastRadio());
+    await openDoor(user);
     await user.selectOptions(resolutionBox(), "480p");
     await user.click(qualityRadio());
     expect(resolutionBox()).toHaveDisplayValue("Same as project (1920 x 1080)");
@@ -539,9 +555,9 @@ describe("the Quality | Fast row, with the real view", () => {
     const user = userEvent.setup();
     const view = render(dialog({ onStart }));
     await user.click(fastRadio());
+    await openDoor(user);
     await user.selectOptions(resolutionBox(), "480p");
-    await user.click(door());
-    await user.selectOptions(qualityBox(), "High");
+    await user.selectOptions(rateBox(), "24 fps");
     expect(fastRadio()).toBeChecked();
 
     view.rerender(dialog({ onStart, open: false }));

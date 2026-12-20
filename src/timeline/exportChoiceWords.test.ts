@@ -1,25 +1,27 @@
-// The builders and the words of the Export dialog's Quality / Fast view (exportChoiceWords.ts). The expected text is the owner's copy, written out from the UI spec's strings table (section 2):
-// a word changed in the file, or a builder that drifts from its sentence, fails here. The figure is a typed number from the lab's table; these functions only write it.
+// The builders and the words of the Export dialog's Quality / Fast view (exportChoiceWords.ts). The expected text is the owner's copy, written out from the UI spec's strings table (section 2) and the
+// owner's pick for art-daddy/backlog#609 (the line under the choice, the menus, File size): a word changed in the file, or a builder that drifts from its sentence, fails here.
 import { describe, expect, it } from "vitest";
 
 import {
   CHIP_NOTE_DROPPED_CLAUSES,
   D2_WORDS,
-  QUALITY_WORDS,
+  FILE_SIZE_WORDS,
   RESOLUTION_WORDS,
+  SIZE_NAMES,
+  choiceLineWords,
   describeFigure,
-  figureBrackets,
+  fastKeepsWords,
   figureNumber,
-  figureSpoken,
   formatRate,
+  presetMenuWords,
   questionButtons,
   questionWords,
   rateEntry,
   sameAsProjectRate,
   sameAsProjectSize,
-  summaryWords,
+  sizeName,
+  type ChoiceLineFigures,
 } from "./exportChoiceWords";
-import type { ExportQuality } from "./exportOptions";
 
 describe("D2_WORDS: the owner's copy, word for word (the spec's strings table)", () => {
   it("holds exactly these words and no others", () => {
@@ -28,19 +30,19 @@ describe("D2_WORDS: the owner's copy, word for word (the spec's strings table)",
       choiceQuality: "Quality",
       choiceFast: "Fast",
       choiceGroupName: "export choice",
-      figureTip: "Typical speed-up; your PC may differ.",
       resolutionLabel: "Resolution",
       resolutionName: "resolution",
       door: "Advanced settings",
       lightCompressionLine: "To save time, ArtDaddy will use light compression.",
       rateLabel: "Frame rate",
       rateName: "frame rate",
-      qualityLabel: "Quality",
-      qualityName: "quality",
+      fileSizeLabel: "File size",
+      fileSizeName: "file size",
       chipNotePassed: "Auto: used on this PC. The file is usually larger.",
       chipNotePassedFast: "Auto: used on this PC. The file is usually larger.",
       cancel: "Cancel",
       exportAction: "Export",
+      presetMenuName: "Export choices",
       questionTitle: "Are you sure?",
       questionQuicker: "This is a big export. Fast would be quicker.",
       questionOwnSettings:
@@ -58,7 +60,7 @@ describe("D2_WORDS: the owner's copy, word for word (the spec's strings table)",
     expect(line.indexOf(".")).toBe(line.length - 1);
   });
 
-  it("names the sizes and the qualities as the lists show them", () => {
+  it("names the sizes and the file sizes as the lists show them, and the sizes as the menus say them", () => {
     expect({ ...RESOLUTION_WORDS }).toEqual({
       "2160p": "2160p (4K)",
       "1440p": "1440p",
@@ -66,15 +68,31 @@ describe("D2_WORDS: the owner's copy, word for word (the spec's strings table)",
       "720p": "720p",
       "480p": "480p",
     });
-    expect({ ...QUALITY_WORDS }).toEqual({ high: "High", medium: "Medium", low: "Low" });
+    // the three settings 0.28.0 called High, Medium and Low, by what they do to the file
+    expect({ ...FILE_SIZE_WORDS }).toEqual({ high: "Larger", medium: "Balanced", low: "Smaller" });
+    expect({ ...SIZE_NAMES }).toEqual({
+      2160: "4K",
+      1440: "1440p",
+      1080: "1080p",
+      720: "720p",
+      480: "480p",
+    });
     expect({ ...CHIP_NOTE_DROPPED_CLAUSES }).toEqual({ passedTest: "It passed ArtDaddy's test" });
+  });
+
+  it("uses the word Quality once on the window: the choice; the list that was called Quality is File size", () => {
+    const words = Object.values(D2_WORDS).filter((text) => /\bquality\b/i.test(text));
+    // the choice, and the question's button that names the choice (no screen draws the question)
+    expect(words.sort()).toEqual(["Export at Quality", "Quality"]);
+    expect(D2_WORDS.fileSizeLabel).toBe("File size");
   });
 
   it("is plain text a person can read: ASCII only, straight apostrophes, no stray spaces", () => {
     const all = [
       ...Object.values(D2_WORDS),
       ...Object.values(RESOLUTION_WORDS),
-      ...Object.values(QUALITY_WORDS),
+      ...Object.values(FILE_SIZE_WORDS),
+      ...Object.values(SIZE_NAMES),
       ...Object.values(CHIP_NOTE_DROPPED_CLAUSES),
     ];
     for (const text of all) {
@@ -82,15 +100,6 @@ describe("D2_WORDS: the owner's copy, word for word (the spec's strings table)",
       expect(text).toBe(text.trim());
       expect(text).not.toMatch(/ {2}/);
     }
-  });
-
-  it("gives the Fast choice's tooltip, its hidden description and its brackets from one figure", () => {
-    expect(D2_WORDS.figureTip).toBe("Typical speed-up; your PC may differ.");
-    expect(figureBrackets(4)).toBe("(4x)");
-    expect(figureSpoken(4)).toBe("About 4 times faster.");
-    expect(`${figureSpoken(4)} ${D2_WORDS.figureTip}`).toBe(
-      "About 4 times faster. Typical speed-up; your PC may differ.",
-    );
   });
 });
 
@@ -125,18 +134,25 @@ describe("figureNumber and describeFigure: the figure as the page writes it", ()
     for (const n of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
       expect(figureNumber(n)).toBe("");
       expect(describeFigure(n)).toBe("");
-      expect(figureBrackets(n)).toBe("");
     }
     expect(figureNumber("4" as unknown as number)).toBe("");
   });
+});
 
-  it("puts the figure in brackets for the label and spells it for a screen reader", () => {
-    expect(figureBrackets(4)).toBe("(4x)");
-    expect(figureBrackets(2.5)).toBe("(2.5x)");
-    expect(figureBrackets(3.96)).toBe("(4x)");
-    expect(figureSpoken(4)).toBe("About 4 times faster.");
-    expect(figureSpoken(2.5)).toBe("About 2.5 times faster.");
-    expect(figureSpoken(3.96)).toBe("About 4 times faster.");
+describe("sizeName: a picture as the menus and the line say it", () => {
+  it.each([
+    [3840, 2160, "4K"],
+    [2160, 3840, "4K"],
+    [2560, 1440, "1440p"],
+    [1920, 1080, "1080p"],
+    [1080, 1920, "1080p"],
+    [1080, 1080, "1080p"],
+    [1280, 720, "720p"],
+    [854, 480, "480p"],
+    [1000, 1000, "1000 x 1000"],
+    [1918, 1078, "1918 x 1078"],
+  ])("%s x %s is %s", (width, height, name) => {
+    expect(sizeName(width, height)).toBe(name);
   });
 });
 
@@ -164,104 +180,125 @@ describe("the Resolution and Frame rate entries", () => {
   });
 });
 
-describe("summaryWords: the line under the door (S11, S12, S13), built from what is shown", () => {
-  const line = (
-    projectSizeAndRate: boolean,
-    oneSizeSmaller: boolean,
-    upToFps: number | null,
-    quality: ExportQuality,
-  ): string => summaryWords({ projectSizeAndRate, oneSizeSmaller, upToFps, quality });
+describe("choiceLineWords: the one white line under the choice (the owner's pick, art-daddy/backlog#609)", () => {
+  const figures = (over: Partial<ChoiceLineFigures>): ChoiceLineFigures => ({
+    width: 3840,
+    height: 2160,
+    projectSize: true,
+    fps: 30,
+    upTo: false,
+    projectRate: true,
+    figure: null,
+    ...over,
+  });
 
-  // The lines a person can read, written out: [the size and the rate are the project's own, one size smaller, the cap or null, the quality, the line].
-  const LINES: [boolean, boolean, number | null, ExportQuality, string][] = [
-    [true, false, null, "medium", "Project size and frame rate, Medium quality."],
-    [true, false, null, "high", "Project size and frame rate, High quality."],
-    [true, false, null, "low", "Project size and frame rate, Low quality."],
-    [false, true, null, "medium", "One size smaller, Medium quality."],
-    [false, true, 30, "medium", "One size smaller, up to 30 frames a second, Medium quality."],
-    [false, true, 30, "high", "One size smaller, up to 30 frames a second, High quality."],
-    [false, false, 30, "medium", "Up to 30 frames a second, Medium quality."],
-    [false, false, null, "medium", "Medium quality."],
-    [false, false, null, "high", "High quality."],
-    [false, false, null, "low", "Low quality."],
-    [true, false, 30, "low", "Project size and frame rate, up to 30 frames a second, Low quality."],
+  // The lines a person can read, written out.
+  const LINES: [Partial<ChoiceLineFigures>, string][] = [
+    // Quality on its own settings: the owner's line
+    [{}, "Full 4K (3840 x 2160) at the project's 30 frames a second."],
+    // Fast on its own settings, with this PC's figure and without one: the owner's line
+    [
+      { width: 1920, height: 1080, projectSize: false, upTo: true, figure: 3 },
+      "1080p, up to 30 frames a second, about 3x faster.",
+    ],
+    [
+      { width: 1920, height: 1080, projectSize: false, upTo: true },
+      "1080p, up to 30 frames a second.",
+    ],
+    [
+      { width: 1920, height: 1080, projectSize: false, upTo: true, figure: 1.5 },
+      "1080p, up to 30 frames a second, about 1.5x faster.",
+    ],
+    // a size or a rate picked
+    [{ width: 1280, height: 720, projectSize: false }, "720p at the project's 30 frames a second."],
+    [{ fps: 24, projectRate: false }, "Full 4K (3840 x 2160) at 24 frames a second."],
+    [
+      { width: 1080, height: 1920, projectSize: true, fps: 29.97 },
+      "Full 1080p (1080 x 1920) at the project's 29.97 frames a second.",
+    ],
+    // a project that is no standard size is named by its own width and height
+    [{ width: 1000, height: 1000 }, "Full size (1000 x 1000) at the project's 30 frames a second."],
+    [
+      { width: 1000, height: 562, projectSize: false, fps: 25, projectRate: false },
+      "1000 x 562 at 25 frames a second.",
+    ],
   ];
 
-  it.each(LINES)(
-    "(project's own size and rate %s, one size smaller %s, cap %s, %s) is read as %j",
-    (own, smaller, cap, quality, expected) => {
-      expect(line(own, smaller, cap, quality)).toBe(expected);
-    },
-  );
+  it.each(LINES)("%j is read as %j", (over, expected) => {
+    expect(choiceLineWords(figures(over))).toBe(expected);
+  });
 
-  it("writes the cap it is given, as a person reads a rate (whole as 24, otherwise at most two decimals)", () => {
-    expect(line(false, true, 24, "low")).toBe(
-      "One size smaller, up to 24 frames a second, Low quality.",
+  it("says 'up to' only of Fast's own rate, and 'the project's' only of the project's own", () => {
+    expect(choiceLineWords(figures({ upTo: true, projectRate: true }))).toBe(
+      "Full 4K (3840 x 2160), up to 30 frames a second.",
     );
-    expect(line(false, false, 29.97, "high")).toBe("Up to 29.97 frames a second, High quality.");
-    expect(line(false, false, 23.976, "medium")).toBe(
-      "Up to 23.98 frames a second, Medium quality.",
+    expect(choiceLineWords(figures({ upTo: false, projectRate: false }))).not.toMatch(
+      /up to|project's/,
     );
-    expect(line(false, false, 60, "high")).toBe("Up to 60 frames a second, High quality.");
   });
 
-  // Every input the dialog can give it: the size and the rate are the project's own, or one size smaller, or neither; no cap or a cap; each quality.
-  const QUALITY_NAME = { high: "High", medium: "Medium", low: "Low" } as const;
-  const SIZE_CLAUSES: [boolean, boolean][] = [
-    [true, false],
-    [false, true],
-    [false, false],
-  ];
-  const EVERY_INPUT = SIZE_CLAUSES.flatMap(([own, smaller]) =>
-    [null, 24, 30].flatMap((cap) =>
-      (["high", "medium", "low"] as const).map((quality) => ({
-        projectSizeAndRate: own,
-        oneSizeSmaller: smaller,
-        upToFps: cap,
-        quality,
-      })),
-    ),
-  );
-  const clausesOf = (text: string): string[] => text.slice(0, -1).split(", ");
-
-  it("writes a clause only where it was given it, and the quality's own name last", () => {
-    expect(EVERY_INPUT).toHaveLength(27);
-    for (const input of EVERY_INPUT) {
-      const where = JSON.stringify(input);
-      const text = summaryWords(input);
-      const clauses = clausesOf(text);
-      expect(text.includes("Project size and frame rate"), where).toBe(input.projectSizeAndRate);
-      expect(text.includes("One size smaller"), where).toBe(input.oneSizeSmaller);
-      expect(/up to \d+ frames a second/i.test(text), where).toBe(input.upToFps !== null);
-      expect(clauses[clauses.length - 1], where).toBe(`${QUALITY_NAME[input.quality]} quality`);
-    }
-  });
-
-  it("starts with a capital letter, ends with one full stop and joins its clauses with a comma and a space", () => {
-    for (const input of EVERY_INPUT) {
-      const where = JSON.stringify(input);
-      const text = summaryWords(input);
-      expect(text, where).toMatch(/^[A-Z]/);
-      expect(text.indexOf("."), where).toBe(text.length - 1);
-      const clauses = clausesOf(text);
-      expect(
-        clauses.every((clause) => clause !== "" && clause === clause.trim()),
-        where,
-      ).toBe(true);
-      const given = [input.projectSizeAndRate, input.oneSizeSmaller, input.upToFps !== null];
-      expect(clauses, where).toHaveLength(1 + given.filter(Boolean).length);
-    }
-  });
-
-  it("says nothing of the encoder, the graphics chip or the compression, and its only number is the cap", () => {
-    for (const input of EVERY_INPUT) {
-      const where = JSON.stringify(input);
-      const text = summaryWords(input);
-      expect(text, where).not.toMatch(/compression|chip|graphics|processor|faster|quick|full/i);
-      expect(text.match(/\d+(\.\d+)?/g) ?? [], where).toEqual(
-        input.upToFps === null ? [] : [String(input.upToFps)],
+  it("states a figure only where it is given one that can be written, and never another number than the size, the rate and the figure", () => {
+    expect(choiceLineWords(figures({ figure: Number.NaN }))).not.toMatch(/faster/);
+    for (const figure of [null, 1.5, 2, 3, 7]) {
+      const text = choiceLineWords(
+        figures({ width: 1920, height: 1080, projectSize: false, upTo: true, figure }),
       );
+      expect(text.includes("faster"), String(figure)).toBe(figure !== null);
+      expect(text.match(/\d+(\.\d+)?/g) ?? []).toEqual(
+        figure === null ? ["1080", "30"] : ["1080", "30", String(figure)],
+      );
+      // one sentence, one full stop at its end
+      expect(text.endsWith("."), String(figure)).toBe(true);
+      expect(text.slice(0, -1), String(figure)).not.toMatch(/\.(\s|$)/);
     }
+  });
+
+  it("says nothing of the encoder, the graphics chip, the compression or the file", () => {
+    for (const upTo of [false, true])
+      for (const figure of [null, 3]) {
+        const text = choiceLineWords(figures({ upTo, figure }));
+        expect(text).not.toMatch(/compression|chip|graphics|processor|quick|quality|file/i);
+      }
+  });
+});
+
+describe("presetMenuWords: the top bar's Export menu and the File menu's one-click Fast (the owner's pick, art-daddy/backlog#609)", () => {
+  it("writes the owner's lines: a name, the figure where there is one, the size", () => {
+    expect(presetMenuWords("4K", "1080p", 3)).toEqual({
+      quality: "Quality · 4K",
+      fast: "Fast · 3x · 1080p",
+      fileFast: "Export Fast · 3x · 1080p…",
+    });
+    expect(presetMenuWords("4K", "1080p", 1.5).fast).toBe("Fast · 1.5x · 1080p");
+  });
+
+  it("leaves the figure out where there is none, and a size out where it cannot be read", () => {
+    expect(presetMenuWords("4K", "1080p", null)).toEqual({
+      quality: "Quality · 4K",
+      fast: "Fast · 1080p",
+      fileFast: "Export Fast · 1080p…",
+    });
+    expect(presetMenuWords(null, null, null)).toEqual({
+      quality: "Quality",
+      fast: "Fast",
+      fileFast: "Export Fast…",
+    });
+    expect(presetMenuWords("1080p", "720p", Number.NaN).fast).toBe("Fast · 720p");
+  });
+
+  it("names the choices with the dialog's own words, so the menu and the window cannot drift apart", () => {
+    const words = presetMenuWords("4K", "1080p", 3);
+    expect(words.quality.startsWith(`${D2_WORDS.choiceQuality} · `)).toBe(true);
+    expect(words.fast.startsWith(`${D2_WORDS.choiceFast} · `)).toBe(true);
+    expect(words.fileFast).toBe(`${D2_WORDS.exportAction} ${words.fast}…`);
+  });
+});
+
+describe("fastKeepsWords: the note under the locked File size list", () => {
+  it("names the file size Fast keeps", () => {
+    expect(fastKeepsWords("medium")).toBe("Fast keeps Balanced.");
+    expect(fastKeepsWords("high")).toBe("Fast keeps Larger.");
+    expect(fastKeepsWords("low")).toBe("Fast keeps Smaller.");
   });
 });
 

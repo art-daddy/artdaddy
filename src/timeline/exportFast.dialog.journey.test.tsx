@@ -1,7 +1,9 @@
 // What the NEW Export dialog hands over for a Fast pick, pushed through the real `export` tool, against the same settings typed by hand. Two layers, each comparing two artifacts:
-//  (A) the real ExportSettingsView driven with userEvent (pick Fast, pick a Resolution, a Frame rate, a Quality, press Export): the object it hands to onStart is turned into the tool call the
-//      menu bar makes (callOf) and the real tool runs it on a fresh project of that canvas, with the dialog's route slot;
+//  (A) the real ExportSettingsView driven with userEvent (pick Fast, open Advanced settings, pick a Resolution, a Frame rate, try the File size Fast keeps on Balanced, press Export): the
+//      object it hands to onStart is turned into the tool call the menu bar makes (callOf) and the real tool runs it on a fresh project of that canvas, with the dialog's route slot;
 //  (B) the twin of each case, typed by hand from the owner's table: the same tool, the settings as a person types them, no slot, and the encoder asked for the way a typed export asks for it.
+//      Fast draws the whole timeline at the size it delivers from the start (art-daddy/backlog#609), so where its picture is smaller than the project the command it equals is the typed
+//      export of the project's small twin: the same project on a canvas of that size, at its own rate.
 // The two artifacts are what the app process was handed for each (`submitted[i].args` and `steps`, and the plan's output) and the export's record. Every expected picture, rate and crf is written
 // out from the owner's table below (never computed with the code under test). Nothing runs ffmpeg, reaches a vendor or uses the network.
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
@@ -142,7 +144,8 @@ const workloadOf = (canvas: Canvas): RenderWorkload => ({
 });
 
 type User = ReturnType<typeof userEvent.setup>;
-/** One pick, by the words of the entry the person sees: `fast` / `quality` (the choice row), `size:<entry>`, `rate:<entry>` and `q:<entry>` (the last two are behind the door). */
+/** One pick, by the words of the entry the person sees: `fast` / `quality` (the choice row), `size:<entry>`, `rate:<entry>` and `file:<entry>` (all three behind the door). Under Fast the
+ *  File size list is locked on Balanced, so a `file:` pick there is a try: the list must stay on Balanced. */
 async function pick(user: User, what: string): Promise<void> {
   const [kind, ...rest] = what.split(":");
   const entry = rest.join(":");
@@ -150,13 +153,15 @@ async function pick(user: User, what: string): Promise<void> {
     await user.click(screen.getByRole("radio", { name: kind === "fast" ? "Fast" : "Quality" }));
     return;
   }
-  if (kind === "size") {
-    await user.selectOptions(screen.getByRole("combobox", { name: "resolution" }), entry);
-    return;
-  }
   const door = screen.getByRole("button", { name: "Advanced settings" });
   if (door.getAttribute("aria-expanded") !== "true") await user.click(door);
-  const box = screen.getByRole("combobox", { name: kind === "rate" ? "frame rate" : "quality" });
+  const name = kind === "size" ? "resolution" : kind === "rate" ? "frame rate" : "file size";
+  const box = screen.getByRole("combobox", { name }) as HTMLSelectElement;
+  if (kind === "file" && box.disabled) {
+    await user.selectOptions(box, entry).catch(() => undefined);
+    expect(box.value, `the File size Fast keeps, after trying ${entry}`).toBe("medium");
+    return;
+  }
   await user.selectOptions(box, entry);
 }
 
@@ -228,7 +233,7 @@ const row = (
 const canvasName = (c: Canvas) => `${c.w}x${c.h}@${c.fps}`;
 const SAME = (c: Canvas) => `size:Same as project (${c.w} x ${c.h})`;
 const SAME_RATE = (c: Canvas) => `rate:Same as project (${c.fps} fps)`;
-/** Fast then Quality again: no route, the project's own picture at Medium. */
+/** Fast then Quality again: no route, the project's own picture at Balanced (the tool's medium). */
 const backToQuality = (canvas: Canvas, picks: string[] = []): Row => ({
   name: `${canvasName(canvas)}: ${picks.length ? "picks, then" : "Fast, then"} Quality again`,
   canvas,
@@ -259,18 +264,24 @@ const ROWS: Row[] = [
     pic(1920, 1080, 60),
   ),
   row("rate 24", UHD60, ["fast", "rate:24 fps"], "f", ["1080p", 24, "medium"], pic(1920, 1080, 24)),
-  row("quality High", UHD60, ["fast", "q:High"], "q", ["1080p", 30, "high"], pic(1920, 1080, 30)),
-  row("quality Low", UHD60, ["fast", "q:Low"], "q", ["1080p", 30, "low"], pic(1920, 1080, 30)),
   row(
-    "all three: 1440p, 24, High",
+    "File size Larger tried: Fast keeps Balanced",
     UHD60,
-    ["fast", "size:1440p", "rate:24 fps", "q:High"],
-    "sfq",
-    ["1440p", 24, "high"],
+    ["fast", "file:Larger"],
+    "",
+    ["1080p", 30, "medium"],
+    pic(1920, 1080, 30),
+  ),
+  row(
+    "every list: 1440p, 24, File size Larger tried",
+    UHD60,
+    ["fast", "size:1440p", "rate:24 fps", "file:Larger"],
+    "sf",
+    ["1440p", 24, "medium"],
     pic(2560, 1440, 24),
   ),
   backToQuality(UHD60),
-  backToQuality(UHD60, ["size:720p", "rate:24 fps", "q:Low"]),
+  backToQuality(UHD60, ["size:720p", "rate:24 fps", "file:Smaller"]),
   // 1920x1080 at 30: Fast is 720p at 30. Rates listed below 30: 25, 24. Sizes: 720p, 480p.
   row("nothing set", HD30, ["fast"], "", ["720p", 30, "medium"], pic(1280, 720, 30)),
   row("size Same", HD30, ["fast", SAME(HD30)], "s", ["source", 30, "medium"], pic(1920, 1080, 30)),
@@ -284,14 +295,20 @@ const ROWS: Row[] = [
     pic(1280, 720, 30),
   ),
   row("rate 24", HD30, ["fast", "rate:24 fps"], "f", ["720p", 24, "medium"], pic(1280, 720, 24)),
-  row("quality High", HD30, ["fast", "q:High"], "q", ["720p", 30, "high"], pic(1280, 720, 30)),
-  row("quality Low", HD30, ["fast", "q:Low"], "q", ["720p", 30, "low"], pic(1280, 720, 30)),
   row(
-    "all three: 480p, 24, Low",
+    "File size Smaller tried: Fast keeps Balanced",
     HD30,
-    ["fast", "size:480p", "rate:24 fps", "q:Low"],
-    "sfq",
-    ["480p", 24, "low"],
+    ["fast", "file:Smaller"],
+    "",
+    ["720p", 30, "medium"],
+    pic(1280, 720, 30),
+  ),
+  row(
+    "every list: 480p, 24, File size Smaller tried",
+    HD30,
+    ["fast", "size:480p", "rate:24 fps", "file:Smaller"],
+    "sf",
+    ["480p", 24, "medium"],
     pic(854, 480, 24),
   ),
   backToQuality(HD30),
@@ -299,14 +316,12 @@ const ROWS: Row[] = [
   row("nothing set", HD24, ["fast"], "", ["720p", 24, "medium"], pic(1280, 720, 24)),
   row("size Same", HD24, ["fast", SAME(HD24)], "s", ["source", 24, "medium"], pic(1920, 1080, 24)),
   row("size 480p", HD24, ["fast", "size:480p"], "s", ["480p", 24, "medium"], pic(854, 480, 24)),
-  row("quality High", HD24, ["fast", "q:High"], "q", ["720p", 24, "high"], pic(1280, 720, 24)),
-  row("quality Low", HD24, ["fast", "q:Low"], "q", ["720p", 24, "low"], pic(1280, 720, 24)),
   row(
-    "size 480p and quality Low",
+    "size 480p, File size Smaller tried",
     HD24,
-    ["fast", "size:480p", "q:Low"],
-    "sq",
-    ["480p", 24, "low"],
+    ["fast", "size:480p", "file:Smaller"],
+    "s",
+    ["480p", 24, "medium"],
     pic(854, 480, 24),
   ),
   backToQuality(HD24),
@@ -345,27 +360,24 @@ const ROWS: Row[] = [
     pic(720, 1280, 24),
   ),
   row(
-    "quality High",
+    "every list: 480p, 24, File size Larger tried",
     VERTICAL30,
-    ["fast", "q:High"],
-    "q",
-    ["720p", 30, "high"],
-    pic(720, 1280, 30),
-  ),
-  row("quality Low", VERTICAL30, ["fast", "q:Low"], "q", ["720p", 30, "low"], pic(720, 1280, 30)),
-  row(
-    "all three: 480p, 24, High",
-    VERTICAL30,
-    ["fast", "size:480p", "rate:24 fps", "q:High"],
-    "sfq",
-    ["480p", 24, "high"],
+    ["fast", "size:480p", "rate:24 fps", "file:Larger"],
+    "sf",
+    ["480p", 24, "medium"],
     pic(480, 854, 24),
   ),
   backToQuality(VERTICAL30),
-  // 854x480 at 24: there is no smaller size and no lower rate, so Fast changes only the encoder; the dialog has no Resolution or Frame rate to pick.
+  // 854x480 at 24: there is no smaller size and no lower rate, so Fast changes only the encoder; the dialog has no Resolution or Frame rate to pick, only the File size Fast keeps.
   row("nothing set", SD24, ["fast"], "", ["source", 24, "medium"], pic(854, 480, 24)),
-  row("quality High", SD24, ["fast", "q:High"], "q", ["source", 24, "high"], pic(854, 480, 24)),
-  row("quality Low", SD24, ["fast", "q:Low"], "q", ["source", 24, "low"], pic(854, 480, 24)),
+  row(
+    "File size Larger tried: Fast keeps Balanced",
+    SD24,
+    ["fast", "file:Larger"],
+    "",
+    ["source", 24, "medium"],
+    pic(854, 480, 24),
+  ),
   backToQuality(SD24),
   // 1366x768 at 30, an odd size: Fast is 720p at 30 (1280x720). Sizes: 720p, 480p. Rates: 25, 24.
   row("nothing set", WXGA30, ["fast"], "", ["720p", 30, "medium"], pic(1280, 720, 30)),
@@ -387,14 +399,12 @@ const ROWS: Row[] = [
     pic(1280, 720, 30),
   ),
   row("rate 24", WXGA30, ["fast", "rate:24 fps"], "f", ["720p", 24, "medium"], pic(1280, 720, 24)),
-  row("quality High", WXGA30, ["fast", "q:High"], "q", ["720p", 30, "high"], pic(1280, 720, 30)),
-  row("quality Low", WXGA30, ["fast", "q:Low"], "q", ["720p", 30, "low"], pic(1280, 720, 30)),
   row(
-    "all three: 480p, 24, Low",
+    "every list: 480p, 24, File size Smaller tried",
     WXGA30,
-    ["fast", "size:480p", "rate:24 fps", "q:Low"],
-    "sfq",
-    ["480p", 24, "low"],
+    ["fast", "size:480p", "rate:24 fps", "file:Smaller"],
+    "sf",
+    ["480p", 24, "medium"],
     pic(854, 480, 24),
   ),
   backToQuality(WXGA30),
@@ -418,14 +428,12 @@ const ROWS: Row[] = [
     pic(1920, 1080, 50),
   ),
   row("rate 24", QHD50, ["fast", "rate:24 fps"], "f", ["1080p", 24, "medium"], pic(1920, 1080, 24)),
-  row("quality High", QHD50, ["fast", "q:High"], "q", ["1080p", 25, "high"], pic(1920, 1080, 25)),
-  row("quality Low", QHD50, ["fast", "q:Low"], "q", ["1080p", 25, "low"], pic(1920, 1080, 25)),
   row(
-    "all three: 720p, 24, High",
+    "every list: 720p, 24, File size Larger tried",
     QHD50,
-    ["fast", "size:720p", "rate:24 fps", "q:High"],
-    "sfq",
-    ["720p", 24, "high"],
+    ["fast", "size:720p", "rate:24 fps", "file:Larger"],
+    "sf",
+    ["720p", 24, "medium"],
     pic(1280, 720, 24),
   ),
   backToQuality(QHD50),
@@ -459,6 +467,21 @@ async function bothWays(settings: ExportSettings, row: Row, chip: boolean, engin
   return { viaDialog, byHand };
 }
 
+/** The typed export of the project's small twin: the same project on a canvas of the size Fast delivers, at the project's own rate, with the typed rate and quality, and the encoder asked for
+ *  the way a typed export asks for it. Fast draws the whole timeline at that size from the start (art-daddy/backlog#609), so this is the command it must equal. */
+async function smallTwin(row: Row, chip: boolean, engine: ExportEngine) {
+  const [, rate, quality] = row.typed;
+  return observe({
+    canvas: { w: row.want.width, h: row.want.height, fps: row.canvas.fps },
+    args: { resolution: "source", fps: rate, quality },
+    mode: chip ? "fast" : "quality",
+    chip,
+    engine,
+  });
+}
+/** A picture's size as a command or a staged graph names it. */
+const sizeIn = (w: number, h: number) => new RegExp(`\\b${w}[x:]${h}\\b`);
+
 describe("A and B. the dialog's pick, through the real export tool, is the export typed by hand", () => {
   it.each(ROWS)(
     "$name",
@@ -488,28 +511,37 @@ describe("A and B. the dialog's pick, through the real export tool, is the expor
           expect(viaDialog.output, where).toEqual(row.want);
           expect(byHand.output, where).toEqual(row.want);
 
-          // (2) the command the app process was handed.
+          // (2) the command the app process was handed, and the files staged beside it. A Fast picture smaller than the project is drawn at that size from the start, so the
+          // typed export it equals is the one of the project's small twin; Fast at the project's own size equals the typed export of the project itself.
+          const own = row.want.width === row.canvas.w && row.want.height === row.canvas.h;
+          const typed = !fast || own ? byHand : await smallTwin(row, chip, engine);
+          expect(typed.output, where).toEqual(row.want);
           if (!fast) {
             expect(viaDialog.command, where).toEqual(byHand.command);
             expect(textOf(viaDialog.command), where).not.toContain("veryfast");
           } else if (chip) {
-            expect(viaDialog.command, where).toEqual(byHand.command);
-            expect([viaDialog.codec, byHand.codec], where).toEqual(["h264_amf", "h264_amf"]);
+            expect(viaDialog.command, where).toEqual(typed.command);
+            expect([viaDialog.codec, typed.codec], where).toEqual(["h264_amf", "h264_amf"]);
           } else {
-            expect(withoutPreset(viaDialog.command), where).toEqual(byHand.command);
+            expect(withoutPreset(viaDialog.command), where).toEqual(typed.command);
             expect(after(viaDialog.command, "-preset"), where).toBe("veryfast");
-            expect(after(byHand.command, "-preset"), where).toBeUndefined();
-            expect([viaDialog.codec, byHand.codec], where).toEqual(["libx264", "libx264"]);
+            expect(after(typed.command, "-preset"), where).toBeUndefined();
+            expect([viaDialog.codec, typed.codec], where).toEqual(["libx264", "libx264"]);
           }
+          expect(viaDialog.staged, where).toEqual(typed.staged);
 
-          // (3) the command is not empty or trivially equal: it names the picture, the rate and (on the processor) the quality.
+          // (3) the command is not empty or trivially equal: it names the picture, the rate and (on the processor) the quality. Smaller than the project, the project's own size is named
+          // nowhere in what Fast was handed, while the export typed at the project's canvas draws it.
           expect(viaDialog.command.args.length, where).toBeGreaterThan(10);
           expect(after(viaDialog.command, "-r"), where).toBe(String(row.want.fps));
-          const own = row.want.width === row.canvas.w && row.want.height === row.canvas.h;
-          if (!own)
-            expect(textOf(viaDialog.command), where).toContain(
-              `scale=${row.want.width}:${row.want.height}`,
+          if (!own) {
+            const text = textOf(viaDialog.command, viaDialog.staged);
+            expect(text, where).toMatch(sizeIn(row.want.width, row.want.height));
+            expect(text, where).not.toMatch(sizeIn(row.canvas.w, row.canvas.h));
+            expect(textOf(byHand.command, byHand.staged), where).toMatch(
+              sizeIn(row.canvas.w, row.canvas.h),
             );
+          }
           if (!chip) expect(after(viaDialog.command, "-crf"), where).toBe(CRF[quality]);
 
           // (4) the record says route quick for Fast and has no route key otherwise.
@@ -608,9 +640,12 @@ describe("C. the flags of the slot are the dialog's word on what the person set,
     const rate = callOf(await dialogGives(UHD60, ["fast", "rate:24 fps"]));
     const ran = await observe({ canvas: HD30, ...rate });
     expect(ran.output).toEqual(pic(1280, 720, 24));
-    const typed = { resolution: "720p", fps: 24, quality: "medium" };
-    const byHand = await observe({ canvas: HD30, args: typed, mode: "quality" });
+    // Drawn at the size it delivers: the typed export it equals is the one of the project's small twin, 1280x720 at the project's 30.
+    const typed = { resolution: "source", fps: 24, quality: "medium" };
+    const twin = { w: 1280, h: 720, fps: 30 };
+    const byHand = await observe({ canvas: twin, args: typed, mode: "quality" });
     expect(withoutPreset(ran.command)).toEqual(byHand.command);
+    expect(ran.staged).toEqual(byHand.staged);
     const size = callOf(await dialogGives(UHD60, ["fast", "size:480p"]));
     expect((await observe({ canvas: HD30, ...size })).output).toEqual(pic(854, 480, 30));
   });
@@ -629,11 +664,12 @@ describe("C. the flags of the slot are the dialog's word on what the person set,
     const ran = await observe({ canvas: HD30, ...call });
     expect(ran.output).toEqual(pic(1280, 720, 30));
     const byHand = await observe({
-      canvas: HD30,
-      args: { resolution: "720p", fps: 30, quality: "medium" },
+      canvas: { w: 1280, h: 720, fps: 30 },
+      args: { resolution: "source", fps: 30, quality: "medium" },
       mode: "quality",
     });
     expect(withoutPreset(ran.command)).toEqual(byHand.command);
+    expect(ran.staged).toEqual(byHand.staged);
   });
 });
 
@@ -747,15 +783,26 @@ describe("E. the chat and MCP doors never take Fast", () => {
         } else expect(after(asked.command, "-crf"), where).toBe("23");
         expect(asked.running, where).not.toHaveProperty("route");
         expect(asked.done, where).not.toHaveProperty("route");
-        // What the slot adds: on the processor the same call with Fast's slot is this command plus the faster setting. With a chip an export nobody pinned is already on the chip, so the slot
-        // adds no more to the command than the route its record carries (the export of the doors has none).
+        // What the slot adds: Fast draws the whole timeline at the size it delivers from the start (art-daddy/backlog#609), so on the processor the same call with Fast's slot is the command
+        // of the same values typed for the project's small twin (1920x1080 at the project's 60) plus the faster setting. With a chip an export nobody pinned is already on the chip, so
+        // there the slot changes the drawing, not the encoder.
         const slot = callOf(await dialogGives(UHD60, ["fast"])).slot;
         const fast = await observe({ canvas: UHD60, args: shown, slot, chip, surface });
         expect(fast.running.route, where).toBe("quick");
+        expect(fast.output, where).toEqual(pic(1920, 1080, 30));
+        expect(fast.command, where).not.toEqual(asked.command);
         if (chip) expect(fast.codec, where).toBe("h264_amf");
         else {
-          expect(withoutPreset(fast.command)).toEqual(asked.command);
-          expect(after(fast.command, "-preset")).toBe("veryfast");
+          const twin = { w: 1920, h: 1080, fps: UHD60.fps };
+          const small = await observe({
+            canvas: twin,
+            args: { ...shown, resolution: "source" },
+            chip,
+            surface,
+          });
+          expect(withoutPreset(fast.command), where).toEqual(small.command);
+          expect(fast.staged, where).toEqual(small.staged);
+          expect(after(fast.command, "-preset"), where).toBe("veryfast");
         }
       }
     },

@@ -26,6 +26,14 @@ import { useProjectNotice } from "../store/projectNotice";
 import { withImportBatch, withImportJob } from "../store/importJobs";
 import { useProjects } from "../store/projects";
 import { frameAtSeconds } from "../timeline/frames";
+import {
+  presetMenuFor,
+  presetPayload,
+  projectFacts,
+  type Choice,
+} from "../timeline/exportChoiceView";
+import { D2_WORDS } from "../timeline/exportChoiceWords";
+import { fastSpeedRatio } from "../timeline/fastFigure";
 import { summarizeRenderWorkload, type RenderWorkload } from "../timeline/renderPlan";
 import ExportDialog, { type ExportSettings } from "./ExportDialog";
 import { DiscordIcon } from "./DiscordIcon";
@@ -41,6 +49,9 @@ import ReportProblemDialog from "./ReportProblemDialog";
 import { Button, cn, Overlay } from "./ui";
 
 type Item = "sep" | { label: string; shortcut?: string; onClick: () => void; disabled?: boolean };
+
+/** The `open` value of the top bar's one-click export menu (not a menu of the bar's own list). */
+const EXPORT_PRESETS = "export-presets";
 
 export default function MenuBar() {
   const [open, setOpen] = useState<string | null>(null);
@@ -58,17 +69,40 @@ export default function MenuBar() {
   const [exportWorkload, setExportWorkload] = useState<RenderWorkload | null>(null);
   // Whether the dialog draws the new settings view (the switch `quick_route`), read once as the dialog opens so that it cannot change in the middle of an opening.
   const [exportQuickRoute, setExportQuickRoute] = useState(false);
-  const openExport = () => {
-    let workload: RenderWorkload | null = null;
+  // The open project's size and layers now; null where there is none, or it cannot be read (a courtesy figure: a project it cannot read just gets none).
+  const workloadNow = (): RenderWorkload | null => {
     try {
       const timeline = useEditor.getState().timeline;
-      workload = timeline ? summarizeRenderWorkload(timeline) : null;
+      return timeline ? summarizeRenderWorkload(timeline) : null;
     } catch {
-      workload = null; // a courtesy figure: a project it cannot read just gets none
+      return null;
     }
-    setExportWorkload(workload);
+  };
+  const openExport = () => {
+    setExportWorkload(workloadNow());
     setExportQuickRoute(exportFlag("quick_route"));
     setExportOpen(true);
+  };
+  // The one-click Quality and Fast (art-daddy/backlog#609): the top bar's arrow menu and the File menu's Fast item, drawn while the switch `quick_route` is on. Their words are read as a menu that
+  // carries them opens: each preset's size at once, Fast's speed figure when this PC's two estimates answer (none until then, and none where either is not measured).
+  const [presetWords, setPresetWords] = useState<ReturnType<typeof presetMenuFor> | null>(null);
+  const presetAsk = useRef(0);
+  const readPresets = () => {
+    const ask = ++presetAsk.current;
+    if (!exportFlag("quick_route")) {
+      setPresetWords(null);
+      return;
+    }
+    const workload = workloadNow();
+    const facts = projectFacts(workload, workload?.durationSeconds);
+    setPresetWords(presetMenuFor(facts, null));
+    if (!workload || !facts) return;
+    void fastSpeedRatio(workload, useExportJob.getState().calibrations)
+      .catch(() => null)
+      .then((ratio) => {
+        if (presetAsk.current === ask && ratio !== null)
+          setPresetWords(presetMenuFor(facts, ratio));
+      });
   };
   const [toast, setToast] = useState<string | null>(null);
   const notice = useProjectNotice((s) => s.message);
@@ -116,6 +150,8 @@ export default function MenuBar() {
   const ed = () => useEditor.getState();
   const hasProject = Boolean(projectId);
   const hasSel = Boolean(selection);
+  // The top bar's arrow beside Export (art-daddy/backlog#609): drawn with a project while the switch for Fast is on.
+  const presetsOn = hasProject && exportFlag("quick_route");
 
   const splitAtPlayhead = () => {
     const s = ed();
@@ -291,6 +327,17 @@ export default function MenuBar() {
     }
   };
 
+  // A one-click preset: the Save As box, then the export on the preset's own settings for the project as it is at the click; no window. While an export runs it opens the window, as Export Video
+  // does then.
+  const exportPreset = (choice: Choice) => {
+    if (exportRunning()) {
+      openExport();
+      return;
+    }
+    const workload = workloadNow();
+    void exportVideo(presetPayload(choice, projectFacts(workload, workload?.durationSeconds)));
+  };
+
   const exportBundle = async () => {
     const store = ed().store;
     if (!store) return;
@@ -438,6 +485,15 @@ export default function MenuBar() {
         onClick: () => openExport(),
         disabled: !hasProject,
       },
+      ...(presetWords
+        ? ([
+            {
+              label: presetWords.fileFast,
+              onClick: () => exportPreset("fast"),
+              disabled: !hasProject,
+            },
+          ] as Item[])
+        : []),
       {
         label: "Export Project Bundle (.zip)…",
         onClick: () => void exportBundle(),
@@ -571,8 +627,15 @@ export default function MenuBar() {
         {Object.entries(menus).map(([name, items]) => (
           <div key={name} className="relative">
             <button
-              onClick={() => setOpen((o) => (o === name ? null : name))}
-              onPointerEnter={() => open && setOpen(name)}
+              onClick={() => {
+                if (open !== name && name === "File") readPresets();
+                setOpen((o) => (o === name ? null : name));
+              }}
+              onPointerEnter={() => {
+                if (!open || open === name) return;
+                if (name === "File") readPresets();
+                setOpen(name);
+              }}
               className={cn(
                 "rounded px-2 py-0.5 hover:bg-neutral-800",
                 open === name && "bg-neutral-800",
@@ -630,14 +693,60 @@ export default function MenuBar() {
             </button>
           )}
           {hasProject && (
-            <button
-              onClick={() => openExport()}
-              aria-label="Export video"
-              title="Export video"
-              className="rounded px-2 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800"
-            >
-              Export
-            </button>
+            <div className="relative flex items-center">
+              <button
+                onClick={() => openExport()}
+                aria-label="Export video"
+                title="Export video"
+                className={cn(
+                  "rounded px-2 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800",
+                  presetsOn && "rounded-r-none",
+                )}
+              >
+                Export
+              </button>
+              {presetsOn && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (open !== EXPORT_PRESETS) readPresets();
+                    setOpen((o) => (o === EXPORT_PRESETS ? null : EXPORT_PRESETS));
+                  }}
+                  aria-haspopup="menu"
+                  aria-expanded={open === EXPORT_PRESETS}
+                  aria-label={D2_WORDS.presetMenuName}
+                  title={D2_WORDS.presetMenuName}
+                  className={cn(
+                    "rounded rounded-l-none border-l border-edge px-1.5 py-0.5 text-[11px] text-neutral-300 hover:bg-neutral-800",
+                    open === EXPORT_PRESETS && "bg-neutral-800",
+                  )}
+                >
+                  <span aria-hidden="true">▾</span>
+                </button>
+              )}
+              {presetsOn && open === EXPORT_PRESETS && presetWords && (
+                <div
+                  role="menu"
+                  aria-label={D2_WORDS.presetMenuName}
+                  className="absolute right-0 top-full z-50 mt-0.5 min-w-[210px] rounded-md border border-edge bg-neutral-900 py-1 shadow-xl"
+                >
+                  {(["quality", "fast"] as const).map((choice) => (
+                    <button
+                      key={choice}
+                      type="button"
+                      role="menuitem"
+                      onClick={() => {
+                        setOpen(null);
+                        exportPreset(choice);
+                      }}
+                      className="flex w-full items-center whitespace-nowrap px-3 py-1 text-left hover:bg-accent/80 hover:text-white"
+                    >
+                      {presetWords[choice]}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
           )}
           {hasProject && dirty && (
             <span

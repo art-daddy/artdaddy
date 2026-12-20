@@ -1,13 +1,18 @@
 // T3 and T4 of the D2 UI spec (section 5): the words of the settings view, as a whole-screen WHITELIST and not a search, and the words that must never be drawn. Both run in the two states of the view:
 // without the choice row (`fastChoice` false: the Quality-only screen, which must stay as it was) and with it (the default).
-// T3: with the door closed the visible text of the view is exactly (the words "Quality" and "Fast" of the choice row where it is drawn,) Resolution (where the list has two entries), the select's own text, "Advanced
-//     settings", Cancel and Export, plus, where Off is saved on a PC with a chip, the line under the door that says so and its one button (#608); with the door open it gains only the line under the door (the
-//     row's state, where a project can be read), the light-compression line (where the app's look says it will use that setting), Frame rate and its select (where drawn), Quality and Medium, and the chip row
-//     where a chip was found (with "(slower)" beside Off where the chip passed its test), and the #608 line is gone. The expected lists are written out below, by hand, for each project.
+// T3: with the door closed the visible text of the view is exactly: without the choice row, Resolution (where the list has two entries) and the select's own text, "Advanced settings", Cancel and Export;
+//     with the row, the words "Quality" and "Fast" of the toggle and the one white line under it (where a project can be read) in place of Resolution, which is behind the door (the owner's pick for
+//     art-daddy/backlog#609, variant (ii)); plus, where Off is saved on a PC with a chip, the line under the door that says so and its one button (#608). With the door open it gains only the
+//     light-compression line (where the app's look says it will use that setting), Resolution and its select (with the row, where the list has two entries), Frame rate and its select (where drawn),
+//     File size and Balanced, and the chip row where a chip was found (with "(slower)" beside Off where the chip passed its test), and the #608 line is gone. The expected lists are written out below,
+//     by hand, for each project and each state.
 // T4: nothing of the "never drawn" list is in the DOM at all, hidden or not, closed or open, on Quality and on Fast: the Mode row, the estimate line, "Never upscales", the 0.28.0 quality hints, any figure of minutes or
-//     MB, any speed figure, any tooltip, the question, and EVERY retired name. With the row the radiogroup "export choice" with exactly the radios "Quality" and "Fast" is allowed; without it, neither exists.
-// Mutants this file must kill: an extra sentence in the normal view; the 0.28.0 Mode row, estimate or hints drawn; a Resolution row for a project with no smaller size; the light-compression line drawn where the look does
-// not want it; a figure or a tooltip on Fast; the row drawn with fastChoice false; the #608 line missing with Off saved, drawn with the door open, or carrying more than its sentence and one button.
+//     MB, a speed figure where this PC has measured nothing (the figure in the line under Fast is this PC's own and needs both estimates measured: ExportSettingsView.line.test.tsx), any tooltip, the
+//     question, and EVERY retired name. With the row the radiogroup "export choice" with exactly the radios "Quality" and "Fast" is allowed, and the word Fast stands there and, under Fast, in the
+//     locked File size list's note alone; without the row neither exists.
+// Mutants this file must kill: an extra sentence in the normal view; the 0.28.0 Mode row, estimate or hints drawn; a Resolution row for a project with no smaller size, or in front of the door beside the
+// toggle; the light-compression line drawn where the look does not want it; a figure in the line where nothing was measured, or a description on Fast; the row drawn with fastChoice false; the #608 line
+// missing with Off saved, drawn with the door open, or carrying more than its sentence and one button.
 import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -128,6 +133,8 @@ const CHIP_OFF_NOTE =
   "Off: the graphics chip is not tested, offered or used on this PC. Everything runs on the processor.";
 /** The line under the closed door with Off saved on a PC whose chip was never tested, and its one button (#608). */
 const CHIP_OFF_LINE = "Graphics chip is off, so exports use the processor.";
+/** The note under the File size list while Fast is chosen: the list is locked on Fast's own. */
+const FAST_KEEPS = "Fast keeps Balanced.";
 const TURN_ON = "Turn it back on";
 
 const settleAll = () =>
@@ -159,27 +166,18 @@ async function show(
   return { ...view, user: userEvent.setup() };
 }
 
-/** The two states of the view: the Quality-only screen (no row) and the default one (the row first, a line behind the door). */
+/** The two states of the view: the Quality-only screen (no row: Resolution in front) and the default one (the toggle and its line just above the door, Resolution behind it). */
 const STATES = [
   { state: "without the choice row (fastChoice false)", row: false },
   { state: "with the choice row (the default)", row: true },
 ] as const;
-const ROW_WORDS = ["Quality", "Fast"];
-/** The line under the door at the start of a Quality export of a project that can be read. */
-const START_LINE = "Project size and frame rate, Medium quality.";
-/** The words of the Quality-only screen with the door closed, as the state draws them: the choice row's two words come first. */
-const closedOf = (words: string[], row: boolean): string[] =>
-  row ? [...ROW_WORDS, ...words] : words;
-/** The words with the door open: the line under the door follows the door where the row is drawn and a project can be read, then `extra` (the light-compression line), then the rows. */
-function openOf(
-  words: string[],
-  row: boolean,
-  hasProject: boolean,
-  extra: string[] = [],
-): string[] {
-  const at = words.indexOf("Advanced settings") + 1;
-  const behind = row && hasProject ? [START_LINE] : [];
-  return closedOf([...words.slice(0, at), ...behind, ...extra, ...words.slice(at)], row);
+/** The line under the toggle for the default project on Quality. */
+const LINE = "Full 1080p (1080 x 1920) at the project's 30 frames a second.";
+/** `list` with `words` put right after its first `anchor`. */
+function insertAfter(list: string[], anchor: string, words: string[]): string[] {
+  const at = list.indexOf(anchor) + 1;
+  if (at === 0) throw new Error(`no ${anchor} in ${JSON.stringify(list)}`);
+  return [...list.slice(0, at), ...words, ...list.slice(at)];
 }
 
 const door = () => screen.getByRole("button", { name: "Advanced settings" });
@@ -232,10 +230,12 @@ beforeEach(() => {
 interface Project {
   name: string;
   workload: RenderWorkload | null;
-  /** Visible words with the door closed. */
+  /** Visible words without the choice row, with the door closed and open. */
   closed: string[];
-  /** Visible words with the door open. */
   open: string[];
+  /** Visible words with the choice row (the default), with the door closed and open. */
+  rowClosed: string[];
+  rowOpen: string[];
   /** The options of each select, by accessible name; null: the select is not drawn at all. */
   resolution: string[] | null;
   rate: string[] | null;
@@ -258,8 +258,23 @@ const PROJECTS: Project[] = [
       "Advanced settings",
       "Frame rate",
       "Same as project (30 fps)",
+      "File size",
+      "Balanced",
+      "Cancel",
+      "Export",
+    ],
+    rowClosed: ["Quality", "Fast", LINE, "Advanced settings", "Cancel", "Export"],
+    rowOpen: [
       "Quality",
-      "Medium",
+      "Fast",
+      LINE,
+      "Advanced settings",
+      "Resolution",
+      "Same as project (1080 x 1920)",
+      "Frame rate",
+      "Same as project (30 fps)",
+      "File size",
+      "Balanced",
       "Cancel",
       "Export",
     ],
@@ -282,8 +297,30 @@ const PROJECTS: Project[] = [
       "Advanced settings",
       "Frame rate",
       "Same as project (60 fps)",
+      "File size",
+      "Balanced",
+      "Cancel",
+      "Export",
+    ],
+    rowClosed: [
       "Quality",
-      "Medium",
+      "Fast",
+      "Full 4K (3840 x 2160) at the project's 60 frames a second.",
+      "Advanced settings",
+      "Cancel",
+      "Export",
+    ],
+    rowOpen: [
+      "Quality",
+      "Fast",
+      "Full 4K (3840 x 2160) at the project's 60 frames a second.",
+      "Advanced settings",
+      "Resolution",
+      "Same as project (3840 x 2160)",
+      "Frame rate",
+      "Same as project (60 fps)",
+      "File size",
+      "Balanced",
       "Cancel",
       "Export",
     ],
@@ -298,8 +335,28 @@ const PROJECTS: Project[] = [
       "Advanced settings",
       "Frame rate",
       "Same as project (30 fps)",
+      "File size",
+      "Balanced",
+      "Cancel",
+      "Export",
+    ],
+    rowClosed: [
       "Quality",
-      "Medium",
+      "Fast",
+      "Full 480p (854 x 480) at the project's 30 frames a second.",
+      "Advanced settings",
+      "Cancel",
+      "Export",
+    ],
+    rowOpen: [
+      "Quality",
+      "Fast",
+      "Full 480p (854 x 480) at the project's 30 frames a second.",
+      "Advanced settings",
+      "Frame rate",
+      "Same as project (30 fps)",
+      "File size",
+      "Balanced",
       "Cancel",
       "Export",
     ],
@@ -320,8 +377,28 @@ const PROJECTS: Project[] = [
       "Resolution",
       "Same as project (1920 x 1080)",
       "Advanced settings",
+      "File size",
+      "Balanced",
+      "Cancel",
+      "Export",
+    ],
+    rowClosed: [
       "Quality",
-      "Medium",
+      "Fast",
+      "Full 1080p (1920 x 1080) at the project's 24 frames a second.",
+      "Advanced settings",
+      "Cancel",
+      "Export",
+    ],
+    rowOpen: [
+      "Quality",
+      "Fast",
+      "Full 1080p (1920 x 1080) at the project's 24 frames a second.",
+      "Advanced settings",
+      "Resolution",
+      "Same as project (1920 x 1080)",
+      "File size",
+      "Balanced",
       "Cancel",
       "Export",
     ],
@@ -329,10 +406,12 @@ const PROJECTS: Project[] = [
     rate: null,
   },
   {
-    name: "no project",
+    name: "no project (no line under the toggle)",
     workload: null,
     closed: ["Advanced settings", "Cancel", "Export"],
-    open: ["Advanced settings", "Quality", "Medium", "Cancel", "Export"],
+    open: ["Advanced settings", "File size", "Balanced", "Cancel", "Export"],
+    rowClosed: ["Quality", "Fast", "Advanced settings", "Cancel", "Export"],
+    rowOpen: ["Quality", "Fast", "Advanced settings", "File size", "Balanced", "Cancel", "Export"],
     resolution: null,
     rate: null,
   },
@@ -341,27 +420,28 @@ const PROJECTS: Project[] = [
 describe.each(STATES)(
   "T3: the visible words of the view are exactly the whitelist, $state",
   ({ row }) => {
+    const closedOf = (project: Project) => (row ? project.rowClosed : project.closed);
+    const openOf = (project: Project) => (row ? project.rowOpen : project.open);
+
     describe.each(PROJECTS)("$name", (project) => {
-      it("shows, with the door closed, only the Resolution row, the door, Cancel and Export (and the choice row where it is drawn)", async () => {
+      it("shows, with the door closed, only the door, Cancel and Export, after Resolution (without the row) or the toggle and its line (with it)", async () => {
         const { container } = await show(project.workload, decision(), [], row);
         expect(door()).toHaveAttribute("aria-expanded", "false");
-        expect(visibleWords(container)).toEqual(closedOf(project.closed, row));
+        expect(visibleWords(container)).toEqual(closedOf(project));
       });
 
-      it("adds, with the door open, only the line under the door, Frame rate, Quality and their selects", async () => {
+      it("adds, with the door open, only the rows behind it: Resolution (with the row), Frame rate, File size and their selects", async () => {
         const { container, user } = await show(project.workload, decision(), [], row);
         await user.click(door());
         expect(door()).toHaveAttribute("aria-expanded", "true");
-        expect(visibleWords(container)).toEqual(
-          openOf(project.open, row, project.workload !== null),
-        );
+        expect(visibleWords(container)).toEqual(openOf(project));
       });
 
-      it("offers exactly these sizes and rates (never one at or above the project's) and the three qualities by name", async () => {
+      it("offers exactly these sizes and rates (never one at or above the project's) and the three file sizes by name", async () => {
         await show(project.workload, decision(), [], row);
         expect(optionsOf("resolution")).toEqual(project.resolution);
         expect(optionsOf("frame rate")).toEqual(project.rate);
-        expect(optionsOf("quality")).toEqual(["High", "Medium", "Low"]);
+        expect(optionsOf("file size")).toEqual(["Larger", "Balanced", "Smaller"]);
       });
     });
 
@@ -370,26 +450,17 @@ describe.each(STATES)(
       await waitFor(() =>
         expect(screen.getByTestId("chip-row-note").textContent).toBe(CHIP_PASSED_NOTE),
       );
-      expect(visibleWords(container)).toEqual(closedOf(PROJECTS[0].closed, row));
+      expect(visibleWords(container)).toEqual(closedOf(PROJECTS[0]));
       await user.click(door());
-      expect(visibleWords(container)).toEqual([
-        ...(row ? ROW_WORDS : []),
-        "Resolution",
-        "Same as project (1080 x 1920)",
-        "Advanced settings",
-        ...(row ? [START_LINE] : []),
-        "Frame rate",
-        "Same as project (30 fps)",
-        "Quality",
-        "Medium",
-        "Graphics chip",
-        "Auto",
-        "Off",
-        "(slower)",
-        CHIP_PASSED_NOTE,
-        "Cancel",
-        "Export",
-      ]);
+      expect(visibleWords(container)).toEqual(
+        insertAfter(openOf(PROJECTS[0]), "Balanced", [
+          "Graphics chip",
+          "Auto",
+          "Off",
+          "(slower)",
+          CHIP_PASSED_NOTE,
+        ]),
+      );
     });
 
     it("shows, with Off saved on a PC with a chip and the door closed, only the line under the door that says so and its one button; open, the chip row's words instead (#608)", async () => {
@@ -399,62 +470,35 @@ describe.each(STATES)(
       );
       await settleAll();
       expect(door()).toHaveAttribute("aria-expanded", "false");
-      expect(visibleWords(container)).toEqual([
-        ...(row ? ROW_WORDS : []),
-        "Resolution",
-        "Same as project (1080 x 1920)",
-        "Advanced settings",
-        CHIP_OFF_LINE,
-        TURN_ON,
-        "Cancel",
-        "Export",
-      ]);
+      expect(visibleWords(container)).toEqual(
+        insertAfter(closedOf(PROJECTS[0]), "Advanced settings", [CHIP_OFF_LINE, TURN_ON]),
+      );
       await user.click(door());
-      expect(visibleWords(container)).toEqual([
-        ...(row ? ROW_WORDS : []),
-        "Resolution",
-        "Same as project (1080 x 1920)",
-        "Advanced settings",
-        ...(row ? [START_LINE] : []),
-        "Frame rate",
-        "Same as project (30 fps)",
-        "Quality",
-        "Medium",
-        "Graphics chip",
-        "Auto",
-        "Off",
-        CHIP_OFF_NOTE,
-        "Cancel",
-        "Export",
-      ]);
+      expect(visibleWords(container)).toEqual(
+        insertAfter(openOf(PROJECTS[0]), "Balanced", [
+          "Graphics chip",
+          "Auto",
+          "Off",
+          CHIP_OFF_NOTE,
+        ]),
+      );
     });
 
     it("says nothing of a chip that was not found, and the chip row's words are not in the DOM at all", async () => {
       const { container, user } = await show(DEFAULT, decision(), [], row);
       await user.click(door());
-      expect(visibleWords(container)).toEqual(openOf(PROJECTS[0].open, row, true));
+      expect(visibleWords(container)).toEqual(openOf(PROJECTS[0]));
       expect(container.textContent).not.toContain("Graphics chip");
     });
 
-    it("draws the light-compression line, first behind the door (after the line under the door where there is one), only where the app's look says it will use that setting", async () => {
+    it("draws the light-compression line, first behind the door, only where the app's look says it will use that setting", async () => {
       const { container, user } = await show(DEFAULT, decision({ faster: true }), [], row);
       await screen.findByText(LIGHT_LINE);
-      expect(visibleWords(container)).toEqual(closedOf(PROJECTS[0].closed, row));
+      expect(visibleWords(container)).toEqual(closedOf(PROJECTS[0]));
       await user.click(door());
-      expect(visibleWords(container)).toEqual([
-        ...(row ? ROW_WORDS : []),
-        "Resolution",
-        "Same as project (1080 x 1920)",
-        "Advanced settings",
-        ...(row ? [START_LINE] : []),
-        LIGHT_LINE,
-        "Frame rate",
-        "Same as project (30 fps)",
-        "Quality",
-        "Medium",
-        "Cancel",
-        "Export",
-      ]);
+      expect(visibleWords(container)).toEqual(
+        insertAfter(openOf(PROJECTS[0]), "Advanced settings", [LIGHT_LINE]),
+      );
     });
 
     it.each<[string, ExportEncoderDecision]>([
@@ -468,7 +512,7 @@ describe.each(STATES)(
       expect(container.textContent).not.toContain(LIGHT_LINE);
       await user.click(door());
       expect(container.textContent).not.toContain(LIGHT_LINE);
-      expect(visibleWords(container)).toEqual(openOf(PROJECTS[0].open, row, true));
+      expect(visibleWords(container)).toEqual(openOf(PROJECTS[0]));
     });
   },
 );
@@ -510,8 +554,9 @@ function pageLines(node: Node = document.body): string[] {
   return Array.from(node.childNodes).flatMap((child) => pageLines(child));
 }
 
-/** What must be nowhere in the page. `row` is whether this state draws the choice row: then the group "export choice" with exactly the radios "Quality" and "Fast" is there, and the word Fast is nowhere else. */
-function expectNeverDrawn(row: boolean): void {
+/** What must be nowhere in the page. `row` is whether this state draws the choice row: then the group "export choice" with exactly the radios "Quality" and "Fast" is there, and the word Fast is nowhere else
+ *  but in the locked File size list's note, which is there exactly while Fast is the choice (`fast`). */
+function expectNeverDrawn(row: boolean, fast = false): void {
   // by role and name (hidden elements included)
   expect(screen.queryByRole("radiogroup", { name: "export mode", hidden: true })).toBeNull();
   expect(screen.queryAllByRole("radio", { name: "Full quality", hidden: true })).toHaveLength(0);
@@ -523,16 +568,18 @@ function expectNeverDrawn(row: boolean): void {
   if (row) {
     expect(groups).toHaveLength(1);
     expect(within(groups[0]).getAllByRole("radio", { hidden: true })).toHaveLength(2);
-    const quality = within(groups[0]).getByRole("radio", { name: "Quality", hidden: true });
-    const fast = within(groups[0]).getByRole("radio", { name: "Fast", hidden: true });
-    expect(radios).toEqual([quality, fast]);
+    const qualityRadio = within(groups[0]).getByRole("radio", { name: "Quality", hidden: true });
+    const fastRadio = within(groups[0]).getByRole("radio", { name: "Fast", hidden: true });
+    expect(radios).toEqual([qualityRadio, fastRadio]);
     // no figure, no tooltip, nothing that describes the Fast radio
-    expect(fast).not.toHaveAttribute("aria-describedby");
+    expect(fastRadio).not.toHaveAttribute("aria-describedby");
     expect(groups[0].querySelector("[aria-describedby]")).toBeNull();
-    // the word Fast belongs to the row alone
+    // the word Fast belongs to the row, and under Fast to the locked File size list's note, alone
     const rest = document.body.cloneNode(true) as HTMLElement;
     rest.querySelector("[data-testid='export-choice']")?.remove();
-    expect(rest.textContent).not.toMatch(/\bFast\b/);
+    const restText = rest.textContent ?? "";
+    expect(restText.split(FAST_KEEPS).length - 1).toBe(fast ? 1 : 0);
+    expect(restText.split(FAST_KEEPS).join("")).not.toMatch(/\bFast\b/);
   } else {
     expect(groups).toHaveLength(0);
     expect(radios).toHaveLength(0);
@@ -593,14 +640,14 @@ describe("T4: what is never drawn, hidden or not, closed or open", () => {
       ])("for %s, with the door closed", async (_project, workload) => {
         const { user } = await show(workload, look, adapters, row);
         await choose(user);
-        expectNeverDrawn(row);
+        expectNeverDrawn(row, fast);
       });
 
       it("with the door open", async () => {
         const { user } = await show(DEFAULT, look, adapters, row);
         await choose(user);
         await user.click(door());
-        expectNeverDrawn(row);
+        expectNeverDrawn(row, fast);
       });
     });
   });
@@ -624,24 +671,45 @@ describe("T4: what is never drawn, hidden or not, closed or open", () => {
     expect(() => expectNeverDrawn(true)).toThrow();
   });
 
-  it("does see a figure, a tooltip and a description on the Fast label, and a row where there must be none", () => {
-    const row = (figure: number | null) => (
-      <ChoiceRow choice="quality" figure={figure} onPick={noop} closeTip={{ current: null }} />
+  it("does see a figure in the line where nothing was measured, a description on the Fast radio, and a row where there must be none", () => {
+    const page = (line: string) => (
+      <div>
+        <ChoiceRow choice="fast" onPick={noop} />
+        <p>{line}</p>
+      </div>
     );
-    // the clean row passes the check for the state that draws it, and fails it for the state that does not
-    const clean = render(row(null));
+    // the clean row and line pass the check for the state that draws them, and fail it for the state that does not
+    const clean = render(page("720p, up to 30 frames a second."));
     expect(() => expectNeverDrawn(true)).not.toThrow();
     expect(() => expectNeverDrawn(false)).toThrow();
-    clean.unmount();
-    // the row with a figure (the brackets, the tooltip, the spoken words, the description) fails it
-    render(row(4));
+    // a description on the Fast radio fails it
+    screen.getByRole("radio", { name: "Fast" }).setAttribute("aria-describedby", "tip");
     expect(() => expectNeverDrawn(true)).toThrow();
+    clean.unmount();
+    // a figure in the line fails it (every page this check reads has measured nothing)
+    render(page("720p, up to 30 frames a second, about 3x faster."));
+    expect(() => expectNeverDrawn(true)).toThrow();
+  });
+
+  it("does see the word Fast outside the row, and the File size note where Fast is not the choice", () => {
+    const page = (extra: string) => (
+      <div>
+        <ChoiceRow choice="quality" onPick={noop} />
+        <p>{extra}</p>
+      </div>
+    );
+    const clean = render(page(FAST_KEEPS));
+    expect(() => expectNeverDrawn(true, true)).not.toThrow();
+    expect(() => expectNeverDrawn(true, false)).toThrow();
+    clean.unmount();
+    render(page("Fast is on."));
+    expect(() => expectNeverDrawn(true, false)).toThrow();
   });
 
   it("does see a retired name, in the text and in a name an element carries", () => {
     const clean = render(
       <div>
-        <ChoiceRow choice="quality" figure={null} onPick={noop} closeTip={{ current: null }} />
+        <ChoiceRow choice="quality" onPick={noop} />
         <p>Quick export</p>
       </div>,
     );
@@ -649,7 +717,7 @@ describe("T4: what is never drawn, hidden or not, closed or open", () => {
     clean.unmount();
     render(
       <div>
-        <ChoiceRow choice="quality" figure={null} onPick={noop} closeTip={{ current: null }} />
+        <ChoiceRow choice="quality" onPick={noop} />
         <button type="button" aria-label="use the faster setting" />
       </div>,
     );

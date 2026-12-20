@@ -299,7 +299,7 @@ const SCENARIOS: Scenario[] = [
     presses: [{ sent: sent({ fps: 24 }), legacyDrawsModeRow: false }],
   },
   {
-    name: "another quality is picked: High",
+    name: "another File size is picked: Larger (the 0.28.0 dialog's High)",
     workload: PROJECT,
     adapters: [amd],
     look: answers(decision),
@@ -307,7 +307,7 @@ const SCENARIOS: Scenario[] = [
     presses: [{ sent: sent({ quality: "high" }), legacyDrawsModeRow: false }],
   },
   {
-    name: "another quality is picked: Low",
+    name: "another File size is picked: Smaller (the 0.28.0 dialog's Low)",
     workload: PROJECT,
     adapters: [],
     look: answers(decision),
@@ -403,20 +403,33 @@ const settleAll = () =>
   act(async () => void (await new Promise((resolve) => setTimeout(resolve, 30))));
 const noop = (): void => undefined;
 
-/** The three picks as each side offers them: the 0.28.0 dialog has all three selects in its settings block (option values), the new view has Frame rate and Quality behind the door (option names). */
+/** The door of the new view, opened if it is not (a second click would shut it). */
+async function openDoor(user: User): Promise<void> {
+  const door = screen.getByRole("button", { name: "Advanced settings" });
+  if (door.getAttribute("aria-expanded") !== "true") await user.click(door);
+}
+
+/** The three picks as each side offers them: the 0.28.0 dialog has all three selects in its settings block (option values, its third list named Quality); the new view has Frame rate and File size
+ *  behind the door, and Resolution too where it draws the choice row (option names). */
 async function pick(user: User, side: Side, picks: Picks): Promise<void> {
   const choose = async (select: string, value: string, name: string): Promise<void> => {
     const box = screen.getByRole("combobox", { name: select });
     if (side === "legacy") await user.selectOptions(box, value);
     else await user.selectOptions(box, within(box).getByRole("option", { name }));
   };
-  if (side === "view" && (picks.rate !== undefined || picks.quality !== undefined))
-    await user.click(screen.getByRole("button", { name: "Advanced settings" }));
+  const rowDrawn = screen.queryByRole("radiogroup", { name: "export choice" }) !== null;
+  if (
+    side === "view" &&
+    (picks.rate !== undefined ||
+      picks.quality !== undefined ||
+      (rowDrawn && picks.size !== undefined))
+  )
+    await openDoor(user);
   if (picks.size !== undefined) await choose("resolution", picks.size, picks.size);
   if (picks.rate !== undefined) await choose("frame rate", String(picks.rate), `${picks.rate} fps`);
   if (picks.quality !== undefined) {
-    const names = { high: "High", medium: "Medium", low: "Low" };
-    await choose("quality", picks.quality, names[picks.quality]);
+    const names = { high: "Larger", medium: "Balanced", low: "Smaller" };
+    await choose(side === "legacy" ? "quality" : "file size", picks.quality, names[picks.quality]);
   }
 }
 
@@ -428,7 +441,7 @@ async function happen(user: User, side: Side, what: Between): Promise<void> {
     });
     return;
   }
-  if (side === "view") await user.click(screen.getByRole("button", { name: "Advanced settings" }));
+  if (side === "view") await openDoor(user);
   await user.click(await screen.findByRole("radio", { name: "Off" }));
 }
 

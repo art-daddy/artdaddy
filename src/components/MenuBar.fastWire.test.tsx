@@ -145,16 +145,16 @@ afterEach(() => {
 const settle = () =>
   act(async () => void (await new Promise((resolve) => setTimeout(resolve, 20))));
 type User = ReturnType<typeof userEvent.setup>;
-/** A Fast pick that sets the rate and the quality and leaves the size to Fast. */
+/** A Fast pick that sets the rate and the size behind the door (the File size list is Fast's own, locked on Balanced). */
 const picks = async (user: User) => {
   await user.click(screen.getByRole("radio", { name: "Fast" }));
   await user.click(screen.getByRole("button", { name: "Advanced settings" }));
   await user.selectOptions(screen.getByLabelText("frame rate"), "24 fps");
-  await user.selectOptions(screen.getByLabelText("quality"), "High");
+  await user.selectOptions(screen.getByLabelText("resolution"), "480p");
 };
 
 describe("the real menu bar makes the tool call of the Fast journeys' reference mapping", () => {
-  it("a Fast pick of the rate and the quality: the arguments, the route slot and the encoder pick are the mapping's of the same settings view's object, and the hand-written call", async () => {
+  it("a Fast pick of the rate and the size: the arguments, the route slot and the encoder pick are the mapping's of the same settings view's object, and the hand-written call", async () => {
     // The settings view alone, on the same project: the object it hands to onStart.
     const onStart = vi.fn<(settings: ExportSettings) => void>();
     const workload = summarizeRenderWorkload(ed.timeline as never);
@@ -189,11 +189,11 @@ describe("the real menu bar makes the tool call of the Fast journeys' reference 
     expect(args).toEqual(reference.args);
     expect(options.exportRoute).toEqual(reference.slot);
     expect(options.exportMode).toBe(reference.mode);
-    // The call written out by hand: Fast's own size (720p of 1080p), the rate and quality the person picked, and the flags of what they set.
-    expect(args).toEqual({ resolution: "720p", quality: "high", fps: 24 });
+    // The call written out by hand: the size and rate the person picked, Fast's own Balanced, and the flags of what they set.
+    expect(args).toEqual({ resolution: "480p", quality: "medium", fps: 24 });
     expect(options.exportRoute).toEqual({
       route: "quick",
-      explicit: { size: false, fps: true, quality: true },
+      explicit: { size: true, fps: true, quality: false },
     });
     expect(options.exportMode).toBeUndefined();
     expect(options).toMatchObject({ surface: "app", model: "", transcriptId: "" });

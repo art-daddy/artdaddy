@@ -1,10 +1,12 @@
 // Properties of the Quality / Fast view's pure model over generated projects (T15 of the UI spec): whatever the canvas, the rate, the length, the bundle and the picks, the lists never offer more
-// than the project has, what is shown is what is sent, and the figure and the question are claimed only where the lab's table backs them. The oracles are written out here from the spec (the ladder,
-// the presets' short sides, the render's even sides, the cut-offs); where the export tool's own composition is the authority (`quickSettings`, `fastSpeedupLabel`) it is called as the real thing.
+// than the project has, what is shown is what is sent, the figure is claimed only from this PC's own estimates and only on the choice's own size and rate (art-daddy/backlog#609), and the question
+// only where the lab's table backs it. The oracles are written out here from the spec (the ladder, the presets' short sides, the render's even sides, the cut-offs, the owner's rounding of the
+// figure); where the export tool's own composition is the authority (`quickSettings`) it is called as the real thing.
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
 import {
+  choiceLineFor,
   clampOverrides,
   explicitOf,
   figureFor,
@@ -17,17 +19,16 @@ import {
   resolveChoice,
   sizeEntries,
   sizeOptions,
-  summaryFor,
+  speedFigure,
   type Choice,
   type Levers,
   type Overrides,
 } from "./exportChoiceView";
-import { describeFigure, figureBrackets, figureNumber } from "./exportChoiceWords";
+import { describeFigure, figureNumber } from "./exportChoiceWords";
 import type { ExportQuality, ExportResolution } from "./exportOptions";
 import {
   QUICK_BUNDLE,
   SIZE_PRESETS,
-  fastSpeedupLabel,
   quickSettings,
   type FastSpeedupRow,
   type ProjectFacts,
@@ -53,7 +54,6 @@ const PRESET_NAME: Record<SizePreset, string> = {
   "480p": "480p",
 };
 const RATE_LADDER = [60, 50, 30, 25, 24];
-const QUALITY_NAME: Record<ExportQuality, string> = { high: "High", medium: "Medium", low: "Low" };
 const QUALITY_OWN: Levers = { resolution: "source", fps: null, quality: "medium" };
 
 /** The side the render makes of an authored side: cut to a whole number, made even, never under 2. */
@@ -109,6 +109,18 @@ const keptOracle = (
   if (o.resolution !== undefined && sizeInRange(o.resolution, f)) kept.resolution = o.resolution;
   if (o.fps !== undefined && rateInList(o.fps, f, bundle, fastOffered)) kept.fps = o.fps;
   if (o.quality !== undefined && qualityInRange(o.quality)) kept.quality = o.quality;
+  return kept;
+};
+/** What a choice keeps of the picks: under Fast the File size list is locked on Fast's own, so its pick is never kept (the owner's pick, art-daddy/backlog#609). */
+const keptFor = (
+  c: Choice,
+  o: Overrides,
+  f: ProjectFacts | null,
+  bundle = QUICK_BUNDLE,
+  fastOffered = true,
+): Overrides => {
+  const kept = keptOracle(o, f, bundle, fastOffered);
+  if (c === "fast") delete kept.quality;
   return kept;
 };
 
@@ -402,7 +414,7 @@ describe("T15 (d) clampOverrides", () => {
         for (const choice of ["quality", "fast"] as const)
           for (const fastOffered of [true, false]) {
             const resolved = resolveChoice(choice, o, f, b, fastOffered);
-            expect(resolved.kept).toEqual(keptOracle(o, f, b, fastOffered));
+            expect(resolved.kept).toEqual(keptFor(choice, o, f, b, fastOffered));
             expect(leversShown(choice, o, f, b, fastOffered)).toEqual(resolved.shown);
           }
       }),
@@ -444,11 +456,11 @@ describe("T15 (e) leversShown: never above the project, and the choice's own whe
     );
   });
 
-  it("is the choice's own value for every lever without a pick, and the pick for every lever with one", () => {
+  it("is the choice's own value for every lever without a pick, and the pick for every lever with one (Fast keeps its own File size whatever was picked)", () => {
     fc.assert(
       fc.property(choice, maybeProject, overridesOrGarbage, anyBundle, (c, f, o, b) => {
         const shown = leversShown(c, o, f, b);
-        const kept = keptOracle(o, f, b);
+        const kept = keptFor(c, o, f, b);
         const own = ownOf(c, f, b);
         expect(shown.resolution).toBe(kept.resolution ?? own.resolution);
         expect(shown.fps).toBe(kept.fps !== undefined ? kept.fps : own.fps);
@@ -560,107 +572,106 @@ describe("T15 (g) payloadFor", () => {
   });
 });
 
-describe("T15 (h) summaryFor is built from the shown values, the bundle's cap and ladder, and never the bundle's quality", () => {
-  /** The rung the bundle's ladder gives for a project: the largest preset of the ladder whose short side is below the project's, else none. */
-  const rungOf = (f: ProjectFacts, b: QuickBundle): SizePreset | null =>
-    [...b.ladder]
-      .filter((rung) => PRESET_SHORT_SIDE[rung] < shortSideOf(f))
-      .sort((x, y) => PRESET_SHORT_SIDE[y] - PRESET_SHORT_SIDE[x])[0] ?? null;
+describe("T15 (h) choiceLineFor is built from the values that will be sent and the figure it is given, never from the File size or the encoder", () => {
+  const anyFigure = fc.option(fc.constantFrom(1.5, 2, 3, 4, 7, 12), { nil: null });
 
-  it("writes One size smaller where the shown size is the bundle's rung below the project's, and nowhere else", () => {
+  it("is empty for no project and never empty for one, ends with its one full stop and starts with a capital or a number", () => {
     fc.assert(
-      fc.property(project, anyBundle, shownLevers, (f, b, shown) => {
-        const rung = rungOf(f, b);
-        expect(summaryFor(shown, f, b).includes("One size smaller")).toBe(
-          rung !== null && shown.resolution === rung,
-        );
-      }),
-      { numRuns: RUNS },
-    );
-  });
-
-  it("writes the bundle's cap, only where the project runs faster than it and the shown rate is no faster", () => {
-    fc.assert(
-      fc.property(project, anyBundle, shownLevers, (f, b, shown) => {
-        const delivered = shown.fps ?? Math.trunc(f.fps);
-        const named = new RegExp(`[Uu]p to ${b.maxFps} frames a second`).test(
-          summaryFor(shown, f, b),
-        );
-        expect(named).toBe(f.fps > b.maxFps && delivered <= b.maxFps);
-      }),
-      { numRuns: RUNS },
-    );
-  });
-
-  it("gives another line for another cap where the project runs faster than both and the shown rate is under both", () => {
-    fc.assert(
-      fc.property(
-        project,
-        fc.integer({ min: 31, max: 120 }),
-        fc.integer({ min: 5, max: 29 }),
-        fc.integer({ min: 5, max: 29 }),
-        shownLevers,
-        (f0, fps, one, other, shown) => {
-          fc.pre(one !== other);
-          const f = { ...f0, fps };
-          const low = { ...shown, fps: 5 };
-          expect(summaryFor(low, f, { ...QUICK_BUNDLE, maxFps: one })).not.toBe(
-            summaryFor(low, f, { ...QUICK_BUNDLE, maxFps: other }),
-          );
-        },
-      ),
-      { numRuns: RUNS },
-    );
-  });
-
-  it("ends with the shown quality's name, whatever quality the bundle starts Fast on, and is empty for no project", () => {
-    fc.assert(
-      fc.property(maybeProject, anyBundle, shownLevers, (f, b, shown) => {
-        const line = summaryFor(shown, f, b);
+      fc.property(maybeProject, choice, shownLevers, anyBundle, anyFigure, (f, c, shown, b, n) => {
+        const line = choiceLineFor(c, shown, f, n, b);
         if (f === null) {
           expect(line).toBe("");
           return;
         }
-        expect(line.endsWith(`${QUALITY_NAME[shown.quality]} quality.`)).toBe(true);
-        for (const name of Object.values(QUALITY_NAME))
-          if (name !== QUALITY_NAME[shown.quality]) expect(line).not.toContain(`${name} quality`);
+        expect(line).toMatch(/^[A-Z0-9]/);
+        // the only other dots are inside numbers (29.97, 1.5x)
+        expect(line.replace(/\d\.\d/g, "")).toMatch(/^[^.]+\.$/);
+      }),
+      { numRuns: RUNS },
+    );
+  });
+
+  it("names no File size: the same line for each of the three", () => {
+    fc.assert(
+      fc.property(project, choice, shownLevers, anyBundle, anyFigure, (f, c, shown, b, n) => {
+        const lines = (["high", "medium", "low"] as const).map((quality) =>
+          choiceLineFor(c, { ...shown, quality }, f, n, b),
+        );
+        expect(new Set(lines).size).toBe(1);
+        expect(lines[0]).not.toMatch(/Larger|Balanced|Smaller|quality/i);
+      }),
+      { numRuns: RUNS },
+    );
+  });
+
+  it("states a figure only for Fast and only the one it is given, as about Nx faster", () => {
+    fc.assert(
+      fc.property(project, shownLevers, anyBundle, anyFigure, (f, shown, b, n) => {
+        expect(choiceLineFor("quality", shown, f, n, b)).not.toMatch(/faster|\dx\b/);
+        const fast = choiceLineFor("fast", shown, f, n, b);
+        if (n === null) expect(fast).not.toMatch(/faster|\dx\b/);
+        else expect(fast.endsWith(`, about ${describeFigure(n)} faster.`)).toBe(true);
+      }),
+      { numRuns: RUNS },
+    );
+  });
+
+  it("says up to the bundle's cap only for Fast on its own rate, and the project's rate where nothing else is shown", () => {
+    fc.assert(
+      fc.property(project, choice, shownLevers, anyBundle, (f, c, shown, b) => {
+        const line = choiceLineFor(c, shown, f, null, b);
+        const onOwnRate = c === "fast" && shown.fps === ownLevers("fast", f, b).fps;
+        expect(line.includes(`up to ${b.maxFps} frames a second`)).toBe(onOwnRate);
+        expect(line.includes("at the project's")).toBe(!onOwnRate && shown.fps === null);
       }),
       { numRuns: RUNS },
     );
   });
 });
 
-describe("T15 (i) figureFor: only the lab's number, only on the choice's own size and rate", () => {
-  it("is null for every project, choice and shown value while the table is empty", () => {
+describe("T15 (i) figureFor: only this PC's ratio, written the owner's way, only on the choice's own size and rate", () => {
+  const anyRatio = fc.oneof(
+    fc.constant(null),
+    fc.constantFrom(0, 1, 1.49, 1.5, 1.99, 2, 2.01, 2.99, 3, 3.96, 10, -2),
+    fc.double({ min: -1, max: 40, noNaN: true }),
+    fc.constantFrom(Number.NaN, Number.POSITIVE_INFINITY),
+  );
+
+  it("is null for every project, choice and shown value without a ratio, or with one under 1.5 or not a finite number", () => {
     fc.assert(
-      fc.property(maybeProject, choice, shownLevers, anyBundle, (f, c, shown, b) => {
+      fc.property(maybeProject, choice, shownLevers, anyBundle, anyRatio, (f, c, shown, b, r) => {
         expect(figureFor(c, shown, f, b)).toBeNull();
-        expect(figureFor(c, ownOf(c, f, b), f, b)).toBeNull();
+        expect(figureFor(c, ownOf(c, f, b), f, b, null)).toBeNull();
+        if (r === null || !Number.isFinite(r) || r < 1.5) {
+          expect(figureFor(c, shown, f, b, r)).toBeNull();
+          expect(figureFor(c, ownOf(c, f, b), f, b, r)).toBeNull();
+        }
       }),
       { numRuns: RUNS },
     );
   });
 
-  it("with a table gives the row's number only while the shown size and rate are the choice's own, and never one that rounds to 1 or less", () => {
+  it("gives the written figure of the ratio only while the shown size and rate are the choice's own, whatever the File size", () => {
     fc.assert(
       fc.property(
         project,
         choice,
-        tableBundle,
+        anyBundle,
         shownLevers,
         qualityValue,
         fc.boolean(),
-        (f, c, table, other, quality, useOwn) => {
-          const own = ownOf(c, f, table);
+        anyRatio,
+        (f, c, b, other, quality, useOwn, r) => {
+          const own = ownOf(c, f, b);
           const shown: Levers = useOwn ? { ...own, quality } : other;
-          const label = fastSpeedupLabel(f, table);
-          const claimable = label !== null && Math.round(label * 10) / 10 > 1;
           const onOwn = shown.resolution === own.resolution && shown.fps === own.fps;
-          const result = figureFor(c, shown, f, table);
-          expect(result).toBe(claimable && onOwn ? label : null);
+          const written = speedFigure(r);
+          const result = figureFor(c, shown, f, b, r);
+          expect(result).toBe(onOwn ? written : null);
           if (result !== null) {
-            expect(describeFigure(result)).not.toBe("1x");
-            expect(Number(figureNumber(result))).toBeGreaterThan(1);
+            expect(result).toBeGreaterThanOrEqual(1.5);
+            expect(result).toBeLessThanOrEqual(r as number);
+            expect(describeFigure(result)).toMatch(/^(1\.5|[2-9]|[1-9]\d+)x$/);
           }
         },
       ),
@@ -714,6 +725,51 @@ describe("T15 (i) the question: never for an ordinary project, an empty table or
   });
 });
 
+describe("T15 (j) speedFigure: the owner's rounding of a ratio of estimates", () => {
+  it("is null under 1.5 and for what is not a finite number, 1.5 from 1.5 up to 2, and the whole number below the ratio from 2 up", () => {
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.double({ min: -5, max: 1000, noNaN: true }),
+          fc.constantFrom(1.4999, 1.5, 1.9999, 2, 2.9999, 3, Number.NaN, Number.NEGATIVE_INFINITY),
+        ),
+        (r) => {
+          const written = speedFigure(r);
+          if (!Number.isFinite(r) || r < 1.5) expect(written).toBeNull();
+          else if (r < 2) expect(written).toBe(1.5);
+          else {
+            expect(Number.isInteger(written)).toBe(true);
+            expect(written as number).toBeLessThanOrEqual(r);
+            expect(written as number).toBeGreaterThan(r - 1);
+          }
+        },
+      ),
+      { numRuns: RUNS },
+    );
+    expect(speedFigure(undefined)).toBeNull();
+    expect(speedFigure(null)).toBeNull();
+  });
+
+  it("never writes a smaller ratio as a bigger figure, and never more than the ratio", () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: 0, max: 100, noNaN: true }),
+        fc.double({ min: 0, max: 100, noNaN: true }),
+        (a, b) => {
+          const [low, high] = a <= b ? [a, b] : [b, a];
+          const [wl, wh] = [speedFigure(low), speedFigure(high)];
+          if (wl !== null) {
+            expect(wh).not.toBeNull();
+            expect(wl).toBeLessThanOrEqual(wh as number);
+            expect(wl).toBeLessThanOrEqual(low);
+          }
+        },
+      ),
+      { numRuns: RUNS },
+    );
+  });
+});
+
 describe("T15 (j) describeFigure and figureNumber", () => {
   it("writes a whole number without a decimal, anything else with one decimal, to the nearest tenth", () => {
     fc.assert(
@@ -722,7 +778,6 @@ describe("T15 (j) describeFigure and figureNumber", () => {
         expect(text).toMatch(/^\d+(\.\d)?x$/);
         expect(text).not.toMatch(/\.0x$/);
         expect(Math.abs(Number(text.slice(0, -1)) - n)).toBeLessThanOrEqual(0.05 + 1e-9);
-        expect(figureBrackets(n)).toBe(`(${text})`);
         expect(figureNumber(n)).toBe(text.slice(0, -1));
       }),
       { numRuns: RUNS },

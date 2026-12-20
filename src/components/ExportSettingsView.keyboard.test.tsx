@@ -1,7 +1,9 @@
 // T12 of the D2 UI spec (section 5, cut down to the settings view of wave 1; paths of 4.5 and the Tab order of 4.2), driven with `userEvent` and the keyboard only, no pointer, in the two states of the view (without the
 // choice row, `fastChoice` false: the Quality-only screen; and with it, the default, where the checked choice radio is the first and only stop of the row):
-//  - the Tab order with the door closed is [(the choice radio,) Resolution (when drawn), the door, Cancel, Export] and nothing inside the closed region takes focus;
-//  - with the door open (Enter or Space on the door, aria-expanded true) it is [(the choice radio,) Resolution, the door, Frame rate (when drawn), Quality, the chip radios as ONE stop (when drawn), Cancel, Export];
+//  - the Tab order with the door closed is [Resolution (when drawn), the door, Cancel, Export] without the row and [the choice radio, the door, Cancel, Export] with it (Resolution is behind the door there,
+//    the owner's pick for art-daddy/backlog#609, variant (ii)), and nothing inside the closed region takes focus;
+//  - with the door open (Enter or Space on the door, aria-expanded true) it is [Resolution, the door, Frame rate (when drawn), File size, the chip radios as ONE stop (when drawn), Cancel, Export] without the
+//    row and [the choice radio, the door, Resolution (when drawn), Frame rate (when drawn), File size, the chip radios as ONE stop (when drawn), Cancel, Export] with it;
 //  - a select's value changes with the arrow keys and what Export then sends is that value; the chip's radios move with the arrow keys; Enter on Export starts the export once; Cancel by keyboard calls onCancel.
 // Mutants this file must kill: a positive tabindex; focus landing in the closed region; the door not a button or not toggling on Enter or Space; the chip radios as two stops; Export starting twice; Cancel starting an export.
 // happy-dom has no user-agent style for the `hidden` attribute, which a browser applies as display none and which is what keeps an element out of the Tab order; the rule is installed here (and checked) so that the
@@ -129,8 +131,8 @@ const STATES = [
   { state: "without the choice row (fastChoice false)", row: false },
   { state: "with the choice row (the default)", row: true },
 ] as const;
-/** The Tab stops of the Quality-only screen, with the choice row's one stop (the checked radio) in front where the state draws the row. */
-const lead = (stops: string[]): string[] => (withRow ? ["radio Quality", ...stops] : stops);
+/** The Tab stops for the state under test, written out for both: `without` the row, and `with` it. */
+const inState = (without: string[], withIt: string[]): string[] => (withRow ? withIt : without);
 
 /** The view with `userEvent` ready; the chip row (if the PC has a chip) has finished its first look, so the Tab order does not change under the test. */
 async function mount(workload: RenderWorkload | null = DEFAULT, adapters: GraphicsAdapter[] = []) {
@@ -189,6 +191,15 @@ async function tabTo(user: User, target: string): Promise<void> {
   throw new Error(`Tab never reached ${target}; focus is on ${focused()}`);
 }
 
+/** Focus on the Resolution list: in front of the door without the row; behind it with the row, so the door is opened (Enter) on the way. */
+async function toResolution(user: User): Promise<void> {
+  if (withRow) {
+    await tabTo(user, "button Advanced settings");
+    await user.keyboard("{Enter}");
+  }
+  await tabTo(user, "select resolution");
+}
+
 /** The browser's default action for an arrow key on a focused select (see the note at the top). */
 async function arrow(user: User, key: "ArrowDown" | "ArrowUp"): Promise<void> {
   const select = document.activeElement;
@@ -238,18 +249,24 @@ describe.each(STATES)("$state", ({ row }) => {
   });
 
   describe("T12: the Tab order of the settings view", () => {
-    it("with the door closed: [the choice radio,] Resolution, the door, Cancel, Export, and nothing inside the closed region", async () => {
+    it("with the door closed: Resolution (without the row) or the choice radio (with it), the door, Cancel, Export, and nothing inside the closed region", async () => {
       const { user } = await mount(DEFAULT, [amd]);
       expect(region()).toHaveAttribute("hidden");
       expect(await tabThrough(user)).toEqual(
-        lead(["select resolution", "button Advanced settings", "button Cancel", "button Export"]),
+        inState(
+          ["select resolution", "button Advanced settings", "button Cancel", "button Export"],
+          ["radio Quality", "button Advanced settings", "button Cancel", "button Export"],
+        ),
       );
     });
 
     it("with the door closed on a 480p project there is no Resolution stop", async () => {
       const { user } = await mount(sized(854, 480, 30));
       expect(await tabThrough(user)).toEqual(
-        lead(["button Advanced settings", "button Cancel", "button Export"]),
+        inState(
+          ["button Advanced settings", "button Cancel", "button Export"],
+          ["radio Quality", "button Advanced settings", "button Cancel", "button Export"],
+        ),
       );
     });
 
@@ -259,15 +276,15 @@ describe.each(STATES)("$state", ({ row }) => {
       await user.tab({ shift: true }); // from the page's start to the last stop
       expect(focused()).toBe("button Export");
       const back: string[] = [];
-      const stops = row ? 4 : 3;
-      for (let presses = 0; presses < stops; presses += 1) {
+      for (let presses = 0; presses < 3; presses += 1) {
         await user.tab({ shift: true });
         back.push(focused());
       }
       expect(back).toEqual(
-        row
-          ? ["button Cancel", "button Advanced settings", "select resolution", "radio Quality"]
-          : ["button Cancel", "button Advanced settings", "select resolution"],
+        inState(
+          ["button Cancel", "button Advanced settings", "select resolution"],
+          ["button Cancel", "button Advanced settings", "radio Quality"],
+        ),
       );
     });
 
@@ -275,19 +292,31 @@ describe.each(STATES)("$state", ({ row }) => {
       ["Enter", "{Enter}"],
       ["Space", " "],
     ])(
-      "with the door opened by %s: [the choice radio,] Resolution, the door, Frame rate, Quality, the chip radios as one stop, Cancel, Export",
+      "with the door opened by %s: the door, then (Resolution with the row,) Frame rate, File size, the chip radios as one stop, Cancel, Export",
       async (_key, opener) => {
         const { user } = await mount(DEFAULT, [amd]);
         expect(await tabThrough(user, opener)).toEqual(
-          lead([
-            "select resolution",
-            "button Advanced settings",
-            "select frame rate",
-            "select quality",
-            "radio Auto",
-            "button Cancel",
-            "button Export",
-          ]),
+          inState(
+            [
+              "select resolution",
+              "button Advanced settings",
+              "select frame rate",
+              "select file size",
+              "radio Auto",
+              "button Cancel",
+              "button Export",
+            ],
+            [
+              "radio Quality",
+              "button Advanced settings",
+              "select resolution",
+              "select frame rate",
+              "select file size",
+              "radio Auto",
+              "button Cancel",
+              "button Export",
+            ],
+          ),
         );
         expect(door()).toHaveAttribute("aria-expanded", "true");
         expect(region()).not.toHaveAttribute("hidden");
@@ -297,13 +326,46 @@ describe.each(STATES)("$state", ({ row }) => {
     it("with the door open on a 1080p project at 24 and no chip: no Frame rate and no chip stop", async () => {
       const { user } = await mount(sized(1920, 1080, 24));
       expect(await tabThrough(user, "{Enter}")).toEqual(
-        lead([
-          "select resolution",
-          "button Advanced settings",
-          "select quality",
-          "button Cancel",
-          "button Export",
-        ]),
+        inState(
+          [
+            "select resolution",
+            "button Advanced settings",
+            "select file size",
+            "button Cancel",
+            "button Export",
+          ],
+          [
+            "radio Quality",
+            "button Advanced settings",
+            "select resolution",
+            "select file size",
+            "button Cancel",
+            "button Export",
+          ],
+        ),
+      );
+    });
+
+    it("with the door open on a 480p project there is no Resolution stop behind it either", async () => {
+      const { user } = await mount(sized(854, 480, 30));
+      expect(await tabThrough(user, "{Enter}")).toEqual(
+        inState(
+          [
+            "button Advanced settings",
+            "select frame rate",
+            "select file size",
+            "button Cancel",
+            "button Export",
+          ],
+          [
+            "radio Quality",
+            "button Advanced settings",
+            "select frame rate",
+            "select file size",
+            "button Cancel",
+            "button Export",
+          ],
+        ),
       );
     });
   });
@@ -330,28 +392,30 @@ describe.each(STATES)("$state", ({ row }) => {
   });
 
   describe("T12: values changed with the keyboard are the values Export sends", () => {
-    it("the arrow keys change Resolution, Frame rate and Quality, and Enter on Export hands them over once", async () => {
+    it("the arrow keys change Resolution, Frame rate and File size, and Enter on Export hands them over once", async () => {
       const { user, onStart } = await mount();
-      await tabTo(user, "select resolution");
+      await toResolution(user);
       expect(shown(document.activeElement as Element)).toBe("Same as project (1080 x 1920)");
       await arrow(user, "ArrowDown");
       expect(shown(document.activeElement as Element)).toBe("720p");
 
-      await user.tab(); // the door
-      await user.keyboard("{Enter}");
+      if (!row) {
+        await user.tab(); // the door, after Resolution
+        await user.keyboard("{Enter}");
+      }
       await user.tab(); // Frame rate
       expect(focused()).toBe("select frame rate");
       await arrow(user, "ArrowDown");
       expect(shown(document.activeElement as Element)).toBe("25 fps");
 
-      await user.tab(); // Quality
-      expect(focused()).toBe("select quality");
-      expect(shown(document.activeElement as Element)).toBe("Medium");
+      await user.tab(); // File size
+      expect(focused()).toBe("select file size");
+      expect(shown(document.activeElement as Element)).toBe("Balanced");
       await arrow(user, "ArrowUp");
-      expect(shown(document.activeElement as Element)).toBe("High");
+      expect(shown(document.activeElement as Element)).toBe("Larger");
       await arrow(user, "ArrowDown");
       await arrow(user, "ArrowDown");
-      expect(shown(document.activeElement as Element)).toBe("Low");
+      expect(shown(document.activeElement as Element)).toBe("Smaller");
 
       await user.tab(); // Cancel
       await user.tab(); // Export
@@ -369,7 +433,7 @@ describe.each(STATES)("$state", ({ row }) => {
 
     it("an arrow key the page cancels would not have changed the value (the helper is not a way round the page)", async () => {
       const { user } = await mount();
-      await tabTo(user, "select resolution");
+      await toResolution(user);
       const stop = (event: KeyboardEvent): void => event.preventDefault();
       window.addEventListener("keydown", stop);
       await arrow(user, "ArrowDown");
@@ -394,10 +458,7 @@ describe.each(STATES)("$state", ({ row }) => {
 
     it("Cancel by keyboard calls onCancel and starts nothing", async () => {
       const { user, onStart, onCancel } = await mount();
-      await tabTo(user, "select resolution");
-      await user.tab(); // the door
-      await user.tab(); // Cancel
-      expect(focused()).toBe("button Cancel");
+      await tabTo(user, "button Cancel");
       await user.keyboard("{Enter}");
       expect(onCancel).toHaveBeenCalledTimes(1);
       expect(onStart).not.toHaveBeenCalled();
@@ -407,11 +468,9 @@ describe.each(STATES)("$state", ({ row }) => {
   describe("T12: the chip radios are one stop and move with the arrow keys", () => {
     it("Down and Up move between Auto and Off, and the per-PC switch follows", async () => {
       const { user } = await mount(DEFAULT, [amd]);
-      await tabTo(user, "select resolution");
-      await user.tab(); // the door
+      await tabTo(user, "button Advanced settings");
       await user.keyboard("{Enter}");
-      await user.tab(); // Frame rate
-      await user.tab(); // Quality
+      await tabTo(user, "select file size");
       await user.tab(); // the chip radios: one stop, on the checked one
       expect(focused()).toBe("radio Auto");
 

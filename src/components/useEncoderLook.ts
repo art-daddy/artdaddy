@@ -24,6 +24,8 @@ export interface EncoderLook {
   onChipRowDrawn: (drawn: boolean) => void;
   /** For the chip row's `onChange`: the app is asked again. */
   bumpChip: () => void;
+  /** How many times the person changed what the app does about the chip in this opening (Fast's speed figure is asked again with it). */
+  chipEpoch: number;
 }
 
 /** `levers` are the SHOWN values (what Export sends), so the app is asked about the export that will run. No workload: no ask. */
@@ -91,5 +93,5 @@ export function useEncoderLook(
     };
   }, [workload, resolution, quality, fps, calibrations, askedFor]);
 
-  return { offered, faster: lines.faster, chipRow, onChipRowDrawn, bumpChip };
+  return { offered, faster: lines.faster, chipRow, onChipRowDrawn, bumpChip, chipEpoch };
 }

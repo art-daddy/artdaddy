@@ -1,6 +1,7 @@
 // The oracle tables of the Quality / Fast view's pure model (exportChoiceView.ts). Every expected value below is written out from the UI spec (D2-UI-SPEC.md: table 3.1 the own values and the
 // lists, table 3.5 the object that is sent, 3.6 the figure, 3.7 the question) and never computed by the code under test. The facts of a project are { width, height, fps, durationSeconds }.
-// The lab's own speed-up table is empty in this build, so every test of the figure and of the question hands in a bundle with rows; the Fast functions are tested as the pure functions they are.
+// The lab's own speed-up table is empty in this build, so every test of the question hands in a bundle with rows; the figure is this PC's own ratio of estimates (fastFigure.ts), handed in as a number.
+// The line under the choice is the owner's (art-daddy/backlog#609): "Full 4K (3840 x 2160) at the project's 30 frames a second." and "1080p, up to 30 frames a second, about 3x faster."
 import { describe, expect, it } from "vitest";
 
 import {
@@ -20,7 +21,7 @@ import {
   routeOf,
   sizeEntries,
   sizeOptions,
-  summaryFor,
+  speedFigure,
   type Choice,
   type Levers,
   type Overrides,
@@ -53,7 +54,7 @@ interface Project {
   project: ProjectFacts | null;
   /** What Fast starts on (table 3.1, "Fast shows"). */
   fast: Levers;
-  /** The line under the door while Fast's own values are shown, written out from the rules of the line; empty where there is no project. */
+  /** The line under the choice while Fast's own values are shown and this PC has measured nothing (so no figure), written out from the owner's lines; empty where there is no project. */
   fastLine: string;
   /** The Resolution list's values, in order. */
   sizes: ExportResolution[];
@@ -65,7 +66,7 @@ interface Project {
 const PROJECTS: Project[] = [
   {
     name: "1080 x 1920 at 30 (the app's default project)",
-    fastLine: "One size smaller, Medium quality.",
+    fastLine: "720p, up to 30 frames a second.",
     project: A,
     fast: levers("720p", null),
     sizes: ["source", "720p", "480p"],
@@ -73,7 +74,7 @@ const PROJECTS: Project[] = [
   },
   {
     name: "3840 x 2160 at 60",
-    fastLine: "One size smaller, up to 30 frames a second, Medium quality.",
+    fastLine: "1080p, up to 30 frames a second.",
     project: B,
     fast: levers("1080p", 30),
     sizes: ["source", "1440p", "1080p", "720p", "480p"],
@@ -81,7 +82,7 @@ const PROJECTS: Project[] = [
   },
   {
     name: "2560 x 1440 at 50",
-    fastLine: "One size smaller, up to 30 frames a second, Medium quality.",
+    fastLine: "1080p, up to 30 frames a second.",
     project: facts(2560, 1440, 50),
     fast: levers("1080p", 25),
     sizes: ["source", "1080p", "720p", "480p"],
@@ -89,7 +90,7 @@ const PROJECTS: Project[] = [
   },
   {
     name: "1280 x 720 at 25",
-    fastLine: "One size smaller, Medium quality.",
+    fastLine: "480p, up to 30 frames a second.",
     project: facts(1280, 720, 25),
     fast: levers("480p", null),
     sizes: ["source", "480p"],
@@ -97,7 +98,7 @@ const PROJECTS: Project[] = [
   },
   {
     name: "854 x 480 at 30",
-    fastLine: "Project size and frame rate, Medium quality.",
+    fastLine: "Full 480p (854 x 480), up to 30 frames a second.",
     project: facts(854, 480, 30),
     fast: levers("source", null),
     sizes: ["source"],
@@ -105,7 +106,7 @@ const PROJECTS: Project[] = [
   },
   {
     name: "1920 x 1080 at 24",
-    fastLine: "One size smaller, Medium quality.",
+    fastLine: "720p, up to 30 frames a second.",
     project: facts(1920, 1080, 24),
     fast: levers("720p", null),
     sizes: ["source", "720p", "480p"],
@@ -113,7 +114,7 @@ const PROJECTS: Project[] = [
   },
   {
     name: "7680 x 4320 at 30",
-    fastLine: "One size smaller, Medium quality.",
+    fastLine: "4K, up to 30 frames a second.",
     project: facts(7680, 4320, 30),
     fast: levers("2160p", null),
     sizes: ["source", "2160p", "1440p", "1080p", "720p", "480p"],
@@ -129,7 +130,7 @@ const PROJECTS: Project[] = [
   },
   {
     name: "1920 x 1080 at 30 (the default project turned on its side: sizes go by the short side)",
-    fastLine: "One size smaller, Medium quality.",
+    fastLine: "720p, up to 30 frames a second.",
     project: facts(1920, 1080, 30),
     fast: levers("720p", null),
     sizes: ["source", "720p", "480p"],
@@ -137,7 +138,7 @@ const PROJECTS: Project[] = [
   },
   {
     name: "2160 x 3840 at 60 (vertical 4K)",
-    fastLine: "One size smaller, up to 30 frames a second, Medium quality.",
+    fastLine: "1080p, up to 30 frames a second.",
     project: facts(2160, 3840, 60),
     fast: levers("1080p", 30),
     sizes: ["source", "1440p", "1080p", "720p", "480p"],
@@ -145,7 +146,7 @@ const PROJECTS: Project[] = [
   },
   {
     name: "4096 x 2160 at 60 (4K cinema: 2160 is not below 2160)",
-    fastLine: "One size smaller, up to 30 frames a second, Medium quality.",
+    fastLine: "1080p, up to 30 frames a second.",
     project: facts(4096, 2160, 60),
     fast: levers("1080p", 30),
     sizes: ["source", "1440p", "1080p", "720p", "480p"],
@@ -153,7 +154,7 @@ const PROJECTS: Project[] = [
   },
   {
     name: "1081 x 1921 at 30 (odd: the render works at 1082 x 1922, so 1080p is below it)",
-    fastLine: "One size smaller, Medium quality.",
+    fastLine: "1080p, up to 30 frames a second.",
     project: facts(1081, 1921, 30),
     fast: levers("1080p", null),
     sizes: ["source", "1080p", "720p", "480p"],
@@ -161,7 +162,7 @@ const PROJECTS: Project[] = [
   },
   {
     name: "1079 x 1919 at 30 (odd: the render works at 1080 x 1920, so 1080p is not below it)",
-    fastLine: "One size smaller, Medium quality.",
+    fastLine: "720p, up to 30 frames a second.",
     project: facts(1079, 1919, 30),
     fast: levers("720p", null),
     sizes: ["source", "720p", "480p"],
@@ -169,7 +170,7 @@ const PROJECTS: Project[] = [
   },
   {
     name: "2 x 2 at 30 (the smallest picture the render makes)",
-    fastLine: "Project size and frame rate, Medium quality.",
+    fastLine: "Full size (2 x 2), up to 30 frames a second.",
     project: facts(2, 2, 30),
     fast: levers("source", null),
     sizes: ["source"],
@@ -177,7 +178,7 @@ const PROJECTS: Project[] = [
   },
   {
     name: "1920 x 1080 at 29.97",
-    fastLine: "One size smaller, Medium quality.",
+    fastLine: "720p, up to 30 frames a second.",
     project: facts(1920, 1080, 29.97),
     fast: levers("720p", null),
     sizes: ["source", "720p", "480p"],
@@ -185,7 +186,7 @@ const PROJECTS: Project[] = [
   },
   {
     name: "3840 x 2160 at 59.94",
-    fastLine: "One size smaller, up to 30 frames a second, Medium quality.",
+    fastLine: "1080p, up to 30 frames a second.",
     project: facts(3840, 2160, 59.94),
     fast: levers("1080p", 30),
     sizes: ["source", "1440p", "1080p", "720p", "480p"],
@@ -193,7 +194,7 @@ const PROJECTS: Project[] = [
   },
   {
     name: "1920 x 1080 at 23.976",
-    fastLine: "One size smaller, Medium quality.",
+    fastLine: "720p, up to 30 frames a second.",
     project: facts(1920, 1080, 23.976),
     fast: levers("720p", null),
     sizes: ["source", "720p", "480p"],
@@ -201,7 +202,7 @@ const PROJECTS: Project[] = [
   },
   {
     name: "1920 x 1080 at 120",
-    fastLine: "One size smaller, up to 30 frames a second, Medium quality.",
+    fastLine: "720p, up to 30 frames a second.",
     project: facts(1920, 1080, 120),
     fast: levers("720p", 30),
     sizes: ["source", "720p", "480p"],
@@ -502,12 +503,12 @@ describe("rateEntriesFor: the Frame rate list of a dialog that offers Fast (tabl
   });
 });
 
-describe("the Quality list", () => {
-  it("is High, Medium, Low: names only", () => {
+describe("the File size list", () => {
+  it("is Larger, Balanced, Smaller: names only, the same three settings as 0.28.0's High, Medium and Low", () => {
     expect(qualityEntries()).toEqual([
-      { value: "high", label: "High" },
-      { value: "medium", label: "Medium" },
-      { value: "low", label: "Low" },
+      { value: "high", label: "Larger" },
+      { value: "medium", label: "Balanced" },
+      { value: "low", label: "Smaller" },
     ]);
   });
 });
@@ -650,8 +651,16 @@ describe("leversShown: the three values the rows show, and so the three that are
     expect(leversShown("quality", { fps: 24 }, A)).toEqual(levers("source", 24));
     expect(leversShown("quality", { quality: "high" }, A)).toEqual(levers("source", null, "high"));
     expect(leversShown("fast", { resolution: "1440p" }, B)).toEqual(levers("1440p", 30));
-    expect(leversShown("fast", { quality: "high" }, B)).toEqual(levers("1080p", 30, "high"));
     expect(leversShown("fast", { fps: 25 }, B)).toEqual(levers("1080p", 25));
+  });
+
+  it("keeps Fast's own File size under Fast whatever was picked: the list is locked there (the owner's pick)", () => {
+    for (const quality of ["high", "medium", "low"] as const) {
+      expect(leversShown("fast", { quality }, B)).toEqual(levers("1080p", 30, "medium"));
+      expect(leversShown("fast", { resolution: "source", fps: null, quality }, A)).toEqual(
+        levers("source", null, "medium"),
+      );
+    }
   });
 
   it("shows Same as project for the rate when it was picked on purpose, not Fast's own cap", () => {
@@ -699,7 +708,7 @@ describe("explicitOf: which of the three the person set", () => {
   });
 });
 
-/** A bundle with the lab's figures in it (the real one has none yet). */
+/** A bundle with the lab's figures in it (the real one has none yet): it decides whether the question is asked, never the figure. */
 const TABLE: QuickBundle = {
   ...QUICK_BUNDLE,
   speedup: [
@@ -709,53 +718,89 @@ const TABLE: QuickBundle = {
   ],
 };
 
-describe("figureFor: the figure on the Fast label (3.6)", () => {
-  it("is null for every project and every shown value while the table is empty", () => {
+describe("speedFigure: how a ratio of this PC's estimates is written (the owner's rule)", () => {
+  it.each([
+    [3.7, 3],
+    [3, 3],
+    [2.01, 2],
+    [2, 2],
+    [1.99, 1.5],
+    [1.5, 1.5],
+    [12.9, 12],
+  ])("writes %s as %s", (ratio, figure) => {
+    expect(speedFigure(ratio)).toBe(figure);
+  });
+
+  it("writes nothing under 1.5, and nothing for a ratio that is not a finite number", () => {
+    for (const ratio of [
+      1.49,
+      1.04,
+      1,
+      0.5,
+      0,
+      -2,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      null,
+      undefined,
+    ])
+      expect(speedFigure(ratio)).toBeNull();
+  });
+});
+
+describe("figureFor: the figure on Fast's line is this PC's, on the choice's own size and rate only", () => {
+  it("is null for every project and every shown value while this PC has no ratio, whatever the table says", () => {
     for (const row of PROJECTS)
       for (const choice of ["quality", "fast"] as const)
-        for (const shown of [QUALITY_OWN, row.fast, levers("720p", 24, "high")])
+        for (const shown of [QUALITY_OWN, row.fast, levers("720p", 24, "high")]) {
           expect(figureFor(choice, shown, row.project)).toBeNull();
+          expect(figureFor(choice, shown, row.project, TABLE, null)).toBeNull();
+        }
   });
 
-  it("is the table's number for the project while the shown size and rate are the choice's own", () => {
-    expect(figureFor("fast", levers("1080p", 30), B, TABLE)).toBe(4);
-    expect(figureFor("fast", levers("720p", null), A, TABLE)).toBe(2.5);
-    expect(figureFor("fast", levers("1080p", 25), facts(2560, 1440, 50), TABLE)).toBe(2.5);
-    expect(figureFor("quality", QUALITY_OWN, B, TABLE)).toBe(4);
+  it("is the ratio as speedFigure writes it while the shown size and rate are the choice's own", () => {
+    expect(figureFor("fast", levers("1080p", 30), B, QUICK_BUNDLE, 3.7)).toBe(3);
+    expect(figureFor("fast", levers("720p", null), A, QUICK_BUNDLE, 2)).toBe(2);
+    expect(figureFor("fast", levers("1080p", 25), facts(2560, 1440, 50), QUICK_BUNDLE, 1.99)).toBe(
+      1.5,
+    );
+    expect(figureFor("quality", QUALITY_OWN, B, QUICK_BUNDLE, 4.2)).toBe(4);
   });
 
-  it("is still there when only the Quality row was changed", () => {
-    expect(figureFor("fast", levers("1080p", 30, "high"), B, TABLE)).toBe(4);
-    expect(figureFor("quality", levers("source", null, "low"), B, TABLE)).toBe(4);
+  it("does not read the lab's table: a row neither gives a figure nor takes this PC's away", () => {
+    expect(figureFor("fast", levers("1080p", 30), B, TABLE, 3)).toBe(3);
+    // no row of the table covers a 480p project, but the ratio is this PC's own
+    expect(figureFor("fast", levers("source", null), facts(854, 480, 30), TABLE, 3)).toBe(3);
+  });
+
+  it("is still there when only the File size list was changed", () => {
+    expect(figureFor("fast", levers("1080p", 30, "high"), B, QUICK_BUNDLE, 4)).toBe(4);
+    expect(figureFor("quality", levers("source", null, "low"), B, QUICK_BUNDLE, 4)).toBe(4);
   });
 
   it("is gone once the Resolution list shows another size than the choice's own", () => {
-    expect(figureFor("fast", levers("1440p", 30), B, TABLE)).toBeNull();
-    expect(figureFor("fast", levers("source", 30), B, TABLE)).toBeNull();
-    expect(figureFor("fast", levers("480p", 30), B, TABLE)).toBeNull();
-    expect(figureFor("quality", levers("1080p", null), B, TABLE)).toBeNull();
+    expect(figureFor("fast", levers("1440p", 30), B, QUICK_BUNDLE, 4)).toBeNull();
+    expect(figureFor("fast", levers("source", 30), B, QUICK_BUNDLE, 4)).toBeNull();
+    expect(figureFor("fast", levers("480p", 30), B, QUICK_BUNDLE, 4)).toBeNull();
+    expect(figureFor("quality", levers("1080p", null), B, QUICK_BUNDLE, 4)).toBeNull();
   });
 
   it("is gone once the Frame rate list shows another rate than the choice's own", () => {
-    expect(figureFor("fast", levers("1080p", null), B, TABLE)).toBeNull();
-    expect(figureFor("fast", levers("1080p", 25), B, TABLE)).toBeNull();
-    expect(figureFor("quality", levers("source", 30), B, TABLE)).toBeNull();
+    expect(figureFor("fast", levers("1080p", null), B, QUICK_BUNDLE, 4)).toBeNull();
+    expect(figureFor("fast", levers("1080p", 25), B, QUICK_BUNDLE, 4)).toBeNull();
+    expect(figureFor("quality", levers("source", 30), B, QUICK_BUNDLE, 4)).toBeNull();
   });
 
-  it("is null where no row covers the project, whatever is shown", () => {
-    expect(figureFor("fast", levers("source", null), facts(854, 480, 30), TABLE)).toBeNull();
-    expect(figureFor("quality", QUALITY_OWN, facts(854, 480, 30), TABLE)).toBeNull();
-    expect(figureFor("quality", QUALITY_OWN, null, TABLE)).toBeNull();
+  it("is null for no project, whatever the ratio", () => {
+    expect(figureFor("quality", QUALITY_OWN, null, QUICK_BUNDLE, 4)).toBeNull();
+    expect(figureFor("fast", levers("source", null), null, QUICK_BUNDLE, 4)).toBeNull();
   });
 
-  it("never claims a figure that would be written as 1x, and claims one that reads 1.1x", () => {
-    // 1280 x 720: the third row covers it, 1.04 reads 1x
-    expect(figureFor("fast", levers("480p", null), facts(1280, 720, 25), TABLE)).toBeNull();
-    const only = (figure: number): QuickBundle => ({ ...QUICK_BUNDLE, speedup: [{ figure }] });
-    for (const figure of [1.04, 1.0, 1, 0.5, 0, -2, Number.NaN])
-      expect(figureFor("quality", QUALITY_OWN, A, only(figure))).toBeNull();
-    expect(figureFor("quality", QUALITY_OWN, A, only(1.06))).toBe(1.06);
-    expect(figureFor("quality", QUALITY_OWN, A, only(2.5))).toBe(2.5);
+  it("never claims a figure under 1.5x, so never one that would read 1x", () => {
+    for (const ratio of [1.49, 1.04, 1.0, 0.5, 0, -2, Number.NaN])
+      expect(figureFor("quality", QUALITY_OWN, A, QUICK_BUNDLE, ratio)).toBeNull();
+    expect(figureFor("quality", QUALITY_OWN, A, QUICK_BUNDLE, 1.5)).toBe(1.5);
+    expect(figureFor("quality", QUALITY_OWN, A, QUICK_BUNDLE, 2.5)).toBe(2);
   });
 });
 
@@ -763,14 +808,16 @@ describe("figureFor: the figure on the Fast label (3.6)", () => {
 const EVERY: QuickBundle = { ...QUICK_BUNDLE, speedup: [{ figure: 4 }] };
 
 describe("askFor: when pressing Export asks Are you sure? (3.7)", () => {
+  /** The table decides whether the question is asked; the figure in it is this PC's ratio (4.2 is written 4). */
   const ask = (
     choice: Choice,
     picks: Overrides,
     project: ProjectFacts | null,
     bundle: QuickBundle = EVERY,
+    ratio: number | null = 4.2,
   ) => {
-    const resolved = resolveChoice(choice, picks, project, bundle);
-    return askFor(choice, resolved.shown, resolved.kept, project, bundle);
+    const resolved = resolveChoice(choice, picks, project, bundle, true, ratio);
+    return askFor(choice, resolved.shown, resolved.kept, project, bundle, ratio);
   };
 
   it("never asks for an ordinary project: the default project at 6 minutes, with a table", () => {
@@ -784,8 +831,13 @@ describe("askFor: when pressing Export asks Are you sure? (3.7)", () => {
     expect(ask("fast", { resolution: "1440p" }, B, QUICK_BUNDLE)).toBeNull();
   });
 
-  it("asks question (a) of Quality on a big project, with the figure of the table", () => {
+  it("asks question (a) of Quality on a big project, with this PC's figure", () => {
     expect(ask("quality", {}, B)).toEqual({ kind: "a", figure: 4 });
+  });
+
+  it("asks (a) without a figure where this PC has no ratio, or one under 1.5", () => {
+    expect(ask("quality", {}, B, EVERY, null)).toEqual({ kind: "a", figure: null });
+    expect(ask("quality", {}, B, EVERY, 1.4)).toEqual({ kind: "a", figure: null });
   });
 
   it("asks (a) without a figure once a size or a rate was changed: the figure would not be true", () => {
@@ -795,7 +847,7 @@ describe("askFor: when pressing Export asks Are you sure? (3.7)", () => {
     expect(ask("quality", { resolution: "480p" }, B)).toEqual({ kind: "a", figure: null });
   });
 
-  it("asks (a) with the figure where only the quality was changed", () => {
+  it("asks (a) with the figure where only the File size was changed", () => {
     expect(ask("quality", { quality: "high" }, B)).toEqual({ kind: "a", figure: 4 });
   });
 
@@ -842,13 +894,13 @@ describe("askFor: when pressing Export asks Are you sure? (3.7)", () => {
     expect(ask("quality", {}, facts(1280, 720, 25, 700))).toEqual({ kind: "a", figure: 4 });
   });
 
-  it("asks only where a row of the table covers the project, whatever the rule says otherwise", () => {
+  it("asks only where a row of the table covers the project, whatever the rule says otherwise; the figure stays this PC's, not the row's", () => {
     const rows: QuickBundle = {
       ...QUICK_BUNDLE,
       speedup: [{ shortSide: { min: 4000 }, figure: 3 }],
     };
     expect(ask("quality", {}, B, rows)).toBeNull();
-    expect(ask("quality", {}, facts(7680, 4320, 30), rows)).toEqual({ kind: "a", figure: 3 });
+    expect(ask("quality", {}, facts(7680, 4320, 30), rows)).toEqual({ kind: "a", figure: 4 });
   });
 
   it("asks nothing of no project", () => {
@@ -939,10 +991,10 @@ describe("payloadFor: what onStart is handed (table 3.5, rows 1 to 13)", () => {
       { resolution: "480p", quality: "medium", fps: null, route: quick(true, false, false) },
     ],
     [
-      "7 (A, Fast, Quality High)",
+      "7 (A, Fast, File size Larger: the list is locked under Fast, so Balanced is sent and nothing is set)",
       { quality: "high" },
       A,
-      { resolution: "720p", quality: "high", fps: null, route: quick(false, false, true) },
+      { resolution: "720p", quality: "medium", fps: null, route: quick(false, false, false) },
     ],
     [
       "9 (B, Fast, nothing)",
@@ -957,10 +1009,10 @@ describe("payloadFor: what onStart is handed (table 3.5, rows 1 to 13)", () => {
       { resolution: "1080p", quality: "medium", fps: null, route: quick(false, true, false) },
     ],
     [
-      "11 (B, Fast, everything Same as project, Quality High)",
+      "11 (B, Fast, everything Same as project, File size Larger: the size and the rate are set, the File size is not)",
       { resolution: "source", fps: null, quality: "high" },
       B,
-      { resolution: "source", quality: "high", fps: null, route: quick(true, true, true) },
+      { resolution: "source", quality: "medium", fps: null, route: quick(true, true, false) },
     ],
     [
       "12 (B, Fast, Resolution 1440p)",
@@ -1007,9 +1059,9 @@ describe("payloadFor: what onStart is handed (table 3.5, rows 1 to 13)", () => {
   });
 
   it("the route names the explicit levers of the clamped picks, a fresh object each time", () => {
-    const first = sent("fast", { quality: "low" }, A);
-    const second = sent("fast", { quality: "low" }, A);
-    expect(first.route).toEqual(quick(false, false, true));
+    const first = sent("fast", { fps: 24, quality: "low" }, A);
+    const second = sent("fast", { fps: 24, quality: "low" }, A);
+    expect(first.route).toEqual(quick(false, true, false));
     expect(first.route).not.toBe(second.route);
     expect(first.route?.explicit).not.toBe(second.route?.explicit);
   });
@@ -1045,13 +1097,13 @@ describe("payloadFor: what onStart is handed (table 3.5, rows 1 to 13)", () => {
       for (const picks of all) {
         const where = JSON.stringify(picks);
         for (const mode of ["quality", null] as const) {
-          // Fast: the pick where there is one, else Fast's own value (the table's); the route names the levers that were picked; the mode is left to the app
+          // Fast: the pick where there is one, else Fast's own value (the table's); the File size is locked on Fast's own and never set; the route names the levers that were picked; the mode is left to the app
           expect(sent("fast", picks, row.project, mode), where).toStrictEqual({
             resolution: picks.resolution ?? row.fast.resolution,
-            quality: picks.quality ?? row.fast.quality,
+            quality: row.fast.quality,
             fps: picks.fps !== undefined ? picks.fps : row.fast.fps,
             mode: null,
-            route: quick("resolution" in picks, "fps" in picks, "quality" in picks),
+            route: quick("resolution" in picks, "fps" in picks, false),
           });
           // Quality: the 0.28.0 object for the same inputs, and no route key at all
           const object = sent("quality", picks, row.project, mode);
@@ -1068,178 +1120,172 @@ describe("payloadFor: what onStart is handed (table 3.5, rows 1 to 13)", () => {
   );
 });
 
-describe("summaryFor: the line under the door says what the shown values will do", () => {
-  it("says the project's own size and rate at Medium for Quality's own values, on every project", () => {
-    for (const row of PROJECTS)
-      expect(summaryFor(ownLevers("quality", row.project), row.project)).toBe(
-        row.project === null ? "" : "Project size and frame rate, Medium quality.",
-      );
-  });
+describe("the line under the choice: what the values that will be sent deliver (the owner's lines)", () => {
+  const lineOf = (
+    choice: Choice,
+    picks: Overrides,
+    project: ProjectFacts | null,
+    ratio: number | null = null,
+  ) => resolveChoice(choice, picks, project, QUICK_BUNDLE, true, ratio).line;
 
-  it.each(PROJECTS)("says what Fast's own values do, project by project: $name", (row) => {
-    expect(summaryFor(ownLevers("fast", row.project), row.project)).toBe(row.fastLine);
-  });
-
-  it("reads as the owner wrote it for the three projects of table 3.1 that show the three kinds of line", () => {
-    // 4K at 60: one size down and the rate cut to 30; 1080 x 1920 at 30: one size down, nothing to cut; 854 x 480 at 30: nothing smaller and nothing to cut
-    expect(summaryFor(levers("1080p", 30), B)).toBe(
-      "One size smaller, up to 30 frames a second, Medium quality.",
+  it("says the project's full size at its own rate for Quality's own values, on every project", () => {
+    expect(lineOf("quality", {}, B)).toBe(
+      "Full 4K (3840 x 2160) at the project's 60 frames a second.",
     );
-    expect(summaryFor(levers("720p", null), A)).toBe("One size smaller, Medium quality.");
-    expect(summaryFor(levers("source", null), facts(854, 480, 30))).toBe(
-      "Project size and frame rate, Medium quality.",
+    expect(lineOf("quality", {}, A)).toBe(
+      "Full 1080p (1080 x 1920) at the project's 30 frames a second.",
+    );
+    expect(lineOf("quality", {}, facts(1366, 768, 25))).toBe(
+      "Full size (1366 x 768) at the project's 25 frames a second.",
+    );
+    expect(lineOf("quality", {}, facts(1920, 1080, 29.97))).toBe(
+      "Full 1080p (1920 x 1080) at the project's 29.97 frames a second.",
+    );
+    expect(lineOf("quality", {}, null)).toBe("");
+  });
+
+  it.each(PROJECTS)("says what Fast's own values deliver, project by project: $name", (row) => {
+    expect(lineOf("fast", {}, row.project)).toBe(row.fastLine);
+  });
+
+  it("adds this PC's figure to Fast's line only, as speedFigure writes it", () => {
+    expect(lineOf("fast", {}, B, 3.7)).toBe("1080p, up to 30 frames a second, about 3x faster.");
+    expect(lineOf("fast", {}, A, 1.7)).toBe("720p, up to 30 frames a second, about 1.5x faster.");
+    expect(lineOf("fast", {}, A, 1.49)).toBe("720p, up to 30 frames a second.");
+    expect(lineOf("quality", {}, B, 3.7)).toBe(
+      "Full 4K (3840 x 2160) at the project's 60 frames a second.",
     );
   });
-
-  it("is empty where the project cannot be read, whatever is shown", () => {
-    for (const resolution of ["source", "720p", "480p"] as const)
-      for (const fps of [null, 24, 30])
-        for (const quality of ["high", "medium", "low"] as const)
-          expect(summaryFor(levers(resolution, fps, quality), null)).toBe("");
-  });
-
-  /** The line a person reads after the picks, through the view's own pipeline: the choice, the picks the project still holds, the values that are shown. */
-  const lineAfter = (choice: Choice, picks: Overrides, project: ProjectFacts | null): string =>
-    summaryFor(resolveChoice(choice, picks, project).shown, project);
 
   // [what was done, the choice, the picks, the project, the line]
   const AFTER_PICKS: [string, Choice, Overrides, ProjectFacts, string][] = [
-    ["A, Fast, nothing picked", "fast", {}, A, "One size smaller, Medium quality."],
-    ["A, Fast, Quality High", "fast", { quality: "high" }, A, "One size smaller, High quality."],
+    ["A, Fast, nothing picked", "fast", {}, A, "720p, up to 30 frames a second."],
     [
-      "A, Fast, Resolution Same as project: the line is the project's size and rate",
+      "A, Fast, File size Larger: the list is locked under Fast, the line is Fast's own",
+      "fast",
+      { quality: "high" },
+      A,
+      "720p, up to 30 frames a second.",
+    ],
+    [
+      "A, Fast, Resolution Same as project",
       "fast",
       { resolution: "source" },
       A,
-      "Project size and frame rate, Medium quality.",
+      "Full 1080p (1080 x 1920), up to 30 frames a second.",
     ],
     [
-      "A, Fast, Resolution 480p: a size that is not the one rung down",
+      "A, Fast, Resolution 480p",
       "fast",
       { resolution: "480p" },
       A,
-      "Medium quality.",
+      "480p, up to 30 frames a second.",
     ],
+    ["A, Fast, Frame rate 24", "fast", { fps: 24 }, A, "720p at 24 frames a second."],
     [
-      "A, Fast, Frame rate 24: nothing is cut from 30",
-      "fast",
-      { fps: 24 },
-      A,
-      "One size smaller, Medium quality.",
-    ],
-    [
-      "A, Quality, Resolution 720p: Quality's pick says what Fast's own size says",
+      "A, Quality, Resolution 720p",
       "quality",
       { resolution: "720p" },
       A,
-      "One size smaller, Medium quality.",
+      "720p at the project's 30 frames a second.",
     ],
     [
-      "A, Quality, 480p, 24 fps and Low",
+      "A, Quality, 480p, 24 fps and Smaller: the File size is not on the line",
       "quality",
       { resolution: "480p", fps: 24, quality: "low" },
       A,
-      "Low quality.",
+      "480p at 24 frames a second.",
     ],
-    [
-      "B, Fast, nothing picked",
-      "fast",
-      {},
-      B,
-      "One size smaller, up to 30 frames a second, Medium quality.",
-    ],
+    ["B, Fast, nothing picked", "fast", {}, B, "1080p, up to 30 frames a second."],
     [
       "B, Fast, Frame rate Same as project: the cap is gone",
       "fast",
       { fps: null },
       B,
-      "One size smaller, Medium quality.",
+      "1080p at the project's 60 frames a second.",
     ],
     [
-      "B, Fast, Resolution 1440p: the cap stays, the size is not one rung down",
+      "B, Fast, Resolution 1440p: the cap stays",
       "fast",
       { resolution: "1440p" },
       B,
-      "Up to 30 frames a second, Medium quality.",
+      "1440p, up to 30 frames a second.",
     ],
     [
-      "B, Fast, Resolution and Frame rate Same as project, and High",
+      "B, Fast, Resolution and Frame rate Same as project, and Larger",
       "fast",
       { resolution: "source", fps: null, quality: "high" },
       B,
-      "Project size and frame rate, High quality.",
+      "Full 4K (3840 x 2160) at the project's 60 frames a second.",
     ],
     [
       "B, Quality, nothing picked",
       "quality",
       {},
       B,
-      "Project size and frame rate, Medium quality.",
+      "Full 4K (3840 x 2160) at the project's 60 frames a second.",
     ],
     [
-      "B, Quality, Frame rate 24: cut from 60",
+      "B, Quality, Frame rate 24",
       "quality",
       { fps: 24 },
       B,
-      "Up to 30 frames a second, Medium quality.",
+      "Full 4K (3840 x 2160) at 24 frames a second.",
     ],
-    ["B, Quality, Frame rate 50: not cut to 30", "quality", { fps: 50 }, B, "Medium quality."],
     [
-      "B, Quality, Resolution 720p: neither the project's size nor one rung down",
+      "B, Quality, Frame rate 50",
+      "quality",
+      { fps: 50 },
+      B,
+      "Full 4K (3840 x 2160) at 50 frames a second.",
+    ],
+    [
+      "B, Quality, Resolution 720p",
       "quality",
       { resolution: "720p" },
       B,
-      "Medium quality.",
+      "720p at the project's 60 frames a second.",
     ],
     [
-      "B, Quality, 1080p and 30 picked by hand: the same values as Fast's own say the same",
+      "B, Quality, 1080p and 30 picked by hand: Fast's own values, but Quality never says up to",
       "quality",
       { resolution: "1080p", fps: 30 },
       B,
-      "One size smaller, up to 30 frames a second, Medium quality.",
+      "1080p at 30 frames a second.",
     ],
     [
-      "72 fps, Fast: its own rate is 18",
+      "72 fps, Fast: its own rate is 18, under the cap",
       "fast",
       {},
       facts(1920, 1080, 72),
-      "One size smaller, up to 30 frames a second, Medium quality.",
+      "720p, up to 30 frames a second.",
     ],
     [
       "72 fps, Fast, Frame rate Same as project",
       "fast",
       { fps: null },
       facts(1920, 1080, 72),
-      "One size smaller, Medium quality.",
+      "720p at the project's 72 frames a second.",
     ],
   ];
 
   it.each(AFTER_PICKS)("%s", (_name, choice, picks, project, expected) => {
-    expect(lineAfter(choice, picks, project)).toBe(expected);
+    expect(lineOf(choice, picks, project)).toBe(expected);
   });
 
-  it("takes the cap and the ladder from the bundle, and the quality from what is shown", () => {
+  it("takes the cap and the ladder from the bundle", () => {
     const capped: QuickBundle = { ...QUICK_BUNDLE, maxFps: 24 };
-    // 1920 x 1080 at 30 shown at 24: nothing is cut under the real bundle (30 is not above 30), but under a cap of 24 it is
-    expect(summaryFor(levers("source", 24), facts(1920, 1080, 30))).toBe("Medium quality.");
-    expect(summaryFor(levers("source", 24), facts(1920, 1080, 30), capped)).toBe(
-      "Up to 24 frames a second, Medium quality.",
+    expect(resolveChoice("fast", {}, facts(1920, 1080, 30), capped).line).toBe(
+      "720p, up to 24 frames a second.",
     );
     // a ladder of 1440p and 720p: the rung below 2160 is 1440p, not 1080p
     const ladder: QuickBundle = { ...QUICK_BUNDLE, ladder: ["1440p", "720p"] };
     const four = facts(3840, 2160, 30);
-    expect(summaryFor(levers("1440p", null), four, ladder)).toBe(
-      "One size smaller, Medium quality.",
-    );
-    expect(summaryFor(levers("1080p", null), four, ladder)).toBe("Medium quality.");
-    expect(summaryFor(levers("1440p", null), four)).toBe("Medium quality.");
-    // a ladder with nothing below 1080: no size is one size smaller
-    expect(summaryFor(levers("720p", null), A, { ...QUICK_BUNDLE, ladder: ["2160p"] })).toBe(
-      "Medium quality.",
-    );
-    // the bundle's own quality never reaches the line
-    expect(summaryFor(levers("source", null, "high"), A, { ...QUICK_BUNDLE, quality: "low" })).toBe(
-      "Project size and frame rate, High quality.",
+    expect(resolveChoice("fast", {}, four, ladder).line).toBe("1440p, up to 30 frames a second.");
+    expect(resolveChoice("fast", {}, four).line).toBe("1080p, up to 30 frames a second.");
+    // a ladder with nothing below 1080: Fast keeps the project's size
+    expect(resolveChoice("fast", {}, A, { ...QUICK_BUNDLE, ladder: ["2160p"] }).line).toBe(
+      "Full 1080p (1080 x 1920), up to 30 frames a second.",
     );
   });
 });
@@ -1255,11 +1301,20 @@ describe("resolveChoice: one answer for a draw and for a click", () => {
   });
 
   it("claims the figure and asks together for a big project at Quality, from one set of facts", () => {
-    const resolved = resolveChoice("quality", {}, B, TABLE);
+    const resolved = resolveChoice("quality", {}, B, TABLE, true, 4.6);
     expect(resolved.kept).toEqual({});
     expect(resolved.shown).toEqual(QUALITY_OWN);
     expect(resolved.figure).toBe(4);
     expect(resolved.ask).toEqual({ kind: "a", figure: 4 });
+    // Quality's own line never carries the figure
+    expect(resolved.line).toBe("Full 4K (3840 x 2160) at the project's 60 frames a second.");
+  });
+
+  it("puts the figure on Fast's line and asks nothing of Fast on its own settings, from one set of facts", () => {
+    const resolved = resolveChoice("fast", {}, B, TABLE, true, 3.7);
+    expect(resolved.figure).toBe(3);
+    expect(resolved.line).toBe("1080p, up to 30 frames a second, about 3x faster.");
+    expect(resolved.ask).toBeNull();
   });
 
   it("follows the project: the same picks give other values once the project shrank", () => {
@@ -1271,26 +1326,29 @@ describe("resolveChoice: one answer for a draw and for a click", () => {
   });
 
   it("keeps the route's explicit flags in step with the picks the shrunk project still holds (Fast)", () => {
-    // 4K at 60: 1440p, 50 fps and High are picked; the canvas then shrinks to 1280 x 720 at 25 under the open dialog
+    // 4K at 60: 1440p, 50 fps and Larger are picked; the canvas then shrinks to 1280 x 720 at 25 under the open window
     const picks: Overrides = { resolution: "1440p", fps: 50, quality: "high" };
     const before = resolveChoice("fast", picks, B);
+    // the File size list is locked under Fast: Balanced is sent and the File size is not set
     expect(payloadFor("fast", before.shown, before.kept, null)).toStrictEqual({
       resolution: "1440p",
-      quality: "high",
+      quality: "medium",
       fps: 50,
       mode: null,
-      route: { route: "quick", explicit: { size: true, fps: true, quality: true } },
+      route: { route: "quick", explicit: { size: true, fps: true, quality: false } },
     });
     // the size and the rate are gone and are no longer set by the person: Fast's own are shown and sent, and the route says they are not explicit
     const after = resolveChoice("fast", picks, facts(1280, 720, 25));
-    expect(after.kept).toEqual({ quality: "high" });
-    expect(after.shown).toEqual(levers("480p", null, "high"));
+    expect(after.kept).toEqual({});
+    expect(after.shown).toEqual(levers("480p", null, "medium"));
     expect(payloadFor("fast", after.shown, after.kept, null)).toStrictEqual({
       resolution: "480p",
-      quality: "high",
+      quality: "medium",
       fps: null,
       mode: null,
-      route: { route: "quick", explicit: { size: false, fps: false, quality: true } },
+      route: { route: "quick", explicit: { size: false, fps: false, quality: false } },
     });
+    // back on Quality the File size pick is the person's again
+    expect(resolveChoice("quality", picks, facts(1280, 720, 25)).kept).toEqual({ quality: "high" });
   });
 });
