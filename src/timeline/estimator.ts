@@ -176,7 +176,7 @@ function readBase(req: EstimateRequest): Base | null {
   const known =
     req.engine !== undefined && CALIBRATION_ENGINES.includes(req.engine) ? req.engine : null;
   const population: CalibrationEngine =
-    known ?? dialogCalibrationEngine(workload, picture, mode, { chip: maker });
+    known ?? dialogCalibrationEngine(workload, picture, mode, { chip: maker }, quality);
   const engine: ExportEngine =
     known !== null
       ? executionEngineOf(known)

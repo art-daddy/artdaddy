@@ -4,14 +4,18 @@
 // the list gives every segment back with its own frames, in order, whatever their lengths, and starts each, as ffmpeg reads it, within half a
 // microsecond of its first frame's time however many there are.
 import fc from "fast-check";
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import { CHIP_MAKERS } from "./exportEncoder";
-import { STREAMED_PART_SECONDS } from "./exportOptions";
+import { STREAMED_PART_SECONDS, type ExportQuality } from "./exportOptions";
 import {
-  SEGMENT_BITS_PER_PIXEL,
+  NATIVE_OUTPUT_HEADROOM_BYTES,
+  NATIVE_SCRATCH_LIMIT_BYTES,
+  NATIVE_SCRATCH_PAYLOAD_BYTES,
   SEGMENT_MAKERS,
   SEGMENT_SCRATCH_BYTES,
+  SOUND_BYTES_PER_SECOND,
   segmentFile,
   segmentPrefix,
   segmentRefusal,
@@ -20,6 +24,8 @@ import {
   type SegmentFacts,
   type SegmentRefusal,
 } from "./exportSegments";
+
+const QUALITIES: readonly ExportQuality[] = ["high", "medium", "low"];
 
 /** L10 of the export research: a 10-minute vertical edit, 16 parts, with music, on an AMD chip. */
 const L10: SegmentFacts = {
@@ -40,6 +46,7 @@ const L10: SegmentFacts = {
   width: 1080,
   height: 1920,
   sound: true,
+  quality: "medium",
 };
 
 /** Every way one condition can fail, with the word the rule must give for it. */
@@ -102,9 +109,10 @@ const anyFactsArb: fc.Arbitrary<SegmentFacts> = fc.record({
   width: fc.integer({ min: 16, max: 7680 }),
   height: fc.integer({ min: 16, max: 4320 }),
   sound: fc.boolean(),
+  quality: fc.constantFrom(...QUALITIES),
 });
 
-/** An export the design admits, of any whole rate from 4 frames a second, length over a minute, picture, number of parts and sound. */
+/** An export the design admits, of any whole rate from 4 frames a second, length over a minute, picture, number of parts, sound and quality. */
 const admittedArb: fc.Arbitrary<SegmentFacts> = fc
   .record({
     fps: fc.constantFrom(4, 5, 24, 25, 30, 50, 60, 120),
@@ -113,6 +121,7 @@ const admittedArb: fc.Arbitrary<SegmentFacts> = fc
     width: fc.integer({ min: 16, max: 1920 }),
     height: fc.integer({ min: 16, max: 1920 }),
     sound: fc.boolean(),
+    quality: fc.constantFrom(...QUALITIES),
   })
   .map(({ fps, minutes, ...rest }) => ({
     ...L10,
@@ -269,48 +278,140 @@ describe("which exports are drawn in segments", () => {
 });
 
 describe("the scratch segments are counted at", () => {
-  it("counts the picture at the bits a pixel and the sound at what today's lossless mix writes", () => {
-    const picture = (18_000 * 1080 * 1920 * SEGMENT_BITS_PER_PIXEL) / 8;
-    expect(segmentScratchBytes({ ...L10, sound: false })).toBe(Math.ceil(picture));
-    // The mix is stereo at 48 kHz (render.ts MIX_FORMAT), written as 64-bit samples (pcm_f64le): 48,000 x 2 x 8 bytes a second, so an
-    // hour of it is 2,764,800,000 bytes.
-    const hour = { ...L10, frames: 108_000 };
-    expect(
-      segmentScratchBytes({ ...hour, sound: true }) -
-        segmentScratchBytes({ ...hour, sound: false }),
-    ).toBe(2_764_800_000);
+  /** What the AMD chip wrote with the app's own arguments: on the lab PC on 20 Dec 2026 (the lab's bench footage, 30 s at 30 and 60 frames a
+   *  second, at each quality the dialog offers), and the 0.31.0 export report's files on the same PC (Medium unless named). The bytes and
+   *  frames are the files' own. */
+  const FILES: ReadonlyArray<{
+    name: string;
+    width: number;
+    height: number;
+    fps: number;
+    frames: number;
+    quality: ExportQuality;
+    bytes: number;
+  }> = [
+    ...(
+      [
+        ["4K30 talk", 3840, 2160, 30, 902, [160_936_525, 52_943_500, 21_070_329]],
+        ["4K30 busy", 3840, 2160, 30, 1_801, [476_598_993, 208_373_459, 98_758_724]],
+        ["4K60 busy", 3840, 2160, 60, 3_602, [790_959_593, 336_093_305, 154_440_460]],
+        ["1080p30 busy", 1920, 1080, 30, 3_601, [361_038_700, 165_438_818, 76_498_828]],
+        ["1080p30 still", 1920, 1080, 30, 3_601, [52_324_345, 13_285_714, 5_284_611]],
+        ["1080p30 street", 1920, 1080, 30, 3_600, [330_280_302, 167_028_516, 77_909_508]],
+        ["1080p60 street", 1920, 1080, 60, 7_200, [388_613_328, 191_916_126, 87_326_571]],
+        ["1080x1920 at 30 busy", 1080, 1920, 30, 3_601, [269_867_030, 118_932_634, 56_326_977]],
+        ["720p30 busy", 1280, 720, 30, 3_601, [220_218_447, 102_590_903, 45_558_538]],
+      ] as const
+    ).flatMap(([name, width, height, fps, frames, bytes]) =>
+      QUALITIES.map((quality, at) => ({
+        name,
+        width,
+        height,
+        fps,
+        frames,
+        quality,
+        bytes: bytes[at],
+      })),
+    ),
+    {
+      name: "K4L60",
+      width: 3840,
+      height: 2160,
+      fps: 30,
+      frames: 108_061,
+      quality: "medium",
+      bytes: 6_353_412_667,
+    },
+    {
+      name: "K6L10",
+      width: 3840,
+      height: 2160,
+      fps: 60,
+      frames: 36_122,
+      quality: "medium",
+      bytes: 3_654_902_123,
+    },
+    {
+      name: "H60",
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      frames: 108_061,
+      quality: "medium",
+      bytes: 3_540_529_875,
+    },
+    {
+      name: "E1",
+      width: 3840,
+      height: 2160,
+      fps: 30,
+      frames: 961,
+      quality: "medium",
+      bytes: 53_008_739,
+    },
+    {
+      name: "E1",
+      width: 3840,
+      height: 2160,
+      fps: 30,
+      frames: 961,
+      quality: "high",
+      bytes: 159_989_367,
+    },
+    {
+      name: "E4",
+      width: 3840,
+      height: 2160,
+      fps: 60,
+      frames: 1_322,
+      quality: "medium",
+      bytes: 104_380_580,
+    },
+    {
+      name: "E4",
+      width: 3840,
+      height: 2160,
+      fps: 60,
+      frames: 1_322,
+      quality: "high",
+      bytes: 244_266_877,
+    },
+  ];
+
+  /** The export of `file`'s own frames, drawn in segments. */
+  const exportOf = (file: (typeof FILES)[number]): SegmentFacts => ({
+    ...L10,
+    fps: file.fps,
+    canvasFps: file.fps,
+    outFps: file.fps,
+    frames: file.frames,
+    width: file.width,
+    height: file.height,
+    sound: false,
+    quality: file.quality,
   });
 
-  it("admits an export whose segments and sound fill the limit exactly, and refuses one more frame", () => {
-    // 320,000 frames of 1000 x 1000 at 0.3 bits a pixel: 12,000,000,000 bytes, no sound.
-    const full = { ...L10, sound: false, width: 1000, height: 1000, frames: 320_000 };
-    expect(segmentScratchBytes(full)).toBe(SEGMENT_SCRATCH_BYTES);
-    expect(segmentRefusal(full)).toBeNull();
-    expect(segmentRefusal({ ...full, frames: full.frames + 1 })).toBe("scratch");
+  it("counts every file the chip wrote twice, the segments and the joined file beside them, with a quarter to spare, but busy 4K at 30", () => {
+    // Until the join's file is delivered, the segments and the joined file both sit in the scratch (jobs.rs: they share its payload).
+    const short: string[] = [];
+    for (const file of FILES) {
+      const counted = segmentScratchBytes(exportOf(file));
+      if (!(counted >= 2 * 1.25 * file.bytes)) short.push(`${file.name} ${file.quality}`);
+    }
+    // Busy 4K at 30 is counted at the calm 4K the report's hour is made of: its files take more than counted, and such an export restarts in
+    // one piece when they fill the scratch (segmentsRestart.ts). Counting it in full would keep the report's hour of 4K from segments.
+    expect(short).toEqual(["4K30 busy high", "4K30 busy medium", "4K30 busy low"]);
   });
 
-  it("never takes less for more frames, a bigger picture or sound", () => {
-    fc.assert(
-      fc.property(
-        anyFactsArb,
-        fc.integer({ min: 0, max: 100_000 }),
-        fc.integer({ min: 0, max: 400 }),
-        (facts, more, wider) => {
-          const fps = facts.fps > 0 ? facts.fps : 30;
-          const base = { ...facts, fps };
-          const bytes = segmentScratchBytes(base);
-          expect(
-            segmentScratchBytes({ ...base, frames: base.frames + more }),
-          ).toBeGreaterThanOrEqual(bytes);
-          expect(
-            segmentScratchBytes({ ...base, width: base.width + wider }),
-          ).toBeGreaterThanOrEqual(bytes);
-          expect(segmentScratchBytes({ ...base, sound: true })).toBeGreaterThanOrEqual(
-            segmentScratchBytes({ ...base, sound: false }),
-          );
-        },
-      ),
-    );
+  it("segments the report's hour of 4K at 30 and ten minutes of 4K at 60 on Medium, which the scratch holds", () => {
+    // K4L60 and K6L10: 6.35 GB and 3.65 GB on the AMD chip (art-daddy/backlog#604), no sound.
+    const k4l60 = { ...L10, frames: 108_061, width: 3840, height: 2160, sound: false };
+    const k6l10 = { ...k4l60, frames: 36_122, fps: 60, canvasFps: 60, outFps: 60 };
+    expect(segmentRefusal(k4l60)).toBeNull();
+    expect(segmentRefusal(k6l10)).toBeNull();
+    // Their files, twice over (the segments and the joined file), fit the scratch the count is held to.
+    expect(2 * 6_353_412_667).toBeLessThan(SEGMENT_SCRATCH_BYTES);
+    expect(2 * 3_654_902_123).toBeLessThan(SEGMENT_SCRATCH_BYTES);
   });
 
   it("keeps an hour of 1080p with sound inside the limit, and refuses an hour of 8K", () => {
@@ -318,6 +419,130 @@ describe("the scratch segments are counted at", () => {
     expect(segmentScratchBytes(hour)).toBeLessThanOrEqual(SEGMENT_SCRATCH_BYTES);
     expect(segmentRefusal(hour)).toBeNull();
     expect(segmentRefusal({ ...hour, width: 7680, height: 4320 })).toBe("scratch");
+  });
+
+  it("admits 4K at 30 on Medium up to the frame the count fills the scratch at, and refuses the next one", () => {
+    const at = (frames: number): SegmentFacts => ({ ...L10, frames, width: 3840, height: 2160 });
+    let fits = 1_801;
+    let past = 30 * 60 * 60 * 4;
+    expect(segmentRefusal(at(fits))).toBeNull();
+    expect(segmentRefusal(at(past))).toBe("scratch");
+    while (past - fits > 1) {
+      const middle = Math.floor((fits + past) / 2);
+      if (segmentRefusal(at(middle)) === null) fits = middle;
+      else past = middle;
+    }
+    expect(segmentScratchBytes(at(fits))).toBeLessThanOrEqual(SEGMENT_SCRATCH_BYTES);
+    expect(segmentScratchBytes(at(past))).toBeGreaterThan(SEGMENT_SCRATCH_BYTES);
+  });
+
+  it("counts sound at no less than today's lossless mix and the delivered AAC at its most", () => {
+    // The mix is stereo at 48 kHz (render.ts MIX_FORMAT), written as 64-bit samples (pcm_f64le): 768,000 bytes a second. AAC takes at most
+    // 6,144 bits a channel for each 1,024 samples: 72,000 bytes a second for two channels at 48 kHz.
+    fc.assert(
+      fc.property(admittedArb, (facts) => {
+        const seconds = facts.frames / facts.fps;
+        expect(
+          segmentScratchBytes({ ...facts, sound: true }) -
+            segmentScratchBytes({ ...facts, sound: false }),
+        ).toBeGreaterThanOrEqual(Math.floor(seconds * (SOUND_BYTES_PER_SECOND + 72_000)));
+      }),
+    );
+    expect(SOUND_BYTES_PER_SECOND).toBe(768_000);
+  });
+
+  it("never takes less for more frames, a bigger picture, more frames a second over the same length, a higher quality or sound", () => {
+    const rank: Record<ExportQuality, number> = { low: 0, medium: 1, high: 2 };
+    fc.assert(
+      fc.property(
+        anyFactsArb,
+        fc.integer({ min: 0, max: 100_000 }),
+        fc.integer({ min: 0, max: 400 }),
+        fc.constantFrom(...QUALITIES),
+        (facts, more, wider, other) => {
+          const base = { ...facts, maker: "amd" as const, fps: facts.fps > 0 ? facts.fps : 30 };
+          const bytes = segmentScratchBytes(base);
+          expect(Number.isFinite(bytes)).toBe(true);
+          expect(
+            segmentScratchBytes({ ...base, frames: base.frames + more }),
+          ).toBeGreaterThanOrEqual(bytes);
+          expect(
+            segmentScratchBytes({ ...base, width: base.width + wider }),
+          ).toBeGreaterThanOrEqual(bytes);
+          expect(
+            segmentScratchBytes({ ...base, height: base.height + wider }),
+          ).toBeGreaterThanOrEqual(bytes);
+          expect(segmentScratchBytes({ ...base, sound: true })).toBeGreaterThanOrEqual(
+            segmentScratchBytes({ ...base, sound: false }),
+          );
+          const [lower, higher] =
+            rank[other] < rank[base.quality] ? [other, base.quality] : [base.quality, other];
+          expect(segmentScratchBytes({ ...base, quality: higher })).toBeGreaterThanOrEqual(
+            segmentScratchBytes({ ...base, quality: lower }),
+          );
+        },
+      ),
+    );
+    // The same whole seconds at any two rates, across the step from 30 to more frames a second.
+    fc.assert(
+      fc.property(
+        anyFactsArb,
+        fc.integer({ min: 1, max: 4 * 60 * 60 }),
+        fc.constantFrom(1, 4, 24, 25, 30, 31, 48, 50, 60, 120),
+        fc.constantFrom(1, 4, 24, 25, 30, 31, 48, 50, 60, 120),
+        (facts, seconds, one, two) => {
+          const [slow, fast] = one < two ? [one, two] : [two, one];
+          const at = (fps: number) =>
+            segmentScratchBytes({ ...facts, maker: "amd", fps, frames: seconds * fps });
+          expect(at(fast)).toBeGreaterThanOrEqual(at(slow));
+        },
+      ),
+    );
+  });
+
+  it("counts nothing it has no number for: a maker without measured files, no rate, no picture or no length", () => {
+    for (const maker of [null, ...CHIP_MAKERS.filter((maker) => maker !== "amd")])
+      expect(segmentScratchBytes({ ...L10, maker }), String(maker)).toBe(Infinity);
+    for (const change of [
+      { fps: 0 },
+      { fps: Number.NaN },
+      { fps: -30 },
+      { width: 0 },
+      { height: Number.NaN },
+      { frames: Number.NaN },
+      { frames: Infinity },
+      { quality: "best" as unknown as ExportQuality },
+    ])
+      expect(segmentScratchBytes({ ...L10, ...change }), JSON.stringify(change)).toBe(Infinity);
+  });
+
+  it("counts against what the app gives one export's files: its scratch less the files' headroom, as jobs.rs sets them", () => {
+    const source = readFileSync("src-tauri/src/jobs.rs", "utf8");
+    const number = (text: string): number => Number(text.replaceAll("_", ""));
+    const limit = /const EXPORT_SCRATCH_LIMIT_BYTES: u64 = ([\d_]+);/.exec(source);
+    const payload =
+      /const EXPORT_WORKSPACE_PAYLOAD_BYTES: u64 = EXPORT_SCRATCH_LIMIT_BYTES - ([\d_]+);/.exec(
+        source,
+      );
+    const headroom = /const EXPORT_ADMISSION_HEADROOM_BYTES: u64 = (\d+) \* (\d+) \* (\d+);/.exec(
+      source,
+    );
+    expect(
+      limit && payload && headroom,
+      "jobs.rs no longer sets the scratch as this reads it",
+    ).toBeTruthy();
+    expect(NATIVE_SCRATCH_LIMIT_BYTES).toBe(number(limit![1]));
+    expect(NATIVE_SCRATCH_PAYLOAD_BYTES).toBe(number(limit![1]) - number(payload![1]));
+    expect(NATIVE_OUTPUT_HEADROOM_BYTES).toBe(
+      number(headroom![1]) * number(headroom![2]) * number(headroom![3]),
+    );
+    // The app's own supervisor gives an export that payload, and keeps the headroom from the export's file.
+    expect(source).toContain(
+      "Workspace::with_admission_headroom(EXPORT_WORKSPACE_PAYLOAD_BYTES, EXPORT_ADMISSION_HEADROOM_BYTES)",
+    );
+    expect(SEGMENT_SCRATCH_BYTES).toBeLessThan(
+      NATIVE_SCRATCH_PAYLOAD_BYTES - NATIVE_OUTPUT_HEADROOM_BYTES,
+    );
   });
 });
 
