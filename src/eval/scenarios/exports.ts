@@ -372,7 +372,7 @@ export const EXPORT_SCENARIOS: Scenario[] = [
     reference: [
       call("export", { advanced: { resolution: "2160p" } }),
       say(
-        "Exporting in 4K (3840 x 2160) at the project's 60 frames a second to your Downloads folder; the project itself stays 5K.",
+        "Exporting in 4K (3840 x 2160), keeping the project's 60 frames a second, to your Downloads folder; the project itself stays 5K.",
       ),
     ],
   },
