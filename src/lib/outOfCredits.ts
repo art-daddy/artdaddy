@@ -16,7 +16,7 @@ export const FREE_AI_PAUSED = "Free AI is paused for everyone right now.";
 /** The way out where paid plans are open for the account: the button every out-of-credits surface shows, and the
  *  screen it opens. Named once, so what the agent tells a person is what the person sees. */
 export const GET_MORE_CREDITS = "Get more credits";
-export const PLANS_SCREEN = "Plans & credits";
+export const PLANS_SCREEN = "Credits";
 
 /** Free AI is paused for everyone on an account the server says can buy: then no surface says the person's own credits
  *  ran out, and each says the pause, with the way to a paid plan, which keeps working. False whenever billing is off,

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
 
 import serverFixtures from "../billing/fixtures/server.json";
+import { PLANS_SCREEN } from "../lib/outOfCredits";
 
 // usage.ts keeps a module-level singleton (the mirrored credit balance). Reset
 // the module registry before each test so every test sees a fresh, empty store.
@@ -714,7 +715,7 @@ describe("CreditLimitError", () => {
   // everyone. Over MCP these sentences are all a person is told, so each says where to get more.
   describe("with paid plans open for the account", () => {
     const WHERE =
-      "on the Plans & credits screen in ArtDaddy (Get more credits at the bottom right, or Plans & credits in the " +
+      `on the ${PLANS_SCREEN} screen in ArtDaddy (Get more credits at the bottom right, or ${PLANS_SCREEN} in the ` +
       "account menu at the top right). Plans and prices: https://artdaddy.app/pricing";
     const EXHAUSTED = `You've reached your credit limit. You can get more credits ${WHERE}`;
     const PAUSED = `Free AI is paused for everyone right now. Paid plans keep working: you can get more credits ${WHERE}`;
@@ -795,7 +796,7 @@ describe("CreditLimitError", () => {
       ]) {
         expect(told).toContain(
           "Tell the user, in these words or close to them: \"You don't have enough credits for this: it needs up to " +
-            "200 and you have 40 left. You can get more on the Plans & credits screen in ArtDaddy, or see plans and " +
+            `200 and you have 40 left. You can get more on the ${PLANS_SCREEN} screen in ArtDaddy, or see plans and ` +
             'prices at https://artdaddy.app/pricing". Then offer a smaller or cheaper request, and ask the user to ' +
             "approve it before substituting anything",
         );
