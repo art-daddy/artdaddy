@@ -388,8 +388,19 @@ describe("fix 1: shapes where the mask would change the picture keep today's geq
       "a constant opacity below 1: the opacity mixer changes the pixel format in front of the zoom scale",
       { opacity: 0.5 },
     ],
+  ])("%s", (_what, extra) => {
+    const plan = lean(extra);
+    expect(plan.filterComplex).toBe(todays(extra).filterComplex);
+    expect(plan.lean).toEqual({ ran: [], kept: ["not_proven"] });
+  });
+
+  // art-daddy/backlog#867: a glowing zoom over a filter that can write the alpha plane kept the per-pixel geq, because the mask's alphamerge
+  // REPLACES that plane, which the bloom carries (grain's noise grains it, a custom tmix can dim it). Its mask now merges through a darken
+  // blend that keeps the alpha it carries inside the aperture and clears it outside, as the geq's 0-or-1 multiply does. A ROUTE CHECK: the
+  // pictures (the geq's against the mask's, bit for bit, and the plain merge's differing) are the outcome guards of glowZoom.smoke.e2e.ts.
+  it.each<[string, Record<string, unknown>]>([
     [
-      "a glow over grain: noise grains the alpha plane too, the bloom carries it and alphamerge would replace it (art-daddy/backlog#739)",
+      "a legacy glow over grain: noise grains the alpha plane too",
       { glow: 30, effects: [{ type: "grain", params: { grain: 10 } }] },
     ],
     [
@@ -412,19 +423,28 @@ describe("fix 1: shapes where the mask would change the picture keep today's geq
     ],
     [
       "a glow over a custom gblur: custom text is not the builder's, whatever filter it names",
-      {
-        glow: 30,
-        effects: [{ type: "custom", params: { expr: "gblur=sigma=2" } }],
-      },
+      { glow: 30, effects: [{ type: "custom", params: { expr: "gblur=sigma=2" } }] },
     ],
-  ])("%s", (_what, extra) => {
+  ])("route: %s takes the mask through the darken merge that keeps that alpha", (what, extra) => {
+    const aperture =
+      /,geq=lum='lum\(X,Y\)':cb='cb\(X,Y\)':cr='cr\(X,Y\)':a='alpha\(X,Y\)\*gte\(X,\(W-[^']*'/;
+    const carry =
+      /,split=2\[leanpic0\]\[leankeep0\];color=c=white:[^[]*\[leanmask0\];\[leanpic0\]\[leanmask0\]alphamerge\[leanmasked0\];\[leankeep0\]\[leanmasked0\]blend=c3_mode=darken,/;
+    const base = todays(extra).filterComplex;
     const plan = lean(extra);
-    expect(plan.filterComplex).toBe(todays(extra).filterComplex);
-    expect(plan.lean).toEqual({ ran: [], kept: ["not_proven"] });
+    const fc = plan.filterComplex;
+    expect(plan.lean, what).toEqual({ ran: ["zoom"], kept: [] });
+    expect(fc, what).not.toContain("gte(X,(W-");
+    expect(fc, what).toMatch(/\[g0o\]format=yuva420p,split=2\[leanpic0\]\[leankeep0\];/);
+    expect(fc, what).toMatch(carry);
+    // today's graph without its aperture geq is the lean graph without its mask and merge: nothing else in the graph moved
+    expect(base, what).toMatch(aperture);
+    expect(fc.replace(carry, ","), what).toBe(base.replace(aperture, ""));
   });
 
   // A route check (which effects take the mask); the glow's pictures are the outcome guards of glowZoom.smoke.e2e.ts. Grain takes the mask
-  // although its noise grains the alpha plane too (leanZoom.ts, PRE_ALPHA_SAFE); under a glow it keeps the geq (the table above).
+  // although its noise grains the alpha plane too (leanZoom.ts, PRE_ALPHA_SAFE): without a glow its mask replaces that grained alpha (the
+  // plain merge since Phase 3a); under a glow it merges through the darken blend that keeps it (the test above).
   it("walks every effect type the builder knows: only the ones that leave size, alpha and format alone take the mask", () => {
     const effects: Array<[string, Record<string, unknown>, boolean]> = [
       ["blur", { radius: 3 }, true],
@@ -441,6 +461,8 @@ describe("fix 1: shapes where the mask would change the picture keep today's geq
     for (const [type, params, takes] of effects) {
       const plan = lean({ effects: [{ type, params }] });
       expect(plan.lean?.ran.includes("zoom"), type).toBe(takes);
+      // without a glow every mask is the plain merge staging draws, over grain too (its pictures are staging's)
+      expect(plan.filterComplex, type).not.toContain("blend=c3_mode=darken");
       if (!takes)
         expect(plan.filterComplex, type).toBe(
           todays({ effects: [{ type, params }] }).filterComplex,
@@ -448,23 +470,26 @@ describe("fix 1: shapes where the mask would change the picture keep today's geq
     }
   });
 
-  // Under a glow a clip takes the mask only where the builder wrote every filter before it and knows it keeps an opaque alpha plane opaque
-  // (render.ts, `effectFilters`); glowZoom.smoke.e2e.ts renders each of those against the geq. Grain's noise and a chroma key write alpha, and
-  // custom text is not the builder's, even when it names an allowed filter.
-  it("walks every effect type the builder knows under a glow: only those it knows keep alpha whole take the mask", () => {
-    const effects: Array<[string, Record<string, unknown>, boolean]> = [
-      ["blur", { radius: 3 }, true],
-      ["denoise", { strength: 3 }, true],
-      ["sharpen", { sharpness: 1 }, true],
-      ["grain", { grain: 10 }, false],
-      ["vignette", { vignette: 0.4 }, true],
-      ["motion", { frames: 3 }, true],
-      ["clarity", { clarity: 0.5, dehaze: 0.3 }, true],
-      ["chroma", { color: "#00FF00" }, false],
-      ["custom", { expr: "eq=contrast=1.1" }, false],
-      ["custom", { expr: "hue=s=2" }, false],
+  // Under a glow a clip takes the mask wherever it takes it without one. Where the builder wrote every filter before it and knows each keeps an
+  // opaque alpha plane opaque (render.ts, `effectFilters`; glowZoom.smoke.e2e.ts renders each against the geq) the mask replaces that plane, as
+  // #739 merged it; where one can write alpha (grain's noise; custom text, which is not the builder's even when it names an allowed filter) it
+  // merges through the darken blend that keeps the alpha the bloom carries (art-daddy/backlog#867). A chroma key and a filter off the
+  // allow-list keep the geq, as they do without a glow.
+  it("walks every effect type the builder knows under a glow: the mask where it is taken without one, the darken merge where alpha can arrive written", () => {
+    const effects: Array<[string, Record<string, unknown>, "mask" | "carry" | "geq"]> = [
+      ["blur", { radius: 3 }, "mask"],
+      ["denoise", { strength: 3 }, "mask"],
+      ["sharpen", { sharpness: 1 }, "mask"],
+      ["grain", { grain: 10 }, "carry"],
+      ["vignette", { vignette: 0.4 }, "mask"],
+      ["motion", { frames: 3 }, "mask"],
+      ["clarity", { clarity: 0.5, dehaze: 0.3 }, "mask"],
+      ["chroma", { color: "#00FF00" }, "geq"],
+      ["custom", { expr: "eq=contrast=1.1" }, "carry"],
+      ["custom", { expr: "hue=s=2" }, "geq"],
     ];
-    for (const [type, params, takes] of effects) {
+    for (const [type, params, route] of effects) {
+      const what = `${type} ${JSON.stringify(params)}`;
       const extra = {
         effects: [
           { type, params },
@@ -472,8 +497,9 @@ describe("fix 1: shapes where the mask would change the picture keep today's geq
         ],
       };
       const plan = lean(extra);
-      expect(plan.lean?.ran.includes("zoom"), type).toBe(takes);
-      if (!takes) expect(plan.filterComplex, type).toBe(todays(extra).filterComplex);
+      expect(plan.lean?.ran.includes("zoom"), what).toBe(route !== "geq");
+      expect(plan.filterComplex.includes("blend=c3_mode=darken"), what).toBe(route === "carry");
+      if (route === "geq") expect(plan.filterComplex, what).toBe(todays(extra).filterComplex);
     }
   });
 

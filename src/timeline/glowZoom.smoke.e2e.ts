@@ -1,9 +1,11 @@
 // art-daddy/backlog#739: a video that zooms (fit cover, scale keyframes) under a glow kept today's per-pixel `geq` for its zoom's
 // aperture, an expression of the eased zoom evaluated for every pixel of every frame at the picture's pre-scaled size, and its export
 // crawled at a fiftieth of real time. The glow's bloom runs before the alpha stage, on the opaque picture, so such a clip now takes the
-// exact mask stream any other zoom takes, merged with the bloom's output. Only where every filter before it is one the builder writes and
-// keeps an opaque alpha plane opaque: grain's noise grains the alpha plane too, and a custom effect is text the builder does not know
-// (`tmix=planes=8` dims the alpha plane), so the mask, which replaces that plane, would change the picture; such a clip keeps the geq.
+// exact mask stream any other zoom takes, merged with the bloom's output. Where every filter before it is one the builder writes and keeps
+// an opaque alpha plane opaque, the mask replaces that plane (alphamerge). Where one can write it (grain's noise grains it, and a custom
+// effect is text the builder does not know: `tmix=planes=8` dims it) the bloom carries that alpha, so a replaced plane would change the
+// picture; such a clip's mask merges through a darken blend, which keeps the alpha it carries inside the aperture and clears it outside, as
+// the geq's multiply by 0 or 1 does (art-daddy/backlog#867; until then such a clip kept the geq).
 // And a glowing zoom's mask only takes what the zooms without a glow leave of the mask budget, which they spend as before.
 //
 // Each shape below is planned as the export plans it (the lean switches as they stand, ffmpeg's answers, the second build), with the zoom
@@ -14,7 +16,8 @@
 // - OUTCOME GUARDS render. Each command's picture just before the encoder (its inputs and graph, its mapped video to framemd5; never the
 //   encoded file, which the encoder's threads change from run to run) goes through the shipped ffmpeg: the switch on gives the switch
 //   off's pictures bit for bit, every frame is there and moves, a mask merged one frame early gives other pictures (so the comparison can
-//   fail), and the card's shape costs under half the processor time.
+//   fail), a plain merge in place of the darken one gives other pictures where the alpha arrives written (so the darken merge is what keeps
+//   them), and the card's shape, and the card's shape with grain under its glow, cost under half the processor time.
 // - ROUTE CHECKS read the plans and render nothing: which clips took the mask in place of the geq, where, and why another did not. They
 //   catch a silent return to the geq, and prove nothing about pixels.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/glowZoom.smoke.e2e.ts
@@ -123,11 +126,20 @@ const MASK_START = /setpts=PTS\+\d+\[leanmask\d+\]/g;
 const APERTURE = /gte\(X,\(W-/g;
 /** A glow's bloom. */
 const BLOOM = /blend=c0_mode=screen/g;
-/** The bloom's output is the picture its mask merges with. */
-const AFTER_BLOOM = /\[g\d+o\]format=yuva420p\[leanpic\d+\]/g;
+/** The bloom's output is the picture its mask merges with (copied first where the merge keeps the alpha the clip carries). */
+const AFTER_BLOOM = /\[g\d+o\]format=yuva420p(?:,split=2)?\[leanpic\d+\]/g;
+/** A mask merged through the darken blend: the picture's own copy keeps every plane but alpha, and alpha is the lower of the two
+ *  (art-daddy/backlog#867). */
+const CARRY = /\[leankeep\d+\]\[leanmasked\d+\]blend=c3_mode=darken/g;
 /** Every mask stream one frame early (picture frame k merged with mask frame k + 1): the fault a mask paired or cut at the wrong frame would make. */
 const early = (text: string): string =>
   text.replace(/setpts=PTS\+(\d+)\[leanmask(\d+)\]/g, "setpts=PTS+$1-1[leanmask$2]");
+/** Every darken merge undone into #739's plain merge, whose mask replaces the alpha plane: the fault of a merge that drops the alpha the
+ *  clip carries. */
+const plainMerge = (text: string): string =>
+  text
+    .replace(/,split=2\[leanpic(\d+)\]\[leankeep\d+\]/g, "[leanpic$1]")
+    .replace(/\[leankeep\d+\]\[leanmasked(\d+)\]blend=c3_mode=darken/g, "[leanmasked$1]null");
 
 interface Shape {
   name: string;
@@ -139,6 +151,11 @@ interface Shape {
   masks: number;
   /** Those merged with a bloom's output (all of them unless said). */
   afterBloom?: number;
+  /** Those merged through the darken blend that keeps the alpha the clip carries, because a filter before the glow may write it (none unless
+   *  said). */
+  carry?: number;
+  /** That alpha arrives written (grained, dimmed), so a plain merge, which replaces it, draws other pictures. */
+  written?: true;
   /** Planned for an export whose earlier masks left room for one of this shape's two masks and not for both. */
   budget?: true;
   /** What else this shape's route must show. */
@@ -260,11 +277,13 @@ const GRADE = () => ({
   ],
   lut: LUT,
 });
-/** A custom effect under a glow keeps the geq whatever its text: the builder did not write it, so it cannot know the alpha plane leaves it whole. */
-const customKeeps = (on: RenderPlan) => {
-  expect(on.lean?.kept).toContain("not_proven");
-  expect(on.filterComplex).not.toContain("[leanpic");
-  expect(count(on, APERTURE)).toBe(1);
+/** A custom effect under a glow is text the builder did not write, so it cannot know the alpha plane leaves it whole: the clip's mask merges
+ *  through the darken blend, and no zoom keeps the geq. (Not `kept` without "not_proven": its reasons name no feature, and a fade the window
+ *  functions cannot bound counts one too, leanFades.ts.) */
+const carries = (on: RenderPlan) => {
+  expect(on.lean?.ran).toContain("zoom");
+  expect(count(on, CARRY)).toBe(1);
+  expect(count(on, APERTURE)).toBe(0);
 };
 
 /** The shape of the film the card was found on: a portrait project, a cover clip that eases in by 5%, a glow and a vignette from the
@@ -303,8 +322,25 @@ const CARD: Shape = {
   route: (on) => expect(on.lean?.ran).toEqual(["zoom"]),
 };
 
+/** The card's film with grain under its glow, which #228's branch kept on the geq (art-daddy/backlog#867). Grain's noise grains the alpha
+ *  plane, so the mask merges through the darken blend. The card's vignette, which has no format with alpha, drops that alpha again before
+ *  the bloom (measured on the shipped ffmpeg), so a plain merge draws the same pictures here: the shape is not `written`. */
+const GRAIN_CARD: Shape = {
+  name: "the card with grain under its glow: the darken merge",
+  timeline: () => {
+    const t = CARD.timeline() as unknown as { tracks: { clips: { effects: object[] }[] }[] };
+    t.tracks[0].clips[0].effects.unshift({ type: "grain", params: { grain: 10 } });
+    return t as unknown as Timeline;
+  },
+  frames: [30],
+  masks: 1,
+  carry: 1,
+  route: carries,
+};
+
 const SHAPES: Shape[] = [
   CARD,
+  GRAIN_CARD,
   {
     name: "a legacy glow with an animated turn, an opacity ramp and fades (portrait, 30 fps)",
     timeline: () =>
@@ -432,9 +468,9 @@ const SHAPES: Shape[] = [
     masks: 4,
   },
   {
-    // grain's noise grains the alpha plane too, which a mask would replace (the picture would change wherever the clip shows), so that clip
-    // keeps today's geq
-    name: "a glowing zoom over grain keeps the geq, beside a glowing zoom that takes the mask (landscape, 30 fps)",
+    // grain's noise grains the alpha plane too, which a plain mask would replace (the picture would change wherever the clip shows), so that
+    // clip's mask merges through the darken blend that keeps it; the other clip's alpha arrives whole and takes the plain merge
+    name: "a glowing zoom over grain takes the mask through the darken merge, beside a glowing zoom that takes the plain merge (landscape, 30 fps)",
     timeline: () =>
       inFrames(96, 54, 30, [
         {
@@ -448,18 +484,20 @@ const SHAPES: Shape[] = [
         },
       ]),
     frames: [48],
-    masks: 1,
+    masks: 2,
+    carry: 1,
+    written: true,
     route: (on) => {
-      expect(on.lean?.kept).toContain("not_proven");
-      expect(on.filterComplex).not.toContain("[leanpic0]");
-      expect(on.filterComplex).toContain("[leanpic1][leanmask1]alphamerge");
-      expect(count(on, APERTURE)).toBe(1);
+      expect(on.lean?.kept ?? []).not.toContain("not_proven");
+      expect(on.filterComplex).toContain("[leankeep0][leanmasked0]blend=c3_mode=darken");
+      expect(on.filterComplex).toContain("[leanpic1][leanmask1]alphamerge,");
+      expect(count(on, APERTURE)).toBe(0);
     },
   },
   {
     // Review of art-daddy/artdaddy#228, round 2: `planes=8:scale=0.25` makes tmix halve the alpha plane alone, so the clip shows at about
-    // half strength over the video; the mask, which replaces that plane, would show it whole.
-    name: "a custom tmix that dims the alpha plane, under a glow, keeps the geq: a zooming picture in picture over video (landscape, 30 fps)",
+    // half strength over the video; a plain mask, which replaces that plane, would show it whole.
+    name: "a custom tmix that dims the alpha plane, under a glow, takes the mask through the darken merge: a zooming picture in picture over video (landscape, 30 fps)",
     timeline: () =>
       overVideo(24, [
         pip("p", 0, 24, [
@@ -467,17 +505,47 @@ const SHAPES: Shape[] = [
         ]),
       ]),
     frames: [24],
-    masks: 0,
-    route: customKeeps,
+    masks: 1,
+    carry: 1,
+    written: true,
+    route: carries,
   },
   {
-    // The control: this custom text keeps the alpha plane whole, and still keeps the geq.
-    name: "a custom gblur under a glow keeps the geq too: a zooming picture in picture over video (landscape, 30 fps)",
+    // The control: this custom text keeps the alpha plane whole, and takes the darken merge all the same.
+    name: "a custom gblur under a glow takes the darken merge too: a zooming picture in picture over video (landscape, 30 fps)",
     timeline: () =>
       overVideo(24, [pip("p", 0, 24, [{ type: "custom", params: { expr: "gblur=sigma=2" } }])]),
     frames: [24],
-    masks: 0,
-    route: customKeeps,
+    masks: 1,
+    carry: 1,
+    route: carries,
+  },
+  {
+    // A custom noise that grains every plane, its alpha then faded, dimmed by a moving opacity and turned: each of those runs after the merge
+    // and multiplies the alpha the darken blend kept, as it multiplied the geq's.
+    name: "a custom noise over every plane under a glow, faded, dimmed and turned after the merge: a zooming picture in picture over video (landscape, 30 fps)",
+    timeline: () =>
+      overVideo(24, [
+        pip("p", 0, 24, [{ type: "custom", params: { expr: "noise=alls=20:allf=t" } }], {
+          fade: { in: 6, out: 6 },
+          opacity: [
+            { t: 0, v: 1 },
+            { t: 24, v: 0.6 },
+          ],
+          rotate: 6,
+        }),
+      ]),
+    frames: [24],
+    masks: 1,
+    carry: 1,
+    written: true,
+    route: (on) => {
+      carries(on);
+      // the opacity's and the fade's geq, then the turn, run after the merge
+      const after = on.filterComplex.slice(on.filterComplex.indexOf("blend=c3_mode=darken"));
+      expect(after.match(/geq=/g)).toHaveLength(2);
+      expect(after).toContain("rotate=");
+    },
   },
   {
     // Each effect the builder writes and counts as keeping an opaque alpha plane opaque (render.ts, `effectFilters`), at a strong setting, and
@@ -650,30 +718,36 @@ async function render(
 }
 
 const renders = new Map<string, Promise<Pictures>>();
-/** A shape's pictures with the switch on or off, or on with every mask merged one frame early; each rendered once. */
-function pictures(shape: Shape, arm: "on" | "off" | "early"): Promise<Pictures> {
+/** A shape's pictures with the switch on or off, or on with every mask merged one frame early, or on with every darken merge undone into a
+ *  plain one; each rendered once. */
+function pictures(shape: Shape, arm: "on" | "off" | "early" | "plain"): Promise<Pictures> {
   const tag = `${SHAPES.indexOf(shape)}-${arm}`;
+  const edits = { on: undefined, early, plain: plainMerge };
   if (!renders.has(tag))
     renders.set(
       tag,
       plansOf(shape).then((p) =>
-        arm === "off" ? render(p.off, tag) : render(p.on, tag, arm === "early" ? early : undefined),
+        arm === "off" ? render(p.off, tag) : render(p.on, tag, edits[arm]),
       ),
     );
   return renders.get(tag)!;
 }
 
 describe("art-daddy/backlog#739 outcome guards: the pictures before the encoder, rendered by the shipped ffmpeg", () => {
-  it("the card's shape costs under half of the processor time it costs with the switch off", async () => {
-    // The switch on renders first, so the first read of the film falls on it.
-    const on = await pictures(CARD, "on");
-    const off = await pictures(CARD, "off");
-    const told = `switch on ${on.cpuS.toFixed(3)} s, off ${off.cpuS.toFixed(3)} s`;
-    expect(Number.isFinite(on.cpuS + off.cpuS), `ffmpeg's own -benchmark line (${told})`).toBe(
-      true,
-    );
-    expect(on.cpuS, told).toBeLessThan(0.5 * off.cpuS);
-  }, 180_000);
+  it.each([CARD, GRAIN_CARD])(
+    "$name: costs under half of the processor time it costs with the switch off",
+    async (shape) => {
+      // The switch on renders first, so the first read of the film falls on it.
+      const on = await pictures(shape, "on");
+      const off = await pictures(shape, "off");
+      const told = `switch on ${on.cpuS.toFixed(3)} s, off ${off.cpuS.toFixed(3)} s`;
+      expect(Number.isFinite(on.cpuS + off.cpuS), `ffmpeg's own -benchmark line (${told})`).toBe(
+        true,
+      );
+      expect(on.cpuS, told).toBeLessThan(0.5 * off.cpuS);
+    },
+    180_000,
+  );
 
   it.each(SHAPES)(
     "$name: the switch on gives the pictures the switch off gives, bit for bit, every frame, and they move",
@@ -701,6 +775,20 @@ describe("art-daddy/backlog#739 outcome guards: the pictures before the encoder,
       expect(count(plan, MASK_START)).toBe(count(plan, MASK));
       const moved = await pictures(shape, "early");
       expect(moved.frames).not.toEqual((await pictures(shape, "on")).frames);
+    },
+    180_000,
+  );
+
+  it.each(SHAPES.filter((shape) => shape.written))(
+    "$name: a plain merge in place of the darken one gives other pictures, so the darken merge is what keeps them",
+    async (shape) => {
+      const { on: plan } = await plansOf(shape);
+      // the fault undoes every darken merge the switch on draws
+      expect(count(plan, CARRY)).toBeGreaterThan(0);
+      expect(graphs(plan).map(plainMerge).join()).not.toMatch(CARRY);
+      const plain = await pictures(shape, "plain");
+      expect(plain.frames).toHaveLength(shape.frames.length);
+      expect(plain.frames).not.toEqual((await pictures(shape, "on")).frames);
     },
     180_000,
   );
@@ -738,6 +826,8 @@ describe("art-daddy/backlog#739 route checks: which graph the plan builds (nothi
       expect(count(on, BLOOM)).toBeGreaterThan(0);
       expect(count(on, BLOOM)).toBe(count(off, BLOOM));
       expect(count(on, AFTER_BLOOM)).toBe(shape.afterBloom ?? shape.masks);
+      // the darken merge stands exactly where a filter before the glow may write the alpha; every other mask is #739's plain merge
+      expect(count(on, CARRY)).toBe(shape.carry ?? 0);
       shape.route?.(on, off);
     },
     60_000,

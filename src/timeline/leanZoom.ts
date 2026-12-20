@@ -15,9 +15,10 @@ export const LEAN_MAX_MASK_BOXES = 12000;
  * The filters a zooming clip may carry between its pre-scale and the alpha stage and still take the mask: each one leaves the picture's size and its
  * pixel format class alone. `alphamerge` REPLACES the alpha plane, so a filter that writes alpha (`chromakey`) or can resize (`custom` is the agent's
  * raw filter text) must keep today's `geq`; an allow-list, because a deny-list misses the next effect. Not every member keeps the alpha plane whole:
- * `noise` (grain, `alls`) grains it, and a `tmix` the agent wrote with `planes` or `scale` can dim it, so on the mask such a clip loses that alpha. A
- * zoom without a glow has taken the mask with them since Phase 3a; a glowing zoom takes it only where every filter before its alpha stage is one the
- * builder wrote and knows keeps an opaque alpha plane opaque (render.ts `preAlphaOpaque`, art-daddy/backlog#739).
+ * `noise` (grain, `alls`) grains it, and a `tmix` the agent wrote with `planes` or `scale` can dim it, so on the plain merge such a clip loses that
+ * alpha. A zoom without a glow has taken the plain merge with them since Phase 3a. A glowing zoom takes it only where every filter before its alpha
+ * stage is one the builder wrote and knows keeps an opaque alpha plane opaque (render.ts `preAlphaOpaque`, art-daddy/backlog#739); otherwise its mask
+ * merges through a darken blend that keeps the alpha the bloom carries (art-daddy/backlog#867).
  */
 const PRE_ALPHA_SAFE = new Set([
   "exposure",
@@ -65,9 +66,10 @@ export interface ZoomMaskRequest {
   to: number;
   /** Shapes the proof does not cover (DESIGN-3a 2.1 item 7): a speed other than 1, a crop or flip, an animated still, a window's frozen frame. A turn
    *  is no longer among them: it runs after the mask, on the masked picture, and its parity is proved by rotatedPhotos.smoke.e2e.ts (art-daddy/backlog#276).
-   *  Nor is a glow over filters the builder wrote and knows keep an opaque alpha plane opaque: its bloom runs before the mask on the opaque picture and
-   *  leaves its size, timestamps and alpha alone; glowZoom.smoke.e2e.ts proves its parity (art-daddy/backlog#739). A glow over grain, a chroma key or
-   *  any custom effect is: they can write alpha, which the bloom carries and the mask would replace. */
+   *  Nor is a glow: its bloom runs before the mask and leaves the picture's size and timestamps alone. Over filters the builder wrote and knows keep an
+   *  opaque alpha plane opaque the mask replaces that alpha; over grain or a custom effect on the allow-list, which can write alpha, the builder merges
+   *  the mask through a darken blend that keeps the alpha the bloom carries (art-daddy/backlog#867). glowZoom.smoke.e2e.ts proves both against the
+   *  `geq` (art-daddy/backlog#739). A chroma key or a filter off the allow-list is unproven, glow or not. */
   unproven: boolean;
   /** The clip glows. Before art-daddy/backlog#739 no glowing zoom took the mask, so its mask takes only the room the zooms without a glow leave
    *  (`ownMaskBudget`): those decide as they did before, whatever glows around them. */
