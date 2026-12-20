@@ -10,6 +10,7 @@ import path from "node:path";
 import type { Locator } from "@playwright/test";
 
 import { expect, test, type AgentRig } from "../agent-and-models/lib/qa";
+import { nextControlKey } from "../../lib/keys";
 import { PLANS_SCREEN } from "../../../src/lib/outOfCredits";
 
 type Sample = Record<string, unknown>;
@@ -139,6 +140,7 @@ test.describe("a billing question is answered only on purpose", () => {
 
   test("a key held from asking lands on Keep; Enter on Downgrade, once the question is up, changes the plan once", async ({
     qa,
+    browserName,
   }) => {
     maxSubscriber(qa);
     await qa.open();
@@ -163,7 +165,7 @@ test.describe("a billing question is answered only on purpose", () => {
     await qa.page.keyboard.press("Enter");
     await expect(keep).toBeFocused();
     await expect(answer).toBeEnabled();
-    await qa.page.keyboard.press("Shift+Tab");
+    await qa.page.keyboard.press(nextControlKey(browserName, { back: true }));
     await expect(answer).toBeFocused();
     await qa.page.keyboard.press("Enter");
     await expect(qa.page.getByText(/Your plan will switch to Pro on/)).toBeVisible({
