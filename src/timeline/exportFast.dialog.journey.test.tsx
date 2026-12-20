@@ -754,7 +754,7 @@ describe("D. the switch is read by the tool when it runs, not by the dialog at t
   }, 300_000);
 });
 
-describe("E. the chat and MCP doors never take Fast", () => {
+describe("E. a call with no Fast slot never takes Fast: a chat or MCP call that does not pass mode 'fast'", () => {
   const DOORS = [
     { name: "the assistant in the app", surface: "app" as const },
     { name: "an outside program over MCP", surface: "mcp" as const },
