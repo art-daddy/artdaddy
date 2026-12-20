@@ -63,6 +63,35 @@ vi.mock("../api/usage", async (importOriginal) => ({
   refreshUsage: vi.fn(),
 }));
 
+// The PDF reader's parse is pdf.js on this machine's time: 13 s and more under load (art-daddy/backlog#784), and
+// it runs in this thread, so a wait set against the clock ran out while it worked. The test that drops a PDF holds
+// the reader instead: `opened` says the dropped file's bytes reached it, `gate` is what it waits for, and `returned`
+// says it has answered, so the test orders the drop, the read and what the person sees. What pdf.js makes of a
+// real file is tools/read/pdf.test.ts's, and a real PDF read by the reference an attach gave it is
+// tools/read/readFile.test.ts's ("reads an attached PDF by its reference").
+const pdfReader = vi.hoisted(() => ({
+  gate: Promise.resolve() as Promise<void>,
+  opened: (_bytes: Uint8Array) => {},
+  returned: () => {},
+  reads: [] as { bytes: Uint8Array; pages: string | undefined }[],
+}));
+vi.mock("../tools/read/pdf", () => ({
+  pdfFacts: async (bytes: Uint8Array) => {
+    pdfReader.opened(bytes);
+    await pdfReader.gate;
+    pdfReader.returned();
+    return { pages: 12, outline: [] };
+  },
+  pdfPageTexts: async () => ({ error: "this test's reader gives no page text" }),
+  readPdf: async (bytes: Uint8Array, req: { pages?: string }) => {
+    pdfReader.reads.push({ bytes, pages: req.pages });
+    return {
+      shown: `page ${req.pages} of 12`,
+      totals: { pages: 12 },
+      content: `[Page ${req.pages}] the line of page ${req.pages}.`,
+    };
+  },
+}));
 const startDesktopSignIn = vi.hoisted(() => vi.fn());
 vi.mock("../api/desktopAuth", () => ({ startDesktopSignIn }));
 
@@ -1772,23 +1801,40 @@ describe("ChatView drop", () => {
 
     // The whole path, with no reader of the test's own: the view's reader (agent/documents.ts) attaches a PDF dropped on
     // the chat, the agent is told to read it with read_file by its reference, and read_file reads that reference.
-    // pdf.js reads the twelve pages twice, on attaching and by read_file: on CI's Windows runner the first read took
-    // about 1.85 s, past waitFor's 1 s default, so the wait for it and the test have room for a slow runner.
+    // The PDF reader is the one the test holds (see pdfReader above): the drop, the read and what the person sees
+    // come in the order the test gives them, however long a real parse would take on a busy machine.
     it("offers a PDF dropped on the chat to read_file, by a reference read_file reads", async () => {
       __resetDocuments();
       const disk = new ProjectDisk();
-      // Twelve pages: more than ride in a message whole, so the message says how to read it.
-      const pages = Array.from({ length: 12 }, (_, i) => [
-        `Scene ${i + 1}: the line of page ${i + 1}.`,
-      ]);
-      disk.put("/Volumes/Shoot/notes.pdf", makePdf({ pages }));
+      const pdfBytes = makePdf({
+        pages: Array.from({ length: 12 }, (_, i) => [`Scene ${i + 1}: the line of page ${i + 1}.`]),
+      });
+      disk.put("/Volumes/Shoot/notes.pdf", pdfBytes);
       const store = new ProjectStoreAccess("/Volumes/Projects/p1", disk);
       useEditor.setState({ projectId: "p1", store });
+      pdfReader.reads.length = 0;
+      let release: () => void = () => {};
+      pdfReader.gate = new Promise<void>((resolve) => (release = resolve));
+      const opened = new Promise<Uint8Array>((resolve) => (pdfReader.opened = resolve));
+      const answered = new Promise<void>((resolve) => (pdfReader.returned = resolve));
       render(<ChatView />);
       osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
 
-      await waitFor(() => expect(screen.getByText("notes.pdf")).toBeInTheDocument());
-      await waitFor(() => expect(reading()).toBeNull(), { timeout: 10_000 });
+      // The reader has the dropped file and is not done: the person sees it being read, and nothing is attached.
+      let bytesOpened: Uint8Array | undefined;
+      await act(async () => {
+        bytesOpened = await opened;
+      });
+      expect(bytesOpened).toEqual(pdfBytes);
+      expect(reading()).not.toBeNull();
+
+      // The read settles: only now does the status line go and the document stand attached.
+      await act(async () => {
+        release();
+        await answered;
+      });
+      await waitFor(() => expect(reading()).toBeNull());
+      expect(screen.getByText("notes.pdf")).toBeInTheDocument();
       expect(importPaths).not.toHaveBeenCalled();
       expect(recordImport).not.toHaveBeenCalled();
       fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
@@ -1821,10 +1867,13 @@ describe("ChatView drop", () => {
         },
       )) as Record<string, unknown>;
       expect(reply).toMatchObject({ ok: true, source: "attachment", kind: "pdf" });
+      // read_file turned the reference back into the dropped file, and asked its reader for page 11 of it.
+      expect(pdfReader.reads).toHaveLength(1);
+      expect(pdfReader.reads[0].bytes).toEqual(pdfBytes);
+      expect(pdfReader.reads[0].pages).toBe("11");
       expect(String(reply.content)).toContain("the line of page 11");
-      expect(String(reply.content)).not.toContain("the line of page 12");
       __resetDocuments();
-    }, 60_000);
+    });
   });
 
   it("attaches what the clipboard actually carried, by the shared reader", async () => {
