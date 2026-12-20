@@ -16,6 +16,12 @@
 //   - On any machine (CI has no chip): every chip encode of both jobs is swapped for a lossless one, so each file decodes to exactly the frames
 //     handed to the encoder: every frame, their count and times, the length and the sound must be today's.
 //   - Where this PC's AMD chip encodes (the lab PC): the chip's own two files, held to the promise above.
+// A long export the processor's x264 encodes, on a PC of 16 logical processors or more, is drawn in segments too, two side by side, each
+// encoded by x264 as today's final encodes (art-daddy/backlog#606). x264 runs on every machine, so its files are compared on every machine:
+// the frames handed to it (each job run again with its x264 lossless) must be today's, and the file a person gets must play from start to end
+// with today's frames, times, length and sound, and be as faithful to those frames as today's file is (the owner's rule of 11 Dec 2026 for
+// joins, question s2 of art-daddy/artdaddy#170): x264 encodes a segment's last frames without the ones after them, so its frames differ from
+// today's before the first join too.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/segments.smoke.e2e.ts
 import { createHash } from "node:crypto";
 import { existsSync, promises as fsp } from "node:fs";
@@ -46,6 +52,7 @@ import { ensureTimeline } from "./engine";
 import { chipVideoArgs, type ChipMaker } from "./exportEncoder";
 import { exportTool } from "./exportItems";
 import { localDeliveryPort, whenExportEnds, whenExportsSettle } from "./exportQueue";
+import { SEGMENTS_AT_ONCE } from "./exportSegments";
 import { setCanvasTool } from "./ops";
 import { addClipsTool, addTextClipsTool } from "./placement";
 import { setTransitionTool } from "./props";
@@ -118,6 +125,14 @@ async function amdEncodes(): Promise<boolean> {
   return r.code === 0;
 }
 const REAL = await amdEncodes();
+
+/** Whether this ffmpeg has libvmaf (the shipped Windows and Linux builds list it). Where it has not, how faithful an x264 file is to the frames
+ *  handed to it is read from PSNR alone, and the entry says so. */
+async function vmafHere(): Promise<boolean> {
+  const r = await nodeRunner.run("ffmpeg", ["-hide_banner", "-filters"]);
+  return r.code === 0 && /\slibvmaf\s/.test(r.stdout);
+}
+const VMAF = await vmafHere();
 
 const manifest: Rec[] = [];
 
@@ -221,6 +236,9 @@ interface Project {
   maker: ChipMaker;
   /** What the rule answers on Automatic: null (segments) or why it keeps today's path (exportSegments.ts `SegmentRefusal`). */
   answer: string | null;
+  /** The logical processors the PC reports (navigator.hardwareConcurrency, which the export's door reads), for a case x264 decides on: Node
+   *  reports none before version 21, and its own count from it. */
+  processors?: number;
 }
 
 async function place(ctx: ClientToolContext, entries: Rec[]): Promise<Rec[]> {
@@ -239,7 +257,7 @@ function cuts(
   frames: number,
   each: number,
   args: Rec = {},
-  more: Partial<Pick<Project, "mode" | "maker" | "answer">> = {},
+  more: Partial<Pick<Project, "mode" | "maker" | "answer" | "processors">> = {},
 ): Project {
   return {
     name,
@@ -247,6 +265,7 @@ function cuts(
     mode: more.mode ?? "fast",
     maker: more.maker ?? "amd",
     answer: more.answer ?? null,
+    processors: more.processors,
     build: async (ctx) => {
       const seconds = Math.ceil(frames / fps) + 8;
       const clip = await libRef(ctx, await pattern(fps, seconds), "video");
@@ -326,13 +345,28 @@ const looks: Project = {
  *  30.5333..., does not end, so the second segment's times rest on how the list writes it). */
 const SEGMENTED: Project[] = [cuts("cuts-30fps-1833-frames", 30, 1833, 45)];
 
+/** Drawn in segments by the processor's x264 (Quality) on a PC of 16 logical processors (art-daddy/backlog#606): 42 cuts at 4 frames a second
+ *  (exportSegments.ts `SEGMENT_MIN_FPS`, the lowest rate drawn in segments), 242 frames (60.5 s, the fewest frames past a minute cut evenly in
+ *  two: segments of 121 frames). */
+const SEGMENTED_X264: Project[] = [
+  cuts("cuts-4fps-242-frames-on-x264", 4, 242, 6, {}, { mode: "quality", processors: 16 }),
+];
+
 /** Left on today's path by the rule (exportSegments.ts `segmentRefusal`): cut exports like the first, at 2 frames a second (the fewest frames
  *  that still make two parts), each for a reason the rule reads before the slideshow's: 61.5 s delivered at another frame rate, encoded by the
- *  processor (Quality), encoded by another maker's chip (NVIDIA: not measured); and 59 s, in one part (30 cuts), or in two parts for its 60
- *  cuts' readers but no longer than a part (short). And the 4K looks, a slideshow. */
+ *  processor (Quality) on a PC of fewer than 16 logical processors (8: a Mac's or a Linux PC's web view reports at most 8), encoded by another
+ *  maker's chip (NVIDIA: not measured); and 59 s, in one part (30 cuts), or in two parts for its 60 cuts' readers but no longer than a part
+ *  (short). And the 4K looks, a slideshow. */
 const TODAYS: Project[] = [
   cuts("cuts-2fps-at-1fps", 2, 123, 3, { fps: 1 }, { answer: "frame_rate" }),
-  cuts("cuts-2fps-on-x264", 2, 123, 3, {}, { mode: "quality", answer: "processor" }),
+  cuts(
+    "cuts-2fps-on-x264",
+    2,
+    123,
+    3,
+    {},
+    { mode: "quality", processors: 8, answer: "processors" },
+  ),
   cuts("cuts-2fps-nvidia", 2, 123, 3, {}, { maker: "nvidia", answer: "maker" }),
   cuts("cuts-2fps-59s-one-part", 2, 118, 4, {}, { answer: "one_part" }),
   cuts("cuts-2fps-59s-two-parts", 2, 118, 2, {}, { answer: "short" }),
@@ -352,15 +386,28 @@ const tokens = (args: readonly string[], seq: readonly string[], from = 0): numb
   return -1;
 };
 
-/** The same job with every encode on the chip swapped for a lossless one and its file written to `file`: what it decodes to is what was handed
- *  to the encoder. */
-function lossless(spec: JobSpec, maker: ChipMaker, file: string): JobSpec {
+/** The same job with every encode that makes the delivered picture swapped for a lossless one, its file written to `file`: what it decodes to
+ *  is what was handed to the encoder. For Fast, the chip's encodes; for Quality, x264's at the export's quality (a producer's intermediate,
+ *  lossless already, has no quality to swap), on the same threads. */
+function lossless(spec: JobSpec, project: Project, file: string): JobSpec {
   const copy = structuredClone(spec);
-  const chip = chipVideoArgs(maker, "medium");
+  const chip = chipVideoArgs(project.maker, "medium");
   const swap = (args: string[]): string[] => {
     const at = args.lastIndexOf("-c:v");
-    if (at < 0 || args[at + 1] !== chip.codec) return args;
+    if (at < 0) return args;
     const out = [...args];
+    if (project.mode === "quality") {
+      if (out[at + 1] !== "libx264") return args;
+      // The export's quality where it names one; an export at x264's own default (no quality asked for) names none.
+      const crf = out.indexOf("-crf", at);
+      if (crf >= 0) out.splice(crf, 2, "-qp", "0");
+      else out.splice(at + 2, 0, "-qp", "0");
+      const preset = out.indexOf("-preset", at);
+      if (preset >= 0) out[preset + 1] = "ultrafast";
+      else out.splice(at + 2, 0, "-preset", "ultrafast");
+      return out;
+    }
+    if (args[at + 1] !== chip.codec) return args;
     const rate = tokens(out, chip.rate, at);
     expect(rate, "the chip's own rate control").toBeGreaterThan(at);
     out.splice(rate, chip.rate.length, "-preset", "ultrafast", "-qp", "0");
@@ -408,7 +455,8 @@ interface Exported {
   /** The delivered file as the app made it: the chip's own encode where this PC's AMD chip works (the processor's for Quality), else the
    *  lossless stand-in. */
   delivered: string;
-  /** The same job with every chip encode swapped for a lossless one; null for a job the chip encodes nothing of (x264). */
+  /** The file of the same job with every encode that makes the picture swapped for a lossless one (`lossless`): the frames handed to the
+   *  encoder. */
   frames: string | null;
 }
 
@@ -424,8 +472,8 @@ async function exportAs(
   await fsp.mkdir(framesDir, { recursive: true });
   const framesFile = joinPath(framesDir, "lossless.mp4");
   const chipEncodes = project.mode === "fast";
-  // The chip encodes here: its own file is delivered, and the lossless job runs beside it. It does not (CI, another maker): the lossless job's
-  // file is delivered and is the one compared, so each export runs one job, not two.
+  // The chip encodes here, or x264 does (on every PC): its own file is delivered, and the lossless job runs beside it. The chip does not (CI,
+  // another maker): the lossless job's file is delivered and is the one compared, so each export runs one job, not two.
   const chipHere = chipEncodes && REAL && project.maker === "amd";
   const got: {
     spec?: JobSpec;
@@ -440,11 +488,11 @@ async function exportAs(
       got.staged = await stagedFiles(spec.cwd);
       const stage = commands(spec).at(-1)!.at(-1)!;
       let made: { code: number | null; stderr: string };
-      if (!chipEncodes) made = await run(spec);
-      else if (chipHere) {
-        got.lossless = await run(lossless(spec, project.maker, framesFile));
+      if (chipEncodes && !chipHere) made = got.lossless = await run(lossless(spec, project, stage));
+      else {
+        got.lossless = await run(lossless(spec, project, framesFile));
         made = await run(spec);
-      } else made = got.lossless = await run(lossless(spec, project.maker, stage));
+      }
       jobs.exit(spec.id, made.code, made.stderr.slice(-1500));
     } catch (error) {
       jobs.exit(spec.id, -1, String(error));
@@ -456,6 +504,8 @@ async function exportAs(
   rule.answers = [];
   // An empty export history: both exports are planned as a first export is, whatever the first one recorded.
   useExportJob.setState({ engine: "auto", calibrations: [] });
+  if (project.processors !== undefined)
+    vi.stubGlobal("navigator", { hardwareConcurrency: project.processors });
   try {
     const res = (await exportTool(
       { name: label, ...args },
@@ -466,8 +516,9 @@ async function exportAs(
     expect(ended?.state, JSON.stringify(ended).slice(0, 800)).toBe("done");
   } finally {
     rule.off = false;
+    vi.unstubAllGlobals();
   }
-  if (chipEncodes) expect(got.lossless?.code, got.lossless?.stderr.slice(-1500)).toBe(0);
+  expect(got.lossless?.code, got.lossless?.stderr.slice(-1500)).toBe(0);
   const delivered = await ctx.store.exportPath(`${label}.mp4`);
   expect(existsSync(delivered), `${label}: the delivered file`).toBe(true);
   return {
@@ -476,7 +527,7 @@ async function exportAs(
     staged: got.staged ?? {},
     answer: rule.answers.at(-1),
     delivered,
-    frames: !chipEncodes ? null : chipHere ? landed(framesFile) : delivered,
+    frames: chipEncodes && !chipHere ? delivered : landed(framesFile),
   };
 }
 
@@ -665,6 +716,56 @@ async function scores(
 const mean = (values: readonly number[]): number =>
   values.reduce((sum, value) => sum + value, 0) / Math.max(1, values.length);
 const round = (value: number, places = 3): number => Number(value.toFixed(places));
+
+/** What ffmpeg reports decoding every stream of `file`, from its first packet to its last: "" when it plays through (it stops at the first
+ *  error it meets, and says so). */
+async function plays(file: string): Promise<string> {
+  const r = await nodeRunner.run("ffmpeg", [
+    "-v", "error", "-xerror", "-i", file, "-map", "0", "-f", "null", "-",
+  ]); // prettier-ignore
+  return r.code === 0 ? r.stderr.trim() : `exit ${r.code}: ${r.stderr.trim().slice(-600)}`;
+}
+
+interface Planes {
+  /** Each frame's PSNR of its luma (y) and its two colour planes (u, v), in dB. */
+  frames: { y: number; u: number; v: number }[];
+  /** Each plane's over the whole file, from its mean squared error over every frame (as ffmpeg's own summary reads it). */
+  whole: { y: number; u: number; v: number };
+}
+
+/** Every frame of `test` against `truth`, plane by plane, by ffmpeg's own psnr filter (in every build); its log is kept in `dir`. */
+async function planes(test: string, truth: string, dir: string): Promise<Planes> {
+  await fsp.mkdir(dir, { recursive: true });
+  const log = "psnr.log";
+  const r = await nodeRunner.run(
+    "ffmpeg",
+    [
+      "-v", "error", "-i", test, "-i", truth, "-lavfi",
+      "[0:v]setpts=PTS-STARTPTS,format=yuv420p[t];[1:v]setpts=PTS-STARTPTS,format=yuv420p[r];" +
+        `[t][r]psnr=stats_file=${log}`,
+      "-f", "null", "-",
+    ], // prettier-ignore
+    undefined,
+    dir,
+  );
+  expect(r.code, r.stderr.slice(-800)).toBe(0);
+  const field = (line: string, name: string): number =>
+    Number(new RegExp(`(?:^|\\s)${name}:(\\S+)`).exec(line)?.[1]);
+  const errors = (await fsp.readFile(joinPath(dir, log), "utf8"))
+    .split(/\r?\n/)
+    .filter((line) => line.trim())
+    .map((line) => ({ y: field(line, "mse_y"), u: field(line, "mse_u"), v: field(line, "mse_v") }));
+  const db = (error: number): number =>
+    error > 0 ? 10 * Math.log10((255 * 255) / error) : Number.POSITIVE_INFINITY;
+  return {
+    frames: errors.map((e) => ({ y: db(e.y), u: db(e.u), v: db(e.v) })),
+    whole: {
+      y: db(mean(errors.map((e) => e.y))),
+      u: db(mean(errors.map((e) => e.u))),
+      v: db(mean(errors.map((e) => e.v))),
+    },
+  };
+}
 
 /** The frames each listed file holds, in order, read from the list the job's last command reads (`segments.ffconcat`: each one's exact length,
  *  its frames over the rate): today's parts, or the segments. */
@@ -890,6 +991,216 @@ describe("a long export the AMD chip encodes, drawn in segments and joined: toda
       }
       manifest.push(entry);
       console.log(`[segments door] ${JSON.stringify(entry)}`);
+    }, 900_000);
+});
+
+// ---- The processor's x264 in segments (art-daddy/backlog#606) ----------------------------------------------------------------------------
+
+/** A job's x264 encodes of the delivered picture: the streamed final, or one a segment (a producer's lossless intermediate is ffv1 or raw). */
+function x264Encodes(spec: JobSpec): string[][] {
+  return commands(spec).filter((args) => args[args.lastIndexOf("-c:v") + 1] === "libx264");
+}
+
+/** How an x264 command encodes the picture: its arguments from the encoder up to the sound's or the length's (rate, pixel format, threads,
+ *  preset, quality and lookahead). */
+function encoderSettings(args: readonly string[]): string[] {
+  const from = args.lastIndexOf("-c:v");
+  const to = args.findIndex(
+    (token, index) => index > from && ["-c:a", "-an", "-frames:v", "-t"].includes(token),
+  );
+  return args.slice(from, to < 0 ? undefined : to);
+}
+
+/** The owner's rule of 11 Dec 2026 for joins whose frames may differ from today's file (question s2 of art-daddy/artdaddy#170, guard 2): each
+ *  file's coding noise is read against the frames handed to its encoder, and the split file must be as faithful as today's: VMAF on average
+ *  within 0.25 of today's, each plane's PSNR over the file within 0.25 dB of today's, and no colour plane under 40 dB. */
+const FAITHFUL = { vmaf: 0.25, db: 0.25, colour: 40 } as const;
+
+describe("a long export the processor's x264 encodes, on a PC of 16 logical processors, in segments side by side and joined: today's pictures, frames, times, length and sound, as faithful as today's file", () => {
+  for (const project of SEGMENTED_X264)
+    it(`${project.name}: through the export door, against today's export`, async () => {
+      const { automatic, today, dir } = await bothWays(project);
+      const fps = project.canvas.fps;
+
+      // Automatic drew it in segments, cut where today's parts are cut, two at once: no streamed transport, one x264 encode a segment, each as
+      // today's final encodes (its rate, pixel format, threads, preset and quality), the join last.
+      expect(automatic.answer, "the rule admits it").toBeNull();
+      expect(today.answer, "today's export: the rule switched off").toBe("switched_off");
+      const meta = automatic.spec.meta as Rec;
+      expect(meta.renderTransport, "Automatic: no streamed transport").toBeUndefined();
+      expect(today.spec.meta.renderTransport, "today: streamed").toBe("partition-pipes-v1");
+      expect((meta.renderParallel as Rec | undefined)?.width, "segments side by side").toBe(
+        SEGMENTS_AT_ONCE,
+      );
+      const segments = listedFrames(automatic.staged, fps);
+      expect(segments.length, "Automatic: more than one segment").toBeGreaterThan(1);
+      expect(listedFrames(today.staged, fps), "today's parts: the segments' frames").toEqual(
+        segments,
+      );
+      const finals = x264Encodes(today.spec);
+      expect(finals.length, "today: one x264 encode").toBe(1);
+      const encodes = x264Encodes(automatic.spec);
+      expect(encodes.length, "one x264 encode a segment").toBe(segments.length);
+      expect(encodes.map(encoderSettings), "each segment encodes as today's final does").toEqual(
+        encodes.map(() => encoderSettings(finals[0])),
+      );
+      const roles = (meta.plan as Rec).stepRoles as string[];
+      expect(roles.at(-1), "the join last").toBe("join");
+      expect(roles.filter((role) => role === "segment").length, "a step a segment").toBe(
+        segments.length,
+      );
+      const joins = segments
+        .slice(0, -1)
+        .map((_, index) => segments.slice(0, index + 1).reduce((sum, frames) => sum + frames, 0));
+      const window = segments.reduce((sum, frames) => sum + frames, 0);
+
+      // The frames handed to x264 (each job run again with its x264 lossless): every one today's, at today's times, today's length and sound.
+      expect(automatic.frames, "Automatic's lossless file").not.toBeNull();
+      expect(today.frames, "today's lossless file").not.toBeNull();
+      const pictures = {
+        segments: await checksums(automatic.frames!, "v"),
+        today: await checksums(today.frames!, "v"),
+      };
+      expect(pictures.today.length, "today's frames: the window and the end card").toBeGreaterThan(
+        window,
+      );
+      expect(pictures.segments.length, "as many frames as today's").toBe(pictures.today.length);
+      expect(
+        pictures.segments.flatMap((sum, index) => (sum === pictures.today[index] ? [] : [index])),
+        "the frames handed to x264 that differ from today's",
+      ).toEqual([]);
+      const handed = {
+        segments: await timing(automatic.frames!, "v"),
+        today: await timing(today.frames!, "v"),
+      };
+      expect(handed.segments.times, "every frame's time").toEqual(handed.today.times);
+      expect(handed.segments.lengths, "every frame's length").toEqual(handed.today.lengths);
+      expect(handed.segments.duration, "the picture's length").toBe(handed.today.duration);
+      expect(await length(automatic.frames!), "the file's length").toBe(
+        await length(today.frames!),
+      );
+      const audible = (await probe(today.frames!)).hasAudio;
+      expect(audible, "today's export has the cuts' sound and the music").toBe(true);
+      expect((await probe(automatic.frames!)).hasAudio, "Automatic's has them too").toBe(true);
+      expect(roles[0], "the sound drawn once, first").toBe("audio");
+      expect(await checksums(automatic.frames!, "a"), "the sound, sample for sample").toEqual(
+        await checksums(today.frames!, "a"),
+      );
+
+      // The files a person gets (x264 encodes on every PC, CI's included). Each plays from its first frame to its last. The split one has
+      // today's frame count, every frame's time and length, today's picture and file length, and today's sound sample for sample, its
+      // packets within a sample of today's times: so at every join the sound is where it is in today's file, with the same frames. And
+      // each join starts on a key frame of its own.
+      const files = { segments: automatic.delivered, today: today.delivered };
+      expect(await plays(files.segments), "the split file plays from start to end").toBe("");
+      expect(await plays(files.today), "today's file plays from start to end").toBe("");
+      const decoded = {
+        segments: await checksums(files.segments, "v"),
+        today: await checksums(files.today, "v"),
+      };
+      expect(decoded.today.length, "today's file: every frame handed to x264").toBe(
+        pictures.today.length,
+      );
+      expect(decoded.segments.length, "the split file: as many frames").toBe(decoded.today.length);
+      const video = {
+        segments: await timing(files.segments, "v"),
+        today: await timing(files.today, "v"),
+      };
+      expect(video.segments.times, "the split file: every frame's time").toEqual(video.today.times);
+      expect(video.segments.lengths, "the split file: every frame's length").toEqual(
+        video.today.lengths,
+      );
+      expect(video.segments.duration, "the split file: the picture's length").toBe(
+        video.today.duration,
+      );
+      expect(await length(files.segments), "the split file: the file's length").toBe(
+        await length(files.today),
+      );
+      expect(
+        await checksums(files.segments, "a"),
+        "the split file: the sound, sample for sample",
+      ).toEqual(await checksums(files.today, "a"));
+      const sound = {
+        segments: await timing(files.segments, "a"),
+        today: await timing(files.today, "a"),
+      };
+      const stamps = moved(sound.segments.times, sound.today.times, sound.today.rate);
+      expect(
+        stamps.differ === 0 || stamps.samples <= 1,
+        "the split file: the sound's times, within a sample",
+      ).toBe(true);
+      expect(sound.segments.duration, "the split file: the sound's length").toBe(
+        sound.today.duration,
+      );
+      expect(
+        joins.map((at) => video.segments.keys[at]),
+        "the split file: a key frame at every join",
+      ).toEqual(joins.map(() => true));
+
+      // As faithful to the frames handed to x264 as today's file is (FAITHFUL): x264 encodes a segment's last frames without the ones after
+      // them, so the split file's frames differ from today's before the first join too, and each file is read against those frames.
+      const truth = today.frames!;
+      const noise = {
+        segments: await planes(files.segments, truth, joinPath(dir, "psnr-segments")),
+        today: await planes(files.today, truth, joinPath(dir, "psnr-today")),
+      };
+      expect(noise.segments.frames.length, "every frame of the split file scored").toBe(
+        decoded.today.length,
+      );
+      expect(noise.today.frames.length, "every frame of today's file scored").toBe(
+        decoded.today.length,
+      );
+      const vmafOf = async (file: string, name: string): Promise<number[]> => {
+        const at = joinPath(dir, name);
+        await fsp.mkdir(at, { recursive: true });
+        return (await scores(file, truth, at)).vmaf;
+      };
+      const vmaf = VMAF
+        ? {
+            segments: await vmafOf(files.segments, "vmaf-segments"),
+            today: await vmafOf(files.today, "vmaf-today"),
+          }
+        : null;
+      const summary = (p: Planes, v: number[] | undefined): Rec => ({
+        psnr: { y: round(p.whole.y), u: round(p.whole.u), v: round(p.whole.v) },
+        lowestY: round(Math.min(...p.frames.map((f) => f.y))),
+        aroundJoinsY: round(
+          Math.min(
+            ...joins.flatMap((at) => p.frames.slice(Math.max(0, at - 2), at + 2).map((f) => f.y)),
+          ),
+        ),
+        vmaf: v ? { mean: round(mean(v)), min: round(Math.min(...v)) } : "no libvmaf here",
+      });
+      const entry: Rec = {
+        project: project.name,
+        processors: project.processors,
+        segments,
+        joins,
+        frames: decoded.segments.length,
+        firstFrameNotToday: decoded.segments.findIndex(
+          (sum, index) => sum !== decoded.today[index],
+        ),
+        soundStamps: stamps.differ,
+        bytes: [(await fsp.stat(files.segments)).size, (await fsp.stat(files.today)).size],
+        segmentsFile: summary(noise.segments, vmaf?.segments),
+        todaysFile: summary(noise.today, vmaf?.today),
+      };
+      manifest.push(entry);
+      console.log(`[segments door, x264] ${JSON.stringify(entry)}`);
+      for (const plane of ["y", "u", "v"] as const)
+        expect(
+          noise.segments.whole[plane],
+          `PSNR of ${plane} against the frames handed over: within ${FAITHFUL.db} dB of today's file's`,
+        ).toBeGreaterThanOrEqual(noise.today.whole[plane] - FAITHFUL.db);
+      expect(
+        Math.min(noise.segments.whole.u, noise.segments.whole.v),
+        `no colour plane under ${FAITHFUL.colour} dB`,
+      ).toBeGreaterThanOrEqual(FAITHFUL.colour);
+      if (vmaf)
+        expect(
+          mean(vmaf.segments),
+          `VMAF on average against the frames handed over: within ${FAITHFUL.vmaf} of today's file's`,
+        ).toBeGreaterThanOrEqual(mean(vmaf.today) - FAITHFUL.vmaf);
     }, 900_000);
 });
 

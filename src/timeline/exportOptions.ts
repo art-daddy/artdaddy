@@ -303,8 +303,15 @@ export function executionEngineOf(population: CalibrationEngine): ExportEngine {
   return population === "segments-v1" ? "file-sequence-v1" : population;
 }
 
-/** Where the processor's measurements of the same export are kept: the processor never segments (x264 runs across a join), so an export the
- *  chip draws in segments is one the processor streams. */
+/** The engine whose final encoder a population's exports run, for its encoder id (`finalEncoderPolicy`): each segment of a segmented export is
+ *  encoded as the streamed final encodes its frames (render.ts `segmentedPlan`), so on the streamed engine's encoder, the chip or x264 on the
+ *  final's threads (art-daddy/backlog#606), though its steps run as the one-pass engine's backend runs them ({@link executionEngineOf}). */
+export function encoderEngineOf(population: CalibrationEngine): ExportEngine {
+  return population === "segments-v1" ? "partition-pipes-v1" : population;
+}
+
+/** Where the processor's frugal measurements of the same export are kept (the held estimate reads them, estimator.ts): a frugal build is
+ *  never drawn in segments, so the processor's frugal run of an export drawn in segments is a streamed one. */
 export function processorPopulationOf(population: CalibrationEngine): CalibrationEngine {
   return population === "segments-v1" ? "partition-pipes-v1" : population;
 }
@@ -782,12 +789,20 @@ export function deliveredPicture(
  *  (`exportFlag("segments")`, exportFlags.ts): off, no export is drawn in segments, so the dialog reads the streamed export or one pass the
  *  door then builds. What the dialog cannot see keeps the plan's own population apart from this one: a frugal build, a plain Try again, a
  *  start again of a segmented export (which the door builds without segments), a command too long, the switch turning between the dialog
- *  and the hand-over, or, at the edge of the limit, a sound clip whose file proves to have no sound stream, which the render drops. */
+ *  and the hand-over, or, at the edge of the limit, a sound clip whose file proves to have no sound stream, which the render drops. Where the
+ *  processor's x264 encodes, the route says what the plan is built with (the faster setting, the threads before art-daddy/backlog#596, the
+ *  PC's logical processors: art-daddy/backlog#606); the planner's own memory checks (render.ts `segmentsKept`, `fourThreadsKept`) are not
+ *  seen here either. */
 export function dialogCalibrationEngine(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
   mode: ExportMode,
-  route: { chip?: ChipMaker | null } = {},
+  route: {
+    chip?: ChipMaker | null;
+    faster?: boolean;
+    threadsBefore?: boolean;
+    processors?: number;
+  } = {},
 ): CalibrationEngine {
   const encoder = finalEncoderKind(output, mode, route);
   const byPicture = exceedsOnePass(workload, workload, encoder);
@@ -806,6 +821,12 @@ export function dialogCalibrationEngine(
       switchedOff: !exportFlag("segments"),
       encoder,
       maker: route.chip ?? null,
+      encoderId: finalEncoderPolicy(output, "partition-pipes-v1", mode, {
+        chip: route.chip,
+        faster: route.faster,
+        frugal: route.threadsBefore,
+      }).encoder,
+      processors: route.processors ?? 0,
       fps,
       canvasFps: workload.fps,
       outFps: output.fps,
@@ -838,12 +859,19 @@ export function estimateForDialog(
   },
   history: readonly ExportCalibration[],
   /** The chip Fast would run on, and whether the faster processor setting is meant: which encoder is estimated. `threadsBefore`: the
-   *  streamed final's x264 on the threads before art-daddy/backlog#596, as the switches of the four threads being off build it. */
-  route: { chip?: ChipMaker | null; faster?: boolean; threadsBefore?: boolean } = {},
+   *  streamed final's x264 on the threads before art-daddy/backlog#596, as the switches of the four threads being off build it. `processors`:
+   *  the PC's logical processors ({@link logicalProcessors}), on which the processor's long export may be drawn in segments
+   *  (art-daddy/backlog#606). */
+  route: {
+    chip?: ChipMaker | null;
+    faster?: boolean;
+    threadsBefore?: boolean;
+    processors?: number;
+  } = {},
 ): DialogEstimate {
   const output = deliveredPicture(workload, settings);
   const population = dialogCalibrationEngine(workload, output, settings.mode, route);
-  const { encoder } = finalEncoderPolicy(output, executionEngineOf(population), settings.mode, {
+  const { encoder } = finalEncoderPolicy(output, encoderEngineOf(population), settings.mode, {
     chip: route.chip,
     faster: route.faster,
     frugal: route.threadsBefore,
@@ -1154,10 +1182,28 @@ export interface ExportOptions {
   /** Long exports in segments (exportSegments.ts, art-daddy/backlog#474 phase 3): false keeps today's streamed plan for an export the rule would
    *  draw in segments (the export's door passes the server's switch here). Absent: segments wherever `segmentRefusal` admits them. */
   segments?: boolean;
+  /** The logical processors this PC reports ({@link logicalProcessors}), read once by the export's door (render.ts `prepareRender`) for a
+   *  deliverable: the processor's x264 draws a long export in segments only on a PC of SEGMENT_X264_MIN_PROCESSORS or more (exportSegments.ts,
+   *  art-daddy/backlog#606). Kept on every rebuild of the plan, so a start again is drawn for the PC its export was planned on. Absent (every
+   *  other build) or 0: a PC that did not say, whose x264 keeps today's streamed plan. Nothing else reads it. */
+  processors?: number;
   /** Set by render.ts alone, on the build of ONE segment of a segmented export: the part drawn as its producer draws it, then finished as the
    *  streamed final finishes it (the step that drops the colour tags the lossless intermediate drops, the delivery scale, the watermark, and the
-   *  end card on the last segment) and encoded by the chip into its own file. */
+   *  end card on the last segment) and encoded as the streamed final encodes it, by the chip or by x264 on the final's threads, into its own
+   *  file. */
   segmentPart?: true;
+}
+
+/** The logical processors this PC reports (`navigator.hardwareConcurrency`), or 0 where it reports none or cannot be read. Read by the export's
+ *  door alone (render.ts `prepareRender`), never by the builder, so a plan is built from its options only. A Mac's and a Linux PC's web view
+ *  report at most 8, so their x264 never draws a long export in segments (art-daddy/backlog#606). */
+export function logicalProcessors(): number {
+  try {
+    const count = Number(globalThis.navigator?.hardwareConcurrency);
+    return Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+  } catch {
+    return 0;
+  }
 }
 
 /** The SHORTER side each preset targets. Reading presets off the short side means "1080p" is the
