@@ -420,13 +420,14 @@ describe("the app starts an export again by itself when the PC ran short of memo
     });
     expect(listExportRecords()[0].restarting).toBeUndefined();
     expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
-    // What the decision was shown: the system ended it for memory, and no stop for standing still. Its words do not name the chip.
+    // What the decision was shown: the system ended it for memory, no stop for standing still, and its output not at its cap. Its words do not name the chip.
     expect(restartDecisions()[0].failure).toEqual({
       code: "memory_limit",
       guard: "os",
       stopKind: null,
       stopSeconds: null,
       namesChip: false,
+      outputCap: false,
     });
 
     // The assistant holds the first id and sees one export, running, on its second attempt: not a failure and not two.
@@ -2277,5 +2278,125 @@ describe("a long export drawn in segments, when it stops", () => {
     expect(handed(t, third)).toBe(STAGING_TRY_AGAIN);
     t.jobs.exit(third.id, 0);
     await whenExportsSettle();
+  });
+
+  // art-daddy/backlog#604: the room a segmented export's files need is counted before it starts, from what the graphics chip was measured to write at
+  // each quality, with a margin, and a count can still come short (a busier picture than any measured). The app process stops an export whose files
+  // outgrow the room it was given: its segments, or the joined file in the room the segments leave it. Such an export starts again once by itself, in
+  // one piece: today's streamed command, the person's own Try again byte for byte, however much of it was made, and it ends done.
+  const SEGMENTS_FULL = "native render failed: export scratch budget exceeded before write\n";
+  const ROOM = 1_073_741_824;
+  const JOIN_FULL = `native render failed: native output capacity exceeded: offset=${ROOM - 65_536}, bytes=262144, cap=${ROOM}\n`;
+  // The account the app process gives of the joined file it removed, the room's own numbers in it, then the join's end.
+  const JOIN_REMOVED = `native output write boundary refused completion: ${JSON.stringify({
+    limit: ROOM,
+    observed: ROOM,
+    producer_complete: false,
+    sink_error: null,
+    cleaned: true,
+  })}\nnative render failed: worker exited with code 1\n`;
+  /** ... the first segment made and part of the second: past a quarter of its pictures. */
+  const pastAQuarter = (t: Awaited<ReturnType<typeof setup>>, id: string) => {
+    early(t, id);
+    late(t, id);
+  };
+
+  it.each([
+    ["its segments outgrew the room counted for them, early", SEGMENTS_FULL, early],
+    [
+      "its segments outgrew the room counted for them, past a quarter of its pictures",
+      SEGMENTS_FULL,
+      pastAQuarter,
+    ],
+    ["its joined file outgrew the room its segments left it", JOIN_FULL, inTheJoin],
+    ["its joined file was removed at the room its segments left it", JOIN_REMOVED, inTheJoin],
+  ])(
+    "stopped because %s, it starts again once by itself in one piece, the person's Try again byte for byte, and ends done with the whole video",
+    async (_how, stderr, upTo) => {
+      const { t, first } = await longEdit();
+      upTo(t, first);
+      t.jobs.exit(first, -1, stderr);
+      await flush(40);
+      expect(
+        restartDecisions().map((d) => d.record),
+        "started again by itself",
+      ).toEqual(["eligible"]);
+      expect(t.jobs.submitted).toHaveLength(2);
+      const again = t.jobs.submitted[1];
+      expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+      expect((again.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
+      expect(handed(t, again)).toBe(STAGING_TRY_AGAIN);
+      expect(listExportRecords()[0]).toMatchObject({
+        state: "running",
+        attempt: 2,
+        restarted: "in_one_piece",
+        restartReason: "segments_scratch",
+      });
+      const [listed] = await outcomes();
+      expect(listed).toMatchObject({ job_id: first, attempt: 2, restarted: "in_one_piece" });
+      t.jobs.exit(again.id, 0);
+      const ended = await whenExportEnds(first);
+      expect(ended).toMatchObject({ state: "done" });
+      expect(new TextDecoder().decode(await t.store.readBytes(ended!.destPath))).toBe(
+        "a whole video",
+      );
+      await whenExportsSettle();
+    },
+  );
+
+  it("started again in one piece and stopped again, it is not started a second time: the failure shows, and Try again is today's command", async () => {
+    const { t, first } = await longEdit();
+    early(t, first);
+    t.jobs.exit(first, -1, SEGMENTS_FULL);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(2);
+    const again = t.jobs.submitted[1];
+    t.jobs.exit(again.id, -1, JOIN_FULL);
+    await flush(40);
+    expect(t.jobs.submitted, "one restart by itself, never two").toHaveLength(2);
+    expect(listExportRecords()[0]).toMatchObject({ state: "failed", canRetry: true });
+    await retryExport(first);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(3);
+    expect(handed(t, t.jobs.submitted[2])).toBe(STAGING_TRY_AGAIN);
+    t.jobs.exit(t.jobs.submitted[2].id, 0);
+    await whenExportsSettle();
+  });
+
+  it("with segments switched off while it ran, it is not started again by itself: the failure shows, and Try again is today's command", async () => {
+    const { t, first } = await longEdit();
+    try {
+      __setExportFlag("segments", false);
+      early(t, first);
+      t.jobs.exit(first, -1, SEGMENTS_FULL);
+      await flush(40);
+      expect(restartDecisions().map((d) => d.record)).toEqual(["flag_off"]);
+      expect(t.jobs.submitted).toHaveLength(1);
+      expect(listExportRecords()[0]).toMatchObject({
+        job_id: first,
+        state: "failed",
+        canRetry: true,
+      });
+      await retryExport(first);
+      await flush(40);
+      expect(t.jobs.submitted).toHaveLength(2);
+      expect(handed(t, t.jobs.submitted[1])).toBe(STAGING_TRY_AGAIN);
+      t.jobs.exit(t.jobs.submitted[1].id, 0);
+      await whenExportsSettle();
+    } finally {
+      __setExportFlag("segments", true);
+    }
+  });
+
+  it("drawn in one piece, an export that outgrew the room for its files is not started again by itself: no segments to leave out", async () => {
+    const t = await setup();
+    const first = await t.exportNow();
+    await flush();
+    expect(first.ok, JSON.stringify(first)).toBe(true);
+    expect((t.jobs.submitted[0].meta.plan as Any)?.stepRoles, "in one piece").toBeUndefined();
+    t.jobs.exit(first.job_id, -1, SEGMENTS_FULL);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(1);
+    expect(listExportRecords()[0]).toMatchObject({ job_id: first.job_id, state: "failed" });
   });
 });

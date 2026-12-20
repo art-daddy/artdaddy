@@ -16,6 +16,8 @@
 //   - On any machine (CI has no chip): every chip encode of both jobs is swapped for a lossless one, so each file decodes to exactly the frames
 //     handed to the encoder: every frame, their count and times, the length and the sound must be today's.
 //   - Where this PC's AMD chip encodes (the lab PC): the chip's own two files, held to the promise above.
+// And a long export whose real files are bigger than the room counted for them (art-daddy/backlog#604): held to less room than they need, it
+// starts again once by itself in one piece and delivers the whole video (the last describe below).
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/segments.smoke.e2e.ts
 import { createHash } from "node:crypto";
 import { existsSync, promises as fsp } from "node:fs";
@@ -45,7 +47,14 @@ import {
 import { ensureTimeline } from "./engine";
 import { chipVideoArgs, type ChipMaker } from "./exportEncoder";
 import { exportTool } from "./exportItems";
-import { localDeliveryPort, whenExportEnds, whenExportsSettle } from "./exportQueue";
+import {
+  localDeliveryPort,
+  restartDecisions,
+  whenExportEnds,
+  whenExportsSettle,
+} from "./exportQueue";
+import { NATIVE_SCRATCH_PAYLOAD_BYTES } from "./exportSegments";
+import { outputCapReached } from "./nativeDiagnostics";
 import { setCanvasTool } from "./ops";
 import { addClipsTool, addTextClipsTool } from "./placement";
 import { setTransitionTool } from "./props";
@@ -928,4 +937,241 @@ describe("an export the rule leaves alone is today's export: the same job, and t
         expect(todays(entry.lossless as Rec), "the lossless file: today's packets").toBe(true);
       expect(todays(entry.delivered as Rec), "the delivered file: today's packets").toBe(true);
     }, 900_000);
+});
+
+// ---- Files bigger than counted (art-daddy/backlog#604) -----------------------------------------------------------------------------------
+
+/** How a run of the native program ended, as the app process tells the page: the job's exit and its whole error text. A run that failed
+ *  ends the program's test (`render_sequence_real_artifact`) with the job's text in its assertion; any other end is the program's output. */
+function jobEnd(made: { code: number | null; stderr: string }): {
+  code: number | null;
+  text: string;
+} {
+  const said = "assertion `left == right` failed: ";
+  const at = made.stderr.indexOf(said);
+  const left = made.stderr.lastIndexOf("\n  left: ");
+  if (at < 0 || left < at) return { code: made.code, text: made.stderr };
+  const code = /^\n {2}left: Some\((-?\d+)\)/.exec(made.stderr.slice(left));
+  return { code: code ? Number(code[1]) : null, text: made.stderr.slice(at + said.length, left) };
+}
+
+/** What the app process counted the export's files at after each of its commands (`native render temporary`): the most they held, in
+ *  bytes. */
+function scratchPeaks(text: string): number[] {
+  return [...text.matchAll(/native render temporary: (\{[^\r\n]*\})/g)].flatMap((found) => {
+    const bytes = (JSON.parse(found[1]) as Rec).accounted_peak_payload_bytes;
+    return typeof bytes === "number" ? [bytes] : [];
+  });
+}
+
+const stepRolesOf = (spec: JobSpec): string[] | undefined =>
+  ((spec.meta.plan ?? {}) as Rec).stepRoles as string[] | undefined;
+
+interface RoomRun {
+  spec: JobSpec;
+  code: number | null;
+  text: string;
+}
+
+/** The project open in `ctx` exported through the door on Automatic as `name`, every run of it given `room` bytes for its files (the app's
+ *  own allowance, or less): each job the queue starts runs in the native program, every command as the app runs it, and ends on the page
+ *  as the app process tells it. */
+async function exportInRoom(ctx: ClientToolContext, name: string, args: Rec, room: number) {
+  const runs: RoomRun[] = [];
+  const jobs = new FakeJobs();
+  jobs.delivery = localDeliveryPort(ctx.store);
+  jobs.onStart = async (spec) => {
+    const run: RoomRun = { spec: structuredClone(spec), code: -1, text: "" };
+    runs.push(run);
+    try {
+      // Without the chip, every chip encode is swapped for a lossless one, its file where the job's goes.
+      const stage = commands(spec).at(-1)!.at(-1)!;
+      const made = await runNativeRenderSequence(REAL ? spec : lossless(spec, "amd", stage), {
+        ARTDADDY_QA_RENDER_WORKSPACE_BYTES: String(room),
+        // A busy PC can take longer than the program's own two minutes over a minute of video.
+        ARTDADDY_QA_RENDER_WAIT_MS: "600000",
+      });
+      Object.assign(run, jobEnd(made));
+    } catch (error) {
+      run.text = String(error);
+    }
+    jobs.exit(spec.id, run.code, run.text);
+  };
+  __setJobSupervisor(jobs);
+  chipState.maker = "amd";
+  rule.off = false;
+  useExportJob.setState({ engine: "auto", calibrations: [] });
+  const res = (await exportTool({ name, ...args }, { ...ctx, exportMode: "fast" })) as Rec;
+  expect(res.ok, JSON.stringify(res).slice(0, 600)).toBe(true);
+  const id = String(res.job_id);
+  const ended = await whenExportEnds(id);
+  await whenExportsSettle();
+  return {
+    ended,
+    runs,
+    decisions: restartDecisions().filter((decision) => decision.id === id),
+    delivered: await ctx.store.exportPath(`${name}.mp4`),
+  };
+}
+
+interface Measured {
+  ctx: ClientToolContext;
+  args: Rec;
+  /** The most bytes its files held in the export's scratch, counted by the app process: its sound and its segments, when the join began. */
+  scratch: number;
+  /** The file it delivered, and its size. */
+  delivered: string;
+  bytes: number;
+}
+
+let measuring: Promise<Measured> | undefined;
+
+/** The export drawn in segments, built once in a folder of its own and exported with the app's own room for its files: what they held at
+ *  most and the file it delivered. */
+function measured(project: Project): Promise<Measured> {
+  measuring ??= (async () => {
+    const dir = joinPath(ROOT, `${project.name}-room`);
+    await nodeFs.mkdir(dir);
+    await openE2EDoc(dir);
+    const ctx = mkCtx(dir);
+    await ensureTimeline(ctx.store);
+    chipState.maker = project.maker;
+    expect(((await setCanvasTool(project.canvas, ctx)) as Rec).ok).toBe(true);
+    const args = await project.build(ctx);
+    const own = await exportInRoom(
+      ctx,
+      `${project.name}-own-room`,
+      args,
+      NATIVE_SCRATCH_PAYLOAD_BYTES,
+    );
+    const label = JSON.stringify(
+      own.runs.map((run) => ({ code: run.code, text: run.text.slice(-1500) })),
+    );
+    expect(own.ended?.state, label).toBe("done");
+    expect(own.runs, label).toHaveLength(1);
+    const [run] = own.runs;
+    expect(run.spec.meta.renderTransport, "in segments: no streamed transport").toBeUndefined();
+    expect(stepRolesOf(run.spec)?.at(-1), "in segments: the join last").toBe("join");
+    const peaks = scratchPeaks(run.text);
+    expect(peaks.length, label).toBeGreaterThan(0);
+    // The join's count comes last and holds every segment: the export's files only grow until it is delivered.
+    expect(peaks.at(-1), JSON.stringify(peaks)).toBe(Math.max(...peaks));
+    // Its files, not the room the app left them: a minute at 360p is far under a gigabyte.
+    expect(Math.max(...peaks), JSON.stringify(peaks)).toBeLessThan(2 ** 30);
+    return {
+      ctx,
+      args,
+      scratch: Math.max(...peaks),
+      delivered: own.delivered,
+      bytes: (await fsp.stat(own.delivered)).size,
+    };
+  })();
+  return measuring;
+}
+
+/** The export started again once by itself, in one piece (today's streamed command), and ended done on its second attempt. */
+function restartedInOnePiece(got: Awaited<ReturnType<typeof exportInRoom>>, label: string): void {
+  expect(got.runs, label).toHaveLength(2);
+  const [first, again] = got.runs;
+  expect(stepRolesOf(first.spec)?.at(-1), "the first attempt: in segments").toBe("join");
+  expect(first.code, label).not.toBe(0);
+  expect(again.spec.meta.renderTransport, "started again: streamed").toBe("partition-pipes-v1");
+  expect(stepRolesOf(again.spec), "started again: not in segments").toBeUndefined();
+  expect(again.code, label).toBe(0);
+  expect(
+    got.decisions.map((decision) => decision.record),
+    label,
+  ).toEqual(["eligible"]);
+  expect(got.ended, label).toMatchObject({
+    state: "done",
+    attempt: 2,
+    restarted: "in_one_piece",
+    restartReason: "segments_scratch",
+  });
+}
+
+/** The whole video: the export's file against the file the app delivers when the files fit (`reference`, in segments), held to the promise
+ *  of the first describe: every frame's time and length, the picture's and the file's length, and the sound sample for sample; without the
+ *  chip, both lossless, every frame. */
+async function wholeVideo(file: string, reference: string): Promise<void> {
+  const video = { file: await timing(file, "v"), reference: await timing(reference, "v") };
+  expect(video.file.times.length, "as many frames").toBe(video.reference.times.length);
+  expect(video.file.times, "every frame's time").toEqual(video.reference.times);
+  expect(video.file.lengths, "every frame's length").toEqual(video.reference.lengths);
+  expect(video.file.duration, "the picture's length").toBe(video.reference.duration);
+  expect(await length(file), "the file's length").toBe(await length(reference));
+  expect(await checksums(file, "a"), "the sound, sample for sample").toEqual(
+    await checksums(reference, "a"),
+  );
+  const sound = { file: await timing(file, "a"), reference: await timing(reference, "a") };
+  const stamps = moved(sound.file.times, sound.reference.times, sound.reference.rate);
+  expect(stamps.differ === 0 || stamps.samples <= 1, "the sound's times, within a sample").toBe(
+    true,
+  );
+  expect(sound.file.duration, "the sound's length").toBe(sound.reference.duration);
+  if (!REAL)
+    expect(await checksums(file, "v"), "every frame").toEqual(await checksums(reference, "v"));
+}
+
+describe("a long export whose files outgrow the room counted for them starts again once by itself in one piece: the whole video", () => {
+  const project = SEGMENTED[0];
+  const runsOf = (got: Awaited<ReturnType<typeof exportInRoom>>) =>
+    got.runs.map((run) => ({ code: run.code, text: run.text.slice(-1500) }));
+
+  it(`${project.name}: its joined file outgrows the room its segments leave it`, async () => {
+    const m = await measured(project);
+    // Room for its segments and half its file: the app ends the join at the room left for it; in one piece the export writes its file
+    // alone, and it fits.
+    const room = m.scratch + Math.floor(m.bytes / 2);
+    const got = await exportInRoom(m.ctx, `${project.name}-join-outgrows`, m.args, room);
+    const label = JSON.stringify({ room, scratch: m.scratch, bytes: m.bytes, runs: runsOf(got) });
+    restartedInOnePiece(got, label);
+    expect(
+      outputCapReached(got.runs[0].text),
+      `${label}: ended at the room left for its file`,
+    ).toBe(true);
+    expect(got.decisions[0].failure, label).toMatchObject({ guard: null, outputCap: true });
+    await wholeVideo(got.delivered, m.delivered);
+    const entry: Rec = {
+      project: `${project.name}: joined file outgrows its room`,
+      room,
+      scratch: m.scratch,
+      bytes: m.bytes,
+      attempts: got.runs.map((run) => run.code),
+      decision: got.decisions[0],
+      chip: REAL ? "amd" : null,
+    };
+    manifest.push(entry);
+    console.log(`[segments door, room] ${JSON.stringify(entry)}`);
+  }, 1_800_000);
+
+  // Only with the chip: a room smaller than the segments and big enough for the export in one piece. The sound (lossless, about 47 MB a
+  // minute) fills most of the segments' room, and the lossless stand-ins make the file nearly as big as the segments: past 128 MiB the app
+  // keeps 64 MiB of the room from a file (workspace.rs `output_share`), more than the sound, so no room ends the segments and fits the file.
+  it.skipIf(!REAL)(
+    `${project.name}: its segments outgrow the room counted for them`,
+    async () => {
+      const m = await measured(project);
+      const room = Math.floor((m.scratch + m.bytes) / 2);
+      expect(room, "less room than its segments need").toBeLessThan(m.scratch);
+      expect(room, "more room than its file needs").toBeGreaterThan(m.bytes);
+      const got = await exportInRoom(m.ctx, `${project.name}-segments-outgrow`, m.args, room);
+      const label = JSON.stringify({ room, scratch: m.scratch, bytes: m.bytes, runs: runsOf(got) });
+      restartedInOnePiece(got, label);
+      expect(got.decisions[0].failure, label).toMatchObject({ guard: "scratch" });
+      await wholeVideo(got.delivered, m.delivered);
+      const entry: Rec = {
+        project: `${project.name}: segments outgrow their room`,
+        room,
+        scratch: m.scratch,
+        bytes: m.bytes,
+        attempts: got.runs.map((run) => run.code),
+        decision: got.decisions[0],
+        chip: "amd",
+      };
+      manifest.push(entry);
+      console.log(`[segments door, room] ${JSON.stringify(entry)}`);
+    },
+    1_800_000,
+  );
 });

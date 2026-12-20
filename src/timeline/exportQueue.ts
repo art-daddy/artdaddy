@@ -143,7 +143,12 @@ import {
   timeLeftNow,
   waitingNoteForAssistant,
 } from "./exportWords";
-import { limitThatFired, mibBand, parseNativeDiagnostics } from "./nativeDiagnostics";
+import {
+  limitThatFired,
+  mibBand,
+  outputCapReached,
+  parseNativeDiagnostics,
+} from "./nativeDiagnostics";
 import { causeOf } from "../api/exportReason";
 import { attempts, type Restarted, type RestartLink } from "./exportAttempts";
 import { checkForExport } from "./exportReads";
@@ -270,8 +275,9 @@ export function endExportLane(lane: Lane, outcome: LaneOutcome | null, error?: s
 
 const RESTART_LOG_LIMIT = 50;
 /** What each decision to start an export again came to, newest last: a local record for a bug report. Nothing is sent.
- *  The decision's own entry carries the failure it was made on (its code, the guard that fired, and the kind and length
- *  of the app's own stop for standing still), so a reason's row can be checked against what it was shown. */
+ *  The decision's own entry carries the failure it was made on (its code, the guard that fired, the kind and length
+ *  of the app's own stop for standing still, and whether its output reached its cap), so a reason's row can be checked
+ *  against what it was shown. */
 const restartLog: Array<{
   id: string;
   at: number;
@@ -2959,6 +2965,7 @@ const RESTARTED_PHRASE: Readonly<Record<Restarted, string>> = {
   gentler_setting: "on a gentler setting",
   memory_light_route: "on the memory-light route",
   processor: "on the processor",
+  in_one_piece: "in one piece",
   quick: "on the quick setting",
 };
 
@@ -2999,6 +3006,7 @@ function startRestart(
       // The app's own stop for standing still, told apart by its length: an idle limit is under the busy ceilings.
       ...stopFactsOf(x.story?.stalledOut, BUSY_RUN_CEILING_SECONDS),
       namesChip: namesHardwareEncoder(error),
+      outputCap: outputCapReached(`${error}\n${run.stderr}`),
     },
     attempt: {
       number: attempts.attemptNumber(x.jobId),
@@ -3012,6 +3020,7 @@ function startRestart(
       chipMaker: choice && isChipEncoder(choice.encoder) ? choice.encoder : null,
       stickyRoute: RESTARTED_AS.find((kind) => kind === sticky) ?? null,
       extraMemory: x.extraMemory === true,
+      segmented: record?.segmented === true,
     },
     progress: {
       producedFraction: live ? producedFraction(live) : Number.NaN,
@@ -3035,6 +3044,7 @@ function startRestart(
         restart_streamed: exportFlag("restart_streamed"),
         plan_rung: exportFlag("plan_rung"),
         chip_restart: exportFlag("chip_restart"),
+        segments: exportFlag("segments"),
       },
       autoRestartsUsed: attempts.autoRestartsUsed(x.jobId),
     },
@@ -3099,7 +3109,9 @@ async function continueRestart(
               }
             : {}),
           // Drawn in segments: the restart is not, whatever its row (the frugal and the processor's builds never are), and neither is any Try again after it.
-          ...(startsUnsegmented(records.find((r) => r.job_id === x.jobId))
+          // The segments' own row (segmentsRestart.ts) asks for that one change.
+          ...(decision.override.unsegmented ||
+          startsUnsegmented(records.find((r) => r.job_id === x.jobId))
             ? { unsegmented: true as const }
             : {}),
           restart: {

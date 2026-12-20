@@ -20,6 +20,7 @@ import type { ExportLimit } from "../api/exportVocabulary";
 import type { ChipMaker, ExportEncoder } from "./exportEncoder";
 import { CHIP_RESTART_ROW } from "./chipRestart";
 import { ceilingBytes, cleanLadder, planRung, type Ladder, type Rung } from "./exportPlan";
+import { SEGMENTS_RESTART_ROW } from "./segmentsRestart";
 
 /** The report carries the restart facts (`retry` with the value `app` on the restarted export, and the percent done in
  *  `outcome`) only when this is true. HELD: the owner has not yet approved the one privacy text that covers them (14 Nov);
@@ -41,7 +42,8 @@ export const MAX_ROUTE_SECONDS = 6 * 3600;
 export const ROOM_SHARE = 0.85;
 
 /** The guards that say the PC itself ran short (stage 1), and the ones that say the export reached its own ceiling
- *  (stage 2). `scratch` and `clock` are not memory and never restart. Since 16 Dec 2026 the app stops no export for memory
+ *  (stage 2). `scratch` and `clock` are not memory and never restart for memory (a full scratch of an export drawn in
+ *  segments is the segments' own row, segmentsRestart.ts). Since 16 Dec 2026 the app stops no export for memory
  *  itself, so the one that fires is `os`: the system refused memory or ended a worker for it (exportReason.ts
  *  MEMORY_REFUSED). The app's own (`pc_floor`, `resident`, `commit`) are read still, for words no build says any more. */
 export const PC_SHORT_GUARDS: readonly ExportLimit[] = Object.freeze(["pc_floor", "os"]);
@@ -88,6 +90,9 @@ export interface RestartFacts {
     readonly stopSeconds: number | null;
     /** The failure's own words name the graphics chip's encoder (a render failure only a chip can explain). Absent: they do not. */
     readonly namesChip?: boolean;
+    /** The export's final file reached the room the app left it, and the app ended it there (nativeDiagnostics.ts
+     *  `outputCapReached`). Absent: it did not. */
+    readonly outputCap?: boolean;
   };
   readonly attempt: {
     /** 1 for the first attempt of an export. */
@@ -104,6 +109,8 @@ export interface RestartFacts {
     /** The failed run's command used a setting that spends extra memory for speed: its frugal build is another command
      *  (render.ts `spendsExtraMemory`). Absent or unreadable: it did not, and the memory rows read it as they always did. */
     readonly extraMemory?: boolean;
+    /** The failed run was drawn in segments (exportSegments.ts): its restart is built without them. Absent or unreadable: it was not. */
+    readonly segmented?: boolean;
   };
   readonly progress: {
     /** How much of the project had been produced, 0 to 1 (`producedFraction`). */
@@ -134,18 +141,25 @@ export interface RestartFacts {
 }
 
 /** The only things a restart may change. `frugal`: built with today's proven command, none of the settings that spend
- *  extra memory for speed (ExportOptions `frugal`). */
+ *  extra memory for speed (ExportOptions `frugal`). `unsegmented`: built in one piece, without the segments of a long
+ *  export (exportSegments.ts). */
 export interface RestartOverride {
   readonly rung?: Rung;
   readonly engine?: "partition-pipes-v1";
   readonly processor?: true;
   readonly frugal?: true;
+  readonly unsegmented?: true;
 }
-export const OVERRIDE_KEYS = ["rung", "engine", "processor", "frugal"] as const;
+export const OVERRIDE_KEYS = ["rung", "engine", "processor", "frugal", "unsegmented"] as const;
 export type OverrideKey = (typeof OVERRIDE_KEYS)[number];
 
 /** What a restart is called to the assistant (`restarted`). */
-export const RESTARTED_AS = ["gentler_setting", "memory_light_route", "processor"] as const;
+export const RESTARTED_AS = [
+  "gentler_setting",
+  "memory_light_route",
+  "processor",
+  "in_one_piece",
+] as const;
 export type RestartedAs = (typeof RESTARTED_AS)[number];
 
 /** The reasons a failure is not restarted, in the one order they are checked in: the first that applies is the answer,
@@ -174,7 +188,7 @@ export type RestartDecision =
       readonly override: RestartOverride;
       readonly restarted: RestartedAs;
       /** The route started, as the report's number: 0, 1 or 2 for a rung, 10 for the streamed engine, 20 for the frugal
-       *  command. */
+       *  command, 30 for one piece in place of segments. */
       readonly routeM: number;
       /** The rung that failed, as the report's number. */
       readonly failedRungN: number;
@@ -351,6 +365,7 @@ function readFacts(raw: unknown): RestartFacts {
         failure.stopKind === "idle" || failure.stopKind === "ceiling" ? failure.stopKind : null,
       stopSeconds: amount(failure.stopSeconds),
       namesChip: failure.namesChip === true,
+      outputCap: failure.outputCap === true,
     },
     attempt: {
       number: count(attempt.number, 1, 1),
@@ -361,6 +376,7 @@ function readFacts(raw: unknown): RestartFacts {
       chipMaker: text(attempt.chipMaker) as ChipMaker | null,
       stickyRoute: RESTARTED_AS.find((kind) => kind === attempt.stickyRoute) ?? null,
       extraMemory: attempt.extraMemory === true,
+      segmented: attempt.segmented === true,
     },
     progress: {
       producedFraction: produced !== null && produced >= 0 ? Math.min(1, produced) : Number.NaN,
@@ -686,6 +702,7 @@ const REASONS: readonly AutoRestartReason[] = [
     witnesses: ["R1", "R2", "R3", "R4", "R5", "R6"],
   },
   CHIP_RESTART_ROW,
+  SEGMENTS_RESTART_ROW,
 ];
 
 /** Every reason an export may be started again by itself, in the order they are tried. Closed: a reason is added
@@ -742,17 +759,19 @@ function restartOf(
   const declared: readonly string[] = row.override;
   const keys = Object.keys(override);
   if (keys.length === 0 || keys.some((key) => !declared.includes(key))) return refusal("no_route");
-  const { rung, engine, processor, frugal } = override;
+  const { rung, engine, processor, frugal, unsegmented } = override;
   const real =
     (rung === undefined || (isRung(rung) && attempt.ladder.includes(rung))) &&
     (engine === undefined || engine === STREAMED) &&
     (processor === undefined || processor === true) &&
-    (frugal === undefined || frugal === true);
+    (frugal === undefined || frugal === true) &&
+    (unsegmented === undefined || unsegmented === true);
   const changes =
     (rung !== undefined && rung !== attempt.rung) ||
     (engine !== undefined && engine !== attempt.engine) ||
     (processor === true && attempt.chipMaker !== null) ||
-    (frugal === true && attempt.extraMemory === true);
+    (frugal === true && attempt.extraMemory === true) ||
+    (unsegmented === true && attempt.segmented === true);
   if (!real || !changes) return refusal("no_route");
   return {
     restart: true,
@@ -762,9 +781,11 @@ function restartOf(
       ...(engine !== undefined ? { engine } : {}),
       ...(processor !== undefined ? { processor } : {}),
       ...(frugal !== undefined ? { frugal } : {}),
+      ...(unsegmented !== undefined ? { unsegmented } : {}),
     },
     restarted: row.restarted,
-    routeM: engine === STREAMED ? 10 : frugal === true ? 20 : (rung ?? 0),
+    routeM:
+      engine === STREAMED ? 10 : frugal === true ? 20 : unsegmented === true ? 30 : (rung ?? 0),
     failedRungN: attempt.rung,
   };
 }

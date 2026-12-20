@@ -102,3 +102,36 @@ export function limitThatFired(error: string, facts: NativeRunFacts): ExportLimi
   }
   return undefined;
 }
+
+/** How the app process says an export's final file outgrew the room the app left it, word for word: the write that would have
+ *  crossed that room, refused (src-tauri/src/jobs/stream/output/broker.rs); no room left at all when the file was to start
+ *  (src-tauri/src/jobs/workspace.rs `reserve_output`); and the account it gives when it removes a final file it did not finish
+ *  (src-tauri/src/jobs/stream.rs `FinalOutput::finish`), with the room (`limit`) and the size the file reached (`observed`). */
+const OUTPUT_CAPACITY_EXCEEDED = /native output capacity exceeded: offset=\d+, bytes=\d+, cap=\d+/;
+const NO_OUTPUT_CAPACITY = "export has no temporary capacity for its pending output";
+const OUTPUT_BOUNDARY = "native output write boundary refused completion: ";
+
+/** A whole number a JSON object on one line holds under `name`, read without parsing the line (other words may follow it). */
+function fieldOf(json: string, name: string): number | undefined {
+  const found = new RegExp(`[{,]\\s*"${name}"\\s*:\\s*(\\d+)\\s*[,}]`).exec(json);
+  return found ? whole(Number(found[1])) : undefined;
+}
+
+/** Whether an export's final file reached the room the app left it, and the app ended it there: the write that would have crossed it
+ *  was refused, the file reached it, or there was no room left for it at all. Read from the whole text of a failure, its workers'
+ *  lines included, since the account of a removed final file comes after the app process's own account of the failure. That account
+ *  is printed for every final file the app removes, whatever ended the export, so it counts here only when the size the file reached
+ *  is the room it had. It is not one of the limits `limitThatFired` reads, so the report files such a failure as it always did. */
+export function outputCapReached(text: string): boolean {
+  const all = String(text ?? "");
+  if (OUTPUT_CAPACITY_EXCEEDED.test(all) || all.includes(NO_OUTPUT_CAPACITY)) return true;
+  for (const line of all.split(/\r?\n/)) {
+    const at = line.indexOf(OUTPUT_BOUNDARY);
+    if (at < 0) continue;
+    const account = line.slice(at + OUTPUT_BOUNDARY.length);
+    const room = fieldOf(account, "limit");
+    const reached = fieldOf(account, "observed");
+    if (room !== undefined && room > 0 && reached !== undefined && reached >= room) return true;
+  }
+  return false;
+}
