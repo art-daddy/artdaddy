@@ -21,18 +21,20 @@
 // 13 Dec 2026 (confirm review of art-daddy/artdaddy#178, N1): the dialog counts the scratch of the sound only where sound clips play, as the
 // planner counts it only where the export has a sound mix, which only they make; it counted the sound for every export. No case of the golden
 // moves: every workload of it longer than a minute has sound clips, so SEGMENTS_ON_CHIP_CASES and SEGMENTS_ON_CHIP_CHANGED stay as they were.
+//
+// 20 Dec 2026 (art-daddy/backlog#604): the scratch is counted as the AMD chip writes at the export's quality, the picture twice (the segments
+// and the joined file) with the joined file's sound, against what jobs.rs gives an export's files (exportSegments.ts `segmentScratchBytes`);
+// it was 0.3 bits a pixel once whatever the quality, against 12 GB. No case of the golden moves: the 15 it reached fit either count, and none
+// it did not reach was kept out by the scratch, so SEGMENTS_ON_CHIP_CASES and SEGMENTS_ON_CHIP_CHANGED stay as they were.
 import { sizeClassOf } from "../exportEncoder";
 import {
   exceedsFileSequencePicture,
   type CalibrationEngine,
   type ExportEngine,
   type ExportMode,
+  type ExportQuality,
 } from "../exportOptions";
-import {
-  SEGMENT_BITS_PER_PIXEL,
-  SEGMENT_SCRATCH_BYTES,
-  SOUND_BYTES_PER_SECOND,
-} from "../exportSegments";
+import { SEGMENT_SCRATCH_BYTES, segmentScratchBytes } from "../exportSegments";
 import type { RenderWorkload } from "../renderPlan";
 
 /** How many cases of the golden the rule reaches, and how many of those say another number (a measurement of the streamed engine no longer
@@ -75,22 +77,29 @@ export function onePassOnChip(
  *  (exportSegments.ts and its design), not from the code that applies it: Fast on an AMD chip at a picture a size class stands for; an export
  *  the Automatic policy streams (the golden recorded the streamed engine for it, or it has more than 32 sources); longer than one part of the
  *  streamed engine (a minute of its whole frames a second); a whole frame rate of 4 frames a second or more (below it a slideshow keeps
- *  today's path: the owner's choice of 11 Dec 2026), delivered at that rate; and its segments (0.3 bits a delivered pixel) and its sound
- *  (64-bit stereo at 48 kHz, where sound clips play: an export without them has no sound) within 12 GB of scratch. */
+ *  today's path: the owner's choice of 11 Dec 2026), delivered at that rate; and its files within the scratch, as the AMD chip's are counted at
+ *  the case's quality, with its sound where sound clips play (an export without them has no sound): exportSegments.ts `segmentScratchBytes`. */
 export function segmentsOnChip(
   entry: {
     call: "dialog" | "export";
     route: { mode: ExportMode; chip: string | null };
     engine: ExportEngine;
+    settings: { quality: ExportQuality };
   },
   workload: RenderWorkload,
   output: { width: number; height: number; fps: number },
 ): boolean {
   const fps = Math.trunc(workload.fps);
   const frames = Math.round(workload.durationSeconds * fps);
-  const scratch =
-    (frames * output.width * output.height * SEGMENT_BITS_PER_PIXEL) / 8 +
-    (workload.audioClips > 0 ? (frames / fps) * SOUND_BYTES_PER_SECOND : 0);
+  const scratch = segmentScratchBytes({
+    maker: "amd",
+    quality: entry.settings.quality,
+    frames,
+    fps,
+    width: output.width,
+    height: output.height,
+    sound: workload.audioClips > 0,
+  });
   return (
     entry.call === "dialog" &&
     entry.route.mode === "fast" &&
@@ -118,6 +127,7 @@ export function engineNow(
     call: "dialog" | "export";
     route: { mode: ExportMode; chip: string | null };
     engine: ExportEngine;
+    settings: { quality: ExportQuality };
   },
   workload: RenderWorkload,
   output: { width: number; height: number; fps: number },

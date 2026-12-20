@@ -1586,6 +1586,8 @@ function segmentFacts(
     width: streamed.output.width,
     height: streamed.output.height,
     sound: streamed.audio !== undefined,
+    // The quality the chip's arguments are built at (`chipVideoArgs`).
+    quality: options.quality ?? "medium",
   };
 }
 
