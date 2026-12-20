@@ -11,7 +11,9 @@ vi.mock("../preview/resolve", () => ({
 import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
 import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLink";
 import { PLANS_SCREEN } from "../lib/outOfCredits";
+import { jobWakePrompt } from "../store/chat";
 import { ClipThumbnail } from "./ClipThumbnail";
+import { jobNoteSummary } from "./jobNoteSummary";
 import type { Clip } from "../timeline/model";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -60,11 +62,10 @@ describe("ClipThumbnail while its media is still being made", () => {
 // anywhere else it is the failed clip it always was. Through the REAL balance as /usage sets it and the REAL refusals.
 describe("ClipThumbnail when its generation was refused for credits", () => {
   const NOT_ENOUGH = { scope: "user", used: 460, limit: 500, remaining: 40, requested: 200 };
-  const WORDS = /^You don't have enough credits for this: it needs up to 200 and you have 40 left/;
-  const LIMIT_WORDS = new RegExp(
-    `^You've reached your credit limit\\. You can get more credits on the ${PLANS_SCREEN} screen`,
-  );
-  const PAUSED_WORDS = /^Free AI is paused for everyone right now\. Paid plans keep working/;
+  const MORE = `Get more credits on the ${PLANS_SCREEN} page`;
+  const WORDS = `You don't have enough credits for this. It needs up to 200 and you have 40 left. ${MORE}`;
+  const LIMIT_WORDS = `You've used all your credits. ${MORE}`;
+  const PAUSED_WORDS = `Free AI is paused for everyone right now. Paid plans still work. ${MORE}`;
   const LIVE = { billing: "live" };
   const USED_UP = { ...LIVE, used: 500, remaining: 0, over: true };
   const PAUSED = { ...LIVE, over: true, pause_scope: "global" };
@@ -106,6 +107,33 @@ describe("ClipThumbnail when its generation was refused for credits", () => {
     const html = container.innerHTML;
     unmount();
     return html;
+  }
+
+  /** What the chat's note says of the same refusal, after "failed — ", through the REAL wake the app sends. */
+  function noteSays(reason: string): string {
+    const wake = jobWakePrompt([
+      {
+        id: "j1",
+        tool: "generate_image",
+        label: "an image",
+        status: "failed",
+        startedBy: "chat",
+        error: reason,
+      },
+    ]);
+    return jobNoteSummary(wake).replace(/^an image failed — /, "");
+  }
+
+  /** The clip as a person reads it: the words drawn on it and the whole of what its tooltip tells them. */
+  function clipSays(reason: string): { drawn: string; told: string } {
+    const { unmount } = render(
+      <ClipThumbnail store={store} clip={clip} kind="image" status="failed" reason={reason} />,
+    );
+    const offer = screen.getByRole("button", { name: "Get more credits" });
+    const plate = offer.closest("[title]") as HTMLElement;
+    const said = { drawn: plate.firstElementChild?.textContent ?? "", told: plate.title };
+    unmount();
+    return said;
   }
 
   afterEach(() => {
@@ -153,17 +181,26 @@ describe("ClipThumbnail when its generation was refused for credits", () => {
     },
   );
 
-  it("says the case as it is now: a refusal for the person's own limit, while free AI is paused for everyone, says the pause", async () => {
-    const reason = await refusal(USED_UP, { used: 500, limit: 500 });
-    await balance(PAUSED);
-    render(
-      <ClipThumbnail store={store} clip={clip} kind="image" status="failed" reason={reason} />,
-    );
-    expect(screen.getByText("Free AI paused.")).toBeTruthy();
-    expect(screen.queryByText("Credit limit reached.")).toBeNull();
+  // Review of art-daddy/artdaddy#225: a refusal is said as the case it was written for, never the case of the moment, on
+  // the clip as in the job note and the tool card. A refusal at the person's own limit stays "Credit limit reached." once
+  // free AI is paused for everyone, and one written during the pause stays "Free AI paused." once the pause ends.
+  it("keeps the case its refusal was written for when a pause for everyone starts or ends, as the job note does", async () => {
+    const atTheLimit = await refusal(USED_UP, { used: 500, limit: 500 });
+    const whilePaused = await refusal(PAUSED, { scope: "global" });
+    const said = () => {
+      expect(clipSays(atTheLimit).drawn).toBe("Credit limit reached.");
+      expect(noteSays(atTheLimit)).toBe("credit limit reached");
+      expect(clipSays(whilePaused).drawn).toBe("Free AI paused.");
+      expect(noteSays(whilePaused)).toBe("Free AI is paused for everyone right now");
+    };
+    said();
+    await balance(PAUSED); // a pause for everyone starts
+    said();
+    await balance(USED_UP); // and ends
+    said();
   });
 
-  it("a refusal made before paid plans opened says the case, never what the agent was told", async () => {
+  it("a refusal made before paid plans opened says the case it was written for, out of credits, never what the agent was told", async () => {
     const reason = await refusal(
       { used: 500, remaining: 0, over: true },
       { used: 500, limit: 500 },
@@ -172,10 +209,38 @@ describe("ClipThumbnail when its generation was refused for credits", () => {
     render(
       <ClipThumbnail store={store} clip={clip} kind="image" status="failed" reason={reason} />,
     );
-    expect(screen.getByTitle("Credit limit reached.")).toHaveTextContent(
-      "Credit limit reached.Get more credits",
+    expect(screen.getByTitle("Out of credits.")).toHaveTextContent(
+      "Out of credits.Get more credits",
     );
+    expect(noteSays(reason)).toBe("out of credits");
     expect(document.body.innerHTML).not.toMatch(/Discord|Do NOT|tell the user/i);
+  });
+
+  // Merging art-daddy/artdaddy#246 into #242 kept its rule beside #225's: the clip and the job note say the same of one
+  // refusal. Where the refusal gives the person words, the clip's tooltip is the note's words, to the letter; otherwise
+  // the clip draws the one case the note names, and its tooltip is the words the agent was given to say.
+  it.each([
+    ["not enough for this request", LIVE, NOT_ENOUGH, WORDS, "Not enough credits.", WORDS],
+    [
+      "credits used up",
+      USED_UP,
+      { used: 500, limit: 500 },
+      "credit limit reached",
+      "Credit limit reached.",
+      LIMIT_WORDS,
+    ],
+    [
+      "free AI paused for everyone",
+      PAUSED,
+      { scope: "global" },
+      "Free AI is paused for everyone right now",
+      "Free AI paused.",
+      PAUSED_WORDS,
+    ],
+  ])("%s: the clip says what the job note says", async (_, reply, detail, note, drawn, told) => {
+    const reason = await refusal(reply, detail);
+    expect(noteSays(reason)).toBe(note);
+    expect(clipSays(reason)).toEqual({ drawn, told });
   });
 
   it.each([

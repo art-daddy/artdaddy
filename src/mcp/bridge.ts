@@ -14,6 +14,7 @@ import { mcpClientFacts } from "./clientName";
 import { useMcpConnections } from "./connections";
 import { reportMcpEvent } from "../api/appEvents";
 import type { ToolTrace } from "../api/agentEvents";
+import { outsideTheApp } from "../api/usage";
 import { compatibilityAllowsWork } from "../update/compatibility";
 
 // Wire identifiers shared with Rust, not brand text: renaming one without the other
@@ -331,14 +332,26 @@ async function mcpImageBlocks(out: unknown): Promise<Array<Record<string, unknow
  *  skipping entirely: an external agent was handed the user's absolute directory paths, the
  *  internal `_attachments` field, and results of unbounded size. The paths are the sharp one â€”
  *  they are private, and they teach an agent to address media by path in a product whose whole
- *  rule is that it cannot. */
+ *  rule is that it cannot. A refusal for credits, wherever it sits in the result, is told as it is
+ *  outside the app (art-daddy/backlog#847): open Credits in the ArtDaddy app, never a web page. */
 export function sanitizeForMcp(out: unknown): unknown {
-  if (!out || typeof out !== "object" || Array.isArray(out)) return out;
+  if (!out || typeof out !== "object" || Array.isArray(out)) return toldOutsideTheApp(out);
   const rec = { ...(out as Record<string, unknown>) };
   // Attachments are model-facing parts the in-app loop drains into the next round; over MCP there
   // is nowhere to put them, and each carries an absolute path.
   delete rec._attachments;
-  return capToolResult(scrubAbsolutePaths(rec));
+  return capToolResult(toldOutsideTheApp(scrubAbsolutePaths(rec)));
+}
+
+/** A copy of `value` with every string in it as it is told outside the app (outsideTheApp). */
+function toldOutsideTheApp<T>(value: T, seen = new WeakSet<object>()): T {
+  if (typeof value === "string") return outsideTheApp(value) as T;
+  if (!value || typeof value !== "object" || seen.has(value)) return value;
+  seen.add(value);
+  if (Array.isArray(value)) return value.map((v: unknown) => toldOutsideTheApp(v, seen)) as T;
+  const copy: Record<string, unknown> = {};
+  for (const [key, v] of Object.entries(value)) copy[key] = toldOutsideTheApp(v, seen);
+  return copy as T;
 }
 
 /** The bridge's whole contract with Rust: one request in, one payload out. Exported so a test can
@@ -472,7 +485,7 @@ async function wire(): Promise<void> {
         recordAnswer(req, payload);
         return payload;
       })
-      .catch((e: unknown) => textResult(`${(e as Error)?.message ?? e}`, true))
+      .catch((e: unknown) => textResult(outsideTheApp(`${(e as Error)?.message ?? e}`), true))
       .then((payload) => {
         inFlight.delete(req.id);
         return invoke("mcp_reply", { id: req.id, payload });

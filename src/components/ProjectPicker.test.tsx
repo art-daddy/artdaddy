@@ -344,10 +344,10 @@ describe("footage chosen on the start screen", () => {
   });
 });
 
-// Review of art-daddy/artdaddy#235, round 2: Get more credits beside the profile button is on Home too, and Plans &
-// credits opens in place of Home. What the prompt held (the words, the footage, the shape) is there after Back. Home made
+// Review of art-daddy/artdaddy#235, round 2: Get more credits beside the profile button is on Home too, and the Credits
+// screen opens in place of Home. What the prompt held (the words, the footage, the shape) is there after Back. Home made
 // again any other way starts empty, as it always has, and a prompt that went into a project is not a draft any more.
-describe("the prompt across a visit to Plans & credits", () => {
+describe("the prompt across a visit to the Credits screen", () => {
   const box = () => screen.getByLabelText(/Describe what you want/);
 
   it("comes back after Back with its words, footage and shape, and starts the project they describe", async () => {
@@ -372,7 +372,7 @@ describe("the prompt across a visit to Plans & credits", () => {
     ]);
   });
 
-  it("starts empty when Home is made again without a visit to Plans & credits", async () => {
+  it("starts empty when Home is made again without a visit to the Credits screen", async () => {
     const home = render(<ProjectPicker />);
     await userEvent.type(box(), "A trailer for the trip");
     home.unmount();
