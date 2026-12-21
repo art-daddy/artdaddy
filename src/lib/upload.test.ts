@@ -29,6 +29,8 @@ import {
   uploadFiles,
 } from "./upload";
 import { AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS, kindOf, unsupportedTypeText } from "../media/formats";
+import { appleDoubleLeftOut, appleDoubleText } from "../media/appleDouble";
+import { appleDoubleBytes } from "../test/appleDoubleFixture";
 import { importingRows, resetImportBatches } from "../store/importJobs";
 import { useProjectNotice } from "../store/projectNotice";
 
@@ -242,6 +244,22 @@ describe("pickMediaPaths", () => {
     for (const ext of [...VIDEO_EXTS, ...IMAGE_EXTS, ...AUDIO_EXTS])
       expect(opts.filters[0].extensions).toContain(ext);
   });
+
+  // art-daddy/backlog#746: the dialog filters by extension, and a Mac's hidden `._C0001.MP4` beside each clip on a card
+  // has one; a select-all on such a card picked every one of them with the clips.
+  it("leaves out a Mac's hidden companion files the person picked with the clips, and says so once", async () => {
+    platformName = "tauri";
+    openDialog.mockResolvedValue([
+      "D:/card/._C0001.MP4",
+      "D:/card/C0001.MP4",
+      "D:/card/._C0002.MP4",
+      "D:/card/C0002.MP4",
+    ]);
+    expect(await pickMediaPaths("Add footage")).toEqual(["D:/card/C0001.MP4", "D:/card/C0002.MP4"]);
+    expect(useProjectNotice.getState().message).toBe(
+      appleDoubleLeftOut(["._C0001.MP4", "._C0002.MP4"]),
+    );
+  });
 });
 
 // What the person chose on the start screen comes in once the project is open: desktop paths are linked where
@@ -449,6 +467,25 @@ describe("importFileByReference", () => {
 
   it("throws without a store (no desktop client)", async () => {
     await expect(importFileByReference("proj", "D:/x.mp4", null)).rejects.toThrow(/desktop client/);
+  });
+
+  // art-daddy/backlog#746: every door a path can come through reaches this one, so a hidden `._` file a Mac made is
+  // refused here by its name before a byte of it is read, whichever door forgot to leave it out.
+  it("refuses a Mac's hidden companion file before reading a byte of it", async () => {
+    const store = refStore();
+    const read = vi.spyOn(store, "readBytes");
+    await expect(importFileByReference("proj", "D:/card/._C0001.MP4", store)).rejects.toThrow(
+      appleDoubleText("._C0001.MP4"),
+    );
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("refuses a file that holds what a Mac keeps beside a clip, whatever it is called", async () => {
+    const store = refStore();
+    store.readBytes = async () => appleDoubleBytes();
+    await expect(importFileByReference("proj", "D:/card/C0001.MP4", store)).rejects.toThrow(
+      "'C0001.MP4' is not media",
+    );
   });
 });
 

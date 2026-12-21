@@ -29,6 +29,8 @@ import {
   VIDEO_EXTS,
 } from "../media/formats";
 import { setSvgDrawer, stillPicture } from "../media/stillPicture";
+import { appleDoubleLeftOut, appleDoubleText } from "../media/appleDouble";
+import { appleDoubleBytes } from "../test/appleDoubleFixture";
 import { prepareSvg } from "../media/svgDraw";
 import { SVG_DRAWS_SLOWLY, SVG_MAX_BYTES, SVG_TOO_SLOW } from "../media/svgPicture";
 import { importFileByReference } from "../lib/upload";
@@ -838,6 +840,106 @@ describe("import_media", () => {
     expect(((await importMediaTool({ source: { bytes: btoa("x") } }, ctxWith())) as Any).ok).toBe(
       false,
     );
+  });
+
+  // art-daddy/backlog#746: a Mac writes a hidden `._` file beside each clip it copies to a card or a Windows disk. It looks
+  // like a video by its name and holds a few kilobytes of the Mac's notes; brought in, it was a clip nothing could read.
+  describe("a Mac's hidden companion file (._clip.MOV)", () => {
+    const card = (files: Record<string, Uint8Array>, fs = new MockFs()) => {
+      for (const [name, bytes] of Object.entries(files))
+        fs.bytes.set(joinPath(`D:/card/${name}`), bytes);
+      return fs;
+    };
+    const rows = async (fs: MockFs): Promise<Any[]> => {
+      const raw = fs.files.get(joinPath(DIR, "internals/library.json"));
+      return raw ? (JSON.parse(raw).clips ?? []) : [];
+    };
+    const thrown = (e: unknown) => ({ ok: false, error: String(e) });
+
+    it("a folder brings in the clips and leaves each hidden file out, saying so", async () => {
+      const fs = card({
+        "C0001.MP4": new Uint8Array([1, 2, 3]),
+        "._C0001.MP4": appleDoubleBytes(),
+        "C0002.MP4": new Uint8Array([4, 5, 6]),
+        "._C0002.MP4": appleDoubleBytes(),
+      });
+      const r = (await importMediaTool({ source: { path: "D:/card" } }, ctxWith(fs))) as Any;
+      expect(r.ok).toBe(true);
+      expect(r.imported.map((i: Any) => i.filename)).toEqual(["C0001.MP4", "C0002.MP4"]);
+      expect(r.failed).toBeUndefined();
+      expect(r.note).toContain(appleDoubleLeftOut(["._C0001.MP4", "._C0002.MP4"]));
+      expect((await rows(fs)).map((c) => c.filename)).toEqual(["C0001.MP4", "C0002.MP4"]);
+    });
+
+    it("a folder holding nothing else says it found no media, and why it left the hidden files out", async () => {
+      const fs = card({ "._C0001.MP4": appleDoubleBytes() });
+      const r = (await importMediaTool({ source: { path: "D:/card" } }, ctxWith(fs))) as Any;
+      expect(r.ok).toBe(false);
+      expect(r.error).toContain("no supported media files");
+      expect(r.error).toContain(appleDoubleLeftOut(["._C0001.MP4"]));
+      expect(await rows(fs)).toEqual([]);
+    });
+
+    it("one linked by its path is refused before a byte is read, with what it is and what to do", async () => {
+      const fs = card({ "._C0001.MP4": appleDoubleBytes() });
+      const read = vi.spyOn(fs, "readBytes");
+      const r = (await importMediaTool(
+        { source: { path: "D:/card/._C0001.MP4" } },
+        ctxWith(fs),
+      ).catch(thrown)) as Any;
+      expect(r.ok).toBe(false);
+      expect(r.error).toContain(appleDoubleText("._C0001.MP4"));
+      expect(read).not.toHaveBeenCalled();
+      expect(await rows(fs)).toEqual([]);
+    });
+
+    it("one sent as bytes under its own name is refused at the door", async () => {
+      const fs = new MockFs();
+      const r = (await importMediaTool(
+        { source: { bytes: btoa("x".repeat(64)) }, name: "._C0001.MP4" },
+        ctxWith(fs),
+      ).catch(thrown)) as Any;
+      expect(r.ok).toBe(false);
+      expect(r.error).toContain(appleDoubleText("._C0001.MP4"));
+      expect(await rows(fs)).toEqual([]);
+      expect(tele.items.at(-1)?.facts).toMatchObject({ ok: false, reason: "unsupported_type" });
+    });
+
+    it("one renamed to look like a clip is refused by what is in it, through a folder and alone", async () => {
+      const fs = card({ "C0001.MP4": appleDoubleBytes(), "C0002.MP4": new Uint8Array([4, 5, 6]) });
+      const folder = (await importMediaTool({ source: { path: "D:/card" } }, ctxWith(fs))) as Any;
+      expect(folder.ok).toBe(true);
+      expect(folder.imported.map((i: Any) => i.filename)).toEqual(["C0002.MP4"]);
+      expect(folder.failed).toEqual([
+        { filename: "C0001.MP4", error: expect.stringContaining("'C0001.MP4' is not media") },
+      ]);
+      const alone = (await importMediaTool(
+        { source: { path: "D:/card/C0001.MP4" } },
+        ctxWith(fs),
+      ).catch(thrown)) as Any;
+      expect(alone.ok).toBe(false);
+      expect(alone.error).toContain("'C0001.MP4' is not media");
+      expect((await rows(fs)).map((c) => c.filename)).toEqual(["C0002.MP4"]);
+    });
+
+    it("every producer's door refuses one, by the name it is given or the path it is linked from", async () => {
+      const store = new ProjectStoreAccess(DIR, new MockFs());
+      const ok = new Uint8Array([1, 2, 3]);
+      await expect(registerLibraryClip(store, ok, "._take.mov", "video")).rejects.toThrow(
+        appleDoubleText("._take.mov"),
+      );
+      await expect(
+        registerLibraryClip(store, ok, "take.mov", "video", undefined, "D:/card/._take.mov"),
+      ).rejects.toThrow("hidden file a Mac makes");
+      await expect(
+        registerLibraryClip(store, appleDoubleBytes(), "take.mov", "video"),
+      ).rejects.toThrow("'take.mov' is not media");
+      expect(tele.items.map((i) => [i.facts.ok, i.facts.reason])).toEqual([
+        [false, "unsupported_type"],
+        [false, "unsupported_type"],
+        [false, "unsupported_type"],
+      ]);
+    });
   });
 
   // The calls agents made in the field (17 Oct to 2 Dec): a link to a photo or a song, with a name that describes it
