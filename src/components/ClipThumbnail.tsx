@@ -13,11 +13,12 @@ import {
 import { getUsage, subscribeUsage } from "../api/usage";
 import { requestBillingScreen } from "../billing/returnLink";
 import {
-  CREDIT_LIMIT_REACHED,
   FREE_AI_PAUSED,
   GET_MORE_CREDITS,
   isOutOfCredits,
-  pausedWithPlansOpen,
+  OUT_OF_CREDITS,
+  outOfCreditsHeadline,
+  wordsToSay,
 } from "../lib/outOfCredits";
 import { resolveSourceUrl } from "../preview/resolve";
 import { onMediaDerived } from "../preview/mediaDerived";
@@ -26,7 +27,7 @@ import { kindOf, needsPreviewProxy } from "../media/formats";
 import type { Clip } from "../timeline/model";
 import { joinWords } from "../timeline/wordJoin";
 import { INTERNAL_DIR, type ProjectStoreAccess } from "../tools/store";
-import { wordsForThePerson, wordsToSay } from "./jobNoteSummary";
+import { wordsForThePerson } from "./jobNoteSummary";
 import { useNotEnoughCreditsOffer } from "./NotEnoughCreditsLink";
 
 /** library/<id>.<ext> -> internals/cache/thumbnails/<id>.jpg (or null if the source
@@ -64,10 +65,11 @@ const NOT_ENOUGH_HEADLINE = "Not enough credits.";
 const PAUSED_HEADLINE = "Free AI paused.";
 
 /** A failed clip whose generation was refused for credits, where paid plans are open: the case in the words the other
- *  surfaces use (credit limit reached, free AI paused for everyone, or not enough credits for this request) and, under
- *  it, Get more credits. The whole of what the person is told is the tooltip over both, so a clip too short for the
- *  case still says it. It sits over the clip's name, which would otherwise be drawn across the words. Anything else
- *  (another failure, or paid plans closed) draws `otherwise`: the failed clip it always was. */
+ *  surfaces use and, under it, Get more credits. The case is the one the refusal was written for, as the job note and the
+ *  tool card say it (credit limit reached, free AI paused for everyone, out of credits), never the case of the moment;
+ *  or not enough credits for this request. The whole of what the person is told is the tooltip over both, so a clip too
+ *  short for the case still says it. It sits over the clip's name, which would otherwise be drawn across the words.
+ *  Anything else (another failure, or paid plans closed) draws `otherwise`: the failed clip it always was. */
 export function CreditRefusedClip({
   reason,
   otherwise = null,
@@ -76,13 +78,11 @@ export function CreditRefusedClip({
   otherwise?: ReactElement | null;
 }) {
   const plans = useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
-  const paused = useSyncExternalStore(subscribeUsage, () => pausedWithPlansOpen(getUsage()));
   const words = wordsForThePerson(reason);
   const notEnough = useNotEnoughCreditsOffer(words);
   const outOfCredits = plans && isOutOfCredits(reason);
   if (!notEnough && !outOfCredits) return otherwise;
-  // Said as the job note says it: the pause for everyone while it lasts, otherwise the credit limit.
-  const said = notEnough ? NOT_ENOUGH_HEADLINE : paused ? FREE_AI_PAUSED : CREDIT_LIMIT_REACHED;
+  const said = notEnough ? NOT_ENOUGH_HEADLINE : (outOfCreditsHeadline(reason) ?? OUT_OF_CREDITS);
   const headline = said === FREE_AI_PAUSED ? PAUSED_HEADLINE : said;
   return (
     <span className="pointer-events-none absolute inset-0 z-[1] flex flex-col justify-center overflow-hidden bg-red-950 px-2 text-[11px] leading-[14px] text-red-200">

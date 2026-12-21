@@ -20,7 +20,7 @@
 //    opened or came back: the return link and a window focus only ask for a fresh read.
 import { create } from "zustand";
 
-import { refreshUsage } from "../api/usage";
+import { readSubscriptionWith, refreshUsage } from "../api/usage";
 import { isExpected, toUserMessage } from "../lib/errors";
 import { captureError } from "../observability/sentry";
 import { verifiedAccount } from "../store/auth";
@@ -36,6 +36,7 @@ import {
   onBillingRevoked,
   type BillingGrant,
 } from "./session";
+import { hasActiveSubscription } from "./subscription";
 import type {
   BillingState,
   CheckoutView,
@@ -535,3 +536,6 @@ export const useBilling = createBillingStore({
   onChanged: () => void refreshUsage(),
   account: (grant) => verifiedAccount(grant.server, grant.epoch),
 });
+
+// The agent's words for a refusal for credits name the way out the account has (src/api/usage.ts), from this state.
+readSubscriptionWith(() => hasActiveSubscription(useBilling.getState().state));

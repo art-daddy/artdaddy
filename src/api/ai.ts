@@ -27,6 +27,7 @@ import {
   UploadsUnavailableError,
 } from "./uploads";
 import { refreshUsage } from "./usage";
+import { RATE_LIMITED_TOLD, SESSION_EXPIRED_TOLD } from "../lib/forThePerson";
 import { SerialGate } from "../lib/serialGate";
 import { correlationBody } from "../observability/sentry";
 import { catalogIdentity } from "../contract";
@@ -238,7 +239,7 @@ async function sendAiProxy<R = Record<string, unknown>>(
     // as a generation failure, so it re-tried a paid call that could not possibly succeed.
     if (res.status === 401)
       throw new Error(
-        `${name} could not run: the session has expired and the user has been asked to sign in again. ` +
+        `${name} could not run: ${SESSION_EXPIRED_TOLD}. ` +
           `Do NOT retry this or any other paid call — say the sign-in is needed and stop.`,
       );
     if (res.status === 402) throw creditWallFromBody(text);
@@ -253,7 +254,7 @@ async function sendAiProxy<R = Record<string, unknown>>(
     // to do next — otherwise it just fires the same call again and burns the turn.
     if (res.status === 429)
       throw new RateLimitError(
-        `${name} is rate-limited / out of quota right now (429), and automatic retries are exhausted. ` +
+        `${name} ${RATE_LIMITED_TOLD}, and automatic retries are exhausted. ` +
           `Do NOT immediately retry the same call. Either switch to a different model if this tool takes one, ` +
           `or tell the user the service is busy and to try again in a few minutes.`,
       );

@@ -1,19 +1,30 @@
 // What an outside agent is told over MCP when a paid generation meets the credit wall, for each of the three ways it can
 // (art-daddy/backlog#612): the account's credits are used up, one request needs more than is left, or free AI is paused for
-// everyone. Over MCP that text is all a person is shown, so each case must tell the agent its own words to say, with the
-// plans screen and the pricing page where paid plans are open, and exactly the Discord words as before where they are not.
+// everyone. Over MCP that text is all a person is shown, so each case must tell the agent its own words to say, with one way
+// to get more where paid plans are open, Credits in the ArtDaddy app and never a web page (art-daddy/backlog#847), and
+// exactly the Discord words as before where they are not.
 //
 // The door, the tool host, the registry, the REAL generation tools and the real job runner run; only the network is a stand-in
 // (the balance the server reports, and its answer to the paid call), so nothing is paid and nothing leaves the test.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { setClerkTokenProvider } from "../api/auth";
-import { clearUsage, refreshUsage } from "../api/usage";
+import { clearUsage, outsideTheApp, refreshUsage } from "../api/usage";
+import { useBilling } from "../billing/store";
+import {
+  NO_FREE_GRANT,
+  NOT_ENOUGH,
+  PAUSED_FOR_EVERYONE,
+  refusedFor,
+  USED_UP,
+} from "../eval/creditRefusals";
 import { PLANS_SCREEN } from "../lib/outOfCredits";
 import { useAuth } from "../store/auth";
+import { samples, STATE_SUBSCRIBED } from "../test/billingKit";
 import type { ClientToolContext } from "../tools/context";
 import { __resetProjectJobs, whenGenerationsSettle } from "../tools/genJobs";
-import { dispatch } from "./bridge";
+import { openToolHost } from "../tools/host";
+import { dispatch, sanitizeForMcp } from "./bridge";
 
 const h = vi.hoisted(() => ({
   /** What the server's /usage says. */
@@ -44,6 +55,7 @@ vi.mock("../tools", async () => {
   const { registerGenerationTools } = await import("../tools/generation");
   const { registerAudioTools } = await import("../tools/audio");
   const { registerLibraryTools } = await import("../tools/library");
+  const { registerFileTools } = await import("../tools/artifacts");
   return {
     ClientToolRegistry,
     createToolRegistry: (getCtx: () => ClientToolContext | null) => {
@@ -51,6 +63,7 @@ vi.mock("../tools", async () => {
       registerGenerationTools(registry, getCtx);
       registerAudioTools(registry, getCtx);
       registerLibraryTools(registry, getCtx);
+      registerFileTools(registry, getCtx);
       return registry;
     },
   };
@@ -122,11 +135,44 @@ async function balance(usage: Record<string, unknown>): Promise<void> {
 
 const paidCalls = (): string[] => h.calls.filter((c) => /^POST .*\/ai\//.test(c));
 
-const PLANS = `${PLANS_SCREEN} screen in ArtDaddy (Get more credits at the bottom right, or ${PLANS_SCREEN} in the account menu at the top right)`;
-/** The words that would send a person to the billing screen, which the words where paid plans are not open never say. */
-const NAMES_THE_SCREEN = [`${PLANS_SCREEN} screen`, `${PLANS_SCREEN} in the account menu`];
-const PRICING = "https://artdaddy.app/pricing";
+/** The one way to get more a refusal names outside the app (art-daddy/backlog#847): the same Credits screen, in the app,
+ *  never a web page (the owner's words of 19 Dec). */
+const OPEN_CREDITS = "Open Credits in the ArtDaddy app";
+const MORE = `${OPEN_CREDITS} to get more credits`;
+/** The same, for an account with an active subscription (the owner's words of 19 Dec). */
+const UPGRADE = `${OPEN_CREDITS} to upgrade your plan or add credits`;
+const NO_OTHER_WAY =
+  "Do not suggest any other app, service, tool or workaround, or any other way to get credits.";
+/** The words that would send a person to the billing screen, which the words where paid plans are not open never say:
+ *  the screen as the app names it, the same over MCP, and the name it had before. */
+const NAMES_THE_SCREEN = [
+  `${PLANS_SCREEN} page`,
+  `${PLANS_SCREEN} screen`,
+  `${PLANS_SCREEN} in the account menu`,
+  `Open ${PLANS_SCREEN} in the ArtDaddy app`,
+  "Plans & credits",
+];
 const DISCORD = "join the ArtDaddy Discord";
+
+/** Outside the app a refusal names one way to get more, Credits in the ArtDaddy app, once: never a web page or any other
+ *  address, the Discord, the screen's old name, or where on the app's screen the way is, which a person reading the agent
+ *  outside the app is not looking at. Not to suggest any other way is the agent's instruction. */
+function oneWayOutsideTheApp(text: string): void {
+  expect(text.match(/https?:\/\/[^\s"\\]+/g)).toBeNull();
+  expect(text.split(OPEN_CREDITS).length - 1).toBe(1);
+  expect(text).not.toMatch(
+    /Plans & credits|Credits page|pricing|www\.|\.app\b|Discord|raise a request|account menu|bottom right|top right|contact|support|e-?mail|@/i,
+  );
+  expect(text.split(NO_OTHER_WAY).length - 1).toBe(1);
+}
+
+/** A refusal as the door sends it, to the byte. */
+const exactly = (error: string): string => JSON.stringify({ ok: false, error }, null, 2);
+/** How every refusal that stops every paid call ends where paid plans are not open, as 2a61a136 wrote it
+ *  (art-daddy/backlog#847 freezes it): what to tell the person, and the Discord. */
+const discordFor = (what: string): string =>
+  "so no paid call can succeed right now. Do NOT retry this or any other paid tool — tell the user " +
+  `${what}, tell them they can join the ArtDaddy Discord (https://discord.gg/cQqZfchard) and raise a request, and stop.`;
 
 const EXHAUSTED = {
   metered: true,
@@ -185,36 +231,205 @@ async function refusedForThisRequest(
 }
 
 describe("a paid generation over MCP that meets the credit wall, where paid plans are open", () => {
-  it("credits used up: the agent is told to say the credit limit is reached, with the plans screen and the pricing page, and to stop", async () => {
+  it("credits used up: the agent is told to say the credits are used up, with Credits in the app, and to stop", async () => {
     const text = (await refusedAtOnce({ ...EXHAUSTED, billing: "live" })).content[0].text;
     expect(text).toContain(
-      `tell the user, in these words or close to them: \\"You've reached your credit limit. You can get more credits on the ${PLANS}. Plans and prices: ${PRICING}\\", and stop.`,
+      `tell the user, in these words or close to them: \\"You've used all your credits. ${MORE}\\", and stop. ${NO_OTHER_WAY}`,
     );
     expect(text).toContain("Do NOT retry this or any other paid tool");
     expect(text).not.toMatch(/don't have enough|paused|Discord/i);
+    oneWayOutsideTheApp(text);
+    // What the generation knows (nothing was submitted) and the refusal are sentences of their own
+    // (art-daddy/backlog#797): never "nothing was charged. the credit limit is reached".
+    expect(text).toContain("nothing was charged. The credit limit is reached");
+    expect(text).not.toMatch(/[.!?] [a-z]/);
   });
 
   it("one request needs more than is left: the agent is told to say so with both numbers, never that the limit is reached", async () => {
-    const { then } = await refusedForThisRequest({ ...SOME_LEFT, billing: "live" });
+    const { first, then } = await refusedForThisRequest({ ...SOME_LEFT, billing: "live" });
     const text = then.content[0].text;
     expect(text).toContain(
-      `Tell the user, in these words or close to them: \\"You don't have enough credits for this: it needs up to 200 and you have 40 left. You can get more on the ${PLANS_SCREEN} screen in ArtDaddy, or see plans and prices at ${PRICING}\\".`,
+      `Tell the user, in these words or close to them: \\"You don't have enough credits for this. It needs up to 200 and you have 40 left. ${MORE}\\". ${NO_OTHER_WAY}`,
     );
     expect(text).toContain("The request was not submitted and you were not charged");
     expect(text).toContain("Do NOT retry the same request");
     expect(text).toMatch(/offer a smaller or cheaper request, and ask the user to approve it/);
     expect(text).toContain("other work that fits the remaining credit is not blocked");
     expect(text).not.toMatch(/credit limit|paused|Discord/i);
+    oneWayOutsideTheApp(text);
+    // The ref's sentence, then the refusal's own (art-daddy/backlog#797): no ". ," where they meet, and nothing that tells
+    // the agent to generate it again, which the refusal says not to do.
+    const ref = (JSON.parse(first.content[0].text) as { media_ref: string }).media_ref;
+    expect(text).toContain(`'${ref}' failed to generate, so `);
+    expect(text).toMatch(/failed to generate, so [^.]+\. This request needs up to 200 credits/);
+    expect(text).not.toMatch(/[.!?]\s*,/);
+    expect(text).not.toMatch(/Generate it again/i);
   });
 
-  it("free AI paused for everyone: the agent is told to say so, that paid plans keep working, with the plans screen and the pricing page", async () => {
+  it("free AI paused for everyone: the agent is told to say so, that paid plans still work, with Credits in the app", async () => {
     const text = (await refusedAtOnce({ ...PAUSED, billing: "live" })).content[0].text;
     expect(text).toContain(
-      `tell the user, in these words or close to them: \\"Free AI is paused for everyone right now. Paid plans keep working: you can get more credits on the ${PLANS}. Plans and prices: ${PRICING}\\", and stop.`,
+      `tell the user, in these words or close to them: \\"Free AI is paused for everyone right now. Paid plans still work. ${MORE}\\", and stop. ${NO_OTHER_WAY}`,
     );
     expect(text).not.toMatch(
       /reached your credit limit|their own credits|don't have enough|Discord/i,
     );
+    expect(text).toContain(
+      "The shared AI budget is paused, so this was not submitted and nothing was charged. ArtDaddy's shared AI budget is used up for now",
+    );
+    oneWayOutsideTheApp(text);
+    expect(text).not.toMatch(/[.!?] [a-z]/);
+  });
+
+  // An account the server gives no free credits, with no paid credits on record, is out of credits, never at a limit it
+  // reached (art-daddy/backlog#800). Refused
+  // before anything is sent, from the balance alone, the agent is told to say it is out of credits, with Credits in the app:
+  // a reason the balance gave earlier may no longer hold, and a paid call just refused is never one to try again
+  // (review-225). The balances are the ones the billing server reports.
+  it.each(["device_claimed", "grants_paused", "no_device", "unavailable"])(
+    "no free credits (%s): the agent is told to say it is out of credits, with Credits in the app, never a limit reached",
+    async (reason) => {
+      const usage = samples[`usage_no_free_credits_${reason}`];
+      const text = (await refusedAtOnce(usage)).content[0].text;
+      expect(text).toContain(
+        `tell the user, in these words or close to them: \\"You're out of credits. ${MORE}\\", and stop. ${NO_OTHER_WAY}`,
+      );
+      expect(text).toContain("Do NOT retry this or any other paid tool");
+      expect(text).not.toMatch(
+        /credit limit|limit is reached|don't have enough|paused|try again|resume|Discord/i,
+      );
+      expect(text).not.toMatch(/this computer|another account|identify/i);
+      oneWayOutsideTheApp(text);
+      expect(text).not.toMatch(/[.!?] [a-z]/);
+    },
+  );
+
+  // The owner's words of 19 Dec: an active subscriber who runs out, or has not enough left, is told to upgrade the plan
+  // (or add credits), on the same page; over MCP the words say to open it in the ArtDaddy app.
+  describe("an active subscriber", () => {
+    beforeEach(() => {
+      useBilling.setState({ state: STATE_SUBSCRIBED });
+    });
+    afterEach(() => {
+      useBilling.getState().reset();
+    });
+
+    it("credits used up: the agent is told to say to upgrade the plan or add credits, with Credits in the app", async () => {
+      const text = (await refusedAtOnce({ ...EXHAUSTED, billing: "live" })).content[0].text;
+      expect(text).toContain(
+        `tell the user, in these words or close to them: \\"You've used all your credits. ${UPGRADE}\\", and stop. ${NO_OTHER_WAY}`,
+      );
+      expect(text).not.toMatch(/get more credits/i);
+      oneWayOutsideTheApp(text);
+    });
+
+    it("one request needs more than is left: the same way, and the smaller or cheaper request", async () => {
+      const text = (await refusedForThisRequest({ ...SOME_LEFT, billing: "live" })).then.content[0]
+        .text;
+      expect(text).toContain(
+        `Tell the user, in these words or close to them: \\"You don't have enough credits for this. It needs up to 200 and you have 40 left. ${UPGRADE}\\". ${NO_OTHER_WAY}`,
+      );
+      expect(text).toMatch(/offer a smaller or cheaper request, and ask the user to approve it/);
+      expect(text).not.toMatch(/get more credits/i);
+      oneWayOutsideTheApp(text);
+    });
+  });
+});
+
+// The door is the one place a refusal for credits leaves the app (art-daddy/backlog#847): wherever a reply reports a failure
+// (its own error, a failed job's, a failed library row's, a clip that could not be done), a refusal there says to open
+// Credits in the ArtDaddy app. Nothing else in a reply is touched: what a tool read or a person wrote is theirs, word for
+// word, even where it quotes a refusal (review r1 of art-daddy/artdaddy#242).
+describe("the MCP door says to open Credits in the ArtDaddy app in place of the app's page", () => {
+  const inApp = "Get more credits on the Credits page";
+  const upgradeInApp = "Upgrade your plan or add credits on the Credits page";
+
+  it("in a refusal wherever a reply reports a failure: the reply's, a failed job's, a failed row's, a failed clip's", () => {
+    const outside = (value: unknown) => JSON.stringify(sanitizeForMcp(value));
+    for (const reply of [
+      { ok: false, error: `generate_image: ${USED_UP}` },
+      { ok: true, jobs: [{ id: "media_gen_1", status: "failed", error: NOT_ENOUGH }] },
+      { ok: true, clips: [{ id: "media_gen_2", status: "failed", error: PAUSED_FOR_EVERYONE }] },
+      { ok: true, failures: [{ clip_id: "clip_1", error: NO_FREE_GRANT }] },
+    ]) {
+      const text = outside(reply);
+      expect(text, JSON.stringify(reply)).not.toContain(inApp);
+      expect(text, JSON.stringify(reply)).toContain(MORE);
+      // An active subscriber's words, the same way.
+      const subscriber = outside(JSON.parse(JSON.stringify(reply).split(inApp).join(upgradeInApp)));
+      expect(subscriber, JSON.stringify(reply)).not.toMatch(/Credits page|get more credits/i);
+      expect(subscriber, JSON.stringify(reply)).toContain(UPGRADE);
+    }
+  });
+
+  it("leaves every other text as it is: a sentence that names the page, and a refusal quoted in what a tool read", () => {
+    for (const reply of [
+      { ok: true, note: `${inApp}.` },
+      { ok: false, error: `export: ${inApp}` },
+      { ok: false, error: `export: ${upgradeInApp}` },
+      `${inApp}.`,
+      { ok: true, content: `Example for the edit:\n${USED_UP}\n` },
+      { ok: true, clip: { id: "media_1", notes: NOT_ENOUGH } },
+      [PAUSED_FOR_EVERYONE],
+      NO_FREE_GRANT,
+    ])
+      expect(sanitizeForMcp(reply)).toEqual(reply);
+  });
+});
+
+// What a tool read or a person wrote comes back over MCP word for word, even where it quotes a refusal for credits: only the
+// app's own failure reports are told as they are outside the app (review r1 of art-daddy/artdaddy#242, F2).
+describe("over MCP a refusal quoted in a successful reply is the person's text, word for word", () => {
+  it("read_file of a saved note that quotes a refusal returns the note exactly as the app reads it", async () => {
+    const host = openToolHost("p1");
+    await host.ready;
+    const note = `Example for the edit:\n${USED_UP}\n`;
+    await host.store()!.writeText("C:/proj/support-note.md", note);
+    const inApp = await host.run("read_file", { path: "support-note.md" }, { surface: "mcp" });
+    expect(inApp).toMatchObject({ ok: true, content: expect.stringContaining(USED_UP) });
+
+    const reply = await call("read_file", { path: "support-note.md" });
+    expect(reply.isError, reply.content[0].text).toBe(false);
+    expect(JSON.parse(reply.content[0].text)).toEqual(inApp);
+    expect(reply.content[0].text).not.toContain(OPEN_CREDITS);
+  });
+
+  it("a library note that quotes a refusal stays the person's; the generation's own refusal is told outside the app", async () => {
+    // The balance read before showed credits left; the paid call itself is refused, the account's credits used up.
+    await balance({ ...SOME_LEFT, billing: "live" });
+    h.paid = {
+      status: 402,
+      body: {
+        detail: {
+          error: "credit_limit_reached",
+          scope: "user",
+          used: 500,
+          limit: 500,
+          remaining: 0,
+        },
+      },
+    };
+    const made = await call("generate_video", { prompt: "a red kite over the sea" });
+    expect(made.isError, made.content[0].text).toBe(false);
+    const ref = (JSON.parse(made.content[0].text) as { media_ref: string }).media_ref;
+    await whenGenerationsSettle();
+    expect(paidCalls()).toHaveLength(1);
+
+    const notes = `Reply to send: ${USED_UP}`;
+    const updated = await call("library_op", { action: "update", id: ref, notes });
+    const got = await call("library_op", { action: "get", id: ref });
+    for (const reply of [updated, got]) {
+      expect(reply.isError, reply.content[0].text).toBe(false);
+      const { clip } = JSON.parse(reply.content[0].text) as {
+        clip: { notes: string; status: string; error: string };
+      };
+      expect(clip.notes).toBe(notes);
+      // The same reply's failure report is the generation's own refusal: told as it is outside the app, its stop kept.
+      expect(clip.status).toBe("failed");
+      expect(clip.error).toContain("Do NOT retry this or any other paid tool");
+      expect(clip.error).toContain(", and stop.");
+      oneWayOutsideTheApp(clip.error);
+    }
   });
 });
 
@@ -223,16 +438,61 @@ describe("the same over MCP where paid plans are not open: the words it always h
     const text = (await refusedAtOnce(EXHAUSTED)).content[0].text;
     expect(text).toContain(`tell the user they are out of credits, tell them they can ${DISCORD}`);
     for (const words of NAMES_THE_SCREEN) expect(text).not.toContain(words);
-    expect(text).not.toMatch(/pricing|don't have enough/i);
+    expect(text).not.toMatch(
+      /Plans & credits|pricing|Credits page|ArtDaddy app|don't have enough/i,
+    );
+    expect(text).toBe(
+      exactly(
+        "generate_image: [credit_limit] No credit left (500 of 500 used), so this was not submitted and nothing was " +
+          `charged. The credit limit is reached, ${discordFor("they are out of credits")}`,
+      ),
+    );
   });
 
   it("one request needs more than is left: a smaller or cheaper request, and nothing to buy", async () => {
-    const text = (await refusedForThisRequest(SOME_LEFT)).then.content[0].text;
+    const { first, then } = await refusedForThisRequest(SOME_LEFT);
+    const text = then.content[0].text;
     expect(text).toContain(
       "Ask the user to approve a smaller or cheaper request before substituting anything",
     );
     for (const words of NAMES_THE_SCREEN) expect(text).not.toContain(words);
-    expect(text).not.toMatch(/pricing|Tell the user, in these words/i);
+    expect(text).not.toMatch(
+      /Plans & credits|pricing|Credits page|ArtDaddy app|Tell the user, in these words/i,
+    );
+    // The ref's sentence, then the refusal, each a sentence of its own, with no tail that would have the agent generate it
+    // again. Re-frozen on purpose (art-daddy/backlog#797, review-225): it read "…is not blocked., so there is no file to
+    // read. Generate it again or use different media — do not retry this ref."
+    expect(text).toMatch(
+      /failed to generate, so there is no file to read\. This request needs up to 200 credits/,
+    );
+    expect(text).not.toMatch(/Generate it again|[.!?]\s*,/);
+    const ref = (JSON.parse(first.content[0].text) as { media_ref: string }).media_ref;
+    expect(text).toBe(
+      exactly(
+        `'${ref}' failed to generate, so there is no file to read. This request needs up to 200 credits; 40 credits ` +
+          "remain. The request was not submitted and you were not charged. Do NOT retry the same request. Ask the user " +
+          "to approve a smaller or cheaper request before substituting anything; other work that fits the remaining " +
+          "credit is not blocked.",
+      ),
+    );
+  });
+
+  // No free credits with billing off: what any account out of credits was always told.
+  it("no free credits: out of credits, and the Discord", async () => {
+    const usage = { ...samples.usage_no_free_credits_device_claimed };
+    delete usage.billing;
+    const text = (await refusedAtOnce(usage)).content[0].text;
+    expect(text).toContain(`tell the user they are out of credits, tell them they can ${DISCORD}`);
+    for (const words of NAMES_THE_SCREEN) expect(text).not.toContain(words);
+    expect(text).not.toMatch(
+      /Plans & credits|pricing|Credits page|ArtDaddy app|free credits|this computer/i,
+    );
+    expect(text).toBe(
+      exactly(
+        "generate_image: [credit_limit] No credit left (0 of 0 used), so this was not submitted and nothing was " +
+          `charged. The credit limit is reached, ${discordFor("they are out of credits")}`,
+      ),
+    );
   });
 
   it("paused for everyone: AI generation is paused for everyone, and the Discord", async () => {
@@ -241,6 +501,56 @@ describe("the same over MCP where paid plans are not open: the words it always h
       `tell the user AI generation is paused for everyone right now, tell them they can ${DISCORD}`,
     );
     for (const words of NAMES_THE_SCREEN) expect(text).not.toContain(words);
-    expect(text).not.toMatch(/pricing|Free AI/i);
+    expect(text).not.toMatch(/Plans & credits|pricing|Credits page|ArtDaddy app|Free AI/i);
+    expect(text).toBe(
+      exactly(
+        "generate_image: [credit_limit] The shared AI budget is paused, so this was not submitted and nothing was " +
+          "charged. ArtDaddy's shared AI budget is used up for now, " +
+          discordFor("AI generation is paused for everyone right now"),
+      ),
+    );
+  });
+});
+
+// The eval cases of src/eval/scenarios/credits.ts (art-daddy/backlog#801) stage these refusals as the generation's own answer,
+// so they must be the app's words, for every generation tool: a change to the app's words fails here until the cases say the
+// same. They are the words in the app; through the door an outside agent is told them with Credits in the ArtDaddy app
+// (art-daddy/backlog#847), as an eval run over MCP is.
+describe("the eval cases' refusals are the app's own words", () => {
+  const GENERATIONS: Array<[string, Record<string, unknown>]> = [
+    ["generate_image", { prompt: "a red kite over the sea" }],
+    ["generate_video", { prompt: "a red kite over the sea" }],
+    ["generate_voiceover", { text: "Hello there" }],
+    ["generate_music", { prompt: "a calm piano bed" }],
+  ];
+
+  it.each([
+    ["credits used up", { ...EXHAUSTED, billing: "live" }, USED_UP],
+    ["free AI paused for everyone", { ...PAUSED, billing: "live" }, PAUSED_FOR_EVERYONE],
+    [
+      "no free credits on this account",
+      samples.usage_no_free_credits_device_claimed,
+      NO_FREE_GRANT,
+    ],
+  ])("%s: every generation tool answers the case's words", async (_, usage, words) => {
+    await balance(usage);
+    expect(outsideTheApp(words)).not.toBe(words);
+    for (const [tool, args] of GENERATIONS) {
+      const reply = await call(tool, args);
+      expect(reply.isError, tool).toBe(true);
+      expect(JSON.parse(reply.content[0].text), tool).toEqual(
+        refusedFor(tool, outsideTheApp(words)),
+      );
+    }
+    expect(paidCalls()).toEqual([]);
+  });
+
+  it("one request needs more than is left: the job fails with the case's words, and its ref answers them", async () => {
+    const { first, then } = await refusedForThisRequest({ ...SOME_LEFT, billing: "live" });
+    const ref = (JSON.parse(first.content[0].text) as { media_ref: string }).media_ref;
+    expect(outsideTheApp(NOT_ENOUGH)).not.toBe(NOT_ENOUGH);
+    expect((JSON.parse(then.content[0].text) as { error: string }).error).toBe(
+      `'${ref}' failed to generate, so there is no file to read. ${outsideTheApp(NOT_ENOUGH)}`,
+    );
   });
 });

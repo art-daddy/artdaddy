@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
 import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLink";
+import { forThePerson } from "../lib/forThePerson";
 import { failedPlacementMessage } from "../tools/refState";
 import { ClientToolRegistry } from "../tools/registry";
 import ToolCalls from "./ToolCalls";
@@ -14,7 +15,8 @@ import { summarizeCall, type SummaryContext, type ToolCallView } from "./toolSum
 
 const ctx: SummaryContext = { trackLabel: (id) => id };
 const NOT_ENOUGH = { scope: "user", used: 460, limit: 500, remaining: 40, requested: 200 };
-const WORDS = /You don't have enough credits for this: it needs up to 200 and you have 40 left/;
+const WORDS =
+  /You don't have enough credits for this\. It needs up to 200 and you have 40 left\. Get more credits on the Credits page/;
 const OFFER = /get more credits/i;
 
 async function balance(reply: Record<string, unknown>): Promise<void> {
@@ -79,11 +81,13 @@ describe("a card that says a request needed more credits than were left", () => 
     expect(takeBillingRequest()).toMatchObject({ kind: "open" });
   });
 
-  it("with paid plans closed: the words alone, exactly as before", async () => {
+  it("with paid plans closed: the words alone, as the card says any failure to a person", async () => {
     await balance({});
     const off = await placedAfterTheRefusal();
     render(<ToolCalls calls={[off]} ctx={ctx} />);
-    const line = screen.getByText((_, el) => el?.textContent === off.error);
+    const line = screen.getByText(
+      (_, el) => el?.textContent === forThePerson(off.error!, off.name),
+    );
     expect(line.children).toHaveLength(0);
     expect(screen.queryByRole("button", { name: OFFER })).toBeNull();
     fireEvent.click(screen.getByRole("button", { expanded: false }));

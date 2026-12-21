@@ -49,10 +49,10 @@ describe("the chat box's draft, as the wake sees it", () => {
   });
 });
 
-// Review of art-daddy/artdaddy#235: Get more credits opens Plans & credits in place of the project or Home, the box goes
-// with it, and what it held must be there after Back. Only then: a box made again after the profile, the chat pane
-// hidden or another project starts empty, as it always has (and with billing off Plans & credits never opens).
-describe("the draft kept while Plans & credits is open in the box's place", () => {
+// Review of art-daddy/artdaddy#235: Get more credits opens the Credits screen in place of the project or Home, the box
+// goes with it, and what it held must be there after Back. Only then: a box made again after the profile, the chat pane
+// hidden or another project starts empty, as it always has (and with billing off the Credits screen never opens).
+describe("the draft kept while the Credits screen is open in the box's place", () => {
   const image: Attachment = { path: "media_x", kind: "image", caption: "x.png" };
   const chip = buildPlayheadMention(10, 30);
   const empty = { text: "", attachments: [], mentions: [] };
@@ -69,7 +69,7 @@ describe("the draft kept while Plans & credits is open in the box's place", () =
     expect(keptDraft("p1")).toEqual(draft);
   });
 
-  it("comes back to no box made again without a visit to Plans & credits", () => {
+  it("comes back to no box made again without a visit to the Credits screen", () => {
     keepDraft("p1", { ...empty, text: "Trim the intro" });
     expect(keptDraft("p1")).toBeNull();
     keepHomeDraft({ text: "A trailer", footage: [clip], aspect: "9:16" });
@@ -101,7 +101,7 @@ describe("the draft kept while Plans & credits is open in the box's place", () =
     expect(keptHomeDraft()).toBeNull();
   });
 
-  it("gives each box what the last box held, only after a visit to Plans & credits since it said so", () => {
+  it("gives each box what the last box held, only after a visit to the Credits screen since it said so", () => {
     const content = fc.record({
       text: fc.constantFrom("", "  \n", "Trim the intro"),
       attachments: fc.constantFrom<Attachment[]>([], [image]),

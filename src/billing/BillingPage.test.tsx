@@ -918,6 +918,12 @@ describe("the credits", () => {
     expect(screen.queryByText("Credits from ArtDaddy")).toBeNull();
   });
 
+  // art-daddy/backlog#799: what is left is never shown as more than it is, here as everywhere else it is shown.
+  it("never shows more available than there is: the figure is cut, not rounded up", async () => {
+    await open(stateOf("state_with_topup"), { usage: usageWith({ remaining: 1234.567 }) });
+    expect(rowValue("Available now")).toBe("1234.56");
+  });
+
   it("shows credits we granted by hand only when there are some", async () => {
     const state = stateOf("state_subscribed");
     await open({ ...state, wallet: { ...state.wallet!, operator: 120 } });
