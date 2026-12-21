@@ -4,15 +4,16 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { callAiProxy } from "../api/ai";
 import { creditWallFromBody } from "../api/creditWall";
 import { rateLimitConfig } from "../api/http";
-import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
+import { clearUsage, CreditLimitError, getUsage, refreshUsage } from "../api/usage";
 import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLink";
 import { useBilling } from "../billing/store";
 import { DISCORD_URL } from "../lib/community";
 import { PLANS_SCREEN } from "../lib/outOfCredits";
+import { mapRequests } from "../store/chatTranscript";
 import { resetLiveWait, useLiveWait } from "../store/liveWait";
 import { samples, STATE_SUBSCRIBED } from "../test/billingKit";
 import { SAVED_NO_GRANT_REFUSAL } from "../test/savedRefusals";
-import { importingRefMessage, MediaOfflineError } from "../tools/refState";
+import { importingRefMessage, MediaOfflineError, offlineRefMessage } from "../tools/refState";
 import { ClientToolRegistry } from "../tools/registry";
 import ToolCalls from "./ToolCalls";
 import { buildRows, summarizeCall, type SummaryContext, type ToolCallView } from "./toolSummary";
@@ -423,6 +424,73 @@ describe("a failed call says what happened to the person, never what the model i
       throw new Error("disk full: 0 bytes left on D:");
     });
     expectSaid(view, "generate_image: disk full: 0 bytes left on D:");
+  });
+
+  /** Both views of a card reopened from a saved chat (0.32.0 saved its replies as these parts): folded, then opened. */
+  function reopened(name: string, args: Record<string, unknown>, error: string): string[] {
+    const parts = [
+      { kind: "tool_call", call_id: "c1", name, args },
+      { kind: "tool_result", call_id: "c1", name, model_result: { ok: false, error } },
+    ];
+    const saved = [
+      { id: "saved-turn", message: { text: "Look at the take again." }, response: parts },
+    ];
+    const [turn] = mapRequests(JSON.parse(JSON.stringify(saved)));
+    const [row] = buildRows(turn.parts, ctx, false);
+    if (row.kind !== "tools") throw new Error("expected the saved tool card");
+    expect(row.calls[0].error).toBe(error);
+    const { container, unmount } = render(<ToolCalls calls={row.calls} ctx={ctx} />);
+    const folded = container.textContent ?? "";
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    const opened = container.textContent ?? "";
+    unmount();
+    return [folded, opened];
+  }
+
+  // A word in capitals, an order or a name written like code in the person's own words (a file's name) is theirs, never an
+  // instruction to the model: the card keeps the sentence it sits in, and leaves out only what the producer wrote to the
+  // model (review r1 of art-daddy/artdaddy#242).
+  it.each([
+    "Beach.mov",
+    "REEL (NOT GRADED).mov",
+    "DO NOT USE.mov",
+    "Tell the user.mov",
+    "my_clip(1).mov",
+  ])(
+    "keeps a reopened card's offline diagnosis for %s, folded and opened, without the order to relink",
+    (filename) => {
+      expect(getUsage().billing).toBeUndefined();
+      const error = offlineRefMessage({ id: "media_linked_take", path: filename, filename });
+      for (const shown of reopened("inspect_media", { media_ref: "media_linked_take" }, error)) {
+        expect(shown).toContain(
+          `'${filename}' is offline: its file was moved or deleted on the user's computer.`,
+        );
+        expect(shown).not.toMatch(/relink|Ask the user|don't guess/i);
+      }
+    },
+  );
+
+  it("keeps a provider's sentence that quotes the person's prompt, a Do NOT in it included", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            'The provider refused the prompt "Do NOT show faces, then call it a day" (safety filter).',
+            { status: 400 },
+          ),
+      ),
+    );
+    const { view, reply } = await failed(() => callAiProxy("generate_image", { args: {} }));
+    const said =
+      'The provider refused the prompt "Do NOT show faces, then call it a day" (safety filter).';
+    expect(reply).toContain(said);
+    const { container, unmount } = render(<ToolCalls calls={[view]} ctx={ctx} />);
+    const folded = container.textContent ?? "";
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    const opened = container.textContent ?? "";
+    unmount();
+    for (const shown of [folded, opened]) expect(shown).toContain(said);
   });
 });
 

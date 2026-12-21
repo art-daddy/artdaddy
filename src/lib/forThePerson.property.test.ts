@@ -7,28 +7,33 @@ import { describe, expect, it } from "vitest";
 
 import { forThePerson } from "./forThePerson";
 
-/** What happened, as a person can read it. "Wait a moment, then try again" is said to people too. */
+/** What happened, as a person can read it. "Wait a moment, then try again" is said to people too, and what the person
+ *  named or wrote is theirs whatever it says: a NOT in a file's name, a prompt that quotes an order. */
 const FACTS = [
   "'beach.mp4' is offline: its file was moved or deleted.",
+  "'REEL (NOT GRADED).mov' is offline: its file was moved or deleted.",
+  "'DO NOT USE.mov' is offline: its file was moved or deleted.",
+  "'my_clip(1).mov' is still being imported (50% done), so there is nothing to read yet.",
   "The speech model could not be downloaded, so nothing was transcribed.",
   "Nothing was exported.",
   "An export to clip.mp4 is already running.",
   "The sound of this file could not be read: it may be damaged or have no usable audio.",
   "The provider refused the prompt (safety filter).",
+  'The provider refused the prompt "Do NOT show faces, then call it a day" (safety filter).',
   "Wait a moment, then try again.",
 ] as const;
 
-/** What a reply tells the model to do. */
+/** What a reply tells the model to do, as the app's tools write it (lib/forTheModel.ts holds each). */
 const ORDERS = [
   "Do NOT retry the same request.",
-  "Tell the user the service is busy.",
-  "Call list_models for options.",
-  "Ask the user to relink the file.",
+  "Do NOT immediately retry the same call.",
+  "Ask the user to relink it (right-click it in the library, then Relink\u2026) or to choose other media.",
   "Do not start it again unless they ask for it.",
-  "Switch to a different model.",
-  "Then offer a smaller or cheaper request.",
-  "Never guess a ref.",
-  "Pass wait_seconds (up to 60) to wait for it.",
+  "Don't poll, don't re-generate it and don't guess a file path.",
+  "Do not retry; tell the user.",
+  "Calling again retries the download from where it stopped.",
+  "Call inspect_media again: it answers at once when it is done, or pass wait_seconds (up to 60) to wait for it.",
+  "Tell the user, and stop asking.",
 ] as const;
 
 type Part = { order: boolean; text: string };
@@ -96,13 +101,19 @@ describe("forThePerson", () => {
   });
 
   it.each([
-    ["The file is offline", "; ask the user to relink it."],
     [
-      "An export to clip.mp4 is already queued or running",
-      "; wait for it, or check it with manage_exports.",
+      "an export to clip.mp4 is already queued or running; wait for it, or check it with manage_exports.",
+      "An export to clip.mp4 is already queued or running.",
     ],
-    ["The speech engine cannot start on this computer", " \u2014 do not retry this file."],
-  ])("keeps the statement before an instruction in the same sentence: %s", (fact, order) => {
-    expect(forThePerson(`${fact}${order}`)).toBe(`${fact}.`);
+    [
+      "the project's timeline could not be read (its file is damaged). Nothing can be read or edited until it is repaired: tell the user, and don't try to rebuild it.",
+      "The project's timeline could not be read (its file is damaged). Nothing can be read or edited until it is repaired.",
+    ],
+    [
+      "Windows blocked ArtDaddy's own video helper on this PC (os error 4551), not the file: do not retry, and do not ask for another copy of it.",
+      "Windows blocked ArtDaddy's own video helper on this PC (os error 4551), not the file.",
+    ],
+  ])("keeps the statement before an instruction in the same sentence: %s", (reply, shown) => {
+    expect(forThePerson(reply)).toBe(shown);
   });
 });

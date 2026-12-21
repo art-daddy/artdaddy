@@ -10,7 +10,9 @@
 //
 // What speaks to the model is read here as a person would spot it, not as lib/forThePerson.ts finds it. Not caught here:
 // a reply put together at run time from pieces no string of the source holds (a provider's own words), and a value in a
-// template that is not a constant of the source, which stands in as "x".
+// template that is not a constant of the source, which stands in as "x". The directions the card stops at
+// (lib/forTheModel.ts) are held to the same source: each is words the app writes, never a word or two that what a person
+// named or wrote could hold.
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -23,6 +25,7 @@ import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
 import { useBilling } from "../billing/store";
 import * as creditRefusals from "../eval/creditRefusals";
 import { DISCORD_URL } from "../lib/community";
+import { directionPattern, FOR_THE_MODEL, SHOUTED_FACTS } from "../lib/forTheModel";
 import { MORE_ON_THE_CREDITS_PAGE, UPGRADE_ON_THE_CREDITS_PAGE } from "../lib/outOfCredits";
 import { samples, STATE_SUBSCRIBED } from "../test/billingKit";
 import { SAVED_NO_GRANT_REFUSAL } from "../test/savedRefusals";
@@ -75,14 +78,16 @@ function sources(dir: string): string[] {
 const isPlus = (node: ts.Node): node is ts.BinaryExpression =>
   ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken;
 
-/** Every string in the source that speaks to the model, each with where it is written: a literal, a template or a
- *  sum of them, a constant written in capitals (UPPER_CASE) read as the source declares it. */
-function sourceReplies(): Map<string, string> {
-  const files = sources(SRC).map((file) => {
-    const code = readFileSync(file, "utf8");
-    const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-    return ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, kind);
-  });
+/** Every string in the source, each with where it is written: a literal, a template or a sum of them, a constant
+ *  written in capitals (UPPER_CASE) read as the source declares it. `except` leaves files out, by their path in src. */
+function sourceStrings(except: readonly string[] = []): Map<string, string> {
+  const files = sources(SRC)
+    .filter((file) => !except.includes(path.relative(SRC, file).split(path.sep).join("/")))
+    .map((file) => {
+      const code = readFileSync(file, "utf8");
+      const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+      return ts.createSourceFile(file, code, ts.ScriptTarget.Latest, true, kind);
+    });
   // A constant of the same name in two modules is not read: it stands in.
   const declared = new Map<string, ts.Expression | null>();
   for (const file of files)
@@ -116,7 +121,7 @@ function sourceReplies(): Map<string, string> {
   const inSum = (node: ts.Node): boolean =>
     isPlus(node.parent) || (ts.isParenthesizedExpression(node.parent) && inSum(node.parent));
 
-  const replies = new Map<string, string>();
+  const strings = new Map<string, string>();
   for (const file of files) {
     const visit = (node: ts.Node): void => {
       const root =
@@ -126,9 +131,9 @@ function sourceReplies(): Map<string, string> {
         isPlus(node);
       if (root && !inSum(node)) {
         const text = textOf(node, new Set());
-        if (text !== null && spokenToTheModel(text).length && !replies.has(text)) {
+        if (text !== null && !strings.has(text)) {
           const { line } = file.getLineAndCharacterOfPosition(node.getStart());
-          replies.set(
+          strings.set(
             text,
             `${path.relative(SRC, file.fileName).split(path.sep).join("/")}:${line + 1}`,
           );
@@ -138,7 +143,24 @@ function sourceReplies(): Map<string, string> {
     };
     visit(file);
   }
-  return replies;
+  return strings;
+}
+
+/** Every string in the source that speaks to the model, with where it is written. */
+const sourceReplies = (): Map<string, string> =>
+  new Map([...sourceStrings()].filter(([text]) => spokenToTheModel(text).length));
+
+/** The replies the source does not hold whole: the eval's refusals for credits, one an earlier build saved, and the
+ *  speech model's waits as the study's wording made them. */
+function heldReplies(): Array<readonly [string, string]> {
+  const held: Array<readonly [string, string]> = [];
+  for (const [name, text] of Object.entries(creditRefusals))
+    if (typeof text === "string") held.push([text, `eval/creditRefusals.ts ${name}`]);
+  held.push([SAVED_NO_GRANT_REFUSAL, "test/savedRefusals.ts"]);
+  for (const kind of ["words", "download", "too_long"] as const)
+    for (const row of golden[kind])
+      held.push([String(row[row.length - 1]), `tools/__fixtures__/notReadyWording.json ${kind}`]);
+  return held;
 }
 
 /** Every refusal for credits as the app writes it, for each reply /usage gives and each account state the billing server
@@ -226,12 +248,7 @@ describe("a failed tool's card", () => {
         [...replies.keys()].some((text) => text.includes(way) && spokenToTheModel(text).length),
         way,
       ).toBe(true);
-    for (const [name, text] of Object.entries(creditRefusals))
-      if (typeof text === "string") replies.set(text, `eval/creditRefusals.ts ${name}`);
-    replies.set(SAVED_NO_GRANT_REFUSAL, "test/savedRefusals.ts");
-    for (const kind of ["words", "download", "too_long"] as const)
-      for (const row of golden[kind])
-        replies.set(String(row[row.length - 1]), `tools/__fixtures__/notReadyWording.json ${kind}`);
+    for (const [text, where] of heldReplies()) replies.set(text, where);
     expect(replies.size).toBeGreaterThan(50);
 
     const said: string[] = [];
@@ -244,4 +261,24 @@ describe("a failed tool's card", () => {
         });
     expect(said).toEqual([]);
   }, 120_000);
+});
+
+describe("the directions a card stops at (lib/forTheModel.ts)", () => {
+  it("are each words the app writes, and more than a word or two of them", () => {
+    const written = [...sourceStrings(["lib/forTheModel.ts"]).keys()].concat(
+      heldReplies().map(([text]) => text),
+    );
+    const unwritten: string[] = [];
+    const vague: string[] = [];
+    for (const entry of [...FOR_THE_MODEL, ...SHOUTED_FACTS]) {
+      const direction = new RegExp(directionPattern(entry));
+      if (!written.some((text) => direction.test(text))) unwritten.push(entry);
+      // What a direction opens with is what tells it from what a person named or wrote.
+      const opening = entry.split("{}")[0].split(/\s+/);
+      if (opening.filter((word) => /\p{L}/u.test(word)).length < 2) vague.push(entry);
+    }
+    expect(FOR_THE_MODEL.length).toBeGreaterThan(100);
+    expect(unwritten).toEqual([]);
+    expect(vague).toEqual([]);
+  }, 60_000);
 });

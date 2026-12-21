@@ -1,11 +1,14 @@
 // What a failed or refused tool's card shows the person (art-daddy/backlog#886): the sentences of the tool's reply that are
-// meant for them, never the instructions the reply gives the model ("Do NOT retry ...", "tell the user ..."). Only the
+// meant for them, never the directions the reply gives the model ("Do NOT retry ...", "tell the user ..."). Only the
 // card reads this: the reply itself is left as it is, so the model, and a program over MCP, still read both.
 //
 // Where a reply carries a sentence of its own for the person, that sentence is what the card shows: a refusal for credits
 // (the case it was written for, or the words the agent is given to say, lib/outOfCredits.ts), an expired session and a
 // rate limit (each producer writes the phrase below, which marks it). Any other reply keeps its sentences up to the first
-// one that speaks to the model, and of that one what comes before the instruction when that is a statement of its own.
+// direction to the model, and of that sentence what comes before the direction when that is a statement of its own. A
+// direction is one the app writes, word for word (lib/forTheModel.ts): what the person named or wrote, a file's name or
+// a prompt a provider quotes, is theirs whatever its capitals ("REEL (NOT GRADED).mov").
+import { SHOUTED_FACTS, firstDirection } from "./forTheModel";
 import { isCreditRefusal, isOutOfCredits, outOfCreditsHeadline, wordsToSay } from "./outOfCredits";
 
 /** What a paid call tells the model when the session has expired (api/ai.ts): the sign-in prompt is already up. */
@@ -22,39 +25,9 @@ const SAID_FOR: ReadonlyArray<readonly [string, string]> = [
   [RATE_LIMITED_TOLD, "The service is busy. Please try again in a moment."],
 ];
 
-/** The words that open an order to the model when they open a sentence. Never "Try", "Check", "Please" or "Wait", which
- *  the app and a provider say to a person ("Wait a moment, then try again"). */
-const ORDER =
-  "Ask|Tell|Say|Offer|Switch|Call|Calling|Retry|Generate|Re-generate|Regenerate|Pass|Omit|Give|Place|Stop|End|Do|Don't|Never|Leave|Choose|Keep|Use|Work|Either|Then|Instead|Avoid|Guess";
-/** Where a clause starts inside a sentence: after a colon, a semicolon, a dash, an opening bracket or a comma, or a
- *  comma and a joining word. */
-const CLAUSE = String.raw`(?<=^|[,;:\u2014\u2013(]\s*|,\s*(?:and|or|then|but|so)\s+)`;
-
-/** What speaks to the model in a sentence: a shouted NOT (but for what was or was not done, below); a prohibition that
- *  opens a clause or names what not to do; an order to tell or ask the person something, or the words it is given to
- *  say; an order that opens a sentence or a clause; a tool call written out; and the model's own name for a piece of
- *  media, the ref. */
-const TO_THE_MODEL: readonly RegExp[] = [
-  /\bNOT\b/,
-  new RegExp(String.raw`${CLAUSE}(?:do not|don't|never)\b`, "i"),
-  /\b(?:do not|don't|never) (?:retry|repeat|re-?generate|generate|import|poll|guess|suggest|start|cancel|call|export|combine|try|wait|lump|default|invent|paraphrase|round|write|place|substitute|pass|use|ask|tell|rebuild|describe)\b/i,
-  /\b(?:tell|ask)\s+(?:the user|the person|the people|them)\b/i,
-  /\bin these words\b/i,
-  new RegExp(String.raw`^(?:${ORDER})\b`),
-  new RegExp(
-    String.raw`${CLAUSE}(?:say|tell|ask|offer|switch|call|retry|generate|stop|pass|omit|give|place|keep|use|wait|leave|choose|guess|poll)\b`,
-  ),
-  /\b[a-z]+(?:_[a-z0-9]+)+\s*(?:\{|\(|action\s*=)/,
-  /\bthe ref\b/i,
-];
-
-/** What was or was not done, shouted for the model ("Captions were NOT added"): a fact the person is told as well, in
- *  lower case. */
-const SHOUTED_FACT = /\b(was|were) NOT\b/g;
-
 /** Where a sentence ends: its stop, then the capital, quote or bracket that opens the next; or an empty line. */
-const SENTENCE_END = /(?<=[.!?])\s+(?=[A-Z'"(\[\u2018\u201c])|\n\s*\n/;
-/** Where a statement ends inside a sentence, before an instruction that follows it. */
+const SENTENCE_END = /(?<=[.!?])\s+(?=[A-Z'"(\[\u2018\u201c])|\n\s*\n/g;
+/** Where a statement ends inside a sentence, before a direction that follows it. */
 const STATEMENT_END = /[:;]\s|\s[\u2014\u2013]\s/g;
 
 /** The sentences of a failed or refused tool's reply that are meant for the person, as the card shows them; null when
@@ -67,45 +40,53 @@ export function forThePerson(error: string, tool?: string): string | null {
   if (words) return finished(words);
   if (isOutOfCredits(text)) return outOfCreditsHeadline(text);
   for (const [told, said] of SAID_FOR) if (text.includes(told)) return said;
+  const cut = firstDirection(text);
+  const upTo = cut < 0 ? text.length : cut;
   const kept: string[] = [];
   let changed = false;
-  for (const part of text.split(SENTENCE_END)) {
-    const written = part.replace(/\s+/g, " ").trim();
-    if (!written) continue;
-    const sentence = written.replace(SHOUTED_FACT, "$1 not");
-    changed ||= sentence !== written;
-    const at = firstInstruction(sentence);
-    if (at < 0) {
-      kept.push(sentence);
-      continue;
+  for (const [start, end] of sentences(text)) {
+    if (end > upTo) {
+      const statement = start < upTo ? statementBefore(text.slice(start, upTo)) : null;
+      if (statement) kept.push(statement);
+      break;
     }
-    const before = statementBefore(sentence, at);
-    if (before) kept.push(before);
-    return kept.length ? finished(capitalized(kept.join(" "))) : null;
+    const written = text.slice(start, end).replace(/\s+/g, " ").trim();
+    if (!written) continue;
+    const sentence = toldPlainly(written);
+    changed ||= sentence !== written;
+    kept.push(sentence);
   }
-  if (!changed) return error;
+  if (cut < 0 && !changed) return error;
   return kept.length ? finished(capitalized(kept.join(" "))) : null;
 }
 
-/** Where the first thing said to the model starts in a sentence, or -1. */
-function firstInstruction(sentence: string): number {
-  let first = -1;
-  for (const pattern of TO_THE_MODEL) {
-    const found = pattern.exec(sentence);
-    if (found && (first < 0 || found.index < first)) first = found.index;
+/** Where each sentence of `text` starts and ends. */
+function sentences(text: string): Array<readonly [number, number]> {
+  const spans: Array<readonly [number, number]> = [];
+  let start = 0;
+  for (const found of text.matchAll(SENTENCE_END)) {
+    spans.push([start, found.index]);
+    start = found.index + found[0].length;
   }
-  return first;
+  spans.push([start, text.length]);
+  return spans;
 }
 
-/** The statement a sentence makes before the instruction at `at`, when it ends at a colon, a semicolon or a dash and is
- *  a statement of its own (two words or more, and nothing said to the model); null otherwise. */
-function statementBefore(sentence: string, at: number): string | null {
-  const head = sentence.slice(0, at);
+/** The statement a sentence makes before a direction, when it ends at a colon, a semicolon or a dash and is two words
+ *  or more; null otherwise. */
+function statementBefore(head: string): string | null {
   let end = -1;
-  for (const found of head.matchAll(STATEMENT_END)) end = found.index ?? end;
+  for (const found of head.matchAll(STATEMENT_END)) end = found.index;
   if (end < 0) return null;
-  const statement = head.slice(0, end).trim();
-  return statement.split(" ").length >= 2 && firstInstruction(statement) < 0 ? statement : null;
+  const statement = toldPlainly(head.slice(0, end).replace(/\s+/g, " ").trim());
+  return statement.split(" ").length >= 2 ? statement : null;
+}
+
+/** A fact shouted for the model ("Captions were NOT added"), as the person is told it. */
+function toldPlainly(sentence: string): string {
+  let said = sentence;
+  for (const fact of SHOUTED_FACTS) said = said.split(fact).join(fact.replace(/\bNOT\b/, "not"));
+  return said;
 }
 
 /** A sentence's first letter as a capital, unless it opens a name written in code (a_name). */
