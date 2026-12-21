@@ -2,17 +2,19 @@ import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { Attachment } from "../api/types";
-import { buildPlayheadMention, type Mention } from "../timeline/mentions";
+import { buildPlayheadMention, buildRangeMention, type Mention } from "../timeline/mentions";
 import {
   __resetComposer,
+  chatDraft,
   composerHasDraft,
+  editChatDraft,
+  EMPTY_DRAFT,
   isDraft,
-  keepDraft,
   keepHomeDraft,
-  keptDraft,
   keptHomeDraft,
-  plansOpened,
+  switchChatDraft,
   useComposer,
+  type DraftContent,
 } from "./composer";
 import type { Footage } from "./firstPrompt";
 
@@ -49,106 +51,140 @@ describe("the chat box's draft, as the wake sees it", () => {
   });
 });
 
-// Review of art-daddy/artdaddy#235: Get more credits opens the Credits screen in place of the project or Home, the box
-// goes with it, and what it held must be there after Back. Only then: a box made again after the profile, the chat pane
-// hidden or another project starts empty, as it always has (and with billing off the Credits screen never opens).
-describe("the draft kept while the Credits screen is open in the box's place", () => {
-  const image: Attachment = { path: "media_x", kind: "image", caption: "x.png" };
-  const chip = buildPlayheadMention(10, 30);
-  const empty = { text: "", attachments: [], mentions: [] };
-  const clip: Footage = { name: "beach.mp4", path: "C:/footage/beach.mp4" };
+// art-daddy/backlog#921: what the person has typed and not sent stays in the box until they send it or clear it. The box
+// is made again whenever its screen is (the profile and Back, the Assistant hidden and shown, the Credits screen and
+// Back), and it starts from what it held, whether paid plans are open or not.
+const image: Attachment = { path: "media_x", kind: "image", caption: "x.png" };
+const chip = buildPlayheadMention(10, 30);
+const draftOf = (
+  text: string,
+  attachments: Attachment[] = [],
+  mentions: Mention[] = [],
+): DraftContent => ({ text, attachments, mentions });
 
-  it("comes back to its own project's box, as often as that box is made, and to no other", () => {
-    const draft = { text: "Trim the intro", attachments: [image], mentions: [chip] };
-    keepDraft("p1", draft);
-    plansOpened();
-    expect(keptDraft("p2")).toBeNull();
-    expect(keptHomeDraft()).toBeNull();
-    // React makes a box twice in development: the second must find it too.
-    expect(keptDraft("p1")).toEqual(draft);
-    expect(keptDraft("p1")).toEqual(draft);
-  });
-
-  it("comes back to no box made again without a visit to the Credits screen", () => {
-    keepDraft("p1", { ...empty, text: "Trim the intro" });
-    expect(keptDraft("p1")).toBeNull();
-    keepHomeDraft({ text: "A trailer", footage: [clip], aspect: "9:16" });
-    expect(keptHomeDraft()).toBeNull();
-    // A visit before the box last said what it held does not count for what it says after.
-    plansOpened();
-    keepHomeDraft({ text: "A trailer for the trip", footage: [clip], aspect: "9:16" });
-    expect(keptHomeDraft()).toBeNull();
-  });
-
-  it("counts a file or a chip alone as a draft, and lets go when the box holds nothing", () => {
-    keepDraft("p1", { ...empty, attachments: [image] });
-    plansOpened();
-    expect(keptDraft("p1")?.attachments).toEqual([image]);
-    keepDraft("p1", { ...empty, text: "  \n", mentions: [chip] });
-    plansOpened();
-    expect(keptDraft("p1")?.mentions).toEqual([chip]);
-    keepDraft("p1", { ...empty, text: " \t " });
-    plansOpened();
-    expect(keptDraft("p1")).toBeNull();
-  });
-
-  it("on Home, counts footage alone as a draft but not a chosen shape alone", () => {
-    keepHomeDraft({ text: "", footage: [clip], aspect: "16:9" });
-    plansOpened();
-    expect(keptHomeDraft()).toEqual({ text: "", footage: [clip], aspect: "16:9" });
-    keepHomeDraft({ text: " ", footage: [], aspect: "9:16" });
-    plansOpened();
-    expect(keptHomeDraft()).toBeNull();
-  });
-
-  it("gives each box what the last box held, only after a visit to the Credits screen since it said so", () => {
-    const content = fc.record({
-      text: fc.constantFrom("", "  \n", "Trim the intro"),
-      attachments: fc.constantFrom<Attachment[]>([], [image]),
-      mentions: fc.constantFrom<Mention[]>([], [chip]),
-    });
-    const home = fc.record({
-      text: fc.constantFrom("", " ", "A trailer"),
-      footage: fc.constantFrom<Footage[]>([], [clip]),
-      aspect: fc.constantFrom("auto", "9:16"),
-    });
-    const step = fc.oneof(
-      fc.tuple(fc.constant("project" as const), fc.constantFrom("p1", "p2"), content),
-      fc.tuple(fc.constant("home" as const), home),
-      fc.constant(["plans"] as const),
-    );
+describe("a project's chat box, made again", () => {
+  it("gives back exactly what it held: every character, the files and the chips", () => {
     fc.assert(
-      fc.property(fc.array(step, { minLength: 1, maxLength: 8 }), (steps) => {
-        __resetComposer();
-        let last: (typeof steps)[number] | null = null;
-        let plans = false;
-        for (const s of steps) {
-          if (s[0] === "plans") {
-            plansOpened();
-            plans = true;
-            continue;
-          }
-          if (s[0] === "project") keepDraft(s[1], s[2]);
-          else keepHomeDraft(s[1]);
-          last = s;
-          plans = false;
-        }
-        const held =
-          last === null || !plans
-            ? null
-            : last[0] === "project"
-              ? isDraft(last[2].text, last[2].attachments.length + last[2].mentions.length)
-                ? last
-                : null
-              : last[0] === "home" && isDraft(last[1].text, last[1].footage.length)
-                ? last
-                : null;
-        for (const project of ["p1", "p2"])
-          expect(keptDraft(project)).toEqual(
-            held?.[0] === "project" && held[1] === project ? held[2] : null,
-          );
-        expect(keptHomeDraft()).toEqual(held?.[0] === "home" ? held[1] : null);
+      fc.property(
+        fc.string(),
+        fc.constantFrom<Attachment[]>([], [image]),
+        fc.constantFrom<Mention[]>([], [chip]),
+        (text, attachments, mentions) => {
+          __resetComposer();
+          editChatDraft("p1", () => draftOf(text, attachments, mentions));
+          // React makes a box twice in development: each reading finds it.
+          expect(chatDraft("p1")).toEqual(draftOf(text, attachments, mentions));
+          expect(chatDraft("p1")).toEqual(draftOf(text, attachments, mentions));
+        },
+      ),
+    );
+  });
+
+  it("keeps each project's box to itself", () => {
+    editChatDraft("p1", (d) => ({ ...d, text: "Trim the intro" }));
+    editChatDraft("p2", (d) => ({ ...d, attachments: [image] }));
+    expect(chatDraft("p1")).toEqual(draftOf("Trim the intro"));
+    expect(chatDraft("p2")).toEqual(draftOf("", [image]));
+    expect(chatDraft("p3")).toEqual(EMPTY_DRAFT);
+    editChatDraft("p1", (d) => ({ ...d, text: "" }));
+    expect(chatDraft("p1")).toEqual(EMPTY_DRAFT);
+    expect(chatDraft("p2")).toEqual(draftOf("", [image]));
+  });
+});
+
+describe("the chats of a project, each with its own box", () => {
+  it("gives a chat opened again exactly what its box held when it was left", () => {
+    editChatDraft("p1", () => draftOf("  a note for chat A ", [image], [chip]));
+    expect(switchChatDraft("p1", "chat-a", "chat-b")).toEqual([]);
+    expect(chatDraft("p1")).toEqual(EMPTY_DRAFT);
+    editChatDraft("p1", () => draftOf("a note for chat B"));
+    expect(switchChatDraft("p1", "chat-b", "chat-a")).toEqual([chip]);
+    expect(chatDraft("p1")).toEqual(draftOf("  a note for chat A ", [image], [chip]));
+    switchChatDraft("p1", "chat-a", "chat-b");
+    expect(chatDraft("p1")).toEqual(draftOf("a note for chat B"));
+  });
+
+  it("hands an empty chat's box to the chat opened in its place, after that chat's own, with nothing doubled", () => {
+    const range = buildRangeMention(0, 30, 30);
+    editChatDraft("p1", () => draftOf("chat A's note", [image], [chip]));
+    switchChatDraft("p1", "chat-a", "chat-new");
+    editChatDraft("p1", () => draftOf("typed in the new chat", [image], [chip, range]));
+    // The new chat has no messages, so opening chat A drops it: what its box held goes with the person.
+    expect(switchChatDraft("p1", null, "chat-a")).toEqual([chip, range]);
+    expect(chatDraft("p1")).toEqual(
+      draftOf("chat A's note\n\ntyped in the new chat", [image], [chip, range]),
+    );
+  });
+
+  it("loses nothing a box held when the person left it, however chats are opened, put away and dropped", () => {
+    // The person types a fresh word into the box, or opens another chat: the one on screen is put away with its box or,
+    // when it has no messages, dropped, and its box goes with them. Then every chat is opened and its box read.
+    const chats = ["a", "b", "c"];
+    const step = fc.oneof(
+      fc.record({ kind: fc.constant("type" as const), spaced: fc.boolean() }),
+      fc.record({
+        kind: fc.constant("open" as const),
+        to: fc.constantFrom(...chats),
+        drop: fc.boolean(),
       }),
     );
+    fc.assert(
+      fc.property(fc.array(step, { maxLength: 14 }), (steps) => {
+        __resetComposer();
+        // The words each chat's box must hold, in order.
+        const must = new Map<string, string[]>();
+        let current = "a";
+        let typed = 0;
+        for (const s of steps) {
+          if (s.kind === "type") {
+            const word = `word${typed++}`;
+            editChatDraft("p1", (d) => ({ ...d, text: s.spaced ? ` ${word}\n` : word }));
+            must.set(current, [word]);
+            continue;
+          }
+          if (s.to === current) continue;
+          if (s.drop) {
+            switchChatDraft("p1", null, s.to);
+            must.set(s.to, [...(must.get(s.to) ?? []), ...(must.get(current) ?? [])]);
+            must.delete(current);
+          } else switchChatDraft("p1", current, s.to);
+          current = s.to;
+        }
+        for (const chat of [...chats.filter((c) => c !== current), current]) {
+          if (chat !== current) switchChatDraft("p1", current, chat);
+          current = chat;
+          const words = chatDraft("p1").text.split(/\s+/).filter(Boolean);
+          expect(words, `chat ${chat}`).toEqual(must.get(chat) ?? []);
+        }
+      }),
+    );
+  });
+});
+
+describe("the prompt on Home, made again", () => {
+  const clip: Footage = { name: "beach.mp4", path: "C:/footage/beach.mp4" };
+
+  it("gives back its words, footage and shape every time, until it is emptied", () => {
+    const draft = { text: " A trailer for the trip\n", footage: [clip], aspect: "9:16" };
+    keepHomeDraft(draft);
+    expect(keptHomeDraft()).toEqual(draft);
+    expect(keptHomeDraft()).toEqual(draft);
+    keepHomeDraft({ text: "", footage: [], aspect: "9:16" });
+    expect(keptHomeDraft()).toBeNull();
+  });
+
+  it("counts footage alone as a draft, but not a chosen shape alone or spaces alone", () => {
+    keepHomeDraft({ text: "", footage: [clip], aspect: "16:9" });
+    expect(keptHomeDraft()).toEqual({ text: "", footage: [clip], aspect: "16:9" });
+    keepHomeDraft({ text: " \n", footage: [], aspect: "9:16" });
+    expect(keptHomeDraft()).toBeNull();
+  });
+
+  it("is kept apart from the projects' boxes", () => {
+    keepHomeDraft({ text: "A trailer", footage: [], aspect: "auto" });
+    editChatDraft("p1", (d) => ({ ...d, text: "Trim the intro" }));
+    expect(keptHomeDraft()).toEqual({ text: "A trailer", footage: [], aspect: "auto" });
+    keepHomeDraft({ text: "", footage: [], aspect: "auto" });
+    expect(chatDraft("p1").text).toBe("Trim the intro");
   });
 });

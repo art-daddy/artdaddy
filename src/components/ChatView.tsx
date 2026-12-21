@@ -24,7 +24,15 @@ import {
   MEDIA_RE,
 } from "../lib/upload";
 import { useChat } from "../store/chat";
-import { isDraft, keepDraft, keptDraft, useComposer } from "../store/composer";
+import {
+  chatDraft,
+  editChatDraft,
+  isDraft,
+  noteRestoredPrompt,
+  takeRestoredPrompt,
+  useChatDraft,
+  useComposer,
+} from "../store/composer";
 import { effortsFor } from "../store/chatControls";
 import { compactNow, provideCompactNow } from "../store/compactNow";
 import { openCompactDialog } from "../store/compactDialog";
@@ -202,10 +210,27 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   const openSignIn = () => void startDesktopSignIn();
   const verifyAuth = useAuth((s) => s.verify);
   const aiReady = aiStatus === "unlocked";
-  // What this project's box held when the Credits screen opened in its place (store/composer.ts): it starts there.
-  const [kept] = useState(() => (projectId ? keptDraft(projectId) : null));
-  const [text, setText] = useState(kept?.text ?? "");
-  const [attachments, setAttachments] = useState<Attachment[]>(kept?.attachments ?? []);
+  // What this project's box holds lives in store/composer.ts, not here: a box made again (the profile and Back, the
+  // Assistant hidden and shown, the Credits screen and Back) starts from it, a file that comes in after the box went is
+  // put there, and each chat of the project keeps its own (store/chat.ts swaps them as chats are opened).
+  const draftKey = projectId ?? "";
+  const { text, attachments } = useChatDraft(draftKey);
+  const setText = useCallback(
+    (next: string | ((prev: string) => string)) =>
+      editChatDraft(draftKey, (d) => ({
+        ...d,
+        text: typeof next === "function" ? next(d.text) : next,
+      })),
+    [draftKey],
+  );
+  const setAttachments = useCallback(
+    (next: Attachment[] | ((prev: Attachment[]) => Attachment[])) =>
+      editChatDraft(draftKey, (d) => ({
+        ...d,
+        attachments: typeof next === "function" ? next(d.attachments) : next,
+      })),
+    [draftKey],
+  );
   const [uploading, setUploading] = useState(false);
   // The documents the reader is reading now (store/documentReader.ts), by name: each shows on its chip until it is
   // attached, and nothing is sent before they are.
@@ -230,14 +255,6 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     useComposer.getState().setDraft(isDraft(text, attachments.length + pendingMentions.length));
   }, [text, attachments.length, pendingMentions.length]);
   useEffect(() => () => useComposer.getState().setDraft(false), []);
-  // The kept draft's chips go back where chips live (the chat store, which a reopened project starts empty), before the
-  // box first says what it holds below.
-  useEffect(() => {
-    for (const m of kept?.mentions ?? []) addMention(m);
-  }, [kept, addMention]);
-  useEffect(() => {
-    if (projectId) keepDraft(projectId, { text, attachments, mentions: pendingMentions });
-  }, [projectId, text, attachments, pendingMentions]);
   const projectDir = useEditor((s) => s.store?.projectDir ?? null);
 
   useLayoutEffect(() => {
@@ -297,11 +314,12 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight });
   }, [turns, streaming]);
 
-  // What the user typed in the assistant pane before this project existed.
+  // What the user typed in the assistant pane before this project existed. A box made again that already holds
+  // something (that prompt, changed) keeps what it holds.
   useEffect(() => {
     const first = projectId ? peekFirstPrompt(projectId) : null;
-    if (first) setText(first);
-  }, [projectId]);
+    if (first && projectId && !chatDraft(projectId).text) setText(first);
+  }, [projectId, setText]);
 
   useEffect(() => {
     if (!projectId || !transcriptId || !aiReady || closing || streaming || uploading) return;
@@ -317,7 +335,19 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     setText("");
     setAttachments([]);
     void send(first, withFootage);
-  }, [projectId, transcriptId, aiReady, closing, streaming, uploading, turns, send, attachments]);
+  }, [
+    projectId,
+    transcriptId,
+    aiReady,
+    closing,
+    streaming,
+    uploading,
+    turns,
+    send,
+    attachments,
+    setText,
+    setAttachments,
+  ]);
 
   // Media list for the @ / Add-context picker; refetched on import (like FileTree).
   useEffect(() => {
@@ -369,7 +399,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   const addAttachments = useCallback(
     (uploaded: { id: string; name: string }[]) =>
       setAttachments((prev) => [...prev, ...attachmentsFromUploads(uploaded)]),
-    [],
+    [setAttachments],
   );
 
   // The footage they chose on the start screen comes in as soon as the project is open, before anything is
@@ -421,7 +451,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
         }
       }
     },
-    [projectId],
+    [projectId, setAttachments],
   );
 
   const uploadFiles = async (files: File[]) => {
@@ -577,15 +607,10 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     project_id: projectId ?? "",
     transcript_id: transcriptId ?? "",
   };
-  // The prompt a Restore Checkpoint handed back, so Undo restore can take it out of the composer again.
-  const restoredPrompt = useRef<string | null>(null);
-  // It belongs to the chat it came from: another chat or project must not inherit it.
-  useEffect(() => {
-    restoredPrompt.current = null;
-  }, [transcriptId]);
-
+  // The prompt a Restore Checkpoint handed back is noted with its chat (store/composer.ts), so Undo restore can take it
+  // out of the composer again, even one made again in between; another chat or project does not inherit it.
   const putBack = (prompt: { text: string; attachments: Attachment[] }) => {
-    restoredPrompt.current = prompt.text;
+    noteRestoredPrompt(draftKey, transcriptId, prompt.text);
     setText(prompt.text);
     setAttachments(prompt.attachments);
   };
@@ -602,11 +627,11 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   // The prompt is back in the chat, so a composer still holding exactly it would send it twice.
   const onUndoRestore = async (opts?: { confirmed?: boolean }) => {
     if (!(await undoRestore(opts))) return;
-    if (restoredPrompt.current !== null && text === restoredPrompt.current) {
+    const restored = takeRestoredPrompt(draftKey, transcriptId);
+    if (restored !== null && chatDraft(draftKey).text === restored) {
       setText("");
       setAttachments([]);
     }
-    restoredPrompt.current = null;
   };
 
   // What Undo restore brings back: the last restore, or a turn an older build's Undo hid at the chat's end.

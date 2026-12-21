@@ -108,7 +108,7 @@ import {
   takeFirstPrompt,
 } from "../store/firstPrompt";
 import { useEditor } from "../store/editor";
-import { __resetComposer, plansOpened, useComposer } from "../store/composer";
+import { __resetComposer, useComposer } from "../store/composer";
 import { clearModelDownload, reportModelDownload } from "../store/modelDownload";
 import {
   __resetWakeHost,
@@ -1258,8 +1258,9 @@ describe("ChatView", () => {
   });
 
   // Review of art-daddy/artdaddy#235: Get more credits opens the Credits screen in place of the project, which takes the
-  // chat box with it, and Back brings a new box. What the person had typed, attached and pointed at is there again.
-  it("keeps an unsent draft across Get more credits and Back: the text, a file attached and a chip", async () => {
+  // chat box with it, and Back brings a new box. What the person had typed and attached is there again (the chips are
+  // the chat's: store/chatSessions.test.ts).
+  it("keeps an unsent draft across Get more credits and Back: the text and a file attached", async () => {
     const usage = await vi.importActual<typeof import("../api/usage")>("../api/usage");
     vi.stubGlobal(
       "fetch",
@@ -1281,7 +1282,6 @@ describe("ChatView", () => {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     (uploadFiles as any).mockResolvedValue([{ id: "media_x", name: "x.png" }]);
     const draft = "Keep the lighthouse shot, but put the title behind it.";
-    const chip = { kind: "playhead", frame: 10, fps: 30, timecode: "00:00:00:10" };
     try {
       await usage.refreshUsage();
       usageMock.billing = "live";
@@ -1302,7 +1302,6 @@ describe("ChatView", () => {
           status: "done" as const,
         },
       ];
-      state.pendingMentions = [chip];
       const project = render(<ChatView />);
       const input = project.container.querySelector('input[type="file"]') as HTMLInputElement;
       fireEvent.change(input, {
@@ -1320,17 +1319,12 @@ describe("ChatView", () => {
         ).getByRole("button", { name: "Get more credits" }),
       );
       expect(takeBillingRequest()).toMatchObject({ kind: "open" });
-      // The plans screen replaces the project's: the box goes, the screen opens (src/billing/BillingPage.tsx says so),
-      // and the project comes back with no chips in its chat.
+      // The plans screen replaces the project's: the box goes, and Back makes the project's screen again.
       project.unmount();
-      plansOpened();
-      state.pendingMentions = [];
-      vi.mocked(state.addMention).mockClear();
 
       render(<ChatView />);
       expect(screen.getByPlaceholderText(/Message the editor/)).toHaveValue(draft);
       expect(screen.getByText("x.png")).toBeInTheDocument();
-      expect(state.addMention).toHaveBeenCalledWith(chip);
       fireEvent.click(screen.getByRole("button", { name: "Send" }));
       expect(state.send).toHaveBeenCalledWith(draft, [
         expect.objectContaining({ path: "media_x", caption: "x.png" }),
@@ -1342,45 +1336,90 @@ describe("ChatView", () => {
     }
   });
 
-  it("gives a kept draft back to its own project's box only, and keeps nothing once it is sent", () => {
+  // art-daddy/backlog#921: what the person typed and has not sent stays in the box until they send it or clear it. The
+  // profile and Back, or the Assistant hidden and shown, make the box again as the Credits screen does, and paid plans
+  // need not be open: the box starts from what it held.
+  it("keeps what was typed and attached when the box is made again any other way, with paid plans not open", async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (uploadFiles as any).mockResolvedValue([{ id: "media_x", name: "x.png" }]);
+    const box = () => screen.getByPlaceholderText(/Message the editor/);
+    const typed = "  Put the title behind the lighthouse,\nthen fade out ";
+    const first = render(<ChatView />);
+    fireEvent.change(first.container.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [new File(["x"], "x.png", { type: "image/png" })] },
+    });
+    expect(await screen.findByText("x.png")).toBeInTheDocument();
+    fireEvent.change(box(), { target: { value: typed } });
+    first.unmount();
+
+    render(<ChatView />);
+    expect(box()).toHaveValue(typed);
+    expect(screen.getByText("x.png")).toBeInTheDocument();
+    expect(useComposer.getState().hasDraft, "the wake sees the draft again").toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(state.send).toHaveBeenCalledWith(typed, [
+      expect.objectContaining({ path: "media_x", caption: "x.png" }),
+    ]);
+  });
+
+  it("gives each project's box back its own draft, and keeps nothing once it is sent", () => {
     const box = () => screen.getByPlaceholderText(/Message the editor/);
     const first = render(<ChatView />);
     fireEvent.change(box(), { target: { value: "Trim the intro to five seconds" } });
     first.unmount();
-    plansOpened();
     state.projectId = "p2";
     state.transcriptId = "chat-p2";
     const other = render(<ChatView />);
     expect(box(), "another project's box starts empty").toHaveValue("");
+    fireEvent.change(box(), { target: { value: "Make the titles bigger" } });
     other.unmount();
 
     state.projectId = "p1";
     state.transcriptId = "chat-p1";
     const again = render(<ChatView />);
-    fireEvent.change(box(), { target: { value: "Add a fade at the end" } });
+    expect(box(), "each project's box keeps its own").toHaveValue("Trim the intro to five seconds");
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    expect(state.send).toHaveBeenCalledWith("Add a fade at the end", []);
+    expect(state.send).toHaveBeenCalledWith("Trim the intro to five seconds", []);
+    expect(box()).toHaveValue("");
     again.unmount();
-    plansOpened();
-    render(<ChatView />);
+    const last = render(<ChatView />);
     expect(box(), "a sent message does not come back as a draft").toHaveValue("");
+    state.projectId = "p2";
+    state.transcriptId = "chat-p2";
+    last.rerender(<ChatView />);
+    expect(box(), "the other project's draft is still its own").toHaveValue(
+      "Make the titles bigger",
+    );
   });
 
-  // Review of art-daddy/artdaddy#235, round 2: only a visit to the Credits screen brings a draft back. The profile and Back,
-  // or the chat pane hidden and shown, make the box again with nothing in it, as they always have, billing on or off.
-  it("starts a box made again without a visit to the Credits screen empty, as it always has", () => {
+  it("does not put the prompt from Home back over what was typed in its place when the box is made again", () => {
+    setFirstPrompt("p1", "Make my reel");
+    authState.status = "checking"; // not signed in yet: the prompt waits in the box
     const box = () => screen.getByPlaceholderText(/Message the editor/);
     const first = render(<ChatView />);
-    fireEvent.change(box(), { target: { value: "Trim the intro to five seconds" } });
+    expect(box()).toHaveValue("Make my reel");
+    fireEvent.change(box(), { target: { value: "Make my reel, thirty seconds long" } });
     first.unmount();
-    const again = render(<ChatView />);
-    expect(box()).toHaveValue("");
-    // A visit to the Credits screen before the box last said what it held does not count for it.
-    plansOpened();
-    fireEvent.change(box(), { target: { value: "Add a fade at the end" } });
-    again.unmount();
     render(<ChatView />);
-    expect(box()).toHaveValue("");
+    expect(box()).toHaveValue("Make my reel, thirty seconds long");
+    expect(state.send).not.toHaveBeenCalled();
+  });
+
+  it("puts a file that comes in after the box went into the box made again", async () => {
+    let land!: (uploaded: { id: string; name: string }[]) => void;
+    vi.mocked(uploadFiles).mockReturnValueOnce(
+      new Promise((resolve) => {
+        land = resolve;
+      }) as never,
+    );
+    const first = render(<ChatView />);
+    fireEvent.change(first.container.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [new File(["x"], "x.png", { type: "image/png" })] },
+    });
+    first.unmount();
+    await act(async () => land([{ id: "media_x", name: "x.png" }]));
+    render(<ChatView />);
+    expect(screen.getByText("x.png")).toBeInTheDocument();
   });
 
   // The owner, 11 Dec 2026: the composer's undo and redo are dropped; the per-message Restore Checkpoint and Undo
@@ -2615,6 +2654,18 @@ describe("ChatView: chats of a project", () => {
 
     it("takes the prompt the restore put in the composer out again: it is back in the chat, and sent twice otherwise", async () => {
       const composer = await restoreThen(render(<ChatView />));
+      fireEvent.click(screen.getByRole("button", { name: "Undo restore" }));
+      await waitFor(() => expect(state.undoRestore).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(composer).toHaveValue(""));
+    });
+
+    it("takes it out again when the box was made again in between (the profile and Back): it would be sent twice", async () => {
+      const view = render(<ChatView />);
+      await restoreThen(view);
+      view.unmount();
+      render(<ChatView />);
+      const composer = screen.getByPlaceholderText(/Message the editor/);
+      expect(composer).toHaveValue("make it shorter"); // what the restore handed back is kept like anything typed
       fireEvent.click(screen.getByRole("button", { name: "Undo restore" }));
       await waitFor(() => expect(state.undoRestore).toHaveBeenCalledTimes(1));
       await waitFor(() => expect(composer).toHaveValue(""));
