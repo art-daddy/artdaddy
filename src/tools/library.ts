@@ -25,6 +25,7 @@ import {
   type Mutate,
 } from "../timeline/engine";
 import type { Timeline } from "../timeline/model";
+import { settleTransitions } from "../timeline/settleTransitions";
 import type { ProjectDocument } from "../project/ProjectDocument";
 import { VIDEO_EXTS } from "../media/formats";
 import { writeLibraryCatalog } from "./libraryCatalog";
@@ -192,6 +193,8 @@ async function cascadeDelete(
         await writeCatalog(store, c);
       },
     });
+    // What the clips' removal did to the transitions left behind them (dropped or shortened), for the reply.
+    const settled = Array.isArray(applied.receipt.notes) ? applied.receipt.notes : [];
     return {
       ok: true,
       id,
@@ -199,12 +202,16 @@ async function cascadeDelete(
       removed_file: null,
       unlinked_external: external,
       undoable: true,
+      ...(settled.length ? { notes: settled } : {}),
     };
   }
 
-  // Bare store WITH references (no session/undo): cascade on disk so no dangling ref survives.
+  // Bare store WITH references (no session/undo): cascade on disk so no dangling ref survives. It writes without the
+  // edit pipeline, so it settles the transitions the removal leaves behind itself (art-daddy/backlog#748).
+  let notes: string[] = [];
   if (usingClips > 0 && timeline) {
     removeUsing(timeline);
+    notes = settleTransitions(timeline);
     await overwriteTimeline(store, timeline);
   }
 
@@ -225,6 +232,7 @@ async function cascadeDelete(
     removed_clips: usingClips,
     removed_file: removedFile,
     unlinked_external: external,
+    ...(notes.length ? { notes } : {}),
   };
 }
 

@@ -17,6 +17,7 @@ import { findClip } from "../timeline/helpers";
 import { prepareCanvas } from "../timeline/canvasAuto";
 import { confirmCanvasChange } from "../lib/confirm";
 import { canvasFps, frameAtSeconds } from "../timeline/frames";
+import { deleteRefusal } from "./deleteRefusal";
 import { useProjectNotice } from "./projectNotice";
 import { readAnim, writeAnim } from "../timeline/animProps";
 import { upsertKeyframe } from "../timeline/keyframe";
@@ -233,6 +234,21 @@ export function makeEditorCommands(
       return editCtx(store); // no Tauri (web) -> unbounded, same as an unprobeable file
     }
   };
+  /** A hand delete that was refused says why in the project's notice bar, while that project is still the open one,
+   *  instead of doing nothing on screen (art-daddy/backlog#748). True when it was refused. */
+  const refusedDelete = (
+    store: ProjectStoreAccess,
+    r: Record<string, unknown>,
+    label: string,
+  ): boolean => {
+    if (r.ok !== false) return false;
+    const now = get();
+    if (now.store === store)
+      useProjectNotice
+        .getState()
+        .notify(deleteRefusal(String(r.error ?? ""), label, now.timeline?.tracks ?? []));
+    return true;
+  };
   const commands: Pick<EditorState, EditorCommandKey> = {
     moveClip: async (clipId, opts) => {
       const { store } = get();
@@ -345,7 +361,8 @@ export function makeEditorCommands(
     deleteClips: async (ids) => {
       const { store } = get();
       if (!store || ids.length === 0) return;
-      await removeClipsTool({ clip_ids: ids }, editCtx(store));
+      const r = await removeClipsTool({ clip_ids: ids }, editCtx(store));
+      if (refusedDelete(store, r, "remove_clips")) return;
       set({ selection: null, selectedIds: [] });
     },
     rippleDeleteClip: async (clipId) => {
@@ -354,10 +371,11 @@ export function makeEditorCommands(
       const found = findClip(timeline, clipId);
       if (!found) return;
       const [track, clip] = found;
-      await rippleDeleteTool(
+      const r = await rippleDeleteTool(
         { track_id: track.id, start: clip.timeline_in as number, end: clip.timeline_out as number },
         editCtx(store),
       );
+      refusedDelete(store, r, "ripple_delete");
     },
     rippleDeleteGap: async () => {
       const { store, timeline, selectedGap } = get();
@@ -366,7 +384,11 @@ export function makeEditorCommands(
       // at click time could have been shifted by any edit since, and cutting it would trim a clip.
       const g = gapAt(timeline, selectedGap.trackId, selectedGap.atFrame);
       if (!g) return;
-      await rippleDeleteTool({ track_id: g.trackId, start: g.start, end: g.end }, editCtx(store));
+      const r = await rippleDeleteTool(
+        { track_id: g.trackId, start: g.start, end: g.end },
+        editCtx(store),
+      );
+      if (refusedDelete(store, r, "ripple_delete")) return;
       set({ selectedGap: null });
     },
     duplicateClip: async (clipId) => {

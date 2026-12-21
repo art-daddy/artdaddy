@@ -593,6 +593,8 @@ export function splitClipAt(track: Track, clip: Clip, at: number, newGroup: stri
   const tin = clip.timeline_in;
   const right = JSON.parse(JSON.stringify(clip)) as Clip;
   right.id = newId("clip");
+  // A cut starts the right-hand piece with a hard cut: the transition in stays on the left piece, where it was.
+  delete right.transition_in;
   if ("source_in" in clip && "source_out" in clip) {
     const speed = Number(clip.speed ?? 1.0) || 1.0;
     const srcAt = (clip.source_in as number) + Math.round((at - tin) * speed);
