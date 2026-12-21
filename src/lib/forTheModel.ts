@@ -150,8 +150,9 @@ export const FOR_THE_MODEL: readonly string[] = [
   "pass output_dir for a folder or output_path for one file, not both.",
   // timeline/routeWords.ts
   "Do not cancel it and start another.",
-  "Tell the person how long is left and, if quick_available is true, that Switch to Quick export is on the card.",
-  "Tell the person how long is left.",
+  // Both slow-export notes open with these words. The rest of the longer note names the Switch button, which
+  // timeline/exportNames.guard.test.ts holds to routeWords.ts alone.
+  "Tell the person how long is left",
   "use fewer layers or clips, and export again.",
   // timeline/shape.ts
   "update_text{caption_group}, or pass caption_detail:true for each clip",
