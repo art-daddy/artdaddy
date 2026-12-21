@@ -268,7 +268,7 @@ describe("a file ffmpeg cannot open (art-daddy/backlog#746)", () => {
 });
 
 describe("a Mac's hidden companion file an older version took in as a clip (art-daddy/backlog#746)", () => {
-  it("is never asked for by the indexer, copied in or linked, while the real clip beside it is", async () => {
+  it("is never asked for by the indexer, copied in or linked, on this open or the next, while the real clip beside it is", async () => {
     const fs = project([
       { id: "media_cccccccccccc", path: "library/media_cccccccccccc.mov", filename: "._take.mov" },
       {
@@ -292,5 +292,22 @@ describe("a Mac's hidden companion file an older version took in as a clip (art-
     expect(sourceHasAudio).toHaveBeenCalledTimes(2);
     expect(reportAppError).not.toHaveBeenCalled();
     c.dispose();
+
+    // The project opened again: its rows are swept again, and still nothing is asked of a hidden file.
+    const again = open(fs);
+    await sweeps(again, 2);
+    again.indexSource("D:/card/._C0001.MP4");
+    await settle(() => processImportedMedia.mock.calls.length > 1);
+    await pause();
+    expect(
+      processImportedMedia.mock.calls.length,
+      "the second open swept the library",
+    ).toBeGreaterThan(1);
+    const asked = [processImportedMedia, ensureTranscript, measureLoudness, sourceHasAudio].flatMap(
+      (m) => m.mock.calls.flat().map(String),
+    );
+    expect(asked.filter((a) => a.includes("._"))).toEqual([]);
+    expect(reportAppError).not.toHaveBeenCalled();
+    again.dispose();
   });
 });
