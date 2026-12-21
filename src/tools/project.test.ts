@@ -1431,7 +1431,7 @@ describe("a project named the wrong way is refused with the way to name one (art
     ["the project's own folder", `${PROJECTS}/${second}`],
     ["the same folder written the Windows way", `${PROJECTS}/${second}`.replace(/\//g, "\\")],
     ["the folder a project was saved to", SAVED_AS],
-    ["a folder on the desktop", "C:\\Users\\someone\\Desktop\\My Film"],
+    ["a folder on another drive", "E:\\Footage\\My Film"],
     ["a project's name", "Teaser"],
     ["a name with a space", "My Film"],
     ["an id no project has", "teaser"],
