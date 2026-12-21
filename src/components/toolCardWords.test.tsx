@@ -12,7 +12,7 @@
 // a reply put together at run time from pieces no string of the source holds (a provider's own words), and a value in a
 // template that is not a constant of the source, which stands in as "x". The directions the card stops at
 // (lib/forTheModel.ts) are held to the same source: each is words the app writes, never a word or two that what a person
-// named or wrote could hold.
+// named or wrote could hold, and none starts inside what the app's own words quote, where the card passes over a name.
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -25,7 +25,7 @@ import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
 import { useBilling } from "../billing/store";
 import * as creditRefusals from "../eval/creditRefusals";
 import { DISCORD_URL } from "../lib/community";
-import { directionPattern, FOR_THE_MODEL, SHOUTED_FACTS } from "../lib/forTheModel";
+import { directionPattern, firstDirection, FOR_THE_MODEL, SHOUTED_FACTS } from "../lib/forTheModel";
 import { MORE_ON_THE_CREDITS_PAGE, UPGRADE_ON_THE_CREDITS_PAGE } from "../lib/outOfCredits";
 import { samples, STATE_SUBSCRIBED } from "../test/billingKit";
 import { SAVED_NO_GRANT_REFUSAL } from "../test/savedRefusals";
@@ -280,5 +280,19 @@ describe("the directions a card stops at (lib/forTheModel.ts)", () => {
     expect(FOR_THE_MODEL.length).toBeGreaterThan(100);
     expect(unwritten).toEqual([]);
     expect(vague).toEqual([]);
+  }, 60_000);
+
+  // The card passes over what a reply quotes, a name or a prompt (review r2 of art-daddy/artdaddy#242), so a direction the
+  // app's own words quote would no longer be where the card stops.
+  it("each start outside what the app's own words quote, so only what a person named or wrote is passed over", () => {
+    const anywhere = new RegExp(FOR_THE_MODEL.map(directionPattern).join("|"));
+    const written: Array<readonly [string, string]> = [
+      ...sourceStrings(["lib/forTheModel.ts"]),
+      ...heldReplies(),
+    ];
+    const passedOver = written
+      .filter(([text]) => firstDirection(text) !== (anywhere.exec(text)?.index ?? -1))
+      .map(([text, where]) => `${where}: ${text}`);
+    expect(passedOver).toEqual([]);
   }, 60_000);
 });

@@ -1,7 +1,9 @@
 // What a tool's reply says to the model and never to the person (art-daddy/backlog#886): each direction as the app's own
 // producer writes it, so a failed tool's card (lib/forThePerson.ts) stops where the first of them starts and nowhere
 // else. What the person named or wrote, a file's name or a prompt a provider quotes, is not read as one for a capital or
-// an order it holds ("REEL (NOT GRADED).mov", art-daddy/artdaddy#242): only these words of the app's are.
+// an order it holds ("REEL (NOT GRADED).mov", art-daddy/artdaddy#242): only these words of the app's are, and none is
+// read inside what a reply quotes, though a name holds one word for word ("How to choose one of the takes.mov"). A name
+// a reply writes without quotes is read as it stands.
 //
 // `{}` stands for a value the producer fills in; any run of spaces is one; a direction's first letter may be written
 // either way, as a sentence or a clause opens it. An entry is the direction's first words, enough to tell it from
@@ -333,9 +335,25 @@ export function directionPattern(entry: string): string {
 
 const escaped = (words: string): string => words.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
 
-const DIRECTION = new RegExp(FOR_THE_MODEL.map(directionPattern).join("|"));
+const DIRECTION = new RegExp(FOR_THE_MODEL.map(directionPattern).join("|"), "g");
 
-/** Where the first direction to the model starts in `text`, or -1. */
+/** What a reply quotes, the way the app quotes a name or a prompt ('…', "…" or “…”): from a mark at the start or after
+ *  anything but a letter or a digit, and before anything but a space, to the first of its kind before anything but a
+ *  letter or a digit, or at the end. An apostrophe in a word ("user's") neither opens nor closes, and a mark that is
+ *  never closed quotes nothing. */
+const QUOTED =
+  /(?<![\p{L}\p{N}_])(?:'(?=\S)[\s\S]*?'|"(?=\S)[\s\S]*?"|\u201c(?=\S)[\s\S]*?\u201d)(?![\p{L}\p{N}_])/gu;
+
+/** Where the first direction to the model starts in `text`, or -1. What the reply quotes is what a person named or
+ *  wrote, so no direction starts there, whatever it holds ("How to choose one of the takes.mov"). */
 export function firstDirection(text: string): number {
-  return DIRECTION.exec(text)?.index ?? -1;
+  const quotes = [...text.matchAll(QUOTED)].map((q) => [q.index, q.index + q[0].length] as const);
+  DIRECTION.lastIndex = 0;
+  for (let found = DIRECTION.exec(text); found; found = DIRECTION.exec(text)) {
+    const at = found.index;
+    const quote = quotes.find(([start, end]) => start < at && at < end);
+    if (!quote) return at;
+    DIRECTION.lastIndex = quote[1];
+  }
+  return -1;
 }

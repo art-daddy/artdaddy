@@ -8,18 +8,22 @@ import { describe, expect, it } from "vitest";
 import { forThePerson } from "./forThePerson";
 
 /** What happened, as a person can read it. "Wait a moment, then try again" is said to people too, and what the person
- *  named or wrote is theirs whatever it says: a NOT in a file's name, a prompt that quotes an order. */
+ *  named or wrote is theirs whatever it says: a NOT in a file's name, a prompt that quotes an order, the app's own
+ *  direction word for word inside what the reply quotes ('…', "…" or “…”). */
 const FACTS = [
   "'beach.mp4' is offline: its file was moved or deleted.",
   "'REEL (NOT GRADED).mov' is offline: its file was moved or deleted.",
   "'DO NOT USE.mov' is offline: its file was moved or deleted.",
+  "'How to choose one of the takes.mov' is offline: its file was moved or deleted.",
   "'my_clip(1).mov' is still being imported (50% done), so there is nothing to read yet.",
   "The speech model could not be downloaded, so nothing was transcribed.",
   "Nothing was exported.",
   "An export to clip.mp4 is already running.",
+  "A file was already at \u201cask for another copy.mp4\u201d, so this export was saved beside it.",
   "The sound of this file could not be read: it may be damaged or have no usable audio.",
   "The provider refused the prompt (safety filter).",
   'The provider refused the prompt "Do NOT show faces, then call it a day" (safety filter).',
+  'The provider refused the prompt "Tell the user the time, then choose another name" (safety filter).',
   "Wait a moment, then try again.",
 ] as const;
 

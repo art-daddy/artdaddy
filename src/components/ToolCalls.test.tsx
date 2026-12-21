@@ -449,13 +449,20 @@ describe("a failed call says what happened to the person, never what the model i
 
   // A word in capitals, an order or a name written like code in the person's own words (a file's name) is theirs, never an
   // instruction to the model: the card keeps the sentence it sits in, and leaves out only what the producer wrote to the
-  // model (review r1 of art-daddy/artdaddy#242).
+  // model (review r1 of art-daddy/artdaddy#242). So is the app's own direction written into the quoted name, word for
+  // word (review r2): choose one of, do not start another, tell the user the time, choose another name, ask for another
+  // copy.
   it.each([
     "Beach.mov",
     "REEL (NOT GRADED).mov",
     "DO NOT USE.mov",
     "Tell the user.mov",
     "my_clip(1).mov",
+    "How to choose one of the takes.mov",
+    "Do not start another.mov",
+    "Tell the user the time.mov",
+    "Akshay's pick, choose another name.mov",
+    "ask for another copy.mov",
   ])(
     "keeps a reopened card's offline diagnosis for %s, folded and opened, without the order to relink",
     (filename) => {
