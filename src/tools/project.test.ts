@@ -9,9 +9,12 @@ import {
   newProjectTool,
   openProjectTool,
   ProjectRegistry,
+  registerProjectTools,
   renameProjectTool,
   setProjectSettingsTool,
 } from "./project";
+import { ClientToolRegistry } from "./registry";
+import { toolDefinitions } from "../contract";
 import {
   type DirEntry,
   type FsLike,
@@ -1307,18 +1310,19 @@ describe("project refs survive a scope-enforcing filesystem (desktop parity)", (
     expect(r.ok).toBe(true);
   });
 
-  it("still resolves a real directory path to its id, and still refuses one outside the root", async () => {
+  it("refuses a directory path, inside the projects root or outside it, without the scope error", async () => {
     const { ctx } = await scopedCtx();
     const b = (await newProjectTool({ name: "Second" }, ctx)) as Any;
     await openProjectTool({ project: "proj_active" }, ctx);
-    const byPath = (await openProjectTool({ project: `${PROJECTS}/${b.id}` }, ctx)) as Any;
-    expect(byPath.ok).toBe(true);
-    expect(byPath.id).toBe(b.id);
-    // A forbidden absolute path must degrade to "unknown project", never surface the
-    // scope error and never resolve to a basename outside the projects root.
-    const outside = (await openProjectTool({ project: "D:/elsewhere/proj_active" }, ctx)) as Any;
-    expect(outside.ok).toBe(false);
-    expect(String(outside.error)).not.toContain("forbidden");
+    // A project is named by its id, never by a folder (art-daddy/backlog#745): its own folder used to
+    // open it, which taught an agent to guess folders that held a project only by chance.
+    for (const project of [`${PROJECTS}/${b.id}`, "D:/elsewhere/proj_active"]) {
+      const r = (await openProjectTool({ project }, ctx)) as Any;
+      expect(r.ok, project).toBe(false);
+      expect(String(r.error)).toContain("list_projects");
+      // A forbidden absolute path never surfaces the scope error.
+      expect(String(r.error)).not.toContain("forbidden");
+    }
   });
 });
 
@@ -1384,6 +1388,141 @@ describe("open_project", () => {
     if (!refused.ok) {
       expect(refused.tooNew).toBe(5);
       expect(refused.current).toBe(1);
+    }
+  });
+});
+
+describe("a project named the wrong way is refused with the way to name one (art-daddy/backlog#745)", () => {
+  // An agent that gave open_project a folder, a project's name or a parameter it does not take heard
+  // "project not found: <x>", "unknown or invalid project: <x>" or "unknown param(s) path" and nothing
+  // more, so it guessed another folder. Each refusal now names list_projects, where the ids are, and
+  // never offers a path in place of one; open_project's also names manage_project, which switches over
+  // MCP. The calls go through the registry, the door the app's agent and MCP both use, so its own
+  // refusals of the arguments are walked too.
+  const SAVED_AS = "D:/Client Work/Teaser";
+  const SAVED_ID = "teaser_a1b2c3";
+  /** Words that offer a path in place of an id ("id or path", "or a directory path"). */
+  const OFFERS_A_PATH = /\bor (?:a |its )?(?:project )?(?:directory |folder )?path\b/i;
+
+  async function walk() {
+    const { ctx, fs } = await mkCtx();
+    // Moved with Save As: the user named its folder, project.json keeps the id, the registry where it is.
+    await fs.writeTextFile(
+      `${SAVED_AS}/internals/project.json`,
+      JSON.stringify({ id: SAVED_ID, name: "Teaser" }),
+    );
+    const known = await readRegistry(fs);
+    known.projects.push({
+      id: SAVED_ID,
+      name: "Teaser",
+      path: SAVED_AS,
+      lastOpenedAt: "2026-01-02T00:00:00Z",
+    });
+    await fs.writeTextFile(REGISTRY, JSON.stringify(known));
+    const second = ((await newProjectTool({ name: "Second" }, ctx)) as Any).id as string;
+    const tools = new ClientToolRegistry();
+    registerProjectTools(tools, () => ctx);
+    return { tools, fs, second };
+  }
+
+  /** Each way an agent has named a project other than by its id. */
+  const wrongWays = (second: string): Array<readonly [string, string]> => [
+    ["the project's own folder", `${PROJECTS}/${second}`],
+    ["the same folder written the Windows way", `${PROJECTS}/${second}`.replace(/\//g, "\\")],
+    ["the folder a project was saved to", SAVED_AS],
+    ["a folder on the desktop", "C:\\Users\\someone\\Desktop\\My Film"],
+    ["a project's name", "Teaser"],
+    ["a name with a space", "My Film"],
+    ["an id no project has", "teaser"],
+    ["a step out of the projects", "../proj_active"],
+    ["nothing", ""],
+  ];
+
+  function expectTheWayToNameOne(tool: string, result: unknown, what: string): void {
+    const r = result as Any;
+    expect(r?.ok, `${tool} given ${what}`).toBe(false);
+    const error = String(r?.error);
+    expect(error, `${tool} given ${what}`).toMatch(/\blist_projects\b/);
+    expect(error, `${tool} given ${what}`).not.toMatch(OFFERS_A_PATH);
+    if (tool === "open_project") expect(error, `${tool} given ${what}`).toMatch(/\bmanage_project\b/);
+  }
+
+  it("open_project refuses each wrong way, a call it cannot read included, and says how", async () => {
+    const { tools, fs, second } = await walk();
+    for (const [what, project] of wrongWays(second))
+      expectTheWayToNameOne("open_project", await tools.run("open_project", { project }), what);
+    // It takes nothing but a project, so a call it cannot read is a project named the wrong way.
+    const unread: Array<readonly [string, unknown]> = [
+      ["a path parameter", { path: SAVED_AS }],
+      ["an id parameter", { id: SAVED_ID }],
+      ["a folder beside the project", { project: SAVED_ID, folder: SAVED_AS }],
+      ["no arguments object", null],
+      ["a list for arguments", [SAVED_ID]],
+    ];
+    for (const [what, args] of unread)
+      expectTheWayToNameOne("open_project", await tools.run("open_project", args as Any), what);
+    expect((await readRegistry(fs)).activeProjectId).toBe("proj_active");
+  });
+
+  it("rename_project and duplicate_project refuse each wrong way, say how, and change nothing", async () => {
+    const { tools, fs, second } = await walk();
+    const before = await readRegistry(fs);
+    for (const [what, project] of wrongWays(second).filter(([, ref]) => ref)) {
+      expectTheWayToNameOne(
+        "rename_project",
+        await tools.run("rename_project", { project, name: "Renamed" }),
+        what,
+      );
+      expectTheWayToNameOne(
+        "duplicate_project",
+        await tools.run("duplicate_project", { project }),
+        what,
+      );
+    }
+    // Nothing renamed, nothing copied: the folder that used to stand for a project no longer does.
+    expect(await readRegistry(fs)).toEqual(before);
+  });
+
+  it("the project saved to a folder of the user's opens by the id list_projects gives", async () => {
+    const { tools } = await walk();
+    const listed = (await tools.run("list_projects", {})) as Any;
+    const teaser = listed.projects.find((p: Any) => p.name === "Teaser");
+    expect(teaser?.id).toBe(SAVED_ID);
+    expect(await tools.run("open_project", { project: teaser.id })).toMatchObject({
+      ok: true,
+      id: SAVED_ID,
+      name: "Teaser",
+    });
+  });
+
+  // A conformance walk over the catalog, so a tool that comes to take a project is held to the same.
+  it("every tool that takes a project refuses a folder, a name and an unknown id that way, and its text offers no path", async () => {
+    const { tools, second } = await walk();
+    const takers = toolDefinitions().filter(
+      (tool) => tool.status !== "withdrawn" && (tool.parameters as Any)?.properties?.project,
+    );
+    // The walk found the tools it must, so a catalog read that finds none cannot pass.
+    expect(takers.map((tool) => tool.name)).toEqual(
+      expect.arrayContaining(["open_project", "rename_project", "duplicate_project"]),
+    );
+    for (const tool of takers) {
+      expect(tools.has(tool.name), `${tool.name} takes a project; walk it`).toBe(true);
+      const required = Object.fromEntries(
+        ((tool.parameters?.required ?? []) as string[])
+          .filter((name) => name !== "project")
+          .map((name) => [name, "Renamed"]),
+      );
+      for (const project of [`${PROJECTS}/${second}`, SAVED_AS, "Teaser", "teaser"])
+        expectTheWayToNameOne(
+          tool.name,
+          await tools.run(tool.name, { ...required, project }),
+          project,
+        );
+      expect(tool.description ?? "", tool.name).not.toMatch(OFFERS_A_PATH);
+      expect(
+        String((tool.parameters as Any).properties.project.description ?? ""),
+        tool.name,
+      ).not.toMatch(OFFERS_A_PATH);
     }
   });
 });
@@ -1908,10 +2047,13 @@ describe("project tools — edge cases", () => {
     expect(r.canvas).toBeNull();
   });
 
-  it("open_project resolves a project given its directory path", async () => {
+  it("open_project refuses a project's directory path and opens it by its id", async () => {
     const { ctx } = await mkCtx();
     const b = (await newProjectTool({ name: "PathOpen" }, ctx)) as Any;
-    const r = (await openProjectTool({ project: `${PROJECTS}/${b.id}` }, ctx)) as Any; // full dir path, not id
+    const byPath = (await openProjectTool({ project: `${PROJECTS}/${b.id}` }, ctx)) as Any;
+    expect(byPath.ok).toBe(false); // refs, never paths (art-daddy/backlog#745)
+    expect(String(byPath.error)).toContain("list_projects");
+    const r = (await openProjectTool({ project: b.id }, ctx)) as Any;
     expect(r.ok).toBe(true);
     expect(r.id).toBe(b.id);
   });
