@@ -1285,8 +1285,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
   async function runTurn(exec: TurnExecution, action: () => Promise<void>): Promise<void> {
     set({ streaming: true, error: null, canContinue: false, canRetry: false });
     // A fresh run starts from nothing waiting: a call the last run abandoned (one that ignored Stop)
-    // must not be shown as this run's wait.
-    if (exec.inflight === 0) useLiveWait.getState().clear();
+    // must not be shown as this run's wait. An answer that leaves another card up is not a fresh run: the reply still
+    // waits for the person, since the cards were shown (backlog#840: it said "working..." under the card still up).
+    if (exec.inflight === 0) {
+      const asked = useLiveWait.getState().approvalSince;
+      useLiveWait.getState().clear();
+      if (asked !== null && get().pending?.length) useLiveWait.getState().approvalAsked(asked);
+    }
     exec.inflight += 1;
     try {
       await action();

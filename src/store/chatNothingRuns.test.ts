@@ -6,12 +6,15 @@
 // The review of art-daddy/artdaddy#238 found three more: answers given quickly while an allowed call ran each started
 // the batch again (one paid picture ran three times for one Allow, and the busy flag went off while calls still ran); a
 // call that had started was then answered as not run, as if it had cost nothing; and the words the reply showed before
-// its card were gone once a new message replaced the card.
+// its card were gone once a new message replaced the card. And with two cards up, answering one left the other's reply
+// saying "working…" while nothing ran: the answer's own run wiped the record that the reply waited for the person.
 //
 // What is checked is what the person sees (each reply's state and words), what the next request carries and what a
 // reopened chat reads, never how the app gets there: this file imports nothing the fix added, so it runs against the app
 // before the fix, and fails there.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { render } from "@testing-library/react";
+import { createElement } from "react";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -58,9 +61,11 @@ import { inferRoundStreaming } from "../agent/api";
 import { shownParts } from "../agent/compaction";
 import { CONTINUE_CAPS, PAID_TOOLS } from "../agent/loop";
 import { paidToolCredits } from "../agent/toolCredits";
+import StatusLine from "../components/StatusLine";
 import { buildRows } from "../components/toolSummary";
 import { disposeChatStore, getChatStore, resetHistoryModeSupport } from "./chat";
 import { useEditor } from "./editor";
+import { resetLiveWait, useLiveWait } from "./liveWait";
 import { loadClientSession, persistSessionSoon } from "./transcriptFile";
 
 type Part = Record<string, unknown>;
@@ -446,6 +451,41 @@ describe("a message sent after Stop, while a call Stop did not end still runs", 
     expect(paidToolCredits(chat().turns, [], PAID_TOOLS)).toBeNull();
     await reopen();
     expect(paidToolCredits(chat().turns, [], PAID_TOOLS)).toBeNull();
+  });
+});
+
+describe("a card still up after the person answered the other", () => {
+  afterEach(() => resetLiveWait());
+
+  it("says it waits for their OK, never that it is working, and runs both calls once both are answered", async () => {
+    // Two paid looks in one round: each asks first, so two cards come up.
+    script.push(calls("video_ask", "video_find_moment"), answer("Found it."));
+    await chat().send("look at the beach clip and find the wave");
+    await settle();
+    expect(chat().pending?.map((p) => p.call_id)).toEqual(["call_1", "call_2"]);
+    expect(statuses()).toEqual(["awaiting"]);
+    const asked = useLiveWait.getState().approvalSince;
+    expect(asked).not.toBeNull();
+
+    await chat().approve("call_1");
+    await settle();
+    // Nothing runs until the other card is answered too: the reply still waits for the person, and the line under it
+    // says so, since the cards came up (it said "working…", with a spinner, while nothing ran).
+    expect(host.ran).toEqual([]);
+    expect(chat().streaming).toBe(false);
+    expect(chat().pending?.map((p) => p.call_id)).toEqual(["call_2"]);
+    expect(statuses()).toEqual(["awaiting"]);
+    const line = render(createElement(StatusLine));
+    expect(line.getByTestId("status-line").textContent).toContain("Waiting for your OK…");
+    expect(line.container.querySelector(".animate-spin")).toBeNull();
+    expect(useLiveWait.getState().approvalSince).toBe(asked);
+    line.unmount();
+
+    await chat().approve("call_2");
+    await settle();
+    expect([...host.ids].sort()).toEqual(["call_1", "call_2"]);
+    expect(statuses()).toEqual(["done"]);
+    expect(chat().streaming).toBe(false);
   });
 });
 

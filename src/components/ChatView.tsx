@@ -105,6 +105,22 @@ function answersCreditRefusal(turn: Turn, rows: TranscriptRow[]): boolean {
   return false;
 }
 
+/** The line under a reply (backlog#840). "working" only while the chat runs that reply: the busy flag, which the Stop
+ *  button is drawn from. "waiting" (for the person's OK, never a spinner) only while a card for it is up: the cards are
+ *  drawn from the same list. Nothing under any other reply, whatever its status says: a reply a new message replaced,
+ *  one paused at Continue and one whose other card was answered each said "working…" with nothing running. */
+function lineUnder(
+  status: Turn["status"],
+  last: boolean,
+  running: boolean,
+  cards: number,
+): "working" | "waiting" | null {
+  if (!last) return null;
+  if (status === "streaming") return running ? "working" : null;
+  if (status === "awaiting") return cards > 0 ? "waiting" : null;
+  return null;
+}
+
 /** Flatten the project file tree to library media refs for the @ picker. */
 function collectMediaRefs(nodes: FileNode[]): { ref: string; name: string; kind: string }[] {
   const out: { ref: string; name: string; kind: string }[] = [];
@@ -617,12 +633,16 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   const undoableId =
     streaming || switching || closing ? null : (undoableCompaction(turns)?.id ?? null);
   const lastVisibleId = visibleTurns.at(-1)?.id;
-  // Each turn's rows: shown below, and read for whether the turn answers a refusal for credits.
-  const turnRows = visibleTurns.map((turn) =>
+  const turnLines = visibleTurns.map((turn) =>
+    lineUnder(turn.status, turn.id === lastVisibleId, streaming, pending?.length ?? 0),
+  );
+  // Each turn's rows: shown below, and read for whether the turn answers a refusal for credits. A call with no answer
+  // reads as running only while the chat runs its reply.
+  const turnRows = visibleTurns.map((turn, n) =>
     buildRows(
       shownParts(turn, setAside ?? null).filter((p) => !isHiddenCompaction(p)),
       summaryCtx,
-      turn.status === "streaming" || turn.status === "awaiting",
+      turnLines[n] === "working",
     ),
   );
 
@@ -736,7 +756,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                 ))}
               </div>
             )}
-            {(turn.parts.length > 0 || turn.status === "streaming") && (
+            {(turn.parts.length > 0 || turnLines[n] !== null) && (
               <div className="flex gap-2.5">
                 {/* Fixed height + shrink-0: as a stretching flex item it grew to the whole
                     message and squashed the lion. Plated, because the bare mark is line art
@@ -770,7 +790,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                   {compacting && turn.id === lastVisibleId ? (
                     <CompactingLine since={compacting.startedAt} />
                   ) : (
-                    (turn.status === "streaming" || turn.status === "awaiting") && <StatusLine />
+                    turnLines[n] && <StatusLine waiting={turnLines[n] === "waiting"} />
                   )}
                 </div>
               </div>

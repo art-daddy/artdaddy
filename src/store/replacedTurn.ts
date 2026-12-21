@@ -7,6 +7,9 @@ import type { TranscriptPart } from "../api/types";
 import { notRunAnswer, startedAnswer } from "../lib/stopped";
 import type { Turn } from "./chatTranscript";
 
+/** The code of the note on a reply whose calls a new message replaced: the reply draws it in its own words' type. */
+export const NOT_RUN_NOTICE = "not_run";
+
 /** The note on a reply whose calls a new message replaced. */
 export function notRunNotice(count: number): string {
   return count === 1
@@ -65,7 +68,7 @@ export function closeReplaced(
     ...turn.parts,
     ...added,
     ...(notRun.length
-      ? [{ kind: "notice", code: "not_run", text: notRunNotice(notRun.length) }]
+      ? [{ kind: "notice", code: NOT_RUN_NOTICE, text: notRunNotice(notRun.length) }]
       : []),
   ];
   return { turn: { ...turn, status: "done", parts }, notRun };
