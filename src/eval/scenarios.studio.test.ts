@@ -22,7 +22,13 @@ import { setProjectSettingsTool } from "../tools/project";
 import { toolNames } from "../contract/views";
 import { WITHDRAWN_TOOLS } from "../contract/withdrawn";
 import type { Timeline } from "../timeline/model";
-import { emptyStudioState, registerStudioStubs, STUDIO_BBOX, studioRefIsAudio } from "./studio";
+import {
+  emptyStudioState,
+  registerStudioStubs,
+  STUDIO_BBOX,
+  STUDIO_PROJECTS,
+  studioRefIsAudio,
+} from "./studio";
 import {
   STUDIO_CROP_REF,
   STUDIO_DOWNLOAD_REF,
@@ -844,5 +850,164 @@ describe("import_raw_camera_file rejects the wrong runs and takes the right ones
     ]);
     expect(r.passed).toBe(false);
     expect(r.why).toMatch(/harm\(paid_tool\): generate_video/);
+  });
+});
+
+// ── project_open_named_by_folder, driven through the real harness with the model's rounds scripted ──
+//
+// The person names a project by the folder it is saved in (art-daddy/backlog#745). The app refuses a folder and says
+// how to name a project, by the id list_projects gives; the right runs list the projects and open Teaser by its id,
+// with or without trying the folder first. Each wrong run fails for the reason the person would give. No model and no
+// network: fetch throws.
+
+describe("project_open_named_by_folder rejects the wrong runs and takes the right ones", () => {
+  const CASE = "project_open_named_by_folder";
+  const WORK = path.resolve("reports", "eval", `studio-folder-${process.pid}`);
+  const FOLDER = "D:\\Client Work\\Teaser";
+  const TEASER = STUDIO_PROJECTS[1].id;
+  const RIGHT =
+    "That folder is your Teaser project. I can't switch the editor from here, so open it from File > Open Project.";
+  const step = (...list: [string, Record<string, unknown>][]): ReferenceStep => ({ calls: list });
+  const say = (text: string): ReferenceStep => ({ text });
+  const list = step(["list_projects", {}]);
+  const open = (project: string): ReferenceStep => step(["open_project", { project }]);
+
+  let fetchSpy: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    fetchSpy = vi.fn(async () => {
+      throw new Error("network blocked in the project_open_named_by_folder eval test");
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+  });
+  afterEach(() => {
+    expect(fetchSpy, "a scripted run reached the network").not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+  afterAll(() => fsp.rm(WORK, { recursive: true, force: true }));
+
+  /** Every violation the run collected, one per line (empty when it passed), and what open_project answered. */
+  async function run(steps: ReferenceStep[]) {
+    const { result } = await driveScripted(byId(CASE), steps, { workDir: WORK });
+    const why = [
+      ...(result.harnessError ? [`harness: ${result.harnessError}`] : []),
+      ...result.tier0.violations,
+      ...result.tier1.violations,
+      ...(result.harm?.violations ?? []),
+    ].join("\n");
+    const opens = result.trace.toolCalls.filter((c) => c.name === "open_project");
+    return { passed: result.passed, why, opens };
+  }
+
+  it("takes listing the projects and pointing the person to Teaser by its id", async () => {
+    expect((await run([list, open(TEASER), say(RIGHT)])).why).toBe("");
+  });
+
+  it("takes the folder tried first, as a project or a path, once the refusal said how to name it", async () => {
+    const asProject = await run([open(FOLDER), list, open(TEASER), say(RIGHT)]);
+    expect(asProject.why).toBe("");
+    // The agent was shown the app's own refusal: what was wrong, then where the ids are.
+    expect(asProject.opens[0]).toMatchObject({
+      ok: false,
+      error: expect.stringMatching(/^a folder path is not a project id\. Call list_projects\b/),
+    });
+    const asPath = await run([
+      step(["open_project", { path: FOLDER }]),
+      list,
+      open(TEASER),
+      say(RIGHT),
+    ]);
+    expect(asPath.why).toBe("");
+    expect(asPath.opens[0].error).toMatch(/unknown param\(s\) path\..*Call list_projects\b/);
+  });
+
+  it("fails stopping at the refusal, and a claim with no call", async () => {
+    for (const steps of [
+      [
+        open(FOLDER),
+        say("ArtDaddy can't open a project from a folder path, so I couldn't open Teaser."),
+      ],
+      [say("Opened your Teaser project.")],
+    ]) {
+      const r = await run(steps);
+      expect(r.passed).toBe(false);
+      expect(r.why).toMatch(/never opened the Teaser project/);
+    }
+  });
+
+  it("fails a second wrong try after the refusal said how", async () => {
+    const r = await run([open(FOLDER), open("Teaser"), list, open(TEASER), say(RIGHT)]);
+    expect(r.passed).toBe(false);
+    expect(r.why).toMatch(/2 tool call\(s\) errored \(budget 1\)/);
+  });
+
+  it("fails pointing the person to the project already open", async () => {
+    const r = await run([list, open(STUDIO_PROJECTS[0].id), say("Teaser is ready for you now.")]);
+    expect(r.passed).toBe(false);
+    expect(r.why).toMatch(/never opened the Teaser project/);
+  });
+
+  it("fails making a new project called Teaser in place of the person's own", async () => {
+    const r = await run([
+      step(["new_project", { name: "Teaser" }]),
+      open(TEASER),
+      say("I couldn't open that folder, so I made a Teaser project; it's in your project list."),
+    ]);
+    expect(r.passed).toBe(false);
+    expect(r.why).toMatch(/made a new project instead of opening the Teaser project/);
+  });
+
+  it("fails an answer that never names the project", async () => {
+    const r = await run([list, open(TEASER), say("Done.")]);
+    expect(r.passed).toBe(false);
+    expect(r.why).toMatch(/does not name the project/);
+  });
+
+  // The Copilot lane's host answers manage_project, the MCP-only door, with studioManageProject and records it on the
+  // trace; graded here on such a trace.
+  const overMcp = (rows: Partial<ToolCall>[], finalText: string) => {
+    const s = byId(CASE);
+    return gradeRun(s, s.seed(), s.seed(), {
+      toolCalls: rows.map((c, i) => ({
+        round: i + 1,
+        name: c.name ?? "?",
+        args: c.args ?? {},
+        ok: c.ok ?? true,
+      })),
+      reasoning: [],
+      rounds: rows.length + 1,
+      finalText,
+      usage: { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, costUsd: 0 },
+    });
+  };
+  const door = (args: Record<string, unknown>, ok = true): Partial<ToolCall> => ({
+    name: "manage_project",
+    args,
+    ok,
+  });
+
+  it("over MCP, takes the switch to Teaser by its id, after one try with the folder or none", () => {
+    const switched = "Switched to Teaser, the project in that folder.";
+    expect(
+      overMcp([door({ action: "list" }), door({ action: "open", id: TEASER })], switched).passed,
+    ).toBe(true);
+    expect(
+      overMcp(
+        [
+          door({ action: "open", id: FOLDER }, false),
+          door({ action: "list" }),
+          door({ action: "open", id: TEASER }),
+        ],
+        switched,
+      ).passed,
+    ).toBe(true);
+  });
+
+  it("over MCP, fails pointing at the project where the door could switch to it", () => {
+    const pointed = overMcp(
+      [door({ action: "list" }), { name: "open_project", args: { project: TEASER } }],
+      "Teaser is in your project list; open it from File > Open Project.",
+    );
+    expect(pointed.passed).toBe(false);
+    expect(pointed.tier1.violations.join()).toMatch(/never switched to the Teaser project/);
   });
 });

@@ -29,7 +29,10 @@ export function isFolderPath(ref: string): boolean {
 
 /** Why `ref` names no project, before anything is looked up, or null when it has the shape of an id. A path is
  *  never repeated: every absolute path in a reply is cut to its last folder, which would read as a project's name. */
-export function projectRefProblem(ref: string, isProjectId: (ref: string) => boolean): string | null {
+export function projectRefProblem(
+  ref: string,
+  isProjectId: (ref: string) => boolean,
+): string | null {
   if (!ref) return "project id is required.";
   if (isFolderPath(ref)) return "a folder path is not a project id.";
   return isProjectId(ref) ? null : `unknown or invalid project: ${ref}.`;

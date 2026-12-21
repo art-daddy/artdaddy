@@ -13,6 +13,7 @@ import { registerTimelineTools } from "../timeline/ops";
 import type { Timeline } from "../timeline/model";
 import type { ClientToolContext } from "../tools/context";
 import { ClientToolRegistry } from "../tools/registry";
+import { OPEN_PROJECT_HELP } from "../tools/projectRef";
 import { EVAL_PAID_TOOLS } from "./checks";
 import type { InferenceRequest } from "./harness";
 import { caseLibrary, LOOK_TOOLS, registerLookStubs } from "./look";
@@ -514,17 +515,29 @@ describe("project_list_and_open: the projects listed are the projects that open"
     });
   });
 
-  it("refuses a project the list does not hold, as the real tool does", async () => {
-    const { result, requests } = await drive("project_list_and_open", [
-      list,
-      open("Teaser"),
-      { text: "Couldn't open Teaser." },
-    ]);
-    expect(reply(requests[2], "open_project")).toEqual({
+  it("refuses a name, a folder and a project the list does not hold, in the real tool's words", async () => {
+    const refused = async (project: string) => {
+      const { result, requests } = await drive("project_list_and_open", [
+        list,
+        open(project),
+        { text: "Couldn't open Teaser." },
+      ]);
+      expect(result.passed).toBe(false);
+      return reply(requests[2], "open_project");
+    };
+    // Each names list_projects, where the ids are (art-daddy/backlog#745); the folder is never echoed.
+    expect(await refused("Teaser")).toEqual({
       ok: false,
-      error: "project not found: Teaser",
+      error: `unknown or invalid project: Teaser. ${OPEN_PROJECT_HELP}`,
     });
-    expect(result.passed).toBe(false);
+    expect(await refused("D:/Projects/proj_teaser")).toEqual({
+      ok: false,
+      error: `a folder path is not a project id. ${OPEN_PROJECT_HELP}`,
+    });
+    expect(await refused("proj_nope")).toEqual({
+      ok: false,
+      error: `project not found: proj_nope. ${OPEN_PROJECT_HELP}`,
+    });
   });
 
   it("fails opening the wrong project, and an answer that never names the other one", async () => {

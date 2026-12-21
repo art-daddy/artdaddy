@@ -15,6 +15,7 @@ import {
 } from "./project";
 import { ClientToolRegistry } from "./registry";
 import { toolDefinitions } from "../contract";
+import { emptyStudioState, registerStudioStubs } from "../eval/studio";
 import {
   type DirEntry,
   type FsLike,
@@ -1444,7 +1445,8 @@ describe("a project named the wrong way is refused with the way to name one (art
     const error = String(r?.error);
     expect(error, `${tool} given ${what}`).toMatch(/\blist_projects\b/);
     expect(error, `${tool} given ${what}`).not.toMatch(OFFERS_A_PATH);
-    if (tool === "open_project") expect(error, `${tool} given ${what}`).toMatch(/\bmanage_project\b/);
+    if (tool === "open_project")
+      expect(error, `${tool} given ${what}`).toMatch(/\bmanage_project\b/);
   }
 
   it("open_project refuses each wrong way, a call it cannot read included, and says how", async () => {
@@ -1523,6 +1525,31 @@ describe("a project named the wrong way is refused with the way to name one (art
         String((tool.parameters as Any).properties.project.description ?? ""),
         tool.name,
       ).not.toMatch(OFFERS_A_PATH);
+    }
+  });
+
+  // The evals' stand-ins (eval/studio.ts) answer the agent in place of these tools, so a case that
+  // names a project the wrong way grades the agent against the app's refusal, never the rig's own.
+  it("the evals' stand-ins refuse each wrong way in the real tools' words", async () => {
+    const { tools, second } = await walk();
+    const studio = new ClientToolRegistry();
+    registerStudioStubs(studio, emptyStudioState());
+    for (const [what, project] of [...wrongWays(second), ["an id neither holds", "proj_nope"]]) {
+      const calls: Array<readonly [string, Record<string, unknown>]> = [
+        ["open_project", { project }],
+        // Given no project, these two act on the open one.
+        ...(project
+          ? ([
+              ["rename_project", { project, name: "Renamed" }],
+              ["duplicate_project", { project }],
+            ] as const)
+          : []),
+      ];
+      for (const [tool, args] of calls) {
+        const real = (await tools.run(tool, args)) as Any;
+        expect(real?.ok, `${tool} given ${what}`).toBe(false);
+        expect(await studio.run(tool, args), `${tool} given ${what}`).toEqual(real);
+      }
     }
   });
 });
