@@ -23,6 +23,7 @@ import { useAuth } from "../store/auth";
 import { samples, STATE_SUBSCRIBED } from "../test/billingKit";
 import type { ClientToolContext } from "../tools/context";
 import { __resetProjectJobs, whenGenerationsSettle } from "../tools/genJobs";
+import { openToolHost } from "../tools/host";
 import { dispatch, sanitizeForMcp } from "./bridge";
 
 const h = vi.hoisted(() => ({
@@ -54,6 +55,7 @@ vi.mock("../tools", async () => {
   const { registerGenerationTools } = await import("../tools/generation");
   const { registerAudioTools } = await import("../tools/audio");
   const { registerLibraryTools } = await import("../tools/library");
+  const { registerFileTools } = await import("../tools/artifacts");
   return {
     ClientToolRegistry,
     createToolRegistry: (getCtx: () => ClientToolContext | null) => {
@@ -61,6 +63,7 @@ vi.mock("../tools", async () => {
       registerGenerationTools(registry, getCtx);
       registerAudioTools(registry, getCtx);
       registerLibraryTools(registry, getCtx);
+      registerFileTools(registry, getCtx);
       return registry;
     },
   };
@@ -333,19 +336,21 @@ describe("a paid generation over MCP that meets the credit wall, where paid plan
   });
 });
 
-// The door is the one place a refusal for credits leaves the app (art-daddy/backlog#847): wherever it sits in a reply, it
-// says to open Credits in the ArtDaddy app, and no other text is touched.
+// The door is the one place a refusal for credits leaves the app (art-daddy/backlog#847): wherever a reply reports a failure
+// (its own error, a failed job's, a failed library row's, a clip that could not be done), a refusal there says to open
+// Credits in the ArtDaddy app. Nothing else in a reply is touched: what a tool read or a person wrote is theirs, word for
+// word, even where it quotes a refusal (review r1 of art-daddy/artdaddy#242).
 describe("the MCP door says to open Credits in the ArtDaddy app in place of the app's page", () => {
   const inApp = "Get more credits on the Credits page";
   const upgradeInApp = "Upgrade your plan or add credits on the Credits page";
 
-  it("in a refusal wherever it sits in a reply: a field, a nested job, a list, or the whole reply", () => {
+  it("in a refusal wherever a reply reports a failure: the reply's, a failed job's, a failed row's, a failed clip's", () => {
     const outside = (value: unknown) => JSON.stringify(sanitizeForMcp(value));
     for (const reply of [
       { ok: false, error: `generate_image: ${USED_UP}` },
       { ok: true, jobs: [{ id: "media_gen_1", status: "failed", error: NOT_ENOUGH }] },
-      [PAUSED_FOR_EVERYONE],
-      NO_FREE_GRANT,
+      { ok: true, clips: [{ id: "media_gen_2", status: "failed", error: PAUSED_FOR_EVERYONE }] },
+      { ok: true, failures: [{ clip_id: "clip_1", error: NO_FREE_GRANT }] },
     ]) {
       const text = outside(reply);
       expect(text, JSON.stringify(reply)).not.toContain(inApp);
@@ -357,14 +362,74 @@ describe("the MCP door says to open Credits in the ArtDaddy app in place of the 
     }
   });
 
-  it("leaves every other text as it is, a sentence that names the page included", () => {
+  it("leaves every other text as it is: a sentence that names the page, and a refusal quoted in what a tool read", () => {
     for (const reply of [
       { ok: true, note: `${inApp}.` },
       { ok: false, error: `export: ${inApp}` },
       { ok: false, error: `export: ${upgradeInApp}` },
       `${inApp}.`,
+      { ok: true, content: `Example for the edit:\n${USED_UP}\n` },
+      { ok: true, clip: { id: "media_1", notes: NOT_ENOUGH } },
+      [PAUSED_FOR_EVERYONE],
+      NO_FREE_GRANT,
     ])
       expect(sanitizeForMcp(reply)).toEqual(reply);
+  });
+});
+
+// What a tool read or a person wrote comes back over MCP word for word, even where it quotes a refusal for credits: only the
+// app's own failure reports are told as they are outside the app (review r1 of art-daddy/artdaddy#242, F2).
+describe("over MCP a refusal quoted in a successful reply is the person's text, word for word", () => {
+  it("read_file of a saved note that quotes a refusal returns the note exactly as the app reads it", async () => {
+    const host = openToolHost("p1");
+    await host.ready;
+    const note = `Example for the edit:\n${USED_UP}\n`;
+    await host.store()!.writeText("C:/proj/support-note.md", note);
+    const inApp = await host.run("read_file", { path: "support-note.md" }, { surface: "mcp" });
+    expect(inApp).toMatchObject({ ok: true, content: expect.stringContaining(USED_UP) });
+
+    const reply = await call("read_file", { path: "support-note.md" });
+    expect(reply.isError, reply.content[0].text).toBe(false);
+    expect(JSON.parse(reply.content[0].text)).toEqual(inApp);
+    expect(reply.content[0].text).not.toContain(OPEN_CREDITS);
+  });
+
+  it("a library note that quotes a refusal stays the person's; the generation's own refusal is told outside the app", async () => {
+    // The balance read before showed credits left; the paid call itself is refused, the account's credits used up.
+    await balance({ ...SOME_LEFT, billing: "live" });
+    h.paid = {
+      status: 402,
+      body: {
+        detail: {
+          error: "credit_limit_reached",
+          scope: "user",
+          used: 500,
+          limit: 500,
+          remaining: 0,
+        },
+      },
+    };
+    const made = await call("generate_video", { prompt: "a red kite over the sea" });
+    expect(made.isError, made.content[0].text).toBe(false);
+    const ref = (JSON.parse(made.content[0].text) as { media_ref: string }).media_ref;
+    await whenGenerationsSettle();
+    expect(paidCalls()).toHaveLength(1);
+
+    const notes = `Reply to send: ${USED_UP}`;
+    const updated = await call("library_op", { action: "update", id: ref, notes });
+    const got = await call("library_op", { action: "get", id: ref });
+    for (const reply of [updated, got]) {
+      expect(reply.isError, reply.content[0].text).toBe(false);
+      const { clip } = JSON.parse(reply.content[0].text) as {
+        clip: { notes: string; status: string; error: string };
+      };
+      expect(clip.notes).toBe(notes);
+      // The same reply's failure report is the generation's own refusal: told as it is outside the app, its stop kept.
+      expect(clip.status).toBe("failed");
+      expect(clip.error).toContain("Do NOT retry this or any other paid tool");
+      expect(clip.error).toContain(", and stop.");
+      oneWayOutsideTheApp(clip.error);
+    }
   });
 });
 
