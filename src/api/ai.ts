@@ -18,7 +18,7 @@ import {
   orderKnownToServer,
   waitForOrder,
 } from "./orders";
-import { creditWall, creditWallFromBody } from "./creditWall";
+import { creditWallFromBody } from "./creditWall";
 import {
   discardUploads,
   pauseUploads,
@@ -26,7 +26,6 @@ import {
   uploadClip,
   UploadsUnavailableError,
 } from "./uploads";
-import { refreshUsage } from "./usage";
 import { RATE_LIMITED_TOLD, SESSION_EXPIRED_TOLD } from "../lib/forThePerson";
 import { SerialGate } from "../lib/serialGate";
 import { correlationBody } from "../observability/sentry";
@@ -320,25 +319,13 @@ async function collectOrder<R>(
   try {
     ready = await waitForOrder(orderId, { signal });
   } catch (e) {
-    // The tools already know how to explain a rate limit and a credit wall to the model and the person.
+    // The tools already know how to explain a rate limit to the model and the person. A refusal for credits arrives as the credit
+    // wall already (orders.ts failedOrder), here and on every other way an order's end is heard.
     if (e instanceof OrderFailedError && e.code === "rate_limited")
       throw new RateLimitError(e.message);
-    if (e instanceof OrderFailedError && e.code === "credit_limit_reached")
-      throw orderCreditWall(e);
     throw e;
   }
   return (await downloadOrderResult(ready, signal)) as AiProxyResult<R>;
-}
-
-/** The server took the order and then found the account unable to pay for it. A live call's 402 says so with the balance on it, and
- *  the balance display and the tools act on that; this says the same from the numbers the order carries. Without numbers the
- *  account is not claimed to be over (it may be one request that costs more than what is left): the real balance is asked for. */
-function orderCreditWall(e: OrderFailedError): Error {
-  if (!e.detail) {
-    void refreshUsage();
-    return e;
-  }
-  return creditWall(e.detail);
 }
 
 export function toB64(bytes: Uint8Array): string {

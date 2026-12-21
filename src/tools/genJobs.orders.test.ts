@@ -24,12 +24,21 @@ import {
   OrderFailedError,
   OrderNotFoundError,
 } from "../api/orders";
-import { clearUsage } from "../api/usage";
+import { clearUsage, getUsage, refreshUsage } from "../api/usage";
+import billingFixtures from "../billing/fixtures/server.json";
+import { DISCORD_URL } from "../lib/community";
+import {
+  isCreditRefusal,
+  MORE_ON_THE_CREDITS_PAGE,
+  NO_OTHER_WAY,
+  wordsToSay,
+} from "../lib/outOfCredits";
 import { setPreviewAudioRunner } from "../preview/conformAudio";
 import { APP_SESSION, JobLedgerUnreadableError, JobRecordError } from "../project/jobLedger";
 import { __resetJobNotes, pendingJobNotes } from "../store/jobNotes";
 import { FakeOrderServer } from "../test/orderServer";
 import { resetTestDocuments } from "../test/timelineKit";
+import { waysAround } from "../test/waysAround";
 import {
   __resetProjectJobs,
   openProjectJobs,
@@ -42,6 +51,7 @@ import { decodeImages } from "./generationResults";
 import { endProjectSession } from "./coordinator";
 import * as importModule from "./import";
 import { pendingMediaState, registerPendingClip } from "./import";
+import { unresolvedRef } from "./refState";
 import { joinPath, ProjectStoreAccess, type DirEntry, type FsLike } from "./store";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1369,6 +1379,125 @@ describe("coming back after the app was closed", () => {
     expect(job.error).toMatch(/cannot be brought back by this version of the app/);
     expect(server.calls.filter((c) => c.includes("/orders") || c.includes("/ai/"))).toEqual([]); // it never asks about an order
     expect(server.orders.get(ID)?.state).toBe("ready");
+  });
+});
+
+// ── a refusal for credits on an order the app takes over (art-daddy/backlog#848) ─────────────────────────────────────
+//
+// The app hears an order's refusal for credits after a restart, or for a call that never answered in time, as well as live.
+// Whoever hears it, the person, the chat and an outside agent are told it in the app's own words: where paid plans are open
+// they name the Credits page as the one way to more credits and tell the agent to suggest no other; with billing off, the
+// words they always had. Never the server's bare words, which name no way out and read, to the agent, as a generation that
+// failed and may be made again.
+
+/** What the server's order desk fails an order with for each shape of refusal, with the numbers the order carries. */
+const REFUSED = {
+  "one request needs more than is left": {
+    code: "credit_limit_reached",
+    message: "This needs up to 24 credits and you have 5 left. Nothing was charged.",
+    retryable: false,
+    detail: { scope: "user", used: 495, limit: 500, requested: 24, remaining: 5 },
+  },
+  "the credits are used up": {
+    code: "credit_limit_reached",
+    message: "You are out of credits. Nothing was charged.",
+    retryable: false,
+    detail: { scope: "user", used: 500, limit: 500 },
+  },
+};
+const REFUSAL_SHAPES = Object.keys(REFUSED) as (keyof typeof REFUSED)[];
+
+/** Paid plans open for the account, as the server's own /usage reply says. */
+async function plansOpen(): Promise<void> {
+  vi.stubGlobal(
+    "fetch",
+    async () =>
+      new Response(JSON.stringify(billingFixtures.samples.usage_free_account), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+  );
+  await refreshUsage();
+  vi.stubGlobal("fetch", server.fetch);
+  expect(getUsage().billing).toBeDefined();
+}
+
+/** The job ended on the app's refusal for credits, and everyone was told it in the same words: the ledger, the placeholder (which
+ *  then offers more credits), the chat's note, and an outside agent asking for the ref, who is never told to generate it again.
+ *  Nothing was charged or confirmed. Gives back the words, and what the outside agent was told. */
+async function expectTheAppsRefusal(ref: string): Promise<{ error: string; toTheAgent: string }> {
+  const [job] = await jobs();
+  expect(job).toMatchObject({ status: "failed", charged_credits: 0 });
+  expect(isCreditRefusal(job.error)).toBe(true);
+  expect((await clips()).find((c) => c.id === ref)).toMatchObject({
+    status: "failed",
+    error: job.error,
+  });
+  expect(pendingJobNotes(DIR)).toMatchObject([{ status: "failed", error: job.error }]);
+  const mcp = (await unresolvedRef({ store, surface: "mcp" }, ref, "unknown ref")) as Any;
+  expect(mcp.error).toContain(`'${ref}' failed to generate`);
+  expect(isCreditRefusal(mcp.error)).toBe(true);
+  expect(mcp.error).not.toMatch(/generate it again/i);
+  expect(server.calls.some((c) => c.includes("/ack"))).toBe(false);
+  return { error: job.error, toTheAgent: mcp.error };
+}
+
+/** Where paid plans are open: the words to say name the Credits page as the way to more credits, the agent is told once to suggest
+ *  no other way, and nothing it reads suggests one (src/test/waysAround.ts), the Discord included. */
+function expectCreditsTheOnlyWay({
+  error,
+  toTheAgent,
+}: {
+  error: string;
+  toTheAgent: string;
+}): void {
+  expect(wordsToSay(error)).toContain(MORE_ON_THE_CREDITS_PAGE);
+  expect(error.split(NO_OTHER_WAY)).toHaveLength(2);
+  expect(error).not.toContain(DISCORD_URL);
+  for (const read of [error, toTheAgent])
+    expect(waysAround(read, { allAboutCredits: true })).toEqual([]);
+}
+
+describe("a refusal for credits on an order the app takes over", () => {
+  describe.each(REFUSAL_SHAPES)("%s", (shape) => {
+    it("is told in the app's words, Credits the only way to more, when the app comes back after it was closed", async () => {
+      await plansOpen();
+      const ids = await closedMidGeneration("generate_image");
+      server.behaviour.failure = REFUSED[shape];
+      server.seed(ID, "generate_image", "failed");
+      await openProjectJobs(store);
+      await whenGenerationsSettle();
+
+      expectCreditsTheOnlyWay(await expectTheAppsRefusal(ids[0]));
+      expect(server.calls.filter((c) => c.startsWith("POST /ai/"))).toEqual([]);
+    });
+
+    it("is told in the same words for a call whose answer never came in time", async () => {
+      await plansOpen();
+      vi.useFakeTimers();
+      server.behaviour.outcome = "failed";
+      server.behaviour.failure = REFUSED[shape];
+      server.fault(/^POST \/ai/, 1, "hang-after");
+      const { media_refs } = await submitImage();
+      await vi.advanceTimersByTimeAsync(21 * 60_000);
+      await whenGenerationsSettle();
+
+      expectCreditsTheOnlyWay(await expectTheAppsRefusal(media_refs[0]));
+      expect(server.calls.filter((c) => c.startsWith("POST /ai/"))).toHaveLength(1); // never sent again
+    });
+  });
+
+  it("keeps the words it always had while billing is off: the Discord, where the credits are used up", async () => {
+    const ids = await closedMidGeneration("generate_image");
+    server.behaviour.failure = REFUSED["the credits are used up"];
+    server.seed(ID, "generate_image", "failed");
+    await openProjectJobs(store);
+    await whenGenerationsSettle();
+
+    const { error } = await expectTheAppsRefusal(ids[0]);
+    expect(error.split(DISCORD_URL)).toHaveLength(2);
+    expect(error).not.toContain(NO_OTHER_WAY);
+    expect(wordsToSay(error)).toBeNull();
   });
 });
 

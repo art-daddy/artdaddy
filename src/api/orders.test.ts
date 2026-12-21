@@ -335,7 +335,9 @@ describe("asking about an order", () => {
       );
     });
 
-    it("reach the error a waiting caller is given", async () => {
+    // An order's refusal for credits is the app's own credit wall wherever the app hears it (art-daddy/backlog#848): its words
+    // name the one way to more credits and its numbers stay on it, as a live call's 402 does.
+    it("reach the error a waiting caller is given, as the credit wall", async () => {
       server.behaviour.outcome = "failed";
       server.behaviour.failure = {
         code: "credit_limit_reached",
@@ -344,10 +346,31 @@ describe("asking about an order", () => {
         detail: wall,
       };
       server.seed(ID, "generate_image", "running");
+      const error = (await waitForOrder(ID).catch((e: unknown) => e)) as CreditLimitError;
+      expect(error).toBeInstanceOf(CreditLimitError);
+      expect(error.detail).toEqual(wall);
+      expect(error.message).toBe(new CreditLimitError(wall).message);
+    });
+
+    it("reach the error a collecting caller is given when the server's fresh word is the refusal, as the credit wall", async () => {
+      server.seed(ID, "generate_image", "ready", {});
+      const ready = await waitForOrder(ID);
+      const order = server.orders.get(ID)!;
+      order.state = "failed";
+      order.failure = { code: "credit_limit_reached", message: "No.", detail: wall };
+      const error = (await downloadOrderResult(ready).catch((e: unknown) => e)) as CreditLimitError;
+      expect(error).toBeInstanceOf(CreditLimitError);
+      expect(error.detail).toEqual(wall);
+    });
+
+    it("leave the server's own failure when it gave no numbers, and the balance is asked for", async () => {
+      server.behaviour.outcome = "failed";
+      server.behaviour.failure = { code: "credit_limit_reached", message: "No.", retryable: false };
+      server.seed(ID, "generate_image", "running");
       const error = (await waitForOrder(ID).catch((e: unknown) => e)) as OrderFailedError;
       expect(error).toBeInstanceOf(OrderFailedError);
-      expect(error.detail).toEqual(wall);
       expect(error.code).toBe("credit_limit_reached");
+      await vi.waitFor(() => expect(server.calls).toContain("GET /usage"));
     });
   });
 });

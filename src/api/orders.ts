@@ -15,8 +15,9 @@ import { ClientUpdateRequiredError } from "../update/updater";
 import { fetchCompatibleClient } from "../update/compatibility";
 import { authedFetch, notifyAuthFailure } from "./auth";
 import { apiBase } from "./config";
+import { creditWall } from "./creditWall";
 import { RateLimitError } from "./http";
-import { CreditLimitError } from "./usage";
+import { CreditLimitError, refreshUsage } from "./usage";
 
 /** The numbers the server accepts: the same rule as its `ORDER_ID`. */
 export const ORDER_ID = /^[A-Za-z0-9_-]{16,64}$/;
@@ -163,7 +164,8 @@ export class OrderResultUnavailableError extends Error {
 
 /** The server's own word on an order: the only things that end a job once the server has taken the order. Anything else that goes
  *  wrong afterwards (a dropped connection, a link that ran out, a full disk) is the app's own trouble, and the result, which has
- *  been charged for, is still there to be collected. The rate and credit limits are verdicts too, as the tools translate them. */
+ *  been charged for, is still there to be collected. The rate and credit limits are verdicts too, as the tools translate them; a
+ *  refusal for credits is the credit wall wherever the app hears it (failedOrder). */
 export function isOrderVerdict(e: unknown): boolean {
   return (
     e instanceof OrderFailedError ||
@@ -433,9 +435,22 @@ export async function orderKnownToServer(orderId: string, signal?: AbortSignal):
   }
 }
 
-/** Wait for an order to be ready and give it back. Throws the server's verdict if it failed, expired or was already collected,
- *  or `OrderNotFoundError`; throws `OrderWaitSuspended` when this build may no longer ask. Otherwise it keeps asking: nothing
- *  that only means the server is out of reach ends it. */
+/** The error a failed order ends with, wherever the app hears that it failed: live, after a restart, or for a call whose answer
+ *  never came (art-daddy/backlog#848). A refusal for credits is the credit wall, as a live call's 402 is: the balance hears of it
+ *  and its words name the one way to more credits, so no caller can show the agent the server's bare words, which name none.
+ *  Without numbers the account is not claimed to be over (it may be one request that costs more than what is left): the real
+ *  balance is asked for and the server's own failure stands. Any other failure is the server's own. */
+function failedOrder(error: OrderFailure): Error {
+  if (error.code === "credit_limit_reached") {
+    if (error.detail) return creditWall(error.detail);
+    void refreshUsage();
+  }
+  return new OrderFailedError(error.message, error.code, error.retryable, error.detail);
+}
+
+/** Wait for an order to be ready and give it back. Throws the server's verdict if it failed (a refusal for credits as the credit
+ *  wall, see failedOrder), expired or was already collected, or `OrderNotFoundError`; throws `OrderWaitSuspended` when this build
+ *  may no longer ask. Otherwise it keeps asking: nothing that only means the server is out of reach ends it. */
 export async function waitForOrder(
   orderId: string,
   opts: { signal?: AbortSignal } = {},
@@ -447,12 +462,7 @@ export async function waitForOrder(
       case "ready":
         return view as ReadyOrder;
       case "failed":
-        throw new OrderFailedError(
-          view.error!.message,
-          view.error!.code,
-          view.error!.retryable,
-          view.error!.detail,
-        );
+        throw failedOrder(view.error!);
       case "expired":
         throw new OrderExpiredError();
       case "collected":
@@ -546,13 +556,7 @@ export async function downloadOrderResult(
     if (fresh.state === "ready") view = fresh as ReadyOrder;
     else if (fresh.state === "collected") throw new OrderCollectedError();
     else if (fresh.state === "expired") throw new OrderExpiredError();
-    else if (fresh.state === "failed")
-      throw new OrderFailedError(
-        fresh.error!.message,
-        fresh.error!.code,
-        fresh.error!.retryable,
-        fresh.error!.detail,
-      );
+    else if (fresh.state === "failed") throw failedOrder(fresh.error!);
     // "running" cannot follow "ready"; were it to, the old link is simply tried again
   }
 }
