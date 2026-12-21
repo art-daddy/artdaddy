@@ -1402,7 +1402,7 @@
           },
           "project": {
             "type": "string",
-            "description": "Optional. Project id or path to copy; defaults to the current project."
+            "description": "Optional. Id (from list_projects) of the project to copy; defaults to the current project."
           }
         },
         "required": [],
@@ -2597,13 +2597,13 @@
     },
     {
       "name": "open_project",
-      "description": "Point the user to an existing project, by its `id` (from list_projects) or a directory path: confirms it exists and that this app can open it. It does NOT switch you or the user's screen: your tools keep acting on the current project. Tell the user to open it from their project list (File > Open Project). Over MCP, manage_project {action:'open', id} switches. Returns {id, name}.",
+      "description": "Point the user to an existing project, by its `id` (from list_projects; never a folder path): confirms it exists and that this app can open it. It does NOT switch you or the user's screen: your tools keep acting on the current project. Tell the user to open it from their project list (File > Open Project). Over MCP, manage_project {action:'open', id} switches. Returns {id, name}.",
       "parameters": {
         "type": "object",
         "properties": {
           "project": {
             "type": "string",
-            "description": "Project id (from list_projects) or a project directory path."
+            "description": "Project id, from list_projects (never a folder path)."
           }
         },
         "required": [
@@ -2782,7 +2782,7 @@
     },
     {
       "name": "rename_project",
-      "description": "Rename a project. Defaults to the CURRENT project when `project` is omitted; otherwise pass a project id (from list_projects) or a directory path. The project's id and folder are unchanged. Returns {id, name, path}.",
+      "description": "Rename a project. Defaults to the CURRENT project when `project` is omitted; otherwise pass its id (from list_projects; never a folder path). The project's id and folder are unchanged. Returns {id, name}.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -2792,7 +2792,7 @@
           },
           "project": {
             "type": "string",
-            "description": "Optional. Project id or path; defaults to the current project."
+            "description": "Optional. Project id (from list_projects); defaults to the current project."
           }
         },
         "required": [
