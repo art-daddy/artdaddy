@@ -46,6 +46,7 @@ import { resolveFit } from "./renderPlan";
 import { fitRects } from "../preview/scene";
 import { brandRatio, watermarkFile } from "./branding";
 import type { ExportOptions } from "./exportOptions";
+import { readExportCall } from "./exportToolArgs";
 import { emptyTimeline, type Timeline } from "./model";
 import {
   buildAudioRenderCommand,
@@ -402,15 +403,20 @@ afterAll(async () => {
 });
 
 describe("streaming delivery settings conformance", () => {
-  const schema = paramSchema("export") as Any;
+  // Every Resolution and File size the `export` tool offers (its Advanced settings), read through the tool's own door into the exporter's arguments, so each value a call can name is
+  // held to the file it delivers.
+  const advanced = (paramSchema("export") as Any).properties.advanced.properties;
   const cases = [
-    ...(schema.properties.resolution.enum as string[]).map((value) => ({
-      kind: "resolution",
-      value,
-    })),
-    ...(schema.properties.quality.enum as string[]).map((value) => ({ kind: "quality", value })),
-    ...[24, 60].map((value) => ({ kind: "fps", value: String(value) })),
+    ...(advanced.resolution.enum as string[]).map((value) => ({ kind: "resolution", value })),
+    ...(advanced.file_size.enum as string[]).map((value) => ({ kind: "file_size", value })),
+    ...[24, 60].map((value) => ({ kind: "frame_rate", value: String(value) })),
   ];
+  const exporterArgs = (setting: Record<string, unknown>): Partial<ExportOptions> => {
+    const read = readExportCall({ advanced: setting }, undefined, false);
+    if (!read.ok) throw new Error(read.error);
+    return read.args as Partial<ExportOptions>;
+  };
+  // Keyed by the exporter's quality behind each File size word.
   const qualityOutcomes = new Map<string, { error: number; bytes: number }>();
   let base: Timeline;
   let referencePixels: Buffer;
@@ -454,7 +460,7 @@ describe("streaming delivery settings conformance", () => {
   });
 
   afterAll(() => {
-    if (qualityOutcomes.size === (schema.properties.quality.enum as string[]).length) {
+    if (qualityOutcomes.size === (advanced.file_size.enum as string[]).length) {
       expect(qualityOutcomes.get("high")!.error).toBeLessThan(qualityOutcomes.get("medium")!.error);
       expect(qualityOutcomes.get("medium")!.error).toBeLessThan(qualityOutcomes.get("low")!.error);
       expect(qualityOutcomes.get("high")!.bytes).toBeGreaterThan(qualityOutcomes.get("low")!.bytes);
@@ -469,14 +475,13 @@ describe("streaming delivery settings conformance", () => {
       });
       const options: ExportOptions = {
         engine: "partition-pipes-v1",
-        maxDurationSec: kind === "fps" ? 0.5 : 0.1,
+        maxDurationSec: kind === "frame_rate" ? 0.5 : 0.1,
+        ...exporterArgs(
+          kind === "frame_rate"
+            ? { frame_rate: Number(value), resolution: "480p" }
+            : { [kind]: value },
+        ),
       };
-      if (kind === "resolution") options.resolution = value as ExportOptions["resolution"];
-      if (kind === "quality") options.quality = value as ExportOptions["quality"];
-      if (kind === "fps") {
-        options.fps = Number(value);
-        options.resolution = "480p";
-      }
       const output = await renderLossless(
         base,
         `delivery-${kind}-${value}`,
@@ -500,9 +505,9 @@ describe("streaming delivery settings conformance", () => {
       expect(metadata.code, metadata.stderr).toBe(0);
       const actual = JSON.parse(metadata.stdout);
       const video = actual.streams[0];
-      const fps = kind === "fps" ? Number(value) : FPS;
+      const fps = kind === "frame_rate" ? Number(value) : FPS;
       const shortSide =
-        kind === "fps"
+        kind === "frame_rate"
           ? 480
           : kind === "resolution" && value !== "source"
             ? Math.min(2160, Number.parseInt(value, 10))
@@ -531,12 +536,13 @@ describe("streaming delivery settings conformance", () => {
         pixels.some((pixel) => pixel > 64),
         "delivery produced no visible detail",
       ).toBe(true);
-      if (kind === "quality") {
+      if (kind === "file_size") {
+        expect(options.quality, `no exporter quality behind File size '${value}'`).toBeDefined();
         expect(pixels.length).toBe(referencePixels.length);
         let error = 0;
         for (let index = 0; index < pixels.length; index++)
           error += (pixels[index] - referencePixels[index]) ** 2;
-        qualityOutcomes.set(value, {
+        qualityOutcomes.set(options.quality!, {
           error: error / pixels.length,
           bytes: (await fsp.stat(output)).size,
         });
