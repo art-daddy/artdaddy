@@ -12,6 +12,7 @@
 // suggests a way around a credit limit while paid plans are open (art-daddy/backlog#848).
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 
 import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -194,18 +195,18 @@ interface Written {
 const CREDIT_WORDS_MODULE = "lib/outOfCredits";
 
 /** What every file of the app writes, by its path under src; and the constants in capitals whose value speaks of
- *  credits, so a file that shows one is read as writing it. */
-function walk(): { files: Map<string, Written>; aboutCredits: Map<string, string> } {
-  const parsed = sources(SRC).map((file) => {
+ *  credits, so a file that shows one is read as writing it. It gives the test worker a turn after each file, so the
+ *  worker still answers vitest while it walks: on a busy machine a walk that held it for a minute and a half failed a run
+ *  whose every test passed ("Timeout calling onTaskUpdate"). */
+async function walk(): Promise<{ files: Map<string, Written>; aboutCredits: Map<string, string> }> {
+  const parsed: ts.SourceFile[] = [];
+  for (const file of sources(SRC)) {
     const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-    return ts.createSourceFile(
-      file,
-      readFileSync(file, "utf8"),
-      ts.ScriptTarget.Latest,
-      true,
-      kind,
+    parsed.push(
+      ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true, kind),
     );
-  });
+    await nextTurn();
+  }
   // A constant of the same name in two modules is not read: it stands in.
   const declared = new Map<string, ts.Expression | null>();
   for (const file of parsed)
@@ -292,6 +293,7 @@ function walk(): { files: Map<string, Written>; aboutCredits: Map<string, string
     };
     visit(file);
     files.set(path.relative(SRC, file.fileName).split(path.sep).join("/"), written);
+    await nextTurn();
   }
   return { files, aboutCredits };
 }
@@ -299,7 +301,7 @@ function walk(): { files: Map<string, Written>; aboutCredits: Map<string, string
 let walked: ReturnType<typeof walk> | undefined;
 /** The walk, once for this file: it parses the whole app, which takes seconds and far more on a busy machine. */
 function walkOnce(): ReturnType<typeof walk> {
-  if (walked === undefined) walked = walk();
+  walked ??= walk();
   return walked;
 }
 /** How long a test that walks the app may take (toolCardWords.test.tsx reads the app the same way). */
@@ -395,8 +397,8 @@ afterEach(() => {
 describe("out of credits names one place, the Credits screen", () => {
   it(
     "every file that writes words about running out of credits is listed with the place they name",
-    () => {
-      const { files, aboutCredits } = walkOnce();
+    async () => {
+      const { files, aboutCredits } = await walkOnce();
       const producers = producersOf(files, aboutCredits);
       const unlisted = [...producers.keys()].filter((file) => !(file in PRODUCERS));
       expect(
@@ -442,8 +444,8 @@ describe("out of credits names one place, the Credits screen", () => {
 
   it(
     "no string in the app names the pricing webpage or the screen's old name",
-    () => {
-      const { files } = walkOnce();
+    async () => {
+      const { files } = await walkOnce();
       const named: string[] = [];
       for (const [file, written] of files)
         for (const { text, line } of written.said)
@@ -456,8 +458,8 @@ describe("out of credits names one place, the Credits screen", () => {
 
   it(
     "only the Credits screen's own footer links to the pricing webpage",
-    () => {
-      const { files } = walkOnce();
+    async () => {
+      const { files } = await walkOnce();
       const linking = [...files].filter(([, w]) => w.pricingLink.length).map(([file]) => file);
       expect(linking).toEqual(PRICING_LINK_SHOWN_IN);
     },
@@ -690,7 +692,7 @@ describe("nothing the agent reads suggests a way around a credit limit", () => {
   it(
     "no string the app writes puts a way around next to credits, but words only a person reads on a screen",
     async () => {
-      const { files } = walkOnce();
+      const { files } = await walkOnce();
       const found = new Map<string, string>();
       for (const [file, written] of files)
         for (const { text, line } of written.said)
