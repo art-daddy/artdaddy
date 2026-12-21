@@ -217,6 +217,8 @@ export const FOR_THE_MODEL: readonly string[] = [
   "This does NOT switch you or the user's screen",
   "Tell the user the new project is in their project list.",
   "manage_project {action:'open', id} switches.)",
+  // tools/projectRef.ts
+  "Call list_projects for each project's id",
   // tools/read/folder.ts
   "Read a subfolder's path to look inside it, or use find.]",
   // tools/read/lines.ts
