@@ -5,14 +5,18 @@ import type { Attachment } from "../api/types";
 import { buildPlayheadMention, buildRangeMention, type Mention } from "../timeline/mentions";
 import {
   __resetComposer,
+  beginAttach,
   chatDraft,
   composerHasDraft,
+  dropChatDraft,
   editChatDraft,
   EMPTY_DRAFT,
   isDraft,
   keepHomeDraft,
   keptHomeDraft,
+  putBackRestoredPrompt,
   switchChatDraft,
+  takeBackRestoredPrompt,
   useComposer,
   type DraftContent,
 } from "./composer";
@@ -158,6 +162,160 @@ describe("the chats of a project, each with its own box", () => {
         }
       }),
     );
+  });
+});
+
+// Review of art-daddy/artdaddy#261: a file on its way in (an import, a document being read) belongs to the chat it was
+// attached in, never to whichever chat is on screen when it comes in.
+describe("a file on its way into a chat's box", () => {
+  const file = (n: number): Attachment => ({
+    path: `media_${n}`,
+    kind: "video",
+    caption: `clip${n}.mp4`,
+  });
+
+  it("comes in to the box it was attached in once that chat is put away, not to the chat on screen", () => {
+    const land = beginAttach("p1");
+    switchChatDraft("p1", "chat-a", "chat-b");
+    editChatDraft("p1", (d) => ({ ...d, text: "chat B's note" }));
+    land([file(1)]);
+    expect(chatDraft("p1")).toEqual(draftOf("chat B's note"));
+    switchChatDraft("p1", "chat-b", "chat-a");
+    expect(chatDraft("p1")).toEqual(draftOf("", [file(1)]));
+  });
+
+  it("goes with its chat when that chat is deleted, and lands nowhere", () => {
+    editChatDraft("p1", (d) => ({ ...d, text: "use this" }));
+    const land = beginAttach("p1");
+    switchChatDraft("p1", "chat-a", "chat-b");
+    dropChatDraft("p1", "chat-a");
+    land([file(1)]);
+    expect(chatDraft("p1")).toEqual(EMPTY_DRAFT);
+    switchChatDraft("p1", "chat-b", "chat-a");
+    expect(chatDraft("p1")).toEqual(EMPTY_DRAFT);
+  });
+
+  it("comes in to the box of the chat it was attached in, wherever that box went, however chats are opened, put away, dropped and deleted", () => {
+    const chats = ["a", "b", "c"];
+    const step = fc.oneof(
+      fc.record({ kind: fc.constant("type" as const) }),
+      fc.record({ kind: fc.constant("attach" as const) }),
+      fc.record({ kind: fc.constant("land" as const), pick: fc.nat(), fails: fc.boolean() }),
+      fc.record({
+        kind: fc.constant("open" as const),
+        to: fc.constantFrom(...chats),
+        drop: fc.boolean(),
+      }),
+      fc.record({ kind: fc.constant("delete" as const), chat: fc.constantFrom(...chats) }),
+    );
+    fc.assert(
+      // Long enough runs that a file often comes in while another chat's box is open.
+      fc.property(fc.array(step, { maxLength: 30, size: "medium" }), (steps) => {
+        __resetComposer();
+        // The files each chat's box must hold, in order, and each file still on its way with the chat whose box it
+        // belongs to (none once that chat was deleted).
+        const must = new Map<string, string[]>();
+        const coming: { land: (files: readonly Attachment[]) => void; chat: string | null }[] = [];
+        let current = "a";
+        let made = 0;
+        for (const s of steps) {
+          if (s.kind === "type") editChatDraft("p1", (d) => ({ ...d, text: `${d.text} word` }));
+          else if (s.kind === "attach") coming.push({ land: beginAttach("p1"), chat: current });
+          else if (s.kind === "land") {
+            if (!coming.length) continue;
+            const t = coming.splice(s.pick % coming.length, 1)[0];
+            const f = file(made++);
+            t.land(s.fails ? [] : [f]);
+            if (t.chat !== null && !s.fails)
+              must.set(t.chat, [...(must.get(t.chat) ?? []), f.path]);
+          } else if (s.kind === "open") {
+            if (s.to === current) continue;
+            if (s.drop) {
+              // A chat with no messages is dropped: its box goes with the person, files on their way included.
+              switchChatDraft("p1", null, s.to);
+              must.set(s.to, [...(must.get(s.to) ?? []), ...(must.get(current) ?? [])]);
+              must.delete(current);
+              for (const t of coming) if (t.chat === current) t.chat = s.to;
+            } else switchChatDraft("p1", current, s.to);
+            current = s.to;
+          } else {
+            if (s.chat === current) continue; // the chat on screen is never deleted
+            dropChatDraft("p1", s.chat);
+            must.delete(s.chat);
+            for (const t of coming) if (t.chat === s.chat) t.chat = null;
+          }
+        }
+        for (const chat of [...chats.filter((c) => c !== current), current]) {
+          if (chat !== current) switchChatDraft("p1", current, chat);
+          current = chat;
+          const held = chatDraft("p1");
+          expect(
+            held.attachments.map((a) => a.path),
+            `chat ${chat}`,
+          ).toEqual(must.get(chat) ?? []);
+          expect(held.incoming?.length ?? 0, `chat ${chat} still waits`).toBe(
+            coming.filter((t) => t.chat === chat).length,
+          );
+        }
+      }),
+    );
+  });
+});
+
+// Review of art-daddy/artdaddy#261: Undo restore takes the prompt the restore handed back out of the box only while the
+// box is exactly as the restore left it; it never takes what the person typed or attached since.
+describe("what Undo restore takes back out of the box", () => {
+  const prompt = { text: "make it shorter", attachments: [image] };
+  const video: Attachment = { path: "media_v", kind: "video", caption: "v.mp4" };
+
+  it("takes the prompt out of a box just as the restore left it, even put away and opened again", () => {
+    putBackRestoredPrompt("p1", "chat-a", prompt);
+    expect(chatDraft("p1")).toEqual(draftOf("make it shorter", [image]));
+    switchChatDraft("p1", "chat-a", "chat-b");
+    switchChatDraft("p1", "chat-b", "chat-a");
+    takeBackRestoredPrompt("p1", "chat-a");
+    expect(chatDraft("p1")).toEqual(EMPTY_DRAFT);
+  });
+
+  it("never takes anything done in the box after the restore, the same words typed again included", () => {
+    const edits: Record<string, () => void> = {
+      "the same words again": () => {
+        editChatDraft("p1", (d) => ({ ...d, text: "" }));
+        editChatDraft("p1", (d) => ({ ...d, text: prompt.text }));
+      },
+      "more words": () => editChatDraft("p1", (d) => ({ ...d, text: `${d.text}, with a title` })),
+      "a file attached": () => beginAttach("p1")([video]),
+      "a file on its way": () => void beginAttach("p1"),
+      "its file removed": () => editChatDraft("p1", (d) => ({ ...d, attachments: [] })),
+      "a chip added": () => editChatDraft("p1", (d) => ({ ...d, mentions: [chip] })),
+    };
+    fc.assert(
+      fc.property(
+        fc.array(fc.constantFrom(...Object.keys(edits)), { minLength: 1, maxLength: 4 }),
+        fc.boolean(),
+        (done, remade) => {
+          __resetComposer();
+          putBackRestoredPrompt("p1", "chat-a", prompt);
+          if (remade) {
+            switchChatDraft("p1", "chat-a", "chat-b");
+            switchChatDraft("p1", "chat-b", "chat-a");
+          }
+          for (const e of done) edits[e]();
+          const held = chatDraft("p1");
+          takeBackRestoredPrompt("p1", "chat-a");
+          expect(chatDraft("p1")).toBe(held);
+        },
+      ),
+    );
+  });
+
+  it("leaves a file that was on its way at the restore to come in after it", () => {
+    const land = beginAttach("p1");
+    putBackRestoredPrompt("p1", "chat-a", prompt);
+    takeBackRestoredPrompt("p1", "chat-a");
+    expect(chatDraft("p1").text).toBe("");
+    land([video]);
+    expect(chatDraft("p1")).toEqual(draftOf("", [video]));
   });
 });
 

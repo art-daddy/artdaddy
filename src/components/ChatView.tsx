@@ -25,11 +25,12 @@ import {
 } from "../lib/upload";
 import { useChat } from "../store/chat";
 import {
+  beginAttach,
   chatDraft,
   editChatDraft,
   isDraft,
-  noteRestoredPrompt,
-  takeRestoredPrompt,
+  putBackRestoredPrompt,
+  takeBackRestoredPrompt,
   useChatDraft,
   useComposer,
 } from "../store/composer";
@@ -211,10 +212,10 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   const verifyAuth = useAuth((s) => s.verify);
   const aiReady = aiStatus === "unlocked";
   // What this project's box holds lives in store/composer.ts, not here: a box made again (the profile and Back, the
-  // Assistant hidden and shown, the Credits screen and Back) starts from it, a file that comes in after the box went is
-  // put there, and each chat of the project keeps its own (store/chat.ts swaps them as chats are opened).
+  // Assistant hidden and shown, the Credits screen and Back) starts from it, and each chat of the project keeps its own
+  // (store/chat.ts swaps them as chats are opened).
   const draftKey = projectId ?? "";
-  const { text, attachments } = useChatDraft(draftKey);
+  const { text, attachments, incoming } = useChatDraft(draftKey);
   const setText = useCallback(
     (next: string | ((prev: string) => string)) =>
       editChatDraft(draftKey, (d) => ({
@@ -231,10 +232,11 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
       })),
     [draftKey],
   );
-  const [uploading, setUploading] = useState(false);
-  // The documents the reader is reading now (store/documentReader.ts), by name: each shows on its chip until it is
-  // attached, and nothing is sent before they are.
-  const [readingDocs, setReadingDocs] = useState<string[]>([]);
+  // A file on its way in (an import, on the paperclip; a document the reader is reading, on its chip) is the box's too:
+  // it comes in to the box it was attached in, wherever that box has gone by then (store/composer.ts beginAttach), and a
+  // box made again still waits for it. Nothing is sent before it is attached.
+  const uploading = incoming?.some((t) => t.reading === undefined) ?? false;
+  const readingDocs = (incoming ?? []).flatMap((t) => (t.reading === undefined ? [] : [t.reading]));
   const [dragOver, setDragOver] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const composerRef = useRef<HTMLTextAreaElement>(null);
@@ -396,12 +398,6 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     else if (picker?.fromAt) setPicker(null);
   };
 
-  const addAttachments = useCallback(
-    (uploaded: { id: string; name: string }[]) =>
-      setAttachments((prev) => [...prev, ...attachmentsFromUploads(uploaded)]),
-    [setAttachments],
-  );
-
   // The footage they chose on the start screen comes in as soon as the project is open, before anything is
   // sent: an import needs the open project's store, so it could not happen on the start screen, and the first
   // message waits for it (above) so that it goes out with the footage attached (T-30).
@@ -412,7 +408,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     if (!projectId || !storeReady) return;
     const footage = takeFirstFootage(projectId);
     if (!footage.length) return;
-    setUploading(true);
+    const land = beginAttach(projectId);
     void importFootage(projectId, footage)
       .then((landed) => {
         // They left this project while it came in. Its footage is in its library, but the first message must
@@ -421,14 +417,14 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
           discardFirstPrompt(projectId);
           return;
         }
-        addAttachments(landed);
         // None of it came in (the importer said why): their text waits in the composer, and nothing goes to
         // the agent without the footage they chose.
         if (landed.length === 0) discardFirstPrompt(projectId);
+        else land(attachmentsFromUploads(landed));
       })
       .catch(() => discardFirstPrompt(projectId))
-      .finally(() => setUploading(false));
-  }, [projectId, storeReady, addAttachments]);
+      .finally(() => land([]));
+  }, [projectId, storeReady]);
 
   // Documents go to the reader (store/documentReader.ts) one at a time, each on its own chip while it is read; what
   // the reader gives back is attached, and why it could not be is said. A project left meanwhile gets none of them.
@@ -436,31 +432,27 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     async (paths: readonly string[]) => {
       const pid = projectId ?? null;
       for (const p of paths) {
-        const name = p.split(/[\\/]/).pop() || p;
-        setReadingDocs((prev) => [...prev, name]);
+        const land = beginAttach(pid ?? "", p.split(/[\\/]/).pop() || p);
         try {
           const got = await attachDocument(p, pid);
           if ((liveProject.current ?? null) !== pid) continue;
-          if (got.ok) setAttachments((prev) => [...prev, got.attachment]);
+          if (got.ok) land([got.attachment]);
           else useProjectNotice.getState().notify(got.reason);
         } finally {
-          setReadingDocs((prev) => {
-            const i = prev.indexOf(name);
-            return i < 0 ? prev : [...prev.slice(0, i), ...prev.slice(i + 1)];
-          });
+          land([]);
         }
       }
     },
-    [projectId, setAttachments],
+    [projectId],
   );
 
   const uploadFiles = async (files: File[]) => {
     if (!projectId || files.length === 0) return;
-    setUploading(true);
+    const land = beginAttach(projectId);
     try {
       // Through the shared importer, which REPORTS a failure. Importing here directly is how
       // a rejected attach became an unhandled rejection and the user saw nothing at all.
-      addAttachments(await importFiles(projectId, files));
+      land(attachmentsFromUploads(await importFiles(projectId, files)));
     } catch (e) {
       // uploadFiles reports per-FILE failures; this catches a throw of the boundary itself, which
       // would otherwise be an unhandled rejection and show the user nothing at all.
@@ -468,7 +460,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
         .getState()
         .notify(`Couldn't attach: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
-      setUploading(false);
+      land([]);
     }
   };
 
@@ -486,24 +478,24 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
         projectId,
       );
       if (!media.length) return;
-      setUploading(true);
+      const land = beginAttach(projectId);
       void importPaths(projectId, media)
-        .then(addAttachments)
-        .finally(() => setUploading(false));
+        .then((uploaded) => land(attachmentsFromUploads(uploaded)))
+        .finally(() => land([]));
     });
     const offOver = onOsDragOver((d) => setDragOver(d?.target === "chat"));
     return () => {
       off();
       offOver();
     };
-  }, [projectId, addAttachments, attachDocuments]);
+  }, [projectId, attachDocuments]);
 
   /** Desktop opens the OS dialog; the hidden input is the WEB fallback only — a file input
    *  never opens on macOS while the window keeps native drag-drop. Documents go to the reader, the rest into the
    *  library by reference. */
   const onAttachClick = async () => {
     if (!projectId) return;
-    setUploading(true);
+    const land = beginAttach(projectId);
     let documents: string[] = [];
     try {
       const picked = await pickAttachPaths();
@@ -513,13 +505,13 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
       }
       documents = picked.filter((p) => isDocumentPath(p));
       const media = picked.filter((p) => !isDocumentPath(p));
-      if (media.length) addAttachments(await importPaths(projectId, media));
+      if (media.length) land(attachmentsFromUploads(await importPaths(projectId, media)));
     } catch (e) {
       useProjectNotice
         .getState()
         .notify(`Couldn't attach: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
-      setUploading(false);
+      land([]);
     }
     await attachDocuments(documents);
   };
@@ -607,13 +599,11 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     project_id: projectId ?? "",
     transcript_id: transcriptId ?? "",
   };
-  // The prompt a Restore Checkpoint handed back is noted with its chat (store/composer.ts), so Undo restore can take it
-  // out of the composer again, even one made again in between; another chat or project does not inherit it.
-  const putBack = (prompt: { text: string; attachments: Attachment[] }) => {
-    noteRestoredPrompt(draftKey, transcriptId, prompt.text);
-    setText(prompt.text);
-    setAttachments(prompt.attachments);
-  };
+  // The prompt a Restore Checkpoint handed back goes into the box noted with its chat (store/composer.ts), so Undo
+  // restore can take it out again while the box is still exactly as the restore left it, even one made again in
+  // between; another chat or project does not inherit it, and nothing typed or attached since is taken.
+  const putBack = (prompt: { text: string; attachments: Attachment[] }) =>
+    putBackRestoredPrompt(draftKey, transcriptId, prompt);
 
   // Restoring a checkpoint takes the conversation back to before that prompt, so the prompt
   // and everything after it leave the transcript and the text returns to the composer, ready
@@ -624,14 +614,10 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     if (prompt) putBack(prompt);
   };
 
-  // The prompt is back in the chat, so a composer still holding exactly it would send it twice.
+  // The prompt is back in the chat, so a composer still holding exactly what the restore put there would send it twice.
   const onUndoRestore = async (opts?: { confirmed?: boolean }) => {
     if (!(await undoRestore(opts))) return;
-    const restored = takeRestoredPrompt(draftKey, transcriptId);
-    if (restored !== null && chatDraft(draftKey).text === restored) {
-      setText("");
-      setAttachments([]);
-    }
+    takeBackRestoredPrompt(draftKey, transcriptId);
   };
 
   // What Undo restore brings back: the last restore, or a turn an older build's Undo hid at the chat's end.
@@ -652,9 +638,14 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   );
 
   // "Start a new chat" on the "Too long for this chat" card: the message that did not fit goes to the new chat's
-  // composer, so nothing has to be typed again.
+  // composer, so nothing has to be typed again. It is not a restore: no Undo restore takes it back out.
   const newChatWith = async (turn: (typeof turns)[number]) => {
-    if (await newChat()) putBack({ text: turn.userText, attachments: turn.attachments });
+    if (await newChat())
+      editChatDraft(draftKey, (d) => ({
+        ...d,
+        text: turn.userText,
+        attachments: turn.attachments,
+      }));
   };
 
   return (
