@@ -5,6 +5,7 @@ import { clampArgs, dropStrictNulls, numbersFromText } from "../contract/clamp";
 import { toolParams, unknownParams } from "../contract/params";
 import { toolDefinition, type RawTool } from "../contract";
 import { assertCompatibleClient } from "../update/compatibility";
+import { argumentsHelp } from "./projectRef";
 import {
   agentEventContext,
   createToolTrace,
@@ -59,9 +60,13 @@ export class ClientToolRegistry {
     }
     // Tool-call arguments are always a JSON object; anything else (null, array,
     // primitive) is malformed input -> reject gracefully instead of letting a
-    // handler dereference it and crash.
+    // handler dereference it and crash. Each refusal of the arguments ends with the
+    // tool's way to get them right, where it has one (argumentsHelp).
     if (rawArgs === null || typeof rawArgs !== "object" || Array.isArray(rawArgs)) {
-      return trace({ ok: false, error: `${name}: arguments must be an object.` });
+      return trace({
+        ok: false,
+        error: `${name}: arguments must be an object.${argumentsHelp(name)}`,
+      });
     }
     // Strict mode forces the model to emit EVERY declared property, so "I'm not
     // setting this" arrives as an explicit null. Normalise that back to absent
@@ -77,7 +82,7 @@ export class ClientToolRegistry {
       const allowed = toolParams(name).join(", ") || "(none)";
       return trace({
         ok: false,
-        error: `${name}: unknown param(s) ${unknown.join(", ")}. Allowed: ${allowed}.`,
+        error: `${name}: unknown param(s) ${unknown.join(", ")}. Allowed: ${allowed}.${argumentsHelp(name)}`,
       });
     }
     // Deliberately NOT symmetrical: there is no required-param gate here. The schema already

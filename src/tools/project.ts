@@ -28,6 +28,7 @@ import { runProjectMutation, withProjectLock } from "./coordinator";
 import type { MutationOrigin } from "../project/MutationGate";
 import { releaseCopiedWork } from "../project/copiedWork";
 import { isSafeProjectId } from "./dataRoot";
+import { projectNotFound, projectRefProblem, refuseProjectRef } from "./projectRef";
 import { isProjectScratch } from "./tempNames";
 import { importingField, readWithImporting } from "./importing";
 
@@ -828,32 +829,28 @@ async function currentName(ctx: ClientToolContext, reg: ProjectRegistry): Promis
     return pid;
   }
 }
-/** Resolve a model-supplied project id OR directory path to a CONTAINED project id
- *  (a bare simple name), or "" when the ref is unsafe / unresolvable. Ports
- *  _resolve_pid, hardened: a traversal-shaped ref (`../../x`) never survives, so
- *  every caller that derives a path from the result stays inside the projects root. */
-async function resolvePid(ctx: ClientToolContext, ref: string): Promise<string> {
-  const s = (ref || "").trim();
-  if (!s) return "";
-  // A real directory path resolves to its final segment; a bare ref is taken as-is.
-  const candidate = (await looksLikeExistingDir(ctx, s)) ? baseName(s) : s;
-  return isSafeProjectId(candidate) ? candidate : "";
+/** The id of a project the agent named: only the id list_projects gives, never a folder (refs, never paths). A
+ *  folder used to stand for the project in it, which found one only while it sat in its default folder (Save As
+ *  moves a project to a folder the user names), so an agent learnt to guess folders (art-daddy/backlog#745). Never
+ *  touches the filesystem: on desktop `exists` THROWS for a path outside the fs scope, a bare id included, which is
+ *  how a probe here once failed every id list_projects handed out. An unsafe ref (`../../x`) never survives, so a
+ *  path derived from the result stays inside the projects root. */
+function projectIdOf(ref: string): { id: string } | { problem: string } {
+  const problem = projectRefProblem(ref, isSafeProjectId);
+  return problem === null ? { id: ref } : { problem };
 }
-
-/** Is this ref an existing directory? Answers the question WITHOUT letting the
- *  filesystem veto the caller, because on desktop `exists` THROWS for any path the
- *  fs scope disallows — which includes a bare project id (not an absolute path at
- *  all). Probing one surfaced Tauri's "forbidden path: <id>" out of open_project /
- *  delete_project for every id `list_projects` hands the model; the in-memory test
- *  fs returns false there, so the whole class looked healthy. Only PATH-shaped refs
- *  are worth a probe, and a rejected probe means "not a usable path", never a fault. */
-async function looksLikeExistingDir(ctx: ClientToolContext, ref: string): Promise<boolean> {
-  if (!/[/\\]/.test(ref)) return false;
-  try {
-    return await ctx.store.exists(ref);
-  } catch {
-    return false;
+/** The project rename_project / duplicate_project act on: the one named, or the current one when none is. */
+async function namedOrCurrent(
+  ctx: ClientToolContext,
+  project: unknown,
+): Promise<{ id: string; ref: string } | { problem: string }> {
+  if (project === undefined || project === null || project === "") {
+    const id = await currentPid(ctx);
+    return { id, ref: id };
   }
+  const ref = String(project).trim();
+  const named = projectIdOf(ref);
+  return "id" in named ? { id: named.id, ref } : named;
 }
 
 export async function listProjectsTool(
@@ -907,12 +904,12 @@ export async function newProjectTool(args: Args, ctx: ClientToolContext | null):
 export async function openProjectTool(args: Args, ctx: ClientToolContext | null): Promise<Result> {
   if (!ctx) return NOT_READY;
   const ref = typeof args.project === "string" ? args.project.trim() : "";
-  if (!ref) return { ok: false, error: "project id or path is required" };
+  const named = projectIdOf(ref);
+  if ("problem" in named) return refuseProjectRef("open_project", named.problem);
+  const pid = named.id;
   const reg = await regOf(ctx);
-  const pid = await resolvePid(ctx, ref);
-  if (!pid) return { ok: false, error: `unknown or invalid project: ${ref}` };
   const dir = await reg.dirFor(pid);
-  if (!(await ctx.store.exists(dir))) return { ok: false, error: `project not found: ${ref}` };
+  if (!(await ctx.store.exists(dir))) return refuseProjectRef("open_project", projectNotFound(ref));
   const opened = await reg.openProjectData(pid);
   if (!opened.ok) {
     return {
@@ -990,11 +987,12 @@ export async function renameProjectTool(
   const name = typeof args.name === "string" ? args.name.trim() : "";
   if (!name) return { ok: false, error: "name is required" };
   const reg = await regOf(ctx);
-  const pid = args.project ? await resolvePid(ctx, String(args.project)) : await currentPid(ctx);
-  if (!pid) return { ok: false, error: "no project to rename" };
+  const named = await namedOrCurrent(ctx, args.project);
+  if ("problem" in named) return refuseProjectRef("rename_project", named.problem);
+  const pid = named.id;
   const dir = await reg.dirFor(pid);
   if (!(await ctx.store.exists(dir)))
-    return { ok: false, error: `project not found: ${args.project ?? pid}` };
+    return refuseProjectRef("rename_project", projectNotFound(named.ref));
   await reg.updateProject(pid, (pj) => ({ ...pj, name, modifiedAt: nowIso() }), {
     origin: ctx.origin,
     signal: ctx.signal,
@@ -1014,11 +1012,12 @@ export async function duplicateProjectTool(
 ): Promise<Result> {
   if (!ctx) return NOT_READY;
   const reg = await regOf(ctx);
-  const pid = args.project ? await resolvePid(ctx, String(args.project)) : await currentPid(ctx);
-  if (!pid) return { ok: false, error: "no project to duplicate" };
+  const named = await namedOrCurrent(ctx, args.project);
+  if ("problem" in named) return refuseProjectRef("duplicate_project", named.problem);
+  const pid = named.id;
   const src = await reg.dirFor(pid);
   if (!(await ctx.store.exists(src)))
-    return { ok: false, error: `project not found: ${args.project ?? pid}` };
+    return refuseProjectRef("duplicate_project", projectNotFound(named.ref));
   const srcPj = await reg.readProject(pid);
   const srcName = typeof srcPj.name === "string" ? srcPj.name : pid;
   const name = (typeof args.name === "string" && args.name.trim()) || `${srcName} copy`;
@@ -1045,10 +1044,12 @@ export async function deleteProjectTool(
   if (!ref)
     return {
       ok: false,
-      error: "project id or path is required (delete never defaults to the open project)",
+      error: "project id is required (delete never defaults to the open project)",
     };
   const reg = await regOf(ctx);
-  const pid = await resolvePid(ctx, ref);
+  const named = projectIdOf(ref);
+  if ("problem" in named) return { ok: false, error: named.problem };
+  const pid = named.id;
   if (pid === (await currentPid(ctx))) {
     return {
       ok: false,
