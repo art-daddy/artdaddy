@@ -617,13 +617,16 @@ interface InstalledModel {
  *  that has begun is the person's, not its first asker's: it goes on when its last waiter leaves (it
  *  is fetched once, and a look stopped while it was coming took it from the indexer job asking for it
  *  in the same moment), and only the person's Cancel on the progress line stops it. One still queued
- *  behind another file's download is never started once nobody waits for it. */
+ *  behind another download is never started once nobody waits for it.
+ *
+ *  It is the only writer of its part file: it starts only after every install made before it has ended
+ *  ({@link installsUnderWay}), a stopped one that may still be writing included. */
 class ModelInstall {
   readonly ac = new AbortController();
   readonly promise: Promise<InstalledModel>;
   waiters = 0;
   settled = false;
-  /** The download itself has started (it was not, or is no longer, queued behind another file's). */
+  /** The download itself has started (it was not, or is no longer, queued behind another download). */
   begun = false;
   received = 0;
   /** The bytes the part file already held when the first attempt began; null before it. */
@@ -645,7 +648,12 @@ class ModelInstall {
   }
 }
 
+/** The install a request for each file joins. */
 const modelDownloads = new Map<string, ModelInstall>();
+/** Every install that has not ended, of any file, whether a request can still join it or not: one the person stopped
+ *  may still be writing its part (a write under way is not taken back), and only its end says it is done. A new install
+ *  starts after all of them, so no two downloads ever write at once, and never two to one part file. */
+const installsUnderWay = new Set<ModelInstall>();
 
 /** A waiter of a shared download left it (its own signal ended), while the download goes on for whoever else needs it.
  *  It reads exactly as the failure such a waiter was always told (what consumers of this text match on); only its class
@@ -760,13 +768,15 @@ export async function ensureWhisperModel(
   const key = `${path}\u0000${spec.sha256}`;
   const existing = modelDownloads.get(key);
   // One the person stopped that is still ending is not joined: its end is not this request's. This request gets a
-  // download of its own after it, which goes on from the part it kept.
+  // download of its own after it, which goes on from the part it kept (or finds the model, if the stopped one was
+  // already putting it in place).
   if (existing && !existing.ac.signal.aborted) return joinDownload(existing, ctx.signal);
 
   const policy = downloadPolicy;
-  // Two files never download at once: the one progress line, its Cancel and its failure card belong to the download
-  // under way, so a request for another file waits for the installs already in flight (one Cancel ends them all).
-  const ahead = [...modelDownloads.values()];
+  // One writer at a time: a new install starts when every install not yet ended has ended, however it ended. That is
+  // another file's download (the one progress line, its Cancel and its failure card belong to the download under way;
+  // one Cancel ends them all), and a stopped download of this file, which may still be writing its part.
+  const ahead = [...installsUnderWay];
   const install: ModelInstall = new ModelInstall(
     spec.bytes,
     (self) => {
@@ -777,13 +787,20 @@ export async function ensureWhisperModel(
         self.begun = true;
         return downloadModel(ctx, path, size, spec, fetchImpl, self, policy);
       };
-      return ahead.length === 0 ? start() : afterTheOthers(ahead, self).then(start);
+      if (ahead.length === 0) return start();
+      // What it waited for may have put this very file in place: a Cancel does not stop a download that is past its
+      // checksum and being moved into place.
+      return afterTheOthers(ahead, self).then(async (): Promise<InstalledModel> =>
+        (await validModel(ctx, path, spec)) ? { path, downloaded: false } : start(),
+      );
     },
     () => {
-      // A stopped install still ending may have been replaced under its key by the next request's (above).
+      installsUnderWay.delete(install);
+      // The next request's install takes the key of a stopped one that is still ending (above).
       if (modelDownloads.get(key) === install) modelDownloads.delete(key);
     },
   );
+  installsUnderWay.add(install);
   modelDownloads.set(key, install);
   return joinDownload(install, ctx.signal);
 }
@@ -810,12 +827,13 @@ function afterTheOthers(ahead: readonly ModelInstall[], self: ModelInstall): Pro
 export function cancelModelDownload(): void {
   // Remembered, so that the launch prefetch does not start it again behind his back (modelDecline.ts).
   declineModel();
-  for (const install of modelDownloads.values()) install.ac.abort();
+  for (const install of installsUnderWay) install.ac.abort();
 }
 
 /** Tests only: no download is under way, whatever a test left running (a waiting one is cancelled with it). */
 export function __resetModelDownloads(): void {
-  for (const install of modelDownloads.values()) install.ac.abort();
+  for (const install of installsUnderWay) install.ac.abort();
+  installsUnderWay.clear();
   modelDownloads.clear();
 }
 
