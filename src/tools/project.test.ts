@@ -1485,6 +1485,25 @@ describe("a project named the wrong way is refused with the way to name one (art
     expect(await readRegistry(fs)).toEqual(before);
   });
 
+  it("with no project open, rename_project and duplicate_project told of none say so and how to name one", async () => {
+    const { fs } = await walk();
+    const before = await readRegistry(fs);
+    const tools = new ClientToolRegistry();
+    registerProjectTools(tools, () => ({
+      store: new ProjectStoreAccess("", fs),
+      runner: { run: async () => ({ code: 0, stdout: "", stderr: "" }) },
+    }));
+    for (const [tool, args, verb] of [
+      ["rename_project", { name: "Renamed" }, "rename"],
+      ["duplicate_project", {}, "duplicate"],
+    ] as const) {
+      const result = await tools.run(tool, args);
+      expectTheWayToNameOne(tool, result, "no project while none is open");
+      expect(String((result as Any).error)).toMatch(new RegExp(`^no project to ${verb}\\. `));
+    }
+    expect(await readRegistry(fs)).toEqual(before);
+  });
+
   it("the project saved to a folder of the user's opens by the id list_projects gives", async () => {
     const { tools } = await walk();
     const listed = (await tools.run("list_projects", {})) as Any;
