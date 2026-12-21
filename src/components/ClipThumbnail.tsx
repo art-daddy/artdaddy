@@ -7,6 +7,7 @@ import {
   useState,
   useSyncExternalStore,
   type ReactElement,
+  type ReactNode,
   type SyntheticEvent,
 } from "react";
 
@@ -28,7 +29,7 @@ import type { Clip } from "../timeline/model";
 import { joinWords } from "../timeline/wordJoin";
 import { INTERNAL_DIR, type ProjectStoreAccess } from "../tools/store";
 import { wordsForThePerson } from "./jobNoteSummary";
-import { useNotEnoughCreditsOffer } from "./NotEnoughCreditsLink";
+import { saysNotEnoughCredits } from "./NotEnoughCreditsLink";
 
 /** library/<id>.<ext> -> internals/cache/thumbnails/<id>.jpg (or null if the source
  *  isn't a library clip). Falls back to the generated poster when absent. */
@@ -64,47 +65,76 @@ const NOT_ENOUGH_HEADLINE = "Not enough credits.";
  *  the whole sentence. */
 const PAUSED_HEADLINE = "Free AI paused.";
 
-/** A failed clip whose generation was refused for credits, where paid plans are open: the case in the words the other
- *  surfaces use and, under it, Get more credits. The case is the one the refusal was written for, as the job note and the
- *  tool card say it (credit limit reached, free AI paused for everyone, out of credits), never the case of the moment;
- *  or not enough credits for this request. The whole of what the person is told is the tooltip over both, so a clip too
- *  short for the case still says it. It sits over the clip's name, which would otherwise be drawn across the words.
- *  Anything else (another failure, or paid plans closed) draws `otherwise`: the failed clip it always was. */
+/** Whether paid plans are open for the account, as /usage last said. */
+export function usePlansOpen(): boolean {
+  return useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
+}
+
+/** What a clip whose generation failed for `reason` says of a refusal for credits, where paid plans are open: the case in
+ *  the words the other surfaces use (`headline`), and the whole of what the person is told (`told`). The case is the one
+ *  the refusal was written for, as the job note and the tool card say it (credit limit reached, free AI paused for
+ *  everyone, out of credits), never the case of the moment; or not enough credits for this request. Null for any other
+ *  failure, or where paid plans are closed. */
+export function creditRefusal(
+  reason: string | undefined,
+  plansOpen: boolean,
+): { headline: string; told: string } | null {
+  if (!plansOpen || !reason) return null;
+  const words = wordsForThePerson(reason);
+  const notEnough = saysNotEnoughCredits(words);
+  if (!notEnough && !isOutOfCredits(reason)) return null;
+  const said = notEnough ? NOT_ENOUGH_HEADLINE : (outOfCreditsHeadline(reason) ?? OUT_OF_CREDITS);
+  return {
+    headline: said === FREE_AI_PAUSED ? PAUSED_HEADLINE : said,
+    told: notEnough ? words : (wordsToSay(reason) ?? said),
+  };
+}
+
+/** A failed clip whose generation was refused for credits, where paid plans are open (`creditRefusal`): the case and,
+ *  under it, Get more credits. The whole of what the person is told is the tooltip over both and the name of what the
+ *  clip says, so a clip too short for the case still says it. A backdrop, never a lid: it is drawn over the clip's picture
+ *  and under `children` (an audio clip's volume line), its words over those, and it takes the pointer only on its offer,
+ *  so every control of the clip drawn after it stays seen and reachable (art-daddy/backlog#892). Anything else (another
+ *  failure, or paid plans closed) draws `otherwise` and `children`: the failed clip it always was. */
 export function CreditRefusedClip({
   reason,
   otherwise = null,
+  children = null,
 }: {
-  reason: string;
+  reason: string | undefined;
   otherwise?: ReactElement | null;
+  children?: ReactNode;
 }) {
-  const plans = useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
-  const words = wordsForThePerson(reason);
-  const notEnough = useNotEnoughCreditsOffer(words);
-  const outOfCredits = plans && isOutOfCredits(reason);
-  if (!notEnough && !outOfCredits) return otherwise;
-  const said = notEnough ? NOT_ENOUGH_HEADLINE : (outOfCreditsHeadline(reason) ?? OUT_OF_CREDITS);
-  const headline = said === FREE_AI_PAUSED ? PAUSED_HEADLINE : said;
+  const refusal = creditRefusal(reason, usePlansOpen());
+  if (!refusal)
+    return (
+      <>
+        {otherwise}
+        {children}
+      </>
+    );
   return (
-    <span className="pointer-events-none absolute inset-0 z-[1] flex flex-col justify-center overflow-hidden bg-red-950 px-2 text-[11px] leading-[14px] text-red-200">
-      <span
-        className="pointer-events-auto flex min-w-0 flex-col items-start"
-        title={notEnough ? words : (wordsToSay(reason) ?? said)}
-      >
-        <span className="max-w-full truncate font-semibold">{headline}</span>
-        {/* The clip drags on pointer down and selects on click: a click on the offer opens plans and does neither. */}
-        <button
-          type="button"
-          onPointerDown={stop}
-          onClick={(e) => {
-            e.stopPropagation();
-            requestBillingScreen("open");
-          }}
-          className="max-w-full truncate font-medium underline underline-offset-2 hover:opacity-80"
-        >
-          {GET_MORE_CREDITS}
-        </button>
+    <>
+      <span aria-hidden className="pointer-events-none absolute inset-0 bg-red-950" />
+      {children}
+      <span className="pointer-events-none absolute inset-0 flex flex-col justify-center overflow-hidden px-2 text-[11px] leading-[14px] text-red-200">
+        <span role="group" className="flex min-w-0 flex-col items-start" title={refusal.told}>
+          <span className="max-w-full truncate font-semibold">{refusal.headline}</span>
+          {/* The clip drags on pointer down and selects on click: a click on the offer opens plans and does neither. */}
+          <button
+            type="button"
+            onPointerDown={stop}
+            onClick={(e) => {
+              e.stopPropagation();
+              requestBillingScreen("open");
+            }}
+            className="pointer-events-auto max-w-full truncate font-medium underline underline-offset-2 hover:opacity-80"
+          >
+            {GET_MORE_CREDITS}
+          </button>
+        </span>
       </span>
-    </span>
+    </>
   );
 }
 

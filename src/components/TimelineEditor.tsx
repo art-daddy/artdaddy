@@ -40,7 +40,7 @@ import {
   importFileByReference,
   uploadFiles,
 } from "../lib/upload";
-import { ClipThumbnail, CreditRefusedClip } from "./ClipThumbnail";
+import { ClipThumbnail, CreditRefusedClip, creditRefusal, usePlansOpen } from "./ClipThumbnail";
 import { ClipWaveform } from "./ClipWaveform";
 import { AudioMeter } from "./AudioMeter";
 import { cn } from "./ui";
@@ -320,6 +320,7 @@ export default function TimelineEditor() {
   const mediaStatus = useEditor((s) => s.mediaStatus);
   const mediaErrors = useEditor((s) => s.mediaErrors);
   const mediaOffline = useEditor((s) => s.mediaOffline);
+  const plansOpen = usePlansOpen();
   // A Set because this is read once per drawn clip; `?? []` because a partially-built store
   // (tests, a project mid-load) has no offline list yet and a missing one is not "everything
   // is offline".
@@ -1657,6 +1658,13 @@ export default function TimelineEditor() {
                       const left = frameToX(inF, fps, zoom);
                       const width = Math.max(2, frameToX(outF, fps, zoom) - left);
                       const isSel = selectedIds.includes(id);
+                      const mediaRef = String(c.media_ref ?? "");
+                      const failed = mediaStatus?.[mediaRef] === "failed";
+                      // A clip refused for credits says so in place of its name, and its tooltip keeps the whole
+                      // sentence at any width (art-daddy/backlog#921).
+                      const refused = failed
+                        ? creditRefusal(mediaErrors?.[mediaRef], plansOpen)
+                        : null;
                       return (
                         <div
                           key={id}
@@ -1717,7 +1725,11 @@ export default function TimelineEditor() {
                             setMenu({ x: e.clientX, y: e.clientY, clipId: id });
                           }}
                           style={{ left: `${left}px`, width: `${width}px` }}
-                          title={clipLabel(c, mediaNames)}
+                          title={
+                            refused
+                              ? `${clipLabel(c, mediaNames)}\n${refused.told}`
+                              : clipLabel(c, mediaNames)
+                          }
                           className={cn(
                             "group absolute inset-y-0.5 cursor-grab overflow-hidden rounded border text-left text-[10px] leading-7 text-neutral-100",
                             isSel
@@ -1743,18 +1755,11 @@ export default function TimelineEditor() {
                               store={store}
                               clip={c}
                               kind={String(tr.kind ?? "")}
-                              status={mediaStatus?.[String(c.media_ref ?? "")]}
-                              reason={mediaErrors?.[String(c.media_ref ?? "")]}
+                              status={mediaStatus?.[mediaRef]}
+                              reason={mediaErrors?.[mediaRef]}
                             />
                           )}
-                          {/* A voiceover or music refused for credits says so as a failed picture does (any other
-                              audio keeps its waveform alone). */}
-                          {tr.kind === "audio" &&
-                            mediaStatus?.[String(c.media_ref ?? "")] === "failed" &&
-                            !!mediaErrors?.[String(c.media_ref ?? "")] && (
-                              <CreditRefusedClip reason={mediaErrors[String(c.media_ref ?? "")]} />
-                            )}
-                          {tr.kind !== "text" && (
+                          {tr.kind !== "text" && !refused && (
                             <span className="pointer-events-none relative block truncate px-2">
                               {/* The clip still occupies its span and still exports — it just
                                   draws nothing. Saying so on the clip is what separates
@@ -1768,30 +1773,36 @@ export default function TimelineEditor() {
                             </span>
                           )}
                           {tr.kind === "audio" && (
-                            <VolumeBand
-                              clip={c}
-                              clipId={id}
-                              inF={inF}
-                              outF={outF}
-                              preview={pv}
-                              onGrab={(keyT, bandTop, bandH, ev) =>
-                                startDrag(
-                                  {
-                                    mode: "volume-key",
-                                    clipId: id,
-                                    startX: localX(ev.clientX),
-                                    origIn: inF,
-                                    origOut: outF,
-                                    keyT,
-                                    bandTop,
-                                    bandH,
-                                  },
-                                  ev,
-                                )
-                              }
-                              onAdd={(at, gain) => void setKeyframe(id, "volume", at, gain)}
-                              toFrame={(clientX) => xToFrame(localX(clientX), fps, zoom)}
-                            />
+                            // A voiceover or music refused for credits says so as a failed picture does, its volume
+                            // line drawn over the red and under the words; any other audio keeps its waveform alone.
+                            <CreditRefusedClip
+                              reason={failed ? mediaErrors?.[mediaRef] : undefined}
+                            >
+                              <VolumeBand
+                                clip={c}
+                                clipId={id}
+                                inF={inF}
+                                outF={outF}
+                                preview={pv}
+                                onGrab={(keyT, bandTop, bandH, ev) =>
+                                  startDrag(
+                                    {
+                                      mode: "volume-key",
+                                      clipId: id,
+                                      startX: localX(ev.clientX),
+                                      origIn: inF,
+                                      origOut: outF,
+                                      keyT,
+                                      bandTop,
+                                      bandH,
+                                    },
+                                    ev,
+                                  )
+                                }
+                                onAdd={(at, gain) => void setKeyframe(id, "volume", at, gain)}
+                                toFrame={(clientX) => xToFrame(localX(clientX), fps, zoom)}
+                              />
+                            </CreditRefusedClip>
                           )}
                           {(() => {
                             // The fade RAMP and its knob read the same frames, so the wedge can
