@@ -57,13 +57,17 @@
 // 16 GB PC gives an export: its producers hand their frames to the final raw instead of in lossless ffv1, and when it also delivers such a picture,
 // the final's x264 runs on one thread instead of two and looks at most 10 frames ahead, so only the plans and the submitted commands of such
 // exports move (sections A and C). `exportFullGuard.large.sha256.json` was printed from the tree after that change, derived from the mark fixture
-// (LARGE_COMBINED), also kept untouched. Last (14 Dec 2026, finding 1 of the QA of art-daddy/artdaddy#186): with the end card, the watermark and
+// (LARGE_COMBINED), also kept untouched. Then (14 Dec 2026, finding 1 of the QA of art-daddy/artdaddy#186): with the end card, the watermark and
 // sound such an export still peaked over the least resident limit, so the Automatic engine draws a picture above 4096 x 4096 that x264 delivers in
 // one command where the streamed engine would draw it with one producer, x264 with the streamed final's options (the same file, without the
 // producer and the raw frames between it and the final), so only the export door's calls of that kind move (section C).
-// `exportFullGuard.largepass.sha256.json` was printed from the tree after that change, derived from the large fixture: it is the one the four
-// sections below compare with.
-// Twelve describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
+// `exportFullGuard.largepass.sha256.json` was printed from the tree after that change, derived from the large fixture (LARGEPASS_COMBINED), also
+// kept untouched. Last (21 Dec 2026, art-daddy/backlog#609, Quick export): the export tool's reply names the Export window's choice the export
+// runs as (`mode`) and the size of the file it makes (`size`), so every call of section C moves, by those two words alone: with them taken out,
+// the command handed to the app process, its chip lookups and the rest of the reply are the largepass fixture's, byte for byte, which a describe
+// checks for every call. `exportFullGuard.mode.sha256.json` was printed from the tree after that change, derived from the largepass fixture: it
+// is the one the four sections below compare with.
+// Thirteen describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
 //
 // THE FRUGAL FIXTURES. `exportFullGuard.frugal.sha256.json` holds every plan of section A built frugal (render.ts `rebuildFrugal`, ExportOptions
@@ -169,7 +173,8 @@ import {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.largepass.sha256.json";
+const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.mode.sha256.json";
+const LARGEPASS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.largepass.sha256.json";
 const LARGE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.large.sha256.json";
 const MARK_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.mark.sha256.json";
 const BASE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.base.sha256.json";
@@ -185,9 +190,13 @@ const ALWAYS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.always.sha256.
 const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
+/** The combined hash of the fixture printed after the export tool's reply began to name the Export window's choice the export runs as and the size
+ *  of the file it makes (art-daddy/backlog#609; set once, when the fixture was made; see the header). */
+const PINNED_COMBINED = "fecbc9409707ff22cd2a109fde016504a1bd8b9ba397cea2c7f6372105066685";
 /** The combined hash of the fixture printed after a picture above 4096 x 4096 that x264 delivers began to be drawn in one command where the streamed
- *  engine would draw it with one producer (art-daddy/backlog#599, finding 1 of its QA; set once, when the fixture was made; see the header). */
-const PINNED_COMBINED = "1282d0bcd7c902587a5ebee845769b7ef91c6942c60b6495703ccf6a6fc6cbe3";
+ *  engine would draw it with one producer (art-daddy/backlog#599, finding 1 of its QA), before the reply named the window's choice (kept as the
+ *  record; see the header). */
+const LARGEPASS_COMBINED = "1282d0bcd7c902587a5ebee845769b7ef91c6942c60b6495703ccf6a6fc6cbe3";
 /** The combined hash of the fixture printed after a streamed canvas above 4096 x 4096 began to be drawn within the memory a 16 GB PC gives an
  *  export, before such a picture was drawn in one command (art-daddy/backlog#599; kept as the record; see the header). */
 const LARGE_COMBINED = "13c1055f40aefa4686cbfcff17f8e4e13962f66199f72d39515d60743d26b6cb";
@@ -334,7 +343,8 @@ interface Computed {
   tags: Record<string, string[]>;
   /** The text of the first entries of the section, for the notes file only: what a hash is made of. */
   samples: Record<string, string>;
-  /** What a key's entry says besides its hash, for the notes file only (section C: the reply's note, and the hash of everything else). */
+  /** What a key's entry says besides its hash, for the notes file (section C: the reply's note, and the hash of everything else) and, for section
+   *  C's reply words of art-daddy/backlog#609, the describe of what they moved. */
   extras: Record<string, Record<string, unknown>>;
 }
 interface Digest {
@@ -1786,6 +1796,11 @@ async function runC(row: CRow): Promise<Digest> {
     // For the notes file only: the reply's own note, and the hash of the whole record but for that note, so a diff can say that the note's words are all that moved.
     const { note, ...replyBesidesNote } = reply;
     const besides = hashOf({ ...record, reply: scrub({ ...replyBesidesNote }) });
+    // For the describe of the reply's two words (art-daddy/backlog#609), and the notes: the hash of the record as the export tool made it before its reply
+    // named the Export window's choice it runs as and the size of the file it makes, those two words, and the size of the file its command makes.
+    const { mode, size, ...replyBeforeModeAndSize } = reply;
+    const beforeModeAndSize = hashOf({ ...record, reply: scrub({ ...replyBeforeModeAndSize }) });
+    const made = spec ? `${plan.output?.width}x${plan.output?.height}` : null;
     // The rule of the reply, checked for EVERY call of the table and not only against the fixture: an assistant is never told a guess, and is told a time exactly where the
     // admitted export's own expectation is one this PC measured. A refused call has no record and no note.
     expect(note ?? "", `${row.key}: the reply tells a guess`).not.toMatch(
@@ -1797,7 +1812,14 @@ async function runC(row: CRow): Promise<Digest> {
       typeof note === "string" && /Expected:/.test(note),
       `${row.key}: the reply says a time that is not one this PC measured, or leaves out one that is`,
     ).toBe(measured);
-    return digest(record, tags, { note: typeof note === "string" ? note : null, besides });
+    return digest(record, tags, {
+      note: typeof note === "string" ? note : null,
+      besides,
+      beforeModeAndSize,
+      mode: mode ?? null,
+      size: size ?? null,
+      made,
+    });
   } finally {
     // End every job the case started, and leave nothing behind for the next one.
     for (const spec of t.jobs.submitted) cancelExport(spec.id);
@@ -1998,9 +2020,9 @@ describe("the full-quality guard", () => {
     expect(fixture.combined, "the fixture is not the one pinned in this file").toBe(
       PINNED_COMBINED,
     );
-    expect(fixture.derivedFrom, "the fixture is made from the large fixture").toEqual({
-      file: "exportFullGuard.large.sha256.json",
-      combined: LARGE_COMBINED,
+    expect(fixture.derivedFrom, "the fixture is made from the largepass fixture").toEqual({
+      file: "exportFullGuard.largepass.sha256.json",
+      combined: LARGEPASS_COMBINED,
     });
     // The base fixture is the tree with the two changes made side by side from the slices fixture, printed: the two fixtures' hashes, as
     // `currentFixture` puts them together, key for key.
@@ -3163,7 +3185,7 @@ const MOVED_BY_THE_LARGE_PASS: Record<SectionName, number> = { A: 0, B: 0, C: 80
 describe("what drawing a large x264 picture in one command moved: the large fixture against the one printed after it", () => {
   const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
     const before = readFixture(LARGE_FIXTURE);
-    const now = readFixture(FIXTURE);
+    const now = readFixture(LARGEPASS_FIXTURE);
     const moved = Object.keys(now.hashes)
       .filter((key) => now.hashes[key] !== before.hashes[key])
       .sort();
@@ -3215,16 +3237,94 @@ describe("what drawing a large x264 picture in one command moved: the large fixt
     expect(reach.length).toBeGreaterThan(0);
     expect(movedIn(moved, "C")).toEqual(reach);
     // Built again: each reached call hands the app process one command with no producer steps, on the 8K canvas the streamed engine drew
-    // before; the same call with the streamed engine chosen by hand is the large fixture's, byte for byte.
+    // before; the same call with the streamed engine chosen by hand is the large fixture's, byte for byte. The new fixture's replies did not yet
+    // name the window's choice and the file's size (art-daddy/backlog#609): the call is compared with those two words taken out.
     const rows = cRows();
     for (const key of reach) {
       const row = rows.find((one) => one.key === key)!;
       const one = await runC(row);
-      expect(one.hash, `${key}: the new fixture's`).toBe(now.hashes[key]);
+      expect(
+        one.extra?.beforeModeAndSize,
+        `${key}: the new fixture's, the reply's mode and size taken out`,
+      ).toBe(now.hashes[key]);
       expect(one.tags, `${key}: one command`).toContain("backend:file-sequence-v1");
       expect(one.tags, `${key}: no producers`).not.toContain("steps");
       const streamedKey = key.replace("|eng=auto|", "|eng=partition-pipes-v1|");
       expect(now.hashes[streamedKey], `${streamedKey}: unmoved`).toBe(before.hashes[streamedKey]);
+    }
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What naming the window's choice and the file's size in the reply moved (art-daddy/backlog#609, Quick export): the largepass fixture against the
+// one printed after it (both read from disk), and every call of section C, those two words taken out, against the largepass fixture
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures: every call of section C, each one admitted, whose reply now names the Export
+ *  window's choice it runs as and the size of the file it makes. The plans (A) and the encoder choice (B, D) have no reply. A later change of the
+ *  rule shows up as a change of these numbers. */
+const MOVED_BY_THE_MODE_IN_THE_REPLY: Record<SectionName, number> = { A: 0, B: 0, C: 2100, D: 0 };
+
+/** Section C as this run made it: the guard's own run when it ran first (the whole file, in order), else made here (a run of one describe). */
+async function sectionC(): Promise<Computed> {
+  if (computed.C) return computed.C;
+  const result = emptyComputed();
+  for (const row of cRows()) collect(result, row.key, await runC(row));
+  return result;
+}
+
+describe("what naming the window's choice and the file's size in the reply moved: the largepass fixture against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(LARGEPASS_FIXTURE);
+    const now = readFixture(FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the largepass fixture as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the largepass fixture's own lines").toBe(LARGEPASS_COMBINED);
+    expect(before.combined).toBe(LARGEPASS_COMBINED);
+    expect(before.derivedFrom?.file).toBe("exportFullGuard.large.sha256.json");
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.largepass.sha256.json",
+      combined: LARGEPASS_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /reply began to name the Export window's choice/,
+    );
+  });
+
+  it("has the same keys in both, and only the export tool's calls (C) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["A", "B", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_MODE_IN_THE_REPLY,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every call of section C by those two words alone: with them taken out, each call (the command handed to the app process, its chip lookups and the rest of the reply) is the largepass fixture's, byte for byte; each says quality (no call of the table picks the window's Fast) and the size of the file its command makes", async () => {
+    const { before, now } = both();
+    const calls = Object.keys(now.hashes)
+      .filter((key) => key.startsWith("C|"))
+      .sort();
+    const c = await sectionC();
+    expect(Object.keys(c.hashes).sort()).toEqual(calls);
+    for (const key of calls) {
+      const extra = c.extras[key];
+      expect(c.hashes[key], `${key}: the new fixture's`).toBe(now.hashes[key]);
+      expect(
+        extra?.beforeModeAndSize,
+        `${key}: the call with the reply's mode and size taken out`,
+      ).toBe(before.hashes[key]);
+      expect(extra?.mode, `${key}: the window's choice`).toBe("quality");
+      expect(extra?.made, `${key}: the size of the file its command makes`).toMatch(/^\d+x\d+$/);
+      expect(extra?.size, `${key}: the size the reply names`).toBe(extra?.made);
     }
   }, 1_500_000);
 });
