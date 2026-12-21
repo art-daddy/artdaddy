@@ -8,6 +8,7 @@ import { useProjectNotice } from "../store/projectNotice";
 import type { Footage } from "../store/firstPrompt";
 import { withImportBatch, withImportJob } from "../store/importJobs";
 import { ImportRefusal } from "../media/importReasons";
+import { appleDoubleLeftOut, appleDoubleText, isAppleDoubleName } from "../media/appleDouble";
 import {
   AUDIO_EXTS,
   IMAGE_EXTS,
@@ -82,9 +83,14 @@ export function filesFromItems(items: DataTransferItemList | null | undefined): 
 }
 
 /** The kind of a file a person brings in, from its name. A type ArtDaddy knows it cannot use (camera raw, a document, a LUT:
- *  media/formats.ts) is refused here, before a byte is read, in the words every door uses. Any other name is filed as it
- *  always was: by its extension, else as a video, which ffmpeg then opens by what it holds (a valid MP4 called `footage`). */
+ *  media/formats.ts) is refused here, before a byte is read, in the words every door uses, and so is the hidden `._` file a
+ *  Mac makes beside each file it copies (media/appleDouble.ts). Any other name is filed as it always was: by its extension,
+ *  else as a video, which ffmpeg then opens by what it holds (a valid MP4 called `footage`). */
 function kindToImport(name: string, projectId: string, via: ImportDoor): MediaKind {
+  if (isAppleDoubleName(name)) {
+    recordRefusals([name], projectId, via);
+    throw new ImportRefusal("unsupported_type", appleDoubleText(name));
+  }
   if (isKnownUnsupported(name)) {
     recordRefusals([name], projectId, via);
     throw new ImportRefusal("unsupported_type", unsupportedTypeText(name));
@@ -102,38 +108,63 @@ export { notifyLibraryChanged as notifyFilesChanged } from "../tools/import";
  *  file's name or path, and recordImport lets nothing of it leave but the file's own name and type, and those only once the
  *  build tells them (IMPORT_NAMES_SHIPPED); never a folder.
  *  A type ArtDaddy knows it cannot use (camera raw, a document, a LUT) is also named to the person, in the words every door
- *  uses (media/formats.ts); anything else is turned away as it always was. Every door a person can drop files on goes through
- *  one of these two (a test fails on one that filters by itself), so a new door cannot forget what it turned away.
+ *  uses (media/formats.ts), and so is a hidden `._` file a Mac made beside a clip (media/appleDouble.ts), which is never media
+ *  whatever its name ends in; anything else is turned away as it always was. Every door a person can drop files on goes
+ *  through one of these two (a test fails on one that filters by itself), so a new door cannot forget what it turned away.
  *  `projectId` is the project the drop was for, "" on the start screen. */
 export function acceptDroppedPaths(paths: readonly string[], projectId: string): string[] {
-  const media = paths.filter((p) => MEDIA_RE.test(p));
+  const media = paths.filter((p) => isMediaName(p));
   refuseUnsupported(
-    paths.filter((p) => !MEDIA_RE.test(p)),
+    paths.filter((p) => !isMediaName(p)),
     projectId,
     "reference",
   );
   return media;
 }
 export function acceptDroppedFiles(files: readonly File[], projectId: string): File[] {
-  const media = files.filter((f) => MEDIA_RE.test(f.name));
+  const media = files.filter((f) => isMediaName(f.name));
   refuseUnsupported(
-    files.filter((f) => !MEDIA_RE.test(f.name)).map((f) => f.name),
+    files.filter((f) => !isMediaName(f.name)).map((f) => f.name),
     projectId,
     "copy",
   );
   return media;
 }
 
+/** A dropped file is media by its name: a media extension, and not the Mac's hidden companion of one. */
+function isMediaName(nameOrPath: string): boolean {
+  return MEDIA_RE.test(nameOrPath) && !isAppleDoubleName(nameOrPath);
+}
+
 /** `via` is how the file WOULD have come in: linked in place for a dropped path, copied for a file the browser handed over.
- *  `refused` holds each one's path or name as it was dropped. */
+ *  `refused` holds each one's path or name as it was dropped. The person is told once, in one notice, of the types ArtDaddy
+ *  knows it cannot use and of the hidden files named like media (a `._` beside a document is left out without a word). */
 function refuseUnsupported(refused: readonly string[], projectId: string, via: ImportDoor): void {
   if (!refused.length) return;
   recordRefusals(refused, projectId, via);
-  const known = refused.map(shownName).filter((n) => isKnownUnsupported(n));
-  if (known.length)
-    useProjectNotice
-      .getState()
-      .notify(`Couldn't import ${filesInWords(known)}: ${unsupportedTypeText(known)}`);
+  const names = refused.map(shownName);
+  const known = names.filter((n) => !isAppleDoubleName(n) && isKnownUnsupported(n));
+  const hidden = names.filter((n) => isAppleDoubleName(n) && MEDIA_RE.test(n));
+  const told = [
+    known.length ? `Couldn't import ${filesInWords(known)}: ${unsupportedTypeText(known)}` : "",
+    hidden.length ? appleDoubleLeftOut(hidden) : "",
+  ].filter(Boolean);
+  if (told.length) useProjectNotice.getState().notify(told.join(" "));
+}
+
+/** The paths a person picked in a dialog, less the hidden `._` files a Mac made beside them: a dialog filters by extension,
+ *  and `._C0001.MP4` has one, so a select-all on a card picks every one with the clips. Each left out is reported as a refused
+ *  import, and the person is told once. Returns the rest, in the order picked. */
+export function leaveOutAppleDouble(
+  paths: readonly string[],
+  projectId: string,
+  via: ImportDoor,
+): string[] {
+  const hidden = paths.filter((p) => isAppleDoubleName(p));
+  if (!hidden.length) return [...paths];
+  recordRefusals(hidden, projectId, via);
+  useProjectNotice.getState().notify(appleDoubleLeftOut(hidden.map(shownName)));
+  return paths.filter((p) => !isAppleDoubleName(p));
 }
 
 /** One item per refused file and one marker for the whole refusal, as the word `unsupported_type`. Each item is handed the
@@ -254,8 +285,11 @@ export const MEDIA_EXTS = [...VIDEO_EXTS, ...IMAGE_EXTS, ...AUDIO_EXTS];
  * ever opening its dialog — the button does nothing at all, silently, while Windows is fine.
  * The menu's Import Media already went through the dialog; the chat attach button and the
  * library's + did not, which is exactly the pair that was reported dead.
+ *
+ * A Mac's hidden `._` files picked with the clips are left out here, and the person is told (leaveOutAppleDouble).
+ * `projectId` is the project the pick is for, "" on the start screen.
  */
-export async function pickMediaPaths(title: string): Promise<string[] | null> {
+export async function pickMediaPaths(title: string, projectId = ""): Promise<string[] | null> {
   if (platform.name !== "tauri") return null;
   const { open } = await import("@tauri-apps/plugin-dialog");
   const picked = await open({
@@ -264,7 +298,7 @@ export async function pickMediaPaths(title: string): Promise<string[] | null> {
     filters: [{ name: "Media", extensions: MEDIA_EXTS }],
   });
   if (!picked) return []; // cancelled — not a failure, and nothing to report
-  return Array.isArray(picked) ? picked : [picked];
+  return leaveOutAppleDouble(Array.isArray(picked) ? picked : [picked], projectId, "reference");
 }
 
 /**
@@ -277,7 +311,7 @@ export async function importViaDialog(
   projectId: string,
   title: string,
 ): Promise<Uploaded[] | null> {
-  const paths = await pickMediaPaths(title);
+  const paths = await pickMediaPaths(title, projectId);
   if (paths === null) return null;
   if (paths.length === 0) return [];
   return importPaths(projectId, paths);
