@@ -1552,6 +1552,34 @@ describe("a project named the wrong way is refused with the way to name one (art
       }
     }
   });
+
+  it("the evals' stand-ins answer a project named by its id in the real tools' shape, with no path", async () => {
+    const { tools } = await walk();
+    const studio = new ClientToolRegistry();
+    registerStudioStubs(studio, emptyStudioState());
+    const keysOf = (r: unknown) => Object.keys(r as object).sort();
+    const pairs: Array<readonly [string, Record<string, unknown>, Record<string, unknown>]> = [
+      ["open_project", { project: SAVED_ID }, { project: "proj_teaser" }],
+      [
+        "rename_project",
+        { project: SAVED_ID, name: "Teaser v2" },
+        { project: "proj_teaser", name: "Teaser v2" },
+      ],
+      [
+        "duplicate_project",
+        { project: SAVED_ID, name: "Teaser copy" },
+        { project: "proj_teaser", name: "Teaser copy" },
+      ],
+    ];
+    for (const [tool, realArgs, studioArgs] of pairs) {
+      const real = (await tools.run(tool, realArgs)) as Any;
+      const standIn = (await studio.run(tool, studioArgs)) as Any;
+      expect(real?.ok, tool).toBe(true);
+      expect(standIn?.ok, tool).toBe(true);
+      expect(keysOf(standIn), tool).toEqual(keysOf(real));
+      expect(keysOf(standIn), tool).not.toContain("path");
+    }
+  });
 });
 
 describe("settings / rename close-gate fence (reviewer blocker 1)", () => {

@@ -1309,8 +1309,15 @@ export function registerStudioStubs(
     if ("error" in source) return source;
     const name = str(a.name, `${source.name} copy`);
     const id = `proj_${name.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`;
+    const current = activeProject(state).name;
     state.projects.push({ id, name });
-    return { ok: true, id, name, path: `projects/${id}` };
+    // The real tool's reply: no path, which no tool takes for a project.
+    return {
+      ok: true,
+      id,
+      name,
+      note: `Saved a copy of "${source.name}" as "${name}". You are still editing "${current}": your tools keep acting on it and the user's screen stays on it. The copy is a separate project in the user's project list.`,
+    };
   });
 
   // One library for the whole run, as the app keeps one catalog: a write changes what a later read
