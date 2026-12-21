@@ -7,7 +7,7 @@ import { Button } from "./ui";
 
 export function TooLongNotice({ part, model }: { part: TranscriptPart; model: string }) {
   return (
-    <div role="alert" className="rounded bg-red-500/10 px-3 py-2 text-xs text-red-300">
+    <div role="alert" className="for-person rounded bg-red-500/10 px-3 py-2">
       <b className="mb-0.5 block font-medium text-red-200">⚠ Too long for this chat</b>
       {tooLongCard(part, model ?? "")}
     </div>

@@ -177,14 +177,14 @@ function Snippet({ label, client, code, note, install, installer }: Client) {
           </button>
         </div>
       </div>
-      {failure && <p className="text-[11px] text-amber-400">{failure}</p>}
-      {hint && <p className="text-[11px] text-emerald-400">{hint}</p>}
+      {failure && <p className="for-person border-l-2 border-amber-400 pl-2">{failure}</p>}
+      {hint && <p className="for-person border-l-2 border-emerald-400 pl-2">{hint}</p>}
       {nudge && (
-        <p className="text-[11px] text-amber-400">
+        <p className="for-person border-l-2 border-amber-400 pl-2">
           Set up {nudge.ago}, and nothing from {label} has connected yet. Next: {nudge.next}
         </p>
       )}
-      {note && <p className="text-[11px] text-neutral-500">{note}</p>}
+      {note && <p className="for-person">{note}</p>}
       <pre className="mt-1 overflow-x-auto rounded border border-edge bg-black/40 p-2 text-[11px] leading-relaxed text-neutral-300">
         {code}
       </pre>
@@ -214,7 +214,7 @@ function ConnectedPrograms() {
 
   if (programs.length === 0) {
     return (
-      <p className="mt-2 text-[11px] text-neutral-500">
+      <p className="for-person mt-2">
         Waiting for an agent to connect. Add the server to one of the apps below.
       </p>
     );
@@ -246,7 +246,7 @@ function ConnectedPrograms() {
               <span className="min-w-0 text-neutral-500">· {programDetail(p, now)}</span>
             </div>
             {stuck && (
-              <p className="mt-0.5 pl-3 text-amber-400">
+              <p className="for-person ml-3 mt-0.5 border-l-2 border-amber-400 pl-2">
                 {programTitle(p)} has had the tool list for 3 minutes and has not used a tool. If it
                 shows an error or no tools, check its MCP log, then restart it.
               </p>
@@ -303,7 +303,7 @@ export default function McpPanel() {
 
   return (
     <div>
-      <p className="text-sm text-neutral-300">
+      <p className="for-person">
         Let an external agent — Claude Code, Cursor, Codex, Copilot — edit the project you have
         open, using the same tools the built-in assistant uses.
       </p>
@@ -317,17 +317,15 @@ export default function McpPanel() {
                 ? "MCP server is starting"
                 : "MCP server is off"}
           </div>
-          <div className="text-[11px] text-neutral-500">
-            {running ? (
-              <>
-                Running on <span className="font-mono">127.0.0.1:{MCP_PORT}</span>
-              </>
-            ) : waiting ? (
-              "Starting…"
-            ) : (
-              "Agents cannot connect until you turn it on."
-            )}
-          </div>
+          {running ? (
+            <div className="text-[11px] text-neutral-500">
+              Running on <span className="font-mono">127.0.0.1:{MCP_PORT}</span>
+            </div>
+          ) : waiting ? (
+            <div className="text-[11px] text-neutral-500">Starting…</div>
+          ) : (
+            <div className="for-person">Agents cannot connect until you turn it on.</div>
+          )}
         </div>
         {/* The state is in the words above and the action is named here: a button that only said "On" turned the server OFF on the first press (the server starts on). */}
         <button
@@ -358,8 +356,8 @@ export default function McpPanel() {
 
       <p
         className={cn(
-          "mt-2 text-[11px]",
-          running || waiting ? "text-neutral-500" : "text-amber-400",
+          "for-person mt-2",
+          !running && !waiting && "border-l-2 border-amber-400 pl-2",
         )}
       >
         {running
@@ -379,7 +377,7 @@ export default function McpPanel() {
         <Snippet key={c.label} {...c} />
       ))}
 
-      <p className="mt-3 text-[11px] text-neutral-500">
+      <p className="for-person mt-3">
         A session starts with no project selected — ask the agent to run <code>manage_project</code>{" "}
         first to list and open one.
       </p>
