@@ -108,10 +108,14 @@ describe("params validation reads the bundled contract", () => {
       const schema = catalog.tools.find((entry) => entry.name === tool)?.parameters;
       expect(schema, tool).toBeDefined();
       expect(toolParams(tool), `${tool} still declares ${param}`).not.toContain(param);
+      // Each step must be the schema's own property: an inherited one (`advanced.constructor`, `toString`) reads a value that a defined-check takes for a declared field.
       let node: unknown = schema;
-      for (const step of movedTo.split("."))
-        node = (node as { properties?: Record<string, unknown> } | undefined)?.properties?.[step];
-      expect(node, `${tool} has no ${movedTo}`).toBeDefined();
+      for (const step of movedTo.split(".")) {
+        const properties =
+          (node as { properties?: Record<string, unknown> } | undefined)?.properties ?? {};
+        expect(Object.hasOwn(properties, step), `${tool} has no ${movedTo}`).toBe(true);
+        node = properties[step];
+      }
       const error = unknownParamsError(tool, [param, "not_a_real_param_xyz"]);
       expect(error).toContain(`unknown param(s) ${param}, not_a_real_param_xyz. Allowed: `);
       expect(error).toContain(

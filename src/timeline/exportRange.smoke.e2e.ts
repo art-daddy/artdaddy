@@ -416,8 +416,9 @@ describe("streaming delivery settings conformance", () => {
     if (!read.ok) throw new Error(read.error);
     return read.args as Partial<ExportOptions>;
   };
-  // Keyed by the exporter's quality behind each File size word.
-  const qualityOutcomes = new Map<string, { error: number; bytes: number }>();
+  // Keyed by the File size word each call asked for, not the exporter's quality behind it: two words that reach one quality, or two swapped words, then fail the order below
+  // instead of skipping it.
+  const sizeOutcomes = new Map<string, { error: number; bytes: number }>();
   let base: Timeline;
   let referencePixels: Buffer;
 
@@ -460,10 +461,24 @@ describe("streaming delivery settings conformance", () => {
   });
 
   afterAll(() => {
-    if (qualityOutcomes.size === (advanced.file_size.enum as string[]).length) {
-      expect(qualityOutcomes.get("high")!.error).toBeLessThan(qualityOutcomes.get("medium")!.error);
-      expect(qualityOutcomes.get("medium")!.error).toBeLessThan(qualityOutcomes.get("low")!.error);
-      expect(qualityOutcomes.get("high")!.bytes).toBeGreaterThan(qualityOutcomes.get("low")!.bytes);
+    // Only a run that delivered every File size can order them: a filtered or failed case leaves its word out, and that case reports itself.
+    if ((advanced.file_size.enum as string[]).every((word) => sizeOutcomes.has(word))) {
+      const outcome = (word: string) => {
+        expect(sizeOutcomes.get(word), `no File size '${word}' was delivered`).toBeDefined();
+        return sizeOutcomes.get(word)!;
+      };
+      expect(
+        outcome("larger").error,
+        "File size 'larger' is no closer to the picture than 'balanced'",
+      ).toBeLessThan(outcome("balanced").error);
+      expect(
+        outcome("balanced").error,
+        "File size 'balanced' is no closer to the picture than 'smaller'",
+      ).toBeLessThan(outcome("smaller").error);
+      expect(
+        outcome("larger").bytes,
+        "File size 'larger' made no bigger a file than 'smaller'",
+      ).toBeGreaterThan(outcome("smaller").bytes);
     }
   });
 
@@ -542,7 +557,7 @@ describe("streaming delivery settings conformance", () => {
         let error = 0;
         for (let index = 0; index < pixels.length; index++)
           error += (pixels[index] - referencePixels[index]) ** 2;
-        qualityOutcomes.set(options.quality!, {
+        sizeOutcomes.set(value, {
           error: error / pixels.length,
           bytes: (await fsp.stat(output)).size,
         });

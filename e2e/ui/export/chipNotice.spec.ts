@@ -328,23 +328,27 @@ test.describe("the graphics-chip line under the closed Advanced settings door (#
     await qa.openProject("sweep_qa608_8k");
     await setCanvas(page, 7680, 4320);
 
+    // In the window with the Quality | Fast choice, Resolution sits behind the door (the owner's pick for art-daddy/backlog#609), so the size is
+    // chosen with the door open and the line is read with it closed.
     const dialog = await openExportDialog(page);
     const size = dialog.getByRole("combobox", { name: "resolution", exact: true });
-    await expect(size).toHaveValue("source");
     await expect(notice(dialog)).toHaveText(OFF_LINE_SHOWN);
     await setDoor(dialog, true);
+    await expect(size).toHaveValue("source");
     await expect(rowNote(dialog)).toHaveText(OFF_NOTE);
     await expect(slowerMark(dialog)).toHaveCount(0);
-    await setDoor(dialog, false);
 
     await size.selectOption("1080p");
-    await expect(notice(dialog)).toHaveText(OFF_LINE_SLOWER_SHOWN);
-    await setDoor(dialog, true);
     await expect(rowNote(dialog)).toHaveText(`${OFF_NOTE} ${OFF_COST}`);
     await expect(slowerMark(dialog)).toHaveText(SLOWER);
     await setDoor(dialog, false);
+    await expect(notice(dialog)).toHaveText(OFF_LINE_SLOWER_SHOWN);
 
+    await setDoor(dialog, true);
     await size.selectOption("source");
+    await expect(rowNote(dialog)).toHaveText(OFF_NOTE);
+    await expect(slowerMark(dialog)).toHaveCount(0);
+    await setDoor(dialog, false);
     await expect(notice(dialog)).toHaveText(OFF_LINE_SHOWN);
   });
 

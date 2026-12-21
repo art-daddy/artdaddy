@@ -159,7 +159,7 @@ try {
   const beforeFiles = new Set(readdirSync(downloads).filter((n) => n.endsWith(".mp4")));
   const settled = await rpc("tools/call", {
     name: "export",
-    arguments: { format: "mp4", resolution: "1080p" },
+    arguments: { advanced: { resolution: "1080p" } },
   });
   const elapsed = Date.now() - started;
   const result = settled.json?.result;

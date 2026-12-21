@@ -105,10 +105,10 @@ export const scenarios = [
       await pressInDialog(t.d, "Advanced settings");
       await t.d.waitFor("!!document.querySelector('select[aria-label=\"frame rate\"]')");
       const defaults = await t.d.eval(`[...document.querySelectorAll('[aria-label="export video"] select')].map((s) => s.getAttribute('aria-label') + '=' + s.value).join(', ')`);
-      t.check("Advanced settings open on the defaults: the project's size and rate, Medium quality", defaults === "resolution=source, frame rate=, quality=medium", defaults);
+      t.check("Advanced settings open on the defaults: the project's size and rate, Balanced file size", defaults === "resolution=source, frame rate=, file size=medium", defaults);
       await t.d.select('select[aria-label="resolution"]', "720p");
       await t.d.select('select[aria-label="frame rate"]', "25");
-      await t.d.select('select[aria-label="quality"]', "low");
+      await t.d.select('select[aria-label="file size"]', "low");
       const shown = await t.d.eval(`[...document.querySelectorAll('[aria-label="export video"] select')].map((s) => s.getAttribute('aria-label') + '=' + s.value).join(', ')`);
       t.note(`chosen: ${shown}`);
       const file = path.join(outDir(t), "settings 720p 25.mp4");
