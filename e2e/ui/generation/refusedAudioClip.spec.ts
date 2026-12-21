@@ -233,16 +233,17 @@ test.describe("an audio clip refused for credits", () => {
       .soft(before.standsOut, "the volume line is drawn across the refused clip")
       .toBeGreaterThan(80);
 
-    // A Ctrl/Cmd+click on the line where the words are adds a key there.
-    const band = await tl.box(bed.getByTestId("volume-band"));
-    const words = await tl.box(headline);
-    await tl.page.mouse.move(words.x + words.width / 2, band.y + band.height / 2);
+    // A Ctrl/Cmd+click on the line where Get more credits is drawn over it adds a key there, and opens nothing.
+    const o = await tl.box(offer);
+    const onLine = Math.min(Math.max(box.y + before.y, o.y + 2), o.y + o.height - 2);
+    await tl.page.mouse.move(o.x + o.width / 2, onLine);
     await tl.page.keyboard.down("ControlOrMeta");
     await tl.page.mouse.down();
     await tl.page.mouse.up();
     await tl.page.keyboard.up("ControlOrMeta");
     const key = bed.getByRole("slider", { name: "volume key" });
-    await expect(key, "a Ctrl/Cmd+click on the line over the words adds a key").toHaveCount(1);
+    await expect(key, "a Ctrl/Cmd+click on the line under the words adds a key").toHaveCount(1);
+    await expect(offer, "and does not leave the timeline for the Credits screen").toBeVisible();
     const keyed = await tl.saved((d) => volumeOf(d, bedId).length === 1, "the key is saved");
     expect(
       volumeOf(keyed, bedId)[0].v,
@@ -260,6 +261,7 @@ test.describe("an audio clip refused for credits", () => {
     const after = await lineAcross(tl.page, bed, from, to);
     expect(after.standsOut, "the line is drawn after the drag").toBeGreaterThan(80);
     expect(after.y - before.y, "the line drawn moved down with the key").toBeGreaterThanOrEqual(4);
+    await picture(tl, [bed], "wide-billing-on-key-dragged.png");
 
     // The offer still opens the Credits screen.
     await offer.click();

@@ -178,6 +178,7 @@ function VolumeBand({
   onGrab,
   onAdd,
   toFrame,
+  children = null,
 }: {
   clip: Clip;
   clipId: string;
@@ -187,6 +188,8 @@ function VolumeBand({
   onGrab: (keyT: number, bandTop: number, bandH: number, ev: React.PointerEvent) => void;
   onAdd: (at: number, gain: number) => void;
   toFrame: (clientX: number) => number;
+  /** Drawn over the line, under its keys; a Ctrl/Cmd press on it that it lets through adds a key there. */
+  children?: React.ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const span = Math.max(1, outF - inF);
@@ -241,6 +244,7 @@ function VolumeBand({
           strokeWidth={1.5}
         />
       </svg>
+      {children}
       {pts.map((k) => (
         <span
           key={k.t}
@@ -1773,35 +1777,40 @@ export default function TimelineEditor() {
                             </span>
                           )}
                           {tr.kind === "audio" && (
-                            // A voiceover or music refused for credits says so as a failed picture does, its volume
-                            // line drawn over the red and under the words; any other audio keeps its waveform alone.
+                            // A voiceover or music refused for credits says so as a failed picture does, over its
+                            // volume line, which takes a Ctrl/Cmd+click anywhere on the words; any other audio keeps
+                            // its waveform alone.
                             <CreditRefusedClip
                               reason={failed ? mediaErrors?.[mediaRef] : undefined}
                             >
-                              <VolumeBand
-                                clip={c}
-                                clipId={id}
-                                inF={inF}
-                                outF={outF}
-                                preview={pv}
-                                onGrab={(keyT, bandTop, bandH, ev) =>
-                                  startDrag(
-                                    {
-                                      mode: "volume-key",
-                                      clipId: id,
-                                      startX: localX(ev.clientX),
-                                      origIn: inF,
-                                      origOut: outF,
-                                      keyT,
-                                      bandTop,
-                                      bandH,
-                                    },
-                                    ev,
-                                  )
-                                }
-                                onAdd={(at, gain) => void setKeyframe(id, "volume", at, gain)}
-                                toFrame={(clientX) => xToFrame(localX(clientX), fps, zoom)}
-                              />
+                              {(said) => (
+                                <VolumeBand
+                                  clip={c}
+                                  clipId={id}
+                                  inF={inF}
+                                  outF={outF}
+                                  preview={pv}
+                                  onGrab={(keyT, bandTop, bandH, ev) =>
+                                    startDrag(
+                                      {
+                                        mode: "volume-key",
+                                        clipId: id,
+                                        startX: localX(ev.clientX),
+                                        origIn: inF,
+                                        origOut: outF,
+                                        keyT,
+                                        bandTop,
+                                        bandH,
+                                      },
+                                      ev,
+                                    )
+                                  }
+                                  onAdd={(at, gain) => void setKeyframe(id, "volume", at, gain)}
+                                  toFrame={(clientX) => xToFrame(localX(clientX), fps, zoom)}
+                                >
+                                  {said}
+                                </VolumeBand>
+                              )}
                             </CreditRefusedClip>
                           )}
                           {(() => {

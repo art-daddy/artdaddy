@@ -1080,21 +1080,39 @@ describe("an audio clip refused for credits", () => {
     },
   );
 
-  // art-daddy/backlog#892: the refusal is drawn behind the volume line, so the line stays a control of the clip.
-  it("keeps its volume line: Ctrl+click on it adds a volume key", async () => {
+  // art-daddy/backlog#892: the refusal is drawn behind the volume line, so the line stays a control of the clip, where the
+  // words are too: a Ctrl/Cmd+click on Get more credits is the clip's, as it is on the rest of the clip.
+  it("keeps its volume line: Ctrl+click on it adds a volume key, on Get more credits too, and opens nothing", async () => {
     h.state.setKeyframe = vi.fn(() => Promise.resolve());
     await balance({ billing: "live" });
     failed(new CreditLimitError(NOT_ENOUGH).message);
     render(<TimelineEditor />);
-    const band = within(clipOf("au1")).getByTestId("volume-band");
+    const clip = clipOf("au1");
+    const band = within(clip).getByTestId("volume-band");
     band.getBoundingClientRect = () => ({ left: 0, top: 0, width: 120, height: 40 }) as DOMRect;
-    fireEvent.pointerDown(band, { ctrlKey: true, clientX: 30, clientY: 10 });
-    expect(h.state.setKeyframe).toHaveBeenCalledWith(
-      "au1",
-      "volume",
-      expect.any(Number),
-      expect.any(Number),
-    );
+    fireEvent.pointerDown(band, { ctrlKey: true, clientX: 90, clientY: 10 });
+    const offer = within(clip).getByRole("button", { name: "Get more credits" });
+    fireEvent.pointerDown(offer, { ctrlKey: true, clientX: 30, clientY: 20 });
+    fireEvent.click(offer, { ctrlKey: true });
+    expect(h.state.setKeyframe).toHaveBeenCalledTimes(2);
+    for (const [id, property] of h.state.setKeyframe.mock.calls)
+      expect([id, property]).toEqual(["au1", "volume"]);
+    expect(takeBillingRequest()).toBeNull();
+    expect(h.state.moveClip).not.toHaveBeenCalled();
+  });
+
+  // The least like a voiceover: a refused picture has no volume line, and its offer is the clip's under Ctrl/Cmd as the
+  // rest of the clip is, so a Ctrl/Cmd+click there adds the clip to the selection instead of leaving for the Credits page.
+  it("a picture: Ctrl+click on Get more credits adds the clip to the selection and opens nothing", async () => {
+    await balance({ billing: "live" });
+    failed(new CreditLimitError(NOT_ENOUGH).message, "clip.mp4");
+    render(<TimelineEditor />);
+    const offer = within(clipOf("c1")).getByRole("button", { name: "Get more credits" });
+    fireEvent.pointerDown(offer, { ctrlKey: true, clientX: 0 });
+    ptr("pointerup", {});
+    fireEvent.click(offer, { ctrlKey: true });
+    expect(h.state.select).toHaveBeenCalledWith("c1", { additive: true });
+    expect(takeBillingRequest()).toBeNull();
     expect(h.state.moveClip).not.toHaveBeenCalled();
   });
 
