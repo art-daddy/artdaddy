@@ -16,6 +16,41 @@ import { allTools, liveParamNames, liveRequiredParams } from ".";
 // top-level validation. The mechanism stays for any future internal-only param.
 const INTERNAL_PARAMS: Record<string, readonly string[]> = {};
 
+// Params a tool no longer takes, each with the place it moved to in the tool's schema. The registry still refuses one as unknown; its refusal says where it went, so a caller on
+// the old name (a conversation begun on an older version, a model that remembers the old call) hears it. The `export` tool's door reads the same table (exportToolArgs.ts).
+const RETIRED_PARAMS: Record<string, Readonly<Record<string, string>>> = {
+  export: {
+    resolution: "advanced.resolution",
+    quality: "advanced.file_size",
+    fps: "advanced.frame_rate",
+  },
+};
+
+/** Every retired param of every tool, with the place it moved to (for the conformance guard that holds the table to the schema). */
+export function retiredParams(): { tool: string; param: string; movedTo: string }[] {
+  return Object.entries(RETIRED_PARAMS).flatMap(([tool, moved]) =>
+    Object.entries(moved).map(([param, movedTo]) => ({ tool, param, movedTo })),
+  );
+}
+
+/** The sentence that tells a caller where a param `name` no longer takes went; null for a param that was never retired. */
+export function retiredParamHint(name: string, param: string): string | null {
+  const moved = Object.prototype.hasOwnProperty.call(RETIRED_PARAMS, name)
+    ? RETIRED_PARAMS[name]
+    : undefined;
+  if (!moved || !Object.prototype.hasOwnProperty.call(moved, param)) return null;
+  return `${param} is no longer an argument of ${name}: pass it as ${moved[param]}.`;
+}
+
+/** The registry's refusal of top-level params a tool does not declare: which ones, the ones it takes, and where each retired one went. */
+export function unknownParamsError(name: string, unknown: readonly string[]): string {
+  const allowed = toolParams(name).join(", ") || "(none)";
+  const moved = unknown.flatMap((param) => retiredParamHint(name, param) ?? []);
+  return [`${name}: unknown param(s) ${unknown.join(", ")}. Allowed: ${allowed}.`, ...moved].join(
+    " ",
+  );
+}
+
 /** Top-level param names a tool declares (empty for a tool the contract doesn't know). */
 export function toolParams(name: string): string[] {
   return liveParamNames(name) ?? [];

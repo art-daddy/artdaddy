@@ -4,6 +4,7 @@
 // (`exportToolCall` in exportItems.ts), so nothing behind it changes, and turns what the window shows into the call it makes (`callOfSettings`, for MenuBar). Pure: the switch that
 // offers Fast is read by the caller. The guard that holds the window and the tool to each other is src/contract/exportPanel.conformance.test.tsx.
 import type { ClientToolContext, ExportRouteSlot } from "../tools/context";
+import { retiredParamHint } from "../contract/params";
 import type { ChipPref } from "./chipPref";
 import { qualityEntries, type Choice } from "./exportChoiceView";
 import type { ExportQuality, ExportResolution } from "./exportOptions";
@@ -46,12 +47,6 @@ export const ADVANCED_KEYS = Object.freeze([
 ] as const);
 type AdvancedKey = (typeof ADVANCED_KEYS)[number];
 
-/** The exporter's own argument names, which a call no longer carries: the door refuses them, so a caller still on the old names hears it. */
-const RETIRED: Readonly<Record<string, string>> = {
-  resolution: "advanced.resolution",
-  quality: "advanced.file_size",
-  fps: "advanced.frame_rate",
-};
 /** How a call asks for this export alone to be made without the graphics chip, behind the door. Underscored: the registry lets such a key through, so one a caller sends is dropped. */
 export const CHIP_OFF_ARG = "_chip";
 
@@ -103,10 +98,13 @@ export function readExportCall(
   const args: Args = {};
   for (const [key, value] of Object.entries(call)) {
     if (key === "mode" || key === "advanced" || key === CHIP_OFF_ARG) continue;
-    if (own(RETIRED, key)) {
+    // The exporter's own names, which a call no longer carries (the contract's retired params, src/contract/params.ts): the registry refuses them first, and this door does too for
+    // a caller that does not come through the registry, each with where it went.
+    const moved = retiredParamHint("export", key);
+    if (moved !== null) {
       if (!named(value)) continue;
       return refuse(
-        `${key} is no longer an argument of export: pass it as ${RETIRED[key]} (the Export window's Advanced settings are ${ADVANCED_KEYS.join(", ")}).`,
+        `${moved} The Export window's Advanced settings are ${ADVANCED_KEYS.join(", ")}.`,
       );
     }
     // Defined, never assigned: a key named '__proto__' stays a key and never lends the exporter a setting.

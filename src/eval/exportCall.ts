@@ -9,7 +9,7 @@
 // not declare is refused, and a number is clamped to the contract's bounds.
 import { COMPILED_FLAG_DEFAULTS } from "../api/exportFlags";
 import { clampArgs, dropStrictNulls, numbersFromText } from "../contract/clamp";
-import { toolParams, unknownParams } from "../contract/params";
+import { unknownParams, unknownParamsError } from "../contract/params";
 import {
   deliveredPicture,
   type ExportQuality,
@@ -43,11 +43,7 @@ const QUALITY_UNSET: ExportQuality = "medium";
 export function exportOutcome(call: Record<string, unknown>, canvas: StandInCanvas): StandInExport {
   const given = numbersFromText("export", dropStrictNulls("export", call));
   const unknown = unknownParams("export", given);
-  if (unknown.length)
-    return {
-      ok: false,
-      error: `export: unknown param(s) ${unknown.join(", ")}. Allowed: ${toolParams("export").join(", ")}.`,
-    };
+  if (unknown.length) return { ok: false, error: unknownParamsError("export", unknown) };
   const read = readExportCall(
     clampArgs("export", given),
     undefined,

@@ -2,7 +2,7 @@
 // JSON args and return a JSON-serialisable result (the same shape a server-side
 // tool returns). Populated per platform (empty on web; Tauri/Node fills it in).
 import { clampArgs, dropStrictNulls, numbersFromText } from "../contract/clamp";
-import { toolParams, unknownParams } from "../contract/params";
+import { unknownParams, unknownParamsError } from "../contract/params";
 import { toolDefinition, type RawTool } from "../contract";
 import { assertCompatibleClient } from "../update/compatibility";
 import {
@@ -71,14 +71,11 @@ export class ClientToolRegistry {
     // Reject any top-level arg the served schema does not declare, so a mis-named
     // or hallucinated param fails LOUDLY instead of being silently ignored (our
     // server-declares / client-executes split can't catch that at compile time).
-    // Underscore-prefixed keys are client-internal (e.g. _model_id) and allowed.
+    // Underscore-prefixed keys are client-internal (e.g. _model_id) and allowed. A param the
+    // tool no longer takes is refused the same way, and the refusal says where it went.
     const unknown = unknownParams(name, args);
     if (unknown.length) {
-      const allowed = toolParams(name).join(", ") || "(none)";
-      return trace({
-        ok: false,
-        error: `${name}: unknown param(s) ${unknown.join(", ")}. Allowed: ${allowed}.`,
-      });
+      return trace({ ok: false, error: unknownParamsError(name, unknown) });
     }
     // Deliberately NOT symmetrical: there is no required-param gate here. The schema already
     // declares them, and each handler's own message is more specific than a generic "missing
