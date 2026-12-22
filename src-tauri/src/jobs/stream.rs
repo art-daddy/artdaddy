@@ -330,6 +330,8 @@ struct State {
   input_closed: bool,
   last_producer_started: bool,
   consumer_completed: bool,
+  /// The final encoder's end has been recorded (`consumer_completed` says how it ended).
+  consumer_ended: bool,
   settled: bool,
   /// Why the deadline stopped the work, once it has.
   expiry: Option<Failure>,
@@ -350,6 +352,8 @@ pub(super) struct Control {
   /// When the job is stopped for running long, if ever: never for an export (see `execution_deadline`).
   deadline: Option<Instant>,
   settled: Condvar,
+  /// Told when the final encoder's end is recorded or the work is stopped (`ended_by_complete_encoder`).
+  consumer_end: Condvar,
 }
 
 fn admitted_deadline(deadline_ms: Option<u64>) -> Result<Option<Instant>, String> {
@@ -365,7 +369,7 @@ impl Control {
   fn new(deadline_ms: Option<u64>, final_output: Option<FinalOutput>) -> Result<Self, String> {
     let deadline = admitted_deadline(deadline_ms)?;
     Ok(Self { state: Mutex::new(State { final_output, ..State::default() }), wake: pipe::Wake::new().map_err(|error| error.to_string())?,
-      budget: super::budget::Budget::new()?, deadline, settled: Condvar::new() })
+      budget: super::budget::Budget::new()?, deadline, settled: Condvar::new(), consumer_end: Condvar::new() })
   }
 
   fn spawn(self: &Arc<Self>, executable: &Path, args: &[String], cwd: Option<&str>,
@@ -406,6 +410,7 @@ impl Control {
       if state.cancelled { return; }
       if let Some(cause) = cause { state.stop_cause = Some(Failure::new(Weight::Cause, cause)); }
       state.cancelled = true;
+      self.consumer_end.notify_all();
       state.children.values().map(|worker| worker.child.clone()).collect::<Vec<_>>()
     };
     for child in children { self.end(&child); }
@@ -439,6 +444,33 @@ impl Control {
       }
     }
     self.stop();
+  }
+
+  /// Record how the final encoder ended and wake whatever waits for it (`ended_by_complete_encoder`). True when the end was
+  /// expected: every producer had started.
+  fn record_consumer_end(&self, completed: bool) -> bool {
+    let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    state.consumer_completed = completed;
+    state.consumer_ended = true;
+    self.consumer_end.notify_all();
+    state.input_closed || state.last_producer_started
+  }
+
+  /// Whether a copy into the final encoder that stopped with `error` was ended by the encoder completing, so that what is left
+  /// is drained rather than reported. A closed pipe is judged by the encoder's end, waited for (a stop ends the wait as a
+  /// failure): an encoder that completes closes its inputs while it cleans up, before it exits, so a copy can find its pipe
+  /// closed before the end is recorded, and reading the record without waiting took a complete export for a failed copy
+  /// (art-daddy/backlog#852). An interruption is judged by the record as it stands: the wake comes only once the end is
+  /// recorded or the work is stopped, and one that is not the wake's fails the copy rather than wait for an encoder that may
+  /// be waiting for it.
+  fn ended_by_complete_encoder(&self, error: &std::io::Error) -> bool {
+    let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+    match error.kind() {
+      std::io::ErrorKind::BrokenPipe => self.consumer_end.wait_while(state, |state| !state.consumer_ended && !state.cancelled)
+        .unwrap_or_else(|error| error.into_inner()).consumer_completed,
+      std::io::ErrorKind::Interrupted => state.consumer_completed,
+      _ => false,
+    }
   }
 
   /// A failure seen now: of `weight`, unless the app had already stopped the work, when it is what the stop did.
@@ -641,8 +673,7 @@ fn pump_audio(executable: &Path, cwd: Option<&str>, audio: AudioProducer, pipe: 
       let tail = SharedTail::default();
       let diagnostics = reader_with_tail(errors, observer, control.clone(), None, true, Some(tail.clone()));
       let copied = match pipe.copy(&mut bytes, &control.wake) {
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::Interrupted) &&
-          control.state.lock().unwrap_or_else(|error| error.into_inner()).consumer_completed =>
+        Err(error) if control.ended_by_complete_encoder(&error) =>
             std::io::copy(&mut bytes, &mut std::io::sink()).map(|_| ()).map_err(|error| control.failure(Weight::Symptom, error.to_string())),
         result => result.map_err(|error| control.failure(Weight::Symptom, error.to_string())),
       };
@@ -842,6 +873,10 @@ pub(super) fn spawn(executable: &Path, spec: &JobSpec, observer: Observer,
   if activity::wanted(spec) { activity::start(&control, observer.clone()); }
   let executable = executable.to_path_buf();
   let cwd = spec.cwd.clone();
+  // The stand-in for a loaded PC in the tests: the encoder's end is recorded this long after it exits, as when the PC is
+  // slow to run the thread that waits for it (art-daddy/backlog#852).
+  #[cfg(test)]
+  let recorded_late = spec.meta.get("_test_consumer_end_delay_ms").and_then(serde_json::Value::as_u64).map(Duration::from_millis);
   std::thread::spawn(move || {
     let audio_worker = audio.zip(audio_pipe).map(|(audio, pipe)|
       pump_audio(&executable, cwd.as_deref(), audio, pipe, control.clone(), observer.clone(), guard.clone()));
@@ -852,11 +887,9 @@ pub(super) fn spawn(executable: &Path, spec: &JobSpec, observer: Observer,
     let waiting_control = control.clone();
     let waiter = std::thread::spawn(move || {
       let result = consumer.wait();
-      let expected_end = {
-        let mut state = waiting_control.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.consumer_completed = result.is_ok();
-        state.input_closed || state.last_producer_started
-      };
+      #[cfg(test)]
+      if let Some(late) = recorded_late { std::thread::sleep(late); }
+      let expected_end = waiting_control.record_consumer_end(result.is_ok());
       let result = result.and_then(|()| if expected_end { Ok(()) }
         else { Err(waiting_control.failure(Weight::Cause, "worker exited before its producer input completed")) });
       if result.is_err() { waiting_control.stop(); }
@@ -926,6 +959,10 @@ mod tests {
   use super::super::{ArtifactIdentity, DeliverySource, JobState, Notice, Spawner, Supervisor};
   use std::sync::mpsc;
   use std::time::Duration;
+
+  /// How long a test waits for a render to settle: far past what any render here takes (seconds; most are also stopped by their
+  /// 60 s execution deadline), so that only a hang reaches it.
+  const HANG: Duration = Duration::from_secs(120);
 
   fn strings(args: &[&str]) -> Vec<String> { args.iter().map(|arg| (*arg).to_owned()).collect() }
 
@@ -1087,7 +1124,7 @@ mod tests {
       ProcEvent::Stderr(text) | ProcEvent::Stdout(text) => { saved_errors.lock().unwrap().push_str(&text); },
     });
     start(observer, Arc::default()).unwrap();
-    let code = receiver.recv_timeout(Duration::from_secs(30)).expect("streaming render did not settle");
+    let code = receiver.recv_timeout(HANG).expect("streaming render did not settle");
     let errors = errors.lock().unwrap().clone();
     (code, errors)
   }
@@ -1281,6 +1318,9 @@ mod tests {
       drop(blocked.lock().unwrap().take());
       assert_ne!(code, 0, "successful workers hid a failed cleanup");
       assert!(diagnostics.contains("scratch cleanup failed; workspace reservation retained"), "{diagnostics}");
+      // The clean-up is the only failure: the workers' own work succeeded, so a short file below is not explained by a
+      // failure of theirs (art-daddy/backlog#852).
+      assert!(diagnostics.contains("native streaming render failed: native streaming scratch cleanup failed"), "audio={audio}: {diagnostics}");
       assert!(watched.lock().unwrap().is_empty(), "cleanup failure left owned workers running");
       let manifest = stream_directory(directory.path()).join("segments.ffconcat");
       let bytes = std::fs::read(&manifest).unwrap();
@@ -1291,13 +1331,95 @@ mod tests {
         .args(["-map", "0:v:0", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]).output().unwrap();
       assert!(decoded.status.success(), "{}", String::from_utf8_lossy(&decoded.stderr));
       let frame_bytes = 320 * 180 * 3 / 2;
-      assert_eq!(decoded.stdout.len(), frame_bytes * 60);
+      assert_eq!(decoded.stdout.len(), frame_bytes * 60, "audio={audio}: {} of 60 frames delivered\n{diagnostics}", decoded.stdout.len() / frame_bytes);
       assert_ne!(&decoded.stdout[..frame_bytes], &decoded.stdout[frame_bytes * 59..]);
       std::fs::remove_dir_all(manifest.parent().unwrap()).unwrap();
       let key = super::super::Supervisor::workspace_key(directory.path());
       workspace.release(&key, bytes.len() as u64, 4 + u64::from(audio));
       assert_eq!(workspace.available_bytes(), 1024 * 1024);
       println!("native streaming cleanup refusal: audio={audio}, workers_reaped=true, decoded_frames=60, retained_manifest_bytes={}", bytes.len());
+    }
+  }
+
+  // art-daddy/backlog#852: an encoder that has all it needs stops reading its sound and closes that input while it cleans up,
+  // before it exits. The copy of the sound it left unread then finds its pipe closed (on Windows the write fails) before the
+  // encoder's end is recorded, and is judged by that end, waited for: a complete encoder makes a complete export, a failed one
+  // is reported as the encoder's failure. The stand-in for a loaded PC records the encoder's end 1 s after it exits
+  // (`_test_consumer_end_delay_ms`), the order a busy PC produced by chance.
+  #[test]
+  fn sound_left_unread_by_the_encoder_is_judged_by_how_the_encoder_ended() {
+    for fails in [false, true] {
+      let dir = tempfile::tempdir().unwrap();
+      let mut spec = continuous_spec(dir.path());
+      // 3 s of sound for an export of 2 s: the encoder stops reading the sound a second before its producer ends.
+      spec.meta["renderAudio"] = serde_json::json!({ "duration": 3,
+        "args": strings(&["-y", "-v", "error", "-nostdin", "-f", "lavfi", "-i",
+          "aevalsrc=0.1*sin(2*PI*440*t)|0.08*sin(2*PI*880*t):s=48000:d=3", "-map", "0:a:0", "-vn", "-c:a", "pcm_f64le",
+          "-ar", "48000", "-t", "3", "-f", "nut", "audio.nut"]) });
+      spec.meta["_test_consumer_end_delay_ms"] = serde_json::json!(1000);
+      if fails {
+        let final_args = spec.steps.last_mut().unwrap();
+        let encoder = final_args.iter().position(|arg| arg == "-c:v").unwrap();
+        final_args[encoder + 1] = "nonexistent_stream_encoder".into();
+      }
+      let (code, diagnostics) = run(&spec, Arc::new(|| Ok(())));
+      if fails {
+        assert_ne!(code, 0, "a failed encoder made an export");
+        let reported = reported(&diagnostics);
+        assert!(reported.contains("final encoder failed"), "{diagnostics}");
+        assert!(reported.contains("nonexistent_stream_encoder"), "{diagnostics}");
+        assert!(!reported.contains("continuous audio producer failed"), "{diagnostics}");
+        continue;
+      }
+      assert_eq!(code, 0, "a complete encoder's export failed: {diagnostics}");
+      let decode = |filename: &str, stream: &str, format: &str| {
+        let output = Command::new(ffmpeg()).args(["-nostdin", "-v", "error", "-i", filename, "-map", stream, "-f", format, "pipe:1"])
+          .current_dir(dir.path()).output().unwrap();
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        output.stdout
+      };
+      let frame_bytes = 320 * 180 * 3 / 2;
+      let pictures = decode("delivered.nut", "0:v:0", "rawvideo");
+      assert_eq!(pictures.len(), frame_bytes * 60, "{} of 60 frames delivered\n{diagnostics}", pictures.len() / frame_bytes);
+      let audio = audio_producer(&spec).unwrap().unwrap();
+      let reference = Command::new(ffmpeg()).args(&audio.args).current_dir(dir.path()).output().unwrap();
+      assert!(reference.status.success(), "{}", String::from_utf8_lossy(&reference.stderr));
+      let sound = decode("delivered.nut", "0:a:0", "f64le");
+      assert_eq!(sound.len(), 1_536_000, "the export's 2 s of sound");
+      assert!(sound == decode("audio.nut", "0:a:0", "f64le")[..1_536_000], "the delivered sound is not the first 2 s of its producer's");
+    }
+  }
+
+  // art-daddy/backlog#852: a copy that found its pipe closed waits for the encoder's end, and a stop lets it go as a failure,
+  // whether the stop comes before the copy waits or while it does: a cancel never waits for an encoder that does not end.
+  #[test]
+  fn a_closed_pipe_is_judged_by_the_encoders_recorded_end_or_else_by_a_stop() {
+    for (end, expected) in [(Some(true), true), (Some(false), false), (None, false)] {
+      for settled_first in [false, true] {
+        let control = Arc::new(Control::new(None, None).unwrap());
+        let settle = |control: &Control| match end { Some(completed) => { control.record_consumer_end(completed); }, None => control.stop() };
+        if settled_first { settle(&control); }
+        let (sender, receiver) = mpsc::channel();
+        let waiting = control.clone();
+        std::thread::spawn(move || sender.send(waiting.ended_by_complete_encoder(&std::io::Error::from(std::io::ErrorKind::BrokenPipe))).unwrap());
+        if !settled_first {
+          // Only an early answer can end this wait: it is passed by a copy that waits, as it must, and by one not yet started.
+          assert!(receiver.recv_timeout(Duration::from_millis(200)).is_err(), "end={end:?}: judged before the encoder ended or the work stopped");
+          settle(&control);
+        }
+        let judged = receiver.recv_timeout(HANG).expect("a copy kept waiting after the encoder's end or a stop");
+        assert_eq!(judged, expected, "end={end:?}, settled_first={settled_first}");
+      }
+    }
+    // An interruption is the wake, given once the end is recorded or the work is stopped, and is judged by the record as it
+    // stands. One that is not the wake's (a signal, on a Mac or Linux) fails the copy at once: waiting would hang the export,
+    // the encoder waiting for the copy that waits for it.
+    for (end, expected) in [(Some(true), true), (Some(false), false), (None, false)] {
+      let control = Arc::new(Control::new(None, None).unwrap());
+      if let Some(completed) = end { control.record_consumer_end(completed); }
+      let (sender, receiver) = mpsc::channel();
+      std::thread::spawn(move || sender.send(control.ended_by_complete_encoder(&std::io::Error::from(std::io::ErrorKind::Interrupted))).unwrap());
+      assert_eq!(receiver.recv_timeout(HANG).expect("an interrupted copy waited for the encoder's end"), expected, "end={end:?}");
     }
   }
 
