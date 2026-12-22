@@ -1066,6 +1066,26 @@ describe.skipIf(SHELL === null)(
         },
         SLOW,
       );
+
+      // Such a name's check is one like any other, so a signal to the hook's shell while it runs fails the push too. The
+      // listing with -z and the traps on every signal came apart: a hook with the listing alone lets the death by the
+      // signal read as a pass on Windows, and one with the traps alone never reaches this check, so no signal is sent.
+      it.each(["ALRM", "USR1"])(
+        "outside ASCII, SIG%s to the hook's shell while the type check fails does not let the push pass",
+        async (signal) => {
+          const box = sandbox();
+          const tip = accented(box);
+
+          const hit = await box.hitBy(signal, tip, "npx tsc*");
+
+          expect(hit.sent, "the type check of the accented name never ran").toBe(true);
+          expect(
+            gitReadsAFailure(hit.code),
+            `git reads the hook's exit ${hit.code} after SIG${signal} as a pass, its type check having failed`,
+          ).toBe(true);
+        },
+        SLOW,
+      );
     });
 
     // git lists the old name of a renamed file beside the new one. On Windows a shell asked whether scripts/ci/a\b.test.ts
