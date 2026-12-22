@@ -11,6 +11,7 @@ export const GATE_ROUTES = [
   "chip_amd",
   "chip_nvidia",
   "chip_intel",
+  "chip_apple",
   "faster_x264",
   "rung_1",
   "rung_2",
@@ -68,6 +69,14 @@ export const GATE_TABLE: readonly GateRecord[] = [
   {
     route: "chip_intel",
     argsHash: "2a719879b04f2e66",
+    exact: "unmeasured",
+    floor: "unmeasured",
+    answer: "pending",
+    answeredOn: null,
+  },
+  {
+    route: "chip_apple",
+    argsHash: "ca8796437fb6b841",
     exact: "unmeasured",
     floor: "unmeasured",
     answer: "pending",

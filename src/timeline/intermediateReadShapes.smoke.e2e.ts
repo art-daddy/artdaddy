@@ -92,9 +92,12 @@ const ROOT = joinPath(os.tmpdir(), `artdaddy-read-shapes-${Date.now()}`);
 const OUT = path.resolve(process.env.ARTDADDY_QA_READ_SHAPES_OUT || "reports/qa/read-shapes");
 const CONCAT_INPUT = ["-f", "concat", "-safe", "1", "-i", "segments.ffconcat"];
 
+// The Mac's encoder (VideoToolbox) is left out: on GitHub's macOS runner it encodes the same frames to different bytes from one
+// run to the next (art-daddy/backlog#597), so the byte-for-byte comparison below cannot be made with it. What this file proves does
+// not depend on the maker: every chip's final reads on the producers' slices (render.ts, intermediateDecoder).
 async function workingMaker(): Promise<ChipMaker | null> {
   await fsp.mkdir(ROOT, { recursive: true });
-  for (const maker of CHIP_PREFERENCE) {
+  for (const maker of CHIP_PREFERENCE.filter((m) => m !== "apple")) {
     const out = joinPath(ROOT, `works-${maker}.mp4`);
     const r = await nodeRunner.run("ffmpeg", chipEncodeArgs(maker, "hd", out));
     await fsp.rm(out, { force: true });
