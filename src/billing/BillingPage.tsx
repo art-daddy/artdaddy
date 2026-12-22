@@ -40,6 +40,7 @@ import {
 } from "./messages";
 import { maxNudge, renewalProcessing } from "./nudges";
 import { openBillingLink, RULE_PAGES } from "./openLink";
+import { isUnpaid, planFact, scheduledSwitchSentence, UNPAID_NO_CHANGE } from "./planStatus";
 import { billingGrant } from "./session";
 import { useBilling } from "./store";
 import type { BillingState, PlanInfo, PlanPreviewView, PlansView } from "./types";
@@ -57,6 +58,8 @@ export const POLL_GIVE_UP_MS = 15 * 60 * 1000;
 export interface Standing {
   tone: "warn" | "info";
   text: string;
+  /** The fix is in the billing portal, so the note offers Manage billing beside it. */
+  manageBilling?: boolean;
 }
 
 /**
@@ -85,12 +88,14 @@ export function standingNote(state: BillingState, nowSeconds?: number): Standing
       return {
         tone: "warn",
         text: `Your last payment didn't go through. Please update your payment method${by} to keep your plan.`,
+        manageBilling: true,
       };
     }
     case "on_hold":
       return {
         tone: "warn",
         text: "Your plan is on hold because a payment failed. Update your payment method in the billing portal to resume it.",
+        manageBilling: true,
       };
     case "paused":
       return {
@@ -102,11 +107,20 @@ export function standingNote(state: BillingState, nowSeconds?: number): Standing
   }
 }
 
-function Row({ label, value }: { label: string; value: string }) {
+function Row({ label, value, warn = false }: { label: string; value: string; warn?: boolean }) {
   return (
     <div className="flex items-baseline justify-between gap-4 py-1.5">
       <span className="text-xs text-ink-dim">{label}</span>
-      <span className="truncate text-xs text-ink">{value}</span>
+      <span
+        className={cn(
+          "truncate text-xs",
+          warn
+            ? "rounded-full border border-amber-500/40 bg-amber-500/10 px-2 text-amber-300"
+            : "text-ink",
+        )}
+      >
+        {value}
+      </span>
     </div>
   );
 }
@@ -544,6 +558,7 @@ export default function BillingPage({
   // The clock is read once per render, in milliseconds; the server's times are epoch seconds.
   const standing = standingNote(state, now() / 1000);
   const sub = state.subscription;
+  const fact = sub && planFact(sub);
   const current = plans.plans.find((p) => p.key === sub?.plan) ?? null;
   const currentRank = current?.rank;
   const ordered = [...plans.plans].sort((a, b) => a.rank - b.rank);
@@ -640,7 +655,24 @@ export default function BillingPage({
     <>
       {s.error && <Banner tone="error">{s.error}</Banner>}
       {s.notice && <Banner tone="info">{s.notice}</Banner>}
-      {standing && <Banner tone={standing.tone}>{standing.text}</Banner>}
+      {standing && (
+        <Banner tone={standing.tone}>
+          {standing.manageBilling ? (
+            <span className="flex flex-wrap items-center gap-3">
+              <span>{standing.text}</span>
+              <Button
+                variant="primary"
+                disabled={busy}
+                onClick={() => void store.getState().openPortal()}
+              >
+                {working("portal") ? <Spinner /> : "Manage billing"}
+              </Button>
+            </span>
+          ) : (
+            standing.text
+          )}
+        </Banner>
+      )}
       {s.waiting && (
         <Banner tone="info">
           <span className="flex flex-wrap items-center gap-3">
@@ -681,19 +713,11 @@ export default function BillingPage({
       {sub && (
         <Section title="Your plan">
           <Row label="Plan" value={planLabel(sub.plan, plans.plans)} />
-          {sub.cancels_at !== null ? (
-            <Row label="Ends on" value={formatDate(sub.cancels_at)} />
-          ) : (
-            sub.renews_at !== null && <Row label="Renews on" value={formatDate(sub.renews_at)} />
-          )}
+          {fact && <Row {...fact} />}
           {sub.scheduled_plan && (
             <div className="mt-2">
               <p className="text-xs text-ink">
-                Your plan switches to {planLabel(sub.scheduled_plan, plans.plans)}
-                {sub.scheduled_at !== null
-                  ? ` on ${formatDate(sub.scheduled_at)}`
-                  : " at your next renewal"}
-                .
+                {scheduledSwitchSentence(sub, planLabel(sub.scheduled_plan, plans.plans))}
               </p>
               <ConfirmButton
                 className="mt-2"
@@ -744,6 +768,16 @@ export default function BillingPage({
               onCancel={() => store.getState().dismissPreview()}
             />
           ),
+        )}
+
+      {sub &&
+        isUnpaid(sub) &&
+        !state.can_change_plan &&
+        !state.blocked &&
+        !state.pending_change && (
+          <Section title="Change plan">
+            <p className="text-xs text-ink">{UNPAID_NO_CHANGE}</p>
+          </Section>
         )}
 
       {state.can_topup && (
