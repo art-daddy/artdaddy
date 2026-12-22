@@ -45,7 +45,7 @@ const SOUND = cmd(
 const THUMBNAIL = cmd(
   `-y -hide_banner -loglevel error -ss 1.00 -i ${DELIVERED} -frames:v 1 -vf`,
   "scale=-2:360,blackframe=amount=0,metadata=select:key=lavfi.blackframe.pblack:value=90:function=less,thumbnail=n=40",
-  "-q:v 4 C:/Users/me/AppData/Roaming/ArtDaddy/projects/p/internals/cache/posters/62cd57068773.r2.tmp-e3btav.jpg",
+  "-q:v 4 C:/Users/me/AppData/Roaming/ArtDaddy-test/projects/p/internals/cache/posters/62cd57068773.r2.tmp-e3btav.jpg",
 );
 const LOUDNESS = cmd(
   `-hide_banner -nostats -i ${DELIVERED} -map 0:a:0 -vn -af ebur128=peak=true:framelog=quiet,volumedetect -f null -`,
