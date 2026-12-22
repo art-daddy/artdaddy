@@ -8,7 +8,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import McpPanel from "./McpPanel";
 import { BRAND } from "../brand";
-import type { McpClient } from "../mcp/clientName";
+import { MCP_CLIENT_TITLES, type McpClient } from "../mcp/clientName";
 import { openInstallLink } from "../mcp/install";
 import { ACTIVE_WINDOW_MS, useMcpConnections } from "../mcp/connections";
 import { NEXT_STEP, useMcpSetups } from "../mcp/setups";
@@ -87,7 +87,13 @@ describe("MCP setup pane", () => {
 
   it("covers the clients that can connect with a URL alone", () => {
     render(<McpPanel />);
-    for (const client of ["Claude Code", "Codex", "Cursor", "VS Code / Copilot"]) {
+    for (const client of [
+      "Claude Code",
+      "Codex",
+      "Cursor",
+      "VS Code / Copilot",
+      "GitHub Copilot CLI",
+    ]) {
       expect(screen.getByText(client)).toBeInTheDocument();
     }
   });
@@ -177,15 +183,18 @@ describe("MCP setup pane: what the person does is reported", () => {
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
     render(<McpPanel />);
     const buttons = screen.getAllByText("Copy");
-    expect(buttons).toHaveLength(6);
+    expect(buttons).toHaveLength(8);
     for (const button of buttons) fireEvent.click(button);
-    await waitFor(() => expect(reported).toHaveLength(6));
+    await waitFor(() => expect(reported).toHaveLength(8));
     expect(reported.map(([event, detail]) => [event, detail])).toEqual([
       ["mcp_config_written", { client: "cursor", reason: "copy" }],
       ["mcp_config_written", { client: "vscode", reason: "copy" }],
       ["mcp_config_written", { client: "claude_desktop", reason: "copy" }],
       ["mcp_config_written", { client: "claude_code", reason: "copy" }],
       ["mcp_config_written", { client: "codex", reason: "copy" }],
+      // the Copilot CLI's command, then its file
+      ["mcp_config_written", { client: "copilot_cli", reason: "copy" }],
+      ["mcp_config_written", { client: "copilot_cli", reason: "copy" }],
       ["mcp_config_written", { client: "antigravity", reason: "copy" }],
     ]);
   });
@@ -526,7 +535,7 @@ describe("MCP setup pane: a setup that has produced nothing", () => {
     running();
     render(<McpPanel />);
     for (const button of screen.getAllByText("Copy")) fireEvent.click(button);
-    await waitFor(() => expect(Object.keys(useMcpSetups.getState().written)).toHaveLength(6));
+    await waitFor(() => expect(Object.keys(useMcpSetups.getState().written)).toHaveLength(7));
     // anchored to the pane's own list: an app added to it without a next step fails here
     for (const client of Object.keys(useMcpSetups.getState().written))
       expect(NEXT_STEP[client as McpClient], client).toBeTruthy();
@@ -618,5 +627,204 @@ describe("the entry for Antigravity", () => {
     });
     expect(snippet).not.toContain("serverUrl"); // the legacy spelling
     expect(entry()).toHaveTextContent("~/.gemini/config/mcp_config.json");
+  });
+});
+
+// backlog#901. The rule: every agent the pane names has an entry that works, built from the one source of the server name and the address.
+// Walked over what the pane draws, so an entry added later is held to it without being listed here.
+describe("every agent the pane names has an entry that works", () => {
+  const ENDPOINT = `http://127.0.0.1:${MCP_PORT}/mcp`;
+
+  /** Each app's entry as drawn: the label it is counted under, its name, and every block a person can copy from it. */
+  const entries = () => {
+    for (const pre of Array.from(document.querySelectorAll("pre")))
+      expect(
+        pre.closest("[data-mcp-client]"),
+        `a block outside any entry: ${pre.textContent}`,
+      ).not.toBeNull();
+    return Array.from(document.querySelectorAll<HTMLElement>("[data-mcp-client]")).map((el) => ({
+      el,
+      client: el.dataset.mcpClient as McpClient,
+      label: el.querySelector("span")?.textContent ?? "",
+      blocks: Array.from(el.querySelectorAll("pre")).map((p) => p.textContent ?? ""),
+    }));
+  };
+
+  /** The server name and address a block sets up, read the way the program it is for reads it; null for a block that sets up nothing
+   *  (Claude Desktop's steps). */
+  const target = (block: string): { name: string; url: string } | null => {
+    if (block.trimStart().startsWith("{")) {
+      const json = JSON.parse(block) as Record<string, Record<string, Record<string, unknown>>>;
+      expect(Object.keys(json), block).toHaveLength(1);
+      const servers = json.mcpServers ?? json.servers ?? {};
+      const names = Object.keys(servers);
+      expect(names, block).toHaveLength(1);
+      const server = servers[names[0]];
+      if ("type" in server) expect(server.type, block).toBe("http");
+      return { name: names[0], url: String(server.url) };
+    }
+    const words = block.trim().split(/\s+/);
+    if (words[1] === "mcp" && words[2] === "add") {
+      const positional: string[] = [];
+      let url = "";
+      for (let i = 3; i < words.length; i++) {
+        if (!words[i].startsWith("--")) positional.push(words[i]);
+        else if (words[i] === "--url") url = words[++i];
+        else if (words[i] === "--transport") expect(words[++i], block).toBe("http");
+        else i++; // every other option takes a value (`--scope user`)
+      }
+      expect(positional, block).toHaveLength(url ? 1 : 2);
+      return { name: positional[0], url: url || positional[1] };
+    }
+    expect(block, "a block that is neither a config nor a command holds no address").not.toMatch(
+      /https?:\/\//,
+    );
+    return null;
+  };
+
+  it("has an entry for every agent its opening line names", () => {
+    render(<McpPanel />);
+    const opening = screen.getByText(/Let an external agent/).textContent ?? "";
+    const named = /—\s*([^—]+?)\s*—/.exec(opening)?.[1].split(/\s*,\s*/) ?? [];
+    expect(
+      named.length,
+      `the opening line no longer lists agents between dashes: ${opening}`,
+    ).toBeGreaterThan(2);
+    const labels = entries().map((e) => e.label);
+    for (const name of named)
+      expect(
+        labels.filter((label) => label.includes(name)),
+        `${name} has no entry`,
+      ).not.toEqual([]);
+  });
+
+  it("sets up the same server at the same address in every command and file, and every entry sets up something", () => {
+    render(<McpPanel />);
+    const all = entries();
+    expect(all.length).toBeGreaterThan(5);
+    const targets = new Set<string>();
+    for (const { el, client, blocks } of all) {
+      const set = blocks.map(target).filter((t) => t !== null);
+      // An entry with no command or file to copy sets up through its Install (Claude Desktop, whose own file cannot take an address).
+      if (set.length === 0)
+        expect(within(el).queryByText("Install"), `${client} sets up nothing`).not.toBeNull();
+      for (const t of set) targets.add(JSON.stringify(t));
+    }
+    expect([...targets]).toEqual([JSON.stringify({ name: BRAND.mcpServerName, url: ENDPOINT })]);
+  });
+
+  it("names each entry what that program is called once it connects, one entry per kind of program", () => {
+    render(<McpPanel />);
+    const all = entries();
+    for (const { client, label } of all) expect(label, client).toBe(MCP_CLIENT_TITLES[client]);
+    expect(new Set(all.map((e) => e.client)).size, "two entries counted as one program").toBe(
+      all.length,
+    );
+  });
+
+  it("copies, from each Copy, exactly the block under it", async () => {
+    const writeText = vi.fn(async (_text: string) => undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    render(<McpPanel />);
+    for (const { el, client, blocks } of entries()) {
+      writeText.mockClear();
+      const copies = within(el).getAllByText("Copy");
+      expect(copies.length, client).toBe(blocks.length);
+      for (const copy of copies) fireEvent.click(copy);
+      await waitFor(() => expect(writeText).toHaveBeenCalledTimes(blocks.length));
+      expect(
+        writeText.mock.calls.map(([text]) => text),
+        client,
+      ).toEqual(blocks);
+    }
+  });
+});
+
+// backlog#901: the GitHub Copilot CLI reads only its own command or its own file (~/.copilot/mcp-config.json, key `mcpServers`), never VS
+// Code's, and has no link to install from (GitHub's "Adding MCP servers for GitHub Copilot CLI", read 19 and 22 Dec 2026).
+describe("the entry for the GitHub Copilot CLI", () => {
+  const ENDPOINT = `http://127.0.0.1:${MCP_PORT}/mcp`;
+  const entry = () => screen.getByText("GitHub Copilot CLI").closest("div.mt-3") as HTMLElement;
+  const running = () => vi.mocked(mcpStatus).mockResolvedValue({ running: true, port: MCP_PORT });
+  const serverUp = () =>
+    act(() => useMcpPanel.setState({ running: true, runningSince: Date.now() - 30 * 60_000 }));
+  const written = (client: McpClient, minutesAgo: number) =>
+    act(() => useMcpSetups.getState().wrote(client, Date.now() - minutesAgo * 60_000));
+  const hintFor = (label: string) =>
+    screen.queryByText(new RegExp(`nothing from ${label} has connected yet`));
+
+  beforeEach(() => useMcpSetups.getState().clear());
+
+  it("is copy-only: the command GitHub documents, and the JSON for the CLI's own file under the key it reads", () => {
+    render(<McpPanel />);
+    expect(within(entry()).queryByText("Install")).toBeNull();
+    const [command, file, ...more] = Array.from(entry().querySelectorAll("pre")).map(
+      (p) => p.textContent ?? "",
+    );
+    expect(more).toEqual([]);
+    expect(command).toBe(`copilot mcp add --transport http ${BRAND.mcpServerName} ${ENDPOINT}`);
+    expect(JSON.parse(file)).toEqual({
+      mcpServers: { [BRAND.mcpServerName]: { type: "http", url: ENDPOINT, tools: ["*"] } },
+    });
+    expect(entry()).toHaveTextContent("~/.copilot/mcp-config.json");
+  });
+
+  it("counts the file copied as the CLI set up, and says Copied on that block's button only", async () => {
+    const writeText = vi.fn(async (_text: string) => undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    render(<McpPanel />);
+    const [command, file] = within(entry()).getAllByText("Copy");
+    fireEvent.click(file);
+    await waitFor(() =>
+      expect(reported).toEqual([["mcp_config_written", { client: "copilot_cli", reason: "copy" }]]),
+    );
+    expect(JSON.parse(writeText.mock.calls[0][0])).toEqual({
+      mcpServers: { [BRAND.mcpServerName]: { type: "http", url: ENDPOINT, tools: ["*"] } },
+    });
+    expect(Object.keys(useMcpSetups.getState().written)).toEqual(["copilot_cli"]);
+    expect(await within(entry()).findByText("Copied")).toBe(file);
+    expect(command).toHaveTextContent("Copy");
+  });
+
+  it("says under its own entry that a setup produced nothing and what to do next, until the CLI itself connects", async () => {
+    running();
+    serverUp();
+    written("copilot_cli", 10);
+    render(<McpPanel />);
+    expect(
+      await within(entry()).findByText(
+        "Set up 10 min ago, and nothing from GitHub Copilot CLI has connected yet. Next: Run the command in a terminal, then start a new Copilot CLI session.",
+      ),
+    ).toBeInTheDocument();
+    act(() =>
+      useMcpConnections.getState().connected({ name: "Visual Studio Code", version: "1.107.1" }),
+    );
+    expect(hintFor("GitHub Copilot CLI"), "VS Code is not the CLI").not.toBeNull();
+    act(() =>
+      useMcpConnections.getState().connected({ name: "copilot-cli", version: "1.0.108-0" }),
+    );
+    await waitFor(() => expect(hintFor("GitHub Copilot CLI")).toBeNull());
+  });
+
+  // On the base the CLI (it announces "copilot-cli") was counted as VS Code: its connecting cleared VS Code's nudge, and it was listed as VS Code.
+  it("is not taken for VS Code: VS Code's nudge stays when only the CLI connects, and the list names the CLI", async () => {
+    running();
+    serverUp();
+    written("vscode", 10);
+    render(<McpPanel />);
+    expect(
+      await screen.findByText(/nothing from VS Code \/ Copilot has connected yet/),
+    ).toBeInTheDocument();
+    act(() =>
+      useMcpConnections.getState().connected({ name: "copilot-cli", version: "1.0.108-0" }),
+    );
+    expect(
+      hintFor("VS Code / Copilot"),
+      "VS Code's nudge went when only the CLI connected",
+    ).not.toBeNull();
+    const listed = await screen.findByLabelText("Agents that have connected");
+    expect(within(listed).getAllByRole("listitem")[0]).toHaveTextContent(
+      "GitHub Copilot CLI 1.0.108-0",
+    );
   });
 });

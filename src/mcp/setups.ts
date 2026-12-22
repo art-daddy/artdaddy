@@ -24,7 +24,8 @@ export const useMcpSetups = create<SetupsState>((set) => ({
   clear: () => set({ written: {} }),
 }));
 
-/** The next step for an app whose setup is not finished by pasting it: the owner's sheet, except Antigravity's, which was read from its install. */
+/** The next step for an app whose setup is not finished by pasting it: the owner's sheet, except Antigravity's, which was read from its install, and the
+ *  GitHub Copilot CLI's, which is the other two command-line agents' step. */
 export const NEXT_STEP: Partial<Record<McpClient, string>> = {
   claude_desktop: "Open Settings → Extensions, install artdaddy.mcpb, then restart Claude Desktop.",
   vscode:
@@ -32,6 +33,7 @@ export const NEXT_STEP: Partial<Record<McpClient, string>> = {
   cursor: "Accept Cursor's install prompt, then switch artdaddy on under Settings → MCP.",
   claude_code: "Run the command in a terminal, then start a new Claude Code session.",
   codex: "Run the command in a terminal, then start a new Codex session.",
+  copilot_cli: "Run the command in a terminal, then start a new Copilot CLI session.",
   antigravity: "Add the snippet to ~/.gemini/config/mcp_config.json, then restart Antigravity.",
 };
 

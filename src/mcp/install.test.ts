@@ -3,12 +3,17 @@ import { resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 
 import {
+  antigravityConfigJson,
   claudeCodeCommand,
+  codexCommand,
+  copilotCliCommand,
+  copilotCliConfigJson,
   cursorConfigJson,
   cursorInstallUrl,
   cursorServerConfig,
   installClaudeConnector,
   openInstallLink,
+  vscodeConfigJson,
   vscodeInstallUrl,
 } from "./install";
 import { BRAND } from "../brand";
@@ -47,6 +52,37 @@ describe("MCP install links", () => {
     expect(claudeCodeCommand()).toBe(
       `claude mcp add --scope user --transport http ${BRAND.mcpServerName} ${endpoint}`,
     );
+  });
+
+  // GitHub's page "Adding MCP servers for GitHub Copilot CLI" (read 19 and 22 Dec 2026): `copilot mcp add --transport http NAME URL`
+  // writes the user file ~/.copilot/mcp-config.json, whose key is `mcpServers` (VS Code's `servers` file is not read by the CLI) and
+  // whose remote entry is { type, url, tools }. Whether to add `deferTools` is backlog#894's question, so the entry has exactly these keys.
+  it("gives the GitHub Copilot CLI the command its documentation names, for the same server at the same address", () => {
+    expect(copilotCliCommand()).toBe(
+      `copilot mcp add --transport http ${BRAND.mcpServerName} ${endpoint}`,
+    );
+  });
+
+  it("gives the Copilot CLI's own file the key it reads and the remote entry it documents, and nothing more", () => {
+    expect(JSON.parse(copilotCliConfigJson())).toEqual({
+      mcpServers: { [BRAND.mcpServerName]: { type: "http", url: endpoint, tools: ["*"] } },
+    });
+  });
+
+  // Moved here from the panel so every entry is built from one name and one address. Their text is frozen as the panel drew it before
+  // the move (client staging 490df400): a refactor that changes what a person pastes is not a refactor.
+  it("keeps the VS Code, Codex and Antigravity text exactly as the panel showed it before it moved here", () => {
+    expect(vscodeConfigJson()).toBe(`{
+  "servers": {
+    "${BRAND.mcpServerName}": { "type": "http", "url": "${endpoint}" }
+  }
+}`);
+    expect(codexCommand()).toBe(`codex mcp add ${BRAND.mcpServerName} --url ${endpoint}`);
+    expect(antigravityConfigJson()).toBe(`{
+  "mcpServers": {
+    "${BRAND.mcpServerName}": { "url": "${endpoint}" }
+  }
+}`);
   });
 
   it("hands VS Code the whole entry, name included", () => {
