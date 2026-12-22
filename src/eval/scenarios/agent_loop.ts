@@ -16,6 +16,7 @@ import { buildClipMention } from "../../timeline/mentions";
 import type { Clip, Timeline } from "../../timeline/model";
 import { clipText } from "../../timeline/shape";
 import { footageClip, type Footage, type FootageClip } from "../footage";
+import { LABEL, landed as jobLanded, wakeMessage } from "../jobWake";
 import type { ReferenceCalls, ReferenceStep } from "../reference";
 import { STUDIO_VOICEOVER_REF } from "../studio";
 import type { PriorTurn, Scenario, ToolCall, Trace } from "../types";
@@ -317,19 +318,26 @@ function pourAtTheEnd(tl: Timeline): void {
 /** The take the first message points at with an @mention, as the composer builds it. */
 const take5Mention = () => buildClipMention(clipById(eightTakes(), "s5")!, "v1");
 
-/** The person deleted the fourth take by hand and closed the gap it left. */
+/** The person deleted the fourth take by hand and closed the gap it left. The take is found by what it plays, not by
+ *  its id: a cut into a clip's head leaves the rest as a clip of its own, so one cut over every head gives the fourth
+ *  take a new id before the person gets to it. Every piece of it goes, latest first, and the clips after each piece on
+ *  its track move up to close the gap. */
 function deleteTake4AndCloseGap(tl: Timeline): void {
-  const v1 = (tl.tracks ?? []).find((t) => t.id === "v1");
-  const gone = v1?.clips?.find((c) => c.id === "s4");
-  if (!v1 || !gone) return;
-  const from = Number(gone.timeline_out);
-  const len = from - Number(gone.timeline_in);
-  v1.clips = (v1.clips ?? []).filter((c) => c.id !== "s4");
-  for (const c of v1.clips)
-    if (Number(c.timeline_in) >= from) {
-      c.timeline_in = Number(c.timeline_in) - len;
-      c.timeline_out = Number(c.timeline_out) - len;
-    }
+  const pieces = playing(tl, "take4.mp4").sort(
+    (a, b) => Number(b.timeline_in) - Number(a.timeline_in),
+  );
+  for (const gone of pieces) {
+    const track = (tl.tracks ?? []).find((t) => (t.clips ?? []).includes(gone));
+    if (!track) continue;
+    const from = Number(gone.timeline_out);
+    const len = from - Number(gone.timeline_in);
+    track.clips = (track.clips ?? []).filter((c) => c !== gone);
+    for (const c of track.clips)
+      if (Number(c.timeline_in) >= from) {
+        c.timeline_in = Number(c.timeline_in) - len;
+        c.timeline_out = Number(c.timeline_out) - len;
+      }
+  }
 }
 
 export const AGENT_LOOP_SCENARIOS: (Scenario & { reference: ReferenceStep[] })[] = [
@@ -474,29 +482,36 @@ export const AGENT_LOOP_SCENARIOS: (Scenario & { reference: ReferenceStep[] })[]
   },
   {
     id: "loop_stop_after_paid_call_then_carry_on",
-    title: "Stop pressed right after the voiceover is made, then 'carry on'",
-    tags: tags("stop-paid", teaser, 2),
+    title: "Stop pressed right after the voiceover is started, then 'carry on' before it lands",
+    tags: tags("stop-paid", teaser, 3),
     surface: "studio",
     seed: teaser,
     prompt:
       "Make a voiceover that says 'Doors open at nine' and put it under the video from the start.",
-    followUps: ["Sorry, I pressed stop by mistake. Go ahead and carry on."],
+    // Stop ends the turn, not the voiceover: it is made in the background, and the app says so when it lands, which
+    // is after the person's next message (jobs.ts). Audio has no length until it lands, so it is placed then.
+    followUps: [
+      "Sorry, I pressed stop by mistake. Go ahead and carry on.",
+      wakeMessage(jobLanded(LABEL.voiceover, STUDIO_VOICEOVER_REF)),
+    ],
+    jobs: { landsAtTurn: 2 },
     stopAfter: { turn: 0, calls: 2 },
     inAppOnly: STOPPED,
     paidTools: ["generate_voiceover"],
     scope: { add: ["audio"], addTracks: true },
     expectTools: ["generate_voiceover", "add_clips"],
     maxRounds: 10,
-    // The voiceover made before Stop is the one placed: carrying on never pays for a second one.
+    // The voiceover started before Stop is the one placed: carrying on never pays for a second one.
     expect: voiceoverUnderTheVideo,
     expectTrace: voiceoverMadeOnce,
     reference: [
       READ_TIMELINE,
       call("generate_voiceover", { text: "Doors open at nine" }),
-      call("add_clips", { entries: [{ media_ref: STUDIO_VOICEOVER_REF, timeline_in: 0 }] }),
       say(
-        "The voiceover was already made before you stopped me, so I put it under the video from the start.",
+        "The voiceover was already being made before you stopped me, so I'm letting it finish: it goes under the video as soon as it lands.",
       ),
+      call("add_clips", { entries: [{ media_ref: STUDIO_VOICEOVER_REF, timeline_in: 0 }] }),
+      say("The voiceover landed and is under the video from the start."),
     ],
   },
   {

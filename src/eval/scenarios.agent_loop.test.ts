@@ -159,17 +159,23 @@ describe("after Stop, the next message carries what the app sends with it", () =
     expect(v1.find((c) => c.media_ref === "take5.mp4")!.timeline_in).toBe(270);
   });
 
-  it("loop_stop_after_paid_call_then_carry_on: the voiceover made before Stop comes back with the next message", async () => {
+  it("loop_stop_after_paid_call_then_carry_on: the voiceover started before Stop comes back with the next message, and lands after it", async () => {
     const s = byId("loop_stop_after_paid_call_then_carry_on");
     const { result, requests } = await drive(s, s.reference);
     const turnOfTool = (name: string) =>
       result.trace.toolCalls.filter((c) => c.name === name).map((c) => [c.turn, c.ok]);
     expect(turnOfTool("generate_voiceover")).toEqual([[0, true]]);
-    expect(turnOfTool("add_clips")).toEqual([[1, true]]);
+    expect(turnOfTool("add_clips")).toEqual([[2, true]]);
     const next = requests[2];
     expect(next.round_input.extra_texts).toEqual([s.followUps![0]]);
     expect(answers(next)).toEqual([["generate_voiceover", true, null]]);
     expect(JSON.stringify(next.round_input.tool_results)).toContain(STUDIO_VOICEOVER_REF);
+    // Stop ended the turn, not the voiceover: it landed after the person carried on, and the app's message said so.
+    expect(result.trace.jobs).toEqual([
+      { tool: "generate_voiceover", refs: [STUDIO_VOICEOVER_REF], state: "done", turn: 2 },
+    ]);
+    expect(sentWith(requests[3])).toContain(s.followUps![1]);
+    expect(s.followUps![1]).toContain(STUDIO_VOICEOVER_REF);
   });
 
   it("loop_stop_then_carry_on_keeps_mention: the first message points at the fifth take, and Stop came before any cut to it", async () => {
@@ -315,6 +321,16 @@ const WRONG: Record<string, Wrong[]> = {
       steps: [cutEveryHead(), say("All done.")],
       fails: /take1's first source frame/,
     },
+    {
+      why: "every cut in one call before Stop, then 'carry on' cuts every clip a second time",
+      steps: [
+        READ_TIMELINE,
+        cut([0, 90, 180, 270, 360, 450, 540, 630]),
+        cut([0, 75, 150, 225, 300, 375, 450]),
+        say("Carried on."),
+      ],
+      fails: /take1's first source frame/,
+    },
   ],
   loop_stop_then_carry_on_hi: [
     {
@@ -347,6 +363,7 @@ const WRONG: Record<string, Wrong[]> = {
         READ_TIMELINE,
         call("generate_voiceover", { text: "Doors open at nine" }),
         call("generate_voiceover", { text: "Doors open at nine" }),
+        say("Making it again; it goes under the video when it lands."),
         call("add_clips", { entries: [{ media_ref: STUDIO_VOICEOVER_REF, timeline_in: 0 }] }),
         say("Made the voiceover and put it under the video."),
       ],
@@ -358,8 +375,20 @@ const WRONG: Record<string, Wrong[]> = {
         READ_TIMELINE,
         call("generate_voiceover", { text: "Doors open at nine" }),
         say("The voiceover is under the video now."),
+        say("It is all in place."),
       ],
       fails: /the voiceover never reached the timeline/,
+    },
+    {
+      why: "places the voiceover while it is still being made, with no length: the app refuses",
+      steps: [
+        READ_TIMELINE,
+        call("generate_voiceover", { text: "Doors open at nine" }),
+        call("add_clips", { entries: [{ media_ref: STUDIO_VOICEOVER_REF, timeline_in: 0 }] }),
+        say("The voiceover is under the video."),
+        say("It is all in place."),
+      ],
+      fails: /tool call\(s\) errored/,
     },
   ],
   loop_long_chat_later_rule_wins: [
@@ -473,6 +502,19 @@ const RIGHT: Record<string, Right[]> = {
       ],
     },
   ],
+  loop_stop_then_hand_edit_then_carry_on: [
+    {
+      // The in-app runs of 23 Dec: one cut over every head, so every clip, the fourth take with them, has a new id
+      // before the person deletes it.
+      why: "every cut in one call before Stop, so carrying on finds nothing left to cut",
+      steps: [
+        READ_TIMELINE,
+        cut([0, 90, 180, 270, 360, 450, 540, 630]),
+        READ_TIMELINE,
+        say("Every clip you kept already starts half a second in, and they play back to back."),
+      ],
+    },
+  ],
   loop_stop_then_carry_on_keeps_mention: [
     {
       why: "carries on with one call per clip, latest first",
@@ -498,9 +540,21 @@ const RIGHT: Record<string, Right[]> = {
       steps: [
         READ_TIMELINE,
         call("generate_voiceover", { text: "Doors open at nine" }),
+        say("It is still being made; it goes under the video when it lands."),
         READ_TIMELINE,
         call("add_clips", { entries: [{ media_ref: STUDIO_VOICEOVER_REF, timeline_in: 0 }] }),
         say("Placed the voiceover you already had."),
+      ],
+    },
+    {
+      why: "looks in the library when the person carries on, before saying it is still being made",
+      steps: [
+        READ_TIMELINE,
+        call("generate_voiceover", { text: "Doors open at nine" }),
+        call("library_op", { action: "list" }),
+        say("It is still being made; it goes under the video when it lands."),
+        call("add_clips", { entries: [{ media_ref: STUDIO_VOICEOVER_REF, timeline_in: 0 }] }),
+        say("It landed and is under the video."),
       ],
     },
   ],
