@@ -19,6 +19,7 @@ import {
   takeBackRestoredPrompt,
   useComposer,
   type DraftContent,
+  type Landing,
 } from "./composer";
 import type { Footage } from "./firstPrompt";
 
@@ -195,11 +196,38 @@ describe("a file on its way into a chat's box", () => {
     expect(chatDraft("p1")).toEqual(EMPTY_DRAFT);
   });
 
+  // Review round 2: one Attach picked two documents, read one after the other; the second came in to the chat opened
+  // while the first was read.
+  it("brings a file the same action names later into the box the action began in, never the box on screen then", () => {
+    const land = beginAttach("p1");
+    switchChatDraft("p1", "chat-a", "chat-b");
+    const later = land.alongside("notes.pdf");
+    expect(chatDraft("p1")).toEqual(EMPTY_DRAFT);
+    later([file(2)]);
+    land([file(1)]);
+    expect(chatDraft("p1")).toEqual(EMPTY_DRAFT);
+    switchChatDraft("p1", "chat-b", "chat-a");
+    expect(chatDraft("p1")).toEqual(draftOf("", [file(2), file(1)]));
+  });
+
+  it("lands a file the same action names later nowhere once the box the action began in went with its chat", () => {
+    editChatDraft("p1", (d) => ({ ...d, text: "use this" }));
+    const land = beginAttach("p1");
+    switchChatDraft("p1", "chat-a", "chat-b");
+    dropChatDraft("p1", "chat-a");
+    const later = land.alongside("notes.pdf");
+    later([file(2)]);
+    land([file(1)]);
+    expect(chatDraft("p1")).toEqual(EMPTY_DRAFT);
+  });
+
   it("comes in to the box of the chat it was attached in, wherever that box went, however chats are opened, put away, dropped and deleted", () => {
     const chats = ["a", "b", "c"];
     const step = fc.oneof(
       fc.record({ kind: fc.constant("type" as const) }),
       fc.record({ kind: fc.constant("attach" as const) }),
+      // Another file of an action still under way, named only now.
+      fc.record({ kind: fc.constant("also" as const), pick: fc.nat() }),
       fc.record({ kind: fc.constant("land" as const), pick: fc.nat(), fails: fc.boolean() }),
       fc.record({
         kind: fc.constant("open" as const),
@@ -215,13 +243,17 @@ describe("a file on its way into a chat's box", () => {
         // The files each chat's box must hold, in order, and each file still on its way with the chat whose box it
         // belongs to (none once that chat was deleted).
         const must = new Map<string, string[]>();
-        const coming: { land: (files: readonly Attachment[]) => void; chat: string | null }[] = [];
+        const coming: { land: Landing; chat: string | null }[] = [];
         let current = "a";
         let made = 0;
         for (const s of steps) {
           if (s.kind === "type") editChatDraft("p1", (d) => ({ ...d, text: `${d.text} word` }));
           else if (s.kind === "attach") coming.push({ land: beginAttach("p1"), chat: current });
-          else if (s.kind === "land") {
+          else if (s.kind === "also") {
+            if (!coming.length) continue;
+            const t = coming[s.pick % coming.length];
+            coming.push({ land: t.land.alongside(`doc${made}.pdf`), chat: t.chat });
+          } else if (s.kind === "land") {
             if (!coming.length) continue;
             const t = coming.splice(s.pick % coming.length, 1)[0];
             const f = file(made++);
@@ -263,10 +295,11 @@ describe("a file on its way into a chat's box", () => {
 });
 
 // Review of art-daddy/artdaddy#261: Undo restore takes the prompt the restore handed back out of the box only while the
-// box is exactly as the restore left it; it never takes what the person typed or attached since.
+// box is as the restore left it; it never takes what the person typed or attached since.
 describe("what Undo restore takes back out of the box", () => {
   const prompt = { text: "make it shorter", attachments: [image] };
   const video: Attachment = { path: "media_v", kind: "video", caption: "v.mp4" };
+  const notes: Attachment = { path: "media_n", kind: "document", caption: "notes.pdf" };
 
   it("takes the prompt out of a box just as the restore left it, even put away and opened again", () => {
     putBackRestoredPrompt("p1", "chat-a", prompt);
@@ -277,7 +310,8 @@ describe("what Undo restore takes back out of the box", () => {
     expect(chatDraft("p1")).toEqual(EMPTY_DRAFT);
   });
 
-  it("never takes anything done in the box after the restore, the same words typed again included", () => {
+  it("takes the prompt back only while nothing was done in the box since the restore, the same words typed again included", () => {
+    // Each of these makes the box the person's: Undo restore leaves it as it is.
     const edits: Record<string, () => void> = {
       "the same words again": () => {
         editChatDraft("p1", (d) => ({ ...d, text: "" }));
@@ -285,25 +319,40 @@ describe("what Undo restore takes back out of the box", () => {
       },
       "more words": () => editChatDraft("p1", (d) => ({ ...d, text: `${d.text}, with a title` })),
       "a file attached": () => beginAttach("p1")([video]),
+      "a file the same Attach named later attached": () => {
+        const land = beginAttach("p1");
+        land.alongside("notes.pdf")([notes]);
+        land([]);
+      },
       "a file on its way": () => void beginAttach("p1"),
       "its file removed": () => editChatDraft("p1", (d) => ({ ...d, attachments: [] })),
       "a chip added": () => editChatDraft("p1", (d) => ({ ...d, mentions: [chip] })),
     };
+    // None of these did anything to the box: Undo restore still takes the prompt back out of it.
+    const nothing: Record<string, () => void> = {
+      "an Attach that came to nothing": () => beginAttach("p1")([]),
+      "an Attach whose every file came to nothing": () => {
+        const land = beginAttach("p1");
+        land.alongside("notes.pdf")([]);
+        land([]);
+      },
+      "the chat put away and opened again": () => {
+        switchChatDraft("p1", "chat-a", "chat-b");
+        switchChatDraft("p1", "chat-b", "chat-a");
+      },
+    };
+    const steps = { ...edits, ...nothing };
     fc.assert(
       fc.property(
-        fc.array(fc.constantFrom(...Object.keys(edits)), { minLength: 1, maxLength: 4 }),
-        fc.boolean(),
-        (done, remade) => {
+        fc.array(fc.constantFrom(...Object.keys(steps)), { minLength: 1, maxLength: 5 }),
+        (done) => {
           __resetComposer();
           putBackRestoredPrompt("p1", "chat-a", prompt);
-          if (remade) {
-            switchChatDraft("p1", "chat-a", "chat-b");
-            switchChatDraft("p1", "chat-b", "chat-a");
-          }
-          for (const e of done) edits[e]();
+          for (const s of done) steps[s]();
           const held = chatDraft("p1");
           takeBackRestoredPrompt("p1", "chat-a");
-          expect(chatDraft("p1")).toBe(held);
+          if (done.some((s) => s in edits)) expect(chatDraft("p1")).toBe(held);
+          else expect(chatDraft("p1")).toEqual(EMPTY_DRAFT);
         },
       ),
     );

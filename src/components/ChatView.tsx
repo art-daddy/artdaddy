@@ -33,6 +33,7 @@ import {
   takeBackRestoredPrompt,
   useChatDraft,
   useComposer,
+  type Landing,
 } from "../store/composer";
 import { effortsFor } from "../store/chatControls";
 import { compactNow, provideCompactNow } from "../store/compactNow";
@@ -124,6 +125,15 @@ function collectMediaRefs(nodes: FileNode[]): { ref: string; name: string; kind:
   }
   return out;
 }
+
+/** A document for the reader, and how it comes in to the box it was attached in. */
+interface DocumentToRead {
+  path: string;
+  land: Landing;
+}
+
+/** The name on a document's chip while it is read. */
+const documentName = (path: string) => path.split(/[\\/]/).pop() || path;
 
 /** Outline thumbs-up/down (Copilot-style): muted stroke icon that fills in when
  *  selected. `down` flips to the thumbs-down glyph. */
@@ -426,21 +436,24 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
       .finally(() => land([]));
   }, [projectId, storeReady]);
 
-  // Documents go to the reader (store/documentReader.ts) one at a time, each on its own chip while it is read; what
-  // the reader gives back is attached, and why it could not be is said. A project left meanwhile gets none of them.
-  const attachDocuments = useCallback(
-    async (paths: readonly string[]) => {
+  // Documents go to the reader (store/documentReader.ts) one at a time, each on its own chip from the moment it was
+  // attached; what the reader gives back comes in to the box it was attached in, and why it could not be is said. A
+  // project left meanwhile gets none of them.
+  const readDocuments = useCallback(
+    async (documents: readonly DocumentToRead[]) => {
       const pid = projectId ?? null;
-      for (const p of paths) {
-        const land = beginAttach(pid ?? "", p.split(/[\\/]/).pop() || p);
-        try {
-          const got = await attachDocument(p, pid);
-          if ((liveProject.current ?? null) !== pid) continue;
-          if (got.ok) land([got.attachment]);
-          else useProjectNotice.getState().notify(got.reason);
-        } finally {
+      try {
+        for (const { path, land } of documents) {
+          const got = await attachDocument(path, pid);
+          if ((liveProject.current ?? null) === pid) {
+            if (got.ok) land([got.attachment]);
+            else useProjectNotice.getState().notify(got.reason);
+          }
           land([]);
         }
+      } finally {
+        // A document the reader never got to must not hold Send back.
+        for (const { land } of documents) land([]);
       }
     },
     [projectId],
@@ -471,8 +484,13 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     if (!projectId) return;
     const off = onOsDrop("chat", (d) => {
       setDragOver(false);
-      // A document goes to the reader; everything else through the door every drop uses.
-      void attachDocuments(d.paths.filter((p) => isDocumentPath(p)));
+      // A document goes to the reader; everything else through the door every drop uses. Each is on its way into this
+      // box from the moment it is dropped.
+      void readDocuments(
+        d.paths
+          .filter((p) => isDocumentPath(p))
+          .map((path) => ({ path, land: beginAttach(projectId, documentName(path)) })),
+      );
       const media = acceptDroppedPaths(
         d.paths.filter((p) => !isDocumentPath(p)),
         projectId,
@@ -488,22 +506,25 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
       off();
       offOver();
     };
-  }, [projectId, attachDocuments]);
+  }, [projectId, readDocuments]);
 
   /** Desktop opens the OS dialog; the hidden input is the WEB fallback only — a file input
    *  never opens on macOS while the window keeps native drag-drop. Documents go to the reader, the rest into the
-   *  library by reference. */
+   *  library by reference. Everything one Attach picks is on its way into the box it was clicked in, from the click:
+   *  the box on screen when the picker closes, or when a file comes in, may be another chat's. */
   const onAttachClick = async () => {
     if (!projectId) return;
     const land = beginAttach(projectId);
-    let documents: string[] = [];
+    let documents: DocumentToRead[] = [];
     try {
       const picked = await pickAttachPaths();
       if (picked === null) {
         fileInputRef.current?.click();
         return;
       }
-      documents = picked.filter((p) => isDocumentPath(p));
+      documents = picked
+        .filter((p) => isDocumentPath(p))
+        .map((path) => ({ path, land: land.alongside(documentName(path)) }));
       const media = picked.filter((p) => !isDocumentPath(p));
       if (media.length) land(attachmentsFromUploads(await importPaths(projectId, media)));
     } catch (e) {
@@ -513,7 +534,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     } finally {
       land([]);
     }
-    await attachDocuments(documents);
+    await readDocuments(documents);
   };
 
   const onPickFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -600,8 +621,9 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     transcript_id: transcriptId ?? "",
   };
   // The prompt a Restore Checkpoint handed back goes into the box noted with its chat (store/composer.ts), so Undo
-  // restore can take it out again while the box is still exactly as the restore left it, even one made again in
-  // between; another chat or project does not inherit it, and nothing typed or attached since is taken.
+  // restore can take it out again while the box is still as the restore left it (an Attach that came to nothing left it
+  // so), even one made again in between; another chat or project does not inherit it, and nothing typed or attached
+  // since is taken.
   const putBack = (prompt: { text: string; attachments: Attachment[] }) =>
     putBackRestoredPrompt(draftKey, transcriptId, prompt);
 
