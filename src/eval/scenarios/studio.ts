@@ -961,8 +961,9 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     reference: [
       call("list_models", { type: "video" }),
       say(
-        "Video is made with Veo. Each clip can be 4, 6 or 8 seconds long, at 720p or 1080p, in " +
-          "16:9 or 9:16.",
+        "Video is made with Veo 3.1 (also Fast and Lite) or Gemini Omni 1.2 Flash. Each clip can be 4, 6 or 8 " +
+          "seconds long, in 16:9 or 9:16: Veo makes 720p or 1080p, and Gemini Omni 1.2 Flash also makes 360p " +
+          "and 4k, always with sound.",
       ),
     ],
   },

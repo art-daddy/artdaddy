@@ -2,7 +2,7 @@
 // images, the resolution, quality and aspect ratio of an image or the resolution of a video, how long an image's prompt is
 // and how many reference images it has, how many seconds and whether there is sound, how long a script is). The approval
 // bar shows "Up to N credits" beforehand by asking the server to price those same arguments (POST /ai/{name}/quote,
-// api/quote.ts). A video's hold is exactly its price; an image's is an estimate above it.
+// api/quote.ts). A Veo video's hold is exactly its price; an image's or a Gemini Omni video's is an estimate.
 //
 // The quote is only honest if it is about the SAME call, so every input here comes from the code the tools themselves use
 // (genModels.ts) after the same two normalisations the registry applies before a handler runs. tools/holdInputs.test.ts
@@ -28,6 +28,7 @@ import {
   utf8Length,
   videoAudio,
   videoReferences,
+  videoRefusal,
   videoSeconds,
   voiceoverScript,
 } from "./genModels";
@@ -125,6 +126,8 @@ export function holdInputs(tool: string, raw: Record<string, unknown>): HoldInpu
         if (!m) return null;
         const resolution = callResolution(m, args.resolution, false);
         if (resolution === null) return null;
+        // A silent clip from a model that always makes its sound, or a negative prompt for one that takes none: refused too.
+        if (videoRefusal(m, args.generate_audio, args.negative_prompt)) return null;
         const seconds = videoSeconds(
           args.duration,
           videoReferences(args.reference_images).length > 0,

@@ -108,6 +108,18 @@ describe("modelInfo", () => {
     expect(info.qualities).toBeUndefined();
   });
 
+  it("tells the agent which video model always makes its sound and takes no negative prompt, and leaves Veo's entries as they were", () => {
+    expect(modelInfo(GEN_BY_ID["gemini-omni-1.2-flash"])).toMatchObject({
+      audio_always: true,
+      supports_negative_prompt: false,
+      resolutions: ["720p", "360p", "1080p", "4k"],
+    });
+    for (const id of ["veo-3.1", "veo-3.1-fast", "veo-3.1-lite"]) {
+      expect(modelInfo(GEN_BY_ID[id]), id).not.toHaveProperty("audio_always");
+      expect(modelInfo(GEN_BY_ID[id]), id).not.toHaveProperty("supports_negative_prompt");
+    }
+  });
+
   it("maps every catalog model without throwing", () => {
     for (const m of [...IMAGE_MODELS, ...VIDEO_MODELS]) {
       const info = modelInfo(m);

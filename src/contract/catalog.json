@@ -1695,7 +1695,7 @@
     },
     {
       "name": "generate_video",
-      "description": "Generate a short AI video clip from a text prompt — optionally animating a still you supply as the first frame (image-to-video), interpolating from a `start_frame` to an `end_frame` (first → last keyframe), or guiding the shot with `reference_images` of a subject to keep consistent. The result is saved to the project asset library (with audio when the model produces it); YOU place it with add_clips, which auto-splits its audio onto an audio track.\n\nBest practice: generate the look first with generate_image, then pass that as `start_frame` (add an `end_frame` to control the landing frame — the clip interpolates start → end).\n\n`model` (default 'veo-3.1-fast'): veo-3.1 | veo-3.1-fast (fast = cheaper / quicker) — see list_models. `aspect_ratio` '9:16' (default) or '16:9'. `duration` 4 | 6 | 8 seconds (default 8).\n\nReturns IMMEDIATELY with {ok, model, media_ref, kind:'video', status:'generating'} — the clip does NOT exist yet and takes ~1-15 min. The `media_ref` is a real library handle you can pass straight to add_clips (it is placed at the `duration` you asked for); the clip shows a placeholder until the video lands and then fills in by itself.\n\nAn export refuses while any generated media is still pending. Costs real money.",
+      "description": "Generate a short AI video clip from a text prompt — optionally animating a still you supply as the first frame (image-to-video), interpolating from a `start_frame` to an `end_frame` (first → last keyframe), or guiding the shot with `reference_images` of a subject to keep consistent. The result is saved to the project asset library (with audio when the model produces it); YOU place it with add_clips, which auto-splits its audio onto an audio track.\n\nBest practice: generate the look first with generate_image, then pass that as `start_frame` (add an `end_frame` to control the landing frame — the clip interpolates start → end).\n\n`model` (default 'veo-3.1-fast'): veo-3.1 | veo-3.1-fast (fast = cheaper / quicker) | gemini-omni-1.2-flash (always with sound; takes no negative_prompt) — see list_models. `aspect_ratio` '9:16' (default) or '16:9'. `duration` 4 | 6 | 8 seconds (default 8).\n\nReturns IMMEDIATELY with {ok, model, media_ref, kind:'video', status:'generating'} — the clip does NOT exist yet and takes ~1-15 min. The `media_ref` is a real library handle you can pass straight to add_clips (it is placed at the `duration` you asked for); the clip shows a placeholder until the video lands and then fills in by itself.\n\nAn export refuses while any generated media is still pending. Costs real money.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -1708,7 +1708,8 @@
             "enum": [
               "veo-3.1",
               "veo-3.1-fast",
-              "veo-3.1-lite"
+              "veo-3.1-lite",
+              "gemini-omni-1.2-flash"
             ],
             "description": "Optional. Video model id (default veo-3.1-fast); see list_models."
           },
@@ -1727,7 +1728,7 @@
           },
           "resolution": {
             "type": "string",
-            "description": "Optional. Output resolution (see list_models 'resolutions', e.g. '720p' | '1080p'); omit for the model default."
+            "description": "Optional. Output resolution (see list_models 'resolutions', e.g. '360p' | '720p' | '1080p' | '4k'); omit for the model default."
           },
           "start_frame": {
             "type": "string",
@@ -1746,11 +1747,11 @@
           },
           "negative_prompt": {
             "type": "string",
-            "description": "Optional. What to avoid."
+            "description": "Optional. What to avoid. gemini-omni-1.2-flash takes none: say what to leave out in the prompt instead."
           },
           "generate_audio": {
             "type": "boolean",
-            "description": "Optional. Generate native audio (default true)."
+            "description": "Optional. Generate native audio (default true). gemini-omni-1.2-flash always makes it, so leave this on for that model."
           },
           "seed": {
             "type": "integer",
