@@ -4,7 +4,7 @@
 // argument is what makes the call consequential (a URL, a file about to be deleted) that
 // argument is shown too.
 import { EXTERNAL_FETCH_TOOLS, PAID_TOOLS, isDestructive } from "../agent/loop";
-import { formatCredits, type UsageState } from "../api/usage";
+import { formatCredits, formatCreditsLeft, type UsageState } from "../api/usage";
 
 export type ApprovalReason = "paid" | "external" | "destructive";
 
@@ -89,6 +89,6 @@ export function priceLine(
 ): string {
   const upTo = `Up to ${creditsText(credits)}`;
   return usage.metered && usage.limit > 0
-    ? `${upTo} · you have ${formatCredits(Math.max(0, usage.remaining))} left`
+    ? `${upTo} · you have ${formatCreditsLeft(Math.max(0, usage.remaining))} left`
     : upTo;
 }

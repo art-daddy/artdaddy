@@ -36,13 +36,13 @@ import { buildRenderCommand } from "./render";
 import type { Timeline } from "./model";
 import { __setExportFlag } from "../api/exportFlags";
 import { EXPORT_TRACE_VALUES } from "../api/exportVocabulary";
-import { amd, harness, intel, nvidia, ssimText, type Behaviour } from "../test/chipHarness";
+import { amd, apple, harness, intel, nvidia, ssimText, type Behaviour } from "../test/chipHarness";
 import { CHIP_PREF_KEY } from "./chipPref";
 import { chipAdvice } from "./chipAdvice";
 
 beforeEach(() => {
   __resetChipTests();
-  for (const flag of ["chip_amd", "chip_nvidia", "chip_intel"] as const)
+  for (const flag of ["chip_amd", "chip_nvidia", "chip_intel", "chip_apple"] as const)
     __setExportFlag(flag, true);
 });
 
@@ -1116,7 +1116,7 @@ const UNRELATED_FAILURES = [
   stderrOf("OpenEncodeSessionEx failed: out of memory (10)"),
   "[h264_nvenc @ 0000] Nvidia driver reported an error",
 ] as const;
-const ADAPTER: Record<ChipMaker, typeof amd> = { amd, nvidia, intel };
+const ADAPTER: Record<ChipMaker, typeof amd> = { amd, nvidia, intel, apple };
 const MEMORY_KEY = "artdaddy.chipTest.v1";
 
 describe("why a chip's test failed: the maker's own refusal of the driver", () => {
@@ -1372,5 +1372,54 @@ describe("the words a chip test can say are words a report may carry, and words 
     for (const word of words.filter((w) => !NEVER_STORED.includes(w)))
       expect(await readBack(word), word).toBe(word);
     for (const word of NEVER_STORED) expect(await readBack(word), word).toBeNull();
+  });
+});
+
+describe("a Mac's own chip (art-daddy/backlog#597)", () => {
+  // What the pinned ffmpeg printed on a Mac with no hardware encoder (GitHub's Intel macOS runner, 13 Dec 2026), word for word.
+  const NO_HARDWARE_STDERR = [
+    "[h264_videotoolbox @ 0x7fee3df0b640] Cannot create compression session: -12908",
+    "[h264_videotoolbox @ 0x7fee3df0b640] Try -allow_sw 1. The hardware encoder may be busy, or not supported.",
+    "[vost#0:0/h264_videotoolbox @ 0x7fee3df0ae40] [enc:h264_videotoolbox @ 0x7fee3df0b5c0] Error while opening encoder - maybe incorrect parameters such as bit_rate, rate, width or height.",
+    "[vost#0:0/h264_videotoolbox @ 0x7fee3df0ae40] [enc:h264_videotoolbox @ 0x7fee3df0b5c0] Could not open encoder before EOF",
+    "[out#0/mp4 @ 0x7fee3df092c0] Nothing was written into output file, because at least one of its streams received no packets.",
+    "Conversion failed!",
+  ].join("\n");
+
+  it("tests it on VideoToolbox's hardware encoder only, and uses it when its picture holds", async () => {
+    const h = harness([apple]);
+    const found = await findChip("hd", { allowRun: true }, h.deps);
+    expect(found.chip).toMatchObject({
+      maker: "apple",
+      adapter: apple,
+      ok: true,
+      result: "passed",
+    });
+    const encodes = h.calls.filter((call) => call.kind === "chip-test-encode");
+    expect(encodes.map((call) => call.args[call.args.indexOf("-c:v") + 1])).toEqual([
+      "h264_videotoolbox",
+    ]);
+    // Apple's software encoder never stands in for the chip: what passed is what the export gets.
+    expect(encodes[0]!.args).not.toContain("-allow_sw");
+    expect(found.events.map((event) => [event.maker, event.result])).toEqual([["apple", "passed"]]);
+  });
+
+  it("is never tested or offered while its switch is off, and is again once it is back on", async () => {
+    __setExportFlag("chip_apple", false);
+    const h = harness([apple]);
+    expect(await findChip("hd", { allowRun: true }, h.deps)).toEqual({ chip: null, events: [] });
+    expect(h.calls).toEqual([]);
+    __setExportFlag("chip_apple", true);
+    expect((await findChip("hd", { allowRun: true }, h.deps)).chip?.maker).toBe("apple");
+  });
+
+  it.each([
+    ["a Mac with no hardware encoder", { chipStderr: NO_HARDWARE_STDERR }, "encode_failed"],
+    ["a picture worse than the processor's", { chipSsim: 0.6, referenceSsim: 0.85 }, "below_x264"],
+  ] as const)("is no chip on %s, so the processor encodes", async (_name, behaviour, result) => {
+    const h = harness([apple], behaviour);
+    const found = await findChip("hd", { allowRun: true }, h.deps);
+    expect(found.chip).toBeNull();
+    expect(found.events.map((event) => [event.maker, event.result])).toEqual([["apple", result]]);
   });
 });

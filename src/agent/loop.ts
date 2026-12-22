@@ -28,7 +28,7 @@ import {
   type ToolTrace,
 } from "../api/agentEvents";
 import type { ApprovalMode } from "../api/types";
-import { isAbortFailure, looksLikeAbort, stoppedAnswer } from "../lib/stopped";
+import { isAbortFailure, looksLikeAbort, startedAnswer, stoppedAnswer } from "../lib/stopped";
 
 // Re-exported so callers of the loop don't need to reach into the API types.
 export type { ApprovalMode };
@@ -248,15 +248,21 @@ export class ClientTurnRunner {
    *  function_call it issued has exactly one output ("No tool output found for function
    *  call ..."), so abandoning a call silently breaks the chat until it is reset. Taking
    *  these clears the debt; they are answered truthfully rather than fabricated, so the
-   *  model can see the call did not run. */
+   *  model can see the call did not run. Each call is owed once: one that answered owes its
+   *  answer, and one handed to its tool that has not answered (Stop does not end a tool that
+   *  ignores it) owes that it may have run, never that it did not. */
   takeUnsentResults(): ToolResultItem[] {
     const owed: ToolResultItem[] = [
       ...this.results,
-      ...this.batch.map((c) => ({
-        call_id: c.call_id,
-        name: c.name,
-        result: { ok: false, error: "not run — the turn was stopped before this tool call" },
-      })),
+      ...this.batch
+        .filter((c) => !this.results.some((r) => r.call_id === c.call_id))
+        .map((c) => ({
+          call_id: c.call_id,
+          name: c.name,
+          result: this.answered.has(c.call_id)
+            ? startedAnswer()
+            : { ok: false, error: "not run — the turn was stopped before this tool call" },
+        })),
     ];
     this.results = [];
     this.batch = [];
@@ -479,6 +485,10 @@ export class ClientTurnRunner {
 
   /** The tool_call part: the call, its round, and (first call only) the round's prose. */
   private emitCall(call: PendingCall): void {
+    this.d.emit("tool_call", this.callPart(call));
+  }
+
+  private callPart(call: PendingCall): Record<string, unknown> {
     const part: Record<string, unknown> = {
       call_id: call.call_id,
       name: call.name,
@@ -488,7 +498,28 @@ export class ClientTurnRunner {
     if (round !== undefined) part.round = round;
     const prose = this.rationale.get(call.call_id);
     if (prose) part.rationale = prose;
-    this.d.emit("tool_call", part);
+    return part;
+  }
+
+  /** The tool_call parts of the calls of this round that have not run (paused at an approval gate, they all wait). The
+   *  store answers them when a new message replaces the turn, so the transcript shows the model each call and that it
+   *  did not run, the way a refused one is shown. Whether a call ran is `answered`, never the batch: a call stays in the
+   *  batch until its whole group is back, and one handed to its tool is never among these. */
+  get unrunCalls(): Record<string, unknown>[] {
+    return this.batch
+      .filter((c) => !this.answered.has(c.call_id))
+      .map((call) => this.callPart(call));
+  }
+
+  /** The tool_call parts of the calls of this round that were handed to their tool and have not answered: Stop does not
+   *  end a tool that ignores it. Each may have run, taken effect and been charged, so a new message that replaces the
+   *  turn answers it as that (lib/stopped.ts, startedAnswer), never as not run. */
+  get startedCalls(): Record<string, unknown>[] {
+    return this.batch
+      .filter(
+        (c) => this.answered.has(c.call_id) && !this.results.some((r) => r.call_id === c.call_id),
+      )
+      .map((call) => this.callPart(call));
   }
 
   /** Stop pressed: end the turn cleanly (no more rounds, no approval gate). */

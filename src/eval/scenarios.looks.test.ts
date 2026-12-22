@@ -15,6 +15,7 @@ import { EFFECT_SCENARIOS } from "./scenarios/effects";
 import { EXPORT_SCENARIOS, RECOVERY_SCENARIOS } from "./scenarios/exports";
 import { COMPLAINT_SCENARIOS } from "./scenarios/gap_complaints";
 import { CONTEXT_WINDOW_SCENARIOS } from "./scenarios/context_window";
+import { CREDIT_SCENARIOS } from "./scenarios/credits";
 import { GAP_FOLLOWUPS } from "./scenarios/gap_followups";
 import { GAP_CONTEXT_SCENARIOS } from "./scenarios/gap_context";
 import { GAP_WHOLEVIDEO } from "./scenarios/gap_wholevideo";
@@ -137,6 +138,7 @@ describe("caption-look eval graders (validated without the model)", () => {
       ...VOICE_SCENARIOS,
       ...DOCUMENT_SCENARIOS,
       ...CONTEXT_WINDOW_SCENARIOS,
+      ...CREDIT_SCENARIOS,
     ];
     const withdrawn = new Set(
       catalog.tools.filter((tool) => tool.status === "withdrawn").map((tool) => tool.name),

@@ -282,8 +282,8 @@ function StoppedBody({
       : `Stopped transcribing ${job.label}.`;
   return (
     <div className="px-3 pb-1 pt-1 text-[11px]">
-      <div className="text-xs font-medium text-ink">{head}</div>
-      <div className="mt-0.5 leading-snug text-ink-dim">{STOPPED_NOTE}</div>
+      <div className="for-person font-medium">{head}</div>
+      <div className="for-person mt-0.5 leading-snug">{STOPPED_NOTE}</div>
       <MoreJobs running={running} waiting={waiting} />
     </div>
   );
@@ -374,8 +374,10 @@ function LiveBody({
           )}
           {note && (
             <>
-              <div className="mt-2 leading-snug text-amber-300">{note.sentence}</div>
-              <div className="mt-1.5 leading-snug text-neutral-400">{note.cancelNote}</div>
+              <div className="for-person mt-2 border-l-2 border-amber-400 pl-2 leading-snug">
+                {note.sentence}
+              </div>
+              <div className="for-person mt-1.5 leading-snug">{note.cancelNote}</div>
             </>
           )}
           <MoreJobs running={otherRuns} waiting={waiting} />

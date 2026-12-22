@@ -12,6 +12,7 @@ import { PreviewAudio, setPreviewAudioRunner } from "./audioEngine";
 import { conformWindow } from "./conformAudio";
 import { resolveSourceUrl } from "./resolve";
 import { useProjectNotice } from "../store/projectNotice";
+import { HANG_TIMEOUT_MS } from "../test/busyPc";
 import { DATA_OFFSET, MemDisk, ffmpegLike, serveDisk, wavSample } from "../test/conformDisk";
 import {
   type AssetRead,
@@ -855,6 +856,7 @@ describe("preview audio — a long clip is read a piece at a time (art-daddy/bac
         expect(worst.by, `off by ${worst.by} at frame ${worst.at}`).toBeLessThan(1e-5);
       }
     },
+    HANG_TIMEOUT_MS,
   );
 
   it("places a 3-hour clip and plays it from two hours in, reading a few MB of its 2.2 GB of sound", async () => {

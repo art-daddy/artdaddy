@@ -333,7 +333,7 @@ export async function addCaptionsTool(args: Args, ctx: ClientToolContext | null)
         };
       return {
         ok: false,
-        error: `transcription failed for all ${failures.length} audio clip(s) â€” a tool failure, NOT an absence of speech: ${failures[0].error}`,
+        error: `transcription failed for all ${failures.length} audio clip(s) — a tool failure, NOT an absence of speech: ${failures[0].error}`,
         failed: failures,
       };
     }

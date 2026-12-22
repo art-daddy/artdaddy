@@ -102,6 +102,12 @@ pub struct JobView {
   pub queued_at: u64,
   pub started_at: Option<u64>,
   pub ended_at: Option<u64>,
+  /// For an export whose render failed, the evidence of the step it failed on alone (`Told`): all that step printed, and what
+  /// the supervisor told of its end, kept as the job's own output is (its head, then its tail, with what was dropped between them
+  /// noted). A page reads a failure of the graphics chip from it, never from what another step said (exportQueue.ts
+  /// `chipFailureOf`); the whole output above stays for the report. Absent for every other job and end.
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub failed_step_stderr: Option<String>,
 }
 
 pub enum ProcEvent {
@@ -172,6 +178,29 @@ struct Job {
   /// Those steps, while they run. `step` is then the first of the job's steps not yet done: every step before it is done (a
   /// later one may be done too, out of order: the view's meta names every step done, `parallel::STEPS_DONE`).
   parallel: Option<parallel::ParallelRun>,
+  /// What each step that has not ended well yet said, by step (`Told`).
+  told: HashMap<usize, Told>,
+  /// The evidence of the step a failed export's render failed on, once the job has ended so (`JobView::failed_step_stderr`).
+  failed_step: Option<String>,
+}
+
+/// What a step of a job said on its error stream, while it runs: all of it, kept as the job keeps its own output, and of it, in
+/// the supervisor's own words (stream.rs), the last account it printed of how its worker ended (`stream::ENCODER_ACCOUNT`) and
+/// the last account of why it failed (`stream::RENDER_FAILED`, `stream::STREAMING_RENDER_FAILED`). Kept so a failed export's
+/// output ends with the failed step's own, whatever a step beside it said after them (`end_with_own_words`), and so the page reads
+/// the failed step's evidence alone (`JobView::failed_step_stderr`). Let go once the step has ended well.
+#[derive(Default)]
+struct Told {
+  account: Option<String>,
+  cause: Option<String>,
+  head: String,
+  elided: u64,
+  tail: String,
+}
+
+impl Told {
+  fn push(&mut self, chunk: &str) { push_kept(&mut self.head, &mut self.elided, &mut self.tail, chunk); }
+  fn text(&self) -> String { kept_text(&self.head, self.elided, &self.tail) }
 }
 
 impl Job {
@@ -197,8 +226,12 @@ impl Job {
       queued_at: self.queued_at,
       started_at: self.started_at,
       ended_at: self.ended_at,
+      failed_step_stderr: self.failed_step.clone(),
     }
   }
+
+  /// The job's error output as a page reads it (src/tools/jobSupervisor.ts `jobStderr`).
+  fn kept_stderr(&self) -> String { kept_text(&self.stderr_head, self.stderr_elided, &self.stderr) }
 }
 
 #[derive(Default)]
@@ -227,19 +260,99 @@ fn push_tail(buf: &mut String, chunk: &str) -> u64 {
   cut as u64
 }
 
-/// Fill the head first, then roll the tail.
-fn push_stderr(job: &mut Job, chunk: &str) {
+/// Keep `chunk` of an error output: fill the head first, then roll the tail, counting in `elided` what the tail dropped.
+fn push_kept(head: &mut String, elided: &mut u64, tail: &mut String, chunk: &str) {
   let mut rest = chunk;
-  if job.stderr_head.len() < HEAD_BYTES {
-    let mut take = (HEAD_BYTES - job.stderr_head.len()).min(rest.len());
+  if head.len() < HEAD_BYTES {
+    let mut take = (HEAD_BYTES - head.len()).min(rest.len());
     while !rest.is_char_boundary(take) {
       take -= 1;
     }
-    job.stderr_head.push_str(&rest[..take]);
+    head.push_str(&rest[..take]);
     rest = &rest[take..];
   }
   if !rest.is_empty() {
-    job.stderr_elided += push_tail(&mut job.stderr, rest);
+    *elided += push_tail(tail, rest);
+  }
+}
+
+/// An error output kept so (`push_kept`), as a page reads it (src/tools/jobSupervisor.ts `jobStderr`): its head, then its tail,
+/// with what was dropped between them noted.
+fn kept_text(head: &str, elided: u64, tail: &str) -> String {
+  if elided == 0 { return format!("{head}{tail}"); }
+  format!("{head}\n…[{elided} bytes elided]…\n{tail}")
+}
+
+/// Keep `chunk` in the job's error output.
+fn push_stderr(job: &mut Job, chunk: &str) {
+  push_kept(&mut job.stderr_head, &mut job.stderr_elided, &mut job.stderr, chunk);
+}
+
+/// Keep what step `step` of a job printed on its error stream: in the job's output, and as that step's own (`Told`), with, when
+/// it is the supervisor's own account of how the step's worker ended or of why the step failed (each printed as a chunk of its
+/// own), that account.
+fn push_step_stderr(job: &mut Job, step: usize, chunk: &str) {
+  push_stderr(job, chunk);
+  let told = job.told.entry(step).or_default();
+  told.push(chunk);
+  if chunk.starts_with(stream::ENCODER_ACCOUNT) {
+    told.account = Some(chunk.to_string());
+  } else if [stream::RENDER_FAILED, stream::STREAMING_RENDER_FAILED].iter().any(|marker| chunk.starts_with(marker)) {
+    told.cause = Some(chunk.to_string());
+  }
+}
+
+/// Tell the supervisor's own word on how step `step` of a job ended: in the job's output, and in the step's own.
+fn tell_step(job: &mut Job, step: usize, chunk: &str) {
+  push_stderr(job, chunk);
+  job.told.entry(step).or_default().push(chunk);
+}
+
+/// What a page reads as a failure's cause in `text`: from the last of the supervisor's accounts of why a render failed on, as
+/// src/api/exportReason.ts `causeOf` reads it, or None when the text has none.
+fn cause_in(text: &str) -> Option<&str> {
+  [stream::RENDER_FAILED, stream::STREAMING_RENDER_FAILED].iter().filter_map(|marker| text.rfind(marker)).max().map(|at| &text[at..])
+}
+
+/// What a page reads as the account of how the worker of the step a run failed on ended: what follows the marker in the last
+/// line of `text` that has one, as src/timeline/nativeDiagnostics.ts reads it.
+fn account_in(text: &str) -> Option<&str> {
+  text.lines().rev().find_map(|line| line.split_once(stream::ENCODER_ACCOUNT).map(|(_, said)| said))
+}
+
+/// End a failed export's output with the failed step's own end: the account of how its worker ended, then why it failed, then
+/// `error`, the supervisor's own failure of the step when it has one. A page reads the last of each in the job's output
+/// (nativeDiagnostics.ts, exportReason.ts `causeOf`), and a step that ran beside the failed one can have said its own after them:
+/// a segment that ended well while the failed one was being read, or one that failed too a moment later (jobs/parallel.rs). The
+/// failed step's own are then told again; when they are still the last, nothing is. A step whose worker never started (refused
+/// at its start, or a start that failed) told none: when another step's account stands in the output, one that says this step ran
+/// nothing is told, and its error is told as the cause when another step's cause stands, so neither is read as this step's.
+/// What is told of the step's end is the step's own as well (`tell_step`); its own account and cause told again are not, being
+/// still the last it said.
+fn end_with_own_words(job: &mut Job, step: usize, error: Option<&str>) {
+  let kept = job.kept_stderr();
+  let (account, cause) = job.told.get(&step).map_or((None, None), |own| (own.account.clone(), own.cause.clone()));
+  let mut cause_stands = cause_in(&kept).is_some();
+  match &account {
+    Some(account) => {
+      let account_is_last = account_in(&kept) == account_in(account);
+      let cause_is_last = cause.as_deref().is_none_or(|cause| cause_in(&kept) == cause_in(cause));
+      if !(account_is_last && cause_is_last) {
+        push_stderr(job, account);
+        if let Some(cause) = &cause {
+          push_stderr(job, cause);
+          cause_stands = true;
+        }
+      }
+    }
+    None if error.is_some() && account_in(&kept).is_some() => {
+      let writes_file = is_streamed(&job.spec) || step == job.spec.steps.len();
+      tell_step(job, step, &stream::not_started_account(writes_file));
+    }
+    None => {}
+  }
+  if let Some(error) = error {
+    if cause_stands { tell_step(job, step, &format!("{}{error}\n", stream::RENDER_FAILED)); } else { tell_step(job, step, error); }
   }
 }
 
@@ -574,8 +687,8 @@ pub struct ExportResources {
   pub destination_free_bytes: Option<u64>,
   pub budgets: ExportResourceBudgets,
   pub temporary_space: ExportTemporarySpace,
-  /// The graphics chips of the makers the exporter has an encoder for (Windows only; empty elsewhere): what the page's
-  /// chip test reads to know which encoder to try.
+  /// The graphics chips of the makers the exporter has an encoder for (Windows, and an Apple silicon Mac's own encoder;
+  /// empty elsewhere): what the page's chip test reads to know which encoder to try.
   pub adapters: Vec<adapters::GraphicsAdapter>,
   #[serde(skip_serializing_if = "Option::is_none")]
   pub memory_cgroup: Option<resources::LinuxMemoryCgroup>,
@@ -2459,7 +2572,8 @@ impl Supervisor {
     state.order.push(spec.id.clone());
     state.jobs.insert(spec.id.clone(), Job { spec, state: JobState::Exited, pid: None, step: 0, code: Some(0),
       kill_requested: false, committed: false, stdout: String::new(), stderr_head: String::new(), stderr_elided: 0,
-      stderr: String::new(), queued_at, started_at: None, ended_at: Some(now_ms()), parallel_plan: None, parallel: None });
+      stderr: String::new(), queued_at, started_at: None, ended_at: Some(now_ms()), parallel_plan: None, parallel: None,
+      told: HashMap::new(), failed_step: None });
   }
 
   fn restore_delivery_view(&self, delivery: &ExportDelivery) {
@@ -2508,7 +2622,7 @@ impl Supervisor {
       state.jobs.insert(delivery.id.clone(), Job { spec, state: phase, pid: None, step: 0, code: None,
         kill_requested: false, committed: false, stdout: String::new(), stderr_head: String::new(), stderr_elided: 0,
         stderr: String::new(), queued_at: delivery.created_at, started_at: (phase == JobState::Running).then(now_ms), ended_at: None,
-        parallel_plan: None, parallel: None });
+        parallel_plan: None, parallel: None, told: HashMap::new(), failed_step: None });
       state.jobs[&delivery.id].view()
     };
     Ok(view)
@@ -2790,6 +2904,8 @@ impl Supervisor {
         ended_at: None,
         parallel_plan,
         parallel: None,
+        told: HashMap::new(),
+        failed_step: None,
       };
       let view = job.view();
       st.order.push(job.spec.id.clone());
@@ -2965,7 +3081,7 @@ impl Supervisor {
       ProcEvent::Stderr(chunk) => {
         if let Some(job) = self.lock().jobs.get_mut(id) {
           if job.state == JobState::Running && job.step == step {
-            push_stderr(job, &chunk);
+            push_step_stderr(job, step, &chunk);
           }
         }
       }
@@ -2985,6 +3101,7 @@ impl Supervisor {
         job.step += 1;
         job.pid = None;
         job.stdout.clear();
+        job.told.remove(&step);
         drop(st);
         drop(deliveries);
         self.start_step(id);
@@ -3010,13 +3127,21 @@ impl Supervisor {
       job.state = JobState::Exited;
       job.code = code;
       job.ended_at = Some(now_ms());
-      if let Some(e) = error {
+      let rendered = deliveries.get(id).is_some_and(|delivery| matches!(delivery.source, DeliverySource::Render { .. }));
+      // The step an export's render failed on is the one this ends on: its evidence alone is what the page reads a failure of
+      // the graphics chip from (`JobView::failed_step_stderr`); the job's whole output stays for the report.
+      let failed_render = rendered && (code != Some(0) || error.is_some()) && !job.kill_requested;
+      if failed_render {
+        end_with_own_words(job, step, error.as_deref());
+      } else if let Some(e) = error {
         push_stderr(job, &e);
       }
       if !job.spec.steps.is_empty() && code != Some(0) && !job.kill_requested {
         let failure = format!("\nrender step {} of {} failed\n", step + 1, job.spec.steps.len() + 1);
-        push_stderr(job, &failure);
+        if failed_render { tell_step(job, step, &failure); } else { push_stderr(job, &failure); }
       }
+      if failed_render { job.failed_step = Some(job.told.remove(&step).map(|own| own.text()).unwrap_or_default()); }
+      job.told.clear();
       let lane = job.spec.lane.clone();
       let view = job.view();
       if let Some(l) = st.lanes.get_mut(&lane) {
