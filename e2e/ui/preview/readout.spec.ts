@@ -251,7 +251,8 @@ async function onShellDisk(
 
 /** A fresh project with `paths` dropped from Explorer onto the start of v1, as a person makes it (the first video sets
  *  an Auto project's size and rate). The timeline rig is pointed at it, zoomed to 120 pixels a second, with snapping
- *  off. Returns the saved timeline. Its waits have room for a busy machine, where bringing in a video can take a minute. */
+ *  off. Returns the saved timeline. Its waits have room for a busy machine, where bringing in four videos has taken a
+ *  minute and a half. */
 async function projectWith(qa: AgentRig, tl: TimelineRig, paths: string[]): Promise<Doc> {
   const id = await opened(qa, () => openProject(qa, PROJECT));
   tl.projectId = id;
@@ -261,7 +262,7 @@ async function projectWith(qa: AgentRig, tl: TimelineRig, paths: string[]): Prom
   const doc = await tl.saved(
     (d) => onTrack(d, "v1").length === paths.length,
     "the dropped clips are saved on v1",
-    90_000,
+    240_000,
   );
   await expect(stageCanvas(qa.page)).toBeVisible({ timeout: 60_000 });
   await tl.setZoom(120);
@@ -391,7 +392,7 @@ test.describe.only("the time readout names the frame on the stage", () => {
     }) => {
       // Each wait has room for a machine that stops everything for many seconds (a busy PC, a shared runner): how long
       // a click, a look or a frame takes decides nothing here, only what the app shows once it is paused.
-      test.setTimeout(600_000);
+      test.setTimeout(900_000);
       const slow = { timeout: 60_000 };
       for (const fps of [30, 60]) {
         // The 3-second clip four times on v1, one after another: 12 s of playback, so a click on Pause that takes many
