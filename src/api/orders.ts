@@ -15,7 +15,7 @@ import { ClientUpdateRequiredError } from "../update/updater";
 import { fetchCompatibleClient } from "../update/compatibility";
 import { authedFetch, notifyAuthFailure } from "./auth";
 import { apiBase } from "./config";
-import { creditWall } from "./creditWall";
+import { balanceMark, creditWall, type BalanceMark } from "./creditWall";
 import { RateLimitError } from "./http";
 import { CreditLimitError, refreshUsage } from "./usage";
 
@@ -436,13 +436,17 @@ export async function orderKnownToServer(orderId: string, signal?: AbortSignal):
 }
 
 /** The error a failed order ends with, wherever the app hears that it failed: live, after a restart, or for a call whose answer
- *  never came (art-daddy/backlog#848). A refusal for credits is the credit wall, as a live call's 402 is: the balance hears of it
- *  and its words name the one way to more credits, so no caller can show the agent the server's bare words, which name none.
- *  Without numbers the account is not claimed to be over (it may be one request that costs more than what is left): the real
- *  balance is asked for and the server's own failure stands. Any other failure is the server's own. */
-function failedOrder(error: OrderFailure): Error {
+ *  never came (art-daddy/backlog#848). A refusal for credits with its numbers is the credit wall, as a live call's 402 is: its
+ *  words name the one way to more credits, so no caller can show the agent the server's bare words, which name none; and the
+ *  balance hears of it only when it is newer than the balance (`since`, see ../api/creditWall.ts), so an order's old verdict
+ *  never overwrites a reading taken in after it. Without numbers (a scope alone says nothing of the balance) the account is not
+ *  claimed to be over (it may be one request that costs more than what is left): the real balance is asked for and the
+ *  server's own failure stands. Any other failure is the server's own. */
+function failedOrder(error: OrderFailure, since: BalanceMark | null): Error {
   if (error.code === "credit_limit_reached") {
-    if (error.detail) return creditWall(error.detail);
+    const detail = error.detail;
+    if (detail && CREDIT_NUMBERS.some((key) => detail[key] !== undefined))
+      return creditWall(detail, since);
     void refreshUsage();
   }
   return new OrderFailedError(error.message, error.code, error.retryable, error.detail);
@@ -450,24 +454,31 @@ function failedOrder(error: OrderFailure): Error {
 
 /** Wait for an order to be ready and give it back. Throws the server's verdict if it failed (a refusal for credits as the credit
  *  wall, see failedOrder), expired or was already collected, or `OrderNotFoundError`; throws `OrderWaitSuspended` when this build
- *  may no longer ask. Otherwise it keeps asking: nothing that only means the server is out of reach ends it. */
+ *  may no longer ask. Otherwise it keeps asking: nothing that only means the server is out of reach ends it.
+ *
+ *  `since` is where the balance stood as the request that made the order left (./ai.ts), when this run sent it; an order taken
+ *  over from an earlier run has none. Each answer that the order is still running moves it on: the order failed after that
+ *  answer, so whatever was read of the balance before the question was asked is older than its verdict. */
 export async function waitForOrder(
   orderId: string,
-  opts: { signal?: AbortSignal } = {},
+  opts: { signal?: AbortSignal; since?: BalanceMark | null } = {},
 ): Promise<ReadyOrder> {
   const { signal } = opts;
+  let since = opts.since ?? null;
   for (let answers = 0; ; answers += 1) {
+    const asked = balanceMark();
     const view = await askUntilAnswered(orderId, signal);
     switch (view.state) {
       case "ready":
         return view as ReadyOrder;
       case "failed":
-        throw failedOrder(view.error!);
+        throw failedOrder(view.error!, since);
       case "expired":
         throw new OrderExpiredError();
       case "collected":
         throw new OrderCollectedError();
       case "running":
+        since = asked;
         await orderPolling.sleep(pollDelayMs(answers), signal);
     }
   }
@@ -556,7 +567,7 @@ export async function downloadOrderResult(
     if (fresh.state === "ready") view = fresh as ReadyOrder;
     else if (fresh.state === "collected") throw new OrderCollectedError();
     else if (fresh.state === "expired") throw new OrderExpiredError();
-    else if (fresh.state === "failed") throw failedOrder(fresh.error!);
+    else if (fresh.state === "failed") throw failedOrder(fresh.error!, null);
     // "running" cannot follow "ready"; were it to, the old link is simply tried again
   }
 }

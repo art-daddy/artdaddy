@@ -211,6 +211,37 @@ describe("a paid call with an order number", () => {
       expect(refreshUsage).toHaveBeenCalled();
     });
 
+    // The refusal is the verdict on this call; a reading of the balance taken in after the call left may have been made
+    // after it (credits bought while the order ran), so it is never overwritten by it (art-daddy/backlog#848).
+    it("never overwrites a reading of the balance taken in after the call left, and asks for the balance again", async () => {
+      refused(exhausted);
+      const usage = await vi.importActual<typeof import("./usage")>("./usage");
+      const real = server.fetch;
+      let bought = false;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(String(input)).pathname;
+        if (path === "/usage")
+          return new Response(
+            JSON.stringify({ metered: true, used: 150, limit: 650, remaining: 500, over: false }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        if (path.startsWith("/orders/") && !bought) {
+          bought = true;
+          await usage.refreshUsage(); // credits bought while the order ran
+        }
+        return real(input, init);
+      });
+      try {
+        const error = await callAiProxy("generate_image", body).catch((e: unknown) => e);
+        expect(error).toBeInstanceOf(CreditLimitError);
+        expect(markOverLimit).not.toHaveBeenCalled();
+        expect(refreshUsage).toHaveBeenCalled();
+        expect(usage.getUsage()).toMatchObject({ over: false, remaining: 500 });
+      } finally {
+        usage.clearUsage();
+      }
+    });
+
     it("leaves every other refusal alone: no balance is touched", async () => {
       server.behaviour.outcome = "failed";
       server.behaviour.failure = {

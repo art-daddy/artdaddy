@@ -35,7 +35,23 @@ import {
 } from "../lib/outOfCredits";
 import { setPreviewAudioRunner } from "../preview/conformAudio";
 import { APP_SESSION, JobLedgerUnreadableError, JobRecordError } from "../project/jobLedger";
-import { __resetJobNotes, pendingJobNotes } from "../store/jobNotes";
+import {
+  __resetJobNotes,
+  pendingJobNotes,
+  registerJobSink,
+  SETTLE_WINDOW_MS,
+  type SettledJob,
+} from "../store/jobNotes";
+import {
+  __resetWakeHost,
+  admitWordsWake,
+  registerPendingWords,
+  wakeBeginTurn,
+  wakeEndTurn,
+  wakeTargetOf,
+  wakeViewOf,
+  type Settled,
+} from "../store/speechWakeHost";
 import { FakeOrderServer } from "../test/orderServer";
 import { resetTestDocuments } from "../test/timelineKit";
 import { waysAround } from "../test/waysAround";
@@ -49,6 +65,7 @@ import {
 } from "./genJobs";
 import { decodeImages } from "./generationResults";
 import { endProjectSession } from "./coordinator";
+import type { ClientToolContext } from "./context";
 import * as importModule from "./import";
 import { pendingMediaState, registerPendingClip } from "./import";
 import { unresolvedRef } from "./refState";
@@ -1422,6 +1439,15 @@ async function plansOpen(): Promise<void> {
   expect(getUsage().billing).toBeDefined();
 }
 
+/** The server says billing is off for the account: a reply to /usage with no billing in it. */
+async function billingOff(): Promise<void> {
+  vi.stubGlobal("fetch", async () => Response.json(billingFixtures.samples.usage_billing_off));
+  await refreshUsage();
+  vi.stubGlobal("fetch", server.fetch);
+  expect(getUsage()).toMatchObject({ metered: true });
+  expect(getUsage().billing).toBeUndefined();
+}
+
 /** The job ended on the app's refusal for credits, and everyone was told it in the same words: the ledger, the placeholder (which
  *  then offers more credits), the chat's note, and an outside agent asking for the ref, who is never told to generate it again.
  *  Nothing was charged or confirmed. Gives back the words, and what the outside agent was told. */
@@ -1459,6 +1485,114 @@ function expectCreditsTheOnlyWay({
 }
 
 describe("a refusal for credits on an order the app takes over", () => {
+  it("still delivers transcription from a healthy account after an old order was refused while credits were held", async () => {
+    vi.useFakeTimers();
+    const [old] = await closedMidGeneration("generate_image", { startedBy: "elsewhere" });
+    server.behaviour.failure = {
+      code: "credit_limit_reached",
+      message: "This needs up to 24 credits and you have 0 left. Nothing was charged.",
+      retryable: false,
+      detail: { scope: "user", used: 400, limit: 500, requested: 24, remaining: 0 },
+    };
+    server.seed(ID, "generate_image", "failed");
+    const currentBalance = {
+      ...billingFixtures.samples.usage_billing_off,
+      used: 400,
+      limit: 500,
+      remaining: 100,
+      over: false,
+    };
+    let answerOrder!: () => void;
+    const delayedOrder = new Promise<void>((resolve) => (answerOrder = resolve));
+    let failNextUsage = false;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/usage") {
+        if (failNextUsage) {
+          failNextUsage = false;
+          return new Response(null, { status: 503 });
+        }
+        return Response.json(currentBalance);
+      }
+      if (url.pathname === `/orders/${ID}`) await delayedOrder;
+      return server.fetch(input, init);
+    });
+
+    try {
+      await openProjectJobs(store);
+      const chat = { dir: DIR, session: "t1" };
+      const delivered: SettledJob[] = [];
+      registerJobSink(DIR, {
+        isIdle: () => true,
+        admit: (job) => admitWordsWake(DIR, chat.session, job),
+        deliver: (jobs) => delivered.push(...jobs),
+      });
+      const target = wakeTargetOf(
+        {
+          store,
+          origin: { chatSessionId: chat.session, branchId: 0, executionId: 1 },
+        } as ClientToolContext,
+        "audio-source",
+        "media_interview",
+      );
+      if (!target) throw new Error("the speech wake must be on");
+      let finishWords!: (result: Settled) => void;
+      const words = new Promise<Settled>((resolve) => (finishWords = resolve));
+      wakeBeginTurn(chat, 1, false);
+      registerPendingWords(target, "interview", 30, words);
+      wakeEndTurn(chat, 1, "done");
+      await refreshUsage();
+      expect(getUsage()).toMatchObject({ remaining: 100, over: false });
+      expect(getUsage().billing).toBeUndefined();
+
+      failNextUsage = true;
+      answerOrder();
+      await whenGenerationsSettle();
+      expect(await pendingMediaState(store, old)).toBe("failed");
+      expect((await jobs())[0]).toMatchObject({ status: "failed", charged_credits: 0 });
+
+      finishWords({ ok: true });
+      await vi.advanceTimersByTimeAsync(SETTLE_WINDOW_MS + 10);
+      expect(delivered, `transcription ready: ${JSON.stringify(wakeViewOf(chat).ready)}`).toEqual([
+        expect.objectContaining({ kind: "words", media_refs: ["media_interview"] }),
+      ]);
+    } finally {
+      answerOrder();
+      __resetWakeHost();
+    }
+  });
+
+  it("does not save a Discord referral for a live-billing account before the first usage response arrives", async () => {
+    const [ref] = await closedMidGeneration("generate_image");
+    server.behaviour.failure = REFUSED["the credits are used up"];
+    server.seed(ID, "generate_image", "failed");
+    let answerUsage!: () => void;
+    const delayedUsage = new Promise<void>((resolve) => (answerUsage = resolve));
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input)).pathname === "/usage") {
+        await delayedUsage;
+        return Response.json({ ...billingFixtures.samples.usage_free_account, billing: "live" });
+      }
+      return server.fetch(input, init);
+    });
+    const firstUsage = refreshUsage();
+    try {
+      await openProjectJobs(store);
+      await vi.waitFor(async () => expect((await jobs())[0]).toMatchObject({ status: "failed" }), {
+        timeout: 5000,
+      });
+    } finally {
+      answerUsage();
+      await firstUsage;
+    }
+    await whenGenerationsSettle();
+    expect(getUsage().billing).toBe("live");
+    const mcp = (await unresolvedRef({ store, surface: "mcp" }, ref, "unknown ref")) as {
+      error: string;
+    };
+    expect(mcp.error).not.toContain(DISCORD_URL);
+  });
+
   describe.each(REFUSAL_SHAPES)("%s", (shape) => {
     it("is told in the app's words, Credits the only way to more, when the app comes back after it was closed", async () => {
       await plansOpen();
@@ -1487,7 +1621,9 @@ describe("a refusal for credits on an order the app takes over", () => {
     });
   });
 
+  // Billing is off once the server said so for the account; before any reply it is not known (art-daddy/backlog#848).
   it("keeps the words it always had while billing is off: the Discord, where the credits are used up", async () => {
+    await billingOff();
     const ids = await closedMidGeneration("generate_image");
     server.behaviour.failure = REFUSED["the credits are used up"];
     server.seed(ID, "generate_image", "failed");

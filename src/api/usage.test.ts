@@ -840,11 +840,55 @@ describe("CreditLimitError", () => {
   });
 
   // Over MCP this text is the only thing a person ever sees; a button exists only in our chat.
-  it("names the Discord invite in the text an external agent receives", async () => {
-    const { CreditLimitError } = await load();
+  it("names the Discord invite in the text an external agent receives, once the server said billing is off", async () => {
+    const { CreditLimitError, refreshUsage } = await load();
     const { DISCORD_URL } = await import("../lib/community");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({ metered: true, used: 5, limit: 5, remaining: 0, over: true }),
+      ),
+    );
+    await refreshUsage();
     expect(new CreditLimitError(null).message).toContain(DISCORD_URL);
     expect(new CreditLimitError({ scope: "global" }).message).toContain(DISCORD_URL);
+  });
+
+  // art-daddy/backlog#848: a refusal can be heard before the first /usage reply (an order taken over as the app starts, a
+  // /usage that failed). Paid plans may be open then, and the Discord is never the way while they are: the words name no
+  // way to more credits at all and forbid any other, which is true either way. The marker is the bare one billing off
+  // writes, so every surface reads it as out of credits.
+  it("names no way to more credits, and forbids any, while the server has not said whether paid plans are open", async () => {
+    const usage = await load();
+    const { DISCORD_URL } = await import("../lib/community");
+    const { isOutOfCredits, NO_OTHER_WAY } = await import("../lib/outOfCredits");
+    const reservation = { used: 460, limit: 500, remaining: 40, requested: 200, scope: "user" };
+    const check = (why: string) => {
+      for (const detail of [null, { scope: "global" }, reservation]) {
+        const told = new usage.CreditLimitError(detail).message;
+        const where = `${why}: ${JSON.stringify(detail)}`;
+        expect(told, where).not.toContain(DISCORD_URL);
+        expect(told, where).not.toContain(PLANS_SCREEN);
+        expect(told.split(NO_OTHER_WAY).length - 1, where).toBe(1);
+        if (detail !== reservation) expect(isOutOfCredits(told), where).toBe(true);
+      }
+    };
+    check("before any reply");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response("", { status: 503 })),
+    );
+    await usage.refreshUsage();
+    check("after a failed reply");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({ metered: true, used: 5, limit: 5, remaining: 0, over: true }),
+      ),
+    );
+    await usage.refreshUsage();
+    usage.clearUsage();
+    check("after a sign-out");
   });
 
   // With billing off the words are what they always were, to the byte: the agent sends the person to Discord, for either
@@ -1061,7 +1105,7 @@ describe("CreditLimitError", () => {
         const { formatDate } = await import("../billing/format");
         const { isOutOfCredits, outOfCreditsHeadline } = await import("../lib/outOfCredits");
         const body = samples[`refused_402_no_free_credits_${reason}`].body;
-        const refused = creditWallFromBody(JSON.stringify(body));
+        const refused = creditWallFromBody(JSON.stringify(body), usage.balanceMark());
         const grant = usage.getUsage().freeGrant;
         expect(grant?.reason).toBe(reason);
         const why =
@@ -1355,6 +1399,7 @@ describe("CreditLimitError", () => {
           JSON.stringify({
             detail: { error: "credit_limit_reached", scope: "user", used: 0, limit: 0 },
           }),
+          usage.balanceMark(),
         );
         const why = JSON.stringify(reply);
         expect(usage.getUsage().freeGrant, why).toEqual(said);
@@ -1376,7 +1421,7 @@ describe("CreditLimitError", () => {
         [soon, true],
       ] as const) {
         const grant = { state: "pending", reason: "grants_paused", resumes_at: resumesAt };
-        await withBilling({ used: 0, limit: 0, free_grant: grant });
+        const usage = await withBilling({ used: 0, limit: 0, free_grant: grant });
         const { creditWallFromBody } = await import("./creditWall");
         const { formatDate } = await import("../billing/format");
         const told = creditWallFromBody(
@@ -1389,6 +1434,7 @@ describe("CreditLimitError", () => {
               free_grant: grant,
             },
           }),
+          usage.balanceMark(),
         ).message;
         const why = String(resumesAt);
         expect(told, why).toContain("New free credits are paused for now");
@@ -1409,7 +1455,7 @@ describe("CreditLimitError", () => {
       const body = JSON.stringify({
         detail: { error: "credit_limit_reached", scope: "user", used: 0, limit: 0 },
       });
-      const before = creditWallFromBody(body);
+      const before = creditWallFromBody(body, usage.balanceMark());
       expect(before.message).toMatch(/^\[credit_limit:out\] /);
       expect(before.message).toContain(quoted(`You're out of credits. ${MORE}`));
       expect(before.message).not.toMatch(/no free credits|never had|credit limit/i);
@@ -1429,7 +1475,7 @@ describe("CreditLimitError", () => {
         ),
       );
       await usage.refreshUsage();
-      const after = creditWallFromBody(body);
+      const after = creditWallFromBody(body, usage.balanceMark());
       expect(after.message).toMatch(/^\[credit_limit:limit\] /);
       expect(after.message).toContain(quoted(EXHAUSTED));
       expect(after.userMessage).toBe("Credit limit reached.");
@@ -1483,11 +1529,24 @@ describe("CreditLimitError", () => {
       },
     );
 
-    it("goes back to the Discord the moment billing ends for the account", async () => {
+    // A sign-out ends billing, and nothing is known of the next account's until its server says: the words name no way to
+    // more credits until a reply says billing is off, then the Discord (art-daddy/backlog#848).
+    it("goes back to the Discord once the server says billing is off for the account, and not before", async () => {
       const { DISCORD_URL } = await import("../lib/community");
       const usage = await withBilling();
       expect(new usage.CreditLimitError(null).message).not.toContain(DISCORD_URL);
       usage.clearUsage(); // a sign-out
+      const unknown = new usage.CreditLimitError(null).message;
+      expect(unknown).not.toContain(DISCORD_URL);
+      expect(unknown).not.toContain(PLANS_SCREEN);
+      expect(unknown).toMatch(/do not retry this or any other paid tool/i);
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () =>
+          jsonResponse({ metered: true, used: 5, limit: 5, remaining: 0, over: true }),
+        ),
+      );
+      await usage.refreshUsage();
       expect(new usage.CreditLimitError(null).message).toContain(DISCORD_URL);
     });
   });
@@ -1503,27 +1562,40 @@ describe("CreditLimitError", () => {
   });
 
   // art-daddy/backlog#797, review-225: with billing off too, what the caller knows (nothing was submitted, nothing was
-  // uploaded) and the refusal are sentences of their own, for every caller that says something first.
-  it("with billing off, joins what the caller knows and the refusal as sentences", async () => {
-    const { CreditLimitError } = await load();
-    for (const context of [
-      "no credit left (500 of 500 used), so this was not submitted and nothing was charged",
-      "the shared AI budget is paused, so this was not submitted and nothing was charged",
-      "Nothing was uploaded",
-    ]) {
-      for (const detail of [
-        null,
-        { scope: "global" },
-        { used: 460, limit: 500, remaining: 40, requested: 200, scope: "user" },
-      ]) {
-        const told = new CreditLimitError(detail, context).message.replace(/^\[[a-z_:]+\] /, "");
-        const why = JSON.stringify({ detail, context });
-        expect(told[0], why).toBe(told[0].toUpperCase());
-        expect(told, why).not.toMatch(/[.!?]\s+[a-z]/);
-        expect(told, why).not.toMatch(/[.!?]\s*,/);
+  // uploaded) and the refusal are sentences of their own, for every caller that says something first; and before the
+  // server has said whether billing is on (art-daddy/backlog#848).
+  it.each(["off", "not yet known"])(
+    "with billing %s, joins what the caller knows and the refusal as sentences",
+    async (billing) => {
+      const { CreditLimitError, refreshUsage } = await load();
+      if (billing === "off") {
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(async () =>
+            jsonResponse({ metered: true, used: 5, limit: 5, remaining: 0, over: true }),
+          ),
+        );
+        await refreshUsage();
       }
-    }
-  });
+      for (const context of [
+        "no credit left (500 of 500 used), so this was not submitted and nothing was charged",
+        "the shared AI budget is paused, so this was not submitted and nothing was charged",
+        "Nothing was uploaded",
+      ]) {
+        for (const detail of [
+          null,
+          { scope: "global" },
+          { used: 460, limit: 500, remaining: 40, requested: 200, scope: "user" },
+        ]) {
+          const told = new CreditLimitError(detail, context).message.replace(/^\[[a-z_:]+\] /, "");
+          const why = JSON.stringify({ detail, context });
+          expect(told[0], why).toBe(told[0].toUpperCase());
+          expect(told, why).not.toMatch(/[.!?]\s+[a-z]/);
+          expect(told, why).not.toMatch(/[.!?]\s*,/);
+        }
+      }
+    },
+  );
 });
 
 describe("request headroom through the real HTTP wrappers", () => {

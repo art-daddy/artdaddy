@@ -15,7 +15,7 @@ import { notifyAuthFailure, setClerkTokenProvider, setSessionRenewer } from "../
 import { SessionExpiredError, SessionRenewalUnavailableError } from "../api/http";
 import { isExpected, toUserMessage } from "../lib/errors";
 import { apiBase, setApiBase } from "../api/config";
-import { CreditLimitError, markOverLimit } from "../api/usage";
+import { clearUsage, CreditLimitError, getUsage, markOverLimit, refreshUsage } from "../api/usage";
 import { inferRound, inferRoundStreaming, type InferBody } from "./api";
 import { catalogIdentity } from "../contract";
 import { ClientUpdateRequiredError } from "../update/updater";
@@ -386,6 +386,29 @@ describe("inferRoundStreaming", () => {
     await expect(inferRoundStreaming(body, () => {})).rejects.toBeInstanceOf(CreditLimitError);
     expect(markOverLimit).toHaveBeenCalledWith(detail);
     expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  // A round can stream for minutes: a reading of the balance taken in meanwhile may have been made after its credit stop
+  // (credits bought), and is never overwritten by it (art-daddy/backlog#848).
+  it("a terminal credit stop never overwrites a reading of the balance taken in while the round ran", async () => {
+    const detail = { error: "credit_limit_reached", scope: "user", used: 101, limit: 100 };
+    vi.mocked(markOverLimit).mockClear();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).endsWith("/usage"))
+          return res({ metered: true, used: 101, limit: 600, remaining: 499, over: false });
+        await refreshUsage(); // credits bought while the round ran
+        return sse([frame("result", { ...dto, kind: "error", credit_limit: detail })]);
+      }),
+    );
+    try {
+      await expect(inferRoundStreaming(body, () => {})).rejects.toBeInstanceOf(CreditLimitError);
+      expect(markOverLimit).not.toHaveBeenCalled();
+      expect(getUsage()).toMatchObject({ over: false, remaining: 499 });
+    } finally {
+      clearUsage();
+    }
   });
 
   it("notifies auth failure and throws a typed, expected error on 401", async () => {

@@ -20,7 +20,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { creditWallFromBody } from "../api/creditWall";
+import { balanceMark, creditWallFromBody } from "../api/creditWall";
 import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
 import { useBilling } from "../billing/store";
 import * as creditRefusals from "../eval/creditRefusals";
@@ -164,8 +164,8 @@ function heldReplies(): Array<readonly [string, string]> {
 }
 
 /** Every refusal for credits as the app writes it, for each reply /usage gives and each account state the billing server
- *  produces (none, and an active subscription), with and without what the caller knows; and each refusal the billing
- *  server sends, as the app reads it. */
+ *  produces (none, and an active subscription), with and without what the caller knows, and before any reply says whether
+ *  billing is on (art-daddy/backlog#848); and each refusal the billing server sends, as the app reads it. */
 async function creditReplies(): Promise<Map<string, string>> {
   const refusals: ReadonlyArray<readonly [string, unknown]> = [
     ["used up", { used: 500, limit: 500 }],
@@ -176,26 +176,31 @@ async function creditReplies(): Promise<Map<string, string>> {
   const named = (prefix: string) => Object.keys(samples).filter((name) => name.startsWith(prefix));
   const replies = new Map<string, string>();
   const add = (text: string, where: string) => void (replies.has(text) || replies.set(text, where));
-  for (const usage of named("usage_"))
+  clearUsage();
+  for (const usage of [null, ...named("usage_")])
     for (const state of [null, STATE_SUBSCRIBED]) {
       vi.stubGlobal(
         "fetch",
-        vi.fn(
-          async () =>
-            new Response(JSON.stringify(samples[usage]), {
-              status: 200,
-              headers: { "Content-Type": "application/json" },
-            }),
+        vi.fn(async () =>
+          usage === null
+            ? new Response("", { status: 503 })
+            : new Response(JSON.stringify(samples[usage]), {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              }),
         ),
       );
       await refreshUsage();
       useBilling.setState({ state });
-      const where = `${usage}, ${state ? "subscribed" : "no subscription"}`;
+      const where = `${usage ?? "no /usage reply yet"}, ${state ? "subscribed" : "no subscription"}`;
       for (const context of [undefined, "The requested video was not submitted"])
         for (const [what, detail] of refusals)
           add(new CreditLimitError(detail, context).message, `${where}: ${what}`);
       for (const wall of named("refused_402"))
-        add(creditWallFromBody(JSON.stringify(samples[wall].body)).message, `${where}: ${wall}`);
+        add(
+          creditWallFromBody(JSON.stringify(samples[wall].body), balanceMark()).message,
+          `${where}: ${wall}`,
+        );
     }
   return replies;
 }

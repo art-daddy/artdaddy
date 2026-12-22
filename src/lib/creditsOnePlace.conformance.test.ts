@@ -17,7 +17,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { creditWallFromBody } from "../api/creditWall";
+import { balanceMark, creditWallFromBody } from "../api/creditWall";
 import { clearUsage, CreditLimitError, getUsage, outsideTheApp, refreshUsage } from "../api/usage";
 import { useBilling } from "../billing/store";
 import * as creditRefusals from "../eval/creditRefusals";
@@ -327,9 +327,11 @@ function producersOf(
 
 /** Every refusal for credits the app writes, for each reply /usage gives and each account state the billing server
  *  produces (none, and an active subscription), with and without what the caller knows; and each refusal the billing
- *  server sends, as the app reads it. Each with whether paid plans were open when it was written. */
+ *  server sends, as the app reads it. Each with whether paid plans were open when it was written, and whether the server
+ *  had said yet (`known`): before a /usage reply is taken in, a refusal cannot tell billing off from live
+ *  (art-daddy/backlog#848). */
 async function refusals(): Promise<
-  Array<{ text: string; told: string; where: string; plansOpen: boolean }>
+  Array<{ text: string; told: string; where: string; plansOpen: boolean; known: boolean }>
 > {
   const details: ReadonlyArray<readonly [string, unknown]> = [
     ["used up", { used: 500, limit: 500 }],
@@ -338,23 +340,33 @@ async function refusals(): Promise<
     ["out at a limit of 0", { scope: "user", used: 0, limit: 0 }],
   ];
   const named = (prefix: string) => Object.keys(samples).filter((name) => name.startsWith(prefix));
-  const made: Array<{ text: string; told: string; where: string; plansOpen: boolean }> = [];
-  for (const usage of named("usage_"))
+  const made: Array<{
+    text: string;
+    told: string;
+    where: string;
+    plansOpen: boolean;
+    known: boolean;
+  }> = [];
+  // First with no reply taken in: a sign-out, then a /usage that fails.
+  clearUsage();
+  for (const usage of [null, ...named("usage_")])
     for (const state of [null, STATE_SUBSCRIBED]) {
       vi.stubGlobal(
         "fetch",
-        vi.fn(
-          async () =>
-            new Response(JSON.stringify(samples[usage]), {
-              status: 200,
-              headers: { "Content-Type": "application/json" },
-            }),
+        vi.fn(async () =>
+          usage === null
+            ? new Response("", { status: 503 })
+            : new Response(JSON.stringify(samples[usage]), {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              }),
         ),
       );
       await refreshUsage();
       useBilling.setState({ state });
       const plansOpen = getUsage().billing !== undefined;
-      const where = `${usage}, ${state ? "subscribed" : "no subscription"}`;
+      const known = usage !== null;
+      const where = `${usage ?? "no /usage reply yet"}, ${state ? "subscribed" : "no subscription"}`;
       for (const context of [undefined, "The requested video was not submitted"])
         for (const [what, detail] of details) {
           const refused = new CreditLimitError(detail, context);
@@ -363,15 +375,17 @@ async function refusals(): Promise<
             told: refused.userMessage,
             where: `${where}: ${what}`,
             plansOpen,
+            known,
           });
         }
       for (const wall of named("refused_402")) {
-        const refused = creditWallFromBody(JSON.stringify(samples[wall].body));
+        const refused = creditWallFromBody(JSON.stringify(samples[wall].body), balanceMark());
         made.push({
           text: refused.message,
           told: refused.userMessage,
           where: `${where}: ${wall}`,
           plansOpen,
+          known,
         });
       }
     }
@@ -469,9 +483,10 @@ describe("out of credits names one place, the Credits screen", () => {
   it("every refusal for credits names the Credits screen once in the app, and nothing else", async () => {
     const made = await refusals();
     expect(made.filter((r) => r.plansOpen).length).toBeGreaterThan(20);
-    expect(made.filter((r) => !r.plansOpen).length).toBeGreaterThan(5);
+    expect(made.filter((r) => !r.plansOpen && r.known).length).toBeGreaterThan(5);
+    expect(made.filter((r) => !r.known).length).toBeGreaterThan(5);
     const wrong: string[] = [];
-    for (const { text, told, where, plansOpen } of made) {
+    for (const { text, told, where, plansOpen, known } of made) {
       const fail = (why: string) => wrong.push(`${where}: ${why}\n  ${text}`);
       if (NEVER.test(text) || NEVER.test(told))
         fail("names the pricing webpage or Plans & credits");
@@ -491,6 +506,9 @@ describe("out of credits names one place, the Credits screen", () => {
         if (IN_THE_APP.some((way) => text.includes(way)) || /\bCredits\b/.test(text))
           fail("names the Credits screen while paid plans are closed");
         if (count(text, DISCORD_URL) > 1) fail("names the Discord more than once");
+        // Paid plans may be open: the Discord is never the way then (art-daddy/backlog#848).
+        if (!known && /discord/i.test(text))
+          fail("names the Discord before the server said whether paid plans are open");
       }
     }
     expect(wrong).toEqual([]);
@@ -548,7 +566,7 @@ describe("out of credits names one place, the Credits screen", () => {
 //
 // The owner's rule: while paid plans are open, nothing the agent reads suggests another app, service, tool, workaround, new
 // account, API key or support request as a way to get more credits; Credits is the only way out. Billing off keeps the Discord
-// line it always had. The detector (src/test/waysAround.ts, read as the server reads its own texts) runs over every text the app
+// line it always had; before the server has said which it is, a refusal names no way at all and forbids any other. The detector (src/test/waysAround.ts, read as the server reads its own texts) runs over every text the app
 // hands the agent about credits, each built from its source: every refusal above, in the app, through the MCP door, in the wake
 // of a job it failed and as the answer about a ref it failed; the tools' texts, the MCP door's own instructions, the app's words
 // for the model, and the eval's copies, facts and correct replies. The system prompt is the server's, read by its own test.
@@ -623,8 +641,24 @@ describe("nothing the agent reads suggests a way around a credit limit", () => {
     expect(wrong).toEqual([]);
   });
 
+  it("before the server says whether paid plans are open, no refusal names a way to more credits, and each forbids one once", async () => {
+    const unknown = (await refusals()).filter((r) => !r.known);
+    expect(unknown.length).toBeGreaterThan(5);
+    const wrong: string[] = [];
+    for (const { text, where } of unknown)
+      for (const [door, read] of whereTheAgentReads(text)) {
+        for (const way of waysAround(read, { allAboutCredits: true }))
+          wrong.push(`${where}, ${door}: ${way}`);
+        if (count(read, NO_OTHER_WAY) !== 1)
+          wrong.push(`${where}, ${door}: forbids another way ${count(read, NO_OTHER_WAY)} times`);
+        if (/discord|https?:/i.test(read) || /\bCredits\b/.test(read))
+          wrong.push(`${where}, ${door}: names a place`);
+      }
+    expect(wrong).toEqual([]);
+  });
+
   it("while billing is off, a refusal keeps the Discord line it always had as its one way, and nothing else", async () => {
-    const closed = (await refusals()).filter((r) => !r.plansOpen);
+    const closed = (await refusals()).filter((r) => !r.plansOpen && r.known);
     expect(closed.length).toBeGreaterThan(5);
     const wrong: string[] = [];
     let discord = 0;

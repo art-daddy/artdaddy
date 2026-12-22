@@ -18,7 +18,7 @@ import {
   orderKnownToServer,
   waitForOrder,
 } from "./orders";
-import { creditWallFromBody } from "./creditWall";
+import { balanceMark, creditWallFromBody, type BalanceMark } from "./creditWall";
 import {
   discardUploads,
   pauseUploads,
@@ -210,8 +210,12 @@ async function sendAiProxy<R = Record<string, unknown>>(
   const { onOrder, ...retry } = opts;
   const orderId = body.order_id;
   const payload = JSON.stringify({ ...body, ...correlationBody(), catalog_id: catalogIdentity() });
-  const send = () =>
-    authedFetch(
+  // Where the balance stood as the call left, taken when it is sent rather than while it waits its turn: a refusal for it
+  // is written into the balance only when no reading was taken in since (./creditWall.ts).
+  let since = null as BalanceMark | null;
+  const send = () => {
+    since = balanceMark();
+    return authedFetch(
       `${apiBase()}/ai/${name}`,
       {
         method: "POST",
@@ -220,13 +224,14 @@ async function sendAiProxy<R = Record<string, unknown>>(
       },
       (u, init) => fetchWithRetry(u, init, signal, retry),
     );
+  };
   // Judged by the request actually sent (JSON of base64 is ASCII, so characters are bytes). Small calls are never held.
   let res: Response;
   try {
     res = payload.length > BIG_UPLOAD_BYTES ? await bigUploads.run(send, signal) : await send();
   } catch (e) {
     if (orderId && submitMayHaveArrived(e, signal))
-      return recoverLostSubmit<R>(orderId, e, signal, onOrder);
+      return recoverLostSubmit<R>(orderId, e, signal, onOrder, since);
     throw e;
   }
   if (!res.ok) {
@@ -241,7 +246,7 @@ async function sendAiProxy<R = Record<string, unknown>>(
         `${name} could not run: ${SESSION_EXPIRED_TOLD}. ` +
           `Do NOT retry this or any other paid call — say the sign-in is needed and stop.`,
       );
-    if (res.status === 402) throw creditWallFromBody(text);
+    if (res.status === 402) throw creditWallFromBody(text, since);
     // The server could not find an upload the call named: the caller sends those clips again (see callAiProxy).
     if (res.status === 400) {
       const gone = missingUploadKeys(text);
@@ -260,7 +265,7 @@ async function sendAiProxy<R = Record<string, unknown>>(
     const failure = new Error(`${res.status}: ${text || res.statusText}`);
     // A server error may have come AFTER the server made the order: ask rather than assume it did not.
     if (orderId && res.status >= 500)
-      return recoverLostSubmit<R>(orderId, failure, signal, onOrder);
+      return recoverLostSubmit<R>(orderId, failure, signal, onOrder, since);
     throw failure;
   }
   const answer =
@@ -271,7 +276,7 @@ async function sendAiProxy<R = Record<string, unknown>>(
   // read must not make a paid, running order look like a failed call).
   if (orderId && (res.status === 202 || isOrderAnswer(answer))) {
     await res.body?.cancel().catch(() => undefined);
-    return collectOrder<R>(orderId, signal, onOrder);
+    return collectOrder<R>(orderId, signal, onOrder, since);
   }
   return answer as AiProxyResult<R>;
 }
@@ -302,25 +307,29 @@ async function recoverLostSubmit<R>(
   cause: unknown,
   signal: AbortSignal | undefined,
   onOrder: ((orderId: string) => void) | undefined,
+  since: BalanceMark | null,
 ): Promise<AiProxyResult<R>> {
   if (!(await orderKnownToServer(orderId, signal))) throw cause;
-  return collectOrder<R>(orderId, signal, onOrder);
+  return collectOrder<R>(orderId, signal, onOrder, since);
 }
 
-/** The server has the order: wait for it, then fetch the finished result. */
+/** The server has the order: wait for it, then fetch the finished result. `since` is where the balance stood as the call that
+ *  made it left (sendAiProxy). */
 async function collectOrder<R>(
   orderId: string,
   signal: AbortSignal | undefined,
   onOrder: ((orderId: string) => void) | undefined,
+  since: BalanceMark | null,
 ): Promise<AiProxyResult<R>> {
   markOrderAccepted(orderId);
   onOrder?.(orderId);
   let ready;
   try {
-    ready = await waitForOrder(orderId, { signal });
+    ready = await waitForOrder(orderId, { signal, since });
   } catch (e) {
     // The tools already know how to explain a rate limit to the model and the person. A refusal for credits arrives as the credit
-    // wall already (orders.ts failedOrder), here and on every other way an order's end is heard.
+    // wall already (orders.ts failedOrder), here and on every other way an order's end is heard; the balance hears of it only
+    // when it is newer than the balance.
     if (e instanceof OrderFailedError && e.code === "rate_limited")
       throw new RateLimitError(e.message);
     throw e;
