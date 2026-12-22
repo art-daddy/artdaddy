@@ -177,7 +177,10 @@ const isText = (value) => typeof value === "string" && value.trim() !== "";
 export function runRecordProblem(value) {
   if (value === null || typeof value !== "object" || Array.isArray(value))
     return "not a JSON object";
-  if (value.at !== undefined && (typeof value.at !== "string" || Number.isNaN(Date.parse(value.at))))
+  if (
+    value.at !== undefined &&
+    (typeof value.at !== "string" || Number.isNaN(Date.parse(value.at)))
+  )
     return `"at" is not a time: ${JSON.stringify(value.at)}`;
   if (value.type === "lane") {
     if (!RUN_LANES.has(value.lane))
@@ -274,7 +277,9 @@ export function parseSpecLimits(text) {
   const problems = [];
   const minutes = (name, v) => {
     if (!Number.isFinite(v) || v <= 0)
-      problems.push(`"${name}" is not a positive number of minutes (${JSON.stringify(v) ?? "missing"})`);
+      problems.push(
+        `"${name}" is not a positive number of minutes (${JSON.stringify(v) ?? "missing"})`,
+      );
   };
   for (const key of Object.keys(value)) {
     if (!["about", "default", "start", "lane", "specs"].includes(key))
@@ -472,7 +477,8 @@ function runLines(runs) {
 function failReasons(v, runs) {
   const reasons = [];
   if (runs) {
-    if (runs.lanes.length) reasons.push(`${laneWords([...new Set(runs.lanes.map((l) => l.lane))])} not run`);
+    if (runs.lanes.length)
+      reasons.push(`${laneWords([...new Set(runs.lanes.map((l) => l.lane))])} not run`);
     for (const lane of ["desktop", "browser"]) {
       const mine = runs.tests.filter((test) => test.lane === lane);
       const unit = lane === "desktop" ? "desktop runs" : "browser specs";
@@ -480,7 +486,9 @@ function failReasons(v, runs) {
       const failed = mine.filter((test) => test.ran && !test.ok && !test.stopped);
       const skipped = mine.filter((test) => !test.ran);
       if (stopped.length)
-        reasons.push(`${stopped.length} of ${mine.length} ${unit} stopped at a time limit (${tallyNames(stopped)})`);
+        reasons.push(
+          `${stopped.length} of ${mine.length} ${unit} stopped at a time limit (${tallyNames(stopped)})`,
+        );
       if (failed.length)
         reasons.push(`${failed.length} of ${mine.length} ${unit} failed (${tallyNames(failed)})`);
       if (skipped.length) reasons.push(`${skipped.length} of ${mine.length} ${unit} not run`);
@@ -542,7 +550,9 @@ export function formatComparison(
     } else if (row.verdict === "NEW") {
       lines.push(`  ${tag} ${row.scenario}: ${whole(row.ms)} (${runsOf(row.runs)}), no budget yet`);
     } else if (notTimed) {
-      lines.push(`  ${tag} ${row.scenario}: budget ${whole(row.budget)}, not timed: the run did not finish`);
+      lines.push(
+        `  ${tag} ${row.scenario}: budget ${whole(row.budget)}, not timed: the run did not finish`,
+      );
     } else
       lines.push(`  ${tag} ${row.scenario}: budget ${whole(row.budget)}, not measured in this run`);
   }
@@ -679,7 +689,11 @@ const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const secondsBetween = (from, to) => Math.max(0, Math.round((to - from) / 100) / 10);
 
 const appendRecord = (runsFile, value) =>
-  appendFileSync(runsFile, `${JSON.stringify({ ...value, at: new Date().toISOString() })}\n`, "utf8");
+  appendFileSync(
+    runsFile,
+    `${JSON.stringify({ ...value, at: new Date().toISOString() })}\n`,
+    "utf8",
+  );
 
 /** The packages in root's node_modules that are not what its package-lock.json says, for this PC (lockDifferences.mjs
  *  lines). Throws when there is no lock to compare with. */
@@ -722,7 +736,9 @@ export function buildsItsOwnApp(source) {
 function resolveSpecLimits(root, specLimits, log) {
   if (specLimits !== null && typeof specLimits === "object") {
     const { limits, problems } = parseSpecLimits(JSON.stringify(specLimits));
-    return limits ? { limits } : { problem: `the spec limits given are malformed: ${problems.join("; ")}` };
+    return limits
+      ? { limits }
+      : { problem: `the spec limits given are malformed: ${problems.join("; ")}` };
   }
   const file = path.resolve(specLimits ?? path.join(root, "e2e", "timing-spec-limits.json"));
   if (!existsSync(file)) {
@@ -746,7 +762,12 @@ function judgeSpec(spec, code) {
   });
   const seconds = secondsBetween(spec.firstAt, spec.lastAt || spec.firstAt);
   if (open.length)
-    return { ran: true, ok: false, why: `a test began and never ended (Playwright exited ${code})`, seconds };
+    return {
+      ran: true,
+      ok: false,
+      why: `a test began and never ended (Playwright exited ${code})`,
+      seconds,
+    };
   if (failed.length)
     return { ran: true, ok: false, why: `${failed.length} of ${ids.length} tests failed`, seconds };
   return { ran: true, ok: true, seconds };
@@ -794,7 +815,11 @@ async function runBrowserRound({ root, browser, round, results, env, log, stdio,
     if (!pending.length) break;
     if (Date.now() - began >= limits.lane * 60_000) {
       for (const spec of pending)
-        spec.verdict = { ran: false, ok: false, why: `the lane reached its ${limits.lane}-minute limit` };
+        spec.verdict = {
+          ran: false,
+          ok: false,
+          why: `the lane reached its ${limits.lane}-minute limit`,
+        };
       break;
     }
     log(
@@ -889,7 +914,10 @@ async function runBrowserRound({ root, browser, round, results, env, log, stdio,
         stop.at = now;
         log(`--- stopping Playwright: ${stop.spec ? `${stop.spec.name} ${stop.why}` : stop.rest}`);
         killTree(child.pid);
-        exit = await Promise.race([exited, sleep(30_000).then(() => ({ code: null, stuck: true }))]);
+        exit = await Promise.race([
+          exited,
+          sleep(30_000).then(() => ({ code: null, stuck: true })),
+        ]);
         readClock();
       }
     }
@@ -911,7 +939,8 @@ async function runBrowserRound({ root, browser, round, results, env, log, stdio,
       : stop
         ? stop.rest
         : `Playwright exited ${exit.code}${exit.error ? ` (${exit.error})` : ""} before it began this spec`;
-    if (exit.stuck) issues.push(`browser round ${round}: Playwright did not exit within 30 s of being stopped`);
+    if (exit.stuck)
+      issues.push(`browser round ${round}: Playwright did not exit within 30 s of being stopped`);
     if (rest) {
       for (const spec of state.values()) {
         if (!spec.begun && !spec.verdict) spec.verdict = { ran: false, ok: false, why: rest };
@@ -923,7 +952,11 @@ async function runBrowserRound({ root, browser, round, results, env, log, stdio,
 
   const all = [...state.values()];
   for (const spec of all) {
-    spec.verdict ??= { ran: spec.begun, ok: false, why: "never judged (a bug in timingBudgets.mjs)" };
+    spec.verdict ??= {
+      ran: spec.begun,
+      ok: false,
+      why: "never judged (a bug in timingBudgets.mjs)",
+    };
     const v = spec.verdict;
     record({
       type: "test",
@@ -936,11 +969,14 @@ async function runBrowserRound({ root, browser, round, results, env, log, stdio,
       ...(v.seconds !== undefined ? { seconds: v.seconds } : {}),
       ...(v.stopped ? { stopped: true } : {}),
     });
-    if (!v.ok) log(`--- ${v.stopped ? "STOPPED" : v.ran ? "FAILED" : "NOT RUN"}: ${spec.name}: ${v.why}`);
+    if (!v.ok)
+      log(`--- ${v.stopped ? "STOPPED" : v.ran ? "FAILED" : "NOT RUN"}: ${spec.name}: ${v.why}`);
   }
   const written = parseResults(textFrom(results, resultsOffset));
   const stopped = all.filter((spec) => spec.verdict.stopped);
-  const failed = all.filter((spec) => spec.verdict.ran && !spec.verdict.ok && !spec.verdict.stopped);
+  const failed = all.filter(
+    (spec) => spec.verdict.ran && !spec.verdict.ok && !spec.verdict.stopped,
+  );
   const skipped = all.filter((spec) => !spec.verdict.ran);
   const allOk = all.every((spec) => spec.verdict.ok);
   if (allOk && lastCode !== 0)
@@ -948,7 +984,9 @@ async function runBrowserRound({ root, browser, round, results, env, log, stdio,
   if (allOk && !written.entries.length)
     issues.push(`browser round ${round}: every spec passed but none recorded a timing`);
   if (badClock)
-    issues.push(`browser round ${round}: the spec clock ${clock} has ${badClock} line(s) that are not events`);
+    issues.push(
+      `browser round ${round}: the spec clock ${clock} has ${badClock} line(s) that are not events`,
+    );
   for (const why of issues) record({ type: "problem", why });
   const ok = allOk && !issues.length && written.entries.length > 0 && !written.problems.length;
   const why = ok
@@ -1023,7 +1061,8 @@ export async function runTimedTests({
   if (lanes.includes("desktop")) {
     if (!found.desktop.length) log("desktop lane: no timed lane under e2e/desktop yet");
     // Node 22 has WebSocket on; 20 and 21 only with this flag, and the lanes talk to the app's webview through it.
-    const flags = Number(process.versions.node.split(".")[0]) < 22 ? ["--experimental-websocket"] : [];
+    const flags =
+      Number(process.versions.node.split(".")[0]) < 22 ? ["--experimental-websocket"] : [];
     for (const file of found.desktop) {
       const step = {
         lane: "desktop",

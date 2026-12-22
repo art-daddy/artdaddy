@@ -561,7 +561,15 @@ describe("the compare command", () => {
     const results = write("night.jsonl", jsonl([entry("good wait", 900)]));
     const budgets = write("b.json", JSON.stringify({ "good wait": 1000, "slow spec wait": 1000 }));
     runsBeside(results, [
-      { type: "test", lane: "browser", round: 1, name: "e2e/ui/a/good.spec.ts", ran: true, ok: true, seconds: 30 },
+      {
+        type: "test",
+        lane: "browser",
+        round: 1,
+        name: "e2e/ui/a/good.spec.ts",
+        ran: true,
+        ok: true,
+        seconds: 30,
+      },
       {
         type: "test",
         lane: "browser",
@@ -596,11 +604,15 @@ describe("the compare command", () => {
     const out = run([results, "--budgets", budgets]);
     expect(out.status).toBe(1);
     const lines = out.stdout.trim().split(/\r?\n/);
-    expect(lines).toContain("  FAILED    desktop round 1: e2e/desktop/busy.desktop.mjs: exit 1 (12.5 s)");
+    expect(lines).toContain(
+      "  FAILED    desktop round 1: e2e/desktop/busy.desktop.mjs: exit 1 (12.5 s)",
+    );
     expect(lines).toContain(
       "  STOPPED   browser round 1: e2e/ui/a/slow.spec.ts: stopped at its 4-minute limit (240 s)",
     );
-    expect(lines).toContain("  NOT RUN   browser round 1, 1 spec: the lane reached its 90-minute limit");
+    expect(lines).toContain(
+      "  NOT RUN   browser round 1, 1 spec: the lane reached its 90-minute limit",
+    );
     expect(lines).toContain("      e2e/ui/a/later.spec.ts");
     // The wait a stopped spec would have timed is not judged missing: its test did not finish.
     expect(lines).toContain(
@@ -667,10 +679,15 @@ describe("the compare command", () => {
     expect(good.status).toBe(0);
     expect(good.stdout).toContain("Verdict: PASS");
 
-    runsBeside(results, [ran, { type: "problem", why: "the artdaddy:// sign-in link changed during the run" }]);
+    runsBeside(results, [
+      ran,
+      { type: "problem", why: "the artdaddy:// sign-in link changed during the run" },
+    ]);
     const problem = run([results, "--budgets", budgets]);
     expect(problem.status).toBe(1);
-    expect(problem.stdout).toContain("  PROBLEM   the artdaddy:// sign-in link changed during the run");
+    expect(problem.stdout).toContain(
+      "  PROBLEM   the artdaddy:// sign-in link changed during the run",
+    );
     expect(problem.stdout).toContain("Verdict: FAIL (1 problem(s))");
 
     runsBeside(results, [ran, { type: "lane", lane: "browser", ran: false }]);
@@ -988,7 +1005,9 @@ describe("finding and running the timed tests", () => {
       log: () => {},
       stdio: "ignore",
     });
-    expect(out.outcomes.map((o) => `${o.round} ${path.basename(o.name)} ${o.ok ? "ok" : o.why}`)).toEqual([
+    expect(
+      out.outcomes.map((o) => `${o.round} ${path.basename(o.name)} ${o.ok ? "ok" : o.why}`),
+    ).toEqual([
       "1 a-socket.desktop.mjs ok",
       "1 c-plain.desktop.mjs ok",
       "2 a-socket.desktop.mjs ok",
@@ -1094,14 +1113,22 @@ describe("the browser lane's time limits", () => {
   };
 
   it("stops a spec at its own limit and runs the specs after it in a new Playwright, not the ones before", async () => {
-    const root = repo({ "a.spec.ts": "pass", "b.spec.ts": "hang", "c.spec.ts": "pass", "d.spec.ts": "fail" });
+    const root = repo({
+      "a.spec.ts": "pass",
+      "b.spec.ts": "hang",
+      "c.spec.ts": "pass",
+      "d.spec.ts": "fail",
+    });
     const { out, starts, spec, said, results } = await lane(root, {
       default: 1,
       start: 0.5,
       lane: 2,
       specs: { "e2e/ui/b.spec.ts": 0.02 },
     });
-    expect(starts.map((start) => start.specs), said.join("\n")).toEqual([
+    expect(
+      starts.map((start) => start.specs),
+      said.join("\n"),
+    ).toEqual([
       ["e2e/ui/a.spec.ts", "e2e/ui/b.spec.ts", "e2e/ui/c.spec.ts", "e2e/ui/d.spec.ts"],
       ["e2e/ui/c.spec.ts", "e2e/ui/d.spec.ts"],
     ]);
@@ -1123,13 +1150,21 @@ describe("the browser lane's time limits", () => {
       "c.spec.ts",
     ]);
     expect(out.outcomes).toEqual([
-      expect.objectContaining({ ok: false, why: "1 spec(s) stopped at a time limit, 1 spec(s) failed" }),
+      expect.objectContaining({
+        ok: false,
+        why: "1 spec(s) stopped at a time limit, 1 spec(s) failed",
+      }),
     ]);
   }, 60_000);
 
   it("ends the round at the lane's limit: the spec running then is stopped, the ones after it not run", async () => {
     const root = repo({ "a.spec.ts": "pass", "b.spec.ts": "hang", "c.spec.ts": "pass" });
-    const { starts, spec, said } = await lane(root, { default: 5, start: 0.5, lane: 0.1, specs: {} });
+    const { starts, spec, said } = await lane(root, {
+      default: 5,
+      start: 0.5,
+      lane: 0.1,
+      specs: {},
+    });
     expect(starts, said.join("\n")).toHaveLength(1);
     expect(spec("a.spec.ts")).toMatchObject({ ran: true, ok: true });
     expect(spec("b.spec.ts")).toMatchObject({
@@ -1147,7 +1182,12 @@ describe("the browser lane's time limits", () => {
 
   it("ends the round when Playwright does not reach its first spec in time, and the verdict is NOT RUN", async () => {
     const root = repo({ "a.spec.ts": "starthang", "b.spec.ts": "pass" });
-    const { starts, runs, results, said } = await lane(root, { default: 5, start: 0.05, lane: 2, specs: {} });
+    const { starts, runs, results, said } = await lane(root, {
+      default: 5,
+      start: 0.05,
+      lane: 2,
+      specs: {},
+    });
     expect(starts, said.join("\n")).toHaveLength(1);
     const why = "Playwright did not begin within 0.05 min (its page server or warm-up)";
     expect(runs.tests.map((test) => [test.name, test.ran, test.why])).toEqual([
@@ -1182,7 +1222,10 @@ describe("the browser lane's time limits", () => {
   it("does not run the lane on a malformed limits file, and says which limit is wrong", async () => {
     const root = repo({ "a.spec.ts": "pass" });
     const file = path.join(dir, "limits.json");
-    writeFileSync(file, JSON.stringify({ default: 5, start: 0, lane: 90, specs: { "e2e/ui/a.spec.ts": "2" } }));
+    writeFileSync(
+      file,
+      JSON.stringify({ default: 5, start: 0, lane: 90, specs: { "e2e/ui/a.spec.ts": "2" } }),
+    );
     const { starts, runs } = await lane(root, file);
     expect(starts).toEqual([]);
     expect(runs.lanes).toEqual([
