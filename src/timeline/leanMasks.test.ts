@@ -380,8 +380,11 @@ describe("apertureRects: the rectangle is exactly what the geq keeps", () => {
             Math.min(H, Math.max(0, Math.ceil((H + b) / 2))),
           ];
         };
-        // Every frame is compared; only a frame that differs goes through expect, which costs more than the frame it checks.
-        const moved = rects.findIndex((rect, f) => expected(f).some((edge, k) => edge !== rect[k]));
+        // Every frame is compared, each edge with Object.is as toEqual compares numbers; only a frame that differs goes
+        // through expect, which costs more than the frame it checks.
+        const moved = rects.findIndex((rect, f) =>
+          expected(f).some((edge, k) => !Object.is(edge, rect[k])),
+        );
         if (moved >= 0)
           expect(
             rects[moved],
