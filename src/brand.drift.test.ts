@@ -189,20 +189,27 @@ describe("the app's names have one source of truth", () => {
     for (const line of fine) expect(shippedDataPaths(line), line).toEqual([]);
   });
 
-  it("no real-app lane builds a path into the shipped app's data folder itself", () => {
-    const lanes: string[] = [];
-    const walk = (dir: string): void => {
-      for (const e of readdirSync(resolve(root, dir), { withFileTypes: true })) {
-        const rel = `${dir}/${e.name}`;
-        if (e.isDirectory()) walk(rel);
-        else if (/\.(mjs|cjs|js|ts|ps1)$/.test(e.name)) lanes.push(rel);
-      }
-    };
-    for (const dir of ["e2e/desktop", "scripts/uisweep", "scripts/qa"]) walk(dir);
-    expect(lanes.length).toBeGreaterThan(50);
-    const found = lanes.flatMap((f) => shippedDataPaths(read(f)).map((hit) => `${f}: ${hit}`));
-    expect(found).toEqual([]);
-  });
+  it(
+    "no real-app lane builds a path into the shipped app's data folder itself",
+    async () => {
+      const lanes: string[] = [];
+      const walk = (dir: string): void => {
+        for (const e of readdirSync(resolve(root, dir), { withFileTypes: true })) {
+          const rel = `${dir}/${e.name}`;
+          if (e.isDirectory()) walk(rel);
+          else if (/\.(mjs|cjs|js|ts|ps1)$/.test(e.name)) lanes.push(rel);
+        }
+      };
+      for (const dir of ["e2e/desktop", "scripts/uisweep", "scripts/qa"]) walk(dir);
+      expect(lanes.length).toBeGreaterThan(50);
+      const text = await readAhead(lanes.map((f) => resolve(root, f)));
+      const found = lanes.flatMap((f) =>
+        shippedDataPaths(text(resolve(root, f))).map((hit) => `${f}: ${hit}`),
+      );
+      expect(found).toEqual([]);
+    },
+    HANG_TIMEOUT_MS,
+  );
 
   it("no desktop e2e lane hardcodes the app binary name either", () => {
     // Same failure, different constant: the product rename left `app.exe` in target/debug,
