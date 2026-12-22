@@ -1486,8 +1486,9 @@ function expectCreditsTheOnlyWay({
     expect(waysAround(read, { allAboutCredits: true })).toEqual([]);
 }
 
-// The reviewer's round-2 replays (#264), kept as they were written: two credit verdicts reach the balance out of the order the
-// server made them in, and the newest must stand, whatever lands last.
+// The reviewer's replays of rounds 2 and 3 (#264), kept as they were written (round 3's look at the balance before the
+// verdicts reads its billing field itself: the balance leaves the field out rather than holding it empty). Each puts two
+// credit verdicts in one order, and the newest of them decides whether a ready transcript is held.
 describe("round 2 reviewer replays", () => {
   const healthy = {
     ...billingFixtures.samples.usage_billing_off,
@@ -1614,6 +1615,97 @@ describe("round 2 reviewer replays", () => {
       await oldUsage;
     }
   });
+
+  it.each(["off", "live", "unknown"] as const)(
+    "round 3 reviewer replay: delivers a ready transcript when a later server verdict proves headroom (billing %s)",
+    async (mode) => {
+      vi.useFakeTimers();
+      server.behaviour.pollsUntilDone = 2;
+      server.behaviour.outcome = "failed";
+      const refusal = REFUSED["one request needs more than is left"];
+      server.behaviour.failure = refusal;
+
+      const accepted = deferred<void>();
+      const deliverAcceptance = deferred<void>();
+      const stillHeld = {
+        ...billingFixtures.samples.usage_billing_off,
+        used: 471,
+        limit: 500,
+        held: 29,
+        remaining: 0,
+        pause_scope: "user",
+        over: true,
+        ...(mode === "live" ? { billing: "live" } : {}),
+      };
+      let heldOnServer = true;
+      let failedRereads = 0;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(String(input)).pathname;
+        if (path === "/usage") {
+          if (heldOnServer && mode !== "unknown") return Response.json(stillHeld);
+          failedRereads += 1;
+          return new Response(null, { status: 503 });
+        }
+        if (path === "/ai/generate_image") {
+          const body = JSON.parse(String(init?.body)) as { order_id: string };
+          if (body.order_id === ID) {
+            return Response.json(
+              { detail: { error: CREDIT_LIMIT, scope: "user", used: 471, limit: 500 } },
+              { status: 402 },
+            );
+          }
+          const reply = await server.fetch(input, init);
+          accepted.resolve();
+          await deliverAcceptance.promise;
+          return reply;
+        }
+        if (path.startsWith("/orders/") && [...server.orders.values()][0]?.polls === 1) {
+          // A different job settles between the running reply and this order's reservation.
+          heldOnServer = false;
+        }
+        return server.fetch(input, init);
+      });
+
+      const wake = waitingForWords();
+      try {
+        const {
+          media_refs: [ref],
+        } = await submitImage({ origin: undefined });
+        await accepted.promise;
+        if (mode === "unknown") {
+          await expect(
+            callAiProxy("generate_image", {
+              args: { prompt: "another picture" },
+              media: {},
+              order_id: ID,
+            }),
+          ).rejects.toMatchObject({ code: CREDIT_LIMIT });
+        } else {
+          await refreshUsage();
+        }
+        expect(getUsage()).toMatchObject({ over: true, remaining: 0 });
+        expect(getUsage().billing).toBe(mode === "live" ? "live" : undefined);
+
+        const priorFailedReads = failedRereads;
+        deliverAcceptance.resolve();
+        await whenGenerationsSettle();
+        expect(heldOnServer).toBe(false);
+        expect(failedRereads).toBeGreaterThan(priorFailedReads);
+        const [job] = await jobs();
+        expect(job).toMatchObject({ status: "failed", charged_credits: 0 });
+        expect(isCreditRefusal(job.error)).toBe(true);
+        expect(await pendingMediaState(store, ref)).toBe("failed");
+        wake.settle();
+        await vi.advanceTimersByTimeAsync(SETTLE_WINDOW_MS + 10);
+        expect(
+          wake.delivered,
+          `transcription ready: ${JSON.stringify(wakeViewOf(wake.chat).ready)}`,
+        ).toEqual([continued]);
+      } finally {
+        deliverAcceptance.resolve();
+      }
+    },
+  );
 });
 
 describe("a refusal for credits on an order the app takes over", () => {

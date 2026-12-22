@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { callAiProxy } from "../api/ai";
-import { balanceMark, creditWallFromBody } from "../api/creditWall";
+import { creditWallFromBody } from "../api/creditWall";
 import { rateLimitConfig } from "../api/http";
 import { clearUsage, CreditLimitError, getUsage, refreshUsage } from "../api/usage";
 import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLink";
@@ -710,7 +710,6 @@ describe("a call refused for credits while paid plans are open", () => {
     const reg = new ClientToolRegistry().register("generate_image", () => {
       throw creditWallFromBody(
         JSON.stringify(samples.refused_402_no_free_credits_device_claimed.body),
-        balanceMark(),
       );
     });
     const card = call(

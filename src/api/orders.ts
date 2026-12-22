@@ -15,9 +15,9 @@ import { ClientUpdateRequiredError } from "../update/updater";
 import { fetchCompatibleClient } from "../update/compatibility";
 import { authedFetch, notifyAuthFailure } from "./auth";
 import { apiBase } from "./config";
-import { creditWall, type BalanceMark } from "./creditWall";
+import { creditWallWords } from "./creditWall";
 import { RateLimitError } from "./http";
-import { CreditLimitError, refreshUsage } from "./usage";
+import { CreditLimitError } from "./usage";
 
 /** The numbers the server accepts: the same rule as its `ORDER_ID`. */
 export const ORDER_ID = /^[A-Za-z0-9_-]{16,64}$/;
@@ -435,45 +435,33 @@ export async function orderKnownToServer(orderId: string, signal?: AbortSignal):
   }
 }
 
-/** The error a failed order ends with, wherever the app hears that it failed: live, after a restart, or for a call whose answer
- *  never came (art-daddy/backlog#848). A refusal for credits with its numbers is the credit wall, as a live call's 402 is: its
- *  words name the one way to more credits, so no caller can show the agent the server's bare words, which name none; and the
- *  balance hears of it only when it is newer than the balance (`since`, see ../api/creditWall.ts), so an order's old verdict
- *  never overwrites a verdict asked for after it. Without numbers (a scope alone says nothing of the balance) the account is not
- *  claimed to be over (it may be one request that costs more than what is left): the real balance is asked for and the
- *  server's own failure stands. Any other failure is the server's own. */
-function failedOrder(error: OrderFailure, since: BalanceMark | null): Error {
-  if (error.code === "credit_limit_reached") {
-    const detail = error.detail;
-    if (detail && CREDIT_NUMBERS.some((key) => detail[key] !== undefined))
-      return creditWall(detail, since);
-    void refreshUsage();
-  }
+/** The error a failed order ends with. A refusal for credits heard for an order the app took over (after a restart, or from a
+ *  call whose answer never came in time) or after its result was ready is the credit wall's words, so no caller can show the
+ *  agent the server's bare words, which name no way to more credits (art-daddy/backlog#848); it writes nothing into the
+ *  balance, as before (./creditWall.ts creditWallWords). Heard `live`, for the call this run sent and waits on, the
+ *  server's failure is given as it is: that caller reads a refusal for credits itself, into the balance, as it always has
+ *  (./ai.ts). A refusal with nothing usable in it, and any other failure, is the server's own. */
+function failedOrder(error: OrderFailure, live: boolean): Error {
+  if (!live && error.code === "credit_limit_reached" && error.detail)
+    return creditWallWords(error.detail);
   return new OrderFailedError(error.message, error.code, error.retryable, error.detail);
 }
 
-/** Wait for an order to be ready and give it back. Throws the server's verdict if it failed (a refusal for credits as the credit
- *  wall, see failedOrder), expired or was already collected, or `OrderNotFoundError`; throws `OrderWaitSuspended` when this build
- *  may no longer ask. Otherwise it keeps asking: nothing that only means the server is out of reach ends it.
- *
- *  `since` is the mark the request that made the order took as it left (./ai.ts), when this run sent it. Its verdict is dated
- *  by it, never by a later question about the order: the server may have made it at any time after the request left, even
- *  before the answer that the order was still running, so it is newer than what was asked for before the request, and not
- *  shown to be newer than anything asked for after it. An order taken over from an earlier run has no mark, and its verdict
- *  never writes the balance. */
+/** Wait for an order to be ready and give it back. Throws the server's verdict if it failed (see failedOrder), expired or was
+ *  already collected, or `OrderNotFoundError`; throws `OrderWaitSuspended` when this build may no longer ask. Otherwise it keeps
+ *  asking: nothing that only means the server is out of reach ends it. `live` is for the call this run sent (./ai.ts). */
 export async function waitForOrder(
   orderId: string,
-  opts: { signal?: AbortSignal; since?: BalanceMark | null } = {},
+  opts: { signal?: AbortSignal; live?: boolean } = {},
 ): Promise<ReadyOrder> {
-  const { signal } = opts;
-  const since = opts.since ?? null;
+  const { signal, live = false } = opts;
   for (let answers = 0; ; answers += 1) {
     const view = await askUntilAnswered(orderId, signal);
     switch (view.state) {
       case "ready":
         return view as ReadyOrder;
       case "failed":
-        throw failedOrder(view.error!, since);
+        throw failedOrder(view.error!, live);
       case "expired":
         throw new OrderExpiredError();
       case "collected":
@@ -567,7 +555,7 @@ export async function downloadOrderResult(
     if (fresh.state === "ready") view = fresh as ReadyOrder;
     else if (fresh.state === "collected") throw new OrderCollectedError();
     else if (fresh.state === "expired") throw new OrderExpiredError();
-    else if (fresh.state === "failed") throw failedOrder(fresh.error!, null);
+    else if (fresh.state === "failed") throw failedOrder(fresh.error!, false);
     // "running" cannot follow "ready"; were it to, the old link is simply tried again
   }
 }

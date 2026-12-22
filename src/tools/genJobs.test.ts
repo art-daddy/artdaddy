@@ -5,7 +5,7 @@ import {
   submitGeneration,
   whenGenerationsSettle,
 } from "./genJobs";
-import { balanceMark, clearUsage, getUsage, markOverLimit } from "../api/usage";
+import { clearUsage, getUsage, markOverLimit } from "../api/usage";
 import { DISCORD_URL } from "../lib/community";
 import { isOutOfCredits } from "../lib/outOfCredits";
 import { sanitizeForMcp } from "../mcp/bridge";
@@ -92,7 +92,7 @@ describe("async generation", () => {
   for (const tool of ["generate_image", "generate_video", "generate_music", "generate_voiceover"]) {
     it(`refuses external ${tool} on a shared pause without claiming the user's credit is gone`, async () => {
       const { fs, store } = make();
-      markOverLimit({ used: 3, limit: 100, scope: "global" }, balanceMark());
+      markOverLimit({ used: 3, limit: 100, scope: "global" });
       vi.stubGlobal(
         "fetch",
         vi.fn(
@@ -140,10 +140,7 @@ describe("async generation", () => {
     for (const outcome of ["done", "failed"] as const) {
       it(`refreshes the displayed balance after an external ${tool} is ${outcome}`, async () => {
         const { fs, store } = make();
-        markOverLimit(
-          { scope: "user", used: 95, limit: 100, remaining: 5, requested: 6 },
-          balanceMark(),
-        );
+        markOverLimit({ scope: "user", used: 95, limit: 100, remaining: 5, requested: 6 });
         const used = outcome === "done" ? 96 : 94;
         const fetch = vi.fn(
           async () =>
@@ -191,10 +188,7 @@ describe("async generation", () => {
 
   it("keeps a completed generation when refreshing its balance fails", async () => {
     const { fs, store } = make();
-    markOverLimit(
-      { scope: "user", used: 95, limit: 100, remaining: 5, requested: 6 },
-      balanceMark(),
-    );
+    markOverLimit({ scope: "user", used: 95, limit: 100, remaining: 5, requested: 6 });
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => {
@@ -614,7 +608,7 @@ describe("a generation is not submitted with no credit left", () => {
 
   it("refuses before writing a placeholder or a ledger row, and says nothing was charged", async () => {
     const { fs, store } = make();
-    markOverLimit({ used: 2175, limit: 2000 }, balanceMark());
+    markOverLimit({ used: 2175, limit: 2000 });
     // The re-check confirms it: the balance really is gone.
     vi.stubGlobal(
       "fetch",
@@ -633,7 +627,7 @@ describe("a generation is not submitted with no credit left", () => {
   // The direction that matters more: a top-up this client has not seen yet must NOT lock it out.
   it("lets the call through when a re-check says the balance is back", async () => {
     const { store } = make();
-    markOverLimit({ used: 2175, limit: 2000 }, balanceMark());
+    markOverLimit({ used: 2175, limit: 2000 });
     vi.stubGlobal(
       "fetch",
       vi.fn(
@@ -661,7 +655,7 @@ describe("a generation is not submitted with no credit left", () => {
   // MCP sanitiser. 0.19.2 shipped a gap between those hops: a plain Error that named no way out.
   it("reaches an MCP client as out-of-credits text that names the way out", async () => {
     const { store } = make();
-    markOverLimit({ used: 2175, limit: 2000 }, balanceMark());
+    markOverLimit({ used: 2175, limit: 2000 });
     vi.stubGlobal(
       "fetch",
       vi.fn(

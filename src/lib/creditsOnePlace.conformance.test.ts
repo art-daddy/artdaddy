@@ -17,7 +17,7 @@ import { setImmediate as nextTurn } from "node:timers/promises";
 import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { balanceMark, creditWallFromBody } from "../api/creditWall";
+import { creditWallFromBody } from "../api/creditWall";
 import { clearUsage, CreditLimitError, getUsage, outsideTheApp, refreshUsage } from "../api/usage";
 import { useBilling } from "../billing/store";
 import * as creditRefusals from "../eval/creditRefusals";
@@ -379,7 +379,7 @@ async function refusals(): Promise<
           });
         }
       for (const wall of named("refused_402")) {
-        const refused = creditWallFromBody(JSON.stringify(samples[wall].body), balanceMark());
+        const refused = creditWallFromBody(JSON.stringify(samples[wall].body));
         made.push({
           text: refused.message,
           told: refused.userMessage,

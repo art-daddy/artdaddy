@@ -2,7 +2,7 @@
 // thin proxy. Plain request/response, plus an opt-in SSE variant of the same round.
 import { authedFetch, notifyAuthFailure } from "../api/auth";
 import { api } from "../api/client";
-import { balanceMark, creditWall, creditWallFromBody } from "../api/creditWall";
+import { creditWall, creditWallFromBody } from "../api/creditWall";
 import { noteServerAnswered } from "../api/serverContact";
 import {
   fetchRound,
@@ -20,9 +20,6 @@ import { ClientUpdateRequiredError } from "../update/updater";
 import { RoundHttpError, serverCodeOf } from "./failureCopy";
 
 async function postJson<T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> {
-  // The round's place in the order requests leave in: a refusal for it is written into the balance only when the balance holds
-  // no verdict on a request sent after it (../api/creditWall.ts).
-  const since = balanceMark();
   const res = await authedFetch(
     url,
     {
@@ -37,7 +34,7 @@ async function postJson<T>(url: string, body: unknown, signal?: AbortSignal): Pr
     if (res.status === 401) notifyAuthFailure();
     const text = await res.text().catch(() => "");
     if (res.status === 401) throw failedCall(new SessionExpiredError(), res);
-    if (res.status === 402) throw failedCall(creditWallFromBody(text, since), res);
+    if (res.status === 402) throw failedCall(creditWallFromBody(text), res);
     // Retries exhausted: a clean, non-Sentry error the turn surfaces to the user.
     if (res.status === 429) throw failedCall(new RateLimitError(), res);
     throw failedCall(
@@ -264,7 +261,6 @@ async function streamRound(
 ): Promise<RoundResultDTO> {
   const payload = JSON.stringify(withClientInfo(body));
   observer?.sent?.(new TextEncoder().encode(payload).length);
-  const since = balanceMark();
   const res = await authedFetch(
     api.inferenceStreamUrl(),
     {
@@ -293,7 +289,7 @@ async function streamRound(
     if (res.status === 401) notifyAuthFailure();
     const text = await res.text().catch(() => "");
     if (res.status === 401) throw failedCall(new SessionExpiredError(), res);
-    if (res.status === 402) throw failedCall(creditWallFromBody(text, since), res);
+    if (res.status === 402) throw failedCall(creditWallFromBody(text), res);
     if (res.status === 429) throw failedCall(new RateLimitError(), res);
     throw failedCall(
       new RoundHttpError(res.status, serverCodeOf(text), text || res.statusText),
@@ -319,6 +315,6 @@ async function streamRound(
   );
   if (!result) throw new Error("the inference stream ended without a result");
   const terminal = result as RoundResultDTO;
-  if (terminal.credit_limit) throw creditWall(terminal.credit_limit, since);
+  if (terminal.credit_limit) throw creditWall(terminal.credit_limit);
   return withRequestId(terminal, res);
 }

@@ -18,7 +18,7 @@ import {
   orderKnownToServer,
   waitForOrder,
 } from "./orders";
-import { balanceMark, creditWallFromBody, type BalanceMark } from "./creditWall";
+import { creditWall, creditWallFromBody } from "./creditWall";
 import {
   discardUploads,
   pauseUploads,
@@ -26,6 +26,7 @@ import {
   uploadClip,
   UploadsUnavailableError,
 } from "./uploads";
+import { refreshUsage } from "./usage";
 import { RATE_LIMITED_TOLD, SESSION_EXPIRED_TOLD } from "../lib/forThePerson";
 import { SerialGate } from "../lib/serialGate";
 import { correlationBody } from "../observability/sentry";
@@ -210,12 +211,8 @@ async function sendAiProxy<R = Record<string, unknown>>(
   const { onOrder, ...retry } = opts;
   const orderId = body.order_id;
   const payload = JSON.stringify({ ...body, ...correlationBody(), catalog_id: catalogIdentity() });
-  // The call's place in the order requests leave in, taken when it is sent rather than while it waits its turn: a refusal for
-  // it is written into the balance only when the balance holds no verdict on a request sent after it (./creditWall.ts).
-  let since = null as BalanceMark | null;
-  const send = () => {
-    since = balanceMark();
-    return authedFetch(
+  const send = () =>
+    authedFetch(
       `${apiBase()}/ai/${name}`,
       {
         method: "POST",
@@ -224,14 +221,13 @@ async function sendAiProxy<R = Record<string, unknown>>(
       },
       (u, init) => fetchWithRetry(u, init, signal, retry),
     );
-  };
   // Judged by the request actually sent (JSON of base64 is ASCII, so characters are bytes). Small calls are never held.
   let res: Response;
   try {
     res = payload.length > BIG_UPLOAD_BYTES ? await bigUploads.run(send, signal) : await send();
   } catch (e) {
     if (orderId && submitMayHaveArrived(e, signal))
-      return recoverLostSubmit<R>(orderId, e, signal, onOrder, since);
+      return recoverLostSubmit<R>(orderId, e, signal, onOrder);
     throw e;
   }
   if (!res.ok) {
@@ -246,7 +242,7 @@ async function sendAiProxy<R = Record<string, unknown>>(
         `${name} could not run: ${SESSION_EXPIRED_TOLD}. ` +
           `Do NOT retry this or any other paid call — say the sign-in is needed and stop.`,
       );
-    if (res.status === 402) throw creditWallFromBody(text, since);
+    if (res.status === 402) throw creditWallFromBody(text);
     // The server could not find an upload the call named: the caller sends those clips again (see callAiProxy).
     if (res.status === 400) {
       const gone = missingUploadKeys(text);
@@ -265,7 +261,7 @@ async function sendAiProxy<R = Record<string, unknown>>(
     const failure = new Error(`${res.status}: ${text || res.statusText}`);
     // A server error may have come AFTER the server made the order: ask rather than assume it did not.
     if (orderId && res.status >= 500)
-      return recoverLostSubmit<R>(orderId, failure, signal, onOrder, since);
+      return recoverLostSubmit<R>(orderId, failure, signal, onOrder);
     throw failure;
   }
   const answer =
@@ -276,7 +272,7 @@ async function sendAiProxy<R = Record<string, unknown>>(
   // read must not make a paid, running order look like a failed call).
   if (orderId && (res.status === 202 || isOrderAnswer(answer))) {
     await res.body?.cancel().catch(() => undefined);
-    return collectOrder<R>(orderId, signal, onOrder, since);
+    return collectOrder<R>(orderId, signal, onOrder);
   }
   return answer as AiProxyResult<R>;
 }
@@ -307,34 +303,42 @@ async function recoverLostSubmit<R>(
   cause: unknown,
   signal: AbortSignal | undefined,
   onOrder: ((orderId: string) => void) | undefined,
-  since: BalanceMark | null,
 ): Promise<AiProxyResult<R>> {
   if (!(await orderKnownToServer(orderId, signal))) throw cause;
-  return collectOrder<R>(orderId, signal, onOrder, since);
+  return collectOrder<R>(orderId, signal, onOrder);
 }
 
-/** The server has the order: wait for it, then fetch the finished result. `since` is the mark the call that made it took as it
- *  left (sendAiProxy). */
+/** The server has the order: wait for it, then fetch the finished result. */
 async function collectOrder<R>(
   orderId: string,
   signal: AbortSignal | undefined,
   onOrder: ((orderId: string) => void) | undefined,
-  since: BalanceMark | null,
 ): Promise<AiProxyResult<R>> {
   markOrderAccepted(orderId);
   onOrder?.(orderId);
   let ready;
   try {
-    ready = await waitForOrder(orderId, { signal, since });
+    ready = await waitForOrder(orderId, { signal, live: true });
   } catch (e) {
-    // The tools already know how to explain a rate limit to the model and the person. A refusal for credits arrives as the credit
-    // wall already (orders.ts failedOrder), here and on every other way an order's end is heard; the balance hears of it only
-    // when it is newer than the balance.
+    // The tools already know how to explain a rate limit and a credit wall to the model and the person.
     if (e instanceof OrderFailedError && e.code === "rate_limited")
       throw new RateLimitError(e.message);
+    if (e instanceof OrderFailedError && e.code === "credit_limit_reached")
+      throw orderCreditWall(e);
     throw e;
   }
   return (await downloadOrderResult(ready, signal)) as AiProxyResult<R>;
+}
+
+/** The server took the order and then found the account unable to pay for it. A live call's 402 says so with the balance on it, and
+ *  the balance display and the tools act on that; this says the same from the numbers the order carries. Without numbers the
+ *  account is not claimed to be over (it may be one request that costs more than what is left): the real balance is asked for. */
+function orderCreditWall(e: OrderFailedError): Error {
+  if (!e.detail) {
+    void refreshUsage();
+    return e;
+  }
+  return creditWall(e.detail);
 }
 
 export function toB64(bytes: Uint8Array): string {

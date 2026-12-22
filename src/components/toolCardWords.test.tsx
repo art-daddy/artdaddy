@@ -20,7 +20,7 @@ import { fireEvent, render, screen } from "@testing-library/react";
 import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { balanceMark, creditWallFromBody } from "../api/creditWall";
+import { creditWallFromBody } from "../api/creditWall";
 import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
 import { useBilling } from "../billing/store";
 import * as creditRefusals from "../eval/creditRefusals";
@@ -197,10 +197,7 @@ async function creditReplies(): Promise<Map<string, string>> {
         for (const [what, detail] of refusals)
           add(new CreditLimitError(detail, context).message, `${where}: ${what}`);
       for (const wall of named("refused_402"))
-        add(
-          creditWallFromBody(JSON.stringify(samples[wall].body), balanceMark()).message,
-          `${where}: ${wall}`,
-        );
+        add(creditWallFromBody(JSON.stringify(samples[wall].body)).message, `${where}: ${wall}`);
     }
   return replies;
 }

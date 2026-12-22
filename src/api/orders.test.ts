@@ -13,7 +13,7 @@ vi.mock("../update/compatibility", async (io) => {
 import { notifyAuthFailure, setClerkTokenProvider } from "./auth";
 import orderViews from "./__fixtures__/orderViews.json";
 import { rateLimitConfig } from "./http";
-import { balanceMark, clearUsage, CreditLimitError, getUsage, refreshUsage } from "./usage";
+import { clearUsage, CreditLimitError, getUsage, refreshUsage } from "./usage";
 import { RateLimitError } from "./http";
 import { fetchCompatibleClient } from "../update/compatibility";
 import {
@@ -335,9 +335,28 @@ describe("asking about an order", () => {
       );
     });
 
-    // An order's refusal for credits is the app's own credit wall wherever the app hears it (art-daddy/backlog#848): its words
-    // name the one way to more credits and its numbers stay on it, as a live call's 402 does.
-    it("reach the error a waiting caller is given, as the credit wall", async () => {
+    // The caller that sent the call and waits on it reads a refusal for credits itself, into the balance (./ai.ts): it is given
+    // the server's own failure, with the numbers on it.
+    it("reach the error the caller that sent the call is given", async () => {
+      server.behaviour.outcome = "failed";
+      server.behaviour.failure = {
+        code: "credit_limit_reached",
+        message: "No.",
+        retryable: false,
+        detail: wall,
+      };
+      server.seed(ID, "generate_image", "running");
+      const error = (await waitForOrder(ID, { live: true }).catch(
+        (e: unknown) => e,
+      )) as OrderFailedError;
+      expect(error).toBeInstanceOf(OrderFailedError);
+      expect(error.detail).toEqual(wall);
+      expect(error.code).toBe("credit_limit_reached");
+    });
+
+    // A caller that took the order over (after a restart, or from a call whose answer never came in time) is told the app's
+    // own credit wall (art-daddy/backlog#848): its words name the one way to more credits, and its numbers stay on it.
+    it("reach a caller that took the order over as the credit wall", async () => {
       server.behaviour.outcome = "failed";
       server.behaviour.failure = {
         code: "credit_limit_reached",
@@ -363,38 +382,30 @@ describe("asking about an order", () => {
       expect(error.detail).toEqual(wall);
     });
 
-    it("leave the server's own failure when it gave no numbers, and the balance is asked for", async () => {
+    it("leave the server's own failure when it gave nothing usable", async () => {
       server.behaviour.outcome = "failed";
       server.behaviour.failure = { code: "credit_limit_reached", message: "No.", retryable: false };
       server.seed(ID, "generate_image", "running");
       const error = (await waitForOrder(ID).catch((e: unknown) => e)) as OrderFailedError;
       expect(error).toBeInstanceOf(OrderFailedError);
       expect(error.code).toBe("credit_limit_reached");
-      await vi.waitFor(() => expect(server.calls).toContain("GET /usage"));
     });
   });
 });
 
-// An order's refusal is its verdict on the request that made it, reached at some time after that request left
-// (art-daddy/backlog#848): it is dated by that request's mark, never by a later question about the order, and written into the
-// balance only when the balance holds no verdict on a request sent after it; so a reading asked for after it (credits bought
-// while the order ran) is never overwritten by it, and an order taken over after a restart, sent by an earlier run with no mark
-// this run can date, never writes the balance.
-describe("an order's refusal for credits and the balance", () => {
+// A refusal for credits heard for an order the app took over is that order's verdict, made at a time the app cannot place: it
+// may be older than the balance the app holds (credits bought since). It writes nothing into the balance, as before
+// art-daddy/backlog#848; the next reading of the balance says where the account stands.
+describe("an order's refusal for credits heard by a caller that took the order over", () => {
   const USED_UP = { scope: "user", used: 150, limit: 150 };
-  let usage: Record<string, unknown>;
-  let usageAsked: number;
 
   beforeEach(() => {
-    usage = { metered: true, used: 50, limit: 150, remaining: 100, over: false };
-    usageAsked = 0;
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
       if (new URL(String(input)).pathname !== "/usage") return server.fetch(input, init);
-      usageAsked += 1;
-      return new Response(JSON.stringify(usage), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
+      return new Response(
+        JSON.stringify({ metered: true, used: 50, limit: 150, remaining: 100, over: false }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
     });
     server.behaviour.outcome = "failed";
     server.behaviour.failure = {
@@ -407,66 +418,28 @@ describe("an order's refusal for credits and the balance", () => {
 
   afterEach(() => clearUsage());
 
-  it("is shown at once for an order sent after the last reading", async () => {
-    await refreshUsage();
-    server.seed(ID, "generate_image", "running");
-    const error = await waitForOrder(ID, { since: balanceMark() }).catch((e: unknown) => e);
-    expect(error).toBeInstanceOf(CreditLimitError);
-    expect(getUsage()).toMatchObject({ over: true, remaining: 0 });
-  });
-
-  it("never overwrites a reading taken in while the order ran: the balance is read again", async () => {
-    await refreshUsage();
-    server.behaviour.pollsUntilDone = 2;
-    server.seed(ID, "generate_image", "running");
-    orderPolling.sleep = async () => {
-      usage = { ...usage, limit: 650, remaining: 600 }; // credits bought while it runs
+  it.each(["running", "failed"] as const)(
+    "leaves the balance as it was read, for an order found %s",
+    async (state) => {
       await refreshUsage();
-    };
-    const error = (await waitForOrder(ID, { since: balanceMark() }).catch(
-      (e: unknown) => e,
-    )) as CreditLimitError;
-    expect(error).toBeInstanceOf(CreditLimitError);
-    expect(error.detail).toEqual(USED_UP);
-    expect(getUsage()).toMatchObject({ over: false, remaining: 600 });
-    await vi.waitFor(() => expect(usageAsked).toBe(3));
-    expect(getUsage()).toMatchObject({ over: false, remaining: 600 });
-  });
+      server.behaviour.pollsUntilDone = 2;
+      server.seed(ID, "generate_image", state);
+      expect(await waitForOrder(ID).catch((e: unknown) => e)).toBeInstanceOf(CreditLimitError);
+      expect(getUsage()).toMatchObject({ over: false, remaining: 100 });
+    },
+  );
 
-  // An answer that the order is still running dates nothing: the server may have made its verdict before that answer was
-  // asked for (round 2 of #264), and a refusal that cannot be shown to be newer must not lower a newer reading.
-  it("is not for an order taken over after a restart, even one seen running after the last reading: the balance is read again", async () => {
+  it("leaves it as it was read when the refusal is heard as the result is collected", async () => {
     await refreshUsage();
-    server.behaviour.pollsUntilDone = 2;
-    server.seed(ID, "generate_image", "running");
-    expect(await waitForOrder(ID).catch((e: unknown) => e)).toBeInstanceOf(CreditLimitError);
+    server.seed(ID, "generate_image", "ready", {});
+    const ready = await waitForOrder(ID);
+    const order = server.orders.get(ID)!;
+    order.state = "failed";
+    order.failure = { code: "credit_limit_reached", message: "No.", detail: USED_UP };
+    expect(await downloadOrderResult(ready).catch((e: unknown) => e)).toBeInstanceOf(
+      CreditLimitError,
+    );
     expect(getUsage()).toMatchObject({ over: false, remaining: 100 });
-    await vi.waitFor(() => expect(usageAsked).toBe(2));
-  });
-
-  it("is not for an order taken over after a restart that had already failed: its verdict may be older than the balance", async () => {
-    await refreshUsage();
-    server.seed(ID, "generate_image", "failed");
-    expect(await waitForOrder(ID).catch((e: unknown) => e)).toBeInstanceOf(CreditLimitError);
-    expect(getUsage()).toMatchObject({ over: false, remaining: 100 });
-    await vi.waitFor(() => expect(usageAsked).toBe(2));
-  });
-
-  it("leaves the balance alone for a refusal that gives a scope and no numbers, and asks for it", async () => {
-    await refreshUsage();
-    server.behaviour.failure = {
-      code: "credit_limit_reached",
-      message: "No.",
-      retryable: false,
-      detail: { scope: "user" },
-    };
-    server.behaviour.pollsUntilDone = 2;
-    server.seed(ID, "generate_image", "running");
-    const error = (await waitForOrder(ID).catch((e: unknown) => e)) as OrderFailedError;
-    expect(error).toBeInstanceOf(OrderFailedError);
-    expect(error.code).toBe("credit_limit_reached");
-    expect(getUsage()).toMatchObject({ over: false, remaining: 100 });
-    await vi.waitFor(() => expect(usageAsked).toBe(2));
   });
 });
 
