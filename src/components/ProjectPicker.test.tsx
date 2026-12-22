@@ -24,10 +24,12 @@ vi.mock("../lib/upload", async (orig) => ({ ...(await orig<object>()), pickMedia
 
 import ProjectPicker from "./ProjectPicker";
 import { OS_DROP_EVENT } from "../lib/osDrop";
+import { __resetComposer, plansOpened } from "../store/composer";
 import { peekFirstFootage, peekFirstPrompt, setFirstPrompt } from "../store/firstPrompt";
 
 afterEach(() => {
   setFirstPrompt("", "");
+  __resetComposer();
   vi.clearAllMocks();
   listed = projects;
 });
@@ -339,5 +341,63 @@ describe("footage chosen on the start screen", () => {
     render(<ProjectPicker />);
     await userEvent.click(screen.getByRole("button", { name: /Add footage/ }));
     expect(await screen.findByText("dialog unavailable")).toBeInTheDocument();
+  });
+});
+
+// Review of art-daddy/artdaddy#235, round 2: Get more credits beside the profile button is on Home too, and the Credits
+// screen opens in place of Home. What the prompt held (the words, the footage, the shape) is there after Back. Home made
+// again any other way starts empty, as it always has, and a prompt that went into a project is not a draft any more.
+describe("the prompt across a visit to the Credits screen", () => {
+  const box = () => screen.getByLabelText(/Describe what you want/);
+
+  it("comes back after Back with its words, footage and shape, and starts the project they describe", async () => {
+    pickMediaPaths.mockResolvedValueOnce(["C:/v/a.mp4"]);
+    const home = render(<ProjectPicker />);
+    await userEvent.click(screen.getByRole("button", { name: /Add footage/ }));
+    await screen.findByText("a.mp4");
+    await userEvent.selectOptions(screen.getByLabelText("Aspect"), "9:16");
+    await userEvent.type(box(), "A trailer for the trip");
+    home.unmount();
+    plansOpened();
+
+    render(<ProjectPicker />);
+    expect(box()).toHaveValue("A trailer for the trip");
+    expect(screen.getByText("a.mp4")).toBeInTheDocument();
+    expect(screen.getByLabelText("Aspect")).toHaveValue("9:16");
+    await userEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(switchTo).toHaveBeenCalledWith("id-A trailer for the trip"));
+    expect(create).toHaveBeenCalledWith("A trailer for the trip", "9:16");
+    expect(peekFirstFootage("id-A trailer for the trip")).toEqual([
+      { name: "a.mp4", path: "C:/v/a.mp4" },
+    ]);
+  });
+
+  it("starts empty when Home is made again without a visit to the Credits screen", async () => {
+    const home = render(<ProjectPicker />);
+    await userEvent.type(box(), "A trailer for the trip");
+    home.unmount();
+    render(<ProjectPicker />);
+    expect(box()).toHaveValue("");
+    expect(screen.getByLabelText("Aspect")).toHaveValue("auto");
+  });
+
+  it("does not bring back a prompt that went into a project, and does bring back one that could not", async () => {
+    const started = render(<ProjectPicker />);
+    await userEvent.type(box(), "Make my reel");
+    await userEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() => expect(switchTo).toHaveBeenCalledWith("id-Make my reel"));
+    started.unmount();
+    plansOpened();
+    const after = render(<ProjectPicker />);
+    expect(box()).toHaveValue("");
+
+    create.mockRejectedValueOnce(new Error("disk full"));
+    await userEvent.type(box(), "Make my other reel");
+    await userEvent.click(screen.getByRole("button", { name: "Start" }));
+    expect(await screen.findByText("disk full")).toBeInTheDocument();
+    after.unmount();
+    plansOpened();
+    render(<ProjectPicker />);
+    expect(box()).toHaveValue("Make my other reel");
   });
 });

@@ -14,7 +14,8 @@
 #        changed file), each run by the runner that owns it: vitest for the files its config includes (asked
 #        with vitest list, so vitest.config.ts decides), node --test for a *.test.mjs/.cjs/.js file vitest
 #        leaves out (the scripts/qa controls); the e2e specs are left to CI.
-#   "Changed" means touched by a pushed commit that is on no remote-tracking branch yet. Like the whole gate,
+#   "Changed" means touched by a pushed commit that is on no remote-tracking branch yet, and still held by the
+#   pushed tip (a deleted file, or the old name of a renamed one, leaves nothing to check). Like the whole gate,
 #   the checks read the working tree.
 #
 # Git writes one line per pushed ref on stdin: "<local ref> <local sha> <remote ref> <remote sha>". A remote
@@ -132,35 +133,148 @@ $TIPS
 EOF
   fi
 
-  # The files the pushed commits touch, leaving out commits a remote-tracking branch already holds. A listing that fails
-  # refuses the push: its empty list would let the checks below pass without running them.
+  # The files the pushed commits touch, leaving out commits a remote-tracking branch already holds. git lists them with
+  # -z, each name whole and ended by a NUL. Without -z, git quotes and escapes a name that holds a byte outside ASCII, a
+  # double quote, a backslash or a control character (src/cafe.ts with an accented e came out as "src/caf\303\251.ts"):
+  # no rule below matched it, and the file went unchecked (art-daddy/backlog#845). A listing that fails refuses the push:
+  # its empty list would let the checks below pass without running them. The list goes through a file because a shell
+  # variable cannot hold a NUL. git gives the hooks it runs a PATH with /usr/bin, where tr and rm are; a shell started
+  # another way (a test, a run by hand) may lack it.
+  #
+  # Then each name is judged by what the pushed tip holds under that exact name: a file there (added, changed, or the
+  # new name of a rename) is checked; a name the tip no longer holds (deleted, or the old name of a rename) is handed to
+  # no check. The working tree cannot tell them apart on Windows, where a shell asked for scripts/ci/a\b.test.ts finds
+  # scripts/ci/a/b.test.ts, and ignores case and a trailing dot or space: a rename away from a backslash name was refused
+  # for the name it had left. git cat-file looks each name up in the tip's tree as written.
+  #
+  # The rules below read one name a line, and so does git cat-file, which also drops a carriage return at a line's end
+  # (scripts/ci/gate.test.mjs<CR> would be looked up as scripts/ci/gate.test.mjs). So a line break inside a name (a line
+  # feed or a carriage return) is first turned into a 0x02 byte, the tip holds nothing under that name, and no check is
+  # handed it; a name with a line break that the pushed tip still holds refuses the push, one it no longer holds passes.
+  case ":$PATH:" in
+    *:/usr/bin:*) ;;
+    *) PATH="$PATH:/usr/bin" ;;
+  esac
+  STX=$(printf '\002')
+  LISTED=$(git rev-parse --git-path "pre-push-changed.$$")
+  # one line per changed name: "+<name>" when the pushed tip holds a file under it, "-<name>" when it does not
   CHANGED=""
   while read -r tip base; do
     [ -n "$tip" ] || continue
     if git cat-file -e "$base^{commit}" 2>/dev/null; then
-      FILES=$(git log --format= --name-only --no-renames "$tip" --not "$base" --remotes </dev/null)
+      git log --format= --name-only --no-renames -z "$tip" --not "$base" --remotes </dev/null >"$LISTED"
     else
-      FILES=$(git log --format= --name-only --no-renames "$tip" --not --remotes </dev/null)
+      git log --format= --name-only --no-renames -z "$tip" --not --remotes </dev/null >"$LISTED"
     fi
     # $? is the status of the git log that ran
     if [ $? -ne 0 ]; then
+      rm -f "$LISTED"
       echo "[pre-push] could not list the files the commits up to $tip change (git log failed) - push aborted."
       exit 1
     fi
-    CHANGED="$CHANGED$FILES$NL"
+    # the line breaks of the list and then a dot: a lone dot when no name holds one, nothing when tr fails
+    BREAKS=$(LC_ALL=C tr -dc '\n\r' <"$LISTED" && echo .)
+    # one name a line, a line break inside a name turned into a 0x02 byte
+    FILES=$(LC_ALL=C tr '\000\n\r' '\n\002\002' <"$LISTED")
+    READ=$?
+    rm -f "$LISTED"
+    if [ "$READ" -ne 0 ] || [ -z "$BREAKS" ]; then
+      echo "[pre-push] could not read the list of the files the commits up to $tip change (tr failed) - push aborted."
+      exit 1
+    fi
+    if [ "$BREAKS" != . ]; then
+      # the names the tip holds, listed whole and turned the same way, against the changed names that held a line break
+      git ls-tree -r -z --name-only "$tip" </dev/null >"$LISTED"
+      if [ $? -ne 0 ]; then
+        rm -f "$LISTED"
+        echo "[pre-push] could not list the files $tip holds (git ls-tree failed) - push aborted."
+        exit 1
+      fi
+      HELD=$(LC_ALL=C tr '\000\n\r' '\n\002\002' <"$LISTED")
+      READ=$?
+      rm -f "$LISTED"
+      if [ "$READ" -ne 0 ]; then
+        echo "[pre-push] could not read the list of the files $tip holds (tr failed) - push aborted."
+        exit 1
+      fi
+      while IFS= read -r file; do
+        case "$file" in
+          *"$STX"*)
+            case "$NL$HELD$NL" in
+              *"$NL$file$NL"*)
+                echo "[pre-push] a file the commits up to $tip change has a line break in its name, which this check cannot read - rename it. Push aborted."
+                exit 1
+                ;;
+            esac
+            ;;
+        esac
+      done <<EOF
+$FILES
+EOF
+    fi
+    # one answer per name, in order: "blob" for a file, "tree" for a folder, "<oid> submodule", "<tip>:<name> missing"
+    while IFS= read -r file; do
+      if [ -n "$file" ]; then
+        printf '%s:%s\n' "$tip" "$file"
+      fi
+    done <<EOF | git cat-file --batch-check='%(objecttype)' >"$LISTED"
+$FILES
+EOF
+    if [ $? -ne 0 ]; then
+      rm -f "$LISTED"
+      echo "[pre-push] could not look up the files the commits up to $tip change in it (git cat-file failed) - push aborted."
+      exit 1
+    fi
+    while IFS= read -r file; do
+      [ -n "$file" ] || continue
+      if ! IFS= read -r held <&4; then
+        rm -f "$LISTED"
+        echo "[pre-push] git cat-file did not answer for every file the commits up to $tip change - push aborted."
+        exit 1
+      fi
+      case "$held" in
+        blob) CHANGED="$CHANGED+$file$NL" ;;
+        tree|*" submodule"|*" missing") CHANGED="$CHANGED-$file$NL" ;;
+        *)
+          rm -f "$LISTED"
+          echo "[pre-push] could not tell whether $tip holds a file its commits change (git cat-file answered '$held') - push aborted."
+          exit 1
+          ;;
+      esac
+    done 4<"$LISTED" <<EOF
+$FILES
+EOF
+    rm -f "$LISTED"
   done <<EOF
 $TIPS
 EOF
+
+  # The checks are handed the files by name, and a backslash in a name does not survive that: vitest reads it as a
+  # folder separator on every system, in the names it is asked about and in the ones it finds, as Windows does. So a test
+  # file scripts/ci/a\b.test.ts was neither run nor reported, or scripts/ci/a/b.test.ts ran in its place. A name with a
+  # backslash that the pushed tip holds refuses the push instead, whatever the working tree holds (a Windows one cannot
+  # hold it), and so does a test found beside a changed file. Deleting such a file, or renaming it away, still passes.
+  refuse_backslash() {
+    printf '[pre-push] %s has a backslash in its name, which vitest and Windows read as a folder separator, so the checks cannot reach it - rename it. Push aborted.\n' "$1"
+    exit 1
+  }
 
   TYPES=0
   FORMAT=""
   # The test files of the change: a changed test file, and the ones beside a changed file (<name>.test.* and
   # <name>.*.test.*). Which runner takes each is decided below, not from its folder.
   TESTS=""
-  while IFS= read -r file; do
-    [ -n "$file" ] || continue
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    file=${line#?}
     case "$file" in
       src/*|vite.config.ts|tsconfig*.json|package.json|package-lock.json) TYPES=1 ;;
+    esac
+    case "$line" in
+      -*) continue ;;
+    esac
+    case "$file" in
+      *\\*) refuse_backslash "$file" ;;
     esac
     [ -f "$file" ] || continue
     case "$file" in
@@ -179,6 +293,15 @@ EOF
     esac
   done <<EOF
 $CHANGED
+EOF
+
+  # a POSIX file system can hold a test beside a changed file with a backslash in its name
+  while IFS= read -r file; do
+    case "$file" in
+      *\\*) refuse_backslash "$file" ;;
+    esac
+  done <<EOF
+$FORMAT$TESTS
 EOF
 
   set --

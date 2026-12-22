@@ -173,6 +173,44 @@ describe("overviewPass: the first keyframe at or after each candidate, at most o
   });
 });
 
+/** pickFrames' tie (keyframePass.ts): a later frame takes a time from an earlier one only when it is nearer by more than
+ *  this. Written out here because a change to tests alone cannot export it; art-daddy/artdaddy#224 exports it as TIE_S,
+ *  and then the test imports it and this line goes. */
+const TIE_S = 1e-9;
+
+/** The near-ties CI runs hit (art-daddy/backlog#807), as fast-check printed them ([frames, times]), from seeds 229507372,
+ *  310847606 (and 1314832672), -1347954409, -2043546138, 1742300801, -719972194, -1597840947 (the 0.32.1 candidate's
+ *  CI) and 980070834 (its promote): in each, a later frame is nearer to a time than the earlier one by half a
+ *  nanosecond or less, so the earlier one takes it. */
+const CI_TIES: Array<[number[], number[]]> = [
+  [
+    [4.999999858590343e-10, 0],
+    [0.5014750948743742, 0],
+  ],
+  [
+    [5e-10, 0],
+    [5e-10, 0],
+  ],
+  [
+    [4.999995972809756e-10, 0],
+    [4.1973662251671335, 0],
+  ],
+  [
+    [0, 4.999999999999846e-10],
+    [4.77340059105974e-7, 0],
+  ],
+  [[4.999999999999846e-10, 0], [8.542880122848156e-7]],
+  [
+    [4.999999999999995e-10, 0],
+    [1.545655012456085e-8, 0],
+  ],
+  [[0, 4.999999999998258e-10], [0.000004323678508880598]],
+  [
+    [0, 5e-10],
+    [5e-10, 0],
+  ],
+];
+
 describe("pickFrames: which frame each time gets", () => {
   it("over keyframes: the nearest within NEAR_S (the earlier on a tie), none when none is that near", () => {
     fc.assert(
@@ -187,8 +225,50 @@ describe("pickFrames: which frame each time gets", () => {
             const best = Math.min(...d);
             if (!(best <= NEAR_S + 1e-3)) return expect(picks[i]).toBeNull();
             expect(picks[i]).not.toBeNull();
-            expect(d[picks[i]!]).toBeCloseTo(best, 9);
+            const p = picks[i]!;
+            // The nearest, the earlier on a tie: every frame before the pick is further away, and none after it is
+            // nearer by more than a tie (plus a few ulps of the subtraction that measures it).
+            d.forEach((dj, j) => {
+              if (j < p) expect(dj).toBeGreaterThan(d[p]);
+              else expect(d[p] - dj).toBeLessThanOrEqual(TIE_S + 16 * Number.EPSILON);
+            });
           });
+        },
+      ),
+      // The ties CI runs hit, run first every time.
+      { examples: CI_TIES },
+    );
+  });
+
+  it("gives a tie to the earlier frame: the ties CI runs hit (art-daddy/backlog#807)", () => {
+    // Each time goes to the first frame: the later one is nearer by half a nanosecond or less.
+    for (const [raw, times] of CI_TIES)
+      expect(
+        pickFrames(
+          [...raw].sort((a, b) => a - b),
+          times,
+          "keyframes",
+        ),
+      ).toEqual(times.map(() => 0));
+  });
+
+  it("gives a tie to the earlier frame, and a time to a later frame nearer by more than a tie", () => {
+    // A frame each side of a time, the later one nearer by `by`, among frames further away: up to half a nanosecond the
+    // two tie and the earlier wins; by a microsecond or more the later one is nearer and wins.
+    fc.assert(
+      fc.property(
+        fc.double({ min: 0, max: 1000, noNaN: true }),
+        fc.double({ min: 0.001, max: NEAR_S - 0.01, noNaN: true }),
+        fc.constantFrom(0, 2e-10, 5e-10, 1e-6, 1e-3),
+        fc.array(fc.double({ min: 0, max: 1000, noNaN: true }), { maxLength: 10 }),
+        (t, gap, by, others) => {
+          const before = t - gap;
+          const after = t + gap - by;
+          const far = others.filter((f) => Math.abs(f - t) > gap + 0.01);
+          const frames = [...far, before, after].sort((a, b) => a - b);
+          const [pick] = pickFrames(frames, [t], "keyframes");
+          expect(pick).not.toBeNull();
+          expect(frames[pick!]).toBe(by <= 5e-10 ? before : after);
         },
       ),
     );

@@ -42,7 +42,6 @@ import { liveFeedOf, useExportJob, type ExportPhase } from "../store/exportJob";
 import ExportProgressBar from "./ExportProgressBar";
 import ExportQueuePane from "./ExportQueuePane";
 import ExportHelpBanner from "./ExportHelpBanner";
-import BrandingSwitches from "./BrandingSwitches";
 import SpeedCheckLine from "./SpeedCheckLine";
 import { useRedrawAt } from "./useRedrawAt";
 import { useSpeedCheck } from "./useSpeedCheck";
@@ -422,7 +421,6 @@ export default function ExportDialog({
             {lines.faster && (
               <p className="text-xs leading-snug text-neutral-400">{lines.faster}</p>
             )}
-            <BrandingSwitches />
           </div>
         )}
 
