@@ -375,9 +375,11 @@ describe("asking about an order", () => {
   });
 });
 
-// An order's refusal is its verdict on the request that made it, reached after that request left (art-daddy/backlog#848): it
-// is written into the balance only when no reading of the balance was taken in since, so a reading made after it (credits
-// bought while the order ran) is never overwritten by an older verdict.
+// An order's refusal is its verdict on the request that made it, reached at some time after that request left
+// (art-daddy/backlog#848): it is dated by that request's mark, never by a later question about the order, and written into the
+// balance only when the balance holds no verdict on a request sent after it; so a reading asked for after it (credits bought
+// while the order ran) is never overwritten by it, and an order taken over after a restart, sent by an earlier run with no mark
+// this run can date, never writes the balance.
 describe("an order's refusal for credits and the balance", () => {
   const USED_UP = { scope: "user", used: 150, limit: 150 };
   let usage: Record<string, unknown>;
@@ -421,7 +423,9 @@ describe("an order's refusal for credits and the balance", () => {
       usage = { ...usage, limit: 650, remaining: 600 }; // credits bought while it runs
       await refreshUsage();
     };
-    const error = (await waitForOrder(ID).catch((e: unknown) => e)) as CreditLimitError;
+    const error = (await waitForOrder(ID, { since: balanceMark() }).catch(
+      (e: unknown) => e,
+    )) as CreditLimitError;
     expect(error).toBeInstanceOf(CreditLimitError);
     expect(error.detail).toEqual(USED_UP);
     expect(getUsage()).toMatchObject({ over: false, remaining: 600 });
@@ -429,12 +433,15 @@ describe("an order's refusal for credits and the balance", () => {
     expect(getUsage()).toMatchObject({ over: false, remaining: 600 });
   });
 
-  it("is shown for an order taken over after a restart once it was seen running after the last reading", async () => {
+  // An answer that the order is still running dates nothing: the server may have made its verdict before that answer was
+  // asked for (round 2 of #264), and a refusal that cannot be shown to be newer must not lower a newer reading.
+  it("is not for an order taken over after a restart, even one seen running after the last reading: the balance is read again", async () => {
     await refreshUsage();
     server.behaviour.pollsUntilDone = 2;
     server.seed(ID, "generate_image", "running");
     expect(await waitForOrder(ID).catch((e: unknown) => e)).toBeInstanceOf(CreditLimitError);
-    expect(getUsage()).toMatchObject({ over: true, remaining: 0 });
+    expect(getUsage()).toMatchObject({ over: false, remaining: 100 });
+    await vi.waitFor(() => expect(usageAsked).toBe(2));
   });
 
   it("is not for an order taken over after a restart that had already failed: its verdict may be older than the balance", async () => {

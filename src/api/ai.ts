@@ -210,8 +210,8 @@ async function sendAiProxy<R = Record<string, unknown>>(
   const { onOrder, ...retry } = opts;
   const orderId = body.order_id;
   const payload = JSON.stringify({ ...body, ...correlationBody(), catalog_id: catalogIdentity() });
-  // Where the balance stood as the call left, taken when it is sent rather than while it waits its turn: a refusal for it
-  // is written into the balance only when no reading was taken in since (./creditWall.ts).
+  // The call's place in the order requests leave in, taken when it is sent rather than while it waits its turn: a refusal for
+  // it is written into the balance only when the balance holds no verdict on a request sent after it (./creditWall.ts).
   let since = null as BalanceMark | null;
   const send = () => {
     since = balanceMark();
@@ -313,8 +313,8 @@ async function recoverLostSubmit<R>(
   return collectOrder<R>(orderId, signal, onOrder, since);
 }
 
-/** The server has the order: wait for it, then fetch the finished result. `since` is where the balance stood as the call that
- *  made it left (sendAiProxy). */
+/** The server has the order: wait for it, then fetch the finished result. `since` is the mark the call that made it took as it
+ *  left (sendAiProxy). */
 async function collectOrder<R>(
   orderId: string,
   signal: AbortSignal | undefined,

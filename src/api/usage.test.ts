@@ -141,37 +141,37 @@ describe("formatCredits", () => {
 
 describe("subscribeUsage", () => {
   it("notifies subscribers on a real change and stops after unsubscribe", async () => {
-    const { subscribeUsage, markOverLimit, getUsage } = await load();
+    const { subscribeUsage, markOverLimit, balanceMark, getUsage } = await load();
     const fn = vi.fn();
     const off = subscribeUsage(fn);
 
-    markOverLimit({ used: 5, limit: 10 }); // changes state -> fires
+    markOverLimit({ used: 5, limit: 10 }, balanceMark()); // changes state -> fires
     expect(fn).toHaveBeenCalledTimes(1);
     expect(getUsage().over).toBe(true);
 
     off();
-    markOverLimit({ used: 6, limit: 10 }); // still changes state, but we're off
+    markOverLimit({ used: 6, limit: 10 }, balanceMark()); // still changes state, but we're off
     expect(fn).toHaveBeenCalledTimes(1);
   });
 
   it("does not notify when nothing actually changed", async () => {
-    const { subscribeUsage, markOverLimit } = await load();
-    markOverLimit({ used: 5, limit: 10 });
+    const { subscribeUsage, markOverLimit, balanceMark } = await load();
+    markOverLimit({ used: 5, limit: 10 }, balanceMark());
     const fn = vi.fn();
     subscribeUsage(fn);
-    markOverLimit({ used: 5, limit: 10 }); // identical -> no-op, no notify
+    markOverLimit({ used: 5, limit: 10 }, balanceMark()); // identical -> no-op, no notify
     expect(fn).not.toHaveBeenCalled();
   });
 
   it("publishes a changed pause reason even when the credit numbers do not change", async () => {
-    const { subscribeUsage, markOverLimit, getUsage } = await load();
-    markOverLimit({ used: 100, limit: 100, scope: "user" });
+    const { subscribeUsage, markOverLimit, balanceMark, getUsage } = await load();
+    markOverLimit({ used: 100, limit: 100, scope: "user" }, balanceMark());
     const changed = vi.fn();
     const unsubscribe = subscribeUsage(changed);
-    markOverLimit({ used: 100, limit: 100, scope: "global" });
+    markOverLimit({ used: 100, limit: 100, scope: "global" }, balanceMark());
     expect(getUsage()).toMatchObject({ remaining: 0, over: true, globalPaused: true });
     expect(changed).toHaveBeenCalledTimes(1);
-    markOverLimit({ used: 100, limit: 100, scope: "user" });
+    markOverLimit({ used: 100, limit: 100, scope: "user" }, balanceMark());
     expect(getUsage().globalPaused).toBeUndefined();
     expect(changed).toHaveBeenCalledTimes(2);
     unsubscribe();
@@ -185,21 +185,27 @@ describe("markOverLimit", () => {
   ])(
     "preserves the actual account headroom on an immediate global refusal: %j",
     async (balance) => {
-      const { markOverLimit, getUsage } = await load();
-      markOverLimit({ used: balance.used, limit: balance.limit, scope: "global" });
+      const { markOverLimit, balanceMark, getUsage } = await load();
+      markOverLimit({ used: balance.used, limit: balance.limit, scope: "global" }, balanceMark());
       expect(getUsage()).toEqual({ metered: true, ...balance, over: true, globalPaused: true });
     },
   );
 
   it("keeps remaining credit when only this request's reservation is unaffordable", async () => {
-    const { markOverLimit, getUsage } = await load();
-    markOverLimit({ used: 99, limit: 100, remaining: 1, requested: 3, scope: "user" });
+    const { markOverLimit, balanceMark, getUsage } = await load();
+    markOverLimit(
+      { used: 99, limit: 100, remaining: 1, requested: 3, scope: "user" },
+      balanceMark(),
+    );
     expect(getUsage()).toEqual({ metered: true, used: 99, limit: 100, remaining: 1, over: false });
   });
 
   it("does not turn the global pause into an affordable account refusal", async () => {
-    const { markOverLimit, getUsage } = await load();
-    markOverLimit({ used: 12, limit: 100, remaining: 88, requested: 90, scope: "global" });
+    const { markOverLimit, balanceMark, getUsage } = await load();
+    markOverLimit(
+      { used: 12, limit: 100, remaining: 88, requested: 90, scope: "global" },
+      balanceMark(),
+    );
     expect(getUsage().over).toBe(true);
   });
 
@@ -217,9 +223,9 @@ describe("markOverLimit", () => {
     { used: -1, limit: 100, remaining: 1, requested: 3, scope: "user" },
     { used: 99, limit: NaN, remaining: 1, requested: 3, scope: "user" },
   ])("keeps ambiguous or exhausted refusals blocking: %j", async (detail) => {
-    const { markOverLimit, getUsage, CreditLimitError } = await load();
+    const { markOverLimit, balanceMark, getUsage, CreditLimitError } = await load();
     const { isOutOfCredits, CREDIT_LIMIT } = await import("../lib/outOfCredits");
-    markOverLimit(detail);
+    markOverLimit(detail, balanceMark());
     expect(getUsage()).toMatchObject({ over: true, remaining: 0 });
     const error = new CreditLimitError(detail);
     expect(error.code).toBe(CREDIT_LIMIT);
@@ -227,7 +233,7 @@ describe("markOverLimit", () => {
   });
 
   it("preserves valid headroom across fractional balances and reservation sizes", async () => {
-    const { markOverLimit, getUsage, CreditLimitError } = await load();
+    const { markOverLimit, balanceMark, getUsage, CreditLimitError } = await load();
     const { isOutOfCredits } = await import("../lib/outOfCredits");
     fc.assert(
       fc.property(
@@ -240,7 +246,7 @@ describe("markOverLimit", () => {
           const remaining = limit - used;
           const requested = remaining + excessUnits / 1000;
           const detail = { used, limit, remaining, requested, scope: "user" };
-          markOverLimit(detail);
+          markOverLimit(detail, balanceMark());
           expect(getUsage()).toEqual({ metered: true, used, limit, remaining, over: false });
           const error = new CreditLimitError(detail);
           expect(isOutOfCredits(error.message)).toBe(false);
@@ -255,7 +261,7 @@ describe("markOverLimit", () => {
   // 499.79999999999995. A request that needs more than is left is still that, never the credits used up
   // (art-daddy/backlog#799).
   it("tells a request that needs more than is left from credits used up, at every decimal balance", async () => {
-    const { markOverLimit, getUsage, CreditLimitError } = await load();
+    const { markOverLimit, balanceMark, getUsage, CreditLimitError } = await load();
     const { isOutOfCredits } = await import("../lib/outOfCredits");
     fc.assert(
       fc.property(
@@ -271,7 +277,7 @@ describe("markOverLimit", () => {
           const remaining = (freeK + paidK - usedK) / 1000;
           const requested = (freeK + paidK - usedK + excessK) / 1000;
           const detail = { used, limit, remaining, requested, scope: "user" };
-          markOverLimit(detail);
+          markOverLimit(detail, balanceMark());
           expect(getUsage()).toMatchObject({ over: false, remaining });
           const error = new CreditLimitError(detail);
           expect(error.code).toBe("credit_request_unaffordable");
@@ -285,7 +291,7 @@ describe("markOverLimit", () => {
   // The other direction: a refusal whose `remaining` is more than its own balance leaves, by a thousandth or more, is
   // still ambiguous, and blocks.
   it("still blocks a refusal that claims more left than its balance leaves", async () => {
-    const { markOverLimit, getUsage, CreditLimitError } = await load();
+    const { markOverLimit, balanceMark, getUsage, CreditLimitError } = await load();
     const { isOutOfCredits, CREDIT_LIMIT } = await import("../lib/outOfCredits");
     fc.assert(
       fc.property(
@@ -300,7 +306,7 @@ describe("markOverLimit", () => {
           const remaining = (limitK - usedK + extraK) / 1000;
           const requested = (limitK - usedK + extraK + excessK) / 1000;
           const detail = { used, limit, remaining, requested, scope: "user" };
-          markOverLimit(detail);
+          markOverLimit(detail, balanceMark());
           expect(getUsage()).toMatchObject({ over: true, remaining: 0 });
           const error = new CreditLimitError(detail);
           expect(error.code).toBe(CREDIT_LIMIT);
@@ -313,7 +319,7 @@ describe("markOverLimit", () => {
   // review-225 (art-daddy/backlog#799): only floating-point rounding is forgiven, at any balance. A refusal that claims a
   // millionth of a credit more than its balance leaves is still ambiguous at ten million credits, and blocks.
   it("forgives rounding only: a millionth of a credit more than the balance leaves still blocks", async () => {
-    const { markOverLimit, getUsage, CreditLimitError } = await load();
+    const { markOverLimit, balanceMark, getUsage, CreditLimitError } = await load();
     const { isOutOfCredits, CREDIT_LIMIT } = await import("../lib/outOfCredits");
     fc.assert(
       fc.property(
@@ -326,7 +332,7 @@ describe("markOverLimit", () => {
           const used = Math.round(limit * share * 1000) / 1000;
           const remaining = limit - used + extra;
           const detail = { used, limit, remaining, requested: remaining + 1, scope: "user" };
-          markOverLimit(detail);
+          markOverLimit(detail, balanceMark());
           expect(getUsage()).toMatchObject({ over: true, remaining: 0 });
           const error = new CreditLimitError(detail);
           expect(error.code).toBe(CREDIT_LIMIT);
@@ -338,39 +344,42 @@ describe("markOverLimit", () => {
   });
 
   it("clears a prior exhausted mirror and can still be cleared on sign-out", async () => {
-    const { markOverLimit, clearUsage, getUsage } = await load();
-    markOverLimit({ used: 100, limit: 100 });
-    markOverLimit({ used: 99, limit: 100, remaining: 1, requested: 3, scope: "user" });
+    const { markOverLimit, balanceMark, clearUsage, getUsage } = await load();
+    markOverLimit({ used: 100, limit: 100 }, balanceMark());
+    markOverLimit(
+      { used: 99, limit: 100, remaining: 1, requested: 3, scope: "user" },
+      balanceMark(),
+    );
     expect(getUsage()).toMatchObject({ over: false, remaining: 1 });
     clearUsage();
     expect(getUsage()).toEqual({ metered: false, used: 0, limit: 0, remaining: 0, over: false });
   });
 
   it("applies the detail's used/limit and flags over", async () => {
-    const { markOverLimit, getUsage } = await load();
-    markOverLimit({ used: 7, limit: 12 });
+    const { markOverLimit, balanceMark, getUsage } = await load();
+    markOverLimit({ used: 7, limit: 12 }, balanceMark());
     expect(getUsage()).toEqual({ metered: true, used: 7, limit: 12, remaining: 0, over: true });
   });
 
   it("falls back to the current used/limit when the detail isn't an object", async () => {
-    const { markOverLimit, getUsage } = await load();
-    markOverLimit("boom");
+    const { markOverLimit, balanceMark, getUsage } = await load();
+    markOverLimit("boom", balanceMark());
     expect(getUsage()).toEqual({ metered: true, used: 0, limit: 0, remaining: 0, over: true });
   });
 });
 
 it("does not exhaust a fresh account when its first request is too expensive", async () => {
-  const { markOverLimit, getUsage, CreditLimitError } = await load();
+  const { markOverLimit, balanceMark, getUsage, CreditLimitError } = await load();
   const detail = { used: 0, limit: 1, remaining: 1, requested: 3, scope: "user" };
-  markOverLimit(detail);
+  markOverLimit(detail, balanceMark());
   expect(getUsage()).toEqual({ metered: true, used: 0, limit: 1, remaining: 1, over: false });
   expect(new CreditLimitError(detail).code).toBe("credit_request_unaffordable");
 });
 
 describe("refreshUsage", () => {
   it("replaces a known global pause with a reported user-only exhaustion", async () => {
-    const { refreshUsage, markOverLimit, getUsage } = await load();
-    markOverLimit({ used: 3, limit: 100, scope: "global" });
+    const { refreshUsage, markOverLimit, balanceMark, getUsage } = await load();
+    markOverLimit({ used: 3, limit: 100, scope: "global" }, balanceMark());
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>
@@ -425,8 +434,8 @@ describe("refreshUsage", () => {
   });
 
   it("ignores a balance-shaped body on an unavailable HTTP response", async () => {
-    const { refreshUsage, markOverLimit, getUsage } = await load();
-    markOverLimit({ used: 3, limit: 100, scope: "global" });
+    const { refreshUsage, markOverLimit, balanceMark, getUsage } = await load();
+    markOverLimit({ used: 3, limit: 100, scope: "global" }, balanceMark());
     const before = getUsage();
     vi.stubGlobal(
       "fetch",
@@ -468,8 +477,8 @@ describe("refreshUsage", () => {
   });
 
   it("does not clear a known shared pause using a legacy balance-only reply", async () => {
-    const { refreshUsage, markOverLimit, getUsage } = await load();
-    markOverLimit({ used: 3, limit: 100, scope: "global" });
+    const { refreshUsage, markOverLimit, balanceMark, getUsage } = await load();
+    markOverLimit({ used: 3, limit: 100, scope: "global" }, balanceMark());
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => jsonResponse({ metered: true, used: 3, limit: 100, remaining: 97 })),
@@ -494,8 +503,8 @@ describe("refreshUsage", () => {
   });
 
   it("does not clear a known global pause from incomplete user-scope metadata", async () => {
-    const { refreshUsage, markOverLimit, getUsage } = await load();
-    markOverLimit({ used: 3, limit: 100, scope: "global" });
+    const { refreshUsage, markOverLimit, balanceMark, getUsage } = await load();
+    markOverLimit({ used: 3, limit: 100, scope: "global" }, balanceMark());
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>
@@ -520,8 +529,8 @@ describe("refreshUsage", () => {
   });
 
   it("retains a known shared pause when a legacy reply confirms only that work is blocked", async () => {
-    const { refreshUsage, markOverLimit, getUsage } = await load();
-    markOverLimit({ used: 3, limit: 100, scope: "global" });
+    const { refreshUsage, markOverLimit, balanceMark, getUsage } = await load();
+    markOverLimit({ used: 3, limit: 100, scope: "global" }, balanceMark());
     vi.stubGlobal(
       "fetch",
       vi.fn(async () =>
@@ -569,7 +578,7 @@ describe("refreshUsage", () => {
         remaining: 5,
       });
       if (transition === "sign-out") usage.clearUsage();
-      else usage.markOverLimit({ used: 100, limit: 100, scope: "user" });
+      else usage.markOverLimit({ used: 100, limit: 100, scope: "user" }, usage.balanceMark());
       vi.stubGlobal(
         "fetch",
         vi.fn(async () =>
@@ -648,7 +657,10 @@ describe("refreshUsage", () => {
       limit: 100,
       remaining: 5,
     });
-    usage.markOverLimit({ used: 100, limit: 100, remaining: 0, scope: "user" });
+    usage.markOverLimit(
+      { used: 100, limit: 100, remaining: 0, scope: "user" },
+      usage.balanceMark(),
+    );
     pending.release();
     await pending.request;
     expect(usage.getUsage()).toEqual({
@@ -691,8 +703,8 @@ describe("refreshUsage", () => {
   });
 
   it("clears the over flag when the server reports unmetered", async () => {
-    const { refreshUsage, markOverLimit, getUsage } = await load();
-    markOverLimit({ used: 5, limit: 5 }); // over = true first
+    const { refreshUsage, markOverLimit, balanceMark, getUsage } = await load();
+    markOverLimit({ used: 5, limit: 5 }, balanceMark()); // over = true first
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => jsonResponse({ metered: false })),
@@ -712,8 +724,8 @@ describe("refreshUsage", () => {
   });
 
   it("swallows network errors and keeps the last known balance", async () => {
-    const { refreshUsage, markOverLimit, getUsage } = await load();
-    markOverLimit({ used: 2, limit: 10 });
+    const { refreshUsage, markOverLimit, balanceMark, getUsage } = await load();
+    markOverLimit({ used: 2, limit: 10 }, balanceMark());
     const before = getUsage();
     vi.stubGlobal(
       "fetch",

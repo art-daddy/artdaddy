@@ -24,6 +24,9 @@ import { callAiProxy, fromB64, toB64 } from "./ai";
 import { catalogIdentity } from "../contract";
 import { ClientUpdateRequiredError } from "../update/updater";
 
+// The refused request's own mark, taken as it was sent (art-daddy/backlog#848).
+const A_MARK = expect.objectContaining({ seq: expect.any(Number) });
+
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
@@ -116,7 +119,7 @@ describe("callAiProxy", () => {
     const err = await callAiProxy("x", { args: {} }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(CreditLimitError);
     expect((err as CreditLimitError).detail).toEqual(detail);
-    expect(markOverLimit).toHaveBeenCalledWith(detail);
+    expect(markOverLimit).toHaveBeenCalledWith(detail, A_MARK);
     expect(notifyAuthFailure).not.toHaveBeenCalled();
   });
 
@@ -127,7 +130,7 @@ describe("callAiProxy", () => {
     );
     const err = await callAiProxy("x", { args: {} }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(CreditLimitError);
-    expect(markOverLimit).toHaveBeenCalledWith("plain limit msg");
+    expect(markOverLimit).toHaveBeenCalledWith("plain limit msg", A_MARK);
   });
 
   it("falls back to the whole body when a 402 JSON has no detail field", async () => {
@@ -136,7 +139,7 @@ describe("callAiProxy", () => {
       vi.fn(async () => jsonResponse({ nope: 1 }, 402)),
     );
     await expect(callAiProxy("x", { args: {} })).rejects.toBeInstanceOf(CreditLimitError);
-    expect(markOverLimit).toHaveBeenCalledWith('{"nope":1}');
+    expect(markOverLimit).toHaveBeenCalledWith('{"nope":1}', A_MARK);
   });
 
   it("throws an Error with the status and body text on other non-ok responses", async () => {

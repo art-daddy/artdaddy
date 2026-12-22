@@ -109,9 +109,10 @@ describe("a refusal for credits", () => {
   });
 });
 
-// A refusal is the server's verdict on one request, made after that request left; a /usage reply taken in after it left
-// may have been made after the refusal (credits bought in between), so it is never overwritten by it
-// (art-daddy/backlog#848): a transcription waiting for credits would otherwise wait on credits the account has.
+// A refusal is the server's verdict on one request, made after that request left; a /usage reading asked for after it
+// left may have been made after the refusal (credits bought in between), so whichever order the two land in, the reading
+// stands (art-daddy/backlog#848): a transcription waiting for credits would otherwise wait on credits the account has. Each
+// request takes its own number as it leaves (balanceMark), so two verdicts are never level: the one sent last stands.
 describe("a refusal is written into the balance only when it is newer than the balance", () => {
   it("is, for a request that left after the last reading", async () => {
     await balance(SOME_LEFT);
@@ -120,7 +121,7 @@ describe("a refusal is written into the balance only when it is newer than the b
     expect(getUsage()).toMatchObject({ over: true, remaining: 0 });
   });
 
-  it("is not, for a request that left before a reading taken in since; the balance is read again", async () => {
+  it("is not, for a request that left before a reading asked for since; the balance is read again", async () => {
     await balance(SOME_LEFT);
     const since = balanceMark(); // the request leaves
     const bought = await balance({ ...SOME_LEFT, limit: 1250, remaining: 540 }); // then credits are bought
@@ -158,7 +159,7 @@ describe("a refusal is written into the balance only when it is newer than the b
     expect(getUsage()).toMatchObject({ metered: false, over: false });
   });
 
-  it("is, for each of two requests that left together: a refusal is not a reading", async () => {
+  it("is, for each of two requests out at once refused in the order they left: each has a number of its own", async () => {
     await balance(SOME_LEFT);
     const first = balanceMark();
     const second = balanceMark();

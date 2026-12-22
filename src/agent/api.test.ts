@@ -20,6 +20,9 @@ import { inferRound, inferRoundStreaming, type InferBody } from "./api";
 import { catalogIdentity } from "../contract";
 import { ClientUpdateRequiredError } from "../update/updater";
 
+// The refused request's own mark, taken as it was sent (art-daddy/backlog#848).
+const A_MARK = expect.objectContaining({ seq: expect.any(Number) });
+
 function res(data: unknown, status = 200): Response {
   return new Response(typeof data === "string" ? data : JSON.stringify(data), {
     status,
@@ -162,7 +165,7 @@ describe("inferRound", () => {
       vi.fn(async () => res({ detail: { error: "credit_limit_reached" } }, 402)),
     );
     await expect(inferRound(body)).rejects.toBeInstanceOf(CreditLimitError);
-    expect(markOverLimit).toHaveBeenCalledWith({ error: "credit_limit_reached" });
+    expect(markOverLimit).toHaveBeenCalledWith({ error: "credit_limit_reached" }, A_MARK);
   });
 
   it("falls back to raw text when the 402 body isn't JSON", async () => {
@@ -171,7 +174,7 @@ describe("inferRound", () => {
       vi.fn(async () => res("too poor", 402)),
     );
     await expect(inferRound(body)).rejects.toBeInstanceOf(CreditLimitError);
-    expect(markOverLimit).toHaveBeenCalledWith("too poor");
+    expect(markOverLimit).toHaveBeenCalledWith("too poor", A_MARK);
   });
 
   it("throws a generic error on any other non-ok status", async () => {
@@ -374,7 +377,7 @@ describe("inferRoundStreaming", () => {
       vi.fn(async () => res({ detail: { error: "credit_limit_reached" } }, 402)),
     );
     await expect(inferRoundStreaming(body, () => {})).rejects.toBeInstanceOf(CreditLimitError);
-    expect(markOverLimit).toHaveBeenCalledWith({ error: "credit_limit_reached" });
+    expect(markOverLimit).toHaveBeenCalledWith({ error: "credit_limit_reached" }, A_MARK);
   });
 
   it("maps a terminal credit stop after paid output to the same typed refusal without resending", async () => {
@@ -384,7 +387,7 @@ describe("inferRoundStreaming", () => {
     );
     vi.stubGlobal("fetch", send);
     await expect(inferRoundStreaming(body, () => {})).rejects.toBeInstanceOf(CreditLimitError);
-    expect(markOverLimit).toHaveBeenCalledWith(detail);
+    expect(markOverLimit).toHaveBeenCalledWith(detail, A_MARK);
     expect(send).toHaveBeenCalledTimes(1);
   });
 

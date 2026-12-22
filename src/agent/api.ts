@@ -20,8 +20,8 @@ import { ClientUpdateRequiredError } from "../update/updater";
 import { RoundHttpError, serverCodeOf } from "./failureCopy";
 
 async function postJson<T>(url: string, body: unknown, signal?: AbortSignal): Promise<T> {
-  // Where the balance stood as the round left: a refusal for it is written into the balance only when no reading was taken
-  // in since (../api/creditWall.ts).
+  // The round's place in the order requests leave in: a refusal for it is written into the balance only when the balance holds
+  // no verdict on a request sent after it (../api/creditWall.ts).
   const since = balanceMark();
   const res = await authedFetch(
     url,

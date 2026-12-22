@@ -161,11 +161,11 @@ describe("/usage as the real server sends it", () => {
 describe("a 402 as the real server sends it", () => {
   it("shows why there are no free credits at once, before the next refresh, where billing is on", async () => {
     for (const reason of fixtures.free_grant_reasons) {
-      const { markOverLimit, refreshUsage, getUsage } = await load();
+      const { markOverLimit, balanceMark, refreshUsage, getUsage } = await load();
       serve(samples.usage_free_account);
       await refreshUsage();
       const body = samples[`refused_402_no_free_credits_${reason}`].body as { detail: unknown };
-      markOverLimit(body.detail);
+      markOverLimit(body.detail, balanceMark());
       expect(getUsage().over, reason).toBe(true);
       expect(getUsage().freeGrant?.reason, reason).toBe(reason);
     }
@@ -173,11 +173,11 @@ describe("a 402 as the real server sends it", () => {
 
   it("keeps the reason to itself where billing is off: the refusal looks as it always did", async () => {
     for (const reason of fixtures.free_grant_reasons) {
-      const { markOverLimit, refreshUsage, getUsage } = await load();
+      const { markOverLimit, balanceMark, refreshUsage, getUsage } = await load();
       serve(samples.usage_billing_off);
       await refreshUsage();
       const body = samples[`refused_402_no_free_credits_${reason}`].body as { detail: unknown };
-      markOverLimit(body.detail);
+      markOverLimit(body.detail, balanceMark());
       expect(getUsage().over, reason).toBe(true);
       expect(getUsage().freeGrant, reason).toBeUndefined();
       expect(Object.keys(getUsage()).sort(), reason).toEqual(
@@ -187,10 +187,10 @@ describe("a 402 as the real server sends it", () => {
   });
 
   it("shows no reason when the 402 gives none", async () => {
-    const { markOverLimit, refreshUsage, getUsage } = await load();
+    const { markOverLimit, balanceMark, refreshUsage, getUsage } = await load();
     serve(samples.usage_no_free_credits_device_claimed);
     await refreshUsage();
-    markOverLimit({ used: 100, limit: 100, error: "credit_limit_reached" });
+    markOverLimit({ used: 100, limit: 100, error: "credit_limit_reached" }, balanceMark());
     expect(getUsage().over).toBe(true);
     expect(getUsage().freeGrant).toBeUndefined();
   });

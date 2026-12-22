@@ -3,11 +3,14 @@
 // (art-daddy/backlog#846): a request refused for needing more than was left keeps its way to more credits until the credits
 // rise again (../billing/getMoreCredits.ts).
 //
-// A refusal is written into the balance only when it is newer than the balance (art-daddy/backlog#848): each sender takes a
-// mark of the balance right before its request leaves (balanceMark), and a reading taken in after that mark, which may have
-// been made after the refusal (credits bought in between), is never overwritten by it; the balance is read again instead.
-// A refusal heard with no mark (an order's end heard after a restart, its request sent by an earlier run) never writes the
-// balance: what it says is the verdict on that request, not on the account as it stands now.
+// A refusal is written into the balance only when it is newer than the verdict the balance holds (art-daddy/backlog#848). The
+// server's replies carry no time or revision of the balance, so verdicts are ordered by when their requests left: every
+// request that can come back with one (a /usage reading, anything the server may refuse for credits) takes the next number
+// right before it leaves (balanceMark), and whatever order the replies land in, the verdict of the request sent last stands.
+// A refusal for a request sent before the verdict the balance holds (a reading made after it, credits bought in between) never
+// overwrites it; the balance is read again instead. A refusal heard with no mark (an order's end heard after a restart, its
+// request sent by an earlier run) never writes the balance: what it says is the verdict on that request, not on the account
+// as it stands now.
 import { noteNotEnough } from "../billing/getMoreCredits";
 import {
   CreditLimitError,
@@ -28,7 +31,7 @@ export function creditWall(
   context?: string,
 ): CreditLimitError {
   const newer = newerThanTheBalance(since);
-  if (newer) markOverLimit(detail);
+  if (newer) markOverLimit(detail, since);
   else reportTheWall(detail);
   const error = new CreditLimitError(detail, context);
   if (!newer) void refreshUsage();

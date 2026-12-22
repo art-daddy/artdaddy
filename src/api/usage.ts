@@ -96,10 +96,13 @@ function sameBilling(a: UsageState, b: UsageState): boolean {
 }
 
 let state: UsageState = { metered: false, used: 0, limit: 0, remaining: 0, over: false };
-let balanceRevision = 0;
-/** How many readings of the balance have been taken in (a /usage reply, or the empty balance of a sign-out): a refusal
- *  for credits overwrites the balance only when none was taken in after its request was sent (balanceMark). */
-let readings = 0;
+/** The order the app sends requests that can come back with a verdict on the balance in (a /usage reading, any request the
+ *  server may refuse for credits): each takes the next number right before it leaves (balanceMark). The server's replies
+ *  carry no time or revision of the balance, so this is what the app knows of the order the server made them in. */
+let sent = 0;
+/** The number of the request whose verdict the balance holds now (0: none). A verdict from a request sent before it is older,
+ *  whenever it lands, and never overwrites it (art-daddy/backlog#848). */
+let standing = 0;
 /** Whether the server has said, for the account and server the app acts for now, whether paid plans are open: a /usage
  *  reply taken in for them. Until then a refusal for credits cannot tell billing off from billing live (a refusal does not
  *  say), and its words are those true in both (wayOutForTheModel). */
@@ -197,25 +200,25 @@ function grantFor(server: string, epoch: number, mode: UsageState["billing"]): B
     : { server, epoch, mode };
 }
 
-/** Fetch the caller's credit balance. No-op visual when unmetered/unreachable. */
+/** Fetch the caller's credit balance. No-op visual when unmetered/unreachable. Its reading is written only when it is newer
+ *  than the verdict the balance holds: a reply that lands after a reply or a refusal for a request sent after it is dropped. */
 export async function refreshUsage(): Promise<void> {
-  const revision = ++balanceRevision;
-  const server = apiBase();
-  const epoch = identityEpoch();
+  const mark = balanceMark();
+  const { server, epoch } = mark;
   listenForIdentityChanges();
   let askedForTheHash = false;
   try {
     const res = await authedFetch(`${server}/usage`);
     if (!res.ok) return;
     const j = (await res.json()) as Partial<UsageState> & { pause_scope?: unknown };
-    if (revision !== balanceRevision) return;
+    if (mark.seq <= standing) return;
     const raw = j as unknown as Record<string, unknown>;
     askedForTheHash = noteDeviceHashAnswer(raw.device_hash === "send", server, epoch);
     // What this reply says about billing counts only for the server and the account it was sent for: one that lands
     // after either changed opens nothing.
     const current = server === apiBase() && epoch === identityEpoch();
     if (!j.metered) {
-      taken(current);
+      taken(mark, current);
       set({ metered: false, over: false, globalPaused: undefined, ...NO_BILLING });
       return;
     }
@@ -226,7 +229,7 @@ export async function refreshUsage(): Promise<void> {
     else if (j.over === true && j.pause_scope === "global") globalPaused = true;
     const billing = current ? billingFields(raw) : NO_BILLING;
     setBillingGrant(grantFor(server, epoch, billing.billing));
-    taken(current);
+    taken(mark, current);
     set({
       metered: true,
       used: Number(j.used ?? 0),
@@ -246,43 +249,48 @@ export async function refreshUsage(): Promise<void> {
   }
 }
 
-/** A reading of the balance is taken in: a refusal for a request sent before it no longer overwrites the balance
+/** A reading of the balance is taken in: it is the verdict the balance holds now, so nothing sent before it overwrites it
  *  (balanceMark), and one for the account and server the app acts for (`current`) says whether paid plans are open. */
-function taken(current: boolean): void {
-  readings += 1;
+function taken(mark: BalanceMark, current: boolean): void {
+  standing = mark.seq;
   if (current) billingHeard = true;
 }
 
-/** Where the balance stood as a request left: how many readings of it had been taken in, for which account on which
- *  server. Taken right before sending anything the server may refuse for credits, and handed to the credit wall with
- *  the refusal (./creditWall.ts). */
+/** A request's place in the order requests leave in, and the account and server it was sent for. Taken right before
+ *  sending anything that can come back with a verdict on the balance (a /usage reading, anything the server may refuse for
+ *  credits), and handed to the credit wall with a refusal (./creditWall.ts). */
 export interface BalanceMark {
-  readonly readings: number;
+  readonly seq: number;
   readonly epoch: number;
   readonly server: string;
 }
 
 export function balanceMark(): BalanceMark {
-  return { readings, epoch: identityEpoch(), server: apiBase() };
+  sent += 1;
+  return { seq: sent, epoch: identityEpoch(), server: apiBase() };
 }
 
-/** Whether a refusal for a request sent at `since` is newer than the balance the app holds (art-daddy/backlog#848): no
- *  reading was taken in after the request left, for the same account on the same server. A reading taken in since then
- *  may have been made after the refusal (credits bought in between), and must not be overwritten by it; nor may a
- *  refusal heard with no mark (`null`: an order's end heard after a restart, its request sent by an earlier run). */
+/** Whether a verdict on a request sent at `since` is newer than the verdict the balance holds (art-daddy/backlog#848): the
+ *  request left after the one whose verdict the balance holds, for the account and server the app acts for now. Each request
+ *  has a number of its own, so two verdicts are never level: whatever order they land in, the one sent last stands. A refusal
+ *  for a request sent earlier may have been made before that verdict (credits bought in between), and must not overwrite it;
+ *  nor may a refusal heard with no mark (`null`: an order's end heard after a restart, its request sent by an earlier run). */
 export function newerThanTheBalance(since: BalanceMark | null): boolean {
   return (
     since !== null &&
-    since.readings === readings &&
+    since.seq > standing &&
     since.epoch === identityEpoch() &&
     since.server === apiBase()
   );
 }
 
-/** Reflect a 402 immediately, before the next refresh lands. Only for a refusal newer than the balance (./creditWall.ts,
- *  the one caller): a later reading is never overwritten by an earlier refusal. */
-export function markOverLimit(detail: unknown): void {
-  balanceRevision += 1;
+/** Reflect a refusal for credits at once, before the next reading lands, when it is newer than the verdict the balance holds
+ *  (newerThanTheBalance): an older one changes nothing. `since` is the mark the refused request took as it left, required so
+ *  that no refusal can ever be written as newer than its request was; the one caller in the app is ./creditWall.ts, the one
+ *  reader of refusals. */
+export function markOverLimit(detail: unknown, since: BalanceMark | null): void {
+  if (since === null || !newerThanTheBalance(since)) return;
+  standing = since.seq;
   const reservation = unaffordableReservation(detail);
   if (reservation) {
     set({
@@ -328,7 +336,7 @@ export function markOverLimit(detail: unknown): void {
 
 /** Tell the funnel a paid call met the credit wall (once for an identity, ./appEvents.ts). Reported from the one reader of
  *  refusals (./creditWall.ts, through markOverLimit when the refusal is written into the balance), so no sender growing a
- *  fourth caller can miss it, and also for a refusal kept out of the balance by a newer reading. A hard stop mid-project
+ *  fourth caller can miss it, and also for a refusal kept out of the balance by a newer verdict. A hard stop mid-project
  *  is indistinguishable from churn in the funnel otherwise -- the ledger knows, the event stream did not. One request
  *  that needs more than is left is not the wall. */
 export function reportTheWall(detail: unknown): void {
@@ -351,8 +359,8 @@ export function reportTheWall(detail: unknown): void {
  *  must never keep showing the previous account's credits. Billing and the server's answer about the device hash go
  *  with it: they belong to that account (src/api/identity.ts tells everything that holds one). */
 export function clearUsage(): void {
-  balanceRevision += 1;
-  readings += 1;
+  // Nothing asked for before the sign-out is written after it: the empty balance is the newest verdict.
+  standing = balanceMark().seq;
   billingHeard = false;
   identityChanged();
   set({

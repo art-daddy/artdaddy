@@ -15,7 +15,7 @@ import { ClientUpdateRequiredError } from "../update/updater";
 import { fetchCompatibleClient } from "../update/compatibility";
 import { authedFetch, notifyAuthFailure } from "./auth";
 import { apiBase } from "./config";
-import { balanceMark, creditWall, type BalanceMark } from "./creditWall";
+import { creditWall, type BalanceMark } from "./creditWall";
 import { RateLimitError } from "./http";
 import { CreditLimitError, refreshUsage } from "./usage";
 
@@ -439,7 +439,7 @@ export async function orderKnownToServer(orderId: string, signal?: AbortSignal):
  *  never came (art-daddy/backlog#848). A refusal for credits with its numbers is the credit wall, as a live call's 402 is: its
  *  words name the one way to more credits, so no caller can show the agent the server's bare words, which name none; and the
  *  balance hears of it only when it is newer than the balance (`since`, see ../api/creditWall.ts), so an order's old verdict
- *  never overwrites a reading taken in after it. Without numbers (a scope alone says nothing of the balance) the account is not
+ *  never overwrites a verdict asked for after it. Without numbers (a scope alone says nothing of the balance) the account is not
  *  claimed to be over (it may be one request that costs more than what is left): the real balance is asked for and the
  *  server's own failure stands. Any other failure is the server's own. */
 function failedOrder(error: OrderFailure, since: BalanceMark | null): Error {
@@ -456,17 +456,18 @@ function failedOrder(error: OrderFailure, since: BalanceMark | null): Error {
  *  wall, see failedOrder), expired or was already collected, or `OrderNotFoundError`; throws `OrderWaitSuspended` when this build
  *  may no longer ask. Otherwise it keeps asking: nothing that only means the server is out of reach ends it.
  *
- *  `since` is where the balance stood as the request that made the order left (./ai.ts), when this run sent it; an order taken
- *  over from an earlier run has none. Each answer that the order is still running moves it on: the order failed after that
- *  answer, so whatever was read of the balance before the question was asked is older than its verdict. */
+ *  `since` is the mark the request that made the order took as it left (./ai.ts), when this run sent it. Its verdict is dated
+ *  by it, never by a later question about the order: the server may have made it at any time after the request left, even
+ *  before the answer that the order was still running, so it is newer than what was asked for before the request, and not
+ *  shown to be newer than anything asked for after it. An order taken over from an earlier run has no mark, and its verdict
+ *  never writes the balance. */
 export async function waitForOrder(
   orderId: string,
   opts: { signal?: AbortSignal; since?: BalanceMark | null } = {},
 ): Promise<ReadyOrder> {
   const { signal } = opts;
-  let since = opts.since ?? null;
+  const since = opts.since ?? null;
   for (let answers = 0; ; answers += 1) {
-    const asked = balanceMark();
     const view = await askUntilAnswered(orderId, signal);
     switch (view.state) {
       case "ready":
@@ -478,7 +479,6 @@ export async function waitForOrder(
       case "collected":
         throw new OrderCollectedError();
       case "running":
-        since = asked;
         await orderPolling.sleep(pollDelayMs(answers), signal);
     }
   }

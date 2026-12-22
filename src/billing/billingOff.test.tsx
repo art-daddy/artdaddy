@@ -154,7 +154,13 @@ import { __resetAgentEvents } from "../api/agentEvents";
 import { setClerkTokenProvider } from "../api/auth";
 import { setApiBase } from "../api/config";
 import type { TranscriptPart } from "../api/types";
-import { clearUsage, CreditLimitError, markOverLimit, refreshUsage } from "../api/usage";
+import {
+  balanceMark,
+  clearUsage,
+  CreditLimitError,
+  markOverLimit,
+  refreshUsage,
+} from "../api/usage";
 import AccountMenu from "../components/AccountMenu";
 import AuthProvider from "../components/AuthProvider";
 import DiscordCreditsCta from "../components/DiscordCreditsCta";
@@ -516,7 +522,7 @@ async function observe(surface: string, reply: Reply, refusal?: Reply): Promise<
     await refreshUsage();
   });
   if (refusal) {
-    act(() => markOverLimit(refusal));
+    act(() => markOverLimit(refusal, balanceMark()));
     await settle();
   }
   const view = render(await show());

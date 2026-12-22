@@ -33,6 +33,9 @@ import { CreditLimitError, markOverLimit, refreshUsage } from "./usage";
 import { FakeOrderServer } from "../test/orderServer";
 import { ClientUpdateRequiredError } from "../update/updater";
 
+// The refused request's own mark, taken as it was sent (art-daddy/backlog#848).
+const A_MARK = expect.objectContaining({ seq: expect.any(Number) });
+
 const ID = "0123456789abcdef0123456789abcdef";
 const IMAGE = {
   result: { ok: true, count: 1 },
@@ -196,7 +199,7 @@ describe("a paid call with an order number", () => {
         expect(error.userMessage).toBe(new CreditLimitError(detail).userMessage);
         expect(error.detail).toEqual(detail);
         expect(markOverLimit).toHaveBeenCalledTimes(1);
-        expect(markOverLimit).toHaveBeenCalledWith(detail);
+        expect(markOverLimit).toHaveBeenCalledWith(detail, A_MARK);
       },
     );
 
@@ -279,7 +282,7 @@ describe("a paid call with an order number", () => {
         new Response(JSON.stringify({ detail: { used: 10, limit: 10 } }), { status: 402 }),
     );
     await expect(callAiProxy("generate_image", body)).rejects.toBeInstanceOf(CreditLimitError);
-    expect(markOverLimit).toHaveBeenCalledWith({ used: 10, limit: 10 });
+    expect(markOverLimit).toHaveBeenCalledWith({ used: 10, limit: 10 }, A_MARK);
   });
 
   it("reports a refusal that is not a server error at once, without asking about the order", async () => {
