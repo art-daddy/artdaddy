@@ -3,6 +3,7 @@ import fc from "fast-check";
 
 import serverFixtures from "../billing/fixtures/server.json";
 import { PLANS_SCREEN } from "../lib/outOfCredits";
+import { HANG_TIMEOUT_MS, readAhead } from "../test/busyPc";
 
 // usage.ts keeps a module-level singleton (the mirrored credit balance). Reset
 // the module registry before each test so every test sees a fresh, empty store.
@@ -114,29 +115,32 @@ describe("formatCredits", () => {
   // Every place that shows what is left to spend (the status bar, the approval, the profile, the plans screen and its paid
   // credits by kind, a refusal) goes through the one formatter that never rounds up: a new one cannot round up again
   // unseen.
-  it("shows every balance left to spend without rounding it up", async () => {
-    const fs = await import("node:fs");
-    const path = await import("node:path");
-    const files: string[] = [];
-    const walk = (dir: string): void => {
-      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-        const at = path.join(dir, entry.name);
-        if (entry.isDirectory()) walk(at);
-        else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) files.push(at);
-      }
-    };
-    walk(path.resolve("src"));
-    const rounded = files.flatMap((file) =>
-      (
-        fs
-          .readFileSync(file, "utf8")
-          .match(
+  it(
+    "shows every balance left to spend without rounding it up",
+    async () => {
+      const fs = await import("node:fs");
+      const path = await import("node:path");
+      const files: string[] = [];
+      const walk = (dir: string): void => {
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+          const at = path.join(dir, entry.name);
+          if (entry.isDirectory()) walk(at);
+          else if (/\.tsx?$/.test(entry.name) && !/\.test\.tsx?$/.test(entry.name)) files.push(at);
+        }
+      };
+      walk(path.resolve("src"));
+      const text = await readAhead(files);
+      const rounded = files.flatMap((file) =>
+        (
+          text(file).match(
             /formatCredits\([^)]*\b(?:remaining|wallet\.(?:plan|topup|operator|spendable))\b[^)]*\)/g,
           ) ?? []
-      ).map((call) => `${path.relative(path.resolve("src"), file)}: ${call}`),
-    );
-    expect(rounded).toEqual([]);
-  });
+        ).map((call) => `${path.relative(path.resolve("src"), file)}: ${call}`),
+      );
+      expect(rounded).toEqual([]);
+    },
+    HANG_TIMEOUT_MS,
+  );
 });
 
 describe("subscribeUsage", () => {
