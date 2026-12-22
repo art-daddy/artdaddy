@@ -8,6 +8,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { BRAND, IDENTITY } from "./brand";
+import { HANG_TIMEOUT_MS, readAhead } from "./test/busyPc";
 import { PRODUCTION_HOSTS } from "./test/networkGuard";
 import { brandRatio, endcardFile, watermarkFile, type BrandRatio } from "./timeline/branding";
 import { MARK_CORNER } from "./timeline/brandingChoice";
@@ -440,7 +441,7 @@ describe("the app's names have one source of truth", () => {
 
   /** Every `tauri build` this repository runs or tells someone to run: in a workflow, a script, a package script or a
    *  document, with its continuation lines joined. A mention in prose ("what `tauri build` bundles") is not one. */
-  const tauriBuilds = (): { file: string; section: string; command: string }[] => {
+  const tauriBuilds = async (): Promise<{ file: string; section: string; command: string }[]> => {
     const files: string[] = [];
     const walk = (dir: string): void => {
       for (const e of readdirSync(resolve(root, dir), { withFileTypes: true })) {
@@ -453,9 +454,11 @@ describe("the app's names have one source of truth", () => {
     };
     for (const dir of [".github", "scripts", "e2e", "docs"]) walk(dir);
     files.push("package.json", "codemagic.yaml", "README.md", "CONTRIBUTING.md");
+    const present = files.filter((f) => existsSync(resolve(root, f)));
+    const text = await readAhead(present.map((f) => resolve(root, f)));
     const found: { file: string; section: string; command: string }[] = [];
-    for (const file of files.filter((f) => existsSync(resolve(root, f)))) {
-      const lines = read(file).split(/\r?\n/);
+    for (const file of present) {
+      const lines = text(resolve(root, file)).split(/\r?\n/);
       let section = "";
       for (let i = 0; i < lines.length; i++) {
         if (/^ {2}[A-Za-z0-9_-]+:\s*$/.test(lines[i])) section = lines[i].trim().slice(0, -1);
@@ -501,52 +504,57 @@ describe("the app's names have one source of truth", () => {
       expect(buildsABundle(prose), prose).toBe(false);
   });
 
-  it("every bundle this repository builds is the release, or is made with the dev overlay", () => {
-    const builds = tauriBuilds();
-    const release = (b: { file: string; section: string }) =>
-      [
-        ".github/workflows/windows-release.yml",
-        ".github/workflows/macos-release.yml",
-        ".github/workflows/linux-release.yml",
-        "package.json",
-      ].includes(b.file) ||
-      (b.file === "codemagic.yaml" && b.section === "macos-release");
-    const releases = builds
-      .filter(release)
-      .map((b) => `${b.file}${b.file === "codemagic.yaml" ? `#${b.section}` : ""}`);
-    // The release builds, each where it has always been. One that moves must be looked at again, not missed.
-    expect(releases.sort()).toEqual(
-      [
-        ".github/workflows/linux-release.yml",
-        ".github/workflows/linux-release.yml",
-        ".github/workflows/macos-release.yml",
-        ".github/workflows/windows-release.yml",
-        "codemagic.yaml#macos-release",
-        "package.json",
-      ].sort(),
-    );
-    for (const b of builds.filter(release)) {
-      for (const identity of [
-        "tauri.dev.conf.json",
-        "identifier",
-        "productName",
-        "mainBinaryName",
-        "deep-link",
-      ])
-        expect(b.command, `${b.file}: the release build changes ${identity}`).not.toContain(
-          identity,
-        );
-    }
-    const others = builds.filter((b) => !release(b));
-    expect(others.length, "no other build was found: the search is broken").toBeGreaterThanOrEqual(
-      4,
-    );
-    for (const b of others)
+  it(
+    "every bundle this repository builds is the release, or is made with the dev overlay",
+    async () => {
+      const builds = await tauriBuilds();
+      const release = (b: { file: string; section: string }) =>
+        [
+          ".github/workflows/windows-release.yml",
+          ".github/workflows/macos-release.yml",
+          ".github/workflows/linux-release.yml",
+          "package.json",
+        ].includes(b.file) ||
+        (b.file === "codemagic.yaml" && b.section === "macos-release");
+      const releases = builds
+        .filter(release)
+        .map((b) => `${b.file}${b.file === "codemagic.yaml" ? `#${b.section}` : ""}`);
+      // The release builds, each where it has always been. One that moves must be looked at again, not missed.
+      expect(releases.sort()).toEqual(
+        [
+          ".github/workflows/linux-release.yml",
+          ".github/workflows/linux-release.yml",
+          ".github/workflows/macos-release.yml",
+          ".github/workflows/windows-release.yml",
+          "codemagic.yaml#macos-release",
+          "package.json",
+        ].sort(),
+      );
+      for (const b of builds.filter(release)) {
+        for (const identity of [
+          "tauri.dev.conf.json",
+          "identifier",
+          "productName",
+          "mainBinaryName",
+          "deep-link",
+        ])
+          expect(b.command, `${b.file}: the release build changes ${identity}`).not.toContain(
+            identity,
+          );
+      }
+      const others = builds.filter((b) => !release(b));
       expect(
-        b.command,
-        `${b.file}${b.section ? ` (${b.section})` : ""} builds a bundle of the shipped app`,
-      ).toContain("--config src-tauri/tauri.dev.conf.json");
-  });
+        others.length,
+        "no other build was found: the search is broken",
+      ).toBeGreaterThanOrEqual(4);
+      for (const b of others)
+        expect(
+          b.command,
+          `${b.file}${b.section ? ` (${b.section})` : ""} builds a bundle of the shipped app`,
+        ).toContain("--config src-tauri/tauri.dev.conf.json");
+    },
+    HANG_TIMEOUT_MS,
+  );
 
   it("the installer hook, if wired, uninstalls every product name the app shipped under", () => {
     // NSIS keys its uninstall entry and install dir by PRODUCT NAME, not by the bundle

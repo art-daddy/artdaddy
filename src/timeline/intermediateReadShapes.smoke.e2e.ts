@@ -91,6 +91,17 @@ vi.mock("./chipTest", async (importOriginal) => {
 const ROOT = joinPath(os.tmpdir(), `artdaddy-read-shapes-${Date.now()}`);
 const OUT = path.resolve(process.env.ARTDADDY_QA_READ_SHAPES_OUT || "reports/qa/read-shapes");
 const CONCAT_INPUT = ["-f", "concat", "-safe", "1", "-i", "segments.ffconcat"];
+/** How long the native program waits for one render to end before it stops it and prints where it stood. Its own default, two
+ *  minutes, is what failed vertical-40-sources on the lab PC and on a macOS 15 runner: the one-thread reference stood at
+ *  progress=end with the right file when the wait ran out, and the program cancelled its pipe (cargo finished in about 124 s on
+ *  both; art-daddy/backlog#540). The same renders took 74 to 90 s each with the case run alone. The wait is not what this file
+ *  tests, so it is set where only a hung render reaches it, as the 8K case's is (art-daddy/backlog#611): ten minutes, about five
+ *  times the slowest render seen. */
+const RENDER_WAIT_MS = 10 * 60_000;
+const NATIVE_WAIT = { ARTDADDY_QA_RENDER_WAIT_MS: String(RENDER_WAIT_MS) };
+/** A case runs at most two native renders, one after the other (the one-thread reference, then the export's own), so its limit is
+ *  longer than both waits: a hung render ends with the program's own account of it, never with vitest leaving the render running. */
+const CASE_TIMEOUT_MS = 2 * RENDER_WAIT_MS + 5 * 60_000;
 
 async function workingMaker(): Promise<ChipMaker | null> {
   await fsp.mkdir(ROOT, { recursive: true });
@@ -472,13 +483,13 @@ async function exportShape(
         const made = await nodeRunner.run("ffmpeg", spec.args, undefined, spec.cwd ?? undefined);
         return jobs.exit(spec.id, made.code, made.stderr);
       }
-      const before = await runNativeRenderSequence(oneThreadJob(spec, reference));
+      const before = await runNativeRenderSequence(oneThreadJob(spec, reference), NATIVE_WAIT);
       const landed =
         [reference, path.join(path.dirname(reference), "native-sequence-delivered.mkv")].find((f) =>
           existsSync(f),
         ) ?? null;
       ran.reference = { code: before.code, file: landed, stderr: before.stderr.slice(-1500) };
-      const built = await runNativeRenderSequence(spec);
+      const built = await runNativeRenderSequence(spec, NATIVE_WAIT);
       jobs.exit(spec.id, built.code, built.stderr);
     } catch (error) {
       jobs.exit(spec.id, -1, String(error));
@@ -583,16 +594,20 @@ describe("the streamed final's read of its intermediate, over the shapes the str
           `${automatic.name}: the one command's file against the streamed engine's`,
         ).toBe(await sha256(got.delivered));
       },
-      600_000,
+      CASE_TIMEOUT_MS,
     );
 
-  it("a clip exported on its own (the clip door) from a 4K project", async () => {
-    useExportJob.setState({ engine: "auto" });
-    const shape = SHAPES.find((s) => s.name === "4k-cuts-x264")!;
-    // The project is built through the door's own tools, then its middle clip is exported alone.
-    const probe = await exportShapeClip(shape);
-    await judge({ ...shape, name: "4k-clip-door" }, "4k-clip-door", probe);
-  }, 600_000);
+  it(
+    "a clip exported on its own (the clip door) from a 4K project",
+    async () => {
+      useExportJob.setState({ engine: "auto" });
+      const shape = SHAPES.find((s) => s.name === "4k-cuts-x264")!;
+      // The project is built through the door's own tools, then its middle clip is exported alone.
+      const probe = await exportShapeClip(shape);
+      await judge({ ...shape, name: "4k-clip-door" }, "4k-clip-door", probe);
+    },
+    CASE_TIMEOUT_MS,
+  );
 });
 
 /** The 4K project of `shape`, then its middle clip exported on its own. */
@@ -618,13 +633,13 @@ async function exportShapeClip(shape: Shape): Promise<{ delivered: string; ran: 
         const made = await nodeRunner.run("ffmpeg", spec.args, undefined, spec.cwd ?? undefined);
         return jobs.exit(spec.id, made.code, made.stderr);
       }
-      const before = await runNativeRenderSequence(oneThreadJob(spec, reference));
+      const before = await runNativeRenderSequence(oneThreadJob(spec, reference), NATIVE_WAIT);
       const landed =
         [reference, path.join(path.dirname(reference), "native-sequence-delivered.mkv")].find((f) =>
           existsSync(f),
         ) ?? null;
       ran.reference = { code: before.code, file: landed, stderr: before.stderr.slice(-1500) };
-      const built = await runNativeRenderSequence(spec);
+      const built = await runNativeRenderSequence(spec, NATIVE_WAIT);
       jobs.exit(spec.id, built.code, built.stderr);
     } catch (error) {
       jobs.exit(spec.id, -1, String(error));

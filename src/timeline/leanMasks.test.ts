@@ -54,7 +54,8 @@ function oracle(text: string, powUlps = 0): (T: number, W: number, H: number) =>
   const body = text.replace(/\bif\(/g, "_if(");
   // eslint-disable-next-line @typescript-eslint/no-implied-eval
   const f = new Function("T", "W", "H", ...Object.keys(fns), `return (${body});`);
-  return (T, W, H) => Number(f(T, W, H, ...Object.values(fns)));
+  const values = Object.values(fns);
+  return (T, W, H) => Number(f(T, W, H, ...values));
 }
 
 const keyframes = fc
@@ -349,6 +350,8 @@ describe("apertureRects: the rectangle is exactly what the geq keeps", () => {
     }
   });
 
+  // Up to 200 apertures of up to 600 frames, each against three evaluators: with one expect a frame it took 8 to 36 s, past the
+  // default 30 s limit on a loaded PC (art-daddy/backlog#984). Its own limit only ends a hang, so it leaves room for a loaded PC.
   it("never returns a rectangle that moves when pow's last bit moves (an independent evaluator with pow a float either way), and does not refuse an aperture without pow", () => {
     const check = (sizeW: Animatable, sizeH: Animatable, W: number, H: number): void => {
       const { widthExpr, heightExpr } = apertureExprs(sizeW, sizeH, 0);
@@ -366,21 +369,24 @@ describe("apertureRects: the rectangle is exactly what the geq keeps", () => {
       for (const u of [-1, 0, 1]) {
         const fw = oracle(widthExpr, u);
         const fh = oracle(heightExpr, u);
-        rects.forEach((rect, f) => {
+        const expected = (f: number): Rect => {
           const T = f * (1 / 30);
           const a = fw(T, W, H);
           const b = fh(T, W, H);
-          const expected = [
+          return [
             Math.min(W, Math.max(0, Math.ceil((W - a) / 2))),
             Math.min(W, Math.max(0, Math.ceil((W + a) / 2))),
             Math.min(H, Math.max(0, Math.ceil((H - b) / 2))),
             Math.min(H, Math.max(0, Math.ceil((H + b) / 2))),
           ];
+        };
+        // Every frame is compared; only a frame that differs goes through expect, which costs more than the frame it checks.
+        const moved = rects.findIndex((rect, f) => expected(f).some((edge, k) => edge !== rect[k]));
+        if (moved >= 0)
           expect(
-            rect,
-            `frame ${f}, pow ${u} floats: ${JSON.stringify({ sizeW, sizeH, W, H })}`,
-          ).toEqual(expected);
-        });
+            rects[moved],
+            `frame ${moved}, pow ${u} floats: ${JSON.stringify({ sizeW, sizeH, W, H })}`,
+          ).toEqual(expected(moved));
       }
     };
     fc.assert(
@@ -408,7 +414,7 @@ describe("apertureRects: the rectangle is exactly what the geq keeps", () => {
     expect(
       apertureRects({ widthExpr, heightExpr, width: 1920, height: 1080, fps: 30, from: 0, to: 60 }),
     ).not.toBeNull();
-  });
+  }, 120_000);
 });
 
 describe("maskStream: strips and rectangle tile the picture", () => {

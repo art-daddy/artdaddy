@@ -332,6 +332,10 @@ function artBox(px: Buffer, w: number, h: number) {
 }
 
 describe.skipIf(!FF || !FP)("branded export (real ffmpeg)", () => {
+  // Two small encodes and their probes: 5 to 24 s a case in a release smoke on a quiet PC, 21 to 40 s and once past the old 60 s
+  // limit while other jobs loaded it (the 12 fps case, art-daddy/backlog#986). The limit is there to end a hung ffmpeg, not to time
+  // the export, so it is set where only a hang reaches it.
+  const END_CARD_CASE_MS = 5 * 60_000;
   it.each([12, 24, 25, 30, 60])(
     "delivers every planned end-card frame with and without audio at %i fps",
     async (fps) => {
@@ -382,7 +386,7 @@ describe.skipIf(!FF || !FP)("branded export (real ffmpeg)", () => {
       }
       expect(frameCounts[1]).toBe(frameCounts[0]);
     },
-    60_000,
+    END_CARD_CASE_MS,
   );
 
   it("bounds a capped branded export and pads only the card's sound", async () => {
