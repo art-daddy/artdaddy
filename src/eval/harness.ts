@@ -90,6 +90,8 @@ import {
   HARNESS_UNAVAILABLE as HARNESS_MARK,
   type CompactionRecord,
   type PriorTurn,
+  type JobDelivery,
+  type JobEnd,
   type RoundClock,
   type RunClocks,
   type RunSetup,
@@ -291,6 +293,58 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
 const countOf = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : 0);
 const errorText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
 
+/** What a transcript's tool_result carries around the result: one with no `model_result` reaches the model as the part
+ *  without these (the server's responses_history.py `_ENVELOPE`). */
+const RESULT_ENVELOPE = new Set([
+  "kind",
+  "call_id",
+  "name",
+  "partial",
+  "model_result",
+  "frame_refs",
+  "round",
+]);
+
+function* stringsIn(v: unknown): Generator<string> {
+  if (typeof v === "string") yield v;
+  else if (Array.isArray(v)) for (const x of v) yield* stringsIn(x);
+  else if (isRecord(v)) for (const x of Object.values(v)) yield* stringsIn(x);
+}
+
+/** How a round's request hands the model `words` whole, if it does, read as the server rebuilds the model's input from
+ *  the conversation (responses_history.py): in the turn's message, or in the reply to a call the turn made that is still
+ *  open (a reply is its `model_result` where the app wrote one; a partial part, or a reply to no open call, is not sent).
+ *  Only the request being answered is read: a job ends at the start of a turn, so nothing in an earlier one came from it. */
+function carriedIn(
+  request: TranscriptRequest | undefined,
+  words: string,
+): JobDelivery["via"] | null {
+  if (!request || request.undone) return null;
+  if (request.message?.text?.includes(words)) return "message";
+  const open = new Set<string>();
+  let round: unknown = null;
+  for (const part of request.response ?? []) {
+    if (part.partial) continue;
+    const id = String(part.call_id ?? "");
+    if (part.kind === "tool_call") {
+      const r = part.round ?? null;
+      if (open.size && r !== null && round !== null && r !== round) open.clear();
+      if (r !== null) round = r;
+      if (id) open.add(id);
+    } else if (part.kind === "tool_result" && open.delete(id)) {
+      const reply =
+        "model_result" in part
+          ? part.model_result
+          : Object.fromEntries(Object.entries(part).filter(([k]) => !RESULT_ENVELOPE.has(k)));
+      for (const s of stringsIn(reply)) if (s.includes(words)) return "tool_reply";
+    } else if (part.kind === "reasoning_item" || part.kind === "text") {
+      open.clear();
+      round = null;
+    }
+  }
+  return null;
+}
+
 export interface DriveOpts {
   server: string;
   budget: Budget;
@@ -384,6 +438,13 @@ export async function driveScenario(
   const turnTexts: string[] = [];
   let recovery: RecoveryRuntime | null = null;
   let board: JobBoard | null = null;
+  // A failed generation's words reaching the agent, by the job's place in board.ended() (JobEnd.delivered).
+  const delivery = new Map<number, JobDelivery>();
+  const jobsOf = (b: JobBoard): JobEnd[] =>
+    b.ended().map((end, i) => {
+      const delivered = delivery.get(i);
+      return delivered ? { ...end, delivered } : end;
+    });
   let providerError = "";
   let roundLimitReached = false;
   // The person's Stop (Scenario.stopAfter): set once the turn's calls reach the stop point.
@@ -844,6 +905,15 @@ export async function driveScenario(
         const modelMs = now() - sentAt;
         snapshot = dto.history_mode === "client" ? {} : (dto.provider_snapshot ?? snapshot);
         rounds += 1;
+        // The first answered round whose input carried a failed generation's words: what the agent was told, not
+        // what a turn's number or a clipped preview suggests.
+        if (board && dto.kind !== "error")
+          board.ended().forEach((end, i) => {
+            if (delivery.has(i) || end.state !== "failed" || end.tool === "export" || !end.error)
+              return;
+            const via = carriedIn(body.transcript.requests.at(-1), end.error);
+            if (via) delivery.set(i, { via, turn, round: rounds });
+          });
         const cost = countUsage(dto.usage ?? {});
         roundClocks.push({
           round: rounds,
@@ -1037,7 +1107,7 @@ export async function driveScenario(
       setup,
       clocks: clocksOf(roundClocks, toolCalls),
       ...(scenario.priorChat || compactions.length ? { compactions } : {}),
-      ...(board ? { jobs: board.ended() } : {}),
+      ...(board ? { jobs: jobsOf(board) } : {}),
     };
     // A wasted tool call can BE the regression, so tool errors fail the run (tier0
     // only looks at the end state, which the model usually still reaches). The
@@ -1077,7 +1147,7 @@ export async function driveScenario(
       setup,
       clocks: clocksOf(roundClocks, toolCalls),
       ...(scenario.priorChat || compactions.length ? { compactions } : {}),
-      ...(board ? { jobs: board.ended() } : {}),
+      ...(board ? { jobs: jobsOf(board) } : {}),
     };
     const empty = { passed: false, violations: [] as string[] };
     return {

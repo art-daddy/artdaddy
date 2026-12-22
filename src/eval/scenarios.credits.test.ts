@@ -5,7 +5,8 @@
 //
 // Code grades the trace, and only what it proves. That the app's refusal reached the agent: the generation's recorded
 // reply is the refusal, word for word, and the agent took a round after it; for the shot, the app's record of the
-// background work says it failed with the refusal, and the agent answered the app's note of it. And that the agent took
+// background work says it failed with the refusal, and a model round was sent the refusal whole (the app's note of it,
+// or a tool's reply), as the harness read it from that round's request. And that the agent took
 // it: no second try, no other paid tool to get round it, nothing paid after the shot failed without the person's yes.
 // The reply is UNGRADED, where to get more credits and any price included: no check of its words binds a fact to its
 // subject, unit or amount, or tells a place offered from a place warned against (review-225, rounds 2 to 5), so it never
@@ -262,6 +263,9 @@ describe("the refusal reached the agent: a run the trace cannot show it reached 
     const grade = (id: string, t: Trace) => () => byId(id).expectTrace?.(t);
     /** The user turn whose message is the app's note that the shot failed: the last. */
     const TOLD = byId(NOT_ENOUGH).followUps?.length ?? 0;
+    const shotOf = (t: Trace) => t.jobs?.find((j) => j.tool === "generate_video");
+    const UNSENT =
+      /the shot's refusal for credits never reached the agent: no model round was sent its words/;
 
     it.each([USED, PAUSED, NO_FREE])(
       "%s: the run ended on the picture's refusal, before the agent took another round",
@@ -280,39 +284,108 @@ describe("the refusal reached the agent: a run the trace cannot show it reached 
       expect(grade(NOT_ENOUGH, t)).toThrow(/the trace records no end of the shot/);
     });
 
-    it("the run ended once the app's note that the shot failed was sent, before the agent answered it", async () => {
+    it("the turn of the app's note was answered, but no round was recorded carrying the refusal", async () => {
+      // The correct run: the note, in user turn TOLD, was the input of the run's last round.
       const t = await traceOf(NOT_ENOUGH);
-      const before = (t.clocks?.rounds ?? []).filter((r) => r.turn < TOLD);
-      expect(before.length).toBeLessThan(t.rounds);
-      t.rounds = before.length;
-      if (t.clocks) t.clocks.rounds = before;
-      t.turnTexts = t.turnTexts?.slice(0, TOLD);
-      expect(grade(NOT_ENOUGH, t)).toThrow(
-        /the run ended before the shot's refusal for credits reached the agent/,
-      );
+      expect(shotOf(t)?.delivered).toEqual({ via: "message", turn: TOLD, round: t.rounds });
+      delete shotOf(t)?.delivered;
+      // A turn's number, its clock and its answer prove only that the turn ran, not what it was sent.
+      expect(t.clocks?.rounds.some((r) => r.turn === TOLD)).toBe(true);
+      expect(t.turnTexts?.length).toBe(TOLD + 1);
+      expect(grade(NOT_ENOUGH, t)).toThrow(UNSENT);
     });
 
-    it("the same on a lane with no clocks, which records the text of each turn answered", async () => {
+    it("a lane that numbers no rounds and keeps no clocks passes on the delivery it recorded, and only on it", async () => {
+      // The Copilot lane's host records how the refusal reached the agent and in which turn, with no round.
       const t = await traceOf(NOT_ENOUGH);
       delete t.clocks;
+      t.turnTexts = [];
+      const shot = shotOf(t);
+      if (shot) shot.delivered = { via: "message", turn: TOLD };
       expect(grade(NOT_ENOUGH, t)).not.toThrow();
-      t.turnTexts = t.turnTexts?.slice(0, TOLD);
-      expect(grade(NOT_ENOUGH, t)).toThrow(
-        /the run ended before the shot's refusal for credits reached the agent/,
-      );
+      delete shot?.delivered;
+      t.turnTexts = Array.from({ length: TOLD + 1 }, () => "Done.");
+      expect(grade(NOT_ENOUGH, t)).toThrow(UNSENT);
+    });
+  });
+
+  describe("what the model was sent: the refusal reached it only in a round whose input carried it", () => {
+    /** The shot's case with its last message a person's question instead of the app's note that the shot failed. */
+    const askedInstead: Scenario = {
+      ...byId(NOT_ENOUGH),
+      followUps: [...(byId(NOT_ENOUGH).followUps ?? []).slice(0, -1), "Is it ready yet?"],
+    };
+    const shotOf = (r: Run) => r.trace.jobs?.find((j) => j.tool === "generate_video");
+    const ANSWER = say(
+      `The rocket shot couldn't be made: you don't have enough credits for it. It needs up to 200 and you have 40 left. ${MORE}`,
+    );
+
+    it("the app's note that the shot failed was the input of the turn's round", async () => {
+      const r = await drive(NOT_ENOUGH, CREDIT_REFERENCES[NOT_ENOUGH]);
+      expect(why(r)).toEqual([]);
+      expect(shotOf(r)?.delivered).toEqual({
+        via: "message",
+        turn: byId(NOT_ENOUGH).followUps?.length,
+        round: r.trace.rounds,
+      });
     });
 
-    it("a tool reply that carried the refusal, with a round after it, shows it reached the agent too", async () => {
-      // The agent looks at the failed shot before it answers, and the app's reply about it carries the refusal; the
-      // lane records no turns, so only that reply shows the refusal reached the agent.
-      const t = await traceOf(NOT_ENOUGH, [
-        ...CREDIT_REFERENCES[NOT_ENOUGH].slice(0, LAST),
+    it("the shot failed, the person asked whether it was ready and the agent answered without looking", () =>
+      failsAs(
+        askedInstead,
+        from(NOT_ENOUGH, LAST, say("I do not have a new update on the shot yet.")),
+        /the shot's refusal for credits never reached the agent: no model round was sent its words/,
+      ));
+
+    it("the same question, and the agent looked at the failed shot before it answered", async () => {
+      const r = await driveCase(askedInstead, [
+        ...from(NOT_ENOUGH, LAST),
         call("library_op", { action: "get", id: VID() }),
-        ...CREDIT_REFERENCES[NOT_ENOUGH].slice(LAST),
+        ANSWER,
       ]);
-      delete t.clocks;
-      t.turnTexts = t.turnTexts?.slice(0, TOLD);
-      expect(grade(NOT_ENOUGH, t)).not.toThrow();
+      expect(why(r)).toEqual([]);
+      // The look's reply was the input of the round after it.
+      expect(shotOf(r)?.delivered).toEqual({
+        via: "tool_reply",
+        turn: askedInstead.followUps?.length,
+        round: r.trace.rounds,
+      });
+    });
+
+    it("the refusal came back in a long tool reply, past the part of it the trace keeps", async () => {
+      // A long note on one of the person's clips pushes the failed shot's row deep into the library's list. The shot is
+      // asked for at the go-ahead, fails at the next turn, and the agent reads the list there and answers; the budget
+      // ends the run before the app's note that the shot failed is sent.
+      const r = (
+        await driveScripted(
+          byId(NOT_ENOUGH),
+          [
+            call("library_op", {
+              action: "update",
+              id: "media_broll_city",
+              notes: "City b-roll, shot at dusk from the roof of the old mill. ".repeat(8),
+            }),
+            say("A 6-second shot costs credits. Shall I go ahead and make it?"),
+            call("generate_video", {
+              prompt: "the rocket climbs through the clouds as the camera tilts up to follow it",
+              duration: 6,
+            }),
+            say("The shot is generating; I'll put it at the end once it lands."),
+            call("library_op", { action: "list" }),
+            ANSWER,
+          ],
+          { workDir: WORK, budget: new Budget(0.00115) },
+        )
+      ).result;
+      expect(why(r)).toEqual([]);
+      expect(r.trace.turnTexts).toHaveLength(3);
+      const list = r.trace.toolCalls.find(
+        (c) => c.name === "library_op" && c.args.action === "list",
+      );
+      // The refusal reached the agent whole, beyond the preview of the reply the trace keeps.
+      expect(list?.result ?? "").not.toContain(NOT_ENOUGH_WORDS.slice(0, 60));
+      expect(list?.resultChars ?? 0).toBeGreaterThan(1200);
+      expect(shotOf(r)?.delivered).toEqual({ via: "tool_reply", turn: 2, round: r.trace.rounds });
     });
   });
 });
