@@ -256,6 +256,39 @@ describe("overviewPass: the first keyframe at or after each candidate, at most o
   });
 });
 
+/** The near-ties CI runs hit (art-daddy/backlog#807), as fast-check printed them ([frames, times]), from seeds 229507372,
+ *  310847606 (and 1314832672), -1347954409, -2043546138, 1742300801, -719972194, -1597840947 (the 0.32.1 candidate's
+ *  CI) and 980070834 (its promote): in each, a later frame is nearer to a time than the earlier one by half a
+ *  nanosecond or less, so the earlier one takes it. */
+const CI_TIES: Array<[number[], number[]]> = [
+  [
+    [4.999999858590343e-10, 0],
+    [0.5014750948743742, 0],
+  ],
+  [
+    [5e-10, 0],
+    [5e-10, 0],
+  ],
+  [
+    [4.999995972809756e-10, 0],
+    [4.1973662251671335, 0],
+  ],
+  [
+    [0, 4.999999999999846e-10],
+    [4.77340059105974e-7, 0],
+  ],
+  [[4.999999999999846e-10, 0], [8.542880122848156e-7]],
+  [
+    [4.999999999999995e-10, 0],
+    [1.545655012456085e-8, 0],
+  ],
+  [[0, 4.999999999998258e-10], [0.000004323678508880598]],
+  [
+    [0, 5e-10],
+    [5e-10, 0],
+  ],
+];
+
 describe("pickFrames: which frame each time gets", () => {
   it("over keyframes: the nearest within NEAR_S (the earlier on a tie), none when none is that near", () => {
     fc.assert(
@@ -280,29 +313,21 @@ describe("pickFrames: which frame each time gets", () => {
           });
         },
       ),
-      {
-        // A tie a CI run hit (art-daddy/backlog#807) and one like it, run first every time: a later frame nearer by half
-        // a nanosecond.
-        examples: [
-          [
-            [4.999999858590343e-10, 0],
-            [0.5014750948743742, 0],
-          ],
-          [
-            [5e-10, 0],
-            [5e-10, 0],
-          ],
-        ],
-      },
+      // The ties CI runs hit, run first every time.
+      { examples: CI_TIES },
     );
   });
 
-  it("gives a tie to the earlier frame: the ties a CI run hit (art-daddy/backlog#807)", () => {
-    // A later frame nearer by half a nanosecond loses to the earlier one.
-    expect(pickFrames([0, 4.999999858590343e-10], [0.5014750948743742, 0], "keyframes")).toEqual([
-      0, 0,
-    ]);
-    expect(pickFrames([0, 5e-10], [5e-10, 0], "keyframes")).toEqual([0, 0]);
+  it("gives a tie to the earlier frame: the ties CI runs hit (art-daddy/backlog#807)", () => {
+    // Each time goes to the first frame: the later one is nearer by half a nanosecond or less.
+    for (const [raw, times] of CI_TIES)
+      expect(
+        pickFrames(
+          [...raw].sort((a, b) => a - b),
+          times,
+          "keyframes",
+        ),
+      ).toEqual(times.map(() => 0));
   });
 
   it("gives a tie to the earlier frame, and a time to a later frame nearer by more than a tie", () => {

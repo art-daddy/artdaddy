@@ -25,6 +25,7 @@ import {
 } from "./command";
 import type { ClientToolContext } from "./context";
 import { ffmpegPolicy } from "./ffmpegPolicy";
+import { windowsBlocked } from "./helperBlocked";
 import { BROWSER_BIN, packagedSidecarName, resolveSidecar } from "./sidecar";
 import { type DirEntry, type FsLike, ProjectStoreAccess } from "./store";
 
@@ -218,16 +219,28 @@ function runInApp(
       .then((o) => {
         // The process has ended: from here a Stop has nothing left to stop.
         signal?.removeEventListener("abort", onAbort);
-        const result = { code: o.code ?? -1, stdout: o.stdout, stderr: o.stderr };
+        const ran = { code: o.code ?? -1, stdout: o.stdout, stderr: o.stderr };
+        // Ended by Windows' code integrity before it printed a word: told as a start Windows refused is (helperBlocked.ts).
+        const result = windowsBlocked(program, ran) ?? ran;
         if (received >= o.progress_sent) return finish(result);
         // Progress travels apart from the result; hand on the rest before resolving, so a
         // late message cannot move a finished job's bar. A lost one must not hang the run.
         arrived = { sent: o.progress_sent, result };
         setTimeout(() => finish(result), PROGRESS_GRACE_MS);
       })
-      .catch((e: unknown) =>
-        finish({ code: -1, stdout: "", stderr: `spawn failed: ${String(e)}` }),
-      );
+      .catch((e: unknown) => {
+        // The app could not start it. When Windows would not let it (Smart App Control or another app control policy),
+        // the person and the agent are told it is ArtDaddy's own helper, not their file (art-daddy/backlog#757); the
+        // rule reads the refusal in the app's own words for a start it could not make, as the speech engine's does.
+        const reason = String(e);
+        finish(
+          windowsBlocked(program, {
+            code: -1,
+            stdout: "",
+            stderr: `could not start ${program}: ${reason}`,
+          }) ?? { code: -1, stdout: "", stderr: `spawn failed: ${reason}` },
+        );
+      });
   });
 }
 

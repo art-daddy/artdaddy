@@ -1037,6 +1037,7 @@ export async function driveScenario(
       setup,
       clocks: clocksOf(roundClocks, toolCalls),
       ...(scenario.priorChat || compactions.length ? { compactions } : {}),
+      ...(board ? { jobs: board.ended() } : {}),
     };
     // A wasted tool call can BE the regression, so tool errors fail the run (tier0
     // only looks at the end state, which the model usually still reaches). The
@@ -1076,6 +1077,7 @@ export async function driveScenario(
       setup,
       clocks: clocksOf(roundClocks, toolCalls),
       ...(scenario.priorChat || compactions.length ? { compactions } : {}),
+      ...(board ? { jobs: board.ended() } : {}),
     };
     const empty = { passed: false, violations: [] as string[] };
     return {

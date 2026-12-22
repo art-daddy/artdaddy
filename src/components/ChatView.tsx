@@ -1,12 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { contextUse, estimatedWindow } from "../agent/contextWindow";
 import { DOCUMENT_EXTENSIONS, attachDocument as attachForReadFile } from "../agent/documents";
@@ -16,10 +8,10 @@ import { startDesktopSignIn } from "../api/desktopAuth";
 import { recordContextMeter, type ContextMeterChat } from "../api/agentEvents";
 import type { Attachment, FileNode } from "../api/types";
 import type { FeedbackKind } from "../api/feedback";
-import { getUsage, subscribeUsage } from "../api/usage";
 import { BRAND } from "../brand";
-import { isOutOfCredits, pausedWithPlansOpen } from "../lib/outOfCredits";
+import { isOutOfCredits } from "../lib/outOfCredits";
 import DiscordCreditsCta from "./DiscordCreditsCta";
+import GetMoreCreditsButton from "./GetMoreCreditsButton";
 import { listProjectFiles } from "../lib/files";
 import { onOsDragOver, onOsDrop, webOwnsFileDrops } from "../lib/osDrop";
 import {
@@ -32,13 +24,13 @@ import {
   MEDIA_RE,
 } from "../lib/upload";
 import { useChat } from "../store/chat";
-import { isDraft, useComposer } from "../store/composer";
+import { isDraft, keepDraft, keptDraft, useComposer } from "../store/composer";
 import { effortsFor } from "../store/chatControls";
 import { compactNow, provideCompactNow } from "../store/compactNow";
 import { openCompactDialog } from "../store/compactDialog";
 import { LONG_WINDOW } from "../store/contextSize";
 import { attachDocument, isDocumentPath, provideDocumentReader } from "../store/documentReader";
-import { chatTitle, restoreOffer } from "../store/chatTranscript";
+import { chatTitle, restoreOffer, type Turn } from "../store/chatTranscript";
 import { useAuth } from "../store/auth";
 import { useEditor } from "../store/editor";
 import { onProjectJobsChanged, openedProjectJobs } from "../tools/genJobs";
@@ -84,9 +76,10 @@ import StatusLine from "./StatusLine";
 import ToolCalls from "./ToolCalls";
 import ExportCard from "./ExportCard";
 import SpeechCardPane from "./SpeechCardPane";
-import { buildRows, type SummaryContext } from "./toolSummary";
+import { buildRows, type SummaryContext, type TranscriptRow } from "./toolSummary";
 import { STARTER_PROMPTS } from "./starterPrompts";
 import { jobNoteSummary } from "./jobNoteSummary";
+import NotEnoughCreditsLink, { saysNotEnoughCredits } from "./NotEnoughCreditsLink";
 import { Button, cn } from "./ui";
 import McpChip from "./McpChip";
 import { useProjectNotice } from "../store/projectNotice";
@@ -95,6 +88,22 @@ import { pickAttachPaths } from "./attachDialog";
 
 const COMPOSER_MIN_HEIGHT = 40;
 const COMPOSER_MAX_HEIGHT = 220;
+
+/** Does this finished turn reply to a refusal for credits, in the agent's own words? A tool refused for credits, or the
+ *  app's note of a background job refused for them, and then the agent's reply: the top bar's "Get more credits" follows
+ *  that reply (art-daddy/backlog#846). */
+function answersCreditRefusal(turn: Turn, rows: TranscriptRow[]): boolean {
+  if (turn.status !== "done") return false;
+  const refusal = (text: string | undefined) =>
+    !!text && (isOutOfCredits(text) || saysNotEnoughCredits(text));
+  let refused = turn.system === true && refusal(turn.userText);
+  for (const row of rows) {
+    if (row.kind === "tools") refused ||= row.calls.some((c) => !c.ok && refusal(c.error));
+    else if (refused && row.part.kind === "text" && String(row.part.text ?? "").trim() !== "")
+      return true;
+  }
+  return false;
+}
 
 /** Flatten the project file tree to library media refs for the @ picker. */
 function collectMediaRefs(nodes: FileNode[]): { ref: string; name: string; kind: string }[] {
@@ -176,10 +185,6 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     cancelRewind,
   } = useChat();
   const aiStatus = useAuth((s) => s.status);
-  // A background job refused for credits, where paid plans are open, says the case: the credit limit, or while free AI is
-  // paused for everyone, that pause.
-  const creditsPaused = useSyncExternalStore(subscribeUsage, () => pausedWithPlansOpen(getUsage()));
-  const plansOpen = useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
   // The context window (art-daddy/backlog#229): a compaction running, what to say about one asked for, and its actions.
   const windowChat = useChat();
   const { compacting, compactionNote, undoCompaction, compactAndRetry, roundCredits, setAside } =
@@ -197,8 +202,10 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   const openSignIn = () => void startDesktopSignIn();
   const verifyAuth = useAuth((s) => s.verify);
   const aiReady = aiStatus === "unlocked";
-  const [text, setText] = useState("");
-  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  // What this project's box held when the Credits screen opened in its place (store/composer.ts): it starts there.
+  const [kept] = useState(() => (projectId ? keptDraft(projectId) : null));
+  const [text, setText] = useState(kept?.text ?? "");
+  const [attachments, setAttachments] = useState<Attachment[]>(kept?.attachments ?? []);
   const [uploading, setUploading] = useState(false);
   // The documents the reader is reading now (store/documentReader.ts), by name: each shows on its chip until it is
   // attached, and nothing is sent before they are.
@@ -217,12 +224,20 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   const [reportingTurn, setReportingTurn] = useState<string | null>(null);
 
   // The wake for words the assistant was told were not ready must not start a turn while a draft sits in the box (text,
-  // a file attached, or a chip added), so the box says here whether it holds one. Cleared when the pane goes: nothing is
-  // left to protect.
+  // a file attached, or a chip added), so the box says here whether it holds one. Cleared when the pane goes: the draft
+  // waits in store/composer.ts and no box is left to protect.
   useEffect(() => {
     useComposer.getState().setDraft(isDraft(text, attachments.length + pendingMentions.length));
   }, [text, attachments.length, pendingMentions.length]);
   useEffect(() => () => useComposer.getState().setDraft(false), []);
+  // The kept draft's chips go back where chips live (the chat store, which a reopened project starts empty), before the
+  // box first says what it holds below.
+  useEffect(() => {
+    for (const m of kept?.mentions ?? []) addMention(m);
+  }, [kept, addMention]);
+  useEffect(() => {
+    if (projectId) keepDraft(projectId, { text, attachments, mentions: pendingMentions });
+  }, [projectId, text, attachments, pendingMentions]);
   const projectDir = useEditor((s) => s.store?.projectDir ?? null);
 
   useLayoutEffect(() => {
@@ -602,6 +617,14 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
   const undoableId =
     streaming || switching || closing ? null : (undoableCompaction(turns)?.id ?? null);
   const lastVisibleId = visibleTurns.at(-1)?.id;
+  // Each turn's rows: shown below, and read for whether the turn answers a refusal for credits.
+  const turnRows = visibleTurns.map((turn) =>
+    buildRows(
+      shownParts(turn, setAside ?? null).filter((p) => !isHiddenCompaction(p)),
+      summaryCtx,
+      turn.status === "streaming" || turn.status === "awaiting",
+    ),
+  );
 
   // "Start a new chat" on the "Too long for this chat" card: the message that did not fit goes to the new chat's
   // composer, so nothing has to be typed again.
@@ -668,7 +691,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
             </div>
           </div>
         )}
-        {visibleTurns.map((turn) => (
+        {visibleTurns.map((turn, n) => (
           <div key={turn.id} className="group space-y-2">
             {turn.checkpoint && (
               <div className="flex justify-center opacity-60 transition-opacity group-hover:opacity-100">
@@ -689,8 +712,9 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                 // reads as if they typed it.
                 <div className="flex justify-center">
                   <div className="max-w-[90%] rounded-md border border-neutral-800 bg-neutral-900/60 px-3 py-1.5 text-center text-[11px] text-neutral-400">
-                    {jobNoteSummary(turn.userText, { paused: creditsPaused, plans: plansOpen })}
+                    {jobNoteSummary(turn.userText)}
                     {isOutOfCredits(turn.userText) && <DiscordCreditsCta className="block" />}
+                    <NotEnoughCreditsLink text={turn.userText} className="block" />
                   </div>
                 </div>
               ) : (
@@ -724,11 +748,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                   className="mt-1 h-[26px] w-[26px] shrink-0 self-start rounded-[7px]"
                 />
                 <div className="min-w-0 flex-1 space-y-2">
-                  {buildRows(
-                    shownParts(turn, setAside ?? null).filter((p) => !isHiddenCompaction(p)),
-                    summaryCtx,
-                    turn.status === "streaming" || turn.status === "awaiting",
-                  ).map((row) => {
+                  {turnRows[n].map((row) => {
                     if (row.kind === "tools")
                       return <ToolCalls key={row.key} calls={row.calls} ctx={summaryCtx} />;
                     const compaction = compactionOf(row.part);
@@ -746,6 +766,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                       return <TooLongNotice key={row.key} part={row.part} model={windowModel} />;
                     return <MessagePart key={row.key} part={row.part} />;
                   })}
+                  {answersCreditRefusal(turn, turnRows[n]) && <GetMoreCreditsButton />}
                   {compacting && turn.id === lastVisibleId ? (
                     <CompactingLine since={compacting.startedAt} />
                   ) : (

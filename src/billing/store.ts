@@ -20,7 +20,7 @@
 //    opened or came back: the return link and a window focus only ask for a fresh read.
 import { create } from "zustand";
 
-import { refreshUsage } from "../api/usage";
+import { readSubscriptionWith, refreshUsage } from "../api/usage";
 import { isExpected, toUserMessage } from "../lib/errors";
 import { captureError } from "../observability/sentry";
 import { verifiedAccount } from "../store/auth";
@@ -36,6 +36,7 @@ import {
   onBillingRevoked,
   type BillingGrant,
 } from "./session";
+import { hasActiveSubscription } from "./subscription";
 import type {
   BillingState,
   CheckoutView,
@@ -78,11 +79,19 @@ export interface BillingStore {
   /** Ask the server (which asks Dodo) what the account is. `quiet` keeps a failure off the screen;
    *  `force` skips this side's pause between reads (the server keeps its own). */
   refresh: (options?: { quiet?: boolean; force?: boolean }) => Promise<void>;
+  /** The top bar's read of the account while the plans screen is closed: the fast read alone. It shows the account and
+   *  nothing else (no balance re-read, no words on the screen, never Dodo), and leaves the account to the plans screen
+   *  while that is open or opening. */
+  readState: () => Promise<void>;
   buyPlan: (plan: string) => Promise<void>;
   buyTopup: (usd: number) => Promise<void>;
   previewChange: (plan: string) => Promise<void>;
   dismissPreview: () => void;
   confirmChange: () => Promise<void>;
+  /** A move to a lower plan the person has already confirmed (the downgrade dialog). The server's preview decides: the
+   *  change is made only when it says this is a downgrade with nothing to pay; anything else is shown as that preview,
+   *  with its price, to be confirmed there. */
+  downgrade: (plan: string) => Promise<void>;
   keepPlan: () => Promise<void>;
   openPortal: () => Promise<void>;
   continueUpgrade: () => Promise<void>;
@@ -152,6 +161,7 @@ export function createBillingStore(deps: BillingDeps) {
   return create<BillingStore>()((set, get) => {
     let lastRefreshAt = -Infinity;
     let refreshing: Promise<void> | null = null;
+    let readingState: Promise<void> | null = null;
     /** Bumped by `reset`: what was asked before it must not reach what is shown after it. */
     let epoch = 0;
     /** The grant what is shown belongs to. */
@@ -341,6 +351,23 @@ export function createBillingStore(deps: BillingDeps) {
       return "Your upgrade is being processed. Your new credits arrive when the payment lands.";
     };
 
+    /** Make a change of plan the person has confirmed, under the work's grant. */
+    const change = async (w: Work, plan: string): Promise<void> => {
+      const a: Awaiting = { key: changeIntent(plan), account: account(w), id: "" };
+      a.id = intentId(w.grant, a.account, a.key);
+      // A failure keeps the id: the server says to read the billing status and never to use a new one. There is no way
+      // to ask the server about one change by its id, so an unconfirmed change keeps its id for good and the person is
+      // asked to check again later; the same id can never make a second change.
+      const view = await fresh(w, deps.api.changePlan(w.grant, a.id, plan));
+      if (view.state !== "ready")
+        throw new BillingError(409, "billing_change_unresolved", `change is ${view.state}`);
+      ended(w, a); // the server made this change: the next change to this plan is a new decision
+      set({ preview: null });
+      if (view.payment_link) await openAndWait(w, view.payment_link);
+      else set({ notice: describeChange(view) });
+      await reread(w);
+    };
+
     // A grant that ends (sign-out, a change of server, billing closing) takes everything shown with it, at once.
     onBillingRevoked(() => get().reset());
 
@@ -396,6 +423,25 @@ export function createBillingStore(deps: BillingDeps) {
         return reading;
       },
 
+      readState: async () => {
+        const w = begin();
+        if (w === null) return;
+        if (readingState) return readingState;
+        if (get().loading || get().plans !== null) return;
+        const reading = (async () => {
+          try {
+            const state = await fresh(w, deps.api.state(w.grant));
+            if (!get().loading && get().plans === null) set({ state });
+          } catch (e) {
+            if (!(e instanceof StaleReply)) report(e, "state");
+          } finally {
+            if (w.mine === epoch) readingState = null;
+          }
+        })();
+        readingState = reading;
+        return reading;
+      },
+
       buyPlan: (plan) =>
         run(`plan:${plan}`, (w) =>
           checkout(w, planIntent(plan), (id) =>
@@ -420,22 +466,24 @@ export function createBillingStore(deps: BillingDeps) {
       confirmChange: async () => {
         const preview = get().preview;
         if (!preview) return;
-        await run(`change:${preview.to_plan}`, async (w) => {
-          const a: Awaiting = { key: changeIntent(preview.to_plan), account: account(w), id: "" };
-          a.id = intentId(w.grant, a.account, a.key);
-          // A failure keeps the id: the server says to read the billing status and never to use a new one. There is
-          // no way to ask the server about one change by its id, so an unconfirmed change keeps its id for good and
-          // the person is asked to check again later; the same id can never make a second change.
-          const view = await fresh(w, deps.api.changePlan(w.grant, a.id, preview.to_plan));
-          if (view.state !== "ready")
-            throw new BillingError(409, "billing_change_unresolved", `change is ${view.state}`);
-          ended(w, a); // the server made this change: the next change to this plan is a new decision
-          set({ preview: null });
-          if (view.payment_link) await openAndWait(w, view.payment_link);
-          else set({ notice: describeChange(view) });
-          await reread(w);
-        });
+        await run(`change:${preview.to_plan}`, (w) => change(w, preview.to_plan));
       },
+
+      downgrade: (plan) =>
+        run(`change:${plan}`, async (w) => {
+          // The screen's ranks say "lower", but only the server knows what the move costs: whatever it does not call a
+          // downgrade with nothing to pay is shown with its price, never made from here.
+          const preview = await fresh(w, deps.api.previewChange(w.grant, plan));
+          if (
+            preview.kind !== "downgrade" ||
+            preview.to_plan !== plan ||
+            preview.collect !== "none"
+          ) {
+            set({ preview });
+            return;
+          }
+          await change(w, plan);
+        }),
 
       keepPlan: () =>
         run("keep", async (w) => {
@@ -462,6 +510,7 @@ export function createBillingStore(deps: BillingDeps) {
       reset: () => {
         epoch += 1;
         refreshing = null;
+        readingState = null;
         lastRefreshAt = -Infinity;
         session = null;
         awaiting = null;
@@ -487,3 +536,6 @@ export const useBilling = createBillingStore({
   onChanged: () => void refreshUsage(),
   account: (grant) => verifiedAccount(grant.server, grant.epoch),
 });
+
+// The agent's words for a refusal for credits name the way out the account has (src/api/usage.ts), from this state.
+readSubscriptionWith(() => hasActiveSubscription(useBilling.getState().state));
