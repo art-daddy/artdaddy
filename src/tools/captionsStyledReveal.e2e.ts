@@ -36,11 +36,17 @@ import { inspectTimelineTool } from "./inspect";
 import { VOICE_FILTER_RESOURCE } from "./speechVoiceFilter";
 import { getTranscriptTool, whisperModelPath } from "./transcribe";
 import type { ClientToolContext } from "./context";
+import { __setExportFlag } from "../api/exportFlags";
+import { useExportJob } from "../store/exportJob";
 import { encodePng } from "../test/png";
 import { shippedSidecar } from "../test/sidecars";
 import { applyOp, ensureTimeline, loadTimeline } from "../timeline/engine";
 import { exportTool } from "../timeline/exportItems";
-import { whenExportEnds } from "../timeline/exportQueue";
+import {
+  whenExportEnds,
+  whenExportsSettle,
+  whenExportTelemetrySettles,
+} from "../timeline/exportQueue";
 import { redoTool, undoTool } from "../timeline/ops";
 import { addClipsTool, addTextClipsTool, updateTextTool } from "../timeline/placement";
 import { exportTimelineTool } from "../timeline/render";
@@ -258,8 +264,17 @@ const ROOT = path.join(os.tmpdir(), `artdaddy-qa-b480-${process.pid}-${Date.now(
 let ffmpegAvailable = false;
 const fetched: string[] = [];
 
+// The encoder is held at the processor's normal setting, as photoShrink.smoke.e2e.ts holds it. With no chip, the app
+// puts an export on x264's faster preset when the slowest export of its kind this PC remembers says it would take over
+// a minute and over the promised time (exportEncoder.ts, the promise line), and this lane's own exports are what it
+// remembers. On a busy PC (the 0.32.1 release run, 21 Dec 2026) the longer cases went to the faster preset: every drawn
+// count fell 1 to 5% and the sixty-word hero kept 3 of its 18 yellow pixels. That trade is the app's, not what this lane
+// checks (art-daddy/backlog#989; case 6b).
+const ENCODER_FLAGS = ["faster_x264", "chip_default", "plan_rung"] as const;
+
 beforeAll(async () => {
   installE2EDocuments();
+  for (const flag of ENCODER_FLAGS) __setExportFlag(flag, false);
   // No case here may reach a network.
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     fetched.push(String(input instanceof Request ? input.url : input));
@@ -270,6 +285,7 @@ beforeAll(async () => {
 }, 60_000);
 afterAll(async () => {
   vi.unstubAllGlobals();
+  for (const flag of ENCODER_FLAGS) __setExportFlag(flag, true);
   await resetE2EDocuments();
   await fsp.rm(ROOT, { recursive: true, force: true }).catch(() => undefined);
   for (const d of speechDirs)
@@ -323,6 +339,8 @@ async function exported(ctx: ClientToolContext, name: string): Promise<string> {
   expect(res.ok, JSON.stringify(res)).toBe(true);
   const ended = await whenExportEnds(String(res.job_id));
   expect(ended?.state, String(ended?.error)).toBe("done");
+  // On the processor's normal setting (ENCODER_FLAGS): a record names its encoder only when it is another one.
+  expect(ended?.encoder, `${name} ran on ${ended?.encoder} (${ended?.reason})`).toBeUndefined();
   return ctx.store.exportPath(`${name}.mp4`);
 }
 
@@ -389,6 +407,19 @@ async function rgbOf(s: Series, i: number): Promise<Uint8Array> {
   } finally {
     await h.close();
   }
+}
+
+/** Every frame of an exported file, decoded in colour, as one hash a frame (ffmpeg's framemd5). */
+async function frameHashes(file: string): Promise<string[]> {
+  const out = path.join(ROOT, `${path.basename(file)}-${Math.random().toString(36).slice(2)}.md5`);
+  await ff([
+    ...["-y", "-v", "error", "-i", file],
+    ...["-map", "0:v:0", "-pix_fmt", "rgb24", "-f", "framemd5", out],
+  ]);
+  return (await fsp.readFile(out, "utf8"))
+    .split(/\r?\n/)
+    .filter((line) => line.trim() !== "" && !line.startsWith("#"))
+    .map((line) => line.slice(line.lastIndexOf(",") + 1).trim());
 }
 
 async function keepNote(name: string, note: unknown): Promise<void> {
@@ -813,6 +844,53 @@ describe.skipIf(!process.env.VITEST)(
       },
       300_000,
     );
+
+    // --- 6b. The same project exported twice draws the same picture however busy the PC was (art-daddy/backlog#989).
+    // The app reads an export's encoder off the times this PC took over the exports of its kind before it
+    // (ENCODER_FLAGS), so a busy PC is stood in for by its time: the quiet export's own time made two minutes, which for
+    // 15 s of video is over the minute and the promised time and far short of the 20 minutes a person is asked about. ---
+
+    it("the sixty-word hero exported again after this PC took two minutes over it: the same frames, the hero in yellow", async () => {
+      if (!ffmpegAvailable) return;
+      const entry = {
+        timeline_in: 0,
+        timeline_out: 441,
+        content: SIXTY.map((text, i) => (i === 59 ? { text, emphasis: true } : { text })),
+        style: { size: 14 },
+        animation: { preset: "word-reveal", emphasis: EMPH("yellow") },
+      };
+      const { ctx } = await project("sixty-again", 15);
+      await addText(ctx, entry);
+      const remembered = useExportJob.getState().calibrations;
+      const settled = async () => {
+        await whenExportsSettle();
+        await whenExportTelemetrySettles();
+      };
+      try {
+        // As on a PC with no export of this kind behind it: the first export runs as a quiet PC runs it.
+        useExportJob.setState({ calibrations: [] });
+        const quiet = await exported(ctx, "sixty-again-quiet");
+        await settled();
+        const learnt = useExportJob.getState().calibrations;
+        expect(learnt.length, "the quiet export taught this PC its time").toBeGreaterThan(0);
+        useExportJob.setState({ calibrations: learnt.map((c) => ({ ...c, elapsedSeconds: 120 })) });
+        const busy = await exported(ctx, "sixty-again-busy");
+        const [q, b] = [await frameHashes(quiet), await frameHashes(busy)];
+        const [ql, bl] = [
+          counts(looksIn(await rgbOf(await seriesOf(quiet, 436, 441, "sixty-again-quiet"), 4))),
+          counts(looksIn(await rgbOf(await seriesOf(busy, 436, 441, "sixty-again-busy"), 4))),
+        ];
+        const differ = q.filter((hash, i) => hash !== b[i]).length;
+        const report = `sixty-again: frame 440 shows ${JSON.stringify(ql)} exported quiet, ${JSON.stringify(bl)} after two minutes; ${differ} of ${q.length} frames differ`;
+        log(report);
+        expect(ql.yellow ?? 0, `${report}: the hero, last, in yellow`).toBeGreaterThan(8);
+        expect(b.length, report).toBe(q.length);
+        expect(differ, report).toBe(0);
+      } finally {
+        await settled();
+        useExportJob.setState({ calibrations: remembered });
+      }
+    }, 300_000);
 
     // --- 7. A caption that starts after frame 0, its words timed by their own times, as add_captions writes them (the
     // confirm of round 2, 8 Dec): the caption's start was floored a centisecond early (69 / 60 s is
