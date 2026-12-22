@@ -22,7 +22,7 @@ export default function ChipNotice({
   };
 
   return (
-    <p data-testid="chip-notice" className="text-xs leading-snug text-neutral-300">
+    <p data-testid="chip-notice" className="for-person leading-snug">
       {line.text}
       {line.action === "turn_on" && (
         <>

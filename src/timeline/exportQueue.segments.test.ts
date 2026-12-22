@@ -580,9 +580,12 @@ describe("the bar of any segmented export, whatever its steps and however they r
         }
         expect(looks.at(-1)!.bar).toBe(1);
       }),
-      { numRuns: 120 },
+      // The same 120 plans every run (a fixed seed), so what the property costs is the same whatever else the PC is doing, and a failure
+      // replays. It is CPU work only (about 6 s alone, 43 s on a PC with every core taken at a pre-push run): the limit is sized for the
+      // second, and it names a hang, not a speed.
+      { numRuns: 120, seed: 20261218 },
     );
-  });
+  }, 180_000);
 });
 
 describe("a render that is not made in segments", () => {
