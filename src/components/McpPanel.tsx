@@ -12,6 +12,8 @@ import {
   codexCommand,
   copilotCliCommand,
   copilotCliConfigJson,
+  copilotCliFileNote,
+  copilotCliNeeds,
   cursorConfigJson,
   cursorInstallUrl,
   installClaudeConnector,
@@ -54,6 +56,8 @@ type Client = {
   client: McpClient;
   code: string;
   note?: string;
+  /** What running `code` needs, said next to it in the person's white: for a command that is not safe on every version of its program. */
+  needs?: string;
   /** A second way to set the same program up, with its own Copy: the file to paste into, for a person who would rather not
    *  run the command above. */
   alt?: { note: string; code: string };
@@ -104,12 +108,14 @@ ArtDaddy must be running for Claude to reach it.`,
   },
   { label: "Codex", client: "codex", code: codexCommand() },
   // Copy only, like the two above. The command writes the CLI's own ~/.copilot/mcp-config.json, which it reads instead of VS Code's
-  // file, and the same entry can be pasted there by hand (GitHub's "Adding MCP servers for GitHub Copilot CLI").
+  // file, and the same entry can be pasted there by hand (GitHub's "Adding MCP servers for GitHub Copilot CLI"). Before 1.0.110 the
+  // command could overwrite an artdaddy entry already in that file, so the line under it names the version it needs.
   {
     label: "GitHub Copilot CLI",
     client: "copilot_cli",
     code: copilotCliCommand(),
-    alt: { note: "or add to ~/.copilot/mcp-config.json", code: copilotCliConfigJson() },
+    needs: copilotCliNeeds(),
+    alt: { note: copilotCliFileNote(), code: copilotCliConfigJson() },
   },
   // Copy only: Antigravity has no URL handler to install from. The file, the key (`url`; `serverUrl` is the old spelling) and the transport (Streamable HTTP, which is
   // what this server speaks) are what its own installed documentation says; not yet seen running.
@@ -142,7 +148,7 @@ function CopyButton({ text, client }: { text: string; client: McpClient }) {
   );
 }
 
-function Snippet({ label, client, code, note, alt, install, installer }: Client) {
+function Snippet({ label, client, code, note, needs, alt, install, installer }: Client) {
   const [failure, setFailure] = useState("");
   const [hint, setHint] = useState("");
   const [done, setDone] = useState(false);
@@ -200,6 +206,7 @@ function Snippet({ label, client, code, note, alt, install, installer }: Client)
       <pre className="mt-1 overflow-x-auto rounded border border-edge bg-black/40 p-2 text-[11px] leading-relaxed text-neutral-300">
         {code}
       </pre>
+      {needs && <p className="mt-1 text-sm text-neutral-200">{needs}</p>}
       {alt && (
         <>
           <div className="mt-2 flex items-center justify-between gap-2">

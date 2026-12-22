@@ -59,6 +59,22 @@ export function copilotCliConfigJson(): string {
 }`;
 }
 
+/** The oldest GitHub Copilot CLI whose `mcp add` keeps an entry already saved under the same name. The official Windows build of
+ *  1.0.108 exits 0 and replaces an invalid or incomplete one (a hand-typed `"type": "https"`, no `url`) with its own, losing that
+ *  entry's headers and tool list; 1.0.110 refuses and keeps it. Both keep every other entry (replayed on a throwaway profile,
+ *  22 Dec 2026). */
+export const COPILOT_CLI_KEEPS_ENTRIES_FROM = "1.0.110";
+
+/** Said next to the command, so a person reads what it needs before running it, and where to go with an older CLI. */
+export function copilotCliNeeds(): string {
+  return `Needs GitHub Copilot CLI ${COPILOT_CLI_KEEPS_ENTRIES_FROM} or newer (check with copilot --version). An older one can overwrite an existing ${serverName()} entry, so update it first or use the file below.`;
+}
+
+/** The words beside the file: pasted over a file that already exists, the whole block would drop every other server in it. */
+export function copilotCliFileNote(): string {
+  return `Or edit ~/.copilot/mcp-config.json yourself: if it exists, add the ${quoted(serverName())} entry inside its "mcpServers" and keep the rest (don't replace the file); if not, save this as that file.`;
+}
+
 /** For .vscode/mcp.json, whose key is `servers`; vscodeInstallUrl hands VS Code the same server. */
 export function vscodeConfigJson(): string {
   return `{

@@ -769,6 +769,41 @@ describe("the entry for the GitHub Copilot CLI", () => {
     expect(entry()).toHaveTextContent("~/.copilot/mcp-config.json");
   });
 
+  // Review of #274, replayed on GitHub's official Windows builds (22 Dec 2026): `copilot mcp add` 1.0.108 exits 0 and replaces an
+  // artdaddy entry already in the file when that entry is invalid (a hand-typed "type": "https"), losing its headers and tool list;
+  // 1.0.110 keeps it. Copying and running the command must not cost a person settings they already have.
+  it("says next to the command which CLI keeps an entry already there, how to check, and what to do with an older one", () => {
+    render(<McpPanel />);
+    const [command, file] = Array.from(entry().querySelectorAll("pre"));
+    const needs = within(entry()).getByText(/\b1\.0\.110 or newer\b/);
+    expect(
+      [command.previousElementSibling, command.nextElementSibling],
+      "next to the command, so it is read with it",
+    ).toContain(needs);
+    expect(needs).toHaveTextContent("check with copilot --version");
+    expect(needs).toHaveTextContent(
+      new RegExp(`older one can overwrite an existing ${BRAND.mcpServerName} entry`),
+    );
+    expect(needs).toHaveTextContent("update it first or use the file below");
+    expect(
+      needs.compareDocumentPosition(file) & Node.DOCUMENT_POSITION_FOLLOWING,
+      "the file it sends an older CLI to is below it",
+    ).toBeTruthy();
+  });
+
+  it("tells a person whose file exists to add the entry inside its mcpServers and keep the rest, never to replace the file", () => {
+    render(<McpPanel />);
+    const file = Array.from(entry().querySelectorAll("pre"))[1];
+    // the words beside the file's Copy, right above it
+    const note = file.previousElementSibling as HTMLElement;
+    expect(note).toHaveTextContent("~/.copilot/mcp-config.json");
+    expect(note).toHaveTextContent(
+      `if it exists, add the "${BRAND.mcpServerName}" entry inside its "mcpServers" and keep the rest`,
+    );
+    expect(note).toHaveTextContent("don't replace the file");
+    expect(note).toHaveTextContent("if not, save this as that file");
+  });
+
   it("counts the file copied as the CLI set up, and says Copied on that block's button only", async () => {
     const writeText = vi.fn(async (_text: string) => undefined);
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
@@ -786,6 +821,7 @@ describe("the entry for the GitHub Copilot CLI", () => {
     expect(command).toHaveTextContent("Copy");
   });
 
+  // The reminder cannot tell which of the two blocks was copied, so it names both: a person who used the file is not sent back to the command.
   it("says under its own entry that a setup produced nothing and what to do next, until the CLI itself connects", async () => {
     running();
     serverUp();
@@ -793,7 +829,7 @@ describe("the entry for the GitHub Copilot CLI", () => {
     render(<McpPanel />);
     expect(
       await within(entry()).findByText(
-        "Set up 10 min ago, and nothing from GitHub Copilot CLI has connected yet. Next: Run the command in a terminal, then start a new Copilot CLI session.",
+        "Set up 10 min ago, and nothing from GitHub Copilot CLI has connected yet. Next: Run the command in a terminal or add the entry to ~/.copilot/mcp-config.json, then start a new Copilot CLI session.",
       ),
     ).toBeInTheDocument();
     act(() =>
