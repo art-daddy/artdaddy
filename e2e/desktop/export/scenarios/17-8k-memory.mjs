@@ -11,7 +11,7 @@
 //     chip cannot.
 //   - qa186-8k-short: two seconds of 8192 x 4096; the app keeps x264's normal setting (medium).
 //   - qa186-8k-line: ten seconds of 8192 x 4096; the app picks the faster setting (veryfast) by itself.
-//   - qa186-8k-cancel: the same line, Cancel at 40%: every ffmpeg of the app ends, nothing it made is left where it was saved or in its
+//   - qa186-8k-cancel: the same line, Cancel at 40%: every ffmpeg of the export ends, nothing it made is left where it was saved or in its
 //     scratch (a folder already there before it began, such as one a killed app left, is named in a note and not blamed on it).
 //   - qa186-8k-lever: the same line with the stored flag faster_x264:false, the only way to have medium on an export this long: the
 //     dialog draws no Mode row and an 8K picture has no graphics chip, so "Full" is not a person's choice at 8K.
@@ -24,6 +24,9 @@
 // memory, streamed), a build whose exportOptions.ts reads such a picture as `processor-large` draws a picture above 4096 x 4096 that x264
 // delivers in one command where the streamed engine would draw it with one producer: then every 8K scenario but the layers one is checked
 // as one command with no producer (x264 on one thread, lookahead 10 at medium), and the layers one as streamed.
+// Every ffmpeg of the export (its producers, its final and its sound, read from their command lines) must end within 30 s of its end;
+// the app's later work on the delivered file (its thumbnail, loudness and the audio for its transcription) is not the export's
+// (ownProcesses.mjs).
 // Each finished export must also have taught the app's estimate (its calibration list grew), unless the page's timers stood still 30 s
 // while it ran (a minimised or covered window): then the export's watch cannot vouch for its time and the estimate learns nothing, by
 // design, which is noted with the page's visibility.
@@ -42,6 +45,7 @@ import path from "node:path";
 import { IDENTIFIER, journalDir } from "../app.mjs";
 import { canvas, dialogState, openExportDialog, pressInDialog, startExport } from "../journey.mjs";
 import { busyClip, decodesCleanly, endCardSeconds, ffmpeg, ffprobe, partialsIn, probe, sha256 } from "../media.mjs";
+import { childrenNamed, exportOwn, ownGone } from "../ownProcesses.mjs";
 import { near, outDir, projectWith } from "./01-dialog.mjs";
 import { addClips, importLinked, mcp } from "./14-streamed-read.mjs";
 
@@ -230,6 +234,8 @@ function processSampler(t, everyMs = 200) {
   });
   return {
     live: () => live.map((c) => ({ ...c, cmd: procs.get(c.pid)?.cmd ?? "" })),
+    /** Every ffmpeg of the app seen so far, each with its role. */
+    seen: () => [...procs.values()].map((p) => ({ pid: p.pid, role: p.role, cmd: p.cmd })),
     stop() {
       child.kill();
       const ours = ticks.filter((k) => k.n > 0);
@@ -666,13 +672,13 @@ async function watchedExport(t, { label, file, width, height, seconds, cancelAt 
     }
     facts.saveToEndMs = Math.round(performance.now() - savedAt);
     const g0 = performance.now();
-    while (performance.now() - g0 < 30_000) {
-      if (sidecars(t.pid).every((p) => !/ffmpeg/i.test(p.name))) {
-        goneAt = performance.now();
-        break;
-      }
-      await t.sleep(200);
-    }
+    // The export's own ffmpeg, as the sampler saw them up to its end, not the app's later work on the delivered file.
+    const own = exportOwn(sampler.seen());
+    const gone = await ownGone(own, { look: () => childrenNamed(t.pid), roleOf, sleep: (ms) => t.sleep(ms) });
+    if (gone.goneMs !== null) goneAt = g0 + gone.goneMs;
+    facts.exportProcesses = own.map((p) => ({ pid: p.pid, role: p.role }));
+    facts.exportProcessesLeft = gone.left.map((p) => ({ pid: p.pid, role: p.role }));
+    if (gone.error) facts.exportProcessesError = gone.error;
     facts.processesGoneAfterEndMs = goneAt === null ? null : Math.round(goneAt - g0);
     if (cancel) {
       cancel.toCancelledMs = Math.round(g0 - cancel.pressedAt);
@@ -818,7 +824,16 @@ async function judge(t, f, { veryfast = false, bytes = false, streamed: keepsStr
     t.check(`${label}: the app did not have to start the export again (no memory retry)`, !f.restarted, JSON.stringify({ flashes: f.flashes, rows: f.rows }).slice(0, 600));
   else if (f.restarted) t.note(`${label}: the app started the export again: ${JSON.stringify({ flashes: f.flashes, rows: f.rows }).slice(0, 600)}`);
   t.check(`${label}: no scratch file of 40 MiB or more (raw 8K frames are 48 MiB each) while it ran`, f.scratch.big.length === 0, JSON.stringify(f.scratch.big));
-  t.check(`${label}: every ffmpeg of the app ended within 30 s of the end`, f.processesGoneAfterEndMs !== null, `${f.processesGoneAfterEndMs} ms`);
+  const named = (list) => (list ?? []).map((p) => `${p.role} ${p.pid}`).join(", ") || "none";
+  t.check(
+    `${label}: every ffmpeg of the export ended within 30 s of the end`,
+    f.processesGoneAfterEndMs !== null && (f.exportProcesses ?? []).length > 0,
+    !(f.exportProcesses ?? []).length
+      ? "the lane saw none of the export's processes, so none can be vouched for"
+      : f.processesGoneAfterEndMs !== null
+        ? `${f.processesGoneAfterEndMs} ms (the export's: ${named(f.exportProcesses)})`
+        : `still running at 30 s: ${named(f.exportProcessesLeft)}${f.exportProcessesError ? `; the last look failed: ${f.exportProcessesError}` : ""}`,
+  );
   t.check(`${label}: the scratch folder the final named is gone`, f.scratchNamed.length > 0 ? f.scratchLeft.length === 0 : true, f.scratchLeft.join(", ") || f.scratchNamed.join(", ") || "no scratch named (one pass)");
   t.check(`${label}: no partial is left beside the destination`, f.partials.length === 0, f.partials.join(", "));
   const open = f.journalAfter.filter((j) => j.dest === f.file && !["published", "failed", "cancelled"].includes(j.state));
@@ -1080,7 +1095,7 @@ const eightKs = [
       const f = await watchedExport(t, { label: "8k-cancel", file, width: 8192, height: 4096, seconds: 10, cancelAt: 40, waitForLight: true });
       t.check("Cancel was pressed while the final ran, at 40% or more", f.cancel !== null && f.cancel.live.some((p) => p.role === "final"), JSON.stringify(f.cancel));
       t.check("the dialog says Cancelled and names no saved file", f.end?.status === "Cancelled" && !f.end?.saved, f.end?.all?.slice(0, 300));
-      t.check("every ffmpeg of the app ended within 10 s of Cancel", f.cancel?.toProcessesGoneMs !== null && f.cancel?.toProcessesGoneMs < 10_000, `${f.cancel?.toProcessesGoneMs} ms (dialog Cancelled after ${f.cancel?.toCancelledMs} ms)`);
+      t.check("every ffmpeg of the export ended within 10 s of Cancel", f.cancel?.toProcessesGoneMs !== null && f.cancel?.toProcessesGoneMs < 10_000, `${f.cancel?.toProcessesGoneMs} ms (dialog Cancelled after ${f.cancel?.toCancelledMs} ms)`);
       t.check("no file is left where it was to be saved", !existsSync(file), file);
       // One command names no folder of parts; what it made in the app's export scratch is checked below.
       t.check("the scratch folder of the export, named at Cancel, is gone", f.cancel?.scratch ? !existsSync(f.cancel.scratch) : f.onePass === true, f.cancel?.scratch ?? "no scratch named");
