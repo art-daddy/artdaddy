@@ -1210,9 +1210,7 @@ export default function TimelineEditor() {
 
   if (!timeline) {
     return (
-      <div className="px-4 py-3 text-xs text-neutral-600">
-        No timeline yet — ask the agent or import media.
-      </div>
+      <div className="for-person px-4 py-3">No timeline yet — ask the agent or import media.</div>
     );
   }
 
@@ -2043,9 +2041,7 @@ export default function TimelineEditor() {
                   </div>
                 </div>
               ))}
-              {tracks.length === 0 && (
-                <p className="px-3 py-2 text-xs text-neutral-600">Empty — no tracks.</p>
-              )}
+              {tracks.length === 0 && <p className="for-person px-3 py-2">Empty — no tracks.</p>}
               {selectedRange && (
                 <div
                   className="pointer-events-none absolute inset-y-0 z-0 border-x border-accent/60 bg-accent/15"

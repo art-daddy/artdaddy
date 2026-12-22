@@ -21,7 +21,7 @@ export default function WakingLine({
           {clockText(line.elapsedS)}
         </span>
       </div>
-      <p className="max-w-[270px] text-[11px] leading-snug text-neutral-500">{line.hint}</p>
+      <p className="for-person max-w-[270px] leading-snug">{line.hint}</p>
     </div>
   );
 }

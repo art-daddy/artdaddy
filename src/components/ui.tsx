@@ -72,7 +72,7 @@ export function Overlay({
 
 export function Empty({ children }: { children: ReactNode }) {
   return (
-    <div className="flex h-full items-center justify-center p-8 text-center text-sm text-neutral-500">
+    <div className="for-person flex h-full items-center justify-center p-8 text-center">
       {children}
     </div>
   );
