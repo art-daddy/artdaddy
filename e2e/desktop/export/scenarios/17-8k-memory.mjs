@@ -28,8 +28,9 @@
 // while it ran (a minimised or covered window): then the export's watch cannot vouch for its time and the estimate learns nothing, by
 // design, which is noted with the page's visibility.
 // Each export is watched from Save to its end: the dialog before Export, the live command line of every ffmpeg of the app, every
-// process's memory every 200 ms (with its own peaks), the native job's own peaks (stderr `native render ...`), the scratch folder's
-// files and size, and afterwards the file (size, length, frames, a full decode, SHA-256), the journal and what is left on disk.
+// process's memory every 200 ms (with its own peaks), the native job's own peaks (stderr `native render ...`), the files the export made in
+// the app's scratch and their size (a file already there as Export is pressed is counted apart, never judged: art-daddy/backlog#860), and
+// afterwards the file (size, length, frames, a full decode, SHA-256), the journal and what is left on disk.
 // Everything goes to <run>/<scenario>/qa186.json.
 //
 //   node --experimental-websocket e2e/desktop/export/run.mjs qa186
@@ -40,6 +41,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { IDENTIFIER, journalDir } from "../app.mjs";
+import { arenaDir, arenaLook, idOf, madeSince, ownSince } from "../arena.mjs";
 import { canvas, dialogState, openExportDialog, pressInDialog, startExport } from "../journey.mjs";
 import { busyClip, decodesCleanly, endCardSeconds, ffmpeg, ffprobe, partialsIn, probe, sha256 } from "../media.mjs";
 import { near, outDir, projectWith } from "./01-dialog.mjs";
@@ -264,13 +266,16 @@ function processSampler(t, everyMs = 200) {
   };
 }
 
-/** The app's scratch (app_cache_dir/work), looked at every second: its size, its largest files, any file big enough to hold raw 8K
- *  frames. Small files (the filter graphs and the list of parts) are copied to `copyTo` as they appear, to replay a producer by hand. */
-function scratchWatcher(copyTo) {
-  const root = path.join(process.env.LOCALAPPDATA ?? "", IDENTIFIER, "work");
+/** The app's scratch (app_cache_dir/work under `root`), looked at every second: the files the export made, their size, the largest, any
+ *  big enough to hold raw 8K frames. A file there at the first look (as Export is pressed) is not the export's: it is counted apart
+ *  (`alreadyThere`), never judged; one removed and made again after that look is the export's (by its identity, arena.mjs). Small files of
+ *  the export (the filter graphs and the list of parts) are copied to `copyTo` as they appear, to replay a producer by hand. */
+export function scratchWatcher(copyTo, root = path.join(process.env.LOCALAPPDATA ?? "", IDENTIFIER, "work")) {
   const seen = new Map();
   const big = new Map();
   const copied = new Set();
+  let before = null;
+  const already = { files: 0, bytes: 0 };
   let maxTotal = 0;
   let maxFiles = 0;
   const walk = (dir, out) => {
@@ -285,7 +290,8 @@ function scratchWatcher(copyTo) {
       if (e.isDirectory()) walk(full, out);
       else
         try {
-          out.push({ full, size: statSync(full).size });
+          const stats = statSync(full, { bigint: true });
+          out.push({ full, rel: path.relative(root, full), size: Number(stats.size), id: idOf(stats) });
         } catch {
           /* gone meanwhile */
         }
@@ -294,24 +300,29 @@ function scratchWatcher(copyTo) {
   const look = () => {
     const files = [];
     walk(root, files);
+    if (before === null) {
+      before = new Map(files.map((f) => [f.rel, f.id]));
+      already.files = files.length;
+      already.bytes = total(files, "size");
+    }
+    const own = files.filter((f) => madeSince(before, f.rel, f.id));
     let sum = 0;
-    for (const f of files) {
+    for (const f of own) {
       sum += f.size;
-      const rel = path.relative(root, f.full);
-      seen.set(rel, Math.max(seen.get(rel) ?? 0, f.size));
-      if (f.size >= BIG_FILE) big.set(rel, Math.max(big.get(rel) ?? 0, f.size));
-      if (copyTo && f.size <= 2 * MiB && !copied.has(rel))
+      seen.set(f.rel, Math.max(seen.get(f.rel) ?? 0, f.size));
+      if (f.size >= BIG_FILE) big.set(f.rel, Math.max(big.get(f.rel) ?? 0, f.size));
+      if (copyTo && f.size <= 2 * MiB && !copied.has(f.rel))
         try {
-          const dest = path.join(copyTo, rel);
+          const dest = path.join(copyTo, f.rel);
           mkdirSync(path.dirname(dest), { recursive: true });
           copyFileSync(f.full, dest);
-          copied.add(rel);
+          copied.add(f.rel);
         } catch {
           /* gone or still being written */
         }
     }
     maxTotal = Math.max(maxTotal, sum);
-    maxFiles = Math.max(maxFiles, files.length);
+    maxFiles = Math.max(maxFiles, own.length);
   };
   look();
   const timer = setInterval(look, 1000);
@@ -321,6 +332,7 @@ function scratchWatcher(copyTo) {
       look();
       return {
         root,
+        alreadyThere: { files: already.files, MiB: mib(already.bytes) },
         maxTotalMiB: mib(maxTotal),
         maxFiles,
         largest: [...seen].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([rel, size]) => ({ rel, MiB: mib(size) })),
@@ -580,8 +592,7 @@ async function watchedExport(t, { label, file, width, height, seconds, cancelAt 
   const facts = { label, path: file, file: path.basename(file), width, height, seconds, change: await hasChange(t.d), onePass: await hasOnePass(t.d) };
   facts.idleBefore = await appIdle(t);
   if (!facts.idleBefore.idle) t.note(`${label}: the app still ran ${JSON.stringify(facts.idleBefore.running)} after 4 min; exporting anyway`);
-  const arenaDir = path.join(process.env.LOCALAPPDATA ?? "", IDENTIFIER, "work", "exports");
-  facts.arenaBefore = existsSync(arenaDir) ? readdirSync(arenaDir) : [];
+  facts.arenaBefore = arenaLook(arenaDir());
   await watchEndedJobs(t.d);
   const endedBefore = new Set(Object.keys((await endedJobs(t.d)) ?? {}));
   facts.machine = await t.machine();
@@ -708,8 +719,7 @@ async function watchedExport(t, { label, file, width, height, seconds, cancelAt 
   while (performance.now() - s0 < 15_000 && scratchDirs.some((d) => existsSync(d))) await t.sleep(500);
   facts.scratchLeft = scratchDirs.filter((d) => existsSync(d));
   facts.scratchNamed = scratchDirs;
-  const arena = path.join(facts.scratch.root, "exports");
-  facts.arenaAfter = existsSync(arena) ? readdirSync(arena) : [];
+  facts.arenaAfter = arenaLook(arenaDir());
   facts.partials = partialsIn(path.dirname(file));
   facts.journalAfter = journalStates();
   const ended = Object.values((await endedJobs(t.d)) ?? {}).filter((j) => !endedBefore.has(String(j.id)));
@@ -764,7 +774,7 @@ async function judge(t, f, { veryfast = false, bytes = false, streamed: keepsStr
     `${label}: build has #186: ${f.change}, its one command above 4096 x 4096: ${f.onePass}; Save to ${f.end?.status ?? "no end"} ${round1((f.saveToEndMs ?? 0) / 1000)} s; memory of the export's processes: ` +
       `sampled sum ${m.sumCommitMiB} MiB committed / ${m.sumResidentMiB} MiB resident (bound from each process's own peak: ${m.boundCommitMiB} / ` +
       `${m.boundResidentMiB}); native: ${JSON.stringify(f.native)}; least free memory ${m.minFreeMiB} MiB; scratch at most ${f.scratch.maxTotalMiB} MiB in ` +
-      `${f.scratch.maxFiles} files`,
+      `${f.scratch.maxFiles} files${f.scratch.alreadyThere?.files ? ` (not counting ${f.scratch.alreadyThere.files} file(s), ${f.scratch.alreadyThere.MiB} MiB, already there as Export was pressed)` : ""}`,
   );
   const fin = f.finals.at(-1) ?? null;
   t.check(`${label}: the export's final command was read while it ran`, fin !== null, `${f.finals.length} final(s), ${f.producers.length} producer(s), ${f.sound.length} sound`);
@@ -1084,8 +1094,8 @@ const eightKs = [
       t.check("no file is left where it was to be saved", !existsSync(file), file);
       // One command names no folder of parts; what it made in the app's export scratch is checked below.
       t.check("the scratch folder of the export, named at Cancel, is gone", f.cancel?.scratch ? !existsSync(f.cancel.scratch) : f.onePass === true, f.cancel?.scratch ?? "no scratch named");
-      const leftNew = f.arenaAfter.filter((name) => !f.arenaBefore.includes(name));
-      if (leftNew.length < f.arenaAfter.length) t.note(`8k-cancel: already in the export scratch before this export: ${f.arenaBefore.join(", ")}`);
+      const leftNew = ownSince(f.arenaBefore, f.arenaAfter).map(([name]) => name);
+      if (leftNew.length < f.arenaAfter.length) t.note(`8k-cancel: already in the export scratch before this export: ${f.arenaBefore.map(([name]) => name).join(", ")}`);
       t.check("nothing this export made is left in the app's export scratch", leftNew.length === 0, leftNew.join(", "));
       await judge(t, f, { veryfast: true });
       await pressInDialog(t.d, "Close").catch(() => {});
