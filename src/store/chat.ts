@@ -106,6 +106,7 @@ import { closeReplaced } from "./replacedTurn";
 import { notRunAnswer } from "../lib/stopped";
 import { DEFAULT_EFFORT, DEFAULT_MODEL } from "./chatControls";
 import { undoFlags, localSession } from "./chatSession";
+import { chatDraft, dropChatDraft, editChatDraft, switchChatDraft } from "./composer";
 import { projectConfig } from "./projectConfig";
 import { JOB_WAKE_LEAD, registerJobSink, unregisterJobSink, type SettledJob } from "./jobNotes";
 import type { ChatKey } from "./speechWake";
@@ -1380,19 +1381,19 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     persistSessionSoon(ed.store, chatSnapshot());
   }
 
-  /** Put the open chat away, whole, in a file of its own. True once it is on disk. The open chat's own
-   *  file is brought up to date first, so a crash between the two writes leaves the same, newest chat
-   *  in both places rather than an older one in the open file. */
-  async function putAway(store: ProjectStoreAccess): Promise<boolean> {
+  /** Put the open chat away, whole, in a file of its own. The id it was put away under once it is on disk, null when
+   *  it is not. The open chat's own file is brought up to date first, so a crash between the two writes leaves the
+   *  same, newest chat in both places rather than an older one in the open file. */
+  async function putAway(store: ProjectStoreAccess): Promise<string | null> {
     const snap = chatSnapshot();
     // An id that cannot be a file name (an older build's) gets a fresh one: only the file needs it.
     const id = isChatId(snap.transcriptId) ? snap.transcriptId : crypto.randomUUID();
     try {
-      if (!(await persistSessionNow(store, snap))) return false;
-      return await archiveSession(store, id, snap, new Date().toISOString());
+      if (!(await persistSessionNow(store, snap))) return null;
+      return (await archiveSession(store, id, snap, new Date().toISOString())) ? id : null;
     } catch (e) {
       captureError(e, { phase: "chat.put_away" });
-      return false;
+      return null;
     }
   }
 
@@ -1622,7 +1623,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         contextMarks: null,
         error: null,
         providerSnapshot: null,
-        pendingMentions: [],
+        // The chips are kept with the project's box (store/composer.ts): a project opened again has them back.
+        pendingMentions: chatDraft(projectId).mentions,
       });
       const sess = await loadClientSession(projectId);
       if (loadSeq !== seq) return; // a newer switch superseded this load (even a same-id A->B->A, R6-3)
@@ -2127,7 +2129,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             return false;
           }
           // ...then put the chat on screen away. An empty one is simply dropped.
-          if (get().turns.length > 0 && !(await putAway(store))) {
+          const hadTurns = get().turns.length > 0;
+          const parkedAs = hadTurns ? await putAway(store) : null;
+          if (hadTurns && !parkedAs) {
             set({ error: PUT_AWAY_FAILED });
             return false;
           }
@@ -2137,6 +2141,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           supersede();
           carriedDebt = [];
           awareness.reset();
+          // What is typed and not sent stays with the chat it was typed in, and the chat opened has its own back
+          // (store/composer.ts). The box of a chat that was dropped goes with the person.
+          const pendingMentions = switchChatDraft(projectId, parkedAs, id);
           set({
             transcriptId: id,
             turns,
@@ -2151,6 +2158,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             compactionNote: null,
             contextEstimate: target.estimate ?? null,
             contextMarks: target.marks ?? null,
+            pendingMentions,
           });
           // The put-away copy goes only once the open file holds the chat: a crash between the two
           // leaves it in both places, never in neither.
@@ -2175,7 +2183,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       const store = ed.store;
       return trackOp(async () => {
         try {
-          return await deleteArchivedSession(store, id);
+          const gone = await deleteArchivedSession(store, id);
+          if (gone) dropChatDraft(projectId, id); // what was typed in it goes with it
+          return gone;
         } catch (e) {
           captureError(e, { phase: "chat.delete" });
           return false;
@@ -2383,11 +2393,25 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
 // project; with none bound (unit tests) it is a standalone store = the old singleton.
 const chatStores = new Map<string, StoreApi<ChatState>>();
 
+/** The chips beside a project's box live here, where a turn sends them, and are kept with the box's words and files in
+ *  store/composer.ts, so a box made again (and the chat they were added in, opened again) has them back. A project's
+ *  instance mirrors each change of its own chips; one that leaves its project (deactivate) or loads another leaves
+ *  that project's box as it is. */
+function keepChipsWithBox(store: StoreApi<ChatState>): StoreApi<ChatState> {
+  store.subscribe((s, prev) => {
+    const { projectId, pendingMentions } = s;
+    if (pendingMentions === prev.pendingMentions || !projectId || projectId !== prev.projectId)
+      return;
+    editChatDraft(projectId, (d) => ({ ...d, mentions: pendingMentions }));
+  });
+  return store;
+}
+
 /** Get (or lazily create) the chat store instance bound to `projectId`. */
 export function getChatStore(projectId: string): StoreApi<ChatState> {
   let s = chatStores.get(projectId);
   if (!s) {
-    s = createStore<ChatState>(chatCreator);
+    s = keepChipsWithBox(createStore<ChatState>(chatCreator));
     chatStores.set(projectId, s);
   }
   return s;
@@ -2419,7 +2443,7 @@ export function isChatExecutionCurrent(projectId: string, origin: MutationOrigin
 // The tiny id store makes the resolution reactive; with no project active (unit tests)
 // reads fall back to a standalone empty store.
 const activeChatId = createStore<{ id: string | null }>(() => ({ id: null }));
-const defaultChatStore = createStore<ChatState>(chatCreator);
+const defaultChatStore = keepChipsWithBox(createStore<ChatState>(chatCreator));
 
 function activeChatStore(): StoreApi<ChatState> {
   const id = activeChatId.getState().id;
