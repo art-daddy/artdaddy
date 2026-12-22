@@ -50,15 +50,41 @@ export function scheduledSwitchSentence(
 export const UNPAID_NO_CHANGE =
   "Your plan cannot be changed while a payment is outstanding. Update your payment method first.";
 
-/** Does the account, as just read (`next`, after `previous`), still back what the person was told when they set a
- *  switch to `plan`? That named the switch and a renewal's date, so only an active plan that is not on `plan` yet backs
- *  it. A read that has not shown the switch yet may be behind the change and still backs it; once a read has shown it,
- *  a read without it means the switch was made or undone. */
-export function switchStillBacked(
-  previous: Pick<SubscriptionView, "scheduled_plan"> | null,
-  next: Pick<SubscriptionView, "status" | "plan" | "scheduled_plan"> | null,
-  plan: string,
-): boolean {
-  if (next === null || next.status !== "active" || next.plan === plan) return false;
-  return previous?.scheduled_plan !== plan || next.scheduled_plan === plan;
+/** A switch of plan the person was told about when they set it. */
+export interface ToldSwitch {
+  /** The plan it switches to. */
+  plan: string;
+  /** The day they were told it happens, or null when they were told "at your next renewal". */
+  at: number | null;
+  /** A read of the account asked for after the switch was set has shown it. */
+  seen: boolean;
+}
+
+/** What is left of a switch the person was told about once the account reads `sub`: the same switch (marked seen once
+ *  a read shows it), or null when the read does not agree with what they were told. Only an active plan that is not on
+ *  that plan yet and is not set to end agrees, and only while it shows no other switch and no other day for this one
+ *  (days compared as the screen shows them). A read that has not shown the switch yet may be behind the change and still
+ *  agrees; once a read has shown it, a read without it means the switch was made or undone. `knows` is false for a read
+ *  asked for before the switch was set: what it says of a switch is from before, so only its status, plan and end
+ *  count. */
+export function toldSwitchAfter<T extends ToldSwitch>(
+  told: T,
+  sub: Pick<
+    SubscriptionView,
+    "status" | "plan" | "cancels_at" | "scheduled_plan" | "scheduled_at"
+  > | null,
+  knows: boolean,
+): T | null {
+  if (sub === null || sub.status !== "active" || sub.plan === told.plan || sub.cancels_at !== null)
+    return null;
+  if (!knows) return told;
+  if (!sub.scheduled_plan) return told.seen ? null : told;
+  if (sub.scheduled_plan !== told.plan) return null;
+  if (
+    sub.scheduled_at !== null &&
+    told.at !== null &&
+    formatDate(sub.scheduled_at) !== formatDate(told.at)
+  )
+    return null;
+  return told.seen ? told : { ...told, seen: true };
 }

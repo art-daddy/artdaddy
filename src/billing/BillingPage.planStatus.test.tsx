@@ -30,6 +30,7 @@ vi.mock("./openLink", async (importOriginal) => ({
 }));
 
 import {
+  deferred,
   DOWNGRADE,
   endBilling,
   harness,
@@ -43,7 +44,7 @@ import BillingPage from "./BillingPage";
 import { formatDate } from "./format";
 import { __resetIntents } from "./intents";
 import { SUPPORT } from "./messages";
-import type { BillingState, SubscriptionView } from "./types";
+import type { BillingState, PlanChangeView, SubscriptionView } from "./types";
 
 const PAST_DUE = stateOf("state_past_due");
 const RENEWS_AT = STATE_SUBSCRIBED.subscription!.renews_at!;
@@ -207,16 +208,40 @@ describe("what the screen said when the person moved down a plan stays only whil
   /** Any of those words. */
   const TOLD = /will switch to|until then/;
 
-  /** The downgrade dialog's confirm: the server makes the switch for `effective`, and the account then reads `after`. */
-  async function moveDown(h: Harness, effective: number | null, after: BillingState) {
-    h.api.previewChange.mockResolvedValue({ ...PREVIEW_DOWNGRADE, effective_at: effective });
-    h.api.changePlan.mockResolvedValue({ ...DOWNGRADE, effective_at: effective });
+  /** The downgrade dialog's confirm, from the plan `from`: the server makes the switch for `effective`, and the account
+   *  then reads `after`. */
+  async function confirmMove(
+    h: Harness,
+    effective: number | null,
+    after: BillingState,
+    from = STATE_SUBSCRIBED.subscription!.plan!,
+  ) {
+    h.api.previewChange.mockResolvedValue({
+      ...PREVIEW_DOWNGRADE,
+      from_plan: from,
+      effective_at: effective,
+    });
+    h.api.changePlan.mockResolvedValue({ ...DOWNGRADE, from_plan: from, effective_at: effective });
     h.api.refresh.mockResolvedValue(after);
     await act(async () => {
       await h.s().downgrade(LOWEST.key);
     });
     expect(h.api.changePlan).toHaveBeenCalledTimes(1);
+    expect(h.s().state).toBe(after);
+  }
+
+  /** The same, and the screen says what the server did. */
+  async function moveDown(h: Harness, effective: number | null, after: BillingState) {
+    await confirmMove(h, effective, after);
     expect(screen.getByText(toldAt(effective))).toBeInTheDocument();
+  }
+
+  /** Wait out the read the screen asks for as it opens, so the next read is one the test sets up. */
+  async function settle(h: Harness) {
+    await act(async () => {
+      await h.s().refresh({ quiet: true });
+    });
+    h.api.refresh.mockClear();
   }
 
   /** The person comes back to the window, and the account now reads `state`. */
@@ -270,6 +295,113 @@ describe("what the screen said when the person moved down a plan stays only whil
     expect(pageText()).not.toMatch(TOLD);
     expect(screen.queryByText(/switches to/)).toBeNull();
     expect(rowValue("Renews on")).toBe(formatDate(RENEWS_AT));
+  });
+
+  // The account as read after the move says something else than what the screen would say: its own lines speak.
+  const A_WEEK_LATER = RENEWS_AT + 7 * 24 * 3600;
+  const LATER_SWITCH = onStatus("active", {
+    scheduled_plan: LOWEST.key,
+    scheduled_at: A_WEEK_LATER,
+  });
+  const showsLaterSwitch = () =>
+    expect(
+      screen.getByText(`Your plan switches to ${LOWEST.label} on ${formatDate(A_WEEK_LATER)}.`),
+    ).toBeInTheDocument();
+
+  it.each<[string, string, BillingState, () => void]>([
+    [
+      "another switch of plan",
+      "max",
+      onStatus("active", { plan: "max", scheduled_plan: "pro", scheduled_at: RENEWS_AT }),
+      () =>
+        expect(
+          screen.getByText(`Your plan switches to Pro on ${formatDate(RENEWS_AT)}.`),
+        ).toBeInTheDocument(),
+    ],
+    ["this switch on another day", "pro", LATER_SWITCH, showsLaterSwitch],
+    [
+      "the plan set to end on that day",
+      "pro",
+      stateOf("state_cancelling"),
+      () => expect(rowValue("Ends on")).toBe(formatDate(RENEWS_AT)),
+    ],
+  ])(
+    "says nothing of it when the read after the move shows %s",
+    async (_, from, after, ownLine) => {
+      const { h } = await open(onStatus("active", { plan: from }));
+      await confirmMove(h, RENEWS_AT, after, from);
+      ownLine();
+      expect(pageText()).not.toMatch(TOLD);
+    },
+  );
+
+  it("says it when the move replaces a switch set before, as the read after it shows", async () => {
+    const { h } = await open(
+      onStatus("active", { plan: "max", scheduled_plan: "pro", scheduled_at: RENEWS_AT }),
+    );
+    await confirmMove(
+      h,
+      RENEWS_AT,
+      onStatus("active", { plan: "max", scheduled_plan: LOWEST.key, scheduled_at: RENEWS_AT }),
+      "max",
+    );
+    expect(screen.getByText(toldAt(RENEWS_AT))).toBeInTheDocument();
+    expect(
+      screen.getByText(`Your plan switches to ${LOWEST.label} on ${formatDate(RENEWS_AT)}.`),
+    ).toBeInTheDocument();
+  });
+
+  it.each<[string, BillingState, () => void]>([
+    ["the payment failed", PAST_DUE, () => expect(rowValue("Payment")).toBe("Overdue")],
+    ["this switch on another day", LATER_SWITCH, showsLaterSwitch],
+  ])(
+    "does not say it when the server's answer comes back after a read that shows %s",
+    async (_, read, ownLine) => {
+      const { h } = await open(STATE_SUBSCRIBED);
+      await settle(h);
+      const answer = deferred<PlanChangeView>();
+      h.api.previewChange.mockResolvedValue({ ...PREVIEW_DOWNGRADE, effective_at: RENEWS_AT });
+      h.api.changePlan.mockReturnValueOnce(answer.promise);
+      h.api.refresh.mockResolvedValueOnce(read).mockRejectedValueOnce(new Error("offline"));
+      let moving!: Promise<void>;
+      await act(async () => {
+        moving = h.s().downgrade(LOWEST.key);
+      });
+      await waitFor(() => expect(h.api.changePlan).toHaveBeenCalledTimes(1));
+      h.advance(10_000);
+      fireEvent(window, new Event("focus")); // the person comes back while the move is out
+      await waitFor(() => expect(h.s().state).toBe(read));
+      await act(async () => {
+        answer.resolve({ ...DOWNGRADE, effective_at: RENEWS_AT });
+        await moving;
+      });
+      expect(h.api.refresh).toHaveBeenCalledTimes(2); // the window's read, and the one after the move, which failed
+      expect(h.s().state).toBe(read);
+      ownLine();
+      expect(pageText()).not.toMatch(TOLD);
+    },
+  );
+
+  it("keeps it, and the switch, when a read asked for before the move comes back after the read that showed it", async () => {
+    const { h } = await open(STATE_SUBSCRIBED);
+    await settle(h);
+    const older = deferred<BillingState>();
+    h.api.refresh.mockReturnValueOnce(older.promise);
+    h.advance(10_000);
+    fireEvent(window, new Event("focus"));
+    await waitFor(() => expect(h.api.refresh).toHaveBeenCalledTimes(1));
+    const after = switchSet("active");
+    await moveDown(h, RENEWS_AT, after);
+    const said = pageText();
+    await act(async () => {
+      older.resolve(STATE_SUBSCRIBED);
+    });
+    expect(h.s().state).toBe(after);
+    expect(pageText()).toBe(said);
+    expect(screen.getByText(toldAt(RENEWS_AT))).toBeInTheDocument();
+    expect(
+      screen.getByText(`Your plan switches to ${LOWEST.label} on ${formatDate(RENEWS_AT)}.`),
+    ).toBeInTheDocument();
   });
 });
 

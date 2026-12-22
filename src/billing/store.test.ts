@@ -558,6 +558,36 @@ describe("reading the account", () => {
     await h.s().refresh({ force: true });
     expect(h.s().state).toEqual(STATE_SUBSCRIBED);
   });
+
+  it("never shows a read over one asked for after it: a slow first read still ends the loading, and no more", async () => {
+    const h = harness();
+    const first = deferred<BillingState>();
+    h.api.state.mockReturnValueOnce(first.promise);
+    h.api.refresh.mockResolvedValue(STATE_SUBSCRIBED);
+    const opening = h.s().load();
+    await h.s().refresh({ force: true }); // the person came back to the window while the screen was opening
+    expect(h.s().state).toEqual(STATE_SUBSCRIBED);
+    first.resolve(STATE_NEW);
+    await opening;
+    expect(h.s()).toMatchObject({ plans: PLANS, loading: false, state: STATE_SUBSCRIBED });
+  });
+
+  it("never undoes what an action's answer showed with a read asked for while the action was out", async () => {
+    const h = await loaded(stateOf("state_scheduled_downgrade"));
+    const keeping = deferred<BillingState>();
+    h.api.cancelScheduledChange.mockReturnValueOnce(keeping.promise);
+    const older = deferred<BillingState>();
+    h.api.refresh.mockReturnValueOnce(older.promise);
+    const keep = h.s().keepPlan();
+    const reading = h.s().refresh({ force: true });
+    expect(h.api.refresh).toHaveBeenCalledTimes(1); // asked for while the keep is out
+    keeping.resolve(stateOf("state_after_cancelling_the_change"));
+    await keep;
+    older.resolve(stateOf("state_scheduled_downgrade"));
+    await reading;
+    expect(h.s().state).toEqual(stateOf("state_after_cancelling_the_change"));
+    expect(h.s().notice).toMatch(/stay as it is/);
+  });
 });
 
 // The top bar's read of whether the account has a plan (art-daddy/backlog#846, round 4): the fast read alone, with the plans

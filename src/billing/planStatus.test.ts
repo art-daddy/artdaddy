@@ -4,7 +4,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
 import { formatDate } from "./format";
-import { planFact, scheduledSwitchSentence, switchStillBacked } from "./planStatus";
+import { planFact, scheduledSwitchSentence, toldSwitchAfter } from "./planStatus";
 
 const OWED = ["past_due", "on_hold"];
 const KNOWN = ["active", ...OWED, "paused", "pending", "cancelled", "expired", "failed"];
@@ -114,53 +114,95 @@ it("names the plan a switch goes to in every status, and says nothing of a switc
   );
 });
 
-// What the person was told when they set a switch of plan names the switch and its date; each read of the account
-// after it says whether that still stands.
+// What the person was told when they set a switch of plan names the switch and its day; each read of the account after
+// it says whether that still stands.
 describe("a switch of plan the person was told about", () => {
   const key = fc.constantFrom("starter", "pro", "max");
+  const LABEL: Record<string, string> = { starter: "Starter", pro: "Pro", max: "Max" };
+  const day = fc.integer({ min: 1_577_836_800, max: 2_208_988_800 });
+  const told = fc.record({ plan: key, at: fc.option(day, { nil: null }), seen: fc.boolean() });
   const read = fc.record({
     status,
     plan: fc.option(key, { nil: null }),
+    cancels_at: when,
     scheduled_plan: fc.option(key, { nil: null }),
+    scheduled_at: when,
   });
-  const before = fc.option(read, { nil: null });
+  // A read the switch could stand on: an active plan that is not set to end.
+  const live = read.map((r) => ({ ...r, status: "active", cancels_at: null }));
 
-  it("is backed by no plan that is not active, and by no plan at all", () => {
+  it("does not stand on no read, a plan that is not active, a plan already switched, or one set to end", () => {
     fc.assert(
-      fc.property(before, read, key, (previous, next, to) => {
-        fc.pre(next.status !== "active");
-        expect(switchStillBacked(previous, next, to)).toBe(false);
-        expect(switchStillBacked(previous, null, to)).toBe(false);
+      fc.property(told, read, day, fc.boolean(), (t, r, end, knows) => {
+        expect(toldSwitchAfter(t, null, knows)).toBeNull();
+        if (r.status !== "active") expect(toldSwitchAfter(t, r, knows)).toBeNull();
+        const active = { ...r, status: "active" };
+        expect(toldSwitchAfter(t, { ...active, plan: t.plan }, knows)).toBeNull();
+        expect(toldSwitchAfter(t, { ...active, cancels_at: end }, knows)).toBeNull();
       }),
     );
   });
 
-  it("is backed by no plan that is already the one it switches to", () => {
+  it("stands on a read asked for before it was set, whatever switch that read shows, and is not seen by it", () => {
     fc.assert(
-      fc.property(before, read, key, (previous, next, to) => {
-        expect(switchStillBacked(previous, { ...next, plan: to }, to)).toBe(false);
+      fc.property(told, live, (t, r) => {
+        fc.pre(r.plan !== t.plan);
+        expect(toldSwitchAfter(t, r, false)).toBe(t);
       }),
     );
   });
 
-  it("is backed by an active plan that has the switch set", () => {
+  it("does not stand on a read from after it that shows another switch", () => {
     fc.assert(
-      fc.property(before, read, key, (previous, next, to) => {
-        fc.pre(next.plan !== to);
-        expect(
-          switchStillBacked(previous, { ...next, status: "active", scheduled_plan: to }, to),
-        ).toBe(true);
+      fc.property(told, live, key, (t, r, other) => {
+        fc.pre(r.plan !== t.plan && other !== t.plan);
+        expect(toldSwitchAfter(t, { ...r, scheduled_plan: other }, true)).toBeNull();
       }),
     );
   });
 
-  it("is still backed by an active read without the switch until a read has shown it, and not after", () => {
+  it("does not stand on a read from after it that shows this switch on another day", () => {
     fc.assert(
-      fc.property(before, read, key, (previous, next, to) => {
-        fc.pre(next.plan !== to && next.scheduled_plan !== to);
-        const shown = previous !== null && previous.scheduled_plan === to;
-        expect(switchStillBacked(previous, { ...next, status: "active" }, to)).toBe(!shown);
+      fc.property(told, live, day, day, (t, r, at, other) => {
+        fc.pre(r.plan !== t.plan && formatDate(other) !== formatDate(at));
+        const onAnotherDay = { ...r, scheduled_plan: t.plan, scheduled_at: other };
+        expect(toldSwitchAfter({ ...t, at }, onAnotherDay, true)).toBeNull();
       }),
     );
+  });
+
+  it("stands on a read from after it that shows this switch, and is seen; the screen's line then names this plan and day", () => {
+    fc.assert(
+      fc.property(told, live, fc.boolean(), (t, r, dated) => {
+        fc.pre(r.plan !== t.plan);
+        const shows = { ...r, scheduled_plan: t.plan, scheduled_at: dated ? t.at : null };
+        expect(toldSwitchAfter(t, shows, true)).toEqual({ ...t, seen: true });
+        const line = scheduledSwitchSentence(shows, LABEL[t.plan]);
+        expect(line).toContain(LABEL[t.plan]);
+        if (shows.scheduled_at !== null) expect(line).toContain(formatDate(shows.scheduled_at));
+      }),
+    );
+  });
+
+  it("stands on a read from after it without a switch until a read has shown it, and not after", () => {
+    fc.assert(
+      fc.property(told, live, (t, r) => {
+        fc.pre(r.plan !== t.plan);
+        expect(toldSwitchAfter(t, { ...r, scheduled_plan: null }, true)).toBe(t.seen ? null : t);
+      }),
+    );
+  });
+
+  it("compares days as the screen shows them: the same day to another second stands, the next day does not", () => {
+    const t = { plan: "starter", at: 1_802_592_000, seen: false };
+    const on = (at: number) => ({
+      status: "active",
+      plan: "pro",
+      cancels_at: null,
+      scheduled_plan: "starter",
+      scheduled_at: at,
+    });
+    expect(toldSwitchAfter(t, on(t.at + 60), true)).toEqual({ ...t, seen: true });
+    expect(toldSwitchAfter(t, on(t.at + 24 * 3600), true)).toBeNull();
   });
 });
