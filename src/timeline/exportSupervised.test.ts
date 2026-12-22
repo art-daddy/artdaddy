@@ -16,7 +16,7 @@ import { agentToolContext } from "../tools/agentStore";
 import type { CommandResult, CommandRunner } from "../tools/command";
 import type { ClientToolContext } from "../tools/context";
 import { __resetProjectJobs, openProjectJobs } from "../tools/genJobs";
-import { registerLibraryClip } from "../tools/import";
+import { registerLibraryClip, stageByPath } from "../tools/import";
 import { __resetJobSupervisor, __setJobSupervisor, supervisedRunner } from "../tools/jobSupervisor";
 import { joinPath, ProjectStoreAccess } from "../tools/store";
 import { endProjectSession } from "../tools/coordinator";
@@ -45,7 +45,9 @@ import { findChip, markChipSuspect, type ChipVerdict } from "./chipTest";
 import oldTable from "./__fixtures__/chooseEncoder.golden.json";
 import { combinations, readTable, type Table } from "./__fixtures__/chooseEncoderTable";
 import { amd, harness, nvidia, type Behaviour } from "../test/chipHarness";
+import { encoderEnd, SILENT_CRASH } from "../test/chipExportKit";
 import { CHIP_MAKERS, SIZE_CLASSES } from "./exportEncoder";
+import { EXPORT_CHIPS } from "../api/exportVocabulary";
 import { setCanvasTool } from "./ops";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -877,7 +879,8 @@ describe("the graphics chip, from the export tool to the card", () => {
 
   // The number is what the server is told of a chip test: the maker and the class in one whole number. Written out, so that a class
   // added later without a number of its own, or a number two classes share, is a failure here and not a report nobody can read.
-  it("numbers every test by maker and class: 1 to 3 at 1080p, 11 to 13 at 4K, 21 to 23 at 4K 60, and no two the same", () => {
+  // A maker the server's list does not name yet (a Mac's chip) is told by its class alone: the server learns a fact before an app sends it.
+  it("numbers every test by maker and class: 1 to 3 at 1080p, 11 to 13 at 4K, 21 to 23 at 4K 60, no two the same, and a maker the server does not list yet by its class alone", () => {
     const numbers = Object.fromEntries(
       CHIP_MAKERS.flatMap((maker) =>
         SIZE_CLASSES.map((sizeClass) => [`${maker}/${sizeClass}`, makerCode(maker, sizeClass)]),
@@ -893,8 +896,22 @@ describe("the graphics chip, from the export tool to the card", () => {
       "intel/hd": 3,
       "intel/uhd": 13,
       "intel/uhd60": 23,
+      "apple/hd": 0,
+      "apple/uhd": 10,
+      "apple/uhd60": 20,
     });
     expect(new Set(Object.values(numbers)).size).toBe(Object.values(numbers).length);
+  });
+
+  // The same rule walked over every maker and class against the server's own list (api/exportVocabulary.ts), so it holds the day the
+  // table above is rewritten: the ones digit names a maker exactly when the server lists that maker.
+  it("names a chip's maker in the trace only when the server's list names it", () => {
+    for (const maker of CHIP_MAKERS)
+      for (const sizeClass of SIZE_CLASSES)
+        expect(
+          makerCode(maker, sizeClass) % 10 !== 0,
+          `${maker}/${sizeClass} names its maker only when the server lists it`,
+        ).toBe((EXPORT_CHIPS as readonly string[]).includes(maker));
   });
 
   // A 3840 by 2160 project at 60 frames a second, through the real lookup, the real choice and the real command: the chip is used
@@ -994,6 +1011,204 @@ describe("the graphics chip, from the export tool to the card", () => {
     expect(await t.fs.exists("C:/Users/test/Downloads/long.mp4")).toBe(true);
   });
 
+  describe("a Mac's own chip (art-daddy/backlog#597)", () => {
+    const appleChip = (): ChipVerdict => ({
+      maker: "apple",
+      adapter: { maker: "apple", device: "1b588bb3", driver: "15.7.3" },
+      sizeClass: "hd",
+      ok: true,
+      result: "passed",
+      ssimMilli: 905,
+      ms: 1400,
+    });
+    // VideoToolbox's own words when the Mac cannot give it the encoder (read from a GitHub Intel Mac runner, which has none).
+    const NO_SESSION =
+      "native render failed: [h264_videotoolbox @ 0x7fee3df0b640] Cannot create compression session: -12908\n";
+
+    it("runs a long export on the Mac's encoder, and its report leaves out the encoder, chip and maker the server does not list yet", async () => {
+      const t = await longProject();
+      vi.mocked(findChip).mockResolvedValue({
+        chip: appleChip(),
+        events: [{ maker: "apple", sizeClass: "hd", result: "passed", ms: 1400, ssimMilli: 905 }],
+      });
+      const started = await t.exportNow("long");
+      await flush();
+      const spec = t.jobs.submitted.at(-1)!;
+      expect(started.ok, JSON.stringify(started)).toBe(true);
+      expect(codec(spec)).toBe("h264_videotoolbox");
+      expect(spec.args).not.toContain("libx264");
+      // The media engine or nothing: a Mac without it fails, and Try again uses the processor (the next journey).
+      expect(spec.args).not.toContain("-allow_sw");
+      expect((spec.meta.telemetry as Any).calibration.encoder).toBe("chip-apple");
+      expect((spec.meta.telemetry as Any).choice).toMatchObject({
+        encoder: "apple",
+        chip: "apple",
+        reason: "chip_default",
+        shown: "fast",
+      });
+      t.jobs.exit(started.job_id, 0);
+      expect((await whenExportEnds(started.job_id))?.state).toBe("done");
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+      const report = reported.at(-1)!;
+      expect(report).toMatchObject({ status: "done", mode_reason: "chip_default" });
+      // The server's list of encoders and chips has no Mac yet, and a value outside it is dropped on the way; the report
+      // leaves the two out itself, so what it sends is what is kept. The chip test's step says its result, class and time
+      // but no maker (0), the same rule: the server and both privacy texts name a maker before an app sends it.
+      expect(report).not.toHaveProperty("encoder");
+      expect(report).not.toHaveProperty("chip");
+      expect((report.trace as Any[]).find((e) => e.e === "chip_test")).toMatchObject({
+        v: "passed",
+        n: 0,
+        m: 1400,
+      });
+    });
+
+    it("replays the journey: the encoder cannot start, the chip is set aside, and one click runs the same export on the processor", async () => {
+      const t = await longProject();
+      const chip = appleChip();
+      vi.mocked(findChip).mockResolvedValue({ chip, events: [] });
+      const started = await t.exportNow("long");
+      await flush();
+      expect(codec(t.jobs.submitted.at(-1)!)).toBe("h264_videotoolbox");
+      t.jobs.exit(started.job_id, -1, NO_SESSION);
+      expect(await whenExportEnds(started.job_id)).toMatchObject({
+        state: "failed",
+        canRetry: true,
+        chipFailed: true,
+      });
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+      expect(markChipSuspect).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(markChipSuspect).mock.calls[0][0]).toEqual(chip.adapter);
+      expect(reported.at(-1)).toMatchObject({ status: "failed" });
+      expect(reported.at(-1)).not.toHaveProperty("encoder");
+      expect(story(reported.at(-1)!)).toEqual(expect.arrayContaining(["chip_failed:chip"]));
+      expect((reported.at(-1)!.trace as Any[]).find((e) => e.e === "chip_failed")).toMatchObject({
+        n: 0,
+      });
+
+      await retryExport(started.job_id);
+      await flush();
+      expect(codec(t.jobs.submitted.at(-1)!)).toBe("libx264");
+      const second = listExportRecords().at(-1)!;
+      t.jobs.exit(second.job_id, 0);
+      expect((await whenExportEnds(second.job_id))?.state).toBe("done");
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+      expect(reported.at(-1)).toMatchObject({ status: "done", encoder: "x264" });
+      expect(await t.fs.exists("C:/Users/test/Downloads/long.mp4")).toBe(true);
+    });
+
+    // Review 187 (B2): the Mac's encoder can die printing nothing. What the run then reports names no encoder (the one worker's
+    // exit, or on the streamed engine a part whose pipe found the encoder gone): the app process's own word on how the encoder
+    // ended is what tells the chip's failure from any other. These are the journeys the person sees when the app does not start
+    // the export again by itself (this block's switch is off): the card's one click, on the processor.
+    it.each([
+      ["in one pass", "file-sequence-v1", SILENT_CRASH["file-sequence-v1"]],
+      ["on the streamed engine", "partition-pipes-v1", SILENT_CRASH["partition-pipes-v1"]],
+      [
+        "on the streamed engine, where it ended with an error before anything else was stopped",
+        "partition-pipes-v1",
+        encoderEnd("failed", true, "exit 187") +
+          "native streaming render failed: producer 3 failed: The pipe is being closed. (os error 232)\n",
+      ],
+    ] as const)(
+      "sets the chip aside when its encoder dies printing nothing %s, and one click runs the same export on the processor",
+      async (_where, engine, stderr) => {
+        const t = await longProject();
+        // The process writes its file where the export's stage is, on either engine.
+        t.jobs.onStart = (spec) => t.fs.writeTextFile(String(spec.meta.stagePath), "a whole video");
+        useExportJob.getState().setEngine(engine);
+        const chip = appleChip();
+        vi.mocked(findChip).mockResolvedValue({ chip, events: [] });
+        const started = await t.exportNow("long");
+        await flush();
+        expect((t.jobs.submitted.at(-1)!.meta.telemetry as Any).choice.encoder).toBe("apple");
+        t.jobs.exit(started.job_id, -1, stderr);
+        expect(await whenExportEnds(started.job_id)).toMatchObject({
+          state: "failed",
+          canRetry: true,
+          chipFailed: true,
+        });
+        await whenExportsSettle();
+        await whenExportTelemetrySettles();
+        expect(markChipSuspect).toHaveBeenCalledTimes(1);
+        expect(vi.mocked(markChipSuspect).mock.calls[0][0]).toEqual(chip.adapter);
+        expect(story(reported.at(-1)!)).toEqual(expect.arrayContaining(["chip_failed:chip"]));
+
+        // The lookup still says the chip is fine (a cached pass): Try again must not choose it again.
+        await retryExport(started.job_id);
+        await flush();
+        const again = t.jobs.submitted.at(-1)!;
+        expect((again.meta.telemetry as Any).choice).toMatchObject({ encoder: "x264" });
+        expect(JSON.stringify([again.args, again.steps ?? []])).not.toContain("h264_videotoolbox");
+        const second = listExportRecords().at(-1)!;
+        t.jobs.exit(second.job_id, 0);
+        expect((await whenExportEnds(second.job_id))?.state).toBe("done");
+        await whenExportsSettle();
+        expect(await t.fs.exists("C:/Users/test/Downloads/long.mp4")).toBe(true);
+      },
+    );
+
+    it("reads the encoder's own words wherever they are in what the app process kept, not only in the excerpt a failure carries", async () => {
+      const t = await longProject();
+      const chip = appleChip();
+      vi.mocked(findChip).mockResolvedValue({ chip, events: [] });
+      const started = await t.exportNow("long");
+      await flush();
+      // A run whose sources warned a lot before and after the encoder's own error: the failure's words keep the start and the end.
+      const warnings = (n: number) =>
+        Array.from(
+          { length: n },
+          (_, i) => `[mov,mp4,m4a @ 0x61] stream 0, packet ${i}: non-monotonic DTS\n`,
+        ).join("");
+      const stderr =
+        warnings(40) +
+        "[h264_videotoolbox @ 0x7fee3df0b640] Error encoding frame: -12902\n" +
+        warnings(40) +
+        encoderEnd("failed", true, "exit 1") +
+        "native render failed: worker exited with exit status: 1\n";
+      t.jobs.exit(started.job_id, -1, stderr);
+      const failed = await whenExportEnds(started.job_id);
+      expect(failed?.error, "the excerpt leaves the encoder's line out").not.toMatch(
+        /videotoolbox/i,
+      );
+      expect(failed).toMatchObject({ state: "failed", chipFailed: true });
+      await whenExportsSettle();
+      expect(markChipSuspect).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      [
+        "a part that failed first, the encoder stopped for it",
+        encoderEnd("stopped", true, "signal 9") +
+          "native streaming render failed: producer 2 failed: worker exited with exit status: 1\n",
+      ],
+      [
+        "an earlier line a worker printed that looks like the app process's own (the app process's last word is what counts)",
+        "[mov,mp4,m4a @ 0x61] could not find codec parameters: " +
+          encoderEnd("faulted") +
+          encoderEnd("stopped", true, "signal 9") +
+          "native streaming render failed: producer 2 failed: worker exited with exit status: 1\n",
+      ],
+    ])("does not blame the chip for %s", async (_name, stderr) => {
+      const t = await longProject();
+      useExportJob.getState().setEngine("partition-pipes-v1");
+      vi.mocked(findChip).mockResolvedValue({ chip: appleChip(), events: [] });
+      const started = await t.exportNow("long");
+      await flush();
+      t.jobs.exit(started.job_id, -1, stderr);
+      const failed = await whenExportEnds(started.job_id);
+      expect(failed?.state).toBe("failed");
+      expect(failed?.chipFailed).toBeUndefined();
+      await whenExportsSettle();
+      await whenExportTelemetrySettles();
+      expect(markChipSuspect).not.toHaveBeenCalled();
+      expect(story(reported.at(-1)!)).not.toContain("chip_failed:chip");
+    });
+  });
+
   // Found by review: any "the render failed" used to be the chip's fault. A broken source file fails an export the same way on
   // any encoder, and the person is better served by the real reason than by a chip set aside for a day for nothing.
   it.each([
@@ -1081,6 +1296,296 @@ describe("the graphics chip, from the export tool to the card", () => {
 });
 
 describe("an export outlives a crash of the page", () => {
+  it("keeps the recovered export while the reopened project copies a file", async () => {
+    const t = await setup(true);
+    const submitted = await t.exportNow();
+    await flush();
+    pageCrashes(t.jobs);
+    await resetTestDocuments();
+    const recovered = t.nextPage();
+    let letExportFinish!: () => void;
+    let letCopyFinish!: () => void;
+    const exportWait = new Promise<void>((r) => (letExportFinish = r));
+    const copyWait = new Promise<void>((r) => (letCopyFinish = r));
+    let exportHashing = false;
+    let checkingCopyDestination = false;
+    const probe = recovered.store.probeMedia.bind(recovered.store);
+    const hashSpy = vi.spyOn(recovered.store, "probeMedia").mockImplementation(async (...args) => {
+      if (args[0] === DEST && args[1] === 0) {
+        exportHashing = true;
+        await exportWait;
+      }
+      return probe(...args);
+    });
+    const incoming = `${DIR}/library/.incoming-take`;
+    let copying: ReturnType<typeof registerLibraryClip> | undefined;
+    let recoveredRef: string | undefined;
+    try {
+      // The recovered export links its file under the lock a project without an open document takes...
+      t.jobs.exit(submitted.job_id, 0);
+      expect(await adoptExports({ contextFor: () => recovered })).toBe(1);
+      await vi.waitFor(() => expect(exportHashing).toBe(true));
+      // ...while the project opens again and a copy into it waits on its destination in the document's gate.
+      registerTestDocument(DIR);
+      const editor = t.nextPage().store;
+      await t.fs.writeTextFile(incoming, "new take");
+      const stage = await stageByPath(editor, incoming, true);
+      const copyDest = `${DIR}/library/media_${stage.id12}.mp4`;
+      const exists = editor.exists.bind(editor);
+      vi.spyOn(editor, "exists").mockImplementation(async (path) => {
+        if (path === copyDest) {
+          checkingCopyDestination = true;
+          await copyWait;
+        }
+        return exists(path);
+      });
+      copying = registerLibraryClip(editor, stage, "take.mp4", "video");
+      await vi.waitFor(() => expect(checkingCopyDestination).toBe(true));
+      letExportFinish();
+      await vi.waitFor(async () =>
+        expect((await editor.listClips()).some((row) => row.path === DEST)).toBe(true),
+      );
+      await whenExportsSettle();
+      recoveredRef = listExportRecords().find((row) => row.job_id === submitted.job_id)?.mediaRef;
+      expect(recoveredRef).toMatch(/^media_/);
+      expect(await editor.resolveMediaRef(recoveredRef!)).toBe(DEST);
+      expect(await t.fs.readTextFile(DEST)).toBe("a whole video");
+    } finally {
+      letExportFinish();
+      letCopyFinish();
+      await copying;
+      hashSpy.mockRestore();
+    }
+    // The copy's row joins the export's: the export is still in the library, and its reference still finds the file.
+    const imported = (await copying)!;
+    const rows = await t.store.listClips();
+    expect(await t.fs.readTextFile(joinPath(DIR, imported.path))).toBe("new take");
+    expect({
+      catalog: rows.map((row) => row.path).sort(),
+      recoveredMedia: await t.store.resolveMediaRef(recoveredRef!),
+    }).toEqual({ catalog: [DEST, imported.path].sort(), recoveredMedia: DEST });
+  });
+
+  /** A recovered export's catalog write that could not replace library.json (another handle denied it) goes to the
+   *  file in place, which empties it before it fills it, while a copy into the reopened project reads the catalog for
+   *  its row. With `writerGoesOn`, the in-place write finishes once a read has found the file empty; without it, it
+   *  stays cut short until `finishDirectWrite`, past every wait of the copy's read. The schedule is review-r2's of the
+   *  0.32.2 resolution (F2), where the in-place write went on only once the copy set the catalog aside or wrote its
+   *  own, so a copy that waits for the write to finish never saw it finish. */
+  async function copyDuringInPlaceCatalogWrite(writerGoesOn: boolean, stablePrefix = false) {
+    const t = await setup(true);
+    const catalog = `${DIR}/internals/library.json`;
+    const priorSpool = `${DIR}/library/.incoming-kept`;
+    await t.fs.writeTextFile(priorSpool, "earlier take");
+    const keptStage = await stageByPath(t.store, priorSpool, true);
+    const kept = await registerLibraryClip(t.store, keptStage, "kept.mp4", "video");
+    const keptAbs = joinPath(DIR, kept.path);
+    const submitted = await t.exportNow();
+    await flush();
+    pageCrashes(t.jobs);
+    await resetTestDocuments();
+    const recovered = t.nextPage();
+    let letExportFinish!: () => void;
+    let letCopyFinish!: () => void;
+    let finishDirectWrite!: () => void;
+    let directWriteFinished!: () => void;
+    const holdExport = new Promise<void>((r) => (letExportFinish = r));
+    const holdCopy = new Promise<void>((r) => (letCopyFinish = r));
+    const holdDirectWrite = new Promise<void>((r) => (finishDirectWrite = r));
+    const directWriteDone = new Promise<void>((r) => (directWriteFinished = r));
+    let exportHashing = false;
+    let copyWaiting = false;
+    let replaceFailed = false;
+    let truncated = false;
+    const probe = recovered.store.probeMedia.bind(recovered.store);
+    const hashSpy = vi.spyOn(recovered.store, "probeMedia").mockImplementation(async (...args) => {
+      if (args[0] === DEST && args[1] === 0) {
+        exportHashing = true;
+        await holdExport;
+      }
+      return probe(...args);
+    });
+    const rename = t.fs.rename.bind(t.fs);
+    const renameSpy = vi.spyOn(t.fs, "rename").mockImplementation(async (from, to) => {
+      if (to === catalog && !replaceFailed && t.fs.files.get(from)?.includes(DEST)) {
+        replaceFailed = true;
+        throw new Error("EBUSY: another handle denied replacement of library.json");
+      }
+      if (from === catalog && truncated) {
+        finishDirectWrite();
+        await directWriteDone;
+      }
+      if (stablePrefix && (from === catalog || to === catalog)) {
+        throw new Error("EBUSY: a handle permits read and write, but not deletion or replacement");
+      }
+      await rename(from, to);
+    });
+    const write = t.fs.writeTextFile.bind(t.fs);
+    const writeSpy = vi.spyOn(t.fs, "writeTextFile").mockImplementation(async (path, contents) => {
+      if (path === catalog && replaceFailed && !truncated && contents.includes(DEST)) {
+        await write(path, stablePrefix ? contents.slice(0, 16) : "");
+        truncated = true;
+        await holdDirectWrite;
+        await write(path, contents);
+        directWriteFinished();
+        return;
+      }
+      if (path.startsWith(`${DIR}/internals/library.tmp-`) && contents.includes('"take.mp4"')) {
+        finishDirectWrite();
+        await directWriteDone;
+      }
+      await write(path, contents);
+    });
+    const read = t.fs.readTextFile.bind(t.fs);
+    const readSpy = vi.spyOn(t.fs, "readTextFile").mockImplementation(async (path) => {
+      const text = await read(path);
+      if (writerGoesOn && path === catalog && truncated) finishDirectWrite();
+      return text;
+    });
+    let copying: ReturnType<typeof registerLibraryClip> | undefined;
+    const done = async () => {
+      letExportFinish();
+      letCopyFinish();
+      finishDirectWrite();
+      await copying?.catch(() => undefined);
+      await whenExportsSettle();
+      for (const spy of [hashSpy, renameSpy, writeSpy, readSpy]) spy.mockRestore();
+    };
+    try {
+      t.jobs.exit(submitted.job_id, 0);
+      expect(await adoptExports({ contextFor: () => recovered })).toBe(1);
+      await vi.waitFor(() => expect(exportHashing).toBe(true));
+      registerTestDocument(DIR);
+      const editor = t.nextPage().store;
+      if (stablePrefix) {
+        const editorRead = editor.readText.bind(editor);
+        let busy = true;
+        vi.spyOn(editor, "readText").mockImplementation(async (path) => {
+          if (path === catalog && busy) {
+            busy = false;
+            throw new Error("EBUSY: a sharing violation on the first catalog read");
+          }
+          return editorRead(path);
+        });
+      }
+      const incoming = `${DIR}/library/.incoming-take`;
+      await t.fs.writeTextFile(incoming, "new take");
+      const stage = await stageByPath(editor, incoming, true);
+      const copyDest = `${DIR}/library/media_${stage.id12}.mp4`;
+      const exists = editor.exists.bind(editor);
+      vi.spyOn(editor, "exists").mockImplementation(async (path) => {
+        if (path === copyDest) {
+          copyWaiting = true;
+          await holdCopy;
+        }
+        return exists(path);
+      });
+      copying = registerLibraryClip(editor, stage, "take.mp4", "video");
+      let copyRefused = false;
+      copying.catch(() => {
+        copyRefused = true;
+      });
+      await vi.waitFor(() => expect(copyWaiting || copyRefused).toBe(true));
+      letExportFinish();
+      await vi.waitFor(() => expect(truncated).toBe(true));
+      if (copyRefused) finishDirectWrite();
+      letCopyFinish();
+      return {
+        t,
+        editor,
+        kept,
+        keptAbs,
+        copyDest,
+        copying,
+        finishDirectWrite,
+        /** Every copy of the catalog set aside as damaged. */
+        setAside: () => [...t.fs.files.keys()].filter((k) => k.startsWith(`${catalog}.corrupt-`)),
+        done,
+      };
+    } catch (e) {
+      await done();
+      throw e;
+    }
+  }
+
+  it("keeps earlier media when a copy reads the catalog while a recovered export writes it in place", async () => {
+    const race = await copyDuringInPlaceCatalogWrite(true);
+    try {
+      const imported = await race.copying;
+      await whenExportsSettle();
+      expect({
+        catalog: (await race.t.store.listClips()).map((row) => row.path).sort(),
+        earlierRef: await race.editor.resolveMediaRef(race.kept.id),
+        earlierBytes: await race.t.fs.readTextFile(race.keptAbs),
+        copiedRef: await race.editor.resolveMediaRef(imported.id),
+        setAside: race.setAside(),
+      }).toEqual({
+        catalog: [race.kept.path, DEST, imported.path].sort(),
+        earlierRef: race.keptAbs,
+        earlierBytes: "earlier take",
+        copiedRef: race.copyDest,
+        setAside: [],
+      });
+    } finally {
+      await race.done();
+    }
+  });
+
+  it("refuses a copy while a recovered export's in-place catalog write stays cut short, and keeps every row", async () => {
+    const race = await copyDuringInPlaceCatalogWrite(false);
+    try {
+      await expect(race.copying).rejects.toMatchObject({ code: "library_unreadable" });
+      race.finishDirectWrite();
+      await whenExportsSettle();
+      expect({
+        catalog: (await race.t.store.listClips()).map((row) => row.path).sort(),
+        earlierRef: await race.editor.resolveMediaRef(race.kept.id),
+        earlierBytes: await race.t.fs.readTextFile(race.keptAbs),
+        setAside: race.setAside(),
+      }).toEqual({
+        catalog: [race.kept.path, DEST].sort(),
+        earlierRef: race.keptAbs,
+        earlierBytes: "earlier take",
+        setAside: [],
+      });
+      // Made again once the write is done, the copy keeps every row.
+      const again = `${DIR}/library/.incoming-again`;
+      await race.t.fs.writeTextFile(again, "new take");
+      const stage = await stageByPath(race.editor, again, true);
+      const imported = await registerLibraryClip(race.editor, stage, "take.mp4", "video");
+      expect({
+        catalog: (await race.t.store.listClips()).map((row) => row.path).sort(),
+        copiedBytes: await race.t.fs.readTextFile(joinPath(DIR, imported.path)),
+      }).toEqual({
+        catalog: [race.kept.path, DEST, imported.path].sort(),
+        copiedBytes: "new take",
+      });
+    } finally {
+      await race.done();
+    }
+  });
+
+  it("does not erase a recovered library when a stable prefix lasts through the retries", async () => {
+    const race = await copyDuringInPlaceCatalogWrite(false, true);
+    try {
+      const imported = await race.copying.catch(() => null);
+      race.finishDirectWrite();
+      await whenExportsSettle();
+      expect({
+        catalog: (await race.t.store.listClips()).map((row) => row.path).sort(),
+        earlierRef: await race.editor.resolveMediaRef(race.kept.id),
+        earlierBytes: await race.t.fs.readTextFile(race.keptAbs),
+        setAside: race.setAside(),
+      }).toEqual({
+        catalog: [race.kept.path, DEST, ...(imported ? [imported.path] : [])].sort(),
+        earlierRef: race.keptAbs,
+        earlierBytes: "earlier take",
+        setAside: [],
+      });
+    } finally {
+      await race.done();
+    }
+  });
   it.each([
     { adopted: false, receiptState: "published" },
     { adopted: true, receiptState: "published" },

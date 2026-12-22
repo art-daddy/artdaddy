@@ -582,6 +582,15 @@ describe("TauriFs", () => {
     expect(fs.remove).not.toHaveBeenCalled();
   });
 
+  it("removeFile asks the command for a file only, so a folder under the name is refused, not removed", async () => {
+    await new TauriFs().removeFile("C:/proj/library/media_x.mp4");
+    expect(invoke).toHaveBeenCalledWith("remove_file", {
+      path: "C:/proj/library/media_x.mp4",
+      fileOnly: true,
+    });
+    expect(fs.remove).not.toHaveBeenCalled();
+  });
+
   it("a native source-lease refusal cannot fall back to unguarded removal", async () => {
     invoke.mockRejectedValueOnce(new Error("path is leased by an active export"));
     await expect(new TauriFs().remove("/p/source.mp4")).rejects.toThrow(

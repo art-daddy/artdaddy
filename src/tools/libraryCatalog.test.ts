@@ -230,3 +230,97 @@ describe("an append to a library that cannot be read", () => {
     expect(idsOn(disk, path)).toEqual(["media_a"]);
   });
 });
+
+// A write of the library that could not replace the file (Windows refuses while another program has it open) goes to
+// the file in place, which empties it before it fills it. An append that read it meanwhile took it for a damaged
+// library, set it aside and started the library again, and every row the writer was writing went from the project
+// (review-r2 of the 0.32.2 resolution, F2). So did one that read it cut short in the same place at every read, as it
+// reads while the writer waits (review r3 of the 0.32.2 resolution, F1). The rule: an append keeps every row of the
+// first read that finds the whole library, and refuses, writing nothing and setting nothing aside, when no read does.
+describe("an append to a library another writer is filling in place", () => {
+  /** A disk whose reads of the library find the texts in `found`, one per read, and then the file itself. */
+  class FillingDisk extends MemFs {
+    found: string[] = [];
+    async readTextFile(p: string): Promise<string> {
+      if (p.endsWith("/library.json") && this.found.length) return this.found.shift()!;
+      return super.readTextFile(p);
+    }
+  }
+  const film = (name: string): LibraryClip => ({
+    id: `media_${name}`,
+    filename: `${name}.mp4`,
+    path: `D:/films/${name}.mp4`,
+    kind: "video",
+    external: true,
+  });
+  let dirs = 0;
+  /** A project of its own whose library lists `clips`, as the writer is writing it. */
+  const project = (disk: FillingDisk, clips: LibraryClip[]) => {
+    const dir = `C:/filling-${++dirs}`;
+    const path = joinPath(dir, INTERNAL_DIR, "library.json");
+    const whole = JSON.stringify({ version: 1, clips, folders: [] }, null, 2);
+    disk.files.set(path, whole);
+    return { store: new ProjectStoreAccess(dir, disk), path, whole };
+  };
+  const appended = (store: ProjectStoreAccess, row: LibraryClip): Promise<unknown> =>
+    openLibraryForAppend(store).then(
+      (library) => library.append(row),
+      (e: unknown) => e,
+    );
+
+  it("keeps every row, from the first read that finds the whole library", async () => {
+    const disk = new FillingDisk();
+    const { store, path, whole } = project(disk, [film("a"), film("b")]);
+    disk.found = ["", whole.slice(0, whole.length / 2)];
+    expect(await appended(store, film("c"))).toBe(true);
+    expect({
+      ids: (JSON.parse(disk.files.get(path)!) as { clips: LibraryClip[] }).clips.map((c) => c.id),
+      files: [...disk.files.keys()],
+    }).toEqual({ ids: ["media_a", "media_b", "media_c"], files: [path] });
+  });
+
+  it.each([
+    ["reads empty at every read", (_whole: string, _read: number): string => ""],
+    [
+      "is cut short in a different place at every read",
+      (whole: string, read: number): string => whole.slice(0, 20 + read),
+    ],
+  ] as const)(
+    "refuses, writes nothing and sets nothing aside, for a library that %s; the next append keeps every row",
+    async (_case, cut) => {
+      const disk = new FillingDisk();
+      const { store, path } = project(disk, [film("a"), film("b")]);
+      const before = new Map(disk.files);
+      disk.found = [0, 1, 2, 3].map((read) => cut(disk.files.get(path)!, read));
+
+      const r = await appended(store, film("c"));
+      expect(new Map(disk.files), "nothing on disk changed").toEqual(before);
+      expect(r).toMatchObject({ code: "library_unreadable" });
+
+      expect(await appended(store, film("c"))).toBe(true);
+      expect(
+        (JSON.parse(disk.files.get(path)!) as { clips: LibraryClip[] }).clips.map((c) => c.id),
+      ).toEqual(["media_a", "media_b", "media_c"]);
+    },
+  );
+
+  it("refuses, writes nothing and sets nothing aside, for text that is the same at every read; the next append once it reads whole keeps every row", async () => {
+    const disk = new FillingDisk();
+    const { store, path, whole } = project(disk, [film("a")]);
+    // A damaged library reads like this, and so does a writer's file cut short while the writer waits: no read tells them
+    // apart.
+    const damaged = '{"version": 1, "clips": [{"id": "media_a"';
+    disk.files.set(path, damaged);
+    const before = new Map(disk.files);
+
+    const r = await appended(store, film("c"));
+    expect(new Map(disk.files), "nothing on disk changed").toEqual(before);
+    expect(r).toMatchObject({ code: "library_unreadable" });
+
+    disk.files.set(path, whole);
+    expect(await appended(store, film("c"))).toBe(true);
+    expect(
+      (JSON.parse(disk.files.get(path)!) as { clips: LibraryClip[] }).clips.map((c) => c.id),
+    ).toEqual(["media_a", "media_c"]);
+  });
+});

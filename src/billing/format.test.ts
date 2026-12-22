@@ -75,6 +75,7 @@ describe("planLabel", () => {
       monthly_credits: 3000,
       price_cents: 3500,
       launch_price_cents: null,
+      includes: [],
     },
   ];
 

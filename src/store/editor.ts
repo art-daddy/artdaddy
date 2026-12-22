@@ -115,6 +115,9 @@ export interface EditorState {
   mediaNames: Record<string, string>;
   /** media id -> "generating" | "failed" for library rows that are not ready. Absent = ready. */
   mediaStatus: Record<string, string>;
+  /** media id -> why its generation failed, as the job recorded it on the library row (failPendingClip), for failed rows
+   *  that recorded a reason. Collected in the same pass as `mediaStatus`, so the two cannot disagree. */
+  mediaErrors: Record<string, string>;
   /** Library ids whose REFERENCED source file is gone. Referenced media lives outside the
    *  project, so the user can move or delete it at any time and nothing here would know.
    *  One place computes it so the library, the timeline and the stage cannot disagree about
@@ -313,6 +316,7 @@ function followMedia(
       if (!live()) return;
       const names: Record<string, string> = {};
       const status: Record<string, string> = {};
+      const errors: Record<string, string> = {};
       const offline = new Set<string>();
       const nextLinked = new Map<string, LibraryClip>();
       for (const c of clips) {
@@ -324,13 +328,20 @@ function followMedia(
         const st = statusOf(c);
         if (st) status[id] = st;
         else delete status[id];
+        if (st === "failed" && typeof c.error === "string" && c.error) errors[id] = c.error;
+        else delete errors[id];
         if (gone.has(c.id)) offline.add(id);
         else offline.delete(id);
         if (c.external) nextLinked.set(id, c);
         else nextLinked.delete(id);
       }
       linked = nextLinked;
-      set({ mediaNames: names, mediaStatus: status, mediaOffline: [...offline] });
+      set({
+        mediaNames: names,
+        mediaStatus: status,
+        mediaErrors: errors,
+        mediaOffline: [...offline],
+      });
       after();
     },
   });
@@ -470,6 +481,7 @@ const editorCreator: StateCreator<EditorState> = (set, get) => {
     clipboard: null,
     mediaNames: {},
     mediaStatus: {},
+    mediaErrors: {},
     mediaOffline: [],
     refreshMedia: () => {
       const store = get().store;
@@ -517,6 +529,7 @@ const editorCreator: StateCreator<EditorState> = (set, get) => {
         dirty: false,
         mediaNames: {},
         mediaStatus: {},
+        mediaErrors: {},
         mediaOffline: [],
         _unsub: null,
         _pending: null,

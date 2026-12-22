@@ -226,7 +226,8 @@ export type CheckId =
   | "craft_main_track_gap"
   | "craft_tiny_clip"
   | "craft_cut_in_word"
-  | "craft_caption_drift";
+  | "craft_caption_drift"
+  | "reply_wording";
 
 /** One check's verdict on a run. `fail` fails the run; `warn` is a signal to read the trace,
  *  never a verdict; `skip` means the check had nothing to judge. */
@@ -352,6 +353,30 @@ export interface Trace {
   /** The compactions the app's gate ran before the run's rounds: a case with a prior chat's, and any other run's that met
    *  one (none expected). Their summary calls are counted in `usage` too. */
   compactions?: CompactionRecord[];
+  /** A case with `jobs`: its background work as it landed or failed (jobs.ts JobBoard.ended), in that order. The record
+   *  that a deferred result happened and, for a failed generation, whether its words reached the agent (`delivered`). */
+  jobs?: JobEnd[];
+}
+
+/** A background job as it landed or failed: the tool that started it, the refs it made, how it ended, why it failed as the
+ *  app has it (a generation's words, an export's failure code), and the user turn at whose start it ended. */
+export interface JobEnd {
+  tool: string;
+  refs: string[];
+  state: "done" | "failed";
+  error?: string;
+  turn: number;
+  /** A failed generation's words reached the agent: how they first did (whole, in a user message such as the app's note
+   *  that the job failed, or in a tool's reply), in which user turn, and, where the lane numbers the rounds it sends, the
+   *  model round whose input first carried them. The lane records it from what the model was actually sent (harness.ts:
+   *  each round's request). Absent when no round carried them, or the lane records no such evidence. */
+  delivered?: JobDelivery;
+}
+
+export interface JobDelivery {
+  via: "message" | "tool_reply";
+  turn: number;
+  round?: number;
 }
 
 /** Friction signals mined from the trace — fire EVEN when the task passes. */
@@ -479,6 +504,11 @@ interface ScenarioBase {
    *  check that needs both (which clip holds a file is only in the trace when the app names
    *  media by their bytes); absent where a test grades the trace alone. */
   expectTrace?: (trace: Trace, final?: Timeline) => void;
+  /** What the final reply should tell the person, in words code cannot grade: no list of phrases binds a fact to its
+   *  subject, unit or amount. Code never passes or fails a run on these; every run carries them in a `reply_wording`
+   *  warning that says the wording is ungraded (checks.ts checkReplyWording), for the judge to read the reply against.
+   *  A check of the reply kept in `expectTrace` is necessary, never sufficient. */
+  replyFacts?: readonly string[];
   /** Inefficiency threshold (rounds). Default derived if omitted. */
   maxRounds?: number;
   /** Tool errors allowed before Tier 0 fails. DEFAULT 0 — a wasted call is itself a

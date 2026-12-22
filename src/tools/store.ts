@@ -60,6 +60,9 @@ export interface FsLike {
   readDir?(path: string): Promise<DirEntry[]>;
   /** Recursively delete a file or directory. Optional (delete_project). */
   remove?(path: string): Promise<void>;
+  /** Delete a file, never a folder: a folder under the name is refused in the same call, not removed with what it
+   *  holds. Optional (desktop); without it {@link ProjectStoreAccess.removeFile} uses `remove`. */
+  removeFile?(path: string): Promise<void>;
   /** Move a file/dir to the OS Recycle Bin / Trash (recoverable). Optional: only the
    *  production (Tauri) fs implements it; delete falls back to the app `.trash/` without it. */
   trash?(path: string): Promise<void>;
@@ -84,6 +87,30 @@ export interface FsLike {
 export interface DirEntry {
   name: string;
   isDirectory: boolean;
+}
+
+/** What one look at a path found: a file or a folder, nothing under that name (the file system said so), or nothing it
+ *  can say (it refused the look, or failed it). */
+export type PathLook =
+  | { kind: "file" | "folder"; size: number; mtimeMs: number | null }
+  | { kind: "missing" }
+  | { kind: "unknown"; why: string };
+
+/** Did the file system say there is nothing under the name: NotFound (ENOENT; on Windows "cannot find the file" or
+ *  "the path", os errors 2 and 3), and nothing else. A refused look (os error 5, EACCES) says nothing about what is
+ *  there. Only the system's own words count, never a path in the message, since a folder can be named anything:
+ *  plugin-fs puts them after the path ("failed to get metadata of path: <path> with error: <words>"), and a path the
+ *  app may not look at ("forbidden path: <path>") is a refusal. */
+export function saysNotFound(e: unknown): boolean {
+  const code = (e as { code?: unknown } | null)?.code;
+  if (typeof code === "string") return code === "ENOENT";
+  const s = e instanceof Error ? e.message : String(e);
+  if (/^forbidden path:/i.test(s)) return false;
+  const at = s.lastIndexOf(" with error: ");
+  const words = at < 0 ? s : s.slice(at + " with error: ".length);
+  return /\bENOENT\b|\(os error [23]\)|no such file or directory|cannot find the (?:file|path) specified/i.test(
+    words,
+  );
 }
 
 export interface LibraryClip {
@@ -151,8 +178,8 @@ const mb = (n: number): string => `${(n / (1024 * 1024)).toFixed(1)} MB`;
 
 const SET_ASIDE = ".corrupt-";
 
-/** Where a damaged file is kept ({@link keepDamagedAside}, for {@link readJsonOrRecover} and an
- *  append to the library): `<path>.corrupt-<time>`. Only it makes this name, and
+/** Where a damaged file is kept ({@link keepDamagedAside}, for {@link readJsonOrRecover}):
+ *  `<path>.corrupt-<time>`. Only it makes this name, and
  *  {@link setAsideOriginal} is the one reader of it. */
 export function setAsidePath(path: string, now: number = Date.now()): string {
   return `${path}${SET_ASIDE}${now}`;
@@ -783,6 +810,35 @@ export class ProjectStoreAccess {
     return typeof t === "number" && Number.isFinite(t) ? t : null;
   }
 
+  /** A file's size and last-write time (ms, null where the platform does not say) from one look, without opening
+   *  it; null when it is not a file or the platform cannot say. */
+  async fileStamp(path: string): Promise<{ size: number; mtimeMs: number | null } | null> {
+    if (!this.fs.stat) return null;
+    const st = await this.fs.stat(path).catch(() => null);
+    if (!st || st.isDirectory) return null;
+    const t = st.mtimeMs;
+    return { size: st.size, mtimeMs: typeof t === "number" && Number.isFinite(t) ? t : null };
+  }
+
+  /** One look at `path` that tells "nothing is there" (the file system said NotFound) from a look it refused; null
+   *  where the platform has no look at a single path. */
+  async lookAt(path: string): Promise<PathLook | null> {
+    if (!this.fs.stat) return null;
+    try {
+      const st = await this.fs.stat(path);
+      const t = st.mtimeMs;
+      return {
+        kind: st.isDirectory ? "folder" : "file",
+        size: st.size,
+        mtimeMs: typeof t === "number" && Number.isFinite(t) ? t : null,
+      };
+    } catch (e) {
+      if (saysNotFound(e)) return { kind: "missing" };
+      const s = e instanceof Error ? e.message : String(e);
+      return { kind: "unknown", why: s.length > 300 ? `${s.slice(0, 300)}…` : s };
+    }
+  }
+
   /** Is this path a directory? A stat where the platform has one; otherwise the weaker
    *  "listing it yields children", which cannot tell an empty folder from a file. */
   async isDirectory(path: string): Promise<boolean> {
@@ -887,10 +943,24 @@ export class ProjectStoreAccess {
   get canWriteBytes(): boolean {
     return typeof this.fs.writeBytes === "function";
   }
+  /** True when the fs can delete files (without it {@link remove} does nothing). */
+  get canRemove(): boolean {
+    return typeof this.fs.remove === "function";
+  }
+  /** True when the fs can list a folder (without it {@link readDir} answers with nothing). */
+  get canListDir(): boolean {
+    return typeof this.fs.readDir === "function";
+  }
   /** Delete a file, best-effort (no-op when the fs has no remove). NOT dead-guarded:
    *  the project/library DELETE paths must still be able to clean up. */
   async remove(path: string): Promise<void> {
     await this.fs.remove?.(path);
+  }
+  /** Delete a file, never a folder, where the platform refuses a folder in the same call (the desktop); elsewhere as
+   *  {@link remove}, so a caller looks first that it is a file (libraryRemove.ts). */
+  async removeFile(path: string): Promise<void> {
+    if (this.fs.removeFile) await this.fs.removeFile(path);
+    else await this.fs.remove?.(path);
   }
   /** Atomically rename within one volume. Rejects if unsupported — guard with {@link canRename}. */
   async rename(from: string, to: string): Promise<void> {
@@ -923,11 +993,6 @@ export class ProjectStoreAccess {
    *  file (wraps {@link readJsonOrRecover} so callers never touch the raw fs). */
   readJson<T>(path: string, fallback: T): Promise<T> {
     return readJsonOrRecover<T>(this.fs, path, fallback);
-  }
-  /** Keep the bytes `raw` of a file under the project that is not JSON aside, as {@link readJson}
-   *  does ({@link keepDamagedAside}). */
-  keepDamagedAside(path: string, raw: string): Promise<void> {
-    return keepDamagedAside(this.fs, path, raw);
   }
   /** The raw filesystem, exposed SOLELY for the ProjectRegistry bootstrap — a persistence class that
    *  needs a full FsLike for global-registry + project-dir ops and lives in a module this store can't

@@ -830,6 +830,69 @@ describe("ProjectStoreAccess io", () => {
   });
 });
 
+describe("ProjectStoreAccess.lookAt: only the file system's own NotFound says nothing is there (art-daddy/backlog#824)", () => {
+  class LookFs extends MockFs {
+    refusal: unknown;
+    constructor(refusal: unknown) {
+      super();
+      this.refusal = refusal;
+    }
+    async stat(): Promise<{ isDirectory: boolean; size: number; mtimeMs?: number }> {
+      throw this.refusal;
+    }
+  }
+  const look = (refusal: unknown) =>
+    new ProjectStoreAccess(DIR, new LookFs(refusal)).lookAt(
+      joinPath(DIR, "library/media_0123456789ab.mp4"),
+    );
+  // A folder can be named anything, and plugin-fs (2.8.0) puts the path in its message before the system's own words.
+  const named = "C:\\Users\\x\\no such file or directory\\cannot find the file specified\\proj";
+  const file = `${named}\\library\\media_0123456789ab.mp4`;
+
+  it.each([
+    [
+      "a refused look",
+      `failed to get metadata of path: ${file} with error: Access is denied. (os error 5)`,
+    ],
+    [
+      "a path outside the app's scope",
+      `forbidden path: ${file}, maybe it is not allowed on the scope for \`allow-stat\` permission in your capability file`,
+    ],
+    [
+      "a refusal with a code",
+      Object.assign(new Error(`EACCES: permission denied, stat '${file}'`), { code: "EACCES" }),
+    ],
+  ])(
+    "%s in a folder whose name reads like NotFound is unknown, never missing",
+    async (_what, refusal) => {
+      expect(await look(refusal)).toMatchObject({ kind: "unknown" });
+    },
+  );
+
+  it.each([
+    [
+      "Windows",
+      `failed to get metadata of path: ${file} with error: The system cannot find the file specified. (os error 2)`,
+    ],
+    [
+      "Windows, no folder",
+      `failed to get metadata of path: ${file} with error: The system cannot find the path specified. (os error 3)`,
+    ],
+    [
+      "macOS and Linux",
+      "failed to get metadata of path: /Users/x/proj/library/media_0123456789ab.mp4 with error: No such file or directory (os error 2)",
+    ],
+    [
+      "a code",
+      Object.assign(new Error("ENOENT: no such file or directory, stat 'C:\\proj\\x.mp4'"), {
+        code: "ENOENT",
+      }),
+    ],
+  ])("the system's own NotFound (%s) is missing", async (_what, refusal) => {
+    expect(await look(refusal)).toEqual({ kind: "missing" });
+  });
+});
+
 describe("ProjectStoreAccess.writeTextAtomic", () => {
   class RenameFs extends MockFs {
     renames = 0;

@@ -22,6 +22,7 @@
 // retires the predecessor's row with nothing awaited in between.
 
 import type { ExportStarter } from "../api/exportVocabulary";
+import type { ExportQuestionKind } from "./exportQuestions";
 
 export type LinkKind = "auto" | "switch";
 
@@ -52,6 +53,13 @@ export interface RestartLink {
    *  as the bits of the question's own band (`CONFIRM_REASON_BITS`): an automatic restart is not asked about what the person
    *  was already told, and is refused when its pre-start check has anything else to ask. */
   noticesAnswered?: number;
+  /** The shortages (room for the file, working space) the person chose to start the attempt this one continues despite:
+   *  Start anyway, or the message box's Continue where no dialog was there to ask, or what that attempt itself carried. An automatic restart is
+   *  the same export and is not asked them again, so it is not refused for them; any other shortage still refuses it. */
+  waived?: readonly ExportQuestionKind[];
+  /** The export call the attempt it continues was one file of, when that call delivers several (exportQueue.ts, a batch): an
+   *  automatic restart keeps that file's place in the call's one wake, so the call is told once, by the attempt that ends it. */
+  batch?: string;
   meta: LinkMeta;
 }
 

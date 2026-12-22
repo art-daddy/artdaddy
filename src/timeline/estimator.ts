@@ -465,11 +465,14 @@ function fromHistory(context: Context, route: Route): HonestEstimate | null {
   }
   // Nothing measured for this encoder, but the processor's normal setting has run this export: keep its level and move only what the route
   // changes, the encode term. The bytes are not claimed for an encoder that has not run here. The processor never draws an export in segments:
-  // its run of one the chip segments is a streamed one.
+  // its run of one the chip segments is a streamed one. The run read is the export built frugal, on the threads the streamed engine gave x264
+  // before art-daddy/backlog#596 (exportOptions.ts `processorEquivalent`): a run on its four threads is faster and would promise the faster
+  // setting or the chip more than they give, and the four threads read it until they have run here.
   const onProcessor = processorPopulationOf(base.population);
   const normal = finalEncoderPolicy(base.picture, executionEngineOf(onProcessor), "quality", {
     chip: null,
     faster: false,
+    frugal: true,
   }).encoder;
   if (normal === base.encoder) return null;
   const processor = measuredFor(base, normal, onProcessor);

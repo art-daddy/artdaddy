@@ -13,6 +13,7 @@ import { importingField, importingFor, importingMatch, mergeImporting } from "./
 import {
   INTERNAL_DIR,
   clipAbs,
+  isAbsolutePath,
   joinPath,
   type LibraryClip,
   type ProjectStoreAccess,
@@ -25,9 +26,11 @@ import {
   type Mutate,
 } from "../timeline/engine";
 import type { Timeline } from "../timeline/model";
+import { settleTransitions } from "../timeline/settleTransitions";
 import type { ProjectDocument } from "../project/ProjectDocument";
 import { VIDEO_EXTS } from "../media/formats";
 import { writeLibraryCatalog } from "./libraryCatalog";
+import { fileIdentity, nameKey, presenceOf, removeLibraryFiles } from "./libraryRemove";
 import { projectReferences, type ProjectReferences } from "./mediaGc";
 
 type Result = Record<string, unknown>;
@@ -93,12 +96,29 @@ async function writeCatalog(store: ProjectStoreAccess, cat: Catalog): Promise<vo
 /** The last segment of a catalog path (`library/<id><ext>` -> `<id><ext>`). */
 const fileName = (p: string): string => p.slice(p.replace(/\\/g, "/").lastIndexOf("/") + 1);
 
-/** True when nothing the project keeps names the library file at `rel` any more, by the one answer
- *  the close sweeps use (mediaGc.ts projectReferences); false when something does, or when one of
- *  the project's files cannot say. */
-async function unnamedNow(store: ProjectStoreAccess, rel: string): Promise<boolean> {
+/** A library row's file as an absolute path (an owned file lives in the project, a linked one where it is). */
+const fileOf = (store: ProjectStoreAccess, rel: string): string =>
+  isAbsolutePath(rel) ? joinPath(rel) : joinPath(store.projectDir, rel);
+
+// Why a deleted item's file stays on the disk when no removal was tried (art-daddy/backlog#824).
+const LINKED_KEPT =
+  "it is the person's own file, linked where it is: only the library entry was removed";
+const STILL_NAMED =
+  "something the project keeps still names it (an undo step, the timeline or a chat's checkpoint); it is removed when the project closes if nothing names it then";
+const CANNOT_SAY =
+  "one of the project's files cannot be read, or was kept aside damaged, so nothing can show that the file is no longer needed";
+const KEPT_FOR_UNDO =
+  "kept so undo can bring the item back; it is removed when the project closes if nothing names it then";
+/** Why a rescan leaves a duplicate: the copy under the canonical name went, or changed, after the rescan read it. */
+const ONLY_COPY =
+  "the copy under the canonical name is gone or changed since the rescan read it, so this file may be the only copy: it was left as it is";
+
+/** Why the library file at `rel` must stay, by the one answer the close sweeps use (mediaGc.ts projectReferences):
+ *  something the project keeps names it, or one of the project's files cannot say; null when nothing does. */
+async function keptBecause(store: ProjectStoreAccess, rel: string): Promise<string | null> {
   const refs = await projectReferences(store).catch(() => null);
-  return refs !== null && !refs.names(fileName(rel));
+  if (!refs) return CANNOT_SAY;
+  return refs.names(fileName(rel)) ? STILL_NAMED : null;
 }
 
 /** Cascade delete (Phase 7): removing a library item ALSO removes every clip that uses it, across the
@@ -192,19 +212,27 @@ async function cascadeDelete(
         await writeCatalog(store, c);
       },
     });
+    // What the clips' removal did to the transitions left behind them (dropped or shortened), for the reply.
+    const settled = Array.isArray(applied.receipt.notes) ? applied.receipt.notes : [];
     return {
       ok: true,
       id,
       removed_clips: usingClips,
       removed_file: null,
+      kept_file: fileOf(store, row.path),
+      kept_reason: external ? LINKED_KEPT : KEPT_FOR_UNDO,
       unlinked_external: external,
       undoable: true,
+      ...(settled.length ? { notes: settled } : {}),
     };
   }
 
-  // Bare store WITH references (no session/undo): cascade on disk so no dangling ref survives.
+  // Bare store WITH references (no session/undo): cascade on disk so no dangling ref survives. It writes without the
+  // edit pipeline, so it settles the transitions the removal leaves behind itself (art-daddy/backlog#748).
+  let notes: string[] = [];
   if (usingClips > 0 && timeline) {
     removeUsing(timeline);
+    notes = settleTransitions(timeline);
     await overwriteTimeline(store, timeline);
   }
 
@@ -212,28 +240,34 @@ async function cascadeDelete(
   // only when nothing else the project keeps names them (the timeline, any chat's checkpoints, and
   // none of them damaged or kept aside: the one answer the close sweeps use); otherwise the close
   // sweep collects them once nothing does. External unlinks only (its source file is the user's,
-  // never deleted).
+  // never deleted). The file is reported removed only once it is gone: one something still holds
+  // stays, and the reply says so, with why (art-daddy/backlog#824).
   dropRow();
   await writeCatalog(store, cat);
-  const removedFile =
-    !external && (await unnamedNow(store, row.path)) ? joinPath(store.projectDir, row.path) : null;
-  if (removedFile) await store.remove(removedFile).catch(() => undefined);
+  const why = external ? LINKED_KEPT : await keptBecause(store, row.path);
+  const [removal] = why === null ? await removeLibraryFiles(store, [row.path]) : [];
   await store.remove(thumb).catch(() => undefined);
   return {
     ok: true,
     id,
     removed_clips: usingClips,
-    removed_file: removedFile,
+    removed_file: removal?.removed ? removal.file : null,
+    ...(removal?.removed
+      ? {}
+      : {
+          kept_file: removal?.file ?? fileOf(store, row.path),
+          kept_reason: why ?? removal?.reason ?? "the file could not be removed",
+        }),
     unlinked_external: external,
+    ...(notes.length ? { notes } : {}),
   };
 }
 
-function sha256Hex12(bytes: Uint8Array): Promise<string> {
+function sha256Hex(bytes: Uint8Array): Promise<string> {
   return crypto.subtle.digest("SHA-256", bytes as BufferSource).then((digest) =>
     Array.from(new Uint8Array(digest))
       .map((b) => b.toString(16).padStart(2, "0"))
-      .join("")
-      .slice(0, 12),
+      .join(""),
   );
 }
 
@@ -422,23 +456,60 @@ async function runLibraryOp(
       await writeCatalog(store, cat);
       // The rows are gone first; an owned member's bytes then go only when nothing else the project
       // keeps names them (the close sweep collects the rest once nothing does). External members
-      // unlink only; never touch the user's original file.
+      // unlink only; never touch the user's original file. Every member whose file stays is listed in
+      // `kept_files`, with why (art-daddy/backlog#824).
       const refs = await projectReferences(store).catch(() => null);
-      for (const m of members) {
-        if (!m.external && refs && !refs.names(fileName(m.path)))
-          await store.remove(joinPath(store.projectDir, m.path)).catch(() => undefined);
+      const why = (m: LibraryClip): string | null =>
+        m.external
+          ? LINKED_KEPT
+          : !refs
+            ? CANNOT_SAY
+            : refs.names(fileName(m.path))
+              ? STILL_NAMED
+              : null;
+      const owned = members.filter((m) => why(m) === null);
+      const removals = await removeLibraryFiles(
+        store,
+        owned.map((m) => m.path),
+      );
+      const keptFiles = [
+        ...members.flatMap((m) => {
+          const reason = why(m);
+          return reason === null ? [] : [{ id: m.id, file: fileOf(store, m.path), reason }];
+        }),
+        ...removals.flatMap((r, i) =>
+          r.removed
+            ? []
+            : [
+                {
+                  id: owned[i].id,
+                  file: r.file,
+                  reason: r.reason ?? "the file could not be removed",
+                },
+              ],
+        ),
+      ];
+      for (const m of members)
         await store
           .remove(joinPath(store.projectDir, INTERNAL_DIR, "cache", "thumbnails", `${m.id}.jpg`))
           .catch(() => undefined);
-      }
-      return { ok: true, folder, removed_clip_ids: removedIds };
+      return {
+        ok: true,
+        folder,
+        removed_clip_ids: removedIds,
+        ...(keptFiles.length ? { kept_files: keptFiles } : {}),
+      };
     }
 
     case "rescan": {
       const dir = joinPath(store.projectDir, "library");
       const added: string[] = [];
       const removedDups: string[] = [];
+      // The duplicates this rescan could not remove: they stay on the disk, with why (art-daddy/backlog#824).
+      const keptFiles: { file: string; reason: string }[] = [];
       const existing = new Set(cat.clips.map((c) => c.id));
+      // Files this rescan put under their canonical name: a later copy of the same bytes has that one to stay.
+      const placed = new Set<string>();
       let refs: ProjectReferences | null | undefined;
       if (store.canRescanLibrary) {
         let entries: { name: string; isDirectory: boolean }[] = [];
@@ -452,33 +523,89 @@ async function runLibraryOp(
           const ext = extOf(e.name);
           if (!VIDEO_EXT.has(ext)) continue;
           let abs = joinPath(dir, e.name);
+          // What the file held, from one read between two looks at it: a file that changed while it was read is left
+          // for the next rescan, and its hash is bound to when it was written (art-daddy/backlog#824).
+          const before = await store.fileStamp(abs).catch(() => null);
           let bytes: Uint8Array;
           try {
             bytes = await store.readBytes(abs);
           } catch {
             continue;
           }
-          const cid = `media_${await sha256Hex12(bytes)}`;
+          const after = await store.fileStamp(abs).catch(() => null);
+          if (
+            (before === null) !== (after === null) ||
+            (before &&
+              after &&
+              (before.size !== after.size ||
+                before.mtimeMs !== after.mtimeMs ||
+                before.size !== bytes.length))
+          )
+            continue;
+          const sha = await sha256Hex(bytes);
+          const cid = `media_${sha.slice(0, 12)}`;
           const canonical = `${cid}${ext}`;
           if (e.name !== canonical) {
             const canonAbs = joinPath(dir, canonical);
-            if (await store.exists(canonAbs)) {
-              // The same bytes under another name: this copy goes only when nothing the project
-              // keeps names it (a clip or a chat may point at the name it has).
-              if (refs === undefined) refs = await projectReferences(store).catch(() => null);
-              if (refs && !refs.names(e.name)) {
-                await store.remove(abs).catch(() => undefined);
-                removedDups.push(e.name);
+            // A duplicate needs another copy that stays: a separate entry of the folder under the canonical name (not
+            // this file spelled otherwise, which a disk that ignores case finds under either name), holding the same
+            // bytes. Only then may this copy go, and only when nothing the project keeps names it (a clip or a chat
+            // may point at the name it has).
+            const separate =
+              placed.has(canonical) || entries.some((x) => !x.isDirectory && x.name === canonical);
+            if (separate) {
+              const other = await fileIdentity(store, canonAbs);
+              if (other?.sha256 === sha && other.size === bytes.length) {
+                if (refs === undefined) refs = await projectReferences(store).catch(() => null);
+                if (refs && !refs.names(e.name)) {
+                  const rel = `library/${e.name}`;
+                  // Tried once, as before, and only while the copy that stays is still there, as it was read, right
+                  // before the removal: without it, this copy may be the only one.
+                  const [dup] = await removeLibraryFiles(store, [rel], {
+                    known: new Map([
+                      [rel, { size: bytes.length, sha256: sha, mtimeMs: before?.mtimeMs ?? null }],
+                    ]),
+                    lastCheck: async () => {
+                      const now = await presenceOf(store, canonAbs);
+                      return now.state === "present" &&
+                        !now.folder &&
+                        (now.size === null || now.size === other.size) &&
+                        (now.mtimeMs === null ||
+                          other.mtimeMs === null ||
+                          now.mtimeMs === other.mtimeMs)
+                        ? null
+                        : ONLY_COPY;
+                    },
+                  });
+                  if (dup.removed) removedDups.push(e.name);
+                  else
+                    keptFiles.push({
+                      file: e.name,
+                      reason: dup.reason ?? "the file could not be removed",
+                    });
+                }
               }
               continue;
-            } else if (store.canRename) {
+            }
+            const there = await presenceOf(store, canonAbs);
+            if (
+              there.state === "present" &&
+              !there.folder &&
+              nameKey(e.name) === nameKey(canonical)
+            ) {
+              // This very file, which the disk also finds under the canonical spelling: no copy to remove.
+              abs = canonAbs;
+            } else if (there.state === "absent" && store.canRename) {
               try {
                 await store.rename(abs, canonAbs);
                 abs = canonAbs;
+                placed.add(canonical);
               } catch {
                 continue;
               }
             } else {
+              // Nothing to rename it with, or something under the canonical name the folder did not list, or a look the
+              // disk refused: left as it is for the next rescan.
               continue;
             }
           }
@@ -504,10 +631,15 @@ async function runLibraryOp(
           // means "offline" (drive unplugged), NOT gone. Keep the row + flag it.
           keep.push(row);
           if (await store.isOffline(row)) offlineExternal.push(row.id);
-        } else if (row.path && (await store.exists(clipAbs(store.projectDir, row)))) {
-          keep.push(row);
+        } else if (
+          !row.path ||
+          (await presenceOf(store, clipAbs(store.projectDir, row))).state === "absent"
+        ) {
+          // A genuinely-orphaned copy: the disk proves nothing is under its name. One the disk refused a look at,
+          // or a listing left out, keeps its row (art-daddy/backlog#824).
+          removedRows.push(row.id);
         } else {
-          removedRows.push(row.id); // a genuinely-orphaned copy
+          keep.push(row);
         }
       }
       cat.clips = keep;
@@ -518,6 +650,7 @@ async function runLibraryOp(
         removed_catalog_rows: removedRows,
         removed_dup_files: removedDups,
         offline_external: offlineExternal,
+        ...(keptFiles.length ? { kept_files: keptFiles } : {}),
       };
     }
 

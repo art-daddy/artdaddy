@@ -7,6 +7,7 @@
 // `media_<sha256(bytes)[:12]>`, matching the backend library so the desktop client
 // + server agree on ids (byte-identical media dedups to one entry/file).
 import { isWebUrl } from "../../scripts/webUrl.mjs";
+import { ArtDaddyError } from "../lib/errors";
 import type { ClientToolContext } from "./context";
 import type { ClientToolRegistry } from "./registry";
 import {
@@ -41,6 +42,7 @@ import { reportMediaImport } from "../api/appEvents";
 import { recordImport, type ImportReason } from "../api/editorEvents";
 import { projectIdOfDir } from "./dataRoot";
 import {
+  checkLibraryReadable,
   holdLibraryAnnouncements,
   openLibraryForAppend,
   writeLibraryCatalog,
@@ -363,9 +365,14 @@ export interface StagedFile {
   /** Where the content is until it is committed: the one place a check that needs all of it (an SVG's drawing)
    *  reads it from. */
   path: string;
-  /** Put the content at `dest`. Not called for an external (referenced) import. */
+  /** Whether the import may delete it: a spool or a copy made for the import alone (a download, a dropped file, a
+   *  tool's output copied for the library). A file that is not the import's own (a recording's take, its only copy) is
+   *  never deleted by it: {@link discard} leaves it, and moved into the library for a row that is then not written, it
+   *  is moved back to {@link path}, or the failure says where it was left. */
+  readonly owned: boolean;
+  /** Put the content at `dest` (a move). Not called for an external (referenced) import. */
   commit(dest: string): Promise<void>;
-  /** Drop anything staged when the import is rejected. */
+  /** Drop anything staged when the import is rejected: only what is the import's {@link owned} own. */
   discard(): Promise<void>;
 }
 
@@ -373,12 +380,53 @@ function isStaged(v: Uint8Array | StagedFile): v is StagedFile {
   return !(v instanceof Uint8Array);
 }
 
+/** A file that is not the import's own ({@link StagedFile.owned}) was moved into the library for a row that was not
+ *  written, and could not be moved back: it was left in the project's library folder, and this says so, by the file's
+ *  name there and never a path. Why the row was not written is the `cause`. */
+export class ImportBytesKeptError extends ArtDaddyError {
+  readonly code = "import_bytes_kept";
+  constructor(
+    readonly fileName: string,
+    cause: unknown,
+  ) {
+    super(
+      `The file could not be added to the library, nor put back where it was: it was kept in the project's library folder as ${fileName}.`,
+      { cause },
+    );
+    this.name = "ImportBytesKeptError";
+  }
+}
+
+/** The waits before a move back is tried again: a file that just arrived may be held for a moment by another program
+ *  (a virus scan, an indexer). */
+const MOVE_BACK_WAITS_MS = [20, 60, 150] as const;
+
+/** Move the file at `from` back to `to`; false when it is still not there once the waits are over. */
+async function moveBack(store: ProjectStoreAccess, from: string, to: string): Promise<boolean> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await store.rename(from, to);
+      return true;
+    } catch {
+      // A move that was made though it was reported failed is not tried again.
+      if (
+        !(await store.exists(from).catch(() => true)) &&
+        (await store.exists(to).catch(() => false))
+      )
+        return true;
+      if (attempt === MOVE_BACK_WAITS_MS.length) return false;
+      await new Promise((resolve) => setTimeout(resolve, MOVE_BACK_WAITS_MS[attempt]));
+    }
+  }
+}
+
 /** Leading bytes: enough for the image-header check, nothing like enough to hurt. */
 const HEAD_BYTES = 64 * 1024;
 
 /** Describe a file already on disk WITHOUT loading it: the id and size come from a native
- *  streaming hash and only the header is materialised. `owned` means WE staged it, so it is
- *  ours to move or delete; a referenced import is never copied, so its commit is never reached.
+ *  streaming hash and only the header is materialised. `owned` means WE staged it for this import
+ *  alone, so it is ours to move or delete; one that is not owned is moved at most, never deleted
+ *  ({@link StagedFile.owned}). A referenced import is never copied, so its commit is never reached.
  *
  *  Lives here, beside the only consumer of StagedFile, so the import tool and the drop path
  *  describe a file the same way instead of keeping a copy each. */
@@ -395,6 +443,7 @@ export async function stageByPath(
     size: probe.size,
     head: probe.head,
     path,
+    owned,
     // Rename, not copy: the bytes are already in the project, so this is a metadata
     // operation rather than a second pass over a gigabyte.
     commit: (dest) => store.rename(path, dest),
@@ -479,6 +528,7 @@ async function stageOwnedCopy(store: ProjectStoreAccess, path: string): Promise<
       size: probe.size,
       head: probe.head,
       path: copy,
+      owned: true,
       commit: (dest) => store.rename(copy, dest),
       discard: drop,
     };
@@ -727,24 +777,60 @@ async function registerLibraryClipInner(
       throw e;
     }
   }
-  // Stage the bytes FIRST (content-addressed, lock-free — no two writers contend on a hash path); the
-  // authoritative catalog row is published through the gated commit below. `wroteBytes` tracks whether
-  // THIS call created the file, so a rejected publish cleans up only its own staged bytes.
+  // The bytes are put in place INSIDE the project's mutation gate, with the catalog row (below). A delete and a rescan
+  // run in the same gate, so neither sees a library file appear under it, and an import never reuses bytes a delete is
+  // removing, nor publishes a row for bytes a delete removed meanwhile (art-daddy/backlog#824). Content-addressed, so
+  // the commit is a rename or a small write and the gate is held briefly. `wroteBytes` tracks whether THIS call
+  // created the file, so a rejected publish cleans up only its own bytes; `bytesSettled`, whether what was spooled has
+  // been used or dropped.
   let wroteBytes = false;
-  if (dest && !(await store.exists(dest))) {
-    // Atomic temp+rename so a crash mid-write never leaves a PARTIAL file (which exists() would treat
-    // as a complete copy, making a re-import skip the corrupt file). An SVG's bytes were read whole to draw it, and
-    // are written from that read: a linked one copied in is never moved away from where the person keeps it.
-    if (svg) {
-      await store.writeBytesAtomic(dest, svg.bytes);
+  let bytesSettled = false;
+  /** Where the bytes put in place were moved from, when that file is not the import's own ({@link StagedFile.owned}). */
+  let movedFrom: string | null = null;
+  const placeBytes = async (): Promise<void> => {
+    if (dest && !(await store.exists(dest))) {
+      // Atomic temp+rename so a crash mid-write never leaves a PARTIAL file (which exists() would treat
+      // as a complete copy, making a re-import skip the corrupt file). An SVG's bytes were read whole to draw it, and
+      // are written from that read: a linked one copied in is never moved away from where the person keeps it.
+      if (svg) {
+        await store.writeBytesAtomic(dest, svg.bytes);
+        wroteBytes = true;
+        await staged?.discard();
+      } else if (staged) {
+        await staged.commit(dest);
+        if (!staged.owned) movedFrom = staged.path;
+      } else await store.writeBytesAtomic(dest, raw!);
+      wroteBytes = true;
+    } else {
+      // Duplicate content, or referenced in place: nothing to copy, so drop what was spooled.
       await staged?.discard();
-    } else if (staged) await staged.commit(dest);
-    else await store.writeBytesAtomic(dest, raw!);
-    wroteBytes = true;
-  } else {
-    // Duplicate content, or referenced in place: nothing to copy, so drop what was spooled.
-    await staged?.discard();
-  }
+    }
+    bytesSettled = true;
+  };
+  // A publish that did not happen leaves no bytes of its own behind. Run in the gate, so no other import can take them
+  // for its own meanwhile; even so, they go only when nothing the project keeps names them, by the one answer the
+  // close sweeps use: the catalog, the timeline and every chat, and none of them damaged or kept aside
+  // (art-daddy/backlog#26). Best-effort for the import's own bytes: a failure to remove them never masks the rejection.
+  // Bytes MOVED in from a file that is not the import's own (a recording's take, its only copy) are never removed: they
+  // go back where they came from unless the project names them now, and bytes that cannot go back stay where they are,
+  // with a failure that says where ({@link ImportBytesKeptError}, the rejection its cause) in place of the rejection.
+  const dropOwnBytes = async (failure: unknown): Promise<void> => {
+    if (!wroteBytes || !dest) return;
+    const name = dest.slice(dest.lastIndexOf("/") + 1);
+    let named: boolean | null = null;
+    try {
+      const refs = await projectReferences(store);
+      named = refs.names(name) || refs.clips.some((c) => c && c.id === id);
+    } catch {
+      /* a project file cannot say what it names: the import's own bytes stay for the close sweep */
+    }
+    if (movedFrom === null) {
+      if (named === false) await store.remove(dest).catch(() => undefined);
+      return;
+    }
+    if (named !== true && (await moveBack(store, dest, movedFrom))) return;
+    throw new ImportBytesKeptError(name, failure);
+  };
 
   // The catalog row is authoritative document state, so its READ-MODIFY-WRITE commits through the
   // SHARED project-mutation executor (the AUTHORITY document's MutationGate) — the SAME boundary as
@@ -753,105 +839,105 @@ async function registerLibraryClipInner(
   // signal fence rejects a superseded/Stopped agent publish; and the write honors sessionLive so a
   // stale store (a zombie job whose session ended post-eviction, past the drain window) is abandoned
   // even on the no-document fallback. registerLibraryClip never nests inside a lease, so no self-deadlock.
-  // The catalog is read once for the append, and one that cannot be read refuses it with nothing
-  // written (libraryCatalog.ts, openLibraryForAppend; review-230 r4 of backlog#740, blocker 1).
+  // The catalog is read once for the append, once the bytes are in place, and one that cannot be read refuses
+  // it: before the bytes go in, with nothing written (libraryCatalog.ts; review-230 r4 of backlog#740, blocker 1).
   try {
     const entry = await runProjectMutation(
       store.projectDir,
       "library.import",
       async (_doc, gctx) => {
-        const library = await openLibraryForAppend(store);
-        const already = library.find(id);
-        if (source?.kind === "export") {
-          const expected = source.identity as
-            { sha256?: unknown; size?: unknown } | null | undefined;
-          if (
-            !external ||
-            typeof source.job_id !== "string" ||
-            !source.job_id.trim() ||
-            typeof expected?.sha256 !== "string" ||
-            !/^[a-f0-9]{64}$/.test(expected.sha256) ||
-            typeof expected.size !== "number" ||
-            !Number.isSafeInteger(expected.size) ||
-            expected.size < 0
-          )
-            throw new Error("export registration requires its published artifact identity");
-          if (size !== expected.size || id !== `media_${expected.sha256.slice(0, 12)}`)
-            throw new Error("delivered export changed before library registration");
-          const paths = [rel];
-          if (already) {
-            const existing = await store.resolveMediaRef(id);
-            if (!existing) throw new Error("existing export media reference is unavailable");
-            paths.push(existing);
-          }
-          for (const currentPath of new Set(paths)) {
-            let actual: { sha256: string; size: number } | null = await store.probeMedia(
-              currentPath,
-              0,
-            );
-            if (!actual) {
-              const current = await store.readBytes(currentPath);
-              actual = { sha256: await sha256Hex(current), size: current.length };
+        try {
+          // A library that cannot be read refuses a copy before its bytes are put in place, so nothing is written
+          // (checkLibraryReadable). The library is opened for the row only once they are there: their waits (is the
+          // file there, the copy itself) let a writer outside this gate commit, as an export that a reopened
+          // project's recovery links under the lock of a project without its document does, and a row appended to
+          // the library as it was before them would drop that writer's row.
+          if (dest) await checkLibraryReadable(store);
+          await placeBytes();
+          const library = await openLibraryForAppend(store);
+          const already = library.find(id);
+          if (source?.kind === "export") {
+            const expected = source.identity as
+              { sha256?: unknown; size?: unknown } | null | undefined;
+            if (
+              !external ||
+              typeof source.job_id !== "string" ||
+              !source.job_id.trim() ||
+              typeof expected?.sha256 !== "string" ||
+              !/^[a-f0-9]{64}$/.test(expected.sha256) ||
+              typeof expected.size !== "number" ||
+              !Number.isSafeInteger(expected.size) ||
+              expected.size < 0
+            )
+              throw new Error("export registration requires its published artifact identity");
+            if (size !== expected.size || id !== `media_${expected.sha256.slice(0, 12)}`)
+              throw new Error("delivered export changed before library registration");
+            const paths = [rel];
+            if (already) {
+              const existing = await store.resolveMediaRef(id);
+              if (!existing) throw new Error("existing export media reference is unavailable");
+              paths.push(existing);
             }
-            if (actual.sha256 !== expected.sha256 || actual.size !== expected.size)
-              throw new Error(
-                "delivered export media identity changed before library registration",
+            for (const currentPath of new Set(paths)) {
+              let actual: { sha256: string; size: number } | null = await store.probeMedia(
+                currentPath,
+                0,
               );
+              if (!actual) {
+                const current = await store.readBytes(currentPath);
+                actual = { sha256: await sha256Hex(current), size: current.length };
+              }
+              if (actual.sha256 !== expected.sha256 || actual.size !== expected.size)
+                throw new Error(
+                  "delivered export media identity changed before library registration",
+                );
+            }
           }
-        }
-        if (already)
-          return {
-            id,
-            path: String(already.path ?? rel),
-            filename: String(already.filename ?? filename),
-            kind,
-            existed: true,
-          };
+          if (already)
+            return {
+              id,
+              path: String(already.path ?? rel),
+              filename: String(already.filename ?? filename),
+              kind,
+              existed: true,
+            };
 
-        const row: LibraryClip = {
-          id,
-          filename: filename || `${id}${ext}`,
-          path: rel,
-          kind,
-          ...(external ? { external: true } : {}),
-          size_bytes: size,
-          added_by: external ? "import_reference" : "import_media",
-          added_at: Date.now() / 1000,
-          ...(source ? { source } : {}),
-          ...(opts?.notes ? { notes: opts.notes } : {}),
-        };
-        // sessionLive guard: a write for a closed/superseded session is ABANDONED (returns false), not
-        // torn — reject cleanly so the caller maps it + the staged bytes are cleaned below.
-        const committed = await library.append(row);
-        if (!committed)
-          throw new ProjectClosingError("library.import abandoned — the project session ended");
-        gctx?.markCommitted(); // a real catalog change advances the document revision
-        return { id, path: rel, filename: filename || `${id}${ext}`, kind, existed: false };
+          const row: LibraryClip = {
+            id,
+            filename: filename || `${id}${ext}`,
+            path: rel,
+            kind,
+            ...(external ? { external: true } : {}),
+            size_bytes: size,
+            added_by: external ? "import_reference" : "import_media",
+            added_at: Date.now() / 1000,
+            ...(source ? { source } : {}),
+            ...(opts?.notes ? { notes: opts.notes } : {}),
+          };
+          // sessionLive guard: a write for a closed/superseded session is ABANDONED (returns false), not
+          // torn — reject cleanly so the bytes this call put in place are cleaned below.
+          const committed = await library.append(row);
+          if (!committed)
+            throw new ProjectClosingError("library.import abandoned — the project session ended");
+          gctx?.markCommitted(); // a real catalog change advances the document revision
+          return { id, path: rel, filename: filename || `${id}${ext}`, kind, existed: false };
+        } catch (e) {
+          // The catalog was NOT written (the library could not be read: before the bytes were put in place, or after,
+          // when it stopped being readable meanwhile; the bytes could not be put in place; or the sessionLive guard
+          // abandoned the atomic write before its rename).
+          await dropOwnBytes(e);
+          throw e;
+        }
       },
       { origin: opts?.origin, signal: opts?.signal },
     );
     return entry;
   } catch (e) {
-    // Rejected/abandoned late publish (closing / superseded / aborted / stale session): the catalog was
-    // NOT written (the gate rejects before the commit; the sessionLive guard abandons the atomic write
-    // before its rename), so clean the bytes THIS call staged rather than orphan them (owner Q3).
-    // Re-check references first so a concurrent import of the SAME content-addressed bytes that DID
-    // commit keeps its file; a residual commit landing in that gap is the deferred two-file-atomicity
-    // class (IDEA-CLIENT-PERSIST-001), with the fail-closed close GC as the backstop. The bytes go only
-    // when nothing the project keeps names them, by the one answer the close sweeps use: the catalog,
-    // the timeline and every chat, and none of them damaged or kept aside (art-daddy/backlog#26).
+    // Rejected late publish (closing / superseded / aborted / stale session): the gate rejects before
+    // the commit runs, so nothing was put in place, as a library that could not be read refuses before the
+    // bytes are placed; drop what was spooled rather than orphan it (owner Q3).
     // Best-effort — a cleanup failure never masks the original rejection.
-    if (wroteBytes && dest) {
-      try {
-        const refs = await projectReferences(store);
-        const named =
-          refs.names(dest.slice(dest.lastIndexOf("/") + 1)) ||
-          refs.clips.some((c) => c && c.id === id);
-        if (!named) await store.remove(dest);
-      } catch {
-        /* a project file cannot say what it names: the bytes stay for the close sweep */
-      }
-    }
+    if (!bytesSettled) await staged?.discard().catch(() => undefined);
     throw e;
   }
 }

@@ -23,7 +23,7 @@ export default function ChipLine({ line, chip }: { line: string; chip: boolean }
         <span>{line}</span>
       </div>
       {off && (
-        <div data-testid="export-card-chip-off" className="mt-0.5 text-[11px] text-neutral-500">
+        <div data-testid="export-card-chip-off" className="for-person mt-0.5">
           {CHIP_TURNED_OFF_LINE}
         </div>
       )}
