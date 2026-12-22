@@ -123,6 +123,7 @@ import { closeCompactDialog } from "../store/compactDialog";
 import { __resetDocumentReader, provideDocumentReader } from "../store/documentReader";
 import { useProjectNotice } from "../store/projectNotice";
 import { resetLiveWait, useLiveWait } from "../store/liveWait";
+import type { TurnStatus } from "../store/chatTranscript";
 import { STARTER_PROMPTS } from "./starterPrompts";
 import { useCompatibility } from "../update/compatibility";
 import { composeModelText } from "../agent/compose";
@@ -744,6 +745,7 @@ describe("ChatView", () => {
     });
 
     it("says it is waiting for the person when the turn is waiting for their OK", () => {
+      state.pending = [{ call_id: "c2", name: "video_ask", arguments: {} }];
       state.turns = [runningTurn("awaiting")];
       useLiveWait.getState().approvalAsked(Date.now());
       render(<ChatView />);
@@ -829,6 +831,201 @@ describe("ChatView", () => {
       useLiveWait.getState().callStarted("c1", "add_captions", Date.now());
       render(<ChatView />);
       expect(screen.queryByTestId("status-line")).toBeNull();
+    });
+
+    // backlog#840: the store ends a reply a new message replaced, and one paused for Continue; the line is drawn only
+    // while something runs.
+    it("is not shown for a reply a new message replaced, nor beside Continue, and is for a tool that runs", () => {
+      const notRun = "You sent a new message, so I did not run this.";
+      state.turns = [
+        {
+          id: "t1",
+          userText: "what is in the beach clip?",
+          attachments: [],
+          parts: [
+            { kind: "tool_call", call_id: "c1", name: "video_ask", args: {} },
+            {
+              kind: "tool_result",
+              call_id: "c1",
+              name: "video_ask",
+              ok: false,
+              error: "cancelled",
+              not_run: true,
+            },
+            { kind: "notice", code: "not_run", text: notRun },
+          ],
+          status: "done",
+        },
+        { id: "t2", userText: "trim it", attachments: [], parts: [], status: "done" },
+      ];
+      const replaced = render(<ChatView />);
+      expect(screen.getByText(notRun)).toBeInTheDocument();
+      expect(screen.queryByTestId("status-line")).toBeNull();
+      replaced.unmount();
+
+      state.canContinue = true;
+      state.turns = [runningTurn("done")];
+      const paused = render(<ChatView />);
+      expect(screen.getByRole("button", { name: /Continue/ })).toBeInTheDocument();
+      expect(screen.queryByTestId("status-line")).toBeNull();
+      paused.unmount();
+
+      state.canContinue = false;
+      state.streaming = true;
+      state.turns = [runningTurn("streaming")];
+      useLiveWait.getState().callStarted("c1", "add_captions", Date.now());
+      render(<ChatView />);
+      expect(screen.getByTestId("status-line").textContent).toContain("Captioning the audio…");
+    });
+
+    // backlog#840: what a reply's status says is not enough; the line under it follows what the chat does. Every status
+    // the chat knows is walked through every situation it can be in, the ones where a reply said "working…" with
+    // nothing running among them: a reply a new message replaced, one paused at Continue, and one whose other card was
+    // answered (that answer's own run wiped the record of the wait). The table is typed by the status, so a status added
+    // later fails to compile here until it is placed: tsc reads the tests in the build and before a push, vitest does not.
+    describe("says working only while the chat runs the reply, for every status in every situation", () => {
+      const MAY_SAY: Record<TurnStatus, "working" | "waiting" | null> = {
+        streaming: "working",
+        awaiting: "waiting",
+        done: null,
+        error: null,
+        interrupted: null,
+      };
+      const card = { call_id: "c9", name: "video_find_moment", arguments: {} };
+      const thinking = () => {
+        useLiveWait.getState().roundStarted(Date.now());
+        useLiveWait.getState().roundSent();
+      };
+      const asking = () => {
+        state.pending = [card];
+        useLiveWait.getState().approvalAsked(Date.now());
+      };
+      const situations: {
+        name: string;
+        /** The chat runs the last reply: the busy flag, which Stop is drawn from. */
+        runs?: true;
+        /** An approval card is up. */
+        cardUp?: true;
+        /** A new message replaced the reply, and the new reply does this. */
+        newer?: "streaming" | "awaiting";
+        enter: () => void;
+      }[] = [
+        {
+          name: "the chat runs it",
+          runs: true,
+          enter: () => {
+            state.streaming = true;
+            thinking();
+          },
+        },
+        { name: "its card is up", cardUp: true, enter: asking },
+        {
+          name: "its card is up and the record of the wait was lost",
+          cardUp: true,
+          enter: () => {
+            state.pending = [card];
+          },
+        },
+        {
+          name: "it is paused at Continue",
+          enter: () => {
+            state.canContinue = true;
+          },
+        },
+        { name: "nothing runs", enter: () => {} },
+        {
+          name: "a new message replaced it and runs",
+          newer: "streaming",
+          enter: () => {
+            state.streaming = true;
+            thinking();
+          },
+        },
+        { name: "a new message replaced it and asks first", newer: "awaiting", enter: asking },
+      ];
+      const reply = (id: string, userText: string, status: TurnStatus, parts: unknown[]) => ({
+        id,
+        userText,
+        attachments: [],
+        parts,
+        status,
+      });
+      // Found by its own words: the chat's title shows what the person wrote, never what the reply said.
+      const replyOf = (words: string): HTMLElement => {
+        const group = screen.getByText(words).closest<HTMLElement>(".group");
+        if (!group) throw new Error(`no reply that says "${words}"`);
+        return group;
+      };
+      const expectLine = (group: HTMLElement, says: "working" | "waiting" | null) => {
+        const line = within(group).queryByTestId("status-line");
+        if (says === null) {
+          expect(line).toBeNull();
+          // nor a call with no answer drawn as running
+          expect(group.querySelector(".animate-spin")).toBeNull();
+          expect(group.textContent).not.toContain("working…");
+          return;
+        }
+        expect(line).not.toBeNull();
+        if (says === "waiting") {
+          expect(line!.textContent).toContain("Waiting for your OK…");
+          expect(line!.querySelector(".animate-spin")).toBeNull();
+        } else {
+          expect(line!.querySelector(".animate-spin")).not.toBeNull();
+          expect(line!.textContent).not.toContain("Waiting for your OK");
+        }
+      };
+
+      for (const status of Object.keys(MAY_SAY) as TurnStatus[])
+        for (const s of situations) {
+          const says = s.newer
+            ? null
+            : MAY_SAY[status] === "working" && s.runs
+              ? "working"
+              : MAY_SAY[status] === "waiting" && s.cardUp
+                ? "waiting"
+                : null;
+          it(`a reply that is ${status} when ${s.name}: ${says ?? "says nothing"}`, () => {
+            state.turns = [
+              reply("t1", "caption it", status, [
+                { kind: "text", text: "Looking at the beach clip." },
+                { kind: "tool_call", call_id: "c1", name: "add_captions", args: {} },
+              ]),
+              ...(s.newer
+                ? [reply("t2", "trim it", s.newer, [{ kind: "text", text: "Trimming it." }])]
+                : []),
+            ];
+            s.enter();
+            const { container } = render(<ChatView />);
+            expectLine(replyOf("Looking at the beach clip."), says);
+            if (s.newer)
+              expectLine(replyOf("Trimming it."), s.newer === "streaming" ? "working" : "waiting");
+            // One line at most in the whole chat, and no spinner anywhere while nothing runs.
+            expect(screen.queryAllByTestId("status-line")).toHaveLength(
+              (says ? 1 : 0) + (s.newer ? 1 : 0),
+            );
+            if (!s.runs && s.newer !== "streaming")
+              expect(container.querySelector(".animate-spin")).toBeNull();
+          });
+        }
+
+      // The reply's row (its avatar) is drawn with its line, not from its status: a reply that waits at a card before it
+      // has words of its own still says so, and one with no words that nothing runs shows no row saying "working…".
+      it("a reply that waits at a card before it has words of its own says it waits", () => {
+        state.turns = [reply("t1", "caption it", "awaiting", [])];
+        asking();
+        const { container } = render(<ChatView />);
+        expect(screen.getAllByTestId("status-line")).toHaveLength(1);
+        expect(screen.getByTestId("status-line").textContent).toContain("Waiting for your OK…");
+        expect(container.querySelector(".animate-spin")).toBeNull();
+      });
+
+      it("a reply with no words that nothing runs says nothing, whatever its status says", () => {
+        state.turns = [reply("t1", "caption it", "streaming", [])];
+        const { container } = render(<ChatView />);
+        expect(screen.queryByTestId("status-line")).toBeNull();
+        expect(container.querySelector(".animate-spin")).toBeNull();
+        expect(container.textContent).not.toContain("working…");
+      });
     });
   });
 
