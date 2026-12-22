@@ -22,6 +22,8 @@ import {
 import {
   BUDGETS_FILE,
   ROOT,
+  SPEC_LIMITS_FILE,
+  buildsItsOwnApp,
   calibrateBudgets,
   compareTimings,
   discoverTimedTests,
@@ -31,7 +33,10 @@ import {
   median,
   parseBudgets,
   parseResults,
+  parseRuns,
+  parseSpecLimits,
   runTimedTests,
+  runsFileFor,
   verdictOf,
 } from "./timingBudgets.mjs";
 
@@ -547,6 +552,133 @@ describe("the compare command", () => {
       '"start": the budget is not a positive number of milliseconds (0)',
     );
   });
+
+  // What the run wrote beside the results (the runs file): each test's run, the lanes not run, the problems.
+  const runsBeside = (results: string, rows: unknown[]) =>
+    writeFileSync(runsFileFor(results), `${jsonl(rows)}\n`);
+
+  it("names what was stopped, failed or not run beside the times, and fails on it", () => {
+    const results = write("night.jsonl", jsonl([entry("good wait", 900)]));
+    const budgets = write("b.json", JSON.stringify({ "good wait": 1000, "slow spec wait": 1000 }));
+    runsBeside(results, [
+      { type: "test", lane: "browser", round: 1, name: "e2e/ui/a/good.spec.ts", ran: true, ok: true, seconds: 30 },
+      {
+        type: "test",
+        lane: "browser",
+        round: 1,
+        name: "e2e/ui/a/slow.spec.ts",
+        ran: true,
+        ok: false,
+        stopped: true,
+        why: "stopped at its 4-minute limit",
+        seconds: 240,
+      },
+      {
+        type: "test",
+        lane: "browser",
+        round: 1,
+        name: "e2e/ui/a/later.spec.ts",
+        ran: false,
+        ok: false,
+        why: "the lane reached its 90-minute limit",
+      },
+      {
+        type: "test",
+        lane: "desktop",
+        round: 1,
+        name: "e2e/desktop/busy.desktop.mjs",
+        ran: true,
+        ok: false,
+        why: "exit 1",
+        seconds: 12.5,
+      },
+    ]);
+    const out = run([results, "--budgets", budgets]);
+    expect(out.status).toBe(1);
+    const lines = out.stdout.trim().split(/\r?\n/);
+    expect(lines).toContain("  FAILED    desktop round 1: e2e/desktop/busy.desktop.mjs: exit 1 (12.5 s)");
+    expect(lines).toContain(
+      "  STOPPED   browser round 1: e2e/ui/a/slow.spec.ts: stopped at its 4-minute limit (240 s)",
+    );
+    expect(lines).toContain("  NOT RUN   browser round 1, 1 spec: the lane reached its 90-minute limit");
+    expect(lines).toContain("      e2e/ui/a/later.spec.ts");
+    // The wait a stopped spec would have timed is not judged missing: its test did not finish.
+    expect(lines).toContain(
+      "  NOT TIMED slow spec wait: budget 1000 ms, not timed: the run did not finish",
+    );
+    expect(lines.at(-1)).toBe(
+      "Verdict: FAIL (1 of 1 desktop runs failed (busy), 1 of 3 browser specs stopped at a time limit (slow), " +
+        "1 of 3 browser specs not run); 1 budgeted wait(s) not timed",
+    );
+
+    const ci = run([results, "--budgets", budgets], { CI: "true" });
+    expect(ci.status).toBe(0);
+    expect(ci.stdout).toContain(
+      "Verdict (report only, never fails here): FAIL (1 of 1 desktop runs failed (busy)",
+    );
+  });
+
+  it("says NOT RUN, and why, when a run could time nothing; a missing results file alone still says FAIL", () => {
+    const results = path.join(dir, "night.jsonl");
+    const budgets = write("b.json", JSON.stringify({ export: 1000, start: 2000 }));
+    const before = run([results, "--budgets", budgets]);
+    expect(before.stdout).toContain("Verdict: FAIL (nothing was measured)");
+
+    runsBeside(results, [
+      {
+        type: "lane",
+        lane: "all",
+        ran: false,
+        why: "2 packages differ from package-lock.json: @napi-rs/canvas, @rollup/rollup-win32-x64-msvc",
+        details: [
+          "@napi-rs/canvas is missing, the lock says 0.1.100",
+          "rollup/node_modules/@rollup/rollup-win32-x64-msvc is missing, the lock says 4.63.1",
+        ],
+      },
+    ]);
+    const out = run([results, "--budgets", budgets]);
+    expect(out.status).toBe(1);
+    expect(out.stdout).toContain(
+      "  NOT RUN   all lanes: 2 packages differ from package-lock.json: @napi-rs/canvas, @rollup/rollup-win32-x64-msvc\n" +
+        "      @napi-rs/canvas is missing, the lock says 0.1.100\n" +
+        "      rollup/node_modules/@rollup/rollup-win32-x64-msvc is missing, the lock says 4.63.1\n",
+    );
+    expect(out.stdout).not.toMatch(/NOT TIMED|MISSING/);
+    expect(out.stdout.trim().split(/\r?\n/).at(-1)).toBe(
+      "Verdict: NOT RUN (no result: 2 packages differ from package-lock.json: @napi-rs/canvas, " +
+        "@rollup/rollup-win32-x64-msvc); 2 budgeted wait(s) not timed",
+    );
+  });
+
+  it("passes a run whose tests all ran, and fails one with a problem or a runs line that is not a record", () => {
+    const results = write("night.jsonl", jsonl([entry("export", 900)]));
+    const budgets = write("b.json", JSON.stringify({ export: 1000 }));
+    const ran = {
+      type: "test",
+      lane: "desktop",
+      round: 1,
+      name: "e2e/desktop/exportDest.desktop.mjs",
+      ran: true,
+      ok: true,
+      seconds: 50,
+    };
+    runsBeside(results, [ran]);
+    const good = run([results, "--budgets", budgets]);
+    expect(good.status).toBe(0);
+    expect(good.stdout).toContain("Verdict: PASS");
+
+    runsBeside(results, [ran, { type: "problem", why: "the artdaddy:// sign-in link changed during the run" }]);
+    const problem = run([results, "--budgets", budgets]);
+    expect(problem.status).toBe(1);
+    expect(problem.stdout).toContain("  PROBLEM   the artdaddy:// sign-in link changed during the run");
+    expect(problem.stdout).toContain("Verdict: FAIL (1 problem(s))");
+
+    runsBeside(results, [ran, { type: "lane", lane: "browser", ran: false }]);
+    const bad = run([results, "--budgets", budgets]);
+    expect(bad.status).toBe(1);
+    expect(bad.stdout).toContain(`MALFORMED runs line 2: no "why"`);
+    expect(bad.stdout).toContain("Verdict: FAIL (1 malformed)");
+  });
 });
 
 describe("calibrating budgets", () => {
@@ -757,5 +889,319 @@ describe("finding and running the timed tests", () => {
     });
     expect(out.outcomes).toEqual([]);
     expect(out.notRun).toEqual([expect.stringContaining("@playwright/test is not installed")]);
+  });
+
+  // A repository with the shared timing helper and the timed desktop lanes given (name -> body after the import).
+  const desktopRepo = (lanes: Record<string, string>) => {
+    const root = path.join(dir, "repo");
+    mkdirSync(path.join(root, "e2e", "lib"), { recursive: true });
+    mkdirSync(path.join(root, "e2e", "desktop"), { recursive: true });
+    writeFileSync(
+      path.join(root, "e2e", "lib", "timing.mjs"),
+      `export * from ${JSON.stringify(HELPER_URL)};\n`,
+    );
+    for (const [name, body] of Object.entries(lanes)) {
+      writeFileSync(
+        path.join(root, "e2e", "desktop", name),
+        `import { record } from "../lib/timing.mjs";\n${body}\nrecord(${JSON.stringify(name)}, 10);\n`,
+      );
+    }
+    return root;
+  };
+
+  it("times nothing on packages that are not the lock's, names each, and times once they are", async () => {
+    const root = desktopRepo({ "a.desktop.mjs": "" });
+    writeFileSync(
+      path.join(root, "package-lock.json"),
+      JSON.stringify({
+        lockfileVersion: 3,
+        packages: {
+          "": {},
+          "node_modules/a": { version: "2.0.0" },
+          "node_modules/b": { version: "1.0.0" },
+          // npm ci leaves out an optional package for another system, so its absence is no difference
+          "node_modules/elsewhere": { version: "1.0.0", optional: true, os: ["aix"] },
+        },
+      }),
+    );
+    const install = (name: string, version: string) => {
+      mkdirSync(path.join(root, "node_modules", name), { recursive: true });
+      writeFileSync(
+        path.join(root, "node_modules", name, "package.json"),
+        JSON.stringify({ name, version }),
+      );
+    };
+    install("a", "1.0.0");
+    install("b", "1.0.0");
+    vi.stubEnv(BUILD_ENV, "test");
+    const results = path.join(dir, "night.jsonl");
+    const night = () =>
+      runTimedTests({
+        root,
+        runs: 1,
+        lanes: ["browser", "desktop"],
+        results,
+        checkPackages: true,
+        log: () => {},
+        stdio: "ignore",
+      });
+
+    const refused = await night();
+    expect(refused.outcomes).toEqual([]);
+    expect(existsSync(results)).toBe(false);
+    const verdict = spawnSync(
+      process.execPath,
+      [SCRIPT, "compare", results, "--budgets", path.join(dir, "none.json")],
+      { encoding: "utf8", env: { ...process.env, CI: "" } },
+    );
+    expect(verdict.status).toBe(1);
+    expect(verdict.stdout).toContain(
+      "  NOT RUN   browser and desktop lanes: 1 package differs from package-lock.json: a\n" +
+        "      a 1.0.0, the lock says 2.0.0\n",
+    );
+    expect(verdict.stdout).toContain(
+      "Verdict: NOT RUN (no result: 1 package differs from package-lock.json: a)",
+    );
+
+    install("a", "2.0.0");
+    const timed = await night();
+    expect(timed.outcomes.map((o) => o.ok)).toEqual([true]);
+    expect(parseResults(readFileSync(results, "utf8")).entries.map((e) => e.scenario)).toEqual([
+      "a.desktop.mjs",
+    ]);
+  }, 60_000);
+
+  it("gives the desktop lanes WebSocket on Node 20, and runs a lane that rebuilds the app after every round of the others", async () => {
+    const root = desktopRepo({
+      // the lanes talk to the app's webview over a WebSocket
+      "a-socket.desktop.mjs": `if (typeof WebSocket !== "function") { console.error("WebSocket is not defined"); process.exit(1); }`,
+      // as busy.desktop.mjs does: it builds an app of its own over the dev build the other lanes start (#523)
+      "b-builds.desktop.mjs": `const buildShell = () => {};\nbuildShell();`,
+      "c-plain.desktop.mjs": "",
+    });
+    vi.stubEnv(BUILD_ENV, "test");
+    const out = await runTimedTests({
+      root,
+      runs: 2,
+      lanes: ["desktop"],
+      results: path.join(dir, "r.jsonl"),
+      log: () => {},
+      stdio: "ignore",
+    });
+    expect(out.outcomes.map((o) => `${o.round} ${path.basename(o.name)} ${o.ok ? "ok" : o.why}`)).toEqual([
+      "1 a-socket.desktop.mjs ok",
+      "1 c-plain.desktop.mjs ok",
+      "2 a-socket.desktop.mjs ok",
+      "2 c-plain.desktop.mjs ok",
+      "1 b-builds.desktop.mjs ok",
+      "2 b-builds.desktop.mjs ok",
+    ]);
+  }, 60_000);
+
+  it("knows the real busy lane rebuilds the app the worked examples start, so it runs after them", () => {
+    const late = discoverTimedTests(ROOT)
+      .desktop.filter((f) => buildsItsOwnApp(readFileSync(f, "utf8")))
+      .map((f) => path.basename(f));
+    expect(late).toContain("busy.desktop.mjs");
+    expect(late).not.toContain("previewColdStart.desktop.mjs");
+    expect(late).not.toContain("exportDest.desktop.mjs");
+  });
+});
+
+describe("the browser lane's time limits", () => {
+  // Playwright's cli.js as the lane sees it: it runs the specs named on its command line, in that order, and tells the
+  // reporter given with --reporter=list,<file> what a real run would. A spec's "STANDIN: <what>" line says what it
+  // does: pass (records a wait), fail, hang (begins and never ends), exit (Playwright dies in it) or starthang
+  // (Playwright never reaches its first test, as when its page server does not come up).
+  const STANDIN = [
+    `"use strict";`,
+    `const fs = require("node:fs");`,
+    `const path = require("node:path");`,
+    `const args = process.argv.slice(2);`,
+    `const specs = args.slice(1).filter((a) => !a.startsWith("--"));`,
+    `fs.appendFileSync(process.env.STANDIN_STARTS, JSON.stringify({ pid: process.pid, args, specs }) + "\\n");`,
+    `const reporters = (args.find((a) => a.startsWith("--reporter=")) || "--reporter=").slice(11).split(",");`,
+    `const Reporter = require(reporters.find((r) => r !== "list"));`,
+    `const reporter = new Reporter();`,
+    `const files = specs.map((s) => path.resolve(s));`,
+    `const what = files.map((f) => (/STANDIN: (\\w+)/.exec(fs.readFileSync(f, "utf8")) || [])[1]);`,
+    `const forever = () => new Promise(() => setInterval(() => {}, 1000));`,
+    `const sleep = (ms) => new Promise((r) => setTimeout(r, ms));`,
+    `(async () => {`,
+    `  if (what.includes("starthang")) await forever();`,
+    `  reporter.onBegin();`,
+    `  let failed = false;`,
+    `  for (let i = 0; i < files.length; i += 1) {`,
+    `    const test = { id: path.basename(files[i]) + "#1", location: { file: files[i] }, expectedStatus: "passed" };`,
+    `    reporter.onTestBegin(test, { retry: 0 });`,
+    `    if (what[i] === "hang") await forever();`,
+    `    if (what[i] === "exit") process.exit(1);`,
+    `    await sleep(50);`,
+    `    if (what[i] === "pass") fs.appendFileSync(process.env.ARTDADDY_TIMING_FILE, JSON.stringify({ scenario: path.basename(files[i]), ms: 5, machine: "LAB", build: "test", at: new Date().toISOString() }) + "\\n");`,
+    `    failed = failed || what[i] === "fail";`,
+    `    reporter.onTestEnd(test, { retry: 0, status: what[i] === "fail" ? "failed" : "passed" });`,
+    `  }`,
+    `  reporter.onEnd({ status: failed ? "failed" : "passed" });`,
+    `  process.exit(failed ? 1 : 0);`,
+    `})();`,
+  ].join("\n");
+
+  const repo = (specs: Record<string, string>) => {
+    const root = path.join(dir, "repo");
+    mkdirSync(path.join(root, "e2e", "lib"), { recursive: true });
+    mkdirSync(path.join(root, "e2e", "ui"), { recursive: true });
+    writeFileSync(
+      path.join(root, "e2e", "lib", "timing.mjs"),
+      `export * from ${JSON.stringify(HELPER_URL)};\n`,
+    );
+    for (const [name, what] of Object.entries(specs)) {
+      writeFileSync(
+        path.join(root, "e2e", "ui", name),
+        `import { measure } from "../lib/timing";\n// STANDIN: ${what}\n`,
+      );
+    }
+    const cli = path.join(root, "node_modules", "@playwright", "test");
+    mkdirSync(cli, { recursive: true });
+    writeFileSync(path.join(cli, "package.json"), JSON.stringify({ name: "@playwright/test" }));
+    writeFileSync(path.join(cli, "cli.js"), STANDIN);
+    return root;
+  };
+
+  const lane = async (root: string, specLimits: object | string) => {
+    const results = path.join(dir, "night.jsonl");
+    const startsFile = path.join(dir, "playwright-starts.jsonl");
+    vi.stubEnv("STANDIN_STARTS", startsFile);
+    const said: string[] = [];
+    const out = await runTimedTests({
+      root,
+      runs: 1,
+      lanes: ["browser"],
+      results,
+      specLimits,
+      pollMs: 50,
+      log: (line: string) => said.push(line),
+      stdio: "ignore",
+    });
+    const runs = parseRuns(readFileSync(runsFileFor(results), "utf8"));
+    const starts: { pid: number; args: string[]; specs: string[] }[] = existsSync(startsFile)
+      ? readFileSync(startsFile, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line))
+      : [];
+    const spec = (name: string) => runs.tests.find((test) => test.name === `e2e/ui/${name}`);
+    return { out, runs, starts, spec, said, results };
+  };
+
+  it("stops a spec at its own limit and runs the specs after it in a new Playwright, not the ones before", async () => {
+    const root = repo({ "a.spec.ts": "pass", "b.spec.ts": "hang", "c.spec.ts": "pass", "d.spec.ts": "fail" });
+    const { out, starts, spec, said, results } = await lane(root, {
+      default: 1,
+      start: 0.5,
+      lane: 2,
+      specs: { "e2e/ui/b.spec.ts": 0.02 },
+    });
+    expect(starts.map((start) => start.specs), said.join("\n")).toEqual([
+      ["e2e/ui/a.spec.ts", "e2e/ui/b.spec.ts", "e2e/ui/c.spec.ts", "e2e/ui/d.spec.ts"],
+      ["e2e/ui/c.spec.ts", "e2e/ui/d.spec.ts"],
+    ]);
+    expect(starts[0].args).toContain("--project=chromium");
+    expect(spec("a.spec.ts")).toMatchObject({ ran: true, ok: true });
+    expect(spec("b.spec.ts")).toMatchObject({
+      ran: true,
+      ok: false,
+      stopped: true,
+      why: "stopped at its 0.02-minute limit",
+    });
+    expect(spec("b.spec.ts")?.seconds).toBeGreaterThanOrEqual(1.2);
+    expect(spec("c.spec.ts")).toMatchObject({ ran: true, ok: true });
+    expect(spec("d.spec.ts")).toMatchObject({ ran: true, ok: false, why: "1 of 1 tests failed" });
+    // The stopped Playwright is not left running.
+    expect(() => process.kill(starts[0].pid, 0)).toThrow();
+    expect(parseResults(readFileSync(results, "utf8")).entries.map((e) => e.scenario)).toEqual([
+      "a.spec.ts",
+      "c.spec.ts",
+    ]);
+    expect(out.outcomes).toEqual([
+      expect.objectContaining({ ok: false, why: "1 spec(s) stopped at a time limit, 1 spec(s) failed" }),
+    ]);
+  }, 60_000);
+
+  it("ends the round at the lane's limit: the spec running then is stopped, the ones after it not run", async () => {
+    const root = repo({ "a.spec.ts": "pass", "b.spec.ts": "hang", "c.spec.ts": "pass" });
+    const { starts, spec, said } = await lane(root, { default: 5, start: 0.5, lane: 0.1, specs: {} });
+    expect(starts, said.join("\n")).toHaveLength(1);
+    expect(spec("a.spec.ts")).toMatchObject({ ran: true, ok: true });
+    expect(spec("b.spec.ts")).toMatchObject({
+      ran: true,
+      ok: false,
+      stopped: true,
+      why: "stopped when the lane reached its 0.1-minute limit",
+    });
+    expect(spec("c.spec.ts")).toMatchObject({
+      ran: false,
+      ok: false,
+      why: "the lane reached its 0.1-minute limit",
+    });
+  }, 60_000);
+
+  it("ends the round when Playwright does not reach its first spec in time, and the verdict is NOT RUN", async () => {
+    const root = repo({ "a.spec.ts": "starthang", "b.spec.ts": "pass" });
+    const { starts, runs, results, said } = await lane(root, { default: 5, start: 0.05, lane: 2, specs: {} });
+    expect(starts, said.join("\n")).toHaveLength(1);
+    const why = "Playwright did not begin within 0.05 min (its page server or warm-up)";
+    expect(runs.tests.map((test) => [test.name, test.ran, test.why])).toEqual([
+      ["e2e/ui/a.spec.ts", false, why],
+      ["e2e/ui/b.spec.ts", false, why],
+    ]);
+    const verdict = spawnSync(
+      process.execPath,
+      [SCRIPT, "compare", results, "--budgets", path.join(dir, "none.json")],
+      { encoding: "utf8", env: { ...process.env, CI: "" } },
+    );
+    expect(verdict.status).toBe(1);
+    expect(verdict.stdout).toContain(`Verdict: NOT RUN (no result: ${why})`);
+  }, 60_000);
+
+  it("a Playwright that dies in a spec fails that spec, and the specs after it are not run, not passed", async () => {
+    const root = repo({ "a.spec.ts": "exit", "b.spec.ts": "pass" });
+    const { starts, spec, said } = await lane(root, { default: 5, start: 0.5, lane: 2, specs: {} });
+    expect(starts, said.join("\n")).toHaveLength(1);
+    expect(spec("a.spec.ts")).toMatchObject({
+      ran: true,
+      ok: false,
+      why: "a test began and never ended (Playwright exited 1)",
+    });
+    expect(spec("b.spec.ts")).toMatchObject({
+      ran: false,
+      ok: false,
+      why: "Playwright exited 1 before it began this spec",
+    });
+  }, 60_000);
+
+  it("does not run the lane on a malformed limits file, and says which limit is wrong", async () => {
+    const root = repo({ "a.spec.ts": "pass" });
+    const file = path.join(dir, "limits.json");
+    writeFileSync(file, JSON.stringify({ default: 5, start: 0, lane: 90, specs: { "e2e/ui/a.spec.ts": "2" } }));
+    const { starts, runs } = await lane(root, file);
+    expect(starts).toEqual([]);
+    expect(runs.lanes).toEqual([
+      {
+        lane: "browser",
+        why:
+          `the spec limits file ${file} is malformed: "start" is not a positive number of minutes (0); ` +
+          `"e2e/ui/a.spec.ts" is not a positive number of minutes ("2")`,
+        details: [],
+      },
+    ]);
+  });
+
+  it("the committed limits are valid, and each names a timed browser spec there is", () => {
+    const { limits, problems } = parseSpecLimits(readFileSync(SPEC_LIMITS_FILE, "utf8"));
+    expect(problems).toEqual([]);
+    const timed = discoverTimedTests(ROOT).browser.map((f) =>
+      path.relative(ROOT, f).split(path.sep).join("/"),
+    );
+    expect(Object.keys(limits?.specs ?? {}).filter((spec) => !timed.includes(spec))).toEqual([]);
   });
 });
