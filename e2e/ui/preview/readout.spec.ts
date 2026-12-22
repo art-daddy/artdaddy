@@ -10,6 +10,7 @@
 // compared case by case: the QA of #96 ran this file on #96 and on staging's code for the files #96 changes, and
 // compared the two (the edits must land on the same frames; only the readout and the notices may differ).
 import { appendFileSync, promises as fsp } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import type { Page } from "@playwright/test";
@@ -41,6 +42,22 @@ import {
 } from "../timeline-editing/lib/timeline";
 
 const MEDIA = path.resolve("e2e/ui/preview/fixtures/media");
+
+// TEMPORARY (b1031 proof run, reverted before merge): this file alone, the two fixed tests 20 times each, and the machine's
+// load after each test.
+const PROOF_RUNS = Array.from({ length: 20 }, (_, i) => i + 1);
+test.afterEach(async ({}, info) => {
+  const line = JSON.stringify({
+    proof: info.title,
+    project: info.project.name,
+    status: info.status,
+    ms: info.duration,
+    load: os.loadavg().map((x) => Math.round(x * 100) / 100),
+    cpus: os.cpus().length,
+    notes: info.annotations.filter((a) => a.type === "outcome").map((a) => a.description),
+  });
+  console.log(line);
+});
 const PROJECT = "sweep_qa_readout";
 const browser = () => test.info().project.name;
 
@@ -275,7 +292,7 @@ const noPreviewHere = ({ browserName }: { browserName: string }) =>
 
 // ---------------------------------------------------------------------------------------------------------------
 
-test.describe("the time readout names the frame on the stage", () => {
+test.describe.only("the time readout names the frame on the stage", () => {
   test.setTimeout(300_000);
   test.beforeEach(noPreviewHere);
 
@@ -340,68 +357,69 @@ test.describe("the time readout names the frame on the stage", () => {
     });
   }
 
-  test("at 30 and 60 fps, Play then a click on Pause, again and again: the readout names the frame on the stage", async ({
-    qa,
-    tl,
-  }) => {
-    // Each wait has room for a machine that stops everything for many seconds (a busy PC, a shared runner): how long
-    // a click, a look or a frame takes decides nothing here, only what the app shows once it is paused.
-    test.setTimeout(600_000);
-    const slow = { timeout: 60_000 };
-    for (const fps of [30, 60]) {
-      const doc = await projectWith(
-        qa,
-        tl,
-        await onShellDisk(qa, { [`f${fps}.mp4`]: `frames_${fps}.mp4` }, `rate${fps}`),
-      );
-      expect(fpsOf(doc)).toBe(fps);
-      // The clip's frames are 0 to end - 1. Playback stops with the playhead on `end`, past the last frame.
-      const end = onTrack(doc, "v1")[0].timeline_out;
-      const play = stage(qa.page).getByRole("button", { name: "play" });
-      // The one button, whichever word it shows: a click meant for Pause finds Play when playback reached the end first.
-      const playOrPause = stage(qa.page).getByRole("button", { name: /^(play|pause)$/ });
-      const ruler = qa.page.getByRole("slider", { name: "timeline scrubber" });
-      // Pause once the playhead passes 0.1 to 1.2 s: a fixed list, so a failure can be run again the same way. The clip
-      // plays for 3 s, so a click that takes 1.8 s to land still pauses inside it.
-      for (const after of [0.1, 0.95, 0.3, 1.2, 0.55, 0.8]) {
-        let held = 0;
-        let frame = end;
-        // A click that lands once playback has stopped at the end paused nothing: play the case again.
-        for (let tries = 1; frame >= end; tries++) {
-          if (tries > 5)
-            throw new Error(
-              `${fps} fps, Pause after ${after} s: 5 times, playback reached the end before the click on Pause landed`,
-            );
-          await ruler.focus();
-          await qa.page.keyboard.press("Home");
-          await expect.poll(() => playheadSeconds(qa.page), slow).toBe(0);
-          await play.click();
-          await playedTo(qa.page, after);
-          await playOrPause.click();
-          await expect(play).toBeVisible(slow);
-          await twoFrames(qa.page);
-          held = await heldAt(qa.page);
-          // The frame the paused playhead is on, by the app's one rule (frameAtSeconds in src/timeline/frames.ts).
-          frame = Math.round(held * fps);
-          if (frame >= end) note("pause-again", { fps, after, held });
+  for (const n of PROOF_RUNS)
+    test(`at 30 and 60 fps, Play then a click on Pause, again and again: the readout names the frame on the stage${n > 1 ? ` #${n}` : ""}`, async ({
+      qa,
+      tl,
+    }) => {
+      // Each wait has room for a machine that stops everything for many seconds (a busy PC, a shared runner): how long
+      // a click, a look or a frame takes decides nothing here, only what the app shows once it is paused.
+      test.setTimeout(600_000);
+      const slow = { timeout: 60_000 };
+      for (const fps of [30, 60]) {
+        const doc = await projectWith(
+          qa,
+          tl,
+          await onShellDisk(qa, { [`f${fps}.mp4`]: `frames_${fps}.mp4` }, `rate${fps}`),
+        );
+        expect(fpsOf(doc)).toBe(fps);
+        // The clip's frames are 0 to end - 1. Playback stops with the playhead on `end`, past the last frame.
+        const end = onTrack(doc, "v1")[0].timeline_out;
+        const play = stage(qa.page).getByRole("button", { name: "play" });
+        // The one button, whichever word it shows: a click meant for Pause finds Play when playback reached the end first.
+        const playOrPause = stage(qa.page).getByRole("button", { name: /^(play|pause)$/ });
+        const ruler = qa.page.getByRole("slider", { name: "timeline scrubber" });
+        // Pause once the playhead passes 0.1 to 1.2 s: a fixed list, so a failure can be run again the same way. The clip
+        // plays for 3 s, so a click that takes 1.8 s to land still pauses inside it.
+        for (const after of [0.1, 0.95, 0.3, 1.2, 0.55, 0.8]) {
+          let held = 0;
+          let frame = end;
+          // A click that lands once playback has stopped at the end paused nothing: play the case again.
+          for (let tries = 1; frame >= end; tries++) {
+            if (tries > 5)
+              throw new Error(
+                `${fps} fps, Pause after ${after} s: 5 times, playback reached the end before the click on Pause landed`,
+              );
+            await ruler.focus();
+            await qa.page.keyboard.press("Home");
+            await expect.poll(() => playheadSeconds(qa.page), slow).toBe(0);
+            await play.click();
+            await playedTo(qa.page, after);
+            await playOrPause.click();
+            await expect(play).toBeVisible(slow);
+            await twoFrames(qa.page);
+            held = await heldAt(qa.page);
+            // The frame the paused playhead is on, by the app's one rule (frameAtSeconds in src/timeline/frames.ts).
+            frame = Math.round(held * fps);
+            if (frame >= end) note("pause-again", { fps, after, held });
+          }
+          const what = `${fps} fps, paused at ${held.toFixed(5)} s (Pause after ${after} s)`;
+          // The stage shows that frame; on the few frames where the decoder takes the frame before, that one. Until the
+          // decoder catches up it shows a frame before it, for as long as a busy machine takes: so wait for that one.
+          const want = SHOWS_FRAME_BEFORE[fps]?.includes(frame) ? frame - 1 : frame;
+          const shown = await settled(qa.page, `${what}: the stage shows frame ${want}`, [want]);
+          expect
+            .soft(await heldAt(qa.page), `${what}: the playhead stays where Pause left it`)
+            .toBe(held);
+          const reads = await playheadSeconds(qa.page);
+          readoutNames(reads, frame, fps, what);
+          // Going to the time the readout names shows that frame again.
+          await showAt(qa.page, reads, [shown], `${what}, then at the ${reads} s it read`);
+          note("pause", { fps, after, held, frame, reads, shown });
         }
-        const what = `${fps} fps, paused at ${held.toFixed(5)} s (Pause after ${after} s)`;
-        // The stage shows that frame; on the few frames where the decoder takes the frame before, that one. Until the
-        // decoder catches up it shows a frame before it, for as long as a busy machine takes: so wait for that one.
-        const want = SHOWS_FRAME_BEFORE[fps]?.includes(frame) ? frame - 1 : frame;
-        const shown = await settled(qa.page, `${what}: the stage shows frame ${want}`, [want]);
-        expect
-          .soft(await heldAt(qa.page), `${what}: the playhead stays where Pause left it`)
-          .toBe(held);
-        const reads = await playheadSeconds(qa.page);
-        readoutNames(reads, frame, fps, what);
-        // Going to the time the readout names shows that frame again.
-        await showAt(qa.page, reads, [shown], `${what}, then at the ${reads} s it read`);
-        note("pause", { fps, after, held, frame, reads, shown });
+        await closeProject(qa);
       }
-      await closeProject(qa);
-    }
-  });
+    });
 
   // At 25 fps (an MP4's usual clock of 12800 ticks a second) frames 29, 57 and 58, and at 60 fps frame 123, sit where the
   // frame's time in seconds times the clock comes out a hair below the frame's own tick, so the decoder takes the frame
@@ -498,7 +516,7 @@ test.describe("the time readout names the frame on the stage", () => {
 
 // ---------------------------------------------------------------------------------------------------------------
 
-test.describe("edits made at the playhead land on the frame on the stage", () => {
+test.describe.only("edits made at the playhead land on the frame on the stage", () => {
   test.setTimeout(300_000);
   test.beforeEach(noPreviewHere);
 
@@ -795,7 +813,7 @@ test.describe("edits made at the playhead land on the frame on the stage", () =>
 
 // ---------------------------------------------------------------------------------------------------------------
 
-test.describe("the agent is told the frame on the stage", () => {
+test.describe.only("the agent is told the frame on the stage", () => {
   test.setTimeout(300_000);
   test.beforeEach(noPreviewHere);
 
@@ -864,7 +882,8 @@ test.describe("the agent is told the frame on the stage", () => {
 
 // ---------------------------------------------------------------------------------------------------------------
 
-test.describe("at a cut, the stage's notices and the copy made first follow the clip on the stage", () => {
+test.describe
+  .only("at a cut, the stage's notices and the copy made first follow the clip on the stage", () => {
   test.setTimeout(300_000);
   test.beforeEach(noPreviewHere);
 
@@ -1080,7 +1099,7 @@ test.describe("at a cut, the stage's notices and the copy made first follow the 
 
 // ---------------------------------------------------------------------------------------------------------------
 
-test.describe("Rendered mode keeps the exported file's own clock", () => {
+test.describe.only("Rendered mode keeps the exported file's own clock", () => {
   test.setTimeout(300_000);
   test.beforeEach(noPreviewHere);
 
@@ -1088,124 +1107,133 @@ test.describe("Rendered mode keeps the exported file's own clock", () => {
   // that line any more (the server did, before the chat moved to the client), so a person reaches Rendered only with a
   // project made back then. This writes that line into the saved chat as such a project has it, with the project's
   // video as the finished file, then opens the project the way a person does.
-  test("in Rendered mode the readout shows the video's own time; back in Live it names the frame on the stage", async ({
-    qa,
-    tl,
-  }) => {
-    // Each wait has room for a machine that stops everything for many seconds: none of them decides what it finds.
-    test.setTimeout(600_000);
-    const slow = { timeout: 60_000 };
-    const fps = 30;
-    await projectWith(qa, tl, await onShellDisk(qa, { "frames.mp4": "frames_30.mp4" }));
-    const dir = qa.shell.projectDir(tl.projectId);
-    await closeProject(qa);
-    await fsp.mkdir(path.join(dir, "renderer"), { recursive: true });
-    await fsp.copyFile(path.join(MEDIA, "frames_30.mp4"), path.join(dir, "renderer", "final.mp4"));
-    await fsp.writeFile(
-      path.join(dir, "internals", "transcript.json"),
-      JSON.stringify({
-        version: 1,
-        id: "qa-rendered",
-        requests: [],
-        provider_snapshot: null,
-        session: {
-          cost_usd: 0,
-          input_tokens: 0,
-          output_tokens: 0,
-          reasoning_tokens: 0,
-          approval_mode: "default",
-          finished: true,
-          pending: false,
-          final_mp4: "renderer/final.mp4",
-        },
-      }),
-    );
-    await qa.reopen(PROJECT);
-    await expect(trackLane(qa.page, "v1")).toBeVisible(slow);
-    await stage(qa.page).getByRole("button", { name: "Rendered", exact: true }).click();
-    const video = qa.page.getByTestId("preview-video");
-    await expect(video).toBeVisible(slow);
-    await expect
-      .poll(() => video.evaluate((v: HTMLVideoElement) => v.readyState), slow)
-      .toBeGreaterThanOrEqual(2);
-    const clock = () =>
-      video.evaluate((v: HTMLVideoElement) => ({ t: v.currentTime, seeking: v.seeking }));
-    /** The number of the frame the video element shows (the browser's own choice of frame). */
-    const videoFrame = async (): Promise<number | null> => {
-      const pic = decodePng(await video.screenshot());
-      let n = 0;
-      for (let c = 0; c < 10; c++) {
-        const x = Math.floor((((c % 5) + 0.5) * pic.w) / 5);
-        const y = Math.floor(((Math.floor(c / 5) + 0.5) * pic.h) / 2);
-        const i = (y * pic.w + x) * 3;
-        const level = (pic.rgb[i] + pic.rgb[i + 1] + pic.rgb[i + 2]) / 3;
-        if (level < 40) return null;
-        if (level > 175) n |= 1 << c;
-      }
-      return n;
-    };
-
-    /** The readout takes the video's own time once the video has it: wait for the two to agree, never for a set time. */
-    const readsClock = async (what: string): Promise<{ ct: number; reads: number }> => {
-      let last = { ct: NaN, reads: NaN };
-      await expect(async () => {
-        last = { ct: (await clock()).t, reads: await playheadSeconds(qa.page) };
-        expect(last.reads, `${what}: the readout is the video's own time`).toBe(
-          Number(last.ct.toFixed(2)),
-        );
-      }).toPass(slow);
-      return last;
-    };
-
-    // The playhead moved from elsewhere (the timeline, a Pause), each time far enough for the video to seek.
-    for (const t of [1.9834, 0.9834, 2.4999, 0.4166]) {
-      await holdAt(qa.page, t);
-      await expect
-        .poll(
-          async () => {
-            const c = await clock();
-            return !c.seeking && Math.abs(c.t - t) < 0.001;
-          },
-          { ...slow, message: `the video went to ${t} s` },
-        )
-        .toBe(true);
-      const { ct, reads } = await readsClock(`at ${t} s`);
-      note("rendered", { t, ct, reads, shows: await videoFrame() });
-    }
-
-    // Play, then Pause once the video's own clock passes 0.6 s: the readout stops on the video's own time.
-    const play = stage(qa.page).getByRole("button", { name: "play" });
-    // The one button, whichever word it shows: a click meant for Pause finds Play when the video reached its end first.
-    const playOrPause = stage(qa.page).getByRole("button", { name: /^(play|pause)$/ });
-    let ended = true;
-    // A click that lands once the video has played to its end paused nothing: play it again.
-    for (let tries = 1; ended; tries++) {
-      if (tries > 5)
-        throw new Error(
-          "Rendered: 5 times, the video played to its end before the click on Pause landed",
-        );
-      await holdAt(qa.page, 0.2);
-      await play.click();
-      await qa.page.waitForFunction(
-        () => {
-          const v = document.querySelector<HTMLVideoElement>('[data-testid="preview-video"]');
-          return !!v && (v.currentTime >= 0.6 || v.ended);
-        },
-        undefined,
-        { polling: "raf", ...slow },
+  for (const n of PROOF_RUNS)
+    test(`in Rendered mode the readout shows the video's own time; back in Live it names the frame on the stage${n > 1 ? ` #${n}` : ""}`, async ({
+      qa,
+      tl,
+    }) => {
+      // Each wait has room for a machine that stops everything for many seconds: none of them decides what it finds.
+      test.setTimeout(600_000);
+      const slow = { timeout: 60_000 };
+      const fps = 30;
+      await projectWith(qa, tl, await onShellDisk(qa, { "frames.mp4": "frames_30.mp4" }));
+      const dir = qa.shell.projectDir(tl.projectId);
+      await closeProject(qa);
+      await fsp.mkdir(path.join(dir, "renderer"), { recursive: true });
+      await fsp.copyFile(
+        path.join(MEDIA, "frames_30.mp4"),
+        path.join(dir, "renderer", "final.mp4"),
       );
-      await playOrPause.click();
-      await expect(play).toBeVisible(slow);
-      ended = await video.evaluate((v: HTMLVideoElement) => v.ended);
-    }
-    note("rendered-pause", await readsClock("paused in Rendered"));
+      await fsp.writeFile(
+        path.join(dir, "internals", "transcript.json"),
+        JSON.stringify({
+          version: 1,
+          id: "qa-rendered",
+          requests: [],
+          provider_snapshot: null,
+          session: {
+            cost_usd: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            reasoning_tokens: 0,
+            approval_mode: "default",
+            finished: true,
+            pending: false,
+            final_mp4: "renderer/final.mp4",
+          },
+        }),
+      );
+      await qa.reopen(PROJECT);
+      await expect(trackLane(qa.page, "v1")).toBeVisible(slow);
+      await stage(qa.page).getByRole("button", { name: "Rendered", exact: true }).click();
+      const video = qa.page.getByTestId("preview-video");
+      await expect(video).toBeVisible(slow);
+      await expect
+        .poll(() => video.evaluate((v: HTMLVideoElement) => v.readyState), slow)
+        .toBeGreaterThanOrEqual(2);
+      const clock = () =>
+        video.evaluate((v: HTMLVideoElement) => ({ t: v.currentTime, seeking: v.seeking }));
+      /** The number of the frame the video element shows (the browser's own choice of frame). */
+      const videoFrame = async (): Promise<number | null> => {
+        const pic = decodePng(await video.screenshot());
+        let n = 0;
+        for (let c = 0; c < 10; c++) {
+          const x = Math.floor((((c % 5) + 0.5) * pic.w) / 5);
+          const y = Math.floor(((Math.floor(c / 5) + 0.5) * pic.h) / 2);
+          const i = (y * pic.w + x) * 3;
+          const level = (pic.rgb[i] + pic.rgb[i + 1] + pic.rgb[i + 2]) / 3;
+          if (level < 40) return null;
+          if (level > 175) n |= 1 << c;
+        }
+        return n;
+      };
 
-    // Back to Live at a playhead between two frames: the readout names the frame on the stage again.
-    await holdAt(qa.page, between(59, fps, 1));
-    await stage(qa.page).getByRole("button", { name: "Live", exact: true }).click();
-    const shown = await showAt(qa.page, between(59, fps, 1), [59, 60], "Live again, at 1.98338 s");
-    const readsLive = await playheadSeconds(qa.page);
-    note("rendered-live", { shown, reads: readsLive });
-    readoutNames(readsLive, shown, fps, "Live again, at 1.98338 s");
-  });
+      /** The readout takes the video's own time once the video has it: wait for the two to agree, never for a set time. */
+      const readsClock = async (what: string): Promise<{ ct: number; reads: number }> => {
+        let last = { ct: NaN, reads: NaN };
+        await expect(async () => {
+          last = { ct: (await clock()).t, reads: await playheadSeconds(qa.page) };
+          expect(last.reads, `${what}: the readout is the video's own time`).toBe(
+            Number(last.ct.toFixed(2)),
+          );
+        }).toPass(slow);
+        return last;
+      };
+
+      // The playhead moved from elsewhere (the timeline, a Pause), each time far enough for the video to seek.
+      for (const t of [1.9834, 0.9834, 2.4999, 0.4166]) {
+        await holdAt(qa.page, t);
+        await expect
+          .poll(
+            async () => {
+              const c = await clock();
+              return !c.seeking && Math.abs(c.t - t) < 0.001;
+            },
+            { ...slow, message: `the video went to ${t} s` },
+          )
+          .toBe(true);
+        const { ct, reads } = await readsClock(`at ${t} s`);
+        note("rendered", { t, ct, reads, shows: await videoFrame() });
+      }
+
+      // Play, then Pause once the video's own clock passes 0.6 s: the readout stops on the video's own time.
+      const play = stage(qa.page).getByRole("button", { name: "play" });
+      // The one button, whichever word it shows: a click meant for Pause finds Play when the video reached its end first.
+      const playOrPause = stage(qa.page).getByRole("button", { name: /^(play|pause)$/ });
+      let ended = true;
+      // A click that lands once the video has played to its end paused nothing: play it again.
+      for (let tries = 1; ended; tries++) {
+        if (tries > 5)
+          throw new Error(
+            "Rendered: 5 times, the video played to its end before the click on Pause landed",
+          );
+        await holdAt(qa.page, 0.2);
+        await play.click();
+        await qa.page.waitForFunction(
+          () => {
+            const v = document.querySelector<HTMLVideoElement>('[data-testid="preview-video"]');
+            return !!v && (v.currentTime >= 0.6 || v.ended);
+          },
+          undefined,
+          { polling: "raf", ...slow },
+        );
+        await playOrPause.click();
+        await expect(play).toBeVisible(slow);
+        ended = await video.evaluate((v: HTMLVideoElement) => v.ended);
+      }
+      note("rendered-pause", await readsClock("paused in Rendered"));
+
+      // Back to Live at a playhead between two frames: the readout names the frame on the stage again.
+      await holdAt(qa.page, between(59, fps, 1));
+      await stage(qa.page).getByRole("button", { name: "Live", exact: true }).click();
+      const shown = await showAt(
+        qa.page,
+        between(59, fps, 1),
+        [59, 60],
+        "Live again, at 1.98338 s",
+      );
+      const readsLive = await playheadSeconds(qa.page);
+      note("rendered-live", { shown, reads: readsLive });
+      readoutNames(readsLive, shown, fps, "Live again, at 1.98338 s");
+    });
 });

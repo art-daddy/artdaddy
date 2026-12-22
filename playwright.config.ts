@@ -73,7 +73,8 @@ export default defineConfig({
   timeout: 60_000,
   expect: { timeout: 10_000 },
   fullyParallel: false,
-  workers: 1,
+  // TEMPORARY (b1031 proof run, never merged): both engines at once, so the runner is as busy as a shared one.
+  workers: 2,
   // A GPU test that fails once on a macOS CI runner is run again on a fresh page, and the run stops
   // early if many fail for good (src/test/browserRunPolicy.ts). Everywhere else a failure is final.
   // The policy is recorded in the report so browserFailureArtifacts.mjs can hold what Playwright
