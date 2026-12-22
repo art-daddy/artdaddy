@@ -51,7 +51,6 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
-  readdirSync,
   readFileSync,
   rmSync,
   statSync,
@@ -71,6 +70,7 @@ import {
 import { openMenu, removeProjects } from "../export/journey.mjs";
 import { mcpClient } from "../mcp/client.mjs";
 import { projectsRoot } from "../webdriver.mjs";
+import { filesUnder, send as sendInBox } from "./chatBox.mjs";
 import {
   compacted,
   compactHold,
@@ -355,23 +355,6 @@ const savedCompactions = (id) =>
 const savedMessage = (id, words) =>
   savedRequests(id).find((r) => String(r.message?.text ?? "").includes(words)) ?? null;
 
-/** Every file under `dir`, with its size (relative paths). */
-function filesUnder(dir, rel = "") {
-  let entries = [];
-  try {
-    entries = readdirSync(path.join(dir, rel), { withFileTypes: true });
-  } catch {
-    return [];
-  }
-  const out = [];
-  for (const e of entries) {
-    const r = path.join(rel, e.name);
-    if (e.isDirectory()) out.push(...filesUnder(dir, r));
-    else if (e.isFile()) out.push({ rel: r, bytes: statSync(path.join(dir, r)).size });
-  }
-  return out;
-}
-
 /** What a project holds now, to tell afterwards whether a document was copied or imported into it. */
 const projectSnapshot = (id) => ({
   files: filesUnder(projectDir(id)),
@@ -605,15 +588,9 @@ async function answerOrQuestion(d, answer, ms = 60_000) {
   return v;
 }
 
-/** Type a message in the chat box and press Enter. */
-async function send(d, text) {
-  await d.waitFor(
-    `(() => { const b = document.querySelector(${JSON.stringify(UI.composer)}); return !!b && !b.disabled; })()`,
-    30_000,
-  );
-  await d.click(UI.composer);
-  await d.type(text);
-  await d.key("Enter");
+/** Type a message in the chat box and press Enter (chatBox.mjs). */
+function send(d, text) {
+  return sendInBox(d, text, UI);
 }
 
 async function clearComposer(d) {
