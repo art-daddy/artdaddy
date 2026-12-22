@@ -1,6 +1,6 @@
 // The chat chip is where a person who just added the server to an agent looks first. It has to say that the agent got
 // through, name it, and fall back to the invitation when nobody has asked lately.
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import McpChip from "./McpChip";
@@ -47,7 +47,8 @@ describe("the chat chip", () => {
     });
     render(<McpChip />);
 
-    await vi.waitFor(() => expect(chip()).toHaveTextContent("Connected: Claude Code"));
+    await vi.waitFor(() => expect(chip()).toHaveAccessibleName("Connected: Claude Code"));
+    expect(chip()).toHaveTextContent(/^Claude Code$/);
     expect(chip().title).toMatch(/Claude Code used a tool 1 min ago and can edit this project/);
   });
 
@@ -61,7 +62,22 @@ describe("the chat chip", () => {
       s.answered(codex, "call", Date.now());
     });
     render(<McpChip />);
-    await vi.waitFor(() => expect(chip()).toHaveTextContent("Connected: Codex +1"));
+    await vi.waitFor(() => expect(chip()).toHaveAccessibleName("Connected: Codex +1"));
+    // The count is its own piece, so a name too long for the chip is what gets cut, never the count.
+    expect(within(chip()).getByText("Codex")).toBeInTheDocument();
+    expect(within(chip()).getByText("+1")).toBeInTheDocument();
+  });
+
+  // The chat at its default width has room for a short name only (art-daddy/backlog#1011).
+  it("shows a long title in its short form and keeps the whole title in words", async () => {
+    running(true);
+    act(() =>
+      useMcpConnections.getState().connected({ name: "Visual Studio Code", version: "1.107.0" }),
+    );
+    render(<McpChip />);
+    await vi.waitFor(() => expect(chip()).toHaveAccessibleName("VS Code / Copilot: connected"));
+    expect(chip()).toHaveTextContent(/^VS Code$/);
+    expect(chip().title).toBe("VS Code / Copilot connected but has not asked for any tools yet");
   });
 
   // UJ-085: the chip says what the program has been SEEN to do. An agent that connects, is handed the tool list and never calls a tool
@@ -70,7 +86,7 @@ describe("the chat chip", () => {
     running(true);
     act(() => useMcpConnections.getState().connected(claude));
     render(<McpChip />);
-    await vi.waitFor(() => expect(chip()).toHaveTextContent("Claude Code: connected"));
+    await vi.waitFor(() => expect(chip()).toHaveAccessibleName("Claude Code: connected"));
     expect(chip()).not.toHaveTextContent("Connected:");
     expect(chip().title).toBe("Claude Code connected but has not asked for any tools yet");
   });
@@ -82,7 +98,7 @@ describe("the chat chip", () => {
       useMcpConnections.getState().answered(claude, "list");
     });
     render(<McpChip />);
-    await vi.waitFor(() => expect(chip()).toHaveTextContent("Claude Code: no tool used yet"));
+    await vi.waitFor(() => expect(chip()).toHaveAccessibleName("Claude Code: no tool used yet"));
     expect(chip()).not.toHaveTextContent("Connected:");
     expect(chip().title).toBe("Claude Code has the tool list but has not used a tool yet");
     expect(chip().title).not.toMatch(/can edit/);
@@ -95,7 +111,7 @@ describe("the chat chip", () => {
       useMcpConnections.getState().asked(claude);
     });
     render(<McpChip />);
-    await vi.waitFor(() => expect(chip()).toHaveTextContent("Claude Code: connected"));
+    await vi.waitFor(() => expect(chip()).toHaveAccessibleName("Claude Code: connected"));
     expect(chip().title).toBe(
       "Claude Code connected and asked for tools, but has not been given the tool list",
     );
@@ -111,7 +127,7 @@ describe("the chat chip", () => {
       s.answered(codex, "list", Date.now() - 1_000);
     });
     render(<McpChip />);
-    await vi.waitFor(() => expect(chip()).toHaveTextContent("Connected: Claude Code"));
+    await vi.waitFor(() => expect(chip()).toHaveAccessibleName("Connected: Claude Code"));
     expect(chip()).not.toHaveTextContent("+1");
   });
 
@@ -124,7 +140,7 @@ describe("the chat chip", () => {
       s.connected(codex, Date.now());
     });
     render(<McpChip />);
-    await vi.waitFor(() => expect(chip()).toHaveTextContent("Connected: Claude Code"));
+    await vi.waitFor(() => expect(chip()).toHaveAccessibleName("Connected: Claude Code"));
     expect(chip()).not.toHaveTextContent("+1"); // the other one only said hello: it is not counted as connected
   });
 
