@@ -611,13 +611,11 @@ async function aloneFour(t) {
     const runs = await lookRunsSince(t, from);
     if (rep === 1) {
       await sleep(1500);
-      const procs = t.probe
-        .procs()
-        .filter(
-          (p) =>
-            /[\\/]internals[\\/]cache[\\/]inspect[\\/]/i.test(String(p.cmd)) &&
-            p.t >= Date.now() - batch - 60_000,
-        );
+      const procs = (await t.probe.procs()).filter(
+        (p) =>
+          /[\\/]internals[\\/]cache[\\/]inspect[\\/]/i.test(String(p.cmd)) &&
+          p.t >= Date.now() - batch - 60_000,
+      );
       const fast = procs.filter((p) => p.control === 1 && p.state === 0).length;
       const inJob = procs.filter((p) => p.injob === true).length;
       const prio = {};
@@ -832,7 +830,7 @@ async function exportAfterLooks(t) {
   await look(a, "dip");
   const outDir = path.join(runDir, "export");
   mkdirSync(outDir, { recursive: true });
-  const seenBefore = new Set((t.probe?.procs?.() ?? []).map((p) => p.pid));
+  const seenBefore = new Set(((await t.probe?.procs?.()) ?? []).map((p) => p.pid));
   const t0 = performance.now();
   const call = a.start("export", { clip_ids: ["a2", "a3"], output_dir: outDir });
   // The app may ask the person first (memory, space, a heads-up): Continue, as a person would.
@@ -857,7 +855,7 @@ async function exportAfterLooks(t) {
           .catch(() => {});
       }
       const files = readdirSync(outDir).filter((f) => /\.mp4$/i.test(f));
-      const encoding = (t.probe?.procs?.() ?? []).some(
+      const encoding = ((await t.probe?.procs?.()) ?? []).some(
         (p) => p.gone === null && /ftp:\/\/export:/.test(String(p.cmd)),
       );
       const sizes = files.map((f) => `${f}:${statSync(path.join(outDir, f)).size}`).join("|");
@@ -880,7 +878,7 @@ async function exportAfterLooks(t) {
     const file = path.join(outDir, f);
     return { name: f, size: statSync(file).size, sha256: sha256(file) };
   });
-  const cmds = (t.probe?.procs?.() ?? [])
+  const cmds = ((await t.probe?.procs?.()) ?? [])
     .filter((p) => !seenBefore.has(p.pid) && /ftp:\/\/export:/.test(String(p.cmd)))
     .map((p) => normalizedCommand(p.cmd));
   report.data.export = { files, commands: cmds };

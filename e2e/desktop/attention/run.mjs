@@ -50,6 +50,7 @@ import {
   earlyWithdrawalOnSecondQuestion,
   nothingLeftAfterEarlyWithdrawal,
 } from "./bug373.mjs";
+import { heardBetween, windowFeed } from "./windowFeed.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..", "..", "..");
@@ -293,10 +294,10 @@ function launchApp() {
   return child;
 }
 
-/** The test window: it stands in front of the app, and hears what the shell is told (window.ps1). */
+/** The test window: it stands in front of the app, and hears what the shell is told (window.ps1). Its answers are
+ *  matched to their commands by number and its lines read on this process's clock (windowFeed.mjs). */
 function startWindow() {
-  const events = [];
-  const waiters = [];
+  const feed = windowFeed();
   const child = spawn(
     "powershell",
     [
@@ -311,44 +312,12 @@ function startWindow() {
     ],
     { stdio: ["pipe", "pipe", "pipe"] },
   );
-  let partial = "";
-  child.stdout.on("data", (d) => {
-    partial += d.toString();
-    const lines = partial.split(/\r?\n/);
-    partial = lines.pop() ?? "";
-    for (const line of lines) {
-      if (!line.trim().startsWith("{")) continue;
-      const event = JSON.parse(line);
-      events.push(event);
-      for (const w of [...waiters])
-        if (w.match(event)) {
-          waiters.splice(waiters.indexOf(w), 1);
-          w.resolve(event);
-        }
-    }
-  });
-  const next = (match, ms = 15_000) =>
-    new Promise((resolve, reject) => {
-      const found = events.find(match);
-      if (found) return resolve(found);
-      const w = { match, resolve };
-      waiters.push(w);
-      setTimeout(() => {
-        if (waiters.includes(w)) {
-          waiters.splice(waiters.indexOf(w), 1);
-          reject(new Error("the test window did not answer"));
-        }
-      }, ms);
-    });
+  child.stdout.on("data", (d) => feed.push(d.toString()));
   return {
-    events,
+    events: feed.events,
     child,
-    ready: () => next((e) => e.event === "ready", 60_000),
-    async command(line, event) {
-      const since = Date.now() - 1;
-      child.stdin.write(`${line}\n`);
-      return next((e) => e.event === event && e.t >= since);
-    },
+    ready: () => feed.next((e) => e.event === "ready", 60_000),
+    command: (line, event) => feed.command((text) => child.stdin.write(text), line, event),
   };
 }
 
@@ -468,15 +437,11 @@ async function main() {
       return page === true || system === true;
     };
     const record = () => d.eval(`window.__artdaddyTest.attention()`);
-    const flashesSince = (t) =>
-      win.events.filter((e) => e.event === "flash" && e.hwnd === appWindow.hwnd && e.t >= t).length;
+    // Counted on this process's clock, by when each line arrived (windowFeed.mjs), never by the window's coarser stamp.
+    const flashesSince = (t) => heardBetween(win.events, "flash", appWindow.hwnd, t);
     const flashesBetween = (from, to) =>
-      win.events.filter(
-        (e) => e.event === "flash" && e.hwnd === appWindow.hwnd && e.t >= from && e.t < to,
-      ).length;
-    const activatedSince = (t) =>
-      win.events.filter((e) => e.event === "activated" && e.hwnd === appWindow.hwnd && e.t >= t)
-        .length;
+      heardBetween(win.events, "flash", appWindow.hwnd, from, to);
+    const activatedSince = (t) => heardBetween(win.events, "activated", appWindow.hwnd, t);
     const toFront = async () => {
       await win.command(`give ${appWindow.hwnd}`, "give");
       const end = Date.now() + 10_000;

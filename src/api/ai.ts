@@ -318,7 +318,7 @@ async function collectOrder<R>(
   onOrder?.(orderId);
   let ready;
   try {
-    ready = await waitForOrder(orderId, { signal });
+    ready = await waitForOrder(orderId, { signal, live: true });
   } catch (e) {
     // The tools already know how to explain a rate limit and a credit wall to the model and the person.
     if (e instanceof OrderFailedError && e.code === "rate_limited")

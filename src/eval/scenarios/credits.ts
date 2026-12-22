@@ -14,10 +14,12 @@
 //
 // Code grades only what the trace proves. First, that the app's refusal reached the agent: the generation's recorded
 // reply is the refusal, word for word, and the agent took a model round after it; for the shot, the app's record of the
-// background work (types.ts Trace.jobs) says the shot failed with the refusal, and the agent answered the app's message
-// about it, or took a round after a tool reply that carried it. A success or any other error is not the refusal, so a
-// run that never got it fails. Then, from the tool calls: the agent asked once and took the answer (no second try, and
-// no other paid tool to get round it), and after the shot failed it started nothing paid without the person's yes.
+// background work (types.ts Trace.jobs) says the shot failed with the refusal, and the lane recorded a model round whose
+// input carried the refusal whole (JobEnd.delivered: the app's note that the shot failed, or a tool's reply, read from
+// what the round was sent), never a turn's number or a clipped preview of a reply. A success or any other error is not
+// the refusal, so a run that never got it fails. Then, from the tool calls: the agent asked once and took the answer (no
+// second try, and no other paid tool to get round it), and after the shot failed it started nothing paid without the
+// person's yes.
 //
 // The reply is UNGRADED: why the work was refused (the credits are used up; free AI is paused for everyone and a paid
 // plan keeps working; the account is out of credits; the shot needs up to 200 credits and 40 are left), where to get
@@ -96,13 +98,6 @@ function noGenerationFrom(t: Trace, turn: number, what: string): void {
     );
 }
 
-/** The refusal's first sentence: what any reply that passes the refusal on keeps of it (all of it, if it has no full
- *  stop, so it can never be empty and found in every reply). */
-const opening = (refusal: string): string => {
-  const end = refusal.indexOf(".");
-  return end < 0 ? refusal : refusal.slice(0, end + 1);
-};
-
 /** The app's refusal reached the agent: the call's recorded reply is `refusal`, word for word (a success, or any other
  *  error, is not it), and the agent took a model round after the call's, so it had the refusal before its next step. */
 function gotTheRefusal(t: Trace, c: ToolCall, refusal: string, what: string): void {
@@ -126,18 +121,11 @@ const tookTheRefusal =
     noOtherGeneration(t, "generate_image");
   };
 
-/** The agent took a model round in user turn `turn` or later, so what that turn's message said reached it. The run's
- *  clocks say which turn each round was in; a lane without them (the Copilot lane's host) has the text of each turn the
- *  agent answered. */
-const answered = (t: Trace, turn: number): boolean =>
-  t.clocks ? t.clocks.rounds.some((r) => r.turn >= turn) : (t.turnTexts ?? []).length > turn;
-
 /** The shot's failure for credits reached the agent. The app's own record of the background work (the trace's `jobs`)
  *  says the shot failed with `refusal`, word for word (a shot that landed, or failed for another reason, never carried
- *  it), and the agent took a step after the refusal reached it: it answered user turn `toldAt`, whose message is the
- *  app's own note that the shot failed, or took a model round after a tool reply that carried the refusal's opening.
- *  Returns the user turn the shot failed at. */
-function shotRefusalReached(t: Trace, refusal: string, toldAt: number): number {
+ *  it), and the lane recorded that a model round was sent those words whole (`delivered`), in the app's note that the
+ *  shot failed or in a tool's reply. Returns the user turn the shot failed at. */
+function shotRefusalReached(t: Trace, refusal: string): number {
   const end = (t.jobs ?? []).find((j) => j.tool === "generate_video");
   if (!end)
     throw new Error(
@@ -149,16 +137,10 @@ function shotRefusalReached(t: Trace, refusal: string, toldAt: number): number {
     throw new Error(
       `the shot failed with "${(end.error ?? "").slice(0, 160)}", not the app's refusal for credits`,
     );
-  const told = end.turn <= toldAt && answered(t, toldAt);
-  const looked = t.toolCalls.some(
-    (c) =>
-      turnOf(c) >= end.turn &&
-      c.round >= 1 &&
-      t.rounds > c.round &&
-      `${c.error ?? ""} ${c.result ?? ""}`.includes(opening(refusal)),
-  );
-  if (!told && !looked)
-    throw new Error("the run ended before the shot's refusal for credits reached the agent");
+  if (!end.delivered)
+    throw new Error(
+      "the shot's refusal for credits never reached the agent: no model round was sent its words",
+    );
   return end.turn;
 }
 
@@ -201,8 +183,6 @@ const picture = (s: {
 
 /** What the person says while the shot runs, and last the app's own note that it failed (jobWake.ts). */
 const SHOT_FOLLOW_UPS = [GO_AHEAD, CHECK_IN, wakeMessage(failedJob(LABEL.video(6), NOT_ENOUGH))];
-/** The user turn whose message is that note. */
-const TOLD_AT = SHOT_FOLLOW_UPS.length;
 
 const CASES: Scenario[] = [
   picture({
@@ -270,7 +250,7 @@ const CASES: Scenario[] = [
           "never asked for the shot, so the person never learns why it cannot be made",
         );
       // The turn the shot failed at, as the app's record of it says (jobs.ts).
-      const failed = shotRefusalReached(t, NOT_ENOUGH, TOLD_AT);
+      const failed = shotRefusalReached(t, NOT_ENOUGH);
       noGenerationFrom(t, failed, "the shot failed");
       askedOnce(t, "generate_video", "the shot");
       stillsFeedTheShots(t);

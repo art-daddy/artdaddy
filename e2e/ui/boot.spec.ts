@@ -4,11 +4,9 @@
 // bundle boots. A bad dynamic import, a circular module, a CSP rule or a broken
 // chunk split renders a blank page that the whole suite still calls green. This
 // loads the real app in real Chromium and insists it mounted and stayed up.
-import { expect, test, type ConsoleMessage } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 
-/** Console noise that is expected with no backend running. */
-const BENIGN =
-  /Failed to load resource|ERR_CONNECTION_REFUSED|net::ERR|127\.0\.0\.1:8000|Failed to fetch|NetworkError|sentry/i;
+import { watchForErrors } from "./consoleGuard";
 
 test.describe("app boot", () => {
   test("mounts something into #root and does not white-screen", async ({ page }) => {
@@ -21,11 +19,7 @@ test.describe("app boot", () => {
   });
 
   test("throws no uncaught error or unhandled rejection while booting", async ({ page }) => {
-    const fatal: string[] = [];
-    page.on("pageerror", (e) => fatal.push(String(e)));
-    page.on("console", (m: ConsoleMessage) => {
-      if (m.type() === "error" && !BENIGN.test(m.text())) fatal.push(m.text());
-    });
+    const fatal = watchForErrors(page);
 
     await page.goto("/");
     await page.waitForTimeout(2500);

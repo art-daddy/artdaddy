@@ -29,6 +29,7 @@ import { BillingError } from "./errors";
 import { formatDate, planLabel } from "./format";
 import { changeIntent, clearIntent, intentId, planIntent, topupIntent } from "./intents";
 import { openBillingLink } from "./openLink";
+import { toldSwitchAfter, type ToldSwitch } from "./planStatus";
 import {
   BillingClosed,
   billingAllowed,
@@ -167,6 +168,14 @@ export function createBillingStore(deps: BillingDeps) {
     /** The grant what is shown belongs to. */
     let session: BillingGrant | null = null;
     let awaiting: Awaiting | null = null;
+    /** Reads of the account are numbered when they are asked for, an action's answer when it arrives (any read asked
+     *  for before then may be from before the action). `shown` is the number of the read on screen: an answer older
+     *  than it never replaces it. */
+    let asked = 0;
+    let shown = 0;
+    /** The switch of plan the notice on screen tells of (a downgrade the server made), and the last read asked for
+     *  before the change was sent (`since`). */
+    let announced: (ToldSwitch & { notice: string; since: number }) | null = null;
 
     /** Start a piece of billing work, under the grant in force now; null (and nothing happens) while billing is off. */
     const begin = (): Work | null => {
@@ -216,15 +225,34 @@ export function createBillingStore(deps: BillingDeps) {
       }
     };
 
-    const apply = (w: Work, state: BillingState) => {
+    /** The account as read by the read numbered `ticket`, for every place that shows a read; null when a newer read is
+     *  already on screen. A notice about a switch of plan goes with the first read that does not agree with it
+     *  (./planStatus.ts), so it never names a switch or a date the account as last read does not have. */
+    const withState = (
+      state: BillingState,
+      ticket: number,
+    ): { state: BillingState; notice?: null } | null => {
+      if (ticket < shown) return null;
+      shown = ticket;
+      if (announced === null || get().notice !== announced.notice) {
+        announced = null;
+        return { state };
+      }
+      announced = toldSwitchAfter(announced, state.subscription, ticket > announced.since);
+      return announced !== null ? { state } : { state, notice: null };
+    };
+
+    const apply = (w: Work, state: BillingState, ticket: number) => {
       if (!live(w)) return;
       const { waiting, state: previous } = get();
+      const read = withState(state, ticket);
+      if (read === null) return;
       const signature = signatureOf(state);
       const changed = previous === null || signatureOf(previous) !== signature;
       const landed =
         waiting !== null && waiting.signature !== null && waiting.signature !== signature;
       set({
-        state,
+        ...read,
         ...(landed
           ? { waiting: null, notice: "Your account has been updated." }
           : waiting !== null && waiting.signature === null
@@ -243,8 +271,9 @@ export function createBillingStore(deps: BillingDeps) {
     const reread = async (w: Work): Promise<void> => {
       if (!live(w)) return;
       lastRefreshAt = deps.now();
+      const ticket = ++asked;
       try {
-        apply(w, await fresh(w, deps.api.refresh(w.grant)));
+        apply(w, await fresh(w, deps.api.refresh(w.grant)), ticket);
       } catch {
         /* quiet: the screen shows what it has */
       }
@@ -358,13 +387,28 @@ export function createBillingStore(deps: BillingDeps) {
       // A failure keeps the id: the server says to read the billing status and never to use a new one. There is no way
       // to ask the server about one change by its id, so an unconfirmed change keeps its id for good and the person is
       // asked to check again later; the same id can never make a second change.
+      const since = asked;
       const view = await fresh(w, deps.api.changePlan(w.grant, a.id, plan));
       if (view.state !== "ready")
         throw new BillingError(409, "billing_change_unresolved", `change is ${view.state}`);
       ended(w, a); // the server made this change: the next change to this plan is a new decision
       set({ preview: null });
       if (view.payment_link) await openAndWait(w, view.payment_link);
-      else set({ notice: describeChange(view) });
+      else if (view.kind !== "downgrade") {
+        announced = null;
+        set({ notice: describeChange(view) });
+      } else {
+        // Said only if the account as last read agrees: a read that came back while the change was out may already say
+        // otherwise (the payment failed, or another switch is set), and then the plan's own lines speak.
+        const told = toldSwitchAfter(
+          { plan: view.to_plan ?? plan, at: view.effective_at, seen: false },
+          get().state?.subscription ?? null,
+          shown > since,
+        );
+        const notice = describeChange(view);
+        announced = told && { ...told, notice, since };
+        if (told !== null) set({ notice });
+      }
       await reread(w);
     };
 
@@ -385,12 +429,13 @@ export function createBillingStore(deps: BillingDeps) {
         const w = begin();
         if (w === null) return;
         set({ loading: true, error: null });
+        const ticket = ++asked;
         try {
           const [plans, state] = await fresh(
             w,
             Promise.all([deps.api.plans(w.grant), deps.api.state(w.grant)]),
           );
-          set({ plans, state, loading: false });
+          set({ plans, ...withState(state, ticket), loading: false });
         } catch (e) {
           if (e instanceof StaleReply) return;
           report(e, "load");
@@ -408,9 +453,10 @@ export function createBillingStore(deps: BillingDeps) {
         if (refreshing) return refreshing;
         if (!options?.force && deps.now() - lastRefreshAt < MIN_REFRESH_GAP_MS) return;
         lastRefreshAt = deps.now();
+        const ticket = ++asked;
         const reading = (async () => {
           try {
-            apply(w, await fresh(w, deps.api.refresh(w.grant)));
+            apply(w, await fresh(w, deps.api.refresh(w.grant)), ticket);
           } catch (e) {
             if (e instanceof StaleReply) return;
             report(e, "refresh");
@@ -428,10 +474,12 @@ export function createBillingStore(deps: BillingDeps) {
         if (w === null) return;
         if (readingState) return readingState;
         if (get().loading || get().plans !== null) return;
+        const ticket = ++asked;
         const reading = (async () => {
           try {
             const state = await fresh(w, deps.api.state(w.grant));
-            if (!get().loading && get().plans === null) set({ state });
+            const read = !get().loading && get().plans === null ? withState(state, ticket) : null;
+            if (read !== null) set(read);
           } catch (e) {
             if (!(e instanceof StaleReply)) report(e, "state");
           } finally {
@@ -487,7 +535,8 @@ export function createBillingStore(deps: BillingDeps) {
 
       keepPlan: () =>
         run("keep", async (w) => {
-          apply(w, await fresh(w, deps.api.cancelScheduledChange(w.grant)));
+          const kept = await fresh(w, deps.api.cancelScheduledChange(w.grant));
+          apply(w, kept, ++asked);
           set({ notice: "Your plan will stay as it is." });
         }),
 
@@ -514,6 +563,7 @@ export function createBillingStore(deps: BillingDeps) {
         lastRefreshAt = -Infinity;
         session = null;
         awaiting = null;
+        announced = null;
         set({
           plans: null,
           state: null,

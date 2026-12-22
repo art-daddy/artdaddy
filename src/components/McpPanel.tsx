@@ -5,15 +5,21 @@
 // reason, alongside the Settings toggle.
 import { useEffect, useState } from "react";
 
-import { BRAND } from "../brand";
 import { reportMcpEvent } from "../api/appEvents";
 import {
+  antigravityConfigJson,
   claudeCodeCommand,
+  codexCommand,
+  copilotCliCommand,
+  copilotCliConfigJson,
+  copilotCliFileNote,
+  copilotCliNeeds,
   cursorConfigJson,
   cursorInstallUrl,
   installClaudeConnector,
   type InstallOutcome,
   openInstallLink,
+  vscodeConfigJson,
   vscodeInstallUrl,
 } from "../mcp/install";
 import type { McpClient } from "../mcp/clientName";
@@ -43,16 +49,18 @@ import { useMcpPanel } from "../store/mcpPanel";
 import { Button, cn } from "./ui";
 import { useNow } from "./useNow";
 
-const endpoint = `http://127.0.0.1:${MCP_PORT}/mcp`;
-// Must match the name mcp.rs advertises, since this is what the user pastes.
-const server = BRAND.mcpServerName;
-
+// Every command and file below is built in mcp/install.ts from the one server name (the name mcp.rs advertises) and address.
 type Client = {
   label: string;
   /** The label this program is counted under (the same list a connecting program is normalised to). */
   client: McpClient;
   code: string;
   note?: string;
+  /** What running `code` needs, said next to it in the person's white: for a command that is not safe on every version of its program. */
+  needs?: string;
+  /** A second way to set the same program up, with its own Copy: the file to paste into, for a person who would rather not
+   *  run the command above. */
+  alt?: { note: string; code: string };
   /** Editors that can register a server from a URL. The config below stays as the fallback:
    *  the link does nothing if that editor is not installed. */
   install?: () => string;
@@ -74,11 +82,7 @@ const CLIENTS: Client[] = [
     client: "vscode",
     install: () => vscodeInstallUrl(),
     note: "or add to .vscode/mcp.json",
-    code: `{
-  "servers": {
-    "${server}": { "type": "http", "url": "${endpoint}" }
-  }
-}`,
+    code: vscodeConfigJson(),
   },
   {
     label: "Claude Desktop",
@@ -102,23 +106,49 @@ ArtDaddy must be running for Claude to reach it.`,
     note: "installs for every project on Linux, macOS and Windows while ArtDaddy is running",
     code: claudeCodeCommand(),
   },
-  { label: "Codex", client: "codex", code: `codex mcp add ${server} --url ${endpoint}` },
+  { label: "Codex", client: "codex", code: codexCommand() },
+  // Copy only, like the two above. The command writes the CLI's own ~/.copilot/mcp-config.json, which it reads instead of VS Code's
+  // file, and the same entry can be pasted there by hand (GitHub's "Adding MCP servers for GitHub Copilot CLI"). Before 1.0.110 the
+  // command could overwrite an artdaddy entry already in that file, so the line under it names the version it needs.
+  {
+    label: "GitHub Copilot CLI",
+    client: "copilot_cli",
+    code: copilotCliCommand(),
+    needs: copilotCliNeeds(),
+    alt: { note: copilotCliFileNote(), code: copilotCliConfigJson() },
+  },
   // Copy only: Antigravity has no URL handler to install from. The file, the key (`url`; `serverUrl` is the old spelling) and the transport (Streamable HTTP, which is
   // what this server speaks) are what its own installed documentation says; not yet seen running.
   {
     label: "Antigravity",
     client: "antigravity",
     note: "or add to ~/.gemini/config/mcp_config.json, then restart Antigravity",
-    code: `{
-  "mcpServers": {
-    "${server}": { "url": "${endpoint}" }
-  }
-}`,
+    code: antigravityConfigJson(),
   },
 ];
 
-function Snippet({ label, client, code, note, install, installer }: Client) {
+/** Copies one block, and counts it as a setup written for that program, so the panel can say later that it produced nothing. */
+function CopyButton({ text, client }: { text: string; client: McpClient }) {
   const [copied, setCopied] = useState(false);
+  const wrote = useMcpSetups((s) => s.wrote);
+  return (
+    <button
+      onClick={() => {
+        void navigator.clipboard?.writeText(text).then(() => {
+          setCopied(true);
+          wrote(client);
+          reportMcpEvent("mcp_config_written", { client, reason: "copy" });
+          setTimeout(() => setCopied(false), 1200);
+        });
+      }}
+      className="text-[11px] text-neutral-500 hover:text-neutral-200"
+    >
+      {copied ? "Copied" : "Copy"}
+    </button>
+  );
+}
+
+function Snippet({ label, client, code, note, needs, alt, install, installer }: Client) {
   const [failure, setFailure] = useState("");
   const [hint, setHint] = useState("");
   const [done, setDone] = useState(false);
@@ -135,7 +165,7 @@ function Snippet({ label, client, code, note, install, installer }: Client) {
     installer ? await installer() : await openInstallLink(install!());
 
   return (
-    <div className="mt-3">
+    <div className="mt-3" data-mcp-client={client}>
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-medium text-neutral-300">{label}</span>
         <div className="flex items-center gap-2">
@@ -162,19 +192,7 @@ function Snippet({ label, client, code, note, install, installer }: Client) {
               {done ? "Opened" : "Install"}
             </Button>
           )}
-          <button
-            onClick={() => {
-              void navigator.clipboard?.writeText(code).then(() => {
-                setCopied(true);
-                wrote(client);
-                reportMcpEvent("mcp_config_written", { client, reason: "copy" });
-                setTimeout(() => setCopied(false), 1200);
-              });
-            }}
-            className="text-[11px] text-neutral-500 hover:text-neutral-200"
-          >
-            {copied ? "Copied" : "Copy"}
-          </button>
+          <CopyButton text={code} client={client} />
         </div>
       </div>
       {failure && <p className="for-person border-l-2 border-amber-400 pl-2">{failure}</p>}
@@ -188,6 +206,18 @@ function Snippet({ label, client, code, note, install, installer }: Client) {
       <pre className="mt-1 overflow-x-auto rounded border border-edge bg-black/40 p-2 text-[11px] leading-relaxed text-neutral-300">
         {code}
       </pre>
+      {needs && <p className="mt-1 text-sm text-neutral-200">{needs}</p>}
+      {alt && (
+        <>
+          <div className="mt-2 flex items-center justify-between gap-2">
+            <p className="text-sm text-neutral-200">{alt.note}</p>
+            <CopyButton text={alt.code} client={client} />
+          </div>
+          <pre className="mt-1 overflow-x-auto rounded border border-edge bg-black/40 p-2 text-[11px] leading-relaxed text-neutral-300">
+            {alt.code}
+          </pre>
+        </>
+      )}
     </div>
   );
 }

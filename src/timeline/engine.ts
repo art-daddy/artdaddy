@@ -32,6 +32,7 @@ import { clampTimelineValues } from "./clamp";
 import { OpError, timelineUnreadable } from "./errors";
 import { normalizeLinks } from "./helpers";
 import { emptyTimeline, starterTracks, type Timeline } from "./model";
+import { settleTransitions } from "./settleTransitions";
 import { diffTimeline } from "./shape";
 import { validateTimeline } from "./validate";
 
@@ -493,6 +494,10 @@ export function applyTimelineTransition(
   }
 
   const clampNotes = normalizeTimeline(timeline);
+  // An edit that leaves a transition with no clip before it, or longer than what is left of its two clips, drops or
+  // shortens it here, with a note in the reply, instead of the validator refusing the whole edit (art-daddy/backlog#748).
+  // After normalizing, so each track's clips are in timeline order as the validator walks them.
+  const transitionNotes = settleTransitions(timeline);
   const errors = validateTimeline(timeline);
   if (errors.length) {
     return {
@@ -511,6 +516,10 @@ export function applyTimelineTransition(
     ...diffTimeline(before, timeline),
   };
   if (clampNotes.length) receipt.clamped = clampNotes;
+  if (transitionNotes.length) {
+    const opNotes = receipt.notes === undefined ? [] : [receipt.notes].flat();
+    receipt.notes = [...opNotes, ...transitionNotes];
+  }
   return { ok: true, before, next: timeline, receipt };
 }
 

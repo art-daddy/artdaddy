@@ -12,7 +12,12 @@
 // that is all a new setting has to do to be covered. An export whose frugal build is a different command spends extra
 // memory (render.ts `spendsExtraMemory`, worked out like `ladderOf`, never declared), and when such an export stops for
 // memory before a quarter of it is made, the row `extra_memory` below starts it again once, frugal: today's proven
-// command from the same builder, with the words a memory restart has always had. Its stop is kept as a peak measured
+// command from the same builder, with the words a memory restart has always had. A run whose final x264 ran four threads
+// (art-daddy/backlog#596) is started again wherever its stop comes, because the plan gives four threads only to an export
+// this row can start again (render.ts `planned`), and so they never cost an export that would have finished on the old
+// count its delivery; the restart is not asked what the person started the export despite (Start anyway on too little
+// room for the file or working space: exportQueue.ts `startedAnyway`), so a choice the old count's export would have run
+// on is not undone at the restart's door. Its stop is kept as a peak measured
 // with those settings (exportOptions.ts `ExportCalibration.settings`), so the next export of its kind on that PC is built
 // frugal at once while the stop is over what the PC can give it (render.ts `planned`).
 import type { ExportReasonCode } from "../api/exportReason";
@@ -20,6 +25,7 @@ import type { ExportLimit } from "../api/exportVocabulary";
 import type { ChipMaker, ExportEncoder } from "./exportEncoder";
 import { CHIP_RESTART_ROW } from "./chipRestart";
 import { ceilingBytes, cleanLadder, planRung, type Ladder, type Rung } from "./exportPlan";
+import { runsExtraThreads } from "./exportOptions";
 
 /** The report carries the restart facts (`retry` with the value `app` on the restarted export, and the percent done in
  *  `outcome`) only when this is true. HELD: the owner has not yet approved the one privacy text that covers them (14 Nov);
@@ -27,7 +33,8 @@ import { ceilingBytes, cleanLadder, planRung, type Ladder, type Rung } from "./e
 export const SEND_RESTART_FACTS = false;
 
 /** A stop with this share of the project (or more) already produced is too late to start again: the lost work would
- *  be most of what the restart saves. */
+ *  be most of what the restart saves. Every memory restart keeps it but one: a run whose final x264 ran four threads
+ *  (the row `extra_memory`), started again on the threads the export ran before art-daddy/backlog#596 wherever it stopped. */
 export const FIRST_QUARTER = 0.25;
 /** Half of the two ceilings of the no-progress rule (30 minutes to the first report, 15 between pictures): a route
  *  whose own start-up or longest silence measured longer would be stopped, or nearly, by that rule. */
@@ -86,8 +93,12 @@ export interface RestartFacts {
     /** How the no-progress rule ended the run, when it did. */
     readonly stopKind: "idle" | "ceiling" | null;
     readonly stopSeconds: number | null;
-    /** The failure's own words name the graphics chip's encoder (a render failure only a chip can explain). Absent: they do not. */
-    readonly namesChip?: boolean;
+    /** The app's one rule for a failure the graphics chip can cause (exportQueue.ts `chipFailureOf`) holds this failure against the
+     *  chip: the evidence of the step the run failed on names its encoder or says the final encoder gave out by itself (a crash
+     *  prints nothing), or the page saw the finished file's picture fail its check, or the no-progress rule stopped it while the PC
+     *  was idle. Never what the job's whole output says. The same answer sets the chip aside and makes Try again use the processor,
+     *  and the chip's row restarts nothing without it (chipRestart.ts). Absent: it does not. */
+    readonly chipCaused?: boolean;
   };
   readonly attempt: {
     /** 1 for the first attempt of an export. */
@@ -182,7 +193,8 @@ export type RestartDecision =
   | { readonly restart: false; readonly why: RestartRefusal };
 
 /** What a decision leaves in the local record (a bug report reads it; nothing is sent). `refused_at_door` is the
- *  queue's own: the pre-start check turned a decided restart down. */
+ *  queue's own: the pre-start check turned a decided restart down. The queue notes `flag_off` too, for a decided restart whose switches
+ *  were turned off before it started ({@link restartSwitchedOn}). */
 export const RESTART_RECORDS = [
   "eligible",
   "late",
@@ -350,7 +362,7 @@ function readFacts(raw: unknown): RestartFacts {
       stopKind:
         failure.stopKind === "idle" || failure.stopKind === "ceiling" ? failure.stopKind : null,
       stopSeconds: amount(failure.stopSeconds),
-      namesChip: failure.namesChip === true,
+      chipCaused: failure.chipCaused === true,
     },
     attempt: {
       number: count(attempt.number, 1, 1),
@@ -617,9 +629,12 @@ function memoryCeiling(facts: RestartFacts, { table }: RestartContext): RowVerdi
 /** A run that spent extra memory for speed (render.ts `spendsExtraMemory`) and stopped for memory: the system refused it
  *  memory or ended it for memory (the `os` guard; until 16 Dec 2026 also the app's own ceiling or floor). It starts again on
  *  today's command, built frugal by the same builder: the one setting changed is the one that spent the memory, so no export
- *  that finishes on today's command is lost to the faster one. Before a quarter of it is made, as every memory restart.
- *  Nothing is predicted: today's command is what the export would have run before, and a PC that is short with it too fails
- *  it again, with the words of a second memory failure. */
+ *  that finishes on today's command is lost to the faster one. Before a quarter of it is made, as every memory restart, except
+ *  a run whose final x264 ran four threads (art-daddy/backlog#596, exportOptions.ts `runsExtraThreads`): that failure is started
+ *  again wherever it comes, because the export it ends would have finished on the threads before #596 where it fit, and the
+ *  restart is that command (fewer threads, and no more memory than the command before #596 spends); the plan gives four threads
+ *  only to an export this row can start again (render.ts `planned`). Nothing is predicted: today's command is what the export
+ *  would have run before, and a PC that is short with it too fails it again, with the words of a second memory failure. */
 function extraMemoryStop(facts: RestartFacts): RowVerdict {
   const { failure, attempt } = facts;
   const guard = failure.guard;
@@ -629,7 +644,7 @@ function extraMemoryStop(facts: RestartFacts): RowVerdict {
     !(ownsGuard(OWN_CEILING_GUARDS, guard) || ownsGuard(PC_SHORT_GUARDS, guard))
   )
     return refuse("not_memory");
-  if (!early(facts)) return refuse("late");
+  if (!early(facts) && !runsExtraThreads(attempt.encoder)) return refuse("late");
   return { eligible: true, override: { frugal: true } };
 }
 
@@ -704,9 +719,25 @@ const refusal = (why: RestartRefusal): RestartDecision => ({ restart: false, why
 const earlier = (why: RestartRefusal, other: RestartRefusal | null): RestartRefusal =>
   other === null || rank(why) <= rank(other) ? why : other;
 
+/** Whether the switches of a row's restart are on: the master `auto_restart` and the row's own. */
+function rowSwitchedOn(row: AutoRestartReason, flag: (name: string) => unknown): boolean {
+  return Boolean(flag("auto_restart")) && flag(row.flag) === true;
+}
+
+/** Whether an automatic restart for `reason` may still start, as its switches stand (`flag`): the one reading the decision to start it makes
+ *  (`flag_off` below), read again as the new attempt is handed over (render.ts `handOverGate`), so a switch turned off in between starts
+ *  nothing. False for a reason the table does not have. */
+export function restartSwitchedOn(
+  reason: string | undefined,
+  flag: (name: string) => unknown,
+): boolean {
+  const row = reason === undefined ? null : restartRow(reason);
+  return row !== null && rowSwitchedOn(row, flag);
+}
+
 /** What every reason must respect, in the order of REFUSAL_ORDER; the first that applies. */
 function sharedRefusal(row: AutoRestartReason, { request }: RestartFacts): RestartRefusal | null {
-  if (!request.flags.auto_restart || request.flags[row.flag] !== true) return "flag_off";
+  if (!rowSwitchedOn(row, (name) => request.flags[name])) return "flag_off";
   if (request.aborted) return "cancelled";
   if (request.autoRestartsUsed !== 0) return "second";
   if (!request.retryClosureExists) return "no_closure";

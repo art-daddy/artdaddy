@@ -6,12 +6,14 @@ import { describe, expect, it } from "vitest";
 
 import { candidateTimes } from "./storyboard";
 import {
+  endMicrosecond,
   EXACT_MAX_FRAMES,
   framesPass,
   NEAR_S,
   overviewPass,
   passFrameTimes,
   pickFrames,
+  TIE_S,
 } from "./keyframePass";
 import { emulatePass, packetsOf, type PacketFile } from "../test/lookPassEmulator";
 
@@ -31,6 +33,15 @@ function frameArgs(p: ReturnType<typeof framesPass>): string[] {
 
 const near = (a: number, b: number): boolean => Math.abs(a - b) < 1e-6;
 
+/** The keyframes an overview pass over [start, end) decodes of `file`, in source seconds: the pass run with the
+ *  arguments storyboard.ts runs it with (its input options and the head of its filter graph). Its times are the file's
+ *  own (`-copyts`). */
+function overviewFrames(start: number, end: number, file: PacketFile): number[] {
+  const p = overviewPass(start, end);
+  const args = [...p.input, "-i", "src.mkv", "-filter_complex", `[0:v]${p.cut},showinfo`];
+  return emulatePass(args, file).rel.map((r) => Math.round(r * 1000) / 1000);
+}
+
 describe("framesPass over a wide span: the keyframes near the times asked, and nothing else", () => {
   it("decodes exactly the keyframes within NEAR_S of a time asked, inside the span, and one past the end", () => {
     fc.assert(
@@ -49,14 +60,16 @@ describe("framesPass over a wide span: the keyframes near the times asked, and n
           expect(p.ss).toBeGreaterThanOrEqual(span[0] - 1e-9);
           expect(p.ss + p.end).toBeLessThanOrEqual(span[1] + 1e-3);
           expect(p.ss).toBeLessThanOrEqual(Math.max(span[0], Math.min(...times) - NEAR_S) + 1e-9);
+          // ffmpeg counts every time from the seek point as written (`-ss`, to the millisecond).
+          const seek = Number(p.ss.toFixed(3));
           const got = emulatePass(frameArgs(p), file).rel.map(
-            (r) => Math.round((p.ss + r) * 1000) / 1000,
+            (r) => Math.round((seek + r) * 1000) / 1000,
           );
           const keys = packetsOf(file)
             .filter((k) => k.key)
             .map((k) => k.t);
           // Times as ffmpeg counts them: in the file's milliseconds, from the seek point.
-          const relOf = (k: number): number => Math.round((k - p.ss) * 1000) / 1000;
+          const relOf = (k: number): number => Math.round((k - seek) * 1000) / 1000;
           const want = keys.filter(
             (k) =>
               relOf(k) >= 0 &&
@@ -71,7 +84,8 @@ describe("framesPass over a wide span: the keyframes near the times asked, and n
           for (const g of got) expect(keys.some((k) => near(g, k))).toBe(true);
         },
       ),
-      { numRuns: 100 },
+      // A start half a millisecond off the millisecond its seek is written in (review of art-daddy/artdaddy#224).
+      { numRuns: 100, examples: [[12, 0.5, 0.0005, 60]] },
     );
   });
 
@@ -132,51 +146,115 @@ describe("framesPass over a short span: every frame of it decoded, each time get
 });
 
 describe("overviewPass: the first keyframe at or after each candidate, at most one each", () => {
-  it("decodes exactly those keyframes, whatever the span and the gap between keyframes", () => {
+  it("decodes exactly those keyframes inside the span asked, whatever the span and the gap between keyframes", () => {
     fc.assert(
       fc.property(
         fc.double({ min: 0, max: 2000, noNaN: true }),
         fc.double({ min: 5, max: 3000, noNaN: true }),
-        fc.constantFrom(0.5, 1, 2, 4.17, 5, 12, 40),
+        fc.constantFrom(0.5, 1, 2, 2.5, 4.17, 5, 12, 40),
         (start, width, keyEvery) => {
           const file: PacketFile = { duration: 5200, fps: 2, keyEvery };
           const end = start + width;
-          const p = overviewPass(start, end);
           const keys = packetsOf(file)
             .filter((k) => k.key)
             .map((k) => k.t);
           const cands = candidateTimes(start, end);
           // Away from a tie: a keyframe within 2 ms of a candidate may land on either side of it.
           fc.pre(cands.every((c) => keys.every((k) => Math.abs(k - c) > 0.002)));
-          const args = [
-            "-ss",
-            p.ss.toFixed(3),
-            "-bsf:v",
-            `noise=drop=${p.drop}`,
-            "-filter_complex",
-            `[0:v]trim=end=${p.end},showinfo`,
-          ];
-          const got = emulatePass(args, file).rel.map((r) => Math.round((p.ss + r) * 1000) / 1000);
+          // What the overview should show, from the span asked rather than from the pass: the first keyframe at or after
+          // each candidate, each one before the span's end. A keyframe a microsecond inside the end is shown, one on it
+          // is not.
           const want = [
             ...new Set(
               cands
                 .map((c) => keys.find((k) => k >= c))
-                .filter((k): k is number => k !== undefined && k < p.ss + p.end - 1e-6),
+                .filter((k): k is number => k !== undefined && k < end),
             ),
           ];
-          expect(got).toHaveLength(want.length);
-          want.forEach((k, i) => expect(Math.abs(got[i] - k)).toBeLessThanOrEqual(0.002));
+          expect(overviewFrames(start, end, file)).toEqual(want);
         },
       ),
-      { numRuns: 60 },
+      {
+        numRuns: 60,
+        // Ends CI runs hit (art-daddy/backlog#807), run first every time: a keyframe a microsecond before the end, and one
+        // half a millisecond after it (3000 s against 2999.9995 s).
+        examples: [
+          [0.0000010000000005838672, 5, 5],
+          [0.0000010000001111620804, 2999.9995, 40],
+        ],
+      },
+    );
+  });
+
+  it("shows a keyframe a microsecond inside the span's end, and none on the end or past it", () => {
+    // Keyframes every 2.5 s; the span starts a microsecond after 0, off the millisecond a seek was once counted in.
+    const file: PacketFile = { duration: 60, fps: 2, keyEvery: 2.5 };
+    expect(overviewFrames(0.000001, 5.000001, file)).toEqual([2.5, 5]);
+    expect(overviewFrames(0.000001, 5, file)).toEqual([2.5]);
+    expect(overviewFrames(0.000001, 4.999999, file)).toEqual([2.5]);
+    // The span of the review's real-ffmpeg run (keyframes every 5 s): its only keyframe, at 5 s.
+    expect(overviewFrames(0.000001, 5.000001, { duration: 60, fps: 2, keyEvery: 5 })).toEqual([5]);
+    // A start off the second: 12.5 s sits a microsecond before the first candidate (12.500001 s), so it is not shown; 15 s
+    // is the first keyframe after it, and 17.5 s is past the end.
+    expect(overviewFrames(12.000001, 17.000001, file)).toEqual([15]);
+  });
+
+  it("leaves out a keyframe exactly on the span's end, in a file counted in milliseconds", () => {
+    // Keyframes at 0, 2.035 and 4.07 s: 2.035 * 1e6 is 2035000.0000000002 in a double and 4.07 * 1e6 4070000.0000000005,
+    // so an end rounded up to the microsecond let the keyframe on it in (review of art-daddy/artdaddy#224, 18 Dec 2026).
+    const file: PacketFile = { duration: 10, fps: 1000, keyEvery: 2.035 };
+    expect(overviewFrames(0, 2.035, file)).toEqual([]);
+    expect(overviewFrames(0, 2.035001, file)).toEqual([2.035]);
+    expect(overviewFrames(1, 4.07, file)).toEqual([2.035]);
+    expect(overviewFrames(1, 4.070001, file)).toEqual([2.035, 4.07]);
+  });
+
+  it("never shows a keyframe that sits exactly on the span's end", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom(0.7, 1.001, 1.1, 2.035, 3.003, 4.07, 4.17),
+        fc.integer({ min: 1, max: 6 }),
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        (keyEvery, k, at) => {
+          const file: PacketFile = { duration: 30, fps: 1000, keyEvery };
+          const keys = packetsOf(file)
+            .filter((p) => p.key)
+            .map((p) => p.t);
+          const end = keys[k];
+          const start = at * (end - 0.001);
+          const cands = candidateTimes(start, end);
+          fc.pre(cands.every((c) => keys.every((t) => Math.abs(t - c) > 0.002)));
+          const want = [
+            ...new Set(
+              cands
+                .map((c) => keys.find((t) => t >= c))
+                .filter((t): t is number => t !== undefined && t < end),
+            ),
+          ];
+          expect(overviewFrames(start, end, file)).toEqual(want);
+        },
+      ),
+      { numRuns: 200 },
+    );
+  });
+
+  it("ends at the first microsecond not before the end: microsecond n is before it exactly when n / 1e6 < end", () => {
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.integer({ min: 0, max: 2e9 }).map((n) => n / 1e6),
+          fc.integer({ min: 0, max: 1e7 }).map((n) => n / 1000),
+          fc.double({ min: 0, max: 1e4, noNaN: true }),
+        ),
+        (end) => {
+          const cut = endMicrosecond(end);
+          for (let n = Math.max(0, cut - 3); n <= cut + 3; n++) expect(n < cut).toBe(n / 1e6 < end);
+        },
+      ),
+      { numRuns: 3000, examples: [[2.035], [4.07], [11.54], [5.000001]] },
     );
   });
 });
-
-/** pickFrames' tie (keyframePass.ts): a later frame takes a time from an earlier one only when it is nearer by more than
- *  this. Written out here because a change to tests alone cannot export it; art-daddy/artdaddy#224 exports it as TIE_S,
- *  and then the test imports it and this line goes. */
-const TIE_S = 1e-9;
 
 /** The near-ties CI runs hit (art-daddy/backlog#807), as fast-check printed them ([frames, times]), from seeds 229507372,
  *  310847606 (and 1314832672), -1347954409, -2043546138, 1742300801, -719972194, -1597840947 (the 0.32.1 candidate's

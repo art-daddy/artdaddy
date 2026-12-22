@@ -722,7 +722,7 @@ const OWN_WORK =
 const LOOK_WORK = /[\\/]internals[\\/]cache[\\/]inspect[\\/]/i;
 
 async function background(t) {
-  const procs = t.probe.procs();
+  const procs = await t.probe.procs();
   // The import's own work: what the app started on its files before any look (the first scenario's start).
   const before = t.firstLookAt ?? (t.importedAt ?? Date.now()) + 60_000;
   const own = procs.filter(
@@ -918,7 +918,7 @@ async function exportAfterLooks(t) {
   const outDir = path.join(runDir, "export");
   mkdirSync(outDir, { recursive: true });
   const file = path.join(outDir, "media-export.mp4");
-  const seenBefore = new Set(t.probe.procs().map((p) => p.pid));
+  const seenBefore = new Set((await t.probe.procs()).map((p) => p.pid));
   const t0 = performance.now();
   const call = a.start("export", { output_path: file });
   const answered = { v: null };
@@ -941,9 +941,9 @@ async function exportAfterLooks(t) {
           )
           .catch(() => {});
       }
-      const encoding = t.probe
-        .procs()
-        .some((p) => p.gone === null && /ftp:\/\/export:/.test(String(p.cmd)));
+      const encoding = (await t.probe.procs()).some(
+        (p) => p.gone === null && /ftp:\/\/export:/.test(String(p.cmd)),
+      );
       const size = existsSync(file) ? statSync(file).size : -1;
       const steady = `${size}` === last;
       last = `${size}`;
@@ -962,8 +962,7 @@ async function exportAfterLooks(t) {
   const files = existsSync(file)
     ? [{ name: path.basename(file), size: statSync(file).size, sha256: sha256(file) }]
     : [];
-  const cmds = t.probe
-    .procs()
+  const cmds = (await t.probe.procs())
     .filter((p) => !seenBefore.has(p.pid) && /ftp:\/\/export:/.test(String(p.cmd)))
     .map((p) => normalizedCommand(p.cmd));
   report.data.export = { files, commands: cmds };
