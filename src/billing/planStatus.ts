@@ -49,3 +49,16 @@ export function scheduledSwitchSentence(
 /** Said where the plans would be, while a payment is owed and the plan cannot be changed. */
 export const UNPAID_NO_CHANGE =
   "Your plan cannot be changed while a payment is outstanding. Update your payment method first.";
+
+/** Does the account, as just read (`next`, after `previous`), still back what the person was told when they set a
+ *  switch to `plan`? That named the switch and a renewal's date, so only an active plan that is not on `plan` yet backs
+ *  it. A read that has not shown the switch yet may be behind the change and still backs it; once a read has shown it,
+ *  a read without it means the switch was made or undone. */
+export function switchStillBacked(
+  previous: Pick<SubscriptionView, "scheduled_plan"> | null,
+  next: Pick<SubscriptionView, "status" | "plan" | "scheduled_plan"> | null,
+  plan: string,
+): boolean {
+  if (next === null || next.status !== "active" || next.plan === plan) return false;
+  return previous?.scheduled_plan !== plan || next.scheduled_plan === plan;
+}

@@ -4,7 +4,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
 import { formatDate } from "./format";
-import { planFact, scheduledSwitchSentence } from "./planStatus";
+import { planFact, scheduledSwitchSentence, switchStillBacked } from "./planStatus";
 
 const OWED = ["past_due", "on_hold"];
 const KNOWN = ["active", ...OWED, "paused", "pending", "cancelled", "expired", "failed"];
@@ -112,4 +112,55 @@ it("names the plan a switch goes to in every status, and says nothing of a switc
       else expect(said).toContain(` ${to}`);
     }),
   );
+});
+
+// What the person was told when they set a switch of plan names the switch and its date; each read of the account
+// after it says whether that still stands.
+describe("a switch of plan the person was told about", () => {
+  const key = fc.constantFrom("starter", "pro", "max");
+  const read = fc.record({
+    status,
+    plan: fc.option(key, { nil: null }),
+    scheduled_plan: fc.option(key, { nil: null }),
+  });
+  const before = fc.option(read, { nil: null });
+
+  it("is backed by no plan that is not active, and by no plan at all", () => {
+    fc.assert(
+      fc.property(before, read, key, (previous, next, to) => {
+        fc.pre(next.status !== "active");
+        expect(switchStillBacked(previous, next, to)).toBe(false);
+        expect(switchStillBacked(previous, null, to)).toBe(false);
+      }),
+    );
+  });
+
+  it("is backed by no plan that is already the one it switches to", () => {
+    fc.assert(
+      fc.property(before, read, key, (previous, next, to) => {
+        expect(switchStillBacked(previous, { ...next, plan: to }, to)).toBe(false);
+      }),
+    );
+  });
+
+  it("is backed by an active plan that has the switch set", () => {
+    fc.assert(
+      fc.property(before, read, key, (previous, next, to) => {
+        fc.pre(next.plan !== to);
+        expect(
+          switchStillBacked(previous, { ...next, status: "active", scheduled_plan: to }, to),
+        ).toBe(true);
+      }),
+    );
+  });
+
+  it("is still backed by an active read without the switch until a read has shown it, and not after", () => {
+    fc.assert(
+      fc.property(before, read, key, (previous, next, to) => {
+        fc.pre(next.plan !== to && next.scheduled_plan !== to);
+        const shown = previous !== null && previous.scheduled_plan === to;
+        expect(switchStillBacked(previous, { ...next, status: "active" }, to)).toBe(!shown);
+      }),
+    );
+  });
 });

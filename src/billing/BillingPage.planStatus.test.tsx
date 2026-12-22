@@ -8,7 +8,7 @@
 // so a status that gains a branch and no line here fails), the ones the billing service can name, and one nobody has
 // heard of. Each comes with the flags the service sends with that status, and with a plan set to end or a switch of
 // plan set, where a date is most tempting to show.
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { MemoryRouter } from "react-router-dom";
@@ -29,7 +29,16 @@ vi.mock("./openLink", async (importOriginal) => ({
   openBillingLink: vi.fn(async () => true),
 }));
 
-import { endBilling, harness, PLANS, samples, STATE_SUBSCRIBED, stateOf } from "../test/billingKit";
+import {
+  DOWNGRADE,
+  endBilling,
+  harness,
+  PLANS,
+  PREVIEW_DOWNGRADE,
+  samples,
+  STATE_SUBSCRIBED,
+  stateOf,
+} from "../test/billingKit";
 import BillingPage from "./BillingPage";
 import { formatDate } from "./format";
 import { __resetIntents } from "./intents";
@@ -180,6 +189,87 @@ describe("a plan whose last payment failed", () => {
     await open({ ...PAST_DUE, pending_change: stateOf("state_pending_upgrade").pending_change });
     expect(screen.getByText("Upgrade waiting for payment")).toBeInTheDocument();
     expect(screen.queryByText(NO_CHANGE_WHILE_OWED)).toBeNull();
+  });
+});
+
+describe("what the screen said when the person moved down a plan stays only while the account backs it", () => {
+  // The person moves down a plan while it is active and keeps Credits open. The renewal's payment then fails, and the
+  // screen reads the account again when they come back to it (the window's focus). What it said at the move named the
+  // switch and its date, which a plan whose payment is owed never shows.
+  type Harness = ReturnType<typeof harness>;
+  const switchSet = (status: string) =>
+    onStatus(status, { scheduled_plan: LOWEST.key, scheduled_at: RENEWS_AT });
+  /** What the screen says once the server has made the move, for a switch on `effective` (null: none was given). */
+  const toldAt = (effective: number | null) =>
+    `Your plan will switch to ${LOWEST.label}${
+      effective === null ? " at your next renewal" : ` on ${formatDate(effective)}`
+    }. You keep your current plan until then.`;
+  /** Any of those words. */
+  const TOLD = /will switch to|until then/;
+
+  /** The downgrade dialog's confirm: the server makes the switch for `effective`, and the account then reads `after`. */
+  async function moveDown(h: Harness, effective: number | null, after: BillingState) {
+    h.api.previewChange.mockResolvedValue({ ...PREVIEW_DOWNGRADE, effective_at: effective });
+    h.api.changePlan.mockResolvedValue({ ...DOWNGRADE, effective_at: effective });
+    h.api.refresh.mockResolvedValue(after);
+    await act(async () => {
+      await h.s().downgrade(LOWEST.key);
+    });
+    expect(h.api.changePlan).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(toldAt(effective))).toBeInTheDocument();
+  }
+
+  /** The person comes back to the window, and the account now reads `state`. */
+  async function comeBack(h: Harness, state: BillingState) {
+    h.api.refresh.mockClear().mockResolvedValue(state);
+    h.advance(10_000); // past the store's pause between reads
+    fireEvent(window, new Event("focus"));
+    await waitFor(() => expect(h.s().state).toBe(state));
+    await act(async () => {});
+  }
+
+  it.each([
+    ["the day of the switch", RENEWS_AT as number | null],
+    ["the switch at the next renewal", null],
+  ])(
+    "takes back %s once the payment fails, past due and then on hold, and says only that the payment is overdue",
+    async (_, effective) => {
+      const { h } = await open(STATE_SUBSCRIBED);
+      await moveDown(h, effective, switchSet("active"));
+      for (const status of ["past_due", "on_hold"]) {
+        const state = switchSet(status);
+        await comeBack(h, state);
+        const said = screen.queryAllByRole("status").map((line) => line.textContent);
+        expect(said, status).toEqual([
+          expect.stringContaining(STATUSES[status].says(state.subscription!)!),
+        ]);
+        expect(rowValue("Payment"), status).toBe("Overdue");
+        expect(pageText(), status).not.toMatch(TOLD);
+        expect(pageText(), status).not.toMatch(RENEWAL);
+        expect(pageText(), status).not.toContain(formatDate(RENEWS_AT));
+      }
+    },
+  );
+
+  it("keeps it while the plan is active and the switch is set, and while a read has not caught up with the switch", async () => {
+    const { h } = await open(STATE_SUBSCRIBED);
+    await moveDown(h, RENEWS_AT, STATE_SUBSCRIBED); // the read straight after the move does not show the switch yet
+    for (let read = 0; read < 2; read++) {
+      await comeBack(h, switchSet("active"));
+      expect(screen.getByText(toldAt(RENEWS_AT))).toBeInTheDocument();
+    }
+    expect(
+      screen.getByText(`Your plan switches to ${LOWEST.label} on ${formatDate(RENEWS_AT)}.`),
+    ).toBeInTheDocument();
+  });
+
+  it("takes it back once a read that showed the switch is followed by one without it (it was undone on the website)", async () => {
+    const { h } = await open(STATE_SUBSCRIBED);
+    await moveDown(h, RENEWS_AT, switchSet("active"));
+    await comeBack(h, STATE_SUBSCRIBED);
+    expect(pageText()).not.toMatch(TOLD);
+    expect(screen.queryByText(/switches to/)).toBeNull();
+    expect(rowValue("Renews on")).toBe(formatDate(RENEWS_AT));
   });
 });
 

@@ -29,6 +29,7 @@ import { BillingError } from "./errors";
 import { formatDate, planLabel } from "./format";
 import { changeIntent, clearIntent, intentId, planIntent, topupIntent } from "./intents";
 import { openBillingLink } from "./openLink";
+import { switchStillBacked } from "./planStatus";
 import {
   BillingClosed,
   billingAllowed,
@@ -167,6 +168,8 @@ export function createBillingStore(deps: BillingDeps) {
     /** The grant what is shown belongs to. */
     let session: BillingGrant | null = null;
     let awaiting: Awaiting | null = null;
+    /** The switch of plan the notice on screen tells of (a downgrade the server made). */
+    let announced: { notice: string; plan: string } | null = null;
 
     /** Start a piece of billing work, under the grant in force now; null (and nothing happens) while billing is off. */
     const begin = (): Work | null => {
@@ -216,6 +219,20 @@ export function createBillingStore(deps: BillingDeps) {
       }
     };
 
+    /** The account as just read, for every place that shows a read. A notice about a switch of plan goes with the first
+     *  read that no longer backs it (./planStatus.ts), so it never names a switch or a date the account does not have. */
+    const withState = (state: BillingState): { state: BillingState; notice?: null } => {
+      const { notice, state: previous } = get();
+      if (announced === null || notice !== announced.notice) {
+        announced = null;
+        return { state };
+      }
+      if (switchStillBacked(previous?.subscription ?? null, state.subscription, announced.plan))
+        return { state };
+      announced = null;
+      return { state, notice: null };
+    };
+
     const apply = (w: Work, state: BillingState) => {
       if (!live(w)) return;
       const { waiting, state: previous } = get();
@@ -224,7 +241,7 @@ export function createBillingStore(deps: BillingDeps) {
       const landed =
         waiting !== null && waiting.signature !== null && waiting.signature !== signature;
       set({
-        state,
+        ...withState(state),
         ...(landed
           ? { waiting: null, notice: "Your account has been updated." }
           : waiting !== null && waiting.signature === null
@@ -364,7 +381,11 @@ export function createBillingStore(deps: BillingDeps) {
       ended(w, a); // the server made this change: the next change to this plan is a new decision
       set({ preview: null });
       if (view.payment_link) await openAndWait(w, view.payment_link);
-      else set({ notice: describeChange(view) });
+      else {
+        const notice = describeChange(view);
+        announced = view.kind === "downgrade" ? { notice, plan: view.to_plan ?? plan } : null;
+        set({ notice });
+      }
       await reread(w);
     };
 
@@ -390,7 +411,7 @@ export function createBillingStore(deps: BillingDeps) {
             w,
             Promise.all([deps.api.plans(w.grant), deps.api.state(w.grant)]),
           );
-          set({ plans, state, loading: false });
+          set({ plans, ...withState(state), loading: false });
         } catch (e) {
           if (e instanceof StaleReply) return;
           report(e, "load");
@@ -431,7 +452,7 @@ export function createBillingStore(deps: BillingDeps) {
         const reading = (async () => {
           try {
             const state = await fresh(w, deps.api.state(w.grant));
-            if (!get().loading && get().plans === null) set({ state });
+            if (!get().loading && get().plans === null) set(withState(state));
           } catch (e) {
             if (!(e instanceof StaleReply)) report(e, "state");
           } finally {
@@ -514,6 +535,7 @@ export function createBillingStore(deps: BillingDeps) {
         lastRefreshAt = -Infinity;
         session = null;
         awaiting = null;
+        announced = null;
         set({
           plans: null,
           state: null,
