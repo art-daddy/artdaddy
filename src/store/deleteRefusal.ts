@@ -5,6 +5,9 @@ import { trackLabelById } from "../components/timeline/labels";
 import { forThePerson } from "../lib/forThePerson";
 import type { Track } from "../timeline/model";
 
+/** The sentence for a Delete aimed at a clip that is no longer on the timeline. */
+export const CLIP_GONE = "Couldn't delete: that clip is no longer on the timeline.";
+
 /** The sentence for a refused hand delete. `error` is the edit's error and `label` the edit's name, which can lead it. */
 export function deleteRefusal(error: string, label: string, tracks: readonly Track[]): string {
   const names = trackLabelById([...tracks]);
@@ -12,8 +15,7 @@ export function deleteRefusal(error: string, label: string, tracks: readonly Tra
   const locked = /track '([^']+)' is locked/.exec(error);
   if (locked)
     return `Couldn't delete: track ${track(locked[1])} is locked. Unlock it to delete its clips.`;
-  if (/no matching clip ids|no longer exists/.test(error))
-    return "Couldn't delete: that clip is no longer on the timeline.";
+  if (/no matching clip ids|no longer exists/.test(error)) return CLIP_GONE;
   const syncLocked = /sync-locked track '([^']+)' can't absorb/.exec(error);
   if (syncLocked)
     return `Couldn't delete: closing the gap would make clips overlap on track ${track(syncLocked[1])}, which follows ripple edits (sync lock). Release its sync lock or make room on it first.`;

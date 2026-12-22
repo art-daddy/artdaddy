@@ -160,6 +160,40 @@ const CASES: Case[] = [
     want: { B: 15 },
   },
   {
+    covers: ["op:rippleDelete"],
+    // Review R1: each crossfaded clip loses its head to the range and keeps its tail. The tails land on the same frame,
+    // over each other, which only their crossfades make valid: a crossfade that still has a clip before it stays.
+    title:
+      "ripple-deleting a clip two crossfaded clips run past keeps both crossfades on what is left of them",
+    start: () =>
+      tl(
+        track("v1", "video", [
+          vid("p", 0, 30),
+          vid("a", 30, 120),
+          vid("b", 60, 180, 0, { transition_in: { ...XFADE } }),
+          vid("c", 90, 210, 0, { transition_in: { ...XFADE } }),
+        ]),
+      ),
+    edit: (t) => ops.rippleDelete(t, { track_id: "v1", start: 30, end: 120 }),
+    want: {},
+    also: (t, notes) => {
+      expect(
+        findTrack(t, "v1")?.clips?.map((c) => [
+          c.media_ref,
+          c.timeline_in,
+          c.timeline_out,
+          c.source_in,
+          c.transition_in ?? null,
+        ]),
+      ).toEqual([
+        ["p.mp4", 0, 30, 0, null],
+        ["b.mp4", 30, 90, 60, XFADE],
+        ["c.mp4", 30, 120, 30, XFADE],
+      ]);
+      expect(notes).toEqual([]);
+    },
+  },
+  {
     covers: ["op:moveClips", "tool:move_clips", "hand:moveClip"],
     title: "moving the crossfaded clip onto an empty track drops it",
     edit: (t) => ops.moveClips(t, [{ clip_id: "B", to_track: "v2", to_timeline_in: 0 }]),
@@ -251,10 +285,16 @@ const CASES: Case[] = [
   {
     covers: ["op:splitClips"],
     title:
-      "splitting the crossfaded clip fits the crossfade to its first piece and cuts hard to the second",
+      "splitting the crossfaded clip copies the crossfade onto the second piece, as it always did, each fitted to the piece before it",
     edit: (t) => ops.splitClips(t, [{ clip_id: "B", at: 35 }]),
     want: { B: 5 },
-    also: (t) => expect(clipAt(t, "v1", 35).transition_in).toBeUndefined(),
+    also: (t, notes) => {
+      const second = clipAt(t, "v1", 35);
+      expect(second.transition_in).toEqual({ ...XFADE, duration: 5 });
+      expect(notes.filter((n) => n.includes(`clip '${String(second.id)}'`))).toEqual([
+        expect.stringMatching(/ shortened from 15 to 5 frames\b/),
+      ]);
+    },
   },
   {
     covers: ["op:placeClips", "tool:add_clips", "hand:addClip", "hand:addClips"],

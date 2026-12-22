@@ -17,7 +17,7 @@ import { findClip } from "../timeline/helpers";
 import { prepareCanvas } from "../timeline/canvasAuto";
 import { confirmCanvasChange } from "../lib/confirm";
 import { canvasFps, frameAtSeconds } from "../timeline/frames";
-import { deleteRefusal } from "./deleteRefusal";
+import { CLIP_GONE, deleteRefusal } from "./deleteRefusal";
 import { useProjectNotice } from "./projectNotice";
 import { readAnim, writeAnim } from "../timeline/animProps";
 import { upsertKeyframe } from "../timeline/keyframe";
@@ -234,6 +234,10 @@ export function makeEditorCommands(
       return editCtx(store); // no Tauri (web) -> unbounded, same as an unprobeable file
     }
   };
+  /** Say `message` in the project's notice bar, while that project is still the open one. */
+  const tell = (store: ProjectStoreAccess, message: string): void => {
+    if (get().store === store) useProjectNotice.getState().notify(message);
+  };
   /** A hand delete that was refused says why in the project's notice bar, while that project is still the open one,
    *  instead of doing nothing on screen (art-daddy/backlog#748). True when it was refused. */
   const refusedDelete = (
@@ -242,12 +246,21 @@ export function makeEditorCommands(
     label: string,
   ): boolean => {
     if (r.ok !== false) return false;
-    const now = get();
-    if (now.store === store)
-      useProjectNotice
-        .getState()
-        .notify(deleteRefusal(String(r.error ?? ""), label, now.timeline?.tracks ?? []));
+    tell(store, deleteRefusal(String(r.error ?? ""), label, get().timeline?.tracks ?? []));
     return true;
+  };
+  /** After a Delete, refused or not, only clips still on the timeline stay selected, and those all stay. A selected
+   *  clip that is gone (Undo took it away, or this Delete did) makes the next nudge or drag of the selection refuse it
+   *  whole. */
+  const keepLiveSelection = (store: ProjectStoreAccess): void => {
+    const { store: current, timeline, selection, selectedIds } = get();
+    if (current !== store || !timeline) return;
+    const live = (id: string | null): id is string =>
+      id !== null && findClip(timeline, id) !== null;
+    const ids = selectedIds.filter(live);
+    const lead = live(selection) ? selection : (ids[ids.length - 1] ?? null);
+    if (ids.length !== selectedIds.length || lead !== selection)
+      set({ selection: lead, selectedIds: ids });
   };
   const commands: Pick<EditorState, EditorCommandKey> = {
     moveClip: async (clipId, opts) => {
@@ -362,20 +375,28 @@ export function makeEditorCommands(
       const { store } = get();
       if (!store || ids.length === 0) return;
       const r = await removeClipsTool({ clip_ids: ids }, editCtx(store));
-      if (refusedDelete(store, r, "remove_clips")) return;
+      if (refusedDelete(store, r, "remove_clips")) {
+        keepLiveSelection(store);
+        return;
+      }
       set({ selection: null, selectedIds: [] });
     },
     rippleDeleteClip: async (clipId) => {
       const { store, timeline } = get();
       if (!store || !timeline) return;
       const found = findClip(timeline, clipId);
-      if (!found) return;
+      if (!found) {
+        tell(store, CLIP_GONE);
+        keepLiveSelection(store);
+        return;
+      }
       const [track, clip] = found;
       const r = await rippleDeleteTool(
         { track_id: track.id, start: clip.timeline_in as number, end: clip.timeline_out as number },
         editCtx(store),
       );
       refusedDelete(store, r, "ripple_delete");
+      keepLiveSelection(store);
     },
     rippleDeleteGap: async () => {
       const { store, timeline, selectedGap } = get();
