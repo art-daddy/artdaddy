@@ -767,6 +767,40 @@ describe("editor store — media status", () => {
     expect(st.m_bad).toBe("failed");
     expect(st.m_ready).toBeUndefined(); // a ready clip must not carry a status
   });
+
+  // A placed clip whose generation was refused says why (review of art-daddy/artdaddy#235): the reason its job wrote on the
+  // row reaches the timeline, for failed media only, so a generating clip never wears an old failure.
+  it("publishes why failed media failed, and nothing for media that did not fail", async () => {
+    const { store, fs } = seedStore(P1);
+    fs.files.set(
+      `${P1}/internals/library.json`,
+      JSON.stringify({
+        clips: [
+          { id: "m_ready", filename: "a.mp4", path: "library/a.mp4", error: "stale" },
+          {
+            id: "m_gen",
+            filename: "b.png",
+            path: "library/b.png",
+            status: "generating",
+            error: "an earlier try",
+          },
+          {
+            id: "m_bad",
+            filename: "c.png",
+            path: "library/c.png",
+            status: "failed",
+            error: "Not enough credits",
+          },
+          { id: "m_mute", filename: "d.png", path: "library/d.png", status: "failed" },
+        ],
+      }),
+    );
+    useEditor.setState({ projectId: "p1", store });
+
+    useEditor.getState().refreshMedia();
+    await waitFor(() => expect(useEditor.getState().mediaStatus.m_bad).toBe("failed"));
+    expect(useEditor.getState().mediaErrors).toEqual({ m_bad: "Not enough credits" });
+  });
 });
 
 describe("editor store — remaining view state + listeners", () => {

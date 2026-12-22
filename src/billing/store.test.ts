@@ -80,6 +80,7 @@ describe("with billing closed, the store does nothing at all", () => {
     const h = harness();
     endBilling();
     await h.s().load();
+    await h.s().readState();
     await h.s().refresh({ force: true });
     await h.s().buyPlan("pro");
     await h.s().buyTopup(20);
@@ -557,6 +558,114 @@ describe("reading the account", () => {
     await h.s().refresh({ force: true });
     expect(h.s().state).toEqual(STATE_SUBSCRIBED);
   });
+
+  it("never shows a read over one asked for after it: a slow first read still ends the loading, and no more", async () => {
+    const h = harness();
+    const first = deferred<BillingState>();
+    h.api.state.mockReturnValueOnce(first.promise);
+    h.api.refresh.mockResolvedValue(STATE_SUBSCRIBED);
+    const opening = h.s().load();
+    await h.s().refresh({ force: true }); // the person came back to the window while the screen was opening
+    expect(h.s().state).toEqual(STATE_SUBSCRIBED);
+    first.resolve(STATE_NEW);
+    await opening;
+    expect(h.s()).toMatchObject({ plans: PLANS, loading: false, state: STATE_SUBSCRIBED });
+  });
+
+  it("never undoes what an action's answer showed with a read asked for while the action was out", async () => {
+    const h = await loaded(stateOf("state_scheduled_downgrade"));
+    const keeping = deferred<BillingState>();
+    h.api.cancelScheduledChange.mockReturnValueOnce(keeping.promise);
+    const older = deferred<BillingState>();
+    h.api.refresh.mockReturnValueOnce(older.promise);
+    const keep = h.s().keepPlan();
+    const reading = h.s().refresh({ force: true });
+    expect(h.api.refresh).toHaveBeenCalledTimes(1); // asked for while the keep is out
+    keeping.resolve(stateOf("state_after_cancelling_the_change"));
+    await keep;
+    older.resolve(stateOf("state_scheduled_downgrade"));
+    await reading;
+    expect(h.s().state).toEqual(stateOf("state_after_cancelling_the_change"));
+    expect(h.s().notice).toMatch(/stay as it is/);
+  });
+});
+
+// The top bar's read of whether the account has a plan (art-daddy/backlog#846, round 4): the fast read alone, with the plans
+// screen closed. It shows the account and nothing else: no balance is re-read for it, nothing is said on the screen, and
+// it never asks the server to look at Dodo (only the plans screen does that).
+describe("the top bar's read of the account", () => {
+  it("shows the account, without telling the balance or asking Dodo", async () => {
+    const h = harness();
+    h.api.state.mockResolvedValue(STATE_SUBSCRIBED);
+    await h.s().readState();
+    expect(h.s().state).toEqual(STATE_SUBSCRIBED);
+    expect(h.s()).toMatchObject({ plans: null, loading: false, error: null, busy: null });
+    expect(h.api.state).toHaveBeenCalledWith(h.grant);
+    expect(h.api.refresh).not.toHaveBeenCalled();
+    expect(h.api.plans).not.toHaveBeenCalled();
+    expect(h.onChanged).not.toHaveBeenCalled();
+  });
+
+  it("a failed read says nothing and keeps what was shown", async () => {
+    const h = harness();
+    h.api.state.mockResolvedValueOnce(STATE_NEW);
+    await h.s().readState();
+    h.api.state.mockRejectedValueOnce(new BillingError(0, "network", "down"));
+    await h.s().readState();
+    expect(h.s().state).toEqual(STATE_NEW);
+    expect(h.s().error).toBeNull();
+  });
+
+  it("shares a read that is already out", async () => {
+    const h = harness();
+    const gate = deferred<BillingState>();
+    h.api.state.mockReturnValueOnce(gate.promise);
+    const a = h.s().readState();
+    const b = h.s().readState();
+    gate.resolve(STATE_SUBSCRIBED);
+    await Promise.all([a, b]);
+    expect(h.api.state).toHaveBeenCalledTimes(1);
+    expect(h.s().state).toEqual(STATE_SUBSCRIBED);
+  });
+
+  it("leaves the account to the plans screen while it is open or opening, and never overwrites what it read", async () => {
+    const h = harness();
+    h.api.state.mockResolvedValue(STATE_SUBSCRIBED);
+    h.api.refresh.mockResolvedValue(STATE_SUBSCRIBED);
+    const gate = deferred<BillingState>();
+    h.api.state.mockReturnValueOnce(gate.promise); // the screen's own read
+    const opening = h.s().load();
+    await h.s().readState(); // while the screen is loading
+    gate.resolve(STATE_SUBSCRIBED);
+    await opening;
+    await h.s().readState(); // while the screen is open
+    expect(h.api.state).toHaveBeenCalledTimes(1);
+
+    const late = harness();
+    const out = deferred<BillingState>();
+    late.api.state.mockReturnValueOnce(out.promise);
+    const reading = late.s().readState();
+    late.api.state.mockResolvedValue(STATE_SUBSCRIBED);
+    late.api.refresh.mockResolvedValue(STATE_SUBSCRIBED);
+    await late.s().load(); // the screen opened while the top bar's read was out
+    out.resolve(STATE_NEW);
+    await reading;
+    expect(late.s().state).toEqual(STATE_SUBSCRIBED);
+  });
+
+  it("drops an answer that lands after the grant ended or the screen was reset", async () => {
+    for (const end of [endBilling, (h: ReturnType<typeof harness>) => h.s().reset()]) {
+      const h = harness();
+      const gate = deferred<BillingState>();
+      h.api.state.mockReturnValueOnce(gate.promise);
+      const reading = h.s().readState();
+      end(h);
+      gate.resolve(STATE_SUBSCRIBED);
+      await reading;
+      expect(h.s().state).toBeNull();
+      expect(mocks.captureError).not.toHaveBeenCalled();
+    }
+  });
 });
 
 describe("an outcome nobody can vouch for", () => {
@@ -692,6 +801,96 @@ describe("changing plan", () => {
     const h = await loaded();
     await h.s().continueUpgrade();
     expect(h.openLink).not.toHaveBeenCalled();
+  });
+});
+
+describe("a move to a lower plan, once the person has confirmed it", () => {
+  it("asks the server what the move is and, as it is a downgrade, makes it, once", async () => {
+    const h = await loaded(STATE_SUBSCRIBED);
+    h.api.previewChange.mockResolvedValue(PREVIEW_DOWNGRADE);
+    h.api.changePlan.mockResolvedValue(DOWNGRADE);
+    await h.s().downgrade("starter");
+    expect(h.api.previewChange).toHaveBeenCalledWith(h.grant, "starter");
+    expect(h.api.changePlan).toHaveBeenCalledTimes(1);
+    expect(h.api.changePlan.mock.calls[0][2]).toBe("starter");
+    expect(h.api.previewChange.mock.invocationCallOrder[0]).toBeLessThan(
+      h.api.changePlan.mock.invocationCallOrder[0],
+    );
+    expect(h.openLink).not.toHaveBeenCalled();
+    expect(h.s().preview).toBeNull();
+    expect(h.s().notice).toMatch(/switch to Starter on /);
+    expect(h.s().busy).toBeNull();
+  });
+
+  it("makes no change unless the server calls the move a downgrade to that plan with nothing to pay: it shows that preview instead", async () => {
+    const answers = [
+      { ...PREVIEW_UPGRADE, from_plan: "pro", to_plan: "starter" },
+      {
+        ...PREVIEW_DOWNGRADE,
+        collect: "saved_method" as const,
+        total_amount: 500,
+        currency: "USD",
+      },
+      { ...PREVIEW_DOWNGRADE, to_plan: "max" },
+    ];
+    for (const answer of answers) {
+      const h = await loaded(STATE_SUBSCRIBED);
+      h.api.previewChange.mockResolvedValue(answer);
+      await h.s().downgrade("starter");
+      expect(h.api.changePlan, JSON.stringify(answer)).not.toHaveBeenCalled();
+      expect(h.openLink).not.toHaveBeenCalled();
+      expect(h.s().preview).toEqual(answer);
+    }
+  });
+
+  it("makes no change when the preview fails, and says why", async () => {
+    const h = await loaded(STATE_SUBSCRIBED);
+    h.api.previewChange.mockRejectedValueOnce(new BillingError(0, "network", "down"));
+    await h.s().downgrade("starter");
+    expect(h.api.changePlan).not.toHaveBeenCalled();
+    expect(h.s().error).toMatch(/couldn't reach the server/);
+  });
+
+  it("sends no change when billing goes away while the server is answering the preview", async () => {
+    const h = await loaded(STATE_SUBSCRIBED);
+    const answer = deferred<typeof PREVIEW_DOWNGRADE>();
+    h.api.previewChange.mockReturnValueOnce(answer.promise);
+    const going = h.s().downgrade("starter");
+    endBilling();
+    answer.resolve(PREVIEW_DOWNGRADE);
+    await going;
+    expect(h.api.changePlan).not.toHaveBeenCalled();
+    expect(h.s().notice).toBeNull();
+  });
+
+  it("is one action at a time: a second press while the first is out sends nothing more", async () => {
+    const h = await loaded(STATE_SUBSCRIBED);
+    const answer = deferred<typeof PREVIEW_DOWNGRADE>();
+    h.api.previewChange.mockReturnValueOnce(answer.promise);
+    h.api.changePlan.mockResolvedValue(DOWNGRADE);
+    const first = h.s().downgrade("starter");
+    await h.s().downgrade("starter");
+    answer.resolve(PREVIEW_DOWNGRADE);
+    await first;
+    expect(h.api.previewChange).toHaveBeenCalledTimes(1);
+    expect(h.api.changePlan).toHaveBeenCalledTimes(1);
+  });
+
+  it("a downgrade the server could not confirm keeps its id, the one a confirmed preview would send", async () => {
+    const h = await loaded(STATE_SUBSCRIBED);
+    h.api.previewChange.mockResolvedValue(PREVIEW_DOWNGRADE);
+    h.api.changePlan
+      .mockRejectedValueOnce(new BillingError(409, "billing_change_unresolved", "unknown"))
+      .mockResolvedValue(DOWNGRADE);
+    await h.s().downgrade("starter");
+    expect(h.s().error).toMatch(/check your plan again later/);
+    await h.s().previewChange("starter");
+    await h.s().confirmChange();
+    await h.s().downgrade("starter");
+    const ids = h.api.changePlan.mock.calls.map((c) => c[1]);
+    // the same id can never make a second change: it is only given up once the server made the change
+    expect(ids[1]).toBe(ids[0]);
+    expect(ids[2]).not.toBe(ids[1]);
   });
 });
 
