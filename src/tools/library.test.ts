@@ -9,7 +9,8 @@ import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { resetImportBatches, withImportBatch } from "../store/importJobs";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { doRedo, doUndo, loadTimeline, replaceTimeline } from "../timeline/engine";
-import { emptyTimeline } from "../timeline/model";
+import { emptyTimeline, type Timeline } from "../timeline/model";
+import { validateTimeline } from "../timeline/validate";
 
 const DIR = "C:/proj";
 
@@ -533,6 +534,62 @@ describe("delete", () => {
     expect(await hasRow()).toBe(true); // catalog UNCHANGED: the row is still there (neither half changed)
     const un = await doUndo(store);
     expect(un.ok).toBe(false); // NO phantom history — the failed cascade left no undo entry to unwind
+  });
+  // art-daddy/backlog#748: removing the clip a crossfade comes from must not leave the crossfade behind. Through the
+  // open document the edit was refused whole for it; the bare store wrote it to disk unchecked.
+  const crossfaded = (): Timeline => ({
+    ...emptyTimeline(),
+    tracks: [
+      {
+        id: "v",
+        kind: "video",
+        z: 0,
+        clips: [
+          { id: "c1", media_ref: "library/media_x.mp4", timeline_in: 0, timeline_out: 30 },
+          {
+            id: "c2",
+            media_ref: "library/media_y.mp4",
+            timeline_in: 30,
+            timeline_out: 60,
+            transition_in: { kind: "crossfade", duration: 15 },
+          },
+        ],
+      },
+    ],
+  });
+  const DROPPED =
+    "transition_in removed from clip 'c2' on track 'v' (crossfade, 15 frames): no clip comes before it on that track now";
+  it("a cascade that removes the clip a crossfade comes from drops the crossfade and says so (bare store)", async () => {
+    const fs = new MockFs();
+    seedClipFile(fs);
+    seedTimeline(fs, crossfaded());
+    const r = await runLib(ctxWith(fs), { action: "delete", id: "media_x" });
+    expect(r.ok).toBe(true);
+    expect(r.removed_clips).toBe(1);
+    expect(r.notes).toEqual([DROPPED]);
+    const tl = JSON.parse(await fs.readTextFile(joinPath(DIR, "internals/timeline.json")));
+    expect(tl.tracks[0].clips.map((c: Any) => c.id)).toEqual(["c2"]);
+    expect(tl.tracks[0].clips[0].transition_in).toBeUndefined();
+    expect(validateTimeline(tl)).toEqual([]);
+  });
+  it("the same cascade through the open document lands, says so, and one undo brings back the clip and the crossfade", async () => {
+    const fs = new MockFs();
+    seedClipFile(fs);
+    seedTimeline(fs, emptyTimeline());
+    registerTestDocument(DIR);
+    const store = new ProjectStoreAccess(DIR, fs);
+    await replaceTimeline(store, crossfaded());
+    const del = await runLib(ctxWith(fs), { action: "delete", id: "media_x" });
+    expect(del.ok).toBe(true);
+    expect(del.notes).toEqual([DROPPED]);
+    const after = await loadTimeline(store);
+    expect((after.tracks[0].clips ?? []).map((c) => c.id)).toEqual(["c2"]);
+    expect(after.tracks[0].clips?.[0].transition_in).toBeUndefined();
+    expect(validateTimeline(after)).toEqual([]);
+    expect((await doUndo(store)).ok).toBe(true);
+    const back = await loadTimeline(store);
+    expect((back.tracks[0].clips ?? []).map((c) => c.id)).toEqual(["c1", "c2"]);
+    expect(back.tracks[0].clips?.[1].transition_in).toEqual({ kind: "crossfade", duration: 15 });
   });
   it("cascade-removes every clip that resolves to the same file, skipping junk refs (bare store)", async () => {
     const fs = new MockFs();

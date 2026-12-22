@@ -8,7 +8,9 @@ import { isNum, parseTimestamp, toSecondsView } from "./frames";
 import type { Timeline } from "./model";
 import { parseTransitionIn } from "./transition";
 
-const TOL = 0.05;
+/** How far past a limit (in seconds) a time may sit and still pass; settleTransitions.ts reads the same one. */
+export const VALIDATION_TOLERANCE_S = 0.05;
+const TOL = VALIDATION_TOLERANCE_S;
 
 function ts(v: unknown): number {
   if (typeof v === "number") return v;
@@ -166,6 +168,8 @@ export function validateTimeline(raw: Timeline): string[] {
       // Inbound transition: a same-track overlap is allowed (and required) when
       // this clip carries transition_in whose duration equals the overlap.
       // Otherwise same-track media clips must not overlap. Mirrors v1_tools.
+      // settleTransitions.ts walks the clips exactly as this loop does and drops or shortens, before this runs, every
+      // transition_in an edit leaves refusable here: change one and the other changes with it.
       const trans = parseTransitionIn(clip);
       if (trans && lastOut !== null) {
         const durSec = trans.duration; // seconds view already converted duration frames -> seconds
