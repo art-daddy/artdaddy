@@ -113,6 +113,10 @@ const OURS = /^sweep_qa_ctxw_/;
 const UI = {
   pane: 'section[aria-label="Assistant"]',
   composer: 'textarea[placeholder="Message the editor…"]',
+  /** The box's Send button: disabled while a document is read or a file uploads, gone while an answer streams. */
+  send: 'button[aria-label="Send"]',
+  /** A document still being read shows a status chip named "Reading <name>"; Enter sends nothing until it ends. */
+  readingPrefix: "Reading ",
   /** The chat's drop zone (src/lib/osDrop.ts routes an OS drop to the `data-artdaddy-drop` under the cursor). */
   chatDropZone: '[data-artdaddy-drop="chat"]',
   removeAttachment: 'button[aria-label="remove attachment"]',
@@ -588,7 +592,8 @@ async function answerOrQuestion(d, answer, ms = 60_000) {
   return v;
 }
 
-/** Type a message in the chat box and press Enter (chatBox.mjs). */
+/** Type a message in the chat box and press Enter once the app takes it: no document still being read, no answer still
+ *  streaming (chatBox.mjs). */
 function send(d, text) {
   return sendInBox(d, text, UI);
 }
