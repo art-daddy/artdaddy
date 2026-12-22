@@ -48,7 +48,12 @@ Rules it keeps (the qa skill, as `../generation/busy.desktop.mjs` keeps them):
   start, `mcp-read-file` is "not run".
 - Throwaway projects only (`sweep_qa-ctxw <time> read|drop|compact`), removed through the app at the end, with any an
   interrupted run left. No other project is opened. Every file read or dropped is in the run folder.
+- A message is typed, then sent with Enter only once the box takes it: Send enabled, no "Reading …" chip of a document
+  still being read, no answer still streaming. The app's Enter sends nothing before that, without a word
+  (art-daddy/backlog#862), so the lane waits up to 60 s and otherwise fails with what the box showed.
 - The drag moves the PC's mouse and holds its button for about two seconds: run the lane only inside the real-app slot.
+  The app's window is placed wholly inside the screen's work area (`osDropFiles.ps1 -Raise`), and a drop point off
+  every screen is "not run" with its reason, never a drag.
 
 Every selector and visible word the lane looks for is in `UI` at the top of `run.mjs`, the expected wording of an
 answer in `WORDS`, the limits in `BUDGET`, and the name of `read_file`'s path argument in `replies.mjs` `PATH_ARG`:
