@@ -33,6 +33,7 @@ import { ctxApplyOp, ensureTimeline, loadTimeline } from "./engine";
 import { attempts } from "./exportAttempts";
 import {
   __resetExportQueue,
+  ExportRunError,
   listExportRecords,
   localDeliveryPort,
   offerExportRetry,
@@ -159,6 +160,8 @@ interface Failure {
   lean?: LeanRecord;
   /** The export ran on a graphics chip (what makes a driver error the chip's fault). */
   chip?: true;
+  /** The error is the page's own check of the finished file finding its picture broken (render.ts `validateRendered`). */
+  checkFailed?: true;
 }
 
 const META = {
@@ -530,7 +533,9 @@ describe("the queue: the app's own restart on the processor asks for what Try ag
       },
       run: async () => {
         await failing;
-        throw new Error(failure.error);
+        throw failure.checkFailed
+          ? new ExportRunError(failure.error, undefined, true)
+          : new Error(failure.error);
       },
     });
     // The way to start again is there before the failure, as it is for an export the tool started: the app decides on it when the export fails.
@@ -549,16 +554,24 @@ describe("the queue: the app's own restart on the processor asks for what Try ag
   }
 
   const RAN: LeanRecord = { ran: ["zoom", "stills"], kept: [] };
-  // The chip's three triggers are a failed encoder, a failed check of the file and a stop for standing still while idle; the last needs the watch's clock and is driven in exportChipRestart.test.ts.
-  const CHIP_FAILURES: Array<[string, string]> = [
-    ["the driver fails in the middle of the render", DRIVER],
-    ["the finished file fails its check", "artifact verification failed: frame count 59 of 60"],
+  // The chip's three triggers are a failed encoder, a failed check of the file's picture and a stop for standing still while idle; the last needs the watch's clock and is
+  // driven in exportChipRestart.test.ts. A check that failed is the page's own (an event it saw), never a word of the failure (review 187-r3, round 7).
+  const CHIP_FAILURES: Array<[string, Failure]> = [
+    ["the driver fails in the middle of the render", { error: DRIVER }],
+    [
+      "the finished file fails its check",
+      {
+        error:
+          "rendered video failed validation (ffprobe decoded 59 pictures of the 60 frames it read from the whole file)",
+        checkFailed: true,
+      },
+    ],
   ];
 
-  describe.each(CHIP_FAILURES)("when %s", (_what, error) => {
+  describe.each(CHIP_FAILURES)("when %s", (_what, failure) => {
     it("after a lean export the restart is on the processor and plain, as the click is", async () => {
       const { record, byApp, byPerson } = await startedAgainAfter({
-        error,
+        ...failure,
         plan: { rung: 0 },
         lean: RAN,
         chip: true,
@@ -581,7 +594,7 @@ describe("the queue: the app's own restart on the processor asks for what Try ag
       "after %s the restart is on the processor and as it always was: no plain, not even an empty key",
       async (_name, lean) => {
         const { byApp, byPerson } = await startedAgainAfter({
-          error,
+          ...failure,
           plan: { rung: 0 },
           ...(lean ? { lean } : {}),
           chip: true,

@@ -25,6 +25,7 @@ import {
 } from "./command";
 import type { ClientToolContext } from "./context";
 import { ffmpegPolicy } from "./ffmpegPolicy";
+import { windowsBlocked } from "./helperBlocked";
 import { BROWSER_BIN, packagedSidecarName, resolveSidecar } from "./sidecar";
 import { type DirEntry, type FsLike, ProjectStoreAccess } from "./store";
 
@@ -218,22 +219,67 @@ function runInApp(
       .then((o) => {
         // The process has ended: from here a Stop has nothing left to stop.
         signal?.removeEventListener("abort", onAbort);
-        const result = { code: o.code ?? -1, stdout: o.stdout, stderr: o.stderr };
+        const ran = { code: o.code ?? -1, stdout: o.stdout, stderr: o.stderr };
+        // Ended by Windows' code integrity before it printed a word: told as a start Windows refused is (helperBlocked.ts).
+        const result = windowsBlocked(program, ran) ?? ran;
         if (received >= o.progress_sent) return finish(result);
         // Progress travels apart from the result; hand on the rest before resolving, so a
         // late message cannot move a finished job's bar. A lost one must not hang the run.
         arrived = { sent: o.progress_sent, result };
         setTimeout(() => finish(result), PROGRESS_GRACE_MS);
       })
-      .catch((e: unknown) =>
-        finish({ code: -1, stdout: "", stderr: `spawn failed: ${String(e)}` }),
-      );
+      .catch((e: unknown) => {
+        // The app could not start it. When Windows would not let it (Smart App Control or another app control policy),
+        // the person and the agent are told it is ArtDaddy's own helper, not their file (art-daddy/backlog#757); the
+        // rule reads the refusal in the app's own words for a start it could not make, as the speech engine's does.
+        const reason = String(e);
+        finish(
+          windowsBlocked(program, {
+            code: -1,
+            stdout: "",
+            stderr: `could not start ${program}: ${reason}`,
+          }) ?? { code: -1, stdout: "", stderr: `spawn failed: ${reason}` },
+        );
+      });
   });
 }
 
 export class TauriFs implements FsLike {
-  exists(path: string): Promise<boolean> {
-    return exists(path);
+  /** Through `paths_exist` (lib.rs), off the window's thread: the fs plugin's `exists` is a sync
+   *  command that runs ON it, and linking a folder made hundreds of them per file, which froze
+   *  the window (backlog#740). */
+  async exists(path: string): Promise<boolean> {
+    return (await this.existsMany([path]))[0] === true;
+  }
+  /** One answer per path, in order, from one call. A path the filesystem could not answer about
+   *  is not there for this answer, as the plugin's own says. The plugin answers when the app
+   *  cannot (a shell without the command). */
+  async existsMany(paths: string[]): Promise<boolean[]> {
+    return (await this.existence(paths)).map((there) => there === true);
+  }
+  /** Whether `path` is there, refusing when the filesystem could not tell (a folder this user may
+   *  not read, a drive that did not answer): a library taken for not there was shown empty
+   *  (review-230 r3, finding 3). */
+  async existsSure(path: string): Promise<boolean> {
+    const [there] = await this.existence([path]);
+    if (there === null) throw new Error(`could not tell whether ${path} is there`);
+    return there;
+  }
+  /** `paths_exist`'s answers: yes, no, or null where the filesystem could not tell. */
+  private async existence(paths: string[]): Promise<(boolean | null)[]> {
+    if (!paths.length) return [];
+    try {
+      const answer = await invoke<unknown>("paths_exist", { paths });
+      if (
+        Array.isArray(answer) &&
+        answer.length === paths.length &&
+        answer.every((there) => typeof there === "boolean" || there === null)
+      )
+        return answer as (boolean | null)[];
+    } catch {
+      // Asked below, where a refusal still surfaces as one.
+    }
+    return Promise.all(paths.map((path) => exists(path)));
   }
   readTextFile(path: string): Promise<string> {
     return readTextFile(path);
@@ -259,14 +305,26 @@ export class TauriFs implements FsLike {
   async appendBytes(path: string, data: Uint8Array): Promise<void> {
     await writeFile(path, data, { append: true });
   }
-  async probeMedia(path: string, headBytes: number) {
+  async probeMedia(
+    path: string,
+    headBytes: number,
+    onRead?: (read: number, total: number) => void,
+  ) {
     // Byte progress goes straight to the import-jobs store, keyed by the path the caller
     // already registered. A Channel (not a global event) so concurrent probes can't be
-    // confused for one another, and the store ignores paths nobody is watching.
+    // confused for one another, and the store ignores paths nobody is watching. The caller hears
+    // it too (`onRead`): an outside agent's wait for one long film runs on it (backlog#747).
     const { Channel } = await import("@tauri-apps/api/core");
     const { useImportJobs } = await import("../store/importJobs");
     const onProgress = new Channel<{ read: number; total: number }>();
-    onProgress.onmessage = (m) => useImportJobs.getState().progress(path, m.read, m.total);
+    onProgress.onmessage = (m) => {
+      useImportJobs.getState().progress(path, m.read, m.total);
+      try {
+        onRead?.(m.read, m.total);
+      } catch {
+        /* a caller that cannot hear it must never cost the hash */
+      }
+    };
     const p = await invoke<{ id12: string; sha256: string; size: number; head: number[] }>(
       "probe_media_file",
       {
@@ -289,6 +347,10 @@ export class TauriFs implements FsLike {
   }
   async remove(path: string): Promise<void> {
     await invoke("remove_file", { path });
+  }
+  async removeFile(path: string): Promise<void> {
+    // The command refuses a folder under the name instead of removing it with what it holds (lib.rs remove_path).
+    await invoke("remove_file", { path, fileOnly: true });
   }
   async trash(path: string): Promise<void> {
     // Native command (lib.rs) -> the cross-platform `trash` crate -> OS Recycle Bin / Trash.

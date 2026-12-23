@@ -9,12 +9,14 @@ import { describe, expect, it } from "vitest";
 import type { Timeline } from "../timeline/model";
 import catalog from "../contract/catalog.json";
 import { ALL_SCENARIOS, DISABLED_SCENARIOS, RECOVERY_LANE } from "./scenarios";
+import { AGENT_LOOP_SCENARIOS } from "./scenarios/agent_loop";
 import { CANONICAL } from "./scenarios/canonical";
 import { DOCUMENT_SCENARIOS } from "./scenarios/documents";
 import { EFFECT_SCENARIOS } from "./scenarios/effects";
 import { EXPORT_SCENARIOS, RECOVERY_SCENARIOS } from "./scenarios/exports";
 import { COMPLAINT_SCENARIOS } from "./scenarios/gap_complaints";
 import { CONTEXT_WINDOW_SCENARIOS } from "./scenarios/context_window";
+import { CREDIT_SCENARIOS } from "./scenarios/credits";
 import { GAP_FOLLOWUPS } from "./scenarios/gap_followups";
 import { GAP_CONTEXT_SCENARIOS } from "./scenarios/gap_context";
 import { GAP_WHOLEVIDEO } from "./scenarios/gap_wholevideo";
@@ -137,6 +139,8 @@ describe("caption-look eval graders (validated without the model)", () => {
       ...VOICE_SCENARIOS,
       ...DOCUMENT_SCENARIOS,
       ...CONTEXT_WINDOW_SCENARIOS,
+      ...CREDIT_SCENARIOS,
+      ...AGENT_LOOP_SCENARIOS,
     ];
     const withdrawn = new Set(
       catalog.tools.filter((tool) => tool.status === "withdrawn").map((tool) => tool.name),

@@ -244,7 +244,10 @@ export default function ContextRing({
             {reserveTip && (
               <div
                 role="tooltip"
-                className={cn(TIP, "right-[-4px] top-3 whitespace-nowrap px-2 py-[3px]")}
+                className={cn(
+                  TIP,
+                  "right-[-4px] top-3 whitespace-nowrap px-2 py-[3px] text-[11px] leading-4 text-ink",
+                )}
               >
                 {`Kept for the reply · ${reserve}`}
               </div>

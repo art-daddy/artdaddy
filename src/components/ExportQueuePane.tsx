@@ -49,8 +49,9 @@ function Outcome({ r }: { r: ExportRecord }): JSX.Element {
     <span
       className={cn(
         "shrink-0 text-right",
-        why ? "w-56 max-w-[60%] leading-snug" : "w-24 truncate",
-        r.state === "failed" ? "text-red-400" : "text-neutral-500",
+        why
+          ? "for-person w-56 max-w-[60%] border-r-2 border-red-400 pr-2 leading-snug"
+          : cn("w-24 truncate", r.state === "failed" ? "text-red-400" : "text-neutral-500"),
       )}
     >
       {why ?? LABEL[r.state]}

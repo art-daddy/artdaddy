@@ -32,6 +32,9 @@
 // The bar of an export drawn in segments is held to what ran (`truthBand`): at every look it counts each segment that had ended and no
 // picture of a segment that had not started.
 //
+// An export is judged on the scratch it made (arena.mjs, art-daddy/backlog#860): a folder already in the app's export scratch when its
+// dialog opened (an earlier run's, a killed app's) is not its own; it is named in a note, never judged, never moved or removed.
+//
 // The switch: the stand-in (backend.mjs) serves the export switches' answer. ARTDADDY_QA_EXPORT_FLAGS names the server's own answer (a JSON
 // file the server's code wrote); without it the answer is the app's compiled defaults, said so in the report. The app asks the server for its
 // switches only with a session, and the lane's app has none (its sign-in is bypassed), so a scenario asks through the app's own
@@ -44,7 +47,8 @@ import { copyFileSync, existsSync, readdirSync, readFileSync, writeFileSync } fr
 import os from "node:os";
 import path from "node:path";
 
-import { IDENTIFIER, journalDir } from "../app.mjs";
+import { journalDir } from "../app.mjs";
+import { arenaDir, arenaLook, arenaWatch, isRender, ownSince } from "../arena.mjs";
 import { standIn } from "../backend.mjs";
 import { cardState, dialogState, nativeDialog, openExportDialog, openMenu, pressInDialog, startExport } from "../journey.mjs";
 import { busyClip, decodesCleanly, endCardSeconds, ffmpeg, ffprobe, partialsIn, probe, sha256 } from "../media.mjs";
@@ -191,13 +195,21 @@ function encoderIn(cmd) {
   return all.at(-1) ?? null;
 }
 
-/** The export scratch folders of this identity now (the app process's arena: one `render-<export>-<request>` folder per render). */
-function scratchFolders() {
-  const arena = path.join(process.env.LOCALAPPDATA ?? "", IDENTIFIER, "work", "exports");
-  if (!process.env.LOCALAPPDATA || !existsSync(arena)) return [];
-  return readdirSync(arena)
-    .filter((n) => /^render-/.test(n))
-    .map((n) => path.join(arena, n));
+/** The export scratch folders of the export `run` that are there now: the `render-` folders in the app process's arena (one
+ *  `render-<export>-<request>` folder per render) made since its dialog opened. One there before is never its own (art-daddy/backlog#860). */
+function scratchesLeft(run) {
+  const dir = arenaDir();
+  return ownSince(run.arenaBefore, arenaLook(dir, isRender)).map(([name]) => path.join(dir, name));
+}
+
+/** What an export's record keeps of the arena once the export has ended, from its watch (arena.mjs `arenaWatch`): a last look (a folder it
+ *  made after the recorder's last look is its own too), the folders it made, each gone or not, and the look as its dialog opened. */
+export function scratchRecord(arena) {
+  const now = new Map(arena.look());
+  return {
+    scratches: [...arena.own.keys()].map((name) => ({ dir: path.join(arena.dir, name), gone: !now.has(name) })),
+    arenaBefore: arena.before,
+  };
 }
 
 /** The app's ffmpeg processes now (children of the app's process), each with its part. One look, made synchronously: only where nothing
@@ -376,6 +388,9 @@ export function leftSeconds(pace) {
  *  squeeze) and returns a note when it did. `setup(d)` runs in the open dialog before Export is pressed. The export ends on the dialog's
  *  Done, Failed or Cancelled, or on `endsWhen(state)` (the app closing). */
 async function watched(t, file, { label, overwrite = existsSync(file), act = null, setup = null, endsWhen = null, endMs = 40 * 60_000, early = false } = {}) {
+  // The app's export scratch as the dialog opens: a folder there now is not this export's (an earlier one's, a killed app's), never judged.
+  const arena = arenaWatch(arenaDir(), isRender);
+  if (arena.before.length) t.note(`${label}: ${arena.before.length} folder(s) already in the app's export scratch before its dialog opened, not its own and not judged: ${arena.before.map(([name]) => name).join(", ")}`);
   await openExportDialog(t.d);
   // The dialog looks at the graphics chip as it opens (ChipRow: what is remembered of the chip's test, the test itself when this PC has none
   // for the size yet, then its status), and until that look has answered its Export sends Full quality, the processor (ExportSettingsView
@@ -401,7 +416,6 @@ async function watched(t, file, { label, overwrite = existsSync(file), act = nul
   const at = () => Math.round((performance.now() - savedAt) / 100) / 10;
   const feed = processFeed(500);
   const procs = new Map();
-  const scratches = new Set();
   const series = [];
   const cards = [];
   const questions = [];
@@ -420,7 +434,7 @@ async function watched(t, file, { label, overwrite = existsSync(file), act = nul
       if (look.t !== lookedAt) {
         lookedAt = look.t;
         const running = look.list.filter((p) => Number(p.parent) === Number(t.pid)).map((p) => ({ ...p, ...partOf(p.cmd) }));
-        for (const dir of scratchFolders()) scratches.add(dir);
+        arena.look();
         for (const p of running) {
           let seen = procs.get(p.pid);
           if (!seen) {
@@ -538,7 +552,7 @@ async function watched(t, file, { label, overwrite = existsSync(file), act = nul
     estimateBefore: estimate,
     dialogBefore: String(dialogBefore.all ?? "").slice(0, 900),
     procs: list.map((p) => ({ ...p, cmd: p.cmd.length > 1400 ? `${p.cmd.slice(0, 900)} … ${p.cmd.slice(-400)}` : p.cmd })),
-    scratches: [...scratches].map((dir) => ({ dir, gone: !existsSync(dir) })),
+    ...scratchRecord(arena),
     roles: [...new Set(list.map((p) => p.role))],
     segmentsRun: [...new Set(list.filter((p) => p.role === "segment").map((p) => p.index))].sort((a, b) => a - b),
     maxSegmentsAtOnce,
@@ -719,11 +733,12 @@ async function judged(t, how, file, { joins = JOINS, keysAtJoins = true } = {}) 
   return { sha256: await sha256(file), bytes: info.size, duration: info.duration, frames: times.length, keyFrames: [...keyAt].sort((x, y) => x - y), video: info.video, audio: info.audio, soundPackets: a.list.length };
 }
 
-/** Nothing left behind once an export has ended: no ffmpeg of the app, no partial, no scratch, nothing open in the journal. */
-function nothingLeft(t, how, run) {
+/** Nothing left behind once an export has ended: no ffmpeg of the app, no partial, no scratch folder it made (a folder there before its
+ *  dialog opened is not its own), nothing open in the journal. Exported for its test without an app (arena.test.mjs). */
+export function nothingLeft(t, how, run) {
   t.check(`${how}: no ffmpeg of the app is left within 30 s of the end`, run.encodersGoneMs !== null, `${run.encodersGoneMs} ms`);
-  const left = run.scratches.filter((s) => existsSync(s.dir)).map((s) => s.dir);
-  t.check(`${how}: its scratch folder is gone`, run.scratches.length > 0 && left.length === 0, left.join(", ") || `${run.scratches.length} folder(s) seen while it ran, none left`);
+  const left = scratchesLeft(run);
+  t.check(`${how}: its scratch folder is gone`, run.scratches.length > 0 && left.length === 0, left.join(", ") || `${run.scratches.length} folder(s) of its own seen while it ran, none left${run.arenaBefore.length ? ` (${run.arenaBefore.length} there before, not its own)` : ""}`);
   t.check(`${how}: no partial is left beside the destination`, run.partials.length === 0, run.partials.join(", "));
   const open = run.journal.filter((j) => j.dest === path.basename(run.file) && !["published", "failed", "cancelled"].includes(j.state));
   t.check(`${how}: no export of this file is left open in the app's journal`, open.length === 0, JSON.stringify(open));
@@ -1185,13 +1200,13 @@ export const scenarios = [
       t.check("quit: the app closed within 30 s of OK", exited && !!quit, quit ? `${Date.now() - quit.at} ms after File > Exit` : "no quit");
       t.check("quit: no ffmpeg of the app is left within 30 s", run.encodersGoneMs !== null, `${run.encodersGoneMs} ms`);
       t.check("quit: no file was delivered", !existsSync(file));
-      const scratches = run.scratches.map((s) => s.dir);
+      const scratches = new Set(run.scratches.map((s) => path.basename(s.dir)));
       const relaunch = await t.app.launch("after quit");
       t.time("p3.quit.relaunch-to-menu", relaunch.ms);
       await sleep(5000);
       t.check("quit: after the next start, no partial is beside the destination", partialsIn(out).length === 0, partialsIn(out).join(", "));
-      const leftScratch = scratches.filter((s) => existsSync(s));
-      t.check("quit: after the next start, the stopped export's scratch is gone", leftScratch.length === 0, leftScratch.join(", ") || `${scratches.length} folder(s), none left`);
+      const leftScratch = scratchesLeft(run).filter((dir) => scratches.has(path.basename(dir)));
+      t.check("quit: after the next start, the stopped export's scratch is gone", leftScratch.length === 0, leftScratch.join(", ") || `${scratches.size} folder(s), none left`);
       const open = journalStates().filter((j) => j.dest === path.basename(file) && !["published", "failed", "cancelled"].includes(j.state));
       t.check("quit: nothing of it is left open in the app's journal", open.length === 0, JSON.stringify(journalStates()));
       const started = appFfmpeg(t.pid).filter((p) => ["segment", "join", "sound", "producer", "final"].includes(p.role));
@@ -1258,7 +1273,7 @@ export const scenarios = [
         t.check(`${how}: the export started, its encoder was chosen, and it was cancelled`, !!chosen && run.status === "Cancelled", JSON.stringify({ status: run.status, chosen }));
         // Cancelled within a moment of its start, so its scratch may never have been seen: none may be left, and nothing else.
         t.check(`${how}: no ffmpeg of the app is left within 30 s of the end`, run.encodersGoneMs !== null, `${run.encodersGoneMs} ms`);
-        const leftScratch = run.scratches.filter((s) => existsSync(s.dir)).map((s) => s.dir);
+        const leftScratch = scratchesLeft(run);
         t.check(`${how}: no scratch folder of it is left, and no partial beside the destination`, leftScratch.length === 0 && run.partials.length === 0, JSON.stringify({ leftScratch, partials: run.partials }));
         await closeDialog(t);
         return { chosen, run };

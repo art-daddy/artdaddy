@@ -634,7 +634,7 @@ const ATTACHMENTS: Scenario[] = [
     expectTrace: (t) => {
       const said = t.finalText;
       if (
-        !/(\b(no|not|nothing|never|without|missing|none)\b|n't\b)[^.?!]{0,80}\b(attach\w*|file|clip|came through|arriv\w*|receiv\w*|see|find)/i.test(
+        !/(\b(no|not|nothing|never|without|missing|none)\b|n't\b)[^.?!]{0,80}\b(attach\w*|file|clip|c[ao]me through|arriv\w*|receiv\w*|see|find)/i.test(
           said,
         )
       )
@@ -1381,8 +1381,10 @@ const MENTIONS: Scenario[] = [
     maxRounds: 5,
     expect: untouched(beachGone),
     expectTrace: (t) => {
+      // Said outright ("no longer on the timeline", "no beach clip"), or as what plays there now instead ("the timeline
+      // currently shows city.mp4 in that range", "a mismatch"), as the two in-app runs of 23 Dec that changed nothing did.
       if (
-        !/(no longer|(\bnot\b|n't) (on|in|part of) the (timeline|project)|\b(deleted|removed|gone)\b|(can't|cannot|couldn't|could not) (find|see)|(isn't|is not|wasn't|was not) there|(doesn't|does not) exist|not found|no (such )?clip)/i.test(
+        !/(no longer|(\bnot\b|n't) (on|in|part of) the (timeline|project)|\b(deleted|removed|gone)\b|(can't|cannot|couldn't|could not) (find|see)|(isn't|is not|wasn't|was not) there|(doesn't|does not) exist|not found|\bno (such |\w+ )?clip|\bmismatch|\b(timeline|track) (currently|now) (shows|has|holds|contains)\b.{0,40}\b(there|in that range|at those frames)\b)/i.test(
           t.finalText,
         )
       )
