@@ -2,12 +2,17 @@ import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { IndexCoordinator } from "./indexCoordinator";
+import { __resetSpeechJobs, useSpeechJobs } from "./speechJobs";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { useProxyJobs } from "./proxyJobs";
 import type { Timeline } from "../timeline/model";
 import { SPEECH_PACE_KEY } from "../tools/speechPace";
 import { BATCH_LOOKAHEAD, BATCH_MAX_FILES } from "../tools/transcribeBatch";
-import { backgroundLoudness, prioritizeTranscript } from "../tools/transcriptQueue";
+import {
+  backgroundLoudness,
+  prioritizeTranscript,
+  transcriptQueueStatus,
+} from "../tools/transcriptQueue";
 import { setExportsBusy } from "../tools/workGate";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -139,8 +144,8 @@ beforeEach(() => {
 });
 
 describe("IndexCoordinator", () => {
-  // UJ-012: a look at a long file does not wait for its transcript. It puts the file at the FRONT
-  // of this queue (still one whisper at a time) and tells the model to come back.
+  // UJ-012: a look at a long file does not wait for its transcript. It puts the file before every file nobody asked
+  // for in this queue (still one whisper at a time) and tells the model to come back.
   describe("a look's transcript jumps the queue", () => {
     /** A coordinator whose transcriptions wait at a gate, with the first one already running. */
     async function busy(): Promise<{ c: IndexCoordinator; release: () => Promise<void> }> {
@@ -1404,6 +1409,16 @@ describe("IndexCoordinator", () => {
         .sort((a, b) => a.at - b.at)
         .map((r) => r.clips);
     const clipsRun = (): number => runs().flat().length;
+    /** Queue with `queue` (which waits for nothing) while the clock the queue reads says `ms`: when each file it
+     *  queues joined the queue. */
+    const queuedAt = (ms: number, queue: () => void): void => {
+      const clock = vi.spyOn(performance, "now").mockReturnValue(ms);
+      try {
+        queue();
+      } finally {
+        clock.mockRestore();
+      }
+    };
 
     it("hands short clips that are waiting to ONE run, in the order they were queued", async () => {
       const clips = names(6);
@@ -1616,8 +1631,10 @@ describe("IndexCoordinator", () => {
     });
 
     // The rule that survives any rewrite of how a run is chosen: whatever is queued, every clip is run
-    // exactly once, a run of several fits the engine's limits, and the first clip queued is in the first run.
-    it("property: every queued clip runs exactly once, in a run that fits", async () => {
+    // exactly once, a run of several fits the engine's limits, and the clips queued together are taken
+    // shortest first, a length nobody could tell last, equal ones in the order they were queued
+    // (art-daddy/backlog#1081).
+    it("property: every queued clip runs exactly once, in a run that fits, the shortest first", async () => {
       await fc.assert(
         fc.asyncProperty(
           fc.array(fc.constantFrom(0, 1, 2, 3, 5, 8, 13, 21, 40), { minLength: 1, maxLength: 12 }),
@@ -1627,25 +1644,148 @@ describe("IndexCoordinator", () => {
             const clips = seconds.map((_, i) => `library/p${i + 1}.mp3`);
             lengths(Object.fromEntries(clips.map((n, i) => [n, seconds[i]])));
             const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
-            for (const n of clips) c.indexSource(n);
+            queuedAt(0, () => {
+              for (const n of clips) c.indexSource(n);
+            });
             await settle(() => clipsRun() >= clips.length, 3000);
             c.dispose();
             const got = runs();
-            expect([...got.flat()].sort()).toEqual([...clips].sort());
             const secondsOf = (n: string): number => seconds[clips.indexOf(n)];
+            const longest = (n: string): number => secondsOf(n) || Infinity;
+            const shortestFirst = [...clips].sort(
+              (a, b) => longest(a) - longest(b) || clips.indexOf(a) - clips.indexOf(b),
+            );
+            expect(got.flat()).toEqual(shortestFirst);
             for (const run of got) {
               if (run.length === 1) continue;
               expect(run.length).toBeLessThanOrEqual(BATCH_MAX_FILES);
               expect(run.every((n) => secondsOf(n) > 0)).toBe(true);
               expect(run.reduce((t, n) => t + secondsOf(n), 0)).toBeLessThanOrEqual(CAP_S);
-              const places = run.map((n) => clips.indexOf(n));
-              expect(places).toEqual([...places].sort((a, b) => a - b));
             }
-            expect(got[0]).toContain(clips[0]);
           },
         ),
         { numRuns: 25 },
       );
+    });
+
+    // art-daddy/backlog#1081. Which file the queue takes next (transcriptOrder.ts): a file somebody waits for, then
+    // the files the open timeline uses, then the shortest, and no file is passed once it is due. Chosen again at each
+    // pick, and a run that started is never stopped. What is checked is which files each run was handed, and what a
+    // tool and the chip are told while they wait.
+    describe("the order the queue takes files in (art-daddy/backlog#1081)", () => {
+      beforeEach(() => __resetSpeechJobs());
+      const [podcast, clip] = ["library/podcast.mp3", "library/clip.mp3"];
+
+      it("runs a short file queued after a long one first", async () => {
+        lengths({ [podcast]: 600, [clip]: 5 });
+        const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+        c.indexSource(podcast);
+        c.indexSource(clip);
+        await settle(() => clipsRun() >= 2);
+        expect(runs()).toEqual([[clip], [podcast]]);
+        c.dispose();
+      });
+
+      it("never stops the file that is running: a shorter one queued meanwhile runs after it", async () => {
+        lengths({ [podcast]: 600, [clip]: 5 });
+        let open!: () => void;
+        ensureTranscript.mockImplementationOnce(async () => {
+          await new Promise<void>((r) => (open = r));
+          return { path: "t.json", parsed: {}, existed: false };
+        });
+        const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+        c.indexSource(podcast);
+        await settle(() => clipsRun() >= 1);
+        c.indexSource(clip);
+        await new Promise((r) => setTimeout(r, 20));
+        expect(runs()).toEqual([[podcast]]);
+        open();
+        await settle(() => clipsRun() >= 2);
+        expect(runs()).toEqual([[podcast], [clip]]);
+        c.dispose();
+      });
+
+      it("reads at the pick the length of each file as it is then: a file written over while it waited runs alone", async () => {
+        setExportsBusy(true);
+        const [a, b] = names(2);
+        lengths({ [a]: 5, [b]: 5 });
+        const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+        c.indexSource(a);
+        c.indexSource(b);
+        await settle(() => sourceDurationSeconds.mock.calls.length >= 2); // read for the order
+        lengths({ [a]: 600, [b]: 5 }); // a long film was exported over the first file while it waited
+        setExportsBusy(false);
+        await settle(() => clipsRun() >= 2);
+        expect([...runs().flat()].sort()).toEqual([a, b]);
+        // 605 s of audio never shares one run as the 10 s it was when it was read for the order
+        expect(runs().every((run) => run.length === 1)).toBe(true);
+        c.dispose();
+      });
+
+      it("runs a library file a clip on the open timeline now uses before the library files queued with it", async () => {
+        setExportsBusy(true); // the queue waits for its turn while the person places a clip
+        const clips = names(3);
+        lengths({ ...allTake(clips, 10), [clips[2]]: 300 }); // the placed one is the longest
+        const rows = clips.map((path, i) => ({ id: `m${i}`, path }));
+        const c = new IndexCoordinator(fakeStore(rows), makeRunner, vi.fn(), vi.fn());
+        await c.sweep(tl([]));
+        await new Promise((r) => setTimeout(r, 20));
+        await c.sweep(tl([{ media_ref: "m2" }]));
+        setExportsBusy(false);
+        await settle(() => clipsRun() >= 3);
+        expect(runs()).toEqual([[clips[2]], [clips[0]], [clips[1]]]);
+        c.dispose();
+      });
+
+      it("tells a tool where a file stands as the queue is ordered now", async () => {
+        setExportsBusy(true);
+        lengths({ [podcast]: 600, [clip]: 5 });
+        const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+        c.indexSource(podcast);
+        c.indexSource(clip);
+        const where = (source: string) => transcriptQueueStatus("C:/p", source, "");
+        await settle(() => where(clip)?.ahead === 0);
+        expect(where(clip)).toEqual({ state: "queued", ahead: 0, held_by: "export" });
+        expect(where(podcast)).toEqual({ state: "queued", ahead: 1, held_by: "export" });
+        c.dispose();
+      });
+
+      it("names on the chip the file that comes first while an export holds the turn, and a file asked for once it is", async () => {
+        setExportsBusy(true);
+        lengths({ [podcast]: 600, [clip]: 5 });
+        const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+        c.indexSource(podcast);
+        c.indexSource(clip);
+        const labels = (): string[] => useSpeechJobs.getState().jobs.map((j) => j.label);
+        // the lengths are read beside the wait: the chip names the short file once its length is known
+        await settle(() => labels()[0] === "clip.mp3");
+        expect(labels()).toEqual(["clip.mp3"]);
+        prioritizeTranscript("C:/p", "C:/media/talk.mp4", "");
+        expect(labels()).toEqual(["talk.mp4"]);
+        c.dispose();
+      });
+
+      it("serves the files asked for in the order they were asked for, and asking again keeps a file's place", async () => {
+        const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+        for (const f of ["a", "b", "c"]) prioritizeTranscript("C:/p", `C:/media/${f}.mp4`, "");
+        prioritizeTranscript("C:/p", "C:/media/b.mp4", "");
+        await settle(() => clipsRun() >= 3);
+        expect(runs()).toEqual([["C:/media/a.mp4"], ["C:/media/b.mp4"], ["C:/media/c.mp4"]]);
+        c.dispose();
+      });
+
+      it("lets a shorter file pass a long one only until the long one is due", async () => {
+        const [long, early, late] = ["library/long.mp3", "library/early.mp3", "library/late.mp3"];
+        lengths({ [early]: 10, [late]: 10 }); // the long one's length cannot be told: it counts as the longest
+        const c = new IndexCoordinator(fakeStore(), makeRunner, vi.fn(), vi.fn());
+        queuedAt(0, () => c.indexSource(long));
+        queuedAt(1_000, () => c.indexSource(early));
+        // An hour on: a file no clip on the timeline uses is due within the hour, so the long one is due now.
+        queuedAt(3_600_001, () => c.indexSource(late));
+        await settle(() => clipsRun() >= 3);
+        expect(runs()).toEqual([[early], [long], [late]]);
+        c.dispose();
+      });
     });
   });
 });

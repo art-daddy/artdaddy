@@ -3,7 +3,7 @@
 // lane's fake server); the speech engine is the stand-in in lib/speech.ts, which answers with what
 // the real engine wrote for this clip. Judged on what the app SAVED (internals/timeline.json), on
 // what it told the model, on what it asked the engine, and on the screen.
-import { expect, knownBug, test } from "../agent-and-models/lib/qa";
+import { expect, test } from "../agent-and-models/lib/qa";
 import { callTools, say, type Round } from "../agent-and-models/lib/reply";
 import {
   attachSpoken,
@@ -16,11 +16,45 @@ import {
   wordsOf,
   type PlacedClip,
 } from "./lib/rig";
-import { RECORDED_WORDS, SUBTITLES, SpeechStandIn, recordedWordTimes } from "./lib/speech";
+import {
+  RECORDED_WORDS,
+  SUBTITLES,
+  SpeechStandIn,
+  recordedWordTimes,
+  type EngineAnswer,
+} from "./lib/speech";
 import { WHISPER_LANGUAGES } from "../../../src/tools/whisperLanguages";
 
 // No wait here is timed: with the speech stand-in they are the app's own bookkeeping, not what a person
 // waits for. The waits that are (the looks, the chip, the model download) are in the other specs.
+
+/** How a broken engine ends a launch. */
+const BROKEN_ENGINE: EngineAnswer = {
+  kind: "fail",
+  code: 3221225781,
+  stderr: "whisper-cli: failed to initialize whisper context",
+};
+
+/** Every launch of the engine from now on ends as a broken engine's does, whatever it is for. */
+function breakTheEngine(speech: SpeechStandIn): void {
+  for (const purpose of ["index", "captions", "look", "transcript"])
+    speech.answerFor(purpose, BROKEN_ENGINE);
+}
+
+/** Waits until the app's background transcription of the imported clip (the whole file) has ended: with its words
+ *  saved (`saved`), or failed, so that none are. A request for words made after it takes those words, or runs the
+ *  engine itself, and which of the two it does is then decided before the request, not by a race with it. */
+async function backgroundTranscribed(speech: SpeechStandIn, saved: boolean): Promise<void> {
+  await expect
+    .poll(
+      () =>
+        speech.launches.filter(
+          (l) => l.purpose === "index" && l.state === "exited" && (l.code === 0) === saved,
+        ).length,
+      { timeout: 90_000 },
+    )
+    .toBeGreaterThan(0);
+}
 
 /** Every caption begins within `slack` frames of the first word it shows, as the engine timed that
  *  word on the clip's own clock, mapped to the timeline through the clip's position and trim. */
@@ -137,10 +171,6 @@ test.describe("captions from the assistant", () => {
   test("captions asked for in the language the background transcription already heard use its words: no second run of the engine", async ({
     qa,
   }) => {
-    knownBug(
-      "art-daddy/backlog#150: Captions asked for in a named language transcribe the clip again although the background already transcribed it",
-      /the engine ran again/,
-    );
     const speech = await SpeechStandIn.install(qa);
     chromiumCovers();
     await qa.openProject("sweep_qa_captions_reuse");
@@ -182,53 +212,76 @@ test.describe("captions from the assistant", () => {
     ).toEqual([]);
   });
 
-  test("a trimmed clip placed later: only the stretch it plays is transcribed, and its captions sit on the voice inside the clip", async ({
-    qa,
-  }) => {
-    const speech = await SpeechStandIn.install(qa);
-    chromiumCovers();
-    await qa.openProject("sweep_qa_captions_trim");
-    const ref = await attachSpoken(qa);
-    // The clip plays source 4.2 s to 10 s (the second sentence and most of the third) from frame 60.
-    const { audio, fps } = await placeSpoken(qa, ref, { timeline_in: 60, source_span: [4.2, 10] });
-    expect(audio.timeline_in).toBe(60);
+  // The words of a clip reach its captions one of two ways, and the captions must come out the same either way: no
+  // words of the file are saved yet (the background's transcription of it failed), so the captions run the engine on
+  // the stretch the clip plays; or the background already saved the whole file's words, heard in English, and those
+  // answer the English captions with no run at all (art-daddy/backlog#150).
+  for (const saved of [false, true]) {
+    test(`a trimmed clip placed later, ${saved ? "its file's words already saved by the background" : "no words of its file saved yet"}: no run is handed more than the stretch it plays, and its captions are that stretch's words, on the voice inside the clip`, async ({
+      qa,
+    }) => {
+      const speech = await SpeechStandIn.install(qa);
+      chromiumCovers();
+      if (!saved)
+        speech.answerFor("index", {
+          kind: "fail",
+          code: 1,
+          stderr: "whisper-cli: stand-in, not this test",
+        });
+      await qa.openProject(saved ? "sweep_qa_captions_trim_saved" : "sweep_qa_captions_trim");
+      const ref = await attachSpoken(qa);
+      await backgroundTranscribed(speech, saved);
+      // The clip plays source 4.2 s to 10 s (the second sentence and most of the third) from frame 60.
+      const { audio, fps } = await placeSpoken(qa, ref, {
+        timeline_in: 60,
+        source_span: [4.2, 10],
+      });
+      expect(audio.timeline_in).toBe(60);
 
-    let told: Record<string, unknown> = {};
-    qa.server.script(
-      callTools([{ name: "add_captions", arguments: { language: "en" } }]),
-      (round: Round) => {
-        told = resultOf(round, "add_captions");
-        return say("Captions are on.");
-      },
-    );
-    await qa.send("Caption it");
-    await expect(qa.reply("Captions are on.")).toBeVisible({ timeout: 90_000 });
-    await qa.idle();
-    expect(told.ok, JSON.stringify(told)).not.toBe(false);
+      let told: Record<string, unknown> = {};
+      qa.server.script(
+        callTools([{ name: "add_captions", arguments: { language: "en" } }]),
+        (round: Round) => {
+          told = resultOf(round, "add_captions");
+          return say("Captions are on.");
+        },
+      );
+      await qa.send("Caption it");
+      await expect(qa.reply("Captions are on.")).toBeVisible({ timeout: 90_000 });
+      await qa.idle();
+      expect(told.ok, JSON.stringify(told)).not.toBe(false);
 
-    // No run was handed more than the used stretch and a second either side (S2-10).
-    const requested = speech.launches.filter((l) => l.meta.purpose !== "index");
-    expect(requested.length).toBeGreaterThanOrEqual(1);
-    for (const l of requested) {
-      expect(l.window.start).toBeGreaterThanOrEqual(3.2 - 0.05);
-      expect(l.window.end).toBeLessThanOrEqual(11 + 0.05);
-    }
+      // No run was handed more than the used stretch and a second either side (S2-10). With no words saved the
+      // captions ran the engine themselves; with the file's words saved they ran nothing.
+      const requested = speech.launches.filter((l) => l.purpose !== "index");
+      if (saved)
+        expect(
+          requested.map((l) => `${l.purpose} ${l.window.start}-${l.window.end}`),
+          "the saved words answer the captions",
+        ).toEqual([]);
+      else expect(requested.length).toBeGreaterThanOrEqual(1);
+      for (const l of requested) {
+        expect(l.window.start).toBeGreaterThanOrEqual(3.2 - 0.05);
+        expect(l.window.end).toBeLessThanOrEqual(11 + 0.05);
+      }
 
-    const captions = captionsOf(await qa.savedTimeline());
-    const said = wordsOf(captions.map(captionText).join(" "));
-    // The first sentence is cut away: none of its words is captioned.
-    for (const w of ["captions", "should", "follow", "voice"]) expect(said).not.toContain(w);
-    expect(said).toContain("every");
-    expect(said).toContain("picture");
-    // Every captioned word is one that was said, in order.
-    expect(RECORDED_WORDS.join(" ")).toContain(said.join(" "));
-    // Inside the clip, on the voice through the trim and the position.
-    for (const c of captions) {
-      expect(c.timeline_in).toBeGreaterThanOrEqual(audio.timeline_in);
-      expect(c.timeline_out).toBeLessThanOrEqual(audio.timeline_out);
-    }
-    expectCaptionsOnTheVoice(captions, { timeline_in: 60, sourceIn: 4.2 }, fps);
-  });
+      const captions = captionsOf(await qa.savedTimeline());
+      expect(told.count).toBe(captions.length);
+      const said = wordsOf(captions.map(captionText).join(" "));
+      // The first sentence is cut away: none of its words is captioned.
+      for (const w of ["captions", "should", "follow", "voice"]) expect(said).not.toContain(w);
+      expect(said).toContain("every");
+      expect(said).toContain("picture");
+      // Every captioned word is one that was said, in order.
+      expect(RECORDED_WORDS.join(" ")).toContain(said.join(" "));
+      // Inside the clip, on the voice through the trim and the position.
+      for (const c of captions) {
+        expect(c.timeline_in).toBeGreaterThanOrEqual(audio.timeline_in);
+        expect(c.timeline_out).toBeLessThanOrEqual(audio.timeline_out);
+      }
+      expectCaptionsOnTheVoice(captions, { timeline_in: 60, sourceIn: 4.2 }, fps);
+    });
+  }
 
   test("a language the engine does not know is never passed to it: it detects the language instead, and a known code is passed as it is", async ({
     qa,
@@ -328,22 +381,18 @@ test.describe("captions from the assistant", () => {
     );
   });
 
-  test("when the speech engine fails, the assistant is told it failed (not that nobody speaks), and no caption is placed", async ({
+  test("when the speech engine fails before any words of the clip were saved, the assistant is told it failed (not that nobody speaks), and no caption is placed", async ({
     qa,
   }) => {
     const speech = await SpeechStandIn.install(qa);
     chromiumCovers();
+    // Every launch fails, the way a broken engine does, the background's transcription of the imported clip too: no
+    // words of it are saved, so nothing but the engine could answer the captions.
+    breakTheEngine(speech);
     await qa.openProject("sweep_qa_captions_fail");
     const ref = await attachSpoken(qa);
+    await backgroundTranscribed(speech, false);
     await placeSpoken(qa, ref);
-    // Every launch from now on fails, the way a broken engine does.
-    speech.answer(
-      ...Array.from({ length: 6 }, () => ({
-        kind: "fail" as const,
-        code: 3221225781,
-        stderr: "whisper-cli: failed to initialize whisper context",
-      })),
-    );
     const before = await qa.savedTimeline();
     let told: Record<string, unknown> = {};
     qa.server.script(
@@ -357,12 +406,57 @@ test.describe("captions from the assistant", () => {
     await expect(qa.reply("The captions could not be made.")).toBeVisible({ timeout: 120_000 });
     await qa.idle();
 
-    expect(told.ok).toBe(false);
+    expect(told.ok, JSON.stringify(told)).toBe(false);
     expect(String(told.error)).toMatch(/NOT an absence of speech/);
     expect(String(told.error)).not.toMatch(/no speech detected/);
+    // What failed is the captions' own run of the engine, not only the background's earlier one.
+    expect(
+      speech.launches.filter((l) => l.purpose === "captions").length,
+      `the captions did not run the engine (it ran for: ${speech.launches.map((l) => l.purpose).join(", ")})`,
+    ).toBeGreaterThanOrEqual(1);
     expect(captionsOf(await qa.savedTimeline())).toHaveLength(0);
     expect(clipsOf(await qa.savedTimeline())).toEqual(clipsOf(before));
     // The person sees that it failed, in the chat.
     await expect(qa.pane.getByText(/caption/i).first()).toBeVisible();
+  });
+
+  test("when the words of the clip are already saved and the speech engine then fails, the captions are made from the saved words, on the voice, and the engine is not run", async ({
+    qa,
+  }) => {
+    const speech = await SpeechStandIn.install(qa);
+    chromiumCovers();
+    await qa.openProject("sweep_qa_captions_fail_saved");
+    const ref = await attachSpoken(qa);
+    // The background's transcription of the whole file saves its words first (heard in English).
+    await backgroundTranscribed(speech, true);
+    const { audio, fps } = await placeSpoken(qa, ref);
+    // From now on every launch fails, the way a broken engine does.
+    breakTheEngine(speech);
+    const ran = speech.launches.length;
+    let told: Record<string, unknown> = {};
+    qa.server.script(
+      callTools([{ name: "add_captions", arguments: { language: "en" } }]),
+      (round: Round) => {
+        told = resultOf(round, "add_captions");
+        return say("Captions are on.");
+      },
+    );
+    await qa.send("Add captions");
+    await expect(qa.reply("Captions are on.")).toBeVisible({ timeout: 90_000 });
+    await qa.idle();
+
+    expect(told.ok, JSON.stringify(told)).not.toBe(false);
+    expect(
+      speech.launches.slice(ran).map((l) => `${l.purpose} exit ${l.code}`),
+      "the saved words answer the captions: the broken engine is not run",
+    ).toEqual([]);
+    const captions = captionsOf(await qa.savedTimeline());
+    expect(told.count).toBe(captions.length);
+    // Every word that was said, in order, nothing else, on the voice, never overlapping, never past the sound.
+    expect(wordsOf(captions.map(captionText).join(" "))).toEqual(RECORDED_WORDS);
+    expectCaptionsOnTheVoice(captions, { timeline_in: audio.timeline_in, sourceIn: 0 }, fps);
+    for (let i = 1; i < captions.length; i++)
+      expect(captions[i].timeline_in).toBeGreaterThanOrEqual(captions[i - 1].timeline_out);
+    expect(captions[captions.length - 1].timeline_out).toBeLessThanOrEqual(audio.timeline_out);
   });
 });
