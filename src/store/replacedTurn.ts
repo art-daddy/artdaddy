@@ -2,9 +2,10 @@
 // never ran is answered as not run (the model sees the call and that it did not run, as it sees a refused one), and the
 // reply says so once, in a note. A call that had been handed to its tool and never answered (Stop does not end a tool
 // that ignores it) is answered as one that may have run, never as not run. The words the reply said before its calls
-// stay with it. A turn a Restore Checkpoint or an undo takes back ends the same way, its note saying why.
+// stay with it. A turn a Restore Checkpoint or an undo takes back ends the same way, its note and its answers to the
+// model saying why.
 import type { TranscriptPart } from "../api/types";
-import { notRunAnswer, startedAnswer } from "../lib/stopped";
+import { notRunAnswer, startedAnswer, type NotRunCause } from "../lib/stopped";
 import type { Turn } from "./chatTranscript";
 
 /** The code of the note on a reply whose calls a new message replaced: the reply draws it in its own words' type. */
@@ -29,14 +30,15 @@ export function rewoundNotice(count: number): string {
  *  never answered) answered as one that may have run, without a note. A call the turn already answered is left as it
  *  is, and so is everything else the turn showed. A call the turn does not show yet comes after the words its round
  *  said before it (its `rationale`), as a text part: the person read them while the card waited, and the model is
- *  shown them once, never again on the call. `notice` words the note for what ended the turn. Returns the call ids it
- *  answered as not run. */
+ *  shown them once, never again on the call. `cause` is what ended the turn, a new message or a rewind: the note and the
+ *  model's answers both say it. Returns the call ids it answered as not run. */
 export function closeReplaced(
   turn: Turn,
   unrun: readonly Record<string, unknown>[],
   started: readonly Record<string, unknown>[] = [],
-  notice: (count: number) => string = notRunNotice,
+  cause: NotRunCause = "new_message",
 ): { turn: Turn; notRun: string[] } {
+  const notice = cause === "rewind" ? rewoundNotice : notRunNotice;
   const answered = new Set(
     turn.parts.filter((p) => p.kind === "tool_result").map((p) => String(p.call_id ?? "")),
   );
@@ -68,7 +70,8 @@ export function closeReplaced(
   };
   for (const call of started) answer(call, startedAnswer());
   const notRun: string[] = [];
-  for (const call of unrun) if (answer(call, notRunAnswer())) notRun.push(String(call.call_id));
+  for (const call of unrun)
+    if (answer(call, notRunAnswer(cause))) notRun.push(String(call.call_id));
   if (!added.length) return { turn: { ...turn, status: "done" }, notRun };
   // What an earlier attempt of the round showed before it stopped part-way and was paid for stays: the person read it
   // and paid for it, and a call that never ran is not an answer that takes its place (agent/compaction.ts,

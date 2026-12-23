@@ -71,12 +71,31 @@ export function isRestoreRecord(v: unknown): v is RestoreRecord {
   );
 }
 
-/** Where the turns hidden at the chat's end begin, or -1 when its last turn is shown. Only those can come back: a
- *  message sent after a restore moves the chat on, and what it hid is then gone for good. */
-function hiddenEndStart(turns: readonly Turn[]): number {
+/** Whether a turn holds a summary in force. The model reads only what comes after the summary in force (historyView in
+ *  agent/compaction.ts), so a turn shown before it is never sent. */
+function summarizes(turn: Turn): boolean {
+  return turn.parts.some((p) => {
+    const c = compactionOf(p);
+    return c?.method === "summary" && !c.undone;
+  });
+}
+
+/** The turns hidden at the chat's end, from `start` up to (not including) `end`; `start` is -1 when there are none. Only
+ *  those can come back. A message the person sends after a restore moves the chat on, and what it hid is then gone for
+ *  good. The app's own turns after them (a background job that finished) are not the person's and do not: `end` is
+ *  before them, and Undo restore brings the hidden turns back before them. An app's turn holding a summary in force
+ *  ends the way back as a message does: the summary was made without the hidden turns, and the model reads only what
+ *  comes after it. */
+function hiddenEnd(turns: readonly Turn[]): { start: number; end: number } {
+  let end = turns.length;
+  while (end > 0) {
+    const t = turns[end - 1];
+    if (!t.system || t.undone || summarizes(t)) break;
+    end -= 1;
+  }
   let start = -1;
-  for (let k = turns.length - 1; k >= 0 && turns[k].undone; k--) start = k;
-  return start;
+  for (let k = end - 1; k >= 0 && turns[k].undone; k--) start = k;
+  return { start, end };
 }
 
 /** What "Undo restore" brings back now, or null when nothing hidden at the chat's end can come back.
@@ -86,20 +105,21 @@ function hiddenEndStart(turns: readonly Turn[]): number {
  *  edits alike) comes back. Turns hidden before that turn were hidden before it was sent, so a message has moved the
  *  chat past them: they are gone for good, and never come back in its place. Undoing it offers the restore it was made
  *  on top of (`prev`), and so on. With no such record, the first hidden turn on its own, with the timeline it ended on
- *  (or, when it never recorded an end, the one the next turn began on): an older build's composer Undo hid turns one
- *  at a time and kept no record, and its Redo brought them back the same way. A turn that never replaced the timeline
- *  brings nothing back but itself. */
+ *  (or, when it never recorded an end, the one the next hidden turn began on): an older build's composer Undo hid turns
+ *  one at a time and kept no record, and its Redo brought them back the same way. A turn that never replaced the
+ *  timeline brings nothing back but itself. The app's own turns after the hidden ones stay where they are, after them
+ *  (see hiddenEnd). */
 export function restoreOffer(
   record: RestoreRecord | null | undefined,
   turns: readonly Turn[],
 ): RestoreRecord | null {
-  const start = hiddenEndStart(turns);
+  const { start, end } = hiddenEnd(turns);
   if (start < 0) return null;
-  if (record && turns.findIndex((t) => t.id === record.turnId) >= start) return record;
+  const at = record ? turns.findIndex((t) => t.id === record.turnId) : -1;
+  if (record && at >= start && at < end) return record;
   const first = turns[start];
-  const before = first.checkpoint
-    ? (first.timelineAfter ?? turns[start + 1]?.checkpoint ?? null)
-    : null;
+  const next = start + 1 < end ? turns[start + 1].checkpoint : null;
+  const before = first.checkpoint ? (first.timelineAfter ?? next ?? null) : null;
   return { turnId: first.id, before, hid: [first.id] };
 }
 

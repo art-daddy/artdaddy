@@ -438,6 +438,75 @@ describe("restoreOffer", () => {
       hid: ["a"],
     });
   });
+
+  // Only the person's own message moves the chat past a restore: the app's own turns after the hidden ones (a background
+  // job that finished) leave the way back open (art-daddy/artdaddy#288, review round 1).
+  describe("with the app's own turns after the hidden ones", () => {
+    const app = (id: string, over: Partial<Turn> = {}) => shown(id, { system: true, ...over });
+    const record = { turnId: "b", before: tl("screen"), hid: ["b", "c"] };
+
+    it("still offers the restore, past one of them or several", () => {
+      expect(restoreOffer(record, [shown("a"), hidden("b"), hidden("c"), app("j")])).toBe(record);
+      expect(restoreOffer(record, [shown("a"), hidden("b"), hidden("c"), app("j"), app("k")])).toBe(
+        record,
+      );
+    });
+
+    it("without a record, offers the first hidden turn alone, with the timeline it ended on", () => {
+      expect(restoreOffer(null, [shown("a"), hidden("b"), hidden("c"), app("j")])).toEqual({
+        turnId: "b",
+        before: tl("b-after"),
+        hid: ["b"],
+      });
+      // A turn that never recorded an end comes back to where the next hidden turn began, never where the app's began.
+      const cut = { timelineAfter: null };
+      expect(
+        restoreOffer(null, [shown("a"), hidden("b", cut), hidden("c"), app("j")])?.before,
+      ).toEqual(tl("c-before"));
+      expect(restoreOffer(null, [shown("a"), hidden("b", cut), app("j")])?.before).toBeNull();
+    });
+
+    it("with turns hidden on both sides of an app's turn, offers the ones at the end", () => {
+      const turns = [shown("a"), hidden("b"), app("j"), hidden("c")];
+      const onB = { turnId: "b", before: tl("screen"), hid: ["b"] };
+      expect(restoreOffer(onB, turns)).toEqual({ turnId: "c", before: tl("c-after"), hid: ["c"] });
+      const onC = { turnId: "c", before: tl("screen"), hid: ["c"] };
+      expect(restoreOffer(onC, turns)).toBe(onC);
+    });
+
+    it("ends at the person's own message, before or after them: what was hidden is then gone for good", () => {
+      for (const turns of [
+        [shown("a"), hidden("b"), hidden("c"), app("j"), shown("d")],
+        [shown("a"), hidden("b"), hidden("c"), shown("d"), app("j")],
+      ]) {
+        expect(restoreOffer(record, turns)).toBeNull();
+        expect(restoreOffer(null, turns)).toBeNull();
+      }
+    });
+
+    // A summary made in the app's turn was made without the hidden turns, and the model reads only what comes after the
+    // summary in force: turns brought back before it would be shown to the person and never to the model.
+    it("ends at an app's turn holding a summary in force; not at one whose summary was undone, nor one that only cleared", () => {
+      const compaction = (method: "summary" | "cleared", over: Record<string, unknown> = {}) => ({
+        kind: "compaction",
+        id: `k-${method}`,
+        method,
+        cleared: [],
+        ...(method === "summary" ? { summary_text: "what was said before" } : {}),
+        ...over,
+      });
+      const after = (part: Record<string, unknown>) => [
+        shown("a"),
+        hidden("b"),
+        hidden("c"),
+        app("j", { parts: [part as Any] }),
+      ];
+      expect(restoreOffer(record, after(compaction("summary")))).toBeNull();
+      expect(restoreOffer(null, after(compaction("summary")))).toBeNull();
+      expect(restoreOffer(record, after(compaction("summary", { undone: true })))).toBe(record);
+      expect(restoreOffer(record, after(compaction("cleared")))).toBe(record);
+    });
+  });
 });
 
 describe("isRestoreRecord", () => {

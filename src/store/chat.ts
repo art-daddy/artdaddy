@@ -102,7 +102,7 @@ import {
   unansweredCalls,
 } from "./chatTranscript";
 import { isChatId } from "./chatFiles";
-import { closeReplaced, rewoundNotice } from "./replacedTurn";
+import { closeReplaced } from "./replacedTurn";
 import { notRunAnswer } from "../lib/stopped";
 import { DEFAULT_EFFORT, DEFAULT_MODEL } from "./chatControls";
 import { undoFlags, localSession } from "./chatSession";
@@ -1525,7 +1525,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     const unrun = live ? (currentRunner?.unrunCalls ?? []) : [];
     if (live || started.length)
       set((s) => ({
-        turns: withLast(s.turns, (t) => closeReplaced(t, unrun, started, rewoundNotice).turn),
+        turns: withLast(s.turns, (t) => closeReplaced(t, unrun, started, "rewind").turn),
       }));
     if (live) stampTimelineAfter();
     set({ canContinue: false, pending: null });
@@ -1705,8 +1705,11 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         streaming: true,
         error: null,
         compactionNote: null,
-        // The chat moves on: what a Restore Checkpoint hid is gone for good, and so is the way back.
-        restored: null,
+        // A message the person sends moves the chat on: what a Restore Checkpoint hid is gone for good, and so is the way
+        // back. The app's own turn (a background job that finished) does not: Undo restore still brings the hidden turns
+        // back, this turn after them (restoreOffer). A question about going back closes either way: it was asked about
+        // the timeline as it stood before this turn, which may change it.
+        restored: opts?.system ? s.restored : null,
         rewind: null,
       }));
       // Persist BEFORE any tool can run. `checkpoint` is the timeline as it stands
