@@ -65,7 +65,8 @@ export function probedFromLog(log: string): LeanProbed | null {
     source: [before.width, before.height],
     scaled: [after.width, after.height],
     codec: codecs.size === 1 ? [...codecs][0] : null,
-    single: lines.every((line) => line.frame === 0),
+    // one line per filter: a frame in another format makes ffmpeg build both filters again, and their numbers start again at 0
+    single: lines.length === first.size,
   };
 }
 

@@ -81,6 +81,24 @@ describe("the size probe's log reading (leanProbe)", () => {
     ).toBe(false);
   });
 
+  // Review of #296 (round 3): when a frame's format changes (RGB24, then RGBA), ffmpeg builds both filters again and their numbers restart, so a
+  // two-frame PNG movie says `n:0` twice in each filter. The real log of that file: 1:0:rgb24 / 3:0:rgb24 / 1:0:rgba / 3:0:rgba.
+  it("calls a file a single picture only when each filter printed one frame, whatever the frames' own numbers say", () => {
+    const png = "  Stream #0:0 -> #0:0 (png (native) -> wrapped_avframe (native))";
+    const picture = [png, frameLine(1, 0, "rgb24", "320x180"), frameLine(3, 0, "rgb24", "240x135")];
+    expect(probedFromLog(picture.join("\n"))).toMatchObject({ codec: "png", single: true });
+    const movie = [
+      ...picture,
+      frameLine(1, 0, "rgba", "320x180"),
+      frameLine(3, 0, "rgba", "240x135"),
+    ];
+    expect(probedFromLog(movie.join("\n"))).toMatchObject({
+      fmt: "rgb24",
+      codec: "png",
+      single: false,
+    });
+  });
+
   it("gives no answer when it is not the two sizes of one first frame", () => {
     expect(probedFromLog(frameLine(1, 0, "yuv420p", "1920x1080"))).toBeNull();
     expect(
