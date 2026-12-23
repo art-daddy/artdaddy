@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer, normalizePath } from "vite";
 import { readLinuxMemoryCgroup, cgroupFits, sameCgroup, observeCappedEncoders } from "./exporterLinuxMemory.mjs";
-import { listenOnFreePort, qaServerOptionsForRun } from "./exporterVite.mjs";
+import { listenOnFreePort, noFileWatcher, qaServerOptionsForRun } from "./exporterVite.mjs";
 import { startRecovery } from "./exporterRecovery.mjs";
 import { BASE_OUTCOME_BUDGET_MS, captionsFadedIn, describePhotoFailures, describePictureFailures, estimateFailures, judgePhotoPictures, judgeSourcePictures, outcomeBudgetMs, photoSamples, sha256OfFile, temporarySpaceFailures } from "./exporterQualification.mjs";
 
@@ -388,7 +388,7 @@ const nativeCore = `/@fs/${normalizePath(path.join(repository, "node_modules", "
 const virtualCore = "\0exporter-qa-isolated-core";
 const vite = await createServer({ root: repository, configFile: path.join(repository, "vite.config.ts"),
   server: await qaServerOptionsForRun(),
-  plugins: [{ name: "exporter-qa-isolated-root", enforce: "pre",
+  plugins: [noFileWatcher(), { name: "exporter-qa-isolated-root", enforce: "pre",
     resolveId: (name) => name === "@tauri-apps/api/core" ? virtualCore : undefined,
     load: (name) => name === virtualCore ? `
       export * from ${JSON.stringify(nativeCore)};

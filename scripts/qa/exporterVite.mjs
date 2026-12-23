@@ -51,3 +51,12 @@ export async function listenOnFreePort(server, port, freePort = freeLoopbackPort
 export async function qaServerOptionsForRun() {
   return { ...fixedServerOptions, port: await freeLoopbackPort(fixedServerOptions.host) };
 }
+
+/** No lane edits source while it runs, and watching the checkout is costly: reports\ alone held 21,815 files. A plugin,
+ *  because Vite drops an inline `watch: null` when the config file has a `server` object, as ours does. */
+export const noFileWatcher = () => ({
+  name: "qa-no-file-watcher",
+  config: (config) => {
+    config.server = { ...config.server, watch: null };
+  },
+});
