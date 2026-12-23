@@ -1,6 +1,7 @@
 // What the estimate learns from an export that ended, played through the app's own queue on a fake clock (src/test/exportRunKit.ts).
-// Before an export runs, the app says what it will take from the slowest earlier export of the same kind on this PC (exportOptions.ts,
-// the maximum of the matches), so one export whose time was not the PC working makes every later estimate of that kind too long: on
+// Before an export runs, the app says what it will take from the earlier exports on this PC (exportOptions.ts: the slowest of the same
+// kind until art-daddy/backlog#366's pace, now the upper middle of what they say, which is still the slower of two), so one export
+// whose time was not the PC working makes every later estimate of that kind too long: on
 // the QA build of 3 Dec a project read "about 66 h 34 min (from earlier exports on this PC)" (art-daddy/backlog#366). Since #98 an
 // export that stands still asks the person and, when it moves again, finishes, so its minutes of standing still were learned as the
 // PC's pace. A run teaches the estimate only when a watch saw it working from its start to its end: not one that stood still long

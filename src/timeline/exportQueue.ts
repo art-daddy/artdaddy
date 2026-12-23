@@ -1696,9 +1696,10 @@ async function reportSettledExport(
       outcome.status === "done"
         ? (outcome.finalSizeBytes ?? (await spec.store.byteSize(spec.destPath)) ?? 0)
         : 0;
-    // What the estimate learns: this run's time, as this PC's pace for that kind of project. The estimator keeps the MAXIMUM
-    // of the matching samples, so one run whose time was not the export working would make every later estimate for that
-    // kind of project read as hours or days (art-daddy/backlog#366). Only a run this page watched from its start to its end,
+    // What the estimate learns: this run's time, as this PC's pace. The estimate reads the upper middle of what this PC's
+    // exports say (exportOptions.ts; the MAXIMUM of the matching samples before, and still behind the switch in estimateRule.ts),
+    // so one run whose time was not the export working, while its kind has two runs or fewer, would make every later estimate
+    // read as hours or days (art-daddy/backlog#366). Only a run this page watched from its start to its end,
     // and saw working all along, teaches it (`timed`): not one that stood still long enough to be asked about or waited (a
     // shorter standstill with its processes idle), one past the four-hour question or one the PC slept through (the check and
     // the saving included), and not one a later launch finished (`recovered`: its elapsed time spans however long the app was
