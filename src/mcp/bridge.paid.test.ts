@@ -5,7 +5,7 @@
 // generation (`submitGeneration`, which reserves credits and calls the server) is a recorder, so a test sees whether money
 // would have been spent, and on what.
 import fc from "fast-check";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ClientToolContext } from "../tools/context";
 
@@ -70,6 +70,17 @@ const TEXT_OF: Record<string, string> = {
 };
 
 type Reply = { isError?: boolean; content: Array<{ text: string }> };
+
+// A run's first call loads its path cold, each module transformed on first use. On a busy machine that load alone outlasted
+// the first test's 30 s, and the call it left running was then counted by the test after it. Load the path once here,
+// outside the tests; each test still evaluates its own fresh copy after vi.resetModules().
+beforeAll(async () => {
+  await import("./bridge");
+  await import("../tools/host");
+  await import("../tools/tauri");
+  await import("../agent/documents");
+  await import("../api/agentEvents");
+}, 120_000);
 
 beforeEach(async () => {
   vi.resetModules();

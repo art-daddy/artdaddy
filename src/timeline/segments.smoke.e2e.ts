@@ -6,9 +6,12 @@
 // the chip encodes, joined by copying, with today's one continuous sound (exportSegments.ts). The owner's choice of 10 Dec 2026 ("A: all long
 // videos faster, tiny invisible difference") is what a person must get:
 //   - today's frame count, every frame's time, today's length and today's sound, sample for sample;
-//   - after each join, the chip's encode of today's frames from a key frame of its own: a difference under the picture rule of 14 Nov 2026, a
-//     VMAF of 98 or more on average with no frame below 95 against today's file, held on the frames from the first join on (the whole file's
-//     numbers beside them, src/test/pictureRule.ts); before the first join, today's frames exactly;
+//   - today's frames exactly, every one: each segment is cut on today's key frame grid (240 frames on AMD, keyframeGrid.ts) and keeps it, so
+//     the chip's encode of a segment is today's encode of the same frames (art-daddy/backlog#831; the decision of 18 Dec 2026 on door
+//     bar 8: the file must be today's, so the joins move onto the grid where every clip is read alike, render.ts `drawsAlike`, as this
+//     project's are; elsewhere today's parts keep their cut, review of #236 round 2). The picture rule of 14 Nov 2026 (a VMAF of 98 or more on
+//     average with no frame below 95 against today's file, from the first join on, the whole file's numbers beside them,
+//     src/test/pictureRule.ts) is measured and held beside it;
 //   - every export the rule leaves alone: today's job, command for command, and today's file: byte for byte, or every encoded packet of its
 //     picture and sound with its times where ffmpeg interleaves the same packets in another order (it can, run to run, at 2 frames a second).
 // Each project is built once and exported twice through the door on Automatic: as it is, and with the rule switched off, which is today's
@@ -16,6 +19,8 @@
 //   - On any machine (CI has no chip): every chip encode of both jobs is swapped for a lossless one, so each file decodes to exactly the frames
 //     handed to the encoder: every frame, their count and times, the length and the sound must be today's.
 //   - Where this PC's AMD chip encodes (the lab PC): the chip's own two files, held to the promise above.
+// And a long export whose real files are bigger than the room counted for them (art-daddy/backlog#604): held to less room than they need, it
+// starts again once by itself in one piece and delivers the whole video (the last describe below).
 // A long export the processor's x264 encodes, on a PC of 16 logical processors or more, is drawn in segments too, two side by side, each
 // encoded by x264 as today's final encodes (art-daddy/backlog#606). x264 runs on every machine, so its files are compared on every machine:
 // the frames handed to it (each job run again with its x264 lossless) must be today's, and the file a person gets must play from start to end
@@ -51,8 +56,14 @@ import {
 import { ensureTimeline } from "./engine";
 import { chipVideoArgs, type ChipMaker } from "./exportEncoder";
 import { exportTool } from "./exportItems";
-import { localDeliveryPort, whenExportEnds, whenExportsSettle } from "./exportQueue";
-import { SEGMENTS_AT_ONCE } from "./exportSegments";
+import {
+  localDeliveryPort,
+  restartDecisions,
+  whenExportEnds,
+  whenExportsSettle,
+} from "./exportQueue";
+import { NATIVE_SCRATCH_PAYLOAD_BYTES, SEGMENTS_AT_ONCE } from "./exportSegments";
+import { outputCapReached } from "./nativeDiagnostics";
 import { setCanvasTool } from "./ops";
 import { addClipsTool, addTextClipsTool } from "./placement";
 import { setTransitionTool } from "./props";
@@ -111,6 +122,9 @@ const OUT = path.resolve(process.env.ARTDADDY_QA_SEGMENTS_DOOR_OUT || "reports/q
  *  and at its lowest frame, over the frames from the first join on. */
 const BAR = { mean: PICTURE_RULE.vmafMean, min: PICTURE_RULE.vmafMin };
 
+/** The chip's key frame grid in its transcoding usage: an IDR every 240 frames from a file's first (keyframeGrid.ts). */
+const GRID = 240;
+
 /** Whether this PC's AMD chip encodes with the app's own arguments. ARTDADDY_QA_NO_CHIP=1 runs the test as a PC without one does (CI). */
 async function amdEncodes(): Promise<boolean> {
   await fsp.mkdir(ROOT, { recursive: true });
@@ -161,8 +175,10 @@ afterAll(async () => {
 
 const sources: Record<string, string> = {};
 
-/** A moving pattern with grain and a tone, 640x360 at `fps`, made once per rate. Tagged as a camera's file is (BT.709, standard range): the
- *  watermark and the end card are converted with what the picture's tags say. */
+/** A moving pattern with grain and a tone, 640x360 at `fps`, made once per rate. Tagged in full as a camera's file is (BT.709, standard range):
+ *  the watermark and the end card are converted with what the picture's tags say, and the joins move onto the grid only where every clip's
+ *  colour is known for certain (render.ts `drawsAlike`); the encoder's own options alone leave the primaries and the transfer out of what the
+ *  export's load reads. */
 async function pattern(fps: number, seconds: number): Promise<string> {
   const key = `pattern-${fps}-${seconds}`;
   if (sources[key]) return sources[key];
@@ -171,6 +187,7 @@ async function pattern(fps: number, seconds: number): Promise<string> {
     "-y", "-v", "error",
     "-f", "lavfi", "-i", `testsrc2=s=640x360:r=${fps}:d=${seconds},noise=alls=6:allf=t`,
     "-f", "lavfi", "-i", `sine=frequency=440:sample_rate=48000:duration=${seconds}`,
+    "-vf", "scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
     "-c:v", "libx264", "-preset", "ultrafast", "-crf", "18", "-pix_fmt", "yuv420p", "-g", String(fps),
     "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
     "-c:a", "aac", "-b:a", "128k", "-shortest", file,
@@ -248,9 +265,11 @@ async function place(ctx: ClientToolContext, entries: Rec[]): Promise<Rec[]> {
 }
 
 /** The research's L10 in small: hard cuts of `each` frames of one moving pattern, each with its own sound, and music under them (so more
- *  sources than one command takes, and the streamed engine draws it), `frames` long at `fps` on a 640x360 canvas. A cut lands on the middle
- *  frame, where the streamed engine's first part ends when it halves the window (render.ts `segmentedRenderPlan`: a part is at most 60 s and 32
- *  clips), and a crossfade centred on that cut and a title over it cross the join. */
+ *  sources than one command takes, and the streamed engine draws it), `frames` long at `fps` on a 640x360 canvas. A cut lands on the join:
+ *  the middle frame, where the streamed engine's first part ends when it halves the window (render.ts `segmentedRenderPlan`: a part is at most
+ *  60 s and 32 clips), or, for an export the rule draws in segments on the chip, the frame of the key frame grid nearest it, where the first
+ *  segment ends (`segmentedOnTheSameBudget`; x264's segments are cut where today's parts are); a crossfade centred on that cut and a title
+ *  over it cross the join. */
 function cuts(
   name: string,
   fps: number,
@@ -271,10 +290,12 @@ function cuts(
       const clip = await libRef(ctx, await pattern(fps, seconds), "video");
       const song = await libRef(ctx, await music(seconds), "audio");
       const middle = Math.floor(frames / 2);
+      const onGrid = (more.answer ?? null) === null && (more.mode ?? "fast") === "fast";
+      const join = onGrid ? Math.ceil(middle / GRID - 0.5) * GRID : middle;
       const starts: number[] = [];
-      for (let at = middle - each; at > 0; at -= each) starts.unshift(at);
+      for (let at = join - each; at > 0; at -= each) starts.unshift(at);
       starts.unshift(0);
-      for (let at = middle; at < frames; at += each) starts.push(at);
+      for (let at = join; at < frames; at += each) starts.push(at);
       const created = await place(
         ctx,
         starts.map((at, index) => {
@@ -291,7 +312,7 @@ function cuts(
       );
       await place(ctx, [{ media_ref: song, timeline_in: 0, source_span: [0, frames / fps] }]);
       const videos = created.filter((clip) => clip.kind === "video");
-      const atJoin = videos[starts.indexOf(middle)];
+      const atJoin = videos[starts.indexOf(join)];
       expect(atJoin?.clip_id, "the clip that starts on the join").toBeTruthy();
       const faded = (await setTransitionTool(
         {
@@ -306,8 +327,8 @@ function cuts(
           entries: [
             {
               content: "ACROSS THE JOIN",
-              timeline_in: middle - 15,
-              timeline_out: middle + 15,
+              timeline_in: join - 15,
+              timeline_out: join + 15,
               style: { preset: "headline" },
             },
           ],
@@ -341,8 +362,9 @@ const looks: Project = {
   },
 };
 
-/** Drawn in segments: 42 cuts at 30 frames a second, 1,833 frames (two parts, of 916 and 917 frames: the first one's length in seconds,
- *  30.5333..., does not end, so the second segment's times rest on how the list writes it). */
+/** Drawn in segments: 42 cuts at 30 frames a second, 1,833 frames. Today's two parts are of 916 and 917 frames (the first one's length in
+ *  seconds, 30.5333..., does not end, so the second part's times rest on how the list writes it); the segments are cut on the grid, of 960
+ *  and 873 frames. */
 const SEGMENTED: Project[] = [cuts("cuts-30fps-1833-frames", 30, 1833, 45)];
 
 /** Drawn in segments by the processor's x264 (Quality) on a PC of 16 logical processors (art-daddy/backlog#606): 42 cuts at 4 frames a second
@@ -389,7 +411,7 @@ const tokens = (args: readonly string[], seq: readonly string[], from = 0): numb
 /** The same job with every encode that makes the delivered picture swapped for a lossless one, its file written to `file`: what it decodes to
  *  is what was handed to the encoder. For Fast, the chip's encodes; for Quality, x264's at the export's quality (a producer's intermediate,
  *  lossless already, has no quality to swap), on the same threads. */
-function lossless(spec: JobSpec, project: Project, file: string): JobSpec {
+function lossless(spec: JobSpec, project: Pick<Project, "maker" | "mode">, file: string): JobSpec {
   const copy = structuredClone(spec);
   const chip = chipVideoArgs(project.maker, "medium");
   const swap = (args: string[]): string[] => {
@@ -412,6 +434,10 @@ function lossless(spec: JobSpec, project: Project, file: string): JobSpec {
     expect(rate, "the chip's own rate control").toBeGreaterThan(at);
     out.splice(rate, chip.rate.length, "-preset", "ultrafast", "-qp", "0");
     out[at + 1] = "libx264";
+    // A segment's forced key frames are IDRs by AMF's `forced_idr` (keyframeGrid.ts), x264's `forced-idr`: an ffmpeg with no encoder that
+    // takes `forced_idr` refuses the command.
+    const idr = tokens(out, ["-forced_idr", "1"], at);
+    if (idr >= 0) out[idr] = "-forced-idr";
     return out;
   };
   copy.args = swap(copy.args);
@@ -809,7 +835,8 @@ describe("a long export the AMD chip encodes, drawn in segments and joined: toda
       const { automatic, today, dir } = await bothWays(project);
       const fps = project.canvas.fps;
 
-      // Automatic drew it in segments, cut where today's parts are cut: no streamed transport, one chip encode a segment, the join last.
+      // Automatic drew it in segments, today's parts cut on the chip's key frame grid: no streamed transport, one chip encode a segment, the
+      // join last.
       expect(automatic.answer, "the rule admits it").toBeNull();
       expect(today.answer, "today's export: the rule switched off").toBe("switched_off");
       const meta = automatic.spec.meta as Rec;
@@ -817,9 +844,19 @@ describe("a long export the AMD chip encodes, drawn in segments and joined: toda
       expect(today.spec.meta.renderTransport, "today: streamed").toBe("partition-pipes-v1");
       const segments = listedFrames(automatic.staged, fps);
       expect(segments.length, "Automatic: more than one segment").toBeGreaterThan(1);
-      expect(listedFrames(today.staged, fps), "today's parts: the segments' frames").toEqual(
-        segments,
-      );
+      const joins = segments
+        .slice(0, -1)
+        .map((_, index) => segments.slice(0, index + 1).reduce((sum, frames) => sum + frames, 0));
+      const window = segments.reduce((sum, frames) => sum + frames, 0);
+      const parts = listedFrames(today.staged, fps);
+      expect(
+        parts.reduce((sum, frames) => sum + frames, 0),
+        "today's parts: the segments' window",
+      ).toBe(window);
+      expect(
+        joins.filter((at) => at % GRID !== 0),
+        "the joins that are not a frame of the key frame grid",
+      ).toEqual([]);
       const chip = chipVideoArgs(project.maker, "medium");
       const encodes = commands(automatic.spec).filter(
         (args) => args[args.lastIndexOf("-c:v") + 1] === chip.codec,
@@ -830,10 +867,6 @@ describe("a long export the AMD chip encodes, drawn in segments and joined: toda
       expect(roles.filter((role) => role === "segment").length, "a step a segment").toBe(
         segments.length,
       );
-      const joins = segments
-        .slice(0, -1)
-        .map((_, index) => segments.slice(0, index + 1).reduce((sum, frames) => sum + frames, 0));
-      const window = segments.reduce((sum, frames) => sum + frames, 0);
 
       // On any machine: the frames handed to the encoder, every one, their count and times, the length and the sound.
       expect(automatic.frames, "Automatic delivered its lossless file").not.toBeNull();
@@ -939,16 +972,23 @@ describe("a long export the AMD chip encodes, drawn in segments and joined: toda
           );
           soundStamps.chip = stamps.differ;
         }
-        // Before the first join the first segment is the same encode of the same frames: today's frames exactly.
-        expect(
-          decoded.segments.slice(0, joins[0]),
-          "the chip's files: the frames before the first join",
-        ).toEqual(decoded.today.slice(0, joins[0]));
-        // Each join starts a key frame of its own: where the picture may change.
+        // Every segment starts on a frame of today's key frame grid, where today's encode starts a group of pictures too, and keeps the grid:
+        // today's key frames, and today's frames exactly, those at the joins among them (art-daddy/backlog#831).
         expect(
           joins.map((at) => chipVideo.segments.keys[at]),
           "the chip's files: a key frame at every join",
         ).toEqual(joins.map(() => true));
+        expect(chipVideo.segments.keys, "the chip's files: today's key frames").toEqual(
+          chipVideo.today.keys,
+        );
+        expect(
+          joins.filter((at) => decoded.segments[at] !== decoded.today[at]),
+          "the chip's files: the joins whose frame is not today's",
+        ).toEqual([]);
+        expect(
+          decoded.segments.flatMap((sum, index) => (sum === decoded.today[index] ? [] : [index])),
+          "the chip's files: the frames that are not today's",
+        ).toEqual([]);
         // From the first join on, the chip's encode of today's frames: within the picture rule of 14 Nov.
         const scored = await scores(files.segments, files.today, dir);
         expect(scored.vmaf.length, "every frame scored").toBe(decoded.today.length);
@@ -1239,4 +1279,244 @@ describe("an export the rule leaves alone is today's export: the same job, and t
         expect(todays(entry.lossless as Rec), "the lossless file: today's packets").toBe(true);
       expect(todays(entry.delivered as Rec), "the delivered file: today's packets").toBe(true);
     }, 900_000);
+});
+
+// ---- Files bigger than counted (art-daddy/backlog#604) -----------------------------------------------------------------------------------
+
+/** How a run of the native program ended, as the app process tells the page: the job's exit and its whole error text. A run that failed
+ *  ends the program's test (`render_sequence_real_artifact`) with the job's text in its assertion; any other end is the program's output. */
+function jobEnd(made: { code: number | null; stderr: string }): {
+  code: number | null;
+  text: string;
+} {
+  const said = "assertion `left == right` failed: ";
+  const at = made.stderr.indexOf(said);
+  const left = made.stderr.lastIndexOf("\n  left: ");
+  if (at < 0 || left < at) return { code: made.code, text: made.stderr };
+  const code = /^\n {2}left: Some\((-?\d+)\)/.exec(made.stderr.slice(left));
+  return { code: code ? Number(code[1]) : null, text: made.stderr.slice(at + said.length, left) };
+}
+
+/** What the app process counted the export's files at after each of its commands (`native render temporary`): the most they held, in
+ *  bytes. */
+function scratchPeaks(text: string): number[] {
+  return [...text.matchAll(/native render temporary: (\{[^\r\n]*\})/g)].flatMap((found) => {
+    const bytes = (JSON.parse(found[1]) as Rec).accounted_peak_payload_bytes;
+    return typeof bytes === "number" ? [bytes] : [];
+  });
+}
+
+const stepRolesOf = (spec: JobSpec): string[] | undefined =>
+  ((spec.meta.plan ?? {}) as Rec).stepRoles as string[] | undefined;
+
+interface RoomRun {
+  spec: JobSpec;
+  code: number | null;
+  text: string;
+}
+
+/** The project open in `ctx` exported through the door on Automatic as `name`, every run of it given `room` bytes for its files (the app's
+ *  own allowance, or less): each job the queue starts runs in the native program, every command as the app runs it, and ends on the page
+ *  as the app process tells it. */
+async function exportInRoom(ctx: ClientToolContext, name: string, args: Rec, room: number) {
+  const runs: RoomRun[] = [];
+  const jobs = new FakeJobs();
+  jobs.delivery = localDeliveryPort(ctx.store);
+  jobs.onStart = async (spec) => {
+    const run: RoomRun = { spec: structuredClone(spec), code: -1, text: "" };
+    runs.push(run);
+    try {
+      // Without the chip, every chip encode is swapped for a lossless one, its file where the job's goes.
+      const stage = commands(spec).at(-1)!.at(-1)!;
+      const made = await runNativeRenderSequence(
+        REAL ? spec : lossless(spec, { maker: "amd", mode: "fast" }, stage),
+        {
+          ARTDADDY_QA_RENDER_WORKSPACE_BYTES: String(room),
+          // A busy PC can take longer than the program's own two minutes over a minute of video.
+          ARTDADDY_QA_RENDER_WAIT_MS: "600000",
+        },
+      );
+      Object.assign(run, jobEnd(made));
+    } catch (error) {
+      run.text = String(error);
+    }
+    jobs.exit(spec.id, run.code, run.text);
+  };
+  __setJobSupervisor(jobs);
+  chipState.maker = "amd";
+  rule.off = false;
+  useExportJob.setState({ engine: "auto", calibrations: [] });
+  const res = (await exportTool({ name, ...args }, { ...ctx, exportMode: "fast" })) as Rec;
+  expect(res.ok, JSON.stringify(res).slice(0, 600)).toBe(true);
+  const id = String(res.job_id);
+  const ended = await whenExportEnds(id);
+  await whenExportsSettle();
+  return {
+    ended,
+    runs,
+    decisions: restartDecisions().filter((decision) => decision.id === id),
+    delivered: await ctx.store.exportPath(`${name}.mp4`),
+  };
+}
+
+interface Measured {
+  ctx: ClientToolContext;
+  args: Rec;
+  /** The most bytes its files held in the export's scratch, counted by the app process: its sound and its segments, when the join began. */
+  scratch: number;
+  /** The file it delivered, and its size. */
+  delivered: string;
+  bytes: number;
+}
+
+let measuring: Promise<Measured> | undefined;
+
+/** The export drawn in segments, built once in a folder of its own and exported with the app's own room for its files: what they held at
+ *  most and the file it delivered. */
+function measured(project: Project): Promise<Measured> {
+  measuring ??= (async () => {
+    const dir = joinPath(ROOT, `${project.name}-room`);
+    await nodeFs.mkdir(dir);
+    await openE2EDoc(dir);
+    const ctx = mkCtx(dir);
+    await ensureTimeline(ctx.store);
+    chipState.maker = project.maker;
+    expect(((await setCanvasTool(project.canvas, ctx)) as Rec).ok).toBe(true);
+    const args = await project.build(ctx);
+    const own = await exportInRoom(
+      ctx,
+      `${project.name}-own-room`,
+      args,
+      NATIVE_SCRATCH_PAYLOAD_BYTES,
+    );
+    const label = JSON.stringify(
+      own.runs.map((run) => ({ code: run.code, text: run.text.slice(-1500) })),
+    );
+    expect(own.ended?.state, label).toBe("done");
+    expect(own.runs, label).toHaveLength(1);
+    const [run] = own.runs;
+    expect(run.spec.meta.renderTransport, "in segments: no streamed transport").toBeUndefined();
+    expect(stepRolesOf(run.spec)?.at(-1), "in segments: the join last").toBe("join");
+    const peaks = scratchPeaks(run.text);
+    expect(peaks.length, label).toBeGreaterThan(0);
+    // The join's count comes last and holds every segment: the export's files only grow until it is delivered.
+    expect(peaks.at(-1), JSON.stringify(peaks)).toBe(Math.max(...peaks));
+    // Its files, not the room the app left them: a minute at 360p is far under a gigabyte.
+    expect(Math.max(...peaks), JSON.stringify(peaks)).toBeLessThan(2 ** 30);
+    return {
+      ctx,
+      args,
+      scratch: Math.max(...peaks),
+      delivered: own.delivered,
+      bytes: (await fsp.stat(own.delivered)).size,
+    };
+  })();
+  return measuring;
+}
+
+/** The export started again once by itself, in one piece (today's streamed command), and ended done on its second attempt. */
+function restartedInOnePiece(got: Awaited<ReturnType<typeof exportInRoom>>, label: string): void {
+  expect(got.runs, label).toHaveLength(2);
+  const [first, again] = got.runs;
+  expect(stepRolesOf(first.spec)?.at(-1), "the first attempt: in segments").toBe("join");
+  expect(first.code, label).not.toBe(0);
+  expect(again.spec.meta.renderTransport, "started again: streamed").toBe("partition-pipes-v1");
+  expect(stepRolesOf(again.spec), "started again: not in segments").toBeUndefined();
+  expect(again.code, label).toBe(0);
+  expect(
+    got.decisions.map((decision) => decision.record),
+    label,
+  ).toEqual(["eligible"]);
+  expect(got.ended, label).toMatchObject({
+    state: "done",
+    attempt: 2,
+    restarted: "in_one_piece",
+    restartReason: "segments_scratch",
+  });
+}
+
+/** The whole video: the export's file against the file the app delivers when the files fit (`reference`, in segments), held to the promise
+ *  of the first describe: every frame's time and length, the picture's and the file's length, and the sound sample for sample; without the
+ *  chip, both lossless, every frame. */
+async function wholeVideo(file: string, reference: string): Promise<void> {
+  const video = { file: await timing(file, "v"), reference: await timing(reference, "v") };
+  expect(video.file.times.length, "as many frames").toBe(video.reference.times.length);
+  expect(video.file.times, "every frame's time").toEqual(video.reference.times);
+  expect(video.file.lengths, "every frame's length").toEqual(video.reference.lengths);
+  expect(video.file.duration, "the picture's length").toBe(video.reference.duration);
+  expect(await length(file), "the file's length").toBe(await length(reference));
+  expect(await checksums(file, "a"), "the sound, sample for sample").toEqual(
+    await checksums(reference, "a"),
+  );
+  const sound = { file: await timing(file, "a"), reference: await timing(reference, "a") };
+  const stamps = moved(sound.file.times, sound.reference.times, sound.reference.rate);
+  expect(stamps.differ === 0 || stamps.samples <= 1, "the sound's times, within a sample").toBe(
+    true,
+  );
+  expect(sound.file.duration, "the sound's length").toBe(sound.reference.duration);
+  if (!REAL)
+    expect(await checksums(file, "v"), "every frame").toEqual(await checksums(reference, "v"));
+}
+
+describe("a long export whose files outgrow the room counted for them starts again once by itself in one piece: the whole video", () => {
+  const project = SEGMENTED[0];
+  const runsOf = (got: Awaited<ReturnType<typeof exportInRoom>>) =>
+    got.runs.map((run) => ({ code: run.code, text: run.text.slice(-1500) }));
+
+  it(`${project.name}: its joined file outgrows the room its segments leave it`, async () => {
+    const m = await measured(project);
+    // Room for its segments and half its file: the app ends the join at the room left for it; in one piece the export writes its file
+    // alone, and it fits.
+    const room = m.scratch + Math.floor(m.bytes / 2);
+    const got = await exportInRoom(m.ctx, `${project.name}-join-outgrows`, m.args, room);
+    const label = JSON.stringify({ room, scratch: m.scratch, bytes: m.bytes, runs: runsOf(got) });
+    restartedInOnePiece(got, label);
+    expect(
+      outputCapReached(got.runs[0].text),
+      `${label}: ended at the room left for its file`,
+    ).toBe(true);
+    expect(got.decisions[0].failure, label).toMatchObject({ guard: null, outputCap: true });
+    await wholeVideo(got.delivered, m.delivered);
+    const entry: Rec = {
+      project: `${project.name}: joined file outgrows its room`,
+      room,
+      scratch: m.scratch,
+      bytes: m.bytes,
+      attempts: got.runs.map((run) => run.code),
+      decision: got.decisions[0],
+      chip: REAL ? "amd" : null,
+    };
+    manifest.push(entry);
+    console.log(`[segments door, room] ${JSON.stringify(entry)}`);
+  }, 1_800_000);
+
+  // Only with the chip: a room smaller than the segments and big enough for the export in one piece. The sound (lossless, about 47 MB a
+  // minute) fills most of the segments' room, and the lossless stand-ins make the file nearly as big as the segments: past 128 MiB the app
+  // keeps 64 MiB of the room from a file (workspace.rs `output_share`), more than the sound, so no room ends the segments and fits the file.
+  it.skipIf(!REAL)(
+    `${project.name}: its segments outgrow the room counted for them`,
+    async () => {
+      const m = await measured(project);
+      const room = Math.floor((m.scratch + m.bytes) / 2);
+      expect(room, "less room than its segments need").toBeLessThan(m.scratch);
+      expect(room, "more room than its file needs").toBeGreaterThan(m.bytes);
+      const got = await exportInRoom(m.ctx, `${project.name}-segments-outgrow`, m.args, room);
+      const label = JSON.stringify({ room, scratch: m.scratch, bytes: m.bytes, runs: runsOf(got) });
+      restartedInOnePiece(got, label);
+      expect(got.decisions[0].failure, label).toMatchObject({ guard: "scratch" });
+      await wholeVideo(got.delivered, m.delivered);
+      const entry: Rec = {
+        project: `${project.name}: segments outgrow their room`,
+        room,
+        scratch: m.scratch,
+        bytes: m.bytes,
+        attempts: got.runs.map((run) => run.code),
+        decision: got.decisions[0],
+        chip: "amd",
+      };
+      manifest.push(entry);
+      console.log(`[segments door, room] ${JSON.stringify(entry)}`);
+    },
+    1_800_000,
+  );
 });

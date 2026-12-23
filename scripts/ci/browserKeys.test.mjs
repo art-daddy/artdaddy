@@ -4,13 +4,14 @@
 // pull request runs only with the `mac` label: the composer's A12 and the Export dialog's graphics-chip line both
 // reached staging that way in December 2026. This fails on every runner instead. The desktop lanes (e2e/desktop) are
 // left out: they drive the real app on Windows over WebDriver.
-import { readdirSync, readFileSync } from "node:fs";
+import { readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { describe, expect, it } from "vitest";
 
 import { nextControlKey } from "../../e2e/lib/keys.ts";
+import { HANG_TIMEOUT_MS, readAhead } from "../../src/test/busyPc.ts";
 
 const repo = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const KEYS = "e2e/lib/keys.ts";
@@ -22,38 +23,50 @@ const files = (dir) =>
     if (entry.isDirectory()) return entry.name === "fixtures" ? [] : files(full);
     return /\.(ts|mts|cts|mjs|cjs|js)$/.test(entry.name) ? [full] : [];
   });
-const sources = () =>
-  [...files(path.join(repo, "e2e/ui")), ...files(path.join(repo, "e2e/lib"))].map((file) => ({
+/** Read without holding the event loop (src/test/busyPc.ts says why). */
+const sources = async () => {
+  const all = [...files(path.join(repo, "e2e/ui")), ...files(path.join(repo, "e2e/lib"))];
+  const read = await readAhead(all);
+  return all.map((file) => ({
     file: path.relative(repo, file).split(path.sep).join("/"),
-    text: readFileSync(file, "utf8"),
+    text: read(file),
   }));
+};
 
 describe("how a browser test walks the controls with the keyboard", () => {
-  it("takes its key from e2e/lib/keys.ts: no other file a browser test loads names a Tab key", () => {
-    // A string that is a Tab key and nothing else ("Tab", 'Shift+Tab', `Alt+Tab`), wherever it is: in a press, in a
-    // variable, in a hand-made choice of key.
-    const TAB_KEY = /(["'`])((?:(?:Shift|Alt|Control|Meta)\+)*Tab)\1/g;
-    const named = sources()
-      .filter(({ file }) => file !== KEYS)
-      .flatMap(({ file, text }) =>
-        [...text.matchAll(TAB_KEY)].map(
-          (m) => `${file}:${text.slice(0, m.index).split("\n").length}: ${m[0]}`,
-        ),
-      );
-    expect(named).toEqual([]);
-  });
+  it(
+    "takes its key from e2e/lib/keys.ts: no other file a browser test loads names a Tab key",
+    async () => {
+      // A string that is a Tab key and nothing else ("Tab", 'Shift+Tab', `Alt+Tab`), wherever it is: in a press, in a
+      // variable, in a hand-made choice of key.
+      const TAB_KEY = /(["'`])((?:(?:Shift|Alt|Control|Meta)\+)*Tab)\1/g;
+      const named = (await sources())
+        .filter(({ file }) => file !== KEYS)
+        .flatMap(({ file, text }) =>
+          [...text.matchAll(TAB_KEY)].map(
+            (m) => `${file}:${text.slice(0, m.index).split("\n").length}: ${m[0]}`,
+          ),
+        );
+      expect(named).toEqual([]);
+    },
+    HANG_TIMEOUT_MS,
+  );
 
-  it("reads the specs that walk the controls, or the scan above proves nothing", () => {
-    const walkers = sources()
-      .filter(({ text }) => /\bnextControlKey\(/.test(text))
-      .map(({ file }) => file);
-    expect(walkers).toEqual(
-      expect.arrayContaining([
-        "e2e/ui/context-window/composer.spec.ts",
-        "e2e/ui/export/chipNotice.spec.ts",
-      ]),
-    );
-  });
+  it(
+    "reads the specs that walk the controls, or the scan above proves nothing",
+    async () => {
+      const walkers = (await sources())
+        .filter(({ text }) => /\bnextControlKey\(/.test(text))
+        .map(({ file }) => file);
+      expect(walkers).toEqual(
+        expect.arrayContaining([
+          "e2e/ui/context-window/composer.spec.ts",
+          "e2e/ui/export/chipNotice.spec.ts",
+        ]),
+      );
+    },
+    HANG_TIMEOUT_MS,
+  );
 
   it("holds Option with Tab in WebKit on macOS and nowhere else, and Shift only to go back", () => {
     for (const platform of ["darwin", "win32", "linux"])

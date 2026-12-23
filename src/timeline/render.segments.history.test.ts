@@ -311,7 +311,7 @@ describe("a long slideshow below 4 frames a second is today's streamed export", 
     const { workload, output } = descriptor;
     const history = useExportJob.getState().calibrations;
     expect(descriptor.engine, "the door's export: the streamed engine").toBe("partition-pipes-v1");
-    expect(dialogCalibrationEngine(workload, output, "fast", { chip: "amd" })).toBe(
+    expect(dialogCalibrationEngine(workload, output, "fast", { chip: "amd" }, FAST.quality)).toBe(
       descriptor.engine,
     );
     expect(estimateForDialog(workload, FAST, history, { chip: "amd" })).toMatchObject({
