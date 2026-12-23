@@ -97,6 +97,11 @@ function sameBilling(a: UsageState, b: UsageState): boolean {
 
 let state: UsageState = { metered: false, used: 0, limit: 0, remaining: 0, over: false };
 let balanceRevision = 0;
+/** The server's number on the verdict the balance shows (a reading, or a refusal for credits), with the identity it was asked
+ *  for (./identity.ts); null when that verdict carried none (an older server, an account that is not metered). The server
+ *  numbers its verdicts on an account's credits in the order it makes them, so of two verdicts for one account the one with
+ *  the larger number is the newer, whatever order they arrive in (art-daddy/backlog#1020). */
+let standing: { seq: number; epoch: number } | null = null;
 /** Whether the server has said, for the account and server the app acts for now, whether paid plans are open: a /usage
  *  reply taken in for them. Until then a refusal for credits cannot tell billing off from billing live (a refusal does not
  *  say), and its words are those true in both (wayOutForTheModel). */
@@ -131,6 +136,26 @@ export function creditsTitle(u: Pick<UsageState, "used" | "limit" | "held">): st
 /** What the server says is held for generations in progress: a positive finite number, else nothing. */
 function heldFrom(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/** The server's number on a verdict about the balance (a /usage reading, the detail of a refusal for credits): a whole number
+ *  of 0 or more, else none (an older server, an account that is not metered, a value no server sends). */
+export function balanceSeqOf(raw: unknown): number | null {
+  if (!raw || typeof raw !== "object") return null;
+  const seq = (raw as { balance_seq?: unknown }).balance_seq;
+  return typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0 ? seq : null;
+}
+
+/** The number on the verdict shown, when that verdict was asked for the identity the app acts for now; else none. */
+function shownSeq(): number | null {
+  return standing !== null && standing.epoch === identityEpoch() ? standing.seq : null;
+}
+
+/** Whether a verdict numbered `seq`, asked for the identity `epoch`, is newer than the one shown: both carry a number, both are
+ *  for the identity the app acts for now, and this one's is larger. */
+function newerThanShown(seq: number | null, epoch: number): boolean {
+  const shown = shownSeq();
+  return seq !== null && shown !== null && epoch === identityEpoch() && seq > shown;
 }
 
 export function subscribeUsage(fn: () => void): () => void {
@@ -205,14 +230,22 @@ export async function refreshUsage(): Promise<void> {
     const res = await authedFetch(`${server}/usage`);
     if (!res.ok) return;
     const j = (await res.json()) as Partial<UsageState> & { pause_scope?: unknown };
-    if (revision !== balanceRevision) return;
     const raw = j as unknown as Record<string, unknown>;
+    const seq = balanceSeqOf(raw);
+    if (revision !== balanceRevision) {
+      // Something was written into the balance after this reading was sent. It is still taken when the server numbered it above
+      // the verdict shown: it is the newer, whatever arrived first. Then nothing sent before it is taken over it unless
+      // numbered higher still.
+      if (!newerThanShown(seq, epoch)) return;
+      balanceRevision += 1;
+    }
     askedForTheHash = noteDeviceHashAnswer(raw.device_hash === "send", server, epoch);
     // What this reply says about billing counts only for the server and the account it was sent for: one that lands
     // after either changed opens nothing.
     const current = server === apiBase() && epoch === identityEpoch();
     if (current) billingHeard = true;
     if (!j.metered) {
+      standing = null;
       set({ metered: false, over: false, globalPaused: undefined, ...NO_BILLING });
       return;
     }
@@ -223,6 +256,7 @@ export async function refreshUsage(): Promise<void> {
     else if (j.over === true && j.pause_scope === "global") globalPaused = true;
     const billing = current ? billingFields(raw) : NO_BILLING;
     setBillingGrant(grantFor(server, epoch, billing.billing));
+    standing = seq === null ? null : { seq, epoch };
     set({
       metered: true,
       used: Number(j.used ?? 0),
@@ -242,9 +276,10 @@ export async function refreshUsage(): Promise<void> {
   }
 }
 
-/** Reflect a 402 immediately, before the next refresh lands. */
-export function markOverLimit(detail: unknown): void {
+/** A refusal for credits as the balance shows it, with the server's number on it (`seq`), asked for the identity `epoch`. */
+function writeRefusal(detail: unknown, seq: number | null, epoch: number): void {
   balanceRevision += 1;
+  standing = seq === null ? null : { seq, epoch };
   const reservation = unaffordableReservation(detail);
   if (reservation) {
     set({
@@ -286,6 +321,24 @@ export function markOverLimit(detail: unknown): void {
       parseFreeGrant((detail as { free_grant?: unknown } | null)?.free_grant) ??
       (!globalPaused && withoutAnyCredits(limit, state.wallet) ? state.freeGrant : undefined),
   });
+}
+
+/** Reflect a 402 at once, before the next reading lands. `askedUnder` is the identity (./identity.ts) the refused call was
+ *  made for, read when it was sent (left out, the identity of now). A refusal heard after that identity changed is another
+ *  account's and writes nothing; one the server numbered below the verdict shown is older than it and writes nothing either
+ *  (art-daddy/backlog#1020). One numbered the same or higher, or with no number to compare, is written, as it always was.
+ *  Each is reported, as before. */
+export function markOverLimit(detail: unknown, askedUnder: number = identityEpoch()): void {
+  const seq = balanceSeqOf(detail);
+  const shown = shownSeq();
+  if (askedUnder === identityEpoch() && (seq === null || shown === null || seq >= shown))
+    writeRefusal(detail, seq, askedUnder);
+  if (unaffordableReservation(detail)) return;
+  const d = (detail && typeof detail === "object" ? detail : {}) as {
+    used?: number;
+    limit?: number;
+    scope?: string;
+  };
   // Reported HERE rather than at the three 402 call sites: ai.ts and both agent round senders
   // all funnel through this, so one of them growing a fourth caller cannot miss it. A hard stop
   // mid-project is indistinguishable from churn in the funnel otherwise -- the ledger knows, the
@@ -299,11 +352,21 @@ export function markOverLimit(detail: unknown): void {
     .catch(() => undefined);
 }
 
+/** A refusal for credits heard for an order the app took over, or after its result was ready (./creditWall.ts
+ *  creditWallWords). The app cannot place it against what it shows except by the server's number on it, so it is written
+ *  only when numbered above the verdict shown, for the identity it was heard for (`heardUnder`). Nothing is reported, as
+ *  before. */
+export function markIfNewer(detail: unknown, heardUnder: number): void {
+  const seq = balanceSeqOf(detail);
+  if (newerThanShown(seq, heardUnder)) writeRefusal(detail, seq, heardUnder);
+}
+
 /** Drop the balance when the identity goes away — a signed-out or revoked session
  *  must never keep showing the previous account's credits. Billing and the server's answer about the device hash go
  *  with it: they belong to that account (src/api/identity.ts tells everything that holds one). */
 export function clearUsage(): void {
   balanceRevision += 1;
+  standing = null;
   billingHeard = false;
   identityChanged();
   set({

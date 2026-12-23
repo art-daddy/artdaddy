@@ -71,6 +71,7 @@ import { __setExportFlag } from "../api/exportFlags";
 import { SECTIONS, SHORTCUTS, shortcutLabels } from "../timeline/shortcuts";
 import { useChat } from "../store/chat";
 import { creditWallFromBody } from "../api/creditWall";
+import { identityEpoch } from "../api/identity";
 import { clearUsage, refreshUsage } from "../api/usage";
 import BillingNavigator from "../billing/BillingNavigator";
 import { __resetBillingRequests } from "../billing/returnLink";
@@ -788,6 +789,7 @@ describe("Get more credits beside the profile button", () => {
               requested: 200,
             },
           }),
+          identityEpoch(),
         ),
     );
   }

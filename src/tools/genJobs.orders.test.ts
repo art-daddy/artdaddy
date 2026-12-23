@@ -1706,6 +1706,230 @@ describe("round 2 reviewer replays", () => {
       }
     },
   );
+
+  // The same three replays with the server's number on every verdict (art-daddy/backlog#1020). The verdict numbered highest
+  // decides whether the ready transcript is held, whatever order the verdicts arrive in, and the next reading that shows
+  // credit lets it go, once.
+  const numbered = (refusal: (typeof REFUSED)[keyof typeof REFUSED], seq: number) => ({
+    ...refusal,
+    detail: { ...refusal.detail, balance_seq: seq },
+  });
+
+  it.each([
+    { seq: 21, outcome: "is delivered" },
+    { seq: 23, outcome: "stays held until the next reading" },
+  ])(
+    "with numbers: an order the app took over refused for used-up credits at $seq, heard after a live refusal at 22 that left 5: the transcript $outcome",
+    async ({ seq }) => {
+      vi.useFakeTimers();
+      const [old] = await closedMidGeneration("generate_image", { startedBy: "elsewhere" });
+      server.behaviour.pollsUntilDone = 2;
+      server.behaviour.outcome = "failed";
+      server.behaviour.failure = numbered(REFUSED["the credits are used up"], seq);
+      server.seed(ID, "generate_image", "running");
+
+      const oldVerdictMade = deferred<void>();
+      const deliverOldVerdict = deferred<void>();
+      let usageReads = 0;
+      let released = false;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(String(input)).pathname;
+        if (path === "/usage") {
+          if (released) return Response.json({ ...healthy, balance_seq: 24 });
+          return ++usageReads === 1
+            ? Response.json({ ...healthy, balance_seq: 20 })
+            : new Response(null, { status: 503 });
+        }
+        const reply = await server.fetch(input, init);
+        if (path === `/orders/${ID}` && server.orders.get(ID)?.state === "failed") {
+          oldVerdictMade.resolve();
+          await deliverOldVerdict.promise;
+        }
+        return reply;
+      });
+
+      try {
+        await refreshUsage();
+        const wake = waitingForWords();
+        await openProjectJobs(store);
+        await oldVerdictMade.promise;
+        server.behaviour.failure = numbered(REFUSED["one request needs more than is left"], 22);
+        server.behaviour.pollsUntilDone = 1;
+        await expect(
+          callAiProxy("generate_image", {
+            args: { prompt: "another picture" },
+            media: {},
+            order_id: "0123456789abcdef0123456789abcdea",
+          }),
+        ).rejects.toMatchObject({ code: "credit_request_unaffordable" });
+        expect(getUsage()).toMatchObject({ over: false, remaining: 5 });
+
+        deliverOldVerdict.resolve();
+        await whenGenerationsSettle();
+        expect(await pendingMediaState(store, old)).toBe("failed");
+        expect(getUsage()).toMatchObject(
+          seq > 22 ? { over: true, remaining: 0 } : { over: false, remaining: 5 },
+        );
+        wake.settle();
+        await vi.advanceTimersByTimeAsync(SETTLE_WINDOW_MS + 10);
+        expect(wake.delivered).toEqual(seq > 22 ? [] : [continued]);
+        released = true;
+        await refreshUsage();
+        expect(wake.delivered).toEqual([continued]);
+      } finally {
+        deliverOldVerdict.resolve();
+      }
+    },
+  );
+
+  it.each([
+    { late: 13, outcome: "is delivered" },
+    { late: 11, outcome: "stays held until the next reading" },
+  ])(
+    "with numbers: a healthy reading sent before a live used-up refusal at 12 and heard after it, numbered $late: the transcript $outcome",
+    async ({ late }) => {
+      vi.useFakeTimers();
+      server.behaviour.outcome = "failed";
+      server.behaviour.failure = numbered(REFUSED["the credits are used up"], 12);
+      const oldUsageMade = deferred<void>();
+      const deliverOldUsage = deferred<void>();
+      const readings = [10, late, 14];
+      let usageReads = 0;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (new URL(String(input)).pathname !== "/usage") return server.fetch(input, init);
+        const reply = Response.json({ ...healthy, balance_seq: readings[usageReads] });
+        if (++usageReads === 2) {
+          oldUsageMade.resolve();
+          await deliverOldUsage.promise;
+        }
+        return reply;
+      });
+      await refreshUsage();
+      const wake = waitingForWords();
+      const oldUsage = refreshUsage();
+      try {
+        await oldUsageMade.promise;
+        await expect(
+          callAiProxy("generate_image", { args: { prompt: "a picture" }, media: {}, order_id: ID }),
+        ).rejects.toMatchObject({ code: CREDIT_LIMIT });
+        expect(getUsage()).toMatchObject({ over: true, remaining: 0 });
+        deliverOldUsage.resolve();
+        await oldUsage;
+        expect(getUsage()).toMatchObject(
+          late > 12 ? { over: false, remaining: 100 } : { over: true },
+        );
+        wake.settle();
+        await vi.advanceTimersByTimeAsync(SETTLE_WINDOW_MS + 10);
+        expect(wake.delivered).toEqual(late > 12 ? [continued] : []);
+        await refreshUsage();
+        expect(usageReads).toBe(3);
+        expect(wake.delivered).toEqual([continued]);
+      } finally {
+        deliverOldUsage.resolve();
+        await oldUsage;
+      }
+    },
+  );
+
+  it.each(
+    (["off", "live", "unknown"] as const).flatMap((mode) => [
+      { mode, seq: 31, outcome: "is delivered" },
+      { mode, seq: 25, outcome: "stays held until the next reading" },
+    ]),
+  )(
+    "with numbers, billing $mode: this run's order refused for needing more at $seq, after a used-up verdict at 30: the transcript $outcome",
+    async ({ mode, seq }) => {
+      vi.useFakeTimers();
+      server.behaviour.pollsUntilDone = 2;
+      server.behaviour.outcome = "failed";
+      server.behaviour.failure = numbered(REFUSED["one request needs more than is left"], seq);
+
+      const accepted = deferred<void>();
+      const deliverAcceptance = deferred<void>();
+      const usedUp = {
+        ...billingFixtures.samples.usage_billing_off,
+        used: 471,
+        limit: 500,
+        held: 29,
+        remaining: 0,
+        pause_scope: "user",
+        over: true,
+        balance_seq: 30,
+        ...(mode === "live" ? { billing: "live" } : {}),
+      };
+      let usageReads = 0;
+      let released = false;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(String(input)).pathname;
+        if (path === "/usage") {
+          if (released) return Response.json({ ...healthy, balance_seq: 32 });
+          return mode !== "unknown" && ++usageReads === 1
+            ? Response.json(usedUp)
+            : new Response(null, { status: 503 });
+        }
+        if (path === "/ai/generate_image") {
+          const body = JSON.parse(String(init?.body)) as { order_id: string };
+          if (body.order_id === ID) {
+            return Response.json(
+              {
+                detail: {
+                  error: CREDIT_LIMIT,
+                  scope: "user",
+                  used: 471,
+                  limit: 500,
+                  balance_seq: 30,
+                },
+              },
+              { status: 402 },
+            );
+          }
+          const reply = await server.fetch(input, init);
+          accepted.resolve();
+          await deliverAcceptance.promise;
+          return reply;
+        }
+        return server.fetch(input, init);
+      });
+
+      const wake = waitingForWords();
+      try {
+        const {
+          media_refs: [ref],
+        } = await submitImage({ origin: undefined });
+        await accepted.promise;
+        if (mode === "unknown") {
+          await expect(
+            callAiProxy("generate_image", {
+              args: { prompt: "another picture" },
+              media: {},
+              order_id: ID,
+            }),
+          ).rejects.toMatchObject({ code: CREDIT_LIMIT });
+        } else {
+          await refreshUsage();
+        }
+        expect(getUsage()).toMatchObject({ over: true, remaining: 0 });
+
+        deliverAcceptance.resolve();
+        await whenGenerationsSettle();
+        const [job] = await jobs();
+        expect(job).toMatchObject({ status: "failed", charged_credits: 0 });
+        expect(isCreditRefusal(job.error)).toBe(true);
+        expect(await pendingMediaState(store, ref)).toBe("failed");
+        expect(getUsage()).toMatchObject(
+          seq > 30 ? { over: false, remaining: 5 } : { over: true, remaining: 0 },
+        );
+        wake.settle();
+        await vi.advanceTimersByTimeAsync(SETTLE_WINDOW_MS + 10);
+        expect(wake.delivered).toEqual(seq > 30 ? [continued] : []);
+        released = true;
+        await refreshUsage();
+        expect(wake.delivered).toEqual([continued]);
+      } finally {
+        deliverAcceptance.resolve();
+      }
+    },
+  );
 });
 
 describe("a refusal for credits on an order the app takes over", () => {

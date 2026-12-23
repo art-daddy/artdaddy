@@ -55,7 +55,7 @@
       "code": "credit_limit_reached",
       "message": "This needs up to 96 credits and you have 30 left. Nothing was charged.",
       "retryable": false,
-      "detail": { "scope": "user", "used": 120.0, "limit": 150.0, "requested": 96.0, "remaining": 30.0 }
+      "detail": { "scope": "user", "used": 120.0, "limit": 150.0, "requested": 96.0, "remaining": 30.0, "balance_seq": 41 }
     }
   },
   "codes_the_app_acts_on": ["rate_limited", "credit_limit_reached"]
