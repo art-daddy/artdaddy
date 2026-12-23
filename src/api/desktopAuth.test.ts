@@ -628,6 +628,128 @@ describe("refreshDesktopSession", () => {
   });
 });
 
+// An editor that opened before its saved session was confirmed opened for the account this PC was signed in with last
+// time (art-daddy/backlog#224, src/api/earlyStart.ts). The renewal must bring back that account's session or none: what
+// was asked for one account must never go out under another's. And a start after any session trouble waits for the
+// check again, so the hint that lets it open early goes with the trouble.
+describe("a renewal for an editor opened for one account", () => {
+  const HINT = "artdaddy.signin-hint:https://api.example.com";
+  /** A token as the server mints it for `sub`. Unsigned: nothing here verifies it. */
+  const tokenFor = (sub: string) =>
+    `h.${Buffer.from(JSON.stringify({ sub, iat: 1, exp: 4_000_000_000 })).toString("base64url")}.s`;
+  const renewedAs = (sub: string, refresh = `rt-${sub}-2`) =>
+    jsonResponse(200, { access_token: tokenFor(sub), refresh_token: refresh, expires_in: 900 });
+
+  function keychain(saved: string | null) {
+    const kc = { saved, writeFails: false };
+    invoke.mockImplementation(async (cmd: string, args?: { token?: string }) => {
+      if (cmd === "load_refresh_token") return kc.saved;
+      if (cmd === "store_refresh_token") {
+        if (kc.writeFails) throw new Error("keychain write failed");
+        kc.saved = args?.token ?? null;
+      }
+      if (cmd === "clear_refresh_token") kc.saved = null;
+      return undefined;
+    });
+    return kc;
+  }
+
+  it("does not take another account's session: nothing of it is kept, and the sign-in screen comes up", async () => {
+    const kc = keychain("rt-a");
+    localStorage.setItem(HINT, JSON.stringify({ account: "user_a" }));
+    fetchMock.mockResolvedValue(renewedAs("user_b"));
+    const { expectSessionOf, refreshDesktopSession, getAccessToken, getUserId } =
+      await importFresh();
+    expectSessionOf("user_a");
+    await expect(refreshDesktopSession()).resolves.toEqual({
+      status: "invalid",
+      hasStoredSession: false,
+    });
+    expect(getAccessToken()).toBeNull();
+    expect(getUserId()).toBeNull();
+    expect(kc.saved).toBeNull();
+    expect(invoke).not.toHaveBeenCalledWith("store_refresh_token", expect.anything());
+    expect(localStorage.getItem(HINT)).toBeNull();
+  });
+
+  it("takes the session of the account it opened for", async () => {
+    const kc = keychain("rt-a");
+    fetchMock.mockResolvedValue(renewedAs("user_a"));
+    const { expectSessionOf, refreshDesktopSession, getUserId } = await importFresh();
+    expectSessionOf("user_a");
+    await expect(refreshDesktopSession()).resolves.toEqual({
+      status: "refreshed",
+      hasStoredSession: true,
+    });
+    expect(getUserId()).toBe("user_a");
+    expect(kc.saved).toBe("rt-user_a-2");
+  });
+
+  it("takes any account once a session has been current, as a start that did not open early does", async () => {
+    keychain("rt-a");
+    fetchMock.mockResolvedValueOnce(renewedAs("user_a"));
+    const { expectSessionOf, refreshDesktopSession, getUserId } = await importFresh();
+    expectSessionOf("user_a");
+    await refreshDesktopSession();
+    fetchMock.mockResolvedValueOnce(renewedAs("user_b"));
+    await expect(refreshDesktopSession()).resolves.toEqual({
+      status: "refreshed",
+      hasStoredSession: true,
+    });
+    expect(getUserId()).toBe("user_b");
+  });
+
+  it("leaves a token another writer saved meanwhile in the keychain", async () => {
+    const kc = keychain("rt-a");
+    let answer!: (value: ReturnType<typeof jsonResponse>) => void;
+    fetchMock.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    const { expectSessionOf, refreshDesktopSession } = await importFresh();
+    expectSessionOf("user_a");
+    const refreshing = refreshDesktopSession();
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    kc.saved = "rt-of-another-writer";
+    answer(renewedAs("user_b"));
+    await expect(refreshing).resolves.toEqual({ status: "invalid", hasStoredSession: false });
+    expect(kc.saved).toBe("rt-of-another-writer");
+  });
+
+  it("forgets the hint when the saved session is refused", async () => {
+    keychain("rt-a");
+    localStorage.setItem(HINT, JSON.stringify({ account: "user_a" }));
+    fetchMock.mockResolvedValue(jsonResponse(401, { error: "revoked" }));
+    const { refreshDesktopSession } = await importFresh();
+    await expect(refreshDesktopSession()).resolves.toEqual({
+      status: "invalid",
+      hasStoredSession: false,
+    });
+    expect(localStorage.getItem(HINT)).toBeNull();
+  });
+
+  it("forgets the hint when the renewed session could not be saved, since the saved token was spent", async () => {
+    const kc = keychain("rt-a");
+    kc.writeFails = true;
+    localStorage.setItem(HINT, JSON.stringify({ account: "user_a" }));
+    fetchMock.mockResolvedValue(renewedAs("user_a"));
+    const { refreshDesktopSession } = await importFresh();
+    await expect(refreshDesktopSession()).resolves.toEqual({
+      status: "unavailable",
+      hasStoredSession: true,
+    });
+    expect(localStorage.getItem(HINT)).toBeNull();
+  });
+
+  it("forgets the hint at a sign-out and when a sign-in starts", async () => {
+    keychain("rt-a");
+    fetchMock.mockResolvedValue(jsonResponse(200, {}));
+    const { signOutDesktop, startDesktopSignIn } = await importFresh();
+    localStorage.setItem(HINT, JSON.stringify({ account: "user_a" }));
+    await signOutDesktop();
+    expect(localStorage.getItem(HINT)).toBeNull();
+    localStorage.setItem(HINT, JSON.stringify({ account: "user_a" }));
+    await startDesktopSignIn();
+    expect(localStorage.getItem(HINT)).toBeNull();
+  });
+});
 // After an update macOS holds the native keychain read behind a permission dialog until a person
 // answers it, and the app (a different build, so a different code identity) is asked every time. The
 // restore stops waiting after a few seconds, but the native call cannot be cancelled: a second read
