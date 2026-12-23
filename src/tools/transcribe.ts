@@ -650,6 +650,10 @@ class ModelInstall {
 
 /** The install a request for each file joins. */
 const modelDownloads = new Map<string, ModelInstall>();
+/** How many times the person has pressed Cancel on the model's download: a request that was already waiting for the
+ *  model when one was pressed (still looking whether the file is on the disk) is stopped by it, as one that had joined
+ *  the download is, and starts no download of its own. */
+let modelCancels = 0;
 /** Every install that has not ended, of any file, whether a request can still join it or not: one the person stopped
  *  may still be writing its part (a write under way is not taken back), and only its end says it is done. A new install
  *  starts after all of them, so no two downloads ever write at once, and never two to one part file. */
@@ -758,14 +762,20 @@ export async function ensureWhisperModel(
   const spec = injectedSpec ?? WHISPER_MODELS[size];
   if (!spec) throw new Error(`unsupported whisper model '${size}'`);
   const path = whisperModelPath(ctx.store.projectDir, size, spec.file);
+  const cancelsWhenAsked = modelCancels;
   if (await validModel(ctx, path, spec)) return { path, downloaded: false };
+  const key = `${path}\u0000${spec.sha256}`;
+  // The person pressed Cancel while this request was looking for the model: it was waiting for the download, and is told
+  // it was cancelled, in the download's own words. Not the words of a waiter that left (LeftTheDownload): runWhisper
+  // asks again on those, which would start the download the person has just stopped.
+  if (modelCancels !== cancelsWhenAsked)
+    throw new Error(modelCancelledMessage(modelDownloads.get(key)?.received ?? 0, spec.bytes));
   if (!fetchImpl) throw new Error("no network available to download the whisper model");
   if (!ctx.store.canStreamDownload) {
     throw new Error("this platform cannot stream and atomically install the whisper model");
   }
   // Somebody needs the model and it is not here: a Cancel the person pressed earlier is over.
   clearModelDecline();
-  const key = `${path}\u0000${spec.sha256}`;
   const existing = modelDownloads.get(key);
   // One the person stopped that is still ending is not joined: its end is not this request's. This request gets a
   // download of its own after it, which goes on from the part it kept (or finds the model, if the stopped one was
@@ -825,6 +835,7 @@ function afterTheOthers(ahead: readonly ModelInstall[], self: ModelInstall): Pro
  *  What has been downloaded stays, and the next request resumes from it. Whoever was waiting is
  *  told the download was cancelled, in the words {@link modelCancelledMessage} uses. */
 export function cancelModelDownload(): void {
+  modelCancels++;
   // Remembered, so that the launch prefetch does not start it again behind his back (modelDecline.ts).
   declineModel();
   for (const install of installsUnderWay) install.ac.abort();
@@ -835,6 +846,7 @@ export function __resetModelDownloads(): void {
   for (const install of installsUnderWay) install.ac.abort();
   installsUnderWay.clear();
   modelDownloads.clear();
+  modelCancels = 0;
 }
 
 /** What a download left on this PC for later, in closed words: never a path, a name or an address. */

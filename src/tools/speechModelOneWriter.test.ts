@@ -54,9 +54,15 @@ function rig(lateCancel = false) {
   const lastWriteLands = latch();
   const serveTail = latch();
   let holdLastWrite = true;
+  let beforeModelCheck: (() => Promise<void>) | undefined;
   let beforeRename: (() => Promise<void>) | undefined;
   const fs: FsLike = {
     async exists(p) {
+      if (p === path && beforeModelCheck) {
+        const hold = beforeModelCheck;
+        beforeModelCheck = undefined;
+        await hold();
+      }
       return disk.has(p);
     },
     async stat(p) {
@@ -145,6 +151,10 @@ function rig(lateCancel = false) {
     lastWriteBegun,
     lastWriteLands,
     serveTail,
+    /** The next request's look for the model on the disk waits for `hold`. */
+    holdNextModelCheck(hold: () => Promise<void>): void {
+      beforeModelCheck = hold;
+    },
     holdNextPromotion(hold: () => Promise<void>): void {
       beforeRename = hold;
     },
@@ -220,5 +230,46 @@ describe("the speech model's file has one writer at a time", () => {
       installed: r.readInstalled(),
       requestedOffsets: r.offsets,
     }).toEqual({ reply: "available", installed: [...MODEL], requestedOffsets: [0] });
+  });
+});
+
+// The person's Cancel reaches every request that was waiting for the model when it was pressed, also one still looking
+// whether the model is on the disk (a look of several reads, or a whole checksum): it is told the download was cancelled,
+// as one that had joined the download is, and starts no download of its own. A request made after the Cancel may start
+// one (the first test above): somebody asked for the model again.
+describe("the person's Cancel on the speech model's download", () => {
+  it("holds for a request that was still looking for the model when it was pressed: nothing is fetched again", async () => {
+    const r = rig();
+    const first = r.ask();
+    await r.lastWriteBegun.ready;
+
+    const looking = latch();
+    const looked = latch();
+    r.holdNextModelCheck(async () => {
+      looking.release();
+      await looked.ready;
+    });
+    const alreadyLooking = r.ask();
+    await looking.ready;
+    r.cancel();
+    looked.release();
+    await setImmediate();
+
+    r.lastWriteLands.release();
+    expect(await first).toBeInstanceOf(Error);
+    r.serveTail.release();
+    const result = await alreadyLooking;
+
+    expect({
+      reply: told(result),
+      installed: r.readInstalled(),
+      savedPart: r.readPart(),
+      requestedOffsets: r.offsets,
+    }).toEqual({
+      reply: expect.stringMatching(/^speech model download cancelled/),
+      installed: null,
+      savedPart: [1, 2, 3, 4],
+      requestedOffsets: [0],
+    });
   });
 });
