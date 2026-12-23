@@ -4,6 +4,10 @@
 // (--role own, started by the stand-in app, fakeApp.cjs) or another program that holds the port (--role foreign).
 //
 //   node cdpServer.mjs --port <port> --log <file> --role own|foreign [--menu true|false] [--ws-port <port>]
+//     [--drop-menu <n>]
+//
+// --drop-menu: the first n menu questions close the connection instead of being answered, as the client's own 30 s limit
+// does to a busy page.
 //
 // --menu: whether the page answers that its File menu is there. --ws-port: the port the page list points its WebSocket at
 // (another program's, to play a page list that points elsewhere). The own web view prints EXIT when File > Exit is
@@ -21,6 +25,8 @@ const LOG = arg("log");
 const ROLE = arg("role", "foreign");
 const MENU = arg("menu", "true") === "true";
 const WS_PORT = Number(arg("ws-port", PORT));
+let drops = Number(arg("drop-menu", "0"));
+const asksMenu = (e) => /querySelectorAll\('button'\)/.test(e) && /'File'/.test(e);
 const log = (line) =>
   appendFileSync(LOG, `${JSON.stringify({ at: Date.now(), role: ROLE, ...line })}\n`);
 
@@ -36,8 +42,7 @@ function answer(msg, conn) {
   log(line);
   if (msg.method === "Runtime.evaluate") {
     const e = String(p.expression ?? "");
-    if (/querySelectorAll\('button'\)/.test(e) && /'File'/.test(e))
-      return { result: { type: "boolean", value: MENU } };
+    if (asksMenu(e)) return { result: { type: "boolean", value: MENU } };
     for (const [text, at] of Object.entries(AT))
       if (e.includes(JSON.stringify(text)))
         return { result: { type: "object", value: { ...at, disabled: false } } };
@@ -141,6 +146,11 @@ server.on("upgrade", (req, socket) => {
       if (f.opcode === 9) socket.write(frame(f.payload, 10));
       if (f.opcode !== 1) continue;
       const msg = JSON.parse(f.payload.toString("utf8"));
+      if (drops > 0 && asksMenu(String(msg.params?.expression ?? ""))) {
+        drops -= 1;
+        socket.destroy();
+        return;
+      }
       socket.write(frame(Buffer.from(JSON.stringify({ id: msg.id, result: answer(msg, conn) }))));
     }
   });

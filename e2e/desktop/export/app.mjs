@@ -164,16 +164,25 @@ export class App {
     this.exitedAt = null;
     child.on("exit", () => (this.exitedAt = performance.now()));
     const { connectPage } = await import("./cdp.mjs");
-    const d = await connectPage(CDP_PORT, 90_000, () => !this.running());
     // Kept before the menu shows, so a clean-up after a start that never finished can still reach the page.
-    this.d = d;
-    await d.waitFor(
-      `[...document.querySelectorAll('button')].some(b => (b.innerText ?? '').trim() === 'File')`,
-      menuMs,
-    );
+    this.d = await connectPage(CDP_PORT, 90_000, () => !this.running());
+    // Not Driver.waitFor, which stays on one connection: a call over 30 s closes it for good, so each look goes
+    // through alive().
+    const menu = `[...document.querySelectorAll('button')].some(b => (b.innerText ?? '').trim() === 'File')`;
+    const end = Date.now() + menuMs;
+    for (let last; ; await sleep(120)) {
+      try {
+        if (await (await this.alive()).eval(menu)) break;
+      } catch (e) {
+        last = e;
+      }
+      const why = last ? ` (${last.message})` : "";
+      if (!this.running()) throw new Error(`the app exited before its menu showed${why}`);
+      if (Date.now() > end) throw new Error(`timed out after ${menuMs} ms waiting for the menu${why}`);
+    }
     const ms = Math.round(performance.now() - t0);
     this.launches.push({ label, pid: child.pid, ms, at: new Date().toISOString() });
-    return { d, ms };
+    return { d: this.d, ms };
   }
 
   /** The page driver, connected again when the CDP transport has closed itself: scripts/cdp.mjs closes the connection
