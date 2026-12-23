@@ -11,7 +11,9 @@
 // - OUTCOME GUARDS render. Each command's picture just before the encoder (its inputs and graph, its mapped video to framemd5; never the encoded
 //   file, which the encoder's threads change from run to run) goes through the shipped ffmpeg: the masks give today's pictures bit for bit, every
 //   frame is there and moves, a mask one frame early gives other pictures (so the comparison can fail), and a whip costs under half of today's
-//   processor time.
+//   processor time. One exception: a recording that changes size inside the window makes ffmpeg rebuild its graph at the change, and which of
+//   the window's earlier frames come out is then left to its threads, in today's way too (art-daddy/backlog#1100). Those frames are left out
+//   of the comparison, every other frame stays bit for bit, and a mask that replaces the alpha (#296's first fault) is shown to fail it.
 // - ROUTE CHECKS read the plans and render nothing: which clips and dips took a mask, one for each full-frame geq it replaced. They catch a silent
 //   return to the `geq`, and prove nothing about pixels.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/leanTransitions.smoke.e2e.ts
@@ -146,6 +148,9 @@ interface Variant {
   cut?: number;
   /** The incoming clip's first source frame (6 unless said). */
   sourceIn?: number;
+  /** The timeline frame where the incoming file first shows a new picture size. ffmpeg rebuilds its graph there, and the window's frames
+   *  before it come out as its threads happen to run, in today's way as much as with the masks (CI saw 4 of them change; art-daddy/backlog#1100). */
+  rebuildAt?: number;
   /** The canvas (96x54 unless said). */
   canvas?: [number, number];
   /** The clips sit on a second track over a full-length clip (a blend mode needs a picture under it). */
@@ -181,6 +186,8 @@ const VARIANTS: Variant[] = [
     name: "a recording that changes size inside the window",
     b: () => media.varying,
     sourceIn: 27,
+    // its square frames start at source frame 30: timeline frame 30 + (30 - 27)
+    rebuildAt: 33,
   },
   { name: "a rotated phone recording on a 9:16 canvas", b: () => media.rotated, canvas: [54, 96] },
   { name: "its own alpha", b: () => media.alpha, masked: () => false },
@@ -194,6 +201,8 @@ interface Shape {
   clip: boolean;
   /** The dip's colour layer took the mask. */
   dip: boolean;
+  /** Timeline frames [from, to) that two runs of the same text may give differently (Variant.rebuildAt); the comparisons leave them out. */
+  unsettled?: readonly [number, number];
 }
 
 /** Two clips on a 96x54 canvas, the second coming in over 12 frames, as the variant says. */
@@ -206,6 +215,8 @@ function shapeOf(kind: TransitionKind, v: Variant): Shape {
     kind,
     clip: v.masked?.(kind) ?? true,
     dip: kind === "dip-to-black" || kind === "dip-to-white",
+    // from the window's first frame (half of its 12 frames before the cut) to the rebuild
+    ...(v.rebuildAt === undefined ? {} : { unsettled: [cut - 6, v.rebuildAt] as const }),
     timeline: () => {
       // Read when the plan is made: the files are named in beforeAll, after the shapes are.
       const a = fps === 30 ? media : { ...media, a: media.a2997, b: media.b2997 };
@@ -274,6 +285,15 @@ const counted = (
   pattern: RegExp,
   edit: (text: string) => string = (text) => text,
 ): number => graphs(plan).reduce((n, graph) => n + count(edit(graph), pattern), 0);
+/** Each command's framemd5 lines without those whose time (the third field, in frames) falls in the shape's unsettled span. */
+const settled = (shape: Shape, frames: string[][]): string[][] =>
+  frames.map((lines) =>
+    lines.filter((line) => {
+      const [from, to] = shape.unsettled ?? [0, 0];
+      const pts = Number(line.split(",")[2]);
+      return !(pts >= from && pts < to);
+    }),
+  );
 
 interface Pictures {
   /** Each command's framemd5 lines. */
@@ -322,16 +342,21 @@ async function render(
   return pictures;
 }
 
+/** #296's first fault put back: each clip mask replaces the picture's alpha (the blend keeps its second input, the mask, on the alpha
+ *  plane) instead of taking the smaller of the two, so a see-through bar takes the mask's alpha. */
+const masksReplaceAlpha = (text: string): string =>
+  text.replace(/(\[xfmask\d+\])blend=c3_mode=darken:/g, "$1blend=c3_mode=normal:c3_opacity=0:");
+
 const renders = new Map<string, Promise<Pictures>>();
-/** A shape's pictures with its masks, with them read back into today's `geq`s, or with every mask one frame early; each rendered once. */
-function pictures(shape: Shape, arm: "masked" | "today" | "early"): Promise<Pictures> {
+const ARMS = { masked: undefined, today: todaysText, early: masksEarly, opaque: masksReplaceAlpha };
+/** A shape's pictures with its masks, with them read back into today's `geq`s, with every mask one frame early, or with masks that
+ *  replace the alpha; each rendered once. */
+function pictures(shape: Shape, arm: keyof typeof ARMS): Promise<Pictures> {
   const tag = `${shape === CARD ? "card" : SHAPES.indexOf(shape)}-${arm}`;
   if (!renders.has(tag))
     renders.set(
       tag,
-      planOf(shape).then((plan) =>
-        render(plan, tag, arm === "today" ? todaysText : arm === "early" ? masksEarly : undefined),
-      ),
+      planOf(shape).then((plan) => render(plan, tag, ARMS[arm])),
     );
   return renders.get(tag)!;
 }
@@ -359,7 +384,24 @@ describe("art-daddy/backlog#772 outcome guards: the pictures before the encoder,
       expect(lines.length).toBeGreaterThanOrEqual(59);
       // ...and the frames move: the films are in them
       expect(new Set(lines.map((line) => line.split(",").pop())).size).toBeGreaterThan(10);
-      expect(masked.frames).toEqual(today.frames);
+      // a size change inside the window: its frames before the change are left out (Variant.rebuildAt), and nothing else
+      const compared = settled(shape, masked.frames);
+      expect(compared.flat().length < lines.length).toBe(shape.unsettled !== undefined);
+      expect(compared).toEqual(settled(shape, today.frames));
+    },
+    180_000,
+  );
+
+  // A dip to black is left out: its black covers the outgoing picture wherever the bars are, so the fault shows nothing there.
+  it.each(SHAPES.filter((s) => s.unsettled && s.clip && s.kind !== "dip-to-black"))(
+    "$name: a mask that replaces the alpha gives other pictures in the frames still compared",
+    async (shape) => {
+      const plan = await planOf(shape);
+      const replaced = /\[xfmask\d+\]blend=c3_mode=normal:c3_opacity=0:enable=/g;
+      expect(counted(plan, replaced, masksReplaceAlpha)).toBe(counted(plan, CLIP_MASK));
+      const opaque = await pictures(shape, "opaque");
+      const today = await pictures(shape, "today");
+      expect(settled(shape, opaque.frames)).not.toEqual(settled(shape, today.frames));
     },
     180_000,
   );
