@@ -433,32 +433,57 @@ describe("what is kept of a file, and its run at the width its language needs, n
 
 // art-daddy/backlog#278's regression test (the design of #318, section 4): a music-only file must not cost a beam-5 re-run.
 // The engine is scripted as the one the app ships with our patch, as the app uses it (speechVoiceFilter.ts, masking): the
-// filter runs alone first (`--vad-spans-only`) and writes where it heard voice; a file with voice is then decoded as before
-// the filter. Each answer is the patched engine's own, captured once in the lab on the #278 music recipe and on 64.6 s of
-// English speech (__fixtures__/whisper/vad/mask, README.md there says how). An engine asked to decode the music answers
-// what the shipped engine printed for it (Sinhala at p = 0.23, gibberish). On a build without the filter the music is
-// decoded twice on a PC whose language is English (greedy refused for Sinhala, then beam 5) and its gibberish is kept.
+// filter runs first in a launch of its own and writes where it heard voice; a file with voice is then decoded as before
+// the filter. For a run whose language is left to the engine, as here, that launch also detects each file's language in
+// its voice (`-dl`, art-daddy/backlog#325) and the decode is told it. Each answer is the patched engine's own, captured in
+// the lab on the #278 music recipe and on 64.6 s of English speech (__fixtures__/whisper/vad/mask, README.md there says
+// how). An engine asked to decode the music answers what the shipped engine printed for it (Sinhala at p = 0.23,
+// gibberish). On a build without the filter the music is decoded twice on a PC whose language is English (greedy refused
+// for Sinhala, then beam 5) and its gibberish is kept.
 const MASK = (name: string): string =>
   readFileSync(path.join(__dirname, "__fixtures__", "whisper", "vad", "mask", name), "utf8");
 const MUSIC_SPANS: unknown = JSON.parse(MASK("spans-music.json"));
 const MUSIC_SPANS_STDERR = MASK("spans-music.stderr.txt");
 const SPEECH_SPANS: unknown = JSON.parse(MASK("spans-speech.json"));
 const SPEECH_SPANS_STDERR = MASK("spans-speech.stderr.txt");
+const MUSIC_HEARD: unknown = JSON.parse(MASK("dl-music.json"));
+const MUSIC_HEARD_STDERR = MASK("dl-music.stderr.txt");
+const SPEECH_HEARD: unknown = JSON.parse(MASK("dl-speech.json"));
+const SPEECH_HEARD_STDERR = MASK("dl-speech.stderr.txt");
 const SPEECH_DECODED: unknown = JSON.parse(MASK("plain-speech.json"));
 const SPEECH_DECODED_STDERR = MASK("plain-speech.stderr.txt");
-const filterAlone = (args: readonly string[]): boolean => args.includes("--vad-spans-only");
+/** The filter's own launch: the filter alone, or the filter and each file's language (`-dl`). */
+const filterAlone = (args: readonly string[]): boolean =>
+  args.includes("--vad-spans-only") || args.includes("-dl");
+/** The language a launch is told: "auto" leaves it to the engine. */
+const toldOf = (args: readonly string[]): string | undefined => args[args.indexOf("-l") + 1];
 
 describe("music with no voice, with the voice filter (art-daddy/backlog#278)", () => {
   const engine =
     (speech: boolean) =>
     (_: number, args: string[]): Say =>
-      filterAlone(args)
+      args.includes("-dl")
         ? speech
-          ? { language: "", text: "", json: SPEECH_SPANS, stderr: SPEECH_SPANS_STDERR }
-          : { language: "", text: "", json: MUSIC_SPANS, stderr: MUSIC_SPANS_STDERR }
-        : speech
-          ? { language: "en", text: "", json: SPEECH_DECODED, stderr: SPEECH_DECODED_STDERR }
-          : { language: "si", text: GIBBERISH, stderr: MUSIC };
+          ? { language: "", text: "", json: SPEECH_HEARD, stderr: SPEECH_HEARD_STDERR }
+          : { language: "", text: "", json: MUSIC_HEARD, stderr: MUSIC_HEARD_STDERR }
+        : filterAlone(args)
+          ? speech
+            ? { language: "", text: "", json: SPEECH_SPANS, stderr: SPEECH_SPANS_STDERR }
+            : { language: "", text: "", json: MUSIC_SPANS, stderr: MUSIC_SPANS_STDERR }
+          : speech
+            ? {
+                language: "en",
+                text: "",
+                json: SPEECH_DECODED,
+                // A decode told its language detects none, so it prints no line of how sure it is of one.
+                stderr:
+                  toldOf(args) === "auto"
+                    ? SPEECH_DECODED_STDERR
+                    : SPEECH_DECODED_STDERR.split("\n")
+                        .filter((l) => !l.startsWith("whisper_full_with_state: auto-detected"))
+                        .join("\n"),
+              }
+            : { language: "si", text: GIBBERISH, stderr: MUSIC };
 
   it("costs one launch, remembers no language, and is kept as no speech", async () => {
     __setExportFlag("speech_voice_filter" as never, true);
@@ -488,6 +513,8 @@ describe("music with no voice, with the voice filter (art-daddy/backlog#278)", (
     // The filter heard each file once; the only decode is the speech's, at greedy.
     expect(r.launches.map(filterAlone)).toEqual([true, true, false]);
     expect(r.launches.filter((a) => !filterAlone(a)).map(beamOf)).toEqual([GREEDY_BEAM]);
+    // In the language that launch heard in its voice, not left to the decode (art-daddy/backlog#325).
+    expect(r.launches.filter((a) => !filterAlone(a)).map(toldOf)).toEqual(["en"]);
     expect(words(next).join(" ")).toContain("vegetable");
     expect(next.language).toBe("en");
     expect(lastSpeechLanguage()).toBe("en");

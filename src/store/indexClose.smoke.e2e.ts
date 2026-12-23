@@ -133,9 +133,13 @@ describe("closing a project while its indexer transcribes (4i)", () => {
         }
         await new Promise((r) => setTimeout(r, 250));
       }
-      // The filter alone first (the project closed as it started), then the decode: whisper ran to its end both
-      // times, not killed by the close...
-      expect(launches.map((a) => a.includes("--vad-spans-only"))).toEqual([true, false]);
+      // The filter's own launch first (the project closed as it started; the index's run leaves the language to the engine,
+      // so that launch also hears it: art-daddy/backlog#325), then the decode: whisper ran to its end both times, not
+      // killed by the close...
+      expect(launches.map((a) => a.includes("--vad-spans-only") || a.includes("-dl"))).toEqual([
+        true,
+        false,
+      ]);
       expect(whisper.map((r) => r.code)).toEqual([0, 0]);
       // ...its words are kept, and another project reads them without running anything...
       expect(words).toEqual(expect.arrayContaining(["quick", "brown", "fox", "closed"]));

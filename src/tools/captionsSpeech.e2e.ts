@@ -344,12 +344,15 @@ describe.skipIf(!spoken)("captions say what was spoken, in order and on time", (
     expect(Array.isArray(clips[0].no_speech), "the transcript carries what the filter heard").toBe(
       true,
     );
-    // The launches made here (none when an earlier describe kept the file's words): the filter alone first, then the
-    // decode, which carries none of it (masking, speechVoiceFilter.ts). An engine without our patch writes no record of
-    // the filter, and the file is decoded as before it.
+    // The launches made here (none when an earlier describe kept the file's words): the filter's own launch first, then
+    // the decode, which carries none of it (masking, speechVoiceFilter.ts). That launch runs the filter alone, or, for a
+    // run whose language is left to the engine, the filter and the language it hears in the voice (`-dl`,
+    // art-daddy/backlog#325). An engine without our patch writes no record of the filter, and the file is decoded as
+    // before it.
     expect(launches.length).toBeLessThanOrEqual(2);
     if (launches.length > 0) {
-      expect(launches[0]).toContain("--vad-spans-only");
+      expect(launches[0]).toContain("--vad");
+      expect(["--vad-spans-only", "-dl"].filter((f) => launches[0].includes(f))).toHaveLength(1);
       for (const a of launches.slice(1)) expect(a).not.toContain("--vad");
     }
   });

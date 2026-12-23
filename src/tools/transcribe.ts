@@ -83,6 +83,7 @@ import {
 import { exportFlag, speechModelSources } from "../api/exportFlags";
 import {
   decodeFrom,
+  decodeLanguageOf,
   isPinnedVoiceModel,
   paceSeconds,
   prepassTimeoutMs,
@@ -93,6 +94,8 @@ import {
   voiceFilterArgs,
   voiceFilterCacheKey,
   voiceHeardOf,
+  voiceLanguageArgs,
+  voiceLanguageTimeoutMs,
   wordsInVoice,
   wordTimesInVoice,
   type Span,
@@ -2266,6 +2269,11 @@ class VoiceFilterRefused extends TranscriptionFailure {
  *  failed): no launch carries the filter any more. An update brings a new engine and a new session. */
 let engineUnpatched = false;
 
+/** This session's launch that runs the filter and detects each file's language from its voice (speechVoiceFilter.ts,
+ *  `voiceLanguageArgs`) failed or went past its time: runs whose language is left to the engine go back to the filter
+ *  alone and a language detected by the decode, as before that launch existed. The filter itself stays on. */
+let languageFromVoiceOff = false;
+
 /** Where the installer's copy of the voice filter's model is, once this session has looked: its path when it is the
  *  pinned file, null when it is missing or another file. Looked at once a session (the installer's files do not change
  *  while the app runs). */
@@ -2277,7 +2285,14 @@ const reportedVoiceFilter = new Set<string>();
 /** Tell the app's error reports, once a session for each kind, why a launch goes without the voice filter. Only the kind
  *  leaves the machine: never a path. */
 function reportVoiceFilter(
-  kind: "model_missing" | "model_wrong" | "engine_unpatched" | "filter_failed" | "filter_timeout",
+  kind:
+    | "model_missing"
+    | "model_wrong"
+    | "engine_unpatched"
+    | "filter_failed"
+    | "filter_timeout"
+    | "language_failed"
+    | "language_timeout",
 ): void {
   if (reportedVoiceFilter.has(kind)) return;
   reportedVoiceFilter.add(kind);
@@ -2290,6 +2305,10 @@ function reportVoiceFilter(
       "the speech engine's launch that runs it alone failed, so transcription runs without it",
     filter_timeout:
       "the speech engine's launch that runs it alone went past its time and was stopped, so transcription runs without it",
+    language_failed:
+      "the speech engine's launch that runs it and detects the language failed, so the language is detected as before",
+    language_timeout:
+      "the speech engine's launch that runs it and detects the language went past its time and was stopped, so the language is detected as before",
   }[kind];
   reportAppError(`speech_voice_filter_${kind}: ${why}`);
 }
@@ -2347,6 +2366,7 @@ async function filterMayHear(ctx: ClientToolContext): Promise<boolean> {
 /** Tests only: a session that has not looked for the filter's model, met no unpatched engine and reported nothing. */
 export function __resetVoiceFilter(): void {
   engineUnpatched = false;
+  languageFromVoiceOff = false;
   voiceModel = null;
   reportedVoiceFilter.clear();
 }
@@ -2504,9 +2524,10 @@ async function engineFor(
   const launch = async (
     cpuOnly: boolean,
     afterCrash: boolean,
-    /** For the launch that runs the filter alone over the run's files (masking): the filter's model, and how long the
-     *  launch may go before it is stopped (speechVoiceFilter.ts, `prepassTimeoutMs`). */
-    filterAlone?: { model: string; timeoutMs: number },
+    /** For a launch of the filter's own over the run's files, before the decode (masking): what it is asked after the
+     *  files (the filter alone, or the filter and each file's language: speechVoiceFilter.ts, `spansOnlyArgs` and
+     *  `voiceLanguageArgs`), and how long it may go before it is stopped. */
+    first?: { args: string[]; timeoutMs: number },
   ): Promise<EngineRun> => {
     // THE place whisper-cli is started (the test "where the engine is started" in speechModelRun.test.ts walks the
     // sources for any other). The model file `args` name says which path it may take: a file the manifest restricts
@@ -2516,17 +2537,13 @@ async function engineFor(
     // (speechEngineStart.ts): every caller is answered with that refusal, and nothing is launched.
     const refused = engineRefusedNow();
     if (refused) throw new SpeechEngineUnavailableError(refused);
-    const base = filterAlone === undefined ? decoding : filesOf(decoding);
+    const base = first === undefined ? decoding : filesOf(decoding);
     const onProcessor = enginePath(base, cpuOnly);
     // The voice filter (speechVoiceFilter.ts), decided here so that every launch of every run carries it while it may run:
     // the first, the one after a crash of the graphics chip (`-ng`) and the one made again without the alignment. When
-    // the filter runs alone first (masking), that launch is the filter's and the decode carries none of it.
+    // the filter runs first in a launch of its own (masking), that launch is the filter's and the decode carries none of it.
     const filter =
-      filterAlone === undefined
-        ? filterOn
-          ? await voiceFilterLaunchArgs(ctx)
-          : []
-        : spansOnlyArgs(filterAlone.model);
+      first === undefined ? (filterOn ? await voiceFilterLaunchArgs(ctx) : []) : first.args;
     const id = `whisper-${scratchToken()}`;
     jobs.push(id);
     // Decided here, at the spawn, from the path this launch takes and the audio it will be handed (speechWordTimes.ts).
@@ -2555,13 +2572,13 @@ async function engineFor(
     checkLaunch(run);
     const own = new AbortController();
     const both = eitherSignal(ctx.signal, own.signal);
-    // The filter alone prints no progress, so the live check never stops it: it has a time of its own instead.
+    // A launch of the filter's own prints no progress, so the live check never stops it: it has a time of its own instead.
     let timedOut = false;
-    const timer = filterAlone
+    const timer = first
       ? setTimeout(() => {
           timedOut = true;
           own.abort();
-        }, filterAlone.timeoutMs)
+        }, first.timeoutMs)
       : undefined;
     const watch = watchSpeechRun({
       ...info,
@@ -2585,10 +2602,10 @@ async function engineFor(
               lane: id,
               program: "whisper-cli",
               args: run,
-              // The filter alone is a job of its own kind: a page that takes it over after a crash lets it go and never
-              // finishes it as a transcript, which it is not.
+              // A launch of the filter's own is a job of its own kind: a page that takes it over after a crash lets it go
+              // and never finishes it as a transcript, which it is not.
               meta: {
-                ...((filterAlone ? prepassMetaOf(meta) : { ...meta }) as unknown as Record<
+                ...((first ? prepassMetaOf(meta) : { ...meta }) as unknown as Record<
                   string,
                   unknown
                 >),
@@ -2644,25 +2661,81 @@ async function engineFor(
     if (failed) await sup?.forget(failed).catch(() => undefined);
     return launch(cpuOnly, afterCrash);
   };
-  /** Masking (speechVoiceFilter.ts, `spansFirst`): the filter alone, in a launch of its own over the run's files, before
-   *  the decode. A file it heard no voice in gets its no-speech output at once and leaves the decode; when no file had
-   *  voice nothing is decoded, and that launch is the run (`done`). A file it wrote no record of (one it could not read)
-   *  is decoded as before the filter, and the other files keep what it heard in them. An engine that wrote no record of
-   *  any file is one without our patch (it reads the filter's flag as an unknown argument, prints its usage and exits 0),
-   *  and a launch of the filter that failed or went past its time is one whose filter cannot run here: either way the run
-   *  is decoded as before the filter, the session's launches go without it, and that is reported once. A person's Cancel
-   *  is the run's end, as for any launch. Null when the filter does not run first. */
+  /** Masking (speechVoiceFilter.ts, `spansFirst`): the filter, in a launch of its own over the run's files, before the
+   *  decode. A file it heard no voice in gets its no-speech output at once and leaves the decode; when no file had voice
+   *  nothing is decoded, and that launch is the run (`done`). A file it wrote no record of (one it could not read) is
+   *  decoded as before the filter, and the other files keep what it heard in them. A person's Cancel is the run's end, as
+   *  for any launch. Null when the filter does not run first.
+   *
+   *  When the run's language is left to the engine, that launch also detects each file's language in its voice
+   *  (art-daddy/backlog#325, speechVoiceFilter.ts `voiceLanguageArgs`), so a long intro of music never decides it. When
+   *  every file with voice was heard in one language, the run is decoded in that language from the start of each file,
+   *  and the engine's certainty of it, which a decode told its language does not print, is read from that launch
+   *  (`voiceLanguage`); otherwise the decode detects the language, as before that launch existed. When that launch failed
+   *  or went past its time, the run goes on as before it existed, with the filter alone, and so do the session's runs
+   *  after it (said once). One that ended well and wrote no record of any file is an engine without our patch, as below.
+   *
+   *  The filter alone: an engine that wrote no record of any file is one without our patch (it reads the filter's flag as
+   *  an unknown argument, prints its usage and exits 0), and a launch of it that failed or went past its time is one whose
+   *  filter cannot run here: either way the run is decoded as before the filter, the session's launches go without it, and
+   *  that is reported once. */
   const filterFirst = async (): Promise<{ done: EngineRun | null } | null> => {
     if (!filterOn || !spansFirst()) return null;
     const model = await voiceFilterModelNow(ctx);
     if (!model) return null;
     const items = meta.kind === "transcripts" ? meta.items : [meta];
     const audioS = info.spanS ?? (await secondsHeard(ctx, decoding));
-    const launched = jobs.length;
-    const run = await launch(true, false, { model, timeoutMs: prepassTimeoutMs(audioS) });
-    // The filter alone is over: its job is let go before the decode takes over, so a page that takes the run over after a
-    // crash finds the decode's job alone, never two that share one scratch name.
-    if (jobs.length > launched) await retire(jobs[jobs.length - 1]);
+    const heardOf = async (): Promise<Array<FilterHeard | null>> => {
+      const heard: Array<FilterHeard | null> = [];
+      for (const m of items) heard.push(await filterOutput(ctx.store, m));
+      return heard;
+    };
+    if (!languageFromVoiceOff && optionValue(decoding, "-l") === "auto") {
+      const threads = optionValue(decoding, "-t");
+      const asked = {
+        args: [...(threads === null ? [] : ["-t", threads]), ...voiceLanguageArgs(model)],
+        timeoutMs: voiceLanguageTimeoutMs(audioS, items.length),
+      };
+      // On the path the decode takes, since it detects what the decode would have: a crash of the chip is met as the
+      // decode meets one, by the same launch on the processor, which then keeps the chip off for the decode too.
+      const cpuOnly = chipHeld || enginePath(decoding, false);
+      let run = await launchFirst(cpuOnly, false, asked);
+      if (!stopped.by && !ctx.signal?.aborted && !cpuOnly && !run.timedOut && isGpuCrash(run)) {
+        const crashed = run;
+        run = await launchFirst(true, true, asked);
+        if (!stopped.by && !ctx.signal?.aborted) {
+          const worked = run.code === 0 && !run.timedOut;
+          if (worked) {
+            holdCpuOnly(crashed.code);
+            chipHeld = true;
+          }
+          reportGpuCrash(crashed.code, worked);
+        }
+      }
+      if (stopped.by || ctx.signal?.aborted) return { done: run };
+      if (!run.timedOut && engineCouldNotStart(run)) return { done: run };
+      if (!run.timedOut && run.code === 0) {
+        const heard = await heardOf();
+        if (heard.every((h) => h === null)) {
+          engineUnpatched = true;
+          reportVoiceFilter("engine_unpatched");
+          return null;
+        }
+        const language = decodeLanguageOf(
+          heard.map((h) => ({ record: h?.record ?? null, language: h?.language ?? null })),
+        );
+        return settleFirst(run, items, heard, language ? { language, stderr: run.stderr } : null);
+      }
+      languageFromVoiceOff = true;
+      reportVoiceFilter(run.timedOut ? "language_timeout" : "language_failed");
+      // Nothing it may have written before it ended is read as the filter's.
+      for (const m of items)
+        await ctx.store.remove(`${filterOutputOf(m.scratch)}.json`).catch(() => undefined);
+    }
+    const run = await launchFirst(true, false, {
+      args: spansOnlyArgs(model),
+      timeoutMs: prepassTimeoutMs(audioS),
+    });
     if (stopped.by || ctx.signal?.aborted) return { done: run };
     if (run.timedOut || (!engineCouldNotStart(run) && run.code !== 0)) {
       engineUnpatched = true;
@@ -2670,13 +2743,35 @@ async function engineFor(
       return null;
     }
     if (engineCouldNotStart(run)) return { done: run };
-    const heard: Array<{ speech: unknown; record: SpeechRecord } | null> = [];
-    for (const m of items) heard.push(await filterOutput(ctx.store, m));
+    const heard = await heardOf();
     if (heard.every((h) => h === null)) {
       engineUnpatched = true;
       reportVoiceFilter("engine_unpatched");
       return null;
     }
+    return settleFirst(run, items, heard, null);
+  };
+  /** A launch of the filter's own, over the run's files. It is over once this returns: its job is let go before the
+   *  decode takes over, so a page that takes the run over after a crash finds the decode's job alone, never two that share
+   *  one scratch name. */
+  const launchFirst = async (
+    cpuOnly: boolean,
+    afterCrash: boolean,
+    first: { args: string[]; timeoutMs: number },
+  ): Promise<EngineRun> => {
+    const launched = jobs.length;
+    const run = await launch(cpuOnly, afterCrash, first);
+    if (jobs.length > launched) await retire(jobs[jobs.length - 1]);
+    return run;
+  };
+  /** The decode after a launch of the filter's own (`run`) that wrote what it `heard` in the run's `items`, and, when every
+   *  file with voice was heard in one language, that language and what the launch printed of it (`known`). */
+  const settleFirst = async (
+    run: EngineRun,
+    items: readonly TranscriptJobMeta[],
+    heard: ReadonlyArray<FilterHeard | null>,
+    known: { language: string; stderr: string } | null,
+  ): Promise<{ done: EngineRun | null }> => {
     heardFirst = new Set(items.filter((_, i) => heard[i] !== null));
     const silent = new Set<number>();
     for (const [i, m] of items.entries()) {
@@ -2689,18 +2784,29 @@ async function engineFor(
       );
     }
     if (silent.size === items.length) return { done: run };
-    // A file whose voice starts late is decoded from where it starts, from an extract of its own, so a long intro does not
-    // decide the language of the speech after it (speechVoiceFilter.ts, `decodeFrom`).
-    for (const [i, m] of items.entries()) {
-      const h = heard[i];
-      const fromS = !h || silent.has(i) ? 0 : decodeFrom(voiceHeardOf(h.record));
-      const wav = nthFile(decoding, i);
-      if (fromS <= 0 || wav === null) continue;
-      const late = `${wav.replace(/\.wav$/i, "")}.from${Math.round(fromS * 1000)}.wav`;
-      lates.push({ wav, late, fromS });
-      m.decodedFromMs = Math.round(fromS * 1000);
-      m.wavs = [...m.wavs, late];
-      decoding = withFile(decoding, i, late);
+    if (known) {
+      // Decoded in the language heard in the voice, from the start of each file. The engine's certainty of it is that
+      // launch's, file by file, which the decode, told the language, does not print.
+      decoding = withLanguage(decoding, known.language);
+      for (const [i, m] of items.entries()) {
+        if (silent.has(i)) continue;
+        const call = languageCallOf(known.stderr, m, known.language, meta.kind === "transcripts");
+        m.voiceLanguage = { language: known.language, p: call?.p ?? null };
+      }
+    } else {
+      // A file whose voice starts late is decoded from where it starts, from an extract of its own, so a long intro does
+      // not decide the language of the speech after it (speechVoiceFilter.ts, `decodeFrom`).
+      for (const [i, m] of items.entries()) {
+        const h = heard[i];
+        const fromS = !h || silent.has(i) ? 0 : decodeFrom(voiceHeardOf(h.record));
+        const wav = nthFile(decoding, i);
+        if (fromS <= 0 || wav === null) continue;
+        const late = `${wav.replace(/\.wav$/i, "")}.from${Math.round(fromS * 1000)}.wav`;
+        lates.push({ wav, late, fromS });
+        m.decodedFromMs = Math.round(fromS * 1000);
+        m.wavs = [...m.wavs, late];
+        decoding = withFile(decoding, i, late);
+      }
     }
     decoding = withoutFiles(decoding, silent);
     return { done: null };
@@ -2747,29 +2853,42 @@ interface ScratchIO {
   appCache(): Promise<AppCache | null>;
 }
 
-/** Where the launch that runs the voice filter alone writes what it heard in one file (masking): beside the file's own
- *  output, under the run's scratch name. */
+/** Where a launch of the voice filter's own writes what it heard in one file (masking): beside the file's own output, under
+ *  the run's scratch name. */
 const filterOutputOf = (scratch: string): string => `${scratch}.voice`;
 
-/** What the launch that ran the voice filter alone wrote for one file of the run: the `speech` block as the engine wrote
- *  it and as read (speechVoiceFilter.ts, `readSpeechRecord`), or null when it wrote none that can be read. */
+/** What a launch of the voice filter's own wrote for one file of the run: the `speech` block as the engine wrote it and as
+ *  read (speechVoiceFilter.ts, `readSpeechRecord`), and the language the launch that also detects it heard in the file's
+ *  voice (null from the filter alone, and for a file it heard no voice in). */
+interface FilterHeard {
+  speech: unknown;
+  record: SpeechRecord;
+  language: string | null;
+}
+
+/** What a launch of the voice filter's own wrote for one file of the run, or null when it wrote none that can be read. */
 async function filterOutput(
   io: Pick<ScratchIO, "exists" | "readText">,
   meta: TranscriptJobMeta,
-): Promise<{ speech: unknown; record: SpeechRecord } | null> {
+): Promise<FilterHeard | null> {
   const json = `${filterOutputOf(meta.scratch)}.json`;
   try {
     if (!(await io.exists(json))) return null;
-    const data = JSON.parse(await io.readText(json)) as { speech?: unknown };
+    const data = JSON.parse(await io.readText(json)) as {
+      speech?: unknown;
+      result?: { language?: unknown };
+    };
     const record = readSpeechRecord(data);
-    return record ? { speech: data.speech, record } : null;
+    return record
+      ? { speech: data.speech, record, language: whisperCode(data.result?.language) || null }
+      : null;
   } catch {
     return null;
   }
 }
 
-/** The arguments of the launch that runs the voice filter alone, from a decoding launch's: its model and each `-f`, and
- *  each `-of` under the filter's own name ({@link filterOutputOf}), so the nth output is still the nth file's. */
+/** The arguments of a launch of the voice filter's own, from a decoding launch's: its model and each `-f`, and each `-of`
+ *  under the filter's own name ({@link filterOutputOf}), so the nth output is still the nth file's. */
 function filesOf(args: readonly string[]): string[] {
   const out: string[] = [];
   for (let i = 0; i + 1 < args.length; i++) {
@@ -2777,6 +2896,17 @@ function filesOf(args: readonly string[]): string[] {
     else if (args[i] === "-of") out.push("-of", filterOutputOf(args[++i]));
   }
   return out;
+}
+
+/** The value a launch's arguments give an option (the argument after it), or null when they do not give it. */
+function optionValue(args: readonly string[], option: string): string | null {
+  const at = args.indexOf(option);
+  return at >= 0 && at + 1 < args.length ? args[at + 1] : null;
+}
+
+/** A decoding launch's arguments told to decode in `language` (`-l`) instead of what they said. */
+function withLanguage(args: readonly string[], language: string): string[] {
+  return args.map((a, i) => (i > 0 && args[i - 1] === "-l" ? language : a));
 }
 
 /** The file at place `n` of a launch's arguments (counting from 0 by `-f`), or null when it has fewer. */
@@ -2867,6 +2997,11 @@ interface TranscriptJobMeta {
    *  that starts there, and the commit point moves its words back by this before it reads the filter's record. LOCAL like
    *  the fields above, written only when the decode did not start at 0. */
   decodedFromMs?: number;
+  /** The language the filter's own launch heard in this file's voice, which the decode was told, and the probability the
+   *  engine gave it there (null when what it printed of this file was not read): the decode, told its language, prints
+   *  none, so the commit point reads the engine's certainty from here (art-daddy/backlog#325). LOCAL like the fields above,
+   *  written only when that launch named the run's language. */
+  voiceLanguage?: { language: string; p: number | null };
 }
 
 /** A run of whisper made into its transcript and kept: the one finish, for the page that ran it
@@ -2960,7 +3095,7 @@ async function finishWhisper(
       !noVoice &&
       meta.requested === "auto" &&
       detected &&
-      sureOfLanguage(languageCallOf(run.stderr, meta, detected, batch))
+      sureOfLanguage(languageCertaintyOf(run.stderr, meta, detected, batch))
     )
       rememberSpeechLanguage(detected);
     if (
@@ -3029,6 +3164,21 @@ function languageCallOf(
       ? calls[0]
       : calls.find((c) => meta.wavs.some((w) => same(w, c.file)));
   return mine && whisperCode(mine.language) === detected ? mine : null;
+}
+
+/** How sure the engine was of the language a run's file was `detected` in, as {@link sureOfLanguage} reads it: what the
+ *  decode printed of it ({@link languageCallOf}), or, for a decode told the language the filter's own launch heard in the
+ *  voice, what that launch printed (`voiceLanguage`). A decode whose language is not the one heard there is not sure. */
+function languageCertaintyOf(
+  stderr: string,
+  meta: TranscriptJobMeta,
+  detected: string,
+  batch: boolean,
+): { p: number } | null {
+  const heard = meta.voiceLanguage;
+  if (!heard) return languageCallOf(stderr, meta, detected, batch);
+  if (whisperCode(heard.language) !== detected) return { p: 0 };
+  return typeof heard.p === "number" ? { p: heard.p } : null;
 }
 
 /** The transcription a job of the app process is running, or null for any other job. Its meta is

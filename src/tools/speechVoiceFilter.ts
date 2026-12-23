@@ -2,7 +2,10 @@
 // voice (music, silence, noise) are never transcribed and never guessed as a language (art-daddy/backlog#318, #278).
 //
 // This module is the ONE authority for:
-//   * the settings and the engine arguments they make (`voiceFilterArgs`);
+//   * the settings and the engine arguments they make (`voiceFilterArgs`), and those of the filter's own launch before a
+//     decode: the filter alone (`spansOnlyArgs`) or, when a run's language is left to the engine, the filter and each
+//     file's language heard in its voice (`voiceLanguageArgs`, art-daddy/backlog#325), how long each may go, and the one
+//     language a run is decoded in after the second (`decodeLanguageOf`);
 //   * the model file the app bundles, pinned by name, size and SHA-256 (`VOICE_FILTER_MODEL`);
 //   * the rules a launch must keep (`voiceFilterArgvProblem`, which the launch guard in speechModel.ts applies);
 //   * the record the patched engine writes in its JSON, read strictly (`readSpeechRecord`);
@@ -28,12 +31,14 @@ export type Span = readonly [start: number, end: number];
 
 /** How the app uses what the filter heard. The one place the choice lives; nothing outside this module assumes either.
  *  - "mask", the shipped mode (the scrum master's decision of 2 Dec 2026, on vad-lab's and vad-gate's evidence): the
- *    engine decodes the file's own audio, as before the filter (from where its voice starts when that is late, so a long
- *    intro does not decide its language: `decodeFrom`); the filter only skips the decode of a file with no voice, the
- *    sentences written outside the voice it heard are dropped and the words of the others are kept within it. It runs
- *    the filter alone first ({@link SPANS_ONLY_FLAG}, which only the patched engine has). On vad-lab's stress files it
- *    keeps 0.995 of today's words, and 0.984 to 1.000 on every speech clip; vad-gate finds today's transcripts on the
- *    whole FLEURS gate.
+ *    engine decodes the file's own audio, as before the filter; the filter only skips the decode of a file with no voice,
+ *    the sentences written outside the voice it heard are dropped and the words of the others are kept within it. It runs
+ *    the filter first, in a launch of its own: the filter alone ({@link SPANS_ONLY_FLAG}, which only the patched engine
+ *    has), or, when the run's language is left to the engine, the filter and the language heard in each file's voice
+ *    ({@link voiceLanguageArgs}, art-daddy/backlog#325), so a long intro does not decide the language: the decode is then
+ *    told it. Without a language from the voice, a file whose voice starts late is decoded from there (`decodeFrom`). On
+ *    vad-lab's stress files it keeps 0.995 of today's words, and 0.984 to 1.000 on every speech clip; vad-gate finds
+ *    today's transcripts on the whole FLEURS gate.
  *  - "cut", whisper.cpp's own `--vad` (the design of 1 Dec 2026): the engine decodes only the voice the filter kept,
  *    packed together, and our patch maps each word's time back onto the file's clock. It kept 0.789 of the words on the
  *    stress files (quiet speech, a moved 30 s seam, packed speakers) and failed the gate on vi and zh at every setting
@@ -244,6 +249,56 @@ export function prepassTimeoutMs(audioS: number | null): number {
   return Math.round(1000 * (known ? 30 + 0.5 * audioS : 120));
 }
 
+/** whisper.cpp's own option that makes a launch detect each file's language and decode nothing. With the filter on, the
+ *  patched engine detects it in the first 30 s of the voice the filter heard, never in music or silence before it, and
+ *  writes at each `-of` (with `-oj`) the language as `result.language` (null when it heard no voice) beside the `speech`
+ *  block {@link readSpeechRecord} reads. The probability it gave that language is printed on its error output only. */
+export const DETECT_LANGUAGE_FLAG = "-dl";
+
+/** The arguments of the launch that, when a run's language is left to the engine, runs the filter AND detects each file's
+ *  language from its voice, in one launch, instead of the filter alone (art-daddy/backlog#325): its JSON output, the
+ *  language left to the engine, {@link DETECT_LANGUAGE_FLAG} and the filter with the settings of {@link spansOnlyArgs},
+ *  so its spans are the ones the filter alone would write. Unlike the filter alone it opens the `-m` model, once. */
+export function voiceLanguageArgs(
+  modelPath: string,
+  settings: VoiceFilterSettings = VOICE_FILTER_SETTINGS,
+): string[] {
+  return ["-oj", "-l", "auto", DETECT_LANGUAGE_FLAG, ...voiceFilterArgs(modelPath, settings)];
+}
+
+/** How long the launch of {@link voiceLanguageArgs} may go before it is stopped and its run goes on with the filter alone
+ *  (transcribe.ts): like the filter alone it prints no progress. The filter's own time ({@link prepassTimeoutMs}), a minute
+ *  for the engine to open the speech model, and a minute for each file it detects a language in. Measured on the lab PC
+ *  (23 Dec 2026, its processor capped and fully busy, the small model): one file of 64.6 s took 16.2 s on the graphics
+ *  chip; four files (247.8 s, three with voice) took 13.3 s there and 38.5 s on the processor at 2 threads, about 10 s for
+ *  each file with voice. This allows more than ten times each. */
+export function voiceLanguageTimeoutMs(audioS: number | null, files: number): number {
+  const n = Number.isFinite(files) && files > 0 ? Math.ceil(files) : 1;
+  return prepassTimeoutMs(audioS) + Math.round(1000 * (60 + 60 * n));
+}
+
+/** What the launch of {@link voiceLanguageArgs} wrote of one file: the record of what the filter heard in it (null when it
+ *  wrote none that can be read) and the language it detected in its voice (null when it wrote none). */
+export interface LanguageHeard {
+  readonly record: SpeechRecord | null;
+  readonly language: string | null;
+}
+
+/** The one language a run's files are decoded in after the launch of {@link voiceLanguageArgs}, or null to leave it to
+ *  the engine, as before that launch existed: the language it detected in the voice of EVERY file it heard voice in. A file
+ *  it heard no voice in is not decoded and says nothing. A file it wrote no record of, or one with voice and no language,
+ *  may be in any language, and files in two languages cannot share one launch (`-l` is set per launch, not per file):
+ *  either way null. Null too when no file has voice: nothing is decoded. */
+export function decodeLanguageOf(files: readonly LanguageHeard[]): string | null {
+  let language: string | null = null;
+  for (const { record, language: heard } of files) {
+    if (record !== null && !record.found) continue;
+    if (record === null || !heard || (language !== null && heard !== language)) return null;
+    language = heard;
+  }
+  return language;
+}
+
 /** The file name a path ends with, by either separator. */
 function baseName(path: string): string {
   return path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1);
@@ -425,7 +480,8 @@ function placeInside(times: Span[], first: number, end: number, lo: number, hi: 
  *  at p 0.21 and its speech written as nonsense (69% of the words wrong after the beam-5 re-run); decoded from its voice,
  *  English, 6.2% wrong. Voice that starts earlier is decoded from the start, as today: moving the start moves Whisper's
  *  30 s windows, and on vad-lab's X4 (voice from 21.64 s, heard right as it is) that lost a sentence at a seam (0.90 of
- *  the words kept). */
+ *  the words kept). Only for a run that is not told its language from the voice: one that is (transcribe.ts, after the
+ *  launch of {@link voiceLanguageArgs}) is decoded from the start of each file in that language, whatever the intro. */
 export const LATE_VOICE_S = 30;
 
 /** Where the decode of a file starts, in SOURCE seconds of the audio the run was handed, by {@link VOICE_FILTER_MODE}: at

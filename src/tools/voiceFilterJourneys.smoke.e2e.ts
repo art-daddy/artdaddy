@@ -190,7 +190,10 @@ const runner: CommandRunner = {
     return nodeRunner.run(program, args, signal, cwd, onStdout);
   },
 };
-const filterAlone = (args: string[]): boolean => args.includes("--vad-spans-only");
+/** The filter's own launch before the decode: the filter alone, or, for a run whose language is left to the engine, the
+ *  filter and the language it hears in the voice (`-dl`, art-daddy/backlog#325). */
+const filterAlone = (args: string[]): boolean =>
+  args.includes("--vad-spans-only") || args.includes("-dl");
 
 async function project(name: string): Promise<ClientToolContext> {
   const dir = path.join(os.tmpdir(), `artdaddy-voice-${name}-${stamp}`);
@@ -368,6 +371,9 @@ describe.skipIf(!ready)("the voice filter's journeys on the shipped engine", () 
     );
     expect(mine.map(filterAlone)).toEqual([true, false]);
     expect(beam(mine.find((a) => !filterAlone(a)) ?? [])).toBe("1");
+    // Decoded in the English its voice was heard in (art-daddy/backlog#325), not in what the intro sounds like.
+    const decode = mine.find((a) => !filterAlone(a)) ?? [];
+    expect(decode[decode.indexOf("-l") + 1]).toBe("en");
     expect(lastSpeechLanguage()).toBe("en");
     const script = words(SOUP);
     expect(inOrder(script, got)).toBeGreaterThanOrEqual(Math.ceil(0.85 * script.length));

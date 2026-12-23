@@ -20,7 +20,7 @@ import type { LookReport } from "./lookReport";
 import { measureLoudness } from "./loudness";
 import { currentPaceModel, recordSpeechRun } from "./speechPace";
 import { CAP_S } from "./speechPlan";
-import { SPANS_ONLY_FLAG } from "./speechVoiceFilter";
+import { DETECT_LANGUAGE_FLAG, SPANS_ONLY_FLAG } from "./speechVoiceFilter";
 import { joinPath } from "./store";
 import { getTranscriptTool, runWhisper, transcriptRunning, whisperModelPath } from "./transcribe";
 import { registerBackgroundTranscriber } from "./transcriptQueue";
@@ -656,7 +656,8 @@ describe("transcript: never waited on when long", () => {
   }
 
   /** One launch of the speech engine: how many seconds of audio it was handed, and whether it was the voice filter's
-   *  own launch, which reads the same audio before the decode while the filter is on (the app's default). */
+   *  own launch, which reads the same audio before the decode while the filter is on (the app's default): the filter
+   *  alone, or, for a run whose language is left to the engine, the filter and that language (art-daddy/backlog#325). */
   type Launch = { seconds: number; filterAlone: boolean };
   /** A runner that runs everything for real and notes each launch of the speech engine in `launches`. */
   function watchingEngine(launches: Launch[]): CommandRunner {
@@ -675,7 +676,7 @@ describe("transcript: never waited on when long", () => {
           ]);
           launches.push({
             seconds: Number(p.stdout.trim()),
-            filterAlone: args.includes(SPANS_ONLY_FLAG),
+            filterAlone: args.includes(SPANS_ONLY_FLAG) || args.includes(DETECT_LANGUAGE_FLAG),
           });
         }
         return nodeRunner.run(program, args, signal, cwd, onStdout);

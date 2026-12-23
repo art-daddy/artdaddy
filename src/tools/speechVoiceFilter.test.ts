@@ -15,6 +15,8 @@ import type { Clip } from "../timeline/model";
 import {
   complementSpans,
   decodeFrom,
+  decodeLanguageOf,
+  DETECT_LANGUAGE_FLAG,
   isPinnedVoiceModel,
   MOVED_WORD_S,
   msToSeconds,
@@ -28,9 +30,12 @@ import {
   readSpeechRecord,
   shiftSpans,
   type Span,
+  SPANS_ONLY_FLAG,
   spansFirst,
   spansOnlyArgs,
   spanTotal,
+  type SpeechRecord,
+  VOICE_FILTER_FLAG,
   VOICE_FILTER_MODE,
   VOICE_FILTER_MODEL,
   VOICE_FILTER_RESOURCE,
@@ -40,6 +45,8 @@ import {
   voiceFilterCacheKey,
   type VoiceFilterSettings,
   voiceHeardOf,
+  voiceLanguageArgs,
+  voiceLanguageTimeoutMs,
   voiceWithin,
   wordsInVoice,
   wordTimesInVoice,
@@ -1751,6 +1758,76 @@ describe("how the app uses what the filter heard (the mode)", () => {
     expect(voiceFilterArgvProblem([...ENGINE_ARGS, ...args])).toBeNull();
   });
 
+  it("asks the language and the filter in one launch that whisper-cli reads as a detection of the language only, with the filter's own spans", () => {
+    const args = voiceLanguageArgs(PINNED_PATH);
+    // whisper.cpp v1.9.2's own reader (examples/cli/cli.cpp): the flag turns `detect_language` on, which makes the language
+    // the engine's to detect and ends each file once it is detected, before any decoding.
+    const cli = readFileSync(
+      path.join(__dirname, "..", "..", "scripts", "fixtures", "whisper-v1.9.2", "cli.cpp.upstream"),
+      "utf8",
+    );
+    expect(cli).toContain(`arg == "${DETECT_LANGUAGE_FLAG}"`);
+    expect(cli).toMatch(/if \(params\.detect_language\) \{\s*params\.language = "auto";/);
+    expect(args).toContain(DETECT_LANGUAGE_FLAG);
+    // The JSON the language and the record are read from, and no language named.
+    expect(args).toContain("-oj");
+    expect(args[args.indexOf("-l") + 1]).toBe("auto");
+    // The very filter the launch of the filter alone runs, so the spans read are the ones it would write.
+    expect(args.slice(args.indexOf(VOICE_FILTER_FLAG))).toEqual(
+      spansOnlyArgs(PINNED_PATH).slice(1),
+    );
+    expect(args).not.toContain(SPANS_ONLY_FLAG);
+    expect(
+      voiceFilterArgvProblem(["-m", "C:\\models\\ggml-small.bin", "-f", "C:\\a.wav", ...args]),
+    ).toBeNull();
+  });
+
+  it("decodes a run in one language only when the voice of every file it heard voice in was heard in that language", () => {
+    const silent: SpeechRecord = { found: false, spans: [] };
+    const voiced: SpeechRecord = { found: true, spans: [[34_470, 72_190]] };
+    const heardArb = fc.record({
+      record: fc.constantFrom<SpeechRecord | null>(null, silent, voiced),
+      language: fc.constantFrom<string | null>(null, "", "en", "hi", "es"),
+    });
+    fc.assert(
+      fc.property(fc.array(heardArb, { maxLength: 8 }), (files) => {
+        const decided = decodeLanguageOf(files);
+        // A file with no record may hold voice in any language.
+        const mayHaveVoice = files.filter((f) => f.record === null || f.record.found);
+        if (decided !== null) {
+          // Never a language some file with voice was not heard in, nor one guessed for a file with none.
+          expect(mayHaveVoice.length).toBeGreaterThan(0);
+          for (const f of mayHaveVoice) {
+            expect(f.record).not.toBeNull();
+            expect(f.language).toBe(decided);
+          }
+        } else if (
+          mayHaveVoice.length > 0 &&
+          mayHaveVoice.every((f) => f.record !== null && !!f.language)
+        ) {
+          // Left to the engine only when two of them were heard in different languages.
+          expect(new Set(mayHaveVoice.map((f) => f.language)).size).toBeGreaterThan(1);
+        }
+        // A file the filter heard no voice in says nothing, whatever language it carries and wherever it is in the run.
+        for (const language of [null, "ja"]) {
+          expect(decodeLanguageOf([...files, { record: silent, language }])).toBe(decided);
+          expect(decodeLanguageOf([{ record: silent, language }, ...files])).toBe(decided);
+        }
+      }),
+    );
+    // vad-lab's clips (speech-vad-set, the engine's own records of one launch, 23 Dec 2026): X6 (music, then English), M1
+    // (music only) and X4 (an intro, then English) are decoded in English; with S6 (Hindi) beside them, left to the engine.
+    const x6 = { record: voiced, language: "en" };
+    const m1 = { record: silent, language: null };
+    const x4 = { record: { found: true, spans: [[21_640, 61_310]] as Span[] }, language: "en" };
+    const s6 = { record: { found: true, spans: [[1_480, 63_260]] as Span[] }, language: "hi" };
+    expect(decodeLanguageOf([x6, m1, x4])).toBe("en");
+    expect(decodeLanguageOf([x6, m1, x4, s6])).toBeNull();
+    expect(decodeLanguageOf([m1])).toBeNull();
+    expect(decodeLanguageOf([])).toBeNull();
+    expect(decodeLanguageOf([x6, { record: null, language: "en" }])).toBeNull();
+  });
+
   it("keeps a quick one-word answer and hears no voice in the #278 music, at the shortest speech the launch asks for (captured)", () => {
     // The patched engine's own records (__fixtures__/whisper/vad/short), each captured at the shortest speech its name
     // says: the #278 music as vad-lab made it (M1) and as speechMusic.smoke.e2e.ts makes it (48 kHz stereo AAC, read as
@@ -1800,6 +1877,42 @@ describe("how the app uses what the filter heard (the mode)", () => {
       expect(prepassTimeoutMs(unknown)).toBeGreaterThanOrEqual(30_000);
       expect(Number.isFinite(prepassTimeoutMs(unknown))).toBe(true);
     }
+  });
+  it("gives the launch that also hears the language more time than the filter alone, for the model and every file, and more than ten times what it took", () => {
+    fc.assert(
+      fc.property(
+        fc.double({ min: 0, max: 36_000, noNaN: true }),
+        fc.double({ min: 0, max: 36_000, noNaN: true }),
+        fc.integer({ min: 1, max: 64 }),
+        fc.integer({ min: 1, max: 64 }),
+        (a, b, f, g) => {
+          const [short, long] = a <= b ? [a, b] : [b, a];
+          const [few, many] = f <= g ? [f, g] : [g, f];
+          // The filter's own time, a minute to open the model and a minute for each file.
+          expect(voiceLanguageTimeoutMs(long, many)).toBeGreaterThanOrEqual(
+            prepassTimeoutMs(long) + 60_000 + 60_000 * many,
+          );
+          expect(voiceLanguageTimeoutMs(short, few)).toBeLessThanOrEqual(
+            voiceLanguageTimeoutMs(long, few),
+          );
+          expect(voiceLanguageTimeoutMs(short, few)).toBeLessThanOrEqual(
+            voiceLanguageTimeoutMs(short, many),
+          );
+        },
+      ),
+    );
+    for (const unknown of [null, Number.NaN, -1, Number.POSITIVE_INFINITY])
+      for (const files of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, 1]) {
+        const ms = voiceLanguageTimeoutMs(unknown, files);
+        expect(Number.isFinite(ms), `${unknown} s, ${files} files`).toBe(true);
+        expect(ms, `${unknown} s, ${files} files`).toBeGreaterThanOrEqual(
+          prepassTimeoutMs(unknown) + 120_000,
+        );
+      }
+    // Measured on the lab PC (23 Dec 2026, its processor capped and fully busy, the small model): one file of 64.6 s,
+    // 16.2 s on the graphics chip; four files (247.8 s, three with voice), 38.5 s on the processor at 2 threads.
+    expect(voiceLanguageTimeoutMs(64.6, 1)).toBeGreaterThan(10 * 16_200);
+    expect(voiceLanguageTimeoutMs(247.8, 4)).toBeGreaterThan(10 * 38_500);
   });
   it("counts in the pace no second of a file with no voice, the voice it kept when cutting, all the audio when masking", () => {
     const none = { found: false, spans: [] };

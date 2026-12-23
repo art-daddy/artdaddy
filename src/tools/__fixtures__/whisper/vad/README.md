@@ -27,6 +27,13 @@ a span.
 | `mask/spans-intro-outro.json`, `.stderr.txt` | X4 | [[21640, 59390], [59720, 61310]] |
 | `mask/spans-batch.{1-S2,2-M1,3-S3a}.json`, `mask/spans-batch.stderr.txt` | S2, M1, S3a in one run | each file its own record; the music in the middle `found` false |
 | `mask/plain-speech.json`, `mask/plain-intro-outro.json`, `mask/plain-batch.{1-S2,2-S3a}.json` (+ `.stderr.txt`) | S1, X4, S2 and S3a | today's decode of the same files (no filter), to be masked with the spans above |
+| `mask/dl-speech.json`, `.stderr.txt` | S1 | the filter's launch of a run whose language is left to the engine (art-daddy/backlog#325): `-oj -l auto -dl` with the filter. The same span as the filter alone, `result.language` "en", no sentences; stderr says `auto-detected language: en (p = 0.998311)` |
+| `mask/dl-music.json`, `.stderr.txt` | M1 | the same launch: `found` false, `result.language` null, and no detection line |
+
+The `dl-*` files were captured on 23 Dec 2026 with the engine the app ships (`artdaddy-whisper-cli` of the app's 0.32.1,
+whisper.cpp v1.9.2 with our patch), the app's `ggml-small.bin` on the graphics chip (AMD Radeon 780M) at `-t 4`, the
+filter's settings of the app (`-vspd 144`), and the app's own arguments for that launch (`-m`, `-f`, `-of`, `-t`, then
+`voiceLanguageArgs` of `speechVoiceFilter.ts`); one launch for each file, S1 16.2 s and M1 5.2 s on a busy computer.
 
 Made with the engine of `whisper-windows.yml` run 46689647623 (branch `work/vad-engine` at d4784e14: the filter on
 one thread and `--vad-spans-only`), the same filter settings, and the app's own arguments for the decode. They were

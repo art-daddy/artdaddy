@@ -3,11 +3,13 @@
 //
 // Synthetic music with no voice, then a spoken clip, are transcribed as the background indexer does (`-l auto`) on a PC
 // whose last language was English. The voice filter runs before the engine decodes anything (speechVoiceFilter.ts, which
-// masks: the filter alone first, in a launch of its own): it hears no voice in the music, so the music costs ONE launch,
+// masks: the filter first, in a launch of its own that, as the language is left to the engine, also hears the language
+// of the voice, art-daddy/backlog#325): it hears no voice in the music, so the music costs ONE launch,
 // the filter's, keeps no word and no language, and leaves English as this PC's language (before the filter the engine
 // heard Sinhala at p = 0.23, the greedy run was refused for it and the music was run again at beam 5: two launches,
-// gibberish kept). The spoken clip after it is heard by the filter, then decoded greedily with its words. Then the same
-// spoken clip on a PC whose last language the gate did not clear for greedy: the filter, then one decode at beam 5.
+// gibberish kept). The spoken clip after it is heard by the filter, then decoded greedily, in the language heard in its
+// voice, with its words. Then the same spoken clip on a PC whose last language the gate did not clear for greedy: the
+// filter, then one decode at beam 5.
 //
 // Each launch's time is printed; the lab's timing budgets are read from that output, not asserted here.
 // Inputs: generated (ffmpeg's aevalsrc for the music, the system's own voice for the speech: SAPI on Windows, `say` on
@@ -126,12 +128,18 @@ const beamOf = (args: string[]): number =>
 /** One line per engine launch: what it was asked, what it said, and how long it took. */
 function describeLaunch(what: string, l: Launch): string {
   const facts = whisperRunFacts(l.stderr);
-  // The filter alone (masking) decodes nothing: it has no beam, no language and no fallbacks to show.
-  if (l.args.includes("--vad-spans-only"))
+  // The filter's own launch (masking) decodes nothing: it has no beam and no fallbacks to show. For a run whose language
+  // is left to the engine it also hears the language of the voice (`-dl`, art-daddy/backlog#325).
+  if (l.args.includes("--vad-spans-only") || l.args.includes("-dl")) {
+    const heard = whisperLanguageCalls(l.stderr)[0];
+    const language = l.args.includes("-dl")
+      ? ` and language (heard ${heard ? `${heard.language} p=${heard.p}` : "none"})`
+      : " only";
     return (
-      `[speech music] ${what}: filter only, audio ${facts.audioSeconds?.toFixed(1)} s, ` +
+      `[speech music] ${what}: filter${language}, audio ${facts.audioSeconds?.toFixed(1)} s, ` +
       `engine total ${facts.wallSeconds} s, wall ${l.wallS.toFixed(2)} s`
     );
+  }
   const call = whisperLanguageCalls(l.stderr)[0];
   return (
     `[speech music] ${what}: beam ${beamOf(l.args)}, -l ${l.args[l.args.indexOf("-l") + 1]}, ` +
@@ -218,11 +226,14 @@ describe("music through the app's transcription, on the shipped engine", () => {
       console.log(report.join("\n"));
 
       // The input is still what the case needs: music in which the filter hears no voice. The engine said so itself, and
-      // detected no language in it.
-      const filterAlone = (l: Launch): boolean => l.args.includes("--vad-spans-only");
+      // detected no language in it. The filter runs in a launch of its own, which, for a run whose language is left to the
+      // engine as here, also hears the language of the voice (art-daddy/backlog#325).
+      const filterAlone = (l: Launch): boolean =>
+        l.args.includes("--vad-spans-only") || l.args.includes("-dl");
+      const told = (l: Launch): string => l.args[l.args.indexOf("-l") + 1];
       const decodes = (ls: Launch[]): Launch[] => ls.filter((l) => !filterAlone(l));
-      expect(launches[0].args, "the launch ran the voice filter alone").toContain(
-        "--vad-spans-only",
+      expect(launches[0].args, "the filter's own launch, which hears the language too").toContain(
+        "-dl",
       );
       expect(launches[0].stderr).toMatch(/Final speech segments after filtering: 0/);
       expect(whisperLanguageCalls(launches[0].stderr)).toEqual([]);
@@ -234,17 +245,21 @@ describe("music through the app's transcription, on the shipped engine", () => {
       expect(heard.voice).toEqual({ found: false, spans: [] });
       // ...and its language is not this PC's: English still is.
       expect(afterMusic).toBe("en");
-      // The next file: heard by the filter, then decoded as planned from English, as before the music, with its voice.
+      // The next file: heard by the filter, then decoded as planned from English, as before the music, with its voice, in
+      // the language that launch heard in it.
       expect(nextLaunches.map(filterAlone)).toEqual([true, false]);
       expect(decodes(nextLaunches).map((l) => beamOf(l.args))).toEqual([GREEDY_BEAM]);
+      expect(decodes(nextLaunches).map(told)).toEqual(["en"]);
       expect(next.voice?.found).toBe(true);
       const said = next.words.map((w) => w.word.toLowerCase()).join(" ");
       expect(said).toContain("vegetable");
-      // Korean last: the filter, then one decode at beam 5, kept, and English is this PC's language again.
+      // Korean last: the filter, then one decode at beam 5, in the English heard, kept, and English is this PC's language
+      // again.
       expect(launches.slice(speechLaunches).map(filterAlone)).toEqual([true, false]);
       expect(decodes(launches.slice(speechLaunches)).map((l) => beamOf(l.args))).toEqual([
         DEFAULT_BEAM,
       ]);
+      expect(decodes(launches.slice(speechLaunches)).map(told)).toEqual(["en"]);
       expect(wide.words.map((w) => w.word.toLowerCase()).join(" ")).toContain("vegetable");
       expect(lastSpeechLanguage()).toBe("en");
     },

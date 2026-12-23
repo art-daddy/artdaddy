@@ -566,7 +566,9 @@ async function launchesNow(d) {
   if (!q) return [];
   return q.launches.map((l) => ({ ...l, end: q.ends[l.id] ?? null }));
 }
-const filterAlone = (l) => l.args.includes("--vad-spans-only");
+/** The filter's own launch before the decode: the filter alone, or, for a run whose language is left to the engine, the
+ *  filter and the language it hears in the voice (`-dl`, art-daddy/backlog#325). */
+const filterAlone = (l) => l.args.includes("--vad-spans-only") || l.args.includes("-dl");
 const argOf = (l, flag) => (l.args.includes(flag) ? l.args[l.args.indexOf(flag) + 1] : null);
 const labelsOf = (l) =>
   l.meta?.kind === "transcripts" && Array.isArray(l.meta.items)
