@@ -418,6 +418,8 @@ async function openPart(url: string, got: WindowSound): Promise<Extract | null> 
   const reader = await WavReader.open(url);
   if (!reader) return null;
   const frames = (ms: number): number => Math.round((ms * reader.format.rate) / 1000);
-  const part = reader.slice(frames(got.skipMs), frames(got.lengthMs));
+  // Both ends from the extract's start, so the parts of a split meet at one frame at any rate.
+  const from = frames(got.skipMs);
+  const part = reader.slice(from, frames(got.skipMs + got.lengthMs) - from);
   return part ? { kind: "chunks", reader: part } : null;
 }
