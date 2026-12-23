@@ -37,7 +37,7 @@ import { noteContextBreakdown, type BreakdownMoment } from "../agent/contextTele
 import { toolsForSurface } from "../contract";
 import { composeModelText, TIMELINE_CHANGED_NOTE } from "../agent/compose";
 import { scrubAbsolutePaths } from "../agent/scrubPaths";
-import { importNote } from "../agent/importNote";
+import { importNote, notArrivedNote } from "../agent/importNote";
 import { importingFor, mergeImporting } from "../tools/importing";
 import { canReadState, readStateBlock, stateBlockForm } from "../agent/stateBlock";
 import { sameTimeline, TimelineAwareness, type DocReading } from "../agent/timelineAwareness";
@@ -72,7 +72,7 @@ import { agentEditsOfCalls, noteChatRedo, noteChatUndo, toolCallIds } from "../t
 import { withProjectLock } from "../tools/coordinator";
 import type { ProjectStoreAccess } from "../tools/store";
 import { openDocumentById } from "../project/openDocuments";
-import { mentionKey, type Mention } from "../timeline/mentions";
+import { mentionKey, mentionsNow, type Mention } from "../timeline/mentions";
 import type { Timeline } from "../timeline/model";
 import {
   archiveSession,
@@ -106,6 +106,7 @@ import { DEFAULT_EFFORT, DEFAULT_MODEL } from "./chatControls";
 import { undoFlags, localSession } from "./chatSession";
 import { projectConfig } from "./projectConfig";
 import { JOB_WAKE_LEAD, registerJobSink, unregisterJobSink, type SettledJob } from "./jobNotes";
+import { takeNotArrived } from "./notArrived";
 import type { ChatKey } from "./speechWake";
 import {
   admitWordsWake,
@@ -1709,13 +1710,29 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         // The read began at `before`: it shows every outside edit made until then, and none after.
         if (stateBlock && before) awareness.sawWholeTimeline(before);
       }
+      // A mention names a clip, never a frame range (art-daddy/backlog#1044): its frames are where the clip was when it was mentioned, and the person may have
+      // moved, trimmed or deleted it before sending. So the mentions are read against the timeline as it is now and kept on the turn, like the state block: every
+      // later round and every reload shows the model the same words. A read that fails leaves them as they were mentioned.
+      let sentMentions = mentions;
+      if (mentions.some((m) => m.kind === "clip" || m.kind === "gap")) {
+        const projectStore = host.store();
+        const timelineNow = projectStore
+          ? await loadTimeline(projectStore).catch(() => null)
+          : null;
+        if (exec !== currentExec) return;
+        sentMentions = mentionsNow(mentions, timelineNow);
+      }
       // The model is told which of them are still coming in, so it never says the library is empty while they do. Read ONCE more here, after the last await before
       // the first round is composed, and kept on the turn like the state block: every later round and every reload rebuilds this message from the turn and must show the same words.
       // The app's own turns (a finished job) are not the person's message and go without one.
       const importingNote = opts?.system
         ? null
         : importNote(mergeImporting(importingBefore, importingFor(host.store())));
-      if (timelineChanged || stateBlock || importingNote) {
+      // And which files the person tried to attach or import since their last message did not come through, by name, so the agent never takes one already in the
+      // library for "the clip I just attached" (art-daddy/backlog#1043). Taken once, by the person's message, and kept on the turn the same way.
+      const notArrived = opts?.system ? null : notArrivedNote(takeNotArrived(projectId));
+      const mentionsMoved = sentMentions !== mentions;
+      if (timelineChanged || stateBlock || importingNote || notArrived || mentionsMoved) {
         set((s) => ({
           turns: s.turns.map((t) =>
             t.id === turn.id
@@ -1724,6 +1741,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
                   ...(timelineChanged ? { timelineChanged: true } : {}),
                   ...(stateBlock ? { stateBlock } : {}),
                   ...(importingNote ? { importNote: importingNote } : {}),
+                  ...(notArrived ? { notArrivedNote: notArrived } : {}),
+                  ...(mentionsMoved ? { mentions: sentMentions } : {}),
                 }
               : t,
           ),
@@ -1741,10 +1760,11 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       currentRunner = new ClientTurnRunner(buildLoopDeps(base, exec));
       await runTurn(exec, () =>
         currentRunner!.start(
-          composeModelText(text, attachments, mentions, {
+          composeModelText(text, attachments, sentMentions, {
             timelineChanged,
             stateBlock: stateBlock ?? undefined,
             importNote: importingNote ?? undefined,
+            notArrivedNote: notArrived ?? undefined,
           }),
           carried,
         ),

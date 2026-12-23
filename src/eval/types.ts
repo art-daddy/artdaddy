@@ -131,6 +131,9 @@ export interface TurnContext {
   /** Editor refs the person @mentioned in this message, as the composer builds them
    *  (timeline/mentions.ts). */
   mentions?: readonly Mention[];
+  /** Files the person tried to attach or import before this message that did not come through (refused or failed), by
+   *  their own names: the app tells the agent so with the message (store/notArrived.ts, agent/importNote.ts). */
+  notArrived?: readonly string[];
   /** A change the person made in the editor after the previous answer and before this message. */
   editedBefore?: OutsideEdit;
 }

@@ -49,6 +49,7 @@ import { DEFAULT_EFFORT } from "../store/chatControls";
 import { requestsForHistory, buildRequests, type Turn } from "../store/chatTranscript";
 import { persistSession } from "../store/transcriptFile";
 import { ensureTimeline, loadTimeline } from "../timeline/engine";
+import type { Timeline } from "../timeline/model";
 import { registerTimelineTools } from "../timeline/ops";
 import { agentToolContext } from "../tools/agentStore";
 import { setProjectSettingsTool } from "../tools/project";
@@ -84,6 +85,8 @@ import {
   composeTurn,
   gradingBaseline,
   turnContextOf,
+  turnMentions,
+  turnNotArrivedNote,
   uploadOf,
 } from "./turns";
 import {
@@ -613,24 +616,30 @@ export async function driveScenario(
       });
     };
     /** The turn the app adds when the person sends message `index` (0 = the request): the words they typed and what
-     *  came with them, which the history composes into the model's text as composeTurn does. */
+     *  came with them, which the history composes into the model's text as composeTurn does. Its @mentions are read
+     *  against `timeline`, the project as the app reads it when the message goes out (eval/turns.ts `turnMentions`). */
     const userTurn = (
       index: number,
       text: string,
-      extra: { timelineChanged?: boolean; stateBlock?: string },
+      extra: { timelineChanged?: boolean; stateBlock?: string; timeline?: Timeline },
     ): Turn => {
-      const mentions = turnContextOf(scenario, index)?.mentions ?? [];
+      const mentions = turnMentions(scenario, index, extra.timeline);
+      const notArrivedNote = turnNotArrivedNote(scenario, index);
       return {
         id: `turn-${index + 1}`,
         userText: text,
         attachments: attachmentsFromUploads(attachedFiles(scenario, index).map(uploadOf)),
-        ...(mentions.length ? { mentions: [...mentions] } : {}),
+        ...(mentions.length ? { mentions } : {}),
         ...(extra.timelineChanged ? { timelineChanged: true } : {}),
         ...(extra.stateBlock ? { stateBlock: extra.stateBlock } : {}),
+        ...(notArrivedNote ? { notArrivedNote } : {}),
         parts: [],
         status: "streaming",
       };
     };
+    /** The project as the app reads it when message `index` goes out with an @mention (store/chat.ts `send`). */
+    const timelineAtSend = async (index: number): Promise<Timeline | undefined> =>
+      turnContextOf(scenario, index)?.mentions?.length ? await loadTimeline(store) : undefined;
     const addUserTurn = (turnRecord: Turn): void => {
       chat.turns = [...chat.turns, turnRecord];
       chat.blocked = false;
@@ -969,10 +978,19 @@ export async function driveScenario(
     const readBlock = () => readStateBlock(stateHost);
     const firstBlock = preload && !prior ? await readBlock() : null;
     const stateBlock = !!firstBlock;
-    addUserTurn(userTurn(0, scenario.prompt, { stateBlock: firstBlock ?? undefined }));
+    const firstTimeline = await timelineAtSend(0);
+    addUserTurn(
+      userTurn(0, scenario.prompt, {
+        stateBlock: firstBlock ?? undefined,
+        timeline: firstTimeline,
+      }),
+    );
     // Each message as the app composes it: the words, plus what came with them (eval/turns.ts).
     await runner.start(
-      composeTurn(scenario, 0, scenario.prompt, { stateBlock: firstBlock ?? undefined }),
+      composeTurn(scenario, 0, scenario.prompt, {
+        stateBlock: firstBlock ?? undefined,
+        timeline: firstTimeline,
+      }),
     );
     turnTexts.push(finalText);
     await recovery?.recordClaim(finalText);
@@ -1000,13 +1018,19 @@ export async function driveScenario(
       const edit = turnContextOf(scenario, turn)?.editedBefore;
       if (edit) await applyOutsideEdit(store, edit);
       const block = edit && preload ? await readBlock() : null;
+      const timeline = await timelineAtSend(turn);
       addUserTurn(
-        userTurn(turn, followUp, { timelineChanged: !!edit, stateBlock: block ?? undefined }),
+        userTurn(turn, followUp, {
+          timelineChanged: !!edit,
+          stateBlock: block ?? undefined,
+          timeline,
+        }),
       );
       await runner.start(
         composeTurn(scenario, turn, followUp, {
           timelineChanged: !!edit,
           stateBlock: block ?? undefined,
+          timeline,
         }),
         runner.takeUnsentResults(),
       );
