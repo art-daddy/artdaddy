@@ -38,6 +38,7 @@ const PROGRAMS: Record<McpClient, { announces: Announcement; shows: string }> = 
   claude_code: { announces: { name: "claude-code", version: "2.0.14" }, shows: "Claude Code" },
   claude_desktop: { announces: { name: "claude-ai", version: "0.1.0" }, shows: "Claude" },
   vscode: { announces: { name: "Visual Studio Code", version: "1.107.0" }, shows: "VS Code" },
+  copilot_cli: { announces: { name: "copilot-cli", version: "1.0.0" }, shows: "Copilot CLI" },
   cursor: { announces: { name: "cursor-vscode", version: "1.0.0" }, shows: "Cursor" },
   codex: { announces: { name: "codex-mcp-client", version: "0.5.0" }, shows: "Codex" },
   antigravity: {

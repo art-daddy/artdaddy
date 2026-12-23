@@ -51,6 +51,7 @@ export const MCP_CLIENT_CHIP_NAMES: Record<McpClient, string> = {
   claude_code: "Claude Code",
   claude_desktop: "Claude",
   vscode: "VS Code",
+  copilot_cli: "Copilot CLI",
   cursor: "Cursor",
   codex: "Codex",
   antigravity: "Antigravity",
