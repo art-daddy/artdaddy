@@ -66,6 +66,8 @@ import {
 import { backgroundTurn, exportsBusyNow, lookActiveNow, onExportsBusy } from "../tools/workGate";
 import type { Timeline } from "../timeline/model";
 import { kindOf } from "../media/formats";
+import { isAppleDoubleName } from "../media/appleDouble";
+import { isMarkedUnusable, isPermanentMediaFailure, markUnusable } from "../tools/unusableMedia";
 import { reportAppError } from "../api/appEvents";
 import { useSpeechJobs } from "./speechJobs";
 import {
@@ -166,7 +168,9 @@ interface Ready {
 
 /** A transient failure (a dropped model download, a busy disk) must not cost an asset its only
  *  chance at a transcript, because `seen` is permanent. Bounded, so a permanently bad file
- *  cannot make every subsequent sweep re-run the same doomed job. */
+ *  cannot make every subsequent sweep re-run the same doomed job. A file ffmpeg cannot open at
+ *  all gets one try, not three, and is marked so that no later open tries it by itself either
+ *  (tools/unusableMedia.ts, art-daddy/backlog#746). */
 const MAX_ATTEMPTS = 3;
 
 /** How many times a machine may fail to START the speech engine before we stop asking it to.
@@ -209,6 +213,8 @@ export class IndexCoordinator {
    *  ({@link unpark}), since a sweep queues only the default work of what the library has. */
   private readonly parked = new Map<string, Parked>();
   private readonly attempts = new Map<string, number>();
+  /** Whether each `${pass}\0${source}` is marked as never readable (tools/unusableMedia.ts): read once an open. */
+  private readonly unusable = new Map<string, Promise<boolean>>();
   private engineAttempts = 0;
   private engineDown = false;
   /** The transcript jobs on the status bar's list of failures, by {@link txKey}: what Retry puts back. */
@@ -493,6 +499,9 @@ export class IndexCoordinator {
     const key = `${pass}\u0000${source}`;
     if (this.seen.has(key)) return;
     if (pass === "transcript" && this.engineDown) return; // this machine cannot transcribe
+    // A Mac's hidden companion file (`._clip.MOV`) that an older version took in as a clip is not media, so
+    // nothing here asks for it (art-daddy/backlog#746). Its row stays in the library for the person to remove.
+    if (isAppleDoubleName(this.nameByPath.get(source) ?? "") || isAppleDoubleName(source)) return;
     this.seen.add(key);
     this.parked.delete(key); // queued again: it waits for nothing now
     if (pass === "proxy") {
@@ -511,18 +520,49 @@ export class IndexCoordinator {
   /** A failed job is REPORTED, not swallowed, and retried a bounded number of times.
    *  Silence here is indistinguishable from footage with no speech — which is exactly how a
    *  broken transcriber stayed invisible until a user's first caption request timed out. A failed
-   *  transcript (`job` given) is also put on the status bar, so the person is told as well as we are. */
-  private onJobFailed(pass: Pass, key: string, err: unknown, job?: TxJob): void {
+   *  transcript (`job` given) is also put on the status bar, so the person is told as well as we are.
+   *  A file ffmpeg cannot open at all is reported once and marked for this pass: no sweep, and no
+   *  later open, asks for it by itself again (art-daddy/backlog#746). */
+  private onJobFailed(pass: Pass, key: string, err: unknown, source: string, job?: TxJob): void {
     if (this.disposed) return; // our own cancellation; nothing failed
     const tried = (this.attempts.get(key) ?? 0) + 1;
     this.attempts.set(key, tried);
-    if (tried < MAX_ATTEMPTS) this.seen.delete(key); // a later sweep may try again
+    const never = isPermanentMediaFailure(err);
+    if (never) this.markNeverReadable(pass, source);
+    else if (tried < MAX_ATTEMPTS) this.seen.delete(key); // a later sweep may try again
     reportAppError(`index ${pass} failed (attempt ${tried}): ${String(err).slice(-160)}`);
-    if (pass === "transcript" && job) this.showFailure(key, job, err, tried);
+    if (pass === "transcript" && job)
+      this.showFailure(key, job, err, tried, !never && tried < MAX_ATTEMPTS);
+  }
+
+  /** `source` cannot be read for `pass`: remembered for this open now, and in the app cache for the next ones. */
+  private markNeverReadable(pass: Pass, source: string): void {
+    this.unusable.set(`${pass}\u0000${source}`, Promise.resolve(true));
+    void markUnusable(this.store, source, pass);
+  }
+
+  /** Is `source` marked as never readable for `pass`, by this open or an earlier one? Then the indexer does not run
+   *  it by itself: nothing is attempted, reported or counted, and its work stays seen, so no sweep queues it again
+   *  this open. `asked` is a request's own job (a look, the assistant, Retry), which a mark never holds back. */
+  private async leftUnreadable(pass: Pass, source: string, asked: boolean): Promise<boolean> {
+    if (asked || this.disposed) return false;
+    const memo = `${pass}\u0000${source}`;
+    let marked = this.unusable.get(memo);
+    if (!marked) {
+      marked = isMarkedUnusable(this.store, source, pass).catch(() => false);
+      this.unusable.set(memo, marked);
+    }
+    return marked;
   }
 
   /** Put a failed transcript on the status bar. The list is the person's: nothing here may break the drain. */
-  private showFailure(key: string, job: TxJob, err: unknown, tried: number): void {
+  private showFailure(
+    key: string,
+    job: TxJob,
+    err: unknown,
+    tried: number,
+    willRetry = tried < MAX_ATTEMPTS,
+  ): void {
     try {
       this.failedTx.set(key, job);
       const { reason, message } = classifyTranscriptFailure(err);
@@ -534,7 +574,7 @@ export class IndexCoordinator {
         message,
         at: Date.now(),
         attempts: tried,
-        willRetry: tried < MAX_ATTEMPTS,
+        willRetry,
       });
     } catch {
       /* the status bar's list: nothing in the queue depends on it */
@@ -782,10 +822,13 @@ export class IndexCoordinator {
         Array.from({ length: IndexCoordinator.PROXY_WORKERS }, async () => {
           for (let src = this.proxyQ.shift(); src !== undefined && !this.disposed;) {
             try {
-              if (!(await this.parkedOffline(`proxy\u0000${src}`, src)))
+              if (
+                !(await this.parkedOffline(`proxy\u0000${src}`, src)) &&
+                !(await this.leftUnreadable("proxy", src, false))
+              )
                 await this.runProxy(src, ready.runner, ready.mods, markImporting);
             } catch (e) {
-              this.onJobFailed("proxy", `proxy\u0000${src}`, e);
+              this.onJobFailed("proxy", `proxy\u0000${src}`, e, src);
             }
             src = this.proxyQ.shift();
           }
@@ -1037,11 +1080,13 @@ export class IndexCoordinator {
   ): Promise<void> {
     // A video with no audio track is not a failure to report — there is simply nothing to
     // transcribe. Asking ffmpeg for an audio-only output of one fails with "Output file
-    // does not contain any stream", which read as a broken transcriber.
+    // does not contain any stream", which read as a broken transcriber. Nor is a file marked as
+    // one ffmpeg cannot open, unless somebody asked for it.
     const live: TxJob[] = [];
     for (const job of batch)
       if (
         !(await this.parkedOffline(txKey(job), job.source, job)) &&
+        !(await this.leftUnreadable("transcript", job.source, !!(job.urgent || job.window))) &&
         (await this.hasAudio(ctx, mods, job.source))
       )
         live.push(job);
@@ -1095,7 +1140,7 @@ export class IndexCoordinator {
       }
       // Gone between the check and the run: the same fact, found later.
       else if (!(await this.parkedOffline(txKey(job), job.source, job)))
-        this.onJobFailed("transcript", txKey(job), outcome.error, job);
+        this.onJobFailed("transcript", txKey(job), outcome.error, job.source, job);
     }
     if (engineError) this.onEngineUnavailable(engineError.error, engineHit);
   }
@@ -1147,7 +1192,8 @@ export class IndexCoordinator {
   }
 
   /** One job's figures, or why there are none. Only a measurement that FAILED is a failure: an
-   *  offline file is parked, and a file with no sound has nothing to measure. */
+   *  offline file is parked, a file with no sound has nothing to measure, and a file marked as one
+   *  ffmpeg cannot open is not measured again unless a look is waiting on it. */
   private async measure(
     ctx: ClientToolContext,
     mods: IndexModules,
@@ -1156,13 +1202,15 @@ export class IndexCoordinator {
   ): Promise<Measured> {
     try {
       if (await this.parkedOffline(key, job.source)) return { error: "the file is offline" };
+      if (await this.leftUnreadable("loudness", job.source, this.looks.has(key)))
+        return { error: "the file cannot be read as media" };
       if (!(await this.hasAudio(ctx, mods, job.source))) return { error: "the file has no sound" };
       const abs = (await this.store.resolveRef(job.source)) ?? job.source;
       const got = await mods.measureLoudness(ctx, abs, job.start, job.end);
-      if ("error" in got) this.onJobFailed("loudness", key, got.error);
+      if ("error" in got) this.onJobFailed("loudness", key, got.error, job.source);
       return got;
     } catch (e) {
-      this.onJobFailed("loudness", key, e);
+      this.onJobFailed("loudness", key, e, job.source);
       return { error: `loudness could not be measured: ${String(e)}` };
     }
   }

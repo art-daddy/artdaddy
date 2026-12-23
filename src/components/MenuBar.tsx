@@ -14,7 +14,7 @@ import { openDiscord } from "../lib/community";
 import { desktopStore } from "../lib/desktop";
 import { lastExportDir, rememberExportDir, savedToPath } from "../lib/exportDir";
 import { copyIntoProject } from "../lib/mediaLink";
-import { importFileByReference, MEDIA_EXTS, uploadFiles } from "../lib/upload";
+import { importFileByReference, leaveOutAppleDouble, MEDIA_EXTS, uploadFiles } from "../lib/upload";
 import { platform } from "../platform";
 import { useChat } from "../store/chat";
 import { useProjectSwitch, useCloseCoordinator } from "../store/closeCoordinator";
@@ -331,7 +331,13 @@ export default function MenuBar() {
         filters: [{ name: "Media", extensions: [...MEDIA_EXTS] }],
       });
       if (!picked) return [];
-      const paths = Array.isArray(picked) ? picked : [picked];
+      // A Mac's hidden `._` files picked with the clips are left out, and the person is told once (lib/upload.ts).
+      const paths = leaveOutAppleDouble(
+        Array.isArray(picked) ? picked : [picked],
+        projectId,
+        "reference",
+      );
+      if (!paths.length) return [];
       setToast(`Importing ${paths.length} file(s)…`);
       const ids: string[] = [];
       // The whole pick is known to the agent from this instant (store/importJobs.ts), not one file at a time as the loop reaches each.

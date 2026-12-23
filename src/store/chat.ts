@@ -95,6 +95,7 @@ import {
   type RestoreRecord,
   mapRequests,
   buildRequests,
+  inputReadNow,
   lastKeptTimeline,
   requestsForHistory,
   restoreOffer,
@@ -1137,7 +1138,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       return {
         history: support === true ? "client" : support === false ? "legacy" : "unknown",
         body: {
-          round_input: history ? answerableInput(roundInput, turns) : roundInput,
+          round_input: inputReadNow(
+            history ? answerableInput(roundInput, turns) : roundInput,
+            turns.at(-1)?.system === true,
+          ),
           attachments: support === true ? [] : attachments,
           model,
           effort,

@@ -21,6 +21,7 @@ import {
   uploadFiles as importFiles,
   importFootage,
   importPaths,
+  leaveOutAppleDouble,
   MEDIA_RE,
 } from "../lib/upload";
 import { useChat } from "../store/chat";
@@ -538,7 +539,12 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
       documents = picked
         .filter((p) => isDocumentPath(p))
         .map((path) => ({ path, land: land.alongside(documentName(path)) }));
-      const media = picked.filter((p) => !isDocumentPath(p));
+      // A Mac's hidden `._` files picked with the clips are left out, and the person is told once.
+      const media = leaveOutAppleDouble(
+        picked.filter((p) => !isDocumentPath(p)),
+        projectId,
+        "reference",
+      );
       if (media.length) land(attachmentsFromUploads(await importPaths(projectId, media)));
     } catch (e) {
       useProjectNotice
