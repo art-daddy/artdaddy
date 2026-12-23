@@ -11,12 +11,20 @@ import { fileURLToPath } from "node:url";
 const listFits = (list, value) => {
   const wanted = [list ?? []].flat().map(String);
   const plain = wanted.filter((w) => !w.startsWith("!"));
-  return wanted.includes("any") || (!wanted.includes(`!${value}`) && (!plain.length || plain.includes(value)));
+  return (
+    wanted.includes("any") ||
+    (!wanted.includes(`!${value}`) && (!plain.length || plain.includes(value)))
+  );
 };
 
 function installedVersion(modules, name) {
   try {
-    const version = JSON.parse(readFileSync(path.join(modules, ...name.split("/"), "package.json"), "utf8").replace(/^\uFEFF/, "")).version;
+    const version = JSON.parse(
+      readFileSync(path.join(modules, ...name.split("/"), "package.json"), "utf8").replace(
+        /^\uFEFF/,
+        "",
+      ),
+    ).version;
     return typeof version === "string" ? version : "unreadable";
   } catch (error) {
     return error?.code === "ENOENT" || error?.code === "ENOTDIR" ? null : "unreadable";
@@ -25,7 +33,8 @@ function installedVersion(modules, name) {
 
 export function lockDifferences(modules, lockPath, osName = "win32", cpu = "x64") {
   const packages = JSON.parse(readFileSync(lockPath, "utf8").replace(/^\uFEFF/, "")).packages;
-  if (!packages || typeof packages !== "object") throw new Error(`${lockPath} has no "packages" table`);
+  if (!packages || typeof packages !== "object")
+    throw new Error(`${lockPath} has no "packages" table`);
   const out = [];
   const skipped = [];
   for (const key of Object.keys(packages).sort()) {

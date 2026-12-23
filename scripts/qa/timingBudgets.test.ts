@@ -1017,6 +1017,42 @@ describe("finding and running the timed tests", () => {
     ]);
   }, 60_000);
 
+  it("stops a desktop lane at the lanes' end time, and begins none after it", async () => {
+    const root = desktopRepo({
+      "a-hangs.desktop.mjs": "setInterval(() => {}, 1000);",
+      "b-plain.desktop.mjs": "",
+    });
+    vi.stubEnv(BUILD_ENV, "test");
+    const results = path.join(dir, "r.jsonl");
+    await runTimedTests({
+      root,
+      runs: 2,
+      lanes: ["desktop"],
+      results,
+      timeoutMs: 15_000,
+      endBy: Date.now() + 4000,
+      log: () => {},
+      stdio: "ignore",
+    });
+    const { tests } = parseRuns(readFileSync(runsFileFor(results), "utf8"));
+    expect(tests.map((test) => [test.round, test.name, test.ran])).toEqual([
+      [1, "e2e/desktop/a-hangs.desktop.mjs", true],
+      [1, "e2e/desktop/b-plain.desktop.mjs", false],
+      [2, "e2e/desktop/a-hangs.desktop.mjs", false],
+      [2, "e2e/desktop/b-plain.desktop.mjs", false],
+    ]);
+    expect(tests[0]).toMatchObject({
+      ok: false,
+      stopped: true,
+      why: expect.stringMatching(/^stopped when the lanes reached their end time \(\d\d:\d\d\)$/),
+    });
+    expect(tests[0].seconds).toBeLessThan(15);
+    for (const test of tests.slice(1))
+      expect(test.why).toMatch(/^the lanes reached their end time \(\d\d:\d\d\)$/);
+    // the lane after the stopped one never began, so it measured nothing
+    expect(readFileSync(results, "utf8")).not.toContain("b-plain.desktop.mjs");
+  }, 60_000);
+
   it("knows the real busy lane rebuilds the app the worked examples start, so it runs after them", () => {
     const late = discoverTimedTests(ROOT)
       .desktop.filter((f) => buildsItsOwnApp(readFileSync(f, "utf8")))
@@ -1086,7 +1122,7 @@ describe("the browser lane's time limits", () => {
     return root;
   };
 
-  const lane = async (root: string, specLimits: object | string) => {
+  const lane = async (root: string, specLimits: object | string, endBy?: number) => {
     const results = path.join(dir, "night.jsonl");
     const startsFile = path.join(dir, "playwright-starts.jsonl");
     vi.stubEnv("STANDIN_STARTS", startsFile);
@@ -1098,6 +1134,7 @@ describe("the browser lane's time limits", () => {
       results,
       specLimits,
       pollMs: 50,
+      endBy,
       log: (line: string) => said.push(line),
       stdio: "ignore",
     });
@@ -1177,6 +1214,29 @@ describe("the browser lane's time limits", () => {
       ran: false,
       ok: false,
       why: "the lane reached its 0.1-minute limit",
+    });
+  }, 60_000);
+
+  it("ends the round at the lanes' end time when it comes before the lane's limit", async () => {
+    const root = repo({ "a.spec.ts": "pass", "b.spec.ts": "hang", "c.spec.ts": "pass" });
+    const { starts, spec, said } = await lane(
+      root,
+      { default: 5, start: 0.5, lane: 0.5, specs: {} },
+      Date.now() + 5000,
+    );
+    expect(starts, said.join("\n")).toHaveLength(1);
+    expect(spec("a.spec.ts")).toMatchObject({ ran: true, ok: true });
+    expect(spec("b.spec.ts")).toMatchObject({
+      ran: true,
+      ok: false,
+      stopped: true,
+      why: expect.stringMatching(/^stopped when the lanes reached their end time \(\d\d:\d\d\)$/),
+    });
+    expect(spec("b.spec.ts")?.seconds).toBeLessThan(15);
+    expect(spec("c.spec.ts")).toMatchObject({
+      ran: false,
+      ok: false,
+      why: expect.stringMatching(/^the lanes reached their end time \(\d\d:\d\d\)$/),
     });
   }, 60_000);
 
