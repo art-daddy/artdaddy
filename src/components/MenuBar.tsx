@@ -25,6 +25,7 @@ import { usePanes, type PaneId } from "../store/panes";
 import { useProjectNotice } from "../store/projectNotice";
 import { withImportBatch, withImportJob } from "../store/importJobs";
 import { useProjects } from "../store/projects";
+import { CHIP_ROW_NOTES } from "../timeline/chipRow";
 import { frameAtSeconds } from "../timeline/frames";
 import { summarizeRenderWorkload, type RenderWorkload } from "../timeline/renderPlan";
 import ExportDialog, { type ExportSettings } from "./ExportDialog";
@@ -726,10 +727,12 @@ export default function MenuBar() {
 }
 
 /** A live percentage while a render runs, so a dismissed dialog still leaves the job visible.
- *  Without it, "non-blocking" would mean "invisible". */
+ *  Without it, "non-blocking" would mean "invisible". While the export waits for the app's look at the graphics chip to
+ *  answer, it says so, as the dialog does (art-daddy/backlog#750). */
 function ExportBadge({ onClick }: { onClick: () => void }): JSX.Element | null {
   const phase = useExportJob((s) => s.phase);
   const fraction = useExportJob((s) => s.fraction);
+  const checkingChip = useExportJob((s) => s.checkingChip);
   if (phase !== "preparing" && phase !== "rendering") return null;
   return (
     <button
@@ -739,7 +742,11 @@ function ExportBadge({ onClick }: { onClick: () => void }): JSX.Element | null {
       className="flex items-center gap-1 rounded px-2 py-0.5 text-[11px] text-accent hover:bg-neutral-800"
     >
       <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent" aria-hidden />
-      {fraction === null ? "Exporting…" : `Exporting ${Math.round(fraction * 100)}%`}
+      {checkingChip
+        ? CHIP_ROW_NOTES.checking
+        : fraction === null
+          ? "Exporting…"
+          : `Exporting ${Math.round(fraction * 100)}%`}
     </button>
   );
 }

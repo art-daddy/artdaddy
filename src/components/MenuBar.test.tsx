@@ -346,6 +346,24 @@ describe("MenuBar", () => {
     });
   });
 
+  // An Export pressed before the app's look at the graphics chip has answered waits for that look (art-daddy/backlog#750). With the
+  // dialog closed, the top bar is what is left of the export: it says what the export is waiting for, and goes back to the
+  // export's own progress once the look has answered.
+  it("with the dialog closed, the top bar says the export is waiting for the chip look, then goes back to its progress (art-daddy/backlog#750)", () => {
+    renderBar("/p/test");
+    act(() => {
+      useExportJob.getState().begin(() => {});
+      useExportJob.getState().setCheckingChip(true);
+    });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const badge = screen.getByRole("button", { name: "export progress" });
+    expect(badge).toHaveTextContent("Checking this PC's graphics chip\u2026");
+
+    act(() => useExportJob.getState().setCheckingChip(false));
+    expect(badge).toHaveTextContent("Exporting\u2026");
+    expect(badge).not.toHaveTextContent("graphics chip");
+  });
+
   it("sends the chosen delivery settings, not the defaults", async () => {
     renderBar("/p/test");
     fireEvent.click(screen.getByRole("button", { name: "File" }));
