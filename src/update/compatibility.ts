@@ -106,9 +106,11 @@ export const useCompatibility = create<CompatibilityState>((set) => ({
     const controller = new AbortController();
     let timeout: ReturnType<typeof setTimeout> | undefined;
     let started = false;
-    // An editor that opened on this build's receipt stays open while the check runs (art-daddy/backlog#224): only its
-    // answer moves it, to "required" or back to "allowed".
-    if (!(openedOnReceipt && alreadyAllowed)) set({ status: "checking", error: null });
+    // The first check of an editor that opened on this build's receipt leaves it open while it runs
+    // (art-daddy/backlog#224): only its answer moves it, to "required" or back to "allowed". Later checks are as before.
+    const keepOpen = openedOnReceipt && alreadyAllowed;
+    openedOnReceipt = false;
+    if (!keepOpen) set({ status: "checking", error: null });
     try {
       beginCheck(cacheKey, alreadyAllowed);
       started = true;
