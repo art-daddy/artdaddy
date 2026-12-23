@@ -83,8 +83,8 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
     why: "an overview sheet's own work folder (one per run, tempNames.ts)",
   },
   "src/tools/transcribe.ts": {
-    calls: 10,
-    why: "transcription's own outputs, markers and scratch (the voice filter's own output among them)",
+    calls: 11,
+    why: "transcription's own outputs, markers and scratch (the voice filter's own output among them, and what its language launch may have written of it before that launch failed or went past its time)",
   },
   "src/timeline/exportQueue.ts": { calls: 4, why: "an export's own scratch and stage" },
   "src/timeline/exportStaging.ts": { calls: 1, why: "stages an earlier export session left" },

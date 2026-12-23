@@ -2165,7 +2165,12 @@ describe("whisper as a job of the app process (4i)", () => {
     });
     const writeAndExit = async (spec: (typeof jobs.submitted)[number]): Promise<void> => {
       await fs.writeTextFile(`${spec.args[spec.args.indexOf("-of") + 1]}.json`, korean);
-      jobs.exit(spec.id, 0, VULKAN_STDERR);
+      // As the engine prints it: the language it detected, Korean, and how sure it was.
+      jobs.exit(
+        spec.id,
+        0,
+        VULKAN_STDERR.replace("detected language: en", "detected language: ko"),
+      );
     };
     // The process finished it, and what it heard was Korean: too narrow, so it is refused...
     await writeAndExit(jobs.submitted[0]);

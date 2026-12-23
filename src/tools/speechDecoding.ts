@@ -188,7 +188,8 @@ export const SURE_LANGUAGE_P = 0.5;
 
 /** Whether the language the engine detected may be remembered as the language this PC hears: unless the engine said it
  *  was not sure of it (a probability below {@link SURE_LANGUAGE_P}). A run that said nothing about it (a language that
- *  was named, an output whose middle was dropped) is taken as it always was. This decides only what the NEXT file is
+ *  was named, an output whose middle was dropped) is not unsure by this reading; the language history asks more, and
+ *  remembers only a language whose certainty the engine printed (transcribe.ts, `knownSure`). This decides only what the NEXT file is
  *  predicted to be: what is kept of this file, and whether it is run again at the width its language needs, never read
  *  it, because the engine can be unsure of real speech (quiet, noisy, over music, or in two languages). */
 export function sureOfLanguage(call: { readonly p: number } | null | undefined): boolean {

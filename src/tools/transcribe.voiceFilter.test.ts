@@ -271,8 +271,8 @@ function rig(
  *  `-dl` (the filter and each file's language, art-daddy/backlog#325) {@link heardIn} the filtered JSON. */
 const patched =
   (filtered: unknown, unfiltered: unknown = plain("en", "hello"), stderr?: string) =>
-  (_: number, args: string[]): Answer => ({
-    outputs: args
+  (_: number, args: string[]): Answer => {
+    const outputs = args
       .filter((a) => a === "-of")
       .map(() =>
         args.includes("--vad-spans-only")
@@ -282,9 +282,27 @@ const patched =
             : args.includes("--vad")
               ? filtered
               : unfiltered,
-      ),
-    ...(stderr === undefined ? {} : { stderr }),
-  });
+      );
+    if (stderr !== undefined) return { outputs, stderr };
+    return args.includes("-dl") ? { outputs, stderr: detectedIn(args, outputs) } : { outputs };
+  };
+
+/** What the engine prints of a launch with `-dl`, file by file, as whisper-cli v1.9.2 does: the file it reads and, for
+ *  one it heard a language in, that language and how sure it was (sure, unless a test says otherwise). */
+function detectedIn(args: readonly string[], outputs: ReadonlyArray<unknown>): string {
+  const files = args.flatMap((a, i) => (a === "-f" ? [args[i + 1]] : []));
+  return files
+    .flatMap((f, i) => {
+      const language = (outputs[i] as { result?: { language?: unknown } } | null)?.result?.language;
+      return [
+        `main: processing '${f}' (1033600 samples, 64.6 sec), 6 threads, 1 processors, lang = auto`,
+        ...(typeof language === "string"
+          ? [`whisper_full_with_state: auto-detected language: ${language} (p = 0.990000)`]
+          : []),
+      ];
+    })
+    .join("\r\n");
+}
 
 /** What the patched engine writes for a file at a launch with `-dl` and the filter, as the shipped engine did on the lab's
  *  files (23 Dec 2026): the language it detected in the voice (none for a file with no voice), what the filter heard, and
@@ -1180,12 +1198,12 @@ describe("round 2 of the review (art-daddy/artdaddy#84): the filter's own launch
   });
 
   it("reads, for a decode the page died during, the engine's certainty of the language the filter's own launch heard (art-daddy/backlog#325)", async () => {
-    // That launch heard English in the voice and was not sure of it (p 0.3), so the next file must not start in English.
-    // The decode, told the language, prints no certainty of its own; one left to detect it would print a sure one.
+    // That launch heard English in the voice and was sure of it, so the decode was told English and prints no certainty of
+    // its own: only that launch's, carried with the job, lets the page that takes it over remember English.
     const r = rig((launch, args) => ({
       ...patched(SPOKEN, DECODED)(launch, args),
       stderr: args.includes("-dl")
-        ? stderrOf({ language: "en", p: 0.3 })
+        ? stderrOf({ language: "en", p: 0.97 })
         : stderrOf({ language: args[args.indexOf("-l") + 1] === "auto" ? "en" : undefined }),
     }));
     const jobs = new FakeJobs();
@@ -1198,12 +1216,14 @@ describe("round 2 of the review (art-daddy/artdaddy#84): the filter's own launch
     const next = await nextPage(r, jobs);
     expect(await next.transcribe.adoptTranscriptions(next.io)).toBe(1);
     const joined = next.transcribe.runWhisper(r.ctx, src);
-    const said = await r.answered(jobs.submitted.find((s) => s.id === decode)!.args);
+    const decodeArgs = jobs.submitted.find((s) => s.id === decode)!.args;
+    expect(decodeArgs[decodeArgs.indexOf("-l") + 1]).toBe("en");
+    const said = await r.answered(decodeArgs);
     jobs.exit(decode, 0, said.stderr);
     const t = await joined;
     expect(words(t)).toEqual(["Welcome", "back", "to", "the", "show."]);
     expect(t.language).toBe("en");
-    expect(lastSpeechLanguage()).toBeNull();
+    expect(lastSpeechLanguage()).toBe("en");
     expect(jobs.submitted).toHaveLength(2);
   });
 
@@ -1609,21 +1629,22 @@ describe("a run whose language is left to the engine: the filter's own launch he
     expect(lastSpeechLanguage()).toBe("en");
   });
 
-  it("remembers the language heard in the voice only when the engine was sure of it there", async () => {
-    for (const [p, remembered] of [
-      [0.3, null],
+  it("decodes in the language heard in the voice only when the engine was sure of it there; unsure, the decode detects it", async () => {
+    for (const [p, told] of [
+      [0.3, "auto"],
       [0.997, "en"],
     ] as const) {
       localStorage.clear();
-      // A decode left to detect the language would be sure of it: only that launch's certainty may decide.
+      // A decode left to detect the language is sure of it: when that launch was not, the decode's own certainty decides.
       const r = rig((launch, args) => ({
         ...patched(SPOKEN, DECODED)(launch, args),
         stderr: printed(args, () => ({ language: "en", p: args.includes("-dl") ? p : 0.99 })),
       }));
       const t = await runWhisper(r.ctx, freshSrc());
-      expect(lastSpeechLanguage(), String(p)).toBe(remembered);
-      expect(t.language, String(p)).toBe("en");
       expect(r.launches.map(kindOf), String(p)).toEqual(["language", "decode"]);
+      expect(languageOf(r.launches[1]), String(p)).toBe(told);
+      expect(lastSpeechLanguage(), String(p)).toBe("en");
+      expect(t.language, String(p)).toBe("en");
     }
   });
 
@@ -1715,5 +1736,150 @@ describe("a run whose language is left to the engine: the filter's own launch he
         .map((c) => String(c[0]))
         .filter((s) => s.startsWith("speech_voice_filter")),
     ).toEqual([]);
+  });
+});
+
+describe("an unsure or unattributable language heard in the voice never decides the decode (review round 1 of art-daddy/artdaddy#301)", () => {
+  const fixture = (name: string) =>
+    JSON.parse(
+      readFileSync(
+        path.join(process.cwd(), "src", "tools", "__fixtures__", "whisper", "vad", "mask", name),
+        "utf8",
+      ),
+    );
+  const argOf = (a: readonly string[], flag: string) => a[a.indexOf(flag) + 1];
+  const filesOf = (a: readonly string[]) => a.flatMap((arg, i) => (arg === "-f" ? [a[i + 1]] : []));
+  const kindOf = (a: readonly string[]) =>
+    a.includes("-dl") ? "language" : a.includes("--vad-spans-only") ? "filter" : "decode";
+  /** What whisper-cli v1.9.2 prints of a file it detected `lang` in at `p`, naming the file as `file`. */
+  const printedOf = (file: string, lang: string, p: number) =>
+    `main: processing '${file}' (1034240 samples, 64.6 sec), 4 threads, 1 processors, lang = auto\r\n` +
+    `whisper_full_with_state: auto-detected language: ${lang} (p = ${p.toFixed(6)})\r\n`;
+  const atTwoSeconds = (language: string, word: string) => ({
+    result: { language },
+    transcription: [
+      {
+        offsets: { from: 2000, to: 2700 },
+        text: ` ${word}`,
+        tokens: [{ text: ` ${word}`, offsets: { from: 2000, to: 2700 }, p: 0.9 }],
+      },
+    ],
+  });
+  /** Two files of one name, voice.wav, in two folders of a work folder whose path has non-Latin letters, an apostrophe and
+   *  a space, as the reviewer's replay made them. */
+  const twoVoiceWavs = (r: ReturnType<typeof rig>) => {
+    const folders = new Map<string, number>();
+    r.ctx.store.prepareWork = async (relative) => {
+      const prefix =
+        "C:/Users/\u092e\u093e\u092f\u093e D'Costa/AppData/Local/com.artdaddy.app/work";
+      if (!relative.endsWith(".wav")) return `${prefix}/${relative}`;
+      if (!folders.has(relative)) folders.set(relative, folders.size);
+      return `${prefix}/folder${folders.get(relative)}/voice.wav`;
+    };
+  };
+
+  it("a weak guess (jw at p = 0.21) leaves the language to the decode, whose words are kept", async () => {
+    const { speech } = fixture("spans-speech.json");
+    const ordinary = fixture("plain-speech.json");
+    const src = freshSrc();
+    const r = rig((_, a) => {
+      const wav = argOf(a, "-f");
+      if (a.includes("-dl"))
+        return {
+          outputs: [{ speech, result: { language: "jw" }, transcription: [] }],
+          stderr: printedOf(wav, "jw", 0.21),
+        };
+      if (a.includes("--vad-spans-only")) return { outputs: [{ speech }] };
+      return argOf(a, "-l") === "auto"
+        ? { outputs: [ordinary], stderr: printedOf(wav, "en", 0.996725) }
+        : { outputs: [atTwoSeconds("jw", "warna")] };
+    });
+    const result = await runWhisper(r.ctx, src);
+    const cachedWrong = await peekTranscript(r.ctx, src, undefined, "jw");
+    expect({
+      language: result.language,
+      vegetable: words(result).includes("vegetable"),
+      namedWrong: cachedWrong ? words(cachedWrong) : null,
+    }).toEqual({ language: "en", vegetable: true, namedWrong: null });
+    expect(r.launches.map(kindOf)).toEqual(["language", "decode"]);
+    expect(argOf(r.launches[1], "-l")).toBe("auto");
+    expect(lastSpeechLanguage()).toBe("en");
+  });
+
+  it.each([
+    ["slash-only", 0.31, 0.29],
+    ["drive case", 0.31, 0.29],
+    ["elided log", 0.31, 0.29],
+    ["JSON/log disagreement", 0.31, 0.29],
+    ["elided log", 0.95, 0.93],
+    ["JSON/log disagreement", 0.95, 0.93],
+    ["same name, other folder", 0.95, 0.93],
+  ] as const)(
+    "%s (p = %s, %s): the decode detects the language, and no language is remembered on that guess",
+    async (variant, p0, p1) => {
+      const { speech } = fixture("spans-speech.json");
+      const srcs = [freshSrc(), freshSrc()];
+      const r = rig((_, a) => {
+        const wavs = filesOf(a);
+        if (a.includes("--vad-spans-only")) return { outputs: wavs.map(() => ({ speech })) };
+        if (!a.includes("-dl"))
+          return {
+            outputs: wavs.map(() => atTwoSeconds("hi", "namaste")),
+            stderr:
+              argOf(a, "-l") === "auto" ? wavs.map((w) => printedOf(w, "hi", 0.31)).join("") : "",
+          };
+        const paths = wavs.map((w) => w.replace(/\//g, "\\"));
+        expect(paths.map((w) => w.split("\\").at(-1))).toEqual(["voice.wav", "voice.wav"]);
+        expect(paths[0]).not.toBe(paths[1]);
+        const first = variant === "drive case" ? paths[0].replace(/^C:/, "c:") : paths[0];
+        return {
+          outputs: wavs.map(() => ({ speech, result: { language: "hi" }, transcription: [] })),
+          stderr:
+            (variant === "elided log"
+              ? "\n\u2026[90000 bytes elided]\u2026\n"
+              : printedOf(first, variant === "JSON/log disagreement" ? "en" : "hi", p0)) +
+            printedOf(variant === "same name, other folder" ? paths[0] : paths[1], "hi", p1),
+        };
+      });
+      twoVoiceWavs(r);
+      const outcomes = await ensureTranscripts({ ...r.ctx, background: true }, srcs);
+      expect(outcomes.every((o) => o.ok)).toBe(true);
+      expect(
+        await Promise.all(srcs.map(async (src) => words((await peekTranscript(r.ctx, src))!))),
+      ).toEqual([["namaste"], ["namaste"]]);
+      expect(r.launches.map(kindOf)).toEqual(["language", "decode"]);
+      expect(argOf(r.launches[1], "-l")).toBe("auto");
+      expect(lastSpeechLanguage()).toBeNull();
+    },
+  );
+
+  it("a sure guess heard in every file's voice still decides the decode, whatever case its drive letter is printed in", async () => {
+    const { speech } = fixture("spans-speech.json");
+    const srcs = [freshSrc(), freshSrc()];
+    const r = rig((_, a) => {
+      const wavs = filesOf(a);
+      if (!a.includes("-dl"))
+        return {
+          outputs: wavs.map(() => atTwoSeconds("hi", "namaste")),
+          stderr:
+            argOf(a, "-l") === "auto" ? wavs.map((w) => printedOf(w, "hi", 0.31)).join("") : "",
+        };
+      const printedAs = wavs.map((w) => w.replace(/\//g, "\\").replace(/^C:/, "c:"));
+      return {
+        outputs: wavs.map(() => ({ speech, result: { language: "hi" }, transcription: [] })),
+        stderr: printedOf(printedAs[0], "hi", 0.95) + printedOf(printedAs[1], "hi", 0.93),
+      };
+    });
+    twoVoiceWavs(r);
+    const outcomes = await ensureTranscripts({ ...r.ctx, background: true }, srcs);
+    expect(outcomes.every((o) => o.ok)).toBe(true);
+    expect(r.launches.map(kindOf)).toEqual(["language", "decode"]);
+    expect(argOf(r.launches[1], "-l")).toBe("hi");
+    // Each file decoded from its own start: no extract is cut where its voice starts.
+    expect(filesOf(r.launches[1])).toEqual(filesOf(r.launches[0]));
+    expect(
+      await Promise.all(srcs.map(async (src) => words((await peekTranscript(r.ctx, src))!))),
+    ).toEqual([["namaste"], ["namaste"]]);
+    expect(lastSpeechLanguage()).toBe("hi");
   });
 });

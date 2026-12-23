@@ -62,6 +62,14 @@ const spoken = (language: string, text: string): string =>
     ],
   });
 
+/** What the engine prints of a decode left to detect the language, as whisper-cli v1.9.2 does: the file it reads and the
+ *  language it detected there, sure of it. Told the language, it prints no such line. */
+const detectedBy = (args: readonly string[], language: string): string =>
+  args[args.indexOf("-l") + 1] === "auto"
+    ? `main: processing '${args[args.indexOf("-f") + 1]}' (1033600 samples, 64.6 sec), 6 threads, 1 processors, lang = auto\r\n` +
+      `whisper_full_with_state: auto-detected language: ${language} (p = 0.990000)\r\n`
+    : "";
+
 /** What one launch of the engine is told to say: its transcript and, when given, what it prints on stderr. `json` replaces
  *  the transcript with exactly what the engine writes (the patched engine's output for a launch with the voice filter). */
 type Say = { language: string; text: string; stderr?: string; json?: unknown };
@@ -122,7 +130,7 @@ function rig(say: (launch: number, args: string[]) => Say, onLaunched?: (launch:
         said.json === undefined ? spoken(said.language, said.text) : JSON.stringify(said.json),
       );
       onLaunched?.(launch);
-      return { code: 0, stdout: "", stderr: said.stderr ?? "" };
+      return { code: 0, stdout: "", stderr: said.stderr ?? detectedBy(args, said.language) };
     },
   };
   const stop = new AbortController();
@@ -217,6 +225,16 @@ describe("a machine's first transcription, and the ones after it", () => {
   it("does not remember a language that was only asked for by name", async () => {
     const r = rig(() => ({ language: "es", text: "hola" }));
     await runWhisper(r.ctx, freshSrc(), "small", "es");
+    expect(lastSpeechLanguage()).toBeNull();
+  });
+
+  it("does not remember a language the engine printed no certainty of (the middle of what it printed was dropped)", async () => {
+    const r = rig(() => ({
+      language: "en",
+      text: "first",
+      stderr: "\n\u2026[90000 bytes elided]\u2026\n",
+    }));
+    await runWhisper(r.ctx, freshSrc());
     expect(lastSpeechLanguage()).toBeNull();
   });
 });

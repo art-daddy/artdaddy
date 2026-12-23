@@ -2833,7 +2833,11 @@ async function engineFor(
         const language = decodeLanguageOf(
           heard.map((h) => ({ record: h?.record ?? null, language: h?.language ?? null })),
         );
-        return settleFirst(run, items, heard, language ? { language, stderr: run.stderr } : null);
+        const voiced = items.filter((_, i) => heard[i]?.record.found === true);
+        const sure =
+          language !== null &&
+          sureInVoice(run.stderr, voiced, language, meta.kind === "transcripts");
+        return settleFirst(run, items, heard, sure ? { language, stderr: run.stderr } : null);
       }
       languageFromVoiceOff = true;
       reportVoiceFilter(run.timedOut ? "language_timeout" : "language_failed");
@@ -3197,14 +3201,14 @@ async function finishWhisper(
     const detected = noVoice ? "" : detectedLanguage(data, meta.requested);
     // What this machine hears next is predicted from what it was last told it heard, so the
     // language is remembered even when this transcript is refused: it is still what was heard. Not a language the
-    // engine said it was unsure of (speechDecoding.ts, sureOfLanguage): music read as speech would make the next file
-    // start in a language nobody spoke. That is all its certainty decides: what is kept, and the refusal below, are as
-    // for any run.
+    // engine said it was unsure of (speechDecoding.ts, sureOfLanguage), nor one whose certainty is unknown (the engine
+    // printed none that is this file's, `knownSure`): music read as speech would make the next file start in a language
+    // nobody spoke. That is all its certainty decides: what is kept, and the refusal below, are as for any run.
     if (
       !noVoice &&
       meta.requested === "auto" &&
       detected &&
-      sureOfLanguage(languageCertaintyOf(run.stderr, meta, detected, batch))
+      knownSure(languageCertaintyOf(run.stderr, meta, detected, batch))
     )
       rememberSpeechLanguage(detected);
     if (
@@ -3267,12 +3271,43 @@ function languageCallOf(
   batch: boolean,
 ): LanguageCall | null {
   const calls = whisperLanguageCalls(stderr);
-  const same = (a: string, b: string): boolean => a.replace(/\\/g, "/") === b.replace(/\\/g, "/");
   const mine =
     !batch && calls.length === 1
       ? calls[0]
-      : calls.find((c) => meta.wavs.some((w) => same(w, c.file)));
+      : calls.find((c) => meta.wavs.some((w) => samePath(w, c.file)));
   return mine && whisperCode(mine.language) === detected ? mine : null;
+}
+
+/** Whether the engine printed `printed` for the file the app handed it as `handed`: its slashes and its drive letter's
+ *  case are the engine's to write, never the file's. Anything else is another file, a file of the same name in another
+ *  folder too. */
+function samePath(handed: string, printed: string): boolean {
+  const key = (p: string): string =>
+    p.replace(/\\/g, "/").replace(/^([A-Za-z]):/, (_, drive: string) => `${drive.toLowerCase()}:`);
+  return key(handed) === key(printed);
+}
+
+/** A certainty the engine printed of a language, and one it was sure of ({@link sureOfLanguage}). One it did not print,
+ *  or that cannot be read, is unknown, and unknown is never sure here. */
+function knownSure(call: { readonly p: number } | null): boolean {
+  return call !== null && Number.isFinite(call.p) && sureOfLanguage(call);
+}
+
+/** Whether a run may be decoded in the `language` its filter's own launch heard in the voice of every file with voice
+ *  (art-daddy/backlog#325): only when that launch printed, for each of those files, a detection of its own (its `-f`, in
+ *  that language, {@link languageCallOf}) that the engine was sure of ({@link knownSure}). One that is missing (the engine
+ *  said nothing of the file, or the middle of what it printed was dropped), another file's, in another language than the
+ *  file's output, or unsure leaves the language to the decode, as before that launch existed: a guess made on the first
+ *  seconds of voice would decide every word of the file, and a slower right answer beats a fast wrong one. */
+function sureInVoice(
+  stderr: string,
+  voiced: readonly TranscriptJobMeta[],
+  language: string,
+  batch: boolean,
+): boolean {
+  return (
+    voiced.length > 0 && voiced.every((m) => knownSure(languageCallOf(stderr, m, language, batch)))
+  );
 }
 
 /** How sure the engine was of the language a run's file was `detected` in, as {@link sureOfLanguage} reads it: what the
