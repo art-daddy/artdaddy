@@ -1,5 +1,6 @@
 import type { Scenario } from "../types";
 import { WITHDRAWN_TOOLS } from "../../contract/withdrawn";
+import { AGENT_LOOP_SCENARIOS } from "./agent_loop";
 import { CANONICAL } from "./canonical";
 import { DOCUMENT_SCENARIOS } from "./documents";
 import { EFFECT_SCENARIOS } from "./effects";
@@ -49,6 +50,7 @@ const scenarios: Scenario[] = [
   ...DOCUMENT_SCENARIOS,
   ...CONTEXT_WINDOW_SCENARIOS,
   ...CREDIT_SCENARIOS,
+  ...AGENT_LOOP_SCENARIOS,
 ];
 
 const withdrawn = new Set(WITHDRAWN_TOOLS);

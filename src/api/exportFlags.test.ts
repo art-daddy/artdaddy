@@ -15,6 +15,7 @@ import {
   refreshExportFlags,
   speechModelSources,
 } from "./exportFlags";
+import { CHIP_MAKERS } from "../timeline/exportEncoder";
 
 const reply = (body: unknown, status = 200): Response =>
   new Response(typeof body === "string" ? body : JSON.stringify(body), { status });
@@ -66,6 +67,7 @@ const LATER_FLAG_NAMES = [
   "quick_route",
   "speech_voice_filter",
   "segments",
+  "chip_apple",
 ];
 
 beforeEach(() => __resetExportFlags());
@@ -147,7 +149,11 @@ describe("the exporter's remote switches", () => {
   // Phase 3, S4: a switch for each maker's graphics chip, one for choosing Fast for the person, one for the
   // faster processor setting. Each is its own: the server can take one back without touching another.
   it("have a switch per chip maker, for the default and for the faster setting, each on its own", async () => {
-    const chip = ["chip_amd", "chip_nvidia", "chip_intel", "chip_default", "faster_x264"] as const;
+    const chip = [
+      ...CHIP_MAKERS.map((maker) => `chip_${maker}` as const),
+      "chip_default",
+      "faster_x264",
+    ] as const;
     for (const name of chip) {
       expect(EXPORT_FLAG_NAMES).toContain(name);
       expect(COMPILED_FLAG_DEFAULTS[name]).toBe(true);

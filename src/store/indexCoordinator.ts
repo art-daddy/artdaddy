@@ -43,7 +43,13 @@ import { classifyTranscriptFailure, isSpeechCancelled } from "../tools/speechFai
 import { cpuOnlyNow } from "../tools/speechBackend";
 import { allowEngineStarts } from "../tools/speechEngineStart";
 import { readPace } from "../tools/speechPace";
-import type { ProjectStoreAccess } from "../tools/store";
+import {
+  clipAbs,
+  isAbsolutePath,
+  joinPath,
+  type LibraryClip,
+  type ProjectStoreAccess,
+} from "../tools/store";
 import type { BatchOutcome, TranscribeWindow } from "../tools/transcribe";
 import {
   batchAudioCapSeconds,
@@ -130,6 +136,15 @@ const loudKey = (j: LoudJob): string =>
     ? `loudness\u0000${j.source}`
     : `loudness\u0000${j.source}\u0000${j.start ?? 0}-${j.end ?? "end"}`;
 
+/** Work that waits for its file to come back: the `pass` a sweep queues for `source`, or the
+ *  transcript a caller asked for (`job`). `abs` is the file, as the library's row names it. */
+interface Parked {
+  abs: string;
+  pass: Pass;
+  source: string;
+  job?: TxJob;
+}
+
 type Measured = Loudness | { error: string };
 
 /** The desktop-only modules a drain needs, resolved once rather than per job. */
@@ -168,6 +183,12 @@ export class IndexCoordinator {
   /** What the last sweep learned about the library: which path each id names, and what the person calls each file (the rows of the copies being built need both). */
   private pathById = new Map<string, string>();
   private nameByPath = new Map<string, string>();
+  /** The row each file on disk is, by its absolute path: what a job asks about its file, so that no
+   *  job reads the whole library again (review-230 of backlog#740). The first row for a path wins, as
+   *  in the store's own lookups. */
+  private rowByAbs = new Map<string, LibraryClip>();
+  /** Which sweep is the newest: an older one whose read of the library lands later learns nothing. */
+  private sweepSeq = 0;
   /** The sources this coordinator has a row for in the copies-in-progress store, so a closing project takes exactly its own away. */
   private readonly rows = new Set<string>();
   private readonly txQ: TxJob[] = [];
@@ -187,6 +208,10 @@ export class IndexCoordinator {
     { result: Promise<Measured>; settle: (m: Measured) => void }
   >();
   private readonly seen = new Set<string>(); // `${pass}\0${source}` already enqueued
+  /** What waited for its file because the file was offline, by its key: put back when a check finds
+   *  that file again ({@link filesBack}), and a transcript a caller asked for by the next sweep too
+   *  ({@link unpark}), since a sweep queues only the default work of what the library has. */
+  private readonly parked = new Map<string, Parked>();
   private readonly attempts = new Map<string, number>();
   /** Whether each `${pass}\0${source}` is marked as never readable (tools/unusableMedia.ts): read once an open. */
   private readonly unusable = new Map<string, Promise<boolean>>();
@@ -251,30 +276,42 @@ export class IndexCoordinator {
     // fail both passes, and `seen` is permanent -- one premature sweep would cost that asset its
     // only chance at a proxy and a transcript. Skip until it lands; a later sweep picks it up.
     let pending = new Set<string>();
-    let clips: Awaited<ReturnType<typeof this.store.listClips>> = [];
+    let clips: LibraryClip[] = [];
+    // The library is there but could not be read: what the last read learned stands, rather than a
+    // library that lists nothing (review-230 r2, R2-3), and this sweep queues nothing, since which
+    // media is still being generated is not known; the next sweep queues it.
+    let unread = false;
+    const mine = ++this.sweepSeq;
     try {
-      clips = await this.store.listClips();
-      byId = new Map(
-        clips.map((c) => [String(c.id ?? ""), typeof c.path === "string" ? c.path : ""]),
-      );
-      this.pathById = byId;
-      this.nameByPath = new Map(
-        clips.flatMap((c) =>
-          typeof c.path === "string" && c.path && typeof c.filename === "string" && c.filename
-            ? ([[c.path, c.filename]] as const)
-            : [],
-        ),
-      );
-      pending = new Set(
-        clips
-          .filter((c) => c.status === "generating" || c.status === "failed")
-          .map((c) => (typeof c.path === "string" ? c.path : "")),
-      );
+      let read: LibraryClip[] | null = null;
+      try {
+        read = await this.store.readClips();
+      } catch {
+        unread = true;
+      }
+      // A newer sweep read the library after this one did: what this one read is older, and must
+      // not replace what the newer one learned (review-230 F2).
+      if (this.disposed || mine !== this.sweepSeq) return;
+      if (read) {
+        clips = read;
+        this.pathById = new Map();
+        this.nameByPath = new Map();
+        this.rowByAbs = new Map();
+        for (const c of clips) this.learn(c);
+        byId = this.pathById;
+        pending = new Set(
+          clips
+            .filter((c) => c.status === "generating" || c.status === "failed")
+            .map((c) => (typeof c.path === "string" ? c.path : "")),
+        );
+      }
     } catch {
-      /* no catalog yet — fall back to the ref as given */
+      /* a row that is not one — fall back to the ref as given */
     }
-    if (this.disposed) return;
-    for (const tr of timeline?.tracks ?? []) {
+    if (this.disposed || mine !== this.sweepSeq) return;
+    // What waited for its file to come back is tried again, as the default work just queued is.
+    this.unpark();
+    for (const tr of unread ? [] : (timeline?.tracks ?? [])) {
       for (const c of tr.clips ?? []) {
         if (c.kind === "text") continue;
         const ref = typeof c.media_ref === "string" ? c.media_ref : "";
@@ -308,6 +345,26 @@ export class IndexCoordinator {
       }
     }
     this.focus(timeline, playheadSeconds);
+  }
+
+  /** What one row says: the path its id names, what the person calls its file, and which row its
+   *  file on disk is. */
+  private learn(c: LibraryClip): void {
+    const id = String(c.id ?? "");
+    const path = typeof c.path === "string" ? c.path : "";
+    this.pathById.set(id, path);
+    if (path && typeof c.filename === "string" && c.filename) this.nameByPath.set(path, c.filename);
+    if (!path) return;
+    const abs = clipAbs(this.store.projectDir, c).replace(/\\/g, "/");
+    if (!this.rowByAbs.has(abs)) this.rowByAbs.set(abs, c);
+  }
+
+  /** The row a job's source names, as the library last told this indexer. */
+  private rowOf(source: string): LibraryClip | undefined {
+    const s = (source ?? "").trim();
+    if (!s) return undefined;
+    const abs = isAbsolutePath(s) ? s : joinPath(this.store.projectDir, s);
+    return this.rowByAbs.get(abs.replace(/\\/g, "/"));
   }
 
   /** The copy of the clip the person is looking at (under the playhead, else the first on the timeline) is built NEXT, if it is still waiting. The queue is the
@@ -350,6 +407,7 @@ export class IndexCoordinator {
     this.txQ.length = 0;
     this.deferredQ.length = 0;
     this.loudQ.length = 0;
+    this.parked.clear();
     this.settleLooks({ error: "the project was closed before its loudness was measured" });
     this.unregister();
     this.unregisterRetry();
@@ -445,6 +503,7 @@ export class IndexCoordinator {
     // nothing here asks for it (art-daddy/backlog#746). Its row stays in the library for the person to remove.
     if (isAppleDoubleName(this.nameByPath.get(source) ?? "") || isAppleDoubleName(source)) return;
     this.seen.add(key);
+    this.parked.delete(key); // queued again: it waits for nothing now
     if (pass === "proxy") {
       this.proxyQ.push(source);
       if (!this.proxyRunning) void this.drainProxies();
@@ -572,12 +631,80 @@ export class IndexCoordinator {
   }
 
   /** A linked file the user moved or deleted is OFFLINE, not failing (UJ-014): the library panel
-   *  shows it with Relink, so nothing is attempted, reported or counted against it. Released to the
-   *  next sweep, so Relink (which announces itself and re-sweeps) or a drive coming back picks it up. */
-  private async parkedOffline(key: string, source: string): Promise<boolean> {
-    if (!(await this.store.offlineMedia(source).catch(() => null))) return false;
+   *  shows it with Relink, so nothing is attempted, reported or counted against it. The work is kept
+   *  until its file is back: a check that finds the file queues it again ({@link filesBack}), and so
+   *  does a sweep, which also queues what Relink or a drive coming back changed. A transcript a caller
+   *  asked for is kept for the next sweep too (review-230 r2, R2-4): a sweep queues only the default
+   *  work of what is on the timeline, so one asked for in a language, for a part, or of a film on no
+   *  track was made by nothing once its file was back. A look's own part of a file's loudness is
+   *  not kept: the look was told the file is offline. */
+  private async parkedOffline(key: string, source: string, job?: TxJob): Promise<boolean> {
+    const row = await this.offlineRow(source).catch(() => null);
+    if (!row) return false;
     this.seen.delete(key);
+    if (this.disposed) return true;
+    const pass = key.slice(0, key.indexOf("\u0000")) as Pass;
+    const asked = job && (job.urgent || job.language || job.window) ? job : undefined;
+    if (asked || key === `${pass}\u0000${source}`) {
+      const abs = clipAbs(this.store.projectDir, row).replace(/\\/g, "/");
+      this.parked.set(key, { abs, pass, source, job: asked });
+    }
     return true;
+  }
+
+  /** The linked row whose file `source` is, when that file is gone. Asked by the row the library
+   *  last told this indexer of, so a job does not read the whole library to ask about its one file.
+   *  A source with no row yet (an imported file is queued before the library announces its row) is
+   *  the file this job is about to read: while it is there it is offline under no row, so only a
+   *  missing one reads the library for its row (review-230 of backlog#740). */
+  private async offlineRow(source: string): Promise<LibraryClip | null> {
+    const known = this.rowOf(source);
+    if (known) return this.store.offlineMedia(source, [known]);
+    const s = (source ?? "").trim();
+    if (isAbsolutePath(s) && (await this.store.exists(s))) return null;
+    return this.store.offlineMedia(source);
+  }
+
+  /** Queue again the transcripts a caller asked for that were parked offline: a file that is still
+   *  offline parks one again. The default work is the sweep's that calls this: it queues it for
+   *  what the library still has. */
+  private unpark(): void {
+    if (this.disposed || this.parked.size === 0) return;
+    this.requeue([...this.parked].filter(([, p]) => p.job).map(([key]) => key));
+  }
+
+  /** Linked files a check found where the library says they are (store/editor.ts asks about every
+   *  linked file when the window comes to the front and every minute): what waited for one of them
+   *  is queued again now, whatever the badges showed. A job can find its file gone and the file come
+   *  back between two checks, and then no badge changed and no sweep ran, so nothing queued it again
+   *  (review-230 r3, finding 2). Only work for these files is touched. */
+  filesBack(rows: readonly LibraryClip[]): void {
+    if (this.disposed || this.parked.size === 0 || rows.length === 0) return;
+    const back = new Set(rows.map((c) => clipAbs(this.store.projectDir, c).replace(/\\/g, "/")));
+    this.requeue([...this.parked].filter(([, p]) => back.has(p.abs)).map(([key]) => key));
+  }
+
+  /** Queue the parked work `keys` names: a file still offline parks it again. A transcript asked
+   *  for waits on while the speech engine cannot start (Retry on it sweeps). */
+  private requeue(keys: readonly string[]): void {
+    let tx = false;
+    for (const key of keys) {
+      const p = this.parked.get(key);
+      if (!p) continue;
+      if (!p.job) {
+        this.parked.delete(key);
+        this.enqueue(p.pass, p.source);
+        continue;
+      }
+      if (this.engineDown) continue;
+      this.parked.delete(key);
+      if (this.seen.has(key) || this.txCurrent.has(key)) continue;
+      this.seen.add(key);
+      if (p.job.urgent) this.txQ.unshift(p.job);
+      else this.txQ.push(p.job);
+      tx = true;
+    }
+    if (tx && !this.txRunning) void this.drainTranscripts();
   }
 
   /** The runner + desktop-only modules a drain needs. Null on the web build (no runner),
@@ -738,6 +865,7 @@ export class IndexCoordinator {
       store: this.store,
       runner: ready.runner,
       background: true,
+      libraryRow: (abs: string) => this.rowOf(abs),
     } as ClientToolContext;
     try {
       // A crashed page's transcription still at work holds the whisper turn, but only once this page
@@ -957,7 +1085,7 @@ export class IndexCoordinator {
     const live: TxJob[] = [];
     for (const job of batch)
       if (
-        !(await this.parkedOffline(txKey(job), job.source)) &&
+        !(await this.parkedOffline(txKey(job), job.source, job)) &&
         !(await this.leftUnreadable("transcript", job.source, !!(job.urgent || job.window))) &&
         (await this.hasAudio(ctx, mods, job.source))
       )
@@ -1011,7 +1139,7 @@ export class IndexCoordinator {
         engineHit.push(job);
       }
       // Gone between the check and the run: the same fact, found later.
-      else if (!(await this.parkedOffline(txKey(job), job.source)))
+      else if (!(await this.parkedOffline(txKey(job), job.source, job)))
         this.onJobFailed("transcript", txKey(job), outcome.error, job.source, job);
     }
     if (engineError) this.onEngineUnavailable(engineError.error, engineHit);
@@ -1032,6 +1160,7 @@ export class IndexCoordinator {
       store: this.store,
       runner: ready.runner,
       background: true,
+      libraryRow: (abs: string) => this.rowOf(abs),
     } as ClientToolContext;
     try {
       for (let job = this.loudQ.shift(); job !== undefined && !this.disposed;) {

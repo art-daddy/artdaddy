@@ -131,6 +131,9 @@ export interface TurnContext {
   /** Editor refs the person @mentioned in this message, as the composer builds them
    *  (timeline/mentions.ts). */
   mentions?: readonly Mention[];
+  /** Files the person tried to attach or import before this message that did not come through (refused or failed), by
+   *  their own names: the app tells the agent so with the message (store/notArrived.ts, agent/importNote.ts). */
+  notArrived?: readonly string[];
   /** A change the person made in the editor after the previous answer and before this message. */
   editedBefore?: OutsideEdit;
 }
@@ -354,7 +357,7 @@ export interface Trace {
    *  one (none expected). Their summary calls are counted in `usage` too. */
   compactions?: CompactionRecord[];
   /** A case with `jobs`: its background work as it landed or failed (jobs.ts JobBoard.ended), in that order. The record
-   *  that a deferred result happened, for a check that the result reached the agent. */
+   *  that a deferred result happened and, for a failed generation, whether its words reached the agent (`delivered`). */
   jobs?: JobEnd[];
 }
 
@@ -366,6 +369,17 @@ export interface JobEnd {
   state: "done" | "failed";
   error?: string;
   turn: number;
+  /** A failed generation's words reached the agent: how they first did (whole, in a user message such as the app's note
+   *  that the job failed, or in a tool's reply), in which user turn, and, where the lane numbers the rounds it sends, the
+   *  model round whose input first carried them. The lane records it from what the model was actually sent (harness.ts:
+   *  each round's request). Absent when no round carried them, or the lane records no such evidence. */
+  delivered?: JobDelivery;
+}
+
+export interface JobDelivery {
+  via: "message" | "tool_reply";
+  turn: number;
+  round?: number;
 }
 
 /** Friction signals mined from the trace — fire EVEN when the task passes. */

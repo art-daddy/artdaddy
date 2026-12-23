@@ -4,8 +4,9 @@
 //  - nothing outlives its batch, however the batch ends, and nothing outlives 30 minutes,
 //  - one batch can never remove another batch's rows, and one project never sees another's.
 import fc from "fast-check";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { LIBRARY_CHANGE_QUIET_MS, notifyLibraryChanged } from "../tools/libraryAnnounce";
 import {
   IMPORT_ROW_MAX_MS,
   importingRows,
@@ -214,6 +215,47 @@ describe("withImportBatch", () => {
     hold.resolve();
     await batch;
     expect(importingRows(DIR)).toEqual([]);
+  });
+
+  // Every file's catalog write announces the library, and each announcement re-reads the project in the editor, the
+  // library panel and the chat: a drop of a 255-file folder froze the window (backlog#740).
+  it("holds the library's announcements to one a second while it runs, and lets go however it ends", async () => {
+    vi.useFakeTimers();
+    const start = Date.now();
+    const heard: number[] = [];
+    const changed: number[] = [];
+    const hear = (): void => void heard.push(Date.now() - start);
+    window.addEventListener("artdaddy:files-changed", hear);
+    try {
+      const paths = Array.from({ length: 30 }, (_, i) => `D:/shoot/${i}.mp4`);
+      const batch = withImportBatch(DIR, paths, async (file) => {
+        for (const p of paths)
+          await file(p, async () => {
+            await new Promise((resolve) => setTimeout(resolve, 100));
+            changed.push(Date.now() - start);
+            notifyLibraryChanged();
+          });
+        throw new Error("the door crashed after its last file");
+      });
+      const ended = batch.catch((e: Error) => e.message);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(await ended).toBe("the door crashed after its last file");
+      const took = changed.at(-1)!;
+      expect(took).toBe(3_000);
+      expect(heard.length).toBeLessThanOrEqual(Math.ceil(took / 1000) + 2);
+      expect(heard[0]).toBeLessThanOrEqual(changed[0] + 1000);
+      expect(heard.at(-1)).toBeGreaterThan(took);
+      // Let go: changes after the batch are heard each on its own, after the usual quiet.
+      heard.length = 0;
+      for (let i = 0; i < 3; i++) {
+        notifyLibraryChanged();
+        await vi.advanceTimersByTimeAsync(LIBRARY_CHANGE_QUIET_MS * 2);
+      }
+      expect(heard).toHaveLength(3);
+    } finally {
+      window.removeEventListener("artdaddy:files-changed", hear);
+      vi.useRealTimers();
+    }
   });
 });
 

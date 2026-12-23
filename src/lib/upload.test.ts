@@ -41,9 +41,14 @@ const fakeStore = (writeBytesAtomic = vi.fn(async (_path: string, _bytes: Uint8A
   return {
     projectDir: "C:/proj",
     writeBytesAtomic, // registerLibraryClip content-addresses the bytes through the atomic writer
-    readBytes: async () => new Uint8Array([1]), // importFileByReference hashes the source
+    readBytes: async (p: string) => new TextEncoder().encode(p), // importFileByReference hashes the source: each file its own bytes
     exists: async (p: string) => cat.has(p),
-    readText: async (p: string) => cat.get(p) ?? "",
+    existsSure: async (p: string) => cat.has(p),
+    readText: async (p: string) => {
+      const text = cat.get(p);
+      if (text === undefined) throw new Error(`ENOENT ${p}`);
+      return text;
+    },
     writeText: async (p: string, c: string) => void cat.set(p, c),
     writeTextAtomic: async (p: string, c: string) => {
       cat.set(p, c);
@@ -447,6 +452,9 @@ describe("importFileByReference", () => {
     return {
       projectDir: "C:/proj",
       readBytes: async (_p: string) => new Uint8Array([1, 2, 3]),
+      // The library reads as not there: as text, as JSON and when asked whether it is there.
+      readText: async (p: string) => Promise.reject(new Error(`ENOENT ${p}`)),
+      existsSure: async () => false,
       readJson: async (_p: string, fallback: unknown) => fallback,
       writeTextAtomic: async (p: string, c: string) => {
         cat.set(p, c);
@@ -536,6 +544,9 @@ describe("a large file is never materialised in the webview", () => {
       rename: async (from: string, to: string) => void renamed.push([from, to]),
       remove: async () => {},
       exists: async (p: string) => cat.has(p),
+      // The library reads as not there: as text, as JSON and when asked whether it is there.
+      readText: async (p: string) => Promise.reject(new Error(`ENOENT ${p}`)),
+      existsSure: async () => false,
       readJson: async (_p: string, fallback: unknown) => fallback,
       writeTextAtomic: async (p: string, c: string) => {
         cat.set(p, c);

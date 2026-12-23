@@ -6,7 +6,7 @@
 // Driven through the real `startMcpServer` (which wires the bridge) and the real host and argument gate; only Tauri's two IPC
 // surfaces, the project store and the tools themselves are stand-ins (the tools record, wait for a Stop, or fail on demand).
 import fc from "fast-check";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ClientToolContext } from "../tools/context";
 
@@ -24,6 +24,19 @@ const h = vi.hoisted(() => ({
   result: null as unknown,
   /** The frames on disk a tool's attachments point at: path -> bytes; a path missing here cannot be read. */
   files: new Map<string, Uint8Array>(),
+  /** When set, every tool counts this many files as it runs, as a folder import does. */
+  countsFiles: 0,
+  /** When set, each count also says the work done inside the files (an import's bytes hashed). */
+  countsWork: false,
+  /** What crossed to Rust as `mcp_progress`, and whether the call's reply had already gone. */
+  progress: [] as Array<{
+    id: number;
+    done: number;
+    total: number;
+    unit: string;
+    work?: number;
+    replied: boolean;
+  }>,
 }));
 
 vi.mock("../platform", () => ({
@@ -44,9 +57,30 @@ vi.mock("@tauri-apps/api/event", () => ({
   },
 }));
 vi.mock("@tauri-apps/api/core", () => ({
-  invoke: async (cmd: string, args?: { id?: number; payload?: unknown }) => {
+  invoke: async (
+    cmd: string,
+    args?: {
+      id?: number;
+      payload?: unknown;
+      done?: number;
+      total?: number;
+      unit?: string;
+      work?: number | null;
+    },
+  ) => {
     if (cmd === "mcp_reply") h.replies.push({ id: Number(args?.id), payload: args?.payload });
     if (cmd === "mcp_set_instructions") h.instructionsSent += 1;
+    if (cmd === "mcp_progress") {
+      const id = Number(args?.id);
+      h.progress.push({
+        id,
+        done: Number(args?.done),
+        total: Number(args?.total),
+        unit: String(args?.unit),
+        ...(typeof args?.work === "number" ? { work: args.work } : {}),
+        replied: h.replies.some((r) => r.id === id),
+      });
+    }
     return { running: true, port: 19787 };
   },
 }));
@@ -71,6 +105,18 @@ vi.mock("../tools", async () => {
       for (const { name } of toolDefinitions())
         registry.register(name, async () => {
           h.calls.push(name);
+          if (h.countsFiles) {
+            const ctx = getCtx();
+            for (let done = 0; done <= h.countsFiles; done++) {
+              ctx?.progress?.({
+                done,
+                total: h.countsFiles,
+                unit: "files",
+                ...(h.countsWork ? { work: done * 1000 } : {}),
+              });
+              await Promise.resolve();
+            }
+          }
           if (h.result !== null) return h.result;
           if (name !== "export" || !h.exportWaits) return { ok: true, ran: name };
           // A long job: it ends when the agent's Stop reaches it, and not before.
@@ -114,6 +160,18 @@ vi.mock("../tools/tauri", async () => {
 const REQUEST = "artdaddy://mcp-request";
 const CANCEL = "artdaddy://mcp-cancel";
 
+// A run's first call loads its path cold, each module transformed on first use. On a busy machine that load alone outlasted
+// the 5 s wait for a reply (on the code before and after art-daddy/backlog#747 alike), and the calls it left running spilled
+// into the tests after it. Load the path once here, outside the waits; each test still evaluates its own fresh copy after
+// vi.resetModules().
+beforeAll(async () => {
+  await import("./service");
+  await import("../tools/host");
+  await import("../tools/tauri");
+  await import("../agent/documents");
+  await import("../api/agentEvents");
+}, 120_000);
+
 beforeEach(async () => {
   vi.resetModules();
   h.handlers.clear();
@@ -125,6 +183,9 @@ beforeEach(async () => {
   h.openFails = null;
   h.result = null;
   h.files.clear();
+  h.countsFiles = 0;
+  h.countsWork = false;
+  h.progress.length = 0;
   vi.stubGlobal(
     "fetch",
     vi.fn(async () => new Response("{}", { status: 200 })),
@@ -209,7 +270,7 @@ describe("every request gets exactly one reply, on its own id", () => {
     // The export waits for a Stop; the reads behind it must not wait for it, nor take its reply.
     h.exportWaits = true;
     send({ id: 1, method: "tools/call", params: { name: "export", arguments: {} } });
-    await vi.waitFor(() => expect(h.waiting.started).toBe(true));
+    await vi.waitFor(() => expect(h.waiting.started).toBe(true), { timeout: 5_000 });
     send({ id: 2, method: "tools/call", params: { name: "get_timeline", arguments: {} } });
     send({ id: 3, method: "tools/list", params: {} });
     expect(await repliesFor(2)).toHaveLength(1);
@@ -228,7 +289,7 @@ describe("a Stop from the agent", () => {
 
   it("reaches the running tool, which ends, and its call is answered once", async () => {
     send({ id: 7, method: "tools/call", params: { name: "export", arguments: {} } });
-    await vi.waitFor(() => expect(h.waiting.started).toBe(true));
+    await vi.waitFor(() => expect(h.waiting.started).toBe(true), { timeout: 5_000 });
     h.handlers.get(CANCEL)!({ payload: { id: 7 } });
     const sent = await repliesFor(7);
     expect(h.waiting.aborted, "the tool's signal was aborted").toBe(true);
@@ -238,7 +299,7 @@ describe("a Stop from the agent", () => {
 
   it("for a call that is not running changes nothing and stops nobody else", async () => {
     send({ id: 8, method: "tools/call", params: { name: "export", arguments: {} } });
-    await vi.waitFor(() => expect(h.waiting.started).toBe(true));
+    await vi.waitFor(() => expect(h.waiting.started).toBe(true), { timeout: 5_000 });
     for (const id of [9, 0, -1, 7_000_000]) h.handlers.get(CANCEL)!({ payload: { id } });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(h.waiting.aborted, "a Stop for another call stopped this one").toBe(false);
@@ -412,5 +473,35 @@ describe("the frames a tool rendered", () => {
     const reply = await answer(44);
     expect(images(reply)).toHaveLength(1);
     expect(reply.isError).toBe(false);
+  });
+});
+
+// Rust's wait for a call's answer runs from the call's last word of how far it is (src-tauri/src/mcp.rs): a folder import
+// that keeps moving is waited on, one that stops is ended saying how far it got (backlog#747).
+describe("how far a call has got", () => {
+  it("crosses to Rust on the call's own id while it runs, its start and its end at once", async () => {
+    h.countsFiles = 3;
+    send({ id: 51, method: "tools/call", params: { name: "export", arguments: {} } });
+    const sent = await repliesFor(51);
+    expect(sent).toHaveLength(1);
+    expectWellFormed(sent[0], "a call that counted files");
+    expect(h.progress).toEqual([
+      { id: 51, done: 0, total: 3, unit: "files", replied: false },
+      { id: 51, done: 3, total: 3, unit: "files", replied: false },
+    ]);
+  });
+
+  // review-230 F4: one film can hash for longer than Rust waits while the count of files stands still, so the work done
+  // inside the files crosses too, on the same report.
+  it("carries the work the call has done with its count", async () => {
+    h.countsFiles = 3;
+    h.countsWork = true;
+    send({ id: 52, method: "tools/call", params: { name: "export", arguments: {} } });
+    const sent = await repliesFor(52);
+    expect(sent).toHaveLength(1);
+    expect(h.progress).toEqual([
+      { id: 52, done: 0, total: 3, unit: "files", work: 0, replied: false },
+      { id: 52, done: 3, total: 3, unit: "files", work: 3000, replied: false },
+    ]);
   });
 });

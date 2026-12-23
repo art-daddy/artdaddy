@@ -173,7 +173,7 @@ export default function ChatHistoryMenu({
           </div>
           {chats === null && <p className="px-2 py-2 text-neutral-500">Loading…</p>}
           {chats?.length === 0 && !notice && (
-            <p className="px-2 py-2 text-neutral-500">No earlier chats yet</p>
+            <p className="for-person px-2 py-2">No earlier chats yet</p>
           )}
           {chats?.map((chat) => (
             <div
@@ -203,7 +203,7 @@ export default function ChatHistoryMenu({
             </div>
           ))}
           {notice && (
-            <p role="alert" className="px-2 py-2 text-red-300">
+            <p role="alert" className="for-person border-l-2 border-red-400 px-2 py-2">
               {notice}
             </p>
           )}

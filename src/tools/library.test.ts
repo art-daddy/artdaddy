@@ -1,15 +1,17 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ClientToolContext } from "./context";
+import { registerLibraryClip } from "./import";
 import { registerLibraryTools } from "./library";
 import { ClientToolRegistry } from "./registry";
-import { ProjectStoreAccess, joinPath, type FsLike } from "./store";
+import { ProjectStoreAccess, joinPath, type FsLike, type MediaProbe } from "./store";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { resetImportBatches, withImportBatch } from "../store/importJobs";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
 import { appleDoubleBytes } from "../test/appleDoubleFixture";
 import { doRedo, doUndo, loadTimeline, replaceTimeline } from "../timeline/engine";
-import { emptyTimeline } from "../timeline/model";
+import { emptyTimeline, type Timeline } from "../timeline/model";
+import { validateTimeline } from "../timeline/validate";
 
 const DIR = "C:/proj";
 
@@ -131,6 +133,31 @@ async function mediaId(bytes: Uint8Array): Promise<string> {
     .map((b) => b.toString(16).padStart(2, "0"))
     .join("")
     .slice(0, 12)}`;
+}
+
+/** The real `setImmediate` and clock, taken before a test fakes the timers: a delete hashes a file to tell it from
+ *  another (WebCrypto), and that settles on the real event loop, which the fake clock alone never lets run. */
+const realImmediate = globalThis.setImmediate;
+const realNow = performance.now.bind(performance);
+
+/** Run `p` to its end under fake timers, moving the clock on whenever it waits on a timer. While nothing waits on the
+ *  clock, real work (hashing) runs and the clock stands still. Bounded by the fake time it moves (20 s) and by real
+ *  time, never by a count of turns of the event loop: on a busy machine the hashing outlasts any such count, and
+ *  whatever waits on a timer after it then waits on a clock nobody moves. */
+async function withClock<T>(p: Promise<T>): Promise<T> {
+  let over = false;
+  void p.then(
+    () => (over = true),
+    () => (over = true),
+  );
+  const start = realNow();
+  for (let ticks = 0; ticks < 400 && !over && realNow() - start < 25_000;) {
+    await new Promise<void>((r) => realImmediate(r));
+    if (over || vi.getTimerCount() === 0) continue;
+    await vi.advanceTimersByTimeAsync(50);
+    ticks++;
+  }
+  return p;
 }
 
 // A doc-registering test (the in-memory ref-check) must not leak its resolver/timeline into the
@@ -346,6 +373,8 @@ describe("delete", () => {
     expect(r.ok).toBe(true);
     expect(r.removed_file).toBeNull();
     expect(r.unlinked_external).toBe(true);
+    expect(r.kept_file).toBe(EXT); // the reply says where the file stays, and why
+    expect(String(r.kept_reason)).toContain("linked");
     expect(await fs.exists(EXT)).toBe(true); // source left untouched
     expect((await readCat(fs)).clips).toEqual([]); // catalog row gone
   });
@@ -420,6 +449,10 @@ describe("delete", () => {
     expect(del.ok).toBe(true);
     expect(del.removed_clips).toBe(1);
     expect(del.undoable).toBe(true);
+    // The reply says the file stays, and why: never a removal it did not make (art-daddy/backlog#824).
+    expect(del.removed_file).toBeNull();
+    expect(del.kept_file).toBe(joinPath(DIR, "library/media_x.mp4"));
+    expect(String(del.kept_reason)).toContain("undo");
     expect(await hasRow()).toBe(false);
     expect(await usesX()).toBe(false);
     expect(await fs.exists(joinPath(DIR, "library/media_x.mp4"))).toBe(true); // bytes pinned for undo (deferred GC)
@@ -503,6 +536,62 @@ describe("delete", () => {
     const un = await doUndo(store);
     expect(un.ok).toBe(false); // NO phantom history — the failed cascade left no undo entry to unwind
   });
+  // art-daddy/backlog#748: removing the clip a crossfade comes from must not leave the crossfade behind. Through the
+  // open document the edit was refused whole for it; the bare store wrote it to disk unchecked.
+  const crossfaded = (): Timeline => ({
+    ...emptyTimeline(),
+    tracks: [
+      {
+        id: "v",
+        kind: "video",
+        z: 0,
+        clips: [
+          { id: "c1", media_ref: "library/media_x.mp4", timeline_in: 0, timeline_out: 30 },
+          {
+            id: "c2",
+            media_ref: "library/media_y.mp4",
+            timeline_in: 30,
+            timeline_out: 60,
+            transition_in: { kind: "crossfade", duration: 15 },
+          },
+        ],
+      },
+    ],
+  });
+  const DROPPED =
+    "transition_in removed from clip 'c2' on track 'v' (crossfade, 15 frames): no clip comes before it on that track now";
+  it("a cascade that removes the clip a crossfade comes from drops the crossfade and says so (bare store)", async () => {
+    const fs = new MockFs();
+    seedClipFile(fs);
+    seedTimeline(fs, crossfaded());
+    const r = await runLib(ctxWith(fs), { action: "delete", id: "media_x" });
+    expect(r.ok).toBe(true);
+    expect(r.removed_clips).toBe(1);
+    expect(r.notes).toEqual([DROPPED]);
+    const tl = JSON.parse(await fs.readTextFile(joinPath(DIR, "internals/timeline.json")));
+    expect(tl.tracks[0].clips.map((c: Any) => c.id)).toEqual(["c2"]);
+    expect(tl.tracks[0].clips[0].transition_in).toBeUndefined();
+    expect(validateTimeline(tl)).toEqual([]);
+  });
+  it("the same cascade through the open document lands, says so, and one undo brings back the clip and the crossfade", async () => {
+    const fs = new MockFs();
+    seedClipFile(fs);
+    seedTimeline(fs, emptyTimeline());
+    registerTestDocument(DIR);
+    const store = new ProjectStoreAccess(DIR, fs);
+    await replaceTimeline(store, crossfaded());
+    const del = await runLib(ctxWith(fs), { action: "delete", id: "media_x" });
+    expect(del.ok).toBe(true);
+    expect(del.notes).toEqual([DROPPED]);
+    const after = await loadTimeline(store);
+    expect((after.tracks[0].clips ?? []).map((c) => c.id)).toEqual(["c2"]);
+    expect(after.tracks[0].clips?.[0].transition_in).toBeUndefined();
+    expect(validateTimeline(after)).toEqual([]);
+    expect((await doUndo(store)).ok).toBe(true);
+    const back = await loadTimeline(store);
+    expect((back.tracks[0].clips ?? []).map((c) => c.id)).toEqual(["c1", "c2"]);
+    expect(back.tracks[0].clips?.[1].transition_in).toEqual({ kind: "crossfade", duration: 15 });
+  });
   it("cascade-removes every clip that resolves to the same file, skipping junk refs (bare store)", async () => {
     const fs = new MockFs();
     seedClipFile(fs);
@@ -553,16 +642,762 @@ describe("delete", () => {
     seedTimeline(fs2, "{ broken");
     expect((await runLib(ctxWith(fs2), { action: "delete", id: "media_x" })).ok).toBe(true);
   });
-  it("deletes even when the filesystem cannot remove files", async () => {
+  // art-daddy/backlog#824: every reply whose file stays says so, and why, whatever kept it.
+  it("keeps an unused item's file a chat's checkpoint still names, and says why", async () => {
     const fs = new MockFs();
     seedClipFile(fs);
-    // remove rejects → the best-effort .catch(() => undefined) swallows it.
-    (fs as Any).remove = async () => {
-      throw new Error("EPERM");
-    };
+    fs.set(
+      joinPath(DIR, "internals/transcript.json"),
+      JSON.stringify({
+        requests: [
+          {
+            checkpoint: {
+              timeline: { tracks: [{ clips: [{ media_ref: "library/media_x.mp4" }] }] },
+            },
+          },
+        ],
+      }),
+    );
     const r = await runLib(ctxWith(fs), { action: "delete", id: "media_x" });
     expect(r.ok).toBe(true);
+    expect(r.removed_file).toBeNull();
+    expect(r.kept_file).toBe(joinPath(DIR, "library/media_x.mp4"));
+    expect(String(r.kept_reason)).toContain("names it");
+    expect(await fs.exists(joinPath(DIR, "library/media_x.mp4"))).toBe(true);
     expect((await readCat(fs)).clips).toEqual([]);
+  });
+  it("keeps an unused item's file while a project file cannot say what it names, and says why", async () => {
+    const fs = new MockFs();
+    seedClipFile(fs);
+    seedTimeline(fs, "{bad");
+    const r = await runLib(ctxWith(fs), { action: "delete", id: "media_x" });
+    expect(r.ok).toBe(true);
+    expect(r.removed_file).toBeNull();
+    expect(r.kept_file).toBe(joinPath(DIR, "library/media_x.mp4"));
+    expect(String(r.kept_reason)).toContain("cannot be read");
+    expect(await fs.exists(joinPath(DIR, "library/media_x.mp4"))).toBe(true);
+  });
+  it("deletes even when the filesystem cannot remove files, and does not say the file is gone", async () => {
+    vi.useFakeTimers();
+    try {
+      const fs = new MockFs();
+      seedClipFile(fs);
+      (fs as Any).remove = async () => {
+        throw new Error("EPERM");
+      };
+      const r = await withClock(runLib(ctxWith(fs), { action: "delete", id: "media_x" }));
+      expect(r.ok).toBe(true);
+      expect((await readCat(fs)).clips).toEqual([]);
+      expect(r.removed_file).toBeNull();
+      expect(r.kept_file).toBe(joinPath(DIR, "library/media_x.mp4"));
+      expect(String(r.kept_reason)).toContain("EPERM");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+  it("on a filesystem that cannot remove files, says the file is kept at once instead of trying again", async () => {
+    vi.useFakeTimers();
+    try {
+      const fs = new MockFs();
+      seedClipFile(fs);
+      (fs as Any).remove = undefined;
+      const t0 = Date.now();
+      const r = await withClock(runLib(ctxWith(fs), { action: "delete", id: "media_x" }));
+      expect(Date.now() - t0).toBeLessThan(1000); // no wait for the index, no tries over seconds
+      expect(r.ok).toBe(true);
+      expect(r.removed_file).toBeNull();
+      expect(String(r.kept_reason)).toContain("cannot remove files");
+      expect(await fs.exists(joinPath(DIR, "library/media_x.mp4"))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+// art-daddy/backlog#824: on a busy Windows PC the project's index (a probe or a poster, at below-normal priority) or
+// another program can still have a file open when a delete removes it, and Windows refuses (os error 32). The delete
+// said `removed_file` anyway, the file stayed, and the next rescan added the item back.
+describe("a delete while something still holds the file", () => {
+  const OS32 =
+    "The process cannot access the file because it is being used by another process. (os error 32)";
+  /** A disk where some files are open in another program: removing one is refused until it lets go. It hashes a file
+   *  as the desktop does (store.probeMedia), from what the file holds now. */
+  class HeldFs extends MockFs {
+    held = new Set<string>();
+    refused = 0;
+    override async remove(p: string): Promise<void> {
+      if (this.held.has(joinPath(p))) {
+        this.refused++;
+        throw new Error(OS32);
+      }
+      return super.remove(p);
+    }
+    async probeMedia(p: string, head: number): Promise<MediaProbe> {
+      const bytes = await this.readBytes(p);
+      const d = await crypto.subtle.digest("SHA-256", bytes as BufferSource);
+      const sha256 = Array.from(new Uint8Array(d))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+      return { id12: sha256.slice(0, 12), sha256, size: bytes.length, head: bytes.slice(0, head) };
+    }
+  }
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** An unused item whose file holds `bytes`, under its content-hash name. */
+  async function seedTake(
+    fs: HeldFs,
+    bytes: Uint8Array,
+  ): Promise<{ id: string; rel: string; abs: string }> {
+    const id = await mediaId(bytes);
+    const rel = `library/${id}.mp4`;
+    seed(fs, { clips: [{ id, path: rel, kind: "video", filename: "take.mp4" }] });
+    fs.setBytes(joinPath(DIR, rel), bytes);
+    return { id, rel, abs: joinPath(DIR, rel) };
+  }
+
+  it("reports the file kept, with why, after one try; nothing removes it after the delete returns", async () => {
+    const fs = new HeldFs();
+    const { id, abs } = await seedTake(fs, new Uint8Array([8, 2, 4]));
+    fs.held.add(abs);
+    const t0 = Date.now();
+    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+    expect(Date.now() - t0).toBeLessThan(1000); // nothing waits for what holds the file
+    expect(r.ok).toBe(true);
+    expect(r.removed_file).toBeNull();
+    expect(r.kept_file).toBe(abs);
+    expect(String(r.kept_reason)).toContain("os error 32");
+    expect(await fs.exists(abs)).toBe(true); // the reply says what is on the disk
+    expect(fs.refused).toBe(1); // one try, at once, as on staging, and never again
+    expect((await readCat(fs)).clips).toEqual([]); // the item is gone from the library all the same
+
+    // The other program lets go later: nothing the delete left behind removes the file then, and a rescan finds it
+    // and adds the item back, with its file.
+    fs.held.clear();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(await fs.exists(abs)).toBe(true);
+    const scan = await withClock(runLib(ctxWith(fs), { action: "rescan" }));
+    expect(scan.added).toEqual([id]);
+    expect(scan.kept_files).toBeUndefined();
+    expect(await fs.exists(abs)).toBe(true);
+  });
+
+  it("does not try again a file whose hold ends right after the refusal: it is reported kept, and stays", async () => {
+    const fs = new HeldFs();
+    const bytes = new Uint8Array([5, 5, 1]);
+    const { id, abs } = await seedTake(fs, bytes);
+    fs.held.add(abs); // the index's probe has it open
+    const remove = fs.remove.bind(fs);
+    fs.remove = async (p: string): Promise<void> => {
+      try {
+        return await remove(p);
+      } finally {
+        fs.held.clear(); // and ends a moment after the first try
+      }
+    };
+    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_file).toBeNull();
+    expect(r.kept_file).toBe(abs);
+    expect(String(r.kept_reason)).toContain("os error 32");
+    expect(fs.refused).toBe(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(fs.bytes.get(abs)).toEqual(bytes);
+  });
+
+  it("does not try again a removal the file system took: the same video saved under the name right after it stays", async () => {
+    const fs = new HeldFs();
+    const bytes = new Uint8Array([4, 4, 2]);
+    const { id, abs } = await seedTake(fs, bytes);
+    let removals = 0; // of the video's file; the delete also removes the item's thumbnail
+    const remove = fs.remove.bind(fs);
+    fs.remove = async (p: string): Promise<void> => {
+      await remove(p);
+      if (joinPath(p) !== abs) return;
+      removals++;
+      if (removals === 1) fs.setBytes(abs, bytes); // a generation of the same video lands under the name at once
+    };
+    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_file).toBeNull();
+    expect(r.kept_file).toBe(abs);
+    expect(String(r.kept_reason)).toContain("still on the disk");
+    expect(fs.bytes.get(abs)).toEqual(bytes);
+    expect(removals).toBe(1);
+  });
+
+  it("delete_folder lists a member's file it could not remove, with why, and removes the others", async () => {
+    const fs = new HeldFs();
+    const a = new Uint8Array([1, 1, 7]);
+    const b = new Uint8Array([2, 2, 7]);
+    const [ida, idb] = [await mediaId(a), await mediaId(b)];
+    const [absA, absB] = [joinPath(DIR, `library/${ida}.mp4`), joinPath(DIR, `library/${idb}.mp4`)];
+    seed(fs, {
+      clips: [
+        { id: ida, path: `library/${ida}.mp4`, kind: "video", folder: "takes" },
+        { id: idb, path: `library/${idb}.mp4`, kind: "video", folder: "takes" },
+      ],
+      folders: ["takes"],
+    });
+    fs.setBytes(absA, a);
+    fs.setBytes(absB, b);
+    fs.held.add(absB);
+    const r = await withClock(
+      runLib(ctxWith(fs), { action: "delete_folder", folder: "takes", force: true }),
+    );
+    expect(r.ok).toBe(true);
+    expect([...r.removed_clip_ids].sort()).toEqual([ida, idb].sort());
+    expect(r.kept_files).toEqual([
+      { id: idb, file: absB, reason: expect.stringContaining("os error 32") },
+    ]);
+    expect(await fs.exists(absA)).toBe(false);
+    expect(await fs.exists(absB)).toBe(true);
+  });
+
+  it("rescan lists a duplicate it could not remove instead of reporting it removed", async () => {
+    const fs = new HeldFs();
+    const bytes = new Uint8Array([7, 7, 7, 1]);
+    const id = await mediaId(bytes);
+    seed(fs, { clips: [{ id, path: `library/${id}.mp4`, kind: "video" }] });
+    fs.setBytes(joinPath(DIR, `library/${id}.mp4`), bytes);
+    const dup = joinPath(DIR, "library/detail copy.mp4");
+    fs.setBytes(dup, bytes);
+    fs.held.add(dup);
+    const r = await withClock(runLib(ctxWith(fs), { action: "rescan" }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_dup_files).toEqual([]);
+    expect(r.kept_files).toEqual([
+      { file: "detail copy.mp4", reason: expect.stringContaining("os error 32") },
+    ]);
+    expect(await fs.exists(dup)).toBe(true);
+    expect((await readCat(fs)).clips.map((c: Any) => c.id)).toEqual([id]);
+  });
+
+  // Review round 4 of art-daddy/artdaddy#232, blocker 2: a rescan tried a refused duplicate again after the copy under
+  // the canonical name had gone, and removed the last copy of the video.
+  it("a rescan tries a duplicate once: a refused one stays, with why, even once the other copy is gone", async () => {
+    const fs = new HeldFs();
+    const bytes = new Uint8Array([7, 7, 7, 2]);
+    const id = await mediaId(bytes);
+    const canon = joinPath(DIR, `library/${id}.mp4`);
+    seed(fs, { clips: [{ id, path: `library/${id}.mp4`, kind: "video" }] });
+    fs.setBytes(canon, bytes);
+    const dup = joinPath(DIR, "library/detail copy.mp4");
+    fs.setBytes(dup, bytes);
+    fs.held.add(dup);
+    const remove = fs.remove.bind(fs);
+    fs.remove = async (p: string): Promise<void> => {
+      try {
+        return await remove(p);
+      } catch (e) {
+        fs.bytes.delete(canon); // the copy under the canonical name goes meanwhile, and the hold lets go
+        fs.held.clear();
+        throw e;
+      }
+    };
+    const r = await withClock(runLib(ctxWith(fs), { action: "rescan" }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_dup_files).toEqual([]);
+    expect(r.kept_files).toEqual([
+      { file: "detail copy.mp4", reason: expect.stringContaining("os error 32") },
+    ]);
+    expect(fs.bytes.get(dup)).toEqual(bytes); // the last copy of the video
+    expect(fs.refused).toBe(1);
+  });
+
+  it("a rescan leaves a duplicate whose other copy went after the rescan read it: it may be the only copy", async () => {
+    const fs = new HeldFs();
+    const bytes = new Uint8Array([7, 7, 7, 5]);
+    const id = await mediaId(bytes);
+    const canon = joinPath(DIR, `library/${id}.mp4`);
+    seed(fs, { clips: [{ id, path: `library/${id}.mp4`, kind: "video" }] });
+    fs.setBytes(canon, bytes);
+    const dup = joinPath(DIR, "library/detail copy.mp4");
+    fs.setBytes(dup, bytes);
+    const probe = fs.probeMedia.bind(fs);
+    fs.probeMedia = async (p: string, head: number): Promise<MediaProbe> => {
+      const got = await probe(p, head);
+      if (joinPath(p) === dup) fs.bytes.delete(canon); // the other copy goes while the rescan checks this one
+      return got;
+    };
+    const r = await withClock(runLib(ctxWith(fs), { action: "rescan" }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_dup_files).toEqual([]);
+    expect(r.kept_files).toEqual([
+      { file: "detail copy.mp4", reason: expect.stringContaining("only copy") },
+    ]);
+    expect(fs.bytes.get(dup)).toEqual(bytes);
+  });
+
+  /** A disk that refuses a file it may not touch, and then says the file is not there, as the desktop says of a path
+   *  it was refused a look at. With `listDenied`, the library folder cannot be listed either. */
+  class DeniedFs extends HeldFs {
+    listDenied = false;
+    override async exists(p: string): Promise<boolean> {
+      return this.held.has(joinPath(p)) ? false : super.exists(p);
+    }
+    override async remove(p: string): Promise<void> {
+      if (this.held.has(joinPath(p))) throw new Error("EACCES: permission denied, unlink");
+      return super.remove(p);
+    }
+    override async readDir(p: string): Promise<{ name: string; isDirectory: boolean }[]> {
+      if (this.listDenied && joinPath(p) === joinPath(DIR, "library"))
+        throw new Error("EACCES: permission denied, scandir");
+      return super.readDir(p);
+    }
+  }
+
+  it("a removal refused for permission is reported kept although the disk says the file is not there", async () => {
+    const fs = new DeniedFs();
+    const { id, abs } = await seedTake(fs, new Uint8Array([7, 3, 1]));
+    fs.held.add(abs);
+    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_file).toBeNull();
+    expect(r.kept_file).toBe(abs);
+    expect(String(r.kept_reason)).toContain("EACCES");
+    expect((await fs.readDir(joinPath(DIR, "library"))).map((e) => e.name)).toContain(`${id}.mp4`);
+  });
+
+  it("a removal it cannot check is reported kept: the library folder cannot be listed", async () => {
+    const fs = new DeniedFs();
+    const { id, abs } = await seedTake(fs, new Uint8Array([7, 3, 2]));
+    fs.held.add(abs);
+    fs.listDenied = true;
+    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_file).toBeNull();
+    expect(r.kept_file).toBe(abs);
+    expect(String(r.kept_reason)).toContain("could not check");
+  });
+
+  /** A disk that says a file's size without opening it, as the desktop's stat does. */
+  class StampFs extends HeldFs {
+    /** Called after each refused removal, with how many there have been. */
+    onRefused: ((n: number) => void) | null = null;
+    override async remove(p: string): Promise<void> {
+      try {
+        return await super.remove(p);
+      } catch (e) {
+        this.onRefused?.(this.refused);
+        throw e;
+      }
+    }
+    async stat(p: string): Promise<{ isDirectory: boolean; size: number }> {
+      const n = joinPath(p);
+      const b = this.bytes.get(n);
+      if (b) return { isDirectory: false, size: b.length };
+      const t = this.files.get(n);
+      if (t !== undefined) return { isDirectory: false, size: new TextEncoder().encode(t).length };
+      if ([...this.files.keys(), ...this.bytes.keys()].some((k) => k.startsWith(`${n}/`)))
+        return { isDirectory: true, size: 0 };
+      throw new Error("ENOENT");
+    }
+  }
+
+  it("leaves alone a file that changed after its try was refused: it is another file by then", async () => {
+    const fs = new StampFs();
+    const { id, abs } = await seedTake(fs, new Uint8Array([9, 1, 9]));
+    fs.held.add(abs);
+    const other = new Uint8Array([2, 6, 2, 6]);
+    fs.onRefused = (n) => {
+      if (n !== 1) return;
+      fs.setBytes(abs, other); // another video saved under the name once the first try was refused, and the hold let go
+      fs.held.clear();
+    };
+    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_file).toBeNull();
+    expect(r.kept_file).toBe(abs);
+    expect(String(r.kept_reason)).toContain("os error 32");
+    expect(fs.bytes.get(abs)).toEqual(other);
+    expect(fs.refused).toBe(1);
+  });
+
+  it("a rescan removes as a duplicate only the file it read: another video saved under the name after its read stays, and is media", async () => {
+    const fs = new StampFs();
+    const bytes = new Uint8Array([7, 7, 7, 3]);
+    const id = await mediaId(bytes);
+    seed(fs, { clips: [{ id, path: `library/${id}.mp4`, kind: "video" }] });
+    fs.setBytes(joinPath(DIR, `library/${id}.mp4`), bytes);
+    const dup = joinPath(DIR, "library/detail copy.mp4");
+    fs.setBytes(dup, bytes);
+    const other = new Uint8Array([4, 4, 4, 4, 4]);
+    const otherId = await mediaId(other);
+    const read = fs.readBytes.bind(fs);
+    let swapped = false;
+    fs.readBytes = async (p: string): Promise<Uint8Array> => {
+      const got = await read(p);
+      if (!swapped && joinPath(p) === dup) {
+        swapped = true;
+        fs.setBytes(dup, other); // another video saved under the name once the rescan has read the copy
+      }
+      return got;
+    };
+    const r = await withClock(runLib(ctxWith(fs), { action: "rescan" }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_dup_files).toEqual([]);
+    // The copy changed while it was read (its size moved): what it holds is not told, so it is left for the next rescan.
+    expect(r.kept_files).toBeUndefined();
+    expect(r.added).toEqual([]);
+    expect(fs.bytes.get(dup)).toEqual(other);
+    const second = await withClock(runLib(ctxWith(fs), { action: "rescan" }));
+    expect(second.added).toEqual([otherId]);
+    expect(fs.bytes.get(joinPath(DIR, `library/${otherId}.mp4`))).toEqual(other);
+  });
+
+  // The deletion boundary (art-daddy/backlog#824, review round 2): a file counts as removed only when the disk proves it
+  // gone, only the file the delete found is removed, and what the project names is read again after every wait.
+
+  /** A disk that refuses every touch of some files, as Windows does with one it may not open: a look is refused (os
+   *  error 5), `exists` says no, the folder's listing leaves the file out, and a removal is refused. */
+  class RefusedFs extends StampFs {
+    override async stat(p: string): Promise<{ isDirectory: boolean; size: number }> {
+      if (this.held.has(joinPath(p))) throw new Error("Access is denied. (os error 5)");
+      return super.stat(p);
+    }
+    override async exists(p: string): Promise<boolean> {
+      return this.held.has(joinPath(p)) ? false : super.exists(p);
+    }
+    override async remove(p: string): Promise<void> {
+      if (this.held.has(joinPath(p))) {
+        this.refused++;
+        throw new Error("Access is denied. (os error 5)");
+      }
+      return super.remove(p);
+    }
+    override async readDir(p: string): Promise<{ name: string; isDirectory: boolean }[]> {
+      return (await super.readDir(p)).filter((e) => !this.held.has(joinPath(p, e.name)));
+    }
+  }
+
+  it.each([
+    ["refuses a look at it", true],
+    ["has no look at one path", false],
+  ])(
+    "a removal refused for permission is never reported removed when the disk %s and its listing leaves the file out",
+    async (_how, look) => {
+      const fs = new RefusedFs();
+      if (!look) (fs as Any).stat = undefined;
+      const bytes = new Uint8Array([5, 0, look ? 5 : 6]);
+      const { id, abs } = await seedTake(fs, bytes);
+      fs.held.add(abs);
+      const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+      expect(r.ok).toBe(true);
+      expect(r.removed_file).toBeNull();
+      expect(r.kept_file).toBe(abs);
+      expect(String(r.kept_reason)).toContain("os error 5");
+      expect(fs.bytes.get(abs)).toEqual(bytes); // the reply says what is on the disk
+    },
+  );
+
+  it("a rescan keeps the row of a file the disk refuses a look at, and its bytes", async () => {
+    const fs = new RefusedFs();
+    const bytes = new Uint8Array([5, 1, 5]);
+    const id = await mediaId(bytes);
+    const abs = joinPath(DIR, `library/${id}.mp4`);
+    seed(fs, { clips: [{ id, path: `library/${id}.mp4`, kind: "video" }] });
+    fs.setBytes(abs, bytes);
+    fs.held.add(abs);
+    const r = await withClock(runLib(ctxWith(fs), { action: "rescan" }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_catalog_rows).toEqual([]);
+    expect((await readCat(fs)).clips.map((c: Any) => c.id)).toEqual([id]);
+    expect(fs.bytes.get(abs)).toEqual(bytes);
+  });
+
+  /** A disk whose look at a file also says when it was written, as the desktop's does. The time stays put unless a
+   *  test moves it: a copy can keep the write time of the file it copies. */
+  class TimedFs extends StampFs {
+    mtimeMs = 1_766_000_000_000;
+    override async stat(
+      p: string,
+    ): Promise<{ isDirectory: boolean; size: number; mtimeMs: number }> {
+      return { ...(await super.stat(p)), mtimeMs: this.mtimeMs };
+    }
+  }
+
+  it("a rescan does not remove as a duplicate another video of the same size and write time saved under the name after its read", async () => {
+    const fs = new TimedFs();
+    const bytes = new Uint8Array([7, 7, 7, 4]);
+    const id = await mediaId(bytes);
+    seed(fs, { clips: [{ id, path: `library/${id}.mp4`, kind: "video" }] });
+    fs.setBytes(joinPath(DIR, `library/${id}.mp4`), bytes);
+    const dup = joinPath(DIR, "library/detail copy.mp4");
+    fs.setBytes(dup, bytes);
+    const other = new Uint8Array([9, 9, 9, 9]);
+    const read = fs.readBytes.bind(fs);
+    let swapped = false;
+    fs.readBytes = async (p: string): Promise<Uint8Array> => {
+      const got = await read(p);
+      if (!swapped && joinPath(p) === dup) {
+        swapped = true;
+        fs.setBytes(dup, other); // saved under the name once the rescan has read the copy
+      }
+      return got;
+    };
+    const r = await withClock(runLib(ctxWith(fs), { action: "rescan" }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_dup_files).toEqual([]);
+    expect(r.kept_files).toEqual([
+      { file: "detail copy.mp4", reason: expect.stringContaining("changed") },
+    ]);
+    expect(fs.bytes.get(dup)).toEqual(other);
+  });
+
+  // Review round 4 of art-daddy/artdaddy#232, blocker 1: the one more try took a same size and write time for the file
+  // the delete meant, and removed another video saved under the name with both.
+  it("a delete does not try again a refused file whose content is another video of the same size and write time", async () => {
+    const fs = new TimedFs();
+    const { id, abs } = await seedTake(fs, new Uint8Array([8, 2, 4, 1]));
+    fs.held.add(abs);
+    const other = new Uint8Array([3, 5, 0, 7]);
+    fs.onRefused = (n) => {
+      if (n !== 1) return;
+      fs.setBytes(abs, other); // saved under the name with the same size and write time, and the hold let go
+      fs.held.clear();
+    };
+    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_file).toBeNull();
+    expect(r.kept_file).toBe(abs);
+    expect(String(r.kept_reason)).toContain("os error 32");
+    expect(fs.bytes.get(abs)).toEqual(other);
+    expect(fs.refused).toBe(1);
+  });
+
+  // Review round 5 of art-daddy/artdaddy#232: after a refused first try, the delete hashed the file, found the item's own
+  // bytes, and then removed the name by a separate call; another video saved under the name between the two went.
+  it("a delete tries a refused file once: another video saved under the name after the refusal stays, whenever it lands", async () => {
+    const fs = new TimedFs();
+    const { id, abs } = await seedTake(fs, new Uint8Array([8, 2, 4, 1]));
+    fs.held.add(abs); // the index has it open
+    const other = new Uint8Array([3, 5, 0, 7]); // the same size, and the disk gives it the same write time
+    let saved = false;
+    const save = (): void => {
+      if (saved) return;
+      saved = true;
+      fs.setBytes(abs, other);
+    };
+    let unlinks = 0;
+    const remove = fs.remove.bind(fs);
+    fs.remove = async (p: string): Promise<void> => {
+      if (joinPath(p) !== abs) return remove(p); // the item's thumbnail
+      unlinks++;
+      if (unlinks === 1) {
+        try {
+          return await remove(p);
+        } finally {
+          fs.held.clear(); // refused, and the index lets go right after
+        }
+      }
+      save(); // any later try: the other video lands after the delete's look at the file, before its removal
+      return remove(p);
+    };
+    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+    save(); // or after the delete, when nothing tries again
+    expect(fs.bytes.get(abs)).toEqual(other);
+    expect(unlinks).toBe(1);
+    expect(r.ok).toBe(true);
+    expect(r.removed_file).toBeNull();
+    expect(r.kept_file).toBe(abs);
+    expect(String(r.kept_reason)).toContain("os error 32");
+  });
+
+  it("a delete never removes a folder under the file's name: it is reported kept, and what the folder holds stays", async () => {
+    const fs = new StampFs();
+    const id = "media_0123456789ab";
+    const rel = `library/${id}.mp4`;
+    seed(fs, { clips: [{ id, path: rel, kind: "video", filename: "take.mp4" }] });
+    const inner = joinPath(DIR, `${rel}/keep.mov`);
+    fs.setBytes(inner, new Uint8Array([1, 2, 3]));
+    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_file).toBeNull();
+    expect(r.kept_file).toBe(joinPath(DIR, rel));
+    expect(String(r.kept_reason)).toContain("folder");
+    expect(fs.bytes.get(inner)).toEqual(new Uint8Array([1, 2, 3]));
+  });
+
+  it("a delete leaves a file it cannot tell from another (no write time, and it cannot be read)", async () => {
+    const fs = new HeldFs();
+    const bytes = new Uint8Array([2, 4, 6]);
+    const { id, abs } = await seedTake(fs, bytes);
+    fs.unreadable.add(abs);
+    const r = await withClock(runLib(ctxWith(fs), { action: "delete", id }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_file).toBeNull();
+    expect(r.kept_file).toBe(abs);
+    expect(fs.bytes.get(abs)).toEqual(bytes);
+  });
+
+  /** A disk that ignores case, as Windows does: a file is found under any spelling of its name, and listed under the
+   *  one it was saved with. */
+  class CaseFs extends StampFs {
+    private real(p: string): string {
+      const n = joinPath(p).toLowerCase();
+      return (
+        [...this.files.keys(), ...this.bytes.keys()].find((k) => k.toLowerCase() === n) ??
+        joinPath(p)
+      );
+    }
+    override async exists(p: string): Promise<boolean> {
+      return super.exists(this.real(p));
+    }
+    override async readBytes(p: string): Promise<Uint8Array> {
+      return super.readBytes(this.real(p));
+    }
+    override async stat(p: string): Promise<{ isDirectory: boolean; size: number }> {
+      return super.stat(this.real(p));
+    }
+    override async remove(p: string): Promise<void> {
+      return super.remove(this.real(p));
+    }
+  }
+
+  it("a rescan never removes the only copy of a video as its own duplicate: a disk that ignores case finds it under the canonical name too", async () => {
+    const fs = new CaseFs();
+    const bytes = new Uint8Array([3, 1, 4, 1]);
+    const id = await mediaId(bytes);
+    seed(fs, { clips: [{ id, path: `library/${id}.mp4`, kind: "video" }] });
+    const only = joinPath(DIR, `library/${id.toUpperCase()}.mp4`); // the one copy, spelled otherwise
+    fs.setBytes(only, bytes);
+    const r = await withClock(runLib(ctxWith(fs), { action: "rescan" }));
+    expect(r.ok).toBe(true);
+    expect(r.removed_dup_files).toEqual([]);
+    expect(r.removed_catalog_rows).toEqual([]);
+    expect(fs.bytes.get(only)).toEqual(bytes);
+    expect((await readCat(fs)).clips.map((c: Any) => c.id)).toEqual([id]);
+  });
+
+  // A delete, an import and a rescan each run whole inside the project's gate, and an import puts its bytes in place
+  // inside it too, so none of them sees another half done, in either order.
+  describe("a delete, an import and a rescan, in either order", () => {
+    beforeEach(() => {
+      vi.useRealTimers();
+    });
+    const pause = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+    async function until(cond: () => boolean, ms = 3000): Promise<void> {
+      const t0 = Date.now();
+      while (!cond()) {
+        if (Date.now() - t0 > ms) throw new Error("timed out waiting");
+        await pause(10);
+      }
+    }
+    /** Makes the removal of `abs` slow, as on a busy disk: it waits until `finish`. */
+    function slowRemoval(fs: HeldFs, abs: string): { started: () => boolean; finish: () => void } {
+      let started = false;
+      let finish: () => void = () => undefined;
+      const gate = new Promise<void>((r) => (finish = r));
+      const remove = fs.remove.bind(fs);
+      fs.remove = async (p: string): Promise<void> => {
+        if (joinPath(p) === abs) {
+          started = true;
+          await gate;
+        }
+        return remove(p);
+      };
+      return { started: () => started, finish: () => finish() };
+    }
+    /** A disk whose writes into the library wait while `gate` is set: an import caught putting its bytes in place. */
+    class GatedFs extends HeldFs {
+      gate: Promise<void> | null = null;
+      writing = false;
+      override async writeBytes(p: string, b: Uint8Array): Promise<void> {
+        if (this.gate && joinPath(p).includes("/library/")) {
+          this.writing = true;
+          await this.gate;
+        }
+        return super.writeBytes(p, b);
+      }
+    }
+
+    it("an import of the same bytes during a delete puts the file back with its row", async () => {
+      const fs = new HeldFs();
+      const bytes = new Uint8Array([1, 3, 5, 7]);
+      const { id, abs } = await seedTake(fs, bytes);
+      registerTestDocument(DIR);
+      const removal = slowRemoval(fs, abs);
+      const deleting = runLib(ctxWith(fs), { action: "delete", id });
+      await until(removal.started);
+      const importing = registerLibraryClip(
+        new ProjectStoreAccess(DIR, fs),
+        bytes,
+        "take again.mp4",
+        "video",
+      );
+      await pause(100);
+      removal.finish();
+      const [del, entry] = await Promise.all([deleting, importing]);
+      expect(del.removed_file).toBe(abs);
+      expect(entry).toMatchObject({ id, existed: false });
+      expect((await readCat(fs)).clips.map((c: Any) => c.id)).toEqual([id]);
+      expect(fs.bytes.get(abs)).toEqual(bytes); // the row the import published has its file
+    });
+
+    it("a delete during an import waits for its row, and removes the file the import put in place", async () => {
+      const fs = new GatedFs();
+      seed(fs, { clips: [] });
+      registerTestDocument(DIR);
+      const bytes = new Uint8Array([2, 4, 6, 8]);
+      const id = await mediaId(bytes);
+      const abs = joinPath(DIR, `library/${id}.mp4`);
+      let open: () => void = () => undefined;
+      fs.gate = new Promise<void>((r) => (open = r));
+      const importing = registerLibraryClip(
+        new ProjectStoreAccess(DIR, fs),
+        bytes,
+        "take.mp4",
+        "video",
+      );
+      await until(() => fs.writing); // its bytes are on their way into the library
+      const deleting = runLib(ctxWith(fs), { action: "delete", id });
+      await pause(100);
+      open();
+      const [entry, del] = await Promise.all([importing, deleting]);
+      expect(entry).toMatchObject({ id, existed: false });
+      expect(del.ok).toBe(true);
+      expect(del.removed_file).toBe(abs);
+      expect((await readCat(fs)).clips).toEqual([]);
+      expect(await fs.exists(abs)).toBe(false);
+    });
+
+    it("a rescan during a delete adds neither the deleted file nor the file of an import waiting behind it", async () => {
+      const fs = new HeldFs();
+      const { id, abs } = await seedTake(fs, new Uint8Array([9, 9, 1]));
+      registerTestDocument(DIR);
+      const removal = slowRemoval(fs, abs);
+      const deleting = runLib(ctxWith(fs), { action: "delete", id });
+      await until(removal.started);
+      const scanning = runLib(ctxWith(fs), { action: "rescan" });
+      await pause(50);
+      const fresh = new Uint8Array([3, 1, 4, 1]);
+      const freshId = await mediaId(fresh);
+      const importing = registerLibraryClip(
+        new ProjectStoreAccess(DIR, fs),
+        fresh,
+        "new take.mp4",
+        "video",
+      );
+      await pause(100);
+      removal.finish();
+      const [del, scan, entry] = await Promise.all([deleting, scanning, importing]);
+      expect(del.removed_file).toBe(abs);
+      expect(scan.added).toEqual([]);
+      expect(entry).toMatchObject({ id: freshId, existed: false });
+      expect((await readCat(fs)).clips).toEqual([
+        expect.objectContaining({
+          id: freshId,
+          filename: "new take.mp4",
+          added_by: "import_media",
+        }),
+      ]);
+      expect(fs.bytes.get(joinPath(DIR, `library/${freshId}.mp4`))).toEqual(fresh);
+    });
   });
 });
 
@@ -842,7 +1677,7 @@ describe("rescan", () => {
     expect(r.ok).toBe(true);
     expect(r.added).toEqual([]);
   });
-  it("recovers when readDir throws", async () => {
+  it("recovers when readDir throws, and keeps a row it cannot show is gone", async () => {
     const fs = new MockFs();
     seed(fs, { clips: [{ id: "media_gone", path: "library/gone.mp4" }] });
     (fs as Any).readDir = async () => {
@@ -851,7 +1686,9 @@ describe("rescan", () => {
     const r = await runLib(ctxWith(fs), { action: "rescan" });
     expect(r.ok).toBe(true);
     expect(r.added).toEqual([]);
-    expect(r.removed_catalog_rows).toEqual(["media_gone"]);
+    // With no look at one path and no listing, nothing proves the file gone: the row stays (art-daddy/backlog#824).
+    expect(r.removed_catalog_rows).toEqual([]);
+    expect((await readCat(fs)).clips.map((c: Any) => c.id)).toEqual(["media_gone"]);
   });
 });
 
