@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import fc from "fast-check";
 import { cgroupMembership, memoryLimit, memoryHierarchy, cgroupFits, sameCgroup,
-  cgroupEncoderPids, discriminatorVerified, linuxProfileVerified } from "./exporterLinuxMemory.mjs";
+  cgroupEncoderPids, discriminatorVerified, linuxProfileVerified, observeCappedEncoders } from "./exporterLinuxMemory.mjs";
 import { qualifiedEvidence } from "./exporterQualification.fixtures.mjs";
 
 test("nested membership parsing preserves supported names and cannot escape its mount", () => {
@@ -115,6 +115,30 @@ function linuxEvidence(limit = 8 * 1024 ** 3) {
     native: { resources: { memory_cgroup: nativeAfter }, workerIdentity: { sha256: worker.sha256 } } };
   return { result: { platform: "linux", profileRunId: runId }, envelope, receipt };
 }
+
+test("the look inside the cap accepts only the staged worker, and says what the cgroup held when there is none", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "artdaddy-cgroup-look-"));
+  try {
+    const proc = path.join(root, "proc");
+    for (const [pid, name] of [["11", "node"], ["12", "artdaddy-ffmpeg"]]) {
+      await mkdir(path.join(proc, pid), { recursive: true });
+      await writeFile(path.join(proc, pid, "comm"), `${name}\n`);
+    }
+    await writeFile(path.join(root, "cgroup.procs"), "11\n12\n");
+    const group = linuxEvidence().receipt.before;
+    const look = (changes = {}) => observeCappedEncoders({ cgroupDirectory: root, procDirectory: proc, expected: group,
+      stagedWorker: "/staged/artdaddy-ffmpeg", hash: async (file) => (file.startsWith("/other/") ? "c" : "b").repeat(64),
+      readExecutable: async () => "/run/artdaddy-ffmpeg", readCgroup: async (pid) => ({ ...group, process_id: pid }), ...changes });
+    assert.deepEqual(await look(), [{ cgroup: { ...group, process_id: 12 }, sha256: "b".repeat(64) }]);
+    await assert.rejects(look({ readCgroup: async (pid) => ({ ...group, identity: "29:999", process_id: pid }) }), /escaped the kernel cap/);
+    await assert.rejects(look({ readExecutable: async () => "/other/artdaddy-ffmpeg" }), /not the staged worker/);
+    // It ended between the list and the look.
+    const gone = Object.assign(new Error("gone"), { code: "ENOENT" });
+    await assert.rejects(look({ readExecutable: async () => { throw gone; } }), /No actual encoder was observed.*11 node, 12 artdaddy-ffmpeg/);
+    await writeFile(path.join(root, "cgroup.procs"), "11\n");
+    await assert.rejects(look(), /No actual encoder was observed.*11 node/);
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
 
 test("only a matching demonstrated cap qualifies; more host RAM never substitutes for it", () => {
   fc.assert(fc.property(fc.integer({ min: 256, max: 32768 }), fc.integer({ min: 256, max: 32768 }), (capMiB, boundMiB) => {
