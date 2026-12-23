@@ -1474,7 +1474,9 @@ export function transcriptionFailureText(e: unknown): string {
 
 /** The cache keys a transcription request reads: the full transcript's (which answers every
  *  window) and, for a windowed request, the window's own; both null when the file has no
- *  identity. One place, so a peek and a run can never disagree about what is cached. */
+ *  identity. One place, so a peek and a run can never disagree about what is cached. A request that names a language
+ *  also has, in `detected`, the same two keys of the request that names none: what a run with the language detected kept
+ *  answers it when the language the engine heard is the one it names ({@link firstCached}, art-daddy/backlog#150). */
 async function transcriptKeys(
   ctx: ClientToolContext,
   src: string,
@@ -1486,6 +1488,9 @@ async function transcriptKeys(
   identity: string | null;
   full: string | null;
   out: string | null;
+  /** The keys of this request with the language detected: null for a request that names no language (it never reads
+   *  a transcript made in a named one), and for a file with no identity. */
+  detected: { full: string; out: string } | null;
   win: ReturnType<typeof windowArgs>;
 }> {
   const lang = whisperLanguage(language);
@@ -1496,9 +1501,12 @@ async function transcriptKeys(
   // it, a Spanish request would be served the English transcript already made, forever. "auto"
   // is in the key too, so nothing made under whisper's English default is served as detected.
   const identity = await ctx.store.fileIdentity(src, ctx.libraryRow?.(src));
-  const full = identity ? `whisper:${TRANSCRIPT_FORMAT}:${identity}:${size}:${lang}` : null;
+  const keyIn = (l: string): string => `whisper:${TRANSCRIPT_FORMAT}:${identity}:${size}:${l}`;
+  const full = identity ? keyIn(lang) : null;
   const out = full && win.key ? `${full}${win.key}` : full;
-  return { lang, identity, full, out, win };
+  const auto = identity && lang !== "auto" ? keyIn("auto") : null;
+  const detected = auto ? { full: auto, out: `${auto}${win.key}` } : null;
+  return { lang, identity, full, out, detected, win };
 }
 
 /** Bump when what is stored under a transcript key changes meaning. v2: whisper runs with no
@@ -1532,31 +1540,65 @@ async function cachedWhisper(
   return data && typeof data === "object" ? data : null;
 }
 
+/** A key a request reads, and, for one a run with the language detected kept, the language this request names: what is
+ *  kept there answers it only when it is that language's ({@link answersIn}). */
+interface ReadKey {
+  key: string;
+  heardAs?: string;
+}
+
 /** The keys a request reads, in the order it reads them: this window's own transcript before the whole file's (which
- *  answers every window). While the voice filter's switch is on, the ones made with the filter come first
+ *  answers every window), each followed, for a request that names a language, by the same one made with the language
+ *  detected. While the voice filter's switch is on, the ones made with the filter come first
  *  (speechVoiceFilter.ts, `voiceFilterCacheKey`), then the ones made without it, which are kept and still served (the
  *  owner's answer 5 of 1 Dec 2026). With the switch off only the ones made without it are read: that is what makes
  *  the switch a way back for transcripts already made. */
-function readKeys(k: { out: string | null; full: string | null }): string[] {
-  const plain = [k.out, k.full].filter((key): key is string => key !== null);
-  const filtered = exportFlag("speech_voice_filter") ? plain.map(voiceFilterCacheKey) : [];
-  return [...new Set([...filtered, ...plain])];
+function readKeys(k: Awaited<ReturnType<typeof transcriptKeys>>): ReadKey[] {
+  const own = (key: string | null): ReadKey[] => (key === null ? [] : [{ key }]);
+  const heard = (key: string | undefined): ReadKey[] =>
+    key === undefined ? [] : [{ key, heardAs: k.lang }];
+  const plain = [
+    ...own(k.out),
+    ...heard(k.detected?.out),
+    ...own(k.full),
+    ...heard(k.detected?.full),
+  ];
+  const filtered = exportFlag("speech_voice_filter")
+    ? plain.map((r) => ({ ...r, key: voiceFilterCacheKey(r.key) }))
+    : [];
+  const seen = new Set<string>();
+  return [...filtered, ...plain].filter((r) => {
+    if (seen.has(r.key)) return false;
+    seen.add(r.key);
+    return true;
+  });
 }
 
-/** The first transcript kept under one of `keys`, as whisper wrote it, or null. */
+/** The first transcript kept under one of `keys` that answers the request, as whisper wrote it, or null. */
 async function firstCached(
   ctx: ClientToolContext,
-  keys: readonly string[],
+  keys: readonly ReadKey[],
 ): Promise<WhisperCppJson | null> {
-  for (const key of keys) {
+  for (const { key, heardAs } of keys) {
     const data = await cachedWhisper(ctx, key);
-    if (data) return data;
+    if (data && (heardAs === undefined || answersIn(data, heardAs))) return data;
   }
   return null;
 }
 
+/** Whether a transcript made with the language detected answers a request that names `lang` (a code,
+ *  {@link whisperLanguage}). When the engine heard that very language, sure of it or not: whisper decoded the file in the
+ *  language it detected, so its words are the ones a run told that language writes, and a kept transcript was already
+ *  made with what that language needs (finishWhisper refuses any other). When the voice filter heard no voice in the
+ *  file: there are no words in any language (the engine writes English beside it all the same; the filter's record is
+ *  what says there is no speech). Never one that does not say what it heard, nor one that heard another language. */
+function answersIn(data: WhisperCppJson, lang: string): boolean {
+  return readSpeechRecord(data)?.found === false || whisperCode(data.result?.language) === lang;
+}
+
 /** The transcript {@link runWhisper} would return for this request, WITHOUT running anything:
- *  this window's own, or the whole file's (which answers every window), or null. */
+ *  this window's own, or the whole file's (which answers every window), or null. For a request that names a language,
+ *  one made with the language detected answers too, when the engine heard that language ({@link readKeys}). */
 export async function peekTranscript(
   ctx: ClientToolContext,
   src: string,
@@ -1574,7 +1616,9 @@ export async function peekTranscript(
 /** Is a run for exactly this request going right now, started by anything (a look, captions, the
  *  indexer)? A request for it joins that run instead of starting one, so it is never too long to be
  *  answered: only a run that has not started is. False for a file with no identity, where the join is
- *  keyed by a scratch path that cannot be known without making it. */
+ *  keyed by a scratch path that cannot be known without making it. Exactly: a run with the language detected that a
+ *  request naming a language would wait for ({@link heardByDetection}) is not counted, since it may hear another
+ *  language, and then this request runs after all. */
 export async function transcriptRunning(
   ctx: ClientToolContext,
   src: string,
@@ -1791,6 +1835,52 @@ export async function ensureLaunchModel(
   return ensureWhisperModel(ctx, plan.key);
 }
 
+/** The words of the run with the language detected that is going now for this file (or this window of it), when what it
+ *  hears is the language this request names: the request waits for that run and reads what it kept, instead of making a
+ *  second run of the same audio beside it (art-daddy/backlog#150). Null when no such run is going, when it heard another
+ *  language, or when it failed: this request then makes its own run, as it would have. Its caller leaving while it waits
+ *  ends this request as cancelled and leaves the run alone, which was never this request's; the person's Cancel of that
+ *  run ends this request as stopped, as it ends every request that joined it (they saw one run, and pressed Cancel on
+ *  it). */
+async function heardByDetection(
+  ctx: ClientToolContext,
+  keys: Awaited<ReturnType<typeof transcriptKeys>>,
+): Promise<ParsedTranscript | null> {
+  if (!keys.detected) return null;
+  const going = inflight.get(joinKeyOf(keys.detected.out, await filterMayHear(ctx)));
+  if (!going) return null;
+  const failure = await failureOrLeft(going, ctx.signal);
+  if (failure === LEFT) throw new Error("transcription cancelled");
+  if (isSpeechCancelled(failure)) throw failure;
+  const data = await firstCached(ctx, readKeys(keys));
+  return data ? parseWhisperCpp(data) : null;
+}
+
+/** What {@link failureOrLeft} comes to when its caller leaves first. */
+const LEFT = Symbol("left");
+
+/** What one who waits for `running` without having made it learns: undefined when it ended with words, what it failed
+ *  with when it failed, or {@link LEFT} the moment `signal` aborts first (at once, when it has). `running` goes on. */
+function failureOrLeft(
+  running: Promise<unknown>,
+  signal: AbortSignal | undefined,
+): Promise<unknown> {
+  const failure = running.then(
+    () => undefined,
+    (e: unknown) => e,
+  );
+  if (!signal) return failure;
+  if (signal.aborted) return Promise.resolve(LEFT);
+  return new Promise<unknown>((resolve) => {
+    const left = (): void => resolve(LEFT);
+    signal.addEventListener("abort", left, { once: true });
+    void failure.then((f) => {
+      signal.removeEventListener("abort", left);
+      resolve(f);
+    });
+  });
+}
+
 async function runWhisperOnce(
   ctx: ClientToolContext,
   src: string,
@@ -1805,16 +1895,21 @@ async function runWhisperOnce(
    *  speech sample's `net`). */
   net = false,
 ): Promise<ParsedTranscript> {
-  const { lang, identity, full, out, win } = await transcriptKeys(ctx, src, size, language, window);
+  const keys = await transcriptKeys(ctx, src, size, language, window);
+  const { lang, identity, out, win } = keys;
   // A full transcript already answers every window, so a windowed ask must never re-run
   // over one we have — the indexer builds these in the background for exactly this reason.
   // A window's OWN transcript answers first: whisper hears that stretch with less around it, and
   // on the 12-minute QA file it had words and times the whole file's lacked (4h2).
-  const done = await firstCached(ctx, readKeys({ out, full }));
+  const done = await firstCached(ctx, readKeys(keys));
   if (done) return parseWhisperCpp(done);
   // Not before this page has taken over what a crashed page left running: a transcription of this
   // file still at work there is joined below, never run a second time (4i).
   await adoptTranscriptions(ctx.store);
+  if (!joined) {
+    const heard = await heardByDetection(ctx, keys);
+    if (heard) return heard;
+  }
 
   // whisper's own output is scratch, written in the app's work folder like the audio it reads, so
   // a run still going when its project closes finishes without writing into the project (4i).
@@ -3229,6 +3324,10 @@ interface Keyed extends Wanted {
   scratchBase: string;
   /** What anybody else who wants this transcript joins while it runs. */
   onceKey: string;
+  /** What a run of this file with the language detected is joined by, while the batch names a language: that run is
+   *  waited for, and its words answer this file when it hears that language (art-daddy/backlog#150). Null when the batch
+   *  names none, or the file has no identity. */
+  twinKey: string | null;
 }
 
 function deferred<T>(): {
@@ -3289,16 +3388,26 @@ async function transcribeTogether(
     wanted.map(async (w) => {
       const keys = await transcriptKeys(ctx, w.src, size, language, null);
       const scratchBase = await scratchBaseFor(ctx, w.src, size, keys.lang, keys.win.key);
-      return { ...w, keys, scratchBase, onceKey: joinKeyOf(keys.out ?? scratchBase, filterOn) };
+      return {
+        ...w,
+        keys,
+        scratchBase,
+        onceKey: joinKeyOf(keys.out ?? scratchBase, filterOn),
+        twinKey: keys.detected ? joinKeyOf(keys.detected.out, filterOn) : null,
+      };
     }),
   );
+  /** Whether a run is going under `key`, which this batch would join or wait for. */
+  const going = (key: string | null): boolean => key !== null && inflight.has(key);
   // A whole file this PC would take longer than the cap for is not started by itself (S2-02): it is left
   // out, answered as a deferral, and the others run. One already being transcribed is joined below,
   // never planned away. Done before the synchronous pass below, so that pass stays one pass.
   const left = new Set<Keyed>();
   if (ctx.background) {
     for (const k of keyed) {
-      if (inflight.has(k.onceKey)) continue;
+      // A run with the language detected is waited for too: should it hear another language, the file's own run is
+      // asked for alone, and that is where the cap is read for it.
+      if (going(k.onceKey) || going(k.twinKey)) continue;
       const admission = admitWholeFile({
         file: fileLabel(k.src),
         where: "boundary",
@@ -3310,9 +3419,11 @@ async function transcribeTogether(
     }
   }
   const admitted = keyed.filter((k) => !left.has(k));
-  // One synchronous pass: who is already being transcribed (joined, not started again), and who is ours.
-  const joining = admitted.filter((k) => inflight.has(k.onceKey));
-  const ours = admitted.filter((k) => !inflight.has(k.onceKey));
+  // One synchronous pass: who is already being transcribed (joined, not started again), who waits for a run with the
+  // language detected that may answer it, and who is ours.
+  const joining = admitted.filter((k) => going(k.onceKey));
+  const hearing = admitted.filter((k) => !going(k.onceKey) && going(k.twinKey));
+  const ours = admitted.filter((k) => !going(k.onceKey) && !going(k.twinKey));
   const waiting = joining.map(async (k) => {
     const running = inflight.get(k.onceKey);
     try {
@@ -3340,6 +3451,16 @@ async function transcribeTogether(
       }
     }
   });
+  // A file whose run with the language detected is going waits for it alone (runWhisperOnce reads its words when it
+  // heard this language, and makes the file's own run when it heard another), so the files that are ours run at once.
+  const heard = hearing.map(async (k) => {
+    try {
+      await runWhisper(ctx, k.src, size, language);
+      outcomes[k.at] = { ok: true, existed: false };
+    } catch (error) {
+      outcomes[k.at] = { ok: false, error };
+    }
+  });
   if (ours.length < 2) {
     for (const k of ours) {
       try {
@@ -3352,7 +3473,7 @@ async function transcribeTogether(
   } else {
     await runTogether(ctx, ours, size, language, outcomes, filterOn);
   }
-  await Promise.all(waiting);
+  await Promise.all([...waiting, ...heard]);
 }
 
 /** One run of the engine over `ours` (two or more files that nobody else is transcribing). */
