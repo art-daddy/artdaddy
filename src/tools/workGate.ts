@@ -3,8 +3,9 @@
 // Someone waiting on a look gets its whisper at once, one look at a time: L3's four whispers at once
 // (the background's and three windows, 8 threads each) made every one of them several times slower.
 // The indexer's work is nobody's wait, so it takes turns: one whisper and one loudness measurement at
-// a time across every project, and none STARTS while an export is queued or running
-// or while a look's whisper runs or waits. A job already running
+// a time across every project, and none STARTS while an export is queued or running,
+// while a look's whisper runs or waits, or while a person or the agent waits for words (from the
+// moment they ask, not only once their engine runs: WordsWait). A job already running
 // is never stopped for one: the next simply does not start.
 
 export type BackgroundKind = "whisper" | "loudness";
@@ -12,6 +13,8 @@ export type BackgroundKind = "whisper" | "loudness";
 let exportsBusy = false;
 /** Looks whose whisper is running or waiting for the one before it. */
 let looks = 0;
+/** Requests that wait for words and hold their place ({@link WordsWait}). */
+let wanting = 0;
 let lookTail: Promise<unknown> = Promise.resolve();
 /** Background jobs of each kind holding a turn (more than one only after {@link adoptTurn}). */
 const running: Record<BackgroundKind, number> = { whisper: 0, loudness: 0 };
@@ -20,9 +23,9 @@ let waiters: Array<() => void> = [];
 let generation = 0;
 const watchers = new Set<() => void>();
 
-/** Whether a look's whisper runs or waits, or a background job holds a turn: the one read-only view of this heavy local work, for the PC check, which never runs beside it. */
+/** Whether a look's whisper runs or waits, a request waits for words, or a background job holds a turn: the one read-only view of this heavy local work, for the PC check, which never runs beside it. */
 export function backgroundWorkActive(): boolean {
-  return looks > 0 || running.whisper > 0 || running.loudness > 0;
+  return looks > 0 || wanting > 0 || running.whisper > 0 || running.loudness > 0;
 }
 
 /** Hears every change of {@link backgroundWorkActive}'s inputs. Returns the unsubscribe. A listener that throws is not heard of again by the gate and stops nothing. */
@@ -68,9 +71,9 @@ export function exportsBusyNow(): boolean {
   return exportsBusy;
 }
 
-/** Is a look's whisper running or waiting right now? Read-only: while one is, no background whisper starts. */
+/** Is a look's whisper running or waiting, or a request waiting for words, right now? Read-only: while one is, no background job starts. */
 export function lookActiveNow(): boolean {
-  return looks > 0;
+  return looks > 0 || wanting > 0;
 }
 
 /** Hear when an export starts or ends. Returns the way to stop listening. */
@@ -123,7 +126,7 @@ export async function backgroundTurn(
 ): Promise<(() => void) | null> {
   for (;;) {
     if (signal?.aborted) return null;
-    if (!exportsBusy && looks === 0 && running[kind] === 0) return hold(kind);
+    if (!exportsBusy && looks === 0 && wanting === 0 && running[kind] === 0) return hold(kind);
     await new Promise<void>((resolve) => {
       const onAbort = (): void => resolve();
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -155,11 +158,90 @@ function hold(kind: BackgroundKind): () => void {
   };
 }
 
+/** A request waiting for words (captions, get_transcript, a look's transcript) from the moment it asks until it has them,
+ *  fails or is stopped: while it holds its place no background job STARTS, as while a look's whisper runs, and one
+ *  already running is never stopped. Through the work before its engine (the file found, its audio cut, the model
+ *  checked) too: a turn the indexer took then ran beside the request's engine (backlog#760).
+ *
+ *  It gives its place back while it rides a run somebody else started ({@link drop}: that run is the engine it waits
+ *  for), and takes it again when that run ends ({@link take}), in case it must now run its own. `call` is the call it
+ *  is part of (add_captions over several clips holds one place for the whole call, so nothing starts between two
+ *  clips): it gives back and takes again with it. {@link end} gives the place back for good; Stop (`signal`) does at
+ *  once, and an aborted signal holds nothing. Every release counts once, and a reset of the gate forgets the place. */
+export class WordsWait {
+  private release: (() => void) | null = null;
+  private away = 0;
+  private over = false;
+  private readonly call: WordsWait | undefined;
+  private readonly unlisten: () => void;
+
+  constructor(call?: WordsWait, signal?: AbortSignal) {
+    this.call = call;
+    if (signal?.aborted) {
+      this.over = true;
+      this.unlisten = () => undefined;
+      return;
+    }
+    const onAbort = (): void => this.end();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    this.unlisten = () => signal?.removeEventListener("abort", onAbort);
+    this.sync();
+  }
+
+  /** It rides a run somebody else started: no place is held for it until {@link take}. */
+  drop(): void {
+    this.away++;
+    this.sync();
+    this.call?.drop();
+  }
+
+  /** The run it rode has ended: it holds its place again, unless it has ended too. */
+  take(): void {
+    if (this.away === 0) return;
+    this.away--;
+    this.sync();
+    this.call?.take();
+  }
+
+  /** It has its words, failed or was stopped: the place is given back for good. Again does nothing. */
+  end(): void {
+    if (this.over) return;
+    this.over = true;
+    this.unlisten();
+    this.sync();
+  }
+
+  private sync(): void {
+    const holds = !this.over && this.away === 0;
+    if (holds && !this.release) this.release = wantWords();
+    else if (!holds && this.release) {
+      const release = this.release;
+      this.release = null;
+      release();
+    }
+  }
+}
+
+function wantWords(): () => void {
+  wanting++;
+  stirred();
+  const gen = generation;
+  let released = false;
+  return () => {
+    if (released || gen !== generation) return;
+    released = true;
+    wanting--;
+    stirred();
+    if (wanting === 0) wake();
+  };
+}
+
 /** Tests only. */
 export function __resetWorkGate(): void {
   generation++;
   exportsBusy = false;
   looks = 0;
+  wanting = 0;
   lookTail = Promise.resolve();
   running.whisper = 0;
   running.loudness = 0;

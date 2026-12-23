@@ -109,7 +109,7 @@ import {
   whisperVoicedSeconds,
   type LanguageCall,
 } from "./whisperFacts";
-import { adoptTurn, lookWhisper } from "./workGate";
+import { adoptTurn, lookWhisper, WordsWait } from "./workGate";
 import { reportAppError, reportTranscription } from "../api/appEvents";
 import { beginSessionActivity } from "../observability/crashWatch";
 import { recordFact, type ModelFact } from "../lib/localFacts";
@@ -1604,6 +1604,20 @@ export async function runWhisper(
    *  needs: it is run with what that language needs at once instead of being predicted again. */
   redoWith?: ModelPlan,
 ): Promise<ParsedTranscript> {
+  return forWords(ctx, (held) =>
+    runWhisperHeld(held, src, size, language, window, joined, redoWith),
+  );
+}
+
+async function runWhisperHeld(
+  ctx: ClientToolContext,
+  src: string,
+  size: string,
+  language: string | undefined,
+  window: TranscribeWindow | null | undefined,
+  joined: boolean,
+  redoWith: ModelPlan | undefined,
+): Promise<ParsedTranscript> {
   let redo = redoWith;
   /** Whether a transcript of this request was refused for its language and this run replaces it (what the telemetry
    *  calls a re-run). An engine failure on the smaller file neither sets it nor clears it. */
@@ -1658,6 +1672,33 @@ export async function runWhisper(
       refused = true;
     }
   }
+}
+
+/** Run `fn` as a request waiting for words (captions, get_transcript, a look's transcript): from now until it settles,
+ *  no background job STARTS (workGate.ts, {@link WordsWait}), through the file found, its audio cut and the model
+ *  checked, not only once its engine runs. A ready transcript, a failure, Stop and Cancel end it as they end `fn`. A
+ *  request inside another (each clip of a call) holds its own place and rides with the call's. The background's own
+ *  work holds nothing here: it took its turn. */
+export async function forWords<T>(
+  ctx: ClientToolContext,
+  fn: (ctx: ClientToolContext) => Promise<T>,
+): Promise<T> {
+  if (ctx.background) return fn(ctx);
+  const wait = new WordsWait(ctx.wordsHold, ctx.signal);
+  try {
+    return await fn({ ...ctx, wordsHold: wait });
+  } finally {
+    wait.end();
+  }
+}
+
+/** {@link once}, for a request that holds a place in the work gate (`wait`): when it joins a run already going, that run
+ *  is the engine it waits for, so its place is given back while it rides, and taken again the moment that run ends,
+ *  before the run's owner gives back its turn: a request that must now run its own lets nothing start in between. */
+function riding<T>(wait: WordsWait | undefined, key: string, run: () => Promise<T>): Promise<T> {
+  if (!wait || !inflight.has(key)) return once(key, run);
+  wait.drop();
+  return once(key, run).finally(() => wait.take());
 }
 
 /** The model file the gate measured, for the one model there is: the manifest's entry says which. A model
@@ -1973,11 +2014,11 @@ async function runWhisperOnce(
   };
   if (joined) return run();
   try {
-    return await once(joinKey, run);
+    return await riding(ctx.wordsHold, joinKey, run);
   } catch (e) {
     // The run this request joined was the background's, and it was left undone for the cap before it
     // began. A request is never planned away: it makes its own run.
-    if (!ctx.background && isSpeechDeferred(e)) return once(joinKey, run);
+    if (!ctx.background && isSpeechDeferred(e)) return riding(ctx.wordsHold, joinKey, run);
     throw e;
   }
 }
@@ -3188,6 +3229,15 @@ export async function ensureTranscript(
   size: string = DEFAULT_MODEL,
   language?: string,
 ): Promise<EnsuredTranscript> {
+  return forWords(ctx, (held) => ensureTranscriptHeld(held, ref, size, language));
+}
+
+async function ensureTranscriptHeld(
+  ctx: ClientToolContext,
+  ref: string,
+  size: string,
+  language: string | undefined,
+): Promise<EnsuredTranscript> {
   if (!ctx.background && exportFlag("speech_cpu_cap"))
     throw new Error(
       "ensureTranscript makes a WHOLE file's transcript and belongs to the background indexer: ask for the stretch you need (transcribeSpan)",
@@ -3207,6 +3257,16 @@ export async function transcribeSpan(
   window: { start: number; end: number },
   language?: string,
   size: string = DEFAULT_MODEL,
+): Promise<EnsuredTranscript> {
+  return forWords(ctx, (held) => transcribeSpanHeld(held, ref, window, language, size));
+}
+
+async function transcribeSpanHeld(
+  ctx: ClientToolContext,
+  ref: string,
+  window: { start: number; end: number },
+  language: string | undefined,
+  size: string,
 ): Promise<EnsuredTranscript> {
   const src = await sourcePath(ctx, ref);
   const made = await peekTranscript(ctx, src, size, language, window);
@@ -3259,6 +3319,15 @@ export async function ensureTranscripts(
   refs: readonly string[],
   size: string = DEFAULT_MODEL,
   language?: string,
+): Promise<BatchOutcome[]> {
+  return forWords(ctx, (held) => ensureTranscriptsHeld(held, refs, size, language));
+}
+
+async function ensureTranscriptsHeld(
+  ctx: ClientToolContext,
+  refs: readonly string[],
+  size: string,
+  language: string | undefined,
 ): Promise<BatchOutcome[]> {
   const outcomes: Array<BatchOutcome | undefined> = refs.map(() => undefined);
   const wanted: Wanted[] = [];
@@ -3617,6 +3686,11 @@ export async function getTranscriptTool(
   ctx: ClientToolContext | null,
 ): Promise<Result> {
   if (!ctx) return NOT_READY;
+  // The call holds its place in the work gate for every clip it waits for, so nothing starts between two of them.
+  return forWords(ctx, (held) => getTranscript(args, held));
+}
+
+async function getTranscript(args: Args, ctx: ClientToolContext): Promise<Result> {
   // The server's switches are asked for beside the work, never waited for.
   void refreshExportFlags();
   const timeline = await loadTimeline(ctx.store).catch(() => null);

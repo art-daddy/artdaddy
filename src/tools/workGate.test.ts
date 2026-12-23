@@ -6,9 +6,11 @@ import {
   adoptTurn,
   backgroundTurn,
   backgroundWorkActive,
+  lookActiveNow,
   lookWhisper,
   setExportsBusy,
   subscribeBackgroundWork,
+  WordsWait,
   type BackgroundKind,
 } from "./workGate";
 
@@ -298,6 +300,223 @@ describe("the work gate (4i)", () => {
         expect(violations).toEqual([]);
         expect([granted, lookStarts.length]).toEqual([asked, looksAsked]);
         expect(lookStarts).toEqual([...lookStarts].sort((a, b) => a - b));
+      }),
+      { numRuns: 150 },
+    );
+  }, 60_000);
+});
+
+// A person or the agent waiting for words (captions, get_transcript, a look's transcript) holds back every NEW background
+// job from the moment they ask until they have them (backlog#760), the work before their engine included (the file
+// found, its audio cut, the model checked): a job the indexer started then ran beside their engine and slowed both. A job
+// already running is never stopped, and a place that is never given back would stop the indexer for good.
+describe("a request waiting for words", () => {
+  it("starts no background job of either kind from the moment it asks until it has its words", async () => {
+    const wait = new WordsWait();
+    const w = ask("whisper");
+    const l = ask("loudness");
+    await tick();
+    expect([w.settled(), l.settled()]).toEqual([false, false]);
+    wait.end();
+    await tick();
+    expect([!!w.got(), !!l.got()]).toEqual([true, true]);
+  });
+
+  it("never stops a job already running when it asks, and the next job waits for both, whichever ends first", async () => {
+    for (const first of ["job", "request"] as const) {
+      __resetWorkGate();
+      const running = ask("whisper");
+      await tick();
+      const wait = new WordsWait();
+      const next = ask("whisper");
+      await tick();
+      if (first === "job") running.got()!();
+      else wait.end();
+      await tick();
+      expect(next.settled(), `${first} ended first`).toBe(false);
+      if (first === "job") wait.end();
+      else running.got()!();
+      await tick();
+      expect(!!next.got(), `${first} ended first`).toBe(true);
+    }
+  });
+
+  it("gives its place back once, however often it ends: one request's end never frees another's place", async () => {
+    const a = new WordsWait();
+    const b = new WordsWait();
+    a.end();
+    a.end();
+    const w = ask("whisper");
+    await tick();
+    expect(w.settled()).toBe(false);
+    b.end();
+    await tick();
+    expect(!!w.got()).toBe(true);
+  });
+
+  it("gives its place back the moment it is stopped, and one stopped before it asked holds none", async () => {
+    const stop = new AbortController();
+    const wait = new WordsWait(undefined, stop.signal);
+    const w = ask("whisper");
+    await tick();
+    expect(w.settled()).toBe(false);
+    stop.abort();
+    await tick();
+    expect(!!w.got()).toBe(true);
+    wait.end(); // its own end afterwards frees nothing more
+    const already = new AbortController();
+    already.abort();
+    const late = new WordsWait(undefined, already.signal);
+    const l = ask("loudness");
+    await tick();
+    expect(!!l.got()).toBe(true);
+    expect(lookActiveNow()).toBe(false);
+    late.end();
+  });
+
+  it("holds none while it rides a run somebody else started, and holds again once that run is over, with the call it is part of", async () => {
+    const call = new WordsWait();
+    const clip = new WordsWait(call);
+    clip.drop();
+    const l = ask("loudness");
+    await tick();
+    expect(!!l.got(), "the run it rides is the engine it waits for").toBe(true);
+    clip.take();
+    const w = ask("whisper");
+    await tick();
+    expect(w.settled()).toBe(false);
+    clip.end();
+    await tick();
+    expect(w.settled(), "the call still waits for its next clip").toBe(false);
+    call.end();
+    await tick();
+    expect(!!w.got()).toBe(true);
+  });
+
+  it("is heavy work under way for the PC check and the queue, and a listener hears it begin and end", () => {
+    const heard: boolean[] = [];
+    const stop = subscribeBackgroundWork(() => heard.push(backgroundWorkActive()));
+    const wait = new WordsWait();
+    expect([backgroundWorkActive(), lookActiveNow()]).toEqual([true, true]);
+    wait.end();
+    expect([backgroundWorkActive(), lookActiveNow()]).toEqual([false, false]);
+    expect(heard).toEqual([true, false]);
+    stop();
+  });
+
+  it("is forgotten at a reset: its end afterwards frees nothing another request holds", async () => {
+    const old = new WordsWait();
+    __resetWorkGate();
+    const now = new WordsWait();
+    old.end();
+    const w = ask("whisper");
+    await tick();
+    expect(w.settled()).toBe(false);
+    now.end();
+    await tick();
+    expect(!!w.got()).toBe(true);
+  });
+
+  it("property: no job starts while a request holds its place, one riding another's run holds none, and once every request has ended everything asked for runs and nothing is left held", async () => {
+    const op = fc.oneof(
+      fc.record({
+        op: fc.constant("ask" as const),
+        kind: fc.constantFrom<BackgroundKind>("whisper", "loudness"),
+      }),
+      fc.record({ op: fc.constant("release" as const), pick: fc.nat() }),
+      fc.record({
+        op: fc.constant("request" as const),
+        call: fc.option(fc.nat(), { nil: null }),
+        stoppable: fc.boolean(),
+        stoppedAlready: fc.boolean(),
+      }),
+      fc.record({ op: fc.constant("drop" as const), pick: fc.nat() }),
+      fc.record({ op: fc.constant("take" as const), pick: fc.nat() }),
+      fc.record({ op: fc.constant("end" as const), pick: fc.nat() }),
+      fc.record({ op: fc.constant("stop" as const), pick: fc.nat() }),
+    );
+    interface Request {
+      wait: WordsWait;
+      call: Request | null;
+      ended: boolean;
+      stop: AbortController | null;
+    }
+    await fc.assert(
+      fc.asyncProperty(fc.array(op, { maxLength: 40 }), async (ops) => {
+        __resetWorkGate();
+        const requests: Request[] = [];
+        /** Each ride not over yet, by the request it was made for: every drop is taken back once (`riding`). */
+        const rides: Request[] = [];
+        const held: Record<BackgroundKind, number> = { whisper: 0, loudness: 0 };
+        const releases: Array<() => void> = [];
+        const violations: string[] = [];
+        let asked = 0;
+        let granted = 0;
+        const callsOf = (r: Request): Request[] => (r.call ? [r, ...callsOf(r.call)] : [r]);
+        // A ride gives back the place of the request and of every call it is part of.
+        const holds = (r: Request): boolean =>
+          !r.ended && !rides.some((ride) => callsOf(ride).includes(r));
+        const anyHolds = (): boolean => requests.some(holds);
+        const settle = async (): Promise<void> => {
+          for (let i = 0; i < 30; i++) await Promise.resolve();
+        };
+        for (const o of ops) {
+          if (o.op === "ask") {
+            asked++;
+            const kind = o.kind;
+            void backgroundTurn(kind).then((release) => {
+              if (!release) return;
+              granted++;
+              if (anyHolds()) violations.push(`${kind} started while a request waited for words`);
+              if (held[kind] > 0) violations.push(`two ${kind} at once`);
+              held[kind]++;
+              releases.push(() => {
+                held[kind]--;
+                release();
+              });
+            });
+          } else if (o.op === "release" && releases.length) {
+            releases.splice(o.pick % releases.length, 1)[0]();
+          } else if (o.op === "request") {
+            const call =
+              o.call === null || !requests.length ? null : requests[o.call % requests.length];
+            const stop = o.stoppable ? new AbortController() : null;
+            if (stop && o.stoppedAlready) stop.abort();
+            const wait = new WordsWait(call?.wait, stop?.signal);
+            requests.push({ wait, call, ended: stop?.signal.aborted ?? false, stop });
+          } else if (o.op === "drop" && requests.length) {
+            const r = requests[o.pick % requests.length];
+            r.wait.drop();
+            rides.push(r);
+          } else if (o.op === "take" && rides.length) {
+            rides.splice(o.pick % rides.length, 1)[0].wait.take();
+          } else if (o.op === "end" && requests.length) {
+            const r = requests[o.pick % requests.length];
+            r.wait.end();
+            r.ended = true;
+          } else if (o.op === "stop" && requests.length) {
+            const r = requests[o.pick % requests.length];
+            r.stop?.abort();
+            if (r.stop) r.ended = true;
+          }
+          await settle();
+          expect(lookActiveNow()).toBe(anyHolds());
+          expect(backgroundWorkActive()).toBe(anyHolds() || held.whisper + held.loudness > 0);
+        }
+        // Every request ends, in whatever state it is, and every ride is over: everything asked for then runs.
+        for (const r of requests) {
+          r.wait.end();
+          r.ended = true;
+        }
+        rides.splice(0).forEach((r) => r.wait.take());
+        await settle();
+        for (let i = 0; i < 400 && (releases.length || granted < asked); i++) {
+          releases.splice(0).forEach((r) => r());
+          await settle();
+        }
+        expect(violations).toEqual([]);
+        expect(granted).toBe(asked);
+        expect([backgroundWorkActive(), lookActiveNow()]).toEqual([false, false]);
       }),
       { numRuns: 150 },
     );
