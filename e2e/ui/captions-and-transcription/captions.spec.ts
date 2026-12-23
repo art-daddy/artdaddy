@@ -3,7 +3,7 @@
 // lane's fake server); the speech engine is the stand-in in lib/speech.ts, which answers with what
 // the real engine wrote for this clip. Judged on what the app SAVED (internals/timeline.json), on
 // what it told the model, on what it asked the engine, and on the screen.
-import { expect, knownBug, test } from "../agent-and-models/lib/qa";
+import { expect, test } from "../agent-and-models/lib/qa";
 import { callTools, say, type Round } from "../agent-and-models/lib/reply";
 import {
   attachSpoken,
@@ -137,10 +137,6 @@ test.describe("captions from the assistant", () => {
   test("captions asked for in the language the background transcription already heard use its words: no second run of the engine", async ({
     qa,
   }) => {
-    knownBug(
-      "art-daddy/backlog#150: Captions asked for in a named language transcribe the clip again although the background already transcribed it",
-      /the engine ran again/,
-    );
     const speech = await SpeechStandIn.install(qa);
     chromiumCovers();
     await qa.openProject("sweep_qa_captions_reuse");
