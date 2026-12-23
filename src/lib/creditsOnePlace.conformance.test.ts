@@ -18,7 +18,14 @@ import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { creditWallFromBody } from "../api/creditWall";
-import { clearUsage, CreditLimitError, getUsage, outsideTheApp, refreshUsage } from "../api/usage";
+import {
+  clearUsage,
+  CreditLimitError,
+  getUsage,
+  outsideTheApp,
+  refreshUsage,
+  WAYS_TO_GET_MORE,
+} from "../api/usage";
 import { useBilling } from "../billing/store";
 import * as creditRefusals from "../eval/creditRefusals";
 import { CREDIT_SCENARIOS } from "../eval/scenarios/credits";
@@ -488,6 +495,8 @@ describe("out of credits names one place, the Credits screen", () => {
   );
 
   it("every refusal for credits names the Credits screen once in the app, and nothing else", async () => {
+    // The walk counts every way to get more the app can name: one added in src/api/usage.ts and not here fails.
+    expect([...IN_THE_APP].sort()).toEqual([...WAYS_TO_GET_MORE].sort());
     const made = await refusals();
     expect(made.filter((r) => r.plansOpen).length).toBeGreaterThan(20);
     expect(made.filter((r) => !r.plansOpen && r.known).length).toBeGreaterThan(5);

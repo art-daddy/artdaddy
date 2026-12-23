@@ -341,6 +341,17 @@ const WAY_FOR: Readonly<Record<SubscriptionStanding, string>> = {
   overdue: OVERDUE_ON_THE_CREDITS_PAGE,
 };
 
+/** Every way to get more a refusal can name in the app (WAY_FOR), so the way a saved one names can be found. */
+export const WAYS_TO_GET_MORE: ReadonlyArray<string> = Object.values(WAY_FOR);
+
+/** The one way to get more a refusal made now names in the app (WAY_FOR): where paid plans are open for the account, the
+ *  way for where its subscription stands now, and otherwise the way for anyone, though no refusal names a way then
+ *  (wayOutForTheModel). A refusal made now and a saved one worded when it is read both take their way from here, so the
+ *  two never name different ways. */
+export function wayToGetMore(plansOpen = state.billing !== undefined): string {
+  return WAY_FOR[plansOpen ? standing() : "none"];
+}
+
 /** Thrown by the request wrappers on an HTTP 402 (credit limit reached). */
 export class CreditLimitError extends ArtDaddyError {
   readonly code: string;
@@ -364,8 +375,8 @@ export class CreditLimitError extends ArtDaddyError {
     // is worded for both (wayOutForTheModel).
     const mode: BillingMode = plansOpen ? "open" : billingHeard ? "off" : "unknown";
     const outOfAll = plansOpen && !global && !reservation && outOfAllCredits(detail);
-    // The one way to get more the words name, chosen with them from where the subscription stands then (WAY_FOR).
-    const way = WAY_FOR[plansOpen ? standing() : "none"];
+    // The one way to get more the words name, chosen with them from where the subscription stands then.
+    const way = wayToGetMore(plansOpen);
     // What the caller knows and the refusal are sentences of their own, billing on or off (art-daddy/backlog#797). With
     // billing off and nothing said before it, a refusal keeps the words it always had, to the byte.
     const told = context ? `${capital(context)}. ` : "";

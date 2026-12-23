@@ -1317,7 +1317,7 @@ describe("CreditLimitError", () => {
         ],
       ];
       for (const [reply, detail, said] of cases) {
-        const { CreditLimitError } = await withBilling(reply);
+        const { CreditLimitError, wayToGetMore } = await withBilling(reply);
         const { useBilling } = await import("../billing/store");
         const { parseBillingState } = await import("../billing/parse");
         const states: Array<[string, unknown, string]> = [["no state read yet", null, MORE]];
@@ -1326,6 +1326,8 @@ describe("CreditLimitError", () => {
         for (const [name, sample, way] of states) {
           useBilling.setState({ state: sample === null ? null : parseBillingState(sample) });
           const why = `${name}: ${said}`;
+          // A saved refusal worded when it is read names the way a refusal made then names (art-daddy/backlog#1001).
+          expect(wayToGetMore(), why).toBe(way);
           for (const context of [undefined, "The requested video was not submitted"]) {
             const told = new CreditLimitError(detail, context).message;
             expect(/in these words or close to them: "([^"]+)"/.exec(told)?.[1], why).toBe(
@@ -1340,6 +1342,7 @@ describe("CreditLimitError", () => {
         for (const held of ["state_subscribed", "state_past_due"]) {
           useBilling.setState({ state: parseBillingState(samples[held]) });
           useBilling.getState().reset();
+          expect(wayToGetMore(), held).toBe(MORE);
           expect(new CreditLimitError(detail).message, held).toContain(`${said} ${MORE}"`);
         }
       }
