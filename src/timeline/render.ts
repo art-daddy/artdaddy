@@ -446,9 +446,9 @@ function curveStr(v: unknown): string | null {
 /** Static colour grade -> ffmpeg filters (mirrors renderer.py::_parse_color for
  *  the common knobs). Values are used in ffmpeg's native ranges. Primaries, then
  *  levels, colour wheels, tone curves, and a LUT last (on top of the grade). Each
- *  one leaves an opaque alpha plane opaque, so a glowing zoom with a grade may take
- *  the lean mask (`VRec.preAlphaOpaque`; glowZoom.smoke.e2e.ts renders every knob
- *  against the `geq`). */
+ *  one leaves an opaque alpha plane opaque, so a glowing zoom with a grade takes
+ *  the lean mask's plain merge (`VRec.preAlphaOpaque`; glowZoom.smoke.e2e.ts renders
+ *  every knob against the `geq`). */
 function colorFilters(color: unknown): string[] {
   if (!color || typeof color !== "object") return [];
   const c = color as Record<string, unknown>;
@@ -540,7 +540,8 @@ function colorFilters(color: unknown): string[] {
  *  at its own size (FrameWindow `composite`) scales every size in pixels by: the blur's radius, the sharpen and clarity
  *  kernels (odd, 3 at the least) and denoise's spatial strengths (its temporal ones stay). 1, an export's, leaves every
  *  filter as it always was. `keepsOpaque`: every filter is one written here that leaves an opaque alpha plane opaque
- *  (glowZoom.smoke.e2e.ts renders each against the `geq`), so a glowing zoom may take the lean mask (art-daddy/backlog#739).
+ *  (glowZoom.smoke.e2e.ts renders each against the `geq`), so a glowing zoom's lean mask takes the plain merge (art-daddy/backlog#739);
+ *  otherwise it merges through a darken blend that keeps the alpha the bloom carries (art-daddy/backlog#867).
  *  Grain's `noise` grains the alpha plane, a chroma key writes it, and a custom effect is the agent's text, which can do
  *  either whatever filter it names. `customs` gets the index in `filters` of each `custom` effect's text. */
 function effectFilters(
@@ -1247,7 +1248,8 @@ interface VRec {
   posCenter: boolean;
   preAlpha: string[];
   /** Every filter of `preAlpha` is one the builder wrote and knows leaves an opaque alpha plane opaque (`colorFilters`, `effectFilters`): only then
-   *  may a glowing zoom take the lean mask, which replaces the alpha its bloom carries (art-daddy/backlog#739). */
+   *  does a glowing zoom's lean mask replace the alpha its bloom carries (art-daddy/backlog#739); otherwise a darken blend keeps that alpha inside
+   *  the aperture (art-daddy/backlog#867). */
   preAlphaOpaque: boolean;
   /** The index in `preAlpha` of each `custom` effect's filter text, in order: a contained clip's bars go in before the first (art-daddy/backlog#771, onTheBox). */
   customs: readonly number[];
@@ -3053,7 +3055,7 @@ function buildSingleRenderCommandOnce(
         `geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*(${fadeExpr})'` +
           (lean ? fadeEnable(lean, leanTally, r.tin, r.tout, r.fadeIn, r.fadeOut, fps) : ""),
       );
-    let leanMask: { text: string } | null = null;
+    let leanMask: { text: string; fits: string } | null = null;
     if (coverAperture) {
       const boxWidth = r.sizeW !== undefined ? compileAnim(r.sizeW, "T", r.tin) : String(w);
       const boxHeight = r.sizeH !== undefined ? compileAnim(r.sizeH, "T", r.tin) : String(h);
@@ -3062,11 +3064,15 @@ function buildSingleRenderCommandOnce(
       const coverScale = `max((${targetWidth})/W,(${targetHeight})/H)`;
       const apertureWidth = `((${targetWidth})/(${coverScale}))`;
       const apertureHeight = `((${targetHeight})/(${coverScale}))`;
+      const aperture =
+        `geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*` +
+        `gte(X,(W-(${apertureWidth}))/2)*lt(X,(W+(${apertureWidth}))/2)*` +
+        `gte(Y,(H-(${apertureHeight}))/2)*lt(Y,(H+(${apertureHeight}))/2)'`;
       // Fix 1 (Phase 3a): the aperture as an exact mask stream merged FIRST into the alpha plane (leanMasks.ts), where the lean path is on and
       // the shape is proven; every other clip keeps today's per-pixel `geq` below, byte for byte.
       if (lean && preScale !== null) {
         const visible = framesOf(r.span, fps);
-        leanMask = leanZoomMask({
+        const mask = leanZoomMask({
           lean,
           tally: leanTally,
           budget: leanBudget,
@@ -3078,14 +3084,13 @@ function buildSingleRenderCommandOnce(
           from: rng ? Math.max(visible.first, rng.from) : visible.first,
           to: rng ? Math.min(visible.end, rng.to) : visible.end,
           // A turn runs after the alpha stage, on the masked picture (turnAndFit), so it does not keep a clip off the mask. Nor does a glow
-          // (art-daddy/backlog#739) over filters this builder wrote and knows keep an opaque alpha plane opaque (`preAlphaOpaque`): its bloom
-          // runs before the alpha stage, on the opaque picture, and keeps its size, its timestamps and its alpha. Over grain, a chroma key or a
-          // custom effect the alpha can arrive written (`noise` grains it, a custom `tmix` can dim it), the bloom carries it through and
-          // `alphamerge` would replace it, so such a glowing clip keeps today's `geq`.
+          // (art-daddy/backlog#739): its bloom runs before the alpha stage and keeps the picture's size and timestamps. Over grain or a custom effect
+          // the alpha can arrive written (`noise` grains it, a custom `tmix` can dim it) and the bloom carries it, which a replaced alpha plane would
+          // lose; such a glowing clip's mask merges through a darken blend that keeps it (below, art-daddy/backlog#867). A chroma key or any filter
+          // off the allow-list keeps today's `geq`, glow or not.
           unproven:
             dimConst ||
             !preAlphaIsLeanSafe(r.preAlpha) ||
-            (parseGlow(r.glow) !== null && !r.preAlphaOpaque) ||
             Math.abs(r.speed - 1) > 1e-6 ||
             r.cropExpr !== null ||
             r.flipH ||
@@ -3095,13 +3100,13 @@ function buildSingleRenderCommandOnce(
             margin > 0,
           glow: parseGlow(r.glow) !== null,
         });
+        if (mask) leanMask = { text: mask.text, fits: `eq(w,${mask.width})*eq(h,${mask.height})` };
       }
-      if (!leanMask)
-        alpha.push(
-          `geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*` +
-            `gte(X,(W-(${apertureWidth}))/2)*lt(X,(W+(${apertureWidth}))/2)*` +
-            `gte(Y,(H-(${apertureHeight}))/2)*lt(Y,(H+(${apertureHeight}))/2)'`,
-        );
+      // The mask was drawn for the size the probe read on the file's first frame; a recording that changes its frame size mid-stream reaches the merge
+      // at another size where the export is trimmed past the change (or runs across it, where ffmpeg rebuilds the graph). The merge takes the mask only
+      // while the picture has that size (timeline `w`/`h` are the picture link's); at any other size it passes the picture on and today's `geq`, in its
+      // place and off while the sizes match, cuts the aperture: the clip's alpha stage is then today's, filter for filter (art-daddy/backlog#965).
+      alpha.push(leanMask ? `${aperture}:enable='not(${leanMask.fits})'` : aperture);
     }
     if (rotationFilter && !zoom) alpha.push(rotationFilter);
     if (zoom && !rotationFilter) alpha.push(zoom);
@@ -3151,11 +3156,32 @@ function buildSingleRenderCommandOnce(
       // (opacity, crossfade, fade) must come after it, where it multiplies the aperture exactly as it multiplied the geq's 0 or 1. A turn comes after them all.
       // No bars on this path: the mask is a zooming cover box's (`coverAperture`) and the bars a contained box's that does not zoom, so `barsAfterGlow` is
       // empty here and a glow's bloom is the plain one.
-      chains.push(`${picture}${glow ? "" : ","}${alpha[0]}[leanpic${i}]`);
+      // Under a glow the bloom carries an alpha a filter before it may have written (grain, custom text: `preAlphaOpaque` false), which a replaced plane would
+      // lose: the mask merges into a copy, and a darken blend keeps the lower alpha of the two, the carried one inside the aperture (the mask is 255 there) and
+      // 0 outside, the geq's alpha(X,Y) times 0 or 1; its other planes copy the picture's (normal at opacity 1). Before the mask's first frame alphamerge
+      // passes the picture on, and the lower of two equal planes is that plane (art-daddy/backlog#867; glowZoom.smoke.e2e.ts renders it against the geq).
+      // The mask reaches the merge at the picture's size, whatever the picture's size turns out to be (alphamerge fails its whole export on two sizes): a
+      // `scale` reads that size from the picture's first frame (one frame, so it never waits for the picture to reach the mask's first frame, which in a
+      // streamed part comes later) and, at the size the mask was drawn for, passes each mask frame on as it is. At any other size the merge and the darken
+      // pass the picture on and the aperture `geq` cuts it (above; art-daddy/backlog#965).
+      const carry = glow !== null && !r.preAlphaOpaque;
+      chains.push(
+        carry
+          ? `${picture}${alpha[0]},split=3[leanpic${i}][leankeep${i}][leanref${i}]`
+          : `${picture}${glow ? "" : ","}${alpha[0]},split=2[leanpic${i}][leanref${i}]`,
+      );
       chains.push(`${leanMask.text}[leanmask${i}]`);
-      chains.push(finish(`[leanpic${i}][leanmask${i}]alphamerge`, false, alpha.slice(1)));
+      chains.push(`[leanref${i}]trim=end_frame=1[leansize${i}]`);
+      chains.push(`[leanmask${i}][leansize${i}]scale=w=rw:h=rh[leanfit${i}]`);
+      const merge = `[leanpic${i}][leanfit${i}]alphamerge=enable='${leanMask.fits}'`;
+      if (carry) {
+        chains.push(`${merge}[leanmasked${i}]`);
+        chains.push(
+          finish(`[leankeep${i}][leanmasked${i}]blend=c3_mode=darken`, false, alpha.slice(1)),
+        );
+      } else chains.push(finish(merge, false, alpha.slice(1)));
     } else if (crossMask) {
-      // The transition's mask in its `geq`'s place, after the bars a glow left for last (the picture fills its box, so they add nothing).
+      // The transition's mask in its `geq`'s place, after the bars a glow left for last (their alpha is 0, and the darken merge keeps it 0).
       chains.push(
         `${picture}${glow ? "" : ","}${[...barsAfterGlow, alpha[0]].join(",")}[xfpic${i}]`,
       );

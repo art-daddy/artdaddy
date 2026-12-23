@@ -62,14 +62,21 @@
 // one command where the streamed engine would draw it with one producer, x264 with the streamed final's options (the same file, without the
 // producer and the raw frames between it and the final), so only the export door's calls of that kind move (section C).
 // `exportFullGuard.largepass.sha256.json` was printed from the tree after that change, derived from the large fixture (LARGEPASS_COMBINED), also
-// kept untouched. Last (art-daddy/backlog#596, made on 13 Dec 2026 beside the two changes above and printed again on top of them on 16 Dec), the
+// kept untouched. Then (art-daddy/backlog#596, made on 13 Dec 2026 beside the two changes above and printed again on top of them on 16 Dec), the
 // streamed engine's final x264 runs four threads up to DCI 4K (4096 x 2160) at the processor's normal setting where it ran one up to 1080p and two
 // above, whatever the rung, and the encoder id names the count (the faster setting and a frugal build keep the old counts): the plans and the
 // submitted commands of such exports move (sections A and C), and nothing else: until this PC has measured four threads for an export, its run of
 // the same export at the old count speaks for their time and sizes (four threads were never slower), so no answer of the encoder choice (B, D)
 // moves, nor an export call that runs no such x264. `exportFullGuard.threads.sha256.json` was printed from the tree after that change, derived from
-// the largepass fixture: it is the one the four sections below compare with.
-// Thirteen describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
+// the largepass fixture (THREADS_COMBINED), also kept untouched. Last (23 Dec 2026, art-daddy/backlog#965, art-daddy/artdaddy#250), a zooming clip's
+// lean mask is fitted to the picture before it is merged: the picture also goes through a `split` to a `trim` of its first frame, which a `scale`
+// reads to bring the mask to the picture's size; the merge takes the mask only while the picture has the size the mask was drawn for, and the
+// aperture `geq`, off at that size, cuts the picture at any other. A recording that changes its frame size mid-stream, trimmed past the change, then
+// exports where `alphamerge` failed the whole export on two sizes. Only the plans of section A whose zooming clip takes the mask move (the Ken Burns
+// photos built with the answers about their picture), and with the mask merged as before each is the threads fixture's, byte for byte.
+// `exportFullGuard.maskfit.sha256.json` was printed from the tree after that change, derived from the threads fixture: it is the one the four
+// sections below compare with.
+// Fourteen describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
 //
 // THE FRUGAL FIXTURES. `exportFullGuard.frugal.sha256.json` holds every plan of section A built frugal (render.ts `rebuildFrugal`, ExportOptions
@@ -77,13 +84,19 @@
 // printed from staging 0a8cffaf, the code the retry (art-daddy/artdaddy#152) landed with, before any later change (9 Dec 2026,
 // art-daddy/backlog#474). A frugal build is today's lean command, byte for byte: it is what an export falls back on when the memory runs short,
 // so a change that makes it hungrier breaks the retry's promise, whatever it does to the export it is built from. That fixture is kept untouched
-// and its combined hash is pinned below (FRUGAL_0A8_COMBINED). One change has moved frugal keys since, and only toward a leaner command: the bound
-// on large pictures above (art-daddy/backlog#599), because staging 0a8cffaf's frugal build of a streamed 8K export was the very command that ran
-// out of memory on a 16 GB PC, so the retry had nothing leaner to start again on. `exportFullGuard.frugal-large.sha256.json` was printed after
-// it, derived from the 0a8cffaf fixture (FRUGAL_COMBINED), and a describe checks that only the frugal builds of streamed exports of a canvas above
-// 4096 x 4096 moved, each within the bound, and that with the bound lifted every frugal build is the 0a8cffaf fixture's, byte for byte. EVERY
+// and its combined hash is pinned below (FRUGAL_0A8_COMBINED). Two changes have moved frugal keys since. The bound on large pictures above
+// (art-daddy/backlog#599) moved them toward a leaner command, because staging 0a8cffaf's frugal build of a streamed 8K export was the very command
+// that ran out of memory on a 16 GB PC, so the retry had nothing leaner to start again on. `exportFullGuard.frugal-large.sha256.json` was printed
+// after it, derived from the 0a8cffaf fixture (FRUGAL_LARGE_COMBINED), kept untouched, and a describe checks that only the frugal builds of streamed
+// exports of a canvas above 4096 x 4096 moved, each within the bound, and that with the bound lifted every frugal build is the 0a8cffaf fixture's,
+// byte for byte. Fitting the lean mask to the picture above (art-daddy/backlog#965) moved them because without it the command fails: the frugal
+// build of a zooming recording that changes its frame size mid-stream, trimmed past the change, failed with no file like the export it is built
+// from, so the retry had nothing to start again on. It is not leaner: the fit's `scale` keeps the picture's first frame as its size reference while
+// the command runs, one frame more per masked zoom (read from FFmpeg's scale filter, not measured). `exportFullGuard.frugal-maskfit.sha256.json` was
+// printed after it, derived from the frugal-large fixture (FRUGAL_COMBINED), and a describe checks that only the frugal builds of the plans the fit
+// moved in section A moved, and that with the mask merged as before every frugal build is the frugal-large fixture's, byte for byte. EVERY
 // OTHER CHANGE KEEPS THESE FIXTURES AS THEY ARE: a change that moves one of their keys is wrong, never the fixture. The frugal describe builds
-// every frugal plan again and compares it key for key with the newer one.
+// every frugal plan again and compares it key for key with the newest one.
 //
 // THE BUDGET WALK (art-daddy/backlog#474, fix 3). Every section above builds with no memory ceiling, as every build outside the export's planner
 // does (render.ts `planned` reads the free memory and builds the export again under its ceiling, `rebuildWithin`), so none of them can see the
@@ -177,7 +190,8 @@ import {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.threads.sha256.json";
+const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.maskfit.sha256.json";
+const THREADS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.threads.sha256.json";
 const LARGEPASS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.largepass.sha256.json";
 const LARGE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.large.sha256.json";
 const MARK_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.mark.sha256.json";
@@ -194,9 +208,12 @@ const ALWAYS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.always.sha256.
 const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
-/** The combined hash of the fixture printed after the streamed engine's final x264 began to run four threads up to DCI 4K (art-daddy/backlog#596;
- *  set once, when the fixture was printed on top of the largepass fixture; see the header). */
-const PINNED_COMBINED = "aa13577fa0a8ed7c9753ad5d748a6e30d3833463d275726c4afa45110020aa41";
+/** The combined hash of the fixture printed after a zooming clip's lean mask began to be fitted to the picture's size and merged only at the size it
+ *  was drawn for (art-daddy/backlog#965; set once, when the fixture was printed on top of the threads fixture; see the header). */
+const PINNED_COMBINED = "21f43fc27585edc9c7d56c30d842ae187ccd3ff63b7905e90166fb80cc5d5531";
+/** The combined hash of the fixture printed after the streamed engine's final x264 began to run four threads up to DCI 4K (art-daddy/backlog#596),
+ *  before the mask was fitted to the picture (kept as the record; see the header). */
+const THREADS_COMBINED = "aa13577fa0a8ed7c9753ad5d748a6e30d3833463d275726c4afa45110020aa41";
 /** The combined hash of the fixture printed after a picture above 4096 x 4096 that x264 delivers began to be drawn in one command where the streamed
  *  engine would draw it with one producer (art-daddy/backlog#599, finding 1 of its QA), before the threads (kept as the record; see the header). */
 const LARGEPASS_COMBINED = "1282d0bcd7c902587a5ebee845769b7ef91c6942c60b6495703ccf6a6fc6cbe3";
@@ -239,12 +256,18 @@ const OLD_COMBINED = "5050b04afc969defc30a2f767c351a22104aeb3717a708f4dd03d1392b
 const FRUGAL_0A8_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.frugal.sha256.json";
 /** The combined hash of the frugal fixture printed from staging 0a8cffaf, set once, when it was printed (see the header). */
 const FRUGAL_0A8_COMBINED = "bc6ed8d1609944a0bcb71c252dddda9d0a1412b2be64dc9f340353bddb512884";
-/** Every plan of section A built frugal, printed after the bound on large pictures (art-daddy/backlog#599) from the frugal fixture of 0a8cffaf: the
- *  one the frugal describe and the budget walk compare with (THE FRUGAL FIXTURE in the header). */
-const FRUGAL_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.frugal-large.sha256.json";
+/** Every plan of section A built frugal, printed after the bound on large pictures (art-daddy/backlog#599) from the frugal fixture of 0a8cffaf (kept
+ *  as the record; THE FRUGAL FIXTURES in the header). */
+const FRUGAL_LARGE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.frugal-large.sha256.json";
 /** The combined hash of the frugal fixture printed after the bound on large pictures, set once, when it was printed (see the header). */
-const FRUGAL_COMBINED = "c8385f36bcf3d82079a95ae8f25077ea817559f77810ac4bd73dba60697f5564";
-/** Print mode for the frugal fixture alone: used on staging 0a8cffaf to make the first, and once after the bound on large pictures. */
+const FRUGAL_LARGE_COMBINED = "c8385f36bcf3d82079a95ae8f25077ea817559f77810ac4bd73dba60697f5564";
+/** Every plan of section A built frugal, printed after the lean mask was fitted to the picture (art-daddy/backlog#965) from the bound's frugal fixture:
+ *  the one the frugal describe and the budget walk compare with (THE FRUGAL FIXTURES in the header). */
+const FRUGAL_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.frugal-maskfit.sha256.json";
+/** The combined hash of the frugal fixture printed after the lean mask was fitted to the picture, set once, when it was printed (see the header). */
+const FRUGAL_COMBINED = "ca965b3c9b3b7de043c29e55c58684e5b765886300d0bcc516b3ff86efc99513";
+/** Print mode for the frugal fixture alone: used on staging 0a8cffaf to make the first, once after the bound on large pictures and once after the
+ *  lean mask was fitted to the picture. */
 const FRUGAL_PRINT_TO = process.env.EXPORT_GUARD_FRUGAL_PRINT;
 const SEED = 20261118;
 
@@ -1107,6 +1130,65 @@ function withThreadsBefore(plan: RenderPlan): RenderPlan {
   args[at + 1] = String(before);
   const kind = plan.encoder.replace(/-threads\d$/, "");
   return { ...plan, args, encoder: `${kind}${before === 2 ? "-threads2" : ""}` as ExportEncoder };
+}
+
+/** What the builder adds to a zooming clip's lean mask since art-daddy/backlog#965 (art-daddy/artdaddy#250), each with what it was before: the picture
+ *  also goes through a `split` to a `trim` of its first frame, which a `scale` reads to fit the mask to the picture's size; the merge takes the mask only
+ *  while the picture has the size the mask was drawn for (`enable`); and the aperture `geq`, off while it has, cuts the aperture at any other size. Before
+ *  it the mask went straight into `alphamerge`, whatever size the picture reached it at, and a clip on the mask had no aperture `geq`. */
+const FITTED_MERGE: readonly (readonly [RegExp, string])[] = [
+  [/,split=2\[leanpic(\d+)\]\[leanref\1\]/g, "[leanpic$1]"],
+  [/;\[leanref(\d+)\]trim=end_frame=1\[leansize\1\]/g, ""],
+  [/;\[leanmask(\d+)\]\[leansize\1\]scale=w=rw:h=rh\[leanfit\1\]/g, ""],
+  [
+    /\[leanpic(\d+)\]\[leanfit\1\]alphamerge=enable='eq\(w,\d+\)\*eq\(h,\d+\)'/g,
+    "[leanpic$1][leanmask$1]alphamerge",
+  ],
+  [
+    /,geq=lum='lum\(X,Y\)':cb='cb\(X,Y\)':cr='cr\(X,Y\)':a='alpha\(X,Y\)\*gte\(X,[^']*':enable='not\(eq\(w,\d+\)\*eq\(h,\d+\)\)'/g,
+    "",
+  ],
+];
+
+/** A plan as the builder made it before art-daddy/backlog#965: every lean mask merged as it was then (FITTED_MERGE), in every string of the plan
+ *  (`mapStrings`: its arguments, its steps' arguments, its files' text, ...). Undone from the text of the plan's graphs, never from the builder's
+ *  rule, so that the describes of the changes before it compare what they compared; a plan with no mask is returned as it is. A glowing zoom over
+ *  grain or a custom effect, whose mask merges through a darken blend (art-daddy/backlog#867), kept the `geq` before: no text of the merge undoes
+ *  that, so such a plan stops the guard here. */
+function beforeTheFit<T>(plan: T): T {
+  return mapStrings(plan, (text) => {
+    if (text.includes("[leankeep"))
+      throw new Error("a glowing zoom's darken merge (art-daddy/backlog#867) had no mask to undo");
+    return FITTED_MERGE.reduce((out, [pattern, to]) => out.replace(pattern, to), text);
+  }) as T;
+}
+
+/** The lean mask merges of a plan's graphs, each with the size it takes the mask at (null: a merge not gated by a size, as before art-daddy/backlog#965),
+ *  and how many of those graphs fit a mask to the picture and cut the aperture off that size. */
+function maskMergesOf(plan: RenderPlan): {
+  gates: ({ width: number; height: number } | null)[];
+  fitted: number;
+  cut: { width: number; height: number }[];
+} {
+  const texts: string[] = [];
+  mapStrings(plan, (text) => {
+    texts.push(text);
+    return text;
+  });
+  const gates: ({ width: number; height: number } | null)[] = [];
+  const cut: { width: number; height: number }[] = [];
+  let fitted = 0;
+  for (const text of texts) {
+    for (const merge of text.matchAll(
+      /\[leanpic\d+\]\[lean(?:fit|mask)\d+\]alphamerge(?:=enable='eq\(w,(\d+)\)\*eq\(h,(\d+)\)')?/g,
+    ))
+      gates.push(merge[1] ? { width: Number(merge[1]), height: Number(merge[2]) } : null);
+    fitted += (text.match(/\[leanmask\d+\]\[leansize\d+\]scale=w=rw:h=rh\[leanfit\d+\]/g) ?? [])
+      .length;
+    for (const off of text.matchAll(/:enable='not\(eq\(w,(\d+)\)\*eq\(h,(\d+)\)\)'/g))
+      cut.push({ width: Number(off[1]), height: Number(off[2]) });
+  }
+  return { gates, fitted, cut };
 }
 
 function tagsOfPlan(plan: RenderPlan): string[] {
@@ -2039,9 +2121,9 @@ describe("the full-quality guard", () => {
     expect(fixture.combined, "the fixture is not the one pinned in this file").toBe(
       PINNED_COMBINED,
     );
-    expect(fixture.derivedFrom, "the fixture is made from the largepass fixture").toEqual({
-      file: "exportFullGuard.largepass.sha256.json",
-      combined: LARGEPASS_COMBINED,
+    expect(fixture.derivedFrom, "the fixture is made from the threads fixture").toEqual({
+      file: "exportFullGuard.threads.sha256.json",
+      combined: THREADS_COMBINED,
     });
     // The base fixture is the tree with the two changes made side by side from the slices fixture, printed: the two fixtures' hashes, as
     // `currentFixture` puts them together, key for key.
@@ -2809,9 +2891,13 @@ describe("what joining the spans moved: the fixture before it against the one pr
         // making the mark once moved the plans that draw it later (the describe of the mark). And as the builder made a picture above 4096 x 4096
         // then (`beforeTheBound`): the bound on large pictures moved those later still (the describe of the bound). And with the final x264 on the
         // threads it ran on then (`withThreadsBefore`): its four threads up to DCI 4K moved the streamed plans later still (the describe of the threads).
+        // And with the lean mask merged as it was then (`beforeTheFit`): fitting it to the picture moved the masked zooms later still (the describe of
+        // the fit).
         const asPrinted = { extra: { markEachFrame: true } };
-        joined = beforeTheBound(withThreadsBefore(buildA(row, asPrinted)));
-        drawn = beforeTheBound(withThreadsBefore(buildA(row, { ...asPrinted, spans: false })));
+        joined = beforeTheBound(withThreadsBefore(beforeTheFit(buildA(row, asPrinted))));
+        drawn = beforeTheBound(
+          withThreadsBefore(beforeTheFit(buildA(row, { ...asPrinted, spans: false }))),
+        );
       } catch (error) {
         // A refusal is behaviour too: the same refusal before and after.
         const refused = digest({ threw: error instanceof Error ? error.message : String(error) }, [
@@ -3026,12 +3112,14 @@ describe("what making the watermark once moved: the base fixture against the one
     const kinds = { streamed: 0, onePass: 0, onePassOnChip: 0, joined: 0, movedBefore: 0 };
     for (const row of aRows()) {
       // Reversing only this change gives back the base fixture, for every key: the plan with the mark read for every frame (and a picture above
-      // 4096 x 4096 drawn as it was then, `beforeTheBound`, with the final x264 on the threads it ran on then, `withThreadsBefore`), or the same
-      // refusal.
+      // 4096 x 4096 drawn as it was then, `beforeTheBound`, with the final x264 on the threads it ran on then, `withThreadsBefore`, and the lean
+      // mask merged as it was then, `beforeTheFit`), or the same refusal.
       let reversed: string;
       try {
         reversed = hashOf(
-          beforeTheBound(withThreadsBefore(buildA(row, { extra: { markEachFrame: true } }))),
+          beforeTheBound(
+            withThreadsBefore(beforeTheFit(buildA(row, { extra: { markEachFrame: true } }))),
+          ),
         );
       } catch (error) {
         reversed = digest({ threw: error instanceof Error ? error.message : String(error) }, [
@@ -3145,9 +3233,10 @@ describe("what the bound on large pictures moved: the mark fixture against the o
         continue;
       }
       // Reversing only this change gives back the mark fixture, for every key, with the final x264 on the threads it ran on then
-      // (`withThreadsBefore`: the describe of the threads moved streamed plans later).
+      // (`withThreadsBefore`: the describe of the threads moved streamed plans later) and the lean mask merged as it was then (`beforeTheFit`: the
+      // describe of the fit moved the masked zooms later).
       expect(
-        hashOf(beforeTheBound(withThreadsBefore(plan))),
+        hashOf(beforeTheBound(withThreadsBefore(beforeTheFit(plan)))),
         `${row.key}: the plan with the bound lifted`,
       ).toBe(before.hashes[row.key]);
       // The producers draw the canvas; the final delivers the picture the export asked for.
@@ -3327,7 +3416,7 @@ function alsoUnderThreads4(samples: ExportCalibration[]): ExportCalibration[] {
 describe("what the final x264's threads moved: the largepass fixture against the one printed after it", () => {
   const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
     const before = readFixture(LARGEPASS_FIXTURE);
-    const now = readFixture(FIXTURE);
+    const now = readFixture(THREADS_FIXTURE);
     const moved = Object.keys(now.hashes)
       .filter((key) => now.hashes[key] !== before.hashes[key])
       .sort();
@@ -3373,22 +3462,23 @@ describe("what the final x264's threads moved: the largepass fixture against the
         expect(before.hashes[row.key], `${row.key}: the same refusal`).toBe(refused);
         continue;
       }
-      // Reversing only this change gives back the largepass fixture, for every key.
+      // Reversing only this change gives back the largepass fixture, for every key, with the lean mask merged as it was then (`beforeTheFit`: the
+      // describe of the fit moved the masked zooms later).
       expect(
-        hashOf(withThreadsBefore(plan)),
+        hashOf(withThreadsBefore(beforeTheFit(plan))),
         `${row.key}: the plan with the final x264 on the threads it ran on before`,
       ).toBe(before.hashes[row.key]);
       // And so does the builder's own build on those threads (ExportOptions `threadsBefore`, render.ts `rebuildThreadsBefore`), what the old
       // count's runs of the export are filed under.
       expect(
-        hashOf(rebuildThreadsBefore(plan)),
+        hashOf(beforeTheFit(rebuildThreadsBefore(plan))),
         `${row.key}: the plan built on the threads before`,
       ).toBe(before.hashes[row.key]);
       // And the build that runs wherever the four threads are not kept (render.ts `rebuildSwitchedOff`), an export the app could not start again
       // by itself included: with no choice of the encoder made on other history, the command before art-daddy/backlog#596, byte for byte (review
       // of #190, B1 and round 6).
       expect(
-        hashOf(rebuildSwitchedOff(plan)),
+        hashOf(beforeTheFit(rebuildSwitchedOff(plan))),
         `${row.key}: the plan as the switches off build it`,
       ).toBe(before.hashes[row.key]);
       const codec = plan.args.lastIndexOf("-c:v");
@@ -3496,17 +3586,123 @@ describe("what the final x264's threads moved: the largepass fixture against the
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
-// A frugal build is today's lean command: every plan of section A built frugal, against THE FRUGAL FIXTURES (see the header): the one printed
-// after the bound on large pictures, from staging 0a8cffaf's. Recomputed here, so a later change to the builder that moves a frugal command fails here.
+// What fitting the lean mask to the picture moved (art-daddy/backlog#965, art-daddy/artdaddy#250, 23 Dec 2026): the threads fixture against the one
+// printed after it (both read from disk), and every plan of section A built again, the fit taken out, against the threads fixture
 // ---------------------------------------------------------------------------------------------------------------------
 
-const FRUGAL_ABOUT =
+/** How many keys of each section differ between the two fixtures: the plans of section A whose zooming clip takes the lean mask (the Ken Burns photos
+ *  built with the answers about their picture, `probed`). No export call of section C takes the mask, and the encoder choice (B, D) reads no graph. A
+ *  later change of the rule shows up as a change of these numbers. */
+const MOVED_BY_THE_FIT: Record<SectionName, number> = { A: 11, B: 0, C: 0, D: 0 };
+
+describe("what fitting the lean mask to the picture moved: the threads fixture against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(THREADS_FIXTURE);
+    const now = readFixture(FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the threads fixture as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the threads fixture's own lines").toBe(THREADS_COMBINED);
+    expect(before.combined).toBe(THREADS_COMBINED);
+    expect(before.derivedFrom?.file).toBe("exportFullGuard.largepass.sha256.json");
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.threads.sha256.json",
+      combined: THREADS_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /lean mask began to be fitted to the picture's size/,
+    );
+  });
+
+  it("has the same keys in both, and only the plans (A) moved, each listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    for (const name of ["B", "C", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_FIT,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every plan of section A whose zooming clip takes the lean mask, each fitting the mask to the picture and taking it only at the size the probe read, the aperture geq cutting every other size, and no other; with the mask merged as before, every plan of A is the threads fixture's, byte for byte", () => {
+    const { before, moved } = both();
+    const reach: string[] = [];
+    for (const row of aRows()) {
+      let plan: RenderPlan;
+      try {
+        plan = buildA(row);
+      } catch (error) {
+        // A refusal is behaviour too: the same refusal before and after.
+        const refused = digest({ threw: error instanceof Error ? error.message : String(error) }, [
+          "threw",
+        ]).hash;
+        expect(before.hashes[row.key], `${row.key}: the same refusal`).toBe(refused);
+        continue;
+      }
+      // Reversing only this change gives back the threads fixture, for every key.
+      expect(
+        hashOf(beforeTheFit(plan)),
+        `${row.key}: the plan with the lean mask merged as before`,
+      ).toBe(before.hashes[row.key]);
+      const { gates, fitted, cut } = maskMergesOf(plan);
+      if (gates.length === 0) {
+        expect(fitted + cut.length, `${row.key}: a fit without a merge`).toBe(0);
+        continue;
+      }
+      reach.push(row.key);
+      // The mask is drawn for the size the probe read (the async boundary's answer), and every merge takes it only at that size; every one is
+      // fitted to the picture first, and has the aperture geq behind it, off at that size.
+      const [width, height] = pretendProbe(row.canvas).scaled;
+      for (const gate of gates)
+        expect(gate, `${row.key}: a merge taken at the probe's size only`).toEqual({
+          width,
+          height,
+        });
+      expect(fitted, `${row.key}: every mask fitted to the picture`).toBe(gates.length);
+      expect(cut, `${row.key}: the aperture cut off the probe's size`).toEqual(
+        gates.map(() => ({ width, height })),
+      );
+      expect(row.opt.lean, `${row.key}: only a build with the answers takes the mask`).toBe(
+        "probed",
+      );
+      expect(row.shape, `${row.key}: only a zooming cover box takes the mask`).toBe("kenburns");
+    }
+    expect(reach.length).toBe(MOVED_BY_THE_FIT.A);
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// A frugal build is today's lean command: every plan of section A built frugal, against THE FRUGAL FIXTURES (see the header): the one printed
+// after the lean mask was fitted to the picture, from the bound's, from staging 0a8cffaf's. Recomputed here, so a later change to the builder that
+// moves a frugal command fails here.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** What the frugal fixture printed after the bound on large pictures says of itself (kept as the record). */
+const FRUGAL_LARGE_ABOUT =
   "Every plan of section A built frugal (render.ts rebuildFrugal, ExportOptions frugal: the lean attempt the app starts again after a memory " +
   "stop, and the build its check before a start picks when the memory is short), hashed whole like section A. Printed on 13 Dec 2026 " +
   "(art-daddy/backlog#599) from the frugal fixture of staging 0a8cffaf (art-daddy/artdaddy#152, the retry; 9 Dec 2026, art-daddy/backlog#474): " +
   "the same plans, but for a streamed export of a canvas above 4096 x 4096, drawn within the memory a 16 GB PC gives an export in its frugal " +
   "build as in the export it is built from (its producers hand the frames over raw, and when it delivers such a picture x264 runs on one thread " +
   "looking at most 10 frames ahead), so leaner than before. A frugal build is today's lean command, byte for byte: no later change may make one hungrier.";
+
+/** What the frugal fixture printed after the lean mask was fitted to the picture says of itself (print mode writes it). */
+const FRUGAL_ABOUT =
+  "Every plan of section A built frugal (render.ts rebuildFrugal, ExportOptions frugal: the lean attempt the app starts again after a memory " +
+  "stop, and the build its check before a start picks when the memory is short), hashed whole like section A. Printed on 23 Dec 2026 " +
+  "(art-daddy/backlog#965, art-daddy/artdaddy#250) from the frugal fixture printed after the bound on large pictures (13 Dec 2026, " +
+  "art-daddy/backlog#599): the same plans, but for a zooming clip's lean mask, fitted to the picture's size before it is merged and taken only at " +
+  "the size it was drawn for, the aperture geq cutting the picture at any other size, so that the frugal build of a recording that changes its " +
+  "frame size mid-stream does not fail. Not leaner: the fit keeps the picture's first frame as its size reference while the command runs, one " +
+  "frame more per masked zoom, a fix without which the command fails. A frugal build is today's lean command, byte for byte: no later change may " +
+  "make one hungrier.";
 
 /** A row of section A built frugal: the plan `buildA` makes, rebuilt the way the app rebuilds it (`rebuildFrugal`), hashed whole. */
 function runFrugal(row: ARow): Digest {
@@ -3564,7 +3760,7 @@ const FRUGAL_MOVED_BY_THE_BOUND = 11;
 describe("what the bound on large pictures moved in a frugal build: staging 0a8cffaf's frugal fixture against the one printed after it", () => {
   const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
     const before = readFixture(FRUGAL_0A8_FIXTURE);
-    const now = readFixture(FRUGAL_FIXTURE);
+    const now = readFixture(FRUGAL_LARGE_FIXTURE);
     const moved = Object.keys(now.hashes)
       .filter((key) => now.hashes[key] !== before.hashes[key])
       .sort();
@@ -3575,11 +3771,14 @@ describe("what the bound on large pictures moved in a frugal build: staging 0a8c
     const { before, now, moved } = both();
     expect(combinedOf(before.hashes), "the 0a8cffaf fixture's own lines").toBe(FRUGAL_0A8_COMBINED);
     expect(before.combined).toBe(FRUGAL_0A8_COMBINED);
+    expect(combinedOf(now.hashes), "the bound's frugal fixture's own lines").toBe(
+      FRUGAL_LARGE_COMBINED,
+    );
     expect(now.derivedFrom).toEqual({
       file: "exportFullGuard.frugal.sha256.json",
       combined: FRUGAL_0A8_COMBINED,
     });
-    expect(now.about, "the new fixture says why it exists").toBe(FRUGAL_ABOUT);
+    expect(now.about, "the new fixture says why it exists").toBe(FRUGAL_LARGE_ABOUT);
     expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
     expect(moved.length).toBe(FRUGAL_MOVED_BY_THE_BOUND);
     expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
@@ -3602,8 +3801,10 @@ describe("what the bound on large pictures moved in a frugal build: staging 0a8c
         expect(before.hashes[key], `${key}: the same refusal`).toBe(refused);
         continue;
       }
+      // With the bound lifted, and the lean mask merged as it was then (`beforeTheFit`: the describe of the fit in a frugal build moved the masked
+      // zooms later).
       expect(
-        digest(lean === null ? { frugal: "none" } : beforeTheBound(lean), []).hash,
+        digest(lean === null ? { frugal: "none" } : beforeTheBound(beforeTheFit(lean)), []).hash,
         `${key}: the frugal build with the bound lifted`,
       ).toBe(before.hashes[key]);
       if (
@@ -3617,6 +3818,90 @@ describe("what the bound on large pictures moved in a frugal build: staging 0a8c
     }
     expect(reach.length).toBeGreaterThan(0);
     expect(moved).toEqual(reach.sort());
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What fitting the lean mask to the picture moved in a frugal build (art-daddy/backlog#965, art-daddy/artdaddy#250, 23 Dec 2026): the bound's frugal
+// fixture against the one printed after it (both read from disk). The one change that has moved a frugal key toward a hungrier command, because
+// without it the command fails (see THE FRUGAL FIXTURES).
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many frugal builds fitting the lean mask moved: those of the plans it moved in section A (MOVED_BY_THE_FIT). */
+const FRUGAL_MOVED_BY_THE_FIT = 11;
+
+describe("what fitting the lean mask to the picture moved in a frugal build: the bound's frugal fixture against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(FRUGAL_LARGE_FIXTURE);
+    const now = readFixture(FRUGAL_FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the bound's frugal fixture as the record, the new one names it as its origin, with the same keys, and lists every key that moved", () => {
+    const { before, now, moved } = both();
+    expect(combinedOf(before.hashes), "the bound's frugal fixture's own lines").toBe(
+      FRUGAL_LARGE_COMBINED,
+    );
+    expect(before.combined).toBe(FRUGAL_LARGE_COMBINED);
+    expect(before.derivedFrom?.file).toBe("exportFullGuard.frugal.sha256.json");
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.frugal-large.sha256.json",
+      combined: FRUGAL_LARGE_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toBe(FRUGAL_ABOUT);
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    expect(moved.length).toBe(FRUGAL_MOVED_BY_THE_FIT);
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved only the frugal builds of the plans the fit moved in section A, each fitting the mask to the picture and taking it only at the size the probe read, the aperture geq cutting every other size; with the mask merged as before every frugal build is the bound's frugal fixture's, byte for byte", () => {
+    const { before, moved } = both();
+    const threads = readFixture(THREADS_FIXTURE);
+    const main = readFixture(FIXTURE);
+    const movedInA = Object.keys(main.hashes)
+      .filter((key) => key.startsWith("A|") && main.hashes[key] !== threads.hashes[key])
+      .map((key) => `F|${key.slice("A|".length)}`)
+      .sort();
+    const reach: string[] = [];
+    for (const row of aRows()) {
+      const key = `F|${row.key.slice("A|".length)}`;
+      let lean: RenderPlan | null;
+      try {
+        lean = rebuildFrugal(buildA(row));
+      } catch (error) {
+        // A refusal is behaviour too: the same refusal before and after.
+        const refused = digest({ threw: error instanceof Error ? error.message : String(error) }, [
+          "threw",
+        ]).hash;
+        expect(before.hashes[key], `${key}: the same refusal`).toBe(refused);
+        continue;
+      }
+      expect(
+        digest(lean === null ? { frugal: "none" } : beforeTheFit(lean), []).hash,
+        `${key}: the frugal build with the lean mask merged as before`,
+      ).toBe(before.hashes[key]);
+      if (lean === null) continue;
+      const { gates, fitted, cut } = maskMergesOf(lean);
+      if (gates.length === 0) {
+        expect(fitted + cut.length, `${key}: a fit without a merge`).toBe(0);
+        continue;
+      }
+      reach.push(key);
+      const [width, height] = pretendProbe(row.canvas).scaled;
+      for (const gate of gates)
+        expect(gate, `${key}: a merge taken at the probe's size only`).toEqual({ width, height });
+      expect(fitted, `${key}: every mask fitted to the picture`).toBe(gates.length);
+      expect(cut, `${key}: the aperture cut off the probe's size`).toEqual(
+        gates.map(() => ({ width, height })),
+      );
+    }
+    expect(reach.length).toBe(FRUGAL_MOVED_BY_THE_FIT);
+    expect(moved).toEqual(reach.sort());
+    expect(moved, "the frugal builds of the plans the fit moved in section A").toEqual(movedInA);
   }, 1_500_000);
 });
 
