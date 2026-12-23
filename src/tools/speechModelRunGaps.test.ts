@@ -158,7 +158,8 @@ function rig(options: RigOptions = {}) {
     remove: async (p: string) => void files.delete(p),
     byteSize: async (p: string) => (specs.get(p)?.bytes ?? 0) - (shortPaths.has(p) ? 1 : 0),
     probeMedia: async (p: string) => {
-      const spec = specs.get(p);
+      // A download's part file is checked under the name of the model file it becomes.
+      const spec = specs.get(p) ?? specs.get(p.replace(/\.[0-9a-f]{12}\.part$/, ""));
       return {
         id12: (spec?.sha256 ?? "").slice(0, 12),
         sha256: spec?.sha256 ?? "",
@@ -512,6 +513,92 @@ describe("the download of a second model file, told to the screens", () => {
     );
     under.cancel?.();
     await asked;
+  });
+});
+
+describe("the one-time download, when the look that began it leaves", () => {
+  /** The model's origin, holding its answer until `open()`, then sending the whole file in pieces. What the pieces hold
+   *  is never read here (the rig's checksum is the manifest's), so one piece of memory is sent again and again. */
+  function heldOrigin(): { open: () => void } {
+    let open!: () => void;
+    const opened = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const piece = new Uint8Array(8 * 1024 * 1024);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: unknown) => {
+        fetchedUrls.push(String(url));
+        await opened;
+        const total = WHISPER_MODELS[FULL].bytes;
+        let sent = 0;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-length": String(total) }),
+          body: {
+            getReader: () => ({
+              read: async () => {
+                if (sent >= total) return { done: true, value: undefined };
+                const n = Math.min(piece.length, total - sent);
+                sent += n;
+                return { done: false, value: n === piece.length ? piece : piece.subarray(0, n) };
+              },
+              cancel: async () => undefined,
+              releaseLock: () => undefined,
+            }),
+          },
+        } as unknown as Response;
+      }),
+    );
+    return { open };
+  }
+
+  /** Nothing is on the PC and Arabic is named, so the full-size file is fetched; a look asks first and waits for it. */
+  async function lookWaitingForTheModel() {
+    noChip();
+    const { open } = heldOrigin();
+    const r = rig({ installed: [], say: () => ({ language: "ar", text: "kalimat" }) });
+    const src = fresh();
+    const look = new AbortController();
+    const looked = runWhisper({ ...r.ctx, signal: look.signal }, src, "small", "ar").catch(
+      (e: unknown) => e,
+    );
+    await vi.waitFor(() => expect(fetchedUrls).toHaveLength(1));
+    return { r, src, look, looked, open };
+  }
+
+  it("gives the words to the indexer job that rode the look's run, from the one download", async () => {
+    const { r, src, look, looked, open } = await lookWaitingForTheModel();
+    // The indexer asks for the same file's words: it rides the look's run, which waits for the model.
+    const indexed = runWhisper({ ...r.ctx, background: true }, src, "small", "ar").catch(
+      (e: unknown) => e,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    look.abort(); // the person stopped the look
+    open();
+
+    expect(((await looked) as Error).message).toMatch(/speech model download cancelled/);
+    const got = await indexed;
+    expect(got, String(got)).not.toBeInstanceOf(Error);
+    expect(fetchedUrls, "one download").toEqual([primaryUrl(MODEL_MANIFEST[FULL])]);
+    expect(r.launches.map(modelOf)).toEqual([pathOf(FULL)]);
+    expect(await r.words(src, "ar")).toBe("kalimat");
+  });
+
+  it("gives the words to the indexer's batch whose file the look's run was transcribing, from the one download", async () => {
+    const { r, src, look, looked, open } = await lookWaitingForTheModel();
+    const batch = ensureTranscripts({ ...r.ctx, background: true }, [src], "small", "ar");
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    look.abort();
+    open();
+
+    expect(((await looked) as Error).message).toMatch(/speech model download cancelled/);
+    const [outcome] = await batch;
+    expect(outcome.ok, outcome.ok ? "" : String(outcome.error)).toBe(true);
+    expect(fetchedUrls, "one download").toEqual([primaryUrl(MODEL_MANIFEST[FULL])]);
+    expect(r.launches.map(modelOf)).toEqual([pathOf(FULL)]);
+    expect(await r.words(src, "ar")).toBe("kalimat");
   });
 });
 

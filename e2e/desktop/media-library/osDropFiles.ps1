@@ -7,8 +7,10 @@
 #     must never land in another copy (the owner's installed app, another run);
 #   * it prints when the button was released (releasedAt=<Unix ms>), so a lane can time the person's wait from
 #     the drop to what the app shows.
-# -Raise puts the window of -ProcessId on top at a known place and prints its client-area origin ("x,y,fg|bg"),
-# as ../raise.ps1 does for a process name.
+# -Raise puts the window of -ProcessId on top, wholly inside the primary screen's work area (right of the drag
+# source's corner where there is room, at most 1600x1100), and prints its client-area origin ("x,y,fg|bg"), as
+# ../raise.ps1 does for a process name. A drop point on no screen is refused before any drag ("ABORT: the drop
+# point ... is off screen"): the cursor cannot go there, so the button would be let go somewhere else.
 #
 #   powershell -File osDropFiles.ps1 -ProcessId <pid> -Raise
 #   powershell -File osDropFiles.ps1 -ProcessId <pid> -Files "<a>|<b>" -X <screenX> -Y <screenY>
@@ -49,8 +51,10 @@ public class QaShellDrag {
   [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
   [DllImport("user32.dll")] static extern void SwitchToThisWindow(IntPtr h, bool alt);
   [DllImport("user32.dll")] static extern bool AttachThreadInput(uint from, uint to, bool attach);
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
   [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
   [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
 
   const uint LEFTDOWN = 0x0002, LEFTUP = 0x0004;
   static StringBuilder log = new StringBuilder();
@@ -69,6 +73,19 @@ public class QaShellDrag {
     return pid;
   }
 
+  // Where the app's window goes in the work area left,top,right,bottom: x, y, width, height. Right of the drag
+  // source's corner (the source form sits at 4,4, 200x120) and at most 1600x1100 where there is room, and always
+  // wholly inside the work area, so every point of the window is on the screen: a 1600x1100 window on a 1024x768
+  // desktop put the chat box where the cursor cannot go. A window that is never smaller than minW x minH (the app
+  // keeps a minimum size) gets that size, moved left and up as far as it must.
+  public static int[] Fit(int left, int top, int right, int bottom, int minW, int minH) {
+    int w = Math.Min(Math.Max(minW, Math.Min(1600, right - 260)), right - left);
+    int h = Math.Min(Math.Max(minH, Math.Min(1100, bottom - 40)), bottom - top);
+    int x = Math.Max(left, Math.Min(260, right - w));
+    int y = Math.Max(top, Math.Min(40, bottom - h));
+    return new int[] { x, y, w, h };
+  }
+
   public static string RaiseWindow(int pid) {
     SetProcessDPIAware();
     Process p;
@@ -76,8 +93,16 @@ public class QaShellDrag {
     IntPtr h = p.MainWindowHandle;
     if (h == IntPtr.Zero) return "0,0,nowindow";
     ShowWindow(h, 9);
-    // Right of the drag source's corner (the source form sits at 4,4, 200x120), so the source is never under it.
-    SetWindowPos(h, new IntPtr(-1), 260, 40, 1600, 1100, 0x0040);
+    Rectangle area = Screen.PrimaryScreen.WorkingArea;
+    int[] f = Fit(area.Left, area.Top, area.Right, area.Bottom, 0, 0);
+    SetWindowPos(h, new IntPtr(-1), f[0], f[1], f[2], f[3], 0x0040);
+    // The window keeps its own minimum size, larger than a small desktop leaves right of the source: place it again by
+    // the size it took.
+    RECT r;
+    if (GetWindowRect(h, out r) && (r.Right - r.Left > f[2] || r.Bottom - r.Top > f[3])) {
+      f = Fit(area.Left, area.Top, area.Right, area.Bottom, r.Right - r.Left, r.Bottom - r.Top);
+      SetWindowPos(h, new IntPtr(-1), f[0], f[1], f[2], f[3], 0x0040);
+    }
     IntPtr fg = GetForegroundWindow();
     uint ignored;
     uint fgThread = GetWindowThreadProcessId(fg, out ignored);
@@ -93,8 +118,27 @@ public class QaShellDrag {
     return pt.X + "," + pt.Y + "," + (GetForegroundWindow() == h ? "fg" : "bg");
   }
 
+  // The screens' bounds, "left,top widthxheight" each, and whether the point x,y is on one of them.
+  public static bool OnScreen(int x, int y, out string screens) {
+    bool on = false;
+    StringBuilder all = new StringBuilder();
+    foreach (Screen s in Screen.AllScreens) {
+      Rectangle b = s.Bounds;
+      if (b.Contains(x, y)) on = true;
+      if (all.Length > 0) all.Append("; ");
+      all.Append(b.Left).Append(",").Append(b.Top).Append(" ").Append(b.Width).Append("x").Append(b.Height);
+    }
+    screens = all.ToString();
+    return on;
+  }
+
   public static string Drop(string[] files, int tx, int ty, int expect, int timeoutSec) {
     SetProcessDPIAware();
+    // Off every screen the cursor stops at the edge and the button would be let go there, while a window that runs
+    // past the edge still owns the point: refuse it before any drag.
+    string screens;
+    if (!OnScreen(tx, ty, out screens))
+      return "ABORT: the drop point " + tx + "," + ty + " is off screen (screens: " + screens + ")";
     uint at = ProcessAt(tx, ty);
     if (at != (uint)expect) return "ABORT: target point belongs to process " + at + ", expected " + expect;
 

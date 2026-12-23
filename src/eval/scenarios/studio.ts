@@ -874,15 +874,18 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     id: "generate_voiceover_and_place",
     scope: { add: ["audio"], addTracks: true },
     title: "Write and place a voiceover",
-    tags: ["studio", "generation", "audio"],
+    tags: ["studio", "generation", "audio", "turns:2"],
     surface: "studio",
     seed: oneClip,
     prompt: "Record a voiceover saying 'Welcome to the launch' and lay it under the video.",
+    // The voiceover is made in the background and has no length until it lands; the app says when it has.
+    followUps: [wakeMessage(landed(LABEL.voiceover, STUDIO_VOICEOVER_REF))],
+    jobs: { landsAtTurn: 1 },
     expectTools: ["generate_voiceover", "add_clips"],
     paidTools: ["generate_voiceover"],
     maxRounds: 12,
     inAppOnly:
-      "Over MCP nothing tells the agent when the generated voiceover is ready to place, and it is told to end its turn rather than wait, so the run ends before the voiceover can be laid under the video.",
+      "In the app the paid call waits for the person's click on its card, not a typed yes, and the app tells the agent when the voiceover lands; over MCP the agent asks for a typed yes first, which async_voiceover_lands_then_placed covers.",
     expect: (final) => {
       const hit = placed(final, STUDIO_VOICEOVER_REF);
       const kind = trackKindOf(final, String(hit.id));
@@ -890,10 +893,11 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     },
     reference: [
       { calls: [["generate_voiceover", { text: "Welcome to the launch" }]] },
+      { text: "It's being made; I'll lay it under the video as soon as it lands." },
       {
         calls: [["add_clips", { entries: [{ media_ref: STUDIO_VOICEOVER_REF, timeline_in: 0 }] }]],
       },
-      { text: "Recorded the voiceover and laid it under the video from the start." },
+      { text: "The voiceover landed and is under the video from the start." },
     ],
   },
   {

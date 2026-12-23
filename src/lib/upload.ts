@@ -7,6 +7,7 @@ import { joinPath, type ProjectStoreAccess } from "../tools/store";
 import { useProjectNotice } from "../store/projectNotice";
 import type { Footage } from "../store/firstPrompt";
 import { withImportBatch, withImportJob } from "../store/importJobs";
+import { noteArrived, noteNotArrived } from "../store/notArrived";
 import { ImportRefusal } from "../media/importReasons";
 import {
   AUDIO_EXTS,
@@ -129,6 +130,7 @@ export function acceptDroppedFiles(files: readonly File[], projectId: string): F
 function refuseUnsupported(refused: readonly string[], projectId: string, via: ImportDoor): void {
   if (!refused.length) return;
   recordRefusals(refused, projectId, via);
+  noteNotArrived(projectId, refused);
   const known = refused.map(shownName).filter((n) => isKnownUnsupported(n));
   if (known.length)
     useProjectNotice
@@ -171,6 +173,19 @@ function baseName(name: string): string {
   return name.replace(/\\/g, "/").split("/").pop() || "upload.bin";
 }
 
+/** One file a person brings in, by any door. It is no longer one that did not come through once it is brought in again,
+ *  and if it does not come through now the person's next message tells the agent so by name (store/notArrived.ts,
+ *  art-daddy/backlog#1043): an agent told nothing took a clip already in the library for "the one I just attached". */
+async function bringingIn<T>(projectId: string, file: string, work: () => Promise<T>): Promise<T> {
+  noteArrived(projectId, [file]);
+  try {
+    return await work();
+  } catch (e) {
+    noteNotArrived(projectId, [file]);
+    throw e;
+  }
+}
+
 /** Spool size. Big enough that a 1 GB file is ~128 writes, small enough that the
  *  webview never holds a buffer worth crashing over. */
 const CHUNK = 8 * 1024 * 1024;
@@ -184,6 +199,14 @@ export async function importFile(
   projectId: string,
   file: File,
   store: ProjectStoreAccess | null = desktopStore(projectId),
+): Promise<Uploaded> {
+  return bringingIn(projectId, file.name, () => copyIn(projectId, file, store));
+}
+
+async function copyIn(
+  projectId: string,
+  file: File,
+  store: ProjectStoreAccess | null,
 ): Promise<Uploaded> {
   if (!store) throw new Error("no project store: media import requires the desktop client");
   const name = baseName(file.name);
@@ -329,6 +352,14 @@ export async function importFileByReference(
   projectId: string,
   absPath: string,
   store: ProjectStoreAccess | null = desktopStore(projectId),
+): Promise<Uploaded> {
+  return bringingIn(projectId, absPath, () => linkIn(projectId, absPath, store));
+}
+
+async function linkIn(
+  projectId: string,
+  absPath: string,
+  store: ProjectStoreAccess | null,
 ): Promise<Uploaded> {
   if (!store) throw new Error("no project store: media import requires the desktop client");
   const name = baseName(absPath);

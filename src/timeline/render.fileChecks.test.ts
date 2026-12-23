@@ -73,6 +73,10 @@ const OUT = "C:/out";
 const LINKED = "D:/linked/clip.mp4";
 const sleep = (ms: number) =>
   new Promise<"still waiting">((r) => setTimeout(r, ms, "still waiting"));
+/** A test's limit names a hang, not a speed: one takes 1 to 3 s alone, and a PC with every core taken at a pre-push run took ten times that. */
+const HANG_LIMIT_MS = 180_000;
+/** A wait for something the export does next is polled until it has, and the bound only ends a wait for what will never come. */
+const WAIT = { timeout: HANG_LIMIT_MS };
 
 /** One check of the filesystem as it starts: what it asks, and the function of the app that asked it (for a failure's message). */
 interface Check {
@@ -175,7 +179,7 @@ async function resetAll(): Promise<void> {
   for (const jobs of liveJobs.splice(0))
     for (const spec of jobs.submitted) jobs.exit(spec.id, -1, "the test is over");
   await resetTestDocuments();
-  await Promise.race([whenExportsSettle(), sleep(2000)]);
+  await Promise.race([whenExportsSettle(), sleep(60_000)]);
   __resetExportQueue();
   __resetProjectJobs();
   __resetJobSupervisor();
@@ -328,21 +332,31 @@ type Outcome = { graph: string; command: string[] } | { refused: string };
 async function outcomeOf(t: World, asked: Promise<Any>, before: number): Promise<Outcome> {
   let result: Any;
   let ended: Any;
+  // What the export does is waited for where it says it: the app process is handed a job (the supervisor's change), the door answers that it
+  // is refused, or the export ends. No poll and no wait of a number of seconds: how long that takes is the PC's business, not the test's.
+  let happened!: () => void;
+  const settled = new Promise<void>((resolve) => (happened = resolve));
+  const unsubscribe = t.jobs.subscribe(() => {
+    if (t.jobs.submitted.length > before) happened();
+  });
+  if (t.jobs.submitted.length > before) happened();
   void asked.then(
     (value) => {
       result = value;
-      if (value?.ok && value.job_id) void whenExportEnds(value.job_id).then((end) => (ended = end));
+      if (value?.ok && value.job_id)
+        void whenExportEnds(value.job_id).then((end) => {
+          ended = end;
+          happened();
+        });
+      else if (value?.ok === false) happened();
     },
-    (error: unknown) => (result = { ok: false, error: String(error) }),
+    (error: unknown) => {
+      result = { ok: false, error: String(error) };
+      happened();
+    },
   );
-  await vi.waitFor(
-    () =>
-      expect(
-        t.jobs.submitted.length > before || result?.ok === false || ended !== undefined,
-        "the export was handed over or refused",
-      ).toBe(true),
-    { timeout: 3000 },
-  );
+  await settled;
+  unsubscribe();
   if (t.jobs.submitted.length === before) {
     await whenExportsSettle();
     return { refused: String(result?.ok === false ? result.error : ended?.error) };
@@ -445,7 +459,7 @@ describe("every check of the filesystem an export waits on before it is handed o
       const held = holdFirst(t, site.holds, "hang");
       const stop = new AbortController();
       const asked = ask(t, site.args, stop.signal);
-      await vi.waitFor(() => expect(held.seen, "the check was asked").toBe(true));
+      await vi.waitFor(() => expect(held.seen, "the check was asked").toBe(true), WAIT);
       stop.abort();
       const ended = await Promise.race([asked, sleep(3000)]);
       expect(ended, "the export ended at the Cancel, the check still unanswered").not.toBe(
@@ -459,7 +473,7 @@ describe("every check of the filesystem an export waits on before it is handed o
       expect(t.jobs.submitted, "nothing was handed to the app process").toHaveLength(0);
       expect([...t.fs.files.keys()].sort(), "no file and no partial is left").toEqual(before);
     },
-    15_000,
+    HANG_LIMIT_MS,
   );
 
   // The export of library files as they are (exportItems.ts): their refs are resolved to their files by the same checks.
@@ -470,7 +484,7 @@ describe("every check of the filesystem an export waits on before it is handed o
       const held = holdFirst(t, (c) => c.method === "exists" && c.path === LINKED, "hang");
       const stop = new AbortController();
       const asked = ask(t, { media_refs: ["media_link"] }, stop.signal);
-      await vi.waitFor(() => expect(held.seen, "the check was asked").toBe(true));
+      await vi.waitFor(() => expect(held.seen, "the check was asked").toBe(true), WAIT);
       stop.abort();
       const ended = await Promise.race([asked, sleep(3000)]);
       expect(ended, "the export ended at the Cancel").not.toBe("still waiting");
@@ -500,14 +514,14 @@ describe("and keeps no deadline: a check that answers only after a minute is wai
       const held = holdFirst(t, site.holds, 60_000);
       const before = t.jobs.submitted.length;
       const asked = ask(t, site.args);
-      await vi.waitFor(() => expect(held.seen, "the check was asked").toBe(true));
+      await vi.waitFor(() => expect(held.seen, "the check was asked").toBe(true), WAIT);
       // Longer than any deadline of the export's reads (10 s, 30 s): a check has none.
       await vi.advanceTimersByTimeAsync(59_000);
       expect(t.jobs.submitted, "still waiting on the check").toHaveLength(before);
       await vi.advanceTimersByTimeAsync(1_000);
       expect(await outcomeOf(t, asked, before)).toEqual(prompt);
     },
-    15_000,
+    HANG_LIMIT_MS,
   );
 });
 
@@ -683,7 +697,10 @@ describe("the waits of the export's start that are not checks of a file end at i
       const gate = watchGate(SNAPSHOT);
       const stop = new AbortController();
       const asked = ask(t, { name: "every" }, stop.signal);
-      await vi.waitFor(() => expect(gate.asked, "the snapshot was asked for").toContain(SNAPSHOT));
+      await vi.waitFor(
+        () => expect(gate.asked, "the snapshot was asked for").toContain(SNAPSHOT),
+        WAIT,
+      );
       expect(gate.leased, "the other edit holds the gate").toBe(ANOTHER_EDIT);
       await cancelEndsIt(t, asked, stop);
       // The other edit ends; the snapshot the Cancel left in the gate's queue takes nothing and holds nothing.
@@ -691,7 +708,7 @@ describe("the waits of the export's start that are not checks of a file end at i
       await gate.edit;
       expect(await gateIsFree(), "the project's gate is free").toBe(true);
     },
-    15_000,
+    HANG_LIMIT_MS,
   );
 
   it.each(CANCELLABLE)(
@@ -701,12 +718,12 @@ describe("the waits of the export's start that are not checks of a file end at i
       await holdSnapshotRead(t, "hang");
       const stop = new AbortController();
       const asked = ask(t, { name: "every" }, stop.signal);
-      await vi.waitFor(() => expect(t.fs.readsHeld, "the snapshot's read was asked").toBe(1));
+      await vi.waitFor(() => expect(t.fs.readsHeld, "the snapshot's read was asked").toBe(1), WAIT);
       await cancelEndsIt(t, asked, stop);
       // The read still has not answered, and holds nothing: the project's gate is free at once.
       expect(await gateIsFree(), "the project's gate is free").toBe(true);
     },
-    15_000,
+    HANG_LIMIT_MS,
   );
 
   it.each(CANCELLABLE)(
@@ -716,8 +733,9 @@ describe("the waits of the export's start that are not checks of a file end at i
       const gate = watchGate(REQUEST_CHECK);
       const stop = new AbortController();
       const asked = ask(t, { name: "every" }, stop.signal);
-      await vi.waitFor(() =>
-        expect(gate.asked, "the request's check was asked for").toContain(REQUEST_CHECK),
+      await vi.waitFor(
+        () => expect(gate.asked, "the request's check was asked for").toContain(REQUEST_CHECK),
+        WAIT,
       );
       expect(gate.asked, "after its snapshot").toContain(SNAPSHOT);
       expect(gate.leased, "the other edit holds the gate").toBe(ANOTHER_EDIT);
@@ -726,7 +744,7 @@ describe("the waits of the export's start that are not checks of a file end at i
       await gate.edit;
       expect(await gateIsFree(), "the project's gate is free").toBe(true);
     },
-    15_000,
+    HANG_LIMIT_MS,
   );
 
   it.each(CANCELLABLE)(
@@ -736,7 +754,7 @@ describe("the waits of the export's start that are not checks of a file end at i
       const held = holdCopyResolution(t, "hang");
       const stop = new AbortController();
       const asked = ask(t, { media_refs: ["media_link"] }, stop.signal);
-      await vi.waitFor(() => expect(held.held, "the admission resolves the file").toBe(true));
+      await vi.waitFor(() => expect(held.held, "the admission resolves the file").toBe(true), WAIT);
       // In the admission: the export holds its destination, its record is begun, and the gate is its.
       const dest = `${DOWNLOADS}/clip.mp4`;
       expect(isDestinationReserved(dest), "its destination is held").toBe(true);
@@ -755,7 +773,7 @@ describe("the waits of the export's start that are not checks of a file end at i
         "nothing was copied",
       ).toEqual([]);
     },
-    15_000,
+    HANG_LIMIT_MS,
   );
 });
 
@@ -770,63 +788,81 @@ describe("and those waits keep no deadline: answered after a minute, the export 
     const before = t.jobs.submitted.length;
     const begun = hold();
     const asked = ask(t, { name: "every" });
-    await vi.waitFor(() => expect(begun(), "the export waits there").toBe(true));
+    await vi.waitFor(() => expect(begun(), "the export waits there").toBe(true), WAIT);
     await vi.advanceTimersByTimeAsync(59_000);
     expect(t.jobs.submitted, "still waiting").toHaveLength(before);
     await vi.advanceTimersByTimeAsync(1_000);
     expect(await outcomeOf(t, asked, before)).toEqual(prompt);
   }
 
-  it("the project's gate, held a minute by another edit when the export takes its snapshot", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const t = await world();
-    await waitedFor(t, () => {
-      const gate = watchGate(SNAPSHOT, 60_000);
-      return () => gate.edit !== null;
-    });
-  }, 15_000);
+  it(
+    "the project's gate, held a minute by another edit when the export takes its snapshot",
+    async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const t = await world();
+      await waitedFor(t, () => {
+        const gate = watchGate(SNAPSHOT, 60_000);
+        return () => gate.edit !== null;
+      });
+    },
+    HANG_LIMIT_MS,
+  );
 
-  it("the snapshot's read of the timeline, answering after a minute", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const t = await world();
-    await holdSnapshotRead(t, 60_000);
-    // The first export's snapshot reads the timeline at once; the second's is held.
-    const late = t.fs.readWay;
-    t.fs.readWay = () => "answer";
-    await waitedFor(t, () => {
-      t.fs.readWay = late;
-      return () => t.fs.readsHeld === 1;
-    });
-  }, 15_000);
+  it(
+    "the snapshot's read of the timeline, answering after a minute",
+    async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const t = await world();
+      await holdSnapshotRead(t, 60_000);
+      // The first export's snapshot reads the timeline at once; the second's is held.
+      const late = t.fs.readWay;
+      t.fs.readWay = () => "answer";
+      await waitedFor(t, () => {
+        t.fs.readWay = late;
+        return () => t.fs.readsHeld === 1;
+      });
+    },
+    HANG_LIMIT_MS,
+  );
 
-  it("the project's gate, held a minute by another edit when the request is checked against its project", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const t = await world();
-    await waitedFor(t, () => {
-      const gate = watchGate(REQUEST_CHECK, 60_000);
-      return () => gate.edit !== null;
-    });
-  }, 15_000);
+  it(
+    "the project's gate, held a minute by another edit when the request is checked against its project",
+    async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const t = await world();
+      await waitedFor(t, () => {
+        const gate = watchGate(REQUEST_CHECK, 60_000);
+        return () => gate.edit !== null;
+      });
+    },
+    HANG_LIMIT_MS,
+  );
 
-  it("a library file resolved again in the queue's admission, answering after a minute: the file is copied", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const t = await world();
-    // A filesystem that copies, for the copy to land.
-    Object.assign(t.fs, {
-      copyFile: async (from: string, to: string) => {
-        await t.fs.writeTextFile(to, await t.fs.readTextFile(from));
-      },
-    });
-    const held = holdCopyResolution(t, 60_000);
-    const asked = ask(t, { media_refs: ["media_link"] });
-    await vi.waitFor(() => expect(held.held, "the admission resolves the file").toBe(true));
-    await vi.advanceTimersByTimeAsync(59_000);
-    expect(isDestinationReserved(`${DOWNLOADS}/clip.mp4`), "still being admitted").toBe(true);
-    await vi.advanceTimersByTimeAsync(1_000);
-    const result = (await asked) as Any;
-    expect(result.ok, JSON.stringify(result)).not.toBe(false);
-    const ended = await whenExportEnds(String(result.exports[0].job_id));
-    expect(ended?.state, JSON.stringify(ended)).toBe("done");
-    expect(await t.fs.readTextFile(`${DOWNLOADS}/clip.mp4`)).toBe("a video linked where it lives");
-  }, 15_000);
+  it(
+    "a library file resolved again in the queue's admission, answering after a minute: the file is copied",
+    async () => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const t = await world();
+      // A filesystem that copies, for the copy to land.
+      Object.assign(t.fs, {
+        copyFile: async (from: string, to: string) => {
+          await t.fs.writeTextFile(to, await t.fs.readTextFile(from));
+        },
+      });
+      const held = holdCopyResolution(t, 60_000);
+      const asked = ask(t, { media_refs: ["media_link"] });
+      await vi.waitFor(() => expect(held.held, "the admission resolves the file").toBe(true), WAIT);
+      await vi.advanceTimersByTimeAsync(59_000);
+      expect(isDestinationReserved(`${DOWNLOADS}/clip.mp4`), "still being admitted").toBe(true);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const result = (await asked) as Any;
+      expect(result.ok, JSON.stringify(result)).not.toBe(false);
+      const ended = await whenExportEnds(String(result.exports[0].job_id));
+      expect(ended?.state, JSON.stringify(ended)).toBe("done");
+      expect(await t.fs.readTextFile(`${DOWNLOADS}/clip.mp4`)).toBe(
+        "a video linked where it lives",
+      );
+    },
+    HANG_LIMIT_MS,
+  );
 });

@@ -97,6 +97,10 @@ function sameBilling(a: UsageState, b: UsageState): boolean {
 
 let state: UsageState = { metered: false, used: 0, limit: 0, remaining: 0, over: false };
 let balanceRevision = 0;
+/** Whether the server has said, for the account and server the app acts for now, whether paid plans are open: a /usage
+ *  reply taken in for them. Until then a refusal for credits cannot tell billing off from billing live (a refusal does not
+ *  say), and its words are those true in both (wayOutForTheModel). */
+let billingHeard = false;
 const listeners = new Set<() => void>();
 
 export function getUsage(): UsageState {
@@ -174,7 +178,10 @@ let listening = false;
 function listenForIdentityChanges(): void {
   if (listening) return;
   listening = true;
-  onIdentityChange(() => set({ ...NO_BILLING }));
+  onIdentityChange(() => {
+    billingHeard = false;
+    set({ ...NO_BILLING });
+  });
 }
 
 /** The grant a reply carries, for the server and identity it was sent under: the one already held when nothing about
@@ -201,6 +208,10 @@ export async function refreshUsage(): Promise<void> {
     if (revision !== balanceRevision) return;
     const raw = j as unknown as Record<string, unknown>;
     askedForTheHash = noteDeviceHashAnswer(raw.device_hash === "send", server, epoch);
+    // What this reply says about billing counts only for the server and the account it was sent for: one that lands
+    // after either changed opens nothing.
+    const current = server === apiBase() && epoch === identityEpoch();
+    if (current) billingHeard = true;
     if (!j.metered) {
       set({ metered: false, over: false, globalPaused: undefined, ...NO_BILLING });
       return;
@@ -210,10 +221,7 @@ export async function refreshUsage(): Promise<void> {
     let globalPaused = state.globalPaused;
     if (j.over === false || (j.over === true && j.pause_scope === "user")) globalPaused = undefined;
     else if (j.over === true && j.pause_scope === "global") globalPaused = true;
-    // What this reply says about billing counts only for the server and the account it was sent for: one that lands
-    // after either changed opens nothing.
-    const billing =
-      server === apiBase() && epoch === identityEpoch() ? billingFields(raw) : NO_BILLING;
+    const billing = current ? billingFields(raw) : NO_BILLING;
     setBillingGrant(grantFor(server, epoch, billing.billing));
     set({
       metered: true,
@@ -296,6 +304,7 @@ export function markOverLimit(detail: unknown): void {
  *  with it: they belong to that account (src/api/identity.ts tells everything that holds one). */
 export function clearUsage(): void {
   balanceRevision += 1;
+  billingHeard = false;
   identityChanged();
   set({
     metered: false,
@@ -338,6 +347,9 @@ export class CreditLimitError extends ArtDaddyError {
     const global = isGlobal(detail);
     const reservation = unaffordableReservation(detail);
     const plansOpen = state.billing !== undefined;
+    // Billing is off only once the server said so for this account: until then a refusal cannot tell off from live, and
+    // is worded for both (wayOutForTheModel).
+    const mode: BillingMode = plansOpen ? "open" : billingHeard ? "off" : "unknown";
     const outOfAll = plansOpen && !global && !reservation && outOfAllCredits(detail);
     // The one way to get more the words name, chosen with them (the owner's words of 19 Dec): an active subscriber is told
     // to upgrade the plan or add credits, anyone else to get more credits, both on the Credits page.
@@ -352,7 +364,8 @@ export class CreditLimitError extends ArtDaddyError {
             (plansOpen
               ? `Tell the user, in these words or close to them: "${notEnoughWords(reservation, way)}". ${NO_OTHER_WAY} ` +
                 "Then offer a smaller or cheaper request, and ask the user to approve it before substituting anything; "
-              : "Ask the user to approve a smaller or cheaper request before substituting anything; ") +
+              : (mode === "unknown" ? `${NO_OTHER_WAY} ` : "") +
+                "Ask the user to approve a smaller or cheaper request before substituting anything; ") +
             "other work that fits the remaining credit is not blocked."
         : markOutOfCredits(
             told +
@@ -364,12 +377,7 @@ export class CreditLimitError extends ArtDaddyError {
                     : "the credit limit is reached",
               ) +
               ", so no paid call can succeed right now. Do NOT retry this or any other paid tool — tell the user" +
-              wayOutForTheModel(
-                global,
-                plansOpen,
-                outOfAll ? outOfAllCreditsWords(detail) : null,
-                way,
-              ),
+              wayOutForTheModel(global, mode, outOfAll ? outOfAllCreditsWords(detail) : null, way),
             plansOpen ? (global ? "paused" : outOfAll ? "out" : "limit") : undefined,
           ),
     );
@@ -398,24 +406,34 @@ interface ReservationRefusal {
   requested: number;
 }
 
+/** Whether paid plans are open for the account (`open`), the server said they are not (`off`), or it has not said yet for
+ *  this account and server (`unknown`: no /usage reply taken in since, see billingHeard). */
+type BillingMode = "open" | "off" | "unknown";
+
 /** What the model is told to tell the person, chosen when the refusal is made. Where the server says paid plans are open
  *  for the account, the words to say for each case, in quotes and in short sentences: the credits are used up, free AI is
  *  paused for everyone while paid plans still work, or the account is out of credits (`outWords`, see
  *  outOfAllCreditsWords). Each ends with the one way to get more (`way`): the Credits page, never where on the screen it
  *  is (the app shows its button with the reply), which the MCP door turns into opening Credits in the ArtDaddy app
- *  (outsideTheApp); and the agent is told to suggest no other (art-daddy/backlog#847). Otherwise the Discord, exactly as it
- *  always was. */
+ *  (outsideTheApp); and the agent is told to suggest no other (art-daddy/backlog#847). Where the server said they are
+ *  not, the Discord, exactly as it always was. Where it has not said yet, only what is true either way, with no way to
+ *  more credits named and none to be suggested: paid plans may be open, and then the Discord is never the way
+ *  (art-daddy/backlog#848). */
 function wayOutForTheModel(
   global: boolean,
-  plansOpen: boolean,
+  mode: BillingMode,
   outWords: string | null,
   way: string,
 ): string {
-  if (!plansOpen)
+  const what = global
+    ? "AI generation is paused for everyone right now"
+    : "they are out of credits";
+  if (mode === "off")
     return (
-      ` ${global ? "AI generation is paused for everyone right now" : "they are out of credits"}, tell them they can ` +
+      ` ${what}, tell them they can ` +
       `join the ArtDaddy Discord (${DISCORD_URL}) and raise a request, and stop.`
     );
+  if (mode === "unknown") return ` ${what}, and stop. ${NO_OTHER_WAY}`;
   const words = global
     ? `${FREE_AI_PAUSED} ${PAID_PLANS_STILL_WORK} ${way}`
     : `${outWords ?? USED_ALL_CREDITS} ${way}`;

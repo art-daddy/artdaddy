@@ -2,7 +2,7 @@
 // card, the assistant's export list and the tests all say the same thing, and a number that is not a
 // number never reaches a sentence.
 import { reasonOfError, type ExportReasonCode } from "../api/exportReason";
-import type { ModeReason } from "./exportEncoder";
+import { CHIP_MAKERS, type ModeReason } from "./exportEncoder";
 import {
   describeExportSize,
   describeExportTime,
@@ -540,7 +540,7 @@ export function describeModeLines(view: ModeView | null, picked: ExportMode | nu
 /** One line for an export that runs on something other than the processor's normal setting: what it is and what it costs.
  *  Nothing for the normal setting, which needs no explaining. */
 export function describeEncoder(encoder: unknown, reason: unknown): string {
-  if (encoder === "amd" || encoder === "nvidia" || encoder === "intel")
+  if ((CHIP_MAKERS as readonly unknown[]).includes(encoder))
     return `Using your graphics chip${reason === "over_minute" ? " to save time" : ""} · the file is larger`;
   if (encoder === "x264_fast") return "Using light compression to save time";
   return "";

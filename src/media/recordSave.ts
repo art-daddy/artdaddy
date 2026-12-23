@@ -66,14 +66,19 @@ export async function saveRecording(
 
   const filename = recordingName(at);
   // Same choice the import path makes: stream it when the platform can hash without reading the
-  // whole file, otherwise hand over the bytes and clean up the copy we staged.
+  // whole file, otherwise hand over the bytes. Streamed, the take is staged as NOT the import's own
+  // (StagedFile.owned): it is the only copy of what was recorded, so a save that fails never deletes
+  // it. Moved into the library for a row that is then not written, it is moved back here; if it
+  // cannot be, the error says where in the library folder it was left.
   const streamed = store.canStreamImport;
-  const src = streamed ? await stageByPath(store, final, true) : await store.readBytes(final);
+  const src = streamed ? await stageByPath(store, final, false) : await store.readBytes(final);
   const entry = await registerLibraryClip(store, src, filename, "video", {
     kind: "recording",
     recorded_at: at.toISOString(),
   });
-  if (!streamed) await store.remove(final).catch(() => undefined);
+  // Saved: the take is in the library (moved there, or the same bytes were there already), so any
+  // copy of it left here goes.
+  await store.remove(final).catch(() => undefined);
   return { media_ref: entry.id, filename: entry.filename, transcoded };
 }
 

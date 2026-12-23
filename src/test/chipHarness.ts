@@ -7,6 +7,8 @@ import type { GraphicsAdapter, ProbeOutcome } from "../platform/host";
 export const amd: GraphicsAdapter = { maker: "amd", device: "15bf", driver: "32.0.22024.4008" };
 export const nvidia: GraphicsAdapter = { maker: "nvidia", device: "2504", driver: "551.23" };
 export const intel: GraphicsAdapter = { maker: "intel", device: "9a49", driver: "31.0.101.4502" };
+/** A Mac's own chip, as the app reports it (src-tauri jobs/adapters.rs): the processor family and the macOS version. */
+export const apple: GraphicsAdapter = { maker: "apple", device: "1b588bb3", driver: "15.7.3" };
 
 /** What ffmpeg says at the end of a compare pass: the count of frames and the overall score. */
 export const ssimText = (all: number, frames = TEST_FRAMES) =>

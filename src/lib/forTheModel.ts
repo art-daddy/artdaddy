@@ -44,6 +44,7 @@ export const FOR_THE_MODEL: readonly string[] = [
   "Ask the user to approve a smaller or cheaper request before substituting anything;",
   "Do NOT retry this or any other paid tool — tell the user",
   "tell them they can join the ArtDaddy Discord",
+  "and stop. Do not suggest any other app",
   'in these words or close to them: "',
   // lib/outOfCredits.ts
   "Do NOT retry the same request.",
