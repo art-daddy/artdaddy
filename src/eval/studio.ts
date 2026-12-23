@@ -1284,7 +1284,7 @@ export function registerStudioStubs(
   // "Current cut", and later took a folder path ending in an id, which the real tool now refuses.
   registry.register("open_project", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
-    const project = studioProjectNamed(state, "open_project", str(a.project).trim());
+    const project = studioProjectNamed(state, "open_project", str(a.project_id).trim());
     if ("error" in project) return project;
     return {
       ok: true,
@@ -1297,7 +1297,7 @@ export function registerStudioStubs(
   registry.register("rename_project", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
     const name = str(a.name, "Renamed");
-    const project = studioProjectOrOpen(state, "rename_project", a.project);
+    const project = studioProjectOrOpen(state, "rename_project", a.project_id);
     if ("error" in project) return project;
     state.projects.push({ id: project.id, name });
     return { ok: true, id: project.id, name };
@@ -1305,7 +1305,7 @@ export function registerStudioStubs(
 
   registry.register("duplicate_project", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
-    const source = studioProjectOrOpen(state, "duplicate_project", a.project);
+    const source = studioProjectOrOpen(state, "duplicate_project", a.project_id);
     if ("error" in source) return source;
     const name = str(a.name, `${source.name} copy`);
     const id = `proj_${name.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`;

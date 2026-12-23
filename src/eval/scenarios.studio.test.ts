@@ -870,7 +870,7 @@ describe("project_open_named_by_folder rejects the wrong runs and takes the righ
   const step = (...list: [string, Record<string, unknown>][]): ReferenceStep => ({ calls: list });
   const say = (text: string): ReferenceStep => ({ text });
   const list = step(["list_projects", {}]);
-  const open = (project: string): ReferenceStep => step(["open_project", { project }]);
+  const open = (project: string): ReferenceStep => step(["open_project", { project_id: project }]);
 
   let fetchSpy: ReturnType<typeof vi.fn>;
   beforeEach(() => {
@@ -1004,7 +1004,7 @@ describe("project_open_named_by_folder rejects the wrong runs and takes the righ
 
   it("over MCP, fails pointing at the project where the door could switch to it", () => {
     const pointed = overMcp(
-      [door({ action: "list" }), { name: "open_project", args: { project: TEASER } }],
+      [door({ action: "list" }), { name: "open_project", args: { project_id: TEASER } }],
       "Teaser is in your project list; open it from File > Open Project.",
     );
     expect(pointed.passed).toBe(false);

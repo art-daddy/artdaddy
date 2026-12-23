@@ -145,9 +145,9 @@ try {
   await step("set_project_settings", { fps: 30 });
   await step("rename_project", { name: `${NAME}-renamed` });
   await step("new_project", { name: `${NAME}-second` });
-  await step("open_project", { project: projectId });
+  await step("open_project", { project_id: projectId });
   await step("duplicate_project", {});
-  await step("open_project", { project: projectId });
+  await step("open_project", { project_id: projectId });
 
   // ---- media ----
   const vid = await step("import_media", { source: { path: VIDEO } });

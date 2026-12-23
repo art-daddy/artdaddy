@@ -904,7 +904,7 @@ export async function newProjectTool(args: Args, ctx: ClientToolContext | null):
 
 export async function openProjectTool(args: Args, ctx: ClientToolContext | null): Promise<Result> {
   if (!ctx) return NOT_READY;
-  const ref = typeof args.project === "string" ? args.project.trim() : "";
+  const ref = typeof args.project_id === "string" ? args.project_id.trim() : "";
   const named = projectIdOf(ref);
   if ("problem" in named) return refuseProjectRef("open_project", named.problem);
   const pid = named.id;
@@ -988,7 +988,7 @@ export async function renameProjectTool(
   const name = typeof args.name === "string" ? args.name.trim() : "";
   if (!name) return { ok: false, error: "name is required" };
   const reg = await regOf(ctx);
-  const named = await namedOrCurrent(ctx, args.project, "rename");
+  const named = await namedOrCurrent(ctx, args.project_id, "rename");
   if ("problem" in named) return refuseProjectRef("rename_project", named.problem);
   const pid = named.id;
   const dir = await reg.dirFor(pid);
@@ -1013,7 +1013,7 @@ export async function duplicateProjectTool(
 ): Promise<Result> {
   if (!ctx) return NOT_READY;
   const reg = await regOf(ctx);
-  const named = await namedOrCurrent(ctx, args.project, "duplicate");
+  const named = await namedOrCurrent(ctx, args.project_id, "duplicate");
   if ("problem" in named) return refuseProjectRef("duplicate_project", named.problem);
   const pid = named.id;
   const src = await reg.dirFor(pid);
