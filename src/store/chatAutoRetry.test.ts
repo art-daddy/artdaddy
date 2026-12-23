@@ -587,7 +587,7 @@ describe("calling a retry off", () => {
 });
 
 describe("a turn Auto cannot carry on by itself", () => {
-  it("Auto chosen with two approval cards up and one allowed: both pages run, and a failure after them shows at once, with Try again", async () => {
+  it("Auto chosen with two approval cards up and one allowed: both pages run and both cards go, so a failure after them is tried again by itself", async () => {
     rounds.length = 0;
     freshChat("default");
     script = [twoPages(), failed("provider_unavailable"), answer("Both pages are in.")];
@@ -596,21 +596,24 @@ describe("a turn Auto cannot carry on by itself", () => {
 
     chat().setControls({ mode: "autopilot" });
     await chat().approve("page-0");
-    // Auto ran the other page too, and the round after them failed: a card is still up, so the turn is not running by
-    // itself and nothing is held back.
+    // Auto ran the other page too, and its card went as it started (a call that runs is asked about no more): no card is
+    // up, so the turn runs by itself and the failure of the round after them is held back to be tried again.
     expect(toolsRun()).toEqual(["tool get_page_image", "tool get_page_image"]);
+    expect(chat().pending ?? []).toEqual([]);
     expect(rounds).toHaveLength(2);
-    expect(chat()).toMatchObject({ streaming: false, canRetry: true });
-    expect(lastTurn().status).toBe("error");
-    expect(errorsShown()).toHaveLength(1);
-    expect(retryLine()).toBeNull();
-    await wait(AGES);
-    expect(rounds).toHaveLength(2);
-    expect(chat().streaming).toBe(false);
+    expect(chat()).toMatchObject({ streaming: true, canRetry: false });
+    expect(lastTurn().status).toBe("streaming");
+    expect(errorsShown()).toEqual([]);
+    expect(retryLine()).toMatchObject({ attempt: 1, of: 3 });
 
-    await chat().retry(); // the person's Try again
+    await wait(2_000);
     expect(rounds).toHaveLength(3);
+    expect(rounds[2].round_input).toEqual(rounds[1].round_input);
+    expect(toolsRun()).toHaveLength(2); // no page runs again
+    expect(chat().streaming).toBe(false);
     expect(lastTurn().status).toBe("done");
+    expect(errorsShown()).toEqual([]);
+    expect(retryLine()).toBeNull();
     expect(texts(lastTurn().parts)).toContain("Both pages are in.");
   });
 

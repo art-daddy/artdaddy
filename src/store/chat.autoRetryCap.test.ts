@@ -2,14 +2,15 @@
 // round 2; art-daddy/backlog#899). Through the REAL store, loop and stream reader: only the network, the tools, the disk
 // and the clock are faked. What is checked is when the server is sent each request, and what the person is left with:
 //
-//   - a failure that takes the place of one whose retry is still waiting: only the newest wait sends, 2, 5 and 10 s after
-//     the failure it follows, and never a 4th (the review's replay, kept);
+//   - one round of a turn is out at a time: a late Allow for a call Auto already ran sends nothing (its card is gone, and
+//     the loop runs one drive at a time: art-daddy/backlog#738), so each failure's own wait sends, 2, 5 and 10 s after
+//     it, and never a 4th (the review's replay, where that Allow sent a second round, can no longer happen);
 //   - any run of failures with waits, a late Allow on an approval card, Ask, Auto, Stop and Try again in between: at most
 //     3 requests Auto sends by itself in the turn, each exactly its wait after the newest failure with nothing calling
 //     it off between (a wait called off or replaced never sends), and the turn always ends where the person can act;
 //   - the cap holds where the retry is sent, even when a wait is offered for a 4th;
-//   - a wait dropped because another round of the turn answered never sends, and a failure Auto does not try again
-//     calls off the wait another round's failure holds: the turn ends on that failure alone.
+//   - a round that answers starts Auto's count again, and a failure Auto does not try again ends the turn on that
+//     failure alone, with no wait left.
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
@@ -124,7 +125,7 @@ afterEach(async () => {
   setApiBase(null);
 });
 
-it("a failure that takes the place of one still waiting: only the newest wait sends, 2, 5 and 10 s after it, and never a 4th", async () => {
+it("a late Allow for a call Auto already ran sends nothing: each failure's own wait sends, 2, 5 and 10 s after it, and never a 4th", async () => {
   fake.toolMs = 400;
   const start = Date.now();
   const postTimes: number[] = [];
@@ -145,7 +146,7 @@ it("a failure that takes the place of one still waiting: only the newest wait se
     historyOutputs.push(parts.filter((p) => p.kind === "tool_result").map((p) => p.call_id));
     const request = postTimes.length;
     if (request === 1) return lookAtBoth();
-    // The first failure is slow to arrive; the second POST's answer comes later still.
+    // The first failure is slow to arrive; Auto's first retry's answer comes later still.
     if (request === 2) await new Promise<void>((finish) => setTimeout(finish, 400));
     if (request === 3) await new Promise<void>((finish) => setTimeout(finish, 1_000));
     if (request > 3) await new Promise<void>((finish) => setTimeout(finish, 100));
@@ -169,12 +170,13 @@ it("a failure that takes the place of one still waiting: only the newest wait se
   const allowA = chat().approve("a");
   await vi.advanceTimersByTimeAsync(500);
   expect(postTimes).toHaveLength(2); // both tools finished; the model's reply is still on its way
-  expect(chat().pending?.map((p) => p.call_id)).toEqual(["b"]);
+  // Auto ran b with a: its card went when it started, so nothing is left to allow.
+  expect(chat().pending ?? []).toEqual([]);
   const allowB = chat().approve("b");
   await vi.advanceTimersByTimeAsync(1_500);
   await Promise.all([allowA, allowB]);
-  // Both of the person's Allows have ended: what follows went by itself.
-  expect(outputIds).toEqual([[], ["a", "b"], []]);
+  // Both of the person's Allows have ended, and the late one sent nothing: what follows went by itself.
+  expect(outputIds).toEqual([[], ["a", "b"]]);
 
   await vi.advanceTimersByTimeAsync(30_000);
   // Every round after the tools sends the chat as it is: each call and its output exactly once.
@@ -184,8 +186,8 @@ it("a failure that takes the place of one still waiting: only the newest wait se
   expect(extraPaidRounds, `paid requests beyond the retry cap; POST offsets: ${postTimes}`).toEqual(
     [],
   );
-  // The failure at 1.5 s took the place of the one at 0.8 s: its wait alone sends, 2, 5 and 10 s after each failure.
-  expect(postTimes).toEqual([0, 400, 500, 3_500, 8_600, 18_700]);
+  // One round at a time: the failure at 0.8 s sends its retry 2 s later, and each failure after it 5 and 10 s later.
+  expect(postTimes).toEqual([0, 400, 2_800, 8_800, 18_900]);
   expect(chat().turns.at(-1)?.status).toBe("error");
   expect(chat().streaming).toBe(false);
 });
@@ -332,8 +334,8 @@ it("whatever the person does while rounds fail, Auto sends at most 3 retries, ea
   });
   const passing = (ms: number): Outcome => ({ code: "provider_unavailable", ms });
   const examples: [boolean, Step[], Outcome[]][] = [
-    // The review's replay: the second card allowed while the round Auto sent is out; that round fails after the late
-    // Allow's round, whose wait had begun, and takes its place.
+    // The review's replay: the second card allowed late, while the round Auto sent is out. That Allow used to send a
+    // second round whose failure took the first one's place; Auto already ran the call, so now it sends nothing.
     [true, [100, "allowB", 10_000], [passing(400), passing(1_000), passing(100)]],
     // Stop while the first Allow's round is still out: it fails after the Stop, and Try again then carries on the same
     // count (it never starts a fresh 3).
@@ -378,8 +380,9 @@ it("the cap holds where Auto sends: a wait offered for a 4th retry sends nothing
   expect(useLiveWait.getState().retry).toBeNull();
 });
 
-/** Two rounds of one turn out at once: the round Auto sent, and the late Allow's. Each answers as `round` says. */
-async function twoRoundsOut(round: (request: number) => Promise<Response>): Promise<number[]> {
+/** The round Auto sent is out when the person allows the second card late. Auto already ran that call, so the Allow sends
+ *  nothing and one round of the turn is out at a time. Each round after the first answers as `round` says. */
+async function lateAllow(round: (request: number) => Promise<Response>): Promise<number[]> {
   const start = Date.now();
   const postTimes: number[] = [];
   vi.stubGlobal("fetch", async (url: string) => {
@@ -397,11 +400,11 @@ async function twoRoundsOut(round: (request: number) => Promise<Response>): Prom
   return postTimes;
 }
 
-it("a wait dropped because another round of the turn answered never sends: the next failure's own wait does", async () => {
-  const postTimes = await twoRoundsOut(async (request) => {
+it("a round that answers starts Auto's count again: each failure's own wait sends, and never a 4th in a row", async () => {
+  const postTimes = await lateAllow(async (request) => {
     await answerAfter(request === 2 ? 400 : request === 3 ? 1_000 : 100);
     if (request !== 3) return failedRound("provider_unavailable");
-    // The late Allow's round answers while the first failure's wait is held: the model takes one more look.
+    // Auto's first retry answers: the model takes one more look.
     return sse({
       ...envelope,
       kind: "tool_calls",
@@ -417,21 +420,24 @@ it("a wait dropped because another round of the turn answered never sends: the n
     });
   });
   await vi.advanceTimersByTimeAsync(60_000);
-  // The failure at 0.4 s held a wait the answer at 1 s dropped; Auto tries again the failure after it (1.1 s) alone.
-  expect(postTimes).toEqual([0, 0, 0, 1_000, 3_100, 8_200, 18_300]);
+  // The late Allow sent nothing. The failure at 0.4 s is tried again 2 s later; that retry answers at 3.4 s and Auto runs
+  // the new look at once; its failure (3.5 s) starts the count again: 2, 5 and 10 s after each failure, and no 4th.
+  expect(postTimes).toEqual([0, 0, 2_400, 3_400, 5_500, 10_600, 20_700]);
   expect(chat().turns.at(-1)?.status).toBe("error");
   expect(chat().streaming).toBe(false);
 });
 
-it("a failure Auto does not try again calls off the wait another round's failure holds: the turn ends on it alone", async () => {
-  const postTimes = await twoRoundsOut(async (request) => {
+it("a failure Auto does not try again ends the turn on it alone: no wait is left, and Try again is offered", async () => {
+  const postTimes = await lateAllow(async (request) => {
     await answerAfter(request === 2 ? 400 : 1_000);
     return failedRound(request === 2 ? "provider_unavailable" : "content_policy");
   });
+  // The failure at 0.4 s is tried again 2 s later; that retry fails at 3.4 s on what Auto does not try again.
+  await vi.advanceTimersByTimeAsync(2_000);
   const ended = chat().turns.at(-1);
   expect(chat().streaming).toBe(false);
   await vi.advanceTimersByTimeAsync(60_000);
-  expect(postTimes).toEqual([0, 0, 0]);
+  expect(postTimes).toEqual([0, 0, 2_400]);
   expect(chat().turns.at(-1)).toEqual(ended);
   expect(ended?.status).toBe("error");
   expect(ended?.parts.filter((p) => p.kind === "error")).toEqual([
