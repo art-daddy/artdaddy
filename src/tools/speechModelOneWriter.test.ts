@@ -272,4 +272,38 @@ describe("the person's Cancel on the speech model's download", () => {
       requestedOffsets: [0],
     });
   });
+
+  it("tells a request that ends its look after the stopped download has ended how much of the model is kept", async () => {
+    const r = rig();
+    const first = r.ask();
+    await r.lastWriteBegun.ready;
+
+    const looking = latch();
+    const looked = latch();
+    r.holdNextModelCheck(async () => {
+      looking.release();
+      await looked.ready;
+    });
+    const alreadyLooking = r.ask();
+    await looking.ready;
+    r.cancel();
+
+    // The stopped download's last write lands and the download ends, before the look does.
+    r.lastWriteLands.release();
+    expect(await first).toBeInstanceOf(Error);
+    r.serveTail.release();
+    looked.release();
+    const result = await alreadyLooking;
+
+    expect({
+      reply: told(result),
+      savedPart: r.readPart(),
+      requestedOffsets: r.offsets,
+    }).toEqual({
+      // Four of the model's six bytes are on the disk for next time.
+      reply: expect.stringMatching(/^speech model download cancelled at 66% of /),
+      savedPart: [1, 2, 3, 4],
+      requestedOffsets: [0],
+    });
+  });
 });

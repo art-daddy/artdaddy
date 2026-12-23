@@ -652,7 +652,8 @@ class ModelInstall {
 const modelDownloads = new Map<string, ModelInstall>();
 /** How many times the person has pressed Cancel on the model's download: a request that was already waiting for the
  *  model when one was pressed (still looking whether the file is on the disk) is stopped by it, as one that had joined
- *  the download is, and starts no download of its own. */
+ *  the download is, and starts no download of its own. One that joins a run only after it was pressed is not
+ *  ({@link joinedNow}). */
 let modelCancels = 0;
 /** Every install that has not ended, of any file, whether a request can still join it or not: one the person stopped
  *  may still be writing its part (a write under way is not taken back), and only its end says it is done. A new install
@@ -661,10 +662,20 @@ const installsUnderWay = new Set<ModelInstall>();
 
 /** A waiter of a shared download left it (its own signal ended), while the download goes on for whoever else needs it.
  *  It reads exactly as the failure such a waiter was always told (what consumers of this text match on); only its class
- *  tells a request that rode this waiter's run that nothing failed: it asks again, and joins the download itself. */
+ *  tells a request that rode this waiter's run that nothing failed: it asks again, and joins the download itself. A run
+ *  that a Cancel pressed before a request joined it ended is told to that request the same way ({@link joinedNow}). */
 class LeftTheDownload extends TranscriptionFailure {
-  constructor(received: number, total: number) {
-    super("model_unavailable", modelCancelledMessage(received, total));
+  constructor(message: string) {
+    super("model_unavailable", message);
+  }
+}
+
+/** The person's Cancel stopped the download this request waited for, or came while it was still looking for the model
+ *  ({@link ensureWhisperModel}). It reads as the download's own words; its class lets a request that joined the run it
+ *  ended only after that Cancel tell that the Cancel was not pressed on it ({@link joinedNow}). */
+class DownloadCancelled extends TranscriptionFailure {
+  constructor(message: string, cause?: unknown) {
+    super("model_unavailable", message, { cause });
   }
 }
 
@@ -683,7 +694,7 @@ function joinDownload(dl: ModelInstall, signal: AbortSignal | undefined): Promis
     const onAbort = (): void => {
       const got = dl.received;
       depart();
-      reject(new LeftTheDownload(got, dl.total));
+      reject(new LeftTheDownload(modelCancelledMessage(got, dl.total)));
     };
     // Observed unconditionally, even by a caller that has already gone: an unwatched shared
     // rejection surfaces as an unhandled promise rejection and kills the app in dev.
@@ -696,7 +707,10 @@ function joinDownload(dl: ModelInstall, signal: AbortSignal | undefined): Promis
       (e: unknown) => {
         signal?.removeEventListener("abort", onAbort);
         depart();
-        reject(e instanceof Error ? e : new Error(String(e)));
+        const failure = e instanceof Error ? e : new Error(String(e));
+        // A stopped install that this waiter had not left was stopped by the person's Cancel: one is stopped otherwise
+        // only once nobody waits for it.
+        reject(dl.ac.signal.aborted ? new DownloadCancelled(failure.message, failure) : failure);
       },
     );
     if (signal?.aborted) {
@@ -719,6 +733,24 @@ export function modelCancelledMessage(received: number, total: number): string {
 /** Bytes between progress reports: ~116 updates across the model, cheap enough to publish from
  *  the read loop and often enough that the percentage visibly moves. */
 const PROGRESS_STEP = 4 * 1024 * 1024;
+
+/** Where a download of the model file at `path` keeps what it has fetched until it is whole. */
+function partOf(path: string, spec: WhisperModelSpec): string {
+  // Keyed by the CONTENT, not just the model name: `ggml-small.bin` keeps its path across
+  // revisions, so a part left by the previous pinned build would otherwise be resumed into the
+  // new one and fail its checksum — a guaranteed wasted download for every user on a bump.
+  return `${path}.${spec.sha256.slice(0, 12)}.part`;
+}
+
+/** The bytes a stopped download of the model file at `path` kept on this PC, which the next one resumes from. */
+async function keptPart(
+  ctx: ClientToolContext,
+  path: string,
+  spec: WhisperModelSpec,
+): Promise<number> {
+  const size = await ctx.store.byteSize(partOf(path, spec)).catch(() => null);
+  return size !== null && size > 0 && size < spec.bytes ? size : 0;
+}
 
 async function validModel(
   ctx: ClientToolContext,
@@ -766,10 +798,13 @@ export async function ensureWhisperModel(
   if (await validModel(ctx, path, spec)) return { path, downloaded: false };
   const key = `${path}\u0000${spec.sha256}`;
   // The person pressed Cancel while this request was looking for the model: it was waiting for the download, and is told
-  // it was cancelled, in the download's own words. Not the words of a waiter that left (LeftTheDownload): runWhisper
-  // asks again on those, which would start the download the person has just stopped.
-  if (modelCancels !== cancelsWhenAsked)
-    throw new Error(modelCancelledMessage(modelDownloads.get(key)?.received ?? 0, spec.bytes));
+  // it was cancelled, in the download's own words, with what the download kept for next time. Not the words of a waiter
+  // that left (LeftTheDownload): runWhisper asks again on those, which would start the download the person has just
+  // stopped.
+  if (modelCancels !== cancelsWhenAsked) {
+    const kept = Math.max(modelDownloads.get(key)?.received ?? 0, await keptPart(ctx, path, spec));
+    throw new DownloadCancelled(modelCancelledMessage(kept, spec.bytes));
+  }
   if (!fetchImpl) throw new Error("no network available to download the whisper model");
   if (!ctx.store.canStreamDownload) {
     throw new Error("this platform cannot stream and atomically install the whisper model");
@@ -869,10 +904,7 @@ async function downloadModel(
   self: ModelInstall,
   policy: DownloadPolicy,
 ): Promise<InstalledModel> {
-  // Keyed by the CONTENT, not just the model name: `ggml-small.bin` keeps its path across
-  // revisions, so a part left by the previous pinned build would otherwise be resumed into the
-  // new one and fail its checksum — a guaranteed wasted download for every user on a bump.
-  const tmp = `${path}.${spec.sha256.slice(0, 12)}.part`;
+  const tmp = partOf(path, spec);
   const marker = `${path}.verified.json`;
   const signal = self.ac.signal;
   const pinned = { file: modelFileName(size, spec.file), revision: spec.revision };
@@ -1299,6 +1331,20 @@ function joinable<T>(key: string, running: Promise<T>): void {
   inflight.set(key, tracked);
 }
 
+/** `running`, a run another request started, as the request that joins it NOW is told its end. A Cancel of the model's
+ *  download stops the requests that were waiting for it when it was pressed (art-daddy/backlog#987), so a run ended by a
+ *  Cancel pressed before now is no answer to this request: it asks again (LeftTheDownload), as a request made after that
+ *  Cancel and joining nothing would. One pressed while it rode was pressed on it too: it is told the download was
+ *  cancelled, as the run's own request is. */
+function joinedNow<T>(running: Promise<T>): Promise<T> {
+  const cancels = modelCancels;
+  return running.catch((e: unknown) => {
+    throw e instanceof DownloadCancelled && modelCancels === cancels
+      ? new LeftTheDownload(e.message)
+      : e;
+  });
+}
+
 /** The key a request for a transcript joins a run by ({@link once}): the transcript's own key (or, for a file with no
  *  identity, its scratch name), and whether the voice filter may hear it when it was asked (the remote switch, the
  *  installer's model, the engine: `filterMayHear`). A request made with the switch off never joins a run that hears
@@ -1657,8 +1703,9 @@ async function runWhisperHeld(
       return done;
     } catch (e) {
       if (e instanceof LeftTheDownload && !ctx.signal?.aborted) {
-        // The run this request rode was another request's, and that one left while the model was coming. The download
-        // goes on (ModelInstall), and this request has not left: it asks again, and joins the download itself.
+        // The run this request rode was another request's, and that one left while the model was coming (the download
+        // goes on, ModelInstall), or a Cancel pressed before this request joined it ended it (joinedNow). This request
+        // has not left: it asks again, and joins the download itself.
         attempt--;
         continue;
       }
@@ -1706,11 +1753,15 @@ export async function forWords<T>(
 
 /** {@link once}, for a request that holds a place in the work gate (`wait`): when it joins a run already going, that run
  *  is the engine it waits for, so its place is given back while it rides, and taken again the moment that run ends,
- *  before the run's owner gives back its turn: a request that must now run its own lets nothing start in between. */
+ *  before the run's owner gives back its turn: a request that must now run its own lets nothing start in between. A
+ *  request that joins is told the run's end as one that joined it now ({@link joinedNow}), with or without a place. */
 function riding<T>(wait: WordsWait | undefined, key: string, run: () => Promise<T>): Promise<T> {
-  if (!wait || !inflight.has(key)) return once(key, run);
+  const going = inflight.get(key) as Promise<T> | undefined;
+  if (!going) return once(key, run);
+  const joined = joinedNow(going);
+  if (!wait) return joined;
   wait.drop();
-  return once(key, run).finally(() => wait.take());
+  return joined.finally(() => wait.take());
 }
 
 /** The model file the gate measured, for the one model there is: the manifest's entry says which. A model
@@ -3395,7 +3446,8 @@ async function transcribeTogether(
   const joining = admitted.filter((k) => inflight.has(k.onceKey));
   const ours = admitted.filter((k) => !inflight.has(k.onceKey));
   const waiting = joining.map(async (k) => {
-    const running = inflight.get(k.onceKey);
+    // Joined now, as one request alone would join it (joinedNow).
+    const running = joinedNow(inflight.get(k.onceKey) ?? Promise.resolve());
     try {
       await running;
       outcomes[k.at] = { ok: true, existed: false };
@@ -3404,7 +3456,8 @@ async function transcribeTogether(
         // The run this one joined ended for a reason that is the loop of runWhisper's to settle, not a result: it
         // goes on by itself, and asking again joins what it goes on with (or finds its words). A run the commit point
         // refused for the voice filter goes on as it was asked, without the filter; so does one whose request left
-        // while the model was coming (the download goes on for this one).
+        // while the model was coming (the download goes on for this one), and one a Cancel pressed before this one
+        // joined it ended (joinedNow).
         if (
           error instanceof VoiceFilterRefused ||
           (error instanceof LeftTheDownload && !ctx.signal?.aborted)
