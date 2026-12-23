@@ -81,7 +81,10 @@ async function exercise(): Promise<void> {
     await supervisor.delivery.prepare(id, joinPath(root, "project"), stage, destination, { kind: "render", paths: [source] });
     const cwd = await supervisor.delivery.stageScratch(id, [], []);
     await supervisor.submit({ id, lane: "export", program: "ffmpeg", cwd,
-      args: ["-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-readrate", "0.1", "-i", source,
+      // Slow on purpose: the harness looks for this encoder and then crashes the app under it. ffmpeg reads the first
+      // 0.5 s at once and slows only gradually after it, so at any low rate it ended within about 7 s; with almost no
+      // burst it runs about 20 s.
+      args: ["-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-readrate", "0.025", "-readrate_initial_burst", "0.01", "-i", source,
         "-map", "0:v:0", "-map", "0:a:0", "-c:v", "ffv1", "-pix_fmt", "yuv420p", "-c:a", "pcm_f64le",
         "-progress", "pipe:1", "-f", "nut", "captured.nut"],
       steps: [["-y", "-nostdin", "-hide_banner", "-loglevel", "error", "-i", "captured.nut",

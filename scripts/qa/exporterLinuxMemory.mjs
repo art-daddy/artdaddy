@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { readFile, readdir, stat, writeFile, mkdir } from "node:fs/promises";
+import { readFile, readdir, readlink, stat, writeFile, mkdir } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -102,6 +102,35 @@ export async function cgroupEncoderPids(directory, procDirectory) {
     if (name === "artdaddy-ffmpeg\n") encoders.push(pid);
   }
   return encoders;
+}
+
+/** The encoders running inside the cap right now, each proved to be the staged worker. Throws when there is none. */
+export async function observeCappedEncoders({ cgroupDirectory, procDirectory = "/proc", expected, stagedWorker, hash,
+  readExecutable = (pid) => readlink(path.join(procDirectory, String(pid), "exe")), readCgroup = readLinuxMemoryCgroup }) {
+  const workers = [];
+  for (const pid of await cgroupEncoderPids(cgroupDirectory, procDirectory)) {
+    let executablePath;
+    try { executablePath = await readExecutable(pid); }
+    catch (error) { if (error.code === "ENOENT") continue; throw error; }
+    if (!/^artdaddy-ffmpeg(?:-|$)/.test(path.basename(executablePath))) continue;
+    const cgroup = await readCgroup(pid);
+    assert.ok(sameCgroup(expected, cgroup), "Actual encoder escaped the kernel cap");
+    const sha256 = await hash(executablePath);
+    assert.equal(sha256, await hash(stagedWorker), "Observed capped encoder is not the staged worker");
+    workers.push({ cgroup, sha256 });
+  }
+  if (!workers.length)
+    assert.fail(`No actual encoder was observed inside the memory cgroup, which held: ${await memberNames(cgroupDirectory, procDirectory)}`);
+  return workers;
+}
+
+async function memberNames(directory, procDirectory) {
+  const members = (await readFile(path.join(directory, "cgroup.procs"), "utf8")).split("\n").filter(Boolean);
+  const names = await Promise.all(members.map(async (pid) => {
+    const name = await readFile(path.join(procDirectory, pid, "comm"), "utf8").catch((error) => error.code);
+    return `${pid} ${String(name).trim()}`;
+  }));
+  return names.join(", ") || "no process";
 }
 
 export function discriminatorVerified(receipt) {
