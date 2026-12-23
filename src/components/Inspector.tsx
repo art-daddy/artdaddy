@@ -230,7 +230,7 @@ export default function Inspector({ onHide }: { onHide?: () => void } = {}) {
             </Row>
           </Section>
         ) : (
-          <p className="px-3 py-2 text-xs text-neutral-600">No clip selected.</p>
+          <p className="for-person px-3 py-2">No clip selected.</p>
         )}
       </Pane>
     );
@@ -642,9 +642,7 @@ export default function Inspector({ onHide }: { onHide?: () => void } = {}) {
                 )}
               </>
             ) : (
-              <p className="px-1 py-0.5 text-[10px] text-neutral-600">
-                Needs a clip before it on the same track.
-              </p>
+              <p className="for-person px-1 py-0.5">Needs a clip before it on the same track.</p>
             )}
           </Section>
         </>

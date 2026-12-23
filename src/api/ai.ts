@@ -18,7 +18,7 @@ import {
   orderKnownToServer,
   waitForOrder,
 } from "./orders";
-import { creditWallFromBody } from "./creditWall";
+import { creditWall, creditWallFromBody } from "./creditWall";
 import {
   discardUploads,
   pauseUploads,
@@ -26,7 +26,8 @@ import {
   uploadClip,
   UploadsUnavailableError,
 } from "./uploads";
-import { CreditLimitError, markOverLimit, refreshUsage } from "./usage";
+import { refreshUsage } from "./usage";
+import { RATE_LIMITED_TOLD, SESSION_EXPIRED_TOLD } from "../lib/forThePerson";
 import { SerialGate } from "../lib/serialGate";
 import { correlationBody } from "../observability/sentry";
 import { catalogIdentity } from "../contract";
@@ -238,7 +239,7 @@ async function sendAiProxy<R = Record<string, unknown>>(
     // as a generation failure, so it re-tried a paid call that could not possibly succeed.
     if (res.status === 401)
       throw new Error(
-        `${name} could not run: the session has expired and the user has been asked to sign in again. ` +
+        `${name} could not run: ${SESSION_EXPIRED_TOLD}. ` +
           `Do NOT retry this or any other paid call — say the sign-in is needed and stop.`,
       );
     if (res.status === 402) throw creditWallFromBody(text);
@@ -253,7 +254,7 @@ async function sendAiProxy<R = Record<string, unknown>>(
     // to do next — otherwise it just fires the same call again and burns the turn.
     if (res.status === 429)
       throw new RateLimitError(
-        `${name} is rate-limited / out of quota right now (429), and automatic retries are exhausted. ` +
+        `${name} ${RATE_LIMITED_TOLD}, and automatic retries are exhausted. ` +
           `Do NOT immediately retry the same call. Either switch to a different model if this tool takes one, ` +
           `or tell the user the service is busy and to try again in a few minutes.`,
       );
@@ -317,12 +318,13 @@ async function collectOrder<R>(
   onOrder?.(orderId);
   let ready;
   try {
-    ready = await waitForOrder(orderId, { signal });
+    ready = await waitForOrder(orderId, { signal, live: true });
   } catch (e) {
     // The tools already know how to explain a rate limit and a credit wall to the model and the person.
     if (e instanceof OrderFailedError && e.code === "rate_limited")
       throw new RateLimitError(e.message);
-    if (e instanceof OrderFailedError && e.code === "credit_limit_reached") throw creditWall(e);
+    if (e instanceof OrderFailedError && e.code === "credit_limit_reached")
+      throw orderCreditWall(e);
     throw e;
   }
   return (await downloadOrderResult(ready, signal)) as AiProxyResult<R>;
@@ -331,13 +333,12 @@ async function collectOrder<R>(
 /** The server took the order and then found the account unable to pay for it. A live call's 402 says so with the balance on it, and
  *  the balance display and the tools act on that; this says the same from the numbers the order carries. Without numbers the
  *  account is not claimed to be over (it may be one request that costs more than what is left): the real balance is asked for. */
-function creditWall(e: OrderFailedError): Error {
+function orderCreditWall(e: OrderFailedError): Error {
   if (!e.detail) {
     void refreshUsage();
     return e;
   }
-  markOverLimit(e.detail);
-  return new CreditLimitError(e.detail);
+  return creditWall(e.detail);
 }
 
 export function toB64(bytes: Uint8Array): string {

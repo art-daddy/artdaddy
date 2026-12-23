@@ -17,6 +17,7 @@ import {
   type ChatHistoryEntry,
   type RestoreRecord,
 } from "./chatTranscript";
+import { readApprovalNote, type ApprovalNote } from "./approvalNote";
 
 /** Co-located session transcript, relative to the project dir. */
 export const TRANSCRIPT_REL = `${INTERNAL_DIR}/chat/transcript.json`;
@@ -62,6 +63,8 @@ export interface ClientSession {
   estimate?: Calibration | null;
   /** What has been noted once for this chat (its first pass of three quarters of the window). */
   marks?: ChatMarks | null;
+  /** What the approval card waiting when the chat was written asked (store/approvalNote.ts), for display only. */
+  approvalNote?: ApprovalNote | null;
 }
 
 /** What is noted once per chat. */
@@ -89,6 +92,12 @@ function contextFields(data: { estimate?: unknown; marks?: unknown }): {
   };
 }
 
+/** A waiting card's note, read back only in its own shape: one of another shape is left out. */
+function noteField(v: unknown): { approvalNote?: ApprovalNote } {
+  const note = readApprovalNote(v);
+  return note ? { approvalNote: note } : {};
+}
+
 /** Client-owned session file (hidden from the user, inside `internals/`). */
 export const SESSION_REL = `${INTERNAL_DIR}/transcript.json`;
 
@@ -108,6 +117,7 @@ export async function loadSession(store: ProjectStoreAccess): Promise<ClientSess
       restore?: unknown;
       estimate?: unknown;
       marks?: unknown;
+      approval_note?: unknown;
     } | null>(p, null);
     if (data && Array.isArray(data.requests)) {
       return {
@@ -117,6 +127,7 @@ export async function loadSession(store: ProjectStoreAccess): Promise<ClientSess
         session: data.session ?? null,
         ...(isRestoreRecord(data.restore) ? { restore: data.restore } : {}),
         ...contextFields(data),
+        ...noteField(data.approval_note),
       };
     }
   }
@@ -143,6 +154,7 @@ function sessionJson(session: ClientSession, extra: Record<string, unknown> = {}
       ...(session.restore ? { restore: session.restore } : {}),
       ...(session.estimate ? { estimate: session.estimate } : {}),
       ...(session.marks ? { marks: session.marks } : {}),
+      ...(session.approvalNote ? { approval_note: session.approvalNote } : {}),
     },
     null,
     2,
@@ -289,7 +301,11 @@ export async function archiveSession(
 ): Promise<boolean> {
   if (!isChatId(id)) return false;
   const title = chatTitle(session.requests.map((r) => r.message?.text ?? ""));
-  const body = sessionJson({ ...session, transcriptId: id }, { title, updated_at: updatedAt });
+  // A put-away chat keeps no note of a waiting card: the note is about the open chat only.
+  const body = sessionJson(
+    { ...session, transcriptId: id, approvalNote: undefined },
+    { title, updated_at: updatedAt },
+  );
   const summary = JSON.stringify({ version: 1, id, title, updated_at: updatedAt });
   const live = () => store.sessionLive();
   // Under the project lock, like every other writer of the project folder, so it cannot interleave

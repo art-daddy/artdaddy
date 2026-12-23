@@ -597,6 +597,32 @@ describe("a call's progress is tied to the call that made it", () => {
     expect(progressOf("rpc-7")).toBeUndefined();
   });
 
+  // The bridge keeps an outside agent's wait alive while its call moves (backlog#747).
+  it("tells an outside agent's call's progress to where its bridge asked, and to no row", async () => {
+    const host = openToolHost("p1");
+    await host.ready;
+    live().callStarted("rpc-8", "import_media", 1); // even were an id to collide with a row
+    const told: unknown[] = [];
+    await host.run(
+      "get_timeline",
+      {},
+      { surface: "mcp", trace: traceOf("rpc-8", "mcp"), progress: (p) => told.push(p) },
+    );
+    toolCtx.progress({ done: 3, total: 255, unit: "files" });
+    expect(told).toEqual([{ done: 3, total: 255, unit: "files" }]);
+    expect(progressOf("rpc-8")).toBeUndefined();
+    // An in-app call's progress stays on its own row whatever it was handed.
+    live().callStarted("app-1", "import_media", 2);
+    await host.run(
+      "get_timeline",
+      {},
+      { surface: "app", trace: traceOf("app-1"), progress: (p) => told.push(p) },
+    );
+    toolCtx.progress(frames(2, 5));
+    expect(progressOf("app-1")).toEqual(frames(2, 5));
+    expect(told).toHaveLength(1);
+  });
+
   it("writes nothing once the call has ended in the chat, whatever the tool still says", async () => {
     const host = openToolHost("p1");
     await host.ready;

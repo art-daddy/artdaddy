@@ -161,6 +161,20 @@ export const withoutPreset = (cmd: Cmd): Cmd => {
   };
   return { args: strip(cmd.args), steps: cmd.steps.map(strip) };
 };
+/** The command with the delivered file's encode set to `threads` (the last `-threads:v` of its last part, the one `after` reads), where it names a count. */
+export const onThreads = (cmd: Cmd, threads: string | undefined): Cmd => {
+  const parts = [cmd.args, ...cmd.steps].map((part) => [...part]);
+  const last = parts.at(-1)!;
+  const at = last.lastIndexOf("-threads:v");
+  if (at >= 0 && threads !== undefined) last[at + 1] = threads;
+  return { args: parts[0], steps: parts.slice(1) };
+};
+/** The final x264's threads without a chip, Fast's then the one typed by hand: on the streamed engine the faster setting keeps one up to 1080p and
+ *  two above, where the normal setting runs four up to DCI 4K (art-daddy/backlog#596); the one-pass engine names no count. */
+export const x264ThreadsOf = (engine: ExportEngine, picture: Picture) =>
+  engine === "partition-pipes-v1"
+    ? [picture.width * picture.height > 1920 * 1080 ? "2" : "1", "4"]
+    : [undefined, undefined];
 export const keysOf = (value: object): string[] => Object.keys(value).sort();
 export const recordOf = (id: string) => listExportRecords().find((r) => r.job_id === id)!;
 

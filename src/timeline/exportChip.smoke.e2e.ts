@@ -177,7 +177,12 @@ describe.skipIf(MAKER === null)(
       expect(codec(full.command)).toBe("libx264");
       expect(full.command).not.toContain("-preset");
       expect(codec(fast.command)).toBe(
-        { amd: "h264_amf", nvidia: "h264_nvenc", intel: "h264_qsv" }[MAKER!],
+        {
+          amd: "h264_amf",
+          nvidia: "h264_nvenc",
+          intel: "h264_qsv",
+          apple: "h264_videotoolbox",
+        }[MAKER!],
       );
       expect(full.record?.encoder).toBeUndefined(); // the processor's normal setting needs no record
       expect(fast.record?.encoder).toBe(MAKER);

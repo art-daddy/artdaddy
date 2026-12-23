@@ -82,7 +82,7 @@ export default function ExportQuestionDialog(): JSX.Element | null {
       >
         <h1 className="text-lg font-semibold tracking-tight">{q.title}</h1>
         {q.lines.map((line) => (
-          <p key={line} className="mt-2 text-sm text-neutral-300">
+          <p key={line} className="for-person mt-2">
             {line}
           </p>
         ))}
@@ -96,7 +96,7 @@ export default function ExportQuestionDialog(): JSX.Element | null {
             ))}
           </dl>
         )}
-        <p className="mt-3 text-sm text-neutral-300">{q.advice}</p>
+        <p className="for-person mt-3">{q.advice}</p>
         {open.folder && <SaveToRow id={open.id} folder={open.folder} />}
         <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
           {open.canHide && !otherLayerOpen() && (
@@ -130,12 +130,12 @@ export default function ExportQuestionDialog(): JSX.Element | null {
             ))}
         </div>
         {quietButton && (
-          <p className="mt-3 text-right text-xs text-neutral-500">
+          <p className="for-person mt-3 text-right">
             {q.startAnywayNote}{" "}
             <button
               type="button"
               onClick={() => answer("start_anyway")}
-              className="text-neutral-400 underline underline-offset-2 hover:text-neutral-200"
+              className="text-xs text-neutral-400 underline underline-offset-2 hover:text-neutral-200"
             >
               {quietButton.label}
             </button>
