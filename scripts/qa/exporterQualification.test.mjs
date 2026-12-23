@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
 import { mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
 import http from "node:http";
+import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -817,6 +819,40 @@ test("a file past Node's 2 GiB read limit is still hashed, and a plain read of t
     oracle.update(Buffer.alloc(3));
     assert.equal(await sha256OfFile(file), oracle.digest("hex"));
   });
+});
+
+// The timeout fails a limit that never gives a place back, which would otherwise wait for ever.
+test("however many files are asked for at once, only a few are open and held in memory at a time", { timeout: 20_000 }, async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "artdaddy-hash-many-"));
+  const createReadStream = fs.createReadStream;
+  let open = 0, peak = 0;
+  try {
+    const files = await Promise.all(Array.from({ length: 40 }, async (_, index) => {
+      const file = path.join(root, `${index}.rs`);
+      const bytes = randomBytes(100 + index);
+      await writeFile(file, bytes);
+      return { file, sha256: createHash("sha256").update(bytes).digest("hex") };
+    }));
+    fs.createReadStream = (...args) => {
+      const stream = createReadStream(...args);
+      peak = Math.max(peak, ++open);
+      let done = false;
+      const close = () => { if (!done) { done = true; open--; } };
+      return stream.once("end", close).once("error", close);
+    };
+    syncBuiltinESMExports();
+    assert.deepEqual(await Promise.all(files.map(({ file }) => sha256OfFile(file))), files.map(({ sha256 }) => sha256));
+    assert.ok(peak <= 4, `${peak} files open at once, 4 MiB of buffer each`);
+    // A file that cannot be read gives its place back, or a few of them would leave every later one waiting for ever.
+    const missing = Array.from({ length: 9 }, (_, index) => path.join(root, `missing-${index}`));
+    const outcomes = await Promise.allSettled([...missing, files[0].file].map((file) => sha256OfFile(file)));
+    assert.deepEqual(outcomes.map((outcome) => outcome.status), [...missing.map(() => "rejected"), "fulfilled"]);
+    assert.equal(outcomes.at(-1).value, files[0].sha256);
+  } finally {
+    fs.createReadStream = createReadStream;
+    syncBuiltinESMExports();
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 // Every `name(` call in a source text with its top-level arguments as written, so a conformance check reads the real call sites
