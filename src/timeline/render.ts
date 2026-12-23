@@ -5312,6 +5312,15 @@ function requestOf(mode: ExportMode | undefined): ModeRequest {
   return mode === "fast" ? "fast" : mode === "quality" ? "full" : "auto";
 }
 
+/** An export started from the Export dialog says there while it waits for a chip's test before it is queued (art-daddy/backlog#750): the dialog's own job follows
+ *  it then, and the store keeps the words to that moment. The chat and MCP have no such line. A Try again or the app's own restart reads as the menu here, as it
+ *  does for the Mode row below (its context is the detached one, with no chat turn): its wait is said only while the dialog's own export has no id yet. */
+function chipWaitSaid(ctx: ClientToolContext): { onWait?: (waiting: boolean) => void } {
+  return exportVia(ctx) === "menu"
+    ? { onWait: (waiting) => useExportJob.getState().setCheckingChip(waiting) }
+    : {};
+}
+
 /** The encoder part of an export's options (exportChoice.ts), decided now that the project is loaded: what the person
  *  picked in the Export dialog if they picked, else the app's own rule, the same one for the menu, the chat and MCP. A
  *  working render is a frame source nobody watches and stays on the processor. Never refuses an export: a chip that
@@ -5344,6 +5353,7 @@ export async function encoderOptions(
   const quality = composed?.changedQuality ? composed.quality : options.quality;
   const decision = await decideExportEncoder({
     request: loaded.request,
+    ...chipWaitSaid(ctx),
     workload,
     settings: { resolution, quality, fps },
     history: useExportJob.getState().calibrations,

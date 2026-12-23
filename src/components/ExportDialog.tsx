@@ -157,10 +157,9 @@ export default function ExportDialog({
       }
     : null;
   const lines = describeModeLines(view, picked);
-  // In the gap (the app's answer wants a row and the chip row has not answered) neither row is drawn and Export sends Full quality, so the estimate is priced for Full too:
-  // the line says what the export will do. Once the chip row answers, it is the app's own pick again.
-  const mode: ExportMode =
-    decision?.showRow === true && chipRow === "unknown" ? "quality" : lines.selected;
+  // The estimate is priced for what Export will do: the app's own pick, in the gap too (the app's answer wants a row and the chip row has not answered), where Export sends nothing and
+  // the export's own look at the chip decides (art-daddy/backlog#750).
+  const mode: ExportMode = lines.selected;
   // The Mode row, with its hint, its amber note and its "would take" line, is on screen only where the app's answer wants it and the chip row is not
   // there. A chip row that was drawn and has gone does not bring the row back for an answer that is not for what is on screen now (the picture size
   // changed under it); for one that is, it does (the server's switch for the chip row went off: the dialog is then the old one). What the estimate is priced for
@@ -168,7 +167,7 @@ export default function ExportDialog({
   const modeRowShown =
     decision?.showRow === true && (chipRow === "absent" || (chipRow === "left" && answered));
   // The answer on screen is one the person has been offered, unless it wants a row and neither row is there yet (the chip row's first look is still out): then it is
-  // treated like an answer that has not come, and the app does not choose for them.
+  // treated like an answer that has not come, and only a pick the person made is sent.
   const offered = answered && decision !== null && !(decision.showRow && chipRow === "unknown");
 
   // Read-only information: what this PC has measured for settings like these, else the honest estimate or a rough guess. For the way that is
@@ -478,14 +477,9 @@ export default function ExportDialog({
                       // one the person has seen: then the row's pick if the row is on screen, else nothing (the app
                       // decides, and said so under the settings: the Mode row, or the chip row in its place). Without one
                       // (no project to ask about, the look failed, it has not come back, or the history changed under it)
-                      // the person has been offered nothing, so the app does not choose for them: Full quality, or what
-                      // they had picked.
-                      mode:
-                        workload && offered
-                          ? modeRowShown
-                            ? picked
-                            : null
-                          : (picked ?? "quality"),
+                      // it is what they had picked, or nothing: how early Export was pressed never chooses the encoder, the
+                      // export's own look at the chip does (art-daddy/backlog#750).
+                      mode: workload && offered ? (modeRowShown ? picked : null) : picked,
                     });
                   }}
                   className={primaryCls}
@@ -529,6 +523,8 @@ function Progress({
   const rows = useSyncExternalStore(subscribeExports, listExportRecords, listExportRecords);
   const running = phase === "preparing" || phase === "rendering";
   const abort = useExportJob((s) => s.abort);
+  // An export pressed before the graphics chip had answered waits for its test here before it is queued (art-daddy/backlog#750).
+  const checkingChip = useExportJob((s) => s.checkingChip);
   // A clock, not the progress feed: a stage that drags on (checking a long file) reports nothing at all, and that is
   // exactly when the line has to keep changing.
   const [, redraw] = useReducer((n: number) => n + 1, 0);
@@ -553,7 +549,15 @@ function Progress({
   const shown =
     phase === "preparing" || phase === "rendering"
       ? describeDialogProgress(
-          { own, place: place > 0 ? place : null, phase, fraction, timeLeft, speed },
+          {
+            own,
+            place: place > 0 ? place : null,
+            phase,
+            fraction,
+            timeLeft,
+            speed,
+            checkingChip,
+          },
           Date.now(),
         )
       : null;

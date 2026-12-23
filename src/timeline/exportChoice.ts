@@ -54,6 +54,9 @@ export interface ChoiceInput {
   readonly allowRun?: boolean;
   /** Ends the wait for a test (the export was stopped); the test itself goes on. */
   readonly signal?: AbortSignal;
+  /** Told true as the export starts to wait for a chip's test that runs now (the Export dialog's look may have started it), and false once it has
+   *  stopped waiting: the test answered, the wait ran out or the export was stopped. Never told for a remembered answer, and nothing after false. */
+  readonly onWait?: (waiting: boolean) => void;
   /** How long to wait for a test. Default {@link CHIP_WAIT_MS}; the dialog waits as long as it takes. */
   readonly waitMs?: number;
   /** A look for the Export dialog, not an export: the chip's untold test results are left for the export that follows. */
@@ -130,10 +133,37 @@ function within<T>(
   });
 }
 
+/** What {@link ChoiceInput.onWait} is told, at most once each way and nothing after the end: a shared test can start another one for this lookup after the
+ *  export has stopped waiting for it. A listener that throws changes nothing about the export. */
+function waitTold(onWait: ChoiceInput["onWait"]): { start: () => void; end: () => void } {
+  let waiting = false;
+  let over = false;
+  const tell = (value: boolean) => {
+    try {
+      onWait?.(value);
+    } catch {
+      /* the words on screen are not the export */
+    }
+  };
+  return {
+    start: () => {
+      if (over || waiting) return;
+      waiting = true;
+      tell(true);
+    },
+    end: () => {
+      if (over) return;
+      over = true;
+      if (waiting) tell(false);
+    },
+  };
+}
+
 export async function decideExportEncoder(
   input: ChoiceInput,
   lookup: typeof findChip = findChip,
 ): Promise<ExportEncoderDecision> {
+  const told = waitTold(input.onWait);
   const settings = {
     resolution: input.settings.resolution ?? ("source" as const),
     quality: input.settings.quality ?? ("medium" as const),
@@ -147,13 +177,14 @@ export async function decideExportEncoder(
   if (input.request !== "full" && sizeClass !== null) {
     const asked = lookup(
       sizeClass,
-      { allowRun: input.allowRun ?? true, signal: input.signal },
+      { allowRun: input.allowRun ?? true, signal: input.signal, onWait: told.start },
       undefined,
     ).catch((): ChipLookup => ({ chip: null, events: [] }));
     found = await within(asked, input.waitMs ?? CHIP_WAIT_MS, input.signal, {
       chip: null,
       events: [],
     } as ChipLookup);
+    told.end();
   }
   const chip: ChipVerdict | null = found.chip;
   const real = input.preview ? [] : takeChipTestEvents();

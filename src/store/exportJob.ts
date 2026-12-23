@@ -205,6 +205,8 @@ export interface ExportJob {
   savedTo: string | null;
   error: string | null;
   startedAt: number;
+  /** The export waits for a test of this PC's graphics chip before it is queued (art-daddy/backlog#750): what the dialog says while its job has no id. */
+  checkingChip: boolean;
 }
 
 const IDLE: ExportJob = {
@@ -219,6 +221,7 @@ const IDLE: ExportJob = {
   savedTo: null,
   error: null,
   startedAt: 0,
+  checkingChip: false,
 };
 
 /** The export that is running right now, whoever asked for it: what the chat card shows. Unlike the job
@@ -274,6 +277,9 @@ interface ExportState extends ExportJob {
   /** Set while a render is in flight, so the dialog can offer Cancel. */
   abort: (() => void) | null;
   begin: (abort: (() => void) | null) => void;
+  /** Whether the dialog's export waits for a chip's test now (timeline/render.ts `chipWaitSaid`). Only while the job prepares and has no id: a late answer, or one about
+   *  another export once this one has an id, changes nothing; false always ends it. */
+  setCheckingChip: (checking: boolean) => void;
   /** Says which export the job follows, once the queue has given it an id. Ignored once the job has ended: an answer
    *  that arrives late follows nothing. */
   attach: (jobId: string) => void;
@@ -328,6 +334,16 @@ export const useExportJob = create<ExportState>((set, get) => ({
   },
   abort: null,
   begin: (abort) => set({ ...IDLE, phase: "preparing", startedAt: Date.now(), abort }),
+  setCheckingChip: (checking) =>
+    set((s) =>
+      checking
+        ? s.phase === "preparing" && s.jobId === null && !s.checkingChip
+          ? { checkingChip: true }
+          : s
+        : s.checkingChip
+          ? { checkingChip: false }
+          : s,
+    ),
   attach: (jobId) =>
     set((s) => (s.phase === "preparing" || s.phase === "rendering" ? { jobId } : s)),
   // Progress must never resurrect a job that already finished: ffmpeg's last blocks can arrive
