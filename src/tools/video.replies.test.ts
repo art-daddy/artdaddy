@@ -5,6 +5,7 @@
 import fc from "fast-check";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
+import { HANG_TIMEOUT_MS } from "../test/busyPc";
 import type { CommandRunner } from "./command";
 import type { FsLike } from "./store";
 
@@ -323,67 +324,73 @@ describe("video_find_moment: the moment the agent is handed from the model's ans
   // However the model sets the format down (any bullet, bold or none, a colon or none, any dash, any case, fewer
   // decimals), the moment is the same. Each field starts a bulleted line, as the prompt shows: without its bullet a
   // field runs on into the next one.
-  it("reads the same moment from every common way of writing the format", async () => {
-    const variant = fc.record({
-      bullet: fc.constantFrom("*   ", "* ", "*\t", "*"),
-      bold: fc.boolean(),
-      colon: fc.boolean(),
-      indent: fc.constantFrom("", "  ", "\t"),
-      dash: fc.constantFrom("\u2013", "-", "\u2012", "\u2014"),
-      gap: fc.constantFrom(" ", "", "  "),
-      decimals: fc.constantFrom(0, 1, 2, 3),
-      label: fc.constantFrom(
-        (s: string) => s,
-        (s: string) => s.toLowerCase(),
-        (s: string) => s.toUpperCase(),
-      ),
-      headerHashes: fc.constantFrom("#", "##", "###"),
-    });
-    await fc.assert(
-      fc.asyncProperty(variant, async (v) => {
-        const t = (s: number) => mmss(s, v.decimals);
-        const range = (a: number, b: number) => `${t(a)}${v.gap}${v.dash}${v.gap}${t(b)}`;
-        const field = (name: string, value: string) =>
-          `${v.indent}${v.bullet}${v.bold ? "**" : ""}${v.label(name)}${v.colon ? ":" : ""}${v.bold ? "**" : ""} ${value}`;
-        const answer = [
-          `${v.headerHashes} Moment 1  ${range(12, 19)}`,
-          `${v.bold ? "**" : ""}${v.label("Why")}${v.colon ? ":" : ""}${v.bold ? "**" : ""} the kite leaves the sand`,
-          "",
-          `${v.bold ? "**" : ""}${v.label("Shot")} 1${v.bold ? "**" : ""}`,
-          field("Timestamp", range(12, 15)),
-          field("What is in frame", "a red kite on a beach"),
-          field("On-screen text", "KITE FEST"),
-          field("Tone/mood", "hopeful launch"),
-          "",
-          `${v.bold ? "**" : ""}${v.label("Shot")} 2${v.bold ? "**" : ""}`,
-          field("Timestamp", range(15, 19)),
-          field("What is in frame", "the kite climbs"),
-        ].join("\n");
-        const tools = await load(answer, 60);
-        const reply = await tools.run("video_find_moment", {
-          media_ref: "media_a",
-          query: "the kite",
-        });
-        const [m] = reply.moments;
-        expect(m, answer).toBeDefined();
-        expect([m.start_s, m.end_s, m.peak_s, m.why]).toEqual([
-          12,
-          19,
-          15.5,
-          "the kite leaves the sand",
-        ]);
-        expect(m.shots).toEqual([
-          {
-            in_s: 12,
-            out_s: 15,
-            description: "a red kite on a beach | on-screen: KITE FEST | tone: hopeful launch",
-          },
-          { in_s: 15, out_s: 19, description: "the kite climbs" },
-        ]);
-      }),
-      { numRuns: 24 },
-    );
-  });
+  it(
+    "reads the same moment from every common way of writing the format",
+    async () => {
+      const variant = fc.record({
+        bullet: fc.constantFrom("*   ", "* ", "*\t", "*"),
+        bold: fc.boolean(),
+        colon: fc.boolean(),
+        indent: fc.constantFrom("", "  ", "\t"),
+        dash: fc.constantFrom("\u2013", "-", "\u2012", "\u2014"),
+        gap: fc.constantFrom(" ", "", "  "),
+        decimals: fc.constantFrom(0, 1, 2, 3),
+        label: fc.constantFrom(
+          (s: string) => s,
+          (s: string) => s.toLowerCase(),
+          (s: string) => s.toUpperCase(),
+        ),
+        headerHashes: fc.constantFrom("#", "##", "###"),
+      });
+      await fc.assert(
+        fc.asyncProperty(variant, async (v) => {
+          const t = (s: number) => mmss(s, v.decimals);
+          const range = (a: number, b: number) => `${t(a)}${v.gap}${v.dash}${v.gap}${t(b)}`;
+          const field = (name: string, value: string) =>
+            `${v.indent}${v.bullet}${v.bold ? "**" : ""}${v.label(name)}${v.colon ? ":" : ""}${v.bold ? "**" : ""} ${value}`;
+          const answer = [
+            `${v.headerHashes} Moment 1  ${range(12, 19)}`,
+            `${v.bold ? "**" : ""}${v.label("Why")}${v.colon ? ":" : ""}${v.bold ? "**" : ""} the kite leaves the sand`,
+            "",
+            `${v.bold ? "**" : ""}${v.label("Shot")} 1${v.bold ? "**" : ""}`,
+            field("Timestamp", range(12, 15)),
+            field("What is in frame", "a red kite on a beach"),
+            field("On-screen text", "KITE FEST"),
+            field("Tone/mood", "hopeful launch"),
+            "",
+            `${v.bold ? "**" : ""}${v.label("Shot")} 2${v.bold ? "**" : ""}`,
+            field("Timestamp", range(15, 19)),
+            field("What is in frame", "the kite climbs"),
+          ].join("\n");
+          const tools = await load(answer, 60);
+          const reply = await tools.run("video_find_moment", {
+            media_ref: "media_a",
+            query: "the kite",
+          });
+          const [m] = reply.moments;
+          expect(m, answer).toBeDefined();
+          expect([m.start_s, m.end_s, m.peak_s, m.why]).toEqual([
+            12,
+            19,
+            15.5,
+            "the kite leaves the sand",
+          ]);
+          expect(m.shots).toEqual([
+            {
+              in_s: 12,
+              out_s: 15,
+              description: "a red kite on a beach | on-screen: KITE FEST | tone: hopeful launch",
+            },
+            { in_s: 15, out_s: 19, description: "the kite climbs" },
+          ]);
+        }),
+        { numRuns: 24 },
+      );
+      // A fresh load of video.ts in every run: it ran past 30 s in the 0.32.0 release lane on a busy PC, and its
+      // last run then answered the next two tests (busyPc.ts).
+    },
+    HANG_TIMEOUT_MS,
+  );
 
   it("hands back the answer itself, and no moment, when it holds no moment in that format", async () => {
     for (const answer of [

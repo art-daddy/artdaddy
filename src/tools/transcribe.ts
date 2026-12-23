@@ -1495,7 +1495,7 @@ async function transcriptKeys(
   // changed in place is. The language is part of the key, not just the arguments: keyed without
   // it, a Spanish request would be served the English transcript already made, forever. "auto"
   // is in the key too, so nothing made under whisper's English default is served as detected.
-  const identity = await ctx.store.fileIdentity(src);
+  const identity = await ctx.store.fileIdentity(src, ctx.libraryRow?.(src));
   const full = identity ? `whisper:${TRANSCRIPT_FORMAT}:${identity}:${size}:${lang}` : null;
   const out = full && win.key ? `${full}${win.key}` : full;
   return { lang, identity, full, out, win };

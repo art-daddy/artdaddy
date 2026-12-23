@@ -1,7 +1,9 @@
 // The processor's model name: read through its own native command, for the one hint that needs it, and kept on this PC.
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+
+import { HANG_TIMEOUT_MS, readAhead } from "../test/busyPc";
 
 const invoke = vi.hoisted(() => vi.fn());
 const shell = vi.hoisted(() => ({ name: "tauri" }));
@@ -97,12 +99,18 @@ describe("where the processor's name is read", () => {
       return /\.(ts|tsx)$/.test(entry) && !/\.test\.tsx?$/.test(entry) ? [full] : [];
     });
 
-  it("is mentioned only by the wrapper and by the chip row that shows the hint", () => {
-    const root = path.join(process.cwd(), "src");
-    const mentions = files(root)
-      .filter((file) => /processor_name|processorName/.test(readFileSync(file, "utf8")))
-      .map((file) => path.relative(root, file).split(path.sep).join("/"))
-      .sort();
-    expect(mentions).toEqual(["components/ChipRow.tsx", "platform/host.ts"]);
-  });
+  it(
+    "is mentioned only by the wrapper and by the chip row that shows the hint",
+    async () => {
+      const root = path.join(process.cwd(), "src");
+      const all = files(root);
+      const read = await readAhead(all);
+      const mentions = all
+        .filter((file) => /processor_name|processorName/.test(read(file)))
+        .map((file) => path.relative(root, file).split(path.sep).join("/"))
+        .sort();
+      expect(mentions).toEqual(["components/ChipRow.tsx", "platform/host.ts"]);
+    },
+    HANG_TIMEOUT_MS,
+  );
 });

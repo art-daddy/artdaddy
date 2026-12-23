@@ -218,60 +218,71 @@ const CORNERS = [
 ];
 
 describe("art-daddy/backlog#276: photos that turn while they zoom, late on a timeline", () => {
-  it("export within the memory of the same reel unturned, show their first picture early, and the turn is in the file", async () => {
-    const plainRuns: Metered[] = [];
-    const plain = await project("unturned", plainRuns);
-    await photoReel(plain.ctx, false);
-    const plainMp4 = await exported(plain.ctx, "unturned");
+  // Two exports and a dozen decoded frames: 34 s on a quiet PC, 115 to 146 s in the 0.32.1 release smoke while other work loaded
+  // it (art-daddy/backlog#986). The limit is there to end a hung export, so it is set where only a hang reaches it.
+  const CASE_MS = 10 * 60_000;
+  it(
+    "export within the memory of the same reel unturned, show their first picture early, and the turn is in the file",
+    async () => {
+      const plainRuns: Metered[] = [];
+      const plain = await project("unturned", plainRuns);
+      await photoReel(plain.ctx, false);
+      const plainMp4 = await exported(plain.ctx, "unturned");
 
-    const turnedRuns: Metered[] = [];
-    const turned = await project("turned", turnedRuns);
-    await photoReel(turned.ctx, true);
-    const turnedMp4 = await exported(turned.ctx, "turned");
+      const turnedRuns: Metered[] = [];
+      const turned = await project("turned", turnedRuns);
+      await photoReel(turned.ctx, true);
+      const turnedMp4 = await exported(turned.ctx, "turned");
 
-    expect(plainRuns).toHaveLength(1);
-    expect(turnedRuns).toHaveLength(1);
-    const [p] = plainRuns;
-    const [t] = turnedRuns;
-    console.log(
-      `[backlog#276] unturned: peak ${p.peak} first ${p.firstPictureMs?.toFixed(0)} ms wall ${p.wallMs.toFixed(0)} ms; ` +
-        `turned: peak ${t.peak} first ${t.firstPictureMs?.toFixed(0)} ms wall ${t.wallMs.toFixed(0)} ms`,
-    );
-    expect(p.peak).not.toBeNull();
-    expect(t.peak).not.toBeNull();
-    // Memory: a turned photo is rendered at its largest size, so the few frames in flight cost more than unturned ones (about
-    // 1.2 times the unturned export, measured); rendering all of the photos' frames ahead and holding them cost several times it.
-    expect(t.peak!).toBeLessThan(2 * p.peak!);
-    // First picture: about when the unturned reel shows its own (both wait for the same lead video and the photos' first
-    // frames), not after the photos at its end were all rendered (0.29.1: 159 s into a 160 s render, measured).
-    expect(t.firstPictureMs).not.toBeNull();
-    expect(p.firstPictureMs).not.toBeNull();
-    expect(t.firstPictureMs!).toBeLessThan(2 * p.firstPictureMs! + 2_000);
-    expect(t.firstPictureMs!).toBeLessThan(20_000);
-
-    const info = await probe(turnedMp4);
-    expect([info.width, info.height]).toEqual([W, H]);
-    expect(info.vDurationS).toBeGreaterThan((LEAD + 3 * PHOTO) / FPS - 0.1);
-    // The second photo: unturned at its first frame (twice the canvas, it covers it to its corners), turned 29 degrees near
-    // its last (the turned picture leaves the canvas's corners), in the middle of the canvas all along; the unturned reel's
-    // corners stay covered, so the dark corners are the turn and not the zoom.
-    const start = (LEAD + PHOTO + 1) / FPS;
-    const end = (LEAD + 2 * PHOTO - 2) / FPS;
-    const centre = `crop=120:120:${W / 2 - 60}:${H / 2 - 60}`;
-    for (const corner of CORNERS) {
-      expect(
-        await lumaAt(turned.ctx, turnedMp4, turned.dir, start, corner),
-        corner,
-      ).toBeGreaterThan(0.4);
-      expect(await lumaAt(turned.ctx, turnedMp4, turned.dir, end, corner), corner).toBeLessThan(
-        0.1,
+      expect(plainRuns).toHaveLength(1);
+      expect(turnedRuns).toHaveLength(1);
+      const [p] = plainRuns;
+      const [t] = turnedRuns;
+      console.log(
+        `[backlog#276] unturned: peak ${p.peak} first ${p.firstPictureMs?.toFixed(0)} ms wall ${p.wallMs.toFixed(0)} ms; ` +
+          `turned: peak ${t.peak} first ${t.firstPictureMs?.toFixed(0)} ms wall ${t.wallMs.toFixed(0)} ms`,
       );
-      expect(await lumaAt(plain.ctx, plainMp4, plain.dir, end, corner), corner).toBeGreaterThan(
-        0.4,
-      );
-    }
-    expect(await lumaAt(turned.ctx, turnedMp4, turned.dir, end, centre)).toBeGreaterThan(0.4);
-  }, 240_000);
+      expect(p.peak).not.toBeNull();
+      expect(t.peak).not.toBeNull();
+      // Memory: a turned photo is rendered at its largest size, so the few frames in flight cost more than unturned ones (about
+      // 1.2 times the unturned export, measured); rendering all of the photos' frames ahead and holding them cost several times it.
+      // Soft, so such a run is judged on its first picture too.
+      expect.soft(t.peak!).toBeLessThan(2 * p.peak!);
+      // First picture: early in its own render, as the unturned reel's is (both wait only for the lead video and the photos' first
+      // frames), not after the photos at its end were all rendered (0.29.1: 159 s into a 160 s render, measured). Each run is timed
+      // against its own length, so a PC that other work slows stretches both numbers alike: the old bound, twice the unturned reel's
+      // first picture plus 2 s, compared two exports run one after the other, and failed a release on a loaded PC with the turned
+      // reel's first picture at 8.4 s, 0.1 of its 85 s render (art-daddy/backlog#986). Healthy: 0.04 to 0.15 of the render over 23
+      // release runs, loaded or quiet.
+      expect(t.firstPictureMs).not.toBeNull();
+      expect(p.firstPictureMs).not.toBeNull();
+      expect(t.firstPictureMs! / t.wallMs).toBeLessThan(0.5);
+
+      const info = await probe(turnedMp4);
+      expect([info.width, info.height]).toEqual([W, H]);
+      expect(info.vDurationS).toBeGreaterThan((LEAD + 3 * PHOTO) / FPS - 0.1);
+      // The second photo: unturned at its first frame (twice the canvas, it covers it to its corners), turned 29 degrees near
+      // its last (the turned picture leaves the canvas's corners), in the middle of the canvas all along; the unturned reel's
+      // corners stay covered, so the dark corners are the turn and not the zoom.
+      const start = (LEAD + PHOTO + 1) / FPS;
+      const end = (LEAD + 2 * PHOTO - 2) / FPS;
+      const centre = `crop=120:120:${W / 2 - 60}:${H / 2 - 60}`;
+      for (const corner of CORNERS) {
+        expect(
+          await lumaAt(turned.ctx, turnedMp4, turned.dir, start, corner),
+          corner,
+        ).toBeGreaterThan(0.4);
+        expect(await lumaAt(turned.ctx, turnedMp4, turned.dir, end, corner), corner).toBeLessThan(
+          0.1,
+        );
+        expect(await lumaAt(plain.ctx, plainMp4, plain.dir, end, corner), corner).toBeGreaterThan(
+          0.4,
+        );
+      }
+      expect(await lumaAt(turned.ctx, turnedMp4, turned.dir, end, centre)).toBeGreaterThan(0.4);
+    },
+    CASE_MS,
+  );
 });
 
 /** A timeline in seconds with one cover photo that zooms and turns over 1.5 s (and fades in): the shape the faster route now takes. */

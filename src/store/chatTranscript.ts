@@ -41,6 +41,9 @@ export interface Turn {
   stateBlock?: string;
   /** What the app told the model about files still importing when this message was sent (agent/importNote.ts, UJ-088). */
   importNote?: string;
+  /** What the app told the model about files the person tried to attach or import that did not come through, when this
+   *  message was sent (agent/importNote.ts `notArrivedNote`, art-daddy/backlog#1043). */
+  notArrivedNote?: string;
 }
 
 /** A chat's last Restore Checkpoint, kept until its next message so one click can undo it. It is the
@@ -142,6 +145,7 @@ export function mapRequests(reqs: TranscriptRequest[]): Turn[] {
     ...(r.message?.timeline_changed ? { timelineChanged: true } : {}),
     ...(r.message?.state_block ? { stateBlock: r.message.state_block } : {}),
     ...(r.message?.import_note ? { importNote: r.message.import_note } : {}),
+    ...(r.message?.not_arrived_note ? { notArrivedNote: r.message.not_arrived_note } : {}),
     // The app wrote this message (a finished job's note): said only by the mark the app saved with it when it wrote it,
     // never guessed from the words, which a person may type too. A file saved before the mark existed reads as the
     // person's: their words are never taken from the model on a guess.
@@ -186,6 +190,7 @@ export function buildRequests(turns: Turn[]): TranscriptRequest[] {
       ...(t.timelineChanged ? { timeline_changed: true } : {}),
       ...(t.stateBlock ? { state_block: t.stateBlock } : {}),
       ...(t.importNote ? { import_note: t.importNote } : {}),
+      ...(t.notArrivedNote ? { not_arrived_note: t.notArrivedNote } : {}),
       // Saved so a reopened chat still knows the app wrote it: a summary must never quote it as the person's words.
       ...(t.system ? { from_app: true as const } : {}),
     },
@@ -253,6 +258,7 @@ function historyRequestsAsSaved(turns: Turn[]): TranscriptRequest[] {
           timelineChanged: turns[i].timelineChanged,
           stateBlock: turns[i].stateBlock,
           importNote: turns[i].importNote,
+          notArrivedNote: turns[i].notArrivedNote,
         }),
         attachments: rest.message?.attachments,
       },

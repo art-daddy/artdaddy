@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { ClientTurnRunner, type LoopDeps } from "./loop";
-import { agentEventContext } from "../api/agentEvents";
+import { agentEventContext, type ToolTrace } from "../api/agentEvents";
 import { MAX_CONCURRENT_READS } from "./toolEffect";
-import type { RoundResultDTO } from "./types";
+import type { RoundInput, RoundResultDTO } from "./types";
 
 const call = (id: string, name: string, args: Record<string, unknown> = {}) => ({
   call_id: id,
@@ -237,5 +237,213 @@ describe("approvals across a batch", () => {
     const asks = h.events.filter((e) => e.event === "awaiting_approval");
     expect(asks).toHaveLength(2);
     expect((asks[1].data.calls as { name: string }[])[0].name).toBe("generate_video");
+  });
+});
+
+// An answer, a Continue or Stop that comes while the round's calls run starts no second run over the same calls. A second
+// run dispatched an allowed paid call again, and asked again for a look that had already run, which a close then sealed as
+// "did not run, nothing charged" (art-daddy/backlog#738 review 3, art-daddy/backlog#877).
+describe("one run of a round's calls at a time", () => {
+  /** Every run of a call waits until `release("<call_id>#<n>")` lets its n-th run (from 0) go, or until finish(). */
+  function held(mode: "default" | "autopilot" = "default") {
+    const ctl = { mode, stopped: false };
+    const runs: string[] = [];
+    const waiting = new Map<string, () => void>();
+    let free = false;
+    const events: { event: string; data: Record<string, unknown> }[] = [];
+    const rounds: (RoundResultDTO | Error)[] = [];
+    const sent: RoundInput[] = [];
+    const deps: LoopDeps = {
+      eventContext: agentEventContext,
+      infer: vi.fn(async (input: RoundInput) => {
+        sent.push(input);
+        const next = rounds.shift() ?? textRound;
+        if (next instanceof Error) throw next;
+        return next;
+      }),
+      runTool: vi.fn(async (_name: string, _args: Record<string, unknown>, trace: ToolTrace) => {
+        const id = trace.callId ?? "";
+        const run = `${id}#${runs.filter((r) => r === id).length}`;
+        runs.push(id);
+        if (!free) await new Promise<void>((r) => waiting.set(run, r));
+        return { ok: true };
+      }),
+      emit: (event, data) => events.push({ event, data }),
+      mode: () => ctl.mode,
+      stopped: () => ctl.stopped,
+      session: () => ({}) as never,
+      onUsage: () => {},
+    };
+    const release = (run: string) => {
+      waiting.get(run)?.();
+      waiting.delete(run);
+    };
+    /** Let every waiting run go, and every later one run at once. */
+    const finish = () => {
+      free = true;
+      for (const go of waiting.values()) go();
+      waiting.clear();
+    };
+    const count = (event: string) => events.filter((e) => e.event === event).length;
+    /** The calls whose results the n-th model round carried. */
+    const carried = (n: number) => (sent[n]?.tool_results ?? []).map((r) => r.call_id).sort();
+    return { ctl, deps, runs, rounds, release, finish, count, carried };
+  }
+  const settle = () => new Promise<void>((r) => setTimeout(r, 0));
+  const threeLooks = () =>
+    toolCalls(call("a", "video_ask"), call("b", "video_ask"), call("c", "video_ask"));
+  const lookAndPicture = () => toolCalls(call("a", "video_ask"), call("w", "generate_image"));
+  type Answer = (r: ClientTurnRunner) => Promise<void>;
+
+  it("runs each look once and asks nothing again when a running look is denied in Autopilot and Ask comes back before it returns", async () => {
+    const h = held();
+    h.rounds.push(threeLooks());
+    const r = new ClientTurnRunner(h.deps);
+    await r.start("go");
+    expect(h.count("awaiting_approval")).toBe(1);
+
+    h.ctl.mode = "autopilot";
+    const first = r.approve("a"); // Autopilot runs the three looks at once
+    await settle();
+    h.release("c#0");
+    await settle();
+    const second = r.deny("no", "b"); // b is running: a card still showing it sent this
+    await settle();
+    h.ctl.mode = "default";
+    h.release("a#1"); // a second run of a, had one started
+    await settle();
+    h.finish();
+    await Promise.all([first, second]);
+
+    expect([...h.runs].sort()).toEqual(["a", "b", "c"]);
+    expect(h.count("awaiting_approval")).toBe(1);
+    expect(h.count("turn_done")).toBe(1);
+    expect(h.deps.infer).toHaveBeenCalledTimes(2);
+    expect(h.carried(1)).toEqual(["a", "b", "c"]);
+  });
+
+  it.each<[string, Answer, Answer, string[]]>([
+    ["Allow a, then Allow b", (r) => r.approve("a"), (r) => r.approve("b"), ["a", "b", "c"]],
+    ["Deny b, then Allow a", (r) => r.deny("no", "b"), (r) => r.approve("a"), ["a", "c"]],
+  ])(
+    "in Autopilot, %s while the first answer's looks run: each runs once and the round is sent once",
+    async (_order, first, second, ran) => {
+      const h = held();
+      h.rounds.push(threeLooks());
+      const r = new ClientTurnRunner(h.deps);
+      await r.start("go");
+      h.ctl.mode = "autopilot";
+      const one = first(r);
+      await settle();
+      const two = second(r);
+      await settle();
+      h.finish();
+      await Promise.all([one, two]);
+
+      expect([...h.runs].sort()).toEqual(ran);
+      expect(h.count("turn_done")).toBe(1);
+      expect(h.deps.infer).toHaveBeenCalledTimes(2);
+      expect(h.carried(1)).toEqual(["a", "b", "c"]);
+    },
+  );
+
+  it.each<[string, Answer, string[]]>([
+    ["Allow", (r) => r.approve("w"), ["a", "w"]],
+    ["Deny", (r) => r.deny("no", "w"), ["a"]],
+  ])(
+    "takes the %s of a card still up while the first answer's look runs into that run, and runs nothing twice",
+    async (_answer, second, ran) => {
+      const h = held();
+      h.rounds.push(lookAndPicture());
+      const r = new ClientTurnRunner(h.deps);
+      await r.start("go");
+      h.ctl.mode = "autopilot";
+      const one = r.approve("a"); // the look runs alone: the picture is a write
+      await settle();
+      expect(h.runs).toEqual(["a"]);
+      const two = second(r);
+      await settle();
+      h.finish();
+      await Promise.all([one, two]);
+
+      expect(h.runs).toEqual(ran);
+      expect(h.count("turn_done")).toBe(1);
+      expect(h.deps.infer).toHaveBeenCalledTimes(2);
+      expect(h.carried(1)).toEqual(["a", "w"]);
+    },
+  );
+
+  it("ends the turn once when Stop comes just after a second answer, and runs nothing more", async () => {
+    const h = held();
+    h.rounds.push(lookAndPicture());
+    const r = new ClientTurnRunner(h.deps);
+    await r.start("go");
+    h.ctl.mode = "autopilot";
+    const one = r.approve("a");
+    await settle();
+    const two = r.approve("w");
+    h.ctl.stopped = true; // Stop, as the second answer's run would start
+    h.finish();
+    await Promise.all([one, two]);
+
+    expect(h.runs).toEqual(["a"]);
+    expect(h.count("turn_done")).toBe(1);
+    expect(h.deps.infer).toHaveBeenCalledTimes(1);
+  });
+
+  it("starts nothing over the running calls when Continue comes while they run", async () => {
+    const h = held("autopilot");
+    h.rounds.push(toolCalls(call("a", "video_ask"), call("b", "video_ask")));
+    const r = new ClientTurnRunner(h.deps);
+    const run = r.start("go");
+    await settle();
+    expect(h.runs).toEqual(["a", "b"]);
+    const more = r.continueRun();
+    await settle();
+    h.finish();
+    await Promise.all([run, more]);
+
+    expect(h.runs).toEqual(["a", "b"]);
+    expect(h.count("turn_done")).toBe(1);
+    expect(h.deps.infer).toHaveBeenCalledTimes(2);
+  });
+
+  it("sends the round again on a retry after it failed, and runs none of its calls again", async () => {
+    const h = held();
+    h.rounds.push(threeLooks(), new Error("offline"));
+    const r = new ClientTurnRunner(h.deps);
+    await r.start("go");
+    h.ctl.mode = "autopilot";
+    const first = r.approve("a");
+    await settle();
+    const second = r.deny("no", "b");
+    h.finish();
+    await expect(Promise.all([first, second])).rejects.toThrow("offline");
+    expect(r.canRetry).toBe(true);
+    await r.retry();
+
+    expect([...h.runs].sort()).toEqual(["a", "b", "c"]);
+    expect(h.deps.infer).toHaveBeenCalledTimes(3);
+    expect(h.carried(2)).toEqual(["a", "b", "c"]);
+    expect(h.count("turn_done")).toBe(1);
+  });
+
+  it("runs an answer given the moment its card is asked, while the run that asked is still ending", async () => {
+    const h = held();
+    h.finish(); // nothing waits here
+    h.rounds.push(toolCalls(call("a", "video_ask")));
+    const r = new ClientTurnRunner(h.deps);
+    const emit = h.deps.emit;
+    const answers: Promise<void>[] = [];
+    h.deps.emit = (event, data) => {
+      emit(event, data);
+      if (event === "awaiting_approval") answers.push(r.approve("a"));
+    };
+    await r.start("go");
+    await Promise.all(answers);
+
+    expect(h.runs).toEqual(["a"]);
+    expect(h.count("turn_done")).toBe(1);
+    expect(h.carried(1)).toEqual(["a"]);
   });
 });

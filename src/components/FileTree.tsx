@@ -1,7 +1,7 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 
 import type { FileNode } from "../api/types";
-import { listProjectFiles } from "../lib/files";
+import { followProjectFiles } from "../lib/libraryFollow";
 import { copyIntoProject, relinkMedia } from "../lib/mediaLink";
 import { beginDrag } from "../lib/dragSource";
 import { onOsDragOver, onOsDrop, webOwnsFileDrops } from "../lib/osDrop";
@@ -112,39 +112,30 @@ export default function FileTree({
     }
   };
 
+  // Follows the library while it changes anywhere (the + button, File menu, paste, drop, the agent): each change
+  // reads it again, one read at a time, so an older read can never replace a newer one (lib/libraryFollow.ts).
   useEffect(() => {
-    let cancelled = false;
     setLoading(true);
-    listProjectFiles(projectId)
-      .then((tree) => {
-        if (cancelled) return;
+    return followProjectFiles(projectId, {
+      tree: (tree) => {
         setTree(tree);
         setListError(null);
-      })
+        setLoading(false);
+      },
       // A failed read used to blank the panel, which is indistinguishable from a project that
       // genuinely has no media — reported as "library empty while the agent could see all 27
       // assets", with no way to tell it was a failure and nothing but a restart to try.
-      .catch((e: unknown) => {
-        if (cancelled) return;
+      failed: (e) => {
         setListError(e instanceof Error ? e.message : String(e));
-      })
-      .finally(() => !cancelled && setLoading(false));
-    return () => {
-      cancelled = true;
-    };
+        setLoading(false);
+      },
+    });
     // `store` matters: on a cold open the editor's store lands AFTER this mounts,
     // and the first fetch (no store) returns nothing. Without it in the deps the
     // panel stays "No files yet" until something else happens to bump `nonce`.
   }, [projectId, session, nonce, store]);
 
   const inputRef = useRef<HTMLInputElement>(null);
-
-  // Refetch when an import happens anywhere (the + button, File menu, paste, drop).
-  useEffect(() => {
-    const bump = () => setNonce((n) => n + 1);
-    window.addEventListener("artdaddy:files-changed", bump);
-    return () => window.removeEventListener("artdaddy:files-changed", bump);
-  }, []);
 
   // Desktop file drops arrive as PATHS, so they are LINKED in place rather than copied in.
   useEffect(() => {

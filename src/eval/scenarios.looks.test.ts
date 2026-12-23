@@ -9,6 +9,7 @@ import { describe, expect, it } from "vitest";
 import type { Timeline } from "../timeline/model";
 import catalog from "../contract/catalog.json";
 import { ALL_SCENARIOS, DISABLED_SCENARIOS, RECOVERY_LANE } from "./scenarios";
+import { AGENT_LOOP_SCENARIOS } from "./scenarios/agent_loop";
 import { CANONICAL } from "./scenarios/canonical";
 import { DOCUMENT_SCENARIOS } from "./scenarios/documents";
 import { EFFECT_SCENARIOS } from "./scenarios/effects";
@@ -139,6 +140,7 @@ describe("caption-look eval graders (validated without the model)", () => {
       ...DOCUMENT_SCENARIOS,
       ...CONTEXT_WINDOW_SCENARIOS,
       ...CREDIT_SCENARIOS,
+      ...AGENT_LOOP_SCENARIOS,
     ];
     const withdrawn = new Set(
       catalog.tools.filter((tool) => tool.status === "withdrawn").map((tool) => tool.name),

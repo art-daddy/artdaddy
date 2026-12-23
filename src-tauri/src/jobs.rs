@@ -788,6 +788,15 @@ enum PathLeaseOperation<'a> {
   RenderScratch(&'a ExportDelivery),
 }
 
+/// Where a page asking for a copy has got to, told to the caller of `copy_delivery_after_sync`: the copy found still to do,
+/// before its output claim is asked for, and each wait for the copy another page is making (told under the copy set's lock, so
+/// what hears it must not block).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyStep {
+  FoundPending,
+  Waiting,
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InitialEntryPoint {
@@ -1196,6 +1205,120 @@ const EXPORT_EXECUTION_LIMIT_MS: u64 = 8 * 60 * 60 * 1000;
 /// a slow drive can take minutes. The app process says it is still checking this often, so the page's watch for an export
 /// that stood still does not take the quiet for a stall (`artdaddy_verify=N` on the job's output, N always growing).
 const VERIFY_BEAT: std::time::Duration = std::time::Duration::from_secs(5);
+/// A render folder in the export work area that no export receipt names and in which nothing has changed for this long is left
+/// from an export that can never resume (the app crashed, or an older app lost track of it), and start-up removes it
+/// (`Supervisor::sweep_unused_render_folders`, art-daddy/backlog#861).
+const UNUSED_RENDER_FOLDER_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// The most entries one start-up sweep looks at, over all the folders it reads: what it has not reached by then waits for the
+/// next start-up, so a work area full of files never holds up the app's launch for long.
+const UNUSED_RENDER_FOLDER_ENTRIES: usize = 100_000;
+
+/// What one start-up sweep of the export work area did.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RenderSweep {
+  removed: u64,
+  /// What the removed folders' files held.
+  bytes: u64,
+  /// Folders that met every rule but could not be removed: left for the next start-up.
+  failed: u64,
+  /// A job or an export copy was running, so the sweep stopped: it removes nothing while one runs.
+  skipped: bool,
+}
+
+/// The entry itself, never what it points to, is no link, junction or other reparse point.
+fn not_a_link(metadata: &std::fs::Metadata) -> bool {
+  #[cfg(windows)]
+  {
+    use std::os::windows::fs::MetadataExt;
+    if metadata.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0 { return false; }
+  }
+  !metadata.file_type().is_symlink()
+}
+
+fn plain_directory(path: &Path) -> bool {
+  std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir() && not_a_link(&metadata))
+}
+
+/// The newest modification time anywhere in a render folder (the folder, every folder in it and every file) and the bytes of
+/// its files, read without following anything; each entry read spends one of `budget`. None, and the folder stays, when any
+/// entry is a link, a junction or another reparse point, is neither a file nor a folder, or cannot be read, or when the
+/// budget runs out before the folder has been read whole.
+fn unused_folder_contents(folder: &Path, budget: &mut usize) -> Option<(SystemTime, u64)> {
+  let metadata = std::fs::symlink_metadata(folder).ok()?;
+  if !metadata.is_dir() || !not_a_link(&metadata) { return None; }
+  let mut newest = metadata.modified().ok()?;
+  let mut bytes = 0u64;
+  let mut pending = vec![folder.to_path_buf()];
+  while let Some(directory) = pending.pop() {
+    for entry in std::fs::read_dir(&directory).ok()? {
+      *budget = budget.checked_sub(1)?;
+      let path = entry.ok()?.path();
+      let metadata = std::fs::symlink_metadata(&path).ok()?;
+      if !not_a_link(&metadata) { return None; }
+      newest = newest.max(metadata.modified().ok()?);
+      if metadata.is_dir() { pending.push(path); }
+      else if metadata.is_file() { bytes = bytes.saturating_add(metadata.len()); }
+      else { return None; }
+    }
+  }
+  Some((newest, bytes))
+}
+
+/// Every name starting `render-` that a text mentions, lowercased, up to the end of the path component it is in.
+fn mentioned_render_folders(text: &[u8], names: &mut HashSet<String>) {
+  let text = text.to_ascii_lowercase();
+  let mut rest = text.as_slice();
+  while let Some(at) = rest.windows(7).position(|window| window == b"render-") {
+    let name = &rest[at..];
+    let end = name.iter().position(|byte| matches!(byte, b'"' | b'\\' | b'/') || byte.is_ascii_whitespace() || byte.is_ascii_control())
+      .unwrap_or(name.len());
+    names.insert(String::from_utf8_lossy(&name[..end]).into_owned());
+    rest = &name[7..];
+  }
+}
+
+/// What the export journal names, for the start-up sweep: the folders its receipts own, the deliveries they are for, and every
+/// `render-*` name any file in the journal mentions, in any state or format.
+struct JournalNames {
+  folders: HashSet<String>,
+  ids: HashSet<String>,
+  mentioned: HashSet<String>,
+}
+
+impl JournalNames {
+  /// None when the journal folder cannot be read whole within its budgets: then no folder can be shown to be unnamed.
+  fn read(journal: &Path, records: &[&HashMap<String, ExportDelivery>]) -> Option<Self> {
+    let mut named = Self { folders: HashSet::new(), ids: HashSet::new(), mentioned: HashSet::new() };
+    for delivery in records.iter().flat_map(|records| records.values()) {
+      named.ids.insert(delivery.id.to_ascii_lowercase());
+      let cwd = delivery.render_job.as_ref().and_then(|job| job.cwd.as_deref());
+      for path in delivery.render_scratch.as_ref().map(|scratch| scratch.path.as_str()).into_iter().chain(cwd) {
+        named.folders.insert(Supervisor::workspace_key(Path::new(path)));
+      }
+    }
+    let (mut count, mut total) = (0usize, 0u64);
+    for entry in std::fs::read_dir(journal).ok()? {
+      count += 1;
+      if count > EXPORT_JOURNAL_ENTRY_LIMIT + 1 { return None; }
+      let path = entry.ok()?.path();
+      let metadata = std::fs::symlink_metadata(&path).ok()?;
+      if !metadata.is_file() || !not_a_link(&metadata) { return None; }
+      let mut text = Vec::new();
+      std::fs::File::open(&path).ok()?.take(EXPORT_JOURNAL_TRANSIENT_BYTES + 1).read_to_end(&mut text).ok()?;
+      total = total.saturating_add(text.len() as u64);
+      if total > EXPORT_JOURNAL_TRANSIENT_BYTES { return None; }
+      mentioned_render_folders(&text, &mut named.mentioned);
+    }
+    Some(named)
+  }
+
+  fn names(&self, folder: &Path) -> bool {
+    let Some(name) = folder.file_name().and_then(|name| name.to_str()).map(str::to_ascii_lowercase) else { return true };
+    let made_for = name.strip_prefix("render-").map(|rest| rest.match_indices('-').map(|(at, _)| &rest[..at]).chain([rest])
+      .any(|id| self.ids.contains(id))).unwrap_or(true);
+    made_for || self.mentioned.contains(&name) || self.folders.contains(&Supervisor::workspace_key(folder))
+  }
+}
 
 // A persisted plan may have created its entry even when confirmation failed.
 struct InitialEntryCharge(Option<workspace::Charge>);
@@ -1682,12 +1805,66 @@ impl Supervisor {
     }
     cleanup_receipt_temporaries(journal)?;
     check_journal_capacity(journal, None, 0, None)?;
+    // Before the work area is charged to the export budget, so what it removes is never counted.
+    let sweep = self.sweep_unused_render_folders(&root, &[&loaded, &*deliveries]);
+    log::info!("unused render folders: removed {} ({} bytes), {} could not be removed{}", sweep.removed, sweep.bytes, sweep.failed,
+      if sweep.skipped { "; none more while a job or an export copy runs" } else { "" });
     self.account_payload_workspace(&loaded)?;
     *deliveries = loaded;
     drop(_journal);
     drop(deliveries);
     self.export_root = Some(root);
     Ok(self)
+  }
+
+  /// Removes what exports left in the export work area that the app can no longer use (art-daddy/backlog#861): a crashed export
+  /// can leave gigabytes there that nothing shows and nothing else removes. A folder goes only when every rule holds: it is a
+  /// folder directly inside the work area (itself no link) and its name starts `render-`; neither it nor anything in it is a
+  /// link, a junction or another reparse point (each read without following it); no file in the export journal names it, in
+  /// any state; no job and no export copy is running; and nothing in it has changed for `UNUSED_RENDER_FOLDER_AGE`. Start-up
+  /// runs it once, holding the journal, and reads at most `UNUSED_RENDER_FOLDER_ENTRIES` entries. A folder that cannot be
+  /// removed is counted and left for the next start-up, and the sweep goes on; nothing here fails start-up.
+  fn sweep_unused_render_folders(&self, journal: &Path, records: &[&HashMap<String, ExportDelivery>]) -> RenderSweep {
+    let mut sweep = RenderSweep::default();
+    let busy = || !self.copying.lock().unwrap_or_else(|error| error.into_inner()).is_empty() ||
+      self.lock().jobs.values().any(|job| job.state != JobState::Exited);
+    if busy() { sweep.skipped = true; return sweep; }
+    let Ok(arena) = self.infrastructure.scratch_arena() else { return sweep };
+    if !plain_directory(arena) || !arena.parent().is_some_and(plain_directory) { return sweep; }
+    let Ok(listing) = std::fs::read_dir(arena) else { return sweep };
+    // In name order, so that the order a filesystem lists in does not decide what a start-up does (in a work area of up to 4096
+    // entries: past that, the first 4096 listed are the ones looked at).
+    let mut names = listing.take(4096).filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+      .filter(|name| name.starts_with("render-")).collect::<Vec<_>>();
+    names.sort();
+    let mut journal_names = None;
+    let mut budget = UNUSED_RENDER_FOLDER_ENTRIES;
+    let now = SystemTime::now();
+    for name in names {
+      let folder = arena.join(&name);
+      if !plain_directory(&folder) { continue; }
+      let Some(named) = journal_names.get_or_insert_with(|| JournalNames::read(journal, records)) else { return sweep };
+      if named.names(&folder) { continue; }
+      let Some((newest, bytes)) = unused_folder_contents(&folder, &mut budget) else {
+        if budget == 0 { break; }
+        continue;
+      };
+      if !now.duration_since(newest).is_ok_and(|age| age >= UNUSED_RENDER_FOLDER_AGE) { continue; }
+      if busy() { sweep.skipped = true; return sweep; }
+      if !plain_directory(&folder) { continue; }
+      match std::fs::remove_dir_all(&folder) {
+        Ok(()) => {
+          sweep.removed += 1;
+          sweep.bytes = sweep.bytes.saturating_add(bytes);
+          self.workspace.release_root(&Self::workspace_key(&folder));
+        }
+        Err(error) => {
+          sweep.failed += 1;
+          log::warn!("an unused render folder could not be removed: {error}");
+        }
+      }
+    }
+    sweep
   }
 
   pub fn with_export_work_root(mut self, root: PathBuf) -> Result<Self, String> {
@@ -2712,14 +2889,26 @@ impl Supervisor {
   }
 
   pub fn copy_delivery(&self, id: &str) -> Result<(), String> {
-    self.copy_delivery_after_sync(id, || Ok(()))
+    self.copy_delivery_after_sync(id, || Ok(()), |_| {})
   }
 
-  fn copy_delivery_after_sync(&self, id: &str, before_completion_record: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+  /// Wakes the pages waiting for a copy to settle. Their wait reads the copy set and the job's state under the copy set's lock,
+  /// so the wake takes that lock: a page that has read "still running" is then either already waiting or not yet past its
+  /// read, and cannot miss the wake (art-daddy/backlog#981).
+  fn wake_copy_joiners(&self) {
+    let _copying = self.copying.lock().unwrap_or_else(|error| error.into_inner());
+    self.copy_settled.notify_all();
+  }
+
+  fn copy_delivery_after_sync(&self, id: &str, before_completion_record: impl FnOnce() -> Result<(), String>,
+    at: impl Fn(CopyStep)) -> Result<(), String> {
     let pending = self.deliveries.lock().map_err(|error| error.to_string())?.get(id)
       .is_some_and(|entry| matches!(entry.source, DeliverySource::Copy { .. }) && entry.state == "prepared" && !entry.producer_complete);
-    let _capacity = if pending { Some(self.claim_export_output(id)?) } else { None };
-    let (delivery, view) = {
+    // Asked before the copy's state is read again under its lock, so the copy may have completed or ended meanwhile: the claim's
+    // refusal then belongs to a page that would produce it, and a page that joins or finds it settled gets its outcome
+    // (art-daddy/backlog#981).
+    let capacity = pending.then(|| { at(CopyStep::FoundPending); self.claim_export_output(id) });
+    let (delivery, view, _capacity) = {
       let mut entries = self.deliveries.lock().map_err(|error| error.to_string())?;
       self.account_workspace(&entries)?;
       let entry = entries.get_mut(id).ok_or("unknown copy intent")?;
@@ -2729,6 +2918,7 @@ impl Supervisor {
       if copying.contains(id) || self.lock().jobs.get(id).is_some_and(|job| job.state == JobState::Running) {
         drop(entries);
         while copying.contains(id) || self.lock().jobs.get(id).is_some_and(|job| job.state == JobState::Running) {
+          at(CopyStep::Waiting);
           copying = self.copy_settled.wait(copying).map_err(|error| error.to_string())?;
         }
         drop(copying);
@@ -2739,9 +2929,12 @@ impl Supervisor {
       }
       if entry.producer_complete { drop(copying); return self.require_completed_producer(entry); }
       if entry.state != "prepared" { return Err("copy intent was already settled".into()); }
+      // This page produces the copy, so it must hold the output claim it asked for; a copy found pending only now (its entry
+      // made again under the same id since the first read) has none and is started again rather than produced without it.
+      let capacity = capacity.ok_or("copy intent changed while this copy was starting; start it again")??;
       self.record_execution_clock(entry, false)?;
       copying.insert(id.to_string());
-      (entry.clone(), self.retain_copy_job(entry, JobState::Running)?)
+      (entry.clone(), self.retain_copy_job(entry, JobState::Running)?, capacity)
     };
     struct CopyGuard<'a>(&'a Supervisor, String);
     impl Drop for CopyGuard<'_> {
@@ -2749,7 +2942,7 @@ impl Supervisor {
         self.0.copying.lock().unwrap_or_else(|error| error.into_inner()).remove(&self.1);
         self.0.finish_copy_job(&self.1);
         self.0.finish_output_claim(&self.1);
-        self.0.copy_settled.notify_all();
+        self.0.wake_copy_joiners();
       }
     }
     let _guard = CopyGuard(self, id.to_string());
@@ -3561,6 +3754,10 @@ pub async fn jobs_copy_export(jobs: tauri::State<'_, Supervisor>, id: String) ->
 mod export_delivery_tests {
   #[cfg(windows)]
   mod windows_crash;
+
+  /// How long a test waits for the event that orders it. Only a hang reaches it: a loaded machine can stall a thread for
+  /// seconds, so a test never reads a short wait running out as the ordering it means (art-daddy/backlog#981, #905).
+  const HANG: std::time::Duration = std::time::Duration::from_secs(120);
 
   fn scratch_writer(path: &Path, used: u64, limit: u64) -> Result<ScratchOutput, String> {
     let workspace = Workspace::new(EXPORT_WORKSPACE_PAYLOAD_BYTES);
@@ -6018,7 +6215,7 @@ mod export_delivery_tests {
           observed.lock().unwrap().push(view.clone());
           if view.state == JobState::Running {
             started.send(()).unwrap();
-            gate.lock().unwrap().recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+            gate.lock().unwrap().recv_timeout(HANG).unwrap();
           }
         }
       })).with_export_root(dir.path().join("journal")).unwrap();
@@ -6029,25 +6226,30 @@ mod export_delivery_tests {
       let first_owner = jobs.clone();
       let first_id = delivery.id.clone();
       let first = std::thread::spawn(move || first_owner.copy_delivery(&first_id));
-      running.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+      running.recv_timeout(HANG).unwrap();
       assert_eq!(jobs.list()[0].state, JobState::Running);
       assert!(jobs.complete_delivery(&delivery.id).is_err());
-      let (finished, result) = std::sync::mpsc::channel();
+      // The second page tells when it waits for the original producer, and its outcome, on one channel: what comes first says
+      // whether it waited, however long the machine takes to get it there.
+      let (events, joining) = std::sync::mpsc::channel();
+      let waiting = events.clone();
       let second_owner = jobs.clone();
       let second_id = delivery.id.clone();
       let second = std::thread::spawn(move || {
-        let outcome = second_owner.copy_delivery(&second_id);
-        finished.send(outcome.clone()).unwrap();
+        let outcome = second_owner.copy_delivery_after_sync(&second_id, || Ok(()), move |step| {
+          if step == CopyStep::Waiting { let _ = waiting.send(None); }
+        });
+        let _ = events.send(Some(outcome.clone()));
         outcome
       });
-      let early = result.recv_timeout(std::time::Duration::from_millis(100));
+      let first_event = joining.recv_timeout(HANG).expect("the second page neither waited nor returned");
+      assert!(first_event.is_none(), "joining must wait for the original producer, not return {first_event:?}");
       if cancelled { assert!(jobs.cancel_delivery(&delivery.id).unwrap()); }
       release.send(()).unwrap();
       let original = first.join().unwrap();
       let joined = second.join().unwrap();
-      assert!(matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)), "joining must wait for the original producer");
-      assert_eq!(original.is_ok(), !cancelled);
-      assert_eq!(joined.is_ok(), !cancelled);
+      assert_eq!(original.is_ok(), !cancelled, "{original:?}");
+      assert_eq!(joined.is_ok(), !cancelled, "{joined:?}");
       assert_eq!(jobs.list()[0].state, JobState::Exited);
       assert_eq!(jobs.list()[0].killed, cancelled);
       assert_eq!(observations.lock().unwrap().iter().filter(|view| view.state == JobState::Running).count(), 1);
@@ -6076,19 +6278,71 @@ mod export_delivery_tests {
       DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_source".into() }).unwrap();
     jobs.copy_delivery(&delivery.id).unwrap();
     jobs.lock().jobs.get_mut(&delivery.id).unwrap().state = JobState::Running;
-    let (finished, result) = std::sync::mpsc::channel();
+    let (events, joining) = std::sync::mpsc::channel();
+    let waiting = events.clone();
     let next_page = jobs.clone();
     let id = delivery.id.clone();
-    let joined = std::thread::spawn(move || { finished.send(next_page.copy_delivery(&id)).unwrap(); });
-    let early = result.recv_timeout(std::time::Duration::from_millis(100));
+    let joined = std::thread::spawn(move || {
+      let outcome = next_page.copy_delivery_after_sync(&id, || Ok(()), move |step| {
+        if step == CopyStep::Waiting { let _ = waiting.send(None); }
+      });
+      events.send(Some(outcome)).unwrap();
+    });
+    let first_event = joining.recv_timeout(HANG).expect("the next page neither waited nor returned");
+    assert!(first_event.is_none(), "durable bytes alone do not finish the running job, yet the next page returned {first_event:?}");
     jobs.finish_copy_job(&delivery.id);
-    jobs.copy_settled.notify_all();
+    jobs.wake_copy_joiners();
     joined.join().unwrap();
-    assert!(matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)), "durable bytes alone do not finish the running job");
-    result.recv_timeout(std::time::Duration::from_secs(1)).unwrap().unwrap();
+    joining.try_iter().flatten().next().expect("the next page told no outcome").unwrap();
     jobs.verify_delivery(&delivery.id).unwrap();
     jobs.publish_delivery(&delivery.id).unwrap();
     assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), std::fs::read(&source).unwrap());
+  }
+  // art-daddy/backlog#981: a page finds the copy still to do, and before it asks for the copy's output claim another page makes
+  // the copy (or the person cancels it). The claim's refusal is meant for a page that would make the copy; this page gets the
+  // copy's own outcome.
+  #[test]
+  fn a_page_that_found_the_copy_pending_gets_its_outcome_when_it_settles_first() {
+    for cancelled in [false, true] {
+      let dir = tempfile::tempdir().unwrap();
+      let source = dir.path().join("source.wav");
+      std::fs::write(&source, b"copy made while the late page was held").unwrap();
+      let jobs = owner(&dir.path().join("journal"));
+      let delivery = jobs.prepare_delivery("copy-late-join".into(), "original-project".into(),
+        dir.path().join("copy.partial").to_string_lossy().into(), dir.path().join("copy.wav").to_string_lossy().into(),
+        DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_source".into() }).unwrap();
+      std::fs::write(&delivery.dest_path, b"previous destination").unwrap();
+      let (found, pending) = std::sync::mpsc::channel();
+      let (resume, gate) = std::sync::mpsc::channel::<()>();
+      let late_owner = jobs.clone();
+      let late_id = delivery.id.clone();
+      let late = std::thread::spawn(move || late_owner.copy_delivery_after_sync(&late_id, || Ok(()), move |step| {
+        if step == CopyStep::FoundPending {
+          found.send(()).unwrap();
+          gate.recv_timeout(HANG).unwrap();
+        }
+      }));
+      pending.recv_timeout(HANG).expect("the late page never found the copy pending");
+      if cancelled { assert!(jobs.cancel_delivery(&delivery.id).unwrap()); }
+      else { jobs.copy_delivery(&delivery.id).unwrap(); }
+      resume.send(()).unwrap();
+      let outcome = late.join().unwrap();
+      let job = jobs.list().into_iter().find(|view| view.id == delivery.id).unwrap();
+      assert_eq!(job.state, JobState::Exited);
+      if cancelled {
+        assert_eq!(outcome, Err("copy intent was cancelled or failed".to_string()));
+        assert!(job.killed);
+        assert!(jobs.verify_delivery(&delivery.id).is_err());
+        assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"previous destination");
+      } else {
+        assert_eq!(outcome, Ok(()), "the copy succeeded, so the page that joined it must too");
+        assert_eq!(job.code, Some(0));
+        jobs.verify_delivery(&delivery.id).unwrap();
+        jobs.publish_delivery(&delivery.id).unwrap();
+        assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"copy made while the late page was held");
+      }
+      assert_eq!(std::fs::read(&source).unwrap(), b"copy made while the late page was held");
+    }
   }
   #[test]
   fn queued_native_copy_cancel_and_failure_retire_without_writing() {
@@ -6175,7 +6429,7 @@ mod export_delivery_tests {
       std::fs::remove_dir_all(&root).unwrap();
       std::fs::write(&root, b"journal unavailable").unwrap();
       Ok(())
-    }).is_err());
+    }, |_| {}).is_err());
     assert_eq!(std::fs::read(&delivery.stage_path).unwrap(), b"admitted library bytes");
     assert_eq!(jobs.list()[0].state, JobState::Exited);
     assert_ne!(jobs.list()[0].code, Some(0));
@@ -8217,7 +8471,7 @@ mod export_delivery_tests {
         assert!(jobs.recover_exports().is_empty());
         assert_eq!(jobs.delivery_list()[0].recovery_attempts, 1);
       } else { jobs.submit(spec).unwrap(); }
-      let ended = receiver.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+      let ended = receiver.recv_timeout(HANG).unwrap();
       let diagnostics = {
         let state = jobs.lock();
         let job = &state.jobs[&delivery.id];
@@ -8260,7 +8514,10 @@ mod export_delivery_tests {
           sender.send(waiting.stage_render_scratch(&queued_id,
             vec![RenderScratchFile { name: "filter.ffgraph".into(), content: "null".into() }], vec![])).unwrap();
         });
-        let prepared = receiver.recv_timeout(std::time::Duration::from_secs(2));
+        // art-daddy/backlog#905: the completed output gave up its claim before its end was told (`finish`), so the other project's
+        // staging only waits for its own disk work; a claim kept until acknowledgement holds it until the deadline, which only that
+        // hang reaches.
+        let prepared = receiver.recv_timeout(HANG);
         if prepared.is_err() {
           jobs.cancel_delivery(&delivery.id).unwrap();
           jobs.complete_delivery(&delivery.id).unwrap();
@@ -9120,5 +9377,229 @@ mod tests {
       else if started != expected { failures.push(format!("{missing}: {started} steps started, {expected} expected")); }
     }
     assert!(failures.is_empty(), "{failures:#?}");
+  }
+
+  // art-daddy/backlog#861: start-up removes a render folder from the export work area only when every rule holds. Each test
+  // builds the folders on the real filesystem, makes them look old by setting their times, and starts the journal the way the
+  // app starts it.
+
+  /// Sets an entry's own modification and access times `hours` back: a link's own, never those of what it points to.
+  fn backdate(path: &Path, hours: u64) {
+    let when = SystemTime::now() - std::time::Duration::from_secs(hours * 60 * 60);
+    #[cfg(windows)]
+    {
+      use std::os::windows::fs::OpenOptionsExt;
+      use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_WRITE_ATTRIBUTES};
+      std::fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path).unwrap().set_times(std::fs::FileTimes::new().set_modified(when).set_accessed(when)).unwrap();
+    }
+    #[cfg(unix)]
+    {
+      use std::os::unix::ffi::OsStrExt;
+      let time = libc::timespec { tv_sec: when.duration_since(UNIX_EPOCH).unwrap().as_secs() as libc::time_t, tv_nsec: 0 };
+      let path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+      let result = unsafe { libc::utimensat(libc::AT_FDCWD, path.as_ptr(), [time, time].as_ptr(), libc::AT_SYMLINK_NOFOLLOW) };
+      assert_eq!(result, 0, "{}", std::io::Error::last_os_error());
+    }
+  }
+
+  /// Backdates a folder and everything in it, the deepest first so that nothing set later moves an earlier time. A link is
+  /// backdated itself and never entered.
+  fn backdate_tree(root: &Path, hours: u64) {
+    let mut found = vec![root.to_path_buf()];
+    let mut index = 0;
+    while index < found.len() {
+      let path = found[index].clone();
+      index += 1;
+      if std::fs::symlink_metadata(&path).unwrap().is_dir() {
+        found.extend(std::fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().path()));
+      }
+    }
+    for path in found.iter().rev() { backdate(path, hours); }
+  }
+
+  /// Every entry under a folder with each file's bytes, read without entering links.
+  fn tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+    let mut pending = vec![root.to_path_buf()];
+    let mut found = Vec::new();
+    while let Some(directory) = pending.pop() {
+      for entry in std::fs::read_dir(&directory).unwrap() {
+        let path = entry.unwrap().path();
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        if metadata.is_dir() { pending.push(path.clone()); }
+        found.push((path.strip_prefix(root).unwrap().to_path_buf(), metadata.is_file().then(|| std::fs::read(&path).unwrap())));
+      }
+    }
+    found.sort();
+    found
+  }
+
+  /// A render folder as an export leaves one: a segment beside the streamed engine's folder with a part in it, 1024 bytes.
+  fn render_folder(parent: &Path, name: &str) -> PathBuf {
+    let folder = parent.join(name);
+    std::fs::create_dir_all(folder.join("native-stream-0")).unwrap();
+    std::fs::write(folder.join("seg0.nut"), [7u8; 1000]).unwrap();
+    std::fs::write(folder.join("native-stream-0").join("part.nut"), [9u8; 24]).unwrap();
+    folder
+  }
+
+  /// Links named `link` to the folder `target`: a junction on Windows and, where this account may make one, a symbolic link
+  /// beside it; a symbolic link elsewhere.
+  fn folder_links(link: &Path, target: &Path) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+      let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(link).arg(target)
+        .stdout(std::process::Stdio::null()).status().unwrap();
+      assert!(made.success(), "no junction at {}", link.display());
+      let symbolic = link.with_file_name(format!("{}-symbolic", link.file_name().unwrap().to_string_lossy()));
+      let mut links = vec![link.to_path_buf()];
+      if std::os::windows::fs::symlink_dir(target, &symbolic).is_ok() { links.push(symbolic); }
+      links
+    }
+    #[cfg(unix)]
+    {
+      std::os::unix::fs::symlink(target, link).unwrap();
+      vec![link.to_path_buf()]
+    }
+  }
+
+  /// Starts the export journal under `dir` as the app does at launch, which is where the sweep runs.
+  fn start_exports(dir: &Path, spawner: Arc<dyn Spawner>) -> Result<Supervisor, String> {
+    Supervisor::new(spawner, Arc::new(|_| {})).with_export_work_root(dir.join("work"))?.with_export_root(dir.join("journal"))
+  }
+
+  #[test]
+  fn start_up_removes_an_old_render_folder_no_receipt_names_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let arena = dir.path().join("work").join("exports");
+    let jobs = start_exports(dir.path(), Arc::new(Fake::default())).unwrap();
+    // Two exports' own folders, which their receipts name: one still prepared, one failed and kept until its cleanup.
+    let owned = ["sweep-prepared", "sweep-failed"].map(|id| {
+      jobs.prepare_delivery(id.into(), "project".into(), dir.path().join(format!("{id}.partial")).to_string_lossy().into(),
+        dir.path().join(format!("{id}.mp4")).to_string_lossy().into(), DeliverySource::Render { paths: vec![] }).unwrap();
+      PathBuf::from(jobs.stage_render_scratch(id, vec![RenderScratchFile { name: "graph.ffgraph".into(), content: "graph".into() }], vec![]).unwrap())
+    });
+    jobs.fail_delivery("sweep-failed").unwrap();
+    drop(jobs);
+    let fresh = render_folder(&arena, "render-fresh-orphan");
+    let touched = render_folder(&arena, "render-touched-orphan");
+    let unprefixed = render_folder(&arena, "rendered-orphan");
+    // Only the work area's own top level: not one beside the work area, nor one inside another folder.
+    let beside = render_folder(&dir.path().join("work"), "render-beside-orphan");
+    render_folder(&unprefixed, "render-nested-orphan");
+    // Made for a delivery the journal still has a receipt for, and named in a journal file no receipt loader reads.
+    let same_delivery = render_folder(&arena, "render-sweep-prepared-0000000000000000");
+    let mentioned = render_folder(&arena, "render-mentioned-orphan");
+    std::fs::write(dir.path().join("journal").join("kept-aside.txt"), mentioned.join("seg0.nut").to_string_lossy().as_bytes()).unwrap();
+    let old = render_folder(&arena, "render-old-orphan");
+    for folder in owned.iter().chain([&touched, &unprefixed, &beside, &same_delivery, &mentioned, &old]) { backdate_tree(folder, 48); }
+    // One file deep inside changed an hour ago, while the folder and the folder around the file look two days old.
+    std::fs::write(touched.join("native-stream-0").join("part.nut"), b"changed an hour ago").unwrap();
+    backdate(&touched.join("native-stream-0").join("part.nut"), 1);
+    backdate(&touched.join("native-stream-0"), 48);
+    backdate(&touched, 48);
+    let kept: Vec<_> = owned.iter().chain([&fresh, &touched, &unprefixed, &beside, &same_delivery, &mentioned])
+      .map(|folder| (folder.clone(), tree(folder))).collect();
+    let jobs = start_exports(dir.path(), Arc::new(Fake::default())).unwrap();
+    assert!(!old.exists(), "an old render folder that no receipt names was left");
+    let removed: Vec<_> = kept.iter().filter(|(folder, _)| !folder.exists()).map(|(folder, _)| folder.display().to_string()).collect();
+    assert!(removed.is_empty(), "removed: {removed:#?}");
+    for (folder, before) in &kept { assert_eq!(&tree(folder), before, "{} changed", folder.display()); }
+    // The failed export's folder is still its own: its cleanup removes it.
+    jobs.complete_delivery("sweep-failed").unwrap();
+    assert!(!owned[1].exists());
+    assert!(owned[0].join("graph.ffgraph").is_file());
+  }
+
+  #[test]
+  fn start_up_never_removes_a_link_or_anything_reached_through_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let arena = dir.path().join("work").join("exports");
+    // A person's own folder outside the work area, named like a render folder and old enough to look abandoned.
+    let theirs = render_folder(&dir.path().join("elsewhere"), "render-final");
+    std::fs::create_dir_all(&arena).unwrap();
+    let links = folder_links(&arena.join("render-link-out"), &theirs);
+    let holder = render_folder(&arena, "render-holds-link");
+    let inner = folder_links(&holder.join("inner-link"), &theirs);
+    let file = arena.join("render-file");
+    std::fs::write(&file, b"a file named like a render folder").unwrap();
+    let old = render_folder(&arena, "render-old-orphan");
+    for folder in [&theirs, &holder, &old] { backdate_tree(folder, 48); }
+    for path in links.iter().chain(&inner).chain([&file]) { backdate(path, 48); }
+    let (their_tree, holder_tree) = (tree(&theirs), tree(&holder));
+    // The file and the links in the work area keep exports refused (a rule of its own, after the sweep); the sweep still ran.
+    let _ = start_exports(dir.path(), Arc::new(Fake::default()));
+    assert!(!old.exists(), "the sweep did not run");
+    for link in links.iter().chain(&inner) { assert!(std::fs::symlink_metadata(link).is_ok(), "{} was removed", link.display()); }
+    assert_eq!(tree(&holder), holder_tree);
+    assert_eq!(tree(&theirs), their_tree);
+    assert_eq!(std::fs::read(&file).unwrap(), b"a file named like a render folder");
+  }
+
+  #[test]
+  fn a_work_area_that_is_itself_a_link_is_never_swept() {
+    let dir = tempfile::tempdir().unwrap();
+    let theirs = dir.path().join("elsewhere");
+    let old = render_folder(&theirs, "render-old-orphan");
+    backdate_tree(&theirs, 48);
+    std::fs::create_dir_all(dir.path().join("work")).unwrap();
+    folder_links(&dir.path().join("work").join("exports"), &theirs);
+    let before = tree(&theirs);
+    let _ = start_exports(dir.path(), Arc::new(Fake::default()));
+    assert!(old.is_dir());
+    assert_eq!(tree(&theirs), before);
+  }
+
+  #[test]
+  fn nothing_is_removed_while_an_export_or_a_copy_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("journal");
+    let fake = Arc::new(Fake::default());
+    let jobs = start_exports(dir.path(), fake.clone()).unwrap();
+    let delivery = jobs.prepare_delivery("sweep-running".into(), "project".into(), dir.path().join("sweep-running.partial").to_string_lossy().into(),
+      dir.path().join("sweep-running.mp4").to_string_lossy().into(), DeliverySource::Render { paths: vec![] }).unwrap();
+    jobs.submit(JobSpec { id: delivery.id.clone(), lane: EXPORT_LANE.into(), program: "ffmpeg".into(), args: vec![delivery.stage_path.clone()],
+      steps: vec![], cwd: None, meta: serde_json::json!({ "kind": "export" }) }).unwrap();
+    assert_eq!(state(&jobs, &delivery.id).state, JobState::Running);
+    let old = render_folder(&dir.path().join("work").join("exports"), "render-old-orphan");
+    backdate_tree(&old, 48);
+    let before = tree(&old);
+    let sweep = |jobs: &Supervisor| {
+      let held = jobs.deliveries.lock().unwrap();
+      let records = [&*held];
+      jobs.sweep_unused_render_folders(&root, &records)
+    };
+    let skipped = RenderSweep { skipped: true, ..RenderSweep::default() };
+    assert_eq!(sweep(&jobs), skipped);
+    // The start-up path, on a supervisor whose export is running, leaves it too.
+    jobs.clone().with_export_root(root.clone()).unwrap();
+    assert_eq!(tree(&old), before);
+    fake.emit(&delivery.id, ProcEvent::Exit(Some(0)));
+    assert_eq!(state(&jobs, &delivery.id).state, JobState::Exited);
+    jobs.copying.lock().unwrap().insert(delivery.id.clone());
+    assert_eq!(sweep(&jobs), skipped);
+    assert_eq!(tree(&old), before);
+    jobs.copying.lock().unwrap().remove(&delivery.id);
+    assert_eq!(sweep(&jobs), RenderSweep { removed: 1, bytes: 1024, failed: 0, skipped: false });
+    assert!(!old.exists());
+  }
+
+  #[test]
+  fn a_folder_that_cannot_be_removed_is_left_and_the_sweep_goes_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let arena = dir.path().join("work").join("exports");
+    // The sweep takes folders in name order, so the held folder comes first and the one after it shows the sweep went on.
+    let held = render_folder(&arena, "render-a-held");
+    let old = render_folder(&arena, "render-b-old");
+    for folder in [&held, &old] { backdate_tree(folder, 48); }
+    let blocker = super::export_delivery_tests::CleanupBlocker::open(&held.join("seg0.nut"));
+    start_exports(dir.path(), Arc::new(Fake::default())).unwrap();
+    assert!(!old.exists(), "the sweep stopped at the folder it could not remove");
+    assert_eq!(std::fs::read(held.join("seg0.nut")).unwrap(), [7u8; 1000]);
+    // Once nothing holds it, a later start-up removes it. The failed attempt changed it, so it waits its 24 hours again first.
+    drop(blocker);
+    backdate_tree(&held, 48);
+    start_exports(dir.path(), Arc::new(Fake::default())).unwrap();
+    assert!(!held.exists());
   }
 }

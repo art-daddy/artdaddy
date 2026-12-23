@@ -31,13 +31,36 @@
 # reports a death by signal N as exit code N*256, and git reads only the low byte, 0 (art-daddy/backlog#642). So no
 # signal this shell can catch may end it. Whatever ran `git push` being stopped closes the pipe this hook writes to:
 # with SIGPIPE ignored, the next write only fails and the hook carries on to its own verdict. A hang-up, Ctrl+C,
-# Ctrl+\ or a termination ends it as a failure. SIGKILL cannot be caught: `kill -9` of this shell still lets the push
-# through on Windows.
+# Ctrl+\, a termination and every other signal that would end this shell end it as a failure. Only some systems have
+# EMT and PWR: a shell without one skips it inside a condition, so an errexit inherited through SHELLOPTS cannot end
+# the hook there. The real-time signals go by the names the shells give them, RTMIN to RTMAX (32 to 64 on the MSYS and
+# Cygwin runtime), never by number (zsh, which can run as sh, numbers its ZERR and DEBUG traps 32 and 33) and never by
+# what the environment says the shell is. On that runtime one this shell cannot trap refuses the push; elsewhere git
+# reads a death by a signal as a failure anyway, and a system without them (macOS) skips them.
+# What a trap cannot close (art-daddy/backlog#815): SIGKILL cannot be caught, so `kill -9` of this shell still lets the
+# push through on Windows, and so can a signal that arrives while the shell starts, before these lines run.
+# src/test/prePushScope.test.ts sends this hook every signal its shell lists, also with ZSH_VERSION inherited, and runs
+# it under zsh where zsh is and under Bash with errexit inherited.
 trap '' PIPE
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 131' QUIT
 trap 'exit 143' TERM
+trap 'exit 1' ILL TRAP ABRT FPE BUS SEGV SYS ALRM XCPU XFSZ VTALRM PROF USR1 USR2
+trap 'exit 1' EMT 2>/dev/null || :
+trap 'exit 1' PWR 2>/dev/null || :
+case "$(uname -s 2>/dev/null || /usr/bin/uname -s 2>/dev/null)" in
+  MINGW*|MSYS*|CYGWIN*) rt_required=1 ;;
+  *) rt_required=0 ;;
+esac
+for sig in RTMIN RTMIN+1 RTMIN+2 RTMIN+3 RTMIN+4 RTMIN+5 RTMIN+6 RTMIN+7 RTMIN+8 RTMIN+9 RTMIN+10 RTMIN+11 RTMIN+12 \
+  RTMIN+13 RTMIN+14 RTMIN+15 RTMIN+16 RTMAX-15 RTMAX-14 RTMAX-13 RTMAX-12 RTMAX-11 RTMAX-10 RTMAX-9 RTMAX-8 RTMAX-7 \
+  RTMAX-6 RTMAX-5 RTMAX-4 RTMAX-3 RTMAX-2 RTMAX-1 RTMAX; do
+  if ! trap 'exit 1' "$sig" 2>/dev/null && [ "$rt_required" = 1 ]; then
+    echo "[pre-push] this shell cannot trap SIG$sig: git would read a death by it as a pass - push refused."
+    exit 1
+  fi
+done
 
 NL='
 '
