@@ -1,6 +1,7 @@
 // What the Quality / Fast view's settings view hands to onStart when Export is pressed, and what it does at the click: the object (exactly four keys, never a route), the values the person picked on the
 // selects they see, the clamps when the project shrinks under the open view, and the moves made at the click (the speed check told, the old Mode row said to be off screen). The expected objects are written out
-// here (an oracle), never computed by the model. The only boundaries mocked are the ones the dialog tests mock: the app's look at the encoder and the PC the Graphics chip row asks.
+// here (an oracle), never computed by the model. The only boundaries mocked are the ones the dialog tests mock: the app's look at the encoder and the PC the Graphics chip row asks; and this PC's two
+// estimates, a PC that exports in under a minute, so the window opens on Quality.
 import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from "vitest";
@@ -30,6 +31,8 @@ vi.mock("../platform/host", async (importOriginal) => ({
   processorName: vi.fn(),
 }));
 vi.mock("../tools/dataRoot", () => ({ appCacheRoot: async () => "C:/cache" }));
+// Where the window starts is timeline/exportStart.ts's rule: here a PC that exports everything in well under a minute, so it opens on Quality (the rest: ExportSettingsView.start.test.tsx).
+vi.mock("./useExportEstimates", () => import("../test/quickEstimates"));
 vi.mock("../tools/tauri", () => ({
   TauriFs: class {
     async mkdir(): Promise<void> {}

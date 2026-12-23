@@ -73,6 +73,8 @@ vi.mock("../timeline/exportChoice", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../timeline/exportChoice")>()),
   decideExportEncoder: vi.fn(),
 }));
+// Where the window starts is timeline/exportStart.ts's rule: here a PC that exports everything in well under a minute, so it opens on Quality (the rest: ExportSettingsView.start.test.tsx).
+vi.mock("./useExportEstimates", () => import("../test/quickEstimates"));
 
 import MenuBar from "./MenuBar";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
@@ -671,7 +673,7 @@ describe("a Quality export, and an export from the 0.28.0 dialog, run the export
     expect(run.options.exportMode).toBeUndefined();
   });
 
-  it("with the switch on the row is drawn, Quality checked, once per opening, and Fast is never checked by the dialog itself", async () => {
+  it("with the switch on the row is drawn, Quality checked, once per opening, and Fast is never checked by the dialog itself on a PC where Quality takes a minute or less", async () => {
     __setExportFlag("quick_route", true);
     const user = userEvent.setup();
     renderBar();

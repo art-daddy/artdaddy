@@ -1,6 +1,7 @@
 // The Quality | Fast choice of the settings view, as outcomes: through the real view and the real stores, with the same two boundaries mocked as the other view tests (the app's look at the encoder and the PC the
-// Graphics chip row asks). Every expected value is written out here from the owner's table (spec 3.1 and the 13-row table 3.5), never computed by the code under test:
-//  (a) the row at mount and in every state: Quality checked, Fast not, the group named "export choice", no tooltip, no description;
+// Graphics chip row asks) and this PC's two estimates (a PC that exports in under a minute, so the window opens on Quality). Every expected value is written out here from the owner's table (spec 3.1 and the 13-row table 3.5), never computed by the code under test:
+//  (a) the row at mount and in every state: Quality checked at mount on a PC that exports the project in under a minute (where it starts on other PCs: ExportSettingsView.start.test.tsx), Fast not,
+//      the group named "export choice", no tooltip, no description;
 //  (b) Fast picked by click and by keyboard: the lists show Fast's own values;
 //  (c) what `onStart` receives over a table of project shapes and picks, for both choices;
 //  (d) picking a choice resets what the person picked, the already checked one included;
@@ -45,6 +46,8 @@ vi.mock("../platform/host", async (importOriginal) => ({
   processorName: vi.fn(),
 }));
 vi.mock("../tools/dataRoot", () => ({ appCacheRoot: async () => "C:/cache" }));
+// Where the window starts is timeline/exportStart.ts's rule: here a PC that exports everything in well under a minute, so it opens on Quality (the rest: ExportSettingsView.start.test.tsx).
+vi.mock("./useExportEstimates", () => import("../test/quickEstimates"));
 vi.mock("../tools/tauri", () => ({
   TauriFs: class {
     async mkdir(): Promise<void> {}

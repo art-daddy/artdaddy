@@ -1,6 +1,7 @@
 // The lists the Quality / Fast view's settings view offers, and which rows it draws at all, read the way a person reads them: the names of the options in the Resolution select (in the normal view) and in the
 // Frame rate select (behind the door), for every project of the spec's table; the light-compression line behind the door; and everything the view must never draw. The expected words are written out here (an
-// oracle), never read from the words file or computed by the model. The only boundaries mocked are the ones the dialog tests mock: the app's look at the encoder and the PC the Graphics chip row asks.
+// oracle), never read from the words file or computed by the model. The only boundaries mocked are the ones the dialog tests mock: the app's look at the encoder and the PC the Graphics chip row asks;
+// and this PC's two estimates, a PC that exports in under a minute, so the window opens on Quality.
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -29,6 +30,8 @@ vi.mock("../platform/host", async (importOriginal) => ({
   processorName: vi.fn(),
 }));
 vi.mock("../tools/dataRoot", () => ({ appCacheRoot: async () => "C:/cache" }));
+// Where the window starts is timeline/exportStart.ts's rule: here a PC that exports everything in well under a minute, so it opens on Quality (the rest: ExportSettingsView.start.test.tsx).
+vi.mock("./useExportEstimates", () => import("../test/quickEstimates"));
 vi.mock("../tools/tauri", () => ({
   TauriFs: class {
     async mkdir(): Promise<void> {}

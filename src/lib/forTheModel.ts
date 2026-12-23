@@ -59,7 +59,7 @@ export const FOR_THE_MODEL: readonly string[] = [
   "Call manage_project with action='list' to see them",
   "Do this before reading a timeline or making any edit.",
   "Do other work or end your turn; asking again sooner only repeats the answer.",
-  "Leave `resolution`, `quality` and `fps` out unless the person names one; never lower them to speed it up.",
+  "Pass `mode` when the person says which",
   "Never guess how long one takes; when asked, give manage_exports' `time_left_s`.",
   "Say what you started and END your turn.",
   "eta_s (about how long is left) and retry_after_s (the soonest a second look is worth it).",
@@ -107,6 +107,8 @@ export const FOR_THE_MODEL: readonly string[] = [
   "Don't retry that folder: tell the user, and offer to put the files in their Downloads folder instead (leave output_dir out).",
   "wait for it, or check it with manage_exports.",
   "choose a folder and export again",
+  // timeline/exportStart.ts
+  "Ask them once which they want",
   // timeline/exportToolArgs.ts
   "Ask the user which they want.",
   "Ask the user whether to export at Quality (leave mode out).",

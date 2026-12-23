@@ -1,6 +1,7 @@
 // Every opening of the Export dialog starts afresh (the owner's yes, OD-12: this CHANGES 0.28.0, which kept the size, the quality and the frame rate until the app was closed). The settings view is a child that mounts when the
 // dialog opens and unmounts when it closes, so everything it keeps is for one opening: a view mounted again is a new opening. A draw of the same view (no unmount) is not one, and keeps the picks, so that the two can be
-// told apart. The one thing that lives longer is the Graphics chip's own switch, which is the browser's per-PC storage. The only boundaries mocked are the ones the dialog tests mock.
+// told apart. The one thing that lives longer is the Graphics chip's own switch, which is the browser's per-PC storage. The only boundaries mocked are the ones the dialog tests mock, and this PC's two
+// estimates (a PC that exports in under a minute, so every opening starts on Quality).
 import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -30,6 +31,8 @@ vi.mock("../platform/host", async (importOriginal) => ({
   processorName: vi.fn(),
 }));
 vi.mock("../tools/dataRoot", () => ({ appCacheRoot: async () => "C:/cache" }));
+// Where the window starts is timeline/exportStart.ts's rule: here a PC that exports everything in well under a minute, so it opens on Quality (the rest: ExportSettingsView.start.test.tsx).
+vi.mock("./useExportEstimates", () => import("../test/quickEstimates"));
 vi.mock("../tools/tauri", () => ({
   TauriFs: class {
     async mkdir(): Promise<void> {}

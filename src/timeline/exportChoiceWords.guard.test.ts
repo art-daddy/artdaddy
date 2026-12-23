@@ -14,6 +14,7 @@ import { retiredIn } from "../test/retiredNames";
 import * as WORDS from "./exportChoiceWords";
 import {
   choiceLineWords,
+  choiceTimesWords,
   D2_WORDS,
   fastKeepsWords,
   presetMenuWords,
@@ -138,6 +139,7 @@ const NUMBER_BUILDERS = ["describeFigure", "figureNumber", "formatRate", "sizeNa
 /** The builders that embed fixed text: each is probed below through the builder itself. */
 const SENTENCE_BUILDERS = [
   "choiceLineWords",
+  "choiceTimesWords",
   "fastKeepsWords",
   "presetMenuWords",
   "questionButtons",
@@ -218,7 +220,8 @@ const FRAGMENTS: { fragment: string; literals: number; probe: string; builds: st
 ];
 /** The pieces of a builder that are connectors, not sentences: too short or too common to be guarded by counting (the eval prompts say "frames a second" too, other files say "Full quality"), listed so that the
  *  scan of the words file knows every literal it holds. `rateEntry` writes `N fps`; the figure's `x`; the line under the choice joins its clauses with `Full `, `, up to `, ` at `, ` frames a second`,
- *  `, about ` and ` faster`; the question's ` faster.`; the typeof check and the choice values are code. A test below holds that every connector is still a literal of the words file. */
+ *  `, about ` and ` faster`; the question's ` faster.`; the line of both times names a size with ` in `; the typeof check and the choice values are code. A test below holds that every connector is
+ *  still a literal of the words file. */
 const CONNECTORS = [
   " x ",
   " fps",
@@ -229,6 +232,7 @@ const CONNECTORS = [
   ", about ",
   " faster",
   " faster.",
+  " in ",
   "x",
   "number",
   "a",
@@ -418,7 +422,7 @@ describe("T16 (2) no D2 component carries a D2 word", () => {
     }
   });
 
-  it("never imports dialogEstimate: the D2 view says no time and no size", () => {
+  it("never imports dialogEstimate: the times the view gives are the rule's (timeline/exportStart.ts), never the older dialog's estimate", () => {
     for (const file of presentComponents()) {
       const source = parse(path.join(SRC, file));
       const found: string[] = [];
@@ -571,6 +575,17 @@ describe("T16 (4) no word of the dialog carries a retired name, except the two s
       ...questionButtons("a"),
       ...questionButtons("b"),
       questionWords("a", 4),
+      ...(["guess", "pc-scaled", "same-kind"] as const).flatMap((basis) =>
+        [false, true].map((pick) =>
+          choiceTimesWords({
+            quality: { time: "about 12 min", size: "4K" },
+            fast: { time: "about 6 min", size: "1080p" },
+            qualitySize: pick,
+            basis,
+            pick,
+          }),
+        ),
+      ),
     ];
     expect(written.filter((text) => retiredIn(text).length > 0)).toEqual([]);
   });

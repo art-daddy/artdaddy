@@ -4,8 +4,8 @@ import type { Choice } from "../timeline/exportChoiceView";
 import { D2_WORDS } from "../timeline/exportChoiceWords";
 
 export interface ChoiceRowProps {
-  /** The selected choice: the checked radio follows it. */
-  choice: Choice;
+  /** The selected choice: the checked radio follows it. Null: neither is checked (the person picks). */
+  choice: Choice | null;
   /** A pick of either radio. Called from onChange and from onClick, because picking the radio that is already checked fires a click but no change: the handler must be idempotent. */
   onPick: (choice: Choice) => void;
 }

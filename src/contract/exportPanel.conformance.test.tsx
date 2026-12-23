@@ -2,7 +2,8 @@
 // advanced settings under an "advanced" param object ... make sure the default values of all settings are specified"). This guard walks both from their real sources, the window as it
 // renders (the real ExportDialog with `quickRoute`, on a PC with a graphics chip so that every row is drawn, and on projects of other sizes and rates) and the tool as the catalog gives it to
 // the model, and fails on drift either way:
-//  - the window's Quality | Fast toggle is the tool's top-level `mode`, value for value, and the choice the window opens on is the default `mode` states;
+//  - the window's Quality | Fast toggle is the tool's top-level `mode`, value for value, and the choice the window opens on, on a PC where Quality takes a minute or less (Quality, for every
+//    project: timeline/exportStart.ts), is the default `mode` states (where it opens elsewhere, a plain call starts the same: timeline/exportItems.plainCall.test.ts);
 //  - every row behind the window's "Advanced settings" door is one key of `advanced`, named by its label (lower case, a space written `_`), `advanced` has no key the window lacks, and nothing
 //    the window shows is a top-level argument;
 //  - every entry a row offers is a value its key takes, and a call with it reaches the exporter as that entry (`readExportCall`, the registry's door); a list's values are the union of what
@@ -49,6 +50,8 @@ vi.mock("../tools/tauri", () => ({
     async remove(): Promise<void> {}
   },
 }));
+// Where the window starts is timeline/exportStart.ts's rule: here a PC that exports everything in well under a minute, so it opens on Quality (the rest: ExportSettingsView.start.test.tsx).
+vi.mock("../components/useExportEstimates", () => import("../test/quickEstimates"));
 
 // The chip row's first look runs the real chip test, whose modules load on first use.
 configure({ asyncUtilTimeout: 10_000 });
@@ -285,7 +288,7 @@ const naming = (value: unknown): RegExp =>
     : new RegExp(`(^|[^\\w.])${escaped(String(value))}([^\\w.]|$)`);
 
 describe("the export tool's `mode` and `advanced` are the Export window's settings, one for one", () => {
-  it("draws the Quality | Fast toggle as the one setting outside the door: it is `mode`, value for value, and the window opens on the default `mode` states", async () => {
+  it("draws the Quality | Fast toggle as the one setting outside the door: it is `mode`, value for value, and on a PC where Quality takes a minute or less the window opens on the default `mode` states", async () => {
     await openOn(UHD60, true);
     const toggle = choiceGroup();
     expect(toggle.getAttribute("role")).toBe("radiogroup");

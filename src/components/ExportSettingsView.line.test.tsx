@@ -35,6 +35,8 @@ vi.mock("../platform/host", async (importOriginal) => ({
   processorName: vi.fn(),
 }));
 vi.mock("../tools/dataRoot", () => ({ appCacheRoot: async () => "C:/cache" }));
+// Where the window starts is timeline/exportStart.ts's rule: here a PC that exports everything in well under a minute, so it opens on Quality (the rest: ExportSettingsView.start.test.tsx).
+vi.mock("./useExportEstimates", () => import("../test/quickEstimates"));
 vi.mock("../tools/tauri", () => ({
   TauriFs: class {
     async mkdir(): Promise<void> {}
@@ -413,7 +415,7 @@ describe("where the line is and is not", () => {
     expect(screen.getByTestId("export-choice").parentElement).toContainElement(line);
   });
 
-  it("opens on Quality every time, and follows the choice and the picks live", () => {
+  it("opens where the rule says every time (Quality, on a PC this quick), never on the last pick, and follows the choice and the picks live", () => {
     const first = mount(SHAPES[0]);
     expect(screen.getByRole("radio", { name: "Quality" })).toBeChecked();
     const seen = [lineUnderToggle()];

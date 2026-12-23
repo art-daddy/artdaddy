@@ -10,6 +10,7 @@
 // export is: by the card's Try again, and by the app itself, on the processor, when the graphics
 // chip failed it; the call's one wake waits for the attempt that ends it.
 import { exportFlag } from "../api/exportFlags";
+import { useExportJob } from "../store/exportJob";
 import type { ClientToolContext } from "../tools/context";
 import { anySignal } from "../tools/command";
 import { importingRefError, unresolvedRefError } from "../tools/refState";
@@ -36,6 +37,9 @@ import { refusalReport, type ExportRefusalFacts } from "../api/agentEvents";
 import type { ExportStory } from "./exportTrace";
 import type { RestartLink } from "./exportAttempts";
 import { awaitingReply, type Lane } from "./exportAwaiting";
+import { projectFacts } from "./exportChoiceView";
+import { choiceEstimates } from "./exportEstimates";
+import { AskedOnce, chooseReply, isPlainCall, plainCallDecision, startFor } from "./exportStart";
 import { limitThatFired } from "./nativeDiagnostics";
 import { totalExpectation, type Expectation, type ExportOptions } from "./exportOptions";
 import { CHIP_OFF_ARG, readExportCall, withRoute } from "./exportToolArgs";
@@ -45,6 +49,7 @@ import { canvasFps } from "./frames";
 import { readLeanFlags } from "./leanOptions";
 import type { Timeline } from "./model";
 import { missingClip } from "./operations";
+import { summarizeRenderWorkload } from "./renderPlan";
 import {
   buildRenderCommand,
   encoderOptions,
@@ -110,9 +115,12 @@ export async function runWithMoves(
  *  the export with manage_exports (exportAwaiting.ts). A request that asks nothing is answered as it always was, and so
  *  is every call made inside the app, whose person is at the window. The card's Try again and the app's own restart call
  *  {@link exportTool} itself: nobody is waiting on a reply to them. The call names the Export window's settings (`mode`, `advanced`), read here once into the exporter's own
- *  arguments and the window's Quality or Fast slot (exportToolArgs.ts); a call they refuse exports nothing. */
+ *  arguments and the window's Quality or Fast slot (exportToolArgs.ts); a call they refuse exports nothing. A call that names none of them starts where the window would open
+ *  ({@link plainCallStart}). */
 export async function exportToolCall(call: Args, given: ClientToolContext | null): Promise<Result> {
-  const read = readExportCall(call, given?.exportRoute, exportFlag("quick_route") === true);
+  const plain = await plainCallStart(call, given);
+  if ("reply" in plain) return plain.reply;
+  const read = readExportCall(plain.call, given?.exportRoute, exportFlag("quick_route") === true);
   if (!read.ok) return { ok: false, error: read.error };
   const args = read.args;
   const ctx = withRoute(given, read.route);
@@ -157,6 +165,50 @@ export async function exportToolCall(call: Args, given: ClientToolContext | null
     files[0]?.question ?? "",
     args.media_refs !== undefined || args.clip_ids !== undefined,
   );
+}
+
+/** The projects a 'choose' reply asked about (exportStart.ts `AskedOnce`): a plain call for one of them soon after is not asked again. */
+let askedOnce = new AskedOnce();
+
+/** Tests: forget every 'choose' reply, as a fresh start of the app does. */
+export function __resetPlainCallAsks(): void {
+  askedOnce = new AskedOnce();
+}
+
+/** A plain call (no `mode`, no `advanced`, the whole timeline: exportStart.ts `isPlainCall`) from an assistant starts where the Export window would open on this PC (exportStart.ts, the
+ *  one rule for both): Fast for a project bigger than 1080p whose Quality export would take over a minute, and once, where Quality would take 5 minutes or more, nothing at all: the reply
+ *  'choose' gives both times and sizes for the assistant to ask the person. Only with the choice on (`quick_route`) and never for the Export window's own call (it carries the window's
+ *  slot and its settings). Any call for the project that names a setting ends its mark. Anything that cannot be read leaves the call as it came (Quality). */
+async function plainCallStart(
+  call: Args,
+  ctx: ClientToolContext | null,
+): Promise<{ readonly reply: Result } | { readonly call: Args }> {
+  if (!ctx || ctx.exportRoute !== undefined || exportFlag("quick_route") !== true) return { call };
+  const project = ctx.store.projectDir;
+  if (!isPlainCall(call)) {
+    askedOnce.clear(project);
+    return { call };
+  }
+  try {
+    const workload = summarizeRenderWorkload(await loadTimeline(ctx.store));
+    const facts = projectFacts(workload, workload.durationSeconds);
+    const estimates = await choiceEstimates(workload, useExportJob.getState().calibrations);
+    const rule = startFor(facts, estimates);
+    const now = Date.now();
+    const decision = plainCallDecision(rule, askedOnce.recent(project, now));
+    if (decision.kind === "choose") {
+      const reply = chooseReply(facts, estimates);
+      if (reply !== null) {
+        askedOnce.mark(project, now);
+        return { reply: { ...reply } };
+      }
+    }
+    askedOnce.clear(project);
+    const choice = decision.kind === "start" ? decision.choice : (rule.start ?? "quality");
+    return { call: choice === "fast" ? { ...call, mode: "fast" } : call };
+  } catch {
+    return { call };
+  }
 }
 
 /** How a request ended whose caller was answered while it waited on the person. Its files that were not admitted end in

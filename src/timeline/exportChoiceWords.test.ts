@@ -9,6 +9,7 @@ import {
   RESOLUTION_WORDS,
   SIZE_NAMES,
   choiceLineWords,
+  choiceTimesWords,
   describeFigure,
   fastKeepsWords,
   figureNumber,
@@ -21,6 +22,7 @@ import {
   sameAsProjectSize,
   sizeName,
   type ChoiceLineFigures,
+  type ChoiceTimesFigures,
 } from "./exportChoiceWords";
 
 describe("D2_WORDS: the owner's copy, word for word (the spec's strings table)", () => {
@@ -51,6 +53,10 @@ describe("D2_WORDS: the owner's copy, word for word (the spec's strings table)",
       useFast: "Use Fast",
       exportWithThese: "Export with these settings",
       useFastSettings: "Use Fast's settings",
+      timesGuessed: "A rough guess: nothing like this has been exported on this PC yet.",
+      timesScaled: "Worked out from other exports on this PC.",
+      timesMeasured: "From earlier exports on this PC.",
+      pickOne: "Pick one to export.",
     });
   });
 
@@ -329,5 +335,47 @@ describe("questionWords and questionButtons: the question before a heavy export 
       "Export with these settings",
       "Use Fast's settings",
     ]);
+  });
+});
+
+describe("choiceTimesWords: the line of both times (the owner's rule of 23 Dec 2026)", () => {
+  const figures = (extra: Partial<ChoiceTimesFigures> = {}): ChoiceTimesFigures => ({
+    quality: { time: "about 12 min", size: "1080p" },
+    fast: { time: "about 6 min", size: "720p" },
+    qualitySize: false,
+    basis: "same-kind",
+    pick: false,
+    ...extra,
+  });
+
+  it("writes the owner's line: Quality's time, Fast's time and the size Fast makes, then where the times come from", () => {
+    expect(choiceTimesWords(figures())).toBe(
+      "Quality about 12 min, Fast about 6 min in 720p. From earlier exports on this PC.",
+    );
+  });
+
+  it("names Quality's size too where the project is bigger than 1080p", () => {
+    const big = figures({
+      quality: { time: "about 12 min", size: "4K" },
+      fast: { time: "about 6 min", size: "1080p" },
+      qualitySize: true,
+    });
+    expect(choiceTimesWords(big)).toBe(
+      "Quality about 12 min in 4K, Fast about 6 min in 1080p. From earlier exports on this PC.",
+    );
+  });
+
+  it("says a guess is a guess, and a time worked out from other exports is that", () => {
+    expect(choiceTimesWords(figures({ basis: "guess" }))).toMatch(
+      / A rough guess: nothing like this has been exported on this PC yet\.$/,
+    );
+    expect(choiceTimesWords(figures({ basis: "pc-scaled" }))).toMatch(
+      / Worked out from other exports on this PC\.$/,
+    );
+  });
+
+  it("asks for a pick only where nothing is picked", () => {
+    expect(choiceTimesWords(figures({ pick: true }))).toMatch(/\. Pick one to export\.$/);
+    expect(choiceTimesWords(figures())).not.toContain("Pick one");
   });
 });

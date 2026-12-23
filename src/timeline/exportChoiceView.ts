@@ -359,8 +359,17 @@ export function presetSizeName(
   facts: ProjectFacts | null,
   bundle: QuickBundle = QUICK_BUNDLE,
 ): string | null {
-  const delivered = deliveredOf(ownLevers(choice, facts, bundle), facts, bundle);
+  const delivered = deliveredSize(choice, facts, bundle);
   return delivered ? sizeName(delivered.width, delivered.height) : null;
+}
+
+/** The picture a choice delivers on its own settings (the started export's `size`), or null where the project cannot be read. */
+export function deliveredSize(
+  choice: Choice,
+  facts: ProjectFacts | null,
+  bundle: QuickBundle = QUICK_BUNDLE,
+): { width: number; height: number } | null {
+  return deliveredOf(ownLevers(choice, facts, bundle), facts, bundle);
 }
 
 /** The words of the one-click presets (the top bar's Export menu and the File menu's item, art-daddy/backlog#609): each choice's size on its own settings, and Fast's figure from this PC's

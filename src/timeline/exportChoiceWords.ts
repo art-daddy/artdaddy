@@ -51,6 +51,15 @@ export const D2_WORDS = {
   /** S26 question (b)'s buttons: the second and the third. */
   exportWithThese: "Export with these settings",
   useFastSettings: "Use Fast's settings",
+  /** The line of both times (the owner's rule of 23 Dec 2026, timeline/exportStart.ts), after the times: where they come from. A guess from the size of the export, before this PC has exported
+   *  anything like it. */
+  timesGuessed: "A rough guess: nothing like this has been exported on this PC yet.",
+  /** ... worked out from how this PC's other exports compared with their guesses. */
+  timesScaled: "Worked out from other exports on this PC.",
+  /** ... from this PC's own exports of this kind. */
+  timesMeasured: "From earlier exports on this PC.",
+  /** ... where the window picks nothing (a Quality export of 5 minutes or more at 1080p or smaller): the person picks. */
+  pickOne: "Pick one to export.",
 } as const;
 
 /** OD-5: the clause of the 0.28.0 chip note that is still left out of the new dialog's note ("It passed ArtDaddy's test on this PC."): it stays out until the owner asks. Restoring it is one edit in
@@ -194,4 +203,36 @@ export function questionButtons(kind: "a" | "b"): readonly [string, string, stri
   return kind === "a"
     ? [D2_WORDS.cancel, D2_WORDS.exportAtQuality, D2_WORDS.useFast]
     : [D2_WORDS.cancel, D2_WORDS.exportWithThese, D2_WORDS.useFastSettings];
+}
+
+/** Where the times of the line of both times come from: a guess from the size of the export, worked out from this PC's other exports, or from its exports of this kind. */
+export type TimesBasis = "guess" | "pc-scaled" | "same-kind";
+
+const TIMES_BASIS_WORDS: Readonly<Record<TimesBasis, string>> = {
+  guess: D2_WORDS.timesGuessed,
+  "pc-scaled": D2_WORDS.timesScaled,
+  "same-kind": D2_WORDS.timesMeasured,
+};
+
+/** What the line of both times says: each choice's time (`describeExportTime`) and the name of its picture (`sizeName`). */
+export interface ChoiceTimesFigures {
+  quality: { time: string; size: string };
+  fast: { time: string; size: string };
+  /** Quality's picture is named too: the project is bigger than 1080p, so Quality's is not the 1080p a person may take for granted. */
+  qualitySize: boolean;
+  basis: TimesBasis;
+  /** Nothing is picked: the person picks. */
+  pick: boolean;
+}
+
+/** The line of both times under the choice (the owner's rule of 23 Dec 2026): "Quality about 12 min, Fast about 6 min in 720p." (the owner's words), "Quality about 12 min in 4K, Fast about
+ *  6 min in 1080p." for a project bigger than 1080p, then where the times come from and, where nothing is picked, "Pick one to export." */
+export function choiceTimesWords(figures: ChoiceTimesFigures): string {
+  const quality = figures.qualitySize
+    ? `${D2_WORDS.choiceQuality} ${figures.quality.time} in ${figures.quality.size}`
+    : `${D2_WORDS.choiceQuality} ${figures.quality.time}`;
+  const fast = `${D2_WORDS.choiceFast} ${figures.fast.time} in ${figures.fast.size}`;
+  const sentences = [`${quality}, ${fast}.`, TIMES_BASIS_WORDS[figures.basis]];
+  if (figures.pick) sentences.push(D2_WORDS.pickOne);
+  return sentences.join(" ");
 }
