@@ -37,7 +37,7 @@ import {
   onBillingRevoked,
   type BillingGrant,
 } from "./session";
-import { hasActiveSubscription } from "./subscription";
+import { subscriptionStanding } from "./subscription";
 import type {
   BillingState,
   CheckoutView,
@@ -588,4 +588,4 @@ export const useBilling = createBillingStore({
 });
 
 // The agent's words for a refusal for credits name the way out the account has (src/api/usage.ts), from this state.
-readSubscriptionWith(() => hasActiveSubscription(useBilling.getState().state));
+readSubscriptionWith(() => subscriptionStanding(useBilling.getState().state));

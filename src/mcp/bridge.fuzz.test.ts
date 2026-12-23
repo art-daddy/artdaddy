@@ -9,7 +9,7 @@
 // that nothing ran for a refused call. The catalog is the real one. Rust's own framing (malformed JSON, batches,
 // notifications, bodies) is tested in src-tauri/src/mcp.rs.
 import fc from "fast-check";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import canonical from "../contract/catalog.json";
 import type { Catalog, ParamSchema } from "../contract";
@@ -71,6 +71,17 @@ vi.mock("../tools/tauri", async () => {
 });
 
 type Reply = { isError?: boolean; tools?: Array<{ name: string }>; content?: unknown };
+
+// A run's first request loads its call path cold: some hundred modules, each transformed on first use. On a busy machine
+// that load alone outlasted the 5 s hang guard in ask() (the first call took 3 to 37 s, on the code before and after
+// art-daddy/backlog#747 alike, with the same 113 modules loaded), so the first property failed before it tested anything.
+// Load the path once here, outside the guard; each test still evaluates its own fresh copy after vi.resetModules().
+beforeAll(async () => {
+  await import("./bridge");
+  await import("../tools/host");
+  await import("../tools/tauri");
+  await import("../agent/documents");
+}, 120_000);
 
 beforeEach(async () => {
   vi.resetModules();

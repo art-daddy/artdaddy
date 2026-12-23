@@ -6,7 +6,9 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import path from "node:path";
 
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
+
+import { HANG_TIMEOUT_MS, readAhead } from "../test/busyPc";
 
 const root = path.join(__dirname, "..");
 
@@ -26,12 +28,19 @@ function sources(dir: string): string[] {
     return [full];
   });
 }
-const text = (file: string): string => readFileSync(file, "utf8");
+/** The sources and their text, read once for every test below and without holding the event loop (busyPc.ts says why). */
+let files: string[] = [];
+let read = (file: string): string => readFileSync(file, "utf8");
+beforeAll(async () => {
+  files = sources(root);
+  read = await readAhead(files);
+}, HANG_TIMEOUT_MS);
+const text = (file: string): string => read(file);
 const rel = (file: string): string => path.relative(root, file).replace(/\\/g, "/");
 
 describe("every tool starts its helpers through the doors that read a block", () => {
   it("the app is asked to start a process by two doors only: the page's runner and the app's jobs", () => {
-    const doors = sources(root)
+    const doors = files
       .filter((file) => /["'](?:sidecar_run|jobs_submit|jobs_submit_sequence)["']/.test(text(file)))
       .map(rel)
       .sort();
@@ -41,7 +50,7 @@ describe("every tool starts its helpers through the doors that read a block", ()
   it("nothing in the app starts a program another way", () => {
     // The shell plugin's own Command was the page's door before the app's runner (sidecar_run.rs), by its package or
     // by its commands; Node's is the harnesses'. Any of them in the app would start a helper whose refusal no door reads.
-    const other = sources(root)
+    const other = files
       .filter((file) =>
         /@tauri-apps\/plugin-shell|plugin:shell\||["'](?:node:)?child_process["']/.test(text(file)),
       )
@@ -80,7 +89,7 @@ describe("every tool starts its helpers through the doors that read a block", ()
     );
     // A job is handed to the app by `submit`: by runAsJob, the door every tool's job takes (an export's render, the
     // speech engine), and by the Export dialog's own test of the graphics chip, which no tool reaches.
-    const submits = sources(root)
+    const submits = files
       .filter((file) => /\b(?:sup|jobs)\s*\.submit\(/.test(text(file)))
       .map(rel)
       .sort();

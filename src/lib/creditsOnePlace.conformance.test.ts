@@ -19,14 +19,21 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { creditWallFromBody } from "../api/creditWall";
 import { identityEpoch } from "../api/identity";
-import { clearUsage, CreditLimitError, getUsage, outsideTheApp, refreshUsage } from "../api/usage";
+import {
+  clearUsage,
+  CreditLimitError,
+  getUsage,
+  outsideTheApp,
+  refreshUsage,
+  WAYS_TO_GET_MORE,
+} from "../api/usage";
 import { useBilling } from "../billing/store";
 import * as creditRefusals from "../eval/creditRefusals";
 import { CREDIT_SCENARIOS } from "../eval/scenarios/credits";
 import { sanitizeForMcp } from "../mcp/bridge";
 import * as mcpDoor from "../mcp/instructions";
 import { jobWakePrompt } from "../store/chat";
-import { samples, STATE_SUBSCRIBED } from "../test/billingKit";
+import { samples, STATE_SUBSCRIBED, stateOf } from "../test/billingKit";
 import { sentences, waysAround } from "../test/waysAround";
 import { failedPlacementMessage } from "../tools/refState";
 import { DISCORD_URL } from "./community";
@@ -327,10 +334,10 @@ function producersOf(
 }
 
 /** Every refusal for credits the app writes, for each reply /usage gives and each account state the billing server
- *  produces (none, and an active subscription), with and without what the caller knows; and each refusal the billing
- *  server sends, as the app reads it. Each with whether paid plans were open when it was written, and whether the server
- *  had said yet (`known`): before a /usage reply is taken in, a refusal cannot tell billing off from live
- *  (art-daddy/backlog#848). */
+ *  produces (none, an active subscription, and one whose payment is overdue), with and without what the caller knows; and
+ *  each refusal the billing server sends, as the app reads it. Each with whether paid plans were open when it was written,
+ *  and whether the server had said yet (`known`): before a /usage reply is taken in, a refusal cannot tell billing off
+ *  from live (art-daddy/backlog#848). */
 async function refusals(): Promise<
   Array<{ text: string; told: string; where: string; plansOpen: boolean; known: boolean }>
 > {
@@ -340,6 +347,11 @@ async function refusals(): Promise<
     ["one request needs more", { used: 99, limit: 100, remaining: 1, requested: 3, scope: "user" }],
     ["out at a limit of 0", { scope: "user", used: 0, limit: 0 }],
   ];
+  const states = [
+    ["no subscription", null],
+    ["subscribed", STATE_SUBSCRIBED],
+    ["payment overdue", stateOf("state_past_due")],
+  ] as const;
   const named = (prefix: string) => Object.keys(samples).filter((name) => name.startsWith(prefix));
   const made: Array<{
     text: string;
@@ -351,7 +363,7 @@ async function refusals(): Promise<
   // First with no reply taken in: a sign-out, then a /usage that fails.
   clearUsage();
   for (const usage of [null, ...named("usage_")])
-    for (const state of [null, STATE_SUBSCRIBED]) {
+    for (const [standing, state] of states) {
       vi.stubGlobal(
         "fetch",
         vi.fn(async () =>
@@ -367,7 +379,7 @@ async function refusals(): Promise<
       useBilling.setState({ state });
       const plansOpen = getUsage().billing !== undefined;
       const known = usage !== null;
-      const where = `${usage ?? "no /usage reply yet"}, ${state ? "subscribed" : "no subscription"}`;
+      const where = `${usage ?? "no /usage reply yet"}, ${standing}`;
       for (const context of [undefined, "The requested video was not submitted"])
         for (const [what, detail] of details) {
           const refused = new CreditLimitError(detail, context);
@@ -395,10 +407,12 @@ async function refusals(): Promise<
 
 const count = (text: string, part: string): number => text.split(part).length - 1;
 const ADDRESS = /https?:\/\/\S+/g;
-/** How a refusal names the Credits screen in the app, for an account without a subscription and for one with it. */
+/** How a refusal names the Credits screen in the app, for an account without a subscription, for one with it, and for
+ *  one whose payment is overdue (art-daddy/backlog#1007). */
 const IN_THE_APP = [
   "Get more credits on the Credits page",
   "Upgrade your plan or add credits on the Credits page",
+  "Your plan's payment is overdue. Update your payment method or add credits on the Credits page",
 ];
 /** How the MCP door names it outside the app, where there is no screen to click. */
 const OPEN_CREDITS = "Open Credits in the ArtDaddy app";
@@ -432,7 +446,7 @@ describe("out of credits names one place, the Credits screen", () => {
       expect(gone, "listed, but no longer writes such words").toEqual([]);
       // A producer whose words name the Credits screen reaches it: by its name, or a button or way that opens it.
       const reachesCredits =
-        /^(?:PLANS_SCREEN|GET_MORE_CREDITS|MORE_ON_THE_CREDITS_PAGE|UPGRADE_ON_THE_CREDITS_PAGE|OPEN_CREDITS_IN_THE_APP)$/;
+        /^(?:PLANS_SCREEN|GET_MORE_CREDITS|MORE_ON_THE_CREDITS_PAGE|UPGRADE_ON_THE_CREDITS_PAGE|OVERDUE_ON_THE_CREDITS_PAGE|OPEN_CREDITS_IN_THE_APP)$/;
       for (const [file, { names }] of Object.entries(PRODUCERS)) {
         const written = files.get(file);
         if (!written) continue;
@@ -482,6 +496,8 @@ describe("out of credits names one place, the Credits screen", () => {
   );
 
   it("every refusal for credits names the Credits screen once in the app, and nothing else", async () => {
+    // The walk counts every way to get more the app can name: one added in src/api/usage.ts and not here fails.
+    expect([...IN_THE_APP].sort()).toEqual([...WAYS_TO_GET_MORE].sort());
     const made = await refusals();
     expect(made.filter((r) => r.plansOpen).length).toBeGreaterThan(20);
     expect(made.filter((r) => !r.plansOpen && r.known).length).toBeGreaterThan(5);

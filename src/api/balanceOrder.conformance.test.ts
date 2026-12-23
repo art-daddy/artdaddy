@@ -989,6 +989,6 @@ describe("the matrix is every way a verdict reaches the balance", () => {
   it("the balance's own writes are the ones the matrix drives", async () => {
     const text = await readFile(join(SRC, "api/usage.ts"), "utf8");
     expect(text.match(/(?<![.\w])set\(\{/g)?.length ?? 0).toBe(6);
-    expect(text.match(/(?<![.\w])standing = /g)?.length ?? 0).toBe(4);
+    expect(text.match(/(?<![.\w])shownVerdict = /g)?.length ?? 0).toBe(4);
   });
 });

@@ -1331,6 +1331,7 @@ describe("CreditLimitError", () => {
   describe("with paid plans open for the account", () => {
     const MORE = `Get more credits on the ${PLANS_SCREEN} page`;
     const UPGRADE = `Upgrade your plan or add credits on the ${PLANS_SCREEN} page`;
+    const OVERDUE = `Your plan's payment is overdue. Update your payment method or add credits on the ${PLANS_SCREEN} page`;
     const EXHAUSTED = `You've used all your credits. ${MORE}`;
     const PAUSED = `Free AI is paused for everyone right now. Paid plans still work. ${MORE}`;
     const NO_OTHER_WAY =
@@ -1557,28 +1558,39 @@ describe("CreditLimitError", () => {
     // then the agent should tell them to upgrade their subscription on that same page". An active subscription is exactly
     // one the server offers a top-up to (`can_topup`: a plan active or past due, on an account that is not blocked), read
     // when the refusal is made from the one billing state the app keeps (src/billing/store.ts), so the agent's words and the
-    // Credits page never disagree. Every account state the billing server produces, in every case; a state not read yet is
-    // no subscription, and still gets the words that are true for anyone.
-    it("tells an active subscriber to upgrade the plan or add credits, and anyone else to get more, on the Credits page", async () => {
-      const subscribed: Record<string, boolean> = {
-        state_new: false,
-        state_returning: false,
-        state_blocked: false,
-        state_subscribed: true,
-        state_past_due: true,
-        state_cancelling: true,
-        state_frozen: true,
-        state_with_topup: true,
-        state_pending_upgrade: true,
-        state_scheduled_downgrade: true,
-        state_after_cancelling_the_change: true,
+    // Credits page never disagree. A plan whose payment is overdue cannot be changed until the payment method is updated, so
+    // it is never told to upgrade: it is told the payment is overdue, and to update the payment method or add credits, on
+    // the same page (art-daddy/backlog#1007). Every account state the billing server produces, in every case; a state not
+    // read yet is no subscription, and still gets the words that are true for anyone, as does a plan on hold, which the
+    // server offers no top-up and no change of plan.
+    it("tells an active subscriber to upgrade the plan or add credits, one whose payment is overdue that it is, and anyone else to get more, on the Credits page", async () => {
+      const wayFor: Record<string, string> = {
+        state_new: MORE,
+        state_returning: MORE,
+        state_blocked: MORE,
+        state_subscribed: UPGRADE,
+        state_past_due: OVERDUE,
+        state_cancelling: UPGRADE,
+        state_frozen: UPGRADE,
+        state_with_topup: UPGRADE,
+        state_pending_upgrade: UPGRADE,
+        state_scheduled_downgrade: UPGRADE,
+        state_after_cancelling_the_change: UPGRADE,
       };
       const samples = serverFixtures.samples as unknown as Record<string, unknown>;
-      expect(Object.keys(subscribed).sort()).toEqual(
+      expect(Object.keys(wayFor).sort()).toEqual(
         Object.keys(samples)
           .filter((name) => name.startsWith("state_"))
           .sort(),
       );
+      // The billing server's samples have no plan on hold: it is the past-due sample once the server holds the plan, which
+      // then offers no top-up (its rule: a plan active or past due).
+      const pastDue = samples.state_past_due as { subscription: Record<string, unknown> };
+      const onHold = {
+        ...pastDue,
+        can_topup: false,
+        subscription: { ...pastDue.subscription, status: "on_hold" },
+      };
       const noFree = { state: "pending", reason: "device_claimed" };
       const cases: Array<[Record<string, unknown>, unknown, string]> = [
         [{}, { used: 500, limit: 500 }, "You've used all your credits."],
@@ -1599,25 +1611,34 @@ describe("CreditLimitError", () => {
         ],
       ];
       for (const [reply, detail, said] of cases) {
-        const { CreditLimitError } = await withBilling(reply);
+        const { CreditLimitError, wayToGetMore } = await withBilling(reply);
         const { useBilling } = await import("../billing/store");
         const { parseBillingState } = await import("../billing/parse");
-        for (const name of [null, ...Object.keys(subscribed)]) {
-          useBilling.setState({ state: name ? parseBillingState(samples[name]) : null });
-          const way = name && subscribed[name] ? UPGRADE : MORE;
+        const states: Array<[string, unknown, string]> = [["no state read yet", null, MORE]];
+        for (const [name, way] of Object.entries(wayFor)) states.push([name, samples[name], way]);
+        states.push(["a plan on hold", onHold, MORE]);
+        for (const [name, sample, way] of states) {
+          useBilling.setState({ state: sample === null ? null : parseBillingState(sample) });
           const why = `${name}: ${said}`;
+          // A saved refusal worded when it is read names the way a refusal made then names (art-daddy/backlog#1001).
+          expect(wayToGetMore(), why).toBe(way);
           for (const context of [undefined, "The requested video was not submitted"]) {
             const told = new CreditLimitError(detail, context).message;
             expect(/in these words or close to them: "([^"]+)"/.exec(told)?.[1], why).toBe(
               `${said} ${way}`,
             );
-            expect(told, why).not.toContain(way === UPGRADE ? MORE : UPGRADE);
+            for (const other of [MORE, UPGRADE, OVERDUE])
+              if (other !== way) expect(told, why).not.toContain(other);
+            if (way !== UPGRADE) expect(told, why).not.toMatch(/upgrade/i);
           }
         }
         // Once the state is emptied (a sign-out ends it), the next refusal is told as to anyone.
-        useBilling.setState({ state: parseBillingState(samples.state_subscribed) });
-        useBilling.getState().reset();
-        expect(new CreditLimitError(detail).message).toContain(`${said} ${MORE}"`);
+        for (const held of ["state_subscribed", "state_past_due"]) {
+          useBilling.setState({ state: parseBillingState(samples[held]) });
+          useBilling.getState().reset();
+          expect(wayToGetMore(), held).toBe(MORE);
+          expect(new CreditLimitError(detail).message, held).toContain(`${said} ${MORE}"`);
+        }
       }
     });
 

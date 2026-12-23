@@ -7,7 +7,12 @@
 import fc from "fast-check";
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { MCP_CLIENTS, MCP_CLIENT_TITLES, MCP_CLIENT_NAME_MAX } from "./clientName";
+import {
+  MCP_CLIENTS,
+  MCP_CLIENT_CHIP_NAMES,
+  MCP_CLIENT_TITLES,
+  MCP_CLIENT_NAME_MAX,
+} from "./clientName";
 import {
   ACTIVE_WINDOW_MS,
   MAX_CONNECTED_PROGRAMS,
@@ -16,6 +21,7 @@ import {
   holdsToolListTooLong,
   LISTED_WARNING_AFTER_MS,
   leadProgram,
+  programChipName,
   programState,
   programTitle,
   useMcpConnections,
@@ -322,6 +328,25 @@ describe("what the panel calls a program", () => {
     expect(programTitle({ client: "other", name: "Brand_New_Agent" })).toBe("Brand_New_Agent");
     expect(programTitle({ client: "other", name: "" })).toBe(MCP_CLIENT_TITLES.other);
     expect(programTitle({ client: "unknown", name: "" })).toBe("An agent");
+  });
+
+  // The chat's chip has room for a short name only (art-daddy/backlog#1011): a label added to the list cannot reach it
+  // nameless, and what it shows is still recognisably what the panel and the hover call the program.
+  it("has a name for the chat's chip for every label, each a part of the label's title and no two the same", () => {
+    expect(Object.keys(MCP_CLIENT_CHIP_NAMES).sort()).toEqual([...MCP_CLIENTS].sort());
+    for (const client of MCP_CLIENTS) {
+      expect(MCP_CLIENT_CHIP_NAMES[client].trim(), client).not.toBe("");
+      expect(MCP_CLIENT_TITLES[client], client).toContain(MCP_CLIENT_CHIP_NAMES[client]);
+    }
+    const names = Object.values(MCP_CLIENT_CHIP_NAMES);
+    expect(new Set(names).size).toBe(names.length);
+  });
+
+  it("calls a program in the chip by its own announced name only when it has no label of its own", () => {
+    expect(programChipName({ client: "vscode", name: "Visual_Studio_Code" })).toBe("VS Code");
+    expect(programChipName({ client: "other", name: "Brand_New_Agent" })).toBe("Brand_New_Agent");
+    expect(programChipName({ client: "other", name: "" })).toBe(MCP_CLIENT_CHIP_NAMES.other);
+    expect(programChipName({ client: "unknown", name: "" })).toBe("An agent");
   });
 
   it("calls a program connected while it has asked within the window, and seen earlier after it", () => {

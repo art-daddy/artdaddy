@@ -27,8 +27,12 @@ import { useBilling } from "../billing/store";
 import * as creditRefusals from "../eval/creditRefusals";
 import { DISCORD_URL } from "../lib/community";
 import { directionPattern, firstDirection, FOR_THE_MODEL, SHOUTED_FACTS } from "../lib/forTheModel";
-import { MORE_ON_THE_CREDITS_PAGE, UPGRADE_ON_THE_CREDITS_PAGE } from "../lib/outOfCredits";
-import { samples, STATE_SUBSCRIBED } from "../test/billingKit";
+import {
+  MORE_ON_THE_CREDITS_PAGE,
+  OVERDUE_ON_THE_CREDITS_PAGE,
+  UPGRADE_ON_THE_CREDITS_PAGE,
+} from "../lib/outOfCredits";
+import { samples, STATE_SUBSCRIBED, stateOf } from "../test/billingKit";
 import { SAVED_NO_GRANT_REFUSAL } from "../test/savedRefusals";
 import golden from "../tools/__fixtures__/notReadyWording.json";
 import ToolCalls from "./ToolCalls";
@@ -165,8 +169,9 @@ function heldReplies(): Array<readonly [string, string]> {
 }
 
 /** Every refusal for credits as the app writes it, for each reply /usage gives and each account state the billing server
- *  produces (none, and an active subscription), with and without what the caller knows, and before any reply says whether
- *  billing is on (art-daddy/backlog#848); and each refusal the billing server sends, as the app reads it. */
+ *  produces (none, an active subscription, and one whose payment is overdue), with and without what the caller knows,
+ *  and before any reply says whether billing is on (art-daddy/backlog#848); and each refusal the billing server sends, as
+ *  the app reads it. */
 async function creditReplies(): Promise<Map<string, string>> {
   const refusals: ReadonlyArray<readonly [string, unknown]> = [
     ["used up", { used: 500, limit: 500 }],
@@ -174,12 +179,17 @@ async function creditReplies(): Promise<Map<string, string>> {
     ["one request needs more", { used: 99, limit: 100, remaining: 1, requested: 3, scope: "user" }],
     ["out at a limit of 0", { scope: "user", used: 0, limit: 0 }],
   ];
+  const states = [
+    ["no subscription", null],
+    ["subscribed", STATE_SUBSCRIBED],
+    ["payment overdue", stateOf("state_past_due")],
+  ] as const;
   const named = (prefix: string) => Object.keys(samples).filter((name) => name.startsWith(prefix));
   const replies = new Map<string, string>();
   const add = (text: string, where: string) => void (replies.has(text) || replies.set(text, where));
   clearUsage();
   for (const usage of [null, ...named("usage_")])
-    for (const state of [null, STATE_SUBSCRIBED]) {
+    for (const [standing, state] of states) {
       vi.stubGlobal(
         "fetch",
         vi.fn(async () =>
@@ -193,7 +203,7 @@ async function creditReplies(): Promise<Map<string, string>> {
       );
       await refreshUsage();
       useBilling.setState({ state });
-      const where = `${usage ?? "no /usage reply yet"}, ${state ? "subscribed" : "no subscription"}`;
+      const where = `${usage ?? "no /usage reply yet"}, ${standing}`;
       for (const context of [undefined, "The requested video was not submitted"])
         for (const [what, detail] of refusals)
           add(new CreditLimitError(detail, context).message, `${where}: ${what}`);
@@ -248,8 +258,14 @@ describe("a failed tool's card", () => {
     for (const [text, where] of await creditReplies())
       if (!replies.has(text)) replies.set(text, where);
     // Refusals for credits that speak to the model were built for each way out they name: the Discord with billing off,
-    // and with billing on, more credits for an account without a subscription and an upgrade for one with it.
-    for (const way of [DISCORD_URL, MORE_ON_THE_CREDITS_PAGE, UPGRADE_ON_THE_CREDITS_PAGE])
+    // and with billing on, more credits for an account without a subscription, an upgrade for one with it, and the overdue
+    // payment for one whose payment is overdue (art-daddy/backlog#1007).
+    for (const way of [
+      DISCORD_URL,
+      MORE_ON_THE_CREDITS_PAGE,
+      UPGRADE_ON_THE_CREDITS_PAGE,
+      OVERDUE_ON_THE_CREDITS_PAGE,
+    ])
       expect(
         [...replies.keys()].some((text) => text.includes(way) && spokenToTheModel(text).length),
         way,

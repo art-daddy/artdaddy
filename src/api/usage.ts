@@ -17,6 +17,7 @@ import { formatDate } from "../billing/format";
 import { freeGrantMessage } from "../billing/messages";
 import { parseFreeGrant } from "../billing/parse";
 import { billingGrant, setBillingGrant, type BillingGrant } from "../billing/session";
+import type { SubscriptionStanding } from "../billing/subscription";
 import type { FreeGrant } from "../billing/types";
 import {
   CREDIT_LIMIT,
@@ -30,7 +31,9 @@ import {
   OPEN_CREDITS_IN_THE_APP,
   OUT_OF_CREDITS,
   OUT_OF_CREDITS_WORDS,
+  OVERDUE_ON_THE_CREDITS_PAGE,
   PAID_PLANS_STILL_WORK,
+  PAYMENT_OVERDUE,
   REQUEST_NOT_SUBMITTED,
   UPGRADE_ON_THE_CREDITS_PAGE,
   USED_ALL_CREDITS,
@@ -101,7 +104,7 @@ let balanceRevision = 0;
  *  for (./identity.ts); null when that verdict carried none (an older server, an account that is not metered). The server
  *  numbers its verdicts on an account's credits in the order it makes them, so of two verdicts for one account the one with
  *  the larger number is the newer, whatever order they arrive in (art-daddy/backlog#1020). */
-let standing: { seq: number; epoch: number } | null = null;
+let shownVerdict: { seq: number; epoch: number } | null = null;
 /** Whether the server has said, for the account and server the app acts for now, whether paid plans are open: a /usage
  *  reply taken in for them. Until then a refusal for credits cannot tell billing off from billing live (a refusal does not
  *  say), and its words are those true in both (wayOutForTheModel). */
@@ -148,7 +151,7 @@ export function balanceSeqOf(raw: unknown): number | null {
 
 /** The number on the verdict shown, when that verdict was asked for the identity the app acts for now; else none. */
 function shownSeq(): number | null {
-  return standing !== null && standing.epoch === identityEpoch() ? standing.seq : null;
+  return shownVerdict !== null && shownVerdict.epoch === identityEpoch() ? shownVerdict.seq : null;
 }
 
 /** Whether a verdict numbered `seq`, asked for the identity `epoch`, is newer than the one shown: both carry a number, both are
@@ -245,7 +248,7 @@ export async function refreshUsage(): Promise<void> {
     const current = server === apiBase() && epoch === identityEpoch();
     if (current) billingHeard = true;
     if (!j.metered) {
-      standing = null;
+      shownVerdict = null;
       set({ metered: false, over: false, globalPaused: undefined, ...NO_BILLING });
       return;
     }
@@ -256,7 +259,7 @@ export async function refreshUsage(): Promise<void> {
     else if (j.over === true && j.pause_scope === "global") globalPaused = true;
     const billing = current ? billingFields(raw) : NO_BILLING;
     setBillingGrant(grantFor(server, epoch, billing.billing));
-    standing = seq === null ? null : { seq, epoch };
+    shownVerdict = seq === null ? null : { seq, epoch };
     set({
       metered: true,
       used: Number(j.used ?? 0),
@@ -279,7 +282,7 @@ export async function refreshUsage(): Promise<void> {
 /** A refusal for credits as the balance shows it, with the server's number on it (`seq`), asked for the identity `epoch`. */
 function writeRefusal(detail: unknown, seq: number | null, epoch: number): void {
   balanceRevision += 1;
-  standing = seq === null ? null : { seq, epoch };
+  shownVerdict = seq === null ? null : { seq, epoch };
   const reservation = unaffordableReservation(detail);
   if (reservation) {
     set({
@@ -366,7 +369,7 @@ export function markIfNewer(detail: unknown, heardUnder: number): void {
  *  with it: they belong to that account (src/api/identity.ts tells everything that holds one). */
 export function clearUsage(): void {
   balanceRevision += 1;
-  standing = null;
+  shownVerdict = null;
   billingHeard = false;
   identityChanged();
   set({
@@ -382,13 +385,34 @@ export function clearUsage(): void {
   void import("./appEvents").then((m) => m.resetCreditsExhausted()).catch(() => undefined);
 }
 
-/** Whether the account has an active subscription, as the app's billing state says (src/billing/store.ts gives the
- *  reader, src/billing/subscription.ts the rule; this module cannot import the store, which imports it). Until a reader
- *  is given, no account has one, and the words are those true for anyone. */
-let subscribed: () => boolean = () => false;
+/** Where the account's subscription stands, as the app's billing state says (src/billing/store.ts gives the reader,
+ *  src/billing/subscription.ts the rule; this module cannot import the store, which imports it). Until a reader is
+ *  given, no account has one, and the words are those true for anyone. */
+let standing: () => SubscriptionStanding = () => "none";
 
-export function readSubscriptionWith(read: () => boolean): void {
-  subscribed = read;
+export function readSubscriptionWith(read: () => SubscriptionStanding): void {
+  standing = read;
+}
+
+/** The one way to get more the words name in the app, for where the account's subscription stands (the owner's words of
+ *  19 Dec): anyone without one is told to get more credits, an active subscriber to upgrade the plan or add credits, and
+ *  one whose payment is overdue, whose plan cannot be changed, that it is overdue and to update the payment method or
+ *  add credits (art-daddy/backlog#1007). Each is on the Credits page. */
+const WAY_FOR: Readonly<Record<SubscriptionStanding, string>> = {
+  none: MORE_ON_THE_CREDITS_PAGE,
+  subscribed: UPGRADE_ON_THE_CREDITS_PAGE,
+  overdue: OVERDUE_ON_THE_CREDITS_PAGE,
+};
+
+/** Every way to get more a refusal can name in the app (WAY_FOR), so the way a saved one names can be found. */
+export const WAYS_TO_GET_MORE: ReadonlyArray<string> = Object.values(WAY_FOR);
+
+/** The one way to get more a refusal made now names in the app (WAY_FOR): where paid plans are open for the account, the
+ *  way for where its subscription stands now, and otherwise the way for anyone, though no refusal names a way then
+ *  (wayOutForTheModel). A refusal made now and a saved one worded when it is read both take their way from here, so the
+ *  two never name different ways. */
+export function wayToGetMore(plansOpen = state.billing !== undefined): string {
+  return WAY_FOR[plansOpen ? standing() : "none"];
 }
 
 /** Thrown by the request wrappers on an HTTP 402 (credit limit reached). */
@@ -414,9 +438,8 @@ export class CreditLimitError extends ArtDaddyError {
     // is worded for both (wayOutForTheModel).
     const mode: BillingMode = plansOpen ? "open" : billingHeard ? "off" : "unknown";
     const outOfAll = plansOpen && !global && !reservation && outOfAllCredits(detail);
-    // The one way to get more the words name, chosen with them (the owner's words of 19 Dec): an active subscriber is told
-    // to upgrade the plan or add credits, anyone else to get more credits, both on the Credits page.
-    const way = plansOpen && subscribed() ? UPGRADE_ON_THE_CREDITS_PAGE : MORE_ON_THE_CREDITS_PAGE;
+    // The one way to get more the words name, chosen with them from where the subscription stands then.
+    const way = wayToGetMore(plansOpen);
     // What the caller knows and the refusal are sentences of their own, billing on or off (art-daddy/backlog#797). With
     // billing off and nothing said before it, a refusal keeps the words it always had, to the byte.
     const told = context ? `${capital(context)}. ` : "";
@@ -515,6 +538,10 @@ function notEnoughWords(refusal: ReservationRefusal, way: string): string {
 const OUTSIDE_THE_APP: ReadonlyArray<readonly [string, string]> = [
   [MORE_ON_THE_CREDITS_PAGE, `${OPEN_CREDITS_IN_THE_APP} to get more credits`],
   [UPGRADE_ON_THE_CREDITS_PAGE, `${OPEN_CREDITS_IN_THE_APP} to upgrade your plan or add credits`],
+  [
+    OVERDUE_ON_THE_CREDITS_PAGE,
+    `${PAYMENT_OVERDUE} ${OPEN_CREDITS_IN_THE_APP} to update your payment method or add credits`,
+  ],
 ];
 
 /** A text as it is told outside the app (the MCP door, src/mcp/bridge.ts): a refusal for credits says to open Credits in

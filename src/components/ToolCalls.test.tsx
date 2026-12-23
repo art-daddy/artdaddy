@@ -12,7 +12,7 @@ import { DISCORD_URL } from "../lib/community";
 import { PLANS_SCREEN } from "../lib/outOfCredits";
 import { mapRequests } from "../store/chatTranscript";
 import { resetLiveWait, useLiveWait } from "../store/liveWait";
-import { samples, STATE_SUBSCRIBED } from "../test/billingKit";
+import { samples, STATE_SUBSCRIBED, stateOf } from "../test/billingKit";
 import { SAVED_NO_GRANT_REFUSAL } from "../test/savedRefusals";
 import { importingRefMessage, MediaOfflineError, offlineRefMessage } from "../tools/refState";
 import { ClientToolRegistry } from "../tools/registry";
@@ -777,5 +777,62 @@ describe("a call refused for credits while paid plans are open", () => {
         "You've used all your credits. Upgrade your plan or add credits on the Credits page.",
       ),
     ).toBeInTheDocument();
+  });
+
+  // A plan whose payment is overdue cannot be changed until the payment method is updated (art-daddy/backlog#1007): the
+  // card says the payment is overdue, and to update the payment method or add credits on the same page, never to upgrade,
+  // whether the credits are used up or one request needs more than is left.
+  it("tells an account whose plan's payment is overdue that it is, to update the payment method or add credits, never to upgrade", async () => {
+    await balance({});
+    useBilling.setState({ state: stateOf("state_past_due") });
+    const card = await refused({ used: 500, limit: 500 });
+    const { container } = render(<ToolCalls calls={[card]} ctx={ctx} />);
+    expect(screen.getByText(/^Credit limit reached\./)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
+    expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(
+      screen.getByText(
+        "You've used all your credits. Your plan's payment is overdue. Update your payment method or add credits on the Credits page.",
+      ),
+    ).toBeInTheDocument();
+    expect(container.textContent).not.toMatch(/upgrade/i);
+  });
+
+  it("tells an account whose plan's payment is overdue the same when one request needs more than is left, folded or opened", async () => {
+    await balance({ used: 99, limit: 100, remaining: 1, over: false });
+    useBilling.setState({ state: stateOf("state_past_due") });
+    const card = await refused({ used: 99, limit: 100, remaining: 1, requested: 3, scope: "user" });
+    const { container } = render(<ToolCalls calls={[card]} ctx={ctx} />);
+    const said =
+      "You don't have enough credits for this. It needs up to 3 and you have 1 left. Your plan's payment is overdue. " +
+      "Update your payment method or add credits on the Credits page.";
+    expect(screen.getByText(said)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(screen.getByText(said)).toBeInTheDocument();
+    expect(container.textContent).not.toMatch(/upgrade/i);
+  });
+
+  // A plan on hold is offered no top-up and no change of plan by the billing server (its rule: a plan active or past due
+  // gets a top-up), so its card keeps the words for anyone, as before.
+  it("keeps the words for anyone for an account whose plan is on hold", async () => {
+    await balance({});
+    const pastDue = stateOf("state_past_due");
+    useBilling.setState({
+      state: {
+        ...pastDue,
+        can_topup: false,
+        subscription: { ...pastDue.subscription!, status: "on_hold" },
+      },
+    });
+    const card = await refused({ used: 500, limit: 500 });
+    const { container } = render(<ToolCalls calls={[card]} ctx={ctx} />);
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(
+      screen.getByText(
+        `You've used all your credits. Get more credits on the ${PLANS_SCREEN} page.`,
+      ),
+    ).toBeInTheDocument();
+    expect(container.textContent).not.toMatch(/upgrade|overdue/i);
   });
 });
