@@ -23,6 +23,12 @@ describe("which program connected", () => {
     ["vscode-mcp-client", "vscode"],
     ["GitHub Copilot", "vscode"],
     ["github-copilot-developer", "vscode"],
+    // What the GitHub Copilot CLI announces (seen from its versions 1.0.89 and 1.0.108). It was counted as VS Code, so the panel took
+    // the CLI connecting for VS Code connecting.
+    ["copilot-cli", "copilot_cli"],
+    ["GitHub Copilot CLI", "copilot_cli"],
+    ["copilot_cli", "copilot_cli"],
+    ["copilot-client", "vscode"],
     ["cursor-vscode", "cursor"],
     ["Cursor", "cursor"],
     ["codex", "codex"],

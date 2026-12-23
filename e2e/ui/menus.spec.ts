@@ -7,22 +7,9 @@
 // opens, each dialog renders, and the controls that claim to be available actually work. It runs
 // on webkit too, deliberately: WKWebView is what macOS gives the app, and the camera failure
 // there was an engine difference no Chromium-only lane can see.
-import { expect, test, type ConsoleMessage, type Page } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
-/** Console noise expected with no backend and no native shell. */
-const BENIGN =
-  /Failed to load resource|ERR_CONNECTION_REFUSED|net::ERR|Failed to fetch|NetworkError|sentry|React Router Future Flag|not implemented|__TAURI|is not a function/i;
-
-function watchForErrors(page: Page): string[] {
-  const errors: string[] = [];
-  page.on("console", (m: ConsoleMessage) => {
-    if (m.type() === "error" && !BENIGN.test(m.text())) errors.push(`console: ${m.text().slice(0, 200)}`);
-  });
-  page.on("pageerror", (e) => {
-    if (!BENIGN.test(String(e))) errors.push(`pageerror: ${String(e).slice(0, 200)}`);
-  });
-  return errors;
-}
+import { watchForErrors } from "./consoleGuard";
 
 const openMenu = (page: Page, name: string) => page.getByRole("button", { name, exact: true }).click();
 

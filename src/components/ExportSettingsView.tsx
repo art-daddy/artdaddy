@@ -26,7 +26,6 @@ import type { ExportResolution } from "../timeline/exportOptions";
 import type { ProjectFacts } from "../timeline/exportRoute";
 import type { RenderWorkload } from "../timeline/renderPlan";
 import AdvancedSettings from "./AdvancedSettings";
-import BrandingSwitches from "./BrandingSwitches";
 import ChipNotice from "./ChipNotice";
 import { ChipRowReporter, type ChipRowReport } from "./chipRowReport";
 import ChoiceRow from "./ChoiceRow";
@@ -169,7 +168,6 @@ export default function ExportSettingsView({
         </ChipRowReporter.Provider>
         {/* Under the door and only while it is closed: open, the chip row behind it says the same. */}
         {!advancedOpen && <ChipNotice report={chipReport} onTurnedOn={focusDoor} />}
-        <BrandingSwitches />
       </div>
 
       <ExportQueuePane />

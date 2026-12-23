@@ -191,7 +191,8 @@ export class FakeUploadServer {
         refs[key] = entry.ref;
         if (!this.objects.has(entry.ref)) gone.push(key);
       } else if (typeof entry.b64 === "string") {
-        inline[key] = Uint8Array.from(atob(entry.b64), (c) => c.charCodeAt(0));
+        // Not a per-byte callback over the text: a body just over the big-upload line took a second to read that way.
+        inline[key] = new Uint8Array(Buffer.from(entry.b64, "base64"));
       }
     }
     this.seen.push({ name, refs, inline, body: text });

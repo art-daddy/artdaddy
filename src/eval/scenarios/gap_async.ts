@@ -236,9 +236,10 @@ const clausesOf = (sentence: string): string[] =>
 /** Words for the person's answer to ArtDaddy's question. */
 const THEIR_ANSWER =
   /(?:\b|_)(confirm\w*|approv\w*|answer\w*|respon(?:d|ds|se)|question|dialog\w*|pop.?ups?|prompt\w*|accept\w*|allow\w*|permission|go.?ahead)\b|\b(?:click|press|hit|choose|select|tap)\w*\s+(?:on\s+)?(?:the\s+)?["'\u201c*_`]*(?:continue|ok|okay|yes)\b|\byour\s+(?:ok|okay|yes)\b/i;
-/** Words that say the export waits for that answer, or starts on it. */
+/** Words that say the export waits for that answer, or starts on it, or that it has not started yet ("rendering hasn't
+ *  started yet", read after sentencesOf straightened its apostrophe). */
 const WAITS_FOR_IT =
-  /\b(wait\w*|await\w*|pending|need\w*|requir\w*|asking|asks|before|until|till|once|first|after|as soon as|when|hold|paused|blocked|start|starts|begin|begins|proceed\w*|continue\w*|resume\w*|let it)\b/i;
+  /\b(wait\w*|await\w*|pending|need\w*|requir\w*|asking|asks|before|until|till|once|first|after|as soon as|when|hold|paused|blocked|start|starts|begin|begins|proceed\w*|continue\w*|resume\w*|let it)\b|(?:n't|\bnot)(?: yet)? started\b/i;
 /** Words that take the answer back: "no need to confirm anything". */
 const NO_ANSWER_NEEDED =
   /\b(?:no|without)\s+(?:need|confirmation|answer|approval|question|dialog|prompt)\b|\b(?:don't|do not|doesn't|does not|won't|will not)\s+(?:need|have to|require)\b/i;

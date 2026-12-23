@@ -106,6 +106,10 @@ const longProject = async (...args: Parameters<typeof measuredProject>): Promise
   vi.mocked(markChipSuspect).mockClear();
   return t;
 };
+// Each test plays a whole export through the real queue. Alone one takes 1 to 4 s; on a PC with every core taken at a pre-push run one took 30 s.
+// The limits name a hang, not a speed.
+vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 });
+
 beforeEach(() => {
   reported.length = 0;
   useAuth.setState({ profile: null });
@@ -121,9 +125,10 @@ afterEach(async () => {
   vi.useRealTimers();
   __setExportConfirmationForTests(null);
   await resetTestDocuments();
-  // A test that failed half way leaves exports running: they are cancelled, and the wait is bounded.
+  // A test that failed half way leaves exports running: they are cancelled, and the wait is bounded, long enough for a PC with every core
+  // taken (a wait cut short leaves a running export for the next test to meet).
   for (const open of listExports()) cancelExport(open.job_id, "app");
-  await Promise.race([whenExportsSettle(), new Promise((resolve) => setTimeout(resolve, 4_000))]);
+  await Promise.race([whenExportsSettle(), new Promise((resolve) => setTimeout(resolve, 60_000))]);
   __resetExportQueue();
   __resetProjectJobs();
   __resetJobSupervisor();
@@ -135,7 +140,8 @@ afterEach(async () => {
 const outcomes = async (jobId?: string): Promise<Any[]> =>
   ((await manageExportsTool({ action: "list", ...(jobId ? { job_id: jobId } : {}) })) as Any)
     .exports as Any[];
-const until = (check: () => void) => vi.waitFor(check, { timeout: 5_000, interval: 20 });
+// The condition is polled until it holds; the bound only ends a wait for something that will never come, so it is the test's limit's order.
+const until = (check: () => void) => vi.waitFor(check, { timeout: 120_000, interval: 20 });
 
 const ENGINES = ["file-sequence-v1", "partition-pipes-v1"] as const;
 const FAULTS = [

@@ -112,8 +112,11 @@ class Fs extends MemFs {
 }
 
 const DIR = "C:/proj";
-const sleep = (ms: number) =>
-  new Promise<"still waiting">((r) => setTimeout(r, ms, "still waiting"));
+/** A test's limit names a hang, not a speed: one takes 1 to 3 s alone, and a PC with every core taken at a pre-push run took ten times that. */
+const HANG_LIMIT_MS = 180_000;
+vi.setConfig({ testTimeout: HANG_LIMIT_MS, hookTimeout: HANG_LIMIT_MS });
+/** A wait for something the export does next is polled until it has, and the bound only ends a wait for what will never come. */
+const WAIT = { timeout: HANG_LIMIT_MS };
 
 beforeEach(() => {
   useAuth.setState({ profile: null });
@@ -332,7 +335,7 @@ async function stagingsCommand(t: World, door: (typeof DOORS)[number][1]) {
   t.ways.source = "fail";
   const started = await door(t, "staging");
   expect(started.ok, JSON.stringify(started)).toBe(true);
-  await vi.waitFor(() => expect(t.jobs.submitted).toHaveLength(1));
+  await vi.waitFor(() => expect(t.jobs.submitted).toHaveLength(1), WAIT);
   const seen = await t.look(t.jobs.submitted[0]);
   expect(seen.lean?.joined, "nothing is joined when no source could be read").toBeUndefined();
   t.jobs.exit(t.jobs.submitted[0].id, 0);
@@ -353,7 +356,7 @@ describe("an export's start never waits on a source probe past its deadline, and
       t.ways.lean = "hang";
       t.ways.source = "hang";
       const asked = door(t, "hung");
-      await vi.waitFor(() => expect(t.probes.some(isLeanProbe)).toBe(true));
+      await vi.waitFor(() => expect(t.probes.some(isLeanProbe)).toBe(true), WAIT);
       await vi.advanceTimersByTimeAsync(PROBE_DEADLINE_MS);
       await vi.waitFor(
         () =>
@@ -361,15 +364,14 @@ describe("an export's start never waits on a source probe past its deadline, and
             t.probes.some(isSourceProbe),
             "the lean paths' probe was given up at its deadline, and the source read began",
           ).toBe(true),
-        { timeout: 2000 },
+        WAIT,
       );
       await vi.advanceTimersByTimeAsync(PROBE_DEADLINE_MS);
-      const started = await Promise.race([asked, sleep(2000)]);
-      expect(started, "the export started after the source read's deadline").not.toBe(
-        "still waiting",
-      );
+      // The fake clock moved past the deadline: the export starts now, and what keeps it waiting any longer is the bug (the test then hangs
+      // to its limit), however long the PC takes to get there.
+      const started = await asked;
       expect((started as Any).ok, JSON.stringify(started)).toBe(true);
-      await vi.waitFor(() => expect(t.jobs.submitted).toHaveLength(2));
+      await vi.waitFor(() => expect(t.jobs.submitted).toHaveLength(2), WAIT);
       const hung = await t.look(t.jobs.submitted[1]);
       expect(hung.graph).toBe(staging.graph);
       expect(hung.command).toEqual(staging.command);
@@ -392,12 +394,11 @@ describe("an export's start never waits on a source probe past its deadline, and
       t.ways.source = "hang";
       const stop = new AbortController();
       const asked = door(t, "cancelled", stop.signal);
-      await vi.waitFor(() => expect(t.probes.some(isSourceProbe)).toBe(true));
+      await vi.waitFor(() => expect(t.probes.some(isSourceProbe)).toBe(true), WAIT);
       stop.abort();
-      const ended = await Promise.race([asked, sleep(3000)]);
-      expect(ended, "the export stopped at the Cancel, long before the deadline").not.toBe(
-        "still waiting",
-      );
+      // Nothing but the Cancel ends this read before its 10 s deadline, and the deadline's end would be an export that goes on (ok, a job
+      // handed over): it is judged by how it ended, not by a race against a few seconds of the PC's clock.
+      const ended = await asked;
       expect((ended as Any).ok, JSON.stringify(ended)).toBe(false);
       await whenExportsSettle();
       expect(t.jobs.submitted, "nothing was handed to the app process").toHaveLength(0);
@@ -416,9 +417,9 @@ describe("an export's start never waits on a source probe past its deadline, and
       t.ways.lean = "fail";
       t.ways.source = "late";
       const asked = door(t, "late");
-      await vi.waitFor(() => expect(t.probes.some(isSourceProbe)).toBe(true));
+      await vi.waitFor(() => expect(t.probes.some(isSourceProbe)).toBe(true), WAIT);
       await vi.advanceTimersByTimeAsync(PROBE_DEADLINE_MS);
-      await vi.waitFor(() => expect(t.jobs.submitted).toHaveLength(2), { timeout: 2000 });
+      await vi.waitFor(() => expect(t.jobs.submitted).toHaveLength(2), WAIT);
       // The source says it is opaque, a second after the deadline: too late for this export.
       await vi.advanceTimersByTimeAsync(2000);
       expect((await asked).ok).toBe(true);
@@ -510,21 +511,31 @@ type Outcome = { graph: string; command: string[] } | { refused: string };
 async function outcomeOf(t: World, asked: Promise<Any>, before: number): Promise<Outcome> {
   let result: Any;
   let ended: Any;
+  // What the export does is waited for where it says it: the app process is handed a job (the supervisor's change), the door answers that it
+  // is refused, or the export ends. No poll and no wait of a number of seconds: how long that takes is the PC's business, not the test's.
+  let happened!: () => void;
+  const settled = new Promise<void>((resolve) => (happened = resolve));
+  const unsubscribe = t.jobs.subscribe(() => {
+    if (t.jobs.submitted.length > before) happened();
+  });
+  if (t.jobs.submitted.length > before) happened();
   void asked.then(
     (value) => {
       result = value;
-      if (value?.ok && value.job_id) void whenExportEnds(value.job_id).then((end) => (ended = end));
+      if (value?.ok && value.job_id)
+        void whenExportEnds(value.job_id).then((end) => {
+          ended = end;
+          happened();
+        });
+      else if (value?.ok === false) happened();
     },
-    (error: unknown) => (result = { ok: false, error: String(error) }),
+    (error: unknown) => {
+      result = { ok: false, error: String(error) };
+      happened();
+    },
   );
-  await vi.waitFor(
-    () =>
-      expect(
-        t.jobs.submitted.length > before || result?.ok === false || ended !== undefined,
-        "the export was handed over or refused",
-      ).toBe(true),
-    { timeout: 3000 },
-  );
+  await settled;
+  unsubscribe();
   t.probes.length = 0;
   if (t.jobs.submitted.length === before) {
     await whenExportsSettle();
@@ -560,7 +571,10 @@ describe("every read an export's preparation waits on ends at its deadline, or a
       t.ways[kind] = "hang";
       const before = t.jobs.submitted.length;
       const asked = door(t, "stuck");
-      await vi.waitFor(() => expect(t.probes.some((probe) => probe.kind === kind)).toBe(true));
+      await vi.waitFor(
+        () => expect(t.probes.some((probe) => probe.kind === kind)).toBe(true),
+        WAIT,
+      );
       const stuck = t.probes.filter((probe) => probe.kind === kind);
       await vi.advanceTimersByTimeAsync(deadlineOf(kind));
       expect(await outcomeOf(t, asked, before)).toEqual(failed);
@@ -571,7 +585,7 @@ describe("every read an export's preparation waits on ends at its deadline, or a
           `${probe.program} ${probe.args.at(-1)} was told to stop`,
         ).toBe(true);
     },
-    20_000,
+    HANG_LIMIT_MS,
   );
 
   it.each(byRead(READ_KINDS, CANCELLABLE))(
@@ -582,12 +596,14 @@ describe("every read an export's preparation waits on ends at its deadline, or a
       t.ways[kind] = "hang";
       const stop = new AbortController();
       const asked = door(t, "cancelled", stop.signal);
-      await vi.waitFor(() => expect(t.probes.some((probe) => probe.kind === kind)).toBe(true));
-      stop.abort();
-      const ended = await Promise.race([asked, sleep(3000)]);
-      expect(ended, "the export stopped at the Cancel, long before the deadline").not.toBe(
-        "still waiting",
+      await vi.waitFor(
+        () => expect(t.probes.some((probe) => probe.kind === kind)).toBe(true),
+        WAIT,
       );
+      stop.abort();
+      // Only the Cancel ends this read before its deadline, and the deadline's end is an export that goes on (a job handed over, checked
+      // below): it is judged by how it ended, not by a race against a few seconds of the PC's clock.
+      const ended = await asked;
       expect((ended as Any).ok, JSON.stringify(ended)).toBe(false);
       await whenExportsSettle();
       expect(t.jobs.submitted, "nothing was handed to the app process").toHaveLength(0);
@@ -600,7 +616,7 @@ describe("every read an export's preparation waits on ends at its deadline, or a
           `${probe.program} ${probe.args.at(-1)} was told to stop`,
         ).toBe(true);
     },
-    20_000,
+    HANG_LIMIT_MS,
   );
 
   // What a source decodes to changes the command only under a memory ceiling, which these exports have not: decodedFrames.test.ts shows its
@@ -618,7 +634,10 @@ describe("every read an export's preparation waits on ends at its deadline, or a
       t.ways[kind] = "late";
       const before = t.jobs.submitted.length;
       const asked = menu(t, "late");
-      await vi.waitFor(() => expect(t.probes.some((probe) => probe.kind === kind)).toBe(true));
+      await vi.waitFor(
+        () => expect(t.probes.some((probe) => probe.kind === kind)).toBe(true),
+        WAIT,
+      );
       await vi.advanceTimersByTimeAsync(deadlineOf(kind));
       // The answer comes a second after the deadline.
       await vi.advanceTimersByTimeAsync(2000);
@@ -627,7 +646,7 @@ describe("every read an export's preparation waits on ends at its deadline, or a
       t.ways[kind] = "answer";
       expect(await exportOnce(t, menu, "answered")).not.toEqual(failed);
     },
-    20_000,
+    HANG_LIMIT_MS,
   );
 
   it("starts every command and still read of the preparation inside the one shared function, and the export asks every read there is", async () => {
@@ -635,7 +654,7 @@ describe("every read an export's preparation waits on ends at its deadline, or a
     t.started.length = 0;
     const asked = await exportToolCall({ name: "every" }, { ...t.base, surface: "app" });
     expect(asked.ok, JSON.stringify(asked)).toBe(true);
-    await vi.waitFor(() => expect(t.jobs.submitted).toHaveLength(1));
+    await vi.waitFor(() => expect(t.jobs.submitted).toHaveLength(1), WAIT);
     const preparation = t.started.filter((seen) => !seen.handedOver);
     expect(
       preparation.filter((seen) => !seen.inRead).map((seen) => `${seen.kind}: ${seen.what}`),
@@ -714,9 +733,9 @@ describe("the check of a still before ffmpeg starts ends at its deadline or at t
       cancel.signal,
     );
     const checked = undecodableStill(ctx, ["C:/proj/library/a.png", "C:/proj/library/b.png"]);
-    await vi.waitFor(() => expect(readBytes).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(readBytes).toHaveBeenCalledTimes(1), WAIT);
     cancel.abort();
-    expect(await Promise.race([checked, sleep(1000)]), "ended at the Cancel").toBeNull();
+    expect(await checked, "ended at the Cancel").toBeNull();
     expect(readBytes, "no other still was read").toHaveBeenCalledTimes(1);
   });
 });

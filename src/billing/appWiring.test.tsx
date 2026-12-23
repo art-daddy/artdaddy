@@ -16,6 +16,7 @@ import App from "../App";
 import { setClerkTokenProvider } from "../api/auth";
 import { setApiBase } from "../api/config";
 import { clearUsage, refreshUsage } from "../api/usage";
+import { PLANS_SCREEN } from "../lib/outOfCredits";
 import fixtures from "./fixtures/server.json";
 import { __resetBillingRequests, billingRequestVersion, requestBillingScreen } from "./returnLink";
 import { useBilling } from "./store";
@@ -87,24 +88,26 @@ function showApp(path = "/") {
 }
 
 describe("billing in the app", () => {
-  it("a request to show billing while billing is off does nothing, now or later, and asks the billing service nothing", async () => {
+  it("a request to show billing while billing is off does nothing, now or later, and asks the billing service nothing for it", async () => {
     await serve(samples.usage_billing_off as Record<string, unknown>);
     showApp();
     act(() => void requestBillingScreen("return"));
     await settle();
     expect(screen.getByText("shell:none")).toBeInTheDocument();
     expect(billingRequestVersion()).toBe(0);
+    expect(asked.filter((p) => p.startsWith("/billing"))).toEqual([]);
     await serve(samples.usage_free_account as Record<string, unknown>);
     expect(where()).toBe("/");
-    expect(screen.queryByRole("heading", { name: "Plans & credits" })).toBeNull();
-    expect(asked.filter((p) => p.startsWith("/billing"))).toEqual([]);
+    expect(screen.queryByRole("heading", { name: PLANS_SCREEN })).toBeNull();
+    // Once billing opened, the top bar asked what the account is (whether it has a plan), and nothing else was asked.
+    expect(asked.filter((p) => p.startsWith("/billing"))).toEqual(["/billing/state"]);
   });
 
   it("once billing is open, a request brings the billing screen forward, once", async () => {
     await serve(samples.usage_free_account as Record<string, unknown>);
     showApp();
     act(() => void requestBillingScreen("return"));
-    expect(await screen.findByRole("heading", { name: "Plans & credits" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: PLANS_SCREEN })).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "Choose a plan" })).toBeInTheDocument();
     expect(where()).toBe("/billing");
     expect(asked).toContain("/billing/plans");
@@ -117,7 +120,7 @@ describe("billing in the app", () => {
     await serve(samples.usage_billing_off as Record<string, unknown>);
     expect(where()).toBe("/");
     expect(screen.getByText("shell:none")).toBeInTheDocument();
-    expect(screen.queryByRole("heading", { name: "Plans & credits" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: PLANS_SCREEN })).toBeNull();
   });
 
   it("the same when the server changes under it, before the new one has answered", async () => {
@@ -127,7 +130,7 @@ describe("billing in the app", () => {
     act(() => setApiBase("https://another.server.test"));
     await settle();
     expect(where()).toBe("/");
-    expect(screen.queryByRole("heading", { name: "Plans & credits" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: PLANS_SCREEN })).toBeNull();
   });
 
   it("the billing screen's address shows nothing while billing has never been open, and nobody is moved", async () => {

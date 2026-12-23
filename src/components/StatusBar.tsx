@@ -5,7 +5,13 @@
 // Local only: nothing in the bar is sent anywhere. A failure is reported to us by the indexer, as it always was.
 import { useEffect, useId, useState, useSyncExternalStore } from "react";
 
-import { creditsTitle, formatCredits, getUsage, refreshUsage, subscribeUsage } from "../api/usage";
+import {
+  creditsTitle,
+  formatCreditsLeft,
+  getUsage,
+  refreshUsage,
+  subscribeUsage,
+} from "../api/usage";
 import { requestBillingScreen } from "../billing/returnLink";
 import { openDiscord } from "../lib/community";
 import { CREDITS_PAUSED, FREE_AI_PAUSED, GET_MORE_CREDITS } from "../lib/outOfCredits";
@@ -171,7 +177,7 @@ function Credits(): JSX.Element | null {
     return usage.billing !== undefined ? (
       <>
         <span className="whitespace-nowrap tabular-nums text-amber-400" title={FREE_AI_PAUSED}>
-          {`Free AI paused - ${formatCredits(Math.max(0, usage.remaining))} cr left`}
+          {`Free AI paused - ${formatCreditsLeft(Math.max(0, usage.remaining))} cr left`}
         </span>
         <button
           type="button"
@@ -183,7 +189,7 @@ function Credits(): JSX.Element | null {
       </>
     ) : (
       <span className="tabular-nums text-amber-400" title={CREDITS_PAUSED}>
-        AI paused - {formatCredits(Math.max(0, usage.remaining))} cr left
+        AI paused - {formatCreditsLeft(Math.max(0, usage.remaining))} cr left
       </span>
     );
   if (usage.over)
@@ -211,7 +217,7 @@ function Credits(): JSX.Element | null {
     );
   return (
     <span className="tabular-nums text-neutral-400" title={creditsTitle(usage)}>
-      {formatCredits(Math.max(0, usage.remaining))} cr left
+      {formatCreditsLeft(Math.max(0, usage.remaining))} cr left
     </span>
   );
 }

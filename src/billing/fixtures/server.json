@@ -165,10 +165,49 @@
       "status": 409
     },
     "plans": {
+      "free": {
+        "includes": [
+          {
+            "id": "free_credits",
+            "text": "A one-time grant of free credits to try generating video, images, music and voice-overs."
+          },
+          {
+            "id": "editor",
+            "text": "The full multi-track editor: the timeline, editing, export and the MCP server."
+          },
+          {
+            "id": "transcription",
+            "text": "Transcription, which runs on your own machine."
+          },
+          {
+            "id": "open_source",
+            "text": "The code is open source and runs on your computer."
+          }
+        ],
+        "label": "Free"
+      },
       "launch_cycles": 3,
       "mode": "test",
       "plans": [
         {
+          "includes": [
+            {
+              "id": "generation",
+              "text": "Credits pay for generating video, images, music and voice-overs."
+            },
+            {
+              "id": "credits_renew",
+              "text": "Plan credits renew with every billing period."
+            },
+            {
+              "id": "topups",
+              "text": "On a paid plan you can add credits at any time."
+            },
+            {
+              "id": "branding_off",
+              "text": "Remove watermark"
+            }
+          ],
           "key": "starter",
           "label": "Starter",
           "launch_price_cents": 1200,
@@ -177,6 +216,24 @@
           "rank": 1
         },
         {
+          "includes": [
+            {
+              "id": "generation",
+              "text": "Credits pay for generating video, images, music and voice-overs."
+            },
+            {
+              "id": "credits_renew",
+              "text": "Plan credits renew with every billing period."
+            },
+            {
+              "id": "topups",
+              "text": "On a paid plan you can add credits at any time."
+            },
+            {
+              "id": "branding_off",
+              "text": "Remove watermark"
+            }
+          ],
           "key": "pro",
           "label": "Pro",
           "launch_price_cents": 2300,
@@ -185,6 +242,24 @@
           "rank": 2
         },
         {
+          "includes": [
+            {
+              "id": "generation",
+              "text": "Credits pay for generating video, images, music and voice-overs."
+            },
+            {
+              "id": "credits_renew",
+              "text": "Plan credits renew with every billing period."
+            },
+            {
+              "id": "topups",
+              "text": "On a paid plan you can add credits at any time."
+            },
+            {
+              "id": "branding_off",
+              "text": "Remove watermark"
+            }
+          ],
           "key": "max",
           "label": "Max",
           "launch_price_cents": 6300,

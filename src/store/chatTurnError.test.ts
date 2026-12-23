@@ -122,16 +122,17 @@ describe("an error round", () => {
     ]);
   });
 
-  it("shows the person exactly the sentence it always did, with the code kept on the part", async () => {
+  it("shows the person exactly the sentence it always did, once, with the code kept on the part", async () => {
     await startTurn();
     emit("error", { error: "Our own sentence.", error_code: "content_policy", request_id: "rid" });
-    expect(useChat.getState().error).toBe("Our own sentence.");
     expect(useChat.getState().turns[0].parts.at(-1)).toEqual({
       kind: "error",
       error: "Our own sentence.",
       error_code: "content_policy",
       request_id: "rid",
     });
+    // Said in the turn's reply, not again in the strip above the message box (art-daddy/backlog#844).
+    expect(useChat.getState().error).toBeNull();
   });
 
   it("is reported as unknown when the server typed nothing", async () => {
@@ -196,7 +197,7 @@ describe("what the person is told when a turn throws", () => {
     await startTurn();
     const shown = useChat.getState().turns[0].parts.at(-1) as unknown as { error: string };
     expect(shown.error).toMatch(words);
-    expect(useChat.getState().error).toBe(shown.error);
+    expect(useChat.getState().error).toBeNull(); // once, in the reply (art-daddy/backlog#844)
     expect(shown.error).not.toMatch(/something went wrong|ECONNRESET/i);
   });
 });

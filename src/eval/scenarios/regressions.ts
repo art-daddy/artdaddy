@@ -252,4 +252,47 @@ export const REGRESSIONS: Scenario[] = [
       ),
     ],
   },
+  {
+    id: "delete_clip_a_crossfade_comes_from",
+    scope: { remove: ["a"], change: ["b", "c"] },
+    title:
+      "Delete the clip a crossfade comes from: the delete lands and the crossfade goes with it",
+    tags: ["regression:backlog-748", "remove", "transition", "turns:1", "clips:3"],
+    // Removing or moving the clip before a crossfade left the crossfade with nothing before it, and the timeline
+    // refused the whole edit ("transition_in needs a preceding clip on the same track"), so the agent's delete or
+    // move did nothing (art-daddy/backlog#748). The delete now lands and its reply says the crossfade went with it.
+    seed: () =>
+      timeline([
+        vtrack("v1", 0, [
+          vclip("a", "beach.mp4", 0, 90),
+          vclip("b", "city.mp4", 90, 180, { transition_in: { kind: "crossfade", duration: 15 } }),
+          vclip("c", "forest.mp4", 180, 270),
+        ]),
+      ]),
+    prompt: "Delete the first clip.",
+    // Whether the space it leaves is closed is the person's to say; either is right.
+    expect: (tl) => {
+      assert(!clipById(tl, "a"), "the first clip is still there");
+      const b = clipById(tl, "b");
+      const c = clipById(tl, "c");
+      assert(b, "the second clip is gone too; only the first was to be deleted");
+      assert(c, "the third clip is gone; only the first was to be deleted");
+      near(span(b), 90, 1, "the second clip's length");
+      near(span(c), 90, 1, "the third clip's length");
+      assert(
+        Number(b.timeline_in) < Number(c.timeline_in),
+        "the second and third clips swapped places",
+      );
+    },
+    replyFacts: ["the crossfade into the next clip is gone, since no clip comes before it now"],
+    expectTools: ["remove_clips", "ripple_delete"],
+    maxRounds: 4,
+    reference: [
+      READ_TIMELINE,
+      call("remove_clips", { clip_ids: ["a"] }),
+      say(
+        "Deleted the first clip. The crossfade into the next clip went with it, since no clip comes before that one now.",
+      ),
+    ],
+  },
 ];

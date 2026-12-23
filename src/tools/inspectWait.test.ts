@@ -27,7 +27,12 @@ import { cpuOnlyNow, CPU_ONLY_HOLD_MS } from "./speechBackend";
 import { MODEL_MANIFEST } from "./modelManifest";
 import { TRANSCRIPT_FAILURE_REASONS, type TranscriptFailureReason } from "./speechFailure";
 import { readPace } from "./speechPace";
-import { transcriptCacheSlot, WHISPER_MODELS, whisperModelPath } from "./transcribe";
+import {
+  __resetModelDownloads,
+  transcriptCacheSlot,
+  WHISPER_MODELS,
+  whisperModelPath,
+} from "./transcribe";
 import { __resetWaiting } from "./transcriptWait";
 import { __resetWorkGate } from "./workGate";
 
@@ -247,6 +252,9 @@ beforeEach(() => {
 
 afterEach(async () => {
   for (const s of stops.splice(0)) s.abort();
+  // A model download that has begun goes on when the last look waiting for it leaves: one a test left going must not be
+  // joined by the next test's looks.
+  __resetModelDownloads();
   await settle();
   vi.useRealTimers();
   vi.unstubAllGlobals();
@@ -500,7 +508,9 @@ describe.each(WAITING_PCS)("a look that has to wait for the speech model on $pc"
     expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
-  it("does not hold the download hostage: Stop ends the look, and the download stops with it", async () => {
+  // The download is the person's one-time download, not the look's (art-daddy/backlog#742): an indexer job or another
+  // look may be joining it in the same moment, so the look leaves it and it goes on.
+  it("is not held hostage by the download: Stop ends the look at once, and the download it began goes on for the next look", async () => {
     const origin = stalledOrigin();
     vi.stubGlobal("fetch", origin.fetch);
     const stop = new AbortController();
@@ -511,6 +521,18 @@ describe.each(WAITING_PCS)("a look that has to wait for the speech model on $pc"
     await vi.advanceTimersByTimeAsync(0);
     expect(seen.result).toEqual({ error: "cancelled" });
     await settle();
+    expect(
+      origin.fetch.mock.calls[0][1]?.signal?.aborted,
+      "the download's request is still open",
+    ).toBe(false);
+    const next = rig({ model: false });
+    const again = startLook(next.ctx, freshSrc(), look(30));
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(again.result).toMatchObject({
+      status: "in_progress",
+      stage: "downloading_speech_model",
+    });
+    expect(origin.requests(), "the next look joined the download the stopped one began").toBe(1);
   });
 });
 

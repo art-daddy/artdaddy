@@ -6,6 +6,7 @@ import { onOsDragOver, onOsDrop, webOwnsFileDrops } from "../lib/osDrop";
 import { acceptDroppedFiles, acceptDroppedPaths, MEDIA_EXTS, pickMediaPaths } from "../lib/upload";
 import { ASPECT_CHOICES, AUTO_ASPECT } from "../store/aspect";
 import { useProjectSwitch } from "../store/closeCoordinator";
+import { keepHomeDraft, keptHomeDraft } from "../store/composer";
 import { discardFirstPrompt, setFirstPrompt, type Footage } from "../store/firstPrompt";
 import { useMcpPanel } from "../store/mcpPanel";
 import { useProjects } from "../store/projects";
@@ -66,14 +67,22 @@ export default function ProjectPicker() {
   const openMcp = useMcpPanel((s) => s.openPanel);
   const [dialog, setDialog] = useState(false);
   const [showAll, setShowAll] = useState(false);
-  const [text, setText] = useState("");
-  const [aspect, setAspect] = useState(AUTO_ASPECT);
-  const [footage, setFootage] = useState<Footage[]>([]);
+  // What the prompt held when Home was last on screen (store/composer.ts): Home made again (the profile, the Credits
+  // screen, a project, and Back) starts there.
+  const [kept] = useState(keptHomeDraft);
+  const [text, setText] = useState(kept?.text ?? "");
+  const [aspect, setAspect] = useState(kept?.aspect ?? AUTO_ASPECT);
+  const [footage, setFootage] = useState<Footage[]>(kept?.footage ?? []);
   const [dragOver, setDragOver] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const requestSeq = useRef(0);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // A prompt being started goes with its project, so it is no longer a draft; one that could not start is again.
+  useEffect(() => {
+    keepHomeDraft(busy ? { text: "", footage: [], aspect } : { text, footage, aspect });
+  }, [busy, text, footage, aspect]);
 
   useEffect(() => {
     void refresh();

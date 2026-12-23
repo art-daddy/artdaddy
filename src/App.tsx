@@ -3,6 +3,7 @@ import { Route, Routes, useLocation, useNavigate, useParams } from "react-router
 
 import AuthProvider from "./components/AuthProvider";
 import ProfilePage from "./components/ProfilePage";
+import SettingsPage from "./components/SettingsPage";
 import BillingNavigator from "./billing/BillingNavigator";
 import BillingPage from "./billing/BillingPage";
 import CloseFailedDialog from "./components/CloseFailedDialog";
@@ -229,6 +230,7 @@ export default function App() {
             <Routes location={editingLocation.current}>
               <Route path="/" element={<Shell projectId={null} />} />
               <Route path="/profile" element={<ProfilePage />} />
+              <Route path="/settings" element={<SettingsPage />} />
               {billing && <Route path="/billing" element={<BillingPage />} />}
               <Route path="/p/:projectId" element={<ShellRoute />} />
             </Routes>

@@ -71,7 +71,8 @@ export function billingMessage(code: string, status: number): string {
 
 export const FREE_GRANT_REASONS = ["no_device", "device_claimed", "grants_paused", "unavailable"];
 
-/** Why this account has no free credits, in words. `canBuy` adds the way forward only when buying is open. */
+/** Why this account has no free credits, in words. `canBuy` adds the way forward only when buying is open. A time free
+ *  credits resume that is already past is no time to give, so none is said. */
 export function freeGrantMessage(
   grant: FreeGrant,
   options: { canBuy: boolean; formatDate: (seconds: number) => string },
@@ -83,7 +84,7 @@ export function freeGrantMessage(
     case "device_claimed":
       return `This computer has already received its free credits on another account.${buy}`;
     case "grants_paused":
-      return grant.resumes_at === null
+      return grant.resumes_at === null || grant.resumes_at * 1000 <= Date.now()
         ? `New free credits are paused for now because shared capacity is nearly used up.${buy}`
         : `New free credits are paused for now because shared capacity is nearly used up. They resume around ${options.formatDate(grant.resumes_at)}.${buy}`;
     case "unavailable":

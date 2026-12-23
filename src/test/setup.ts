@@ -8,6 +8,7 @@ import { allowEngineStarts } from "../tools/speechEngineStart";
 import { __resetWorkGate } from "../tools/workGate";
 import { __setExportConfirmationForTests } from "../lib/confirm";
 import { clearOutbox } from "../api/exportOutbox";
+import { __resetComposer } from "../store/composer";
 import { installNetworkGuard } from "./networkGuard";
 
 // vitest's runner takes no turn of the event loop between tests that do not wait, so a file of them is ONE turn however long it runs, and a worker call that waits for the runner's reply (onTaskUpdate)
@@ -34,6 +35,8 @@ afterEach(() => allowEngineStarts());
 // Export reports that could not be sent wait in localStorage, which outlives a test: one case's
 // unsent report would otherwise be sent by the next case's.
 afterEach(() => clearOutbox());
+// So does the chat box's kept draft, one per page: one case's unsent draft would come back in the next case's box.
+afterEach(() => __resetComposer());
 
 // Property failures must carry their own evidence. Without this, a seed-dependent failure
 // reports only "Property failed after N tests" in the JSON reporter — the counterexample and the

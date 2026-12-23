@@ -20,6 +20,14 @@ export interface MediaProbe {
 
 export interface FsLike {
   exists(path: string): Promise<boolean>;
+  /** Whether each of `paths` exists, in order, from ONE call: a library of linked files is
+   *  checked at once instead of a round trip per file (backlog#740). Optional: without it each
+   *  path goes through `exists`. */
+  existsMany?(paths: string[]): Promise<boolean[]>;
+  /** Whether `path` is there, REFUSING when the filesystem could not tell (a folder this user may
+   *  not read, a drive that did not answer), where `exists` says no: for a read that takes "not
+   *  there" for "empty" (review-230 r3, finding 3). Optional: without it `exists` answers. */
+  existsSure?(path: string): Promise<boolean>;
   readTextFile(path: string): Promise<string>;
   writeTextFile(path: string, contents: string): Promise<void>;
   mkdir(path: string): Promise<void>;
@@ -32,8 +40,13 @@ export interface FsLike {
    *  existing in the webview's heap all at once. Optional. */
   appendBytes?(path: string, data: Uint8Array): Promise<void>;
   /** Content-hash id, size and leading bytes of a file on disk, computed WITHOUT
-   *  reading it into the webview. Optional (desktop only). */
-  probeMedia?(path: string, headBytes: number): Promise<MediaProbe>;
+   *  reading it into the webview. Optional (desktop only). `onRead` hears how many bytes are
+   *  hashed as the hash goes. */
+  probeMedia?(
+    path: string,
+    headBytes: number,
+    onRead?: (read: number, total: number) => void,
+  ): Promise<MediaProbe>;
   /** The first `maxBytes` of a file, and nothing past them. Optional (desktop + e2e). */
   readHead?(path: string, maxBytes: number): Promise<Uint8Array>;
   /** `maxBytes` from `offset` on: short or empty past the end. Optional (desktop + e2e). */
@@ -47,6 +60,9 @@ export interface FsLike {
   readDir?(path: string): Promise<DirEntry[]>;
   /** Recursively delete a file or directory. Optional (delete_project). */
   remove?(path: string): Promise<void>;
+  /** Delete a file, never a folder: a folder under the name is refused in the same call, not removed with what it
+   *  holds. Optional (desktop); without it {@link ProjectStoreAccess.removeFile} uses `remove`. */
+  removeFile?(path: string): Promise<void>;
   /** Move a file/dir to the OS Recycle Bin / Trash (recoverable). Optional: only the
    *  production (Tauri) fs implements it; delete falls back to the app `.trash/` without it. */
   trash?(path: string): Promise<void>;
@@ -71,6 +87,30 @@ export interface FsLike {
 export interface DirEntry {
   name: string;
   isDirectory: boolean;
+}
+
+/** What one look at a path found: a file or a folder, nothing under that name (the file system said so), or nothing it
+ *  can say (it refused the look, or failed it). */
+export type PathLook =
+  | { kind: "file" | "folder"; size: number; mtimeMs: number | null }
+  | { kind: "missing" }
+  | { kind: "unknown"; why: string };
+
+/** Did the file system say there is nothing under the name: NotFound (ENOENT; on Windows "cannot find the file" or
+ *  "the path", os errors 2 and 3), and nothing else. A refused look (os error 5, EACCES) says nothing about what is
+ *  there. Only the system's own words count, never a path in the message, since a folder can be named anything:
+ *  plugin-fs puts them after the path ("failed to get metadata of path: <path> with error: <words>"), and a path the
+ *  app may not look at ("forbidden path: <path>") is a refusal. */
+export function saysNotFound(e: unknown): boolean {
+  const code = (e as { code?: unknown } | null)?.code;
+  if (typeof code === "string") return code === "ENOENT";
+  const s = e instanceof Error ? e.message : String(e);
+  if (/^forbidden path:/i.test(s)) return false;
+  const at = s.lastIndexOf(" with error: ");
+  const words = at < 0 ? s : s.slice(at + " with error: ".length);
+  return /\bENOENT\b|\(os error [23]\)|no such file or directory|cannot find the (?:file|path) specified/i.test(
+    words,
+  );
 }
 
 export interface LibraryClip {
@@ -138,8 +178,9 @@ const mb = (n: number): string => `${(n / (1024 * 1024)).toFixed(1)} MB`;
 
 const SET_ASIDE = ".corrupt-";
 
-/** Where {@link readJsonOrRecover} keeps a damaged file: `<path>.corrupt-<time>`. Only it makes
- *  this name, and {@link setAsideOriginal} is the one reader of it. */
+/** Where a damaged file is kept ({@link keepDamagedAside}, for {@link readJsonOrRecover}):
+ *  `<path>.corrupt-<time>`. Only it makes this name, and
+ *  {@link setAsideOriginal} is the one reader of it. */
 export function setAsidePath(path: string, now: number = Date.now()): string {
   return `${path}${SET_ASIDE}${now}`;
 }
@@ -226,14 +267,21 @@ export async function readJsonOrRecover<T>(fs: FsLike, path: string, fallback: T
   try {
     return JSON.parse(raw) as T;
   } catch {
-    const backup = setAsidePath(path);
-    try {
-      if (fs.rename) await fs.rename(path, backup);
-      else await fs.writeTextFile(backup, raw);
-    } catch {
-      /* best-effort preservation; never block the caller */
-    }
+    await keepDamagedAside(fs, path, raw);
     return fallback;
+  }
+}
+
+/** Keep the bytes `raw` of a damaged file aside at {@link setAsidePath}, so a newer build or the
+ *  person can recover them: moved there when the filesystem can rename, else copied. Best-effort:
+ *  it never throws, and never blocks the caller. */
+export async function keepDamagedAside(fs: FsLike, path: string, raw: string): Promise<void> {
+  const backup = setAsidePath(path);
+  try {
+    if (fs.rename) await fs.rename(path, backup);
+    else await fs.writeTextFile(backup, raw);
+  } catch {
+    /* best-effort preservation; never block the caller */
   }
 }
 
@@ -369,6 +417,12 @@ function rowFor(clips: readonly LibraryClip[], s: string): LibraryClip | null {
 const linkedOnDisk = (c: LibraryClip): boolean =>
   c.external === true && c.status !== "generating" && c.status !== "failed";
 
+/** Whether each of `paths` exists, in order: one call where the filesystem answers many at once. */
+async function existsEach(fs: FsLike, paths: string[]): Promise<boolean[]> {
+  if (!paths.length) return [];
+  return fs.existsMany ? fs.existsMany(paths) : Promise.all(paths.map((p) => fs.exists(p)));
+}
+
 export class ProjectStoreAccess {
   /** The project's session generation captured when THIS store was built. The editor
    *  (makeProjectStore) and the agent tool-host (makeTauriContext) each build their own store
@@ -409,6 +463,29 @@ export class ProjectStoreAccess {
     } catch {
       return [];
     }
+  }
+
+  /** The library's rows for a view that follows them: {@link listClips} answers a library it cannot
+   *  read with no rows, which a view would show as the library emptied (review-230 r2, R2-3). Here
+   *  only a library that is not there is empty; one there that cannot be read, that is not a
+   *  library, or whose folder the filesystem could not answer about (review-230 r3, finding 3),
+   *  throws. Sets nothing aside: the editor's open does that, and tells the person. */
+  async readClips(): Promise<LibraryClip[]> {
+    const p = this.catalogPath();
+    if (!(await this.existsSure(p))) return [];
+    let text: string;
+    try {
+      text = await this.fs.readTextFile(p);
+    } catch (e) {
+      if (!(await this.existsSure(p).catch(() => true))) return [];
+      throw e;
+    }
+    const data = JSON.parse(text) as { clips?: unknown } | null;
+    if (!data || typeof data !== "object" || Array.isArray(data))
+      throw new Error(`${p} is not a library`);
+    if (data.clips == null) return [];
+    if (!Array.isArray(data.clips)) throw new Error(`${p} lists no clips`);
+    return data.clips as LibraryClip[];
   }
 
   /**
@@ -453,14 +530,19 @@ export class ProjectStoreAccess {
 
   /** The LINKED row `ref` names whose file is not on disk: the user moved or deleted it (UJ-014).
    *  The row {@link resolveRef} would pick, or the one an absolute path names exactly. Copied media
-   *  lives in the project, so it is never offline. */
-  async offlineMedia(ref: string): Promise<LibraryClip | null> {
+   *  lives in the project, so it is never offline. `rows` are the rows to pick from when the caller
+   *  already holds the one `ref` names, so the whole library is not read to ask about one file.
+   *
+   *  The row is found first and only its own file is asked about: a path no linked row names is
+   *  never looked for on disk. Every tool's refusal of a ref it could not resolve asks this, with
+   *  whatever the assistant typed (media by reference: agentRefs.conformance.test.ts). */
+  async offlineMedia(ref: string, rows?: readonly LibraryClip[]): Promise<LibraryClip | null> {
     const s = (ref ?? "").trim();
     if (!s) return null;
-    const clips = await this.listClips();
+    const from = rows ?? (await this.listClips());
     const row = isAbsolute(s)
-      ? (clips.find((c) => c.external === true && normSep(c.path) === normSep(s)) ?? null)
-      : rowFor(clips, s);
+      ? from.find((c) => c.external === true && normSep(c.path) === normSep(s))
+      : rowFor(from, s);
     return row && (await this.isOffline(row)) ? row : null;
   }
 
@@ -469,11 +551,23 @@ export class ProjectStoreAccess {
     return linkedOnDisk(row) && !(await this.fs.exists(normSep(String(row.path ?? ""))));
   }
 
-  /** The ids of every linked row whose file is gone. */
+  /** The ids of `rows` (the whole library when omitted) that are offline by {@link isOffline}'s
+   *  rule, with every linked file asked about in ONE call where the filesystem can. A check per
+   *  row, on every library change, is what froze the window through a folder link (backlog#740). */
+  async offlineIds(rows?: readonly LibraryClip[]): Promise<Set<string>> {
+    const linked = (rows ?? (await this.listClips())).filter(linkedOnDisk);
+    const pathOf = (c: LibraryClip): string => normSep(String(c.path ?? ""));
+    const paths = [...new Set(linked.map(pathOf))];
+    const there = await existsEach(this.fs, paths);
+    const gone = new Set(paths.filter((_, i) => there[i] !== true));
+    return new Set(linked.filter((c) => gone.has(pathOf(c))).map((c) => c.id));
+  }
+
+  /** The ids of every linked row whose file is gone, in library order. */
   async libraryOffline(): Promise<string[]> {
-    const out: string[] = [];
-    for (const c of await this.listClips()) if (await this.isOffline(c)) out.push(c.id);
-    return out;
+    const clips = await this.listClips();
+    const offline = await this.offlineIds(clips);
+    return clips.filter((c) => offline.has(c.id)).map((c) => c.id);
   }
 
   /** WHICH bytes `abs` holds, the same in every project that uses them: what a transcript or a
@@ -485,12 +579,16 @@ export class ProjectStoreAccess {
    *    second; filesystems keep different precision) is part of it too. Moved and relinked, it
    *    is still the same file.
    *  - Anything else is its path, size and time. */
-  async fileIdentity(abs: string): Promise<string | null> {
+  async fileIdentity(abs: string, known?: LibraryClip): Promise<string | null> {
     const s = normSep((abs ?? "").trim());
     if (!s || !this.fs.stat) return null;
     const st = await this.fs.stat(s).catch(() => null);
     if (!st || st.isDirectory) return null;
-    const row = (await this.listClips()).find((c) => normSep(clipAbs(this.projectDir, c)) === s);
+    // `known` is the row the caller already holds for `abs`, so the whole library is not read for it.
+    const row =
+      known && normSep(clipAbs(this.projectDir, known)) === s
+        ? known
+        : (await this.listClips()).find((c) => normSep(clipAbs(this.projectDir, c)) === s);
     if (row && !row.external) return `media:${row.id}:${st.size}`;
     if (typeof st.mtimeMs !== "number" || !Number.isFinite(st.mtimeMs)) return null;
     const written = Math.floor(st.mtimeMs / 1000);
@@ -642,6 +740,11 @@ export class ProjectStoreAccess {
   exists(path: string): Promise<boolean> {
     return this.fs.exists(path);
   }
+  /** {@link FsLike.existsSure}: whether `path` is there, refusing when the filesystem could not
+   *  tell. For a read that would take "not there" for "empty". */
+  existsSure(path: string): Promise<boolean> {
+    return this.fs.existsSure ? this.fs.existsSure(path) : this.fs.exists(path);
+  }
   readText(path: string): Promise<string> {
     return this.fs.readTextFile(path);
   }
@@ -707,6 +810,35 @@ export class ProjectStoreAccess {
     return typeof t === "number" && Number.isFinite(t) ? t : null;
   }
 
+  /** A file's size and last-write time (ms, null where the platform does not say) from one look, without opening
+   *  it; null when it is not a file or the platform cannot say. */
+  async fileStamp(path: string): Promise<{ size: number; mtimeMs: number | null } | null> {
+    if (!this.fs.stat) return null;
+    const st = await this.fs.stat(path).catch(() => null);
+    if (!st || st.isDirectory) return null;
+    const t = st.mtimeMs;
+    return { size: st.size, mtimeMs: typeof t === "number" && Number.isFinite(t) ? t : null };
+  }
+
+  /** One look at `path` that tells "nothing is there" (the file system said NotFound) from a look it refused; null
+   *  where the platform has no look at a single path. */
+  async lookAt(path: string): Promise<PathLook | null> {
+    if (!this.fs.stat) return null;
+    try {
+      const st = await this.fs.stat(path);
+      const t = st.mtimeMs;
+      return {
+        kind: st.isDirectory ? "folder" : "file",
+        size: st.size,
+        mtimeMs: typeof t === "number" && Number.isFinite(t) ? t : null,
+      };
+    } catch (e) {
+      if (saysNotFound(e)) return { kind: "missing" };
+      const s = e instanceof Error ? e.message : String(e);
+      return { kind: "unknown", why: s.length > 300 ? `${s.slice(0, 300)}…` : s };
+    }
+  }
+
   /** Is this path a directory? A stat where the platform has one; otherwise the weaker
    *  "listing it yields children", which cannot tell an empty folder from a file. */
   async isDirectory(path: string): Promise<boolean> {
@@ -749,10 +881,17 @@ export class ProjectStoreAccess {
     return true;
   }
 
-  /** Hash + measure a file on disk without loading it. Null when unsupported. */
-  async probeMedia(path: string, headBytes = 64 * 1024): Promise<MediaProbe | null> {
+  /** Hash + measure a file on disk without loading it. Null when unsupported. `onRead` hears how
+   *  many bytes are hashed as the hash goes, where the filesystem says. */
+  async probeMedia(
+    path: string,
+    headBytes = 64 * 1024,
+    onRead?: (read: number, total: number) => void,
+  ): Promise<MediaProbe | null> {
     if (!this.fs.probeMedia) return null;
-    return this.fs.probeMedia(path, headBytes);
+    return onRead
+      ? this.fs.probeMedia(path, headBytes, onRead)
+      : this.fs.probeMedia(path, headBytes);
   }
 
   /** The first `maxBytes` of a file, or null when it cannot be read. A filesystem without a head
@@ -804,10 +943,24 @@ export class ProjectStoreAccess {
   get canWriteBytes(): boolean {
     return typeof this.fs.writeBytes === "function";
   }
+  /** True when the fs can delete files (without it {@link remove} does nothing). */
+  get canRemove(): boolean {
+    return typeof this.fs.remove === "function";
+  }
+  /** True when the fs can list a folder (without it {@link readDir} answers with nothing). */
+  get canListDir(): boolean {
+    return typeof this.fs.readDir === "function";
+  }
   /** Delete a file, best-effort (no-op when the fs has no remove). NOT dead-guarded:
    *  the project/library DELETE paths must still be able to clean up. */
   async remove(path: string): Promise<void> {
     await this.fs.remove?.(path);
+  }
+  /** Delete a file, never a folder, where the platform refuses a folder in the same call (the desktop); elsewhere as
+   *  {@link remove}, so a caller looks first that it is a file (libraryRemove.ts). */
+  async removeFile(path: string): Promise<void> {
+    if (this.fs.removeFile) await this.fs.removeFile(path);
+    else await this.fs.remove?.(path);
   }
   /** Atomically rename within one volume. Rejects if unsupported — guard with {@link canRename}. */
   async rename(from: string, to: string): Promise<void> {

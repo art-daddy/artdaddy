@@ -13,7 +13,7 @@ vi.mock("../update/compatibility", async (io) => {
 import { notifyAuthFailure, setClerkTokenProvider } from "./auth";
 import orderViews from "./__fixtures__/orderViews.json";
 import { rateLimitConfig } from "./http";
-import { CreditLimitError } from "./usage";
+import { clearUsage, CreditLimitError, getUsage, refreshUsage } from "./usage";
 import { RateLimitError } from "./http";
 import { fetchCompatibleClient } from "../update/compatibility";
 import {
@@ -335,7 +335,9 @@ describe("asking about an order", () => {
       );
     });
 
-    it("reach the error a waiting caller is given", async () => {
+    // The caller that sent the call and waits on it reads a refusal for credits itself, into the balance (./ai.ts): it is given
+    // the server's own failure, with the numbers on it.
+    it("reach the error the caller that sent the call is given", async () => {
       server.behaviour.outcome = "failed";
       server.behaviour.failure = {
         code: "credit_limit_reached",
@@ -344,11 +346,100 @@ describe("asking about an order", () => {
         detail: wall,
       };
       server.seed(ID, "generate_image", "running");
-      const error = (await waitForOrder(ID).catch((e: unknown) => e)) as OrderFailedError;
+      const error = (await waitForOrder(ID, { live: true }).catch(
+        (e: unknown) => e,
+      )) as OrderFailedError;
       expect(error).toBeInstanceOf(OrderFailedError);
       expect(error.detail).toEqual(wall);
       expect(error.code).toBe("credit_limit_reached");
     });
+
+    // A caller that took the order over (after a restart, or from a call whose answer never came in time) is told the app's
+    // own credit wall (art-daddy/backlog#848): its words name the one way to more credits, and its numbers stay on it.
+    it("reach a caller that took the order over as the credit wall", async () => {
+      server.behaviour.outcome = "failed";
+      server.behaviour.failure = {
+        code: "credit_limit_reached",
+        message: "No.",
+        retryable: false,
+        detail: wall,
+      };
+      server.seed(ID, "generate_image", "running");
+      const error = (await waitForOrder(ID).catch((e: unknown) => e)) as CreditLimitError;
+      expect(error).toBeInstanceOf(CreditLimitError);
+      expect(error.detail).toEqual(wall);
+      expect(error.message).toBe(new CreditLimitError(wall).message);
+    });
+
+    it("reach the error a collecting caller is given when the server's fresh word is the refusal, as the credit wall", async () => {
+      server.seed(ID, "generate_image", "ready", {});
+      const ready = await waitForOrder(ID);
+      const order = server.orders.get(ID)!;
+      order.state = "failed";
+      order.failure = { code: "credit_limit_reached", message: "No.", detail: wall };
+      const error = (await downloadOrderResult(ready).catch((e: unknown) => e)) as CreditLimitError;
+      expect(error).toBeInstanceOf(CreditLimitError);
+      expect(error.detail).toEqual(wall);
+    });
+
+    it("leave the server's own failure when it gave nothing usable", async () => {
+      server.behaviour.outcome = "failed";
+      server.behaviour.failure = { code: "credit_limit_reached", message: "No.", retryable: false };
+      server.seed(ID, "generate_image", "running");
+      const error = (await waitForOrder(ID).catch((e: unknown) => e)) as OrderFailedError;
+      expect(error).toBeInstanceOf(OrderFailedError);
+      expect(error.code).toBe("credit_limit_reached");
+    });
+  });
+});
+
+// A refusal for credits heard for an order the app took over is that order's verdict, made at a time the app cannot place: it
+// may be older than the balance the app holds (credits bought since). It writes nothing into the balance, as before
+// art-daddy/backlog#848; the next reading of the balance says where the account stands.
+describe("an order's refusal for credits heard by a caller that took the order over", () => {
+  const USED_UP = { scope: "user", used: 150, limit: 150 };
+
+  beforeEach(() => {
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input)).pathname !== "/usage") return server.fetch(input, init);
+      return new Response(
+        JSON.stringify({ metered: true, used: 50, limit: 150, remaining: 100, over: false }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    });
+    server.behaviour.outcome = "failed";
+    server.behaviour.failure = {
+      code: "credit_limit_reached",
+      message: "No.",
+      retryable: false,
+      detail: USED_UP,
+    };
+  });
+
+  afterEach(() => clearUsage());
+
+  it.each(["running", "failed"] as const)(
+    "leaves the balance as it was read, for an order found %s",
+    async (state) => {
+      await refreshUsage();
+      server.behaviour.pollsUntilDone = 2;
+      server.seed(ID, "generate_image", state);
+      expect(await waitForOrder(ID).catch((e: unknown) => e)).toBeInstanceOf(CreditLimitError);
+      expect(getUsage()).toMatchObject({ over: false, remaining: 100 });
+    },
+  );
+
+  it("leaves it as it was read when the refusal is heard as the result is collected", async () => {
+    await refreshUsage();
+    server.seed(ID, "generate_image", "ready", {});
+    const ready = await waitForOrder(ID);
+    const order = server.orders.get(ID)!;
+    order.state = "failed";
+    order.failure = { code: "credit_limit_reached", message: "No.", detail: USED_UP };
+    expect(await downloadOrderResult(ready).catch((e: unknown) => e)).toBeInstanceOf(
+      CreditLimitError,
+    );
+    expect(getUsage()).toMatchObject({ over: false, remaining: 100 });
   });
 });
 

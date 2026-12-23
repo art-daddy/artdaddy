@@ -18,7 +18,7 @@ export default function ProjectSidebar({ onHide }: { onHide?: () => void }) {
           <FileTree projectId={projectId} onHide={onHide} />
         </div>
       ) : (
-        <p className="px-4 py-4 text-xs text-neutral-500">No project open — use File → Open.</p>
+        <p className="for-person px-4 py-4">No project open — use File → Open.</p>
       )}
 
       <div className="shrink-0 border-t border-edge px-4 py-2 text-[10px] text-neutral-600">

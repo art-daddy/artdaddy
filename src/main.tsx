@@ -86,7 +86,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
     <Sentry.ErrorBoundary
       fallback={
-        <div className="flex h-full items-center justify-center p-6 text-sm text-neutral-400">
+        <div className="for-person flex h-full items-center justify-center p-6">
           Something went wrong. Please restart the app.
         </div>
       }

@@ -30,9 +30,9 @@ export function UpdateBanner() {
 
   return (
     <div className="flex items-center gap-3 border-b border-edge bg-accent/15 px-3 py-1.5 text-xs">
-      <span className="truncate">
+      <span className="for-person truncate">
         Version {update.version} is available
-        {shown ? <span className="ml-2 text-red-400">— {shown}</span> : null}
+        {shown ? <span className="ml-2 text-xs text-red-400">— {shown}</span> : null}
       </span>
       <div className="ml-auto flex shrink-0 items-center gap-2">
         <button

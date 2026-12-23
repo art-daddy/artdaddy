@@ -5,7 +5,7 @@ import { SECTIONS, SHORTCUTS, shortcutLabels } from "../timeline/shortcuts";
 export function ShortcutSheet(): JSX.Element {
   return (
     <div className="max-h-[70vh] overflow-y-auto pr-1">
-      <p className="mb-4 text-xs text-neutral-400">
+      <p className="for-person mb-4">
         Shortcuts work while the timeline has focus. Typing in a text field never triggers them.
       </p>
       <div className="grid grid-cols-1 gap-x-8 gap-y-6 sm:grid-cols-2">
@@ -20,9 +20,7 @@ export function ShortcutSheet(): JSX.Element {
                   <span className="text-neutral-200">
                     {s.label}
                     {s.note ? (
-                      <span className="mt-0.5 block text-[11px] leading-snug text-neutral-500">
-                        {s.note}
-                      </span>
+                      <span className="for-person mt-0.5 block leading-snug">{s.note}</span>
                     ) : null}
                   </span>
                   <span className="shrink-0 space-x-1 whitespace-nowrap">

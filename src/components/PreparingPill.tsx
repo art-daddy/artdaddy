@@ -35,7 +35,7 @@ export default function PreparingPill({
   if (!shown) {
     if (!importing) return null;
     return (
-      <div className="pointer-events-none absolute right-3 top-3 z-10 rounded-md bg-black/70 px-3 py-1.5 text-xs text-neutral-200 ring-1 ring-white/10">
+      <div className="for-person pointer-events-none absolute right-3 top-3 z-10 rounded-md bg-black/70 px-3 py-1.5 ring-1 ring-white/10">
         Processing imported media…
       </div>
     );
@@ -50,10 +50,10 @@ export default function PreparingPill({
       aria-label="preparing preview"
       className="pointer-events-none absolute right-3 top-3 z-10 w-72 rounded-md bg-black/70 px-3 py-2 text-xs text-neutral-200 ring-1 ring-white/10"
     >
-      <div className="truncate font-medium" title={job.name}>
+      <div className="for-person truncate font-medium" title={job.name}>
         Preparing preview of {job.name}
         {count > 1 ? (
-          <span className="font-normal text-neutral-400">
+          <span className="text-xs font-normal text-neutral-400">
             {" "}
             ({index} of {count})
           </span>
@@ -85,7 +85,7 @@ export default function PreparingPill({
           style={job.fraction === null ? undefined : { width: percentWords(job.fraction) }}
         />
       </div>
-      <div className="mt-1 text-neutral-400">You can keep editing.</div>
+      <div className="for-person mt-1">You can keep editing.</div>
     </div>
   );
 }

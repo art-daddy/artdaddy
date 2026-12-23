@@ -25,6 +25,7 @@ import {
   seededCtx,
 } from "../test/timelineKit";
 import { type FsLike, ProjectStoreAccess } from "../tools/store";
+import { IndexCoordinator } from "./indexCoordinator";
 import { useProjectNotice } from "./projectNotice";
 import {
   _zoomBounds,
@@ -33,6 +34,7 @@ import {
   deactivateEditorProject,
   disposeEditorStore,
   getEditorStore,
+  LINKED_CHECK_EVERY_MS,
   setProjectStoreFactory,
   setRunnerFactory,
   useEditor,
@@ -767,6 +769,40 @@ describe("editor store — media status", () => {
     expect(st.m_bad).toBe("failed");
     expect(st.m_ready).toBeUndefined(); // a ready clip must not carry a status
   });
+
+  // A placed clip whose generation was refused says why (review of art-daddy/artdaddy#235): the reason its job wrote on the
+  // row reaches the timeline, for failed media only, so a generating clip never wears an old failure.
+  it("publishes why failed media failed, and nothing for media that did not fail", async () => {
+    const { store, fs } = seedStore(P1);
+    fs.files.set(
+      `${P1}/internals/library.json`,
+      JSON.stringify({
+        clips: [
+          { id: "m_ready", filename: "a.mp4", path: "library/a.mp4", error: "stale" },
+          {
+            id: "m_gen",
+            filename: "b.png",
+            path: "library/b.png",
+            status: "generating",
+            error: "an earlier try",
+          },
+          {
+            id: "m_bad",
+            filename: "c.png",
+            path: "library/c.png",
+            status: "failed",
+            error: "Not enough credits",
+          },
+          { id: "m_mute", filename: "d.png", path: "library/d.png", status: "failed" },
+        ],
+      }),
+    );
+    useEditor.setState({ projectId: "p1", store });
+
+    useEditor.getState().refreshMedia();
+    await waitFor(() => expect(useEditor.getState().mediaStatus.m_bad).toBe("failed"));
+    expect(useEditor.getState().mediaErrors).toEqual({ m_bad: "Not enough credits" });
+  });
 });
 
 describe("editor store — remaining view state + listeners", () => {
@@ -1176,6 +1212,210 @@ describe("offline media", () => {
     expect(useProjectNotice.getState().message).toBeNull();
   });
 
+  // review-230 r2, R2-4: a linked file that walked away or came back while nothing changed the library was shown as it
+  // had been. The linked files are asked about again when the window comes to the front.
+  it("sees a linked file walk away and come back with no change to the library", async () => {
+    const { store, fs } = seedStore(P1, withClip());
+    const CATALOG = `${P1}/internals/library.json`;
+    fs.files.set("D:/Downloads/hero.mp4", "bytes");
+    fs.files.set(
+      CATALOG,
+      lib([{ id: "media_1", path: "D:/Downloads/hero.mp4", filename: "hero.mp4", external: true }]),
+    );
+    const library = fs.files.get(CATALOG);
+    setProjectStoreFactory(() => store);
+    await useEditor.getState().load("p1");
+    await waitFor(() => expect(useEditor.getState().mediaNames.media_1).toBe("hero.mp4"));
+    expect(useEditor.getState().mediaOffline).toEqual([]);
+
+    fs.files.delete("D:/Downloads/hero.mp4");
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => expect(useEditor.getState().mediaOffline).toEqual(["media_1"]));
+
+    fs.files.set("D:/Downloads/hero.mp4", "bytes");
+    window.dispatchEvent(new Event("focus"));
+    await waitFor(() => expect(useEditor.getState().mediaOffline).toEqual([]));
+    expect(fs.files.get(CATALOG)).toBe(library);
+  });
+
+  it("asks about the linked files every so often while the window stays in front", async () => {
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    // Waits on the real clock: vi.waitFor moves the fake one each time it looks.
+    const until = async (ok: () => boolean): Promise<void> => {
+      for (let i = 0; i < 300 && !ok(); i++) await new Promise((r) => setTimeout(r, 10));
+    };
+    try {
+      const { store, fs } = seedStore(P1, withClip());
+      fs.files.set("D:/Downloads/hero.mp4", "bytes");
+      fs.files.set(
+        `${P1}/internals/library.json`,
+        lib([
+          { id: "media_1", path: "D:/Downloads/hero.mp4", filename: "hero.mp4", external: true },
+        ]),
+      );
+      setProjectStoreFactory(() => store);
+      await useEditor.getState().load("p1");
+      await until(() => useEditor.getState().mediaNames.media_1 === "hero.mp4");
+      expect(useEditor.getState().mediaNames.media_1).toBe("hero.mp4");
+
+      fs.files.delete("D:/Downloads/hero.mp4");
+      vi.advanceTimersByTime(LINKED_CHECK_EVERY_MS - 1);
+      await new Promise((r) => setTimeout(r, 100));
+      expect(useEditor.getState().mediaOffline).toEqual([]);
+      vi.advanceTimersByTime(1);
+      await until(() => useEditor.getState().mediaOffline.length > 0);
+      expect(useEditor.getState().mediaOffline).toEqual(["media_1"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // review-230 r3, finding 2: work that found its file gone waits for it. A file that went and came
+  // back between two checks changes no badge, so the indexer was told only of badge changes and the
+  // work waited for good. Every check hands every file it found to the indexer's retry.
+  it("tells the indexer of every linked file a check finds, when no badge changed", async () => {
+    const until = async (ok: () => boolean): Promise<void> => {
+      for (let i = 0; i < 300 && !ok(); i++) await new Promise((r) => setTimeout(r, 10));
+    };
+    const back = vi.spyOn(IndexCoordinator.prototype, "filesBack");
+    vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    try {
+      const { store, fs } = seedStore(P1, withClip());
+      const CATALOG = `${P1}/internals/library.json`;
+      fs.files.set("D:/Downloads/hero.mp4", "bytes");
+      fs.files.set(
+        CATALOG,
+        lib([
+          { id: "media_1", path: "D:/Downloads/hero.mp4", filename: "hero.mp4", external: true },
+          { id: "media_2", path: "D:/Other/broll.mp4", filename: "broll.mp4", external: true },
+        ]),
+      );
+      const library = fs.files.get(CATALOG);
+      setProjectStoreFactory(() => store);
+      await useEditor.getState().load("p1");
+      await until(() => useEditor.getState().mediaOffline.length > 0);
+      expect(useEditor.getState().mediaOffline).toEqual(["media_2"]);
+      back.mockClear();
+
+      vi.advanceTimersByTime(LINKED_CHECK_EVERY_MS);
+      await until(() => back.mock.calls.length > 0);
+      expect(back.mock.calls.map(([rows]) => rows.map((c) => c.id))).toEqual([["media_1"]]);
+      expect(useEditor.getState().mediaOffline).toEqual(["media_2"]);
+      expect(fs.files.get(CATALOG)).toBe(library);
+    } finally {
+      back.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  // review-230 r4, should-fix 4: a check that found a file there, and was still waiting while the film was removed
+  // from the library, handed it to the indexer's retry all the same, which ran work again for a film the project no
+  // longer has. A check hands back only what the library still links, at the same place, when the check ends.
+  it("does not hand the indexer a film the library dropped while the check ran", async () => {
+    const back = vi.spyOn(IndexCoordinator.prototype, "filesBack");
+    try {
+      const { store, fs } = seedStore(P1, withClip());
+      const CATALOG = `${P1}/internals/library.json`;
+      const hero = {
+        id: "media_1",
+        path: "D:/Downloads/hero.mp4",
+        filename: "hero.mp4",
+        external: true,
+      };
+      const broll = {
+        id: "media_2",
+        path: "D:/Downloads/broll.mp4",
+        filename: "broll.mp4",
+        external: true,
+      };
+      fs.files.set(hero.path, "bytes");
+      fs.files.set(broll.path, "bytes");
+      fs.files.set(CATALOG, lib([hero, broll]));
+      setProjectStoreFactory(() => store);
+      await useEditor.getState().load("p1");
+      await waitFor(() => expect(useEditor.getState().mediaNames.media_2).toBe("broll.mp4"));
+      // The check the window's focus starts waits, once it found both files there, until it is let go.
+      const ask = store.offlineIds.bind(store);
+      let armed = false;
+      let waiting = false;
+      let release!: () => void;
+      const released = new Promise<void>((r) => (release = r));
+      vi.spyOn(store, "offlineIds").mockImplementation(async (rows) => {
+        const mine = armed;
+        armed = false;
+        const gone = await ask(rows);
+        if (mine) {
+          waiting = true;
+          await released;
+        }
+        return gone;
+      });
+      back.mockClear();
+      armed = true;
+      window.dispatchEvent(new Event("focus"));
+      await waitFor(() => expect(waiting).toBe(true));
+
+      // Meanwhile hero is removed from the library, and the editor reads the library again.
+      fs.files.set(CATALOG, lib([broll]));
+      window.dispatchEvent(new CustomEvent("artdaddy:files-changed"));
+      await waitFor(() => expect(useEditor.getState().mediaNames.media_1).toBeUndefined());
+      release();
+      await waitFor(() => expect(back).toHaveBeenCalled());
+      expect(back.mock.calls.flatMap(([rows]) => rows.map((c) => c.id))).toEqual(["media_2"]);
+    } finally {
+      back.mockRestore();
+    }
+  });
+
+  // review-230 r2, R2-3: a film the editor's read failed on was lost to it for good: once a later film was added, its
+  // name and whether it was offline were never learnt, with nothing left to read the library again.
+  it("names a film a failed read missed once the next film is added", async () => {
+    const { store, fs } = seedStore(P1, withClip());
+    const CATALOG = `${P1}/internals/library.json`;
+    const film = (n: number) => ({
+      id: `media_${n}`,
+      path: `D:/Downloads/film-${n}.mp4`,
+      filename: `film-${n}.mp4`,
+      external: true,
+    });
+    const rows = [film(1)];
+    const imported = (n: number) => {
+      const row = film(n);
+      fs.files.set(row.path, "bytes");
+      rows.push(row);
+      fs.files.set(CATALOG, lib(rows));
+      window.dispatchEvent(new CustomEvent("artdaddy:files-changed"));
+    };
+    fs.files.set("D:/Downloads/film-1.mp4", "bytes");
+    fs.files.set(CATALOG, lib(rows));
+    setProjectStoreFactory(() => store);
+    await useEditor.getState().load("p1");
+    await waitFor(() => expect(useEditor.getState().mediaNames.media_1).toBe("film-1.mp4"));
+
+    const offlineIds = store.offlineIds.bind(store);
+    let failed = false;
+    vi.spyOn(store, "offlineIds").mockImplementation(async (asked) => {
+      if (!failed && asked?.some((c) => c.id === "media_2")) {
+        failed = true;
+        throw new Error("EBUSY: the disk did not answer");
+      }
+      return offlineIds(asked);
+    });
+    imported(2);
+    await waitFor(() => expect(failed).toBe(true));
+    imported(3);
+    await waitFor(
+      () =>
+        expect(useEditor.getState().mediaNames).toMatchObject({
+          media_1: "film-1.mp4",
+          media_2: "film-2.mp4",
+          media_3: "film-3.mp4",
+        }),
+      { timeout: 4000 },
+    );
+    expect(useEditor.getState().mediaOffline).toEqual([]);
+  });
+
   // The refresh after a library change reads the catalog, and the user can switch projects while
   // it does. Its answer is about the project it started in: it must not land on the next one's
   // view, nor withdraw a notice the next one raised in the same words.
@@ -1212,6 +1452,76 @@ describe("offline media", () => {
     await new Promise((r) => setTimeout(r, 30));
     expect(useEditor.getState().mediaOffline).toEqual(["media_2"]);
     expect(useProjectNotice.getState().message).toBe(shown);
+  });
+
+  // review-230 F2: each library change starts a read of the library, and a read can be slow (a linked file on a share
+  // that stopped answering). An older read that lands last must not take away media a newer one found, nor call a
+  // relinked file offline again; with no further change, nothing would ever put it right.
+  describe("an older read of the library never lands over a newer one", () => {
+    const OLD = "D:/Downloads/hero.mp4";
+    const row = (id: string, path: string) => ({
+      id,
+      path,
+      filename: path.split("/").pop(),
+      kind: "video",
+      external: true,
+    });
+
+    /** p1 open, its film offline at OLD; from now on, asking whether OLD is there waits for `release`. `moved` then relinks
+     *  the film to where it moved and links a second one. */
+    async function opened() {
+      const { store, fs } = seedStore(P1, withClip());
+      fs.files.set(`${P1}/internals/library.json`, lib([row("media_1", OLD)]));
+      useProjectNotice.getState().clear();
+      setProjectStoreFactory(() => store);
+      await useEditor.getState().load("p1");
+      await waitFor(() => expect(useEditor.getState().mediaOffline).toEqual(["media_1"]));
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      const exists = fs.exists.bind(fs);
+      fs.exists = async (p: string) => {
+        if (p.replace(/\\/g, "/") === OLD) await gate;
+        return exists(p);
+      };
+      const moved = () => {
+        fs.files.set("E:/moved/hero.mp4", "bytes");
+        fs.files.set("E:/moved/broll.mp4", "bytes");
+        fs.files.set(
+          `${P1}/internals/library.json`,
+          lib([row("media_1", "E:/moved/hero.mp4"), row("media_2", "E:/moved/broll.mp4")]),
+        );
+      };
+      return { moved, release };
+    }
+
+    async function showsTheNewerLibrary() {
+      await waitFor(() => expect(useEditor.getState().mediaNames.media_2).toBe("broll.mp4"));
+      await new Promise((r) => setTimeout(r, 30));
+      expect(useEditor.getState().mediaOffline).toEqual([]);
+      expect(Object.keys(useEditor.getState().mediaNames).sort()).toEqual(["media_1", "media_2"]);
+    }
+
+    it("when two library changes start two reads", async () => {
+      const { moved, release } = await opened();
+      window.dispatchEvent(new CustomEvent("artdaddy:files-changed"));
+      await new Promise((r) => setTimeout(r, 10));
+      moved();
+      window.dispatchEvent(new CustomEvent("artdaddy:files-changed"));
+      await new Promise((r) => setTimeout(r, 10));
+      release();
+      await showsTheNewerLibrary();
+    });
+
+    it("when the same project is opened again while the first opening's read is out", async () => {
+      const { moved, release } = await opened();
+      window.dispatchEvent(new CustomEvent("artdaddy:files-changed"));
+      await new Promise((r) => setTimeout(r, 10));
+      moved();
+      expect(await useEditor.getState().load("p1")).toBe("loaded");
+      await waitFor(() => expect(useEditor.getState().mediaNames.media_2).toBe("broll.mp4"));
+      release();
+      await showsTheNewerLibrary();
+    });
   });
 
   // The new timeline object is only a nudge to the preview, so it must never land under a drag:

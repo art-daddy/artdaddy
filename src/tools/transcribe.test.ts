@@ -29,6 +29,7 @@ import { lastSpeechLanguage, rememberSpeechLanguage } from "./speechDecoding";
 import { allowEngineStarts } from "./speechEngineStart";
 import { recordSpeechRun } from "./speechPace";
 import {
+  __resetModelDownloads,
   __setDownloadPolicy,
   cancelModelDownload,
   clipWordFrames,
@@ -88,7 +89,11 @@ beforeEach(() => {
   // English must not make the next test's first run a greedy one.
   localStorage.clear();
 });
-afterEach(() => __setDownloadPolicy(PATIENT_DOWNLOAD));
+afterEach(() => {
+  __setDownloadPolicy(PATIENT_DOWNLOAD);
+  // A download that has begun goes on when its waiters leave: one a test left running must not be joined by the next.
+  __resetModelDownloads();
+});
 
 class MockFs implements FsLike {
   files = new Map<string, string>();
@@ -1050,15 +1055,14 @@ describe("ensureWhisperModel", () => {
     expect(fs.bytes.get(MODEL)).toEqual(bytes);
   });
 
-  it("does not promote when cancellation arrives after the final chunk", async () => {
+  it("does not promote when the person's Cancel arrives after the final chunk", async () => {
     const fs = new MockFs();
     const bytes = new Uint8Array([3, 1, 4]);
     const spec = await specFor(bytes);
-    const controller = new AbortController();
     const fetchImpl = vi.fn(async () =>
-      streamedResponse([bytes], { onDone: () => controller.abort() }),
+      streamedResponse([bytes], { onDone: () => cancelModelDownload() }),
     );
-    const ctx = { ...ctxWith(transcribeRunner(fs), fs), signal: controller.signal };
+    const ctx = ctxWith(transcribeRunner(fs), fs);
 
     // Named, sized and resumable. "transcription cancelled" described work that never started.
     await expect(ensureWhisperModel(ctx, "small", fetchImpl as Any, spec)).rejects.toThrow(
@@ -1099,6 +1103,127 @@ describe("ensureWhisperModel", () => {
     release();
 
     await expect(waiting).resolves.toEqual({ path: MODEL, downloaded: true });
+    expect(fs.bytes.get(MODEL)).toEqual(bytes);
+  });
+
+  // The download is the person's, not the first asker's. A look stopped while the model is coming used to take the
+  // download with it, and the indexer job that asked for it in the same moment failed with "cancelled at N%".
+  it("gives the model to a waiter that joins in the moment the only waiter leaves, from the same download", async () => {
+    const fs = new MockFs();
+    const bytes = new Uint8Array([2, 4, 6, 8]);
+    const spec = await specFor(bytes);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const fetchImpl = vi.fn(async () => {
+      await gate;
+      return streamedResponse([bytes]);
+    });
+    const ctx = ctxWith(transcribeRunner(fs), fs);
+    const look = new AbortController();
+
+    const leaving = ensureWhisperModel(
+      { ...ctx, signal: look.signal },
+      "small",
+      fetchImpl as Any,
+      spec,
+    );
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledOnce());
+    look.abort();
+    const joining = ensureWhisperModel(ctx, "small", fetchImpl as Any, spec);
+    await expect(leaving).rejects.toThrow(/speech model download cancelled/);
+    release();
+
+    await expect(joining).resolves.toEqual({ path: MODEL, downloaded: true });
+    expect(fs.bytes.get(MODEL)).toEqual(bytes);
+    expect(fetchImpl, "one download, not a second one from zero").toHaveBeenCalledOnce();
+  });
+
+  it("finishes a download that has begun when its only waiter leaves, so the next request finds the model", async () => {
+    const fs = new MockFs();
+    const bytes = new Uint8Array([2, 4, 6, 8]);
+    const spec = await specFor(bytes);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const fetchImpl = vi.fn(async () => {
+      await gate;
+      return streamedResponse([bytes]);
+    });
+    const ctx = ctxWith(transcribeRunner(fs), fs);
+    const look = new AbortController();
+
+    const leaving = ensureWhisperModel(
+      { ...ctx, signal: look.signal },
+      "small",
+      fetchImpl as Any,
+      spec,
+    );
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledOnce());
+    look.abort();
+    await expect(leaving).rejects.toThrow(/speech model download cancelled/);
+    release();
+
+    await vi.waitFor(() => expect(fs.bytes.get(MODEL)).toEqual(bytes));
+    await expect(ensureWhisperModel(ctx, "small", fetchImpl as Any, spec)).resolves.toEqual({
+      path: MODEL,
+      downloaded: false,
+    });
+    expect(fetchImpl).toHaveBeenCalledOnce();
+  });
+
+  // The person's Cancel ends the download under way. A request that comes while it is still ending (the indexer's next
+  // file) is not handed that end: it gets a download of its own, which goes on from the part the first one kept.
+  it("gives a request that comes while a cancelled download is still ending a download of its own, resumed from the part", async () => {
+    const fs = new MockFs();
+    const bytes = new Uint8Array([1, 2, 3, 4, 5, 6]);
+    const spec = await specFor(bytes);
+    let closed!: () => void;
+    const closing = new Promise<void>((resolve) => {
+      closed = resolve;
+    });
+    const ranges: (string | undefined)[] = [];
+    const fetchImpl = vi.fn(async (_u: string, init?: RequestInit) => {
+      const range = (init?.headers as Record<string, string> | undefined)?.Range;
+      ranges.push(range);
+      if (range) return streamedResponse([bytes.slice(4)], { status: 206, declaredBytes: 2 });
+      let sent = false;
+      return {
+        ok: true,
+        status: 200,
+        headers: new Headers({ "content-length": String(bytes.length) }),
+        body: {
+          getReader: () => ({
+            // Four bytes, then nothing more until the connection is closed...
+            read: async () => {
+              if (sent) return new Promise(() => undefined);
+              sent = true;
+              return { done: false, value: bytes.slice(0, 4) };
+            },
+            // ...and closing it takes a while: the cancelled download has not ended until it has.
+            cancel: () => closing,
+            releaseLock: () => undefined,
+          }),
+        },
+      } as unknown as Response;
+    });
+    const ctx = ctxWith(transcribeRunner(fs), fs);
+
+    const first = ensureWhisperModel(ctx, "small", fetchImpl as Any, spec);
+    await vi.waitFor(() => expect(fs.bytes.get(partFor(spec))).toEqual(bytes.slice(0, 4)));
+    cancelModelDownload();
+    const next = ensureWhisperModel(ctx, "small", fetchImpl as Any, spec);
+    await new Promise((resolve) => setTimeout(resolve, 20)); // it has asked while the first is still ending
+    closed();
+
+    await expect(first).rejects.toThrow(/speech model download cancelled at \d+% of/);
+    await expect(next).resolves.toEqual({ path: MODEL, downloaded: true });
+    expect(ranges, "the second download asked only for what the part lacked").toEqual([
+      undefined,
+      "bytes=4-",
+    ]);
     expect(fs.bytes.get(MODEL)).toEqual(bytes);
   });
 
@@ -1309,11 +1434,11 @@ describe("a patient download", () => {
     expect([...fs.bytes.keys()].filter((p) => p.endsWith(".part"))).toEqual([]);
   });
 
-  it("stops at once when Stop comes during a pause, with what it had fetched kept", async () => {
+  it("ends a waiter stopped during a pause at once, with what was fetched kept, and the download goes on to the model", async () => {
     const fs = new MockFs();
     const spec = await specFor(BYTES);
     const stop = new AbortController();
-    const { fetchImpl } = origin(BYTES, [
+    const { fetchImpl, requests } = origin(BYTES, [
       { cutAt: 4, then: "end" },
       { status: 503 },
       { status: 503 },
@@ -1332,6 +1457,47 @@ describe("a patient download", () => {
     expect(seen.at).toBe(3_000);
     expect(seen.error).toMatch(/cancelled at 40% of/);
     expect(fs.bytes.get(partFor(spec))).toEqual(BYTES.slice(0, 4));
+    // Nobody waits for it any more, and it is not given up: 503 again at 12 s, then the rest of the model at 42 s.
+    for (let i = 0; i < 100 && !fs.bytes.has(MODEL); i++) await vi.advanceTimersByTimeAsync(500);
+    expect(requests.map((r) => r.at - requests[0].at)).toEqual([0, 2_000, 12_000, 42_000]);
+    expect(requests.map((r) => r.from)).toEqual([0, 4, 4, 4]);
+    expect(fs.bytes.get(MODEL)).toEqual(BYTES);
+  });
+
+  // A real cut and a look that leaves, together: the download still goes on from the cut after its own pause, and a
+  // request that comes in the moment the look leaves gets it, not a "cancelled" and not a second download.
+  it("resumes from a real cut for whoever joins when the request that began it leaves during the pause", async () => {
+    const fs = new MockFs();
+    const spec = await specFor(BYTES);
+    const { fetchImpl, requests } = origin(BYTES, [{ cutAt: 4, then: "error" }]);
+    const ctx = ctxWith(transcribeRunner(fs), fs);
+    const look = new AbortController();
+    const left: { error?: string } = {};
+    const joined: { ok?: unknown; error?: string } = {};
+    ensureWhisperModel({ ...ctx, signal: look.signal }, "small", fetchImpl as Any, spec).catch(
+      (e: Error) => Object.assign(left, { error: e.message }),
+    );
+    await vi.advanceTimersByTimeAsync(1_000); // the connection dropped at 4 of 10 bytes; the 2 s pause is half over
+    expect(requests).toHaveLength(1);
+    look.abort();
+    ensureWhisperModel(ctx, "small", fetchImpl as Any, spec).then(
+      (r) => Object.assign(joined, { ok: r }),
+      (e: Error) => Object.assign(joined, { error: e.message }),
+    );
+    for (let i = 0; i < 20 && joined.ok === undefined && joined.error === undefined; i++)
+      await vi.advanceTimersByTimeAsync(500);
+    expect(left.error).toMatch(/cancelled at 40% of/);
+    expect(joined.error).toBeUndefined();
+    expect(joined.ok).toEqual({ path: MODEL, downloaded: true });
+    expect(
+      requests.map((r) => r.from),
+      "the rest of the file, not all of it again",
+    ).toEqual([0, 4]);
+    expect(
+      requests.map((r) => r.at - requests[0].at),
+      "the same download, after its own pause",
+    ).toEqual([0, 2_000]);
+    expect(fs.bytes.get(MODEL)).toEqual(BYTES);
   });
 
   it("is stopped by the person's Cancel whoever is waiting for it, and what it fetched is kept", async () => {

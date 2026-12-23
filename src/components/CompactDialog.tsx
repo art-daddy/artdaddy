@@ -95,7 +95,7 @@ export default function CompactDialog({
         {unavailable ? (
           // Nothing here can compact this chat: the dialog says so plainly and offers what can be done instead.
           <>
-            <p id="compact-dialog-text" className="mt-2 text-sm text-neutral-400">
+            <p id="compact-dialog-text" className="for-person mt-2">
               {unavailable}
             </p>
             <div className="mt-5 flex items-center justify-end gap-2">
@@ -119,7 +119,7 @@ export default function CompactDialog({
           </>
         ) : (
           <>
-            <p id="compact-dialog-text" className="mt-2 text-sm text-neutral-400">
+            <p id="compact-dialog-text" className="for-person mt-2">
               Older steps become a summary for the editor. Your chat and project stay as they are.
             </p>
             <label htmlFor="compact-dialog-focus" className="mt-4 block text-xs text-neutral-300">
@@ -134,7 +134,7 @@ export default function CompactDialog({
               placeholder="e.g. the brand colours and the caption style"
               className="mt-1.5 block h-[60px] w-full resize-y rounded-md border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-neutral-100 placeholder:text-neutral-600 focus:border-accent focus:outline-none"
             />
-            <p className="mt-2 text-xs text-neutral-500">{`${price} ${UNDO_LINE}`}</p>
+            <p className="for-person mt-2">{`${price} ${UNDO_LINE}`}</p>
             <div className="mt-5 flex items-center justify-end gap-2">
               <button
                 type="button"

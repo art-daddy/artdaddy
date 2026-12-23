@@ -97,6 +97,7 @@ export class QaShell {
   private readonly picks: Array<string[] | null> = [];
   private readonly answers: boolean[] = [];
   private readonly runs = new Map<string, { child: ChildProcess; run: SidecarRun }>();
+  private readonly refused = new Map<string, string>();
   private fileTurn: Promise<unknown> = Promise.resolve();
 
   private constructor(readonly root: string) {}
@@ -166,6 +167,14 @@ export class QaShell {
   /** The next yes/no dialog (`ask`/`confirm`) answers this. Unqueued ones answer no. */
   answerDialog(yes: boolean): void {
     this.answers.push(yes);
+  }
+
+  /** Every later start of the helper `program` ("ffprobe", "ffmpeg", "yt-dlp"...) is refused the way Windows refuses
+   *  one its app control policy blocks: the app's `sidecar_run` rejects with the system's words (`words`, which name
+   *  the os error). null lets it start again. The run is still listed in `sidecarRuns`, never `running`. */
+  refuseStart(program: string, words: string | null): void {
+    if (words === null) this.refused.delete(program);
+    else this.refused.set(program, words);
   }
 
   /** Wire the bridge into `page`: before navigation, so it exists before the app's first line. */
@@ -343,6 +352,8 @@ export class QaShell {
         const head = Array.from(bytes.subarray(0, Math.max(0, Number(a.headBytes) || 0)));
         return { id12: sha256.slice(0, 12), sha256, size: bytes.length, head };
       }
+      case "paths_exist":
+        return (Array.isArray(a.paths) ? a.paths : []).map((x) => existsSync(this.real(String(x))));
       case "allow_preview_path":
         return null;
       // ── the shipped sidecars, on the shell's real files ────────────────────
@@ -402,6 +413,7 @@ export class QaShell {
         return { holder: "none" };
       case "mcp_set_instructions":
       case "mcp_reply":
+      case "mcp_progress":
         return null;
       case "load_refresh_token":
         return this.refreshToken;
@@ -447,7 +459,10 @@ export class QaShell {
     const program = String(a.program ?? "");
     const ext = process.platform === "win32" ? ".exe" : "";
     const bin = path.resolve("src-tauri/binaries", `${program}-${hostTriple()}${ext}`);
-    if (!existsSync(bin))
+    // Windows refuses to start a blocked program whether its file is there or not, so a lane that stages
+    // no such helper (CI stages no yt-dlp) is refused the same way.
+    const refusal = this.refused.get(program.replace(/^artdaddy-/, ""));
+    if (refusal === undefined && !existsSync(bin))
       return {
         code: -1,
         stdout: "",
@@ -467,6 +482,10 @@ export class QaShell {
       killed: false,
     };
     this.sidecarRuns.push(run);
+    if (refusal !== undefined) {
+      run.ended = { at: performance.now(), code: null };
+      throw new Error(refusal);
+    }
     return new Promise((resolve) => {
       const child = spawn(bin, args, { cwd, windowsHide: true });
       const runId = String(a.runId ?? "");

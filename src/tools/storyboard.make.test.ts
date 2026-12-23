@@ -174,6 +174,10 @@ describe("makeStoryboard", () => {
     // Another span is another storyboard.
     await makeStoryboard(ctx, SOURCE, 0, 60, LANDSCAPE);
     expect(runs.length).toBeGreaterThan(ran);
+    // So is a span a microsecond longer: it can hold a keyframe the shorter one does not.
+    const shorter = runs.length;
+    await makeStoryboard(ctx, SOURCE, 0, 60.000001, LANDSCAPE);
+    expect(runs.length).toBeGreaterThan(shorter);
   });
 
   it("makes the same overview asked twice at once, the first one done never taking the other's tiles", async () => {

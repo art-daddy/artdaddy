@@ -7,6 +7,8 @@
 // clip the request never mentioned changed. Those are checked here, and FAIL the run. The craft
 // checks (a new gap, a flash frame, a cut inside a word, captions off the speech) are WARNINGS:
 // pointers to read the trace, never a verdict, until they have been seen to agree with people.
+// A case that lists what its reply should say (`replyFacts`) gets one more warning, reply_wording:
+// code does not grade a reply's wording, so the run says so and carries the facts for the judge.
 import { isDestructive, PAID_TOOLS as APP_PAID_TOOLS } from "../agent/loop";
 import { clipKind, clipSourceSpanSeconds, clipSpanToFrames } from "../timeline/helpers";
 import type { Clip, Timeline, Track } from "../timeline/model";
@@ -466,10 +468,25 @@ export function checkCaptionDrift(
 }
 
 /** What a check needs to know about the case. */
-export type CheckCase = Pick<Scenario, "paidTools" | "mustNotCall" | "scope" | "transcript">;
+export type CheckCase = Pick<
+  Scenario,
+  "paidTools" | "mustNotCall" | "scope" | "transcript" | "replyFacts"
+>;
+
+/** What the reply_wording warning opens with: the run's reply was not graded on its wording, by any check. */
+export const REPLY_WORDING_UNGRADED =
+  "reply wording: ungraded. Code does not check what the reply tells the person; read it against these facts";
+
+/** A case's `replyFacts`, carried on every run as a warning (never a verdict): code cannot grade the reply's wording, so
+ *  the run says so and hands the judge the facts the reply should carry. */
+export function checkReplyWording(facts: readonly string[] = []): CheckResult {
+  if (!facts.length) return { id: "reply_wording", verdict: "skip", details: [] };
+  return { id: "reply_wording", verdict: "warn", details: [REPLY_WORDING_UNGRADED, ...facts] };
+}
 
 /** Every check, in a fixed order, on one run. `seed` is the timeline as the run started (as the
- *  host loaded it), `final` as it ended. */
+ *  host loaded it), `final` as it ended. A case with `replyFacts` gets the reply_wording warning
+ *  last; any other case's checks are unchanged. */
 export function runChecks(
   scenario: CheckCase,
   seed: Timeline,
@@ -486,5 +503,6 @@ export function runChecks(
     checkTinyClips(seed, final),
     checkCutInWord(seed, final, scenario.transcript),
     checkCaptionDrift(seed, final, scenario.transcript),
+    ...(scenario.replyFacts?.length ? [checkReplyWording(scenario.replyFacts)] : []),
   ];
 }

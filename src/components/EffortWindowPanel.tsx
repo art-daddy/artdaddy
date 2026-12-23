@@ -21,7 +21,7 @@ const SEGMENT =
   "inline-flex h-6 items-center justify-center gap-1.5 whitespace-nowrap rounded px-1.5 text-[11.5px] leading-4 text-neutral-400";
 const SEGMENT_ON = "bg-neutral-800 font-medium text-neutral-100 shadow-[inset_0_0_0_1px_#525252]";
 const HEADING = "mb-1.5 mt-3 text-[11px] leading-[14px] text-neutral-400";
-const NOTE = "mt-1.5 text-[11px] leading-[15px] text-neutral-500";
+const NOTE = "for-person mt-1.5";
 
 export default function EffortWindowPanel({
   model,

@@ -4,11 +4,14 @@
 // is damaged or kept aside. A delete that read fewer sources could remove what another still names:
 // an abandoned import once read only the catalog and deleted bytes a damaged chat still named
 // (art-daddy/backlog#26). Two halves:
-//  - every removal call in src is classified here, file by file, with its count. A new one fails
-//    until it is classified, and a delete that judges what the project names must also join SITES;
+//  - every removal call in src is classified here, file by file, with its count (a library file a
+//    delete reports goes through libraryRemove.ts removeLibraryFiles, which is counted as one). A new
+//    one fails until it is classified, and a delete that judges what the project names must also join
+//    SITES;
 //  - each such delete runs against every reference source damaged in place, kept aside, or naming
 //    its file, and must keep the file; and against a project where nothing else names it, where it
-//    must remove it (so the run really reaches its delete).
+//    must remove it (so the run really reaches its delete). An import is refused before its bytes go
+//    in while library.json is damaged in place, so there it must say so and put nothing in place.
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -39,13 +42,20 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
   "src/tools/library.ts": {
     calls: 6,
     names: true,
-    why: "an unused item's bytes, a deleted folder's members, a rescan's duplicate; also the thumbnails of items the person deleted (3), rebuilt from their media on demand",
+    why: "an unused item's bytes, a deleted folder's members, a rescan's duplicate (each through libraryRemove.ts removeLibraryFiles); also the thumbnails of items the person deleted (3), rebuilt from their media on demand",
+  },
+  "src/tools/libraryRemove.ts": {
+    calls: 1,
+    why: "the one try the three library.ts deletes share: a wrapper over their removals, not a removal of its own. Of the file the caller names, tried once and never again (a refused file is reported kept); its callers judge what the project names",
   },
   "src/tools/projectTemps.ts": {
     calls: 1,
     why: "a temp nothing has written for ten minutes, judged by its name, never a finished file",
   },
-  "src/tools/store.ts": { calls: 5, why: "an atomic write's own temp file, and remove() itself" },
+  "src/tools/store.ts": {
+    calls: 7,
+    why: "an atomic write's own temp file (4), and remove() itself; removeFile() and its fallback to remove() where the platform has no file-only removal (2) are wrappers over the three library.ts deletes' removals through libraryRemove.ts, their only caller, not removals of their own",
+  },
   "src/tools/appCache.ts": { calls: 2, why: "the app-wide cache, outside every project" },
   "src/tools/workFolder.ts": {
     calls: 1,
@@ -88,10 +98,13 @@ const REMOVALS: Record<string, { calls: number; names?: true; why: string }> = {
 
 const ROOT = join(__dirname, "..", "..");
 
-/** Every `.remove(<something>)` / `.remove?.(<something>)` in the app's source, counted by file
- *  (a DOM element's argument-less `.remove()` is not a delete). Tests and test helpers are not the app. */
+/** Every `.remove(<something>)` / `.remove?.(<something>)`, every file-only `.removeFile(<something>)`
+ *  (store.ts) in the app's source, and every call of libraryRemove.ts removeLibraryFiles, counted by
+ *  file (a DOM element's argument-less `.remove()` is not a delete). Tests and test helpers are not the
+ *  app. */
 function removalCalls(): Record<string, number> {
   const found: Record<string, number> = {};
+  const call = /(?:\.remove(?:File)?(?:\?\.)?|(?<!function )\bremoveLibraryFiles)\(\s*[^)\s]/g;
   const walk = (dir: string) => {
     for (const e of readdirSync(dir, { withFileTypes: true })) {
       const path = join(dir, e.name);
@@ -101,7 +114,7 @@ function removalCalls(): Record<string, number> {
         continue;
       }
       if (!/\.tsx?$/.test(e.name) || /\.(test\.tsx?|e2e\.ts|d\.ts)$/.test(e.name)) continue;
-      const n = (readFileSync(path, "utf8").match(/\.remove(?:\?\.)?\(\s*[^)\s]/g) ?? []).length;
+      const n = (readFileSync(path, "utf8").match(call) ?? []).length;
       if (n) found[rel] = n;
     }
   };
@@ -163,6 +176,9 @@ interface Site {
   name: string;
   /** The file whose delete it runs. */
   file: string;
+  /** The case in which the site is refused before it puts its file in place, so it has nothing to
+   *  delete: there the run must be refused with this code, and nothing be at the file's place. */
+  refusedIn?: { case: string; code: string };
   /** A healthy project where nothing but the site's own state names the file: what references call
    *  the file, where it is, and how to run the delete. */
   seed(d: ProjectDisk): { mention: string; target: string; run(): Promise<unknown> };
@@ -199,6 +215,10 @@ const SITES: Site[] = [
   {
     name: "an import abandoned because the project closed",
     file: "src/tools/import.ts",
+    // Text the same at every read may be a writer's file cut short, so an import never sets the library
+    // aside and starts it again: while library.json is damaged in place it is refused before its bytes
+    // go in, and has nothing to delete (resolution review r3 F1).
+    refusedIn: { case: "library.json is damaged in place", code: "library_unreadable" },
     seed: (d) => {
       d.put(TIMELINE, emptyTimeline); // and no catalog yet
       const bytes = enc("the only copy of a take");
@@ -208,7 +228,7 @@ const SITES: Site[] = [
         target: joinPath(P, "library", `${idOf(bytes)}.mp4`),
         run: async () => {
           endProjectSession(P); // the project closed while the import ran
-          await registerLibraryClip(store, bytes, "take.mp4", "video").catch(() => undefined);
+          return registerLibraryClip(store, bytes, "take.mp4", "video").catch((e: unknown) => e);
         },
       };
     },
@@ -302,7 +322,12 @@ describe("every delete that relies on 'nothing names this file'", () => {
       const d = new ProjectDisk();
       const { mention, target, run } = site.seed(d);
       c.apply(d, mention);
-      await run();
+      const out = await run();
+      if (site.refusedIn?.case === c.name) {
+        expect(out).toMatchObject({ code: site.refusedIn.code });
+        expect(d.bytes(target), "never put in place").toBeUndefined();
+        return;
+      }
       expect(d.bytes(target) !== undefined, c.kept ? "kept" : "removed").toBe(c.kept);
     });
   });

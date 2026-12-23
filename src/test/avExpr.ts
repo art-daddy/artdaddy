@@ -1,8 +1,9 @@
 // A small evaluator of ffmpeg's expression language (libavutil/eval.c), for tests of the expressions the app hands
-// ffmpeg's filters: the numbers, + - * / with ffmpeg's precedence, unary minus, parentheses, the variables given, and the
-// functions a look's expressions use (not, between, gte, gt, lte, lt, eq, if, floor, isnan, ld, st). `st`/`ld` keep
-// their ten slots across evaluations of one parsed expression, as ffmpeg keeps them per filter. A bitstream filter's
-// option arrives with its commas escaped (`\,`): `unescapeOption` reads it as ffmpeg's option parser does.
+// ffmpeg's filters and encoders: the numbers, + - * / with ffmpeg's precedence, unary minus, parentheses, the variables
+// given, and the functions a look's expressions and a segment's key frames (keyframeGrid.ts) use (not, between, gte, gt,
+// lte, lt, eq, if, floor, mod, isnan, ld, st). `st`/`ld` keep their ten slots across evaluations of one parsed
+// expression, as ffmpeg keeps them per filter. A bitstream filter's option arrives with its commas escaped (`\,`):
+// `unescapeOption` reads it as ffmpeg's option parser does.
 
 type Node =
   | { k: "num"; v: number }
@@ -121,6 +122,12 @@ export function parseAvExpr(src: string): AvExpr {
             return Number.isNaN(arg(0)) ? 1 : 0;
           case "floor":
             return Math.floor(arg(0));
+          // eval.c: x - floor(x / y) * y, so the remainder takes the sign of y.
+          case "mod": {
+            const x = arg(0);
+            const y = arg(1);
+            return x - Math.floor(x / y) * y;
+          }
           // Only the branch taken is evaluated, as in ffmpeg: a st() in the other one never runs.
           case "if":
             return arg(0) !== 0 ? arg(1) : n.args.length > 2 ? arg(2) : 0;

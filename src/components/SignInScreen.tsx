@@ -65,7 +65,7 @@ export default function SignInScreen({ offline = false }: { offline?: boolean })
           {offline ? (
             <>
               <h2 className="text-sm font-semibold text-ink">Can&apos;t reach the server</h2>
-              <p className="mt-1 text-sm text-ink-dim">
+              <p className="for-person mt-1">
                 Sign in needs a connection. Once you have signed in on this device, your projects
                 stay available offline.
               </p>
@@ -81,7 +81,7 @@ export default function SignInScreen({ offline = false }: { offline?: boolean })
           ) : canSignIn ? (
             <>
               <h2 className="text-sm font-semibold text-ink">Sign in to continue</h2>
-              <p className="mt-1 text-sm text-ink-dim">
+              <p className="for-person mt-1">
                 Signing in opens your browser. Create an account there if you don&apos;t have one.
               </p>
               <Button
@@ -104,15 +104,15 @@ export default function SignInScreen({ offline = false }: { offline?: boolean })
           ) : (
             <>
               <h2 className="text-sm font-semibold text-ink">Open the desktop app</h2>
-              <p className="mt-1 text-sm text-ink-dim">
+              <p className="for-person mt-1">
                 Sign-in uses a system-browser handoff that only the desktop app can receive, so it
                 cannot be completed here.
               </p>
             </>
           )}
-          {error && <p className="mt-3 text-xs text-red-400">{error}</p>}
+          {error && <p className="for-person mt-3 border-l-2 border-red-400 pl-2">{error}</p>}
           {notice && (
-            <p role="status" className="mt-3 text-xs text-red-400">
+            <p role="status" className="for-person mt-3 border-l-2 border-red-400 pl-2">
               {notice}
             </p>
           )}

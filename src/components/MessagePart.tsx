@@ -3,6 +3,7 @@ import type { ReactNode } from "react";
 
 import type { TranscriptPart } from "../api/types";
 import { CREDIT_LIMIT } from "../lib/outOfCredits";
+import { NOT_RUN_NOTICE } from "../store/replacedTurn";
 import DiscordCreditsCta from "./DiscordCreditsCta";
 
 export default function MessagePart({ part }: { part: TranscriptPart }) {
@@ -33,9 +34,12 @@ export default function MessagePart({ part }: { part: TranscriptPart }) {
     return null;
   }
   if (kind === "notice") {
-    // Something the app did on the person's behalf, said once (UJ-046). Not an error: nothing failed, and the answer follows.
     const text = String(part.text ?? "");
     if (!text) return null;
+    // A call a new message stopped from running (backlog#840) is told to the person in the reply's own words and type.
+    if (part.code === NOT_RUN_NOTICE)
+      return <div className="whitespace-pre-wrap break-words text-sm text-neutral-200">{text}</div>;
+    // Something the app did on the person's behalf, said once (UJ-046). Not an error: nothing failed, and the answer follows.
     return (
       <div className="rounded-md border border-neutral-800 bg-neutral-900/60 px-3 py-1.5 text-[11px] text-neutral-400">
         {text}
