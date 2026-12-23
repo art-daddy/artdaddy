@@ -252,26 +252,105 @@ fn read_range_blocking(path: &str, offset: u64, max_bytes: usize) -> Result<Vec<
   Ok(bytes)
 }
 
+/// Whether each path exists, in the order asked, for the page's every existence check (is a
+/// linked file still there, is a name free). The fs plugin's `exists` is a SYNC command, so it
+/// runs on the window's thread: a folder import made hundreds of them per file and froze the
+/// window for up to half a minute (backlog#740). Off that thread like `probe_media_file`, and one
+/// call answers a whole library. `null` for a path the filesystem could not answer about.
+#[tauri::command]
+async fn paths_exist(paths: Vec<String>) -> Result<Vec<Option<bool>>, String> {
+  tauri::async_runtime::spawn_blocking(move || paths_exist_blocking(&paths))
+    .await
+    .map_err(|e| e.to_string())
+}
+
+/// `Some(true)` there, `Some(false)` not there, `None` when the filesystem could not tell: a folder
+/// this user may not read, a drive that did not answer. `Path::exists` says no to those too, and a
+/// project's library taken for not there was shown empty, with nothing left to read it again
+/// (review-230 r3, finding 3).
+fn paths_exist_blocking(paths: &[String]) -> Vec<Option<bool>> {
+  paths.iter().map(|p| path_there(p)).collect()
+}
+
+fn path_there(path: &str) -> Option<bool> {
+  if path.is_empty() {
+    return Some(false);
+  }
+  match std::fs::metadata(path) {
+    Ok(_) => Some(true),
+    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+    Err(_) => None,
+  }
+}
+
 fn probe_media_blocking(
   path: String,
   head_bytes: usize,
   on_progress: tauri::ipc::Channel<ProbeProgress>,
 ) -> Result<MediaProbe, String> {
-  use sha2::{Digest, Sha256};
-  use std::io::Read;
-
   let file = std::fs::File::open(&path).map_err(|e| format!("{path}: {e}"))?;
   let size = file.metadata().map_err(|e| e.to_string())?.len();
-  let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
+  let reader = std::io::BufReader::with_capacity(1 << 20, file);
+  hash_reader(reader, size, head_bytes, std::time::Instant::now, |read| {
+    let _ = on_progress.send(ProbeProgress { read, total: size });
+  })
+}
+
+/// The longest a hash that is still reading goes without saying how far it got. A waiting caller
+/// (an outside agent's import, backlog#747) gives up on a film that says nothing for its idle limit,
+/// and the byte step alone is minutes apart on a slow read: 1% of a 256 GiB film read at 4 MiB/s.
+const PROBE_REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// When a hash reports: every `step` bytes (~1%, so a 1.75 GB file sends ~100 messages, not
+/// 1750), and at least every `every` while bytes advance. Never for a read that added nothing, so
+/// a read that has stalled stays silent and the caller's idle limit still ends the wait.
+struct ReadReports {
+  step: u64,
+  every: std::time::Duration,
+  next_at: u64,
+  last_read: u64,
+  last_at: std::time::Instant,
+}
+
+impl ReadReports {
+  fn new(size: u64, every: std::time::Duration, now: std::time::Instant) -> Self {
+    let step = (size / 100).max(8 << 20);
+    ReadReports { step, every, next_at: step, last_read: 0, last_at: now }
+  }
+
+  /// Whether to report `read_total` bytes read, at `now`.
+  fn after_read(&mut self, read_total: u64, now: std::time::Instant) -> bool {
+    if read_total <= self.last_read {
+      return false;
+    }
+    if read_total < self.next_at && now.saturating_duration_since(self.last_at) < self.every {
+      return false;
+    }
+    self.next_at = read_total + self.step;
+    self.last_read = read_total;
+    self.last_at = now;
+    true
+  }
+}
+
+/// The hash, the size and the head of whatever `reader` yields, reporting through `report` as
+/// `ReadReports` says. The clock is a parameter so a test can run a slow read in no time.
+fn hash_reader(
+  mut reader: impl std::io::Read,
+  size: u64,
+  head_bytes: usize,
+  mut now: impl FnMut() -> std::time::Instant,
+  mut report: impl FnMut(u64),
+) -> Result<MediaProbe, String> {
+  use sha2::{Digest, Sha256};
+
   let mut hasher = Sha256::new();
   let mut head = Vec::with_capacity(head_bytes.min(size as usize));
   let mut buf = vec![0u8; 1 << 20];
   let mut read_total: u64 = 0;
-  // Coalesced to ~1% so a 1.75 GB file sends ~100 messages, not 1750.
-  let step = (size / 100).max(8 << 20);
-  let mut next_report = step;
+  let mut reports = ReadReports::new(size, PROBE_REPORT_EVERY, now());
   loop {
-    let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+    let n = std::io::Read::read(&mut reader, &mut buf).map_err(|e| e.to_string())?;
     if n == 0 {
       break;
     }
@@ -281,9 +360,8 @@ fn probe_media_blocking(
     }
     hasher.update(&buf[..n]);
     read_total += n as u64;
-    if read_total >= next_report {
-      next_report = read_total + step;
-      let _ = on_progress.send(ProbeProgress { read: read_total, total: size });
+    if reports.after_read(read_total, now()) {
+      report(read_total);
     }
   }
   let digest = hasher.finalize();
@@ -729,6 +807,7 @@ pub fn run() {
       probe_media_file,
       read_file_head,
       read_file_range,
+      paths_exist,
       host_platform,
       check_for_update,
       download_update,
@@ -776,6 +855,7 @@ pub fn run() {
       mcp::mcp_status,
       mcp::mcp_port_holder,
       mcp::mcp_reply,
+      mcp::mcp_progress,
       mcp::mcp_set_instructions
     ]);
 
@@ -789,6 +869,7 @@ pub fn run() {
     probe_media_file,
     read_file_head,
     read_file_range,
+    paths_exist,
     host_platform,
     data_folder
   ]);
@@ -1645,6 +1726,167 @@ mod tests {
     fn a_missing_file_is_an_error_naming_it() {
       let err = read_head_blocking("Z:/no/such/still.png", 2048).unwrap_err();
       assert!(err.contains("still.png"), "{err}");
+    }
+  }
+
+  /// The page's one existence check (backlog#740): an answer per path, in the order asked.
+  mod paths_exist {
+    use super::super::paths_exist_blocking;
+    use super::scratch;
+
+    #[test]
+    fn answers_each_path_in_the_order_asked() {
+      let dir = scratch("exists");
+      std::fs::create_dir_all(dir.join("Footage")).unwrap();
+      let file = dir.join("C0001.MP4");
+      std::fs::write(&file, b"x").unwrap();
+      let as_text = |p: &std::path::Path| p.to_string_lossy().to_string();
+      let fwd = as_text(&file).replace('\\', "/");
+      let asked = vec![
+        as_text(&dir.join("gone.mp4")),
+        as_text(&file),
+        as_text(&dir.join("Footage")),
+        fwd,
+        as_text(&file),
+        String::new(),
+      ];
+      assert_eq!(
+        paths_exist_blocking(&asked),
+        vec![Some(false), Some(true), Some(true), Some(true), Some(true), Some(false)]
+      );
+      assert!(paths_exist_blocking(&[]).is_empty());
+      std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// review-230 r3, finding 3: `Path::exists` said no when the filesystem could not answer, and a
+    /// library behind a folder the app could not read was taken for no library at all.
+    #[test]
+    fn says_so_when_the_filesystem_cannot_answer() {
+      let dir = scratch("exists-unanswered");
+      std::fs::create_dir_all(&dir).unwrap();
+      let named = |name: &str| dir.join(name).to_string_lossy().to_string();
+      let asked = vec![named("library\0.json"), named("gone.json")];
+      assert_eq!(paths_exist_blocking(&asked), vec![None, Some(false)]);
+      std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_it_may_not_read_is_not_taken_for_an_empty_one() {
+      use std::os::unix::fs::PermissionsExt;
+      let dir = scratch("exists-denied");
+      let inner = dir.join("internals");
+      std::fs::create_dir_all(&inner).unwrap();
+      let library = inner.join("library.json");
+      std::fs::write(&library, b"{\"clips\":[]}").unwrap();
+      std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o000)).unwrap();
+      // Root reads through any mode, and then the file is simply there.
+      let root = std::fs::read_dir(&inner).is_ok();
+      let answer = paths_exist_blocking(&[library.to_string_lossy().to_string()]);
+      std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o755)).unwrap();
+      std::fs::remove_dir_all(&dir).ok();
+      assert_eq!(answer, vec![if root { Some(true) } else { None }]);
+    }
+  }
+
+  /// A film hashed far slower than its byte step (review of backlog#747): while its bytes come in it
+  /// says how far it got at least once a second, and while they do not it says nothing, so the
+  /// caller's idle limit still ends a wait on a read that has stalled. The clock is a fake.
+  mod hash_report {
+    use super::super::{hash_reader, ReadReports, PROBE_REPORT_EVERY};
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
+
+    /// Yields `chunk` bytes a read until `left` run out; read `i` takes `took[i]` of the shared
+    /// clock, or `each` once those run out.
+    struct SlowFile {
+      clock: Rc<Cell<Instant>>,
+      left: u64,
+      chunk: usize,
+      took: Vec<Duration>,
+      each: Duration,
+      reads: usize,
+    }
+
+    impl std::io::Read for SlowFile {
+      fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.left == 0 {
+          return Ok(0);
+        }
+        let took = self.took.get(self.reads).copied().unwrap_or(self.each);
+        self.reads += 1;
+        self.clock.set(self.clock.get() + took);
+        let n = (self.chunk as u64).min(self.left).min(buf.len() as u64) as usize;
+        for (i, b) in buf[..n].iter_mut().enumerate() {
+          *b = (i % 251) as u8;
+        }
+        self.left -= n as u64;
+        Ok(n)
+      }
+    }
+
+    /// Hashes `size` bytes through the real loop; every report as (bytes, seconds since the start),
+    /// and the seconds the whole read took.
+    fn hash_slowly(size: u64, chunk: usize, took: Vec<Duration>, each: Duration) -> (Vec<(u64, f64)>, f64) {
+      let start = Instant::now();
+      let clock = Rc::new(Cell::new(start));
+      let file = SlowFile { clock: clock.clone(), left: size, chunk, took, each, reads: 0 };
+      let seen = RefCell::new(Vec::new());
+      let tick = clock.clone();
+      let probe = hash_reader(file, size, 16, move || tick.get(), |read| {
+        seen.borrow_mut().push((read, (clock.get() - start).as_secs_f64()));
+      })
+      .unwrap();
+      assert_eq!(probe.size, size);
+      assert_eq!(probe.head.len(), 16);
+      (seen.into_inner(), (clock.get() - start).as_secs_f64())
+    }
+
+    #[test]
+    fn a_slow_read_under_its_byte_step_reports_at_least_once_a_second() {
+      // 4 MiB at 64 KiB per 300 ms: half of the 8 MiB step, 19.2 s of reading.
+      let (seen, ended) = hash_slowly(4 << 20, 64 << 10, vec![], Duration::from_millis(300));
+      assert!((ended - 19.2).abs() < 1e-6, "{ended}");
+      assert!(!seen.is_empty(), "nothing reported in 19.2 s of reading");
+      let mut last = (0u64, 0.0f64);
+      for &(read, at) in &seen {
+        assert!(read > last.0, "a report that adds nothing: {seen:?}");
+        assert!(at - last.1 <= 1.3 + 1e-9, "silent for {:.1} s: {seen:?}", at - last.1);
+        last = (read, at);
+      }
+      assert!(ended - last.1 <= 1.3 + 1e-9, "silent for the last {:.1} s: {seen:?}", ended - last.1);
+    }
+
+    #[test]
+    fn a_stalled_read_is_silent_until_its_bytes_come() {
+      // Four quick reads, then one that takes 30 s, then quick reads to the end.
+      let mut took = vec![Duration::from_millis(100); 4];
+      took.push(Duration::from_secs(30));
+      let (seen, _) = hash_slowly(4 << 20, 64 << 10, took, Duration::from_millis(100));
+      assert!(!seen.is_empty(), "nothing reported once the stalled read came back");
+      let (first_read, first_at) = seen[0];
+      assert_eq!(first_read, 5 * (64 << 10), "{seen:?}");
+      assert!((first_at - 30.4).abs() < 1e-6, "{seen:?}");
+      assert!(seen.windows(2).all(|w| w[1].0 > w[0].0), "a report that adds nothing: {seen:?}");
+    }
+
+    #[test]
+    fn a_read_that_adds_nothing_is_never_reported_however_long_it_waits() {
+      let t0 = Instant::now();
+      let mut reports = ReadReports::new(1 << 40, PROBE_REPORT_EVERY, t0);
+      assert!(reports.after_read(1 << 20, t0 + Duration::from_secs(2)));
+      for s in [3u64, 60, 600, 6_000] {
+        assert!(!reports.after_read(1 << 20, t0 + Duration::from_secs(s)), "reported at {s} s");
+      }
+      assert!(reports.after_read((1 << 20) + 1, t0 + Duration::from_secs(6_001)));
+    }
+
+    #[test]
+    fn a_fast_read_reports_by_its_byte_step() {
+      let (seen, _) = hash_slowly(40 << 20, 1 << 20, vec![], Duration::ZERO);
+      let mib: Vec<u64> = seen.iter().map(|&(read, _)| read >> 20).collect();
+      assert_eq!(mib, vec![8, 16, 24, 32, 40]);
     }
   }
 

@@ -14,6 +14,7 @@ import { mcpClientFacts } from "./clientName";
 import { useMcpConnections } from "./connections";
 import { reportMcpEvent } from "../api/appEvents";
 import type { ToolTrace } from "../api/agentEvents";
+import type { CallProgress } from "../store/liveWait";
 import { outsideTheApp } from "../api/usage";
 import { compatibilityAllowsWork } from "../update/compatibility";
 
@@ -216,6 +217,7 @@ async function callTool(
   params: Record<string, unknown>,
   trace: ToolTrace,
   signal?: AbortSignal,
+  progress?: (progress: CallProgress) => void,
 ): Promise<Record<string, unknown>> {
   const name = String(params.name ?? "");
   const args = (params.arguments ?? {}) as Record<string, unknown>;
@@ -266,7 +268,7 @@ async function callTool(
 
   // No `origin` is passed: an MCP call is not part of a chat execution, so the mutation gate's
   // supersede check does not apply to it. It still runs under the project lock like any edit.
-  const out = await host.run(name, args, { surface: "mcp", signal, trace });
+  const out = await host.run(name, args, { surface: "mcp", signal, trace, progress });
   const failed = !!out && typeof out === "object" && (out as { ok?: boolean }).ok === false;
   const images = await mcpImageBlocks(out);
   return textResult(sanitizeForMcp(out), failed, images);
@@ -362,10 +364,12 @@ function failuresToldOutsideTheApp<T>(value: T, seen = new WeakSet<object>()): T
 }
 
 /** The bridge's whole contract with Rust: one request in, one payload out. Exported so a test can
- *  drive the real boundary rather than a private helper. */
+ *  drive the real boundary rather than a private helper. `progress` is where a running call says how
+ *  far it is (see `progressToRust`). */
 export async function dispatch(
   req: BridgeRequest,
   signal?: AbortSignal,
+  progress?: (progress: CallProgress) => void,
 ): Promise<Record<string, unknown>> {
   const refused = compatibilityRefusal();
   if (refused) return refused;
@@ -406,7 +410,7 @@ export async function dispatch(
         String(req.id),
       );
       try {
-        const result = await callTool(params, trace, signal);
+        const result = await callTool(params, trace, signal, progress);
         trace.result(result);
         return result;
       } catch (error) {
@@ -420,6 +424,52 @@ export async function dispatch(
 }
 
 let wiring: Promise<void> | null = null;
+
+/** The least time between two progress reports of one call crossing to Rust. Rust needs only to
+ *  know the call is still moving, and a folder import counts several files a second. */
+export const PROGRESS_EVERY_MS = 1000;
+
+/** Where a call's progress goes over MCP: to Rust, whose wait for the call's answer runs from the
+ *  call's last progress (src-tauri/src/mcp.rs), so a long import that keeps moving is waited on and
+ *  one that stops is ended saying how far it got (backlog#747). Its `work` (the bytes an import has
+ *  hashed) crosses too: one film can hash for longer than Rust waits while its count of files stands
+ *  still. At most one report per {@link PROGRESS_EVERY_MS}; one held back goes when that time is up,
+ *  so Rust's count is never more than that behind, and the end of a count (done === total) goes at
+ *  once. Never throws: a report that cannot cross must never cost the call its answer. */
+export function progressToRust(
+  send: (progress: CallProgress) => Promise<unknown>,
+): (progress: CallProgress) => void {
+  let sentAt = Number.NEGATIVE_INFINITY;
+  let held: CallProgress | null = null;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const go = (p: CallProgress): void => {
+    sentAt = Date.now();
+    held = null;
+    if (timer) clearTimeout(timer);
+    timer = null;
+    try {
+      void send(p).catch(() => undefined);
+    } catch {
+      /* see above */
+    }
+  };
+  return (told) => {
+    const done = Math.floor(told.done);
+    const total = Math.floor(told.total);
+    if (!(Number.isFinite(total) && total > 0 && done >= 0 && done <= total)) return;
+    const p: CallProgress = { done, total, unit: told.unit };
+    const work = Math.floor(Number(told.work));
+    if (Number.isSafeInteger(work) && work >= 0) p.work = work;
+    // Clamped: a clock that jumped back must not hold a report for longer than a beat.
+    const wait = Math.min(PROGRESS_EVERY_MS, sentAt + PROGRESS_EVERY_MS - Date.now());
+    if (done === total || wait <= 0) return go(p);
+    held = p;
+    timer ??= setTimeout(() => {
+      timer = null;
+      if (held) go(held);
+    }, wait);
+  };
+}
 
 /** Note what the program was answered with, for the panel and the chip: a `tools/list` reply that really carried tools, or a `tools/call` that got past the door to a tool
  *  (whether or not the tool then succeeded). A reply that means nothing ran (gated, no project open, an unknown tool: see `nothingRan`) is neither: the program stays where it was. Never throws,
@@ -484,9 +534,19 @@ async function wire(): Promise<void> {
     useMcpConnections.getState().asked(req.client);
     const controller = new AbortController();
     inFlight.set(req.id, controller);
+    // How far the call has got crosses to Rust, which keeps waiting while it moves (mcp.rs).
+    const progress = progressToRust((p) =>
+      invoke("mcp_progress", {
+        id: req.id,
+        done: p.done,
+        total: p.total,
+        unit: p.unit,
+        work: p.work ?? null,
+      }),
+    );
     // Never let a rejection escape: Rust is blocking a connection thread on this id, and a
     // missing reply stalls it until the call timeout rather than returning an error.
-    void dispatch(req, controller.signal)
+    void dispatch(req, controller.signal, progress)
       .then((payload) => {
         // What the program was ANSWERED with, as opposed to what it asked for (above).
         recordAnswer(req, payload);

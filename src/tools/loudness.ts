@@ -64,7 +64,7 @@ async function slot(
   start: number | null,
   end: number | null,
 ): Promise<{ cache: AppCache; key: string } | null> {
-  const identity = await ctx.store.fileIdentity(path).catch(() => null);
+  const identity = await ctx.store.fileIdentity(path, ctx.libraryRow?.(path)).catch(() => null);
   if (!identity) return null;
   const cache = await ctx.store.appCache();
   return cache
