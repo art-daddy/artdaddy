@@ -43,6 +43,26 @@ export const MCP_CLIENT_TITLES: Record<McpClient, string> = {
   unknown: "An agent",
 };
 
+/** What the chat's chip calls each program. At the default chat width the chip has about 90 px for a name, less with a
+ *  "+1" beside it, and fonts on Linux are wider than on Windows: a title longer than that is cut to the part people say
+ *  ("Claude Desktop" is "Claude"). Each is part of its title and no two are the same (a test walks the whole list), and
+ *  the chip's hover and accessible name still carry the whole title. */
+export const MCP_CLIENT_CHIP_NAMES: Record<McpClient, string> = {
+  claude_code: "Claude Code",
+  claude_desktop: "Claude",
+  vscode: "VS Code",
+  copilot_cli: "Copilot CLI",
+  cursor: "Cursor",
+  codex: "Codex",
+  antigravity: "Antigravity",
+  windsurf: "Windsurf",
+  gemini_cli: "Gemini CLI",
+  zed: "Zed",
+  inspector: "Inspector",
+  other: "Another program",
+  unknown: "An agent",
+};
+
 /** The most characters of a program's announced name and version that are kept. Written down again on the
  *  server (schemas.py AgentBatchBody), which cuts rather than refuses. */
 export const MCP_CLIENT_NAME_MAX = 40;
