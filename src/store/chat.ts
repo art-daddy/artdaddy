@@ -400,6 +400,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
   // starts only while the chat is idle (no turn running, no approval waiting) and nothing starts or resumes a turn while
   // it runs, so two compactions never write at once and no answer is left queued behind it for a Stop to miss.
   let compactOp: { controller: AbortController; done: Promise<void> } | null = null;
+  // Undo restores waiting for the project to put the timeline back. The app's own turn after the hidden ones (a finished
+  // job's) is held meanwhile: Allow, Deny, Continue and Try again are not taken, the card stays up to be answered once
+  // the turns are back, so nothing of that turn runs, or lands, while the timeline is swapped under it.
+  let undoRestoreWaits = 0;
   // Results a retired runner still owed the provider, held until a turn starts with them.
   // Taken BEFORE supersede() drops the runner: taking them after (as send() did) always got
   // nothing, and the chained provider refused the next request (UJ-008).
@@ -1875,8 +1879,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
 
     approve: async (callId) => {
       // An answer never waits behind a compaction: one that did could start paid work after a Stop meant to end it. None
-      // can run while an approval waits (compactNow refuses); if one did, the approval stays up to be answered after.
-      if (compactOp) return;
+      // can run while an approval waits (compactNow refuses); if one did, the approval stays up to be answered after. So
+      // too while an Undo restore puts the timeline back (undoRestoreWaits).
+      if (compactOp || undoRestoreWaits) return;
       const { projectId, pending, closing } = get();
       if (!projectId || !pending?.length || closing || !currentRunner || !currentExec) return;
       const id = callId ?? pending[0].call_id;
@@ -1892,7 +1897,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     },
 
     deny: async (reason = "user denied this tool call", callId) => {
-      if (compactOp) return; // as approve: an answer never waits behind a compaction
+      if (compactOp || undoRestoreWaits) return; // as approve: an answer never waits behind a compaction
       const { projectId, pending, closing } = get();
       if (!projectId || !pending?.length || closing || !currentRunner || !currentExec) return;
       const id = callId ?? pending[0].call_id;
@@ -2049,6 +2054,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
 
     undoRestore: async (opts) => {
       if (get().streaming || get().closing || get().switching) return false;
+      // A call of the last turn that did not stop when asked (Stop ended the turn, the call still runs) may still change
+      // the timeline this is about to put back: the way back waits until it has ended, as "Compact now" does.
+      if (currentExec?.inflight) return false;
       return trackOp(async () => {
         const { projectId, turns, restored } = get();
         // The last restore, or the first turn an older build's Undo hid at the end (see restoreOffer).
@@ -2061,20 +2069,34 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           return false;
         }
         const hid = new Set(offer.hid);
-        const next = turns.map((t) => (hid.has(t.id) ? { ...t, undone: false } : t));
         if (offer.before) {
-          if (!(await replaceTimeline(ed.store, offer.before))) return false; // project closed mid-restore
-          noteChatRedo(toolCallIds(turns.filter((t) => hid.has(t.id))));
-          await ed.reload();
+          undoRestoreWaits++; // the app's turn after the hidden ones is held until this is written (see approve)
+          try {
+            if (!(await replaceTimeline(ed.store, offer.before))) return false; // project closed mid-restore
+            noteChatRedo(toolCallIds(turns.filter((t) => hid.has(t.id))));
+            await ed.reload();
+          } finally {
+            undoRestoreWaits--;
+          }
         }
-        set((s) => ({
-          turns: next,
-          providerSnapshot: null,
-          // The restore this one was made on top of is the next to undo.
-          restored: offer === restored ? (offer.prev ?? null) : null,
-          rewind: null,
-          session: s.session ? { ...s.session, ...undoFlags(next) } : s.session,
-        }));
+        // Worked out from the chat as it is now, not from the copy read before the wait: only the hidden turns change,
+        // so whatever else came meanwhile (a message sent, a summary undone) stays.
+        set((s) => {
+          const next = s.turns.map((t) => (hid.has(t.id) ? { ...t, undone: false } : t));
+          return {
+            turns: next,
+            providerSnapshot: null,
+            // The restore this one was made on top of is the next to undo; a message sent meanwhile already ended it.
+            restored:
+              s.restored !== restored
+                ? s.restored
+                : offer === restored
+                  ? (offer.prev ?? null)
+                  : null,
+            rewind: null,
+            session: s.session ? { ...s.session, ...undoFlags(next) } : s.session,
+          };
+        });
         awareness.reset();
         const store = ed.store;
         await withProjectLock(store.projectDir, () => persistSession(store, chatSnapshot()));
@@ -2284,6 +2306,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     },
 
     continueRun: async () => {
+      if (undoRestoreWaits) return; // as approve
       const { projectId, streaming, closing, switching } = get();
       if (!projectId || streaming || closing || switching || !currentRunner || !currentExec) return;
       currentExec.telemetry.resumed();
@@ -2296,6 +2319,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     },
 
     retry: async () => {
+      if (undoRestoreWaits) return; // as approve
       const { projectId, streaming, closing, switching, canRetry } = get();
       if (!projectId || streaming || closing || switching || !canRetry) return;
       if (!currentRunner || !currentExec) return;
