@@ -1,0 +1,141 @@
+# TEMPORARY (23 Dec 2026, b609): a Fast vs Quality comparison for choosing the default export mode, on GitHub's standard Linux runner, a PC with
+# no graphics chip. It runs only on a push to bench/compare-1223, a branch that holds nothing but this bench and is deleted when the comparison
+# is done. Two versions of the client, both from this repository's own history: v0.32.1 (c166dee9) exports Quality and today's Fast;
+# art-daddy/artdaddy#255 as merged with staging (staging 495cc387 plus bench/cand.patch, checked below to give exactly the tree of 282769b0)
+# exports the new Fast. Six kinds of project, built through the app's own tools from public-domain NASA media (images.nasa.gov) cut on the
+# runner. It starts no app, no chat and no model, calls no paid service and uses no secrets. Its times compare only within one job.
+#
+# One change to each checkout, printed in the log: the export suite's native-render test fixture (src-tauri/src/jobs.rs,
+# render_sequence_real_artifact, a test that is not part of the app) accepts a wait of at most 15 minutes; it is raised to 6 hours. The app's
+# export code is not touched, and the step fails if anything else changed.
+name: compare linux export (temporary)
+on:
+  push:
+    branches: [bench/compare-1223]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: compare-linux-1223
+  cancel-in-progress: false
+jobs:
+  bench:
+    name: fast vs quality (Linux) ${{ matrix.job }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        job: [J3, J2, J1, J4]
+    env:
+      TAURI_CONFIG: '{"bundle":{"externalBin":["binaries/artdaddy-ffmpeg","binaries/artdaddy-ffprobe"],"resources":[]}}'
+      ARTDADDY_E2E_SKIP_SIDECARS: "whisper-cli,yt-dlp,artdaddy-browser"
+      OLD: c166dee9ca23441a0dc7d35503958414ecf708c2
+      BASE: 495cc387d221d1372ac2e2d897340f1135d56d6f
+      NEW_TREE: ec9295f50ae96e7ad5a0157d92b3fe3f988882e8
+    steps:
+      - name: the clock (runs stop at 300 minutes, scoring at 338, so the uploads always run)
+        run: |
+          T0=$(date +%s)
+          echo "CMP_DEADLINE=$((T0 + 300 * 60))" >>"$GITHUB_ENV"
+          echo "CMP_HARD=$((T0 + 338 * 60))" >>"$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: room on disk, and the runner
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          avail=$(df --output=avail -B1G /mnt | tail -n 1 | tr -d ' ')
+          if [ "${avail:-0}" -gt 40 ] && sudo mkdir -p /mnt/w && sudo chown "$(id -u):$(id -g)" /mnt/w; then W=/mnt/w; else W="$HOME/w"; fi
+          mkdir -p "$W/tmp" "$W/out/runner" "$W/state"
+          echo "CMP_W=$W" >>"$GITHUB_ENV"
+          echo "TMPDIR=$W/tmp" >>"$GITHUB_ENV"
+          echo "CMP_CPU=$(lscpu | sed -n 's/^Model name: *//p' | head -n 1)" >>"$GITHUB_ENV"
+          { lscpu; echo; nproc; free -m; df -h / /mnt "$W"; head -n 4 /etc/os-release; } | tee "$W/out/runner/runner-${{ matrix.job }}.txt"
+      - name: build tools, and ffmpeg for the media and the scores
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libayatana-appindicator3-dev libssl-dev libwebkit2gtk-4.1-dev librsvg2-dev ffmpeg
+          python3 -m pip install --quiet numpy pillow
+          if curl -fsSL --retry 3 -o "$CMP_W/btbn.tar.xz" https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz \
+            && tar -xJf "$CMP_W/btbn.tar.xz" -C "$CMP_W" && "$CMP_W/ffmpeg-master-latest-linux64-gpl/bin/ffmpeg" -hide_banner -filters | grep -q libvmaf; then
+            echo "SCORE_FF=$CMP_W/ffmpeg-master-latest-linux64-gpl/bin/ffmpeg" >>"$GITHUB_ENV"
+            echo "SCORE_FP=$CMP_W/ffmpeg-master-latest-linux64-gpl/bin/ffprobe" >>"$GITHUB_ENV"
+            echo "scores: VMAF, PSNR and SSIM"
+          else
+            echo "SCORE_FF=ffmpeg" >>"$GITHUB_ENV"
+            echo "SCORE_FP=ffprobe" >>"$GITHUB_ENV"
+            echo "scores: SSIM and PSNR (no libvmaf)"
+          fi
+          rm -f "$CMP_W/btbn.tar.xz"
+          ffmpeg -version | head -n 1
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+      - name: the two versions, and the test fixture's wait raised in each
+        run: |
+          git worktree add --detach "$CMP_W/old" "$OLD"
+          git worktree add --detach "$CMP_W/new" "$BASE"
+          git -C "$CMP_W/new" apply --index --binary "$GITHUB_WORKSPACE/bench/cand.patch"
+          tree="$(git -C "$CMP_W/new" write-tree)"
+          echo "the new version's tree: $tree"
+          [ "$tree" = "$NEW_TREE" ] || { echo "it is not the tree of 282769b0 ($NEW_TREE)"; exit 1; }
+          for v in old new; do
+            d="$CMP_W/$v"
+            sed -i -e 's/assert!((1_000\.\.=900_000)\.contains(&wait_ms));/assert!((1_000..=21_600_000).contains(\&wait_ms));/' "$d/src-tauri/src/jobs.rs"
+            changed="$(git -C "$d" diff --numstat | tr -s '\t' ' ')"
+            echo "$v: $changed"
+            [ "$changed" = "1 1 src-tauri/src/jobs.rs" ] || { echo "the raise changed something else in $v"; exit 1; }
+            git -C "$d" diff
+            cp bench/cmp.smoke.e2e.ts "$d/src/timeline/"
+          done
+          { cat bench/cmp.smoke.e2e.ts; echo; echo '// rule B for this run only: drawn at the canvas (every project this file exports has a zoom)'; \
+            echo 'vi.mock("./drawScale", async (importOriginal) => ({ ...(await importOriginal<typeof import("./drawScale")>()), drawsAtCanvas: () => true }));'; } \
+            >"$CMP_W/new/src/timeline/cmpb.smoke.e2e.ts"
+      - name: installs, the shipped ffmpeg and the native render program of each version
+        run: |
+          # one cargo target for both versions (the dependencies build once); each version's test program is copied out right after its build
+          for v in old new; do
+            d="$CMP_W/$v"
+            (cd "$d" && npm ci --no-audit --no-fund && node scripts/fetch-sidecars.mjs --only ffmpeg,ffprobe) || exit 1
+            (cd "$d" && CARGO_TARGET_DIR="$CMP_W/target" cargo test --locked --manifest-path src-tauri/Cargo.toml --lib \
+              jobs::tests::render_sequence_real_artifact --no-run --message-format=json-render-diagnostics >"$CMP_W/cargo-$v.json") || exit 1
+            exe="$(python3 bench/exe.py "$CMP_W/cargo-$v.json")"
+            [ -n "$exe" ] && [ -x "$exe" ] || { echo "no native test program found for $v"; exit 1; }
+            cp "$exe" "$CMP_W/native-$v"
+            echo "$CMP_W/native-$v" >"$CMP_W/state/native-$v"
+            echo "$v: $exe ($(sha256sum "$exe" | cut -c1-16))"
+          done
+          cmp -s "$CMP_W/native-old" "$CMP_W/native-new" && { echo "the two native test programs are the same file"; exit 1; }
+          git -C "$CMP_W/old" log -1 --format='old: %H %s'
+          git -C "$CMP_W/new" log -1 --format='new: base %H %s (plus the patch)'
+      - name: media (public-domain NASA video and photos)
+        run: |
+          PREP_FFMPEG=ffmpeg PREP_FFPROBE=ffprobe bash bench/media.sh "${{ matrix.job }}" "$CMP_W/media" 2>&1 | tee "$CMP_W/out/runner/media-${{ matrix.job }}.txt"
+          cp "$CMP_W/media/media.json" "$CMP_W/out/runner/media-${{ matrix.job }}.json" || true
+          df -h "$CMP_W"
+      - name: segment 1
+        timeout-minutes: 340
+        run: bash bench/run.sh "${{ matrix.job }}" 1
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: cmp-1223-${{ matrix.job }}-1
+          path: |
+            ${{ env.CMP_W }}/out/${{ matrix.job }}-1
+            ${{ env.CMP_W }}/out/runner
+          if-no-files-found: warn
+          retention-days: 7
+      - name: segment 2
+        if: ${{ !cancelled() }}
+        timeout-minutes: 340
+        run: bash bench/run.sh "${{ matrix.job }}" 2
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: cmp-1223-${{ matrix.job }}-2
+          path: ${{ env.CMP_W }}/out/${{ matrix.job }}-2
+          if-no-files-found: ignore
+          retention-days: 7
