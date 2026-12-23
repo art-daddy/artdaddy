@@ -45,7 +45,8 @@ export interface SettledJob {
 }
 
 export interface JobSink {
-  /** False while a turn is running, a completion is mid-delivery, or approval is pending. */
+  /** False while a turn is running, a completion is mid-delivery, approval is pending, or the chat is being rewound or
+   *  swapped for another. */
   isIdle: () => boolean;
   deliver: (jobs: SettledJob[]) => void;
   /** Asked, once per flush, for each queued job that has a `kind`. Absent: all of them are delivered. */

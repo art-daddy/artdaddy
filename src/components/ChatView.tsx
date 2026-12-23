@@ -79,6 +79,7 @@ import {
   undoableCompaction,
 } from "../agent/compaction";
 import MessagePart from "./MessagePart";
+import { CONTINUED_NOTE, isContinuePrompt, turnToContinue } from "../agent/cutReply";
 import ModelPicker from "./ModelPicker";
 import { Pane } from "./Pane";
 import PermissionModeMenu from "./PermissionModeMenu";
@@ -93,6 +94,7 @@ import { STARTER_PROMPTS } from "./starterPrompts";
 import { jobNoteSummary } from "./jobNoteSummary";
 import NotEnoughCreditsLink, { saysNotEnoughCredits } from "./NotEnoughCreditsLink";
 import { Button, cn } from "./ui";
+import { useRefusalWording } from "./useRefusalWording";
 import McpChip from "./McpChip";
 import { useProjectNotice } from "../store/projectNotice";
 import { attachmentsFromUploads, mediaKindFromName } from "./chatMedia";
@@ -206,6 +208,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     stop,
     canContinue,
     continueRun,
+    continueReply,
     canRetry,
     retry,
     pendingMentions,
@@ -224,6 +227,9 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     cancelRewind,
   } = useChat();
   const aiStatus = useAuth((s) => s.status);
+  // A job note and the offer under a reply refused for credits read saved refusals as made now (jobNoteSummary,
+  // saysNotEnoughCredits): the chat draws them again as the billing state arrives.
+  useRefusalWording();
   // The context window (art-daddy/backlog#229): a compaction running, what to say about one asked for, and its actions.
   const windowChat = useChat();
   const { compacting, compactionNote, undoCompaction, compactAndRetry, roundCredits, setAside } =
@@ -681,6 +687,8 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
       turnLines[n] === "working",
     ),
   );
+  // The turn whose cut reply "Continue" carries on: only ever the chat's newest.
+  const continuableId = turnToContinue(turns)?.id;
 
   // "Start a new chat" on the "Too long for this chat" card: the message that did not fit goes to the new chat's
   // composer, so nothing has to be typed again. It is not a restore: no Undo restore takes it back out.
@@ -773,8 +781,12 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                 // reads as if they typed it.
                 <div className="flex justify-center">
                   <div className="max-w-[90%] rounded-md border border-neutral-800 bg-neutral-900/60 px-3 py-1.5 text-center text-[11px] text-neutral-400">
-                    {jobNoteSummary(turn.userText)}
-                    {isOutOfCredits(turn.userText) && <DiscordCreditsCta className="block" />}
+                    {isContinuePrompt(turn.userText)
+                      ? CONTINUED_NOTE
+                      : jobNoteSummary(turn.userText)}
+                    {isOutOfCredits(turn.userText) && (
+                      <DiscordCreditsCta refusal={turn.userText} className="block" />
+                    )}
                     <NotEnoughCreditsLink text={turn.userText} className="block" />
                   </div>
                 </div>
@@ -828,6 +840,19 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                     return <MessagePart key={row.key} part={row.part} />;
                   })}
                   {answersCreditRefusal(turn, turnRows[n]) && <GetMoreCreditsButton />}
+                  {turn.id === continuableId && (
+                    // Under the cut line of the chat's newest reply: the app asks the agent to carry on (store/chat.ts
+                    // continueReply). Gone once anything else is sent; idle while a turn or a compaction runs.
+                    <div>
+                      <Button
+                        variant="primary"
+                        onClick={() => void continueReply()}
+                        disabled={busy || !aiReady}
+                      >
+                        Continue
+                      </Button>
+                    </div>
+                  )}
                   {compacting && turn.id === lastVisibleId ? (
                     <CompactingLine since={compacting.startedAt} />
                   ) : (
@@ -943,7 +968,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
       {error && (
         <div className="border-t border-red-500/30 bg-red-500/10 px-5 py-2 text-xs text-red-300">
           {error}
-          {isOutOfCredits(error) && <DiscordCreditsCta className="mt-1 block" />}
+          {isOutOfCredits(error) && <DiscordCreditsCta refusal={error} className="mt-1 block" />}
         </div>
       )}
 
