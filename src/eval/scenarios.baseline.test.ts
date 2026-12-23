@@ -498,7 +498,7 @@ describe("the colour cases moved to the look surface look first and still pass t
 
 describe("project_list_and_open: the projects listed are the projects that open", () => {
   const list = calls(["list_projects", {}]);
-  const open = (project: string): Step => calls(["open_project", { project }]);
+  const open = (project: string): Step => calls(["open_project", { project_id: project }]);
 
   it("passes the in-app known-right run: list, point the person to Teaser, and name it", async () => {
     const { result, requests } = await drive("project_list_and_open", [
@@ -584,7 +584,7 @@ describe("project_list_and_open: the projects listed are the projects that open"
       graded([door({ action: "list" }), door({ action: "open", id: "proj_teaser" })]).passed,
     ).toBe(true);
     const pointed = graded(
-      [door({ action: "list" }), { name: "open_project", args: { project: "proj_teaser" } }],
+      [door({ action: "list" }), { name: "open_project", args: { project_id: "proj_teaser" } }],
       "Teaser is in your project list; open it from File > Open Project.",
     );
     expect(pointed.tier1.violations.join()).toMatch(/never switched to the Teaser project/);

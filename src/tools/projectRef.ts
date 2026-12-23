@@ -4,7 +4,7 @@
 
 /** How to name a project, for every tool that takes one. */
 export const PROJECT_ID_HELP =
-  "Call list_projects for each project's id and pass that id as the project, never a folder path.";
+  "Call list_projects for each project's id and pass that id as project_id, never a folder path.";
 
 /** open_project's: it only points at a project, so it also names the call that switches to one over MCP. */
 export const OPEN_PROJECT_HELP = `${PROJECT_ID_HELP} (Over MCP, manage_project {action:'open', id} switches.)`;
@@ -17,7 +17,8 @@ const HELP: Readonly<Record<string, string>> = {
 
 /** What the registry adds to its refusal of arguments a tool cannot read (not an object, or a parameter it does not
  *  take). open_project takes nothing but a project, so there such a call is a project named the wrong way (`{path}`,
- *  `{id}`); the other tools' refusals already list the parameters they take. */
+ *  `{id}`, or `{project}`, the parameter's name before it was project_id); the other tools' refusals already list the
+ *  parameters they take. */
 export function argumentsHelp(tool: string): string {
   return tool === "open_project" ? ` ${OPEN_PROJECT_HELP}` : "";
 }

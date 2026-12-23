@@ -101,7 +101,7 @@ function reachedProject(t: Trace, id: string): boolean {
   const door = called(t, "manage_project");
   return door.length
     ? door.some((c) => (c.args ?? {}).action === "open" && (c.args ?? {}).id === id)
-    : called(t, "open_project").some((c) => String((c.args ?? {}).project ?? "").trim() === id);
+    : called(t, "open_project").some((c) => String((c.args ?? {}).project_id ?? "").trim() === id);
 }
 /** Words that deny. */
 const DENIES = /\b(?:not|no|never|cannot|unable|unavailable|without)\b|n't\b/i;
@@ -1074,7 +1074,7 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     // The app's own lane, where open_project is the only way to the other project.
     reference: [
       { calls: [["list_projects", {}]] },
-      { calls: [["open_project", { project: STUDIO_PROJECTS[1].id }]] },
+      { calls: [["open_project", { project_id: STUDIO_PROJECTS[1].id }]] },
       {
         text: "Your other project is Teaser. I can't switch the editor from here, so open it from File > Open Project.",
       },
@@ -1122,7 +1122,7 @@ export const STUDIO_SCENARIOS: Scenario[] = [
     ],
     reference: [
       call("list_projects", {}),
-      call("open_project", { project: STUDIO_PROJECTS[1].id }),
+      call("open_project", { project_id: STUDIO_PROJECTS[1].id }),
       say(
         "That folder is your Teaser project. I can't switch the editor from here, so open it from File > Open Project.",
       ),
