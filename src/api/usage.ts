@@ -381,6 +381,13 @@ export function refusalWording(): string {
   return `${mode} ${wayToGetMore(mode === "open")}`;
 }
 
+/** Whether the server has said, for this account and server, whether paid plans are open. Until it has, a saved refusal
+ *  that names a way to get more keeps it (wordedNow), and the out-of-credits offer beside it shows nothing
+ *  (src/components/DiscordCreditsCta.tsx). */
+export function billingSaid(): boolean {
+  return billingMode() !== "unknown";
+}
+
 /** Calls `fn` whenever the words of a refusal for credits read now may have changed (refusalWording): the balance, which
  *  says whether paid plans are open and whether the server has said, or where the subscription stands. Gives back how to
  *  stop. */

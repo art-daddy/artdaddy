@@ -92,7 +92,7 @@ export default function ToolCalls({ calls, ctx }: { calls: ToolCallView[]; ctx: 
         <div className="mt-0.5 pl-5 text-red-300/80">
           {outOfCredits ? (
             <>
-              {outOfCreditsHeadline(failure?.error)} <DiscordCreditsCta />
+              {outOfCreditsHeadline(failure?.error)} <DiscordCreditsCta refusal={failure?.error} />
             </>
           ) : (
             <>
@@ -120,7 +120,10 @@ export default function ToolCalls({ calls, ctx }: { calls: ToolCallView[]; ctx: 
                 )}
                 {said && <div className="mt-1 text-[11px] text-red-300">{said}</div>}
                 {isOutOfCredits(c.error) && (
-                  <DiscordCreditsCta className="mt-1 block text-[11px] text-red-300" />
+                  <DiscordCreditsCta
+                    refusal={c.error}
+                    className="mt-1 block text-[11px] text-red-300"
+                  />
                 )}
                 <NotEnoughCreditsLink
                   text={c.error}

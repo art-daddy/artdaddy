@@ -52,7 +52,12 @@ export default function MessagePart({ part }: { part: TranscriptPart }) {
         ⚠ {String(part.error ?? "error")}
         {/* Keyed off the thrown error's stable `code`, not its prose — the sentence is free
             to change without silently dropping the only way out of this dead end. */}
-        {part.code === CREDIT_LIMIT && <DiscordCreditsCta className="mt-1 block" />}
+        {part.code === CREDIT_LIMIT && (
+          <DiscordCreditsCta
+            refusal={typeof part.error === "string" ? part.error : null}
+            className="mt-1 block"
+          />
+        )}
       </div>
     );
   }

@@ -7,6 +7,11 @@
 // wordedNow, directly or through another that does, is a reader; every component or hook among them calls
 // useRefusalWording, or a hook that does, and keeps no reader's words in a memo the wording does not key. A new screen that
 // reads a refusal fails here until it listens. useRefusalWording.test.tsx shows the outcome on screen.
+//
+// And the out-of-credits offer (DiscordCreditsCta) is handed the refusal it is shown beside, or null where it is shown for
+// the balance: before the server says whether paid plans are open, a refusal made while they were keeps the way to get
+// more it named, and the offer then names no second way beside it. A place that draws the offer and hands it nothing
+// fails here. DiscordCreditsCta.test.tsx shows the outcome on screen.
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { setImmediate as nextTurn } from "node:timers/promises";
@@ -21,6 +26,9 @@ const SCREENS = ["components", "lib"];
 const WORDED_NOW = "wordedNow";
 /** What renders its caller again as the words of a refusal read now change. */
 const HOOK = "useRefusalWording";
+/** The out-of-credits offer, by the module that draws it, and what it is handed: the refusal it is shown beside. */
+const OFFER_MODULE = /\/DiscordCreditsCta$/;
+const OFFER_PROP = "refusal";
 
 /** The screens' own source: no test and no fixture. */
 function sources(dir: string): string[] {
@@ -157,6 +165,45 @@ function closure(among: Declared[], start: Iterable<string>): Set<string> {
 /** A component (`ToolCalls`) or a hook (`useNotEnoughCreditsOffer`): what React renders, so what can listen. */
 const rendered = (name: string): boolean => /^[A-Z][a-z]/.test(name) || /^use[A-Z]/.test(name);
 
+/** Every place the screens draw the out-of-credits offer, by whatever name its file imports it under, with whether it is
+ *  handed the refusal it is shown beside (an explicit null counts: the offer is then shown for the balance). */
+async function offers(): Promise<Array<{ at: string; handed: boolean }>> {
+  const found: Array<{ at: string; handed: boolean }> = [];
+  for (const screen of SCREENS)
+    for (const file of sources(path.join(SRC, screen))) {
+      const text = readFileSync(file, "utf8");
+      if (!text.includes("DiscordCreditsCta")) continue;
+      const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+      const sf = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, kind);
+      const names = new Set<string>();
+      for (const statement of sf.statements)
+        if (
+          ts.isImportDeclaration(statement) &&
+          ts.isStringLiteral(statement.moduleSpecifier) &&
+          OFFER_MODULE.test(statement.moduleSpecifier.text) &&
+          statement.importClause?.name
+        )
+          names.add(statement.importClause.name.text);
+      const visit = (n: ts.Node): void => {
+        if (
+          (ts.isJsxSelfClosingElement(n) || ts.isJsxOpeningElement(n)) &&
+          ts.isIdentifier(n.tagName) &&
+          names.has(n.tagName.text)
+        )
+          found.push({
+            at: `${path.relative(SRC, file).split(path.sep).join("/")}:${sf.getLineAndCharacterOfPosition(n.getStart()).line + 1}`,
+            handed: n.attributes.properties.some(
+              (p) => ts.isJsxAttribute(p) && ts.isIdentifier(p.name) && p.name.text === OFFER_PROP,
+            ),
+          });
+        ts.forEachChild(n, visit);
+      };
+      visit(sf);
+      await nextTurn();
+    }
+  return found;
+}
+
 describe("every screen that shows a refusal for credits read now follows the billing state as it arrives", () => {
   it("each component or hook that reads one listens for its wording, and memoizes none of its words", async () => {
     const all = await declared();
@@ -180,6 +227,7 @@ describe("every screen that shows a refusal for credits read now follows the bil
         "ChatView",
         "NotEnoughCreditsLink",
         "useNotEnoughCreditsOffer",
+        "DiscordCreditsCta",
       ]),
     );
 
@@ -203,5 +251,22 @@ describe("every screen that shows a refusal for credits read now follows the bil
         .map((m) => `${d.name}: the memo at ${m.at}`),
     );
     expect(kept, `key each by what ${HOOK}() gives, or read the refusal outside it`).toEqual([]);
+  });
+
+  it("each place that draws the out-of-credits offer hands it the refusal it is shown beside, or null", async () => {
+    const found = await offers();
+    // Not a vacuous pass: the places the app draws the offer today are found.
+    expect([...new Set(found.map(({ at }) => at.replace(/:\d+$/, "")))]).toEqual(
+      expect.arrayContaining([
+        "components/ChatView.tsx",
+        "components/MessagePart.tsx",
+        "components/ProfilePage.tsx",
+        "components/ToolCalls.tsx",
+      ]),
+    );
+    expect(
+      found.filter(({ handed }) => !handed).map(({ at }) => at),
+      `hand each ${OFFER_PROP}={the refusal}, or ${OFFER_PROP}={null} where it is shown for the balance`,
+    ).toEqual([]);
   });
 });
