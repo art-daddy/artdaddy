@@ -24,6 +24,7 @@ import {
   MEDIA_RE,
 } from "../lib/upload";
 import { useChat } from "../store/chat";
+import { waitedLine } from "../store/approvalNote";
 import {
   beginAttach,
   chatDraft,
@@ -189,6 +190,8 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     closing,
     streaming,
     pending,
+    waitedNote,
+    notePrice,
     session,
     model,
     effort,
@@ -829,8 +832,9 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
             )}
             {turn.status === "interrupted" && (
               <p className="pl-[36px] text-[11px] text-neutral-500">
-                This reply was cut short: the app closed or the project was switched before it
-                finished. Send a message to carry on.
+                {waitedNote?.turn === turn.id
+                  ? waitedLine(waitedNote)
+                  : "This reply was cut short: the app closed or the project was switched before it finished. Send a message to carry on."}
               </p>
             )}
             {turn.status === "done" && (
@@ -926,6 +930,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
           pending={p}
           onApprove={() => approve(p.call_id)}
           onDeny={() => deny(undefined, p.call_id)}
+          onPrice={notePrice}
         />
       ))}
 
