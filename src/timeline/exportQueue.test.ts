@@ -395,15 +395,16 @@ describe("required export preflight", () => {
 
     it("lets a measurement beat the guess, in both directions", async () => {
       // A small output, so storage is not what is being asked about.
-      // 10 s of video took 10 s: an hour of it is an hour, so it asks, as a measurement.
+      // 10 s of video took 10 s, where the guess from its size says 27 (ten seconds to start, then eight layers' work): the hour, which the
+      // guess puts at 6130 s, takes 10 x 6130 / 27, about 38 min (art-daddy/backlog#366). Longer than 20 min, so it asks, as a measurement.
       const slow = await submitAsked({
         duration: 3600,
         history: { elapsedSeconds: 10, finalBytes: 1 },
       });
       expect(slow.shown?.warning).toBe(false);
-      expect(slow.shown?.message).toContain("Estimated time: about 1 h (from earlier exports");
+      expect(slow.shown?.message).toContain("Estimated time: about 38 min (from earlier exports");
       expect(slow.shown?.message).not.toContain("rough guess");
-      // 10 s of video took 1 s: the same hour is six minutes, and the guess no longer asks.
+      // 10 s of video took 1 s: the same hour is about four minutes, and the guess no longer asks.
       const quick = await submitAsked({
         duration: 3600,
         history: { elapsedSeconds: 1, finalBytes: 1 },

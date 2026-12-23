@@ -2,10 +2,14 @@
 // workloads, earlier exports, routes, sizes and qualities, captured ONCE from the untouched functions (tag v0.27.0, commit 30c35253; see the header
 // of the data file) and read from disk here. If it fails, do NOT regenerate the data: find out which input moved which number. The file's hash is
 // pinned below for the same reason `render.corpus.test.ts` pins its snapshot: a regenerated file cannot slip through as a green test.
+// Since art-daddy/backlog#366 the time is corrected by the PC's own exports; the rule before it stays for one release behind estimateRule.ts. This
+// file runs with that switch off, so it is also the proof that switching it off brings back every number the rule before gave.
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+vi.mock("./estimateRule", () => ({ PC_CORRECTED_ESTIMATE: false }));
 
 import type { ExportEncoder } from "./exportEncoder";
 import { estimate, type EstimateRequest } from "./estimator";

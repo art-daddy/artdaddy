@@ -45,6 +45,7 @@ import { canvasFps, isNum, toSecondsView } from "./frames";
 import {
   EXPORT_SPEED_REVISION,
   LARGE_PICTURE_PIXELS,
+  compositeSize,
   crfFor,
   decoderThreads,
   encoderPeaks,
@@ -287,12 +288,14 @@ function timingOfStill(clip: Clip): StillTiming | null {
   return t && typeof t === "object" && Array.isArray(t.pts) && t.pts.length > 1 ? t : null;
 }
 
-/** The canvas the render composites at, in pixels: the authored size made even. */
+/** The canvas the render composites at, in pixels: the authored size made even (exportOptions.ts `compositeSize`, which the Export dialog
+ *  reads too). */
 export function canvasPx(timeline: Timeline): { w: number; h: number } {
-  return {
-    w: evenPx(Math.trunc(Number(timeline.canvas.width))),
-    h: evenPx(Math.trunc(Number(timeline.canvas.height))),
-  };
+  const { width, height } = compositeSize({
+    width: Number(timeline.canvas.width),
+    height: Number(timeline.canvas.height),
+  });
+  return { w: width, h: height };
 }
 
 /** An ffmpeg `enable` window that is open on frames `first` through `end - 1`. UJ-026: a bound

@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 
 import fc from "fast-check";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
 import * as estimator from "./estimator";
 import {
@@ -28,6 +28,11 @@ import {
   type RouteEstimatesDeps,
 } from "./routeEstimates";
 import { encoderNow, engineNow } from "./__fixtures__/estimateLegacyMoves";
+
+// The time from this PC's own exports (art-daddy/backlog#366) is on in this build, as it ships. What 0.27.0 said is what the rule before it says
+// (estimateRule.ts, kept for one release): the describe that compares with 0.27.0 turns it off.
+const estimateRule = vi.hoisted(() => ({ PC_CORRECTED_ESTIMATE: true }));
+vi.mock("./estimateRule", () => estimateRule);
 
 const NOW = 1_800_000_000_000;
 
@@ -432,37 +437,51 @@ describe("with the new estimate off it says what 0.27.0 said", () => {
 
   const off = { estimate_v2: false, pc_check: true };
 
+  // 0.27.0's numbers are the rule before the time from this PC's own exports (art-daddy/backlog#366); the last test turns it on again.
+  beforeAll(() => {
+    estimateRule.PC_CORRECTED_ESTIMATE = false;
+  });
+  afterAll(() => {
+    estimateRule.PC_CORRECTED_ESTIMATE = true;
+  });
+
+  // What the dialog shows for a golden case, the way 0.27.0's dialog showed it: the chip's figure when Fast was chosen and a chip named, else
+  // the faster setting's or the normal one's. A dialog case fix 2 reaches (a 4K picture on the chip: art-daddy/backlog#474) reads the one-pass
+  // engine, and one of the processor's normal setting on the streamed engine up to DCI 4K reads the four-thread encoder it runs now
+  // (art-daddy/backlog#596): `engine` and `encoder` are those it runs now.
+  const dialogShows = (entry: GoldenCase) => {
+    const history = entry.history.map((index) => calibrationOf(golden.samples[index]));
+    const chipUsed = entry.route.mode === "fast" ? entry.route.chip : null;
+    const way = chipUsed ? "chip" : entry.route.faster ? "faster" : "standard";
+    const w = world(null, {
+      flags: () => off,
+      history: () => history,
+      // everything the new model reads is present and must not move a number
+      speedCheck: () => checked({ rHat: 7, cls: "weak" }),
+    });
+    const got = estimatesForRoutes(
+      {
+        workload: golden.workloads[entry.workload],
+        settings: entry.settings,
+        explicit: { size: false, fps: false },
+        chipMaker: entry.route.chip,
+      },
+      w.deps,
+    );
+    const workload = golden.workloads[entry.workload];
+    const output = { width: entry.output[0], height: entry.output[1], fps: entry.output[2] };
+    const engine = engineNow(entry, workload, output);
+    const encoder = encoderNow(entry, output, engine);
+    return { got, said: got[way], history, workload, output, engine, encoder };
+  };
+
   it("gives 0.27.0's seconds, size and basis for every dialog case of the golden, for the way the dialog would show, and nothing for Quick", () => {
     const dialog = golden.cases.filter((entry) => entry.call === "dialog");
     expect(dialog.length).toBeGreaterThan(100);
     const wrong: string[] = [];
     for (const entry of dialog) {
-      const history = entry.history.map((index) => calibrationOf(golden.samples[index]));
-      // what 0.27.0's dialog showed: the chip's figure when Fast was chosen and a chip named, else the faster setting's or the normal one's
-      const chipUsed = entry.route.mode === "fast" ? entry.route.chip : null;
-      const way = chipUsed ? "chip" : entry.route.faster ? "faster" : "standard";
-      const w = world(null, {
-        flags: () => off,
-        history: () => history,
-        // everything the new model reads is present and must not move a number
-        speedCheck: () => checked({ rHat: 7, cls: "weak" }),
-      });
-      const got = estimatesForRoutes(
-        {
-          workload: golden.workloads[entry.workload],
-          settings: entry.settings,
-          explicit: { size: false, fps: false },
-          chipMaker: entry.route.chip,
-        },
-        w.deps,
-      );
-      const said = got[way];
-      // A dialog case fix 2 reaches (a 4K picture on the chip: art-daddy/backlog#474) reads the one-pass engine, and one of the processor's normal setting on
-      // the streamed engine up to DCI 4K reads the four-thread encoder it runs now (art-daddy/backlog#596): 0.27.0's own function for that engine and encoder.
-      const workload = golden.workloads[entry.workload];
-      const output = { width: entry.output[0], height: entry.output[1], fps: entry.output[2] };
-      const engine = engineNow(entry, workload, output);
-      const encoder = encoderNow(entry, output, engine);
+      const { got, said, history, workload, output, engine, encoder } = dialogShows(entry);
+      // A case whose engine or encoder moved reads 0.27.0's own function for the engine and encoder it runs now.
       const moved =
         engine === entry.engine && encoder === entry.encoder
           ? null
@@ -488,41 +507,103 @@ describe("with the new estimate off it says what 0.27.0 said", () => {
     expect(wrong).toEqual([]);
   });
 
+  // What the admission door says for a golden export case, and estimateExport's figure for it. The door reads the encoder the plan runs,
+  // whatever the plan's record names: the four-thread one of the processor's normal setting on the streamed engine up to DCI 4K since
+  // art-daddy/backlog#596.
+  const doorShows = (entry: GoldenCase) => {
+    const history = entry.history.map((index) => calibrationOf(golden.samples[index]));
+    const w = world(null, { flags: () => off, history: () => history });
+    const workload = golden.workloads[entry.workload];
+    const output = { width: entry.output[0], height: entry.output[1], fps: entry.output[2] };
+    const got = admissionEstimate(
+      {
+        workload,
+        output,
+        quality: entry.settings.quality,
+        engine: entry.engine,
+        encoder: entry.encoder,
+      },
+      w.deps,
+    );
+    const encoder = encoderNow(entry, output, entry.engine);
+    const legacy = estimateExport(
+      workload,
+      output,
+      entry.settings.quality,
+      entry.engine,
+      history,
+      encoder,
+    );
+    const same =
+      legacy.seconds === null
+        ? got === null
+        : got !== null && got.estimate.seconds === Math.max(1, legacy.seconds);
+    return { said: got === null ? null : got.estimate.seconds, same, history, encoder };
+  };
+
   it("the admission door gives the number estimateExport gives for every export case of the golden", () => {
     const wrong: string[] = [];
     const cases = golden.cases.filter((entry) => entry.call === "export");
     expect(cases.length).toBeGreaterThan(30);
-    for (const entry of cases) {
-      const history = entry.history.map((index) => calibrationOf(golden.samples[index]));
-      const w = world(null, { flags: () => off, history: () => history });
-      const workload = golden.workloads[entry.workload];
-      const got = admissionEstimate(
-        {
-          workload,
-          output: { width: entry.output[0], height: entry.output[1], fps: entry.output[2] },
-          quality: entry.settings.quality,
-          engine: entry.engine,
-          encoder: entry.encoder,
-        },
-        w.deps,
-      );
-      const legacy = estimateExport(
-        workload,
-        { width: entry.output[0], height: entry.output[1], fps: entry.output[2] },
-        entry.settings.quality,
-        entry.engine,
-        history,
-        // The door reads the encoder the plan runs, whatever the plan's record names: the four-thread one of the processor's normal setting on the
-        // streamed engine up to DCI 4K since art-daddy/backlog#596.
-        encoderNow(entry, { width: entry.output[0], height: entry.output[1] }, entry.engine),
-      );
-      const same =
-        legacy.seconds === null
-          ? got === null
-          : got !== null && got.estimate.seconds === Math.max(1, legacy.seconds);
-      if (!same) wrong.push(entry.id);
-    }
+    for (const entry of cases) if (!doorShows(entry).same) wrong.push(entry.id);
     expect(wrong).toEqual([]);
+  });
+
+  // As this build ships, with the time from this PC's own exports on: the dialog and the door say what estimateExport says now, and that moves
+  // 0.27.0's figure only where this PC has exports to read its pace from (a case with none is still the guess from its size).
+  it("with the time from this PC's own exports on, gives what estimateExport gives now, and moves 0.27.0's figure only where this PC has exports (art-daddy/backlog#366)", () => {
+    estimateRule.PC_CORRECTED_ESTIMATE = true;
+    try {
+      const wrong: string[] = [];
+      const movedWithoutHistory: string[] = [];
+      let moved = 0;
+      for (const entry of golden.cases) {
+        let shown: number | null;
+        let recorded: boolean;
+        let history: ExportCalibration[];
+        if (entry.call === "dialog") {
+          const seen = dialogShows(entry);
+          const now = estimateExport(
+            seen.workload,
+            seen.output,
+            entry.settings.quality,
+            seen.engine,
+            seen.history,
+            seen.encoder,
+          );
+          const { said } = seen;
+          const ok =
+            now.seconds === null
+              ? said === null
+              : said !== null &&
+                said.seconds === Math.max(1, now.seconds) &&
+                said.low === said.seconds &&
+                said.high === said.seconds &&
+                (said.basis === "guess") === (now.secondsGuessed === true) &&
+                said.bytes === now.finalBytes;
+          if (!ok || seen.got.quick !== null) wrong.push(entry.id);
+          shown = said === null ? null : said.seconds;
+          recorded = seen.engine === entry.engine && seen.encoder === entry.encoder;
+          history = seen.history;
+        } else {
+          const seen = doorShows(entry);
+          if (!seen.same) wrong.push(entry.id);
+          shown = seen.said;
+          recorded = seen.encoder === entry.encoder;
+          history = seen.history;
+        }
+        const then = entry.expected.seconds === null ? null : Math.max(1, entry.expected.seconds);
+        if (recorded && shown !== then) {
+          moved += 1;
+          if (history.length === 0) movedWithoutHistory.push(entry.id);
+        }
+      }
+      expect(wrong).toEqual([]);
+      expect(movedWithoutHistory).toEqual([]);
+      expect(moved).toBeGreaterThan(0);
+    } finally {
+      estimateRule.PC_CORRECTED_ESTIMATE = false;
+    }
   });
 });
 

@@ -62,14 +62,25 @@
 // one command where the streamed engine would draw it with one producer, x264 with the streamed final's options (the same file, without the
 // producer and the raw frames between it and the final), so only the export door's calls of that kind move (section C).
 // `exportFullGuard.largepass.sha256.json` was printed from the tree after that change, derived from the large fixture (LARGEPASS_COMBINED), also
-// kept untouched. Last (art-daddy/backlog#596, made on 13 Dec 2026 beside the two changes above and printed again on top of them on 16 Dec), the
+// kept untouched. Then (art-daddy/backlog#596, made on 13 Dec 2026 beside the two changes above and printed again on top of them on 16 Dec), the
 // streamed engine's final x264 runs four threads up to DCI 4K (4096 x 2160) at the processor's normal setting where it ran one up to 1080p and two
 // above, whatever the rung, and the encoder id names the count (the faster setting and a frugal build keep the old counts): the plans and the
 // submitted commands of such exports move (sections A and C), and nothing else: until this PC has measured four threads for an export, its run of
 // the same export at the old count speaks for their time and sizes (four threads were never slower), so no answer of the encoder choice (B, D)
 // moves, nor an export call that runs no such x264. `exportFullGuard.threads.sha256.json` was printed from the tree after that change, derived from
-// the largepass fixture: it is the one the four sections below compare with.
-// Thirteen describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
+// the largepass fixture (THREADS_COMBINED), also kept untouched. Last (23 Dec 2026, art-daddy/backlog#366 and #521), the time an export is expected
+// to take is read from this PC's own exports, where it was read from the one export most like it: the guess from the export's size times this PC's
+// pace, the upper middle of what its finished exports say (each one's time times how many times its work the export's is), read from its exports of
+// the same kind, else of the same encoder family and engine shape, else all of them, and a PC with none gets the guess as before; and the Export
+// dialog reads the even picture the render composites on an odd canvas (and an export records), where it read the authored one. No plan (A) moves:
+// the command builder reads no estimate. The answers of the encoder choice (B, D) and the export calls (C) of a PC with exports of its own move with
+// the times they carry, and an encoder setting moves with them only between the processor's faster one and its normal one, at the promise line;
+// some answers of the encoder choice on an odd canvas move too, because this guard's measurements name the authored picture. The switch
+// `PC_CORRECTED_ESTIMATE` (estimateRule.ts) keeps the time before for one release: with it off, every key is the threads fixture's but those answers
+// on an odd canvas, and the describes that build the exports of the two fixtures before it again do so with it off (`underRuleBefore`) until the
+// switch is removed. `exportFullGuard.pace.sha256.json` was printed from the tree after those two changes, derived from the threads fixture: it is the
+// one the four sections below compare with.
+// Fourteen describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
 //
 // THE FRUGAL FIXTURES. `exportFullGuard.frugal.sha256.json` holds every plan of section A built frugal (render.ts `rebuildFrugal`, ExportOptions
@@ -106,7 +117,7 @@
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
   __resetExportFlags,
@@ -177,7 +188,8 @@ import {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.threads.sha256.json";
+const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.pace.sha256.json";
+const THREADS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.threads.sha256.json";
 const LARGEPASS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.largepass.sha256.json";
 const LARGE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.large.sha256.json";
 const MARK_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.mark.sha256.json";
@@ -194,9 +206,13 @@ const ALWAYS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.always.sha256.
 const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
-/** The combined hash of the fixture printed after the streamed engine's final x264 began to run four threads up to DCI 4K (art-daddy/backlog#596;
- *  set once, when the fixture was printed on top of the largepass fixture; see the header). */
-const PINNED_COMBINED = "aa13577fa0a8ed7c9753ad5d748a6e30d3833463d275726c4afa45110020aa41";
+/** The combined hash of the fixture printed after the time an export is expected to take began to be read from this PC's own exports and the
+ *  Export dialog began to read the picture the render composites (art-daddy/backlog#366 and #521; set once, when the fixture was printed on top
+ *  of the threads fixture; see the header). */
+const PINNED_COMBINED = "be459e0c38fc96fb57f956ea2adb75fff3588429eef51c307850d3ff70018789";
+/** The combined hash of the fixture printed after the streamed engine's final x264 began to run four threads up to DCI 4K (art-daddy/backlog#596),
+ *  before the time from this PC's own exports (kept as the record; see the header). */
+const THREADS_COMBINED = "aa13577fa0a8ed7c9753ad5d748a6e30d3833463d275726c4afa45110020aa41";
 /** The combined hash of the fixture printed after a picture above 4096 x 4096 that x264 delivers began to be drawn in one command where the streamed
  *  engine would draw it with one producer (art-daddy/backlog#599, finding 1 of its QA), before the threads (kept as the record; see the header). */
 const LARGEPASS_COMBINED = "1282d0bcd7c902587a5ebee845769b7ef91c6942c60b6495703ccf6a6fc6cbe3";
@@ -276,6 +292,22 @@ vi.mock("../api/exportEvents", async (importOriginal) => ({
 }));
 // No branding asset is fetched: the exports here are the unbranded ones an app without its bundle makes.
 vi.mock("./brandRecovery", () => ({ recoverBrandAsset: async () => null }));
+// The time an export is expected to take is read from this PC's own exports (art-daddy/backlog#366; estimateRule.ts, on in this build as it
+// ships). The fixtures before the pace fixture were printed under the rule before it: a describe that builds their exports again turns it off
+// (`underRuleBefore`).
+const estimateRule = vi.hoisted(() => ({ PC_CORRECTED_ESTIMATE: true }));
+vi.mock("./estimateRule", () => estimateRule);
+
+/** Called in a describe of a change made before art-daddy/backlog#366: its tests build their exports again under the rule for an export's time
+ *  that change's fixtures were printed under (estimateRule.ts off), and the rule this build ships is put back after them. */
+function underRuleBefore(): void {
+  beforeAll(() => {
+    estimateRule.PC_CORRECTED_ESTIMATE = false;
+  });
+  afterAll(() => {
+    estimateRule.PC_CORRECTED_ESTIMATE = true;
+  });
+}
 
 beforeEach(() => {
   __resetExportFlags();
@@ -494,6 +526,9 @@ const CANVASES: readonly Canvas[] = [
   { w: 7680, h: 4320, fps: 30 },
 ];
 const canvasId = (c: Canvas): string => `${c.w}x${c.h}@${c.fps}`;
+/** A canvas whose width or height is odd: the render composites it at the next even size (exportOptions.ts `compositeSize`), the picture the
+ *  Export dialog reads since art-daddy/backlog#521. */
+const oddCanvas = (c: Canvas): boolean => c.w % 2 === 1 || c.h % 2 === 1;
 const canvasOf = (c: Canvas) => ({ width: c.w, height: c.h, fps: c.fps });
 const [HD30, VERTICAL30, UHD30, UHD60] = CANVASES;
 
@@ -2039,9 +2074,9 @@ describe("the full-quality guard", () => {
     expect(fixture.combined, "the fixture is not the one pinned in this file").toBe(
       PINNED_COMBINED,
     );
-    expect(fixture.derivedFrom, "the fixture is made from the largepass fixture").toEqual({
-      file: "exportFullGuard.largepass.sha256.json",
-      combined: LARGEPASS_COMBINED,
+    expect(fixture.derivedFrom, "the fixture is made from the threads fixture").toEqual({
+      file: "exportFullGuard.threads.sha256.json",
+      combined: THREADS_COMBINED,
     });
     // The base fixture is the tree with the two changes made side by side from the slices fixture, printed: the two fixtures' hashes, as
     // `currentFixture` puts them together, key for key.
@@ -3210,6 +3245,7 @@ describe("what the bound on large pictures moved: the mark fixture against the o
 const MOVED_BY_THE_LARGE_PASS: Record<SectionName, number> = { A: 0, B: 0, C: 80, D: 0 };
 
 describe("what drawing a large x264 picture in one command moved: the large fixture against the one printed after it", () => {
+  underRuleBefore();
   const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
     const before = readFixture(LARGE_FIXTURE);
     const now = readFixture(LARGEPASS_FIXTURE);
@@ -3325,9 +3361,10 @@ function alsoUnderThreads4(samples: ExportCalibration[]): ExportCalibration[] {
 }
 
 describe("what the final x264's threads moved: the largepass fixture against the one printed after it", () => {
+  underRuleBefore();
   const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
     const before = readFixture(LARGEPASS_FIXTURE);
-    const now = readFixture(FIXTURE);
+    const now = readFixture(THREADS_FIXTURE);
     const moved = Object.keys(now.hashes)
       .filter((key) => now.hashes[key] !== before.hashes[key])
       .sort();
@@ -3427,11 +3464,15 @@ describe("what the final x264's threads moved: the largepass fixture against the
     const { before, moved } = both();
     expect([...movedIn(moved, "B"), ...movedIn(moved, "D")], "the answers that moved").toEqual([]);
     for (const name of ["B", "D"] as const)
-      for (const row of bRows(name))
+      for (const row of bRows(name)) {
+        // An odd canvas's dialog reads the even picture the render composites since art-daddy/backlog#521, which moved some of its answers: the
+        // describe of the time from this PC's own exports reads those.
+        if (oddCanvas(row.opt.canvas)) continue;
         expect(
           (await runB(row, alsoUnderThreads4)).hash,
           `${row.key}: with the old counts' runs under the new id as well`,
         ).toBe(before.hashes[row.key]);
+      }
   }, 1_500_000);
 
   it("moved every export call of section C that streams a picture of at most DCI 4K the processor encodes at its normal setting, and no other: a call whose choice carries a Full quality time this PC measured for that picture at the old count only is the largepass fixture's, with the old count's runs recorded under the new id as well and without", async () => {
@@ -3492,6 +3533,200 @@ describe("what the final x264's threads moved: the largepass fixture against the
         `${key}: with the old count's runs under the new id as well`,
       ).toBe(before.hashes[key]);
     }
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What the time from this PC's own exports moved (art-daddy/backlog#366 and #521, 23 Dec 2026): the threads fixture against the one printed after
+// it (both read from disk), and every answer that moved built again with that time switched off
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures. No plan (A) moves: the command builder reads no estimate. The answers of the
+ *  encoder choice (B, D) and the export calls (C) of a PC with exports of its own move with the times they carry (every call of section C whose PC
+ *  has a measurement: its choice carries the time); and some answers of the encoder choice on an odd canvas, whose dialog reads the even picture the
+ *  render composites (art-daddy/backlog#521), of a PC with exports or without. A later change of the rule shows up as a change of these numbers. */
+const MOVED_BY_THE_PACE: Record<SectionName, number> = { A: 0, B: 2981, C: 1050, D: 955 };
+
+/** Of those, the keys that move with the time from this PC's own exports switched off (estimateRule.ts): answers of the encoder choice on an odd
+ *  canvas only. The dialog reads the even picture the render composites there, where it read the authored one: an export records the picture it
+ *  delivered (render.ts, its plan's output, which is the composited one) and this guard's measurements name the authored picture (`sampleOf`), so
+ *  those answers stop reading them; and the guess of a PC with none is made for the even picture. */
+const MOVED_BY_THE_PICTURE: Record<SectionName, number> = { A: 0, B: 188, C: 0, D: 30 };
+
+/** The answers whose encoder setting moved with the time, by direction: from the processor's faster setting, which is taken where the time is past
+ *  the promise line, to its normal one (`toNormal`), and the other way (`toFaster`). Every other answer that moved keeps its encoder, its reason
+ *  and its setting. */
+const FLIPPED_BY_THE_PACE = {
+  B: { toNormal: 62, toFaster: 11 },
+  C: { toNormal: 144, toFaster: 0 },
+  D: { toNormal: 0, toFaster: 0 },
+};
+
+/** What a key's tags say of its encoder (which one, why, and the processor's faster setting), and everything they say besides. */
+function settingOf(tags: string[]): { setting: string; besides: string[] } {
+  const ofSetting = (tag: string) =>
+    tag.startsWith("encoder:") || tag.startsWith("reason:") || tag === "faster";
+  return {
+    setting: tags.filter(ofSetting).sort().join(" "),
+    besides: tags.filter((tag) => !ofSetting(tag)),
+  };
+}
+const FASTER_SETTING = /^encoder:x264_fast (faster )?reason:promise_line$/;
+const NORMAL_SETTING = "encoder:x264 reason:none";
+/** How a key's encoder setting moved: not at all (null), from the processor's faster setting to its normal one, or the other way; any other move
+ *  is named, for the failure to show it. */
+function flipOf(was: string, is: string): string | null {
+  if (was === is) return null;
+  if (FASTER_SETTING.test(was) && is === NORMAL_SETTING) return "toNormal";
+  if (was === NORMAL_SETTING && FASTER_SETTING.test(is)) return "toFaster";
+  return `${was} -> ${is}`;
+}
+
+/** A value without the times it carries (`fullSeconds`, `fastSeconds`), and, where `setting` moved, without its encoder, its reason and its
+ *  faster setting: what an answer whose time alone moved keeps. */
+function besidesTheTime(value: unknown, setting: boolean): unknown {
+  const dropped = [
+    "fullSeconds",
+    "fastSeconds",
+    ...(setting ? ["encoder", "reason", "faster"] : []),
+  ];
+  if (Array.isArray(value)) return value.map((item) => besidesTheTime(item, setting));
+  if (value !== null && typeof value === "object")
+    return Object.fromEntries(
+      Object.entries(value as Record<string, unknown>)
+        .filter(([key]) => !dropped.includes(key))
+        .map(([key, item]) => [key, besidesTheTime(item, setting)]),
+    );
+  return value;
+}
+
+/** `work` with the time from this PC's own exports switched off (estimateRule.ts), the rule this build ships put back after it. */
+async function withTheTimeOff<T>(work: () => Promise<T>): Promise<T> {
+  estimateRule.PC_CORRECTED_ESTIMATE = false;
+  try {
+    return await work();
+  } finally {
+    estimateRule.PC_CORRECTED_ESTIMATE = true;
+  }
+}
+
+describe("what the time from this PC's own exports moved: the threads fixture against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(THREADS_FIXTURE);
+    const now = readFixture(FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the threads fixture as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the threads fixture's own lines").toBe(THREADS_COMBINED);
+    expect(before.combined).toBe(THREADS_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.threads.sha256.json",
+      combined: THREADS_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(/from this PC's own exports/);
+  });
+
+  it("has the same keys in both, each moved key listed in the new fixture, and moved nothing of a PC with no exports but on an odd canvas", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_PACE,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+    // Every export call whose PC has a measurement moved (its choice carries the time), and no other.
+    expect(movedIn(moved, "C")).toEqual(
+      Object.keys(now.hashes)
+        .filter((key) => key.startsWith("C|") && field(key, "hist") === "slow")
+        .sort(),
+    );
+    // A PC with no exports of its own gets the guess as before: only the even picture of an odd canvas moved its answers.
+    const canvases = new Map(CANVASES.map((canvas) => [canvasId(canvas), canvas]));
+    for (const key of moved.filter((one) => field(one, "hist") === "none"))
+      expect(
+        /^[BD]\|/.test(key) && oddCanvas(canvases.get(key.split("|")[1])!),
+        `${key}: a PC with no exports of its own`,
+      ).toBe(true);
+  });
+
+  it("with the time from this PC's own exports switched off, every answer of the encoder choice (B, D) is the threads fixture's, byte for byte, but some on an odd canvas, whose dialog reads the even picture the render composites", async () => {
+    const { before, now } = both();
+    const byThePicture: Record<SectionName, string[]> = { A: [], B: [], C: [], D: [] };
+    await withTheTimeOff(async () => {
+      for (const name of ["B", "D"] as const)
+        for (const row of bRows(name)) {
+          if ((await runB(row)).hash === before.hashes[row.key]) continue;
+          expect(oddCanvas(row.opt.canvas), `${row.key}: moved with the time off`).toBe(true);
+          byThePicture[name].push(row.key);
+        }
+    });
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, byThePicture[name].length]))).toEqual(
+      MOVED_BY_THE_PICTURE,
+    );
+    const reached = new Set(now.reachedKeys);
+    for (const key of [...byThePicture.B, ...byThePicture.D])
+      expect(reached.has(key), `${key}: listed in the new fixture`).toBe(true);
+  }, 1_500_000);
+
+  it("moved the export calls (C) by the times they carry and nothing else, the processor's setting only from its faster one to its normal one at the promise line, and the command with it; with the time switched off, every call that moved is the threads fixture's, byte for byte", async () => {
+    const { before, now, moved } = both();
+    const rows = new Map(cRows().map((row) => [row.key, row]));
+    const flipped = { toNormal: 0, toFaster: 0 };
+    for (const key of movedIn(moved, "C")) {
+      const off = await withTheTimeOff(() => runC(rows.get(key)!));
+      const on = await runC(rows.get(key)!);
+      expect(off.hash, `${key}: with the time off`).toBe(before.hashes[key]);
+      expect(on.hash, `${key}: today`).toBe(now.hashes[key]);
+      const was = settingOf(off.tags);
+      const is = settingOf(on.tags);
+      expect(is.besides, `${key}: what its tags say besides the encoder`).toEqual(was.besides);
+      const flip = flipOf(was.setting, is.setting);
+      const [then, today] = [JSON.parse(off.text), JSON.parse(on.text)] as Any[];
+      expect(today.lookups, `${key}: the chip lookups`).toEqual(then.lookups);
+      if (flip === null) {
+        // The command the call submits, but for its record of the choice.
+        const command = (record: Any) => ({ ...record.submitted, telemetry: undefined });
+        expect(command(today), `${key}: the submitted command`).toEqual(command(then));
+        continue;
+      }
+      expect(flip === "toNormal" || flip === "toFaster", `${key}: ${flip}`).toBe(true);
+      flipped[flip as "toNormal" | "toFaster"]++;
+      // The command runs the setting the choice names.
+      expect(off.text.includes(`"-preset","veryfast"`), `${key}: before`).toBe(flip === "toNormal");
+      expect(on.text.includes(`"-preset","veryfast"`), `${key}: today`).toBe(flip === "toFaster");
+    }
+    expect(flipped).toEqual(FLIPPED_BY_THE_PACE.C);
+  }, 1_500_000);
+
+  it("moved the answers of the encoder choice (B, D) by the times they carry and nothing else, the processor's setting only between its faster one and its normal one at the promise line", async () => {
+    const { now, moved } = both();
+    const rows = new Map([...bRows("B"), ...bRows("D")].map((row) => [row.key, row]));
+    const flipped = { B: { toNormal: 0, toFaster: 0 }, D: { toNormal: 0, toFaster: 0 } };
+    for (const name of ["B", "D"] as const)
+      for (const key of movedIn(moved, name)) {
+        const off = await withTheTimeOff(() => runB(rows.get(key)!));
+        const on = await runB(rows.get(key)!);
+        expect(on.hash, `${key}: today`).toBe(now.hashes[key]);
+        const was = settingOf(off.tags);
+        const is = settingOf(on.tags);
+        expect(is.besides, `${key}: what its tags say besides the encoder`).toEqual(was.besides);
+        const flip = flipOf(was.setting, is.setting);
+        if (flip !== null) {
+          expect(flip === "toNormal" || flip === "toFaster", `${key}: ${flip}`).toBe(true);
+          flipped[name][flip as "toNormal" | "toFaster"]++;
+        }
+        // The answer and the chip lookups made for it, but for the times (and the setting, where it moved).
+        expect(
+          besidesTheTime(JSON.parse(on.text), flip !== null),
+          `${key}: besides the time`,
+        ).toEqual(besidesTheTime(JSON.parse(off.text), flip !== null));
+      }
+    expect(flipped).toEqual({ B: FLIPPED_BY_THE_PACE.B, D: FLIPPED_BY_THE_PACE.D });
   }, 1_500_000);
 });
 

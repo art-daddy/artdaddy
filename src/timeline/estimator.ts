@@ -42,6 +42,7 @@ import {
 import { CHIP_MAKERS, FASTER_X264_GAIN, type ChipMaker, type ExportEncoder } from "./exportEncoder";
 import {
   CALIBRATION_ENGINES,
+  compositeSize,
   dialogCalibrationEngine,
   estimateExport,
   estimateExportFromHistory,
@@ -180,7 +181,11 @@ function readBase(req: EstimateRequest): Base | null {
   const engine: ExportEngine =
     known !== null
       ? executionEngineOf(known)
-      : exceedsOnePass(workload, workload, finalEncoderKind(picture, mode, { chip: maker }))
+      : exceedsOnePass(
+            workload,
+            compositeSize(workload),
+            finalEncoderKind(picture, mode, { chip: maker }),
+          )
         ? "partition-pipes-v1"
         : "file-sequence-v1";
   const { encoder } = finalEncoderPolicy(picture, engine, mode, {
