@@ -161,13 +161,23 @@ describe("who /me says is signed in belongs to the server and the sign-in it was
 // An editor opened before its saved sign-in was confirmed (art-daddy/backlog#224, src/api/earlyStart.ts): the check's
 // answer is what lets the requests held for it go (src/api/sessionGate.ts), or fails them unsent.
 describe("the check's answer, in an editor opened before it", () => {
+  /** What became of a held request by the time everything due has run: let go, failed with an error, or still held. */
+  const outcome = (held: Promise<void>) =>
+    Promise.race([
+      held.then(
+        () => "sent",
+        (error: unknown) => error,
+      ),
+      new Promise((resolve) => setTimeout(() => resolve("still held"), 0)),
+    ]);
+
   it("lets the held requests go when the server confirms the session", async () => {
     holdUntilVerified();
     const held = whenSessionVerified();
     mockVerify.mockResolvedValue(true);
     mockProfile.mockResolvedValue(null);
     await useAuth.getState().verify();
-    await expect(held).resolves.toBeUndefined();
+    expect(await outcome(held)).toBe("sent");
     expect(sessionHeld()).toBe(false);
   });
 
@@ -176,7 +186,7 @@ describe("the check's answer, in an editor opened before it", () => {
     const held = whenSessionVerified();
     mockVerify.mockResolvedValue(false);
     await useAuth.getState().verify();
-    await expect(held).rejects.toBeInstanceOf(SessionExpiredError);
+    expect(await outcome(held)).toBeInstanceOf(SessionExpiredError);
     expect(sessionHeld()).toBe(true);
   });
 
@@ -185,7 +195,7 @@ describe("the check's answer, in an editor opened before it", () => {
     const held = whenSessionVerified();
     mockVerify.mockRejectedValue(new Error("network"));
     await useAuth.getState().verify();
-    await expect(held).rejects.toBeInstanceOf(SessionRenewalUnavailableError);
+    expect(await outcome(held)).toBeInstanceOf(SessionRenewalUnavailableError);
     expect(sessionHeld()).toBe(true);
   });
 
@@ -193,10 +203,10 @@ describe("the check's answer, in an editor opened before it", () => {
     holdUntilVerified();
     const gone = whenSessionVerified();
     useAuth.getState().markLocked();
-    await expect(gone).rejects.toBeInstanceOf(SessionExpiredError);
+    expect(await outcome(gone)).toBeInstanceOf(SessionExpiredError);
     const away = whenSessionVerified();
     useAuth.getState().markOffline();
-    await expect(away).rejects.toBeInstanceOf(SessionRenewalUnavailableError);
+    expect(await outcome(away)).toBeInstanceOf(SessionRenewalUnavailableError);
   });
 });
 
