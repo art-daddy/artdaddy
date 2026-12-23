@@ -9,6 +9,7 @@
 import { authedFetch } from "./auth";
 import { apiBase } from "./config";
 import { creditWallFromBody } from "./creditWall";
+import { identityEpoch } from "./identity";
 import { fetchCompatibleClient } from "../update/compatibility";
 
 const CLIP_TYPE = "video/mp4";
@@ -83,6 +84,8 @@ function abortError(): DOMException {
 }
 
 async function askForTicket(size: number, signal?: AbortSignal): Promise<Ticket | null> {
+  // Who the ticket is asked for: a refusal for credits heard after that changed is another account's (./creditWall.ts).
+  const askedUnder = identityEpoch();
   let res: Response;
   try {
     res = await authedFetch(
@@ -100,7 +103,7 @@ async function askForTicket(size: number, signal?: AbortSignal): Promise<Ticket 
   }
   // The same wall a paid call meets: the account cannot use the clip, so it is not sent anywhere.
   if (res.status === 402)
-    throw creditWallFromBody(await res.text().catch(() => ""), "Nothing was uploaded");
+    throw creditWallFromBody(await res.text().catch(() => ""), askedUnder, "Nothing was uploaded");
   if (res.status === 404 || res.status === 405 || res.status === 501)
     offUntil = Date.now() + UPLOADS_OFF_MS;
   if (!res.ok) {

@@ -47,6 +47,8 @@ export interface UsageState {
   limit: number;
   remaining: number;
   over: boolean;
+  /** Free AI is paused for everyone (the shared window is spent), as the newest word on it in the app's own order says: a
+   *  reading, or a refusal for the shared window heard for a call this run sent. Only a reading ends it (#289). */
   globalPaused?: true;
   /** The part of `used` reserved for generations still running; it comes back if they fail. Absent when nothing is held. */
   held?: number;
@@ -99,7 +101,36 @@ function sameBilling(a: UsageState, b: UsageState): boolean {
 }
 
 let state: UsageState = { metered: false, used: 0, limit: 0, remaining: 0, over: false };
-let balanceRevision = 0;
+
+/** Where a verdict on the balance (a /usage reading, a refusal for credits) stands. The server numbers its verdicts on an
+ *  account's own credits in the order it makes them (`balance_seq`): of two for one account, the one with the larger number is
+ *  the newer, whatever order they arrive in (art-daddy/backlog#1020). The app counts its own order (`clock`): when it asked for
+ *  a reading, and when each verdict landed. */
+interface Placed {
+  /** The server's number on it; null for none (an older server, an account that is not metered). */
+  seq: number | null;
+  /** The identity it counts for (./identity.ts): the one it was asked or heard for; a reading asked before a change of
+   *  identity and taken as before (refreshUsage) counts for the identity of now. */
+  epoch: number;
+  /** When the app asked for it: a reading. Null for a refusal, which the server may have made at any time before it was heard. */
+  asked: number | null;
+  /** Where it stands in the app's own order: a reading as of when it was asked for, a refusal as of when it was heard. */
+  at: number;
+  /** When it landed. */
+  landed: number;
+}
+
+let clock = 0;
+/** Where the last reading asked for, verdict heard or sign-out stands in the app's own order. */
+let touched = 0;
+/** The verdict whose figures the balance shows; null while none is (at the start, after a sign-out). */
+let shownAccount: Placed | null = null;
+/** The newest word on whether free AI is paused for everyone, with where it stands in the app's own order; null while nothing
+ *  has said. The pause is not the account's row, so the server's number on a verdict says nothing of it: the app's own order
+ *  alone places it (#289). */
+let shownPause: { paused: boolean; epoch: number; at: number } | null = null;
+/** Whether the account's own figures shown say it is out of credits, whatever the shared pause says. */
+let accountOver = false;
 /** Whether the server has said, for the account and server the app acts for now, whether paid plans are open: a /usage
  *  reply taken in for them. Until then a refusal for credits cannot tell billing off from billing live (a refusal does not
  *  say), and its words are those true in both (wayOutForTheModel). */
@@ -134,6 +165,61 @@ export function creditsTitle(u: Pick<UsageState, "used" | "limit" | "held">): st
 /** What the server says is held for generations in progress: a positive finite number, else nothing. */
 function heldFrom(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/** The server's number on a verdict about the balance (a /usage reading, the detail of a refusal for credits): a whole number
+ *  of 0 or more, else none (an older server, an account that is not metered, a value no server sends). */
+export function balanceSeqOf(raw: unknown): number | null {
+  if (!raw || typeof raw !== "object") return null;
+  const seq = (raw as { balance_seq?: unknown }).balance_seq;
+  return typeof seq === "number" && Number.isSafeInteger(seq) && seq >= 0 ? seq : null;
+}
+
+/** Whether verdict `x` is newer for the account's own figures than the one shown. Never one that counts for another
+ *  identity than the one the app acts for now. With nothing shown for this identity, one heard for a call this run sent is
+ *  newer, and one heard late (`late`: for an order the app took over, or after its result was ready) cannot be placed, so it
+ *  is not. A reading asked for after the verdict shown landed is newer whatever its number: the server made it later (after a
+ *  restore its numbers may have gone back). Otherwise the larger number, where both have one and they differ; else the later
+ *  in the app's own order, in which a verdict heard late has no place. */
+function newerForTheAccount(x: Placed, late: boolean): boolean {
+  if (x.epoch !== identityEpoch()) return false;
+  const shown = shownAccount;
+  if (shown === null || shown.epoch !== x.epoch) return !late;
+  if (x.asked !== null && x.asked > shown.landed) return true;
+  if (x.seq !== null && shown.seq !== null && x.seq !== shown.seq) return x.seq > shown.seq;
+  return !late && x.at > shown.at;
+}
+
+/** Note what verdict `x` says of the shared pause when it stands later in the app's own order than the word shown, for the
+ *  identity the app acts for now: whether it moved the pause. */
+function placePause(paused: boolean, x: Placed): boolean {
+  if (x.epoch !== identityEpoch()) return false;
+  const shown = shownPause;
+  if (shown !== null && shown.epoch === x.epoch && x.at <= shown.at) return false;
+  shownPause = { paused, epoch: x.epoch, at: x.at };
+  return true;
+}
+
+/** Whether free AI is paused for everyone, as the newest word on it for the identity the app acts for now says. */
+function paused(): boolean {
+  return shownPause !== null && shownPause.paused && shownPause.epoch === identityEpoch();
+}
+
+/** The shared pause alone moved: the figures stay those of the verdict shown. */
+function showPause(): void {
+  const p = paused();
+  set({ over: state.metered && (accountOver || p), globalPaused: p ? true : undefined });
+}
+
+/** What a reading says of the shared pause: on, off, or nothing (a reply that does not say, as an older server's may not). */
+function pauseSaidBy(j: {
+  metered?: unknown;
+  over?: unknown;
+  pause_scope?: unknown;
+}): boolean | null {
+  if (!j.metered || j.over === false) return false;
+  if (j.over !== true) return null;
+  return j.pause_scope === "global" ? true : j.pause_scope === "user" ? false : null;
 }
 
 export function subscribeUsage(fn: () => void): () => void {
@@ -199,7 +285,9 @@ function grantFor(server: string, epoch: number, mode: UsageState["billing"]): B
 
 /** Fetch the caller's credit balance. No-op visual when unmetered/unreachable. */
 export async function refreshUsage(): Promise<void> {
-  const revision = ++balanceRevision;
+  // Counted before anything is awaited: the app's order is the order it asked in.
+  const asked = ++clock;
+  touched = asked;
   const server = apiBase();
   const epoch = identityEpoch();
   listenForIdentityChanges();
@@ -208,31 +296,50 @@ export async function refreshUsage(): Promise<void> {
     const res = await authedFetch(`${server}/usage`);
     if (!res.ok) return;
     const j = (await res.json()) as Partial<UsageState> & { pause_scope?: unknown };
-    if (revision !== balanceRevision) return;
     const raw = j as unknown as Record<string, unknown>;
+    // A reading asked before the app came to act for another account or server with no sign-out between is taken as it
+    // always was: only when nothing was asked, heard or signed out of after it was asked, and then as the word of now, its
+    // number set aside (it numbers another identity's row).
+    const before = epoch !== identityEpoch();
+    if (before && touched !== asked) return;
+    const reading: Placed = {
+      seq: j.metered && !before ? balanceSeqOf(raw) : null,
+      epoch: identityEpoch(),
+      asked,
+      at: asked,
+      landed: ++clock,
+    };
+    // How the shared pause stands is placed by the order the app asked in, whatever this reading's figures are worth.
+    const pause = pauseSaidBy(j);
+    const pauseMoved = pause !== null && placePause(pause, reading);
+    if (!newerForTheAccount(reading, false)) {
+      if (pauseMoved) showPause();
+      return;
+    }
+    shownAccount = reading;
     askedForTheHash = noteDeviceHashAnswer(raw.device_hash === "send", server, epoch);
     // What this reply says about billing counts only for the server and the account it was sent for: one that lands
     // after either changed opens nothing.
     const current = server === apiBase() && epoch === identityEpoch();
     if (current) billingHeard = true;
     if (!j.metered) {
+      accountOver = false;
       set({ metered: false, over: false, globalPaused: undefined, ...NO_BILLING });
       return;
     }
     const limit = Number(j.limit ?? 0);
     const remaining = Number(j.remaining ?? 0);
-    let globalPaused = state.globalPaused;
-    if (j.over === false || (j.over === true && j.pause_scope === "user")) globalPaused = undefined;
-    else if (j.over === true && j.pause_scope === "global") globalPaused = true;
+    accountOver = (j.over === true && j.pause_scope !== "global") || (limit > 0 && remaining <= 0);
     const billing = current ? billingFields(raw) : NO_BILLING;
     setBillingGrant(grantFor(server, epoch, billing.billing));
+    const p = paused();
     set({
       metered: true,
       used: Number(j.used ?? 0),
       limit,
       remaining,
-      over: globalPaused === true || j.over === true || (limit > 0 && remaining <= 0),
-      globalPaused,
+      over: accountOver || p,
+      globalPaused: p ? true : undefined,
       held: heldFrom(j.held),
       ...billing,
     });
@@ -245,18 +352,30 @@ export async function refreshUsage(): Promise<void> {
   }
 }
 
-/** Reflect a 402 immediately, before the next refresh lands. */
-export function markOverLimit(detail: unknown): void {
-  balanceRevision += 1;
+/** A refusal for credits, placed as `x` (`late`: heard for an order the app took over, or after its result was ready). A
+ *  refusal for the shared window heard for a call this run sent says free AI is paused, as of when it was heard; one heard
+ *  late cannot be placed against what was said of the pause, and a refusal for the account's own credits says nothing of
+ *  it, so neither starts or ends it: only a reading ends a pause (#289). Its figures are shown when it is newer for the
+ *  account (newerForTheAccount), with its own words on what is left. */
+function placeRefusal(detail: unknown, x: Placed, late: boolean): void {
+  const global = isGlobal(detail);
+  const pauseMoved = global && !late && placePause(true, x);
+  if (!newerForTheAccount(x, late)) {
+    if (pauseMoved) showPause();
+    return;
+  }
+  shownAccount = x;
   const reservation = unaffordableReservation(detail);
   if (reservation) {
+    accountOver = false;
+    const p = paused();
     set({
       metered: true,
       used: reservation.used,
       limit: reservation.limit,
       remaining: reservation.remaining,
-      over: false,
-      globalPaused: undefined,
+      over: p,
+      globalPaused: p ? true : undefined,
     });
     return;
   }
@@ -266,7 +385,6 @@ export function markOverLimit(detail: unknown): void {
     remaining?: number;
     scope?: string;
   };
-  const globalPaused = isGlobal(detail);
   const used = Number(d.used ?? state.used);
   const limit = Number(d.limit ?? state.limit);
   const headroom = Number.isFinite(d.remaining)
@@ -274,21 +392,45 @@ export function markOverLimit(detail: unknown): void {
     : state.metered && state.used === used && state.limit === limit
       ? state.remaining
       : limit - used;
+  const remaining = global ? Math.max(0, headroom) : 0;
+  accountOver = !global || (limit > 0 && remaining <= 0);
+  const p = paused();
   set({
     metered: true,
-    over: true,
+    over: accountOver || p,
     used,
     limit,
-    remaining: globalPaused ? Math.max(0, headroom) : 0,
-    globalPaused: globalPaused ? true : undefined,
+    remaining,
+    globalPaused: p ? true : undefined,
     // A refusal that says why an account without free credits has none is shown at once. One that says nothing of it
     // keeps the reason the balance gave, for the profile, while the refusal is still at a limit of 0 with no paid credits
     // on record; a refusal at a limit above 0 ends it. The words of a refusal never use it (outOfAllCreditsWords). Kept
     // only where billing is on (`set` drops it otherwise).
     freeGrant:
       parseFreeGrant((detail as { free_grant?: unknown } | null)?.free_grant) ??
-      (!globalPaused && withoutAnyCredits(limit, state.wallet) ? state.freeGrant : undefined),
+      (!global && withoutAnyCredits(limit, state.wallet) ? state.freeGrant : undefined),
   });
+}
+
+/** Reflect a 402 at once, before the next reading lands. `askedUnder` is the identity (./identity.ts) the refused call was
+ *  made for, read when it was sent (left out, the identity of now). A refusal heard after that identity changed is another
+ *  account's and writes nothing; one the server numbered below the verdict shown is older than it, and its figures are not
+ *  shown (art-daddy/backlog#1020). One numbered the same or higher, or with no number to compare, is shown, as it always
+ *  was. Each is reported, as before. */
+export function markOverLimit(detail: unknown, askedUnder: number = identityEpoch()): void {
+  const heard = ++clock;
+  touched = heard;
+  placeRefusal(
+    detail,
+    { seq: balanceSeqOf(detail), epoch: askedUnder, asked: null, at: heard, landed: heard },
+    false,
+  );
+  if (unaffordableReservation(detail)) return;
+  const d = (detail && typeof detail === "object" ? detail : {}) as {
+    used?: number;
+    limit?: number;
+    scope?: string;
+  };
   // Reported HERE rather than at the three 402 call sites: ai.ts and both agent round senders
   // all funnel through this, so one of them growing a fourth caller cannot miss it. A hard stop
   // mid-project is indistinguishable from churn in the funnel otherwise -- the ledger knows, the
@@ -302,11 +444,28 @@ export function markOverLimit(detail: unknown): void {
     .catch(() => undefined);
 }
 
+/** A refusal for credits heard for an order the app took over, or after its result was ready (./creditWall.ts
+ *  creditWallWords). The app cannot place it against what it shows except by the server's number on it, so its figures are
+ *  shown only when numbered above the verdict shown, for the identity it was heard for (`heardUnder`), and it never starts
+ *  or ends the shared pause (#289). Nothing is reported, as before. */
+export function markIfNewer(detail: unknown, heardUnder: number): void {
+  const heard = ++clock;
+  touched = heard;
+  placeRefusal(
+    detail,
+    { seq: balanceSeqOf(detail), epoch: heardUnder, asked: null, at: heard, landed: heard },
+    true,
+  );
+}
+
 /** Drop the balance when the identity goes away — a signed-out or revoked session
  *  must never keep showing the previous account's credits. Billing and the server's answer about the device hash go
  *  with it: they belong to that account (src/api/identity.ts tells everything that holds one). */
 export function clearUsage(): void {
-  balanceRevision += 1;
+  touched = ++clock;
+  shownAccount = null;
+  shownPause = null;
+  accountOver = false;
   billingHeard = false;
   identityChanged();
   set({

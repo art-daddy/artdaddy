@@ -18,6 +18,7 @@ import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { creditWallFromBody } from "../api/creditWall";
+import { identityEpoch } from "../api/identity";
 import {
   clearUsage,
   CreditLimitError,
@@ -401,7 +402,7 @@ async function refusals(): Promise<
           });
         }
       for (const wall of named("refused_402")) {
-        const refused = creditWallFromBody(JSON.stringify(samples[wall].body));
+        const refused = creditWallFromBody(JSON.stringify(samples[wall].body), identityEpoch());
         made.push({
           text: refused.message,
           told: refused.userMessage,

@@ -1706,6 +1706,358 @@ describe("round 2 reviewer replays", () => {
       }
     },
   );
+
+  // The same three replays with the server's number on every verdict (art-daddy/backlog#1020). The verdict numbered highest
+  // decides whether the ready transcript is held, whatever order the verdicts arrive in, and the next reading that shows
+  // credit lets it go, once.
+  const numbered = (refusal: (typeof REFUSED)[keyof typeof REFUSED], seq: number) => ({
+    ...refusal,
+    detail: { ...refusal.detail, balance_seq: seq },
+  });
+
+  it.each([
+    { seq: 21, outcome: "is delivered" },
+    { seq: 23, outcome: "stays held until the next reading" },
+  ])(
+    "with numbers: an order the app took over refused for used-up credits at $seq, heard after a live refusal at 22 that left 5: the transcript $outcome",
+    async ({ seq }) => {
+      vi.useFakeTimers();
+      const [old] = await closedMidGeneration("generate_image", { startedBy: "elsewhere" });
+      server.behaviour.pollsUntilDone = 2;
+      server.behaviour.outcome = "failed";
+      server.behaviour.failure = numbered(REFUSED["the credits are used up"], seq);
+      server.seed(ID, "generate_image", "running");
+
+      const oldVerdictMade = deferred<void>();
+      const deliverOldVerdict = deferred<void>();
+      let usageReads = 0;
+      let released = false;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(String(input)).pathname;
+        if (path === "/usage") {
+          if (released) return Response.json({ ...healthy, balance_seq: 24 });
+          return ++usageReads === 1
+            ? Response.json({ ...healthy, balance_seq: 20 })
+            : new Response(null, { status: 503 });
+        }
+        const reply = await server.fetch(input, init);
+        if (path === `/orders/${ID}` && server.orders.get(ID)?.state === "failed") {
+          oldVerdictMade.resolve();
+          await deliverOldVerdict.promise;
+        }
+        return reply;
+      });
+
+      try {
+        await refreshUsage();
+        const wake = waitingForWords();
+        await openProjectJobs(store);
+        await oldVerdictMade.promise;
+        server.behaviour.failure = numbered(REFUSED["one request needs more than is left"], 22);
+        server.behaviour.pollsUntilDone = 1;
+        await expect(
+          callAiProxy("generate_image", {
+            args: { prompt: "another picture" },
+            media: {},
+            order_id: "0123456789abcdef0123456789abcdea",
+          }),
+        ).rejects.toMatchObject({ code: "credit_request_unaffordable" });
+        expect(getUsage()).toMatchObject({ over: false, remaining: 5 });
+
+        deliverOldVerdict.resolve();
+        await whenGenerationsSettle();
+        expect(await pendingMediaState(store, old)).toBe("failed");
+        expect(getUsage()).toMatchObject(
+          seq > 22 ? { over: true, remaining: 0 } : { over: false, remaining: 5 },
+        );
+        wake.settle();
+        await vi.advanceTimersByTimeAsync(SETTLE_WINDOW_MS + 10);
+        expect(wake.delivered).toEqual(seq > 22 ? [] : [continued]);
+        released = true;
+        await refreshUsage();
+        expect(wake.delivered).toEqual([continued]);
+      } finally {
+        deliverOldVerdict.resolve();
+      }
+    },
+  );
+
+  it.each([
+    { late: 13, outcome: "is delivered" },
+    { late: 11, outcome: "stays held until the next reading" },
+  ])(
+    "with numbers: a healthy reading sent before a live used-up refusal at 12 and heard after it, numbered $late: the transcript $outcome",
+    async ({ late }) => {
+      vi.useFakeTimers();
+      server.behaviour.outcome = "failed";
+      server.behaviour.failure = numbered(REFUSED["the credits are used up"], 12);
+      const oldUsageMade = deferred<void>();
+      const deliverOldUsage = deferred<void>();
+      const readings = [10, late, 14];
+      let usageReads = 0;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (new URL(String(input)).pathname !== "/usage") return server.fetch(input, init);
+        const reply = Response.json({ ...healthy, balance_seq: readings[usageReads] });
+        if (++usageReads === 2) {
+          oldUsageMade.resolve();
+          await deliverOldUsage.promise;
+        }
+        return reply;
+      });
+      await refreshUsage();
+      const wake = waitingForWords();
+      const oldUsage = refreshUsage();
+      try {
+        await oldUsageMade.promise;
+        await expect(
+          callAiProxy("generate_image", { args: { prompt: "a picture" }, media: {}, order_id: ID }),
+        ).rejects.toMatchObject({ code: CREDIT_LIMIT });
+        expect(getUsage()).toMatchObject({ over: true, remaining: 0 });
+        deliverOldUsage.resolve();
+        await oldUsage;
+        expect(getUsage()).toMatchObject(
+          late > 12 ? { over: false, remaining: 100 } : { over: true },
+        );
+        wake.settle();
+        await vi.advanceTimersByTimeAsync(SETTLE_WINDOW_MS + 10);
+        expect(wake.delivered).toEqual(late > 12 ? [continued] : []);
+        await refreshUsage();
+        expect(usageReads).toBe(3);
+        expect(wake.delivered).toEqual([continued]);
+      } finally {
+        deliverOldUsage.resolve();
+        await oldUsage;
+      }
+    },
+  );
+
+  it.each(
+    (["off", "live", "unknown"] as const).flatMap((mode) => [
+      { mode, seq: 31, outcome: "is delivered" },
+      { mode, seq: 25, outcome: "stays held until the next reading" },
+    ]),
+  )(
+    "with numbers, billing $mode: this run's order refused for needing more at $seq, after a used-up verdict at 30: the transcript $outcome",
+    async ({ mode, seq }) => {
+      vi.useFakeTimers();
+      server.behaviour.pollsUntilDone = 2;
+      server.behaviour.outcome = "failed";
+      server.behaviour.failure = numbered(REFUSED["one request needs more than is left"], seq);
+
+      const accepted = deferred<void>();
+      const deliverAcceptance = deferred<void>();
+      const usedUp = {
+        ...billingFixtures.samples.usage_billing_off,
+        used: 471,
+        limit: 500,
+        held: 29,
+        remaining: 0,
+        pause_scope: "user",
+        over: true,
+        balance_seq: 30,
+        ...(mode === "live" ? { billing: "live" } : {}),
+      };
+      let usageReads = 0;
+      let released = false;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const path = new URL(String(input)).pathname;
+        if (path === "/usage") {
+          if (released) return Response.json({ ...healthy, balance_seq: 32 });
+          return mode !== "unknown" && ++usageReads === 1
+            ? Response.json(usedUp)
+            : new Response(null, { status: 503 });
+        }
+        if (path === "/ai/generate_image") {
+          const body = JSON.parse(String(init?.body)) as { order_id: string };
+          if (body.order_id === ID) {
+            return Response.json(
+              {
+                detail: {
+                  error: CREDIT_LIMIT,
+                  scope: "user",
+                  used: 471,
+                  limit: 500,
+                  balance_seq: 30,
+                },
+              },
+              { status: 402 },
+            );
+          }
+          const reply = await server.fetch(input, init);
+          accepted.resolve();
+          await deliverAcceptance.promise;
+          return reply;
+        }
+        return server.fetch(input, init);
+      });
+
+      const wake = waitingForWords();
+      try {
+        const {
+          media_refs: [ref],
+        } = await submitImage({ origin: undefined });
+        await accepted.promise;
+        if (mode === "unknown") {
+          await expect(
+            callAiProxy("generate_image", {
+              args: { prompt: "another picture" },
+              media: {},
+              order_id: ID,
+            }),
+          ).rejects.toMatchObject({ code: CREDIT_LIMIT });
+        } else {
+          await refreshUsage();
+        }
+        expect(getUsage()).toMatchObject({ over: true, remaining: 0 });
+
+        deliverAcceptance.resolve();
+        await whenGenerationsSettle();
+        const [job] = await jobs();
+        expect(job).toMatchObject({ status: "failed", charged_credits: 0 });
+        expect(isCreditRefusal(job.error)).toBe(true);
+        expect(await pendingMediaState(store, ref)).toBe("failed");
+        expect(getUsage()).toMatchObject(
+          seq > 30 ? { over: false, remaining: 5 } : { over: true, remaining: 0 },
+        );
+        wake.settle();
+        await vi.advanceTimersByTimeAsync(SETTLE_WINDOW_MS + 10);
+        expect(wake.delivered).toEqual(seq > 30 ? [continued] : []);
+        released = true;
+        await refreshUsage();
+        expect(wake.delivered).toEqual([continued]);
+      } finally {
+        deliverAcceptance.resolve();
+      }
+    },
+  );
+});
+
+// The reviewer's replays of round 1 (#289), in this file's words. The shared pause on free AI is not the account's own row:
+// the server's number on a verdict says which of two verdicts on the account's credits is newer, and nothing of the pause.
+// Of two readings that say how the pause stands, the one the app asked for last is the newer. And only a reading ends a
+// pause: a refusal for the account's own credits says nothing of the shared window.
+describe("the shared pause is its own fact (#289, round 1 replays)", () => {
+  const paused = {
+    ...billingFixtures.samples.usage_billing_off,
+    used: 400,
+    limit: 500,
+    remaining: 100,
+    over: true,
+    pause_scope: "global",
+  };
+  const open = { ...paused, over: false, pause_scope: null };
+  const continued = expect.objectContaining({ kind: "words", media_refs: ["media_interview"] });
+
+  /** A transcript the chat was told was not ready finishes while free AI is paused, so it is held for credits. */
+  async function heldForThePause() {
+    const chat = { dir: DIR, session: "t1" };
+    const delivered: SettledJob[] = [];
+    registerJobSink(DIR, {
+      isIdle: () => true,
+      admit: (job) => admitWordsWake(DIR, chat.session, job),
+      deliver: (jobs) => delivered.push(...jobs),
+    });
+    const target = wakeTargetOf(
+      {
+        store,
+        origin: { chatSessionId: chat.session, branchId: 0, executionId: 1 },
+      } as ClientToolContext,
+      "audio-source",
+      "media_interview",
+    );
+    if (!target) throw new Error("the speech wake must be on");
+    const settled = deferred<Settled>();
+    wakeBeginTurn(chat, 1, false);
+    registerPendingWords(target, "interview", 30, settled.promise);
+    wakeEndTurn(chat, 1, "done");
+    settled.resolve({ ok: true });
+    await vi.advanceTimersByTimeAsync(SETTLE_WINDOW_MS + 10);
+    expect(delivered).toEqual([]);
+    expect(wakeViewOf(chat).ready).toMatchObject({ held: "credits" });
+    return { chat, delivered };
+  }
+
+  afterEach(() => __resetWakeHost());
+
+  it.each([
+    ["it carries the same number (the account's row was not written in between)", 11],
+    ["it carries no number (a server that gives none)", undefined],
+  ])("the reading asked for last ends the pause when it says so, though %s", async (_, seq) => {
+    vi.useFakeTimers();
+    const asked = [deferred<void>(), deferred<void>()];
+    const answer = [deferred<Response>(), deferred<Response>()];
+    let reads = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      if (new URL(String(input)).pathname !== "/usage")
+        throw new Error(`nothing else is asked: ${String(input)}`);
+      const read = reads++;
+      if (read === 0) return Response.json({ ...paused, balance_seq: 10 });
+      asked[read - 1].resolve();
+      return answer[read - 1].promise;
+    });
+    await refreshUsage();
+    const { delivered } = await heldForThePause();
+    // Two readings out at once. The server answers the one asked for first after a write to the account: still paused.
+    // Then the window opens, and it answers the one asked for last: open.
+    const first = refreshUsage();
+    await asked[0].promise;
+    const last = refreshUsage();
+    await asked[1].promise;
+    answer[0].resolve(Response.json({ ...paused, balance_seq: 11 }));
+    await first;
+    expect(getUsage()).toMatchObject({ over: true, globalPaused: true });
+    answer[1].resolve(Response.json(seq === undefined ? open : { ...open, balance_seq: seq }));
+    await last;
+    expect(getUsage()).toMatchObject({ over: false, used: 400, remaining: 100 });
+    expect(getUsage().globalPaused).toBeUndefined();
+    expect(delivered).toEqual([continued]);
+  });
+
+  it("an order taken over and refused for more than is left keeps the pause until a reading ends it", async () => {
+    vi.useFakeTimers();
+    await closedMidGeneration("generate_image", { startedBy: "elsewhere" });
+    server.behaviour.failure = {
+      code: "credit_limit_reached",
+      message: "This needs up to 120 credits and you have 100 left. Nothing was charged.",
+      retryable: false,
+      detail: {
+        scope: "user",
+        used: 400,
+        limit: 500,
+        requested: 120,
+        remaining: 100,
+        balance_seq: 11,
+      },
+    };
+    server.seed(ID, "generate_image", "failed");
+    let windowOpen = false;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input)).pathname === "/usage")
+        return Response.json(
+          windowOpen ? { ...open, balance_seq: 12 } : { ...paused, balance_seq: 10 },
+        );
+      return server.fetch(input, init);
+    });
+    await refreshUsage();
+    const { chat, delivered } = await heldForThePause();
+    await openProjectJobs(store);
+    await whenGenerationsSettle();
+    // Its refusal is numbered after the reading, so its figures are shown; it is for the account's own credits, so it says
+    // nothing of the shared window, and the transcript stays held.
+    expect(getUsage()).toMatchObject({
+      used: 400,
+      limit: 500,
+      remaining: 100,
+      over: true,
+      globalPaused: true,
+    });
+    expect(delivered).toEqual([]);
+    expect(wakeViewOf(chat).ready).toMatchObject({ held: "credits" });
+    windowOpen = true;
+    await refreshUsage();
+    expect(getUsage()).toMatchObject({ over: false, remaining: 100 });
+    expect(delivered).toEqual([continued]);
+  });
 });
 
 describe("a refusal for credits on an order the app takes over", () => {

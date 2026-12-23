@@ -40,6 +40,7 @@ import {
 import { sentences, waysAround } from "../test/waysAround";
 import { failedPlacementMessage } from "../tools/refState";
 import { creditWallFromBody } from "./creditWall";
+import { identityEpoch } from "./identity";
 import {
   clearUsage,
   CreditLimitError,
@@ -154,7 +155,10 @@ function madeHere(): Map<string, string> {
     for (const [what, detail] of DETAILS)
       made.set(`${what}|${context ?? ""}`, new CreditLimitError(detail, context).message);
   for (const wall of named("refused_402"))
-    made.set(`${wall}|`, creditWallFromBody(JSON.stringify(samples[wall].body)).message);
+    made.set(
+      `${wall}|`,
+      creditWallFromBody(JSON.stringify(samples[wall].body), identityEpoch()).message,
+    );
   return made;
 }
 
