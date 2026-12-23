@@ -163,7 +163,7 @@ import ProfilePage from "../components/ProfilePage";
 import StatusBar from "../components/StatusBar";
 import ToolCalls from "../components/ToolCalls";
 import { summarizeCall, type SummaryContext } from "../components/toolSummary";
-import { CREDIT_LIMIT } from "../lib/outOfCredits";
+import { CREDIT_LIMIT, PLANS_SCREEN } from "../lib/outOfCredits";
 import { useAuth } from "../store/auth";
 import { ClientToolRegistry } from "../tools/registry";
 
@@ -700,6 +700,22 @@ function againstTheRecord(key: string, now: Observed): void {
   expect(now, `${key}: not what the app did before billing existed`).toEqual(frozen!.observed[key]);
 }
 
+/** The billing screen by its one name, as the screen's HTML or the app's words could show it: a button or menu item
+ *  named for it, its title, and the words that send a person there ("the Credits screen", "Credits in the account
+ *  menu"). The name alone is not enough: the profile has a section called Credits with billing off too. */
+function namesTheScreen(): RegExp {
+  // On the code from before billing (the capture of the record) there is no such screen, and nothing names it.
+  if (typeof PLANS_SCREEN !== "string") return /$^/;
+  const forms = [...new Set([PLANS_SCREEN, PLANS_SCREEN.replace(/&/g, "&amp;")])].map((name) =>
+    name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+  );
+  return new RegExp(
+    forms
+      .map((name) => `>${name}</(button|h1)>|${name} screen|${name} in the account menu`)
+      .join("|"),
+  );
+}
+
 beforeAll(() => {
   // A fixed clock: what the app writes down with a time in it is the same on every run.
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -767,7 +783,8 @@ describe("billing off is the app as it was", () => {
     for (const [key, seen] of Object.entries(observed)) {
       const text = JSON.stringify(seen);
       expect(text, key).not.toMatch(/\/billing\/|x-artdaddy-device|device_hash|open_billing_link/i);
-      expect(text, key).not.toMatch(/Plans &amp; credits|Get more credits|Choose a plan/);
+      expect(text, key).not.toMatch(namesTheScreen());
+      expect(text, key).not.toMatch(/Get more credits|Choose a plan/);
       for (const mark of Object.values(seen.marks))
         expect(Object.keys(mark.storage).join(" "), key).not.toMatch(/billing|device/i);
     }
@@ -782,9 +799,9 @@ describe.skipIf(!BILLING_EXISTS)(
     it("billing open: the way in appears where billing belongs, and only there", async () => {
       const live = { billing: "live" };
       const menu = await observe("account menu, open", { ...TODAY.balance, ...live });
-      expect(menu.marks.pressed.dom).toMatch(/Plans &amp; credits/);
+      expect(menu.marks.pressed.dom).toMatch(namesTheScreen());
       const profile = await observe("profile page", { ...TODAY.balance, ...live });
-      expect(profile.marks.shown.dom).toMatch(/Plans &amp; credits/);
+      expect(profile.marks.shown.dom).toMatch(namesTheScreen());
       const bar = await observe("status bar", { ...TODAY["out of credits"], ...live });
       expect(bar.marks.shown.dom).toMatch(/Get more credits/);
       expect(bar.log.join("\n")).not.toMatch(/open_community_link/);
@@ -794,7 +811,7 @@ describe.skipIf(!BILLING_EXISTS)(
       });
       expect(offer.marks.shown.dom).toMatch(/Get more credits/);
       const page = await observe("app at /billing", { ...TODAY.balance, ...live });
-      expect(page.marks.shown.dom).toMatch(/Plans &amp; credits/);
+      expect(page.marks.shown.dom).toMatch(namesTheScreen());
       expect(page.log.some((line) => line.includes("/billing/plans"))).toBe(true);
     });
 
@@ -803,7 +820,7 @@ describe.skipIf(!BILLING_EXISTS)(
       expect(seen.log.join("\n")).toMatch(/x-artdaddy-device/i);
       expect(seen.log.join("\n")).toMatch(/desktop device_hash/);
       // and still nothing of billing, which is a switch of its own
-      expect(seen.marks.shown.dom).not.toMatch(/Plans &amp; credits/);
+      expect(seen.marks.shown.dom).not.toMatch(namesTheScreen());
     });
 
     it("billing open on a journey: the return link is the billing screen's, not the sign-in handler's", async () => {

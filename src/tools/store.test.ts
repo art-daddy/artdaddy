@@ -1,3 +1,4 @@
+import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
@@ -9,6 +10,7 @@ import {
   readJsonOrRecover,
   reviveProjectDir,
   type FsLike,
+  type LibraryClip,
 } from "./store";
 
 class MockFs implements FsLike {
@@ -334,6 +336,130 @@ describe("ProjectStoreAccess offline media (UJ-014)", () => {
     fs.set(joinPath(DIR, "internals", "library.json"), "{bad json");
     expect(await store.libraryOffline()).toEqual([]);
     expect(await store.offlineMedia("media_gone")).toBeNull();
+  });
+
+  // The indexer holds the row of each film the library announced, and asks this before each of its jobs: reading the
+  // whole library to answer cost every film of a folder a read of everything linked before it (review-230 of
+  // backlog#740).
+  it("answers from the rows a caller holds without reading the library", async () => {
+    class ReadCountingFs extends MockFs {
+      libraryReads = 0;
+      override async readTextFile(path: string): Promise<string> {
+        if (path.endsWith("library.json")) this.libraryReads += 1;
+        return super.readTextFile(path);
+      }
+    }
+    const fs = new ReadCountingFs();
+    const { fs: seeded } = library();
+    for (const [k, v] of seeded.files) fs.set(k, v);
+    const store = new ProjectStoreAccess(DIR, fs);
+    const rows = await store.listClips();
+    const here = rows.find((c) => c.id === "media_here")!;
+    const gone = rows.find((c) => c.id === "media_gone")!;
+    fs.libraryReads = 0;
+
+    expect(await store.offlineMedia(HERE, [here])).toBeNull();
+    expect(await store.offlineMedia(HERE.replace(/\//g, "\\"), [here])).toBeNull();
+    // A file that is gone is named by its row, whichever separators ask for it.
+    expect(await store.offlineMedia(GONE.replace(/\//g, "\\"), [gone])).toMatchObject({
+      id: "media_gone",
+    });
+    expect(await store.offlineMedia("media_gone", [gone])).toMatchObject({ id: "media_gone" });
+    fs.touch(GONE);
+    expect(await store.offlineMedia(GONE, [gone])).toBeNull();
+    expect(fs.libraryReads).toBe(0);
+  });
+
+  // Every tool that could not resolve a ref asks this with whatever the assistant typed, so a path no linked row names
+  // is never looked for on disk: media by reference (agentRefs.conformance.test.ts). Round 1 of review-230 asked the
+  // disk about any absolute path before its row, and every tool's refusal of a stranger's path touched that path.
+  it("never looks on disk for a path no linked row names, and asks only about a row's own file", async () => {
+    class SeeingFs extends MockFs {
+      seen: string[] = [];
+      override async exists(path: string): Promise<boolean> {
+        this.seen.push(joinPath(path));
+        return super.exists(path);
+      }
+      override async readTextFile(path: string): Promise<string> {
+        this.seen.push(joinPath(path));
+        return super.readTextFile(path);
+      }
+    }
+    const fs = new SeeingFs();
+    const { fs: seeded } = library();
+    for (const [k, v] of seeded.files) fs.set(k, v);
+    fs.touch("D:/Downloads/stranger.mp4"); // there, and no row names it
+    const store = new ProjectStoreAccess(DIR, fs);
+    const catalog = joinPath(DIR, "internals", "library.json");
+    const touched = (): string[] => fs.seen.filter((p) => p !== catalog);
+
+    for (const stranger of [
+      "D:/Downloads/stranger.mp4",
+      "D:\\Downloads\\stranger.mp4",
+      "D:/Downloads/nowhere.mp4",
+      joinPath(DIR, "library/media_copy.mp4"), // copied media by its path on disk: not a link
+      "D:/gen/pending.mp4", // a generating row's: no file YET, by design
+    ]) {
+      fs.seen = [];
+      expect(await store.offlineMedia(stranger), stranger).toBeNull();
+      expect(touched(), stranger).toEqual([]);
+    }
+    // The control: a linked row's own file is asked about, and nothing else.
+    fs.seen = [];
+    expect(await store.offlineMedia(GONE)).toMatchObject({ id: "media_gone" });
+    expect(touched()).toEqual([joinPath(GONE)]);
+  });
+
+  // Every library change asks this of every linked file. Asked one file at a time, each question was a command the
+  // desktop window's own thread waits for, and a folder link froze the window (backlog#740).
+  it("asks about every linked file in one call where the filesystem can, and says what the one-row rule says", async () => {
+    class OneCallFs extends MockFs {
+      batches: string[][] = [];
+      byOne: string[] = [];
+      override async exists(path: string): Promise<boolean> {
+        if (!path.endsWith("library.json")) this.byOne.push(path);
+        return super.exists(path);
+      }
+      async existsMany(paths: string[]): Promise<boolean[]> {
+        this.batches.push(paths);
+        return paths.map((p) => this.files.has(joinPath(p)));
+      }
+    }
+    const ON_DISK = ["D:/a.mp4", "D:/b.mp4", "E:/c.mov"];
+    const spec = fc.record({
+      path: fc.constantFrom(...ON_DISK, "D:\\a.mp4", "F:/never.mp4", "library/media_x.mp4"),
+      external: fc.constantFrom(true, false, undefined),
+      status: fc.constantFrom(undefined, "ready", "generating", "failed"),
+    });
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(spec, { maxLength: 12 }),
+        fc.subarray(ON_DISK),
+        async (specs, present) => {
+          const rows: LibraryClip[] = specs.map((s, i) => ({ id: `media_${i}`, ...s }));
+          const fs = new OneCallFs();
+          const plain = new MockFs();
+          for (const p of present) [fs, plain].forEach((f) => f.touch(p));
+          [fs, plain].forEach((f) => withLibrary(f, rows));
+          const store = new ProjectStoreAccess(DIR, fs);
+          const rule = new Set<string>();
+          for (const r of rows) if (await store.isOffline(r)) rule.add(r.id);
+          fs.byOne = [];
+
+          expect(await store.offlineIds(rows)).toEqual(rule);
+          expect(await store.libraryOffline()).toEqual(
+            rows.filter((r) => rule.has(r.id)).map((r) => r.id),
+          );
+          // One call each time, each file in it once, and never one by one.
+          expect(fs.byOne).toEqual([]);
+          expect(fs.batches.length).toBeLessThanOrEqual(2);
+          for (const b of fs.batches) expect(new Set(b).size).toBe(b.length);
+          // A filesystem that can only answer one at a time says the same.
+          expect(await new ProjectStoreAccess(DIR, plain).offlineIds(rows)).toEqual(rule);
+        },
+      ),
+      { numRuns: 200 },
+    );
   });
 });
 
@@ -701,6 +827,69 @@ describe("ProjectStoreAccess io", () => {
     await store.writeText(p, "hi");
     expect(await store.exists(p)).toBe(true);
     expect(await store.readText(p)).toBe("hi");
+  });
+});
+
+describe("ProjectStoreAccess.lookAt: only the file system's own NotFound says nothing is there (art-daddy/backlog#824)", () => {
+  class LookFs extends MockFs {
+    refusal: unknown;
+    constructor(refusal: unknown) {
+      super();
+      this.refusal = refusal;
+    }
+    async stat(): Promise<{ isDirectory: boolean; size: number; mtimeMs?: number }> {
+      throw this.refusal;
+    }
+  }
+  const look = (refusal: unknown) =>
+    new ProjectStoreAccess(DIR, new LookFs(refusal)).lookAt(
+      joinPath(DIR, "library/media_0123456789ab.mp4"),
+    );
+  // A folder can be named anything, and plugin-fs (2.8.0) puts the path in its message before the system's own words.
+  const named = "C:\\Users\\x\\no such file or directory\\cannot find the file specified\\proj";
+  const file = `${named}\\library\\media_0123456789ab.mp4`;
+
+  it.each([
+    [
+      "a refused look",
+      `failed to get metadata of path: ${file} with error: Access is denied. (os error 5)`,
+    ],
+    [
+      "a path outside the app's scope",
+      `forbidden path: ${file}, maybe it is not allowed on the scope for \`allow-stat\` permission in your capability file`,
+    ],
+    [
+      "a refusal with a code",
+      Object.assign(new Error(`EACCES: permission denied, stat '${file}'`), { code: "EACCES" }),
+    ],
+  ])(
+    "%s in a folder whose name reads like NotFound is unknown, never missing",
+    async (_what, refusal) => {
+      expect(await look(refusal)).toMatchObject({ kind: "unknown" });
+    },
+  );
+
+  it.each([
+    [
+      "Windows",
+      `failed to get metadata of path: ${file} with error: The system cannot find the file specified. (os error 2)`,
+    ],
+    [
+      "Windows, no folder",
+      `failed to get metadata of path: ${file} with error: The system cannot find the path specified. (os error 3)`,
+    ],
+    [
+      "macOS and Linux",
+      "failed to get metadata of path: /Users/x/proj/library/media_0123456789ab.mp4 with error: No such file or directory (os error 2)",
+    ],
+    [
+      "a code",
+      Object.assign(new Error("ENOENT: no such file or directory, stat 'C:\\proj\\x.mp4'"), {
+        code: "ENOENT",
+      }),
+    ],
+  ])("the system's own NotFound (%s) is missing", async (_what, refusal) => {
+    expect(await look(refusal)).toEqual({ kind: "missing" });
   });
 });
 

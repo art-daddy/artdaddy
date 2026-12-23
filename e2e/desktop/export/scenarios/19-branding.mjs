@@ -710,7 +710,7 @@ export const scenarios = [
         t.check("free: the click saved nothing for this account", (await saved(t, uid)).mine === null);
         // See plans opens Plans & credits; its Go back comes back to the Settings page.
         await t.d.clickText("See plans", { sel: `${SECTION} button` });
-        const plans = await t.d.waitFor(headingIs(1, "Plans & credits"), 20_000).catch(() => false);
+        const plans = await t.d.waitFor(headingIs(1, "Credits"), 20_000).catch(() => false);
         t.check("free, Settings page: See plans opens Plans & credits", plans === true);
         await t.d.click('button[aria-label="Go back"]');
         const settings = await t.d.waitFor(headingIs(1, "Settings"), 20_000).catch(() => false);

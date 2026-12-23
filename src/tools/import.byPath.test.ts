@@ -563,11 +563,13 @@ describe("the person stops a tool while its output is filed: nothing of it is le
   });
 });
 
-// A damaged catalog cannot say what it names, so filing deletes nothing it might name (art-daddy/backlog#26, #63).
+// A damaged catalog cannot say what it names, so filing deletes nothing it might name (art-daddy/backlog#26, #63). Here
+// it is kept aside, as opening the project keeps it: one damaged in place refuses the filing before a copy is made in the
+// library, and is not set aside by it (review r3 of the 0.32.2 resolution, F1).
 describe("while the catalog is damaged, filing deletes no copy the catalog might name", () => {
   const damaged = (disk: Disk) =>
     disk.texts.set(
-      joinPath(DIR, INTERNAL_DIR, "library.json"),
+      joinPath(DIR, INTERNAL_DIR, "library.json.corrupt-1700000000000"),
       '{"version":1,"clips":[{"id":"media_',
     );
   const inLibrary = (disk: Disk) =>

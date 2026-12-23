@@ -127,7 +127,7 @@ function Section(): JSX.Element | null {
     >
       <h2 className="text-sm font-semibold text-ink">Exports</h2>
       {offer.kind === "paid" && (
-        <p className="mt-1 text-xs text-ink-dim">
+        <p className="for-person mt-1">
           What your exported videos carry while your plan is active. The full branding returns when
           it ends.
         </p>

@@ -1347,7 +1347,7 @@ describe("buildRenderCommand", () => {
         }
   });
 
-  it("builds today's proven command when asked frugal, the producers' 4 slices on as many threads and the read on one thread and nothing else, and says an export spends extra memory exactly where those differ: every streamed export with a sliced intermediate, whichever encoder the final runs (art-daddy/backlog#474)", () => {
+  it("builds today's proven command when asked frugal, the producers' 4 slices on as many threads, the read on one thread and the final x264 on today's threads and nothing else, and says an export spends extra memory exactly where those differ: every streamed export with a sliced intermediate, whichever encoder the final runs, and every one whose final x264 runs more threads than today's (art-daddy/backlog#474, art-daddy/backlog#596)", () => {
     const CONCAT = ["-f", "concat", "-safe", "1", "-i", "segments.ffconcat"];
     const readAt = (args: string[]): number =>
       args.findIndex((_, index) =>
@@ -1361,9 +1361,23 @@ describe("buildRenderCommand", () => {
           slices: step.args[step.args.indexOf("-slices") + 1],
           threads: step.args[step.args.indexOf("-threads:v", step.args.indexOf("-c:v")) + 1],
         }));
+    /** Where the final's own encoder threads sit (the `-threads:v` after its last `-c:v`), or -1 where it names none (the chip). */
+    const finalThreadsAt = (args: string[]): number => {
+      const at = args.indexOf("-threads:v", args.lastIndexOf("-c:v"));
+      return at < 0 ? -1 : at + 1;
+    };
     // Today's lean command: the 4 slices staging's producers cut before #148 made the count 8, encoded on as many threads. Written out here,
     // not read from render.ts: a frugal build is held to what staging ran.
     const LEAN = { slices: "4", threads: "4" };
+    // The final x264's threads, the export's and its frugal build's: four up to DCI 4K and above it the count staging ran (art-daddy/backlog#596),
+    // where staging ran one up to 1080p, two above and one above 4096x4096 (art-daddy/backlog#599). The 4K export is delivered at 1080p, so its
+    // final encodes 1080p.
+    const X264: Record<string, [string, string]> = {
+      "1080p": ["4", "1"],
+      "4K to 1080p": ["4", "1"],
+      tiny: ["4", "1"],
+      "8K": ["1", "1"],
+    };
     const cases: { label: string; canvas: { width: number; height: number }; options: Any }[] = [
       { label: "1080p", canvas: { width: 1920, height: 1080 }, options: {} },
       {
@@ -1435,7 +1449,27 @@ describe("buildRenderCommand", () => {
           expect(sliced, what).toBe(label === "1080p" || label === "4K to 1080p");
           // the chip reads on the producers' slices, the processor on one thread (#140's round 2)
           expect(plan.args[at], what).toBe(sliced && name === "the chip" ? own[0].slices : "1");
-          // putting the export's own read and slices back gives the export's own plan, whole
+          // the final x264 runs the export's threads, and its frugal build today's; the chip names none
+          const threadsAt = finalThreadsAt(plan.args);
+          const x264 = name === "the processor";
+          expect(threadsAt >= 0, what).toBe(x264);
+          const [threads, frugalThreads] = x264 ? X264[label] : [null, null];
+          if (x264) {
+            expect(plan.args[threadsAt], `${what}: the final x264`).toBe(threads);
+            expect(
+              frugal.args[finalThreadsAt(frugal.args)],
+              `${what}: frugal, the final x264`,
+            ).toBe(frugalThreads);
+            // the id the export is remembered under names the threads it ran (exportEncoder.ts `encoderIdFor`)
+            for (const [built, count] of [
+              [plan, threads],
+              [frugal, frugalThreads],
+            ] as const)
+              expect(built.encoder, what).toBe(
+                count === "1" ? "x264-crf" : `x264-crf-threads${count}`,
+              );
+          }
+          // putting the export's own read, slices, final threads and the id it is remembered under back gives the export's own plan, whole
           const back = structuredClone(frugal);
           back.args[at] = plan.args[at];
           for (const step of back.steps ?? [])
@@ -1444,11 +1478,15 @@ describe("buildRenderCommand", () => {
               step.args[step.args.indexOf("-threads:v", step.args.indexOf("-c:v")) + 1] =
                 own[0].threads;
             }
+          if (x264) back.args[finalThreadsAt(back.args)] = plan.args[threadsAt];
+          back.encoder = plan.encoder;
           expect(back, what).toEqual(plan);
-          expect(spendsExtraMemory(plan), what).toBe(sliced);
-          if (sliced) spent++;
+          const moreThreads = threads !== frugalThreads;
+          expect(spendsExtraMemory(plan), what).toBe(sliced || moreThreads);
+          if (sliced || moreThreads) spent++;
         }
-    expect(spent).toBe(8);
+    // 1080p and 4K to 1080p slice on either encoder (8), and the tiny export's final x264 runs four threads where it ran one (2)
+    expect(spent).toBe(10);
     // a plan nothing here made has no frugal build, and spends nothing it could leave out
     const one = tl(
       [{ media_ref: "/video.mp4", source_in: 0, source_out: 2, timeline_in: 0, timeline_out: 2 }],
@@ -1499,6 +1537,7 @@ describe("buildRenderCommand", () => {
     ];
     let raw = 0;
     let capped = 0;
+    let fours = 0;
     for (const { label, canvas, out, options } of sizes)
       for (const { name, options: encoder, lookahead } of encoders)
         for (const engine of ["partition-pipes-v1", "file-sequence-v1"] as const)
@@ -1543,27 +1582,40 @@ describe("buildRenderCommand", () => {
             if (large) raw++;
             const final = plan.args.lastIndexOf("-c:v");
             expect(plan.args[final + 1], what).toBe("libx264");
+            // Four threads at the normal setting up to DCI 4K (art-daddy/backlog#596); else the count before it, one above 4096x4096.
+            const four = streamed && !encoder.faster && out <= 4096 * 2160;
             if (streamed)
               expect(after(plan.args, "-threads:v", final), what).toBe(
-                out > 1920 * 1080 && out <= LARGE ? "2" : "1",
+                four ? "4" : out > 1920 * 1080 && out <= LARGE ? "2" : "1",
               );
             const bounded = streamed && out > LARGE && lookahead > 10;
             expect(after(plan.args, "-rc-lookahead", final), what).toBe(bounded ? "10" : null);
             if (bounded) capped++;
             if (large) {
-              // A frugal build is the same command: a hungrier one would be what a memory stop restarts with.
+              // A frugal build is the same command but for the final's four threads (an 8K canvas delivered at 4K): a hungrier one would be
+              // what a memory stop restarts with.
               const frugal = buildRenderCommand(timeline, "/out.mp4", {
                 engine,
                 ...options,
                 ...encoder,
                 frugal: true,
               });
-              expect(frugal, what).toEqual(plan);
-              expect(spendsExtraMemory(plan), what).toBe(false);
+              const back = structuredClone(frugal);
+              const threadsAt = back.args.indexOf("-threads:v", back.args.lastIndexOf("-c:v")) + 1;
+              expect(back.args[threadsAt], what).toBe(
+                four ? "2" : after(plan.args, "-threads:v", final),
+              );
+              back.args[threadsAt] = after(plan.args, "-threads:v", final)!;
+              back.encoder = plan.encoder;
+              expect(back, what).toEqual(plan);
+              expect(spendsExtraMemory(plan), what).toBe(four);
+              if (four) fours++;
             }
           }
     expect(raw).toBe(5 * 5 * 2);
     expect(capped).toBe(4 * 3 * 2);
+    // the 8K canvas delivered at 4K, at the four settings that are not the faster one, for either length
+    expect(fours).toBe(4 * 2);
   });
 
   it("says a watermarked export spends extra memory exactly where the same export unbranded does: the mark made once is not one of those settings, and the frugal build reads the mark for every frame (art-daddy/backlog#474)", () => {
@@ -2370,15 +2422,18 @@ describe("buildRenderCommand", () => {
         reason: "resource-pressure",
       });
       expect(processor.transport).toBe("partition-pipes-v1");
-      expect(processor.encoder).toBe("x264-crf-threads2");
+      expect(processor.encoder).toBe("x264-crf-threads4");
       expect(processor.args[processor.args.lastIndexOf("-c:v") + 1]).toBe("libx264");
-      expect(processor.args[processor.args.lastIndexOf("-threads:v") + 1]).toBe("2");
+      expect(processor.args[processor.args.lastIndexOf("-threads:v") + 1]).toBe("4");
       // Byte for byte the command the processor gets when it was chosen in the first place.
       const chosen = buildRenderCommand(timeline, "/chip.mp4", { ...onChip, mode: "quality" });
       expect([processor.args, processor.steps]).toEqual([chosen.args, chosen.steps]);
       // Its decoders and graph already run on one thread: the gentler rungs would be the same command.
       expect(ladderOf(plan)).toEqual([0]);
       expect(rebuildAtRung(plan, 2)!.args).toEqual(plan.args);
+      // The streamed engine has no gentler rung either: its final keeps its threads, which only its frugal build gives back (art-daddy/backlog#596).
+      expect(ladderOf(processor)).toEqual([0]);
+      expect(rebuildAtRung(processor, 2)!.args).toEqual(processor.args);
     });
 
     it("is never the one pass for a frugal build: the start again after a stop at the memory cap is the streamed command", () => {
@@ -2770,6 +2825,14 @@ describe("buildRenderCommand", () => {
     expect(legacy.split(seam)).toHaveLength(2);
     const normalized =
       "[1:a]aresample=48000:async=1:first_pts=0,asetpts=PTS-STARTPTS,aformat=sample_fmts=fltp:sample_rates=48000:channel_layouts=stereo,adelay=0|0";
+    // art-daddy/backlog#771: the contained, graded clip gets its transparent bars (the same pad) after its grade and blur,
+    // in a format with alpha (a list: ffmpeg keeps the one the filters around it agree on), copied into the pad's frame.
+    const bars = ",pad=960:540:(ow-iw)/2:(oh-ih)/2:color=black@0";
+    expect(legacy.split(bars)).toHaveLength(2);
+    const barsAfter =
+      ",format=pix_fmts=yuva420p|yuva422p|yuva444p|gbrap|rgba|bgra|argb|abgr|ya8|yuva420p9le|yuva422p9le|yuva444p9le|" +
+      "yuva420p10le|yuva422p10le|yuva444p10le|yuva422p12le|yuva444p12le|yuva420p16le|yuva422p16le|yuva444p16le|" +
+      `gbrap16le|ya16le,copy${bars}`;
     const expected = legacy
       .replace(seam, normalized)
       .replace("[a0];", "[a0];[a0]aresample=48000[amix_rate];")
@@ -2780,10 +2843,12 @@ describe("buildRenderCommand", () => {
       .replace(
         "overlay=x=672:y=162:",
         "overlay=x='round((672.000000)+((960)-overlay_w)/2)':y='round((162.000000)+((540)-overlay_h)/2)':",
-      );
+      )
+      .replace(bars, "")
+      .replace("gblur=sigma=5.0000", `gblur=sigma=5.0000${barsAfter}`);
     expect(
       plan.filterComplex,
-      "reviewed audio normalization, mix-rate boundary and centre-preserving unclipped rotation",
+      "reviewed audio normalization, mix-rate boundary, centre-preserving unclipped rotation and bars after the grade",
     ).toBe(expected);
   });
 
@@ -3636,6 +3701,94 @@ describe("buildRenderCommand", () => {
     expect(plan.filterComplex).toContain("hflip");
     expect(plan.warnings.some((w) => w.includes("custom effect"))).toBe(true);
     expect(plan.warnings.some((w) => w.includes("unknown effect"))).toBe(true);
+  });
+
+  // art-daddy/backlog#771, reviewed four times: a contained clip's bars go in just before its first `custom` effect. An
+  // effect after the custom that reads around each pixel must read the picture's edges in the bars, not their black, as far
+  // as it reads; a clip with no such effect keeps the plain pad it had before. The pixels are containBars.smoke.e2e.ts's.
+  describe("a contained clip's bars before a custom effect (art-daddy/backlog#771)", () => {
+    const BEFORE_CUSTOM =
+      "format=pix_fmts=yuva420p|yuva422p|yuva444p|gbrap|rgba|bgra|argb|abgr|ya8|yuva420p9le|yuva422p9le|yuva444p9le|" +
+      "yuva420p10le|yuva422p10le|yuva444p10le|yuva422p12le|yuva444p12le|yuva420p16le|yuva422p16le|yuva444p16le|" +
+      "gbrap16le|ya16le|gbrap10le|gbrap12le|gbrap14le|vuya|ayuv|uyva";
+    const PAD = "pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black@0";
+    const custom = { type: "custom", params: { expr: "hue=s=1" } };
+    const graphOf = (fields: Any): string =>
+      buildRenderCommand(
+        tl([
+          {
+            media_ref: "/v.mp4",
+            source_in: 0,
+            source_out: 2,
+            timeline_in: 0,
+            timeline_out: 2,
+            fit: "contain",
+            ...fields,
+          },
+        ]),
+        "/o.mp4",
+      ).filterComplex;
+
+    it("with no effect after the custom that reads around each pixel, its bars are the plain pad", () => {
+      const cases: Array<[name: string, fields: Any, bars: string]> = [
+        ["the custom alone", { effects: [custom] }, `${BEFORE_CUSTOM},${PAD},`],
+        [
+          "a vignette after it",
+          { effects: [custom, { type: "vignette", params: { vignette: 0.5 } }] },
+          `${BEFORE_CUSTOM},${PAD},`,
+        ],
+        [
+          "a blur before it",
+          { effects: [{ type: "blur", params: { radius: 4 } }, custom] },
+          `gblur=sigma=4.0000,${BEFORE_CUSTOM},copy,${PAD},hue=s=1`,
+        ],
+        [
+          "a grade before it and grain after it",
+          { color: { vibrance: 0.5 }, effects: [custom, { type: "grain", params: { grain: 20 } }] },
+          `${BEFORE_CUSTOM},copy,${PAD},hue=s=1,`,
+        ],
+      ];
+      for (const [name, fields, bars] of cases) {
+        const graph = graphOf(fields);
+        expect(graph, `${name}: the plain pad`).toContain(bars);
+        expect(graph, `${name}: nothing repeated into the bars`).not.toContain("fillborders");
+      }
+    });
+
+    it("an effect after the custom that reads around each pixel reads the picture's edges in the bars, as far as it reads", () => {
+      // How far each one's filter reads from a pixel: a blur three sigmas, sharpening and clarity half their kernel.
+      // Denoise's filter is recursive, with no fixed reach: its bars are filled, that is all this asks.
+      const cases: Array<[name: string, effect: Any, reads: number]> = [
+        ["a faint blur", { type: "blur", params: { radius: 0.1 } }, 0.3],
+        ["a blur", { type: "blur", params: { radius: 6 } }, 18],
+        ["sharpening", { type: "sharpen" }, 2],
+        ["clarity", { type: "clarity", params: { clarity: 0.4 } }, 3],
+        ["denoise", { type: "denoise" }, 1],
+      ];
+      const sites: Array<[site: string, fields: Any]> = [
+        ["the custom first", {}],
+        ["after a grade", { color: { vibrance: 0.5 } }],
+      ];
+      for (const [name, effect, reads] of cases)
+        for (const [site, fields] of sites) {
+          const what = `${name}, ${site}`;
+          const graph = graphOf({ ...fields, effects: [custom, effect] });
+          const filled =
+            /,pad=(\d+):(\d+):\(ow-iw\)\/2:\(oh-ih\)\/2:color=black@0,crop=1920:1080:(\d+):(\d+),/.exec(
+              graph,
+            );
+          expect(filled, `${what}: the box, edges and all, cropped to its bars`).not.toBeNull();
+          const [wide, high, left, top] = filled!.slice(1).map(Number);
+          expect([wide, high], `${what}: the picture's place in its box is the pad's`).toEqual([
+            1920 + 2 * left,
+            1080 + 2 * top,
+          ]);
+          expect(left, `${what}: the edges repeat as far as it reads`).toBeGreaterThanOrEqual(
+            reads,
+          );
+          expect(graph, `${what}: not the plain pad`).not.toContain(PAD);
+        }
+    });
   });
 
   it("emits levels, colour wheels, and tone curves", () => {
@@ -6416,7 +6569,10 @@ describe("the rung an export is built at", () => {
         run: async (program, args, ...options) => {
           if (program === "ffmpeg") argv = args;
           // The export's load asks each video source for its decoded frame (decodedFrames.ts): this one is 1080p at 8 bits.
-          if (program === "ffprobe" && args.includes("stream=width,height,pix_fmt"))
+          if (
+            program === "ffprobe" &&
+            args.some((arg) => arg.startsWith("stream=width,height,pix_fmt"))
+          )
             return {
               code: 0,
               stdout: JSON.stringify({

@@ -45,7 +45,17 @@ export interface DecodedFrameFacts {
   readonly height: number;
   /** ffmpeg's name of the decoded pixel format, or null when the probe did not say. */
   readonly pixFmt: string | null;
+  /** ffprobe's names of the stream's colour range, matrix, primaries, transfer and chroma siting, each absent when the probe did not say: what
+   *  a segmented export reads to know its clips are drawn alike (render.ts `drawsAlike`). */
+  readonly range?: string;
+  readonly space?: string;
+  readonly primaries?: string;
+  readonly transfer?: string;
+  readonly chroma?: string;
 }
+
+/** The colour facts {@link DecodedFrameFacts} may carry. */
+const COLOUR_FACTS = ["range", "space", "primaries", "transfer", "chroma"] as const;
 
 const isSide = (value: unknown): value is number =>
   typeof value === "number" && Number.isFinite(value) && value > 0 && value <= 65536;
@@ -88,9 +98,15 @@ export function decodedFrameBytes(facts: DecodedFrameFacts | null | undefined): 
 /** The facts a probe of a source gave, or null when they are not usable (the render's copy of a clip carries them as `decoded_frame`). */
 export function frameFactsOf(value: unknown): DecodedFrameFacts | null {
   if (!value || typeof value !== "object") return null;
-  const { width, height, pixFmt } = value as Record<string, unknown>;
+  const record = value as Record<string, unknown>;
+  const { width, height, pixFmt } = record;
   if (!isSide(width) || !isSide(height)) return null;
-  return { width, height, pixFmt: typeof pixFmt === "string" && pixFmt ? pixFmt : null };
+  const colour: Record<string, string> = {};
+  for (const key of COLOUR_FACTS) {
+    const said = record[key];
+    if (typeof said === "string" && said) colour[key] = said;
+  }
+  return { width, height, pixFmt: typeof pixFmt === "string" && pixFmt ? pixFmt : null, ...colour };
 }
 
 /** The frame threads each video input of one command may have so that together they hold at most {@link DECODER_SHARE} of `ceilingBytes`:
