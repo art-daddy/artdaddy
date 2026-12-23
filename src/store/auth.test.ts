@@ -1,13 +1,20 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../api/auth", () => ({ verifyAccess: vi.fn(), fetchProfile: vi.fn() }));
 vi.mock("../api/usage", () => ({ refreshUsage: vi.fn(), clearUsage: vi.fn() }));
 
 import { fetchProfile, verifyAccess, type Profile } from "../api/auth";
 import { apiBase, setApiBase } from "../api/config";
+import { SessionExpiredError, SessionRenewalUnavailableError } from "../api/http";
 import { identityChanged, identityEpoch } from "../api/identity";
+import {
+  __testing as sessionGate,
+  holdUntilVerified,
+  sessionHeld,
+  whenSessionVerified,
+} from "../api/sessionGate";
 import { clearUsage, refreshUsage } from "../api/usage";
-import { useAuth, verifiedAccount } from "./auth";
+import { useAuth, verifiedAccount, whenAccountKnown } from "./auth";
 
 const mockVerify = vi.mocked(verifyAccess);
 const mockProfile = vi.mocked(fetchProfile);
@@ -15,12 +22,13 @@ const mockRefresh = vi.mocked(refreshUsage);
 const mockClear = vi.mocked(clearUsage);
 
 beforeEach(() => {
-  useAuth.setState({ status: "checking", profile: null, profileFor: null });
+  useAuth.setState({ status: "checking", profile: null, profileFor: null, early: false });
   mockVerify.mockReset();
   mockProfile.mockReset();
   mockRefresh.mockReset();
   mockClear.mockReset();
   setApiBase(null);
+  sessionGate.reset();
 });
 
 describe("useAuth", () => {
@@ -147,5 +155,168 @@ describe("who /me says is signed in belongs to the server and the sign-in it was
     await a.land();
     useAuth.getState().markLocked();
     expect(verifiedAccount(apiBase(), identityEpoch())).toBeNull();
+  });
+});
+
+// An editor opened before its saved sign-in was confirmed (art-daddy/backlog#224, src/api/earlyStart.ts): the check's
+// answer is what lets the requests held for it go (src/api/sessionGate.ts), or fails them unsent.
+describe("the check's answer, in an editor opened before it", () => {
+  it("lets the held requests go when the server confirms the session", async () => {
+    holdUntilVerified();
+    const held = whenSessionVerified();
+    mockVerify.mockResolvedValue(true);
+    mockProfile.mockResolvedValue(null);
+    await useAuth.getState().verify();
+    await expect(held).resolves.toBeUndefined();
+    expect(sessionHeld()).toBe(false);
+  });
+
+  it("fails them unsent when the server refuses it", async () => {
+    holdUntilVerified();
+    const held = whenSessionVerified();
+    mockVerify.mockResolvedValue(false);
+    await useAuth.getState().verify();
+    await expect(held).rejects.toBeInstanceOf(SessionExpiredError);
+    expect(sessionHeld()).toBe(true);
+  });
+
+  it("fails them unsent when the server cannot be reached for it", async () => {
+    holdUntilVerified();
+    const held = whenSessionVerified();
+    mockVerify.mockRejectedValue(new Error("network"));
+    await useAuth.getState().verify();
+    await expect(held).rejects.toBeInstanceOf(SessionRenewalUnavailableError);
+    expect(sessionHeld()).toBe(true);
+  });
+
+  it("fails them when the saved session is found gone, or cannot be renewed for want of the server", async () => {
+    holdUntilVerified();
+    const gone = whenSessionVerified();
+    useAuth.getState().markLocked();
+    await expect(gone).rejects.toBeInstanceOf(SessionExpiredError);
+    const away = whenSessionVerified();
+    useAuth.getState().markOffline();
+    await expect(away).rejects.toBeInstanceOf(SessionRenewalUnavailableError);
+  });
+});
+
+// A verdict is about the session the check was asked under. One that lands after a sign-out, a sign-in or a change of
+// server says nothing about who is here now.
+describe("an answer that was out while the identity changed", () => {
+  function heldCheck() {
+    let answer!: (ok: boolean) => void;
+    let fail!: (error: Error) => void;
+    mockVerify.mockReturnValueOnce(
+      new Promise<boolean>((resolve, reject) => {
+        answer = resolve;
+        fail = reject;
+      }),
+    );
+    const done = useAuth.getState().verify();
+    return {
+      answer: async (ok: boolean) => {
+        answer(ok);
+        await done;
+      },
+      fail: async () => {
+        fail(new Error("network"));
+        await done;
+      },
+    };
+  }
+
+  it("does not sign in the person who signed out while it was out", async () => {
+    holdUntilVerified();
+    const check = heldCheck();
+    identityChanged(); // the sign-out, before it marks the app locked
+    await check.answer(true);
+    expect(useAuth.getState().status).toBe("checking");
+    expect(sessionHeld()).toBe(true);
+    expect(mockRefresh).not.toHaveBeenCalled();
+    expect(mockProfile).not.toHaveBeenCalled();
+    useAuth.getState().markLocked();
+    expect(useAuth.getState().status).toBe("locked");
+  });
+
+  it("does not call the app offline for a sign-in that came meanwhile", async () => {
+    const check = heldCheck();
+    identityChanged();
+    await check.fail();
+    expect(useAuth.getState().status).toBe("checking");
+  });
+
+  it("asks the new server again when the app was pointed at another one during the first check", async () => {
+    const check = heldCheck();
+    mockVerify.mockResolvedValueOnce(false);
+    setApiBase("https://other.example.test");
+    await check.answer(true);
+    await vi.waitFor(() => expect(useAuth.getState().status).toBe("locked"));
+    expect(mockVerify).toHaveBeenCalledTimes(2);
+  });
+});
+
+// What depends on whose account this is (an export's branding, src/timeline/render.ts) waits, in an editor opened
+// before the check, until the check has answered and /me has named the account.
+describe("whenAccountKnown", () => {
+  const named: Profile = {
+    user_id: "user_a",
+    email: "user_a@example.com",
+    display_name: "user_a",
+    image_url: "",
+    metered: true,
+  };
+  const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+  afterEach(() => vi.useRealTimers());
+
+  it("waits for the check and then for /me to name the account", async () => {
+    useAuth.setState({ early: true });
+    let answerMe!: (p: Profile | null) => void;
+    mockVerify.mockResolvedValue(true);
+    mockProfile.mockReturnValue(new Promise((resolve) => (answerMe = resolve)));
+    let known = false;
+    void whenAccountKnown(10_000).then(() => (known = true));
+    await tick();
+    expect(known).toBe(false);
+    const check = useAuth.getState().verify();
+    await vi.waitFor(() => expect(mockProfile).toHaveBeenCalled());
+    await tick();
+    expect(useAuth.getState().status).toBe("unlocked");
+    expect(known).toBe(false);
+    answerMe(named);
+    await check;
+    await vi.waitFor(() => expect(known).toBe(true));
+  });
+
+  it("goes on without it when nothing has answered in time", async () => {
+    vi.useFakeTimers();
+    useAuth.setState({ early: true });
+    let known = false;
+    void whenAccountKnown(10_000).then(() => (known = true));
+    await vi.advanceTimersByTimeAsync(9_999);
+    expect(known).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(known).toBe(true);
+  });
+
+  it("goes on at once when what waits is cancelled", async () => {
+    useAuth.setState({ early: true });
+    const cancel = new AbortController();
+    let known = false;
+    void whenAccountKnown(10_000, cancel.signal).then(() => (known = true));
+    await tick();
+    expect(known).toBe(false);
+    cancel.abort();
+    await tick();
+    expect(known).toBe(true);
+  });
+
+  it("goes on at once when the check has answered that nobody is signed in", async () => {
+    useAuth.setState({ early: true });
+    let known = false;
+    void whenAccountKnown(10_000).then(() => (known = true));
+    useAuth.getState().markLocked();
+    await tick();
+    expect(known).toBe(true);
   });
 });

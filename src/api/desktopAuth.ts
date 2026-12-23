@@ -19,6 +19,7 @@ import { apiBase } from "./config";
 import { SessionRenewalUnavailableError } from "./http";
 import { identityChanged } from "./identity";
 import { noteServerAnswered } from "./serverContact";
+import { clearSignInHint } from "./signInHint";
 
 const DESKTOP_AUTH_URL = "https://artdaddy.app/auth";
 const DEEP_LINK_PREFIX = "artdaddy://auth/callback";
@@ -147,6 +148,15 @@ let storedSession: boolean | null = null;
 let sessionGeneration = 0;
 let refreshBlocked = false;
 let keychainMutation: Promise<void> = Promise.resolve();
+/** The account an editor opened before its session was confirmed belongs to (src/api/earlyStart.ts), until a session
+ *  becomes current. A renewal that brings back anyone else's session is not taken. */
+let expectedAccount: string | null = null;
+
+/** The editor opened for `account` before its saved session was renewed: the renewal must bring back that account's
+ *  session, or none (art-daddy/backlog#224). */
+export function expectSessionOf(account: string | null): void {
+  expectedAccount = account || null;
+}
 
 function mutateKeychain<T>(run: () => Promise<T>): Promise<T> {
   const started = keychainMutation.then(run, run);
@@ -269,6 +279,9 @@ export async function startDesktopSignIn(): Promise<Outcome> {
   // This is the explicit way out of a signed-out state. It invalidates any old refresh result
   // while the browser owns the new authentication attempt.
   sessionGeneration += 1;
+  // Whoever signs in now may be someone else: the next start opens the editor only once a session is confirmed again.
+  expectedAccount = null;
+  clearSignInHint();
   identityChanged();
   const { verifier, challenge } = await generatePkcePair();
   const state = generateState();
@@ -389,6 +402,7 @@ async function commitTokens(
     if (sessionGeneration !== expectedGeneration) return false;
     accessToken = tokens.access_token;
     storedSession = true;
+    expectedAccount = null;
     const life = lifetimeMs(tokens);
     tokenLife =
       life === null ? null : { wallAt: Date.now(), monoAt: performance.now(), lifetimeMs: life };
@@ -621,6 +635,7 @@ async function refreshDesktopSessionOnce(
         return true;
       });
       if (cleared) {
+        clearSignInHint();
         reportAuthStep("refresh", { ok: false, reason: "rejected" });
         return { status: "invalid", hasStoredSession: false };
       }
@@ -629,12 +644,42 @@ async function refreshDesktopSessionOnce(
     if (!res.ok) return unavailable("server_error");
     const tokens = (await res.json()) as TokenReply;
     if (sessionGeneration !== expectedGeneration) return superseded();
+    // The editor opened for one account and this is someone else's session (art-daddy/backlog#224): it is not taken,
+    // so nothing asked for the first account can go out under it, and the sign-in screen comes up. The saved token was
+    // spent by this renewal, so it goes too.
+    const renewedFor = claimsOf(tokens.access_token).sub;
+    if (expectedAccount !== null && renewedFor !== expectedAccount) {
+      clearSignInHint();
+      const dropped = await mutateKeychain(async () => {
+        if (sessionGeneration !== expectedGeneration) return false;
+        accessToken = null;
+        tokenLife = null;
+        desiredRefreshToken = null;
+        storedSession = false;
+        try {
+          const current = await withTimeout(
+            invoke("load_refresh_token") as Promise<string | null>,
+            KEYCHAIN_TIMEOUT_MS,
+          );
+          if (current === stored)
+            await withTimeout(invoke("clear_refresh_token", undefined), KEYCHAIN_TIMEOUT_MS);
+        } catch {
+          // What it still holds was spent by this renewal: the next renewal is refused and clears it then.
+        }
+        return true;
+      });
+      if (!dropped) return superseded();
+      reportAuthStep("refresh", { ok: false, reason: "error" });
+      return { status: "invalid", hasStoredSession: false };
+    }
     if (await commitTokens(tokens, expectedGeneration)) {
       // Whoever's session this is has signed in on this machine before, which an app that predates the flag
       // never recorded.
       markSignedInBefore();
       return { status: "refreshed", hasStoredSession: true };
     }
+    // The renewal spent the saved token and its successor could not be saved: the next start is not opened early.
+    clearSignInHint();
     return unavailable("not_saved");
   } catch {
     // Before a saved token was read, this is the keychain (it did not answer, or refused); after, it is a reply
@@ -652,6 +697,8 @@ export async function signOutDesktop(): Promise<void> {
   // keychain write that may already be in flight. Sign-out is the final session mutation.
   refreshBlocked = true;
   sessionGeneration += 1;
+  expectedAccount = null;
+  clearSignInHint();
   // Whatever was granted to this account (billing, the computer's hash) ends here, before the first await: nothing of
   // it may run while the sign-out is still clearing the keychain (src/api/identity.ts).
   identityChanged();

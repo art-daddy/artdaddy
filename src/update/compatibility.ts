@@ -106,7 +106,9 @@ export const useCompatibility = create<CompatibilityState>((set) => ({
     const controller = new AbortController();
     let timeout: ReturnType<typeof setTimeout> | undefined;
     let started = false;
-    set({ status: "checking", error: null });
+    // An editor that opened on this build's receipt stays open while the check runs (art-daddy/backlog#224): only its
+    // answer moves it, to "required" or back to "allowed".
+    if (!(openedOnReceipt && alreadyAllowed)) set({ status: "checking", error: null });
     try {
       beginCheck(cacheKey, alreadyAllowed);
       started = true;
@@ -182,6 +184,29 @@ export function markUpdateRequired(): void {
 
 export function compatibilityAllowsWork(): boolean {
   return platform.name !== "tauri" || useCompatibility.getState().status === "allowed";
+}
+
+let openedOnReceipt = false;
+
+/** Allow work at once on the receipt a check of this very build on this server left (the server said it is supported),
+ *  so the editor can open before the session and the build are checked again (art-daddy/backlog#224). True when it did.
+ *  The receipt is what an offline start already trusts; the check still runs once the session settles, and a "required"
+ *  answer takes the editor away as it does today. No receipt (a new build, another server, one that was refused, or
+ *  storage that cannot be read): false, and nothing changes. Desktop only. */
+export function allowFromReceipt(): boolean {
+  if (platform.name !== "tauri") return false;
+  const cacheKey = key();
+  let receipt: SavedCompatibility | null;
+  try {
+    receipt = saved(cacheKey);
+  } catch {
+    return false;
+  }
+  if (receipt?.supported !== true || requiredBuilds.has(cacheKey)) return false;
+  supportedBuilds.add(cacheKey);
+  openedOnReceipt = true;
+  useCompatibility.setState({ status: "allowed", error: null });
+  return true;
 }
 
 export class ClientUpdateRequiredError extends ArtDaddyError {

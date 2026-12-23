@@ -25,7 +25,7 @@ import { undecodableImageReason } from "../tools/imageDims";
 import { runProjectMutation } from "../tools/coordinator";
 import { useExportJob } from "../store/exportJob";
 import { fetchExportPolicy } from "../api/auth";
-import { isSignedOutGate, useAuth } from "../store/auth";
+import { isSignedOutGate, useAuth, whenAccountKnown } from "../store/auth";
 import { compileAnim, sampleAnim } from "./anim";
 import { brandRatio, endcardFile, watermarkFile, type Branding } from "./branding";
 import { brandingChoice, MARK_CORNER, markPlacement } from "./brandingChoice";
@@ -955,6 +955,9 @@ export async function bundledBrandDir(): Promise<string | null> {
   return _brandDirCache;
 }
 
+/** The longest an export's branding waits for the account of an editor opened before its session was confirmed. */
+const ACCOUNT_WAIT_MS = 10_000;
+
 /** The watermark + end card for a canvas, recovering missing assets before an explicit
  *  unbranded fallback. Working renders never call this deliverable preflight. */
 export async function exportBranding(
@@ -963,6 +966,10 @@ export async function exportBranding(
   canvas: { width: number; height: number },
   cancel: AbortSignal | undefined,
 ): Promise<{ branding: Branding | null; warning?: string }> {
+  // An editor that opened before its saved session was confirmed does not know whose export this is until the check
+  // answers: the account's choice of branding waits for that, briefly, and then goes on with what is known.
+  await whenAccountKnown(ACCOUNT_WAIT_MS, cancel);
+  if (cancel?.aborted) return { branding: null };
   const account = useAuth.getState().profile;
   // The account's export policy is asked first, because it decides what the export carries (art-daddy/backlog#12): a part the person turned
   // off on a paid plan is neither looked for nor waited on. No answer, an answer that comes after the account changed, or a sign-out on the

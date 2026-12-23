@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
 
 import App from "./App";
+import { decideEarlyStart } from "./api/earlyStart";
 import { initSentry, Sentry } from "./observability/sentry";
 import { installCrashWatch } from "./observability/crashWatch";
 import { installGlobalErrorHandlers } from "./observability/globalErrors";
@@ -12,6 +13,9 @@ import "./index.css";
 
 // The first thing the app's own code does: the launch marker says how long the start took from here (startupTiming.ts).
 beginStartupTiming();
+// Whether the editor opens before the saved sign-in is confirmed (art-daddy/backlog#224). Before anything below can
+// send a request, so the first one of the process already waits for the confirmation when it does.
+decideEarlyStart();
 
 // The caption families are bundled, not installed: any canvas that draws text on
 // THIS thread (thumbnails, the non-worker rasterize path) needs them registered

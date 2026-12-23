@@ -7,6 +7,7 @@ import { DEVICE_HEADER, deviceHash, devicePermit } from "./device";
 import { settledWithin } from "../lib/settledWithin";
 import { noteFailedRequest, noteFailedResponse } from "../observability/paidCallFailures";
 import { platform } from "../platform";
+import { sessionHeld, whenSessionVerified } from "./sessionGate";
 
 type TokenProvider = () => Promise<string | null>;
 let clerkTokenProvider: TokenProvider | null = null;
@@ -59,9 +60,20 @@ export async function authedFetch(
   init: RequestInit = {},
   send: Send = (u, i) => fetch(u, i),
 ): Promise<Response> {
+  return sendNoting(url, init, send, true);
+}
+
+/** `held`: the request waits for the saved session to be confirmed when the editor opened before that (./sessionGate.ts).
+ *  Only the confirmation itself (verifyAccess) goes without waiting. */
+async function sendNoting(
+  url: string,
+  init: RequestInit,
+  send: Send,
+  held: boolean,
+): Promise<Response> {
   let res: Response;
   try {
-    res = await sendRenewing(url, init, send);
+    res = await sendRenewing(url, init, send, held);
   } catch (error) {
     noteFailedRequest(url, error);
     throw error;
@@ -70,8 +82,15 @@ export async function authedFetch(
   return res;
 }
 
-async function sendRenewing(url: string, init: RequestInit, send: Send): Promise<Response> {
+async function sendRenewing(
+  url: string,
+  init: RequestInit,
+  send: Send,
+  held: boolean,
+): Promise<Response> {
   const attempt = async () => {
+    // Before the token is even asked for: one that is read only after the confirmation is the one the server confirmed.
+    if (held && sessionHeld()) await whenSessionVerified(init.signal);
     const token = await getAccessToken();
     // The computer's hash goes only where the server asked for it (src/api/device.ts: off until then, and the desktop
     // is not even asked), only with a session, and only to that server. The permission is checked again after the
@@ -105,7 +124,8 @@ async function sendRenewing(url: string, init: RequestInit, send: Send): Promise
  *  - network error / other (e.g. Clerk verification temporarily unavailable
  *    server-side) -> throws (can't currently tell -> offline, not locked). */
 export async function verifyAccess(): Promise<boolean> {
-  const res = await authedFetch(`${apiBase()}/auth/verify`);
+  // The one request that does not wait for the confirmation: it is the confirmation.
+  const res = await sendNoting(`${apiBase()}/auth/verify`, {}, (u, i) => fetch(u, i), false);
   if (res.status === 401) return false;
   if (res.status === 404) return true; // server has no gate endpoint -> open
   if (!res.ok) throw new Error(`verify ${res.status}`);

@@ -9,6 +9,7 @@ import { create } from "zustand";
 import { fetchProfile, verifyAccess, type Profile } from "../api/auth";
 import { apiBase } from "../api/config";
 import { identityEpoch } from "../api/identity";
+import { sessionSettled } from "../api/sessionGate";
 import { clearUsage, refreshUsage } from "../api/usage";
 
 export type AuthStatus = "checking" | "unlocked" | "locked" | "offline";
@@ -31,6 +32,10 @@ interface AuthState {
    *  `offline`: it is what separates "you are signed in, the server is down" from
    *  "we have no idea who you are". */
   hasStoredSession: boolean;
+  /** This process opened the editor before the saved session was confirmed (src/api/earlyStart.ts). Set once, before
+   *  the first render, and never cleared: AuthProvider keeps the editor mounted for the whole process, and when the
+   *  sign-in screen is needed it takes the editor's place while the editor is kept, hidden, underneath. */
+  early: boolean;
   /** Re-verify the current session against the server. */
   verify: () => Promise<void>;
   /** A live 401 (rotated / revoked token) calls this. */
@@ -45,19 +50,34 @@ export const useAuth = create<AuthState>((set) => ({
   profile: null,
   profileFor: null,
   hasStoredSession: false,
+  early: false,
   verify: async () => {
     // Who /me names is the account of the server this check asks and of the sign-in it starts under: an answer that
     // lands after a sign-out, a sign-in or a change of server is about someone else by then, and is not kept.
     const asked: ProfileScope = { server: apiBase(), epoch: identityEpoch() };
+    // The same holds for the verdict itself: a check that was out while the person signed out (or in, or the server
+    // changed) says nothing about who is here now, and whatever changed the identity settles the status itself.
+    const stale = () => asked.server !== apiBase() || asked.epoch !== identityEpoch();
+    // A sign-in or a sign-out settles the status itself; a change of server does not, so a first check that was out
+    // when the app was pointed elsewhere is asked again of the new server rather than leaving the start unanswered.
+    const dropped = () => {
+      if (asked.server !== apiBase() && useAuth.getState().status === "checking")
+        void useAuth.getState().verify();
+    };
     // ONLY the gate check decides the status. A failure loading the profile or the balance is
     // cosmetic and must never read as "the server is unreachable" and lock the app.
     let ok: boolean;
     try {
       ok = await verifyAccess();
     } catch {
+      if (stale()) return dropped();
+      sessionSettled("unreachable");
       set({ status: "offline" }); // server unreachable — local editing still works
       return;
     }
+    if (stale()) return dropped();
+    // Requests held for the confirmation go first, so the profile and the balance read below are not queued behind it.
+    sessionSettled(ok ? "verified" : "refused");
     set({ status: ok ? "unlocked" : "locked" });
     // The balance belongs to the identity, so every transition that changes who
     // we are must move it — not just the meter's mount. Signing in mid-session
@@ -78,10 +98,14 @@ export const useAuth = create<AuthState>((set) => ({
     }
   },
   markLocked: () => {
+    sessionSettled("refused");
     set({ status: "locked", profile: null, profileFor: null, hasStoredSession: false });
     clearUsage();
   },
-  markOffline: () => set({ status: "offline" }),
+  markOffline: () => {
+    sessionSettled("unreachable");
+    set({ status: "offline" });
+  },
   setStoredSession: (has) => set({ hasStoredSession: has }),
 }));
 
@@ -118,4 +142,30 @@ export function isSignedOutGate(
 ): boolean {
   if (E2E_AUTH_BYPASS) return false;
   return s.status === "locked" || (s.status === "offline" && !s.hasStoredSession);
+}
+
+/** An editor that opened before its saved session was confirmed (src/api/earlyStart.ts) does not know whose account it
+ *  works for until the check answers and /me names it. What depends on that (an export's branding) waits for it, for
+ *  at most `ms` or until `signal` aborts, and then goes on with what is known. Never rejects. Anywhere else, and once
+ *  the check has answered, it resolves at once. */
+export function whenAccountKnown(ms: number, signal?: AbortSignal): Promise<void> {
+  const unknown = (s: AuthState) =>
+    s.status === "checking" || (s.status === "unlocked" && s.profile === null);
+  const now = useAuth.getState();
+  if (!now.early || now.status !== "checking" || signal?.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let unsubscribe = () => {};
+    const finish = () => {
+      clearTimeout(timer);
+      unsubscribe();
+      signal?.removeEventListener("abort", finish);
+      resolve();
+    };
+    timer = setTimeout(finish, ms);
+    unsubscribe = useAuth.subscribe((s) => {
+      if (!unknown(s)) finish();
+    });
+    signal?.addEventListener("abort", finish, { once: true });
+  });
 }
