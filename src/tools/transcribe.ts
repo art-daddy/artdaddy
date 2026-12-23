@@ -1950,7 +1950,9 @@ export async function ensureLaunchModel(
  *  language, or when it failed: this request then makes its own run, as it would have. Its caller leaving while it waits
  *  ends this request as cancelled and leaves the run alone, which was never this request's; the person's Cancel of that
  *  run ends this request as stopped, as it ends every request that joined it (they saw one run, and pressed Cancel on
- *  it). */
+ *  it). A run a Cancel of the model's download ended is no answer either ({@link ridden}): this request makes its own,
+ *  and its own ask decides there. That run is the engine it waits for, so it gives its place in the work gate back
+ *  meanwhile, as a request that rides a run of its own key does ({@link riding}). */
 async function heardByDetection(
   ctx: ClientToolContext,
   keys: Awaited<ReturnType<typeof transcriptKeys>>,
@@ -1958,7 +1960,13 @@ async function heardByDetection(
   if (!keys.detected) return null;
   const going = inflight.get(joinKeyOf(keys.detected.out, await filterMayHear(ctx)));
   if (!going) return null;
-  const failure = await failureOrLeft(going, ctx.signal);
+  const wait = ctx.wordsHold;
+  wait?.drop();
+  // Taken again the moment that run ends, before its owner gives back its turn, as riding does.
+  const failure = await failureOrLeft(
+    ridden(going).finally(() => wait?.take()),
+    ctx.signal,
+  );
   if (failure === LEFT) throw new Error("transcription cancelled");
   if (isSpeechCancelled(failure)) throw failure;
   const data = await firstCached(ctx, readKeys(keys));
