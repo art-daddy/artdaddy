@@ -88,13 +88,65 @@ let queuedSeq = 0;
 let ownerSeq = 0;
 
 /** The transcription queue's clock, in milliseconds that only move forward: when a file joined the queue (what its due
- *  time counts from, transcriptOrder.ts) and when its length was read. */
+ *  time counts from, transcriptOrder.ts). */
 const queueNow = (): number =>
   typeof performance !== "undefined" ? performance.now() : Date.now();
-/** How long a length read for the order may also choose a run, in milliseconds. What a run holds and how a whole
- *  file is planned (runWhisper's boundary) go by lengths asked for at the pick: one the order read less than this
- *  long ago stands for it, and an older one, or one that could not be told, is asked for again. */
-const LENGTH_FRESH_MS = 60_000;
+
+/** How long ONE read of a file's length may take, in milliseconds: the path lookup, the file's size and time written,
+ *  and ffprobe of its header, all within it. A read that has not answered by then counts as a length nobody could
+ *  tell, which never keeps a file from running (art-daddy/backlog#1081). On the build PC at full load ffprobe answered
+ *  in about 0.1 s, and 3.2 s for its first start; ten seconds is three times that, and a drive that has not answered
+ *  by then (asleep, unplugged, a share that went away) is treated as not answering. */
+const LENGTH_READ_LIMIT_MS = 10_000;
+let lengthReadLimitMs = LENGTH_READ_LIMIT_MS;
+/** Test hook: the limit of one length read (null puts the real one back). */
+export function __setLengthReadLimit(ms: number | null): void {
+  lengthReadLimitMs = ms ?? LENGTH_READ_LIMIT_MS;
+}
+/** How many lengths are read for the order at once while the queue waits. */
+const HINT_READS_AT_ONCE = 2;
+/** How many measured lengths are kept, by the file's identity. */
+const MEASURED_KEEP = 2000;
+
+/** One read of a file's length: the path it was read at, its seconds (null when they cannot be told) and whether the
+ *  read answered, did not answer within its limit (`late`), or was stopped because its project closed or its queue was
+ *  dropped. */
+interface LengthRead {
+  abs: string | null;
+  seconds: number | null;
+  state: "answered" | "late" | "stopped";
+}
+
+/** `work`, or a rejection once `signal` aborts first: what a read that cannot be stopped (a path lookup on a drive that
+ *  went away) is waited for. */
+function within<T>(work: Promise<T> | T, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) return Promise.reject(new Error("no answer in time"));
+  return new Promise<T>((resolve, reject) => {
+    const stop = (): void => reject(new Error("no answer in time"));
+    signal.addEventListener("abort", stop, { once: true });
+    Promise.resolve(work).then(
+      (value) => {
+        signal.removeEventListener("abort", stop);
+        resolve(value);
+      },
+      (err: unknown) => {
+        signal.removeEventListener("abort", stop);
+        reject(err);
+      },
+    );
+  });
+}
+
+/** A file's identity for a length measured of it: its path, its size and when it was written. A file written over has
+ *  another, so it is measured again. Null when the store cannot tell both (nothing measured of it is kept). */
+function identityOf(
+  abs: string,
+  stamp: { size: number; mtimeMs: number | null } | null,
+): string | null {
+  if (!stamp || !Number.isFinite(stamp.size) || stamp.mtimeMs === null) return null;
+  if (!Number.isFinite(stamp.mtimeMs)) return null;
+  return `${abs}\u0000${stamp.size}\u0000${stamp.mtimeMs}`;
+}
 
 // Media imported BY REFERENCE lives wherever the user keeps it, so neither pass may require
 // a path inside the project. Requiring `library/` here is why an externally-referenced clip
@@ -221,10 +273,28 @@ export class IndexCoordinator {
    *  `asked` count from. */
   private jobSeq = 0;
   private askSeq = 0;
-  /** What each queued file measured, by its source: its length in seconds (null when it could not be told), which
-   *  the order reads, the path it was measured at and when (the queue's clock). Kept for the session: the order may
-   *  read an old length, and a run asks for it again ({@link lengthFor}). */
-  private readonly lengths = new Map<string, { abs: string; seconds: number | null; at: number }>();
+  /** The length each queued file was last read at, by its source (null when it could not be told): a hint, which only
+   *  the order reads ({@link ordered}). What a run holds, and whether a file is left for later, go by the length read
+   *  when its run is chosen ({@link takeBatch}). */
+  private readonly lengths = new Map<string, number | null>();
+  /** The lengths measured, by the file's identity ({@link identityOf}): a read at the pick takes one only of the file
+   *  as it is then. Newest last. */
+  private readonly measured = new Map<string, number>();
+  /** The sources whose read did not answer within its limit: not read again, for the order or at a pick; each runs as a
+   *  length nobody could tell. */
+  private readonly slowReads = new Set<string>();
+  /** The sources whose length is being read for the order now. */
+  private readonly hinting = new Set<string>();
+  /** True while the queue waits for its turn past the moment it asked: the only time lengths are read for the order. */
+  private hintsOn = false;
+  /** The runner and modules the drain reads lengths with, once it has them. */
+  private tools: Ready | null = null;
+  /** Stops every length read under way: aborted when the project closes or the queue is dropped, then replaced. */
+  private reads = new AbortController();
+  /** Wakes a run being chosen when a file is asked for: it stops waiting for lengths. */
+  private askWake: (() => void) | null = null;
+  /** The paths whose length was told to the boundary of `runWhisper` for the run under way: forgotten when it ends. */
+  private readonly notedNow: string[] = [];
   /** The files the open timeline's clips use, by {@link absKey}, as the last sweep that read the library saw them:
    *  the order takes them sooner than the rest of the library. */
   private onTimeline = new Set<string>();
@@ -461,6 +531,12 @@ export class IndexCoordinator {
     this.deferredQ.length = 0;
     this.loudQ.length = 0;
     this.lengths.clear();
+    this.measured.clear();
+    this.slowReads.clear();
+    this.hinting.clear();
+    this.hintsOn = false;
+    this.stopReads();
+    this.askWake?.();
     this.onTimeline = new Set();
     this.waitingChip = null;
     this.parked.clear();
@@ -494,7 +570,11 @@ export class IndexCoordinator {
     // A request for it, whole, is the person's or the assistant's own ask: it is no longer left for later.
     const held = this.deferredQ.findIndex((j) => txKey(j) === key);
     const left = held >= 0 ? this.deferredQ.splice(held, 1)[0] : undefined;
-    const before = queued ?? left;
+    // One that waits for its file to come back, or that the engine's failure to start took out, keeps its place too:
+    // the ask stands for it (art-daddy/backlog#1081).
+    const dropped = this.droppedByEngine.findIndex((j) => txKey(j) === key);
+    const kept = dropped >= 0 ? this.droppedByEngine.splice(dropped, 1)[0] : undefined;
+    const before = queued ?? left ?? kept ?? this.parked.get(key)?.job;
     this.seen.add(key);
     this.txQ.push({
       source,
@@ -505,6 +585,7 @@ export class IndexCoordinator {
       queuedAt: before?.queuedAt ?? queueNow(),
       asked: before?.asked ?? ++this.askSeq,
     });
+    this.askWake?.();
     this.relabelWaiting();
     if (!this.txRunning) void this.drainTranscripts();
     return true;
@@ -578,6 +659,7 @@ export class IndexCoordinator {
       return;
     }
     this.txQ.push({ source, language: "", seq: ++this.jobSeq, queuedAt: queueNow(), asked: null });
+    this.readHints();
     if (!this.txRunning) void this.drainTranscripts();
   }
   /** A failed job is REPORTED, not swallowed, and retried a bounded number of times.
@@ -903,6 +985,7 @@ export class IndexCoordinator {
       // A crashed page's transcription still at work holds the whisper turn, but only once this page
       // has taken it over: before that, no turn here would wait for it (4i).
       await ready.mods.adoptTranscriptions();
+      this.tools = ready;
       while (!this.disposed && !this.engineDown) {
         // What the planner reads may have changed since a file was left for the parts a request uses (a
         // hold on the chip that lapsed, a pace this PC measured): only then does it get another look.
@@ -911,17 +994,21 @@ export class IndexCoordinator {
         // The server's switches are asked for beside the work, never waited for: the answer can land while this
         // waits for its turn, so a batch is chosen by switches that are at most about ten minutes old.
         void refreshExportFlags();
-        // The order reads the files' lengths: the first ones not measured yet are, before the turn, so that what
-        // waits for it (the chip, a tool asking where a file stands) is told the order the turn will take.
-        await this.measureQueue(ctx, ready.mods);
-        if (this.disposed || this.engineDown) break;
         // One background whisper in the app at a time, and none starts while an export is queued
         // or running or a look's whisper runs. Closed while it waits: dropped with the queue.
         const waiting = this.showWaiting();
+        // While it waits, the lengths the order lacks are read beside it, and the order is planned again as each
+        // arrives (art-daddy/backlog#1081). Never before the turn: a turn that comes at once is not held for them.
+        const hints = setTimeout(() => {
+          this.hintsOn = true;
+          this.readHints();
+        }, 0);
         let release: (() => void) | null;
         try {
           release = await backgroundTurn("whisper", this.ac.signal);
         } finally {
+          clearTimeout(hints);
+          this.hintsOn = false;
           waiting();
         }
         if (!release) break;
@@ -932,6 +1019,8 @@ export class IndexCoordinator {
           await this.runJobs(ctx, ready.mods, batch);
         } finally {
           this.txCurrent.clear();
+          // What was told to the boundary of `runWhisper` was for this run only.
+          for (const abs of this.notedNow.splice(0)) noteAudioLength(abs, null);
           release();
         }
       }
@@ -1000,9 +1089,10 @@ export class IndexCoordinator {
     }
   }
 
-  /** The chip's waiting entry names the file that comes first now: a request, a new file or a clip placed on the
-   *  timeline can come before the one it named. */
+  /** The chip's waiting entry names the file that comes first now: a request, a new file, a clip placed on the
+   *  timeline or a length just read can come before the one it named. What the order now lacks is read too. */
   private relabelWaiting(): void {
+    this.readHints();
     const chip = this.waitingChip;
     if (!chip || this.disposed) return;
     try {
@@ -1026,71 +1116,138 @@ export class IndexCoordinator {
         queuedAt: job.queuedAt,
         asked: job.asked,
         onTimeline: this.onTimeline.has(this.absKey(job.source)),
-        seconds: this.lengths.get(job.source)?.seconds ?? null,
+        seconds: this.lengths.get(job.source) ?? null,
         job,
       })),
     ).map((item) => item.job);
   }
 
-  /** Measure the files that come first in the order and whose length is not known yet, at most BATCH_LOOKAHEAD of
-   *  them a run, so that the order can read their lengths. A request's own job (a window, or a file somebody waits
-   *  for) goes first and alone whatever its length, and a file the session keeps out does not run, so neither is
-   *  measured here. Never throws. */
-  private async measureQueue(ctx: ClientToolContext, mods: IndexModules): Promise<void> {
-    const todo = this.ordered()
-      .filter(
-        (job) =>
-          !job.urgent &&
-          !job.window &&
-          !this.lengths.has(job.source) &&
-          !this.keptOutThisSession(job),
-      )
-      .slice(0, BATCH_LOOKAHEAD);
-    if (todo.length === 0) return;
-    await Promise.all(todo.map((job) => this.lengthOf(ctx, mods, job)));
+  /** Read, beside the queue, the lengths the order lacks for the files that come first in it (at most
+   *  BATCH_LOOKAHEAD of them, a few at once), only while the queue waits for its turn: each that arrives plans the
+   *  order again ({@link relabelWaiting}). A hint and nothing more: nothing waits for it, and what a run holds is read
+   *  again when the run is chosen. A file somebody waits for (or a part of one) needs no length, a file the session
+   *  keeps out does not run, and one whose drive did not answer is not asked again for the order. */
+  private readHints(): void {
+    const tools = this.tools;
+    if (!this.hintsOn || !tools || this.disposed || this.engineDown) return;
+    for (const job of this.ordered().slice(0, BATCH_LOOKAHEAD)) {
+      if (this.hinting.size >= HINT_READS_AT_ONCE) return;
+      const source = job.source;
+      if (job.urgent || job.window || this.lengths.has(source) || this.hinting.has(source))
+        continue;
+      if (this.slowReads.has(source) || this.keptOutThisSession(job)) continue;
+      this.hinting.add(source);
+      void this.readLength(tools.runner, tools.mods, source).then((read) => {
+        this.hinting.delete(source);
+        if (this.disposed) return;
+        this.hear(source, read);
+        this.relabelWaiting();
+      });
+    }
+  }
+
+  /** What a read tells the order: the length it read, or that the file's drive did not answer in time. */
+  private hear(source: string, read: LengthRead): void {
+    if (read.state === "stopped") return;
+    if (read.state === "late") {
+      this.slowReads.add(source);
+      return;
+    }
+    this.slowReads.delete(source);
+    this.lengths.set(source, read.seconds);
   }
 
   /** The jobs of the next run: the one that comes first in the order (transcriptOrder.ts), and the clips after it
-   *  that share its run of the engine (transcribeBatch.ts). They leave the queue as they are taken. Never throws. */
+   *  that share its run of the engine (transcribeBatch.ts). They leave the queue as they are taken. Never throws.
+   *
+   *  A file somebody waits for (or a part of one) is taken at once, and alone: no length is read before it. For any
+   *  other, what decides (the cap that leaves a whole file for later, what shares its run) is the length of each file
+   *  as it is now, read here, after the turn, each read within its own limit; one that does not answer is a length
+   *  nobody could tell, which runs, alone, and is not read again. A file asked for while they are read stops the wait
+   *  and goes first. */
   private async takeBatch(ctx: ClientToolContext, mods: IndexModules): Promise<TxJob[]> {
+    // What this pick read, by job: each file is read once in it, so choosing again after a length moved the order
+    // reads only what it had not read, and settles.
+    const readOf = new Map<TxJob, LengthRead>();
     for (;;) {
       const order = this.ordered();
       const head = order[0];
       if (!head || this.disposed || this.engineDown) return [];
+      if (head.urgent || head.window) return this.take([head]);
       // A file the person stopped, or the live check did, rides along in nobody's run: the head is checked
       // below (and leaves the queue), and the clips after it that are kept out are left where they are, to
       // be checked as the head when their turn comes. A batch would otherwise start them again (F2).
-      const ahead = order
-        .slice(0, BATCH_LOOKAHEAD)
-        .filter((job, i) => i === 0 || !this.keptOutThisSession(job));
+      const ahead = this.followers(order);
       const flags = ahead.map(flagsOf);
-      // Only what could share the head's run is worth measuring; the rest stay where they are.
-      const seconds = await Promise.all(
-        ahead.map((job, i) =>
-          couldShare(flags[0], flags[i]) ? this.lengthFor(ctx, mods, job) : null,
-        ),
+      // Only what could share the head's run is worth measuring, and not a file whose drive did not answer before:
+      // it runs as a length nobody could tell. A head the session keeps out leaves the queue whatever its length.
+      const todo = ahead.filter(
+        (job, i) =>
+          !readOf.has(job) &&
+          !this.slowReads.has(job.source) &&
+          (i === 0 ? !this.keptOutThisSession(job) : couldShare(flags[0], flags[i])),
       );
-      if (this.disposed || this.engineDown) return [];
-      // A clip somebody asked for while the lengths were being read goes first, and alone; so does a file that a
-      // length just read brings first. A pass asks again only for a length that was old or could not be told, so
-      // this settles.
-      if (this.ordered()[0] !== head) continue;
+      if (todo.length > 0) {
+        const reads = todo.map((job) => this.readLength(ctx.runner, mods, job.source));
+        let wake!: () => void;
+        const asked = new Promise<null>((resolve) => (wake = () => resolve(null)));
+        this.askWake = wake;
+        const got = await Promise.race([Promise.all(reads), asked]);
+        if (this.askWake === wake) this.askWake = null;
+        if (this.disposed || this.engineDown) return [];
+        // Somebody asked for a file while the lengths were read: it goes first, now, and what was being read is let be.
+        if (got === null) {
+          void Promise.all(reads).then((late) => {
+            if (!this.disposed) late.forEach((read, i) => this.hear(todo[i].source, read));
+          });
+          continue;
+        }
+        got.forEach((read, i) => {
+          this.hear(todo[i].source, read);
+          readOf.set(todo[i], read);
+        });
+        // A length just read can bring another file first, or change which clips come after it: the run is chosen
+        // again by the order as it is now.
+        continue;
+      }
       // A whole file that this PC would take longer than the cap for is not started by itself: it leaves the
       // queue (the next file is the head now) and is neither a failure nor a reason to wait.
-      if (this.heldBack(head, seconds[0])) continue;
+      if (this.heldBack(head, readOf.get(head)?.seconds ?? null)) continue;
       const picks = pickBatch(
-        flags.map((f, i) => ({ ...f, seconds: seconds[i] })),
+        ahead.map((job, i) => ({ ...flags[i], seconds: readOf.get(job)?.seconds ?? null })),
         batchAudioCapSeconds(readPace()),
       );
-      const taken: TxJob[] = [];
-      for (const i of picks) {
-        const at = this.txQ.indexOf(ahead[i]);
-        if (at < 0) continue;
-        this.txQ.splice(at, 1);
-        taken.push(ahead[i]);
+      const taken = picks.map((i) => ahead[i]);
+      // The boundary of `runWhisper` plans a whole file by the length read here, and never probes: it is told it for
+      // this run only, and one that could not be told is no length at all there either.
+      for (const job of taken) {
+        const read = readOf.get(job);
+        if (!read?.abs) continue;
+        noteAudioLength(read.abs, read.seconds);
+        if (read.seconds !== null) this.notedNow.push(read.abs);
       }
-      return taken;
+      return this.take(taken);
     }
+  }
+
+  /** The head of `order` and the clips after it that a run of it could take: at most BATCH_LOOKAHEAD, and none the
+   *  session keeps out. */
+  private followers(order: readonly TxJob[]): TxJob[] {
+    return order
+      .slice(0, BATCH_LOOKAHEAD)
+      .filter((job, i) => i === 0 || !this.keptOutThisSession(job));
+  }
+
+  /** Take `jobs` out of the queue, for the run that starts now. */
+  private take(jobs: readonly TxJob[]): TxJob[] {
+    const taken: TxJob[] = [];
+    for (const job of jobs) {
+      const at = this.txQ.indexOf(job);
+      if (at < 0) continue;
+      this.txQ.splice(at, 1);
+      taken.push(job);
+    }
+    return taken;
   }
 
   /** Is `job` a whole file that the session keeps the indexer from starting by itself: the person stopped
@@ -1146,40 +1303,62 @@ export class IndexCoordinator {
     this.txQ.push(...this.deferredQ.splice(0));
   }
 
-  /** A queued clip's length in seconds, or null when it cannot be told (it then runs alone). What is
-   *  measured is kept for the boundary of `runWhisper`, which plans a whole file by it and never probes,
-   *  and for the order, which reads it ({@link ordered}). */
-  private async lengthOf(
-    ctx: ClientToolContext,
+  /** One read of a file's length, the whole of it within one limit ({@link LENGTH_READ_LIMIT_MS}): its path, its
+   *  identity (path, size, time written) and ffprobe of its header. A length already measured of the same identity is
+   *  taken as it is; a file written over, or one the store cannot stamp, is measured again. A read that does not answer
+   *  in time is `late`, one stopped because the project closed or the queue was dropped is `stopped`, and a length that
+   *  cannot be told (ffprobe failed or said nothing) is an answered null. Never throws. */
+  private async readLength(
+    runner: CommandRunner,
     mods: IndexModules,
-    job: TxJob,
-  ): Promise<number | null> {
-    let abs = job.source;
-    let known: number | null = null;
+    source: string,
+  ): Promise<LengthRead> {
+    const stop = new AbortController();
+    const quit = (): void => stop.abort();
+    const timer = setTimeout(quit, lengthReadLimitMs);
+    const reads = this.reads.signal;
+    if (reads.aborted) stop.abort();
+    else reads.addEventListener("abort", quit, { once: true });
+    let abs: string | null = null;
     try {
-      abs = (await this.store.resolveRef(job.source)) ?? job.source;
-      const seconds = await mods.sourceDurationSeconds(ctx.runner, abs);
-      known = Number.isFinite(seconds) && seconds > 0 ? seconds : null;
-      noteAudioLength(abs, known);
+      abs = (await within(this.store.resolveRef(source), stop.signal)) ?? source;
+      const stamp =
+        typeof this.store.fileStamp === "function"
+          ? await within(
+              this.store.fileStamp(abs).catch(() => null),
+              stop.signal,
+            )
+          : null;
+      const id = identityOf(abs, stamp);
+      const kept = id === null ? undefined : this.measured.get(id);
+      if (kept !== undefined) return { abs, seconds: kept, state: "answered" };
+      const seconds = await within(
+        mods.sourceDurationSeconds(runner, abs, { fresh: true, signal: stop.signal }),
+        stop.signal,
+      );
+      const known = Number.isFinite(seconds) && seconds > 0 ? seconds : null;
+      if (known !== null && id !== null && !this.disposed) {
+        this.measured.delete(id);
+        this.measured.set(id, known);
+        if (this.measured.size > MEASURED_KEEP) {
+          const oldest = this.measured.keys().next().value;
+          if (oldest !== undefined) this.measured.delete(oldest);
+        }
+      }
+      return { abs, seconds: known, state: "answered" };
     } catch {
-      known = null;
+      if (!stop.signal.aborted) return { abs, seconds: null, state: "answered" };
+      return { abs, seconds: null, state: reads.aborted ? "stopped" : "late" };
+    } finally {
+      clearTimeout(timer);
+      reads.removeEventListener("abort", quit);
     }
-    if (!this.disposed) this.lengths.set(job.source, { abs, seconds: known, at: queueNow() });
-    return known;
   }
 
-  /** A queued clip's length for the run being chosen: what was measured for the order when it was read moments ago,
-   *  told to the boundary of `runWhisper` again (it keeps only so many), or measured now. */
-  private lengthFor(
-    ctx: ClientToolContext,
-    mods: IndexModules,
-    job: TxJob,
-  ): Promise<number | null> {
-    const kept = this.lengths.get(job.source);
-    if (!kept?.seconds || queueNow() - kept.at > LENGTH_FRESH_MS)
-      return this.lengthOf(ctx, mods, job);
-    noteAudioLength(kept.abs, kept.seconds);
-    return Promise.resolve(kept.seconds);
+  /** Stop every length read at work: the project closed, or the queue was dropped. */
+  private stopReads(): void {
+    this.reads.abort();
+    this.reads = new AbortController();
   }
 
   /** Transcribe `batch`: one job as it always was, or several that share one run of the engine. What fails
@@ -1349,6 +1528,7 @@ export class IndexCoordinator {
     if (this.engineAttempts >= MAX_ENGINE_ATTEMPTS) {
       this.engineDown = true;
       this.droppedByEngine.push(...this.txQ.splice(0));
+      this.stopReads();
       reportAppError(
         `speech engine unavailable, transcription disabled: ${String(err).slice(-160)}`,
       );

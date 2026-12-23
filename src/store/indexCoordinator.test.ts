@@ -1705,7 +1705,7 @@ describe("IndexCoordinator", () => {
         c.dispose();
       });
 
-      it("asks again for a length the order read over a minute before: a file written over while it waited runs alone", async () => {
+      it("reads at the pick the length of each file as it is then: a file written over while it waited runs alone", async () => {
         setExportsBusy(true);
         const [a, b] = names(2);
         lengths({ [a]: 5, [b]: 5 });
@@ -1714,14 +1714,8 @@ describe("IndexCoordinator", () => {
         c.indexSource(b);
         await settle(() => sourceDurationSeconds.mock.calls.length >= 2); // read for the order
         lengths({ [a]: 600, [b]: 5 }); // a long film was exported over the first file while it waited
-        const later = performance.now() + 61_000;
-        const clock = vi.spyOn(performance, "now").mockReturnValue(later);
-        try {
-          setExportsBusy(false);
-          await settle(() => clipsRun() >= 2);
-        } finally {
-          clock.mockRestore();
-        }
+        setExportsBusy(false);
+        await settle(() => clipsRun() >= 2);
         expect([...runs().flat()].sort()).toEqual([a, b]);
         // 605 s of audio never shares one run as the 10 s it was when it was read for the order
         expect(runs().every((run) => run.length === 1)).toBe(true);
@@ -1763,7 +1757,8 @@ describe("IndexCoordinator", () => {
         c.indexSource(podcast);
         c.indexSource(clip);
         const labels = (): string[] => useSpeechJobs.getState().jobs.map((j) => j.label);
-        await settle(() => labels().length > 0);
+        // the lengths are read beside the wait: the chip names the short file once its length is known
+        await settle(() => labels()[0] === "clip.mp3");
         expect(labels()).toEqual(["clip.mp3"]);
         prioritizeTranscript("C:/p", "C:/media/talk.mp4", "");
         expect(labels()).toEqual(["talk.mp4"]);
