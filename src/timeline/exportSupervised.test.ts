@@ -16,7 +16,7 @@ import { agentToolContext } from "../tools/agentStore";
 import type { CommandResult, CommandRunner } from "../tools/command";
 import type { ClientToolContext } from "../tools/context";
 import { __resetProjectJobs, openProjectJobs } from "../tools/genJobs";
-import { registerLibraryClip } from "../tools/import";
+import { registerLibraryClip, stageByPath } from "../tools/import";
 import { __resetJobSupervisor, __setJobSupervisor, supervisedRunner } from "../tools/jobSupervisor";
 import { joinPath, ProjectStoreAccess } from "../tools/store";
 import { endProjectSession } from "../tools/coordinator";
@@ -1296,6 +1296,296 @@ describe("the graphics chip, from the export tool to the card", () => {
 });
 
 describe("an export outlives a crash of the page", () => {
+  it("keeps the recovered export while the reopened project copies a file", async () => {
+    const t = await setup(true);
+    const submitted = await t.exportNow();
+    await flush();
+    pageCrashes(t.jobs);
+    await resetTestDocuments();
+    const recovered = t.nextPage();
+    let letExportFinish!: () => void;
+    let letCopyFinish!: () => void;
+    const exportWait = new Promise<void>((r) => (letExportFinish = r));
+    const copyWait = new Promise<void>((r) => (letCopyFinish = r));
+    let exportHashing = false;
+    let checkingCopyDestination = false;
+    const probe = recovered.store.probeMedia.bind(recovered.store);
+    const hashSpy = vi.spyOn(recovered.store, "probeMedia").mockImplementation(async (...args) => {
+      if (args[0] === DEST && args[1] === 0) {
+        exportHashing = true;
+        await exportWait;
+      }
+      return probe(...args);
+    });
+    const incoming = `${DIR}/library/.incoming-take`;
+    let copying: ReturnType<typeof registerLibraryClip> | undefined;
+    let recoveredRef: string | undefined;
+    try {
+      // The recovered export links its file under the lock a project without an open document takes...
+      t.jobs.exit(submitted.job_id, 0);
+      expect(await adoptExports({ contextFor: () => recovered })).toBe(1);
+      await vi.waitFor(() => expect(exportHashing).toBe(true));
+      // ...while the project opens again and a copy into it waits on its destination in the document's gate.
+      registerTestDocument(DIR);
+      const editor = t.nextPage().store;
+      await t.fs.writeTextFile(incoming, "new take");
+      const stage = await stageByPath(editor, incoming, true);
+      const copyDest = `${DIR}/library/media_${stage.id12}.mp4`;
+      const exists = editor.exists.bind(editor);
+      vi.spyOn(editor, "exists").mockImplementation(async (path) => {
+        if (path === copyDest) {
+          checkingCopyDestination = true;
+          await copyWait;
+        }
+        return exists(path);
+      });
+      copying = registerLibraryClip(editor, stage, "take.mp4", "video");
+      await vi.waitFor(() => expect(checkingCopyDestination).toBe(true));
+      letExportFinish();
+      await vi.waitFor(async () =>
+        expect((await editor.listClips()).some((row) => row.path === DEST)).toBe(true),
+      );
+      await whenExportsSettle();
+      recoveredRef = listExportRecords().find((row) => row.job_id === submitted.job_id)?.mediaRef;
+      expect(recoveredRef).toMatch(/^media_/);
+      expect(await editor.resolveMediaRef(recoveredRef!)).toBe(DEST);
+      expect(await t.fs.readTextFile(DEST)).toBe("a whole video");
+    } finally {
+      letExportFinish();
+      letCopyFinish();
+      await copying;
+      hashSpy.mockRestore();
+    }
+    // The copy's row joins the export's: the export is still in the library, and its reference still finds the file.
+    const imported = (await copying)!;
+    const rows = await t.store.listClips();
+    expect(await t.fs.readTextFile(joinPath(DIR, imported.path))).toBe("new take");
+    expect({
+      catalog: rows.map((row) => row.path).sort(),
+      recoveredMedia: await t.store.resolveMediaRef(recoveredRef!),
+    }).toEqual({ catalog: [DEST, imported.path].sort(), recoveredMedia: DEST });
+  });
+
+  /** A recovered export's catalog write that could not replace library.json (another handle denied it) goes to the
+   *  file in place, which empties it before it fills it, while a copy into the reopened project reads the catalog for
+   *  its row. With `writerGoesOn`, the in-place write finishes once a read has found the file empty; without it, it
+   *  stays cut short until `finishDirectWrite`, past every wait of the copy's read. The schedule is review-r2's of the
+   *  0.32.2 resolution (F2), where the in-place write went on only once the copy set the catalog aside or wrote its
+   *  own, so a copy that waits for the write to finish never saw it finish. */
+  async function copyDuringInPlaceCatalogWrite(writerGoesOn: boolean, stablePrefix = false) {
+    const t = await setup(true);
+    const catalog = `${DIR}/internals/library.json`;
+    const priorSpool = `${DIR}/library/.incoming-kept`;
+    await t.fs.writeTextFile(priorSpool, "earlier take");
+    const keptStage = await stageByPath(t.store, priorSpool, true);
+    const kept = await registerLibraryClip(t.store, keptStage, "kept.mp4", "video");
+    const keptAbs = joinPath(DIR, kept.path);
+    const submitted = await t.exportNow();
+    await flush();
+    pageCrashes(t.jobs);
+    await resetTestDocuments();
+    const recovered = t.nextPage();
+    let letExportFinish!: () => void;
+    let letCopyFinish!: () => void;
+    let finishDirectWrite!: () => void;
+    let directWriteFinished!: () => void;
+    const holdExport = new Promise<void>((r) => (letExportFinish = r));
+    const holdCopy = new Promise<void>((r) => (letCopyFinish = r));
+    const holdDirectWrite = new Promise<void>((r) => (finishDirectWrite = r));
+    const directWriteDone = new Promise<void>((r) => (directWriteFinished = r));
+    let exportHashing = false;
+    let copyWaiting = false;
+    let replaceFailed = false;
+    let truncated = false;
+    const probe = recovered.store.probeMedia.bind(recovered.store);
+    const hashSpy = vi.spyOn(recovered.store, "probeMedia").mockImplementation(async (...args) => {
+      if (args[0] === DEST && args[1] === 0) {
+        exportHashing = true;
+        await holdExport;
+      }
+      return probe(...args);
+    });
+    const rename = t.fs.rename.bind(t.fs);
+    const renameSpy = vi.spyOn(t.fs, "rename").mockImplementation(async (from, to) => {
+      if (to === catalog && !replaceFailed && t.fs.files.get(from)?.includes(DEST)) {
+        replaceFailed = true;
+        throw new Error("EBUSY: another handle denied replacement of library.json");
+      }
+      if (from === catalog && truncated) {
+        finishDirectWrite();
+        await directWriteDone;
+      }
+      if (stablePrefix && (from === catalog || to === catalog)) {
+        throw new Error("EBUSY: a handle permits read and write, but not deletion or replacement");
+      }
+      await rename(from, to);
+    });
+    const write = t.fs.writeTextFile.bind(t.fs);
+    const writeSpy = vi.spyOn(t.fs, "writeTextFile").mockImplementation(async (path, contents) => {
+      if (path === catalog && replaceFailed && !truncated && contents.includes(DEST)) {
+        await write(path, stablePrefix ? contents.slice(0, 16) : "");
+        truncated = true;
+        await holdDirectWrite;
+        await write(path, contents);
+        directWriteFinished();
+        return;
+      }
+      if (path.startsWith(`${DIR}/internals/library.tmp-`) && contents.includes('"take.mp4"')) {
+        finishDirectWrite();
+        await directWriteDone;
+      }
+      await write(path, contents);
+    });
+    const read = t.fs.readTextFile.bind(t.fs);
+    const readSpy = vi.spyOn(t.fs, "readTextFile").mockImplementation(async (path) => {
+      const text = await read(path);
+      if (writerGoesOn && path === catalog && truncated) finishDirectWrite();
+      return text;
+    });
+    let copying: ReturnType<typeof registerLibraryClip> | undefined;
+    const done = async () => {
+      letExportFinish();
+      letCopyFinish();
+      finishDirectWrite();
+      await copying?.catch(() => undefined);
+      await whenExportsSettle();
+      for (const spy of [hashSpy, renameSpy, writeSpy, readSpy]) spy.mockRestore();
+    };
+    try {
+      t.jobs.exit(submitted.job_id, 0);
+      expect(await adoptExports({ contextFor: () => recovered })).toBe(1);
+      await vi.waitFor(() => expect(exportHashing).toBe(true));
+      registerTestDocument(DIR);
+      const editor = t.nextPage().store;
+      if (stablePrefix) {
+        const editorRead = editor.readText.bind(editor);
+        let busy = true;
+        vi.spyOn(editor, "readText").mockImplementation(async (path) => {
+          if (path === catalog && busy) {
+            busy = false;
+            throw new Error("EBUSY: a sharing violation on the first catalog read");
+          }
+          return editorRead(path);
+        });
+      }
+      const incoming = `${DIR}/library/.incoming-take`;
+      await t.fs.writeTextFile(incoming, "new take");
+      const stage = await stageByPath(editor, incoming, true);
+      const copyDest = `${DIR}/library/media_${stage.id12}.mp4`;
+      const exists = editor.exists.bind(editor);
+      vi.spyOn(editor, "exists").mockImplementation(async (path) => {
+        if (path === copyDest) {
+          copyWaiting = true;
+          await holdCopy;
+        }
+        return exists(path);
+      });
+      copying = registerLibraryClip(editor, stage, "take.mp4", "video");
+      let copyRefused = false;
+      copying.catch(() => {
+        copyRefused = true;
+      });
+      await vi.waitFor(() => expect(copyWaiting || copyRefused).toBe(true));
+      letExportFinish();
+      await vi.waitFor(() => expect(truncated).toBe(true));
+      if (copyRefused) finishDirectWrite();
+      letCopyFinish();
+      return {
+        t,
+        editor,
+        kept,
+        keptAbs,
+        copyDest,
+        copying,
+        finishDirectWrite,
+        /** Every copy of the catalog set aside as damaged. */
+        setAside: () => [...t.fs.files.keys()].filter((k) => k.startsWith(`${catalog}.corrupt-`)),
+        done,
+      };
+    } catch (e) {
+      await done();
+      throw e;
+    }
+  }
+
+  it("keeps earlier media when a copy reads the catalog while a recovered export writes it in place", async () => {
+    const race = await copyDuringInPlaceCatalogWrite(true);
+    try {
+      const imported = await race.copying;
+      await whenExportsSettle();
+      expect({
+        catalog: (await race.t.store.listClips()).map((row) => row.path).sort(),
+        earlierRef: await race.editor.resolveMediaRef(race.kept.id),
+        earlierBytes: await race.t.fs.readTextFile(race.keptAbs),
+        copiedRef: await race.editor.resolveMediaRef(imported.id),
+        setAside: race.setAside(),
+      }).toEqual({
+        catalog: [race.kept.path, DEST, imported.path].sort(),
+        earlierRef: race.keptAbs,
+        earlierBytes: "earlier take",
+        copiedRef: race.copyDest,
+        setAside: [],
+      });
+    } finally {
+      await race.done();
+    }
+  });
+
+  it("refuses a copy while a recovered export's in-place catalog write stays cut short, and keeps every row", async () => {
+    const race = await copyDuringInPlaceCatalogWrite(false);
+    try {
+      await expect(race.copying).rejects.toMatchObject({ code: "library_unreadable" });
+      race.finishDirectWrite();
+      await whenExportsSettle();
+      expect({
+        catalog: (await race.t.store.listClips()).map((row) => row.path).sort(),
+        earlierRef: await race.editor.resolveMediaRef(race.kept.id),
+        earlierBytes: await race.t.fs.readTextFile(race.keptAbs),
+        setAside: race.setAside(),
+      }).toEqual({
+        catalog: [race.kept.path, DEST].sort(),
+        earlierRef: race.keptAbs,
+        earlierBytes: "earlier take",
+        setAside: [],
+      });
+      // Made again once the write is done, the copy keeps every row.
+      const again = `${DIR}/library/.incoming-again`;
+      await race.t.fs.writeTextFile(again, "new take");
+      const stage = await stageByPath(race.editor, again, true);
+      const imported = await registerLibraryClip(race.editor, stage, "take.mp4", "video");
+      expect({
+        catalog: (await race.t.store.listClips()).map((row) => row.path).sort(),
+        copiedBytes: await race.t.fs.readTextFile(joinPath(DIR, imported.path)),
+      }).toEqual({
+        catalog: [race.kept.path, DEST, imported.path].sort(),
+        copiedBytes: "new take",
+      });
+    } finally {
+      await race.done();
+    }
+  });
+
+  it("does not erase a recovered library when a stable prefix lasts through the retries", async () => {
+    const race = await copyDuringInPlaceCatalogWrite(false, true);
+    try {
+      const imported = await race.copying.catch(() => null);
+      race.finishDirectWrite();
+      await whenExportsSettle();
+      expect({
+        catalog: (await race.t.store.listClips()).map((row) => row.path).sort(),
+        earlierRef: await race.editor.resolveMediaRef(race.kept.id),
+        earlierBytes: await race.t.fs.readTextFile(race.keptAbs),
+        setAside: race.setAside(),
+      }).toEqual({
+        catalog: [race.kept.path, DEST, ...(imported ? [imported.path] : [])].sort(),
+        earlierRef: race.keptAbs,
+        earlierBytes: "earlier take",
+        setAside: [],
+      });
+    } finally {
+      await race.done();
+    }
+  });
   it.each([
     { adopted: false, receiptState: "published" },
     { adopted: true, receiptState: "published" },
@@ -1903,21 +2193,36 @@ describe("an export outlives a crash of the page", () => {
             });
           return receipt;
         });
+      const replaceAtCatalogRead = async (file: string) => {
+        if (
+          phase === "catalog-read" &&
+          registrationRead &&
+          joinPath(file) === joinPath(`${DIR}/internals/library.json`) &&
+          !replaced
+        ) {
+          replaced = true;
+          await t.fs.writeTextFile(DEST, "unrelated replacement bytes");
+        }
+      };
       const readJson = registerStore.readJson.bind(registerStore);
       const catalogRead = vi
         .spyOn(registerStore, "readJson")
         .mockImplementation(async <Value>(file: string, fallback: Value) => {
           const result = await readJson<Value>(file, fallback);
-          if (
-            phase === "catalog-read" &&
-            registrationRead &&
-            joinPath(file) === joinPath(`${DIR}/internals/library.json`) &&
-            !replaced
-          ) {
-            replaced = true;
-            await t.fs.writeTextFile(DEST, "unrelated replacement bytes");
-          }
+          await replaceAtCatalogRead(file);
           return result;
+        });
+      // An append reads the library once, as text (libraryCatalog.ts); a library not there yet is a
+      // read that fails, and the bytes are replaced at it all the same.
+      const readText = registerStore.readText.bind(registerStore);
+      const catalogText = vi
+        .spyOn(registerStore, "readText")
+        .mockImplementation(async (file: string) => {
+          try {
+            return await readText(file);
+          } finally {
+            await replaceAtCatalogRead(file);
+          }
         });
       t.jobs.exit(submitted.job_id, 0);
       if (adopted)
@@ -1938,6 +2243,7 @@ describe("an export outlives a crash of the page", () => {
       mediaRead.mockRestore();
       mediaProbe?.mockRestore();
       catalogRead.mockRestore();
+      catalogText.mockRestore();
       await t.fs.writeTextFile(DEST, "a whole video");
       await adoptExports({ contextFor: t.nextPage });
       await whenExportsSettle();

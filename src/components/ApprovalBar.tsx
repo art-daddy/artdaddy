@@ -1,4 +1,4 @@
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
 import { getUsage, subscribeUsage } from "../api/usage";
 import type { PendingApproval } from "../api/types";
@@ -15,16 +15,22 @@ export default function ApprovalBar({
   pending,
   onApprove,
   onDeny,
+  onPrice,
 }: {
   pending: PendingApproval;
   onApprove: () => void | Promise<void>;
   onDeny: () => void | Promise<void>;
+  /** Told the price once the bar shows one, so the chat can keep it with what was waiting (store/approvalNote.ts). */
+  onPrice?: (callId: string, credits: number) => void;
 }) {
   const copy = describeApproval(pending.name, pending.arguments);
   const action = copy?.action ?? pending.name;
   const detail = copy?.subject ?? pending.rationale;
   const quote = useGenerationQuote(pending.name, pending.arguments);
   const usage = useSyncExternalStore(subscribeUsage, getUsage);
+  useEffect(() => {
+    if (quote) onPrice?.(pending.call_id, quote.credits);
+  }, [quote, onPrice, pending.call_id]);
 
   return (
     <div className="flex items-start gap-3 border-t border-amber-500/30 bg-amber-500/10 px-5 py-3">

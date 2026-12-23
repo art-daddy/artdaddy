@@ -788,6 +788,15 @@ enum PathLeaseOperation<'a> {
   RenderScratch(&'a ExportDelivery),
 }
 
+/// Where a page asking for a copy has got to, told to the caller of `copy_delivery_after_sync`: the copy found still to do,
+/// before its output claim is asked for, and each wait for the copy another page is making (told under the copy set's lock, so
+/// what hears it must not block).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CopyStep {
+  FoundPending,
+  Waiting,
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InitialEntryPoint {
@@ -2880,14 +2889,26 @@ impl Supervisor {
   }
 
   pub fn copy_delivery(&self, id: &str) -> Result<(), String> {
-    self.copy_delivery_after_sync(id, || Ok(()))
+    self.copy_delivery_after_sync(id, || Ok(()), |_| {})
   }
 
-  fn copy_delivery_after_sync(&self, id: &str, before_completion_record: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+  /// Wakes the pages waiting for a copy to settle. Their wait reads the copy set and the job's state under the copy set's lock,
+  /// so the wake takes that lock: a page that has read "still running" is then either already waiting or not yet past its
+  /// read, and cannot miss the wake (art-daddy/backlog#981).
+  fn wake_copy_joiners(&self) {
+    let _copying = self.copying.lock().unwrap_or_else(|error| error.into_inner());
+    self.copy_settled.notify_all();
+  }
+
+  fn copy_delivery_after_sync(&self, id: &str, before_completion_record: impl FnOnce() -> Result<(), String>,
+    at: impl Fn(CopyStep)) -> Result<(), String> {
     let pending = self.deliveries.lock().map_err(|error| error.to_string())?.get(id)
       .is_some_and(|entry| matches!(entry.source, DeliverySource::Copy { .. }) && entry.state == "prepared" && !entry.producer_complete);
-    let _capacity = if pending { Some(self.claim_export_output(id)?) } else { None };
-    let (delivery, view) = {
+    // Asked before the copy's state is read again under its lock, so the copy may have completed or ended meanwhile: the claim's
+    // refusal then belongs to a page that would produce it, and a page that joins or finds it settled gets its outcome
+    // (art-daddy/backlog#981).
+    let capacity = pending.then(|| { at(CopyStep::FoundPending); self.claim_export_output(id) });
+    let (delivery, view, _capacity) = {
       let mut entries = self.deliveries.lock().map_err(|error| error.to_string())?;
       self.account_workspace(&entries)?;
       let entry = entries.get_mut(id).ok_or("unknown copy intent")?;
@@ -2897,6 +2918,7 @@ impl Supervisor {
       if copying.contains(id) || self.lock().jobs.get(id).is_some_and(|job| job.state == JobState::Running) {
         drop(entries);
         while copying.contains(id) || self.lock().jobs.get(id).is_some_and(|job| job.state == JobState::Running) {
+          at(CopyStep::Waiting);
           copying = self.copy_settled.wait(copying).map_err(|error| error.to_string())?;
         }
         drop(copying);
@@ -2907,9 +2929,12 @@ impl Supervisor {
       }
       if entry.producer_complete { drop(copying); return self.require_completed_producer(entry); }
       if entry.state != "prepared" { return Err("copy intent was already settled".into()); }
+      // This page produces the copy, so it must hold the output claim it asked for; a copy found pending only now (its entry
+      // made again under the same id since the first read) has none and is started again rather than produced without it.
+      let capacity = capacity.ok_or("copy intent changed while this copy was starting; start it again")??;
       self.record_execution_clock(entry, false)?;
       copying.insert(id.to_string());
-      (entry.clone(), self.retain_copy_job(entry, JobState::Running)?)
+      (entry.clone(), self.retain_copy_job(entry, JobState::Running)?, capacity)
     };
     struct CopyGuard<'a>(&'a Supervisor, String);
     impl Drop for CopyGuard<'_> {
@@ -2917,7 +2942,7 @@ impl Supervisor {
         self.0.copying.lock().unwrap_or_else(|error| error.into_inner()).remove(&self.1);
         self.0.finish_copy_job(&self.1);
         self.0.finish_output_claim(&self.1);
-        self.0.copy_settled.notify_all();
+        self.0.wake_copy_joiners();
       }
     }
     let _guard = CopyGuard(self, id.to_string());
@@ -3729,6 +3754,10 @@ pub async fn jobs_copy_export(jobs: tauri::State<'_, Supervisor>, id: String) ->
 mod export_delivery_tests {
   #[cfg(windows)]
   mod windows_crash;
+
+  /// How long a test waits for the event that orders it. Only a hang reaches it: a loaded machine can stall a thread for
+  /// seconds, so a test never reads a short wait running out as the ordering it means (art-daddy/backlog#981, #905).
+  const HANG: std::time::Duration = std::time::Duration::from_secs(120);
 
   fn scratch_writer(path: &Path, used: u64, limit: u64) -> Result<ScratchOutput, String> {
     let workspace = Workspace::new(EXPORT_WORKSPACE_PAYLOAD_BYTES);
@@ -6186,7 +6215,7 @@ mod export_delivery_tests {
           observed.lock().unwrap().push(view.clone());
           if view.state == JobState::Running {
             started.send(()).unwrap();
-            gate.lock().unwrap().recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+            gate.lock().unwrap().recv_timeout(HANG).unwrap();
           }
         }
       })).with_export_root(dir.path().join("journal")).unwrap();
@@ -6197,25 +6226,30 @@ mod export_delivery_tests {
       let first_owner = jobs.clone();
       let first_id = delivery.id.clone();
       let first = std::thread::spawn(move || first_owner.copy_delivery(&first_id));
-      running.recv_timeout(std::time::Duration::from_secs(3)).unwrap();
+      running.recv_timeout(HANG).unwrap();
       assert_eq!(jobs.list()[0].state, JobState::Running);
       assert!(jobs.complete_delivery(&delivery.id).is_err());
-      let (finished, result) = std::sync::mpsc::channel();
+      // The second page tells when it waits for the original producer, and its outcome, on one channel: what comes first says
+      // whether it waited, however long the machine takes to get it there.
+      let (events, joining) = std::sync::mpsc::channel();
+      let waiting = events.clone();
       let second_owner = jobs.clone();
       let second_id = delivery.id.clone();
       let second = std::thread::spawn(move || {
-        let outcome = second_owner.copy_delivery(&second_id);
-        finished.send(outcome.clone()).unwrap();
+        let outcome = second_owner.copy_delivery_after_sync(&second_id, || Ok(()), move |step| {
+          if step == CopyStep::Waiting { let _ = waiting.send(None); }
+        });
+        let _ = events.send(Some(outcome.clone()));
         outcome
       });
-      let early = result.recv_timeout(std::time::Duration::from_millis(100));
+      let first_event = joining.recv_timeout(HANG).expect("the second page neither waited nor returned");
+      assert!(first_event.is_none(), "joining must wait for the original producer, not return {first_event:?}");
       if cancelled { assert!(jobs.cancel_delivery(&delivery.id).unwrap()); }
       release.send(()).unwrap();
       let original = first.join().unwrap();
       let joined = second.join().unwrap();
-      assert!(matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)), "joining must wait for the original producer");
-      assert_eq!(original.is_ok(), !cancelled);
-      assert_eq!(joined.is_ok(), !cancelled);
+      assert_eq!(original.is_ok(), !cancelled, "{original:?}");
+      assert_eq!(joined.is_ok(), !cancelled, "{joined:?}");
       assert_eq!(jobs.list()[0].state, JobState::Exited);
       assert_eq!(jobs.list()[0].killed, cancelled);
       assert_eq!(observations.lock().unwrap().iter().filter(|view| view.state == JobState::Running).count(), 1);
@@ -6244,19 +6278,71 @@ mod export_delivery_tests {
       DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_source".into() }).unwrap();
     jobs.copy_delivery(&delivery.id).unwrap();
     jobs.lock().jobs.get_mut(&delivery.id).unwrap().state = JobState::Running;
-    let (finished, result) = std::sync::mpsc::channel();
+    let (events, joining) = std::sync::mpsc::channel();
+    let waiting = events.clone();
     let next_page = jobs.clone();
     let id = delivery.id.clone();
-    let joined = std::thread::spawn(move || { finished.send(next_page.copy_delivery(&id)).unwrap(); });
-    let early = result.recv_timeout(std::time::Duration::from_millis(100));
+    let joined = std::thread::spawn(move || {
+      let outcome = next_page.copy_delivery_after_sync(&id, || Ok(()), move |step| {
+        if step == CopyStep::Waiting { let _ = waiting.send(None); }
+      });
+      events.send(Some(outcome)).unwrap();
+    });
+    let first_event = joining.recv_timeout(HANG).expect("the next page neither waited nor returned");
+    assert!(first_event.is_none(), "durable bytes alone do not finish the running job, yet the next page returned {first_event:?}");
     jobs.finish_copy_job(&delivery.id);
-    jobs.copy_settled.notify_all();
+    jobs.wake_copy_joiners();
     joined.join().unwrap();
-    assert!(matches!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout)), "durable bytes alone do not finish the running job");
-    result.recv_timeout(std::time::Duration::from_secs(1)).unwrap().unwrap();
+    joining.try_iter().flatten().next().expect("the next page told no outcome").unwrap();
     jobs.verify_delivery(&delivery.id).unwrap();
     jobs.publish_delivery(&delivery.id).unwrap();
     assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), std::fs::read(&source).unwrap());
+  }
+  // art-daddy/backlog#981: a page finds the copy still to do, and before it asks for the copy's output claim another page makes
+  // the copy (or the person cancels it). The claim's refusal is meant for a page that would make the copy; this page gets the
+  // copy's own outcome.
+  #[test]
+  fn a_page_that_found_the_copy_pending_gets_its_outcome_when_it_settles_first() {
+    for cancelled in [false, true] {
+      let dir = tempfile::tempdir().unwrap();
+      let source = dir.path().join("source.wav");
+      std::fs::write(&source, b"copy made while the late page was held").unwrap();
+      let jobs = owner(&dir.path().join("journal"));
+      let delivery = jobs.prepare_delivery("copy-late-join".into(), "original-project".into(),
+        dir.path().join("copy.partial").to_string_lossy().into(), dir.path().join("copy.wav").to_string_lossy().into(),
+        DeliverySource::Copy { path: source.to_string_lossy().into(), media_ref: "media_source".into() }).unwrap();
+      std::fs::write(&delivery.dest_path, b"previous destination").unwrap();
+      let (found, pending) = std::sync::mpsc::channel();
+      let (resume, gate) = std::sync::mpsc::channel::<()>();
+      let late_owner = jobs.clone();
+      let late_id = delivery.id.clone();
+      let late = std::thread::spawn(move || late_owner.copy_delivery_after_sync(&late_id, || Ok(()), move |step| {
+        if step == CopyStep::FoundPending {
+          found.send(()).unwrap();
+          gate.recv_timeout(HANG).unwrap();
+        }
+      }));
+      pending.recv_timeout(HANG).expect("the late page never found the copy pending");
+      if cancelled { assert!(jobs.cancel_delivery(&delivery.id).unwrap()); }
+      else { jobs.copy_delivery(&delivery.id).unwrap(); }
+      resume.send(()).unwrap();
+      let outcome = late.join().unwrap();
+      let job = jobs.list().into_iter().find(|view| view.id == delivery.id).unwrap();
+      assert_eq!(job.state, JobState::Exited);
+      if cancelled {
+        assert_eq!(outcome, Err("copy intent was cancelled or failed".to_string()));
+        assert!(job.killed);
+        assert!(jobs.verify_delivery(&delivery.id).is_err());
+        assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"previous destination");
+      } else {
+        assert_eq!(outcome, Ok(()), "the copy succeeded, so the page that joined it must too");
+        assert_eq!(job.code, Some(0));
+        jobs.verify_delivery(&delivery.id).unwrap();
+        jobs.publish_delivery(&delivery.id).unwrap();
+        assert_eq!(std::fs::read(&delivery.dest_path).unwrap(), b"copy made while the late page was held");
+      }
+      assert_eq!(std::fs::read(&source).unwrap(), b"copy made while the late page was held");
+    }
   }
   #[test]
   fn queued_native_copy_cancel_and_failure_retire_without_writing() {
@@ -6343,7 +6429,7 @@ mod export_delivery_tests {
       std::fs::remove_dir_all(&root).unwrap();
       std::fs::write(&root, b"journal unavailable").unwrap();
       Ok(())
-    }).is_err());
+    }, |_| {}).is_err());
     assert_eq!(std::fs::read(&delivery.stage_path).unwrap(), b"admitted library bytes");
     assert_eq!(jobs.list()[0].state, JobState::Exited);
     assert_ne!(jobs.list()[0].code, Some(0));
@@ -8385,7 +8471,7 @@ mod export_delivery_tests {
         assert!(jobs.recover_exports().is_empty());
         assert_eq!(jobs.delivery_list()[0].recovery_attempts, 1);
       } else { jobs.submit(spec).unwrap(); }
-      let ended = receiver.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+      let ended = receiver.recv_timeout(HANG).unwrap();
       let diagnostics = {
         let state = jobs.lock();
         let job = &state.jobs[&delivery.id];
@@ -8428,7 +8514,10 @@ mod export_delivery_tests {
           sender.send(waiting.stage_render_scratch(&queued_id,
             vec![RenderScratchFile { name: "filter.ffgraph".into(), content: "null".into() }], vec![])).unwrap();
         });
-        let prepared = receiver.recv_timeout(std::time::Duration::from_secs(2));
+        // art-daddy/backlog#905: the completed output gave up its claim before its end was told (`finish`), so the other project's
+        // staging only waits for its own disk work; a claim kept until acknowledgement holds it until the deadline, which only that
+        // hang reaches.
+        let prepared = receiver.recv_timeout(HANG);
         if prepared.is_err() {
           jobs.cancel_delivery(&delivery.id).unwrap();
           jobs.complete_delivery(&delivery.id).unwrap();
