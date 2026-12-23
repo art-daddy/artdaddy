@@ -20,7 +20,7 @@ import {
 } from "../eval/creditRefusals";
 import { PLANS_SCREEN } from "../lib/outOfCredits";
 import { useAuth } from "../store/auth";
-import { samples, STATE_SUBSCRIBED } from "../test/billingKit";
+import { samples, STATE_SUBSCRIBED, stateOf } from "../test/billingKit";
 import type { ClientToolContext } from "../tools/context";
 import { __resetProjectJobs, whenGenerationsSettle } from "../tools/genJobs";
 import { openToolHost } from "../tools/host";
@@ -141,6 +141,9 @@ const OPEN_CREDITS = "Open Credits in the ArtDaddy app";
 const MORE = `${OPEN_CREDITS} to get more credits`;
 /** The same, for an account with an active subscription (the owner's words of 19 Dec). */
 const UPGRADE = `${OPEN_CREDITS} to upgrade your plan or add credits`;
+/** The same, for a subscriber whose payment is overdue, whose plan cannot be changed: never to upgrade
+ *  (art-daddy/backlog#1007). */
+const OVERDUE = `Your plan's payment is overdue. ${OPEN_CREDITS} to update your payment method or add credits`;
 const NO_OTHER_WAY =
   "Do not suggest any other app, service, tool or workaround, or any other way to get credits.";
 /** The words that would send a person to the billing screen, which the words where paid plans are not open never say:
@@ -334,6 +337,56 @@ describe("a paid generation over MCP that meets the credit wall, where paid plan
       oneWayOutsideTheApp(text);
     });
   });
+
+  // A subscriber whose payment is overdue cannot change the plan until the payment method is updated, so the agent is told
+  // to say the payment is overdue, and to update the payment method or add credits, with Credits in the app, never to
+  // upgrade (art-daddy/backlog#1007). A plan on hold is offered no top-up, so it keeps the words for anyone.
+  describe("a subscriber whose payment is overdue", () => {
+    beforeEach(() => {
+      useBilling.setState({ state: stateOf("state_past_due") });
+    });
+    afterEach(() => {
+      useBilling.getState().reset();
+    });
+
+    it("credits used up: the agent is told to say the payment is overdue, to update it or add credits, never to upgrade", async () => {
+      const text = (await refusedAtOnce({ ...EXHAUSTED, billing: "live" })).content[0].text;
+      expect(text).toContain(
+        `tell the user, in these words or close to them: \\"You've used all your credits. ${OVERDUE}\\", and stop. ${NO_OTHER_WAY}`,
+      );
+      expect(text).not.toMatch(/upgrade|get more credits/i);
+      oneWayOutsideTheApp(text);
+      expect(text).not.toMatch(/[.!?] [a-z]/);
+    });
+
+    it("one request needs more than is left: the same words, and the smaller or cheaper request", async () => {
+      const text = (await refusedForThisRequest({ ...SOME_LEFT, billing: "live" })).then.content[0]
+        .text;
+      expect(text).toContain(
+        `Tell the user, in these words or close to them: \\"You don't have enough credits for this. It needs up to 200 and you have 40 left. ${OVERDUE}\\". ${NO_OTHER_WAY}`,
+      );
+      expect(text).toMatch(/offer a smaller or cheaper request, and ask the user to approve it/);
+      expect(text).not.toMatch(/upgrade|get more credits/i);
+      oneWayOutsideTheApp(text);
+    });
+
+    it("a plan on hold, offered no top-up: the words for anyone, as before", async () => {
+      const pastDue = stateOf("state_past_due");
+      useBilling.setState({
+        state: {
+          ...pastDue,
+          can_topup: false,
+          subscription: { ...pastDue.subscription!, status: "on_hold" },
+        },
+      });
+      const text = (await refusedAtOnce({ ...EXHAUSTED, billing: "live" })).content[0].text;
+      expect(text).toContain(
+        `tell the user, in these words or close to them: \\"You've used all your credits. ${MORE}\\", and stop. ${NO_OTHER_WAY}`,
+      );
+      expect(text).not.toMatch(/upgrade|overdue/i);
+      oneWayOutsideTheApp(text);
+    });
+  });
 });
 
 // The door is the one place a refusal for credits leaves the app (art-daddy/backlog#847): wherever a reply reports a failure
@@ -343,6 +396,8 @@ describe("a paid generation over MCP that meets the credit wall, where paid plan
 describe("the MCP door says to open Credits in the ArtDaddy app in place of the app's page", () => {
   const inApp = "Get more credits on the Credits page";
   const upgradeInApp = "Upgrade your plan or add credits on the Credits page";
+  const overdueInApp =
+    "Your plan's payment is overdue. Update your payment method or add credits on the Credits page";
 
   it("in a refusal wherever a reply reports a failure: the reply's, a failed job's, a failed row's, a failed clip's", () => {
     const outside = (value: unknown) => JSON.stringify(sanitizeForMcp(value));
@@ -359,6 +414,10 @@ describe("the MCP door says to open Credits in the ArtDaddy app in place of the 
       const subscriber = outside(JSON.parse(JSON.stringify(reply).split(inApp).join(upgradeInApp)));
       expect(subscriber, JSON.stringify(reply)).not.toMatch(/Credits page|get more credits/i);
       expect(subscriber, JSON.stringify(reply)).toContain(UPGRADE);
+      // The words of a subscriber whose payment is overdue, the same way, and never to upgrade (art-daddy/backlog#1007).
+      const overdue = outside(JSON.parse(JSON.stringify(reply).split(inApp).join(overdueInApp)));
+      expect(overdue, JSON.stringify(reply)).not.toMatch(/Credits page|get more credits|upgrade/i);
+      expect(overdue, JSON.stringify(reply)).toContain(OVERDUE);
     }
   });
 
@@ -367,6 +426,7 @@ describe("the MCP door says to open Credits in the ArtDaddy app in place of the 
       { ok: true, note: `${inApp}.` },
       { ok: false, error: `export: ${inApp}` },
       { ok: false, error: `export: ${upgradeInApp}` },
+      { ok: false, error: `export: ${overdueInApp}` },
       `${inApp}.`,
       { ok: true, content: `Example for the edit:\n${USED_UP}\n` },
       { ok: true, clip: { id: "media_1", notes: NOT_ENOUGH } },

@@ -17,6 +17,7 @@ import { formatDate } from "../billing/format";
 import { freeGrantMessage } from "../billing/messages";
 import { parseFreeGrant } from "../billing/parse";
 import { billingGrant, setBillingGrant, type BillingGrant } from "../billing/session";
+import type { SubscriptionStanding } from "../billing/subscription";
 import type { FreeGrant } from "../billing/types";
 import {
   CREDIT_LIMIT,
@@ -30,7 +31,9 @@ import {
   OPEN_CREDITS_IN_THE_APP,
   OUT_OF_CREDITS,
   OUT_OF_CREDITS_WORDS,
+  OVERDUE_ON_THE_CREDITS_PAGE,
   PAID_PLANS_STILL_WORK,
+  PAYMENT_OVERDUE,
   REQUEST_NOT_SUBMITTED,
   UPGRADE_ON_THE_CREDITS_PAGE,
   USED_ALL_CREDITS,
@@ -319,14 +322,24 @@ export function clearUsage(): void {
   void import("./appEvents").then((m) => m.resetCreditsExhausted()).catch(() => undefined);
 }
 
-/** Whether the account has an active subscription, as the app's billing state says (src/billing/store.ts gives the
- *  reader, src/billing/subscription.ts the rule; this module cannot import the store, which imports it). Until a reader
- *  is given, no account has one, and the words are those true for anyone. */
-let subscribed: () => boolean = () => false;
+/** Where the account's subscription stands, as the app's billing state says (src/billing/store.ts gives the reader,
+ *  src/billing/subscription.ts the rule; this module cannot import the store, which imports it). Until a reader is
+ *  given, no account has one, and the words are those true for anyone. */
+let standing: () => SubscriptionStanding = () => "none";
 
-export function readSubscriptionWith(read: () => boolean): void {
-  subscribed = read;
+export function readSubscriptionWith(read: () => SubscriptionStanding): void {
+  standing = read;
 }
+
+/** The one way to get more the words name in the app, for where the account's subscription stands (the owner's words of
+ *  19 Dec): anyone without one is told to get more credits, an active subscriber to upgrade the plan or add credits, and
+ *  one whose payment is overdue, whose plan cannot be changed, that it is overdue and to update the payment method or
+ *  add credits (art-daddy/backlog#1007). Each is on the Credits page. */
+const WAY_FOR: Readonly<Record<SubscriptionStanding, string>> = {
+  none: MORE_ON_THE_CREDITS_PAGE,
+  subscribed: UPGRADE_ON_THE_CREDITS_PAGE,
+  overdue: OVERDUE_ON_THE_CREDITS_PAGE,
+};
 
 /** Thrown by the request wrappers on an HTTP 402 (credit limit reached). */
 export class CreditLimitError extends ArtDaddyError {
@@ -351,9 +364,8 @@ export class CreditLimitError extends ArtDaddyError {
     // is worded for both (wayOutForTheModel).
     const mode: BillingMode = plansOpen ? "open" : billingHeard ? "off" : "unknown";
     const outOfAll = plansOpen && !global && !reservation && outOfAllCredits(detail);
-    // The one way to get more the words name, chosen with them (the owner's words of 19 Dec): an active subscriber is told
-    // to upgrade the plan or add credits, anyone else to get more credits, both on the Credits page.
-    const way = plansOpen && subscribed() ? UPGRADE_ON_THE_CREDITS_PAGE : MORE_ON_THE_CREDITS_PAGE;
+    // The one way to get more the words name, chosen with them from where the subscription stands then (WAY_FOR).
+    const way = WAY_FOR[plansOpen ? standing() : "none"];
     // What the caller knows and the refusal are sentences of their own, billing on or off (art-daddy/backlog#797). With
     // billing off and nothing said before it, a refusal keeps the words it always had, to the byte.
     const told = context ? `${capital(context)}. ` : "";
@@ -452,6 +464,10 @@ function notEnoughWords(refusal: ReservationRefusal, way: string): string {
 const OUTSIDE_THE_APP: ReadonlyArray<readonly [string, string]> = [
   [MORE_ON_THE_CREDITS_PAGE, `${OPEN_CREDITS_IN_THE_APP} to get more credits`],
   [UPGRADE_ON_THE_CREDITS_PAGE, `${OPEN_CREDITS_IN_THE_APP} to upgrade your plan or add credits`],
+  [
+    OVERDUE_ON_THE_CREDITS_PAGE,
+    `${PAYMENT_OVERDUE} ${OPEN_CREDITS_IN_THE_APP} to update your payment method or add credits`,
+  ],
 ];
 
 /** A text as it is told outside the app (the MCP door, src/mcp/bridge.ts): a refusal for credits says to open Credits in
