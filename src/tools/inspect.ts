@@ -15,7 +15,13 @@ import { probePath, shortHash } from "./media";
 import { encodeImageForGemini, encodeVideoForGemini } from "./geminiEncode";
 import type { ClientToolRegistry } from "./registry";
 import { unresolvedRefError, unresolvedRefMessage } from "./refState";
-import { normLanguage, peekTranscript, runWhisper, transcriptRunning } from "./transcribe";
+import {
+  askedNow,
+  normLanguage,
+  peekTranscript,
+  runWhisper,
+  transcriptRunning,
+} from "./transcribe";
 import { lookNoSpeech, SPEECH_NONE } from "./noSpeechReply";
 import { languageProblem } from "./whisperLanguages";
 import type { TranscriptFailureReason } from "./speechFailure";
@@ -558,12 +564,14 @@ export async function inspectMediaTool(
   ctx: ClientToolContext | null,
 ): Promise<Result> {
   if (!ctx) return NOT_READY;
+  // A look's words carry when it was asked for: a Cancel of the speech model's download after it ends them (askedNow).
+  const asked = askedNow(ctx);
   // One report for the look, whichever way it ends (answer, error, Stop): the host tells the telemetry what it did.
   // The call's row in the chat hears how many of its frames are made as they are. Every process the look starts runs
   // through the look's own runner, which counts where its time went; its words and sound are not the look's processes.
   const look = new LookStats("inspect_media", undefined, ctx.progress);
   try {
-    return await inspectMedia(args, lookContext(ctx, look), look, ctx);
+    return await inspectMedia(args, lookContext(asked, look), look, asked);
   } finally {
     reportLook(ctx, look, ctx.signal);
   }

@@ -1,8 +1,8 @@
-// The person's Cancel of the speech model's download ends only what was asked for before it (art-daddy/backlog#987). A
-// request made after the Cancel gets its words, whichever running job it joins: a run that Cancel ended is no answer to
-// it, so it asks again, and the download goes on from the part it kept. A request that was already riding a run when the
-// Cancel was pressed is stopped by it, as the run's own request is, and nothing is fetched again for it.
-// Driven through the REAL paths (the indexer's run, a look's transcript, a batch of clips, the model's install) with a
+// The person's Cancel of the speech model's download ends only what was asked for before it (art-daddy/backlog#987).
+// What decides is when the work was ASKED FOR, never when or what it joins: work asked for before the Cancel ends,
+// whatever run it rides and whenever it gets there, and nothing is fetched again for it; work asked for after the Cancel
+// gets its words, from the part the download kept, even when it rides a run that Cancel ended.
+// Driven through the REAL paths (the indexer's run, every way a request for words comes in, the model's install) with a
 // disk in memory, a model of six bytes and the rig's engine, which writes its words at once (speechRig).
 import { setImmediate } from "node:timers/promises";
 
@@ -41,17 +41,20 @@ vi.mock("../platform/host", async (original) => ({
 }));
 
 import { useModelDownload } from "../store/modelDownload";
-import { freshSource, MODEL, speechRig } from "../test/speechRig";
+import { DIR, freshSource, MODEL, speechRig } from "../test/speechRig";
+import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
+import { addCaptionsTool } from "./captions";
 import type { ClientToolContext } from "./context";
 import { buildTranscript } from "./inspect";
 import { __resetModelDecline } from "./modelDecline";
 import {
   __resetModelDownloads,
   __setDownloadPolicy,
+  askedNow,
   ensureTranscripts,
   ensureWhisperModel,
+  getTranscriptTool,
   PATIENT_DOWNLOAD,
-  peekTranscript,
   runWhisper,
   SINGLE_ATTEMPT,
   WHISPER_MODELS,
@@ -77,7 +80,8 @@ function reached(ready: Promise<void>, work: Promise<unknown>, what: string): Pr
   ]);
 }
 
-afterEach(() => {
+afterEach(async () => {
+  await resetTestDocuments();
   __resetModelDownloads();
   __resetModelDecline();
   __resetWorkGate();
@@ -88,7 +92,7 @@ afterEach(() => {
 /** The model is not on this PC; an earlier download kept two of its six bytes. The app's start-up download is under way
  *  (its first answer never comes), and the indexer's run of `source` has its turn and is looking whether the model is
  *  on the disk: that look ends when the test lets it. */
-async function indexerLookingForTheModel() {
+async function indexerLookingForTheModel(batch = false) {
   __setDownloadPolicy(SINGLE_ATTEMPT);
   const rig = speechRig();
   rig.files.delete(MODEL);
@@ -143,10 +147,14 @@ async function indexerLookingForTheModel() {
       return here;
     },
   } as unknown as Store;
-  const indexer = runWhisper(rig.ctx({ store: indexerDisk, background: true }), source)
-    .then(() => "words")
-    .catch(String)
-    .finally(() => turn?.());
+  const indexCtx = rig.ctx({ store: indexerDisk, background: true });
+  // The index's batch of two files, or its run of one.
+  const running: Promise<unknown> = batch
+    ? ensureTranscripts(indexCtx, [source, freshSource()]).then((outcomes) =>
+        outcomes.map((r) => (r.ok ? "words" : String(r.error))),
+      )
+    : runWhisper(indexCtx, source).then(() => "words");
+  const indexer = running.catch(String).finally(() => turn?.());
   await reached(looking.ready, indexer, "the indexer's run");
   return { rig, source, startUp, indexer, letItLook, fetchedFrom };
 }
@@ -158,88 +166,157 @@ function pressCancel(): void {
   cancel();
 }
 
-/** The rig's disk, telling the test when a request has its scratch name: the last step before it joins a run. */
-function diskSeenJoining(rig: Rig): { store: Store; joining: Promise<void> } {
-  const at = latch();
-  const store = {
-    ...rig.store,
-    prepareWork: async (rel: string) => {
-      if (rel.startsWith("transcribe/")) at.release();
-      return rig.store.prepareWork(rel);
-    },
-  } as unknown as Store;
-  return { store, joining: at.ready.then(() => setImmediate()).then(() => undefined) };
+type Setup = Awaited<ReturnType<typeof indexerLookingForTheModel>>;
+
+/** A timeline whose one audio clip plays the first ten seconds of `source`: what get_transcript and add_captions read. */
+function oneClipOf(rig: Rig, source: string): void {
+  const timeline = `${DIR}/internals/timeline.json`;
+  const clip = {
+    id: "c1",
+    media_ref: source,
+    source_in: 0,
+    source_out: 300,
+    timeline_in: 0,
+    timeline_out: 300,
+  };
+  rig.texts.set(
+    timeline,
+    JSON.stringify({
+      canvas: { width: 1080, height: 1920, fps: 30 },
+      tracks: [{ id: "a1", kind: "audio", clips: [clip] }],
+    }),
+  );
+  rig.files.add(timeline);
 }
 
-/** inspect_media's transcript of the whole file, as the assistant asks for it. */
-const look = (rig: Rig, store: Store, source: string) =>
-  buildTranscript(rig.ctx({ store }), source, {
+const said = (reply: unknown): string =>
+  typeof reply === "string" ? reply : JSON.stringify(reply);
+
+/** inspect_media's transcript of the whole file, as the assistant asks for it: "words", or what the look answered. */
+const lookAt = (ctx: ClientToolContext, source: string): Promise<string> =>
+  buildTranscript(ctx, source, {
     start: null,
     end: null,
     duration: 10,
     language: "",
     wordTimestamps: true,
     waitMs: 10_000,
-  });
+  }).then((reply) =>
+    Array.isArray(reply.segments) && reply.segments.length ? "words" : said(reply),
+  );
 
-describe("the model download's Cancel, and a request that joins a run it ended", () => {
-  it("gives a look asked for after the Cancel the file's words, from the part the download kept", async () => {
-    const s = await indexerLookingForTheModel();
-    pressCancel();
-    expect(await s.startUp).toMatch(/speech model download cancelled/);
+type Way = {
+  way: string;
+  /** The run it finds under way is the index's batch of two files, not its run of one. */
+  indexBatch?: boolean;
+  /** Asks for the words of `s.source` as the person or the assistant does: "words", or what the request answered. */
+  ask: (s: Setup, store: Store) => Promise<string>;
+};
 
-    const disk = diskSeenJoining(s.rig);
-    const asked = look(s.rig, disk.store, s.source);
-    await reached(disk.joining, asked, "the look");
-    s.letItLook.release();
+/** Every way a request for a file's words comes in. Each one asks again on its own inside (a retry): its re-ask after the
+ *  run it rode ended is in every row below. */
+const WAYS: Way[] = [
+  {
+    // inspect_media stamps its ask when it is called, before it probes the file, and hands that to its words
+    // (inspectMediaTool). A look at an export is the same look.
+    way: "a look (inspect_media)",
+    ask: (s, store) => lookAt(askedNow(s.rig.ctx({ store })), s.source),
+  },
+  {
+    way: "a look at a file of the index's batch",
+    indexBatch: true,
+    ask: (s, store) => lookAt(askedNow(s.rig.ctx({ store })), s.source),
+  },
+  {
+    way: "a batch of clips",
+    ask: (s, store) =>
+      ensureTranscripts(s.rig.ctx({ store }), [s.source]).then(([outcome]) =>
+        outcome.ok ? "words" : String(outcome.error),
+      ),
+  },
+  {
+    way: "the assistant's get_transcript",
+    ask: (s, store) => {
+      oneClipOf(s.rig, s.source);
+      return getTranscriptTool({}, s.rig.ctx({ store })).then((reply) =>
+        said(reply).includes(`clip of ${s.source.split("/").pop()}`) ? "words" : said(reply),
+      );
+    },
+  },
+  {
+    way: "add_captions",
+    ask: (s, store) => {
+      oneClipOf(s.rig, s.source);
+      // Captions are an edit: they go into the project's open document.
+      registerTestDocument(DIR);
+      return addCaptionsTool({}, s.rig.ctx({ store })).then((reply) =>
+        reply.ok === true && !said(reply).includes("cancelled") ? "words" : said(reply),
+      );
+    },
+  },
+];
 
-    expect({
-      look: await asked,
-      indexer: await s.indexer,
-      fetchedFrom: s.fetchedFrom,
-    }).toMatchObject({
-      look: { segments: [[`clip of ${s.source.split("/").pop()}`, 0, 1]] },
-      // The indexer's run was looking for the model when the Cancel was pressed: that one stays stopped.
-      indexer: expect.stringMatching(/speech model download cancelled/),
-      fetchedFrom: [2, 2],
-    });
-  });
+/** When the person presses Cancel: against the ask, and against the request's join of the run under way. */
+const MOMENTS = [
+  "before the ask",
+  "right after the ask",
+  "while it is on its way to the run",
+  "after it joined the run",
+] as const;
 
-  it("gives a batch of clips asked for after the Cancel its words, through the batch's own join", async () => {
-    const s = await indexerLookingForTheModel();
-    pressCancel();
-    await s.startUp;
+describe("the model download's Cancel ends what was asked for before it, whatever it joins and whenever", () => {
+  it.each(WAYS.flatMap((w) => MOMENTS.map((moment) => [w.way, moment, w] as const)))(
+    "%s, with the Cancel %s",
+    async (_, moment, way) => {
+      const s = await indexerLookingForTheModel(way.indexBatch);
+      const atTheRun = latch();
+      const goOn = latch();
+      // A request's scratch name is its last step before it rides a run of the same file, or starts one of its own.
+      const store = {
+        ...s.rig.store,
+        async prepareWork(rel: string) {
+          if (rel.startsWith("transcribe/")) {
+            atTheRun.release();
+            if (moment === "while it is on its way to the run") await goOn.ready;
+          }
+          return s.rig.store.prepareWork(rel);
+        },
+      } as unknown as Store;
+      if (moment === "before the ask") {
+        pressCancel();
+        await s.startUp;
+      }
+      const asked = way.ask(s, store);
+      try {
+        if (moment === "right after the ask") pressCancel();
+        await Promise.race([atTheRun.ready, asked]);
+        if (moment === "while it is on its way to the run") {
+          pressCancel();
+          await s.startUp;
+          goOn.release();
+        }
+        await Promise.race([setImmediate(), asked]);
+        if (moment === "after it joined the run") pressCancel();
+        s.letItLook.release();
 
-    const disk = diskSeenJoining(s.rig);
-    const asked = ensureTranscripts(s.rig.ctx({ store: disk.store }), [s.source]);
-    await reached(disk.joining, asked, "the batch");
-    s.letItLook.release();
-
-    const [outcome] = await asked;
-    expect({
-      outcome: outcome.ok ? "words" : String(outcome.error),
-      kept: (await peekTranscript(s.rig.ctx(), s.source)) !== null,
-      fetchedFrom: s.fetchedFrom,
-    }).toEqual({ outcome: "words", kept: true, fetchedFrom: [2, 2] });
-  });
-
-  it("stops a look that was already riding the run when the Cancel was pressed, and fetches nothing again", async () => {
-    const s = await indexerLookingForTheModel();
-    const disk = diskSeenJoining(s.rig);
-    const asked = look(s.rig, disk.store, s.source);
-    await reached(disk.joining, asked, "the look");
-
-    pressCancel();
-    s.letItLook.release();
-
-    expect({
-      look: await asked,
-      indexer: await s.indexer,
-      fetchedFrom: s.fetchedFrom,
-    }).toMatchObject({
-      look: { status: "failed", error: expect.stringMatching(/speech model download cancelled/) },
-      indexer: expect.stringMatching(/speech model download cancelled/),
-      fetchedFrom: [2],
-    });
-  });
+        const cancelled = expect.stringMatching(/speech model download cancelled/);
+        const askedAfter = moment === "before the ask";
+        expect({
+          reply: await asked,
+          indexer: await s.indexer,
+          fetchedFrom: s.fetchedFrom,
+        }).toEqual({
+          reply: askedAfter ? "words" : cancelled,
+          // The index's work was asked for before the Cancel: it ends, every time.
+          indexer: way.indexBatch ? [cancelled, cancelled] : cancelled,
+          // Only work asked for after the Cancel fetches the rest of the model, from the part the download kept.
+          fetchedFrom: askedAfter ? [2, 2] : [2],
+        });
+      } finally {
+        goOn.release();
+        s.letItLook.release();
+        await Promise.allSettled([asked, s.indexer]);
+      }
+    },
+  );
 });

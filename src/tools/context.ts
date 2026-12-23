@@ -44,6 +44,10 @@ export interface ClientToolContext {
   /** The place in the work gate of the request this run is part of, from the moment it asked for words (`forWords` in
    *  transcribe.ts): a run inside it rides with it. Absent: nobody holds one yet, and a request takes its own. */
   wordsHold?: WordsWait;
+  /** How many times the person had pressed Cancel on the speech model's download when this work was asked for
+   *  (`askedNow` in transcribe.ts). Taken once, at the ask, and carried through every wait and hand-over inside it: a
+   *  Cancel pressed after it ends the work wherever it needs the download; one pressed before it does not. */
+  asked?: number;
   exportMode?: ExportMode;
   /** The Export dialog's pick of Quality or Fast. Absent for an export nobody picked a route for (the chat, MCP): it runs as Quality, as it always did. A started-again export
    *  keeps it, because the detached context carries it. */

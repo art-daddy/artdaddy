@@ -60,6 +60,7 @@ vi.mock("./storyboard", () => ({
   })),
 }));
 vi.mock("./transcribe", () => ({
+  askedNow: (ctx: unknown) => ctx,
   normLanguage: (l: unknown) => {
     const s = String(l ?? "")
       .trim()
