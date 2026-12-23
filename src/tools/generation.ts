@@ -20,6 +20,7 @@ import {
   resolveGenModel,
   videoAudio,
   videoReferences,
+  videoRefusal,
   videoSeconds,
   VIDEO_IDS,
   VIDEO_MODELS,
@@ -263,6 +264,8 @@ async function generateVideo(
       ok: false,
       error: "reference_images is a separate mode; don't combine it with start_frame/end_frame",
     };
+  const refusal = videoRefusal(m, args.generate_audio, args.negative_prompt);
+  if (refusal) return { ok: false, error: refusal };
   // A video sends no resolution unless asked (the provider's default is the model's first, which is how the server prices it).
   const resolution = callResolution(m, args.resolution, false);
   if (resolution === null)
@@ -303,7 +306,9 @@ async function generateVideo(
   };
   if (resolution) provArgs.resolution = resolution;
   if (args.seed != null) provArgs.seed = args.seed;
-  if (args.negative_prompt != null) provArgs.negative_prompt = String(args.negative_prompt);
+  // A model that takes no negative prompt gets none: a blank one is no prompt, and any other was refused above.
+  if (args.negative_prompt != null && m.supports_negative_prompt !== false)
+    provArgs.negative_prompt = String(args.negative_prompt);
   try {
     for (const { key, abs } of frames) {
       const enc = await encodeImageForGemini(ctx, abs, {

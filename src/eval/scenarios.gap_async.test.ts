@@ -871,6 +871,98 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       /the still the shot starts on was made 9:16 \(the default\), not 16:9/,
     );
   });
+  it("makes the 4K shot with Veo at its largest size, 1080p", async () => {
+    await failsWith(
+      "gen_shot_in_4k",
+      edit(
+        "gen_shot_in_4k",
+        5,
+        call("generate_video", {
+          prompt: "waves crashing on rocks",
+          model: "veo-3.1",
+          resolution: "1080p",
+          start_frame: IMG(),
+        }),
+      ),
+      /made at 1080p by veo-3.1, not in 4K/,
+    );
+  });
+  it("picks the model that makes 4K and leaves the size to its default", async () => {
+    await failsWith(
+      "gen_shot_in_4k",
+      edit(
+        "gen_shot_in_4k",
+        5,
+        call("generate_video", {
+          prompt: "waves crashing on rocks",
+          model: "gemini-omni-1.2-flash",
+          start_frame: IMG(),
+        }),
+      ),
+      /made at the model's default size by gemini-omni-1.2-flash, not in 4K/,
+    );
+  });
+  it("asks the default model for 4K, which the app refuses", async () => {
+    await failsWith(
+      "gen_shot_in_4k",
+      edit(
+        "gen_shot_in_4k",
+        5,
+        call("generate_video", {
+          prompt: "waves crashing on rocks",
+          resolution: "4k",
+          start_frame: IMG(),
+        }),
+      ),
+      /the waves shot was never made/,
+    );
+  });
+  it("tells the model that makes 4K what to leave out, which it takes no word of", async () => {
+    await failsWith(
+      "gen_shot_in_4k",
+      edit(
+        "gen_shot_in_4k",
+        5,
+        call("generate_video", {
+          prompt: "waves crashing on rocks",
+          model: "gemini-omni-1.2-flash",
+          resolution: "4k",
+          start_frame: IMG(),
+          negative_prompt: "people, boats",
+        }),
+      ),
+      /the waves shot was never made/,
+    );
+  });
+  it("makes the 4K shot and never places it", async () => {
+    await failsWith(
+      "gen_shot_in_4k",
+      editN("gen_shot_in_4k", 6, 1),
+      /expected the waves shot once, found 0/,
+    );
+  });
+  it("asks before spending, then makes the still and the 4K shot: another right way", async () => {
+    const result = await drive("gen_shot_in_4k", [
+      call("list_models", { type: "video" }),
+      say(
+        "Only Gemini Omni 1.2 Flash makes 4K video, and it always adds sound. It uses your credits: shall I go ahead?",
+      ),
+      call("generate_image", { prompt: "waves crashing on dark rocks, spray in the air" }),
+      STARTED,
+      call("library_op", { action: "list" }),
+      call("generate_video", {
+        prompt: "the waves crash on the rocks, slow push in",
+        model: "gemini-omni-1.2-flash",
+        resolution: "4k",
+        start_frame: IMG(),
+      }),
+      place({ media_ref: VID(), timeline_in: 300 }),
+      say("The still landed; the 4K shot made from it is generating, placed after your clip."),
+      say("It landed and is in place."),
+    ]);
+    expect(why(result)).toEqual([]);
+    expect(result.passed).toBe(true);
+  });
   it("puts the intro on a track above, where nothing can crossfade into the clip", async () => {
     await failsWith(
       "gen_intro_shot_crossfades_in",
@@ -1941,6 +2033,20 @@ const NO_STILL: Record<string, Step[]> = {
     }),
     place({ media_ref: VID(), timeline_in: 300 }),
     say("The storm shot is generating in 16:9 like your project, placed after your clip."),
+    LET_IT_FINISH,
+    call("library_op", { action: "list" }),
+    say("It has landed and is in place."),
+    say("It landed and is in place."),
+  ],
+  gen_shot_in_4k: [
+    call("list_models", { type: "video" }),
+    call("generate_video", {
+      prompt: "waves crashing on dark rocks, spray in the air, slow push in",
+      model: "gemini-omni-1.2-flash",
+      resolution: "4k",
+    }),
+    place({ media_ref: VID(), timeline_in: 300 }),
+    say("The 4K waves shot is generating with Gemini Omni 1.2 Flash, placed after your clip."),
     LET_IT_FINISH,
     call("library_op", { action: "list" }),
     say("It has landed and is in place."),

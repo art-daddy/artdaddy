@@ -45,7 +45,11 @@ import {
   imageCount,
   modelInfo,
   resolveGenModel,
+  VIDEO_IDS,
   VIDEO_MODELS,
+  videoReferences,
+  videoRefusal,
+  videoSeconds,
 } from "../tools/genModels";
 
 /** What the studio stubs recorded, for a scenario's `expectTrace` grader. */
@@ -637,6 +641,54 @@ export function studioImageCall(
   return { ok: true, model: m.id, count: imageCount(m, args.count) };
 }
 
+/** What the app's generate_video makes of a call before it spends anything (tools/generation.ts generateVideo, in its
+ *  order and words): the model that makes the clip and its seconds, or the refusal. Whether each frame is in the library
+ *  is not checked here: the stand-ins keep no catalog. */
+export function studioVideoCall(
+  args: Record<string, unknown>,
+): { ok: true; model: string; seconds: number } | { ok: false; error: string } {
+  if (!String(args.prompt ?? "").trim()) return { ok: false, error: "prompt is required" };
+  const m = resolveGenModel(String(args.model ?? ""), "video", DEFAULTS.video);
+  if (!m)
+    return {
+      ok: false,
+      error: `unknown video model ${JSON.stringify(args.model)}; call list_models (options: ${VIDEO_IDS.join(", ")})`,
+    };
+  const startFrame = args.start_frame != null ? String(args.start_frame) : "";
+  const endFrame = args.end_frame != null ? String(args.end_frame) : "";
+  const refs = videoReferences(args.reference_images);
+  if (startFrame && !m.supports_start_frame)
+    return { ok: false, error: `${m.id} does not support a start frame (image-to-video)` };
+  if (endFrame && !m.supports_end_frame)
+    return { ok: false, error: `${m.id} does not support an end frame (interpolation)` };
+  if (refs.length && !m.supports_reference_images)
+    return { ok: false, error: `${m.id} does not support reference images` };
+  if (endFrame && !startFrame)
+    return {
+      ok: false,
+      error: "end_frame requires start_frame (the clip interpolates start_frame -> end_frame)",
+    };
+  if (refs.length && (startFrame || endFrame))
+    return {
+      ok: false,
+      error: "reference_images is a separate mode; don't combine it with start_frame/end_frame",
+    };
+  const refusal = videoRefusal(m, args.generate_audio, args.negative_prompt);
+  if (refusal) return { ok: false, error: refusal };
+  if (callResolution(m, args.resolution, false) === null)
+    return {
+      ok: false,
+      error: `${m.id} resolution must be one of ${JSON.stringify(m.resolutions)}`,
+    };
+  const aspect = String(args.aspect_ratio ?? "9:16");
+  if (aspect && !m.aspect_ratios.includes(aspect))
+    return {
+      ok: false,
+      error: `${m.id} aspect_ratio must be one of ${JSON.stringify(m.aspect_ratios)}`,
+    };
+  return { ok: true, model: m.id, seconds: videoSeconds(args.duration, refs.length > 0) };
+}
+
 /** Register the deterministic stand-ins for everything outside the timeline.
  *  Timeline tools stay REAL — this only fills in the surface around them. `timeline` reads the
  *  scenario's live timeline, so a look at it answers from what is actually there. */
@@ -1167,12 +1219,14 @@ export function registerStudioStubs(
 
   registry.register("generate_video", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
+    const made = studioVideoCall(a);
+    if (!made.ok) return made;
     const prompt = str(a.prompt, "a video");
     state.generated.push({ media_ref: STUDIO_VIDEO_REF, kind: "video", prompt });
     generated(STUDIO_VIDEO_REF, "video", `${STUDIO_VIDEO_REF}.mp4`);
     return {
       ok: true,
-      model: str(a.model, "veo-video"),
+      model: made.model,
       kind: "video",
       status: "generating",
       media_ref: STUDIO_VIDEO_REF,
