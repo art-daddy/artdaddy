@@ -42,7 +42,6 @@ import { liveFeedOf, useExportJob, type ExportPhase } from "../store/exportJob";
 import ExportProgressBar from "./ExportProgressBar";
 import ExportQueuePane from "./ExportQueuePane";
 import ExportHelpBanner from "./ExportHelpBanner";
-import BrandingSwitches from "./BrandingSwitches";
 import SpeedCheckLine from "./SpeedCheckLine";
 import { useRedrawAt } from "./useRedrawAt";
 import { useSpeedCheck } from "./useSpeedCheck";
@@ -399,30 +398,34 @@ export default function ExportDialog({
                     </label>
                   </div>
                 </div>
-                {lines.hint && <p className="mt-0.5 pl-[5.75rem] leading-snug">{lines.hint}</p>}
+                {lines.hint && (
+                  <p className="for-person mt-0.5 pl-[5.75rem] leading-snug">{lines.hint}</p>
+                )}
               </div>
             )}
             {modeRowShown && lines.note && (
-              <p className="text-xs leading-snug text-amber-300">{lines.note}</p>
+              <p className="for-person border-l-2 border-amber-400 pl-2 leading-snug">
+                {lines.note}
+              </p>
             )}
             {expected && (
-              <p aria-label="export estimate" className="text-xs leading-snug text-neutral-300">
+              <p aria-label="export estimate" className="for-person leading-snug">
                 {expected}
               </p>
             )}
             {!check.running && estimated.muchLonger && (
-              <p data-testid="estimate-much-longer" className="text-xs leading-snug text-amber-300">
+              <p
+                data-testid="estimate-much-longer"
+                className="for-person border-l-2 border-amber-400 pl-2 leading-snug"
+              >
                 {estimated.muchLonger}
               </p>
             )}
             <SpeedCheckLine check={check} />
             {modeRowShown && lines.alternative && (
-              <p className="text-xs leading-snug text-neutral-400">{lines.alternative}</p>
+              <p className="for-person leading-snug">{lines.alternative}</p>
             )}
-            {lines.faster && (
-              <p className="text-xs leading-snug text-neutral-400">{lines.faster}</p>
-            )}
-            <BrandingSwitches />
+            {lines.faster && <p className="for-person leading-snug">{lines.faster}</p>}
           </div>
         )}
 
@@ -583,7 +586,7 @@ function Progress({
         state={phase === "failed" ? "failed" : done ? "done" : "running"}
       />
       <div className="mt-2 flex items-baseline justify-between gap-3 text-[11px] text-neutral-400">
-        <span data-testid="export-status" className="min-w-0">
+        <span data-testid="export-status" className="for-person min-w-0">
           {shown
             ? shown.status
             : done
@@ -599,7 +602,7 @@ function Progress({
         </span>
       </div>
       {again && (
-        <p data-testid="export-dialog-restarted" className="mt-1 text-[11px] text-neutral-500">
+        <p data-testid="export-dialog-restarted" className="for-person mt-1">
           {again}
         </p>
       )}
@@ -611,7 +614,7 @@ function Progress({
         />
       )}
       {savedTo && (
-        <p className="mt-2 break-all text-xs text-neutral-300">
+        <p className="for-person mt-2 break-all">
           {/* The user picks the folder on desktop, so name it. Only the web build (no save
               dialog) gets a bare filename back, and only that build still means Downloads. */}
           {/[\\/]/.test(savedTo) ? `Saved to ${savedTo}` : `Saved ${savedTo} to Downloads.`}
@@ -621,7 +624,7 @@ function Progress({
         <>
           {/* The card's sentence for why it stopped. The failure's own text (the encoder's log, the app's diagnostics) is not for the face of
               the dialog: it is one click away, for a report. */}
-          <p data-testid="export-error" className="mt-2 text-xs text-red-300">
+          <p data-testid="export-error" className="for-person mt-2 border-l-2 border-red-400 pl-2">
             {describeFailureHere(error, failedRow?.chipFailed === true)}
           </p>
           <details data-testid="export-error-details" className="mt-1">
@@ -635,7 +638,7 @@ function Progress({
         </>
       )}
       {lower && (
-        <p data-testid="export-lower" className="mt-1 text-xs text-neutral-400">
+        <p data-testid="export-lower" className="for-person mt-1">
           {lower}
         </p>
       )}

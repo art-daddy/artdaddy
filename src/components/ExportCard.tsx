@@ -39,6 +39,7 @@ import {
   subscribeExports,
 } from "../timeline/exportQueue";
 import { answerButtons } from "../timeline/exportQuestions";
+import { CHIP_MAKERS } from "../timeline/exportEncoder";
 import { describeEstimateLine } from "../timeline/estimateWords";
 import { lowerAdvice3c } from "../timeline/exportHelpWatch";
 import {
@@ -260,7 +261,7 @@ export default function ExportCard({
             {describeEncoder(r.encoder, r.reason) && (
               <ChipLine
                 line={describeEncoder(r.encoder, r.reason)}
-                chip={r.encoder === "amd" || r.encoder === "nvidia" || r.encoder === "intel"}
+                chip={(CHIP_MAKERS as readonly unknown[]).includes(r.encoder)}
               />
             )}
             <ExportHelpBanner

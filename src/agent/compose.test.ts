@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 
 import type { Attachment } from "../api/types";
-import type { Mention } from "../timeline/mentions";
+import { buildClipMention, buildGapMention, mentionsNow, type Mention } from "../timeline/mentions";
+import type { Timeline } from "../timeline/model";
 import { composeModelText, STILL_IMPORTING, TIMELINE_CHANGED_NOTE } from "./compose";
+import { notArrivedNote } from "./importNote";
 
 describe("composeModelText", () => {
   it("returns the raw text when nothing is attached", () => {
@@ -186,5 +188,164 @@ describe("composeModelText", () => {
     it("an empty block adds nothing: the text is exactly what it was", () => {
       expect(composeModelText("hello", [], [], { stateBlock: "" })).toBe("hello");
     });
+  });
+});
+
+// What the agent is told of an @mentioned clip is the clip as it is when the message goes (art-daddy/backlog#1044), by the
+// app's own two steps, as store/chat.ts runs them when the person sends: mentionsNow on the timeline, then composeModelText.
+describe("an @mentioned clip, as it is when the message goes", () => {
+  const LEAD =
+    "Editor context the user attached to THIS message - treat these refs as the subject of the request " +
+    "(FRAMES; ranges are half-open, end exclusive):";
+  const tl = (clips: [string, number, number][]): Timeline =>
+    ({
+      units: "frames",
+      canvas: { width: 1920, height: 1080, fps: 30 },
+      tracks: [
+        {
+          id: "v1",
+          kind: "video",
+          z: 0,
+          clips: clips.map(([id, tin, tout]) => ({
+            id,
+            media_ref: `library/${id}.mp4`,
+            timeline_in: tin,
+            timeline_out: tout,
+          })),
+        },
+      ],
+    }) as unknown as Timeline;
+  /** Where the person mentioned the clips: talk at [0, 300), beach at [300, 450). */
+  const mentioned = tl([
+    ["talk", 0, 300],
+    ["beach", 300, 450],
+  ]);
+  const mention = (id: string) =>
+    buildClipMention(
+      mentioned.tracks[0].clips!.find((c) => c.id === id)!,
+      "v1",
+    );
+  const sent = (text: string, ids: string[], now: Timeline) =>
+    composeModelText(text, [], mentionsNow(ids.map(mention), now));
+  const GONE_BEACH =
+    "  - clip beach (source library/beach.mp4) was mentioned but is no longer on the timeline: do not edit another " +
+    "clip in its place; change nothing for it, say it is gone and ask what to do";
+
+  it("unchanged: the block is byte for byte what it always was", () => {
+    expect(composeModelText("Split this clip in the middle.", [], [mention("talk")])).toBe(
+      `Split this clip in the middle.\n\n${LEAD}\n  - clip talk on track v1: frames [0, 300), source library/talk.mp4`,
+    );
+  });
+
+  it("moved: its frames where it is now, and the frames it was mentioned at are never given as where it is", () => {
+    const out = sent(
+      "Split this clip in the middle.",
+      ["talk"],
+      tl([
+        ["intro", 0, 150],
+        ["talk", 150, 450],
+        ["beach", 450, 600],
+      ]),
+    );
+    expect(out).toContain(
+      "  - clip talk on track v1: frames [150, 450), source library/talk.mp4 (where it is now: it was at frames [0, 300) when it was mentioned",
+    );
+    expect(out).not.toContain("clip talk on track v1: frames [0, 300)");
+  });
+
+  it("deleted: said to be gone, and the clip that now fills its frames is not named", () => {
+    const out = sent(
+      "Speed this clip up to double speed.",
+      ["beach"],
+      tl([
+        ["talk", 0, 300],
+        ["city", 300, 450],
+      ]),
+    );
+    expect(out).toBe(`Speed this clip up to double speed.\n\n${LEAD}\n${GONE_BEACH}`);
+    expect(out).not.toContain("[300, 450)");
+    expect(out).not.toContain("city");
+  });
+
+  it("two mentioned, one gone: the one still there exactly as before, the other gone", () => {
+    const out = sent(
+      "Swap these two.",
+      ["talk", "beach"],
+      tl([
+        ["talk", 0, 300],
+        ["city", 300, 450],
+      ]),
+    );
+    expect(out).toBe(
+      `Swap these two.\n\n${LEAD}\n  - clip talk on track v1: frames [0, 300), source library/talk.mp4\n${GONE_BEACH}`,
+    );
+  });
+
+  it("a gap that is not empty any more is not offered as empty frames", () => {
+    const gap = buildGapMention("v1", { start: 300, end: 450 }, 30);
+    const filled = composeModelText(
+      "Close this gap.",
+      [],
+      mentionsNow(
+        [gap],
+        tl([
+          ["talk", 0, 300],
+          ["city", 300, 450],
+          ["beach", 450, 600],
+        ]),
+      ),
+    );
+    expect(filled).toContain(
+      "gap on track v1: frames [300, 450) were empty when it was mentioned but are not that gap any more",
+    );
+    expect(filled).not.toContain("empty frames [300, 450)");
+    const still = composeModelText(
+      "Close this gap.",
+      [],
+      mentionsNow(
+        [gap],
+        tl([
+          ["talk", 0, 300],
+          ["beach", 450, 600],
+        ]),
+      ),
+    );
+    expect(still).toContain(
+      "gap on track v1: empty frames [300, 450) = 00:00:10:00–00:00:15:00 (150 frames, no clip there)",
+    );
+  });
+});
+
+// A file the person tried to attach that did not come through (art-daddy/backlog#1043): the agent is told, by the file's
+// own name, so it never takes something already in the library for "the clip I just attached".
+describe("a file that did not come through", () => {
+  it("is named after what did come and before the app's read of the project, by its own name only", () => {
+    const BLOCK = '[Project state - read for you by the app just now]\n{"get_timeline":{}}';
+    const note = notArrivedNote(["C:\\Users\\user\\OneDrive - Contoso\\Private\\A001_C002.braw"])!;
+    const out = composeModelText(
+      "Put the clip I just attached between these two.",
+      [{ path: "media_5e2b8c1f9a07", kind: "video", caption: "sunset.mp4" }],
+      [],
+      { stateBlock: BLOCK, notArrivedNote: note },
+    );
+    expect(out.startsWith("Put the clip I just attached between these two.\n\n")).toBe(true);
+    const came = out.indexOf("  - video (sunset.mp4): media_5e2b8c1f9a07");
+    const missing = out.indexOf("[Files that did not come through");
+    expect(came).toBeGreaterThan(0);
+    expect(missing).toBeGreaterThan(came);
+    expect(out.indexOf(BLOCK)).toBeGreaterThan(missing);
+    expect(out).toContain("1 file that did not come through (refused or failed): A001_C002.braw.");
+    expect(out).toContain("Never put another file or clip in its place.");
+    for (const folder of ["C:", "Users", "OneDrive", "Contoso", "Private"])
+      expect(out).not.toContain(folder);
+  });
+
+  it("with nothing missing there is no note, and the message is what it always was", () => {
+    expect(notArrivedNote([])).toBeNull();
+    expect(
+      composeModelText("Put the clip I just attached between these two.", [], [], {
+        notArrivedNote: undefined,
+      }),
+    ).toBe("Put the clip I just attached between these two.");
   });
 });

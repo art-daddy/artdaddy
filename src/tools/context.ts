@@ -1,7 +1,7 @@
 import type { CommandRunner } from "./command";
 import type { LookDecoder } from "./lookDecode";
 import type { LookReport } from "./lookReport";
-import type { ProjectStoreAccess } from "./store";
+import type { LibraryClip, ProjectStoreAccess } from "./store";
 import type { MutationOrigin } from "../project/MutationGate";
 import type { CallProgress } from "../store/liveWait";
 import type { ExportMode } from "../timeline/exportOptions";
@@ -33,6 +33,10 @@ export interface ClientToolContext {
   /** Work nobody is waiting on: the project's indexer, which took its turn before it started
    *  (`workGate.ts`). Its whisper does not queue among the looks'. Absent: someone is waiting. */
   background?: boolean;
+  /** The library row a file on disk is, as the caller already knows it (the indexer keeps each one it was told of), so a
+   *  job asks about its own file without reading the whole library (review-230 of backlog#740). Absent, or undefined for a
+   *  path: the library is read. */
+  libraryRow?: (abs: string) => LibraryClip | undefined;
   /** What a foreground speech run is for, so the status-bar chip can title it ("captions", "look",
    *  "transcript"). Absent: a look. The background's own runs are titled by `background`. */
   speechPurpose?: "captions" | "look" | "transcript";
@@ -50,7 +54,8 @@ export interface ClientToolContext {
   /** Where a look says what it did (tools/lookReport.ts): the host sets it for a tool call, so the report is tied to that
    *  call and to who made it. Absent: nobody is listening (a test, the eval lane), and the look works the same. */
   look?: (report: LookReport) => void;
-  /** Where a running call says how far it is (`done` of `total` frames), for its row in the chat: the host sets it for a
-   *  call the chat shows. Absent: nobody is watching (MCP, a test, the eval lane), and the tool works the same. */
+  /** Where a running call says how far it is (`done` of `total` frames or files): the host sets it for a call the chat
+   *  shows, for its row there, and for an outside agent's call over MCP, so the bridge can tell the agent's wait the call
+   *  is still moving (mcp/bridge.ts). Absent: nobody is watching (a test, the eval lane), and the tool works the same. */
   progress?: (progress: CallProgress) => void;
 }

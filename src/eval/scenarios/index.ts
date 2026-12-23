@@ -1,11 +1,13 @@
 import type { Scenario } from "../types";
 import { WITHDRAWN_TOOLS } from "../../contract/withdrawn";
+import { AGENT_LOOP_SCENARIOS } from "./agent_loop";
 import { CANONICAL } from "./canonical";
 import { DOCUMENT_SCENARIOS } from "./documents";
 import { EFFECT_SCENARIOS } from "./effects";
 import { EXPORT_SCENARIOS, RECOVERY_SCENARIOS } from "./exports";
 import { COMPLAINT_SCENARIOS } from "./gap_complaints";
 import { CONTEXT_WINDOW_SCENARIOS } from "./context_window";
+import { CREDIT_SCENARIOS } from "./credits";
 import { GAP_FOLLOWUPS } from "./gap_followups";
 import { GAP_CONTEXT_SCENARIOS } from "./gap_context";
 import { GAP_WHOLEVIDEO } from "./gap_wholevideo";
@@ -47,6 +49,8 @@ const scenarios: Scenario[] = [
   ...VOICE_SCENARIOS,
   ...DOCUMENT_SCENARIOS,
   ...CONTEXT_WINDOW_SCENARIOS,
+  ...CREDIT_SCENARIOS,
+  ...AGENT_LOOP_SCENARIOS,
 ];
 
 const withdrawn = new Set(WITHDRAWN_TOOLS);

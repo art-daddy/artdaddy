@@ -63,6 +63,35 @@ vi.mock("../api/usage", async (importOriginal) => ({
   refreshUsage: vi.fn(),
 }));
 
+// The PDF reader's parse is pdf.js on this machine's time: 13 s and more under load (art-daddy/backlog#784), and
+// it runs in this thread, so a wait set against the clock ran out while it worked. The test that drops a PDF holds
+// the reader instead: `opened` says the dropped file's bytes reached it, `gate` is what it waits for, and `returned`
+// says it has answered, so the test orders the drop, the read and what the person sees. What pdf.js makes of a
+// real file is tools/read/pdf.test.ts's, and a real PDF read by the reference an attach gave it is
+// tools/read/readFile.test.ts's ("reads an attached PDF by its reference").
+const pdfReader = vi.hoisted(() => ({
+  gate: Promise.resolve() as Promise<void>,
+  opened: (_bytes: Uint8Array) => {},
+  returned: () => {},
+  reads: [] as { bytes: Uint8Array; pages: string | undefined }[],
+}));
+vi.mock("../tools/read/pdf", () => ({
+  pdfFacts: async (bytes: Uint8Array) => {
+    pdfReader.opened(bytes);
+    await pdfReader.gate;
+    pdfReader.returned();
+    return { pages: 12, outline: [] };
+  },
+  pdfPageTexts: async () => ({ error: "this test's reader gives no page text" }),
+  readPdf: async (bytes: Uint8Array, req: { pages?: string }) => {
+    pdfReader.reads.push({ bytes, pages: req.pages });
+    return {
+      shown: `page ${req.pages} of 12`,
+      totals: { pages: 12 },
+      content: `[Page ${req.pages}] the line of page ${req.pages}.`,
+    };
+  },
+}));
 const startDesktopSignIn = vi.hoisted(() => vi.fn());
 vi.mock("../api/desktopAuth", () => ({ startDesktopSignIn }));
 
@@ -71,6 +100,7 @@ import { recordImport } from "../api/editorEvents";
 import { refusedNotice } from "../agent/refusedFrames";
 import { CONTINUE_PROMPT, CONTINUED_NOTE, CUT_LINE } from "../agent/cutReply";
 import { DISCORD_URL } from "../lib/community";
+import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLink";
 import { toUserMessage } from "../lib/errors";
 import {
   peekFirstFootage,
@@ -94,13 +124,16 @@ import { closeCompactDialog } from "../store/compactDialog";
 import { __resetDocumentReader, provideDocumentReader } from "../store/documentReader";
 import { useProjectNotice } from "../store/projectNotice";
 import { resetLiveWait, useLiveWait } from "../store/liveWait";
+import type { TurnStatus } from "../store/chatTranscript";
 import { STARTER_PROMPTS } from "./starterPrompts";
 import { useCompatibility } from "../update/compatibility";
 import { composeModelText } from "../agent/compose";
 import { __resetDocuments } from "../agent/documents";
 import type { Attachment } from "../api/types";
+import { endBilling, grantBilling } from "../test/billingKit";
 import { makePdf } from "../test/pdfWriter";
 import { ProjectDisk } from "../test/projectDisk";
+import { SAVED_NO_GRANT_REFUSAL } from "../test/savedRefusals";
 import { agentToolContext } from "../tools/agentStore";
 import { readFileTool } from "../tools/read/readFile";
 import { ProjectStoreAccess } from "../tools/store";
@@ -829,6 +862,7 @@ describe("ChatView", () => {
     });
 
     it("says it is waiting for the person when the turn is waiting for their OK", () => {
+      state.pending = [{ call_id: "c2", name: "video_ask", arguments: {} }];
       state.turns = [runningTurn("awaiting")];
       useLiveWait.getState().approvalAsked(Date.now());
       render(<ChatView />);
@@ -915,6 +949,201 @@ describe("ChatView", () => {
       render(<ChatView />);
       expect(screen.queryByTestId("status-line")).toBeNull();
     });
+
+    // backlog#840: the store ends a reply a new message replaced, and one paused for Continue; the line is drawn only
+    // while something runs.
+    it("is not shown for a reply a new message replaced, nor beside Continue, and is for a tool that runs", () => {
+      const notRun = "You sent a new message, so I did not run this.";
+      state.turns = [
+        {
+          id: "t1",
+          userText: "what is in the beach clip?",
+          attachments: [],
+          parts: [
+            { kind: "tool_call", call_id: "c1", name: "video_ask", args: {} },
+            {
+              kind: "tool_result",
+              call_id: "c1",
+              name: "video_ask",
+              ok: false,
+              error: "cancelled",
+              not_run: true,
+            },
+            { kind: "notice", code: "not_run", text: notRun },
+          ],
+          status: "done",
+        },
+        { id: "t2", userText: "trim it", attachments: [], parts: [], status: "done" },
+      ];
+      const replaced = render(<ChatView />);
+      expect(screen.getByText(notRun)).toBeInTheDocument();
+      expect(screen.queryByTestId("status-line")).toBeNull();
+      replaced.unmount();
+
+      state.canContinue = true;
+      state.turns = [runningTurn("done")];
+      const paused = render(<ChatView />);
+      expect(screen.getByRole("button", { name: /Continue/ })).toBeInTheDocument();
+      expect(screen.queryByTestId("status-line")).toBeNull();
+      paused.unmount();
+
+      state.canContinue = false;
+      state.streaming = true;
+      state.turns = [runningTurn("streaming")];
+      useLiveWait.getState().callStarted("c1", "add_captions", Date.now());
+      render(<ChatView />);
+      expect(screen.getByTestId("status-line").textContent).toContain("Captioning the audio…");
+    });
+
+    // backlog#840: what a reply's status says is not enough; the line under it follows what the chat does. Every status
+    // the chat knows is walked through every situation it can be in, the ones where a reply said "working…" with
+    // nothing running among them: a reply a new message replaced, one paused at Continue, and one whose other card was
+    // answered (that answer's own run wiped the record of the wait). The table is typed by the status, so a status added
+    // later fails to compile here until it is placed: tsc reads the tests in the build and before a push, vitest does not.
+    describe("says working only while the chat runs the reply, for every status in every situation", () => {
+      const MAY_SAY: Record<TurnStatus, "working" | "waiting" | null> = {
+        streaming: "working",
+        awaiting: "waiting",
+        done: null,
+        error: null,
+        interrupted: null,
+      };
+      const card = { call_id: "c9", name: "video_find_moment", arguments: {} };
+      const thinking = () => {
+        useLiveWait.getState().roundStarted(Date.now());
+        useLiveWait.getState().roundSent();
+      };
+      const asking = () => {
+        state.pending = [card];
+        useLiveWait.getState().approvalAsked(Date.now());
+      };
+      const situations: {
+        name: string;
+        /** The chat runs the last reply: the busy flag, which Stop is drawn from. */
+        runs?: true;
+        /** An approval card is up. */
+        cardUp?: true;
+        /** A new message replaced the reply, and the new reply does this. */
+        newer?: "streaming" | "awaiting";
+        enter: () => void;
+      }[] = [
+        {
+          name: "the chat runs it",
+          runs: true,
+          enter: () => {
+            state.streaming = true;
+            thinking();
+          },
+        },
+        { name: "its card is up", cardUp: true, enter: asking },
+        {
+          name: "its card is up and the record of the wait was lost",
+          cardUp: true,
+          enter: () => {
+            state.pending = [card];
+          },
+        },
+        {
+          name: "it is paused at Continue",
+          enter: () => {
+            state.canContinue = true;
+          },
+        },
+        { name: "nothing runs", enter: () => {} },
+        {
+          name: "a new message replaced it and runs",
+          newer: "streaming",
+          enter: () => {
+            state.streaming = true;
+            thinking();
+          },
+        },
+        { name: "a new message replaced it and asks first", newer: "awaiting", enter: asking },
+      ];
+      const reply = (id: string, userText: string, status: TurnStatus, parts: unknown[]) => ({
+        id,
+        userText,
+        attachments: [],
+        parts,
+        status,
+      });
+      // Found by its own words: the chat's title shows what the person wrote, never what the reply said.
+      const replyOf = (words: string): HTMLElement => {
+        const group = screen.getByText(words).closest<HTMLElement>(".group");
+        if (!group) throw new Error(`no reply that says "${words}"`);
+        return group;
+      };
+      const expectLine = (group: HTMLElement, says: "working" | "waiting" | null) => {
+        const line = within(group).queryByTestId("status-line");
+        if (says === null) {
+          expect(line).toBeNull();
+          // nor a call with no answer drawn as running
+          expect(group.querySelector(".animate-spin")).toBeNull();
+          expect(group.textContent).not.toContain("working…");
+          return;
+        }
+        expect(line).not.toBeNull();
+        if (says === "waiting") {
+          expect(line!.textContent).toContain("Waiting for your OK…");
+          expect(line!.querySelector(".animate-spin")).toBeNull();
+        } else {
+          expect(line!.querySelector(".animate-spin")).not.toBeNull();
+          expect(line!.textContent).not.toContain("Waiting for your OK");
+        }
+      };
+
+      for (const status of Object.keys(MAY_SAY) as TurnStatus[])
+        for (const s of situations) {
+          const says = s.newer
+            ? null
+            : MAY_SAY[status] === "working" && s.runs
+              ? "working"
+              : MAY_SAY[status] === "waiting" && s.cardUp
+                ? "waiting"
+                : null;
+          it(`a reply that is ${status} when ${s.name}: ${says ?? "says nothing"}`, () => {
+            state.turns = [
+              reply("t1", "caption it", status, [
+                { kind: "text", text: "Looking at the beach clip." },
+                { kind: "tool_call", call_id: "c1", name: "add_captions", args: {} },
+              ]),
+              ...(s.newer
+                ? [reply("t2", "trim it", s.newer, [{ kind: "text", text: "Trimming it." }])]
+                : []),
+            ];
+            s.enter();
+            const { container } = render(<ChatView />);
+            expectLine(replyOf("Looking at the beach clip."), says);
+            if (s.newer)
+              expectLine(replyOf("Trimming it."), s.newer === "streaming" ? "working" : "waiting");
+            // One line at most in the whole chat, and no spinner anywhere while nothing runs.
+            expect(screen.queryAllByTestId("status-line")).toHaveLength(
+              (says ? 1 : 0) + (s.newer ? 1 : 0),
+            );
+            if (!s.runs && s.newer !== "streaming")
+              expect(container.querySelector(".animate-spin")).toBeNull();
+          });
+        }
+
+      // The reply's row (its avatar) is drawn with its line, not from its status: a reply that waits at a card before it
+      // has words of its own still says so, and one with no words that nothing runs shows no row saying "working…".
+      it("a reply that waits at a card before it has words of its own says it waits", () => {
+        state.turns = [reply("t1", "caption it", "awaiting", [])];
+        asking();
+        const { container } = render(<ChatView />);
+        expect(screen.getAllByTestId("status-line")).toHaveLength(1);
+        expect(screen.getByTestId("status-line").textContent).toContain("Waiting for your OK…");
+        expect(container.querySelector(".animate-spin")).toBeNull();
+      });
+
+      it("a reply with no words that nothing runs says nothing, whatever its status says", () => {
+        state.turns = [reply("t1", "caption it", "streaming", [])];
+        const { container } = render(<ChatView />);
+        expect(screen.queryByTestId("status-line")).toBeNull();
+        expect(container.querySelector(".animate-spin")).toBeNull();
+        expect(container.textContent).not.toContain("working…");
+      });
+    });
   });
 
   it("lights the composer halo only while the agent is working", () => {
@@ -995,40 +1224,106 @@ describe("ChatView", () => {
     open.mockRestore();
   });
 
-  // With paid plans open (art-daddy/backlog#612): the note says the case, the credit limit or free AI paused for
-  // everyone, and its way out is the plans screen, which also keeps working during the pause.
-  it("with paid plans open, a background job's note says the credit limit or the pause for everyone, and offers the plans screen", async () => {
-    const { CreditLimitError } =
-      await vi.importActual<typeof import("../api/usage")>("../api/usage");
-    const note = (id: string, error: string) => ({
-      id,
-      system: true,
-      userText: `Background work you started earlier has finished:\n- an image FAILED: ${error}`,
-      attachments: [],
-      parts: [],
-      status: "done" as const,
-    });
-    usageMock.billing = "live";
-    usageMock.over = true;
-    state.turns = [note("t1", new CreditLimitError({ used: 500, limit: 500 }).message)];
-    const view = render(<ChatView />);
-    expect(screen.getByText(/an image failed — credit limit reached/)).toBeInTheDocument();
-    expect(screen.queryByText(/out of credits/i)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
-    view.unmount();
-
-    usageMock.globalPaused = true;
+  // A note an earlier build saved keeps the refusal it was written with (src/test/savedRefusals.ts): it still says out of
+  // credits and carries the way out, the Discord or, where paid plans are open, the plans screen.
+  it("reads a background job's refusal saved with the marker an earlier build wrote as out of credits, with the offer", () => {
     state.turns = [
-      note("t2", new CreditLimitError({ scope: "global", used: 9000, limit: 9000 }).message),
+      {
+        id: "t1",
+        system: true,
+        userText: `Background work you started earlier has finished:\n- an image FAILED: ${SAVED_NO_GRANT_REFUSAL}`,
+        attachments: [],
+        parts: [],
+        status: "done",
+      },
     ];
-    render(<ChatView />);
-    expect(
-      screen.getByText(/an image failed — Free AI is paused for everyone right now/),
-    ).toBeInTheDocument();
-    expect(screen.queryByText(/out of credits|credit limit/i)).not.toBeInTheDocument();
+    const view = render(<ChatView />);
+    expect(screen.getByText(/an image failed — out of credits/)).toBeInTheDocument();
+    expect(screen.queryByText(/do not retry|no free credits/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /join our discord/i })).toBeInTheDocument();
+    usageMock.billing = "live";
+    view.rerender(<ChatView />);
+    expect(screen.getByText(/an image failed — out of credits/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
+  });
+
+  // With paid plans open (art-daddy/backlog#612): each note says the case its refusal was made for, the credit limit or
+  // free AI paused for everyone, and its way out is the plans screen, which also keeps working during the pause. A note
+  // keeps the words it was written with (art-daddy/backlog#798): whatever the balance says when it is shown, a pause that
+  // starts or ends later changes nothing in either. The REAL errors, made under the balance a /usage reply set.
+  it("with paid plans open, each background job's note says the case it was refused for, offers the plans screen, and keeps its words when a pause for everyone starts or ends", async () => {
+    const usage = await vi.importActual<typeof import("../api/usage")>("../api/usage");
+    const refusedWhile = async (reply: Record<string, unknown>, detail: unknown) => {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                metered: true,
+                used: 500,
+                limit: 500,
+                remaining: 0,
+                over: true,
+                pause_scope: "user",
+                billing: "live",
+                ...reply,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+        ),
+      );
+      await usage.refreshUsage();
+      return new usage.CreditLimitError(detail).message;
+    };
+    try {
+      const whilePaused = await refusedWhile(
+        { used: 120, remaining: 380, pause_scope: "global" },
+        { scope: "global", used: 9000, limit: 9000 },
+      );
+      const atTheLimit = await refusedWhile({}, { used: 500, limit: 500 });
+      state.turns = [
+        {
+          id: "t1",
+          system: true,
+          userText: `Background work you started earlier has finished:\n- an image FAILED: ${whilePaused}`,
+          attachments: [],
+          parts: [],
+          status: "done",
+        },
+        {
+          id: "t2",
+          system: true,
+          userText: `Background work you started earlier has finished:\n- a clip FAILED: ${atTheLimit}`,
+          attachments: [],
+          parts: [],
+          status: "done",
+        },
+      ];
+      usageMock.billing = "live";
+      usageMock.over = true;
+      const view = render(<ChatView />);
+      const said = () => {
+        expect(
+          screen.getByText(/an image failed — Free AI is paused for everyone right now/),
+        ).toBeInTheDocument();
+        expect(screen.getByText(/a clip failed — credit limit reached/)).toBeInTheDocument();
+        expect(screen.queryByText(/out of credits/i)).not.toBeInTheDocument();
+        expect(screen.getAllByRole("button", { name: "Get more credits" })).toHaveLength(2);
+        expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
+      };
+      said();
+      usageMock.globalPaused = true; // a pause for everyone starts
+      view.rerender(<ChatView />);
+      said();
+      usageMock.globalPaused = undefined; // and ends
+      usageMock.over = false;
+      view.rerender(<ChatView />);
+      said();
+    } finally {
+      usage.clearUsage();
+      vi.unstubAllGlobals();
+    }
   });
 
   // The banner shows the REAL error's sentence as the error says it where paid plans are open: the credit limit, or
@@ -1075,6 +1370,371 @@ describe("ChatView", () => {
       }
     },
   );
+
+  // A request that needed more credits than were left (art-daddy/backlog#846): the note says the words the refusal gives
+  // the person, and beside them the way to more, the plans screen. A note that also says credits ran out keeps the one
+  // offer it had.
+  it("with paid plans open, a background job refused for not enough credits offers Get more credits beside the words", async () => {
+    const usage = await vi.importActual<typeof import("../api/usage")>("../api/usage");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              metered: true,
+              used: 460,
+              limit: 500,
+              remaining: 40,
+              over: false,
+              billing: "live",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    const note = (id: string, ...lines: string[]) => ({
+      id,
+      system: true,
+      userText: `Background work you started earlier has finished:\n${lines.join("\n")}`,
+      attachments: [],
+      parts: [],
+      status: "done" as const,
+    });
+    try {
+      await usage.refreshUsage();
+      usageMock.billing = "live";
+      const notEnough = new usage.CreditLimitError({
+        scope: "user",
+        used: 460,
+        limit: 500,
+        remaining: 40,
+        requested: 200,
+      }).message;
+      state.turns = [note("t1", `- a 4s video FAILED: ${notEnough}`)];
+      const view = render(<ChatView />);
+      const said = screen.getByText(
+        /a 4s video failed — You don't have enough credits for this\. It needs up to 200 and you have 40 left\. Get more credits on the Credits page$/,
+      );
+      fireEvent.click(within(said).getByRole("button", { name: "Get more credits" }));
+      expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+      expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
+      view.unmount();
+
+      const outOf = new usage.CreditLimitError({ used: 500, limit: 500 }).message;
+      state.turns = [
+        note("t2", `- an image FAILED: ${outOf}`, `- a 4s video FAILED: ${notEnough}`),
+      ];
+      render(<ChatView />);
+      expect(screen.getAllByRole("button", { name: /get more credits/i })).toHaveLength(1);
+    } finally {
+      usage.clearUsage();
+      __resetBillingRequests();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // The owner's words of 19 Dec (art-daddy/backlog#846, round 4): "put the "Get more credits" button in the agent's
+  // response as well instead of pointing like: bottom right, top right etc. show the same button as on the top right
+  // within the chat itself". Under the agent's reply to a refusal for credits, once the reply has finished; never where
+  // paid plans are closed. Through the REAL refusals' words.
+  describe("Get more credits under the agent's reply to a refusal for credits", () => {
+    const OFFER = { name: "Get more credits" };
+    const REPLY = "You've run out of credits, so I couldn't make the picture.";
+    /** A turn in which a paid tool was refused with `error`, and the agent replied. */
+    const refusedTurn = (error: string, status = "done") => ({
+      id: "t1",
+      userText: "make an opening picture of a paper boat",
+      attachments: [],
+      parts: [
+        { kind: "tool_call", call_id: "c1", name: "generate_image", args: { prompt: "a boat" } },
+        { kind: "tool_result", call_id: "c1", name: "generate_image", ok: false, error },
+        { kind: "text", text: REPLY },
+      ],
+      status,
+    });
+    /** Every offer on the screen, and the last of them, which comes after the reply's words. */
+    const offersUnderTheReply = () => {
+      const offers = screen.getAllByRole("button", OFFER);
+      const last = offers[offers.length - 1];
+      expect(
+        screen.getByText(REPLY).compareDocumentPosition(last) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      return { offers, last };
+    };
+
+    afterEach(() => {
+      endBilling();
+      __resetBillingRequests();
+    });
+
+    it("credits used up: the top bar's button under the reply, as well as the tool card's, and it opens the plans screen", async () => {
+      const { CreditLimitError } =
+        await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      grantBilling("live");
+      usageMock.billing = "live";
+      usageMock.over = true;
+      state.turns = [refusedTurn(new CreditLimitError({ used: 500, limit: 500 }).message)];
+      render(<ChatView />);
+      const { offers, last } = offersUnderTheReply();
+      expect(offers).toHaveLength(2);
+      expect(last).toHaveTextContent(/^Get more credits$/);
+      fireEvent.click(last);
+      expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+    });
+
+    it("a request that needed more credits than were left: the same", async () => {
+      const usage = await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(
+          async () =>
+            new Response(
+              JSON.stringify({
+                metered: true,
+                used: 460,
+                limit: 500,
+                remaining: 40,
+                over: false,
+                billing: "live",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+        ),
+      );
+      try {
+        await usage.refreshUsage();
+        usageMock.billing = "live";
+        const notEnough = new usage.CreditLimitError({
+          scope: "user",
+          used: 460,
+          limit: 500,
+          remaining: 40,
+          requested: 200,
+        }).message;
+        state.turns = [refusedTurn(notEnough)];
+        render(<ChatView />);
+        const { offers, last } = offersUnderTheReply();
+        expect(offers).toHaveLength(2);
+        fireEvent.click(last);
+        expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+      } finally {
+        usage.clearUsage();
+        vi.unstubAllGlobals();
+      }
+    });
+
+    it("a background job refused for credits: under the agent's reply to its note, as well as the note's own", async () => {
+      const { CreditLimitError } =
+        await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      grantBilling("live");
+      usageMock.billing = "live";
+      usageMock.over = true;
+      const error = new CreditLimitError({ used: 500, limit: 500 }).message;
+      state.turns = [
+        {
+          id: "t1",
+          system: true,
+          userText: `Background work you started earlier has finished:\n- an image FAILED: ${error}`,
+          attachments: [],
+          parts: [{ kind: "text", text: REPLY }],
+          status: "done",
+        },
+      ];
+      render(<ChatView />);
+      const { offers, last } = offersUnderTheReply();
+      expect(offers).toHaveLength(2);
+      fireEvent.click(last);
+      expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+    });
+
+    it("not while the reply is still being written, not for a failure that is not about credits, and never with paid plans closed", async () => {
+      const { CreditLimitError } =
+        await vi.importActual<typeof import("../api/usage")>("../api/usage");
+      const outOf = new CreditLimitError({ used: 500, limit: 500 }).message;
+      usageMock.billing = "live";
+      usageMock.over = true;
+      state.turns = [refusedTurn(outOf, "streaming")];
+      const writing = render(<ChatView />);
+      expect(screen.getAllByRole("button", OFFER)).toHaveLength(1); // the tool card's own
+      writing.unmount();
+
+      state.turns = [refusedTurn("The image model could not make this picture.")];
+      const other = render(<ChatView />);
+      expect(screen.queryByRole("button", OFFER)).toBeNull();
+      other.unmount();
+
+      usageMock.billing = undefined;
+      state.turns = [refusedTurn(outOf)];
+      render(<ChatView />);
+      expect(screen.queryByRole("button", OFFER)).toBeNull();
+    });
+  });
+
+  // Review of art-daddy/artdaddy#235: Get more credits opens the Credits screen in place of the project, which takes the
+  // chat box with it, and Back brings a new box. What the person had typed and attached is there again (the chips are
+  // the chat's: store/chatSessions.test.ts).
+  it("keeps an unsent draft across Get more credits and Back: the text and a file attached", async () => {
+    const usage = await vi.importActual<typeof import("../api/usage")>("../api/usage");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              metered: true,
+              used: 460,
+              limit: 500,
+              remaining: 40,
+              over: false,
+              billing: "live",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+      ),
+    );
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (uploadFiles as any).mockResolvedValue([{ id: "media_x", name: "x.png" }]);
+    const draft = "Keep the lighthouse shot, but put the title behind it.";
+    try {
+      await usage.refreshUsage();
+      usageMock.billing = "live";
+      const notEnough = new usage.CreditLimitError({
+        scope: "user",
+        used: 460,
+        limit: 500,
+        remaining: 40,
+        requested: 200,
+      }).message;
+      state.turns = [
+        {
+          id: "t1",
+          system: true,
+          userText: `Background work you started earlier has finished:\n- a 4s video FAILED: ${notEnough}`,
+          attachments: [],
+          parts: [],
+          status: "done" as const,
+        },
+      ];
+      const project = render(<ChatView />);
+      const input = project.container.querySelector('input[type="file"]') as HTMLInputElement;
+      fireEvent.change(input, {
+        target: { files: [new File(["x"], "x.png", { type: "image/png" })] },
+      });
+      expect(await screen.findByText("x.png")).toBeInTheDocument();
+      fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
+        target: { value: draft },
+      });
+      fireEvent.click(
+        within(
+          screen.getByText(
+            /a 4s video failed — You don't have enough credits for this\. It needs up to 200 and you have 40 left\./,
+          ),
+        ).getByRole("button", { name: "Get more credits" }),
+      );
+      expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+      // The plans screen replaces the project's: the box goes, and Back makes the project's screen again.
+      project.unmount();
+
+      render(<ChatView />);
+      expect(screen.getByPlaceholderText(/Message the editor/)).toHaveValue(draft);
+      expect(screen.getByText("x.png")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      expect(state.send).toHaveBeenCalledWith(draft, [
+        expect.objectContaining({ path: "media_x", caption: "x.png" }),
+      ]);
+    } finally {
+      usage.clearUsage();
+      __resetBillingRequests();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  // art-daddy/backlog#921: what the person typed and has not sent stays in the box until they send it or clear it. The
+  // profile and Back, or the Assistant hidden and shown, make the box again as the Credits screen does, and paid plans
+  // need not be open: the box starts from what it held.
+  it("keeps what was typed and attached when the box is made again any other way, with paid plans not open", async () => {
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    (uploadFiles as any).mockResolvedValue([{ id: "media_x", name: "x.png" }]);
+    const box = () => screen.getByPlaceholderText(/Message the editor/);
+    const typed = "  Put the title behind the lighthouse,\nthen fade out ";
+    const first = render(<ChatView />);
+    fireEvent.change(first.container.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [new File(["x"], "x.png", { type: "image/png" })] },
+    });
+    expect(await screen.findByText("x.png")).toBeInTheDocument();
+    fireEvent.change(box(), { target: { value: typed } });
+    first.unmount();
+
+    render(<ChatView />);
+    expect(box()).toHaveValue(typed);
+    expect(screen.getByText("x.png")).toBeInTheDocument();
+    expect(useComposer.getState().hasDraft, "the wake sees the draft again").toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(state.send).toHaveBeenCalledWith(typed, [
+      expect.objectContaining({ path: "media_x", caption: "x.png" }),
+    ]);
+  });
+
+  it("gives each project's box back its own draft, and keeps nothing once it is sent", () => {
+    const box = () => screen.getByPlaceholderText(/Message the editor/);
+    const first = render(<ChatView />);
+    fireEvent.change(box(), { target: { value: "Trim the intro to five seconds" } });
+    first.unmount();
+    state.projectId = "p2";
+    state.transcriptId = "chat-p2";
+    const other = render(<ChatView />);
+    expect(box(), "another project's box starts empty").toHaveValue("");
+    fireEvent.change(box(), { target: { value: "Make the titles bigger" } });
+    other.unmount();
+
+    state.projectId = "p1";
+    state.transcriptId = "chat-p1";
+    const again = render(<ChatView />);
+    expect(box(), "each project's box keeps its own").toHaveValue("Trim the intro to five seconds");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(state.send).toHaveBeenCalledWith("Trim the intro to five seconds", []);
+    expect(box()).toHaveValue("");
+    again.unmount();
+    const last = render(<ChatView />);
+    expect(box(), "a sent message does not come back as a draft").toHaveValue("");
+    state.projectId = "p2";
+    state.transcriptId = "chat-p2";
+    last.rerender(<ChatView />);
+    expect(box(), "the other project's draft is still its own").toHaveValue(
+      "Make the titles bigger",
+    );
+  });
+
+  it("does not put the prompt from Home back over what was typed in its place when the box is made again", () => {
+    setFirstPrompt("p1", "Make my reel");
+    authState.status = "checking"; // not signed in yet: the prompt waits in the box
+    const box = () => screen.getByPlaceholderText(/Message the editor/);
+    const first = render(<ChatView />);
+    expect(box()).toHaveValue("Make my reel");
+    fireEvent.change(box(), { target: { value: "Make my reel, thirty seconds long" } });
+    first.unmount();
+    render(<ChatView />);
+    expect(box()).toHaveValue("Make my reel, thirty seconds long");
+    expect(state.send).not.toHaveBeenCalled();
+  });
+
+  it("puts a file that comes in after the box went into the box made again", async () => {
+    let land!: (uploaded: { id: string; name: string }[]) => void;
+    vi.mocked(uploadFiles).mockReturnValueOnce(
+      new Promise((resolve) => {
+        land = resolve;
+      }) as never,
+    );
+    const first = render(<ChatView />);
+    fireEvent.change(first.container.querySelector('input[type="file"]') as HTMLInputElement, {
+      target: { files: [new File(["x"], "x.png", { type: "image/png" })] },
+    });
+    first.unmount();
+    await act(async () => land([{ id: "media_x", name: "x.png" }]));
+    render(<ChatView />);
+    expect(screen.getByText("x.png")).toBeInTheDocument();
+  });
 
   // The owner, 11 Dec 2026: the composer's undo and redo are dropped; the per-message Restore Checkpoint and Undo
   // restore stay. A chat saved with a turn the old composer Undo hid (no restore record) shows neither button, and the
@@ -1561,23 +2221,40 @@ describe("ChatView drop", () => {
 
     // The whole path, with no reader of the test's own: the view's reader (agent/documents.ts) attaches a PDF dropped on
     // the chat, the agent is told to read it with read_file by its reference, and read_file reads that reference.
-    // pdf.js reads the twelve pages twice, on attaching and by read_file: on CI's Windows runner the first read took
-    // about 1.85 s, past waitFor's 1 s default, so the wait for it and the test have room for a slow runner.
+    // The PDF reader is the one the test holds (see pdfReader above): the drop, the read and what the person sees
+    // come in the order the test gives them, however long a real parse would take on a busy machine.
     it("offers a PDF dropped on the chat to read_file, by a reference read_file reads", async () => {
       __resetDocuments();
       const disk = new ProjectDisk();
-      // Twelve pages: more than ride in a message whole, so the message says how to read it.
-      const pages = Array.from({ length: 12 }, (_, i) => [
-        `Scene ${i + 1}: the line of page ${i + 1}.`,
-      ]);
-      disk.put("/Volumes/Shoot/notes.pdf", makePdf({ pages }));
+      const pdfBytes = makePdf({
+        pages: Array.from({ length: 12 }, (_, i) => [`Scene ${i + 1}: the line of page ${i + 1}.`]),
+      });
+      disk.put("/Volumes/Shoot/notes.pdf", pdfBytes);
       const store = new ProjectStoreAccess("/Volumes/Projects/p1", disk);
       useEditor.setState({ projectId: "p1", store });
+      pdfReader.reads.length = 0;
+      let release: () => void = () => {};
+      pdfReader.gate = new Promise<void>((resolve) => (release = resolve));
+      const opened = new Promise<Uint8Array>((resolve) => (pdfReader.opened = resolve));
+      const answered = new Promise<void>((resolve) => (pdfReader.returned = resolve));
       render(<ChatView />);
       osDrop({ paths: ["/Volumes/Shoot/notes.pdf"], target: "chat" });
 
-      await waitFor(() => expect(screen.getByText("notes.pdf")).toBeInTheDocument());
-      await waitFor(() => expect(reading()).toBeNull(), { timeout: 10_000 });
+      // The reader has the dropped file and is not done: the person sees it being read, and nothing is attached.
+      let bytesOpened: Uint8Array | undefined;
+      await act(async () => {
+        bytesOpened = await opened;
+      });
+      expect(bytesOpened).toEqual(pdfBytes);
+      expect(reading()).not.toBeNull();
+
+      // The read settles: only now does the status line go and the document stand attached.
+      await act(async () => {
+        release();
+        await answered;
+      });
+      await waitFor(() => expect(reading()).toBeNull());
+      expect(screen.getByText("notes.pdf")).toBeInTheDocument();
       expect(importPaths).not.toHaveBeenCalled();
       expect(recordImport).not.toHaveBeenCalled();
       fireEvent.change(screen.getByPlaceholderText(/Message the editor/), {
@@ -1610,10 +2287,13 @@ describe("ChatView drop", () => {
         },
       )) as Record<string, unknown>;
       expect(reply).toMatchObject({ ok: true, source: "attachment", kind: "pdf" });
+      // read_file turned the reference back into the dropped file, and asked its reader for page 11 of it.
+      expect(pdfReader.reads).toHaveLength(1);
+      expect(pdfReader.reads[0].bytes).toEqual(pdfBytes);
+      expect(pdfReader.reads[0].pages).toBe("11");
       expect(String(reply.content)).toContain("the line of page 11");
-      expect(String(reply.content)).not.toContain("the line of page 12");
       __resetDocuments();
-    }, 60_000);
+    });
   });
 
   it("attaches what the clipboard actually carried, by the shared reader", async () => {
@@ -2288,6 +2968,18 @@ describe("ChatView: chats of a project", () => {
 
     it("takes the prompt the restore put in the composer out again: it is back in the chat, and sent twice otherwise", async () => {
       const composer = await restoreThen(render(<ChatView />));
+      fireEvent.click(screen.getByRole("button", { name: "Undo restore" }));
+      await waitFor(() => expect(state.undoRestore).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(composer).toHaveValue(""));
+    });
+
+    it("takes it out again when the box was made again in between (the profile and Back): it would be sent twice", async () => {
+      const view = render(<ChatView />);
+      await restoreThen(view);
+      view.unmount();
+      render(<ChatView />);
+      const composer = screen.getByPlaceholderText(/Message the editor/);
+      expect(composer).toHaveValue("make it shorter"); // what the restore handed back is kept like anything typed
       fireEvent.click(screen.getByRole("button", { name: "Undo restore" }));
       await waitFor(() => expect(state.undoRestore).toHaveBeenCalledTimes(1));
       await waitFor(() => expect(composer).toHaveValue(""));

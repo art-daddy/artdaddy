@@ -1,8 +1,8 @@
 // node lockDifferences.mjs <node_modules folder> <package-lock.json> [os] [cpu]
 // Prints one line for each package in the folder that is not what the lock says: another version, or missing. The lock's
 // optional packages for another platform (default win32 x64, as the nightly's npm ci installs) are left out, as npm ci
-// leaves them out, and so is what is nested in them. scripts/qa/nightlyTiming.ps1 logs these when npm could not get a
-// package and the run used the previous packages.
+// leaves them out, and so is what is nested in them. scripts/qa/timingBudgets.mjs (its run, and its packages step that
+// nightlyTiming.ps1 calls after the refresh) times nothing when any line is printed, and lists these lines instead.
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";

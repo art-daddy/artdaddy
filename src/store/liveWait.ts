@@ -28,12 +28,15 @@ export interface LiveRequest {
   answered: boolean;
 }
 
-/** How far a running tool call says it is, in its own unit: `done` of `total` frames. Only the call itself says it
- *  (tools/context.ts `progress`); a tool that says nothing has none. */
+/** How far a running tool call says it is, in its own unit: `done` of `total` frames (a look) or files (a folder
+ *  import). Only the call itself says it (tools/context.ts `progress`); a tool that says nothing has none. `work` is
+ *  a count that only grows while the call works inside one of them (the bytes an import has hashed): one film can
+ *  take longer to hash than an outside agent waits, and its count of files does not move meanwhile (backlog#747). */
 export interface CallProgress {
   done: number;
   total: number;
-  unit: "frames";
+  unit: "frames" | "files";
+  work?: number;
 }
 
 export interface LiveCall {

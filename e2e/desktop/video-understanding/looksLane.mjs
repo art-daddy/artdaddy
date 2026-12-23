@@ -6,7 +6,7 @@
 // the in-app chat's replies come from the lane's stand-in (../generation/standIn.mjs).
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -344,8 +344,33 @@ export const isCopyPath = (p) => /\/internals\/cache\/proxies\//.test(norm(p));
 export const isLookOutput = (args) =>
   args.some((a) => /\/internals\/cache\/inspect\//.test(norm(a)));
 
-/** The processes the app really runs (looksProbe.ps1): one line per first sight and per end. */
-export function startProbe(appPid, out) {
+/** A file another process writes while the lane reads it, read whole: Windows refuses the read (EBUSY, at times EPERM)
+ *  while a writer holds the file without sharing it, for as long as its write takes. Tries again every `every` ms; when
+ *  `ms` have passed, ends with a message that names the file and the wait. Null when there is no file (yet). */
+export async function readShared(
+  file,
+  { ms = 2_000, every = 50, read = (f) => readFileSync(f, "utf8") } = {},
+) {
+  const start = performance.now();
+  for (let tries = 1; ; tries++) {
+    try {
+      return read(file);
+    } catch (e) {
+      if (e?.code === "ENOENT") return null;
+      if (e?.code !== "EBUSY" && e?.code !== "EPERM") throw e;
+      if (performance.now() - start >= ms)
+        throw new Error(
+          `${file} stayed held by another process for ${ms} ms (${tries} reads, the last ${e.code}): the lane cannot read it`,
+          { cause: e },
+        );
+      await sleep(every);
+    }
+  }
+}
+
+/** The processes the app really runs (looksProbe.ps1): one line per first sight and per end. The probe writes while the
+ *  lane reads, so a read that finds the file held waits for it, at most `readWaitMs`. */
+export function startProbe(appPid, out, { readWaitMs = 2_000 } = {}) {
   const stopFile = `${out}.stop`;
   const child = spawn(
     "powershell",
@@ -365,9 +390,10 @@ export function startProbe(appPid, out) {
     { stdio: "ignore", windowsHide: true },
   );
   return {
-    lines() {
-      if (!existsSync(out)) return [];
-      return readFileSync(out, "utf8")
+    async lines() {
+      const text = await readShared(out, { ms: readWaitMs });
+      if (text === null) return [];
+      return text
         .replace(/^\uFEFF/, "")
         .split(/\r?\n/)
         .map((l) => l.replace(/^\uFEFF/, "").trim())
@@ -382,9 +408,9 @@ export function startProbe(appPid, out) {
         .filter(Boolean);
     },
     /** Every process seen, with `gone` (ms) when it ended, or null while it runs. */
-    procs() {
+    async procs() {
       const by = new Map();
-      for (const l of this.lines()) {
+      for (const l of await this.lines()) {
         if (l.ev === "seen") by.set(l.pid, { ...l, gone: null });
         else if (l.ev === "gone" && by.has(l.pid)) by.get(l.pid).gone = l.t;
       }

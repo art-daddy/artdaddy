@@ -162,13 +162,29 @@ describe("why an account has no free credits", () => {
   });
 
   it("gives the resume time when there is one, and does not invent one when there is not", () => {
-    const withTime = freeGrantMessage(grant("grants_paused", 1_900_000_000), {
+    const soon = Math.floor(Date.now() / 1000) + 30 * 86_400;
+    const withTime = freeGrantMessage(grant("grants_paused", soon), {
       canBuy: false,
       formatDate: dateOf,
     });
-    expect(withTime).toContain(dateOf(1_900_000_000));
+    expect(withTime).toContain(dateOf(soon));
     const without = freeGrantMessage(grant("grants_paused"), { canBuy: false, formatDate: dateOf });
     expect(without).not.toContain("resume around");
+  });
+
+  // A resume time already past is no time at all: never "they resume around" a day that has gone (review-225).
+  it("gives no resume time that is already past", () => {
+    for (const past of [1_600_000_000, Math.floor(Date.now() / 1000) - 60]) {
+      const text = freeGrantMessage(grant("grants_paused", past), {
+        canBuy: true,
+        formatDate: dateOf,
+      });
+      expect(text, String(past)).not.toMatch(/resume/i);
+      expect(text, String(past)).not.toContain(dateOf(past));
+      expect(text, String(past)).toBe(
+        freeGrantMessage(grant("grants_paused"), { canBuy: true, formatDate: dateOf }),
+      );
+    }
   });
 
   it("shows an unknown reason generically instead of hiding it", () => {

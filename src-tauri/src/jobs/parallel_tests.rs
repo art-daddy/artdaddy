@@ -542,6 +542,162 @@ fn a_page_that_reloads_beside_a_slow_step_counts_every_step_already_done() {
   assert_ne!(view(&jobs, "reload-fails").code, Some(0));
 }
 
+// Review 187-r3 (B1): two segments run at once on the graphics chip. The first crashes; the second ends well, and the supervisor's
+// account of its end lands between the first one's account and the first one's failure. Whichever of the two exits the supervisor
+// hears first, the export fails on the first segment and its output ends with that segment's own account and cause
+// (`end_with_own_words`), so the page reads a crash of the chip's encoder and starts the export again on the processor. The page's
+// journey reads this same output (src/timeline/__fixtures__/failedStepOwnWords.json, src/timeline/exportAutoRestart.test.ts).
+#[test]
+fn a_failed_step_ends_the_output_with_its_own_words_whatever_a_step_beside_it_said_after_them() {
+  let fixture: serde_json::Value =
+    serde_json::from_str(include_str!("../../../src/timeline/__fixtures__/failedStepOwnWords.json")).unwrap();
+  let said: Vec<(usize, String)> = fixture["said"].as_array().unwrap().iter()
+    .map(|said| (said["step"].as_u64().unwrap() as usize, said["chunk"].as_str().unwrap().to_string())).collect();
+  // What the page is handed is what the supervisor's own code prints, not words written for the test.
+  assert_eq!(said, [
+    (1, stream::account_for_tests(false, true, true)),
+    (2, stream::account_for_tests(false, true, false)),
+    (1, format!("{}worker exited with exit code: 0xc0000005\n", stream::RENDER_FAILED)),
+  ]);
+  for crashed_first in [true, false] {
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let jobs = traced(&recorder, dir.path());
+    let mut spec = admitted(&jobs, dir.path(), "own-words", &["audio.nut", "seg1.nut", "seg2.nut"]);
+    parallel(&mut spec, 2, 1, 2);
+    jobs.submit(spec).unwrap();
+    recorder.exit(recorder.pid_of("audio.nut").unwrap(), 0);
+    let segments = [recorder.pid_of("seg1.nut").unwrap(), recorder.pid_of("seg2.nut").unwrap()];
+    for (step, chunk) in &said { recorder.complain(segments[step - 1], chunk); }
+    let exits = if crashed_first { [(segments[0], -1), (segments[1], 0)] } else { [(segments[1], 0), (segments[0], -1)] };
+    for (pid, code) in exits { recorder.exit(pid, code); }
+    let job = view(&jobs, "own-words");
+    assert_eq!((job.state, job.code, job.killed), (JobState::Exited, Some(-1), false), "crashed first: {crashed_first}");
+    let stderr = format!("{}{}", job.stderr_head, job.stderr_tail);
+    assert_eq!(stderr, fixture["stderr"].as_str().unwrap(), "crashed first: {crashed_first}");
+    // The evidence of the step it failed on, the one text the page reads a failure of the chip from, is the crashed segment's
+    // alone: its own account and cause, then the end the supervisor told of it.
+    assert_eq!(job.failed_step_stderr.as_deref(), fixture["failedStep"].as_str(), "crashed first: {crashed_first}");
+    // Read as the page reads it: the last account and the cause are the crashed segment's.
+    assert_eq!(account_in(&stderr), account_in(&said[0].1), "{stderr}");
+    assert!(cause_in(&stderr).is_some_and(|cause| cause.starts_with(said[2].1.as_str())), "{stderr}");
+    assert_eq!(recorder.started(), ["audio.nut", "seg1.nut", "seg2.nut"], "the join started after a segment failed");
+  }
+}
+
+// A step whose worker never started told no account of its own end (its start refused, here for a source that changed while the
+// step before it ran; a start can also fail, as when Windows refuses to tie a worker to the export's job). When another step's
+// account stands in the output, a segment that ran the graphics chip's encoder and ended well, the supervisor says this step ran
+// nothing, so the page does not read that segment's account, or its warning, as the failed step's (review 187-r3, B2): the export
+// fails on its own words, last.
+#[test]
+fn a_step_that_never_started_says_so_after_another_steps_account() {
+  let dir = tempfile::tempdir().unwrap();
+  let recorder = Arc::new(Recorder::default());
+  let jobs = traced(&recorder, dir.path());
+  let source = dir.path().join("never-source.mp4");
+  *recorder.during_start.lock().unwrap() = Some(Box::new(move |output| {
+    if output == "seg0.nut" { std::fs::write(&source, b"changed while the segment runs").unwrap(); }
+  }));
+  jobs.submit(admitted(&jobs, dir.path(), "never", &["seg0.nut"])).unwrap();
+  let segment = recorder.pid_of("seg0.nut").unwrap();
+  let warning = "[h264_amf @ 0000028ecfad03c0] Unable to get H.264 B-frame capability.\n";
+  recorder.complain(segment, warning);
+  recorder.complain(segment, &stream::account_for_tests(false, true, false));
+  recorder.exit(segment, 0);
+  assert_eq!(recorder.started(), ["seg0.nut"], "a step started on a changed source");
+  let job = view(&jobs, "never");
+  assert_eq!((job.state, job.code), (JobState::Exited, Some(-1)));
+  let stderr = format!("{}{}", job.stderr_head, job.stderr_tail);
+  let last: serde_json::Value = serde_json::from_str(account_in(&stderr).expect("an account")).unwrap();
+  assert_eq!(last, serde_json::json!({ "final": true, "chip": false, "ended": "unknown", "status": "not started" }), "{stderr}");
+  assert!(stderr.contains("export source changed") && stderr.ends_with("render step 2 of 2 failed\n"), "{stderr}");
+  assert!(cause_in(&stderr).is_none(), "a cause that is not the step's own: {stderr}");
+  // The evidence of the step it failed on is what the supervisor told of that step alone: it ran nothing, and why. The segment's
+  // warning and its account stay in the whole output, for the report, and nowhere else.
+  let failed_step = job.failed_step_stderr.clone().expect("the failed step's evidence");
+  assert!(failed_step.starts_with(&stream::not_started_account(true)) && failed_step.contains("export source changed")
+    && failed_step.ends_with("render step 2 of 2 failed\n"), "{failed_step}");
+  assert_eq!(stderr, format!("{warning}{}{failed_step}", stream::account_for_tests(false, true, false)));
+}
+
+/// The witness of review 187-r3, round 5 (src/timeline/__fixtures__/failedStepEvidence.json), and what its workers say, by step.
+fn warned_beside() -> (serde_json::Value, Vec<(usize, String)>) {
+  let fixture: serde_json::Value =
+    serde_json::from_str(include_str!("../../../src/timeline/__fixtures__/failedStepEvidence.json")).unwrap();
+  let said: Vec<(usize, String)> = fixture["said"].as_array().unwrap().iter()
+    .map(|said| (said["step"].as_u64().unwrap() as usize, said["chunk"].as_str().unwrap().to_string())).collect();
+  // What the page is handed is FFmpeg's own warning and filter failure, then what the supervisor's own code prints.
+  assert_eq!(said, [
+    (1, "[h264_amf @ 0000028ecfad03c0] Unable to get H.264 B-frame capability.\n\
+         [h264_amf @ 0000028ecfad03c0] There will be no B-frame in bitstream.\n".to_string()),
+    (2, "[vist#0:0/h264 @ 000001f2a3b4c5d0] [dec:h264 @ 000001f2a3b4c6e0] Failed to inject frame into filter network: Invalid argument\n\
+         Conversion failed!\n".to_string()),
+    (2, stream::failed_account_for_tests(false, true)),
+    (2, format!("{}worker exited with exit code: 1\n", stream::RENDER_FAILED)),
+    (1, stream::account_for_tests(false, true, false)),
+  ]);
+  (fixture, said)
+}
+
+// Review 187-r3, round 5 (its blocker): two segments run at once on the graphics chip. The first warns at its start that AMD's
+// encoder cannot read the chip's B-frame capability, encodes on and ends well; the second fails in its filters, and its worker
+// says it ran the chip's encoder and failed. Whichever of the two exits the supervisor hears first, the job's whole output keeps
+// the first one's warning, for the report, and the evidence of the step it failed on is the second one's alone: the page, which
+// reads a failure of the chip from that evidence only, finds none (src/timeline/exportAutoRestart.test.ts reads this witness).
+#[test]
+fn the_failed_steps_evidence_is_its_own_whatever_a_step_beside_it_warned() {
+  let (fixture, said) = warned_beside();
+  for failed_first in [true, false] {
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = Arc::new(Recorder::default());
+    let jobs = traced(&recorder, dir.path());
+    let mut spec = admitted(&jobs, dir.path(), "warned", &["audio.nut", "seg1.nut", "seg2.nut"]);
+    parallel(&mut spec, 2, 1, 2);
+    jobs.submit(spec).unwrap();
+    recorder.exit(recorder.pid_of("audio.nut").unwrap(), 0);
+    let segments = [recorder.pid_of("seg1.nut").unwrap(), recorder.pid_of("seg2.nut").unwrap()];
+    for (step, chunk) in &said { recorder.complain(segments[step - 1], chunk); }
+    let exits = if failed_first { [(segments[1], -1), (segments[0], 0)] } else { [(segments[0], 0), (segments[1], -1)] };
+    for (pid, code) in exits { recorder.exit(pid, code); }
+    let job = view(&jobs, "warned");
+    assert_eq!((job.state, job.code, job.killed), (JobState::Exited, Some(-1), false), "failed first: {failed_first}");
+    let stderr = format!("{}{}", job.stderr_head, job.stderr_tail);
+    assert_eq!(stderr, fixture["stderr"].as_str().unwrap(), "failed first: {failed_first}");
+    assert!(stderr.starts_with(&said[0].1), "the whole output keeps the first segment's warning, for the report: {stderr}");
+    let failed_step = job.failed_step_stderr.clone().expect("the failed step's evidence");
+    assert_eq!(failed_step, fixture["failedStep"].as_str().unwrap(), "failed first: {failed_first}");
+    assert!(!failed_step.contains("h264_amf"), "another step's warning in the failed step's evidence: {failed_step}");
+    assert_eq!(account_in(&failed_step), account_in(&said[2].1), "{failed_step}");
+    assert_eq!(recorder.started(), ["audio.nut", "seg1.nut", "seg2.nut"], "the join started after a segment failed");
+  }
+}
+
+// The same two segments one at a time: the one that warned has ended well before the one that fails starts. The evidence of the
+// step the export failed on is still that step's own alone, and the whole output still keeps the warning, for the report.
+#[test]
+fn a_failed_steps_evidence_is_its_own_whatever_a_step_before_it_warned() {
+  let (_, said) = warned_beside();
+  let dir = tempfile::tempdir().unwrap();
+  let recorder = Arc::new(Recorder::default());
+  let jobs = traced(&recorder, dir.path());
+  jobs.submit(admitted(&jobs, dir.path(), "warned-before", &["seg1.nut", "seg2.nut"])).unwrap();
+  let first = recorder.pid_of("seg1.nut").unwrap();
+  for (_, chunk) in said.iter().filter(|(step, _)| *step == 1) { recorder.complain(first, chunk); }
+  recorder.exit(first, 0);
+  let second = recorder.pid_of("seg2.nut").unwrap();
+  for (_, chunk) in said.iter().filter(|(step, _)| *step == 2) { recorder.complain(second, chunk); }
+  recorder.exit(second, -1);
+  let job = view(&jobs, "warned-before");
+  assert_eq!((job.state, job.code, job.killed), (JobState::Exited, Some(-1), false));
+  let own = said.iter().filter(|(step, _)| *step == 2).map(|(_, chunk)| chunk.as_str()).collect::<String>();
+  let failed_step = job.failed_step_stderr.clone().expect("the failed step's evidence");
+  assert_eq!(failed_step, format!("{own}\nrender step 2 of 3 failed\n"));
+  let stderr = format!("{}{}", job.stderr_head, job.stderr_tail);
+  assert_eq!(stderr, format!("{}{}{failed_step}", said[0].1, said[4].1), "the whole output keeps the warning, for the report");
+  assert_eq!(recorder.started(), ["seg1.nut", "seg2.nut"], "the join started after a segment failed");
+}
+
 /// What `a_sequence_without_parallel_steps_runs_exactly_as_it_did_before` printed on staging c9f79d60, line by line.
 const UNCHANGED_TRACE: &[&str] = &[
   r#"changed trace-ok Queued step=0 code=None killed=false committed=false"#,

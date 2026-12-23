@@ -8,8 +8,9 @@ import { Spinner } from "./ui";
 import { clockText, waitStatus } from "./waitStatus";
 
 /** The line under a running turn: what it is waiting on, for how long, and after half a minute that
- *  it is still going and Stop is there. */
-export default function StatusLine() {
+ *  it is still going and Stop is there. `waiting`: an approval card for the turn is up, so the line says it waits for
+ *  the person's OK, with no spinner, even when the wait's own record was lost (backlog#840). */
+export default function StatusLine({ waiting = false }: { waiting?: boolean }) {
   const round = useLiveWait((s) => s.round);
   const request = useLiveWait((s) => s.request);
   const calls = useLiveWait((s) => s.calls);
@@ -25,7 +26,7 @@ export default function StatusLine() {
     request,
     serverQuietMs: serverQuietMs(now),
     calls,
-    approvalSince,
+    approvalSince: waiting ? (approvalSince ?? now) : approvalSince,
     retry,
     now,
     speechTools,
