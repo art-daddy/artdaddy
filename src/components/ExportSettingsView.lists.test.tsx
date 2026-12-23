@@ -117,11 +117,14 @@ const mount = (workload: RenderWorkload | null = null) =>
     />,
   );
 
+/** The Resolution select where a person can reach it: in the normal view without the choice row, behind the door with it. */
 const resolutionBox = () => screen.queryByRole("combobox", { name: "resolution" });
+/** The Resolution select wherever it is drawn, behind the closed door too (for what it lists). */
+const sizesBox = () => screen.queryByRole("combobox", { name: "resolution", hidden: true });
 const doorButton = () => screen.getByRole("button", { name: "Advanced settings" });
 const optionNames = (box: HTMLElement) =>
   within(box)
-    .getAllByRole("option")
+    .getAllByRole("option", { hidden: true })
     .map((option) => option.textContent);
 /** The Frame rate select lives behind the door: closed, the region is hidden and nothing in it can be reached. */
 const rateBox = () => screen.queryByRole("combobox", { name: "frame rate" });
@@ -251,17 +254,22 @@ describe.each(STATES)("$state", ({ row }) => {
             mount(workloadOf(row.width, row.height, row.fps));
           }
           await settle();
-          // the Resolution row is in the normal view
-          const sizes = resolutionBox();
-          if (row.sizes === null) expect(sizes).toBeNull();
-          else {
-            expect(sizes).toBeVisible();
-            expect(optionNames(sizes!)).toEqual(row.sizes);
-            expect(sizes).toHaveValue("source");
-          }
+          const expectSizes = () => {
+            const sizes = resolutionBox();
+            if (row.sizes === null) expect(sizes).toBeNull();
+            else {
+              expect(sizes).toBeVisible();
+              expect(optionNames(sizes!)).toEqual(row.sizes);
+              expect(sizes).toHaveValue("source");
+            }
+          };
+          // without the choice row the Resolution row is in the normal view; with it, behind the door with the rest
+          if (withRow) expect(resolutionBox()).toBeNull();
+          else expectSizes();
           // the Frame rate row is behind the door: nothing of it can be reached until the door is open
           expect(rateBox()).toBeNull();
           await userEvent.setup().click(doorButton());
+          if (withRow) expectSizes();
           const rates = rateBox();
           if (row.rates === null) expect(rates).toBeNull();
           else {
@@ -269,20 +277,21 @@ describe.each(STATES)("$state", ({ row }) => {
             expect(optionNames(rates!)).toEqual(row.rates);
             expect(rates).toHaveValue("");
           }
-          // Quality is always offered, by names only, on Medium
-          const quality = screen.getByRole("combobox", { name: "quality" });
-          expect(optionNames(quality)).toEqual(["High", "Medium", "Low"]);
-          expect(quality).toHaveValue("medium");
+          // File size is always offered, by names only, on Balanced
+          const fileSize = screen.getByRole("combobox", { name: "file size" });
+          expect(optionNames(fileSize)).toEqual(["Larger", "Balanced", "Smaller"]);
+          expect(fileSize).toHaveValue("medium");
         });
       },
     );
 
     it("draws neither the Resolution row nor the Frame rate row when there is no project", async () => {
       mount(null);
-      expect(resolutionBox()).toBeNull();
+      expect(sizesBox()).toBeNull();
       await userEvent.setup().click(doorButton());
+      expect(sizesBox()).toBeNull();
       expect(rateBox()).toBeNull();
-      expect(screen.getByRole("combobox", { name: "quality" })).toHaveValue("medium");
+      expect(screen.getByRole("combobox", { name: "file size" })).toHaveValue("medium");
       expect(screen.getAllByRole("combobox")).toHaveLength(1);
     });
 
@@ -290,40 +299,32 @@ describe.each(STATES)("$state", ({ row }) => {
       // a vertical 1080 x 1920 project has a short side of 1080: 720p and 480p only
       setCanvas(1080, 1920, 30);
       const vertical = mount(null);
-      expect(optionNames(resolutionBox()!)).not.toContain("1080p");
-      expect(optionNames(resolutionBox()!)).not.toContain("1440p");
+      expect(optionNames(sizesBox()!)).not.toContain("1080p");
+      expect(optionNames(sizesBox()!)).not.toContain("1440p");
       vertical.unmount();
       // a horizontal 1920 x 1080 one has the same short side: the same two, not the sizes below its width
       setCanvas(1920, 1080, 30);
       mount(null);
-      expect(optionNames(resolutionBox()!)).toEqual([
-        "Same as project (1920 x 1080)",
-        "720p",
-        "480p",
-      ]);
+      expect(optionNames(sizesBox()!)).toEqual(["Same as project (1920 x 1080)", "720p", "480p"]);
     });
 
     it("follows the project as it is now, not the snapshot the dialog took when it opened", () => {
       setCanvas(1280, 720, 25);
       mount(workloadOf(1920, 1080, 30));
-      expect(optionNames(resolutionBox()!)).toEqual(["Same as project (1280 x 720)", "480p"]);
+      expect(optionNames(sizesBox()!)).toEqual(["Same as project (1280 x 720)", "480p"]);
     });
 
     it("follows the project when it changes while the view is open", async () => {
       setCanvas(1920, 1080, 30);
       mount(null);
-      expect(optionNames(resolutionBox()!)).toEqual([
-        "Same as project (1920 x 1080)",
-        "720p",
-        "480p",
-      ]);
+      expect(optionNames(sizesBox()!)).toEqual(["Same as project (1920 x 1080)", "720p", "480p"]);
       await userEvent.setup().click(doorButton());
       expect(optionNames(rateBox()!)).toEqual(["Same as project (30 fps)", "25 fps", "24 fps"]);
       act(() => setCanvas(854, 480, 24));
-      expect(resolutionBox()).toBeNull();
+      expect(sizesBox()).toBeNull();
       expect(rateBox()).toBeNull();
       act(() => setCanvas(3840, 2160, 60));
-      expect(optionNames(resolutionBox()!)).toEqual([
+      expect(optionNames(sizesBox()!)).toEqual([
         "Same as project (3840 x 2160)",
         "1440p",
         "1080p",
@@ -403,8 +404,8 @@ describe.each(STATES)("$state", ({ row }) => {
       const user = userEvent.setup();
       await user.click(doorButton());
       expect(screen.getByText(LIGHT)).toBeVisible();
-      // a change the app is asked about again (the quality) brings the second answer
-      await user.selectOptions(screen.getByRole("combobox", { name: "quality" }), "High");
+      // a change the app is asked about again (the File size) brings the second answer
+      await user.selectOptions(screen.getByRole("combobox", { name: "file size" }), "Larger");
       await settle();
       expect(screen.queryByText(LIGHT)).toBeNull();
     });
@@ -512,7 +513,7 @@ describe.each(STATES)("$state", ({ row }) => {
       expectNothingOfIt();
     });
 
-    it("holds exactly the words the normal view is allowed with the door closed: the choice row (where drawn), the row, the door and the two buttons", async () => {
+    it("holds exactly the words the normal view is allowed with the door closed: the choice row and its one line (where drawn; Resolution is then behind the door), or the Resolution row, then the door and the two buttons", async () => {
       setCanvas(1080, 1920, 30);
       const view = mount(null);
       // the region behind the door is in the page but hidden; what a person sees is everything outside it
@@ -521,7 +522,7 @@ describe.each(STATES)("$state", ({ row }) => {
       const seen = view.container.cloneNode(true) as HTMLElement;
       seen.querySelector("[data-testid='export-advanced']")!.remove();
       expect(seen.textContent).toBe(
-        `${withRow ? "QualityFast" : ""}ResolutionSame as project (1080 x 1920)720p480pAdvanced settingsCancelExport`,
+        `${withRow ? "QualityFastFull 1080p (1080 x 1920) at the project's 30 frames a second." : "ResolutionSame as project (1080 x 1920)720p480p"}Advanced settingsCancelExport`,
       );
     });
   });

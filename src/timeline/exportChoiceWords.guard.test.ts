@@ -13,14 +13,15 @@ import { describe, expect, it } from "vitest";
 import { retiredIn } from "../test/retiredNames";
 import * as WORDS from "./exportChoiceWords";
 import {
+  choiceLineWords,
   D2_WORDS,
-  figureSpoken,
+  fastKeepsWords,
+  presetMenuWords,
   questionButtons,
   questionWords,
   rateEntry,
   sameAsProjectRate,
   sameAsProjectSize,
-  summaryWords,
 } from "./exportChoiceWords";
 
 const SRC = path.resolve(__dirname, "..");
@@ -129,20 +130,21 @@ const FUNCTION_EXPORTS = EXPORTS.filter(([, value]) => typeof value === "functio
 const ENTRIES = EXPORTS.filter(([, value]) => typeof value !== "function").flatMap(([, value]) =>
   stringsOf(value),
 );
-/** Every string of every non-function export: D2_WORDS, RESOLUTION_WORDS, QUALITY_WORDS, CHIP_NOTE_DROPPED_CLAUSES and whatever is added. */
+/** Every string of every non-function export: D2_WORDS, RESOLUTION_WORDS, FILE_SIZE_WORDS, SIZE_NAMES, CHIP_NOTE_DROPPED_CLAUSES and whatever is added. */
 const WALKED = unique(ENTRIES);
 
-/** The builders that write digits and the letter x and no sentence of their own. */
-const NUMBER_BUILDERS = ["describeFigure", "figureBrackets", "figureNumber", "formatRate"];
+/** The builders that write digits and the letter x and no sentence of their own (`sizeName` names a picture from SIZE_NAMES, walked above, or by its width and height). */
+const NUMBER_BUILDERS = ["describeFigure", "figureNumber", "formatRate", "sizeName"];
 /** The builders that embed fixed text: each is probed below through the builder itself. */
 const SENTENCE_BUILDERS = [
-  "figureSpoken",
+  "choiceLineWords",
+  "fastKeepsWords",
+  "presetMenuWords",
   "questionButtons",
   "questionWords",
   "rateEntry",
   "sameAsProjectRate",
   "sameAsProjectSize",
-  "summaryWords",
 ];
 
 /** The words the legacy files legitimately keep as their own literals. The words file stays their one source for the D2 view (it carries each at least once), and the legacy file carries it too, so
@@ -158,24 +160,30 @@ const LEGACY_KEPT: Record<string, string> = {
   resolution: "the legacy select's name (ExportDialog.tsx), which Q2's tests query",
   "Frame rate": "the legacy dialog's row label (ExportDialog.tsx)",
   "frame rate": "the legacy select's name (ExportDialog.tsx)",
-  quality: "the legacy select's name (ExportDialog.tsx), and a value that code compares everywhere",
-  High: "ExportDialog.tsx lists the same quality names",
-  Medium: "ExportDialog.tsx lists the same quality names",
   "2160p (4K)": "ExportDialog.tsx lists the same size names",
-  "1440p": "ExportDialog.tsx lists the same size names; exportOptions.ts keys them",
-  "1080p": "ExportDialog.tsx lists the same size names; exportOptions.ts keys them",
-  "720p": "ExportDialog.tsx lists the same size names; exportOptions.ts keys them",
-  "480p": "ExportDialog.tsx lists the same size names; exportOptions.ts keys them",
+  "1440p":
+    "ExportDialog.tsx lists the same size names; exportOptions.ts keys them; SIZE_NAMES says it too",
+  "1080p":
+    "ExportDialog.tsx lists the same size names; exportOptions.ts keys them; SIZE_NAMES says it too",
+  "720p":
+    "ExportDialog.tsx lists the same size names; exportOptions.ts keys them; SIZE_NAMES says it too",
+  "480p":
+    "ExportDialog.tsx lists the same size names; exportOptions.ts keys them; SIZE_NAMES says it too",
+};
+
+/** The line under the choice for Quality on a 4K project at 30 frames a second (the owner's line), and for a project of no standard size. */
+const QUALITY_LINE = {
+  width: 3840,
+  height: 2160,
+  projectSize: true,
+  fps: 30,
+  upTo: false,
+  projectRate: true,
+  figure: null,
 };
 
 /** The fixed text the builders embed (sentence pieces): each is probed through its builder, and must be in exactly this many literals, all in the words file. */
 const FRAGMENTS: { fragment: string; literals: number; probe: string; builds: string }[] = [
-  {
-    fragment: " times faster.",
-    literals: 1,
-    probe: figureSpoken(4),
-    builds: "About 4 times faster.",
-  },
   {
     fragment: "Same as project (",
     // the size entry and the rate entry each open with it
@@ -184,26 +192,22 @@ const FRAGMENTS: { fragment: string; literals: number; probe: string; builds: st
     builds: "Same as project (1080 x 1920) | Same as project (60 fps)",
   },
   {
-    fragment: "Project size and frame rate",
+    fragment: " at the project's ",
     literals: 1,
-    probe: summaryWords({
-      projectSizeAndRate: true,
-      oneSizeSmaller: false,
-      upToFps: null,
-      quality: "medium",
-    }),
-    builds: "Project size and frame rate, Medium quality.",
+    probe: choiceLineWords(QUALITY_LINE),
+    builds: "Full 4K (3840 x 2160) at the project's 30 frames a second.",
   },
   {
-    fragment: "One size smaller",
+    fragment: "Full size (",
     literals: 1,
-    probe: summaryWords({
-      projectSizeAndRate: false,
-      oneSizeSmaller: true,
-      upToFps: 30,
-      quality: "medium",
-    }),
-    builds: "One size smaller, up to 30 frames a second, Medium quality.",
+    probe: choiceLineWords({ ...QUALITY_LINE, width: 1000, height: 1000 }),
+    builds: "Full size (1000 x 1000) at the project's 30 frames a second.",
+  },
+  {
+    fragment: "Fast keeps ",
+    literals: 1,
+    probe: fastKeepsWords("medium"),
+    builds: "Fast keeps Balanced.",
   },
   {
     fragment: "This is a big export. Fast would be about ",
@@ -212,16 +216,18 @@ const FRAGMENTS: { fragment: string; literals: number; probe: string; builds: st
     builds: "This is a big export. Fast would be about 4x faster.",
   },
 ];
-/** The pieces of a builder that are connectors, not sentences: too short or too common to be guarded by counting (the eval prompts say "frames a second" too), listed so that the scan of the words
- *  file knows every literal it holds. `rateEntry` writes `N fps`; the question's and the figure's `x`; the typeof check and the choice values are code. The summary's "up to N frames a second" is a
- *  template of `up to ` and ` frames a second`, and its last clause a template that ends in ` quality`. A test below holds that every connector is still a literal of the words file. */
+/** The pieces of a builder that are connectors, not sentences: too short or too common to be guarded by counting (the eval prompts say "frames a second" too, other files say "Full quality"), listed so that the
+ *  scan of the words file knows every literal it holds. `rateEntry` writes `N fps`; the figure's `x`; the line under the choice joins its clauses with `Full `, `, up to `, ` at `, ` frames a second`,
+ *  `, about ` and ` faster`; the question's ` faster.`; the typeof check and the choice values are code. A test below holds that every connector is still a literal of the words file. */
 const CONNECTORS = [
-  "About ",
   " x ",
   " fps",
-  " quality",
-  "up to ",
+  "Full ",
+  ", up to ",
+  " at ",
   " frames a second",
+  ", about ",
+  " faster",
   " faster.",
   "x",
   "number",
@@ -238,7 +244,8 @@ describe("T16 (1) every D2 text is written once, in the words file", () => {
     // the walk reaches the tables, not only the top level
     for (const text of Object.values(D2_WORDS)) expect(WALKED).toContain(text);
     expect(WALKED).toContain("2160p (4K)");
-    expect(WALKED).toContain("Medium");
+    expect(WALKED).toContain("Balanced");
+    expect(WALKED).toContain("4K");
     expect(WALKED).toContain("It passed ArtDaddy's test");
   });
 
@@ -265,7 +272,8 @@ describe("T16 (1) every D2 text is written once, in the words file", () => {
     expect(texts).toEqual(
       expect.arrayContaining([
         "export choice",
-        "Typical speed-up; your PC may differ.",
+        "File size",
+        "Balanced",
         "Advanced settings",
         "To save time, ArtDaddy will use light compression.",
         "Are you sure?",
@@ -382,11 +390,12 @@ describe("T16 (2) no D2 component carries a D2 word", () => {
     // the watch list is the module's own: it has the sentences in it, not an empty or a stale list
     expect(COPY_WATCH).toEqual(
       expect.arrayContaining([
-        "Typical speed-up; your PC may differ.",
+        "File size",
         "Advanced settings",
         "Resolution",
         "Are you sure?",
         "To save time, ArtDaddy will use light compression.",
+        "at the project's",
       ]),
     );
   });
@@ -431,12 +440,15 @@ describe("T16 (2) no D2 component carries a D2 word", () => {
       kind: "string",
       text,
     });
-    expect(copiesOf(at("Typical speed-up; your PC may differ."))).not.toEqual([]);
+    expect(copiesOf(at("To save time, ArtDaddy will use light compression."))).not.toEqual([]);
     expect(copiesOf(at("  Advanced   settings "))).not.toEqual([]);
     expect(copiesOf(at("Resolution"))).not.toEqual([]);
     expect(copiesOf(at("Are you sure?"))).not.toEqual([]);
-    expect(copiesOf(at("To save time, ArtDaddy will use light compression."))).not.toEqual([]);
-    expect(copiesOf(at("Hint: Typical speed-up; your PC may differ. (more)"))).not.toEqual([]);
+    expect(copiesOf(at("Balanced"))).not.toEqual([]);
+    expect(
+      copiesOf(at("Hint: To save time, ArtDaddy will use light compression. (more)")),
+    ).not.toEqual([]);
+    expect(copiesOf(at("1080p, up to 30 frames a second, at the project's own"))).not.toEqual([]);
     expect(copiesOf(at("export-choice"))).toEqual([]);
     expect(copiesOf(at("export-advanced"))).toEqual([]);
     expect(copiesOf(at("quality"))).toEqual([]);
@@ -528,24 +540,31 @@ describe("T16 (4) no word of the dialog carries a retired name, except the two s
       ([name, value]) => typeof value !== "function" && name !== "D2_WORDS",
     ).flatMap(([, value]) => stringsOf(value));
     expect(tables.length).toBeGreaterThan(8);
-    const summaries = [true, false].flatMap((own) =>
-      [true, false].flatMap((smaller) =>
-        [null, 30].flatMap((cap) =>
-          (["high", "medium", "low"] as const).map((quality) =>
-            summaryWords({
-              projectSizeAndRate: own,
-              oneSizeSmaller: smaller,
-              upToFps: cap,
-              quality,
+    const lines = [false, true].flatMap((projectSize) =>
+      [false, true].flatMap((upTo) =>
+        [false, true].flatMap((projectRate) =>
+          [null, 1.5, 3].map((figure) =>
+            choiceLineWords({
+              width: projectSize ? 3840 : 1920,
+              height: projectSize ? 2160 : 1080,
+              projectSize,
+              fps: 30,
+              upTo,
+              projectRate,
+              figure,
             }),
           ),
         ),
       ),
     );
+    const menus = [null, 1.5, 3].flatMap((figure) =>
+      Object.values(presetMenuWords("4K", "1080p", figure)),
+    );
     const written = [
       ...tables,
-      ...summaries,
-      figureSpoken(4),
+      ...lines,
+      ...menus,
+      ...(["high", "medium", "low"] as const).map(fastKeepsWords),
       sameAsProjectSize(1080, 1920),
       sameAsProjectRate(59.94),
       rateEntry(24),

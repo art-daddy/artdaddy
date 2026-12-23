@@ -9,6 +9,7 @@
 // file settles. A rendered clip that fails is started again on its own, as the whole timeline's
 // export is: by the card's Try again, and by the app itself, on the processor, when the graphics
 // chip failed it; the call's one wake waits for the attempt that ends it.
+import { exportFlag } from "../api/exportFlags";
 import type { ClientToolContext } from "../tools/context";
 import { anySignal } from "../tools/command";
 import { importingRefError, unresolvedRefError } from "../tools/refState";
@@ -37,6 +38,7 @@ import type { RestartLink } from "./exportAttempts";
 import { awaitingReply, type Lane } from "./exportAwaiting";
 import { limitThatFired } from "./nativeDiagnostics";
 import { totalExpectation, type Expectation, type ExportOptions } from "./exportOptions";
+import { CHIP_OFF_ARG, readExportCall, withRoute } from "./exportToolArgs";
 import { describeExpectedForAssistant } from "./exportWords";
 import type { Rung } from "./exportPlan";
 import { canvasFps } from "./frames";
@@ -107,8 +109,13 @@ export async function runWithMoves(
  *  admitted under; the question stays until the person answers it, whatever becomes of the call; the assistant follows
  *  the export with manage_exports (exportAwaiting.ts). A request that asks nothing is answered as it always was, and so
  *  is every call made inside the app, whose person is at the window. The card's Try again and the app's own restart call
- *  {@link exportTool} itself: nobody is waiting on a reply to them. */
-export async function exportToolCall(args: Args, ctx: ClientToolContext | null): Promise<Result> {
+ *  {@link exportTool} itself: nobody is waiting on a reply to them. The call names the Export window's settings (`mode`, `advanced`), read here once into the exporter's own
+ *  arguments and the window's Quality or Fast slot (exportToolArgs.ts); a call they refuse exports nothing. */
+export async function exportToolCall(call: Args, given: ClientToolContext | null): Promise<Result> {
+  const read = readExportCall(call, given?.exportRoute, exportFlag("quick_route") === true);
+  if (!read.ok) return { ok: false, error: read.error };
+  const args = read.args;
+  const ctx = withRoute(given, read.route);
   if (!ctx || ctx.surface !== "mcp" || !ctx.signal) return exportTool(args, ctx);
   const lane = openExportLane(ctx.signal);
   const base = ctx.detach?.() ?? ctx;
@@ -299,6 +306,7 @@ async function planClip(
     resolution: args.resolution as ExportOptions["resolution"],
     quality: args.quality as ExportOptions["quality"],
     fps: typeof args.fps === "number" ? args.fps : undefined,
+    ...(args[CHIP_OFF_ARG] === "off" ? { chipOff: true } : {}),
     branding,
     range,
     // Each picture is decoded once and fitted once here too (art-daddy/backlog#315), under the same switch as the whole timeline's.

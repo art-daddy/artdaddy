@@ -132,7 +132,7 @@ describe("the new view reads none of the older names", () => {
     expect(screen.queryByRole("radiogroup", { name: "export mode" })).toBeNull();
     expect(screen.queryByText(/is selected because/)).toBeNull();
     // The door is open and the dialog has answered: what is on screen has been looked at, and carries no older name at all.
-    expect(screen.getByLabelText("quality")).toBeInTheDocument();
+    expect(screen.getByRole("combobox", { name: "file size" })).toBeVisible();
     expect(retiredIn(drawn())).toEqual([]);
   });
 
@@ -202,7 +202,7 @@ describe("the new view reads none of the older names", () => {
           holds: () => {
             expect(fastRadio()).toBeChecked();
             expect(door()).toHaveAttribute("aria-expanded", "true");
-            expect(drawn()).toContain("One size smaller, Medium quality."); // Fast's own line is on the page
+            expect(drawn()).toContain("720p, up to 30 frames a second."); // Fast's own line is on the page
           },
         },
         {

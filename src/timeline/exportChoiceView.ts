@@ -1,24 +1,23 @@
 // The pure model of the Export dialog's Quality / Fast view (design D2): what each choice starts on, which sizes and rates the lists may offer, what is shown and what is sent
-// (the same values: `leversShown` is the one authority), when the figure may stand on the Fast label and when "Are you sure?" is asked. No React, no store, no switch, no clock.
+// (the same values: `leversShown` is the one authority), when the speed figure may stand in the line under Fast, what that line says and when "Are you sure?" is asked. No React, no store, no switch, no clock.
 //
-// The rules of Fast itself (the size one rung down, the rate cap, the figure, the question) are `exportRoute.ts`'s; this file only asks them the dialog's questions and never
-// holds a number of its own, so the lab's bundle is the one place a figure lives. A person's pick is an override of the choice's own value; an override the project no longer
-// holds (it shrank under the dialog) is dropped, never sent.
+// The rules of Fast itself (the size one rung down, the rate cap, the question) are `exportRoute.ts`'s; this file only asks them the dialog's questions. The speed figure is this PC's own (the
+// ratio of the app's two estimates, fastFigure.ts); this file only rounds it and withdraws it. A person's pick is an override of the choice's own value; an override the project no longer
+// holds (it shrank under the dialog) is dropped, never sent, and Fast keeps its own File size (the list is locked under Fast).
 import type { ExportSettings } from "../components/ExportDialog";
 import {
-  figureNumber,
-  QUALITY_WORDS,
+  choiceLineWords,
+  FILE_SIZE_WORDS,
+  presetMenuWords,
   RESOLUTION_WORDS,
   sameAsProjectRate,
   sameAsProjectSize,
   rateEntry,
-  summaryWords,
+  sizeName,
 } from "./exportChoiceWords";
 import type { ExportQuality, ExportResolution } from "./exportOptions";
 import {
-  fastSpeedupLabel,
   needsSlowConfirm,
-  quickDefaultSize,
   quickSettings,
   quickSizeChoices,
   QUICK_BUNDLE,
@@ -32,12 +31,13 @@ export { describeFigure } from "./exportChoiceWords";
 /** The two choices as a person reads them. Code maps them to the export's own route kinds (`routeOf`). */
 export type Choice = "quality" | "fast";
 
-/** Whether the dialog draws the Quality | Fast row and the line under the door. The one switch for it: false is the dialog without a choice (the settings view as it was before Fast was wired: Quality
- *  alone, no line under the door), and nothing else in the dialog changes except the D8 sentence: the line behind the door for the lighter setting still says "light compression" (decision D8),
- *  where the view before Fast used the 0.28.0 wording. */
-export const FAST_CHOICE_OFFERED: boolean = false;
+/** Whether the dialog draws the Quality | Fast toggle and the line under it (the owner's pick for art-daddy/backlog#609, variant (ii): Resolution behind the door). The one switch for it: false is the
+ *  dialog without a choice (the settings view as it was before Fast was wired: Quality alone, Resolution in the main area, no line), and nothing else in the dialog changes except the D8 sentence: the
+ *  line behind the door for the lighter setting still says "light compression" (decision D8), where the view before Fast used the 0.28.0 wording. The dialog draws this view only while the switch
+ *  `quick_route` is on (ExportDialog.tsx). */
+export const FAST_CHOICE_OFFERED: boolean = true;
 
-/** The three values the settings carry: the Resolution list's, the Frame rate list's (`null` is the project's own rate) and the Quality list's. */
+/** The three values the settings carry: the Resolution list's, the Frame rate list's (`null` is the project's own rate) and the File size list's. */
 export interface Levers {
   resolution: ExportResolution;
   fps: number | null;
@@ -181,9 +181,9 @@ export function rateEntries(
   }));
 }
 
-/** The Quality list: names only, highest first. */
+/** The File size list: names only, largest file first (the same three settings as 0.28.0's High, Medium and Low). */
 export function qualityEntries(): { value: ExportQuality; label: string }[] {
-  return QUALITIES.map((value) => ({ value, label: QUALITY_WORDS[value] }));
+  return QUALITIES.map((value) => ({ value, label: FILE_SIZE_WORDS[value] }));
 }
 
 /** Drops every override the project does not hold: a size that is not in the Resolution list, a rate that is not `null` or an entry of the Frame rate list as the dialog draws it (the ladder below the
@@ -214,7 +214,16 @@ export function clampOverrides(
   return dropped ? kept : o;
 }
 
-/** The three values the rows show, and so the ones that are sent: the choice's own, except where the person changed one (and the project still holds it). */
+/** What a choice lets the person change: Fast keeps its own File size (the list is locked under Fast, the owner's pick for art-daddy/backlog#609), so a File size pick is dropped under Fast and never
+ *  sent; Quality keeps every pick. Returns the SAME object where nothing was dropped. */
+export function lockedFor(choice: Choice, o: Overrides): Overrides {
+  if (choice !== "fast" || o.quality === undefined) return o;
+  const kept: Overrides = { ...o };
+  delete kept.quality;
+  return kept;
+}
+
+/** The three values the rows show, and so the ones that are sent: the choice's own, except where the person changed one (and the project still holds it, and the choice lets it change). */
 export function leversShown(
   choice: Choice,
   overrides: Overrides,
@@ -223,7 +232,7 @@ export function leversShown(
   fastOffered = true,
 ): Levers {
   const own = ownLevers(choice, facts, bundle);
-  const kept = clampOverrides(overrides, facts, bundle, fastOffered);
+  const kept = lockedFor(choice, clampOverrides(overrides, facts, bundle, fastOffered));
   return {
     resolution: kept.resolution ?? own.resolution,
     fps: kept.fps !== undefined ? kept.fps : own.fps,
@@ -240,30 +249,40 @@ export function explicitOf(o: Overrides): Required<ExplicitSettings> {
   };
 }
 
-/** The figure that may follow the word Fast, or null for the plain word. It is the lab's number for this project (`fastSpeedupLabel`: none while the table has no row) and it is claimed only
- *  while the Resolution and Frame rate lists show the SELECTED choice's own values: change either and it no longer describes what will run (the Quality list alone does not count). A figure that
- *  would be written as 1x or less is never claimed. */
+/** The speed figure a ratio of estimates may be written as (the owner's rule, art-daddy/backlog#609): whole numbers rounded down from 2x up (3.7 gives 3), 1.5 between 1.5 and 2 (rounding
+ *  down would say 1x), and none under 1.5 or for a ratio that is not a finite number. */
+export function speedFigure(ratio: number | null | undefined): number | null {
+  if (typeof ratio !== "number" || !Number.isFinite(ratio)) return null;
+  if (ratio >= 2) return Math.floor(ratio);
+  return ratio >= 1.5 ? 1.5 : null;
+}
+
+/** The figure the line under Fast may state, or null for none. It is this PC's own (`ratio`: the app's estimate of Quality on its own settings over its estimate of Fast on its own, fastFigure.ts),
+ *  written by `speedFigure`, and it is claimed only while the Resolution and Frame rate lists show the SELECTED choice's own values: change either and it no longer describes what will run (the File
+ *  size list alone does not count). */
 export function figureFor(
   choice: Choice,
   shown: Levers,
   facts: ProjectFacts | null,
   bundle: QuickBundle = QUICK_BUNDLE,
+  ratio: number | null = null,
 ): number | null {
   if (facts === null) return null;
-  const figure = fastSpeedupLabel(facts, bundle);
-  if (figure === null || !(Number(figureNumber(figure)) > 1)) return null;
+  const figure = speedFigure(ratio);
+  if (figure === null) return null;
   const own = ownLevers(choice, facts, bundle);
   return shown.resolution === own.resolution && shown.fps === own.fps ? figure : null;
 }
 
 /** Whether pressing Export asks "Are you sure?" first, and which of the two questions: Q3's `needsSlowConfirm` over the values that WOULD be sent. Nothing for an ordinary project, for Fast on
- *  its own settings, or while the lab's table has no figure for the project. */
+ *  its own settings, or while the lab's table has no row for the project. */
 export function askFor(
   choice: Choice,
   shown: Levers,
   overrides: Overrides,
   facts: ProjectFacts | null,
   bundle: QuickBundle = QUICK_BUNDLE,
+  ratio: number | null = null,
 ): Ask | null {
   if (facts === null) return null;
   const heavy = needsSlowConfirm(
@@ -278,7 +297,7 @@ export function askFor(
   );
   if (!heavy) return null;
   return choice === "quality"
-    ? { kind: "a", figure: figureFor(choice, shown, facts, bundle) }
+    ? { kind: "a", figure: figureFor(choice, shown, facts, bundle, ratio) }
     : { kind: "b", figure: null };
 }
 
@@ -295,54 +314,104 @@ export function payloadFor(
   return { ...base, mode: null, route: { route: "quick", explicit: explicitOf(overrides) } };
 }
 
-/** The line under the door, from the values the dialog will send (`shown`), never from the choice: a pick of a size, a rate or a quality changes what it says. Each clause is written only where it is true of
- *  those values and says nothing of the encoder (the chip or the light compression is decided when the export starts). Empty where the project cannot be read. */
-export function summaryFor(
-  shown: Levers,
+/** The picture the export delivers for the shown size and rate (the rate is the project's own where none is shown), or null where the project cannot be read. */
+function deliveredOf(
+  shown: Pick<Levers, "resolution" | "fps">,
   facts: ProjectFacts | null,
-  bundle: QuickBundle = QUICK_BUNDLE,
-): string {
-  if (facts === null) return "";
-  const size = quickDefaultSize(facts, bundle);
-  // What the export delivers for the shown size and rate: the rate is the project's own where none is shown.
-  const delivered = quickSettings({
+  bundle: QuickBundle,
+): { width: number; height: number } | null {
+  if (facts === null) return null;
+  return quickSettings({
     canvas: facts,
     requested: { resolution: shown.resolution, fps: shown.fps ?? undefined },
     explicit: { size: true, fps: true, quality: true },
     bundle,
   }).delivered;
-  return summaryWords({
-    projectSizeAndRate: shown.resolution === "source" && shown.fps === null,
-    oneSizeSmaller: size !== null && shown.resolution === size,
-    upToFps:
-      delivered !== null && facts.fps > bundle.maxFps && delivered.fps <= bundle.maxFps
-        ? bundle.maxFps
-        : null,
-    quality: shown.quality,
+}
+
+/** The one white line under the choice (the owner's pick for art-daddy/backlog#609), from the values the dialog will send (`shown`), never from the choice alone: the picture the export delivers, its
+ *  frame rate ("up to" Fast's cap where Fast shows its own rate) and, for Fast only, the figure (`figure`, already withdrawn by `figureFor` where it would be untrue). Says nothing of the encoder (the
+ *  chip or the light compression is decided when the export starts). Empty where the project cannot be read. */
+export function choiceLineFor(
+  choice: Choice,
+  shown: Levers,
+  facts: ProjectFacts | null,
+  figure: number | null = null,
+  bundle: QuickBundle = QUICK_BUNDLE,
+): string {
+  const delivered = deliveredOf(shown, facts, bundle);
+  if (facts === null || delivered === null) return "";
+  const upTo = choice === "fast" && shown.fps === ownLevers("fast", facts, bundle).fps;
+  return choiceLineWords({
+    width: delivered.width,
+    height: delivered.height,
+    projectSize: shown.resolution === "source",
+    fps: upTo ? bundle.maxFps : (shown.fps ?? facts.fps),
+    upTo,
+    projectRate: shown.fps === null,
+    figure: choice === "fast" ? figure : null,
   });
 }
 
-/** Everything the view reads of one choice and its overrides on one set of facts: what is kept, shown, claimed and asked, computed in one place so that a draw and a click cannot differ. */
+/** The size a choice delivers on its own settings, as the menus name it ("4K", "1080p"), or null where the project cannot be read. */
+export function presetSizeName(
+  choice: Choice,
+  facts: ProjectFacts | null,
+  bundle: QuickBundle = QUICK_BUNDLE,
+): string | null {
+  const delivered = deliveredOf(ownLevers(choice, facts, bundle), facts, bundle);
+  return delivered ? sizeName(delivered.width, delivered.height) : null;
+}
+
+/** The words of the one-click presets (the top bar's Export menu and the File menu's item, art-daddy/backlog#609): each choice's size on its own settings, and Fast's figure from this PC's
+ *  `ratio` (`speedFigure`; both presets run on their own settings, so nothing withdraws it). */
+export function presetMenuFor(
+  facts: ProjectFacts | null,
+  ratio: number | null,
+  bundle: QuickBundle = QUICK_BUNDLE,
+): { quality: string; fast: string; fileFast: string } {
+  return presetMenuWords(
+    presetSizeName("quality", facts, bundle),
+    presetSizeName("fast", facts, bundle),
+    speedFigure(ratio),
+  );
+}
+
+/** What a one-click preset sends: the choice's own values with nothing set by the person, and the encoder left to the app (`mode` null), as for every export started outside the window. */
+export function presetPayload(
+  choice: Choice,
+  facts: ProjectFacts | null,
+  bundle: QuickBundle = QUICK_BUNDLE,
+): ExportSettings {
+  return payloadFor(choice, ownLevers(choice, facts, bundle), {}, null);
+}
+
+/** Everything the view reads of one choice and its overrides on one set of facts: what is kept, shown, claimed, said and asked, computed in one place so that a draw and a click cannot differ. */
 export interface Resolved {
   kept: Overrides;
   shown: Levers;
   figure: number | null;
+  line: string;
   ask: Ask | null;
 }
 
+/** `ratio` is this PC's Quality-over-Fast estimate for the project (fastFigure.ts), or null while there is none. */
 export function resolveChoice(
   choice: Choice,
   overrides: Overrides,
   facts: ProjectFacts | null,
   bundle: QuickBundle = QUICK_BUNDLE,
   fastOffered = true,
+  ratio: number | null = null,
 ): Resolved {
-  const kept = clampOverrides(overrides, facts, bundle, fastOffered);
+  const kept = lockedFor(choice, clampOverrides(overrides, facts, bundle, fastOffered));
   const shown = leversShown(choice, kept, facts, bundle, fastOffered);
+  const figure = figureFor(choice, shown, facts, bundle, ratio);
   return {
     kept,
     shown,
-    figure: figureFor(choice, shown, facts, bundle),
-    ask: askFor(choice, shown, kept, facts, bundle),
+    figure,
+    line: choiceLineFor(choice, shown, facts, figure, bundle),
+    ask: askFor(choice, shown, kept, facts, bundle, ratio),
   };
 }

@@ -73,7 +73,7 @@ describe("the export rules an MCP agent is handed", () => {
   const RULES = [
     /Exports run one at a time: start ONE; no second, and no cancel of a running one, unless the person asked/,
     /Never guess how long one takes; when asked, give manage_exports' `time_left_s`/,
-    /Leave `resolution`, `quality` and `fps` out unless the person names one; never lower them to speed it up/,
+    /Leave `mode` out \(Quality\) unless the person wants it quick, a draft, a preview or is in a hurry \('fast'\), and `advanced` out unless the person names a value; never set either on your own to speed an export up/,
     /On a failure, say in plain words what happened and offer to try again as it was, only on their yes/,
   ];
 
@@ -90,7 +90,7 @@ describe("the export rules an MCP agent is handed", () => {
 
   it("name the export settings only through parameters `export` really has", () => {
     const params = paramsByTool().export?.params ?? [];
-    for (const name of ["resolution", "quality", "fps"]) {
+    for (const name of ["mode", "advanced"]) {
       expect(ASYNC_JOBS).toContain(`\`${name}\``);
       expect(params).toContain(name);
     }

@@ -88,7 +88,8 @@ import { DECODED_FRAME_FIELD, noteDecodedFrames, readFramesNow } from "./decoded
 import { resolveExportResources, type ExportResources } from "../platform/host";
 import { chipVideoArgs, sizeClassOf, type ChipMaker, type ModeRequest } from "./exportEncoder";
 import { decideExportEncoder, type ChoiceFacts } from "./exportChoice";
-import { quickSettings } from "./exportRoute";
+import { drawnSize, quickSettings } from "./exportRoute";
+import { drawsAtCanvas } from "./drawScale";
 import type { ExplicitSettings, RouteKind } from "./exportTypes3c";
 import { decideRoute, type RouteOutcome } from "./routeDecide";
 import { findChip } from "./chipTest";
@@ -188,6 +189,7 @@ import { restartSwitchedOn } from "./exportRestart";
 import type { ClipAgain } from "./exportItems";
 import { attempts, type RestartLink } from "./exportAttempts";
 import type { ExportStory } from "./exportTrace";
+import { CHIP_OFF_ARG } from "./exportToolArgs";
 import { describeExpectedForAssistant } from "./exportWords";
 import type { ExportQuestionKind } from "./exportQuestions";
 import { sourceHasAudio } from "./placement";
@@ -541,13 +543,17 @@ function colorFilters(color: unknown): string[] {
  *  filter as it always was. `keepsOpaque`: every filter is one written here that leaves an opaque alpha plane opaque
  *  (glowZoom.smoke.e2e.ts renders each against the `geq`), so a glowing zoom may take the lean mask (art-daddy/backlog#739).
  *  Grain's `noise` grains the alpha plane, a chroma key writes it, and a custom effect is the agent's text, which can do
- *  either whatever filter it names. `customs` gets the index in `filters` of each `custom` effect's text. */
+ *  either whatever filter it names. `customs` gets the index in `filters` of each `custom` effect's text. `grainScale`
+ *  scales the grain's strength (the noise of each pixel): an export drawn at its delivered size (ExportOptions `drawSmall`)
+ *  passes its factor, so its grain is the grain the picture drawn at the canvas keeps once made smaller (a smaller picture
+ *  averages its pixels' noise); 1 (a look, every other export) leaves it as it was. */
 function effectFilters(
   effects: unknown,
   clipId: unknown,
   warnings: string[],
   pxScale = 1,
   customs: number[] = [],
+  grainScale = 1,
 ): { filters: string[]; keepsOpaque: boolean } {
   const out: string[] = [];
   let keepsOpaque = true;
@@ -580,7 +586,13 @@ function effectFilters(
         `unsharp=luma_msize_x=${kernel(5)}:luma_msize_y=${kernel(5)}:luma_amount=${num("sharpness", 1).toFixed(4)}`,
         true,
       );
-    else if (type === "grain") add(`noise=alls=${num("grain", 15).toFixed(4)}:allf=t`, false);
+    else if (type === "grain")
+      add(
+        grainScale === 1
+          ? `noise=alls=${num("grain", 15).toFixed(4)}:allf=t`
+          : `noise=alls=${Math.round(num("grain", 15) * grainScale)}:allf=t`,
+        false,
+      );
     else if (type === "vignette") {
       const a = Math.max(0, Math.min(1, num("vignette", 0.3)));
       add(`vignette=angle=${(a * (Math.PI / 2)).toFixed(4)}`, true);
@@ -1090,6 +1102,10 @@ export interface RenderPlan {
    *  an encoder for (a working render). Plain data: it travels with the job. */
   choice?: ChoiceFacts;
   workload: RenderWorkload;
+  /** The size a whole export drew its timeline at when it was drawn at its delivered size (ExportOptions `drawSmall`, `drawnComposite`); absent
+   *  on every plan drawn at the canvas. `workload` keeps the project's own size (what the project is, for the report and the restart rows);
+   *  the measurements the estimate is kept under read this size (`calibrationWorkloadOf`). */
+  drawn?: { width: number; height: number };
   selection?: BackendSelection;
   transport?: "partition-pipes-v1";
   args: string[];
@@ -1354,6 +1370,24 @@ function smallerComposite(
   const even = (n: number): number => Math.max(2, 2 * Math.round(n / 2));
   const size = { w: even(asked.w), h: even(asked.h) };
   return size.w < canvas.w && size.h < canvas.h ? size : null;
+}
+
+/** The size a whole export draws its timeline at (ExportOptions `drawSmall`, art-daddy/backlog#609): Fast's drawn size (exportRoute.ts
+ *  `drawnSize`: the delivered size `outputSize(canvas, resolution)` when that is smaller than the canvas both ways) when the export asks to draw
+ *  small, else null (the canvas, as every export drew before). A timeline with a setting whose pixels cannot be scaled (drawScale.ts
+ *  `drawsAtCanvas`: a hand-written ffmpeg effect) is drawn at the canvas too. The ONE reading of the drawn size in the render: the graph
+ *  (`buildSingleRenderCommand`), the producers of a streamed export (`segmentedRenderPlan`) and the planner's picture (`planRenderCommand`)
+ *  all take it from here. The delivered size's short side is the preset's exactly, so the graph adds no delivery scale after it. */
+export function drawnComposite(
+  timeline: Timeline,
+  options: Pick<ExportOptions, "drawSmall" | "resolution">,
+): { w: number; h: number } | null {
+  if (options.drawSmall !== true || drawsAtCanvas(timeline)) return null;
+  const size = drawnSize(
+    { width: Number(timeline.canvas.width), height: Number(timeline.canvas.height) },
+    options.resolution,
+  );
+  return size ? { w: size.width, h: size.height } : null;
 }
 
 /** Frames back from a window's frame to the last one a clip stamps before it, which the overlay draws when none is
@@ -1717,9 +1751,13 @@ function planRenderCommandOnce(
   const policy = options.engine ?? "file-sequence-v1";
   if (!["file-sequence-v1", "partition-pipes-v1", "auto"].includes(policy))
     throw new Error("unsupported exporter planning policy");
-  // The size the render composites at (the authored canvas made even), not the authored one: 2561 x 1439 composites at 2562 x 1440.
-  const composite = canvasPx(raw);
+  // The size the render composites at (the authored canvas made even), not the authored one: 2561 x 1439 composites at 2562 x 1440. A whole
+  // export drawn at its delivered size (`drawnComposite`) composites at that size, and every rule below reads the picture it draws: the engine,
+  // and through `drawn` the measurements the estimate is kept under (`calibrationWorkloadOf`).
+  const drawn = window ? null : drawnComposite(raw, options);
+  const composite = drawn ?? canvasPx(raw);
   const picture = { width: composite.w, height: composite.h };
+  const pictureWorkload = drawn ? { ...workload, width: drawn.w, height: drawn.h } : workload;
   // A picture above the one-pass size that the graphics chip encodes stays in one pass only where its frames are today's, exactly. The
   // chip's reading of the rule (exportOptions.ts `exceedsOnePass`: few layers, at most CHIP_ONE_PASS_MAX_CLIPS clips, a length the streamed
   // engine draws in one part, a whole frame rate) must allow it, and so must the export itself: the streamed engine draws it with ONE producer,
@@ -1744,8 +1782,8 @@ function planRenderCommandOnce(
     (!options.frugal || kind === "processor-large") &&
     policy === "auto" &&
     built.sources.length <= STREAMED_SOURCE_INPUTS &&
-    exceedsOnePass(workload, picture, "processor") &&
-    !exceedsOnePass(workload, picture, kind);
+    exceedsOnePass(pictureWorkload, picture, "processor") &&
+    !exceedsOnePass(pictureWorkload, picture, kind);
   let onePass: CompiledRenderPlan | null = null;
   if (candidate && streamedByOneProducer(raw, outPath, options, built)) {
     if (budget && unspent) Object.assign(budget, unspent);
@@ -1762,7 +1800,8 @@ function planRenderCommandOnce(
   if (onePass === null && budget && spentByBuilt) Object.assign(budget, spentByBuilt);
   const plan = onePass ?? built;
   // Wherever the one pass is not kept, the picture and the layers decide as the processor's rule reads them, as before the chip's one pass.
-  const resourcePressure = onePass === null && exceedsOnePass(workload, picture, "processor");
+  const resourcePressure =
+    onePass === null && exceedsOnePass(pictureWorkload, picture, "processor");
   const commandPressure =
     commandLength(graphFromFile(plan.args, plan.assFiles).args) > COMMAND_BUDGET;
   const stream =
@@ -1795,6 +1834,8 @@ function planRenderCommandOnce(
     frugal: onThreadsBefore(options),
   }).encoder;
   if (window) return { ...plan, selection, workload };
+  // Only a plan drawn at its delivered size says so: every other plan is the object it always was.
+  const drawnAt = drawn ? { drawn: { width: drawn.w, height: drawn.h } } : {};
   if (stream) {
     const streamOptions: ExportOptions = { ...options, engine: "partition-pipes-v1" };
     const beforeParts = budget ? { ...budget } : null;
@@ -1812,12 +1853,26 @@ function planRenderCommandOnce(
         ...segmented,
         selection: { ...selection, backend: "file-sequence-v1" },
         workload,
+        ...drawnAt,
         encoder,
       };
-    return { ...streamed, selection, workload, encoder, transport: "partition-pipes-v1" };
+    return {
+      ...streamed,
+      selection,
+      workload,
+      ...drawnAt,
+      encoder,
+      transport: "partition-pipes-v1",
+    };
   }
-  if (!commandPressure) return { ...plan, selection, workload, encoder };
-  return { ...segmentedRenderPlan(raw, outPath, options, plan), selection, workload, encoder };
+  if (!commandPressure) return { ...plan, selection, workload, ...drawnAt, encoder };
+  return {
+    ...segmentedRenderPlan(raw, outPath, options, plan),
+    selection,
+    workload,
+    ...drawnAt,
+    encoder,
+  };
 }
 
 /** What the rule of exportSegments.ts reads about an export the planner streams, from its streamed plan. The project's own rate is read as it
@@ -2088,8 +2143,13 @@ function buildSingleRenderCommandOnce(
   // did: pad rounds its input up to even, then reports the padded size as "smaller".
   const canvasSize = canvasPx(timeline);
   // A look composited at its own size (FrameWindow `composite`) draws the canvas, every box and every size in pixels
-  // scaled by `pxScale`; text keeps `canvasSize` as its script's coordinates. Everything else: the canvas, factor 1.
-  const composite = window?.composite ? smallerComposite(window.composite, canvasSize) : null;
+  // scaled by `pxScale`; text keeps `canvasSize` as its script's coordinates. A whole export drawn at its delivered size
+  // (ExportOptions `drawSmall`, `drawnComposite`) is drawn the same way, at that size. Everything else: the canvas, factor 1.
+  const composite = window?.composite
+    ? smallerComposite(window.composite, canvasSize)
+    : window
+      ? null
+      : drawnComposite(timeline, options);
   const { w: cw, h: ch } = composite ?? canvasSize;
   const pxScale = composite ? composite.w / canvasSize.w : 1;
   const fps = Math.trunc(canvasFps(timeline));
@@ -2424,7 +2484,7 @@ function buildSingleRenderCommandOnce(
     const vfade = (clip.fade ?? {}) as { in?: number; out?: number };
     const grade = colorFilters(pc.media.color);
     const customs: number[] = [];
-    const fx = effectFilters(clip.effects, clip.id, warnings, pxScale, customs);
+    const fx = effectFilters(clip.effects, clip.id, warnings, pxScale, customs, win ? 1 : pxScale);
     vrecs.push({
       inputIdx: inputs.length - 1,
       ord: vord,
@@ -2778,15 +2838,22 @@ function buildSingleRenderCommandOnce(
       };
       zoom = `scale=w='max(2,round((${sizeAnim.wBox})/2)*2)':h='max(2,round((${sizeAnim.hBox})/2)*2)':force_original_aspect_ratio=${foar}:force_divisible_by=2:eval=frame`;
     } else {
+      // Drawn smaller than the canvas (`composite`), a box is its canvas box rounded to even pixels, so its shape is the canvas box's
+      // only to the pixel, and the fit rounds to even as well: a picture that fills its box at the canvas fills it drawn small (a
+      // 1280x720 clip on Fast's 854x480 is 854 wide, not 853 and a black column at the edge: art-daddy/backlog#609).
+      const even = composite ? ":force_divisible_by=2" : "";
       switch (fit) {
         case "stretch":
           pixels.push(`scale=${w}:${h}`);
           break;
         case "cover":
-          pixels.push(`scale=${w}:${h}:force_original_aspect_ratio=increase`, `crop=${w}:${h}`);
+          pixels.push(
+            `scale=${w}:${h}:force_original_aspect_ratio=increase${even}`,
+            `crop=${w}:${h}`,
+          );
           break;
         case "contain": {
-          pixels.push(`scale=${w}:${h}:force_original_aspect_ratio=decrease`);
+          pixels.push(`scale=${w}:${h}:force_original_aspect_ratio=decrease${even}`);
           // art-daddy/backlog#771: the bars are added AFTER the clip's grade, its effects and its glow. Added before, they went through
           // them: ffmpeg gives the pad the format the filter after it takes, and exposure, temperature, tint, vibrance, levels, wheels,
           // curves, denoise and vignette take none with an alpha plane, so `black@0` came out opaque black over the layers below (a
@@ -3239,7 +3306,9 @@ function buildSingleRenderCommandOnce(
       vrecs,
       bands: captionBands.map((band, index) => {
         const name = `${filePrefix}cap_band${index}.ass`;
-        assFiles.push({ name, content: buildBandAss(band.specs, { w: cw, h: ch }) });
+        // The script's coordinates are the canvas's, as for the bands drawn one after another (`emitBandsBelow`): a timeline drawn at
+        // its delivered size (`drawnComposite`) joins spans too, and libass scales the text to the picture it draws on.
+        assFiles.push({ name, content: buildBandAss(band.specs, canvasSize) });
         return { ord: band.ord, name, covers: bandCovers(band.specs, joined.window, fps) };
       }),
       drawLayer,
@@ -3935,6 +4004,11 @@ function segmentedRenderPlanOnce(
     ? { ...options.lean, budget: options.lean.budget ?? freshMaskBudget() }
     : undefined;
   const persistentAudio = options.engine === "partition-pipes-v1" && original.audioExpected;
+  // A whole export drawn at its delivered size (ExportOptions `drawSmall`) is drawn so by its producers too: each part's intermediate is the
+  // picture the final finishes, at the size the final reads it (the final, built from these options, composites at the same size).
+  const drawnParts = drawnComposite(timeline, options)
+    ? { drawSmall: true as const, resolution: options.resolution }
+    : {};
   // The slices each accepted part cut its lossless intermediate into (0 for a part left unsliced): the final reads the fewest.
   const partSlices: number[] = [];
   // The project frames of each accepted part, in order (`streamedParts`).
@@ -3963,6 +4037,7 @@ function segmentedRenderPlanOnce(
         ...(options.holdPictures ? { holdPictures: true } : {}),
         // A producer is built frugal with its export, so a setting that spends memory in the producers is left out with it.
         ...(options.frugal ? { frugal: true } : {}),
+        ...drawnParts,
       },
       undefined,
       undefined,
@@ -5249,6 +5324,8 @@ async function prepareRender(
     engine: r.engine,
     ...picked,
     branding: r.branding,
+    // Fast draws the whole timeline at the size it delivers, from the start (art-daddy/backlog#609): on the chip and on the processor alike.
+    ...(routed?.quick ? { drawSmall: true } : {}),
   };
   // A working render is a frame source nobody watches: it keeps 0.27.0's recipe. A deliverable gets the lean render paths.
   const plan =
@@ -5379,6 +5456,7 @@ export async function encoderOptions(
     settings: { resolution, quality, fps },
     history: useExportJob.getState().calibrations,
     signal: ctx.signal,
+    ...(options.chipOff ? { chipOff: true } : {}),
   });
   // The row is shown only in the Export dialog, and only where the dialog drew it: an export from the chat or MCP never saw it, and the dialog leaves it out
   // where the Graphics chip row is drawn (ExportDialog.tsx tells the store which it was when Export is pressed). An export that did not start in the dialog
@@ -6471,6 +6549,8 @@ export async function exportTimelineTool(
       resolution: args.resolution as ExportOptions["resolution"],
       quality: args.quality as ExportOptions["quality"],
       fps: typeof args.fps === "number" ? args.fps : undefined,
+      // The call asked for this export without the graphics chip (the tool's `advanced.graphics_chip` 'off'); a Try again keeps it, as it keeps the call.
+      ...(args[CHIP_OFF_ARG] === "off" ? { chipOff: true } : {}),
       // A Try again after the graphics chip failed asks for the processor, whatever the app would have chosen.
       ...(retrying?.processor ? { mode: "quality" as const } : {}),
       // A Try again after an export that ran a lean render path builds 0.27.0's recipe (leanOptions.ts `plain`).
@@ -6562,6 +6642,9 @@ export async function exportTimelineTool(
     queue_position: sub.queue_position,
     format: "mp4",
     saved_to: dest.filename,
+    // The Export window's choice this export runs as, and the size of the file it makes: Fast's own, or the one the call named.
+    mode: prepared.route?.quick ? "fast" : "quality",
+    size: `${prepared.plan.output.width}x${prepared.plan.output.height}`,
     duration_s: round3(total),
     ...(prepared.branding
       ? {
@@ -6710,6 +6793,18 @@ export function calibrationEngineOf(plan: RenderPlan): CalibrationEngine {
   return plan.segments ? "segments-v1" : (plan.selection?.backend ?? "file-sequence-v1");
 }
 
+/** The project facts this PC's measurements of a plan's export are kept under and read from: the plan's workload, at the size it drew its
+ *  timeline at (RenderPlan `drawn`, a Fast export drawn at its delivered size), so a Fast export drawn small is learned apart from one drawn at
+ *  the project's size and is matched by the Export dialog's estimate of it (exportRoute.ts `drawnWorkload`). The ONE reading beside
+ *  `calibrationEngineOf`: what a run is learned under (`prepareRenderSubmission`) and what its rung and its frugal build read (`planned`). */
+export function calibrationWorkloadOf(
+  plan: Pick<RenderPlan, "workload" | "drawn">,
+): RenderWorkload {
+  return plan.drawn
+    ? { ...plan.workload, width: plan.drawn.width, height: plan.drawn.height }
+    : plan.workload;
+}
+
 /** The command of an export at the rung the plan chooses for this PC right now (exportPlan.ts): the gentlest
  *  rung only when this PC's own history says the normal one will not fit its free memory. Decided here, once,
  *  because the command is captured and fingerprinted from this point on. The free memory is read once, here: the
@@ -6745,7 +6840,7 @@ async function planned(
       ? within
       : (rebuildSwitchedOff(within) ?? within);
   const shape = {
-    workload: built.workload,
+    workload: calibrationWorkloadOf(built),
     output: built.output,
     quality,
     engine: calibrationEngineOf(built),
@@ -7018,7 +7113,7 @@ export async function prepareRenderSubmission(
     // The project as this export was admitted on it: an automatic restart goes on only with this one.
     snapshot_sha256: request.admission.snapshotSha256,
     calibration: {
-      workload: renderPlan.workload,
+      workload: calibrationWorkloadOf(renderPlan),
       output: renderPlan.output,
       quality: request.quality || "medium",
       engine: calibrationEngineOf(renderPlan),
@@ -7114,6 +7209,7 @@ export async function prepareRenderSubmission(
     ...(gate ? { replan: async () => (gate.refusal() === null ? null : gate.rebuild()) } : {}),
     submissionSignal: ctx.signal,
     workload: renderPlan.workload,
+    ...(renderPlan.drawn ? { drawn: { ...renderPlan.drawn } } : {}),
     ...(request.outputDirectory ? { outputDirectory: request.outputDirectory } : {}),
     // Describes the artifact the plan will produce, captured here because a failed encode
     // leaves no file to measure and the metric still has to say what was attempted.

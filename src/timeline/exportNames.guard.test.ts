@@ -25,7 +25,15 @@ import {
 import { chipAdvice } from "./chipAdvice";
 import { CHIP_RESTART_ROW } from "./chipRestart";
 import { CHIP_ROW_NOTES, chipRowModel, type ChipRowInput } from "./chipRow";
-import { D2_WORDS, RESOLUTION_WORDS, QUALITY_WORDS } from "./exportChoiceWords";
+import {
+  choiceLineWords,
+  D2_WORDS,
+  FILE_SIZE_WORDS,
+  fastKeepsWords,
+  presetMenuWords,
+  RESOLUTION_WORDS,
+  SIZE_NAMES,
+} from "./exportChoiceWords";
 import { exportHelp, type HelpInput } from "./exportHelp";
 import { describeEncoder, describeModeLines, type ModeView } from "./exportWords";
 import { CHIP_MAKERS, type EncoderKind } from "./exportEncoder";
@@ -1178,11 +1186,27 @@ describe("no claim that the picture differs is made anywhere in the shipped buil
       has: "Auto: used on this PC.",
     },
     {
-      name: "the new dialog's own words (every entry of its words file)",
+      name: "the new dialog's own words (every entry of its words file, the line under the choice, the menus and the File size note)",
       texts: () => [
         ...Object.values(D2_WORDS),
         ...Object.values(RESOLUTION_WORDS),
-        ...Object.values(QUALITY_WORDS),
+        ...Object.values(FILE_SIZE_WORDS),
+        ...Object.values(SIZE_NAMES),
+        ...(["high", "medium", "low"] as const).map(fastKeepsWords),
+        ...[null, 1.5, 3].flatMap((figure) => [
+          ...Object.values(presetMenuWords("4K", "1080p", figure)),
+          ...[false, true].map((upTo) =>
+            choiceLineWords({
+              width: 1920,
+              height: 1080,
+              projectSize: !upTo,
+              fps: 30,
+              upTo,
+              projectRate: !upTo,
+              figure,
+            }),
+          ),
+        ]),
       ],
       has: "To save time, ArtDaddy will use light compression",
     },

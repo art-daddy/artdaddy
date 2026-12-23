@@ -6,7 +6,7 @@
 //   Fast = the picture one rung below the project's by its SHORT side (2160, 1080, 720, 480; none at 480 or less), at most 30 frames a second
 //   (60 gives 30, 50 gives 25, 48 gives 24; never raised), Medium quality, and the encoder is the graphics chip if it passed the app's own test and
 //   the person's switch is not Off, else the processor's lighter setting (x264 `-preset veryfast`). A lever the person set (`explicit`) is never
-//   overridden. A call without a slot (the chat and MCP doors) is Quality's picture (the project's own size, rate and frames), and its encoder is the app's own rule, the
+//   overridden. A call without a slot (a chat or MCP call that does not pass mode 'fast') is Quality's picture (the project's own size, rate and frames), and its encoder is the app's own rule, the
 //   one the Export dialog as it ships also gets (it sends no Mode pick): the graphics chip if it passed the app's own test, else x264 at its default speed. Only an explicit
 //   Quality pick (the 0.28.0 Mode row, `exportMode: "quality"`) is x264 whatever the chip.
 // No expected number is computed with the code under test: every size, rate, frame count and x264 option below is written out. Each case says which
@@ -307,7 +307,7 @@ interface Delivered {
   x264: string | null;
 }
 
-/** How a call reaches the tool: the dialog's pick of Quality or Fast as the host puts it in the context (absent for the chat and MCP doors, and for a Quality
+/** How a call reaches the tool: the dialog's pick of Quality or Fast as the host puts it in the context (absent for a chat or MCP call that does not pass mode 'fast', and for a Quality
  *  pick of the dialog), the door, the dialog's own pick of the encoder (the 0.28.0 Mode row; absent is the app's own rule) and the person's Graphics chip switch. */
 interface Door {
   slot?: unknown;
@@ -446,7 +446,7 @@ async function expectEncoder(made: Delivered, how: { fast: boolean; chipOff?: bo
   );
 }
 
-/** The encoder a file's command must name, and what the file itself shows, for an export that asked for neither a Mode nor Fast (the chat and MCP doors, a Fast slot the server's
+/** The encoder a file's command must name, and what the file itself shows, for an export that asked for neither a Mode nor Fast (a chat or MCP call that does not pass mode 'fast', a Fast slot the server's
  *  switch took away, and the Export dialog as it ships): the app's own rule, the chip if this PC's chip passed the app's own test, else x264 at its default speed (never Fast's
  *  lighter setting). The oracle for this PC is the app's chip lookup, run once; `exportOf` has already read the file's bytes against the command (x264's text only for x264). */
 async function expectAppsOwnEncoder(made: Delivered) {
@@ -659,7 +659,7 @@ describe.skipIf(!FF || !FP)("Fast and Quality, on the files the real export tool
     for (const made of [high, untouched]) await expectEncoder(made, { fast: true, chipOff: true });
   });
 
-  it("E. the chat and MCP doors never take Fast: with no slot, and with a Fast slot while the server's switch is off, the file is Quality's picture, made by the app's own encoder rule", async () => {
+  it("E. a call with no Fast slot never takes Fast (a chat or MCP call that does not pass mode 'fast'): with no slot, and with a Fast slot while the server's switch is off, the file is Quality's picture, made by the app's own encoder rule", async () => {
     // The artifacts: Quality's delivered file (the explicit Quality pick, x264 at its default speed: the baseline for the picture), the files the same call gets with no slot (the MCP door)
     // and with a Fast slot while the server's switch is off, and Fast's file for the same call; the sizes, the rates and the frames decoded from each, the commands the tool handed the
     // process, and the encoder each file says it was made by. A call that sends no Mode pick (these two, and the Export dialog as it ships) is the app's own request: the encoder is the

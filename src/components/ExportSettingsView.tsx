@@ -2,7 +2,11 @@
 // idle and unmounts when the dialog closes or a render starts, so every value it keeps is for one opening of the dialog and none survives into the next: Quality is the choice at every opening, and Fast
 // is only ever picked by the person.
 //
-// What is on screen is what Export sends: the three shown values come from the pure model (`resolveChoice`), and the click works them out again from the project as it is at that moment.
+// The owner's pick for art-daddy/backlog#609 (variant (ii)): no cards at the top; the Quality | Fast toggle sits low, just above the door, with one white line under it that says what the values to
+// be sent give, and Resolution moves behind the door with Frame rate, File size and the Graphics chip. Without the choice (`fastChoice` false) the view is the one before Fast was wired: Resolution in
+// front, no toggle and no line.
+//
+// What is on screen is what Export sends: the shown values come from the pure model (`resolveChoice`), and the click works them out again from the project as it is at that moment.
 import { useEffect, useRef, useState } from "react";
 
 import { useEditor } from "../store/editor";
@@ -17,11 +21,10 @@ import {
   rateEntriesFor,
   resolveChoice,
   sizeEntries,
-  summaryFor,
   type Choice,
   type Overrides,
 } from "../timeline/exportChoiceView";
-import { D2_WORDS } from "../timeline/exportChoiceWords";
+import { D2_WORDS, fastKeepsWords } from "../timeline/exportChoiceWords";
 import type { ExportResolution } from "../timeline/exportOptions";
 import type { ProjectFacts } from "../timeline/exportRoute";
 import type { RenderWorkload } from "../timeline/renderPlan";
@@ -33,6 +36,7 @@ import type { ExportSettings } from "./ExportDialog";
 import ExportQueuePane from "./ExportQueuePane";
 import { Field, ghostCls, primaryCls, selectCls } from "./exportFields";
 import { useEncoderLook } from "./useEncoderLook";
+import { useFastRatio } from "./useFastRatio";
 
 export interface ExportSettingsViewProps {
   /** The open project's size, rate and layers as they were when the dialog opened (its length is the one the view reads; the chip row's size basis). Absent: no project, no chip row. */
@@ -41,7 +45,7 @@ export interface ExportSettingsViewProps {
   onCancel: () => void;
   /** Export: the settings the person chose, handed over exactly as ExportDialog's own button hands them in 0.28.0 (Fast adds the `route`). */
   onStart: (settings: ExportSettings) => void;
-  /** Whether the Quality | Fast row and the line under the door are drawn (`FAST_CHOICE_OFFERED`). False: Quality alone, the view as it was before Fast was wired, except the D8 sentence (the line
+  /** Whether the Quality | Fast toggle and the line under it are drawn (`FAST_CHOICE_OFFERED`). False: Quality alone, the view as it was before Fast was wired, except the D8 sentence (the line
    *  behind the door for the lighter setting still says "light compression"). */
   fastChoice?: boolean;
 }
@@ -69,12 +73,10 @@ export default function ExportSettingsView({
   // What the Graphics chip row behind the door knows, so the front can say a saved Off or an old NVIDIA driver while the door is closed (#608).
   const [chipReport, setChipReport] = useState<ChipRowReport | null>(null);
   const settingsRef = useRef<HTMLDivElement>(null);
-  // Without the row the choice is Quality and nothing can change it.
+  // Without the toggle the choice is Quality and nothing can change it.
   const choice: Choice = fastChoice ? picked : "quality";
   const latest = useRef({ choice, overrides });
   latest.current = { choice, overrides };
-  // The choice row's tooltip belongs to a figure on Fast, and Fast shows none: nothing here asks it to close.
-  const tipRef = useRef<(() => boolean) | null>(null);
 
   const width = useEditor((s) => s.timeline?.canvas?.width);
   const height = useEditor((s) => s.timeline?.canvas?.height);
@@ -82,6 +84,13 @@ export default function ExportSettingsView({
   const facts = factsOf(width, height, fps, workload);
   const { shown } = resolveChoice(choice, overrides, facts, undefined, fastChoice);
   const look = useEncoderLook(workload, shown);
+  // This PC's Quality-over-Fast estimate for the project, asked as the window opens (so Fast's line has it when Fast is picked) and again when the chip's switch changes or the look answers (it may
+  // have tested the chip). Only the window with the choice states it.
+  const ratio = useFastRatio(
+    fastChoice ? workload : null,
+    `${look.chipEpoch}|${look.offered ? 1 : 0}`,
+  );
+  const { line } = resolveChoice(choice, overrides, facts, undefined, fastChoice, ratio);
 
   // A pick the project no longer holds is dropped for good, so it does not come back if the project grows again.
   useEffect(() => {
@@ -112,6 +121,7 @@ export default function ExportSettingsView({
   };
 
   const sizes = sizeEntries(facts);
+  const onResolution = (value: ExportResolution) => pick({ resolution: value });
   // After the click back to Auto the line and its button go away; focus moves to the door, where the chip's switch now says Auto.
   const focusDoor = () =>
     settingsRef.current?.querySelector<HTMLElement>('[aria-controls="export-advanced"]')?.focus();
@@ -119,15 +129,12 @@ export default function ExportSettingsView({
   return (
     <>
       <div ref={settingsRef} className="mt-3 space-y-3">
-        {fastChoice && (
-          <ChoiceRow choice={choice} figure={null} onPick={pickChoice} closeTip={tipRef} />
-        )}
-        {sizes.length >= 2 && (
+        {!fastChoice && sizes.length >= 2 && (
           <Field label={D2_WORDS.resolutionLabel}>
             <select
               aria-label={D2_WORDS.resolutionName}
               value={shown.resolution}
-              onChange={(e) => pick({ resolution: e.target.value as ExportResolution })}
+              onChange={(e) => onResolution(e.target.value as ExportResolution)}
               className={selectCls}
             >
               {sizes.map((entry) => (
@@ -138,14 +145,26 @@ export default function ExportSettingsView({
             </select>
           </Field>
         )}
+        {fastChoice && (
+          <div className="space-y-1.5">
+            <ChoiceRow choice={choice} onPick={pickChoice} />
+            {line !== "" && (
+              <p data-testid="export-choice-line" className="text-sm leading-snug text-neutral-100">
+                {line}
+              </p>
+            )}
+          </div>
+        )}
         <ChipRowReporter.Provider value={setChipReport}>
           <AdvancedSettings
             open={advancedOpen}
             onToggle={() => setAdvancedOpen((before) => !before)}
-            summary={fastChoice ? summaryFor(shown, facts) : null}
             fasterLine={
               choice === "quality" && look.faster !== null ? D2_WORDS.lightCompressionLine : null
             }
+            sizes={fastChoice ? sizes : []}
+            resolution={shown.resolution}
+            onResolution={onResolution}
             rates={rateEntriesFor(facts, fastChoice)}
             fps={shown.fps}
             onFps={(value) => pick({ fps: value })}
@@ -153,6 +172,7 @@ export default function ExportSettingsView({
             quality={shown.quality}
             onQuality={(value) => pick({ quality: value })}
             fastChosen={choice === "fast"}
+            fileSizeNote={choice === "fast" ? fastKeepsWords(shown.quality) : null}
             chip={
               workload
                 ? {

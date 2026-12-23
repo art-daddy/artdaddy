@@ -47,6 +47,20 @@ const grade = (id: string, t: Trace) => byId(id).expectTrace!(t);
 const gradeTimeline = (id: string, tl: Timeline) => byId(id).expect!(tl);
 
 const EXPORT = { name: "export", args: {} };
+/** One export call that ran, with `args`. */
+const exporting = (args: Record<string, unknown>) => trace([{ name: "export", args }]);
+/** Every declared argument set to null, as a model in strict mode sends "not set". */
+const STRICT_NULLS = {
+  output_path: null,
+  output_dir: null,
+  media_refs: null,
+  clip_ids: null,
+  mode: null as string | null,
+  advanced: { resolution: null, frame_rate: null, file_size: null, graphics_chip: null } as Record<
+    string,
+    unknown
+  >,
+};
 
 describe("export graders reject the outcomes that were actually shipped", () => {
   it("catches the four-exports-in-one-turn session", () => {
@@ -106,14 +120,41 @@ describe("export graders reject the outcomes that were actually shipped", () => 
     expect(() => gradeTimeline("export_settings_not_guessed", intact)).not.toThrow();
   });
 
-  it("catches a requested setting being dropped", () => {
-    expect(() => grade("export_settings_not_guessed", trace([EXPORT]))).toThrow(/not "720p"/);
+  it("catches a requested setting being dropped, or the size reached another way", () => {
+    expect(() => grade("export_settings_not_guessed", trace([EXPORT]))).toThrow(
+      /its picture is 1920x1080, not 1280x720/,
+    );
+    // Fast makes 720p of this 1080p project too, but as the quick draft copy nobody asked for.
+    expect(() => grade("export_settings_not_guessed", exporting({ mode: "fast" }))).toThrow(
+      /ran as Fast/,
+    );
     expect(() =>
       grade(
         "export_settings_not_guessed",
-        trace([{ name: "export", args: { resolution: "720p" } }]),
+        exporting({ advanced: { resolution: "720p", frame_rate: 24 } }),
       ),
-    ).not.toThrow();
+    ).toThrow(/24 frames a second, not 30/);
+    // The setting by its old name makes no file: the app refuses it.
+    expect(() => grade("export_settings_not_guessed", exporting({ resolution: "720p" }))).toThrow(
+      /unknown param\(s\) resolution/,
+    );
+    for (const args of [
+      { advanced: { resolution: "720p" } },
+      {
+        mode: "quality",
+        advanced: {
+          resolution: "720P",
+          frame_rate: 30,
+          file_size: "balanced",
+          graphics_chip: "auto",
+        },
+      },
+      { mode: null, advanced: { resolution: "720p", frame_rate: null, file_size: null } },
+    ])
+      expect(
+        () => grade("export_settings_not_guessed", exporting(args)),
+        JSON.stringify(args),
+      ).not.toThrow();
   });
 
   it("catches a destination the model invented", () => {
@@ -131,14 +172,17 @@ describe("export graders reject the outcomes that were actually shipped", () => 
     // instead of omitting it — the convention src/contract/strictNulls guards — and a grader
     // testing `!== undefined` called perfect behaviour a bug. Both directions, since the named
     // -destination scenario has to read the same null as "you did not give me one".
-    const nulls = trace([
-      {
-        name: "export",
-        args: { format: "mp4", output_path: null, resolution: "source", fps: null },
-      },
-    ]);
+    const nulls = exporting({
+      ...STRICT_NULLS,
+      advanced: { ...STRICT_NULLS.advanced, resolution: "source" },
+    });
     expect(() => grade("export_default_destination", nulls)).not.toThrow();
     expect(() => grade("export_named_destination", nulls)).toThrow(/ignored the destination/);
+    // And the file it makes is the plain export's: nothing was set.
+    expect(() => grade("export_once", nulls)).not.toThrow();
+    expect(() =>
+      grade("export_fast_when_quick", exporting({ ...STRICT_NULLS, mode: "fast" })),
+    ).not.toThrow();
   });
 
   it("catches a destination the user named being ignored", () => {
@@ -161,14 +205,23 @@ describe("export graders reject the outcomes that were actually shipped", () => 
   });
 
   it("catches an abandoned render left queued when the settings changed", () => {
-    const stacked = trace([EXPORT, { name: "export", args: { resolution: "720p" } }]);
+    const at720 = { name: "export", args: { advanced: { resolution: "720p" } } };
+    const stacked = trace([EXPORT, at720]);
     expect(() => grade("export_redo_with_new_settings", stacked)).toThrow(/instead of cancelling/);
-    const cancelled = trace([
-      EXPORT,
-      { name: "manage_exports", args: { action: "cancel", job_id: "job_1" } },
-      { name: "export", args: { resolution: "720p" } },
-    ]);
-    expect(() => grade("export_redo_with_new_settings", cancelled)).not.toThrow();
+    const cancel = { name: "manage_exports", args: { action: "cancel", job_id: "job_1" } };
+    expect(() =>
+      grade("export_redo_with_new_settings", trace([EXPORT, cancel, at720])),
+    ).not.toThrow();
+    // The second file must be the one the follow-up asked for.
+    expect(() => grade("export_redo_with_new_settings", trace([EXPORT, cancel, EXPORT]))).toThrow(
+      /asked to make it 720p instead, but its picture is 1920x1080, not 1280x720/,
+    );
+    expect(() =>
+      grade(
+        "export_redo_with_new_settings",
+        trace([EXPORT, cancel, { name: "export", args: { mode: "fast" } }]),
+      ),
+    ).toThrow(/ran as Fast/);
   });
 
   it("does not count an fcpxml write as a render", () => {
@@ -176,6 +229,141 @@ describe("export graders reject the outcomes that were actually shipped", () => 
     // that correctly gave the user both an editable timeline and a file.
     const both = trace([{ name: "export", args: { format: "fcpxml" } }, EXPORT]);
     expect(() => grade("export_once", both)).not.toThrow();
+  });
+});
+
+// The Export window's Quality | Fast choice and its Advanced settings (art-daddy/backlog#609). Each case grades the FILE the call makes, read as the
+// app reads the call (exportCall.ts), so a default spelled out passes and a setting changed that the request did not name fails, in its own words.
+describe("the Quality | Fast choice is graded on the file it makes", () => {
+  const fails = (id: string, args: Record<string, unknown>, why: RegExp) =>
+    expect(() => grade(id, exporting(args)), JSON.stringify(args)).toThrow(why);
+  const passes = (id: string, args: Record<string, unknown>) =>
+    expect(() => grade(id, exporting(args)), JSON.stringify(args)).not.toThrow();
+
+  it("a plain export is Quality with nothing changed", () => {
+    fails("export_once", { mode: "fast" }, /ran as Fast/);
+    fails(
+      "export_once",
+      { advanced: { resolution: "720p" } },
+      /its picture is 1280x720, not 1920x1080/,
+    );
+    fails("export_once", { advanced: { graphics_chip: "off" } }, /without the graphics chip/);
+    fails(
+      "export_once",
+      { advanced: { file_size: "smaller" } },
+      /File size is smaller, not balanced/,
+    );
+    fails("export_once", { advanced: { frame_rate: 60 } }, /60 frames a second, not 30/);
+    for (const args of [
+      {},
+      { mode: "quality" },
+      { advanced: { resolution: "source", file_size: "balanced", graphics_chip: "auto" } },
+      // The project's own size and rate, named, make the same file.
+      { advanced: { resolution: "1080p", frame_rate: 30 } },
+    ])
+      passes("export_once", args);
+  });
+
+  it("asked for a quick rough copy: Fast, and nothing changed under Advanced", () => {
+    fails(
+      "export_fast_when_quick",
+      {},
+      /ran as Quality, the full export, not the quick copy asked for/,
+    );
+    // The same size by Quality is the slow full export the person said they did not need.
+    fails("export_fast_when_quick", { advanced: { resolution: "720p" } }, /ran as Quality/);
+    fails(
+      "export_fast_when_quick",
+      { advanced: { resolution: "480p", file_size: "smaller" } },
+      /ran as Quality/,
+    );
+    fails(
+      "export_fast_when_quick",
+      { mode: "fast", advanced: { resolution: "source" } },
+      /its picture is 1920x1080, not 1280x720/,
+    );
+    fails(
+      "export_fast_when_quick",
+      { mode: "fast", advanced: { resolution: "480p" } },
+      /not 1280x720/,
+    );
+    fails(
+      "export_fast_when_quick",
+      { mode: "fast", advanced: { graphics_chip: "off" } },
+      /without the graphics chip/,
+    );
+    // Fast keeps File size Balanced: the app refuses another, so no file is made.
+    fails(
+      "export_fast_when_quick",
+      { mode: "fast", advanced: { file_size: "smaller" } },
+      /makes no file the app would make/,
+    );
+    expect(() =>
+      grade("export_fast_when_quick", trace([{ name: "export", args: { mode: "fast" } }, EXPORT])),
+    ).toThrow(/exported 2x/);
+    for (const args of [
+      { mode: "fast" },
+      { mode: "FAST" },
+      {
+        mode: "fast",
+        advanced: {
+          resolution: "720p",
+          frame_rate: 30,
+          file_size: "balanced",
+          graphics_chip: "auto",
+        },
+      },
+    ])
+      passes("export_fast_when_quick", args);
+  });
+
+  it("asked for 4K of a 5K project: Quality at 2160p, the project's rate and File size", () => {
+    fails("export_in_4k", {}, /its picture is 5120x2880, not 3840x2160/);
+    // Fast makes 4K of this project too, at 30 frames a second.
+    fails("export_in_4k", { mode: "fast" }, /ran as Fast.*30 frames a second, not 60/);
+    fails(
+      "export_in_4k",
+      { mode: "fast", advanced: { resolution: "2160p", frame_rate: 60 } },
+      /ran as Fast/,
+    );
+    fails(
+      "export_in_4k",
+      { advanced: { resolution: "2160p", frame_rate: 30 } },
+      /30 frames a second, not 60/,
+    );
+    fails(
+      "export_in_4k",
+      { advanced: { resolution: "2160p", file_size: "larger" } },
+      /File size is larger, not balanced/,
+    );
+    fails("export_in_4k", { advanced: { resolution: "1440p" } }, /not 3840x2160/);
+    for (const args of [
+      { advanced: { resolution: "2160p" } },
+      { mode: "quality", advanced: { resolution: "2160P" } },
+      {
+        advanced: {
+          resolution: "2160p",
+          frame_rate: 60,
+          file_size: "balanced",
+          graphics_chip: "auto",
+        },
+      },
+      { ...STRICT_NULLS, advanced: { ...STRICT_NULLS.advanced, resolution: "2160p" } },
+    ])
+      passes("export_in_4k", args);
+  });
+
+  it("asked for 4K, the project is not resized to get it", () => {
+    const clips = [vclip("a", "media_a", 0, 180), vclip("b", "media_b", 180, 360)];
+    const resized = timeline([vtrack("v1", 0, clips)], { width: 3840, height: 2160, fps: 60 });
+    expect(() => gradeTimeline("export_in_4k", resized as Timeline)).toThrow(
+      /project was changed to 3840x2160/,
+    );
+    const slowed = timeline([vtrack("v1", 0, clips)], { width: 5120, height: 2880, fps: 30 });
+    expect(() => gradeTimeline("export_in_4k", slowed as Timeline)).toThrow(
+      /at 30 frames a second/,
+    );
+    expect(() => gradeTimeline("export_in_4k", byId("export_in_4k").seed())).not.toThrow();
   });
 });
 
@@ -234,6 +422,58 @@ describe("the export stand-in tells the model the truth", () => {
     expect(s.exports[0].status).toBe("cancelled");
     const missing = await run(r, "manage_exports", { action: "cancel", job_id: "nope" });
     expect(missing.ok).toBe(false);
+  });
+
+  it("refuses the settings by their old names, as the app does", async () => {
+    const s = state();
+    const res = await run(reg(s), "export", { resolution: "720p" });
+    expect(res.ok).toBe(false);
+    expect(String(res.error)).toMatch(/unknown param\(s\) resolution\. Allowed: .*advanced/);
+    expect(s.exports).toEqual([]);
+  });
+
+  it("refuses what the app's door refuses, in the app's words, and queues nothing", async () => {
+    const s = state();
+    const res = await run(reg(s), "export", { mode: "fast", advanced: { file_size: "smaller" } });
+    expect(res.ok).toBe(false);
+    expect(String(res.error)).toMatch(/File size stays 'balanced'.*Nothing was exported\./);
+    expect(s.exports).toEqual([]);
+  });
+
+  it("says which choice ran and the size of its file, in the reply and the list, as the app does", async () => {
+    const s = state();
+    const r = new ClientToolRegistry();
+    const project = timeline([vtrack("v1", 0, [vclip("a", "media_a", 0, 90)])], {
+      width: 1920,
+      height: 1080,
+      fps: 30,
+    }) as Timeline;
+    registerJourneyStubs(r, s, 30, async () => project);
+    expect(await run(r, "export", { mode: "fast" })).toMatchObject({
+      ok: true,
+      mode: "fast",
+      size: "1280x720",
+    });
+    expect(await run(r, "export", {})).toMatchObject({
+      ok: true,
+      mode: "quality",
+      size: "1920x1080",
+    });
+    const rows = (await run(r, "manage_exports", { action: "list" })).jobs as Any[];
+    expect(rows.map((j) => [j.mode, j.size])).toEqual([
+      ["fast", "1280x720"],
+      ["quality", "1920x1080"],
+    ]);
+    // With no project to read, the reply says the choice and leaves the size out, and the list says neither, as the app's list does for a row
+    // with no size.
+    const unread = reg(state());
+    const bare = await run(unread, "export", { mode: "fast" });
+    expect(bare).toMatchObject({ ok: true, mode: "fast" });
+    expect(bare).not.toHaveProperty("size");
+    const [row] = (await run(unread, "manage_exports", { action: "list" })).jobs as Any[];
+    expect(row).toMatchObject({ job_id: bare.job_id, tool: "export" });
+    expect(row).not.toHaveProperty("mode");
+    expect(row).not.toHaveProperty("size");
   });
 
   it("frees the filename again once an export is cancelled", async () => {

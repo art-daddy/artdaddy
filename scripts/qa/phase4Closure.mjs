@@ -365,7 +365,7 @@ if (action === "status") {
         });
         const exported = await call(scenario, "export", {
           output_path: path.join(os.homedir(), "Downloads", `qa_phase4_${scenario}.mp4`),
-          quality: "medium",
+          advanced: { file_size: "balanced" },
         });
         assert.ok(exported.job_id, JSON.stringify(exported));
         const page = await connectPage(await pageTarget());

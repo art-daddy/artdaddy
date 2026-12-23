@@ -117,28 +117,29 @@ function mount(
 }
 type Mounted = ReturnType<typeof mount>;
 
-type Box = "resolution" | "frame rate" | "quality";
-const box = (name: Box) => screen.getByRole("combobox", { name });
+type Box = "resolution" | "frame rate" | "file size";
+/** A list wherever it is drawn: all three are behind the door while the window offers the choice, and what a list shows is read with the door shut too. */
+const box = (name: Box) => screen.getByRole("combobox", { name, hidden: true });
 const door = () => screen.getByRole("button", { name: "Advanced settings" });
 const exportButton = () => screen.getByRole("button", { name: "Export" });
 const openDoor = async (user: Mounted["user"]) => {
   if (door().getAttribute("aria-expanded") !== "true") await user.click(door());
 };
 async function choose(view: Mounted, name: Box, entry: string) {
-  if (name !== "resolution") await openDoor(view.user);
+  await openDoor(view.user);
   await view.user.selectOptions(box(name), entry);
 }
 /** The picks the person made in an opening: all three, and the door left open. */
 async function pickEverything(view: Mounted) {
   await choose(view, "resolution", "720p");
   await choose(view, "frame rate", "24 fps");
-  await choose(view, "quality", "High");
+  await choose(view, "file size", "Larger");
   expect(box("resolution")).toHaveValue("720p");
   expect(box("frame rate")).toHaveValue("24");
-  expect(box("quality")).toHaveValue("high");
+  expect(box("file size")).toHaveValue("high");
   expect(door()).toHaveAttribute("aria-expanded", "true");
 }
-/** What a fresh opening shows: every list on its first entry, Medium, and the door shut with its region hidden. */
+/** What a fresh opening shows: every list on its first entry, Balanced, and the door shut with its region hidden. */
 function expectFresh() {
   expect(box("resolution")).toHaveValue("source");
   expect(door()).toHaveAttribute("aria-expanded", "false");
@@ -147,11 +148,11 @@ function expectFresh() {
 async function expectFreshBehindTheDoor(view: Mounted) {
   await openDoor(view.user);
   expect(box("frame rate")).toHaveValue("");
-  expect(box("quality")).toHaveValue("medium");
+  expect(box("file size")).toHaveValue("medium");
 }
 
 describe("an opening starts afresh", () => {
-  it("shows Same as project, Same as project, Medium and a closed door, whatever the opening before had picked", async () => {
+  it("shows Same as project, Same as project, Balanced and a closed door, whatever the opening before had picked", async () => {
     setCanvas(1080, 1920, 30);
     const before = mount(null);
     await pickEverything(before);
@@ -176,7 +177,7 @@ describe("an opening starts afresh", () => {
       const view = mount(null);
       expectFresh();
       await choose(view, "resolution", entry);
-      await choose(view, "quality", "Low");
+      await choose(view, "file size", "Smaller");
       view.unmount();
     }
     const last = mount(null);
@@ -220,7 +221,7 @@ describe("an opening starts afresh", () => {
     view.rerender(<ExportSettingsView workload={null} onCancel={vi.fn()} onStart={view.onStart} />);
     expect(box("resolution")).toHaveValue("720p");
     expect(box("frame rate")).toHaveValue("24");
-    expect(box("quality")).toHaveValue("high");
+    expect(box("file size")).toHaveValue("high");
     expect(door()).toHaveAttribute("aria-expanded", "true");
     await view.user.click(exportButton());
     expect(view.onStart.mock.calls[0][0]).toStrictEqual({
@@ -242,13 +243,15 @@ describe("an opening starts afresh", () => {
     await settle();
     expect(box("resolution")).toHaveValue("720p");
     expect(box("frame rate")).toHaveValue("24");
-    expect(box("quality")).toHaveValue("high");
+    expect(box("file size")).toHaveValue("high");
   });
 
   it("two views at once are two openings: a pick in one is not in the other", async () => {
     setCanvas(1080, 1920, 30);
     const one = mount(null);
     const other = mount(null);
+    for (const door of screen.getAllByRole("button", { name: "Advanced settings" }))
+      await one.user.click(door);
     const selects = screen.getAllByRole("combobox", { name: "resolution" });
     expect(selects).toHaveLength(2);
     await one.user.selectOptions(selects[0], "720p");
@@ -270,6 +273,6 @@ describe("an opening starts afresh", () => {
     expectFresh(); // everything else starts afresh
     await openDoor(now.user);
     expect(await screen.findByRole("radio", { name: "Off" })).toBeChecked();
-    expect(box("quality")).toHaveValue("medium");
+    expect(box("file size")).toHaveValue("medium");
   });
 });

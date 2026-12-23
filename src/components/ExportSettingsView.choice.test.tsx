@@ -304,7 +304,7 @@ const resolutionBox = () =>
 const rateBox = () =>
   screen.queryByRole("combobox", { name: "frame rate", hidden: true }) as HTMLSelectElement | null;
 const qualityBox = () =>
-  screen.getByRole("combobox", { name: "quality", hidden: true }) as HTMLSelectElement;
+  screen.getByRole("combobox", { name: "file size", hidden: true }) as HTMLSelectElement;
 const optionsOf = (box: HTMLElement | null): string[] | null =>
   box
     ? within(box)
@@ -316,13 +316,13 @@ const region = () => screen.getByTestId("export-advanced");
 async function openDoor(view: Mounted): Promise<void> {
   if (door().getAttribute("aria-expanded") !== "true") await view.user.click(door());
 }
-/** A pick made the way a person makes it, by the words of the entry (Frame rate and Quality are behind the door). */
+/** A pick made the way a person makes it, by the words of the entry (every list is behind the door while the window offers the choice). */
 async function pickWords(
   view: Mounted,
-  name: "resolution" | "frame rate" | "quality",
+  name: "resolution" | "frame rate" | "file size",
   words: string,
 ) {
-  if (name !== "resolution") await openDoor(view);
+  await openDoor(view);
   const box = screen.getByRole("combobox", { name });
   await view.user.selectOptions(box, within(box).getByRole("option", { name: words }));
 }
@@ -440,7 +440,7 @@ describe("(b) Fast picked: the lists show Fast's own values", () => {
             : shape.own.resolution,
       );
     }
-    expect(qualityBox().selectedOptions[0].textContent).toBe("Medium");
+    expect(qualityBox().selectedOptions[0].textContent).toBe("Balanced");
   });
 
   it.each([UHD60, VERTICAL, HD72])(
@@ -506,12 +506,14 @@ const PICKS: Pick[] = [
   { name: "a Resolution from the list", size: "list" },
   { name: "Frame rate Same as project", rate: "same" },
   { name: "a lower Frame rate", rate: "lower" },
-  { name: "Quality High", quality: "high" },
-  { name: "Quality Low", quality: "low" },
+  { name: "File size Larger", quality: "high" },
+  { name: "File size Smaller", quality: "low" },
   { name: "all three", size: "list", rate: "lower", quality: "low" },
 ];
-/** Whether a person can make this pick on this shape with this choice: a pick needs its list, a "Same as project" pick needs the list to be showing something else (under Quality it already shows it). */
+/** Whether a person can make this pick on this shape with this choice: a pick needs its list, a "Same as project" pick needs the list to be showing something else (under Quality it already shows it),
+ *  and the File size list is locked under Fast (the owner's pick). */
 function possible(shape: Shape, choice: Choice, pick: Pick): boolean {
+  if (pick.quality !== undefined && choice === "fast") return false;
   if (
     pick.size === "same" &&
     !(choice === "fast" && shape.sizes !== null && shape.own.resolution !== "source")
@@ -555,19 +557,23 @@ async function makePicks(view: Mounted, shape: Shape, pick: Pick): Promise<void>
     await pickWords(view, "resolution", pick.size === "same" ? shape.sizes![0] : shape.size!.words);
   if (pick.rate)
     await pickWords(view, "frame rate", pick.rate === "same" ? shape.rates![0] : shape.rate!.words);
-  if (pick.quality) await pickWords(view, "quality", pick.quality === "high" ? "High" : "Low");
+  if (pick.quality)
+    await pickWords(view, "file size", pick.quality === "high" ? "Larger" : "Smaller");
 }
 
 describe("(c) what Export hands over, over the project shapes and the picks", () => {
-  it("is not an empty matrix: eight shapes, at least the three picks that need no list for each choice, and every pick on 4K at 60 under Fast", () => {
+  it("is not an empty matrix: eight shapes, at least three picks under Quality and two under Fast on each, and every pick but a File size on 4K at 60 under Fast", () => {
     expect(SHAPES).toHaveLength(8);
-    for (const shape of SHAPES)
-      for (const choice of ["quality", "fast"] as const)
-        expect(PICKS.filter((pick) => possible(shape, choice, pick)).length).toBeGreaterThanOrEqual(
-          3,
-        );
-    // 4K at 60 has both lists and Fast's own values differ from the project's: all eight picks are possible under Fast, and the two "Same as project" picks are not under Quality (it shows them already)
-    expect(PICKS.filter((pick) => possible(UHD60, "fast", pick))).toHaveLength(8);
+    for (const shape of SHAPES) {
+      expect(
+        PICKS.filter((pick) => possible(shape, "quality", pick)).length,
+      ).toBeGreaterThanOrEqual(3);
+      expect(PICKS.filter((pick) => possible(shape, "fast", pick)).length).toBeGreaterThanOrEqual(
+        2,
+      );
+    }
+    // 4K at 60 has both lists and Fast's own values differ from the project's: the five picks without a File size are possible under Fast, and the two "Same as project" picks are not under Quality (it shows them already)
+    expect(PICKS.filter((pick) => possible(UHD60, "fast", pick))).toHaveLength(5);
     expect(PICKS.filter((pick) => possible(UHD60, "quality", pick))).toHaveLength(6);
   });
 
@@ -670,9 +676,14 @@ describe("(c) what Export hands over, over the project shapes and the picks", ()
 });
 
 describe("the app's look at the encoder is asked about what is shown, for either choice", () => {
-  const lastAsked = () => vi.mocked(decideExportEncoder).mock.calls.at(-1)?.[0].settings;
+  // The window's own look (it may run the chip's test); the speed figure's two looks at Quality's and Fast's own settings never run anything and are not it.
+  const lastAsked = () =>
+    vi
+      .mocked(decideExportEncoder)
+      .mock.calls.filter((call) => call[0].allowRun !== false)
+      .at(-1)?.[0].settings;
 
-  it("Fast on 4K at 60 is asked as 1080p at 30 at Medium, follows a pick, and Quality is asked as the project as it is", async () => {
+  it("Fast on 4K at 60 is asked as 1080p at 30 at Balanced, follows a pick, and Quality is asked as the project as it is and follows its File size", async () => {
     const view = mount(UHD60);
     await settle();
     expect(lastAsked()).toEqual({ resolution: "source", quality: "medium", fps: null });
@@ -680,24 +691,25 @@ describe("the app's look at the encoder is asked about what is shown, for either
     await settle();
     expect(lastAsked()).toEqual({ resolution: "1080p", quality: "medium", fps: 30 });
     await pickWords(view, "resolution", "720p");
-    await pickWords(view, "quality", "High");
     await settle();
-    expect(lastAsked()).toEqual({ resolution: "720p", quality: "high", fps: 30 });
+    expect(lastAsked()).toEqual({ resolution: "720p", quality: "medium", fps: 30 });
     await view.user.click(radio("Quality"));
     await settle();
     expect(lastAsked()).toEqual({ resolution: "source", quality: "medium", fps: null });
+    await pickWords(view, "file size", "Larger");
+    await settle();
+    expect(lastAsked()).toEqual({ resolution: "source", quality: "high", fps: null });
   });
 });
 
 describe("(d) picking a choice resets what the person picked", () => {
-  it("Fast, then Resolution 480p and a lower rate and High, then Fast again (the already checked one): Fast's own values, nothing explicit", async () => {
+  it("Fast, then Resolution 480p and a lower rate, then Fast again (the already checked one): Fast's own values, nothing explicit", async () => {
     const view = mount(UHD60);
     await settle();
     await view.user.click(radio("Fast"));
     await pickWords(view, "resolution", "480p");
     await pickWords(view, "frame rate", "24 fps");
-    await pickWords(view, "quality", "High");
-    expect(shownNow()).toEqual({ resolution: "480p", rate: "24", quality: "high" });
+    expect(shownNow()).toEqual({ resolution: "480p", rate: "24", quality: "medium" });
     await view.user.click(radio("Fast"));
     expect(radio("Fast")).toBeChecked();
     expect(shownNow()).toEqual({ resolution: "1080p", rate: "30", quality: "medium" });
@@ -715,7 +727,7 @@ describe("(d) picking a choice resets what the person picked", () => {
     await settle();
     await view.user.click(radio("Fast"));
     await pickWords(view, "resolution", "480p");
-    await pickWords(view, "quality", "Low");
+    await pickWords(view, "frame rate", "24 fps");
     await view.user.click(radio("Quality"));
     expect(shownNow()).toEqual({ resolution: "source", rate: "", quality: "medium" });
     expect(await press(view)).toStrictEqual({
@@ -731,7 +743,7 @@ describe("(d) picking a choice resets what the person picked", () => {
     await settle();
     await pickWords(view, "resolution", "720p");
     await pickWords(view, "frame rate", "24 fps");
-    await pickWords(view, "quality", "High");
+    await pickWords(view, "file size", "Larger");
     await view.user.click(radio("Fast"));
     expect(shownNow()).toEqual({ resolution: "1080p", rate: "30", quality: "medium" });
     expect(await press(view)).toStrictEqual({
@@ -747,7 +759,7 @@ describe("(d) picking a choice resets what the person picked", () => {
     const view = mount(UHD60);
     await settle();
     await pickWords(view, "resolution", "720p");
-    await pickWords(view, "quality", "Low");
+    await pickWords(view, "file size", "Smaller");
     await view.user.click(radio("Quality"));
     expect(shownNow()).toEqual({ resolution: "source", rate: "", quality: "medium" });
     expect(await press(view)).toStrictEqual({
@@ -777,6 +789,45 @@ describe("(d) picking a choice resets what the person picked", () => {
   });
 });
 
+describe("the File size list under Fast: locked on Balanced, said in words, and open again under Quality", () => {
+  it.each([UHD60, VERTICAL, HD72])("on $name", async (shape) => {
+    const view = mount(shape);
+    await settle();
+    await openDoor(view);
+    const note = () => within(region()).queryByText("Fast keeps Balanced.");
+    // Quality: the list is the person's, with no note
+    expect(qualityBox()).toBeEnabled();
+    expect(note()).toBeNull();
+    await pickWords(view, "file size", "Smaller");
+    expect(qualityBox().selectedOptions[0].textContent).toBe("Smaller");
+    // Fast: the pick is dropped, the list shows Balanced, cannot be changed, and says why
+    await view.user.click(radio("Fast"));
+    expect(qualityBox()).toBeDisabled();
+    expect(qualityBox().selectedOptions[0].textContent).toBe("Balanced");
+    expect(note()).toBeVisible();
+    // a try at picking from the locked list changes nothing
+    await view.user
+      .selectOptions(qualityBox(), within(qualityBox()).getByRole("option", { name: "Larger" }))
+      .catch(() => undefined);
+    expect(qualityBox().value).toBe("medium");
+    const sent = await press(view);
+    expect(sent.quality).toBe("medium");
+    expect(sent.route?.explicit?.quality).toBe(false);
+  });
+
+  it("back on Quality the list opens again at Balanced and its pick is sent", async () => {
+    const view = mount(UHD60);
+    await settle();
+    await view.user.click(radio("Fast"));
+    await view.user.click(radio("Quality"));
+    await openDoor(view);
+    expect(qualityBox()).toBeEnabled();
+    expect(within(region()).queryByText("Fast keeps Balanced.")).toBeNull();
+    await pickWords(view, "file size", "Larger");
+    expect((await press(view)).quality).toBe("high");
+  });
+});
+
 describe("(e) nothing is remembered between two openings", () => {
   it.each<[string, (view: Mounted) => Promise<void>]>([
     [
@@ -784,14 +835,14 @@ describe("(e) nothing is remembered between two openings", () => {
       async (view) => {
         await view.user.click(radio("Fast"));
         await pickWords(view, "resolution", "480p");
-        await pickWords(view, "quality", "High");
+        await pickWords(view, "frame rate", "24 fps");
       },
     ],
     [
       "Quality with picks and the door open",
       async (view) => {
         await pickWords(view, "frame rate", "24 fps");
-        await pickWords(view, "quality", "Low");
+        await pickWords(view, "file size", "Smaller");
       },
     ],
   ])(
@@ -863,7 +914,6 @@ describe("(f) the click works everything out again from the project at that mome
     const view = await FAST_ON_UHD60();
     await pickWords(view, "resolution", "720p");
     await pickWords(view, "frame rate", "24 fps");
-    await pickWords(view, "quality", "High");
     const button = exportButton();
     act(() => {
       // 1280 x 720 at 25: 720p is no smaller than the project now, 24 is still lower than 25
@@ -872,10 +922,10 @@ describe("(f) the click works everything out again from the project at that mome
     });
     expect(view.onStart.mock.calls[0][0]).toStrictEqual({
       resolution: "480p",
-      quality: "high",
+      quality: "medium",
       fps: 24,
       mode: null,
-      route: { route: "quick", explicit: { size: false, fps: true, quality: true } },
+      route: { route: "quick", explicit: { size: false, fps: true, quality: false } },
     });
   });
 
@@ -920,7 +970,7 @@ describe("(g) the click's own moves, for Fast as for Quality, and Cancel", () =>
       const view = mount(UHD60);
       await settle();
       if (choice === "fast") await view.user.click(radio("Fast"));
-      await pickWords(view, "quality", "Low");
+      await pickWords(view, "resolution", "720p");
       // picking, and choosing, are not asking
       expect(hold).not.toHaveBeenCalled();
       expect(exportAsk.exportAskedNow()).toBe(false);
@@ -1172,12 +1222,11 @@ describe("(j) the keyboard", () => {
   });
   afterEach(() => document.head.querySelector("[data-test-rule]")?.remove());
 
-  it("the Tab order is the checked choice radio (one stop), Resolution, the door, Cancel, Export; nothing of the closed region", async () => {
+  it("the Tab order is the checked choice radio (one stop), the door, Cancel, Export; nothing of the closed region (Resolution is behind the door)", async () => {
     const view = mount(UHD60);
     await settle();
     expect(await tabStops(view)).toEqual([
       "radio Quality",
-      "select resolution",
       "button Advanced settings",
       "button Cancel",
       "button Export",
@@ -1192,22 +1241,42 @@ describe("(j) the keyboard", () => {
     act(() => (document.activeElement as HTMLElement | null)?.blur());
     expect(await tabStops(view)).toEqual([
       "radio Fast",
-      "select resolution",
       "button Advanced settings",
       "button Cancel",
       "button Export",
     ]);
   });
 
-  it("on a project with no Resolution row the row is followed by the door", async () => {
-    const view = mount(byName("854 x 480"));
+  it("with the door open the door is followed by Resolution, Frame rate and File size, in that order", async () => {
+    const view = mount(UHD60);
     await settle();
-    expect(await tabStops(view)).toEqual([
+    await openDoor(view);
+    act(() => (document.activeElement as HTMLElement | null)?.blur());
+    const stops = await tabStops(view);
+    expect(stops.slice(0, 5)).toEqual([
       "radio Quality",
       "button Advanced settings",
-      "button Cancel",
-      "button Export",
+      "select resolution",
+      "select frame rate",
+      "select file size",
     ]);
+    expect(stops.slice(-2)).toEqual(["button Cancel", "button Export"]);
+  });
+
+  it("under Fast the open door's File size is no stop (it is locked)", async () => {
+    const view = mount(UHD60);
+    await settle();
+    await view.user.click(radio("Fast"));
+    await openDoor(view);
+    act(() => (document.activeElement as HTMLElement | null)?.blur());
+    const stops = await tabStops(view);
+    expect(stops.slice(0, 4)).toEqual([
+      "radio Fast",
+      "button Advanced settings",
+      "select resolution",
+      "select frame rate",
+    ]);
+    expect(stops).not.toContain("select file size");
   });
 
   it("goes back the same way with Shift+Tab, and the arrow keys moved the stop with the pick", async () => {
@@ -1216,7 +1285,8 @@ describe("(j) the keyboard", () => {
     await view.user.tab();
     await view.user.keyboard("{ArrowRight}");
     expect(radio("Fast")).toBeChecked();
-    await view.user.tab(); // Resolution
+    await view.user.tab(); // the door
+    expect(document.activeElement).toBe(door());
     await view.user.tab({ shift: true });
     expect(document.activeElement).toBe(radio("Fast"));
     await view.user.tab({ shift: true });
@@ -1266,6 +1336,7 @@ describe("(j) the keyboard", () => {
           "button Export": () => exportButton(),
         };
         const target = targets[where];
+        if (where === "select resolution") await openDoor(view);
         act(() => target().focus());
         await view.user.keyboard("{Escape}");
       } finally {

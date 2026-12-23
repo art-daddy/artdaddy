@@ -507,6 +507,9 @@ export interface ExportRecord {
   reason?: ModeReason;
   /** Set only for an export that runs as Fast (the person's choice in the Export dialog); absent is Quality, so the record of a Quality export is what it always was. */
   route?: RouteKind;
+  /** The delivered picture's width x height in pixels ("1920x1080"), for a render admitted in this session: an assistant's list says it, with the Export
+   *  window's choice it was made with (`route`). Absent for a library copy and for an export adopted after a restart, whose choice is not known. */
+  size?: string;
   /** The export failed in a way a chip can cause, and it ran on one: Try again runs it on the processor. */
   chipFailed?: true;
   /** Its plan ran a lean render path (leanRecord.ts, Phase 3a) or joined spans (fix 4, `LeanRecord.joined`): when it fails, Try again builds 0.27.0's recipe
@@ -846,6 +849,8 @@ export function listExportOutcomes(): Array<Record<string, unknown>> {
         : {}),
       // The app is starting it again by itself, and the row is waiting for the new attempt.
       ...(r.restarting ? { restarting: true } : {}),
+      // A render says the Export window's choice it was made with and the size it makes (the `export` reply's own two words).
+      ...(r.size ? { mode: r.route === "quick" ? "fast" : "quality", size: r.size } : {}),
       ...(r.mediaRef ? { media_ref: r.mediaRef } : {}),
       ...(r.error ? { error: r.error } : {}),
       ...(r.warnings?.length ? { warnings: r.warnings } : {}),
@@ -1425,6 +1430,9 @@ export interface ExportSpec {
   origin?: MutationOrigin;
   submissionSignal?: AbortSignal;
   workload?: RenderWorkload;
+  /** The size a Fast export draws its whole timeline at (render.ts RenderPlan `drawn`, art-daddy/backlog#609); absent on every other export.
+   *  Its run is learned at this size (render.ts `calibrationWorkloadOf`) and its estimate is read there ({@link calibratedWorkloadOf}). */
+  drawn?: { width: number; height: number };
   outputDirectory?: string;
   /** What is being delivered, for the export metric. Describes the PLANNED artifact, so it is
    *  still reportable when the encode fails and no file exists to measure. */
@@ -1842,6 +1850,14 @@ function workloadOf(spec: ExportSpec): RenderWorkload {
   );
 }
 
+/** The workload an export's estimate is read under: its own ({@link workloadOf}) at the size it draws its timeline at (ExportSpec `drawn`, a
+ *  Fast export drawn at its delivered size), which is the size its run is learned under (render.ts `calibrationWorkloadOf`). Every other export
+ *  reads {@link workloadOf}, as before. The check of what ArtDaddy was tested with still reads the project's own numbers ({@link workloadOf}). */
+function calibratedWorkloadOf(spec: ExportSpec): RenderWorkload {
+  const own = workloadOf(spec);
+  return spec.drawn ? { ...own, width: spec.drawn.width, height: spec.drawn.height } : own;
+}
+
 /** What an export is estimated to take and to use, from this PC's own history where it has some and a guess where it has
  *  not. The ONE reading of the estimate: the pre-start check and the expectation the export is admitted with both come
  *  from here, so what a person was told before it started and what the card says while it runs cannot disagree. Nothing
@@ -1857,7 +1873,7 @@ function estimateRead(spec: ExportSpec): {
     const none = { memoryBytes: null, temporaryBytes: null, finalBytes: null, seconds: null };
     return { estimates: none, read: NOT_ADMITTED_3C, legacy: none };
   }
-  const workload = workloadOf(spec);
+  const workload = calibratedWorkloadOf(spec);
   const legacy = estimateExport(
     workload,
     descriptor.output,
@@ -1931,7 +1947,7 @@ async function measurePreflight(
             const captured = rungOf(spec.meta?.plan?.rung);
             return planRung({
               samples: peakSamples(
-                workload,
+                calibratedWorkloadOf(spec),
                 descriptor.output,
                 descriptor.quality,
                 descriptor.engine,
@@ -2559,6 +2575,7 @@ async function admitExport(
       ? { estimate: admission.honest.estimate, estimateClass: admission.honest.pcClass }
       : {}),
     ...(spec.route ? { route: spec.route } : {}),
+    ...(spec.meta ? { size: `${spec.meta.width}x${spec.meta.height}` } : {}),
     ...(spec.restart
       ? {
           attempt: attempts.attemptNumber(jobId),

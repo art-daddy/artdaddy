@@ -1,5 +1,6 @@
-// The door "Advanced settings" of the Export dialog's Quality / Fast view (design D2) and the region behind it: the Frame rate and Quality rows and the Graphics chip row. Controlled: the view owns
-// whether the door is open and every value, and this file only draws them. Every word comes from exportChoiceWords.ts.
+// The door "Advanced settings" of the Export dialog's Quality / Fast view (design D2) and the region behind it: the Resolution row (while the window offers the choice: the owner's pick for
+// art-daddy/backlog#609, variant (ii)), the Frame rate and File size rows and the Graphics chip row. Controlled: the view owns whether the door is open and every value, and this file only draws them.
+// Every word comes from exportChoiceWords.ts.
 //
 // The region is ALWAYS mounted and carries the HTML `hidden` attribute while the door is closed (not a CSS class, so role queries skip it; not unmounted). The Graphics chip row inside it makes its
 // first look when the dialog opens, and that look decides what Quality sends (spec F3): a row drawn only when the door is open would change what Quality sends.
@@ -15,16 +16,19 @@ export interface AdvancedSettingsProps {
   open: boolean;
   /** The door was pressed. */
   onToggle: () => void;
-  /** The line under the door. Not drawn when absent, null or empty. */
-  summary?: string | null;
-  /** The sentence about the faster setting (0.28.0's), drawn under the summary spot when not null. */
+  /** The sentence about the faster setting (0.28.0's), drawn first behind the door when not null. */
   fasterLine: string | null;
+  /** The Resolution list, drawn first behind the door. Absent or with fewer than two entries: no row (the window without the choice draws it in front, and with one entry there is nothing to choose). */
+  sizes?: { value: ExportResolution; label: string }[];
+  /** The shown size. */
+  resolution?: ExportResolution;
+  onResolution?: (resolution: ExportResolution) => void;
   /** The Frame rate list (`null` is the project's own rate). The row is drawn only when it has two entries or more: with one there is nothing to choose. */
   rates: { value: number | null; label: string }[];
   /** The shown rate (`null`: the project's own). */
   fps: number | null;
   onFps: (fps: number | null) => void;
-  /** The Quality list. */
+  /** The File size list. */
   qualities: { value: ExportQuality; label: string }[];
   quality: ExportQuality;
   onQuality: (quality: ExportQuality) => void;
@@ -39,8 +43,10 @@ export interface AdvancedSettingsProps {
     /** The chip row's first look has answered, told before paint. */
     onDrawn: (drawn: boolean) => void;
   };
-  /** Fast is the choice: the chip row's note for the passed state says what a Fast export does. */
+  /** Fast is the choice: the File size list is locked on Fast's own and greyed, with `fileSizeNote` under it, and the chip row's note for the passed state says what a Fast export does. */
   fastChosen?: boolean;
+  /** The line under the locked File size list (Fast only). */
+  fileSizeNote?: string | null;
 }
 
 // The note for the state where the chip passed its test; the other four states keep the row's own notes. The chip is used whenever it passed, so Quality and Fast say the same sentence; the two entries stay
@@ -51,14 +57,18 @@ const CHIP_NOTES_FAST = { auto_passed: D2_WORDS.chipNotePassedFast } as const;
 const doorCls = "flex items-center gap-[7px] text-xs text-neutral-300";
 const triangleCls =
   "inline-block h-0 w-0 border-y-[3.5px] border-l-[5px] border-y-transparent border-l-neutral-400";
+// Under a row, in line with its list (the label's 80px and the 12px gap of `Field`).
+const noteCls = "mt-0.5 pl-[92px] text-xs leading-snug text-neutral-400";
 
 const rateValue = (value: number | null): string => (value === null ? "" : String(value));
 
 export default function AdvancedSettings({
   open,
   onToggle,
-  summary = null,
   fasterLine,
+  sizes = [],
+  resolution = "source",
+  onResolution,
   rates,
   fps,
   onFps,
@@ -67,6 +77,7 @@ export default function AdvancedSettings({
   onQuality,
   chip,
   fastChosen = false,
+  fileSizeNote = null,
 }: AdvancedSettingsProps): JSX.Element {
   const doorId = useId();
   const regionRef = useRef<HTMLDivElement>(null);
@@ -75,6 +86,7 @@ export default function AdvancedSettings({
   useLayoutEffect(() => {
     if (regionRef.current) regionRef.current.inert = !open;
   }, [open]);
+  const fileSizeLocked = fastChosen;
 
   return (
     <>
@@ -99,11 +111,24 @@ export default function AdvancedSettings({
         hidden={!open}
         className="mt-2.5 space-y-3"
       >
-        {summary !== null && summary !== "" && (
-          <p className="text-xs leading-snug text-neutral-300">{summary}</p>
-        )}
         {fasterLine !== null && (
           <p className="text-xs leading-snug text-neutral-400">{fasterLine}</p>
+        )}
+        {sizes.length >= 2 && (
+          <Field label={D2_WORDS.resolutionLabel}>
+            <select
+              aria-label={D2_WORDS.resolutionName}
+              value={resolution}
+              onChange={(e) => onResolution?.(e.target.value as ExportResolution)}
+              className={selectCls}
+            >
+              {sizes.map((entry) => (
+                <option key={entry.value} value={entry.value}>
+                  {entry.label}
+                </option>
+              ))}
+            </select>
+          </Field>
         )}
         {rates.length >= 2 && (
           <Field label={D2_WORDS.rateLabel}>
@@ -121,20 +146,26 @@ export default function AdvancedSettings({
             </select>
           </Field>
         )}
-        <Field label={D2_WORDS.qualityLabel}>
-          <select
-            aria-label={D2_WORDS.qualityName}
-            value={quality}
-            onChange={(e) => onQuality(e.target.value as ExportQuality)}
-            className={selectCls}
-          >
-            {qualities.map((entry) => (
-              <option key={entry.value} value={entry.value}>
-                {entry.label}
-              </option>
-            ))}
-          </select>
-        </Field>
+        <div>
+          <Field label={D2_WORDS.fileSizeLabel}>
+            <select
+              aria-label={D2_WORDS.fileSizeName}
+              value={quality}
+              disabled={fileSizeLocked}
+              onChange={(e) => onQuality(e.target.value as ExportQuality)}
+              className={`${selectCls} disabled:cursor-not-allowed disabled:opacity-50`}
+            >
+              {qualities.map((entry) => (
+                <option key={entry.value} value={entry.value}>
+                  {entry.label}
+                </option>
+              ))}
+            </select>
+          </Field>
+          {fileSizeLocked && fileSizeNote !== null && fileSizeNote !== "" && (
+            <p className={noteCls}>{fileSizeNote}</p>
+          )}
+        </div>
         {chip !== null && (
           <ChipRow
             workload={chip.workload}

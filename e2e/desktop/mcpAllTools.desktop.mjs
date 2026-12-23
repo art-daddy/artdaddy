@@ -223,7 +223,7 @@ try {
   await step("remove_tracks", { track_ids: [spare?.track_id ?? spare?.created?.track_id ?? "v3"] });
 
   // ---- deliverables + misc ----
-  await step("export", { format: "mp4", resolution: "720p" });
+  await step("export", { advanced: { resolution: "720p" } });
   await step("manage_exports", { action: "list" });
   await step("pack_project", {});
   await step("read_file", { path_or_key: "internals/timeline.json" });

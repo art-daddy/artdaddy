@@ -3027,9 +3027,11 @@ describe("what a running export publishes for the chat card", () => {
       });
       await whenExportsSettle();
       const [row] = await list();
+      // `mode` and `size`: a render's choice and the size it made, the `export` reply's own two words (art-daddy/backlog#609).
       expect(Object.keys(row).sort()).toEqual(
-        ["duration_s", "filename", "job_id", "media_ref", "state"].sort(),
+        ["duration_s", "filename", "job_id", "media_ref", "mode", "size", "state"].sort(),
       );
+      expect(row).toMatchObject({ mode: "quality", size: "1080x1920" });
     });
   });
 });

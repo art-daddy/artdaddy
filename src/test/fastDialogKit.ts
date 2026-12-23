@@ -37,8 +37,9 @@ export const pic = (width: number, height: number, fps: number): Picture => ({
   fps,
 });
 
-/** The tool call the menu bar makes of the settings the dialog hands over (`exportVideo` in MenuBar.tsx: the arguments, the dialog's own pick of the encoder as `exportMode`, and the
- *  route as the slot only where the settings carry one). The menu bar's own mapping is held to this one by MenuBar.fastWire.test.tsx. */
+/** The tool call the menu bar makes of the settings the dialog hands over, as the exporter gets it behind the tool's door (`exportVideo` in MenuBar.tsx calls the tool in the window's names,
+ *  which the door turns into these arguments; the dialog's own pick of the encoder goes as `exportMode`, and the route as the slot only where the settings carry one). The menu bar's own
+ *  call, read through the door, is held to this one by MenuBar.fastWire.test.tsx. */
 export function callOf(settings: ExportSettings) {
   return {
     args: {
@@ -145,7 +146,22 @@ export function scrub<T>(value: T, ids: readonly string[] = []): T {
 }
 export const commandOf = (spec: JobSpec): Cmd =>
   scrub({ args: spec.args, steps: spec.steps ?? [] }, [spec.id]);
-export const textOf = (cmd: Cmd): string => [cmd.args, ...cmd.steps].flat().join(" ");
+/** The files the export staged beside its commands, by name: a filter graph a command reads from a file (as the streamed engine's always do) and a caption script. The command only
+ *  names them; what it draws is in them. */
+export const stagedOf = (
+  files: ReadonlyMap<string, string>,
+  spec: JobSpec,
+): Record<string, string> => {
+  const dir = spec.cwd ? `${spec.cwd}/` : null;
+  if (!dir) return {};
+  const staged = [...files]
+    .filter(([path]) => path.startsWith(dir) && /\.(ffgraph|ass)$/.test(path))
+    .map(([path, content]) => [path.slice(dir.length), content] as const)
+    .sort(([a], [b]) => a.localeCompare(b));
+  return scrub(Object.fromEntries(staged), [spec.id]);
+};
+export const textOf = (cmd: Cmd, staged: Record<string, string> = {}): string =>
+  [cmd.args, ...cmd.steps, Object.values(staged)].flat().join(" ");
 export const outputOf = (spec: JobSpec): Picture => (spec.meta.plan as { output: Picture }).output;
 /** The value after `flag` in the command's last part: the one encode that makes the delivered file (a streamed export's first parts only make the pieces). */
 export const after = (cmd: Cmd, flag: string): string | undefined => {
@@ -207,6 +223,7 @@ export async function observe(run: Run) {
   const seen = {
     reply: scrub(reply, [reply.job_id]),
     command,
+    staged: stagedOf(t.fs.files, spec),
     output: outputOf(spec),
     codec: after(command, "-c:v"),
     running: { ...recordOf(reply.job_id) },

@@ -1,9 +1,8 @@
 // The Export dialog as a SHIPPED build has it. The unit suite's mode is "test", where nothing is held, so a green dialog suite says nothing about a build that holds `estimate_v2` and `pc_check`
-// (api/exportFlags.ts, OFF_IN_THIS_BUILD) and no longer holds `quick_route`. Here the hold is ON (`__setHeldOffByBuild(true)`, as in a production build). The Quality | Fast choice is PARKED in this
-// release: `FAST_CHOICE_OFFERED` (timeline/exportChoiceView.ts) is false, so the real dialog draws Quality alone whatever the server's switch says. The choice is parked, not deleted, so its wiring stays held:
-// the first describe forces the constant on, as every other Fast test does (the real dialog without it is also held by ExportDialog.noChoiceConstant.test.tsx), and holds the real menu bar opening the dialog
-// with the choice, a Fast pick reaching the tool host as the route slot with the flags of what the person set, and the server's switch taking the choice away. The last describe reads the constant as the
-// build has it and holds what a person gets today. The tool host is a fake, as in MenuBar.fastWire.test.tsx; the same journey through the real export tool is in timeline/exportFast.journey.test.ts
+// (api/exportFlags.ts, OFF_IN_THIS_BUILD) and no longer holds `quick_route`. Here the hold is ON (`__setHeldOffByBuild(true)`, as in a production build). The Quality | Fast choice is OFFERED again from
+// art-daddy/backlog#609 (Fast draws the whole timeline at its smaller size): `FAST_CHOICE_OFFERED` (timeline/exportChoiceView.ts) is true. The first describe forces the constant on, as every other Fast
+// test does (the real dialog without it is held by ExportDialog.noChoiceConstant.test.tsx), and holds the real menu bar opening the dialog with the choice, a Fast pick reaching the tool host as the route
+// slot with the flags of what the person set, and the server's switch taking the choice away. The last describe reads the constant as the build has it and holds what a person gets today. The tool host is a fake, as in MenuBar.fastWire.test.tsx; the same journey through the real export tool is in timeline/exportFast.journey.test.ts
 // (case 3b) and exportFast.dialog.journey.test.tsx (D).
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -197,7 +196,7 @@ describe("the Export dialog of a shipped build, the parked Fast choice forced on
   });
 
   it("hands the tool host the route slot for a Fast pick, with the flags of what the person set, and no slot for Quality", async () => {
-    // Fast on a 1080p project at 30: Fast's own size is 720p, the rate stays, Medium; nothing was set by the person.
+    // Fast on a 1080p project at 30: Fast's own size is 720p, the rate stays, Balanced; nothing was set by the person.
     const user = await openExportDialog();
     await user.click(screen.getByRole("radio", { name: "Fast" }));
     await user.click(screen.getByRole("button", { name: "Export" }));
@@ -205,7 +204,7 @@ describe("the Export dialog of a shipped build, the parked Fast choice forced on
     const [name, args, options] = runTool.mock.calls[0];
     await waitFor(() => expect(useExportJob.getState().phase).toBe("done"));
     expect(name).toBe("export");
-    expect(args).toEqual({ resolution: "720p", quality: "medium" });
+    expect(args).toEqual({ mode: "fast", advanced: { resolution: "720p", file_size: "balanced" } });
     expect(options.exportRoute).toEqual({
       route: "quick",
       explicit: { size: false, fps: false, quality: false },
@@ -220,7 +219,7 @@ describe("the Export dialog of a shipped build, the parked Fast choice forced on
     await again.click(screen.getByRole("button", { name: "Export" }));
     await waitFor(() => expect(runTool).toHaveBeenCalledTimes(1));
     const [, qualityArgs, qualityOptions] = runTool.mock.calls[0];
-    expect(qualityArgs).toEqual({ resolution: "source", quality: "medium" });
+    expect(qualityArgs).toEqual({ advanced: { resolution: "source", file_size: "balanced" } });
     expect(qualityOptions.exportRoute).toBeUndefined();
   });
 
@@ -232,33 +231,49 @@ describe("the Export dialog of a shipped build, the parked Fast choice forced on
   });
 });
 
-// What a person gets TODAY: the constant is read as the build has it (false: the choice is parked, see exportChoiceView.ts), the hold is on, and the server's switch for Fast is on too.
-// This is the shipped path through the real menu bar; ExportDialog.noChoiceConstant.test.tsx holds the same state at the dialog without the menu bar and the hold. The day the choice is offered
-// again, the constant becomes true and this describe is the one that has to change (its Fast tests above already run with it on).
-describe("the Export dialog of a shipped build as it is: the Fast choice is parked (FAST_CHOICE_OFFERED false)", () => {
+// What a person gets TODAY: the constant is read as the build has it (true: the choice is offered, art-daddy/backlog#609), the hold is on, and the server's switch for Fast is on too. This is the
+// shipped path through the real menu bar. The day the choice is parked again, the constant becomes false and this describe is the one that has to change (its Fast tests above run with it on either way).
+describe("the Export dialog of a shipped build as it is: the Fast choice is offered (FAST_CHOICE_OFFERED true)", () => {
   beforeEach(() => {
     choice.forced = false;
   });
 
-  it("draws no Quality | Fast choice and no Mode row though the server's switch for Fast is on, and Export hands the tool host Quality's call with no route slot", async () => {
+  it("draws the Quality | Fast choice on Quality and no Mode row, and Export as opened hands the tool host Quality's call with no route slot", async () => {
     expect(exportFlag("quick_route")).toBe(true);
     const user = await openExportDialog();
-    const parked =
-      "the shipped build draws the Fast choice: FAST_CHOICE_OFFERED is true again, so this describe is out of date";
-    expect(screen.queryByRole("radiogroup", { name: "export choice" }), parked).toBeNull();
-    expect(screen.queryByRole("radio", { name: "Fast" }), parked).toBeNull();
-    expect(screen.queryByRole("radio", { name: "Quality" }), parked).toBeNull();
+    const offered =
+      "the shipped build draws no Fast choice: FAST_CHOICE_OFFERED is false again, so this describe is out of date";
+    expect(screen.queryByRole("radiogroup", { name: "export choice" }), offered).not.toBeNull();
+    expect(screen.getByRole("radio", { name: "Quality" })).toBeChecked();
+    expect(screen.getByRole("radio", { name: "Fast" })).not.toBeChecked();
     expect(screen.queryByRole("radiogroup", { name: "export mode" })).toBeNull();
     expect(screen.queryByLabelText("export estimate")).toBeNull();
-    // The dialog is still the dialog: its lists are there and Export is one button.
-    expect(screen.getByLabelText("resolution")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Export" }));
     await waitFor(() => expect(runTool).toHaveBeenCalledTimes(1));
     const [name, args, options] = runTool.mock.calls[0];
     await waitFor(() => expect(useExportJob.getState().phase).toBe("done"));
     expect(name).toBe("export");
-    expect(args).toEqual({ resolution: "source", quality: "medium" });
+    expect(args).toEqual({ advanced: { resolution: "source", file_size: "balanced" } });
     expect(options.exportRoute).toBeUndefined();
     expect(options.exportMode).toBeUndefined();
+  });
+
+  it("offers the one-click presets: the top bar's Export menu names Quality and Fast with their sizes, and the File menu has Export Fast under Export Video", async () => {
+    render(
+      <MemoryRouter initialEntries={["/p/test"]}>
+        <MenuBar />
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Export choices" }));
+    const menu = await screen.findByRole("menu", { name: "Export choices" });
+    expect(
+      Array.from(menu.querySelectorAll('[role="menuitem"]'), (item) => item.textContent),
+    ).toEqual(["Quality \u00b7 1080p", "Fast \u00b7 720p"]);
+    fireEvent.click(screen.getByRole("button", { name: "File" }));
+    const labels = screen.getAllByRole("button").map((button) => button.textContent ?? "");
+    const video = labels.findIndex((label) => label.startsWith("Export Video (.mp4)"));
+    expect(video).toBeGreaterThanOrEqual(0);
+    expect(labels[video + 1]).toBe("Export Fast \u00b7 720p\u2026");
+    await settle();
   });
 });

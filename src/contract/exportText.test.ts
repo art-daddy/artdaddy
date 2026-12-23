@@ -88,7 +88,9 @@ const BANS: ReadonlyArray<{ name: string; pattern: RegExp; bad: readonly string[
 
 // What the new texts are free to say: each must pass every ban above (and the picture claims of the names guard).
 const LEGIT: readonly string[] = [
-  "Leave `resolution`, `quality` and `fps` out unless the user names a value or a goal only a setting meets; never lower them to speed an export up.",
+  "Leave `mode` out (Quality) unless the person wants it quick, a draft, a preview or is in a hurry ('fast'), and `advanced` out unless the person names a value; never set either on your own to speed an export up.",
+  "When the user wants it quick, a draft, a preview or is in a hurry, pass `mode` 'fast' and nothing else.",
+  "Never cancel a slow export to start it again as `mode` 'fast': Fast is the user's choice.",
   "If an export fails, say in plain words what happened and offer to try again as it was; do not start it again, or change a setting without the user's yes.",
   "Never guess how long an export takes; quote only a time the app gives you (`time_left_s`), when asked.",
   "A slow export is not a failed one: do NOT cancel it or lower its settings because it is slow or looks stuck.",
@@ -150,13 +152,19 @@ const RULES: ReadonlyArray<{ at: string; rule: string; pattern: RegExp }> = [
   },
   {
     at: "export",
-    rule: "a plain request passes no resolution, quality or fps",
-    pattern: /pass NO `resolution`, `quality` or `fps`/,
+    rule: "a plain request passes no mode and no advanced settings",
+    pattern: /pass NO `mode` and NO `advanced`/,
   },
   {
     at: "export",
-    rule: "a setting only for a value or a goal the user gives",
-    pattern: /Set one ONLY when the user names its value[^.]*or a goal only it can meet/,
+    rule: "a quick, draft or preview request is `mode` 'fast' and nothing else",
+    pattern:
+      /When the user wants it quick, a draft, a preview or is in a hurry, pass `mode` 'fast' and nothing else/,
+  },
+  {
+    at: "export",
+    rule: "an advanced setting only for a value or a goal the user gives",
+    pattern: /set a key in it ONLY when the user names its value[^.]*or a goal only it can meet/,
   },
   {
     at: "export",
@@ -197,23 +205,48 @@ const RULES: ReadonlyArray<{ at: string; rule: string; pattern: RegExp }> = [
   },
   {
     at: "export",
-    rule: "nothing started or changed after a failure without a yes",
-    pattern: /Do not start again, or change a setting, without the user's yes/,
+    rule: "nothing started or changed after a failure without a yes, Fast included",
+    pattern:
+      /Do not start again, or change a setting \(`mode` 'fast' is one too\), without the user's yes/,
   },
   {
-    at: "export.resolution",
+    at: "export",
+    rule: "a slow export is never cancelled to start it again as Fast",
+    pattern:
+      /Never cancel a slow export to start it again as `mode` 'fast': Fast is the user's choice/,
+  },
+  {
+    at: "export.mode",
+    rule: "Quality is the default, and Fast only for a quick, draft or preview request, never because the project is big or slow",
+    pattern:
+      /Default 'quality' \(leave it out\)[^]*Set 'fast' when the user wants it quick, a draft, a preview or is in a hurry[^]*Never set it on your own because the project is big or an export is slow/,
+  },
+  {
+    at: "export.advanced",
+    rule: "the advanced settings are left out unless the user names a value or a goal, and never set to speed an export up",
+    pattern:
+      /Leave it out: the preset \(`mode`\) sets every one of them[^]*Set a key ONLY when the user names its value or a goal only it can meet[^]*Never set one to speed an export up/,
+  },
+  {
+    at: "export.advanced.resolution",
     rule: "left null unless the user names a size",
     pattern: /Leave null[^.]*set only when the user names a size/,
   },
   {
-    at: "export.quality",
+    at: "export.advanced.file_size",
     rule: "left null unless the user asks for a quality",
     pattern: /Leave null[^.]*set only when the user asks for better or worse quality/,
   },
   {
-    at: "export.fps",
+    at: "export.advanced.frame_rate",
     rule: "left null unless the user names a frame rate",
     pattern: /Leave null[^.]*set only when the user names a frame rate/,
+  },
+  {
+    at: "export.advanced.graphics_chip",
+    rule: "left null unless the user asks for this export on the processor",
+    pattern:
+      /Leave null; set 'off' only when the user asks for this export to be made on the processor/,
   },
   {
     at: "manage_exports",
@@ -323,13 +356,16 @@ describe("the export words the assistant reads, from the client's side", () => {
   it("walks the export and manage_exports texts with every parameter, and the MCP instructions (not an empty walk)", () => {
     const texts = exportTexts();
     const at = texts.map(([where]) => where);
-    // export has seven parameters and manage_exports three: ten parameter texts, two descriptions, three constants.
-    expect(texts.length).toBeGreaterThanOrEqual(15);
+    // export has six parameters, `advanced` four of its own, and manage_exports three: thirteen parameter texts, two descriptions, three constants.
+    expect(texts.length).toBeGreaterThanOrEqual(18);
     for (const needed of [
       "export",
-      "export.resolution",
-      "export.quality",
-      "export.fps",
+      "export.mode",
+      "export.advanced",
+      "export.advanced.resolution",
+      "export.advanced.frame_rate",
+      "export.advanced.file_size",
+      "export.advanced.graphics_chip",
       "manage_exports",
       "manage_exports.action",
       "ASYNC_JOBS",
@@ -381,9 +417,12 @@ describe("the export words the assistant reads, from the client's side", () => {
     for (const at of new Set(RULES.map((r) => r.at))) expect(places, at).toContain(at);
     for (const at of [
       "export",
-      "export.resolution",
-      "export.quality",
-      "export.fps",
+      "export.mode",
+      "export.advanced",
+      "export.advanced.resolution",
+      "export.advanced.frame_rate",
+      "export.advanced.file_size",
+      "export.advanced.graphics_chip",
       "manage_exports",
       "manage_exports.action",
     ])

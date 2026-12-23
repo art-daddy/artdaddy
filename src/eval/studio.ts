@@ -681,7 +681,7 @@ export function registerStudioStubs(
       return filing;
     },
   };
-  registerJourneyStubs(filing as unknown as ClientToolRegistry, state, fps);
+  registerJourneyStubs(filing as unknown as ClientToolRegistry, state, fps, timeline);
 
   // ── media I/O ─────────────────────────────────────────────────────────────
   // A download is the video at its link, whole or the window asked for, and the probe then knows

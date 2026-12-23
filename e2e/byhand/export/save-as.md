@@ -30,9 +30,11 @@ Run it from this page, step by step, not from memory. About 10 minutes.
      `AppData\Local\artdaddy\artdaddy.exe` (an installed app). Check each Windows dialog the same way.
 3. Press File, then "Export Video (.mp4)…". In the page, background clicks did not reach the buttons on
    26 Nov; `pressKey("Return", {elementIndex})` on the button did (the tool takes a brief foreground lease).
-   - True: the Export dialog shows "Resolution: Same as project (1920 x 1080)", "Advanced settings",
-     Cancel and Export, nothing cut off (screenshots of this window could not be captured on 26 Nov: judge from
-     the accessibility text and say so). Time from the press to the dialog.
+   - True: the Export dialog shows the choice Quality | Fast with Quality chosen, the line under it "Full 1080p
+     (1920 x 1080) at the project's 30 frames a second.", "Advanced settings" (closed: Resolution, "Same as project
+     (1920 x 1080)", is its first row behind it), Cancel and Export, nothing cut off (screenshots of this window
+     could not be captured on 26 Nov: judge from the accessibility text and say so). Time from the press to the
+     dialog.
 4. Click Export.
    - True: a Windows "Export video" dialog opens; its File name box reads `sweep_qa-export by hand`
      (the project's title, not its folder name); "Save as type" reads "MP4 video (*.mp4)".

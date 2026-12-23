@@ -1,6 +1,6 @@
 // The Export dialog opened through the real menu bar: the switch `quick_route` is read once, as the dialog opens, and decides which settings the dialog draws; what the new view starts for Quality is what the 0.28.0 dialog
 // starts (the tool `export` is run with the same arguments and options, and no `exportRoute` key at all); Fast, picked in the new view, adds exactly one key, `exportRoute` (the route and which of the size, the frame rate
-// and the quality the person touched), and its arguments are the values the dialog showed; nothing the person picked survives the opening. The tool host is a fake, as in MenuBar.test.tsx, and the app's look at the
+// and the file size the person touched), and its arguments are the values the dialog showed; nothing the person picked survives the opening. The tool host is a fake, as in MenuBar.test.tsx, and the app's look at the
 // encoder is answered by a stub, as in the dialog's own tests. The unit suite lifts the switch (it is ON unless a case turns it off), so every case here says which way it is.
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -77,6 +77,7 @@ vi.mock("../timeline/exportChoice", async (importOriginal) => ({
 import MenuBar from "./MenuBar";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { useExportJob } from "../store/exportJob";
+import { behindDoor } from "../test/exportDoor";
 import { decideExportEncoder, type ExportEncoderDecision } from "../timeline/exportChoice";
 import { emptyTimeline } from "../timeline/model";
 
@@ -152,6 +153,12 @@ const settle = () =>
   act(async () => void (await new Promise((resolve) => setTimeout(resolve, 20))));
 const newView = () => screen.queryByRole("button", { name: "Advanced settings" });
 const legacyView = () => screen.queryByRole("option", { name: /Near-lossless, large file/ });
+/** The new view's lists are behind the door, Resolution included: read them by label, which does not look at what is hidden. */
+const resolutionBox = () => screen.getByLabelText("resolution");
+async function openDoor(user: ReturnType<typeof userEvent.setup>) {
+  const door = screen.getByRole("button", { name: "Advanced settings" });
+  if (door.getAttribute("aria-expanded") !== "true") await user.click(door);
+}
 
 describe("the menu bar decides which settings the Export dialog draws, once per opening", () => {
   it("draws the new view when the switch is on", () => {
@@ -161,9 +168,7 @@ describe("the menu bar decides which settings the Export dialog draws, once per 
     expect(screen.getByRole("dialog", { name: "export video" })).toBeInTheDocument();
     expect(newView()).toBeInTheDocument();
     expect(legacyView()).toBeNull();
-    expect(screen.getByRole("combobox", { name: "resolution" })).toHaveDisplayValue(
-      "Same as project (1920 x 1080)",
-    );
+    expect(resolutionBox()).toHaveDisplayValue("Same as project (1920 x 1080)");
   });
 
   it("draws the 0.28.0 settings when the switch is off", () => {
@@ -212,24 +217,24 @@ describe("the menu bar decides which settings the Export dialog draws, once per 
     const user = userEvent.setup();
     renderBar();
     openFromMenu();
-    await user.selectOptions(screen.getByRole("combobox", { name: "resolution" }), "720p");
-    await user.click(newView()!);
-    await user.selectOptions(screen.getByLabelText("quality"), "Low");
-    expect(screen.getByRole("combobox", { name: "resolution" })).toHaveDisplayValue("720p");
+    await openDoor(user);
+    await user.selectOptions(resolutionBox(), "720p");
+    await user.selectOptions(screen.getByLabelText("file size"), "Smaller");
+    expect(resolutionBox()).toHaveDisplayValue("720p");
+    expect(screen.getByLabelText("file size")).toHaveDisplayValue("Smaller");
 
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     openFromMenu();
-    expect(screen.getByRole("combobox", { name: "resolution" })).toHaveDisplayValue(
-      "Same as project (1920 x 1080)",
-    );
+    expect(resolutionBox()).toHaveDisplayValue("Same as project (1920 x 1080)");
     expect(newView()).toHaveAttribute("aria-expanded", "false");
-    expect(screen.getByLabelText("quality")).toHaveDisplayValue("Medium");
+    expect(screen.getByLabelText("file size")).toHaveDisplayValue("Balanced");
     await settle();
   });
 });
 
 // Where the switch is read decides the FIRST draw of an opening, which a look at the screen after React has settled cannot see: read in an effect after the dialog opened, the first draw would show the
-// last opening's view (and that view's look would ask the app) before the effect put it right. So what is on screen is written down each time the app is asked about the encoder.
+// last opening's view (and that view's look would ask the app) before the effect put it right. So what is on screen is written down each time the app is asked about the encoder (by a look: the speed
+// figure's previews, `allowRun: false`, are asked by the File menu as it opens and by the new view, and are not a view's look).
 describe("the first draw of an opening is the view the switch said at the click", () => {
   type Seen = { newView: boolean; legacyView: boolean };
   const NEW_VIEW: Seen = { newView: true, legacyView: false };
@@ -238,8 +243,9 @@ describe("the first draw of an opening is the view the switch said at the click"
   /** Open Export from the menu once for each entry (the switch set to it just before the click), cancel each time, and return what was on screen each time the app was asked, opening by opening. */
   async function askedAtEachOpening(switches: boolean[]): Promise<Seen[][]> {
     const onScreen: Seen[] = [];
-    vi.mocked(decideExportEncoder).mockImplementation(async () => {
-      onScreen.push({ newView: newView() !== null, legacyView: legacyView() !== null });
+    vi.mocked(decideExportEncoder).mockImplementation(async (ask) => {
+      if (ask.allowRun !== false)
+        onScreen.push({ newView: newView() !== null, legacyView: legacyView() !== null });
       return decision();
     });
     renderBar();
@@ -293,8 +299,10 @@ describe("Export from the new view runs the export tool as the 0.28.0 dialog doe
     await pick(user);
     await user.click(screen.getByRole("button", { name: "Export" }));
     await waitFor(() => expect(runTool).toHaveBeenCalledTimes(1));
-    const [name, args, options] = runTool.mock.calls[0];
+    const [name, call, options] = runTool.mock.calls[0];
     expect(name).toBe("export");
+    // What the exporter is handed for the call the menu bar made (its arguments in the window's names, read at the tool's door).
+    const args = behindDoor(call, options);
     await waitFor(() => expect(useExportJob.getState().phase).toBe("done"));
     view.unmount();
     return { args, options };
@@ -306,9 +314,9 @@ describe("Export from the new view runs the export tool as the 0.28.0 dialog doe
     fireEvent.change(screen.getByLabelText("frame rate"), { target: { value: "24" } });
   };
   const picksNew = async (user: ReturnType<typeof userEvent.setup>) => {
-    await user.selectOptions(screen.getByRole("combobox", { name: "resolution" }), "720p");
-    await user.click(screen.getByRole("button", { name: "Advanced settings" }));
-    await user.selectOptions(screen.getByLabelText("quality"), "Low");
+    await openDoor(user);
+    await user.selectOptions(resolutionBox(), "720p");
+    await user.selectOptions(screen.getByLabelText("file size"), "Smaller");
     await user.selectOptions(screen.getByLabelText("frame rate"), "24 fps");
   };
 
@@ -325,7 +333,7 @@ describe("Export from the new view runs the export tool as the 0.28.0 dialog doe
     expect(Object.keys(quick.options).sort()).toEqual(Object.keys(legacy.options).sort());
   });
 
-  it("with the person's picks: the size, the quality and the frame rate they chose", async () => {
+  it("with the person's picks: the size, the file size and the frame rate they chose", async () => {
     const legacy = await exportedIn(false, picksLegacy);
     const quick = await exportedIn(true, picksNew);
     expect(legacy.args).toEqual({ resolution: "720p", quality: "low", fps: 24 });
@@ -357,30 +365,34 @@ describe("Export from the new view runs the export tool as the 0.28.0 dialog doe
 // sent. The expected values are written out for each project (spec 3.1), never worked out here. The route is the one extra key of Fast's options, and no other export carries it.
 type User = ReturnType<typeof userEvent.setup>;
 type Canvas = readonly [width: number, height: number, fps: number];
-type Lever = "size" | "rate" | "quality";
+type Lever = "size" | "rate" | "fileSize";
 type Pick = readonly [lever: Lever, option: string];
-type Rows = { size: string | null; rate: string | null; quality: string | null };
+type Rows = { size: string | null; rate: string | null; fileSize: string | null };
 type Called = { args: Record<string, unknown>; options: Record<string, unknown>; rows: Rows };
 type Explicit = { size: boolean; fps: boolean; quality: boolean };
 
-const rowBox = (lever: Lever): HTMLElement | null =>
-  lever === "size"
-    ? screen.queryByRole("combobox", { name: "resolution" })
-    : screen.queryByLabelText(lever === "rate" ? "frame rate" : "quality");
+/** A list of the new view, read by label (they are behind the door); the 0.28.0 dialog has no File size list. */
+const rowBox = (lever: Lever): HTMLSelectElement | null =>
+  screen.queryByLabelText(
+    lever === "size" ? "resolution" : lever === "rate" ? "frame rate" : "file size",
+  );
 /** The words of the entry a row has selected, null where the row is not drawn. */
 const selectedWords = (lever: Lever): string | null =>
-  (rowBox(lever) as HTMLSelectElement | null)?.selectedOptions[0]?.textContent ?? null;
+  rowBox(lever)?.selectedOptions[0]?.textContent ?? null;
 const fastRadio = () => screen.getByRole("radio", { name: "Fast" });
 const qualityRadio = () => screen.getByRole("radio", { name: "Quality" });
 const choiceRow = () => screen.queryByRole("radiogroup", { name: "export choice" });
 const withoutSignal = (options: Record<string, unknown>) =>
   Object.fromEntries(Object.entries(options).filter(([key]) => key !== "signal"));
 
-/** Make the picks in the new view; the door is opened first for the rows behind it. */
+/** Make the picks in the new view, the door opened first: every list is behind it. A locked list (File size under Fast) is tried too, and takes no pick. */
 async function pickRows(user: User, picks: readonly Pick[]) {
-  if (picks.some(([lever]) => lever !== "size"))
-    await user.click(screen.getByRole("button", { name: "Advanced settings" }));
-  for (const [lever, option] of picks) await user.selectOptions(rowBox(lever)!, option);
+  if (picks.length > 0) await openDoor(user);
+  for (const [lever, option] of picks) {
+    const box = rowBox(lever)!;
+    if (box.disabled) await user.selectOptions(box, option).catch(() => undefined);
+    else await user.selectOptions(box, option);
+  }
 }
 
 /** Open Export from the menu on a project with this canvas (the switch as given), make the picks, press Export (`clicks` times) and return the ONE call the export tool got, with the rows as read just before. */
@@ -402,7 +414,7 @@ async function exportedOn(
   const rows = {
     size: selectedWords("size"),
     rate: selectedWords("rate"),
-    quality: selectedWords("quality"),
+    fileSize: selectedWords("fileSize"),
   };
   const button = screen.getByRole("button", { name: "Export" });
   if (clicks === 2) await user.dblClick(button);
@@ -411,8 +423,9 @@ async function exportedOn(
   await waitFor(() => expect(useExportJob.getState().phase).toBe("done"));
   await settle();
   expect(runTool, "one press of Export is one call of the tool").toHaveBeenCalledTimes(1);
-  const [name, args, options] = runTool.mock.calls[0];
+  const [name, call, options] = runTool.mock.calls[0];
   expect(name).toBe("export");
+  const args = behindDoor(call, options);
   view.unmount();
   return { args, options, rows };
 }
@@ -432,18 +445,18 @@ const FAST_RUNS: {
   explicit: Explicit;
 }[] = [
   {
-    name: "untouched on 1920 x 1080 at 30: one size down, the project's own rate, Medium",
+    name: "untouched on 1920 x 1080 at 30: one size down, the project's own rate, Balanced",
     canvas: HD30,
     picks: [],
-    rows: { size: "720p", rate: "Same as project (30 fps)", quality: "Medium" },
+    rows: { size: "720p", rate: "Same as project (30 fps)", fileSize: "Balanced" },
     args: { resolution: "720p", quality: "medium" },
     explicit: NOTHING_TOUCHED,
   },
   {
-    name: "untouched on 3840 x 2160 at 60: 1080p, 30 frames a second, Medium",
+    name: "untouched on 3840 x 2160 at 60: 1080p, 30 frames a second, Balanced",
     canvas: UHD60,
     picks: [],
-    rows: { size: "1080p", rate: "30 fps", quality: "Medium" },
+    rows: { size: "1080p", rate: "30 fps", fileSize: "Balanced" },
     args: { resolution: "1080p", quality: "medium", fps: 30 },
     explicit: NOTHING_TOUCHED,
   },
@@ -451,7 +464,7 @@ const FAST_RUNS: {
     name: "untouched on 854 x 480 at 30: nothing smaller to offer, so the project's own size, and no Resolution row",
     canvas: [854, 480, 30],
     picks: [],
-    rows: { size: null, rate: "Same as project (30 fps)", quality: "Medium" },
+    rows: { size: null, rate: "Same as project (30 fps)", fileSize: "Balanced" },
     args: { resolution: "source", quality: "medium" },
     explicit: NOTHING_TOUCHED,
   },
@@ -462,7 +475,7 @@ const FAST_RUNS: {
     rows: {
       size: "Same as project (1920 x 1080)",
       rate: "Same as project (30 fps)",
-      quality: "Medium",
+      fileSize: "Balanced",
     },
     args: { resolution: "source", quality: "medium" },
     explicit: { size: true, fps: false, quality: false },
@@ -471,7 +484,7 @@ const FAST_RUNS: {
     name: "Frame rate Same as project picked on 3840 x 2160 at 60: no rate is sent, and the rate is the person's",
     canvas: UHD60,
     picks: [["rate", "Same as project (60 fps)"]],
-    rows: { size: "1080p", rate: "Same as project (60 fps)", quality: "Medium" },
+    rows: { size: "1080p", rate: "Same as project (60 fps)", fileSize: "Balanced" },
     args: { resolution: "1080p", quality: "medium" },
     explicit: { size: false, fps: true, quality: false },
   },
@@ -479,29 +492,29 @@ const FAST_RUNS: {
     name: "a rate above Fast's own picked on 3840 x 2160 at 60: the pick is what is sent",
     canvas: UHD60,
     picks: [["rate", "50 fps"]],
-    rows: { size: "1080p", rate: "50 fps", quality: "Medium" },
+    rows: { size: "1080p", rate: "50 fps", fileSize: "Balanced" },
     args: { resolution: "1080p", quality: "medium", fps: 50 },
     explicit: { size: false, fps: true, quality: false },
   },
   {
-    name: "Quality High picked on 1920 x 1080 at 30: only the quality is the person's",
+    name: "File size Larger tried on 1920 x 1080 at 30: Fast keeps Balanced, so the locked list takes no pick and nothing is the person's",
     canvas: HD30,
-    picks: [["quality", "High"]],
-    rows: { size: "720p", rate: "Same as project (30 fps)", quality: "High" },
-    args: { resolution: "720p", quality: "high" },
-    explicit: { size: false, fps: false, quality: true },
+    picks: [["fileSize", "Larger"]],
+    rows: { size: "720p", rate: "Same as project (30 fps)", fileSize: "Balanced" },
+    args: { resolution: "720p", quality: "medium" },
+    explicit: NOTHING_TOUCHED,
   },
   {
-    name: "all three picked on 3840 x 2160 at 60: every lever is the person's",
+    name: "every list tried on 3840 x 2160 at 60: the size and the rate are the person's, the file size stays Fast's",
     canvas: UHD60,
     picks: [
       ["size", "480p"],
       ["rate", "24 fps"],
-      ["quality", "Low"],
+      ["fileSize", "Smaller"],
     ],
-    rows: { size: "480p", rate: "24 fps", quality: "Low" },
-    args: { resolution: "480p", quality: "low", fps: 24 },
-    explicit: { size: true, fps: true, quality: true },
+    rows: { size: "480p", rate: "24 fps", fileSize: "Balanced" },
+    args: { resolution: "480p", quality: "medium", fps: 24 },
+    explicit: { size: true, fps: true, quality: false },
   },
 ];
 
@@ -546,7 +559,7 @@ describe("Fast, picked in the new view, runs the export tool with the route and 
       await user.click(qualityRadio());
       await user.click(fastRadio());
     });
-    expect(run.rows).toStrictEqual({ size: "1080p", rate: "30 fps", quality: "Medium" });
+    expect(run.rows).toStrictEqual({ size: "1080p", rate: "30 fps", fileSize: "Balanced" });
     expect(run.args).toStrictEqual({ resolution: "1080p", quality: "medium", fps: 30 });
     expect(run.options.exportRoute).toStrictEqual({ route: "quick", explicit: NOTHING_TOUCHED });
   });
@@ -592,7 +605,7 @@ describe("a Quality export, and an export from the 0.28.0 dialog, run the export
     pickRows(user, [
       ["size", "720p"],
       ["rate", "24 fps"],
-      ["quality", "Low"],
+      ["fileSize", "Smaller"],
     ]);
 
   it.each([
@@ -634,14 +647,14 @@ describe("a Quality export, and an export from the 0.28.0 dialog, run the export
       await user.click(fastRadio());
       await pickRows(user, [
         ["size", "480p"],
-        ["quality", "High"],
+        ["rate", "24 fps"],
       ]);
       await user.click(qualityRadio());
     });
     expect(run.rows).toStrictEqual({
       size: "Same as project (3840 x 2160)",
       rate: "Same as project (60 fps)",
-      quality: "Medium",
+      fileSize: "Balanced",
     });
     expect(run.args).toStrictEqual({ resolution: "source", quality: "medium" });
     expect("exportRoute" in run.options).toBe(false);

@@ -1,5 +1,5 @@
-// Every word of the Export dialog's Quality / Fast view (design D2), once. The owner's copy: exact words, straight apostrophes, ASCII "x". Nothing in a
-// component carries one of these sentences; a component imports them from here (a guard test holds that). Pure: no React, no store, no switch.
+// Every word of the Export dialog's Quality / Fast view (design D2), and of the top bar's and the File menu's one-click Quality and Fast (art-daddy/backlog#609), once. The owner's copy: exact words,
+// straight apostrophes, ASCII "x". Nothing in a component carries one of these sentences; a component imports them from here (a guard test holds that). Pure: no React, no store, no switch.
 //
 // The ids (S01, S05 ...) are the rows of the UI spec's strings table (section 2), so a word can be traced to its source. A word the page does not carry is marked
 // [A] in the spec and flagged in the lane's report. The processor's lighter setting is "light compression" in everything the new dialog says; the 0.28.0 dialog
@@ -15,9 +15,7 @@ export const D2_WORDS = {
   choiceFast: "Fast",
   /** S02 [A] the accessible name of the choice row (lower case, like "export mode" was). */
   choiceGroupName: "export choice",
-  /** S05 the tooltip on the figure that follows Fast. */
-  figureTip: "Typical speed-up; your PC may differ.",
-  /** S07 the row label, and the select's accessible name (the name Q2's tests use). */
+  /** S07 the row label, and the select's accessible name (the name Q2's tests use). Behind the door while the choice is offered (variant ii, art-daddy/backlog#609). */
   resolutionLabel: "Resolution",
   resolutionName: "resolution",
   /** S10 the door. */
@@ -27,9 +25,9 @@ export const D2_WORDS = {
   /** S15 the frame rate row. */
   rateLabel: "Frame rate",
   rateName: "frame rate",
-  /** S16 the quality row. */
-  qualityLabel: "Quality",
-  qualityName: "quality",
+  /** S16 the File size row: the list that was called Quality, renamed so that the word Quality is used once on the window (the owner's pick, art-daddy/backlog#609). */
+  fileSizeLabel: "File size",
+  fileSizeName: "file size",
   /** S18 the Graphics chip note for the state where the chip passed its test: the chip is used whenever it passed for the size, so the note says it is used and what that costs (the size of the file; the picture is not
    *  spoken of). The other four notes are 0.28.0's (`CHIP_ROW_NOTES`). */
   chipNotePassed: "Auto: used on this PC. The file is usually larger.",
@@ -39,6 +37,8 @@ export const D2_WORDS = {
   /** S19, S20 the footer. */
   cancel: "Cancel",
   exportAction: "Export",
+  /** The top bar's arrow beside Export, which opens the one-click Quality and Fast (art-daddy/backlog#609): its accessible name and tooltip. */
+  presetMenuName: "Export choices",
   /** S21 the question's title. */
   questionTitle: "Are you sure?",
   /** S23 question (a) where the figure may not be claimed (a size or a rate was changed). */
@@ -68,11 +68,20 @@ export const RESOLUTION_WORDS = Object.freeze({
   "480p": "480p",
 } as const);
 
-/** S16 the three qualities, names only (the page shows no hint). */
-export const QUALITY_WORDS: Readonly<Record<ExportQuality, string>> = Object.freeze({
-  high: "High",
-  medium: "Medium",
-  low: "Low",
+/** S16 the File size list, names only: the same three compression settings as 0.28.0's High, Medium and Low (CRF 18, 23 and 28), named by what they do to the file. */
+export const FILE_SIZE_WORDS: Readonly<Record<ExportQuality, string>> = Object.freeze({
+  high: "Larger",
+  medium: "Balanced",
+  low: "Smaller",
+});
+
+/** The short names of the standard picture sizes, by their short side, as the top bar's menu and the line under the choice say them ("4K", "1080p"). */
+export const SIZE_NAMES: Readonly<Record<number, string>> = Object.freeze({
+  2160: "4K",
+  1440: "1440p",
+  1080: "1080p",
+  720: "720p",
+  480: "480p",
 });
 
 /** The figure as the page writes it: whole as `4`, otherwise one decimal as `2.5`. A figure that is not a finite number gives nothing. */
@@ -82,21 +91,73 @@ export function figureNumber(n: number): string {
   return Number.isInteger(tenth) ? String(tenth) : tenth.toFixed(1);
 }
 
-/** S04 the figure on the Fast label without its brackets: `4x`, `2.5x`. */
+/** S04 the figure as the line under the choice and the menus write it: `3x`, `1.5x`. */
 export function describeFigure(n: number): string {
   const text = figureNumber(n);
   return text === "" ? "" : `${text}x`;
 }
 
-/** S04 the figure as it follows the word Fast: `(4x)`. */
-export function figureBrackets(n: number): string {
-  const text = describeFigure(n);
-  return text === "" ? "" : `(${text})`;
+/** A picture's name: the standard size by its short side ("4K", "1080p"), else its width and height ("1234 x 566"). */
+export function sizeName(width: number, height: number): string {
+  return SIZE_NAMES[Math.min(width, height)] ?? `${width} x ${height}`;
 }
 
-/** S06 what a screen reader is told of the figure, before the tooltip: `About 4 times faster.` */
-export function figureSpoken(n: number): string {
-  return `About ${figureNumber(n)} times faster.`;
+/** The note under the locked File size list while Fast is chosen: Fast keeps its own file size. */
+export function fastKeepsWords(quality: ExportQuality): string {
+  return `Fast keeps ${FILE_SIZE_WORDS[quality]}.`;
+}
+
+/** What the one white line under the choice says of the values that will be sent (never of the choice): the picture, the frame rate and, for Fast on its own size
+ *  and rate where this PC has measured both presets, how much faster it is. */
+export interface ChoiceLineFigures {
+  /** The picture the export delivers. */
+  width: number;
+  height: number;
+  /** The picture is the project's own size. */
+  projectSize: boolean;
+  /** The frame rate the line names. */
+  fps: number;
+  /** The rate is Fast's own: at most `fps` ("up to"). Wins over `projectRate`. */
+  upTo: boolean;
+  /** The rate is the project's own ("at the project's"). */
+  projectRate: boolean;
+  /** The speed figure (`speedFigure`), or null for none. */
+  figure: number | null;
+}
+
+/** The line under the choice: "Full 4K (3840 x 2160) at the project's 30 frames a second." for Quality, "1080p, up to 30 frames a second, about 3x faster." for Fast (the owner's
+ *  two lines, art-daddy/backlog#609), each clause only where it is true of the values that will be sent. */
+export function choiceLineWords(figures: ChoiceLineFigures): string {
+  const name = sizeName(figures.width, figures.height);
+  const size = !figures.projectSize
+    ? name
+    : name.includes(" x ")
+      ? `Full size (${name})`
+      : `Full ${name} (${figures.width} x ${figures.height})`;
+  const fps = formatRate(figures.fps);
+  const rate = figures.upTo
+    ? `, up to ${fps} frames a second`
+    : figures.projectRate
+      ? ` at the project's ${fps} frames a second`
+      : ` at ${fps} frames a second`;
+  const figure =
+    figures.figure !== null && describeFigure(figures.figure) !== ""
+      ? `, about ${describeFigure(figures.figure)} faster`
+      : "";
+  return `${size}${rate}${figure}.`;
+}
+
+/** The top bar's Export menu, line by line, and the File menu's one-click Fast: "Quality · 4K", "Fast · 3x · 1080p", "Export Fast · 3x · 1080p…" (without a figure
+ *  "Fast · 1080p"). A size that cannot be read leaves its part out. */
+export function presetMenuWords(
+  qualitySize: string | null,
+  fastSize: string | null,
+  figure: number | null,
+): { quality: string; fast: string; fileFast: string } {
+  const shownFigure = figure !== null ? describeFigure(figure) : "";
+  const quality = [D2_WORDS.choiceQuality, qualitySize].filter(Boolean).join(" · ");
+  const fast = [D2_WORDS.choiceFast, shownFigure, fastSize].filter(Boolean).join(" · ");
+  return { quality, fast, fileFast: `${D2_WORDS.exportAction} ${fast}…` };
 }
 
 /** A frame rate as a person reads it: whole as `30`, otherwise at most two decimals (29.97 stays 29.97, 23.976 gives 23.98). */
@@ -117,30 +178,6 @@ export function rateEntry(fps: number): string {
 /** S15 the Frame rate list's first entry: the project's own rate. */
 export function sameAsProjectRate(fps: number): string {
   return `Same as project (${rateEntry(fps)})`;
-}
-
-/** What the line under the door says about the values on screen: each clause is written only where it is true of them. */
-export interface SummaryFigures {
-  /** The size and the frame rate are both the project's own. */
-  projectSizeAndRate: boolean;
-  /** The size is the one below the project's that Fast starts on. */
-  oneSizeSmaller: boolean;
-  /** The frame rate is at most this many frames a second where the project runs faster than that; null leaves the clause out. */
-  upToFps: number | null;
-  quality: ExportQuality;
-}
-
-/** S11, S12, S13 the line under the door, from the values the dialog will send (never from the choice): the project's own size and rate, one size smaller, a rate capped at 30, and the
- *  quality, each clause only where it is true. Says nothing of the encoder: the graphics chip or the processor's light compression is decided when the export starts. */
-export function summaryWords(figures: SummaryFigures): string {
-  const clauses = [
-    ...(figures.projectSizeAndRate ? ["Project size and frame rate"] : []),
-    ...(figures.oneSizeSmaller ? ["One size smaller"] : []),
-    ...(figures.upToFps !== null ? [`up to ${formatRate(figures.upToFps)} frames a second`] : []),
-    `${QUALITY_WORDS[figures.quality]} quality`,
-  ];
-  const line = clauses.join(", ");
-  return `${line.charAt(0).toUpperCase()}${line.slice(1)}.`;
 }
 
 /** S22, S23, S24 the sentence of the question. (a) is asked of Quality: with a figure it says how much quicker Fast would be, without one (a size or a rate was changed, so the figure

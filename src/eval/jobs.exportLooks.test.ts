@@ -10,7 +10,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { __setExportFlag } from "../api/exportFlags";
-import { feedOf, Fs, startRun, steady, useKit } from "../test/exportRunKit";
+import { feedOf, Fs, startRun, steady, useKit, WORKLOAD } from "../test/exportRunKit";
 import { __resetFacts3c } from "../timeline/exportFacts3c";
 import { manageExportsTool } from "../timeline/exportQueue";
 import { LONG_RUN_SECONDS } from "../timeline/exportTrace";
@@ -43,7 +43,12 @@ async function standInRow(look: ExportLook, plan: { fail?: string } = {}): Promi
   const registry = new ClientToolRegistry();
   const state = emptyStudioState();
   const store = new ProjectStoreAccess("C:/eval-project", new Fs());
-  const tl = timeline([vtrack("v1", 0, [vclip("a", "a.mp4", 0, 150)])]);
+  // the app's run's project size: both rows say the picture the export makes
+  const tl = timeline([vtrack("v1", 0, [vclip("a", "a.mp4", 0, 150)])], {
+    width: WORKLOAD.width,
+    height: WORKLOAD.height,
+    fps: WORKLOAD.fps,
+  });
   registerStudioStubs(registry, state, 30, async () => tl);
   const board = registerJobStubs(
     registry,

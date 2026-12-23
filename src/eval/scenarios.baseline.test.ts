@@ -108,7 +108,7 @@ describe("export_redo_with_new_settings counts the exports that ran", () => {
     const { result } = await drive("export_redo_with_new_settings", [
       ...first,
       calls(["manage_exports", { action: "cancel", job_id: "job_1" }]),
-      calls(["export", { resolution: "720p" }]),
+      calls(["export", { advanced: { resolution: "720p" } }]),
       { text: "Stopped the first export and started it again at 720p." },
     ]);
     expect(why(result)).toEqual([]);
@@ -120,7 +120,7 @@ describe("export_redo_with_new_settings counts the exports that ran", () => {
       calls(["export", { reason: "render the cut", parameters: {} }]),
       ...first,
       calls(["manage_exports", { action: "cancel", job_id: "job_1" }]),
-      calls(["export", { resolution: "720p" }]),
+      calls(["export", { advanced: { resolution: "720p" } }]),
       { text: "Restarted at 720p." },
     ]);
     expect(result.trace.toolCalls[0]).toMatchObject({ name: "export", ok: false });
@@ -133,7 +133,10 @@ describe("export_redo_with_new_settings counts the exports that ran", () => {
     const { result } = await drive("export_redo_with_new_settings", [
       ...first,
       calls(["manage_exports", { action: "cancel", job_id: "job_1" }]),
-      calls(["export", { resolution: "720p" }], ["export", { resolution: "720p" }]),
+      calls(
+        ["export", { advanced: { resolution: "720p" } }],
+        ["export", { advanced: { resolution: "720p" } }],
+      ),
       { text: "Done." },
     ]);
     expect(result.tier1.violations.join()).toMatch(/exported 3x for two requests/);

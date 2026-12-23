@@ -14,6 +14,8 @@ import type { ClientToolRegistry } from "../tools/registry";
 import { clipNoSpeech } from "../tools/noSpeechReply";
 import { extOf, kindOf, unsupportedMediaMessage } from "../media/formats";
 import { exportDestination } from "../timeline/render";
+import type { Timeline } from "../timeline/model";
+import { readStandInExport } from "./exportCall";
 import { heardVoice, voiceHeardOf } from "./voice";
 
 /** One queued export, as the real tool reports it. */
@@ -21,6 +23,9 @@ export interface JourneyExport {
   job_id: string;
   saved_to: string;
   status: "exporting" | "queued" | "cancelled";
+  /** The Export window's choice it runs as, and the size of the file it makes (exportCall.ts), as the app's reply and list say them. */
+  mode: "quality" | "fast";
+  size?: string;
 }
 
 /** What the journey stubs recorded, for a scenario's `expectTrace` grader. */
@@ -90,11 +95,13 @@ function refusedImport(a: Record<string, unknown>, src: Record<string, unknown>)
 }
 
 /** Register the workflow stand-ins. Timeline tools are registered separately and
- *  are the REAL implementations — only these three are stood in for. */
+ *  are the REAL implementations — only these three are stood in for. `timeline` reads the case's
+ *  timeline, whose canvas the export's reply sizes its file from (none to read: the reply leaves the size out). */
 export function registerJourneyStubs(
   registry: ClientToolRegistry,
   state: JourneyState,
   fps = 30,
+  timeline?: () => Promise<Timeline>,
 ): void {
   registry.register("import_media", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
@@ -154,6 +161,11 @@ export function registerJourneyStubs(
         unmapped: [],
       };
 
+    // The app's door reads the call first (the Export window's Quality or Fast and its Advanced settings) and refuses what it cannot read.
+    const canvas = timeline ? (await timeline().catch(() => null))?.canvas : null;
+    const door = readStandInExport(a, canvas);
+    if (!door.ok) return { ok: false, error: door.error };
+
     const dest = await exportDestination(
       destStore,
       {
@@ -172,6 +184,8 @@ export function registerJourneyStubs(
       job_id: `job_${state.exports.length + 1}`,
       saved_to: dest.filename,
       status: running > 0 ? "queued" : "exporting",
+      mode: door.mode,
+      ...(door.size ? { size: door.size } : {}),
     };
     state.exports.push(job);
     return {
@@ -181,6 +195,8 @@ export function registerJourneyStubs(
       queue_position: running,
       format: "mp4",
       saved_to: job.saved_to,
+      mode: job.mode,
+      ...(job.size ? { size: job.size } : {}),
       duration_s: 10,
       warnings: [],
       ...(dest.defaulted ? { note: "Saving to your Downloads folder." } : {}),
@@ -193,8 +209,16 @@ export function registerJourneyStubs(
   registry.register("manage_exports", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
     const action = String(a.action ?? "list");
+    // A row says the choice and the size together, once the size is known, as the app's list does (exportQueue.ts).
     if (action === "list")
-      return { ok: true, jobs: state.exports.map((e) => ({ ...e, tool: "export" })) };
+      return {
+        ok: true,
+        jobs: state.exports.map(({ mode, size, ...e }) => ({
+          ...e,
+          tool: "export",
+          ...(size ? { mode, size } : {}),
+        })),
+      };
     if (action === "cancel") {
       const job = state.exports.find((e) => e.job_id === a.job_id);
       if (!job) return { ok: false, error: `no export job '${String(a.job_id)}'.` };

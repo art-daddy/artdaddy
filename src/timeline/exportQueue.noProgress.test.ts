@@ -323,7 +323,9 @@ describe("an export that never stalls", () => {
     const looks: Any[] = [];
     for (const t of [30, 120, 300, 395]) {
       await run.to(t, steady(400));
-      const { job_id: _id, ...rest } = await row(run.id);
+      // `mode` and `size` are no part of the question: a render's choice and size, the `export` reply's own two words (art-daddy/backlog#609), the same at every look.
+      const { job_id: _id, mode, size, ...rest } = await row(run.id);
+      expect({ mode, size }).toEqual({ mode: "quality", size: "1920x1080" });
       looks.push(rest);
     }
     await run.end("finish");

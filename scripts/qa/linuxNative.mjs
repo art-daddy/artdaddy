@@ -422,7 +422,10 @@ async function nativeJourney(session, profile) {
   record("close/reopen preserves the saved document and imported references");
   await screenshot("journey-editor.png");
   const destination = path.join(productionProjectsRoot(), "native-journey-export.mp4");
-  const exportArgs = { output_path: destination, resolution: "480p", quality: "low" };
+  const exportArgs = {
+    output_path: destination,
+    advanced: { resolution: "480p", file_size: "smaller" },
+  };
   const cancelledRequest = toolResult("export", exportArgs);
   void cancelledRequest.catch(() => {});
   const cancelledDialog = await nativeDialog("cancel");

@@ -6,8 +6,11 @@ import {
   hasParamSchema,
   missingClipMessage,
   requiredParams,
+  retiredParamHint,
+  retiredParams,
   toolParams,
   unknownParams,
+  unknownParamsError,
 } from "./params";
 
 // setContract mutates a module singleton, so restore the real bundle rather than an empty one:
@@ -95,5 +98,37 @@ describe("params validation reads the bundled contract", () => {
     setContract({ tools: [] });
     expect(hasParamSchema("no_such_tool")).toBe(false);
     expect(unknownParams("no_such_tool", { anything: 1 })).toEqual([]);
+  });
+
+  // A retired param stays refused, and the refusal says where it went: the table must not name a param the tool still declares, or a place its schema does not have.
+  it("every retired param is gone from its tool, names a place its schema has, and only a retired param is told where it went", () => {
+    const retired = retiredParams();
+    expect(retired.length).toBeGreaterThan(0);
+    for (const { tool, param, movedTo } of retired) {
+      const schema = catalog.tools.find((entry) => entry.name === tool)?.parameters;
+      expect(schema, tool).toBeDefined();
+      expect(toolParams(tool), `${tool} still declares ${param}`).not.toContain(param);
+      // Each step must be the schema's own property: an inherited one (`advanced.constructor`, `toString`) reads a value that a defined-check takes for a declared field.
+      let node: unknown = schema;
+      for (const step of movedTo.split(".")) {
+        const properties =
+          (node as { properties?: Record<string, unknown> } | undefined)?.properties ?? {};
+        expect(Object.hasOwn(properties, step), `${tool} has no ${movedTo}`).toBe(true);
+        node = properties[step];
+      }
+      const error = unknownParamsError(tool, [param, "not_a_real_param_xyz"]);
+      expect(error).toContain(`unknown param(s) ${param}, not_a_real_param_xyz. Allowed: `);
+      expect(error).toContain(
+        `${param} is no longer an argument of ${tool}: pass it as ${movedTo}.`,
+      );
+      expect(error).not.toContain("not_a_real_param_xyz is no longer");
+    }
+    for (const [tool, param] of [
+      ["export", "size"],
+      ["export", "constructor"],
+      ["add_clips", "resolution"],
+      ["constructor", "name"],
+    ])
+      expect(retiredParamHint(tool, param), `${tool}.${param}`).toBeNull();
   });
 });

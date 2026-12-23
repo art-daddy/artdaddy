@@ -62,8 +62,16 @@ const NOTES = {
   offSlower:
     "Off: the graphics chip is not tested, offered or used on this PC. Everything runs on the processor. Without the graphics chip, exports are usually slower.",
 } as const;
-const SUMMARY = "Project size and frame rate, Medium quality.";
 const FASTER = "To save time, ArtDaddy will use light compression.";
+const FAST_KEEPS = "Fast keeps Balanced.";
+
+const SIZES_4K: NonNullable<AdvancedSettingsProps["sizes"]> = [
+  { value: "source", label: "Same as project (3840 x 2160)" },
+  { value: "1440p", label: "1440p" },
+  { value: "1080p", label: "1080p" },
+  { value: "720p", label: "720p" },
+  { value: "480p", label: "480p" },
+];
 
 const RATES_60: AdvancedSettingsProps["rates"] = [
   { value: null, label: "Same as project (60 fps)" },
@@ -73,9 +81,9 @@ const RATES_60: AdvancedSettingsProps["rates"] = [
   { value: 24, label: "24 fps" },
 ];
 const QUALITIES: AdvancedSettingsProps["qualities"] = [
-  { value: "high", label: "High" },
-  { value: "medium", label: "Medium" },
-  { value: "low", label: "Low" },
+  { value: "high", label: "Larger" },
+  { value: "medium", label: "Balanced" },
+  { value: "low", label: "Smaller" },
 ];
 
 function props(over: Partial<AdvancedSettingsProps> = {}): AdvancedSettingsProps {
@@ -177,7 +185,8 @@ afterEach(() => {
 const door = () => screen.getByRole("button", { name: "Advanced settings" });
 const region = () => screen.getByTestId("export-advanced");
 const rateBox = () => screen.getByRole("combobox", { name: "frame rate" });
-const qualityBox = () => screen.getByRole("combobox", { name: "quality" });
+const fileSizeBox = () => screen.getByRole("combobox", { name: "file size" });
+const sizeBox = () => screen.getByRole("combobox", { name: "resolution" });
 const note = () => screen.getByTestId("chip-row-note");
 const optionTexts = (box: HTMLElement) =>
   within(box)
@@ -258,8 +267,8 @@ describe("the door", () => {
 
 describe("the region behind a closed door", () => {
   const everything = {
-    summary: SUMMARY,
     fasterLine: FASTER,
+    sizes: SIZES_4K,
   };
 
   it("is in the page all the time, hidden by the HTML attribute and not by a class that sets display", () => {
@@ -285,20 +294,20 @@ describe("the region behind a closed door", () => {
 
   it("shows no word of what is behind it, and a screen reader finds no control in it", () => {
     const view = render(<AdvancedSettings {...props({ ...everything })} />);
-    for (const words of [SUMMARY, FASTER, "Frame rate", "Quality"])
+    for (const words of [FASTER, "Resolution", "Frame rate", "File size"])
       expect(screen.getByText(words), words).not.toBeVisible();
     expect(screen.queryAllByRole("combobox")).toEqual([]);
-    expect(screen.getAllByRole("combobox", { hidden: true })).toHaveLength(2);
+    expect(screen.getAllByRole("combobox", { hidden: true })).toHaveLength(3);
     view.rerender(<AdvancedSettings {...props({ ...everything, open: true })} />);
-    for (const words of [SUMMARY, FASTER, "Frame rate", "Quality"])
+    for (const words of [FASTER, "Resolution", "Frame rate", "File size"])
       expect(screen.getByText(words), words).toBeVisible();
-    expect(screen.getAllByRole("combobox")).toHaveLength(2);
+    expect(screen.getAllByRole("combobox")).toHaveLength(3);
   });
 
   it("is not on the way of Tab, forwards or backwards: the door is followed by what follows the door", async () => {
     pc([amd]); // a chip is found, so its radios are in the region as well
     const user = userEvent.setup();
-    render(<Live chip={chipProps()} />);
+    render(<Live chip={chipProps()} sizes={SIZES_4K} />);
     await waitFor(() => expect(screen.getByTestId("chip-row")).toBeInTheDocument());
     const before = screen.getByRole("button", { name: "before" });
     const after = screen.getByRole("button", { name: "after" });
@@ -315,10 +324,10 @@ describe("the region behind a closed door", () => {
   it("lets nothing in it take focus, however it is asked, and lets everything take it once the door is open", async () => {
     pc([amd]);
     const user = userEvent.setup();
-    render(<Live chip={chipProps()} />);
+    render(<Live chip={chipProps()} sizes={SIZES_4K} />);
     await waitFor(() => expect(screen.getByTestId("chip-row")).toBeInTheDocument());
     const controls = [...region().querySelectorAll<HTMLElement>("select, input, button")];
-    expect(controls).toHaveLength(4); // Frame rate, Quality, and the chip's Auto and Off
+    expect(controls).toHaveLength(5); // Resolution, Frame rate, File size, and the chip's Auto and Off
     for (const control of controls) {
       act(() => control.focus());
       expect(document.activeElement, "closed").not.toBe(control);
@@ -332,44 +341,33 @@ describe("the region behind a closed door", () => {
 });
 
 describe("the rows", () => {
-  it("draws the summary, the faster-setting line, Frame rate, Quality and the chip row in that order", async () => {
+  it("draws the faster-setting line, Resolution, Frame rate, File size and the chip row in that order", async () => {
     pc([amd]);
     render(
       <AdvancedSettings
-        {...props({ open: true, summary: SUMMARY, fasterLine: FASTER, chip: chipProps() })}
+        {...props({ open: true, fasterLine: FASTER, sizes: SIZES_4K, chip: chipProps() })}
       />,
     );
     const chipRow = await screen.findByTestId("chip-row");
-    expect(
-      inOrder(
-        screen.getByText(SUMMARY),
-        screen.getByText(FASTER),
-        rateBox(),
-        qualityBox(),
-        chipRow,
-      ),
-    ).toBe(true);
-    for (const el of [
-      screen.getByText(SUMMARY),
-      screen.getByText(FASTER),
-      rateBox(),
-      qualityBox(),
-      chipRow,
-    ])
+    expect(inOrder(screen.getByText(FASTER), sizeBox(), rateBox(), fileSizeBox(), chipRow)).toBe(
+      true,
+    );
+    for (const el of [screen.getByText(FASTER), sizeBox(), rateBox(), fileSizeBox(), chipRow])
       expect(el).toBeVisible();
   });
 
-  it("takes Tab through Frame rate, Quality and the chip row's one stop, in that order", async () => {
+  it("takes Tab through Resolution, Frame rate, File size and the chip row's one stop, in that order", async () => {
     pc([amd]);
     const user = userEvent.setup();
-    render(<Live startOpen chip={chipProps()} />);
+    render(<Live startOpen chip={chipProps()} sizes={SIZES_4K} />);
     await screen.findByRole("radiogroup", { name: "Graphics chip" });
     act(() => screen.getByRole("button", { name: "before" }).focus());
-    const stops = await tabThrough(user, 5);
+    const stops = await tabThrough(user, 6);
     const expected: [string, Element][] = [
       ["the door", door()],
+      ["Resolution", sizeBox()],
       ["Frame rate", rateBox()],
-      ["Quality", qualityBox()],
+      ["File size", fileSizeBox()],
       [
         "the chip row (Auto is checked, so Off is not a stop)",
         screen.getByRole("radio", { name: "Auto" }),
@@ -377,6 +375,57 @@ describe("the rows", () => {
       ["what follows", screen.getByRole("button", { name: "after" })],
     ];
     expected.forEach(([what, el], i) => expect(stops[i], what).toBe(el));
+  });
+
+  describe("Resolution", () => {
+    it("is not drawn when the list is absent or holds one entry: there is nothing to choose", () => {
+      for (const sizes of [
+        undefined,
+        [],
+        [{ value: "source", label: "Same as project (854 x 480)" }],
+      ] satisfies AdvancedSettingsProps["sizes"][]) {
+        const view = render(<AdvancedSettings {...props({ open: true, sizes })} />);
+        expect(screen.queryByText("Resolution")).toBeNull();
+        expect(screen.queryByRole("combobox", { name: "resolution", hidden: true })).toBeNull();
+        expect(fileSizeBox()).toBeVisible(); // the region is open and the rest is there
+        view.unmount();
+      }
+    });
+
+    it("is drawn from two entries up, with the labels it is given, in the order given, and the shown size selected", () => {
+      render(<AdvancedSettings {...props({ open: true, sizes: SIZES_4K, resolution: "1080p" })} />);
+      expect(screen.getByText("Resolution")).toBeVisible();
+      expect(optionTexts(sizeBox())).toEqual([
+        "Same as project (3840 x 2160)",
+        "1440p",
+        "1080p",
+        "720p",
+        "480p",
+      ]);
+      expect(sizeBox()).toHaveDisplayValue("1080p");
+    });
+
+    // Every entry of the list, not the one that is easiest to check.
+    it.each(SIZES_4K.map((size) => [size.label, size.value] as const))(
+      "reports the pick of %s as %s",
+      async (label, value) => {
+        const onResolution = vi.fn();
+        const user = userEvent.setup();
+        render(
+          <AdvancedSettings
+            {...props({
+              open: true,
+              sizes: SIZES_4K,
+              onResolution,
+              resolution: value === "480p" ? "source" : "480p",
+            })}
+          />,
+        );
+        await user.selectOptions(sizeBox(), label);
+        expect(onResolution).toHaveBeenCalledTimes(1);
+        expect(onResolution).toHaveBeenLastCalledWith(value);
+      },
+    );
   });
 
   describe("Frame rate", () => {
@@ -388,7 +437,7 @@ describe("the rows", () => {
         const view = render(<AdvancedSettings {...props({ open: true, rates })} />);
         expect(screen.queryByText("Frame rate")).toBeNull();
         expect(screen.queryByRole("combobox", { name: "frame rate" })).toBeNull();
-        expect(qualityBox()).toBeVisible(); // the region is open and the rest is there
+        expect(fileSizeBox()).toBeVisible(); // the region is open and the rest is there
         view.unmount();
       }
     });
@@ -456,64 +505,87 @@ describe("the rows", () => {
     });
   });
 
-  describe("Quality", () => {
-    it("lists High, Medium and Low in that order, names only, with the shown quality selected", () => {
+  describe("File size", () => {
+    it("lists Larger, Balanced and Smaller in that order, names only, with the shown one selected", () => {
       render(<AdvancedSettings {...props({ open: true, quality: "low" })} />);
-      expect(screen.getByText("Quality")).toBeVisible();
-      expect(optionTexts(qualityBox())).toEqual(["High", "Medium", "Low"]);
-      expect(qualityBox()).toHaveDisplayValue("Low");
+      expect(screen.getByText("File size")).toBeVisible();
+      expect(optionTexts(fileSizeBox())).toEqual(["Larger", "Balanced", "Smaller"]);
+      expect(fileSizeBox()).toHaveDisplayValue("Smaller");
     });
 
     it.each([
-      ["High", "high", "medium"],
-      ["Medium", "medium", "low"],
-      ["Low", "low", "high"],
+      ["Larger", "high", "medium"],
+      ["Balanced", "medium", "low"],
+      ["Smaller", "low", "high"],
     ] as const)("reports the pick of %s as %s", async (label, value, shown) => {
       const onQuality = vi.fn();
       const user = userEvent.setup();
       render(<AdvancedSettings {...props({ open: true, onQuality, quality: shown })} />);
-      await user.selectOptions(qualityBox(), label);
+      await user.selectOptions(fileSizeBox(), label);
       expect(onQuality).toHaveBeenCalledTimes(1);
       expect(onQuality).toHaveBeenLastCalledWith(value);
     });
 
-    it("is drawn whatever else is not: with one rate, no summary, no faster line and no chip", () => {
+    it("is drawn whatever else is not: with one rate, no sizes, no faster line and no chip", () => {
       render(
         <AdvancedSettings
           {...props({ open: true, rates: [{ value: null, label: "Same as project (24 fps)" }] })}
         />,
       );
-      expect(qualityBox()).toBeVisible();
+      expect(fileSizeBox()).toBeVisible();
     });
-  });
 
-  describe("the summary and the faster-setting line", () => {
-    it("are drawn when given, the summary first, and in the region", () => {
-      render(<AdvancedSettings {...props({ open: true, summary: SUMMARY, fasterLine: FASTER })} />);
-      expect(within(region()).getByText(SUMMARY)).toBeVisible();
-      expect(within(region()).getByText(FASTER)).toBeVisible();
-      expect(inOrder(screen.getByText(SUMMARY), screen.getByText(FASTER))).toBe(true);
+    it("is locked under Fast: greyed and not changeable, on the value it is given, with the note under it", async () => {
+      const onQuality = vi.fn();
+      const user = userEvent.setup();
+      render(
+        <AdvancedSettings
+          {...props({ open: true, onQuality, fastChosen: true, fileSizeNote: FAST_KEEPS })}
+        />,
+      );
+      expect(fileSizeBox()).toBeDisabled();
+      expect(fileSizeBox()).toHaveDisplayValue("Balanced");
+      expect(screen.getByText(FAST_KEEPS)).toBeVisible();
+      await user.selectOptions(fileSizeBox(), "Smaller").catch(() => undefined);
+      expect(onQuality).not.toHaveBeenCalled();
+      expect(fileSizeBox()).toHaveDisplayValue("Balanced");
+    });
+
+    it("is open under Quality and draws no note there, even one that is handed over", async () => {
+      const onQuality = vi.fn();
+      const user = userEvent.setup();
+      render(
+        <AdvancedSettings
+          {...props({ open: true, onQuality, fastChosen: false, fileSizeNote: FAST_KEEPS })}
+        />,
+      );
+      expect(fileSizeBox()).toBeEnabled();
+      expect(screen.queryByText(FAST_KEEPS)).toBeNull();
+      await user.selectOptions(fileSizeBox(), "Smaller");
+      expect(onQuality).toHaveBeenLastCalledWith("low");
     });
 
     it.each([
-      ["absent", undefined],
       ["null", null],
       ["empty", ""],
-    ] as const)("draw no summary when it is %s, not even an empty line", (_what, summary) => {
-      render(<AdvancedSettings {...props({ open: true, summary, fasterLine: FASTER })} />);
-      expect(screen.getByText(FASTER)).toBeVisible();
-      expect(region().querySelectorAll("p")).toHaveLength(1); // the faster line alone
+    ] as const)("draws no note under Fast when the note is %s, not even an empty line", (_w, n) => {
+      render(<AdvancedSettings {...props({ open: true, fastChosen: true, fileSizeNote: n })} />);
+      expect(fileSizeBox()).toBeDisabled();
+      expect(region().querySelectorAll("p")).toHaveLength(0);
+    });
+  });
+
+  describe("the faster-setting line", () => {
+    it("is drawn when given, first in the region", () => {
+      render(<AdvancedSettings {...props({ open: true, fasterLine: FASTER, sizes: SIZES_4K })} />);
+      expect(within(region()).getByText(FASTER)).toBeVisible();
+      expect(inOrder(screen.getByText(FASTER), sizeBox())).toBe(true);
+      expect(region().firstElementChild).toBe(screen.getByText(FASTER));
     });
 
-    it("draw no faster-setting line when it is null, not even an empty line", () => {
-      render(<AdvancedSettings {...props({ open: true, summary: SUMMARY, fasterLine: null })} />);
-      expect(screen.getByText(SUMMARY)).toBeVisible();
-      expect(region().querySelectorAll("p")).toHaveLength(1); // the summary alone
+    it("is not drawn when null, not even an empty line", () => {
+      render(<AdvancedSettings {...props({ open: true, fasterLine: null })} />);
       expect(screen.queryByText(FASTER)).toBeNull();
-    });
-
-    it("leave nothing but the rows when neither is given", () => {
-      render(<AdvancedSettings {...props({ open: true })} />);
       expect(region().querySelectorAll("p")).toHaveLength(0);
       expect(region().querySelectorAll("select")).toHaveLength(2);
     });
