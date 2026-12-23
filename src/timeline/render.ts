@@ -142,6 +142,7 @@ import {
   type LeanProbeRequest,
 } from "./leanOptions";
 import { PROBE_DEADLINE_MS, probeLean } from "./leanProbe";
+import { dipColourLayer, transitionMask, type TransitionMask } from "./leanTransitions";
 import {
   MAKE_DEADLINE_MS,
   READ_DEADLINE_MS,
@@ -2928,6 +2929,7 @@ function buildSingleRenderCommandOnce(
           (lean ? opacityEnable(lean, leanTally, curve, drawn.first, drawn.end, fps) : ""),
       );
     }
+    let crossMask: TransitionMask | null = null;
     if (cross) {
       // The incoming clip's alpha over the CENTERED window [tin-leadIn, tin+leadIn]. `p` is the
       // shared progress 0->1 (clip((T-start)/dur,0,1), start=tin-leadIn) — the SAME curve the preview
@@ -2990,6 +2992,30 @@ function buildSingleRenderCommandOnce(
               )
             : ""),
       );
+      // art-daddy/backlog#772: the window's factor worked out on one row and merged into the alpha plane (leanTransitions.ts), where the shape is proven.
+      crossMask = lean
+        ? transitionMask({
+            lean,
+            stage: alpha,
+            path: inp.path,
+            toBox: pixels,
+            width: w,
+            height: h,
+            fps,
+            first: anchor + rel,
+            unproven:
+              Math.abs(r.speed - 1) > 1e-6 ||
+              sizeAnim !== null ||
+              !preAlphaIsLeanSafe(r.preAlpha) ||
+              !r.preAlphaOpaque ||
+              (!!inp.loop?.graph && inp.leanStill !== true) ||
+              inp.frozenFrame !== undefined ||
+              margin > 0 ||
+              !!r.shift ||
+              (fit === "contain" && r.cropExpr !== null),
+          })
+        : null;
+      if (crossMask) alpha.pop();
     }
     if (fadeExpr !== null)
       // Visual fade: multiply the alpha plane by the fade envelope over [tin, tout].
@@ -3097,6 +3123,13 @@ function buildSingleRenderCommandOnce(
       chains.push(`${picture}${glow ? "" : ","}${alpha[0]}[leanpic${i}]`);
       chains.push(`${leanMask.text}[leanmask${i}]`);
       chains.push(finish(`[leanpic${i}][leanmask${i}]alphamerge`, false, alpha.slice(1)));
+    } else if (crossMask) {
+      // The transition's mask in its `geq`'s place, after the bars a glow left for last (the picture fills its box, so they add nothing).
+      chains.push(
+        `${picture}${glow ? "" : ","}${[...barsAfterGlow, alpha[0]].join(",")}[xfpic${i}]`,
+      );
+      chains.push(`${crossMask.mask}[xfmask${i}]`);
+      chains.push(finish(`[xfpic${i}][xfmask${i}]${crossMask.merge}`, false, alpha.slice(1)));
     } else {
       chains.push(finish(picture, glow !== null, [...barsAfterGlow, ...alpha]));
     }
@@ -3162,10 +3195,11 @@ function buildSingleRenderCommandOnce(
           dip.kind === "layer"
             ? `color=c=black:s=${cw}x${ch}:r=${fps}:d=${((dip.to - dip.from - 0.5) / fps).toFixed(6)},setpts=PTS+${dip.from}`
             : src("c=black");
-        lines.push(
+        const layer =
           `${source},format=rgba,` +
-            `geq=r='${dipRGB}':g='${dipRGB}':b='${dipRGB}':a='255*clip(2*(T-${dipStart})/${cross.durSec.toFixed(6)},0,1)'[dip${i}${suffix}]`,
-        );
+          `geq=r='${dipRGB}':g='${dipRGB}':b='${dipRGB}':a='255*clip(2*(T-${dipStart})/${cross.durSec.toFixed(6)},0,1)'[dip${i}${suffix}]`;
+        // art-daddy/backlog#772: the short layer's ramp on one row (leanTransitions.ts).
+        lines.push(...((dip.kind === "layer" && dipColourLayer(lean, layer)) || [layer]));
         const dipGate = frameGate(gateFirst, gateEnd, fps);
         lines.push(
           `[${under}][dip${i}${suffix}]overlay=x=0:y=0:enable='${dipGate}':eof_action=pass[dipov${i}${suffix}]`,
