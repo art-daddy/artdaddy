@@ -5,7 +5,7 @@
 // file while another is writing leaves zeros where the other had written. Files are served to the
 // preview's reads the way the desktop app serves them (Tauri's asset protocol, by byte range).
 import type { CommandResult, CommandRunner } from "../tools/command";
-import type { FsLike } from "../tools/store";
+import type { DirEntry, FsLike } from "../tools/store";
 import { FFMPEG_WAV_HEAD, TAURI_RANGE_CAP } from "./wavAsset";
 
 const RATE = 48_000;
@@ -26,8 +26,9 @@ export const wavSample = (frame: number, ch: number): number =>
   ch === 0 ? (frame % 20_000) - 10_000 : 10_000 - (frame % 15_000);
 
 /** The WAV ffmpeg makes of `frames` frames, as it is once ffmpeg is done; with `finished` false, as
- *  it is before the trailer: the sizes are still placeholders. */
-export function wavFile(frames: number, finished = true): Uint8Array {
+ *  it is before the trailer: the sizes are still placeholders. Its samples are the ramp's from frame
+ *  `first` on: a window that starts `first` frames into a source whose sound is the ramp. */
+export function wavFile(frames: number, finished = true, first = 0): Uint8Array {
   const out = new Uint8Array(DATA_OFFSET + frames * 4);
   out.set(FFMPEG_WAV_HEAD.subarray(0, DATA_OFFSET));
   out.set(u32(finished ? out.length - 8 : 0xffffffff), 4);
@@ -35,22 +36,24 @@ export function wavFile(frames: number, finished = true): Uint8Array {
   const view = new DataView(out.buffer);
   for (let f = 0; f < frames; f++)
     for (let ch = 0; ch < 2; ch++)
-      view.setInt16(DATA_OFFSET + f * 4 + ch * 2, wavSample(f, ch), true);
+      view.setInt16(DATA_OFFSET + f * 4 + ch * 2, wavSample(first + f, ch), true);
   return out;
 }
 
 /** A disk in memory, as far as the conform and the preview's reads need one. A write past the end
- *  fills the gap with zeros, as a real file system does. */
+ *  fills the gap with zeros, as a real file system does. Each write gives the file a later write
+ *  time, as a real one does, and a rename keeps it. */
 export class MemDisk implements FsLike {
-  readonly files = new Map<string, { bytes: Uint8Array; size?: number }>();
+  readonly files = new Map<string, { bytes: Uint8Array; size?: number; mtimeMs?: number }>();
   private readonly folders = new Set<string>();
   /** Every rename done, as [from, to]. */
   readonly renames: Array<[string, string]> = [];
   /** Set to make the next rename fail, as a rename the platform refuses does. */
   failNextRename = false;
+  private clock = 0;
 
   put(path: string, bytes: Uint8Array, size?: number): void {
-    this.files.set(norm(path), { bytes: bytes.slice(), size });
+    this.files.set(norm(path), { bytes: bytes.slice(), size, mtimeMs: ++this.clock });
   }
   /** What the file holds now (a copy), or null when it is not there. */
   bytes(path: string): Uint8Array | null {
@@ -63,14 +66,14 @@ export class MemDisk implements FsLike {
   }
   /** `-y`: the output is created, or emptied when it is there. */
   truncate(path: string): void {
-    this.files.set(norm(path), { bytes: new Uint8Array(0) });
+    this.files.set(norm(path), { bytes: new Uint8Array(0), mtimeMs: ++this.clock });
   }
   writeAt(path: string, at: number, data: Uint8Array): void {
     const cur = this.files.get(norm(path))?.bytes ?? new Uint8Array(0);
     const next = new Uint8Array(Math.max(cur.length, at + data.length));
     next.set(cur);
     next.set(data, at);
-    this.files.set(norm(path), { bytes: next });
+    this.files.set(norm(path), { bytes: next, mtimeMs: ++this.clock });
   }
 
   async exists(path: string): Promise<boolean> {
@@ -98,11 +101,25 @@ export class MemDisk implements FsLike {
   async readHead(path: string, maxBytes: number): Promise<Uint8Array> {
     return (await this.readBytes(path)).slice(0, maxBytes);
   }
-  async stat(path: string): Promise<{ isDirectory: boolean; size: number }> {
+  async stat(path: string): Promise<{ isDirectory: boolean; size: number; mtimeMs?: number }> {
     const f = this.files.get(norm(path));
-    if (f) return { isDirectory: false, size: f.size ?? f.bytes.length };
+    if (f) return { isDirectory: false, size: f.size ?? f.bytes.length, mtimeMs: f.mtimeMs };
     if (this.folders.has(norm(path))) return { isDirectory: true, size: 0 };
     throw new Error(`ENOENT: ${path}`);
+  }
+  /** The files and folders right inside `path`. */
+  async readDir(path: string): Promise<DirEntry[]> {
+    const at = `${norm(path)}/`;
+    const inside = new Map<string, boolean>();
+    for (const k of [...this.files.keys(), ...this.folders]) {
+      if (!k.startsWith(at) || k === at) continue;
+      const rest = k.slice(at.length);
+      const cut = rest.indexOf("/");
+      const name = cut >= 0 ? rest.slice(0, cut) : rest;
+      inside.set(name, inside.get(name) === true || cut >= 0 || this.folders.has(k));
+    }
+    if (inside.size === 0 && !this.folders.has(norm(path))) throw new Error(`ENOENT: ${path}`);
+    return [...inside].map(([name, isDirectory]) => ({ name, isDirectory }));
   }
   async rename(from: string, to: string): Promise<void> {
     const f = this.files.get(norm(from));
@@ -127,13 +144,17 @@ type Phase = "opened" | "half" | "samples" | "done";
  *  pause after each step in which anything else may run. `before(n)` holds a run back before it
  *  opens its output; `fails(n)` makes it stop half way and exit 1, as a run that dies does. With
  *  `silent`, the source has no sound track: ffmpeg exits as the real one does there (-22, no output)
- *  and ffprobe lists no audio stream; otherwise ffprobe lists one. */
+ *  and ffprobe lists no audio stream; otherwise ffprobe lists one. Without `sourceFrames` every
+ *  window's sound is the ramp from its own start; with it, the source's sound is the ramp, that many
+ *  frames long, and a window holds the part of it from `-ss` on, cut at the source's end, so two
+ *  windows of one source agree wherever they overlap. */
 export function ffmpegLike(
   disk: MemDisk,
   opts: {
     before?: (n: number) => Promise<void>;
     fails?: (n: number) => boolean;
     silent?: boolean;
+    sourceFrames?: number;
     /** Write the sound slowly, as ffmpeg on a weak PC or a slow disk does: `frames` frames in
      *  `pieces` pieces, `everyMs` apart; with `stopsAfter`, it stops writing after that many pieces
      *  and never ends. */
@@ -195,7 +216,16 @@ export function ffmpegLike(
         disk.writeAt(out, DATA_OFFSET - 4, whole.slice(DATA_OFFSET - 4, DATA_OFFSET));
         return { code: 0, stdout: "", stderr: "" };
       }
-      const whole = wavFile(Math.round(Number(args[args.indexOf("-t") + 1]) * RATE));
+      const asked = Math.round(Number(args[args.indexOf("-t") + 1]) * RATE);
+      const first =
+        opts.sourceFrames === undefined
+          ? 0
+          : Math.round(Number(args[args.indexOf("-ss") + 1]) * RATE);
+      const frames =
+        opts.sourceFrames === undefined
+          ? asked
+          : Math.max(0, Math.min(asked, opts.sourceFrames - first));
+      const whole = wavFile(frames, true, first);
       const half = DATA_OFFSET + Math.floor((whole.length - DATA_OFFSET) / 8) * 4;
       disk.truncate(out);
       await pass(n, "opened");

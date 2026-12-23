@@ -19,17 +19,50 @@
 // writes a temporary file that is renamed into place; and a file is reused only when it is whole.
 // A run that fails, hangs, or outlives its project is an error its callers hear and can retry:
 // "no sound" is kept only for a source with no sound in it.
+//
+// A trim, a split or an undo gives a clip a new window, and each new window used to be extracted
+// afresh although its sound was already on disk: on a 3-hour video, 2.2 GB and minutes of ffmpeg for
+// every trim (art-daddy/backlog#289). An extract's name now says which source file (its path, size
+// and when it was last written) and which window it holds, so a window that lies inside one on disk,
+// or inside one being made, is read from there and runs no ffmpeg. Only a window that reaches past
+// every extract of its source is extracted, and only that window.
 import { transcode } from "../media/transcode";
 import type { CommandRunner } from "../tools/command";
 import type { ClientToolContext } from "../tools/context";
 import { currentProjectSession } from "../tools/coordinator";
 import { shortHash } from "../tools/media";
 import type { ProjectStoreAccess } from "../tools/store";
+import { RangeIgnoredError } from "./rangeRead";
 import { resolveSourceUrl } from "./resolve";
-import { type Extract, HEAD_BYTES, openExtract, wavFinished } from "./wavChunks";
+import { type Extract, HEAD_BYTES, WavReader, openExtract, wavFinished } from "./wavChunks";
 
 /** Bump when the extraction arguments change, so stale cached WAVs are not reused. */
 const CONFORM_REV = 1;
+
+/** A window of a source, in whole milliseconds: what an extract is made of, and what a clip asks for. */
+interface MsWindow {
+  fromMs: number;
+  durMs: number;
+}
+
+/** The name of the extract of the window `w` of the source file `source` names (sourceKey). The
+ *  window is in the name, so one look at the folder finds every extract of a source and what each
+ *  holds. */
+const extractName = (source: string, w: MsWindow): string =>
+  `audio_${source}_${w.fromMs}_${w.durMs}.wav`;
+/** An extract's name, and nothing else: a run's temporary file (transcode) never matches. */
+const EXTRACT_NAME = /^audio_([0-9a-f]{12})_(\d{1,12})_(\d{1,12})\.wav$/;
+
+/** Whether the window `w` holds all of `ask`. */
+const holds = (w: MsWindow, ask: MsWindow): boolean =>
+  w.fromMs <= ask.fromMs && ask.fromMs + ask.durMs <= w.fromMs + w.durMs;
+
+/** What names a source file's extracts: its path, and its size and last write where the platform can
+ *  tell them, so a file replaced at the same path never plays the sound of the one it replaced. */
+async function sourceKey(store: ProjectStoreAccess, abs: string): Promise<string> {
+  const stamp = await store.fileStamp?.(abs).catch(() => null);
+  return shortHash(`${abs}|${stamp?.size ?? ""}|${stamp?.mtimeMs ?? ""}|r${CONFORM_REV}`);
+}
 
 /** A run is taken for stuck only when the file it writes has not grown for this long: its callers
  *  hear it failed, it is stopped, and the next caller starts afresh. ffmpeg writes this recipe's
@@ -54,10 +87,35 @@ export class ConformError extends Error {
   }
 }
 
-/** The run making each extract, by project session and file. A second caller waits for it rather
- *  than start a second ffmpeg on the same file; a caller after the project was closed and opened
- *  again is in another session, so it never waits on a run from before. */
-const making = new Map<string, Promise<string | null>>();
+/** Where the sound of a window asked for is: the extract `wav`, from `skipMs` into it, `lengthMs`
+ *  long. `exact` when the extract is of that very window, so all of the file is its sound. */
+export interface WindowSound {
+  wav: string;
+  skipMs: number;
+  lengthMs: number;
+  exact: boolean;
+}
+
+/** An extract on disk, whole, and the window of its source it holds. */
+interface Made {
+  wav: string;
+  of: MsWindow;
+}
+
+/** A run finding or making an extract that holds its window. */
+interface Run extends MsWindow {
+  /** The project session and the source file it extracts from: only a run of the same can hold a
+   *  window asked for. */
+  group: string;
+  /** Null when the source has no sound. */
+  done: Promise<Made | null>;
+}
+
+/** The runs finding or making an extract, by project session, source file and window. A caller whose
+ *  window is the same, or lies inside one being made, waits for that run rather than start a second
+ *  ffmpeg; a caller after the project was closed and opened again is in another session, so it never
+ *  waits on a run from before. */
+const making = new Map<string, Run>();
 
 /** How the preview gets an ffmpeg it can run. Overridable so tests (and the web build, which
  *  has no sidecar) can decline without reaching for Tauri. */
@@ -83,34 +141,50 @@ export interface ConformDeps {
   runner: CommandRunner;
 }
 
-/** Absolute path of the WAV holding `[inSec, outSec)` of `src`'s audio, extracting it once
- *  and reusing it after. Null when the span has no audio (a source with no sound track, or an
- *  offline file, which a relink retries), which the caller must treat as "nothing to play". The
- *  path is handed out only once the file is whole: a caller that asks while the file is being made
- *  waits for that run. A run that fails, or that hangs or outlives its project, rejects with a
- *  ConformError for every caller, and the next caller starts a fresh run. */
+/** Where the sound of `[inSec, outSec)` of `src` is: an extract on disk that holds that window, and
+ *  where in it. An extract of the same source file, made or being made, whose window holds this one
+ *  is used as it is, so a trim, a split or an undo inside a window already extracted runs no ffmpeg
+ *  (art-daddy/backlog#289); otherwise this window is extracted once and reused after. With `own`,
+ *  only an extract of this very window will do, for a reader that cannot read a part of a file. Null
+ *  when the span has no audio (a source with no sound track, or an offline file, which a relink
+ *  retries), which the caller must treat as "nothing to play". The file is handed out only once it
+ *  is whole: a caller that asks while it is being made waits for that run. A run that fails, or
+ *  that hangs or outlives its project, rejects with a ConformError for every caller, and the next
+ *  caller starts a fresh run. */
 export async function conformWindow(
   deps: ConformDeps,
   src: string,
   inSec: number,
   outSec: number,
-): Promise<string | null> {
+  own = false,
+): Promise<WindowSound | null> {
   const abs = await deps.store.resolveRef(src);
   if (!abs) return null;
-  const from = Math.max(0, inSec);
-  const dur = Math.max(0, outSec - from);
-  if (dur <= 0) return null;
-  const key = shortHash(`${abs}|${from.toFixed(3)}|${dur.toFixed(3)}|r${CONFORM_REV}`);
-  const wav = await deps.store.prepareArtifact(`preview/audio_${key}.wav`);
+  // Whole milliseconds, the start and the end each rounded on its own, so the halves of a split meet
+  // where the window they were cut from has the cut, and lie inside it.
+  const fromMs = Math.round(Math.max(0, inSec) * 1000);
+  const ask: MsWindow = { fromMs, durMs: Math.round(Math.max(0, outSec) * 1000) - fromMs };
+  if (!(ask.durMs > 0)) return null;
+  const source = await sourceKey(deps.store, abs);
+  const wav = await deps.store.prepareArtifact(`preview/${extractName(source, ask)}`);
+  const there = own ? null : await onDisk(deps.store, wav, source, ask);
   if (!live(deps.store)) throw new ConformError("the project was closed");
-  // Looked up and claimed with no await between, so two callers can never both start a run.
-  const id = `${deps.store.projectDir}\u0000${currentProjectSession(deps.store.projectDir)}\u0000${wav}`;
-  let job = making.get(id);
+  if (there) return located(there, ask);
+  // Looked up and claimed with no await between, so two callers can never both start a run for one
+  // window, nor one for a window that lies inside a window being made.
+  const session = currentProjectSession(deps.store.projectDir);
+  const group = `${deps.store.projectDir}\u0000${session}\u0000${source}`;
+  const id = `${group}\u0000${ask.fromMs}\u0000${ask.durMs}${own ? "\u0000own" : ""}`;
+  let job = making.get(id) ?? (own ? undefined : covering(group, ask));
   if (!job) {
-    const run = guarded(deps.store, abs, dur, (signal, writing) =>
-      extract(deps, abs, from, dur, wav, signal, writing),
-    );
-    void run
+    const done = guarded(deps.store, abs, ask.durMs / 1000, async (signal, writing) => {
+      // An extract that holds the window may have been finished since the look above.
+      const now = own ? null : await onDisk(deps.store, wav, source, ask);
+      if (now) return now;
+      return (await extract(deps, abs, ask, wav, signal, writing)) ? { wav, of: ask } : null;
+    });
+    const run: Run = { ...ask, group, done };
+    void done
       .catch(() => undefined)
       .finally(() => {
         if (making.get(id) === run) making.delete(id);
@@ -118,7 +192,47 @@ export async function conformWindow(
     making.set(id, run);
     job = run;
   }
-  return job;
+  const got = await job.done;
+  return got && located(got, ask);
+}
+
+/** Where in the extract `got` the window `ask`, which it holds, is. */
+function located(got: Made, ask: MsWindow): WindowSound {
+  const skipMs = ask.fromMs - got.of.fromMs;
+  const exact = skipMs === 0 && got.of.durMs === ask.durMs;
+  return { wav: got.wav, skipMs, lengthMs: ask.durMs, exact };
+}
+
+/** The shortest run being made of the same source whose window holds `ask`. */
+function covering(group: string, ask: MsWindow): Run | undefined {
+  let best: Run | undefined;
+  for (const run of making.values())
+    if (run.group === group && holds(run, ask) && !(best && best.durMs <= run.durMs)) best = run;
+  return best;
+}
+
+/** The shortest whole extract of the source `source` on disk whose window holds `ask` (this very
+ *  window's own when it is there: no other that holds it is as short). `wav` is where this window's
+ *  own would be, so its folder is where they all are. Null where there is none, or the platform
+ *  cannot list a folder. A file a run died in, or that a run is still writing under its temporary
+ *  name, is not taken. */
+async function onDisk(
+  store: ProjectStoreAccess,
+  wav: string,
+  source: string,
+  ask: MsWindow,
+): Promise<Made | null> {
+  const dir = wav.slice(0, wav.lastIndexOf("/"));
+  const found: Made[] = [];
+  for (const e of (await store.readDir?.(dir).catch(() => null)) ?? []) {
+    const m = e.isDirectory ? null : EXTRACT_NAME.exec(e.name);
+    if (!m || m[1] !== source) continue;
+    const of: MsWindow = { fromMs: Number(m[2]), durMs: Number(m[3]) };
+    if (holds(of, ask)) found.push({ wav: `${dir}/${e.name}`, of });
+  }
+  found.sort((a, b) => a.of.durMs - b.of.durMs || a.of.fromMs - b.of.fromMs);
+  for (const f of found) if (await whole(store, f.wav)) return f;
+  return null;
 }
 
 /** False once the project the store was opened for has been closed (or closed and opened again). */
@@ -191,8 +305,7 @@ function guarded<T>(
 async function extract(
   deps: ConformDeps,
   abs: string,
-  from: number,
-  dur: number,
+  window: MsWindow,
   wav: string,
   signal: AbortSignal,
   writing: (path: string) => void,
@@ -217,9 +330,9 @@ async function extract(
       // -ss BEFORE -i seeks by index instead of decoding up to the point, so the cost is the
       // window, not the offset into a long recording.
       "-ss",
-      from.toFixed(3),
+      (window.fromMs / 1000).toFixed(3),
       "-t",
-      dur.toFixed(3),
+      (window.durMs / 1000).toFixed(3),
       "-i",
       abs,
       "-vn",
@@ -266,7 +379,9 @@ async function whole(store: ProjectStoreAccess, wav: string): Promise<boolean> {
 
 /** The sound of `[inSec, outSec)` of `src`, opened for reading: the one way the preview's readers
  *  (the sound engine, the timeline's waveform) get a clip's sound (see openExtract for how it may be
- *  read). Null when the span has no sound. A read that fails, because the file went away after it
+ *  read). Null when the span has no sound. A window read from a longer extract is read by range, only
+ *  its part of that file; where the file server will not serve ranges, the window gets an extract of
+ *  its own, which openExtract may read whole. A read that fails, because the file went away after it
  *  was made or could not be read, is tried once more on a fresh conform; a second failure is
  *  thrown, so the caller can try again later instead of keeping the clip silent. */
 export async function openWindowSound(
@@ -275,15 +390,34 @@ export async function openWindowSound(
   inSec: number,
   outSec: number,
 ): Promise<Extract | null> {
-  for (let attempt = 0; ; attempt++) {
-    const wav = await conformWindow(deps, src, inSec, outSec);
-    if (!wav) return null;
-    const url = await resolveSourceUrl(deps.store, wav);
+  let own = false;
+  for (let failed = false; ;) {
+    const got = await conformWindow(deps, src, inSec, outSec, own);
+    if (!got) return null;
+    const url = await resolveSourceUrl(deps.store, got.wav);
     if (!url) return null;
     try {
-      return await openExtract(url, async () => (await deps.store.byteSize?.(wav)) ?? null);
+      if (!got.exact) return await openPart(url, got);
+      return await openExtract(url, async () => (await deps.store.byteSize?.(got.wav)) ?? null);
     } catch (e) {
-      if (attempt > 0) throw e;
+      // Not a failure of the file: a part of a longer one cannot be read here (see above).
+      if (e instanceof RangeIgnoredError && !own) {
+        own = true;
+        continue;
+      }
+      if (failed) throw e;
+      failed = true;
     }
   }
+}
+
+/** The window `got` locates, read from the longer extract at `url` that holds it. Null when the
+ *  extract ends before the window starts (its source ends there), as the window's own would hold
+ *  nothing. Rejects with RangeIgnoredError where the file server will not serve byte ranges. */
+async function openPart(url: string, got: WindowSound): Promise<Extract | null> {
+  const reader = await WavReader.open(url);
+  if (!reader) return null;
+  const frames = (ms: number): number => Math.round((ms * reader.format.rate) / 1000);
+  const part = reader.slice(frames(got.skipMs), frames(got.lengthMs));
+  return part ? { kind: "chunks", reader: part } : null;
 }

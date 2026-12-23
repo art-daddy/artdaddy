@@ -121,6 +121,17 @@ export class WavReader {
     return this.frames / this.format.rate;
   }
 
+  /** The same file read from frame `skip` on, `frames` frames at most: the sound of a window that
+   *  lies inside the one the file was extracted for (art-daddy/backlog#289). Null when the file
+   *  holds none of it. */
+  slice(skip: number, frames: number): WavReader | null {
+    const from = Math.floor(skip);
+    const n = Math.min(Math.floor(frames), this.frames - from);
+    if (!(from >= 0) || !(n > 0)) return null;
+    const dataOffset = this.format.dataOffset + from * 2 * this.format.channels;
+    return new WavReader(this.url, { ...this.format, dataOffset }, n);
+  }
+
   /** Chunk `k`'s samples, interleaved by channel (empty past the end), and `overlap` frames after
    *  it where the file has them. */
   async read(k: number, overlap = 0): Promise<Int16Array> {

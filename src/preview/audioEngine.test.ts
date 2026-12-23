@@ -1331,7 +1331,7 @@ describe("preview audio — a clip's sound file found unfinished, torn or gone (
     disk.put(SOURCE, new Uint8Array(64));
     const store = new ProjectStoreAccess(`C:/projects/engine${++projects}`, disk);
     const ffmpeg = ffmpegLike(disk);
-    const wav = (await conformWindow({ store, runner: ffmpeg }, SOURCE, 1, 3))!;
+    const wav = (await conformWindow({ store, runner: ffmpeg }, SOURCE, 1, 3))!.wav;
     disk.put(wav, found(disk.bytes(wav)!));
     setPreviewAudioRunner(async () => ffmpeg);
     vi.mocked(resolveSourceUrl).mockImplementation(async (_s, ref) => `mem:${ref}`);
@@ -1539,6 +1539,77 @@ describe("preview audio — a window whose sound failed to load is tried again (
     }
     expect(ffmpeg.outputs).toHaveLength(1);
     expect(ctx.sources.length).toBe(0);
+    audio.dispose();
+  });
+});
+
+// art-daddy/backlog#289: each trim of a clip extracted its new window afresh, although the extract of the
+// window it was trimmed from already held that sound: on a 3-hour video, 2.2 GB written and minutes of
+// ffmpeg for every trim. The rule: a trim, or its undo, inside a window already extracted runs no ffmpeg,
+// and plays the source's own sound for the clip's new window.
+describe("preview audio — a trimmed clip plays from the sound already extracted (art-daddy/backlog#289)", () => {
+  const RATE = 48_000;
+  afterEach(() => {
+    vi.mocked(resolveSourceUrl).mockImplementation(async () => "blob:fake");
+  });
+
+  /** Play from `at` s on the timeline to the clip's end at `end` s: every sample it plays must be the
+   *  source's, from `sourceAt` s into the source on. */
+  async function playsSource(audio: PreviewAudio, at: number, end: number, sourceAt: number) {
+    let first = 0;
+    await vi.waitFor(
+      () => {
+        first = ctx.sources.length;
+        audio.play(at);
+        expect(ctx.sources.length).toBeGreaterThan(first);
+      },
+      { timeout: 3000 },
+    );
+    const played = (): number[] => {
+      const out: number[] = [];
+      for (const s of ctx.sources.slice(first)) {
+        const b = s.buffer as FakeBuffer;
+        out.push(...b.getChannelData(0).subarray(Math.round((s.started[0][1] ?? 0) * RATE)));
+      }
+      return out;
+    };
+    await vi.waitFor(() => expect(played().length).toBe(Math.round((end - at) * RATE)), {
+      timeout: 3000,
+    });
+    const from = Math.round(sourceAt * RATE);
+    const wrong = played().findIndex((v, f) => Math.abs(v - wavSample(from + f, 0) / 32768) > 1e-9);
+    expect(wrong).toBe(-1);
+    audio.pause();
+  }
+
+  it("a clip trimmed in and out, then the trim undone: one ffmpeg run in all, and each plays the source's own sound", async () => {
+    const disk = new MemDisk();
+    const source = "C:/footage/interview.mp4";
+    disk.put(source, new Uint8Array(64));
+    const store = new ProjectStoreAccess("C:/projects/trim289", disk);
+    const ffmpeg = ffmpegLike(disk, { sourceFrames: 8 * RATE });
+    setPreviewAudioRunner(async () => ffmpeg);
+    vi.mocked(resolveSourceUrl).mockImplementation(async (_s, ref) => `mem:${ref}`);
+    vi.stubGlobal("fetch", serveDisk(disk));
+    const audio = new PreviewAudio();
+    audio.setStore(store);
+    /** The whole 8 s source, placed at the start of the timeline. */
+    const placed = {
+      kind: "audio",
+      media_ref: source,
+      timeline_in: 0,
+      timeline_out: 240,
+      source_in: 0,
+      source_out: 240,
+    };
+    audio.load(timeline(placed));
+    await playsSource(audio, 7.5, 8, 7.5);
+    // Trimmed in to 2 s of the source and out to 5 s: the clip is 3 s long.
+    audio.load(timeline({ ...placed, timeline_out: 90, source_in: 60, source_out: 150 }));
+    await playsSource(audio, 2.5, 3, 4.5);
+    audio.load(timeline(placed));
+    await playsSource(audio, 7.5, 8, 7.5);
+    expect(ffmpeg.outputs).toHaveLength(1);
     audio.dispose();
   });
 });

@@ -203,7 +203,7 @@ describe("ClipWaveform — a window's extract found torn on disk (art-daddy/back
     disk.put(source, new Uint8Array(64));
     const store = new ProjectStoreAccess("C:/projects/waveform", disk);
     const ffmpeg = ffmpegLike(disk);
-    const wav = (await conformWindow({ store, runner: ffmpeg }, source, 0, 2))!;
+    const wav = (await conformWindow({ store, runner: ffmpeg }, source, 0, 2))!.wav;
     // As a second run leaves it: the whole length, zeros up to 1 s in but for the two sizes.
     const torn = disk.bytes(wav)!;
     const sizes = [torn.slice(4, 8), torn.slice(DATA_OFFSET - 4, DATA_OFFSET)];
