@@ -120,17 +120,31 @@ fn copy_commit_bytes(source: &mut impl std::io::Read, to: &std::path::Path, perm
 }
 
 /// Delete a file outright, for the same out-of-scope destinations as `commit_file` — a failed
-/// export must not leave its staging file sitting in the user's folder.
+/// export must not leave its staging file sitting in the user's folder. `file_only` (a library
+/// delete, art-daddy/backlog#824): a folder under the name is refused, never removed with what it holds.
 #[tauri::command]
-fn remove_file(app: tauri::AppHandle, path: String) -> Result<(), String> {
+fn remove_file(app: tauri::AppHandle, path: String, file_only: Option<bool>) -> Result<(), String> {
   use tauri::Manager;
   let jobs = app.try_state::<jobs::Supervisor>().ok_or("export dependency owner unavailable")?;
-  jobs.with_unleased_path(std::path::Path::new(&path), || match std::fs::symlink_metadata(&path) {
-    Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => std::fs::remove_dir_all(&path).map_err(|error| error.to_string()),
-    Ok(_) => std::fs::remove_file(&path).map_err(|error| error.to_string()),
+  jobs.with_unleased_path(std::path::Path::new(&path), || remove_path(std::path::Path::new(&path), file_only.unwrap_or(false)))
+}
+
+/// `remove_file` once no export holds `path`. Nothing there is success. A folder goes with what it holds, unless
+/// `file_only`: then it is refused, and a folder put there after the look is still never removed, because
+/// `std::fs::remove_file` removes no folder.
+fn remove_path(path: &std::path::Path, file_only: bool) -> Result<(), String> {
+  match std::fs::symlink_metadata(path) {
+    Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+      if file_only {
+        Err(format!("a folder is under the file's name, so nothing was removed: {}", path.display()))
+      } else {
+        std::fs::remove_dir_all(path).map_err(|error| error.to_string())
+      }
+    }
+    Ok(_) => std::fs::remove_file(path).map_err(|error| error.to_string()),
     Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
     Err(error) => Err(error.to_string()),
-  })
+  }
 }
 
 /// Let the preview read a project's folder or a file its library links (UJ-027). The asset
@@ -664,6 +678,19 @@ pub fn run() {
   }));
 
   let builder = builder
+    // Release builds log too: a beta tester whose MCP server or export dies at boot has no
+    // console to read, and "it just didn't work" is the only report we would otherwise get.
+    // Registered here, first after single-instance, and not in `setup` below: Tauri sets plugins up
+    // in the order they are registered, all of them before `setup` runs, so whatever a plugin logs
+    // while it starts (the export journal: its recovery and its sweep of unused render folders) was
+    // lost while this was registered in `setup`.
+    .plugin(
+      tauri_plugin_log::Builder::default()
+        .level(log::LevelFilter::Info)
+        .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(3))
+        .max_file_size(2_000_000)
+        .build(),
+    )
     // The page learns whether this is the shipped app before any of its scripts run.
     .plugin(build_profile::plugin(profile))
     .plugin(tauri_plugin_shell::init())
@@ -768,15 +795,6 @@ pub fn run() {
 
   builder
     .setup(move |app| {
-      // Release builds log too: a beta tester whose MCP server or export dies at boot has no
-      // console to read, and "it just didn't work" is the only report we would otherwise get.
-      app.handle().plugin(
-        tauri_plugin_log::Builder::default()
-          .level(log::LevelFilter::Info)
-          .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(3))
-          .max_file_size(2_000_000)
-          .build(),
-      )?;
       match open_files {
         Ok(Some((was, now))) => log::info!("open-file limit raised from {was} to {now}"),
         Ok(None) => {}
@@ -1335,6 +1353,27 @@ fn install_macos_menu(app: &tauri::AppHandle) -> Result<(), Box<dyn std::error::
 
 #[cfg(test)]
 mod tests {
+  /// A library delete removes a file, never a folder put under its name with what it holds (art-daddy/backlog#824).
+  #[test]
+  fn a_file_only_removal_refuses_a_folder_and_keeps_what_it_holds() {
+    let directory = tempfile::tempdir().unwrap();
+    let folder = directory.path().join("media_0123456789ab.mp4");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("take.mov"), b"someone's footage").unwrap();
+    assert!(super::remove_path(&folder, true).is_err());
+    assert_eq!(std::fs::read(folder.join("take.mov")).unwrap(), b"someone's footage");
+
+    let file = directory.path().join("media_fed8e2fc7a8c.mp4");
+    std::fs::write(&file, b"bytes").unwrap();
+    super::remove_path(&file, true).unwrap();
+    assert!(!file.exists());
+    // Nothing under the name is success, as before.
+    super::remove_path(&file, true).unwrap();
+    // Without `file_only` a folder still goes with what it holds (an export's scratch).
+    super::remove_path(&folder, false).unwrap();
+    assert!(!folder.exists());
+  }
+
   #[cfg(desktop)]
   mod updater {
     use super::super::{retry_update_request, update_error};

@@ -7,7 +7,7 @@
 //   * a language the gate did not clear on the processor (Arabic, and every language it has no row for) is never
 //     transcribed with the smaller file, and a transcript made with a file its language does not allow is never kept;
 //   * a PC that transcribes on a chip, and every PC that already holds the full-size file, is run as it always was.
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import path from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -44,6 +44,7 @@ const wasChecked = (argv: readonly string[]): boolean =>
 import type { ClientToolContext } from "./context";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { __resetHostInfo } from "../platform/host";
+import { HANG_TIMEOUT_MS, readAhead } from "../test/busyPc";
 import { wavWithVoiceAt } from "../test/speechRig";
 import { MODEL_MANIFEST, primaryUrl } from "./modelManifest";
 import { cpuOnlyNow, holdCpuOnly, releaseCpuOnly, SPEECH_CPU_ONLY_KEY } from "./speechBackend";
@@ -848,27 +849,33 @@ describe("where the engine is started", () => {
       return /\.(ts|tsx)$/.test(name) && !/\.(test|e2e|smoke\.e2e)\.tsx?$/.test(name) ? [full] : [];
     });
 
-  it("is one place, and that place checks the model file's path before it spawns anything", () => {
-    const root = path.join(__dirname, "..");
-    const spawners = sources(root).filter((file) => {
-      const text = readFileSync(file, "utf8");
-      return /program:\s*"whisper-cli"|\.run\(\s*"whisper-cli"/.test(text);
-    });
-    expect(spawners.map((f) => path.relative(root, f).replace(/\\/g, "/"))).toEqual([
-      "tools/transcribe.ts",
-    ]);
-    const text = readFileSync(spawners[0], "utf8");
-    const start = text.indexOf("const launch = async (");
-    expect(start).toBeGreaterThan(0);
-    const body = text.slice(start, text.indexOf("const engine = async", start));
-    const spawn = body.indexOf("runAsJob(");
-    // The plan, the added `-ng` and the last check all come before the process is started (the plan is made from the arguments that launch is handed: the run's own, or the voice filter's launch over the same files).
-    expect(body.indexOf("enginePath(")).toBeGreaterThan(-1);
-    expect(body.indexOf("enginePath(")).toBeLessThan(spawn);
-    expect(body.indexOf("checkLaunch(run)")).toBeGreaterThan(-1);
-    expect(body.indexOf("checkLaunch(run)")).toBeLessThan(spawn);
-    expect(body.match(/"whisper-cli"/g)).toHaveLength(2);
-  });
+  it(
+    "is one place, and that place checks the model file's path before it spawns anything",
+    async () => {
+      const root = path.join(__dirname, "..");
+      const all = sources(root);
+      const read = await readAhead(all);
+      const spawners = all.filter((file) => {
+        const text = read(file);
+        return /program:\s*"whisper-cli"|\.run\(\s*"whisper-cli"/.test(text);
+      });
+      expect(spawners.map((f) => path.relative(root, f).replace(/\\/g, "/"))).toEqual([
+        "tools/transcribe.ts",
+      ]);
+      const text = read(spawners[0]);
+      const start = text.indexOf("const launch = async (");
+      expect(start).toBeGreaterThan(0);
+      const body = text.slice(start, text.indexOf("const engine = async", start));
+      const spawn = body.indexOf("runAsJob(");
+      // The plan, the added `-ng` and the last check all come before the process is started (the plan is made from the arguments that launch is handed: the run's own, or the voice filter's launch over the same files).
+      expect(body.indexOf("enginePath(")).toBeGreaterThan(-1);
+      expect(body.indexOf("enginePath(")).toBeLessThan(spawn);
+      expect(body.indexOf("checkLaunch(run)")).toBeGreaterThan(-1);
+      expect(body.indexOf("checkLaunch(run)")).toBeLessThan(spawn);
+      expect(body.match(/"whisper-cli"/g)).toHaveLength(2);
+    },
+    HANG_TIMEOUT_MS,
+  );
 
   it("is also watched by what it does: every scenario above fails if the engine is started with arguments the last check never saw", () => {
     const stray = ["-m", pathOf(SMALL), "-f", "x.wav"];

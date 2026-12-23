@@ -401,6 +401,25 @@ describe("read_file: attached documents", () => {
     expect(block).not.toContain("row 39999");
   });
 
+  it("reads an attached PDF by its reference, with the real reader: the drop's attach, the message's words, then read_file", async () => {
+    const pages = Array.from({ length: 12 }, (_, i) => [
+      `Scene ${i + 1}: the line of page ${i + 1}.`,
+    ]);
+    disk.put("D:/Shoot/notes.pdf", makePdf({ pages }));
+    const store = new ProjectStoreAccess(DIR, disk);
+    const att = await attachWith(store, "D:/Shoot/notes.pdf");
+    // Twelve pages: more than ride in a message whole, so the message says how to read it.
+    const told = composeModelText("what does page 11 say?", [att], []);
+    expect(told).toContain(`read_file with path="${att.path}"`);
+    expect(told).toContain("PDF, 12 pages");
+    expect(told).not.toContain("Scene 11");
+    expect(told).not.toContain("D:/Shoot");
+    const r = await read({ path: att.path, pages: "11" });
+    expect(r).toMatchObject({ ok: true, source: "attachment", kind: "pdf", file: "notes.pdf" });
+    expect(String(r.content)).toContain("the line of page 11");
+    expect(String(r.content)).not.toContain("the line of page 12");
+  }, 60_000);
+
   it("refuses to attach what is not a document", async () => {
     const r = await attachDocument("D:/Footage/take.mp4", { projectId: null });
     expect(r.ok).toBe(false);

@@ -31,10 +31,14 @@ export interface LeanProbed {
   scaled: readonly [number, number];
 }
 
-/** What the lean masks have spent in one export so far (graph text and drawbox filters); one object is shared by every part of a streamed export. */
+/** What the lean masks have spent in one export so far (graph text and drawbox filters); one object is shared by every part of a streamed export.
+ *  `chars` and `boxes` are what the masks of zooms without a glow took; `glowChars` and `glowBoxes` what glowing zooms took, which may only use the
+ *  room the others leave (leanZoom.ts `ownMaskBudget`, art-daddy/backlog#739). The caps hold for the two together. */
 export interface LeanMaskBudget {
   chars: number;
   boxes: number;
+  glowChars: number;
+  glowBoxes: number;
 }
 
 export interface LeanOptions {

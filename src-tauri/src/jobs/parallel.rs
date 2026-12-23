@@ -225,7 +225,9 @@ impl Supervisor {
       }
       ProcEvent::Stderr(chunk) => {
         if let Some(job) = self.lock().jobs.get_mut(id) {
-          if job.state == JobState::Running && job.parallel.as_ref().is_some_and(|run| run.current(step)) { push_stderr(job, &chunk); }
+          if job.state == JobState::Running && job.parallel.as_ref().is_some_and(|run| run.current(step)) {
+            push_step_stderr(job, step, &chunk);
+          }
         }
       }
       ProcEvent::Exit(code) => self.member_ended(id, step, code, None),
@@ -265,7 +267,10 @@ impl Supervisor {
       if run.running.remove(&step).is_none() { return; }
       run.last_code = code;
       let succeeded = code == Some(0) && error.is_none();
-      if succeeded { run.done.insert(step); }
+      if succeeded {
+        run.done.insert(step);
+        job.told.remove(&step);
+      }
       if cancelled || run.failure.is_some() { Vec::new() }
       else if succeeded {
         let first_not_done = run.frontier();
