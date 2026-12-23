@@ -333,6 +333,17 @@ describe("ChatView", () => {
     expect(screen.getByPlaceholderText("Message the editor…")).toBeDisabled();
   });
 
+  // An editor opened before its saved sign-in was confirmed (art-daddy/backlog#224): while the check runs there is nobody
+  // to sign in yet, so the box says what is happening instead of sending the person to sign in in the browser.
+  it("says the sign-in is being checked, with nothing to sign in with, while a saved session is confirmed", () => {
+    authState.status = "checking";
+    render(<ChatView />);
+    expect(screen.getByText("Checking your sign-in…")).toBeInTheDocument();
+    expect(screen.queryByText(/sign in to use ai/i)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Sign in" })).not.toBeInTheDocument();
+    expect(screen.getByPlaceholderText("Message the editor…")).toBeDisabled();
+  });
+
   it("shows the empty-state prompt", () => {
     render(<ChatView />);
     expect(screen.getByText(/Ask anything, or start with/)).toBeInTheDocument();
