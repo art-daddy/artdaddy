@@ -36,7 +36,8 @@ export default function MessagePart({ part }: { part: TranscriptPart }) {
   if (kind === "notice") {
     const text = String(part.text ?? "");
     if (!text) return null;
-    // A call a new message stopped from running (backlog#840) is told to the person in the reply's own words and type.
+    // A call a new message, or going back to an earlier point, stopped from running (backlog#840) is told to the person
+    // in the reply's own words and type.
     if (part.code === NOT_RUN_NOTICE)
       return <div className="whitespace-pre-wrap break-words text-sm text-neutral-200">{text}</div>;
     // Something the app did on the person's behalf, said once (UJ-046). Not an error: nothing failed, and the answer follows.

@@ -71,6 +71,7 @@ import {
   deactivateChatProject,
   disposeChatStore,
   getChatStore,
+  isChatExecutionCurrent,
   resetHistoryModeSupport,
   useChat,
 } from "./chat";
@@ -667,8 +668,108 @@ describe.each<Rewind>(["restore", "undo", "redo", "undo_restore"])(
       expect(replaceTimeline).not.toHaveBeenCalled();
       expect(liveTimeline()).toEqual(tl("hand-edit"));
     });
+
+    // The turns a rewind read when it began are written back when it ends, so a job's turn started in between would be
+    // dropped: a finished job waits for it, as it waits for a swap of chats.
+    it("holds a background job that finishes meanwhile, then delivers it into the chat it leaves", async () => {
+      const { act } = await arrange(kind);
+      let release!: () => void;
+      const held = new Promise<void>((r) => (release = r));
+      vi.mocked(replaceTimeline).mockImplementationOnce(async (_store, timeline) => {
+        await held; // the timeline swap has been asked for and has not answered
+        useEditor.setState({ timeline });
+        return true;
+      });
+      vi.useFakeTimers();
+      h.runnerStart.mockClear();
+      const going = act();
+      try {
+        await vi.advanceTimersByTimeAsync(0);
+        notifyJobSettled(CHAT_DIR, {
+          id: "j1",
+          tool: "generate_image",
+          label: "a still",
+          status: "done",
+          startedBy: "chat",
+          media_refs: ["media_gen_1"],
+        });
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(h.runnerStart).not.toHaveBeenCalled(); // not into turns about to be written over
+        expect(pendingJobNotes(CHAT_DIR)).toHaveLength(1); // and not dropped
+      } finally {
+        release(); // even when it fails: a rewind left under way would refuse the next tests' chats
+        await vi.advanceTimersByTimeAsync(0);
+        await going;
+      }
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(h.runnerStart).toHaveBeenCalledTimes(1);
+      expect(h.runnerStart.mock.calls[0][0]).toContain("media_gen_1");
+      expect(chatState().turns.at(-1)).toMatchObject({ system: true, undone: false });
+    });
   },
 );
+
+// ── A rewind lets go of the turn it takes back ────────────────────────────────────────────────
+// Restore Checkpoint and undo hide the chat's last turn, so nothing of it may run or land again: not its Continue, not
+// the card it waits on, not an edit its execution commits late. One table, both rewinds that hide a turn.
+describe.each<[string, () => Promise<unknown>]>([
+  ["Restore Checkpoint", () => chatState().restoreTo(turnIds()[1])],
+  ["undo", () => chatState().undo()],
+])("a turn %s takes back", (_name, rewind) => {
+  /** "one" is done; "two", which edited nothing, stopped the way `stop` leaves it, the chat's to go on with. */
+  async function twoTurns(stop: () => void): Promise<void> {
+    await say("one", tl("t1"));
+    await chatState().send("two");
+    stop();
+  }
+  const paused = () => emit("turn_paused", { can_continue: true });
+
+  it("paused at Continue: Continue goes, and runs nothing", async () => {
+    await twoTurns(paused);
+    expect(chatState().canContinue).toBe(true);
+    await rewind();
+    expect(chatState().turns.map((t) => Boolean(t.undone))).toEqual([false, true]);
+    expect(chatState().canContinue).toBe(false);
+    h.runnerContinue.mockClear();
+    await chatState().continueRun();
+    expect(h.runnerContinue).not.toHaveBeenCalled();
+  });
+
+  it("waiting for an OK: the card goes, the turn ends, and its execution can commit nothing more", async () => {
+    try {
+      await activateChatProject("p1");
+      await twoTurns(() =>
+        emit("awaiting_approval", {
+          calls: [{ call_id: "c1", name: "generate_image", arguments: { prompt: "a cup" } }],
+        }),
+      );
+      const origin = {
+        chatSessionId: chatState().transcriptId!,
+        branchId: 0,
+        executionId: chatState().execToken!,
+      };
+      expect(isChatExecutionCurrent("p1", origin)).toBe(true);
+      await rewind();
+      expect(chatState().pending).toBeNull();
+      expect(chatState().turns.at(-1)).toMatchObject({ undone: true, status: "done" });
+      expect(isChatExecutionCurrent("p1", origin)).toBe(false); // a tool still running for it lands nothing
+    } finally {
+      deactivateChatProject("p1");
+    }
+  });
+
+  it("asked first and told no, lets go of nothing: Continue is still on offer, and runs", async () => {
+    await twoTurns(paused);
+    useEditor.setState({ timeline: tl("hand-edit") });
+    await rewind();
+    expect(chatState().rewind).not.toBeNull();
+    chatState().cancelRewind();
+    expect(chatState().canContinue).toBe(true);
+    h.runnerContinue.mockClear();
+    await chatState().continueRun();
+    expect(h.runnerContinue).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("Restore Checkpoint in a chat that is not the one that last edited the project", () => {
   it("asks before it throws away what another chat did, then restores this chat's own state", async () => {
@@ -986,7 +1087,11 @@ describe("Undo restore", () => {
 
   it("never rides along to the model", async () => {
     await restored();
-    const body = JSON.stringify(await lastRequestBody("x"));
+    // The turn the restore hid sends nothing more (its runner is retired), so the next request is the next message's.
+    await chatState().send("and now this");
+    const sent = await lastRequestBody("and now this");
+    expect(sent.transcript.requests.at(-1).message.text).toContain("and now this");
+    const body = JSON.stringify(sent);
     expect(body).not.toContain('"restore"');
     expect(body).not.toContain("media_t3"); // the snapshot it holds
   });

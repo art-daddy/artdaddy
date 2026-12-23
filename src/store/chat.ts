@@ -102,7 +102,7 @@ import {
   unansweredCalls,
 } from "./chatTranscript";
 import { isChatId } from "./chatFiles";
-import { closeReplaced } from "./replacedTurn";
+import { closeReplaced, rewoundNotice } from "./replacedTurn";
 import { notRunAnswer } from "../lib/stopped";
 import { DEFAULT_EFFORT, DEFAULT_MODEL } from "./chatControls";
 import { undoFlags, localSession } from "./chatSession";
@@ -508,9 +508,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     if (boundJobDir && boundJobDir !== dir) detachJobSink();
     boundJobDir = dir;
     registerJobSink(dir, {
+      // A rewind or a swap of chats under way holds a finished job's note too: it writes back the turns it read, which
+      // would drop a turn the note started meanwhile. trackOp delivers it once the last of them is done.
       isIdle: () => {
         const s = get();
-        return !s.streaming && !s.closing && !s.pending?.length && !s.switching;
+        return (
+          !s.streaming && !s.closing && !s.pending?.length && !s.switching && inflightOps === 0
+        );
       },
       deliver: (jobs) => {
         // The catalog changed under the editor (a placeholder filled in, or failed), so the
@@ -537,7 +541,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     try {
       return await body();
     } finally {
-      if (--inflightOps === 0) for (const resolve of opsIdleWaiters.splice(0)) resolve();
+      if (--inflightOps === 0) {
+        for (const resolve of opsIdleWaiters.splice(0)) resolve();
+        queueMicrotask(syncJobSink); // a job that finished meanwhile waited for this (isIdle)
+      }
     }
   }
   function whenOpsIdle(): Promise<void> {
@@ -1505,6 +1512,26 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     return new Set(notRun);
   }
 
+  /** A Restore Checkpoint or an undo hides the last turn, so nothing of it may run or land again: Continue, an approval
+   *  card, Try again and a tool that ignored Stop all belong to it. Its execution is retired (a late tool commit
+   *  carrying it is refused), and a turn still live (waiting for the person's OK) ends "done" with the calls it never
+   *  ran answered as not run, so it reads true if Undo restore brings it back. Its unsent results are not carried: the
+   *  model's history starts again without the turn. Not through finishTurn: a job wake it would let in could start a
+   *  turn mid-rewind that the rewind's own write then drops. */
+  function retireForRewind(): void {
+    const last = get().turns.at(-1);
+    const live = last?.status === "streaming" || last?.status === "awaiting";
+    const started = currentRunner?.startedCalls ?? [];
+    const unrun = live ? (currentRunner?.unrunCalls ?? []) : [];
+    if (live || started.length)
+      set((s) => ({
+        turns: withLast(s.turns, (t) => closeReplaced(t, unrun, started, rewoundNotice).turn),
+      }));
+    if (live) stampTimelineAfter();
+    set({ canContinue: false, pending: null });
+    if (currentExec || currentRunner) supersede();
+  }
+
   return {
     projectId: null,
     transcriptId: null,
@@ -1877,7 +1904,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     },
 
     undo: async (opts) => {
-      if (get().closing || get().switching) return; // admission fence: no new op once close begins
+      // admission fence: no new op once close begins, and none over a running turn (it would be hidden while it runs)
+      if (get().streaming || get().closing || get().switching) return;
       return trackOp(async () => {
         const { projectId, turns } = get();
         if (!projectId) return;
@@ -1894,7 +1922,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           set({ rewind: { action: "undo" } });
           return;
         }
-        const next = turns.map((t, k) => (k === i ? { ...t, undone: true } : t));
+        retireForRewind();
+        const next = get().turns.map((t, k) => (k === i ? { ...t, undone: true } : t));
         const cp = next[i].checkpoint;
         if (cp) {
           // The agent's edits this takes back, read before the restore starts the history over.
@@ -1979,7 +2008,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           set({ rewind: { action: "restore", turnId } });
           return null;
         }
-        const next = turns.map((t, k) => (k >= i ? { ...t, undone: true } : t));
+        retireForRewind();
+        const next = get().turns.map((t, k) => (k >= i ? { ...t, undone: true } : t));
         const cp = turns[i].checkpoint;
         const before = cp ? (ed.timeline ?? null) : null; // what the restore replaces
         const hid = turns.filter((t, k) => k >= i && !t.undone).map((t) => t.id);
