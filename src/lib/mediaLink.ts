@@ -3,6 +3,7 @@
 // moved folder — you locate ONE file and the rest are matched by name in the folder you picked.
 // Both writes here commit through the project's mutation gate like every other catalog change.
 import { kindOf } from "../media/formats";
+import { appleDoubleText, isAppleDoubleHead, isAppleDoubleName } from "../media/appleDouble";
 import { isSvgStill, SVG_MAX_BYTES, svgByContent } from "../media/svgPicture";
 import { isMutationRejected, runProjectMutation } from "../tools/coordinator";
 import { libraryCatalogPath, writeLibraryCatalog } from "../tools/libraryCatalog";
@@ -31,11 +32,25 @@ const CLOSING = "the project is closing, so nothing was changed";
 /** Leading bytes read to tell whether a file is an SVG. */
 const HEAD_BYTES = 64 * 1024;
 
-/** Why the file at `path` would be read as something it is not, or null. Whether a file is an SVG is told from what is
- *  in it (media/svgPicture.ts svgByContent), and every reader tells an SVG by its file's name, so the two must agree. */
-async function svgNameMismatch(store: ProjectStoreAccess, path: string): Promise<string | null> {
+/** Why the file at `path` cannot stand in for a clip, or null. The hidden file a Mac makes beside each file it copies
+ *  (media/appleDouble.ts) never can, told by its name or, under any name, by what is in it; and an SVG must be named as
+ *  one, and only an SVG may be. */
+async function relinkRefusal(store: ProjectStoreAccess, path: string): Promise<string | null> {
+  if (isAppleDoubleName(path)) return appleDoubleText(baseName(path));
   const head = await store.readHead(path, HEAD_BYTES);
   if (!head) return null; // unreadable: the checks that open it say so
+  if (isAppleDoubleHead(head)) return appleDoubleText(baseName(path));
+  return svgNameMismatch(store, path, head);
+}
+
+/** Why the file at `path`, starting with `head`, would be read as something it is not, or null. Whether a file is an SVG
+ *  is told from what is in it (media/svgPicture.ts svgByContent), and every reader tells an SVG by its file's name, so the
+ *  two must agree. */
+async function svgNameMismatch(
+  store: ProjectStoreAccess,
+  path: string,
+  head: Uint8Array,
+): Promise<string | null> {
   // All of it, when its notes run past its head: bounded by what an SVG may be (a file whose size cannot be told is read
   // no further than that, which is all of any SVG).
   const size = head.length < HEAD_BYTES ? head.length : await store.byteSize(path);
@@ -110,8 +125,8 @@ export async function relinkMedia(
       const name = String(target.filename || baseName(target.path));
       if (!(await store.exists(picked)))
         return { ok: false, error: `'${baseName(picked)}' is not there any more` } as const;
-      const mismatch = await svgNameMismatch(store, picked);
-      if (mismatch) return { ok: false, error: mismatch } as const;
+      const refused = await relinkRefusal(store, picked);
+      if (refused) return { ok: false, error: refused } as const;
       // A name the person gave it may say no kind ("Logo"): the file it was imported from still does.
       const want = kindOf(name) ?? kindOf(target.path);
       if (want && kindOf(picked) !== want)
@@ -131,11 +146,12 @@ export async function relinkMedia(
         if (!(await store.isOffline(clip))) continue; // online, copied in, or not made yet
         // The name the file had when it was imported is the only handle we have on it.
         const candidate = `${folder}/${baseName(String(clip.filename || clip.path))}`;
-        // An SVG is matched only by a file that is one and is named as one, and anything else only by a file that is not.
+        // An SVG is matched only by a file that is one and is named as one, and anything else only by a file that is not;
+        // a Mac's hidden `._` file, or a file holding what one holds, by nothing.
         if (
           (await store.exists(candidate)) &&
           isSvgStill(candidate) === isSvgStill(clip.path) &&
-          !(await svgNameMismatch(store, candidate))
+          !(await relinkRefusal(store, candidate))
         ) {
           clip.path = candidate;
           relinked.push(clip.id);

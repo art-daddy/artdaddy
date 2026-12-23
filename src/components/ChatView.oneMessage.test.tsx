@@ -92,6 +92,7 @@ vi.mock("../api/usage", async (importOriginal) => ({
 
 import { RoundHttpError, describeTurnFailure } from "../agent/failureCopy";
 import { creditWallFromBody } from "../api/creditWall";
+import { identityEpoch } from "../api/identity";
 import { storeForProject } from "../lib/desktop";
 import { useAuth } from "../store/auth";
 import { useChat } from "../store/chat";
@@ -200,7 +201,7 @@ describe("out of credits (a 402 on the turn's round) is said once, in the reply,
   it("where paid plans are closed: Out of credits., and the Discord, once each", async () => {
     const pane = await sendAndFail(async () => {
       Object.assign(usage, { used: 500, remaining: 0, over: true });
-      throw creditWallFromBody(CREDITS_USED_UP);
+      throw creditWallFromBody(CREDITS_USED_UP, identityEpoch());
     });
     const said = replyFailure();
     expect(said.code).toBe("credit_limit");
@@ -223,7 +224,7 @@ describe("out of credits (a 402 on the turn's round) is said once, in the reply,
     usage.billing = "live";
     const pane = await sendAndFail(async () => {
       Object.assign(usage, { used: 500, remaining: 0, over: true });
-      throw creditWallFromBody(CREDITS_USED_UP);
+      throw creditWallFromBody(CREDITS_USED_UP, identityEpoch());
     });
     const said = replyFailure();
     expect(said.code).toBe("credit_limit");
@@ -239,6 +240,7 @@ describe("out of credits (a 402 on the turn's round) is said once, in the reply,
         JSON.stringify({
           detail: { scope: "user", used: 499, limit: 500, remaining: 1, requested: 3 },
         }),
+        identityEpoch(),
       );
     });
     const said = replyFailure();
@@ -291,7 +293,7 @@ describe("a failed turn is said once, in the reply, with Try again and Report th
 describe("the strip above the message box", () => {
   it("still says what no reply says, beside a failed turn's reply that says its own once", async () => {
     const pane = await sendAndFail(async () => {
-      throw creditWallFromBody(CREDITS_USED_UP);
+      throw creditWallFromBody(CREDITS_USED_UP, identityEpoch());
     });
     expect(await useChat.getState().openChat("chat-that-is-not-there")).toBe(false);
     await waitFor(() => expect(timesShown(pane, "That chat could not be opened.")).toBe(1));

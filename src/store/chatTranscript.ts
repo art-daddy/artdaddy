@@ -2,6 +2,7 @@
 // turns<->transcript-requests transforms. Mirrors the backend turn/transcript.py
 // (the transcript is the durable conversation; turns are its UI projection).
 import type { Attachment, TranscriptPart, TranscriptRequest } from "../api/types";
+import { wordedNow } from "../api/usage";
 import { attachmentRef } from "../agent/attachmentRef";
 import { composeModelText } from "../agent/compose";
 import {
@@ -232,7 +233,9 @@ export function buildRequests(turns: Turn[]): TranscriptRequest[] {
  *    bytes.
  *  - A compaction in the transcript is applied here, the one place every history sent is built
  *    (agent/compaction.ts): its summary stands for the turns before it, and the reads it cleared
- *    are stubbed. A chat with no compaction is sent exactly as it always was. */
+ *    are stubbed. A chat with no compaction is sent exactly as it always was.
+ *  - A failure a tool reported, and a message the app wrote, are sent as the app tells them now
+ *    (readNow): a refusal for credits names the way out for the billing state now. */
 export function requestsForHistory(turns: Turn[]): TranscriptRequest[] {
   const view = historyView(turns);
   if (!view.lead && view.turns === turns) return historyRequests(turns);
@@ -240,6 +243,33 @@ export function requestsForHistory(turns: Turn[]): TranscriptRequest[] {
 }
 
 function historyRequests(turns: Turn[]): TranscriptRequest[] {
+  return historyRequestsAsSaved(turns).map((r, i) => readNow(r, turns[i].system === true));
+}
+
+/** A request as the agent reads it now: each failure a tool reported in it as the app tells it now (api/usage.ts
+ *  wordedNow), so a refusal for credits kept in the chat names the way out a refusal made now would, never one that no
+ *  longer holds (art-daddy/backlog#1001). Its message is read so only where the app wrote it (a finished job's note says
+ *  what failed): what the person typed goes word for word. What the chat keeps is never changed, and a request with
+ *  nothing to word is returned as it is. */
+function readNow(request: TranscriptRequest, fromApp: boolean): TranscriptRequest {
+  const text = request.message?.text;
+  const said = fromApp && text !== undefined ? wordedNow(text) : text;
+  const parts = request.response;
+  const response = parts?.map((p) => (p.kind === "tool_result" ? wordedNow(p) : p));
+  if (said === text && (response ?? []).every((p, i) => p === parts?.[i])) return request;
+  return {
+    ...request,
+    ...(said === text ? {} : { message: { ...request.message, text: said } }),
+    ...(response ? { response } : {}),
+  };
+}
+
+/** A saved request as the agent reads it now (readNow), its message read so where the chat says the app wrote it. */
+function savedReadNow(request: TranscriptRequest): TranscriptRequest {
+  return readNow(request, request.message?.from_app === true);
+}
+
+function historyRequestsAsSaved(turns: Turn[]): TranscriptRequest[] {
   return buildRequests(turns).map(
     ({ checkpoint: _checkpoint, unfinished: _unfinished, ...rest }, i) => ({
       ...rest,
@@ -288,7 +318,8 @@ export interface ChatHistoryEntry {
   n: number;
   turn_id: string;
   /** user: what the person typed. app: a message the app wrote (a finished job). reply: the agent's words. call: a
-   *  tool the agent called, with its input. result: what the tool returned, whole, as the model saw it then.
+   *  tool the agent called, with its input. result: what the tool returned, whole, as the model saw it then, but for a
+   *  failure it reported, which reads as the app tells it now (readNow), as does a message the app wrote.
    *  summary: a compaction's summary as the model read it, or what a clearing left out. */
   role: "user" | "app" | "reply" | "call" | "result" | "summary";
   text: string;
@@ -312,7 +343,8 @@ export function chatHistory(turns: Turn[]): ChatHistoryEntry[] {
     };
     const push = (e: Omit<ChatHistoryEntry, "n" | "turn_id">) =>
       out.push({ n: out.length + 1, turn_id: turn.id, ...e, ...flags });
-    if (turn.userText) push({ role: turn.system ? "app" : "user", text: turn.userText });
+    const said = turn.system ? wordedNow(turn.userText) : turn.userText;
+    if (said) push({ role: turn.system ? "app" : "user", text: said });
     for (const part of turn.parts) {
       if (part.partial) continue;
       const tool = typeof part.name === "string" ? part.name : undefined;
@@ -323,7 +355,11 @@ export function chatHistory(turns: Turn[]): ChatHistoryEntry[] {
       else if (part.kind === "tool_call")
         push({ role: "call", text: JSON.stringify(part.args ?? part.arguments ?? {}), ...ids });
       else if (part.kind === "tool_result")
-        push({ role: "result", text: JSON.stringify(part.model_result ?? part) ?? "", ...ids });
+        push({
+          role: "result",
+          text: JSON.stringify(wordedNow(part.model_result ?? part)) ?? "",
+          ...ids,
+        });
       else if (part.kind === COMPACTION_PART) {
         const c = compactionOf(part);
         if (!c || c.undone) continue;
@@ -386,13 +422,17 @@ export function unansweredCalls(turns: Turn[]): ToolResultItem[] {
  *  round; the full live history minus the current tool results on a follow-up
  *  round — so a provider without a server-side chain (Gemini) rebuilds mid-turn
  *  context without double-feeding the delta. Azure ignores it once its token is
- *  set; it only matters for the cold first round + Gemini. */
+ *  set; it only matters for the cold first round + Gemini. Either is sent as the
+ *  agent reads it now (readNow). */
 export function transcriptForRound(
   base: { requests: unknown[] },
   roundInput: RoundInput,
   turns: Turn[],
 ): { requests: unknown[] } {
-  if (roundInput.user_text != null) return base;
+  if (roundInput.user_text != null) {
+    const requests = (base.requests as TranscriptRequest[]).map(savedReadNow);
+    return requests.every((r, i) => r === base.requests[i]) ? base : { requests };
+  }
   const exclude = new Set((roundInput.tool_results ?? []).map((t) => t.call_id));
   const requests = buildRequests(turns).map((r, i) => {
     if (i < turns.length - 1) return r;
@@ -405,5 +445,22 @@ export function transcriptForRound(
     );
     return { ...r, response: parts };
   });
-  return { requests };
+  return { requests: requests.map(savedReadNow) };
+}
+
+/** A round's input as the agent reads it now (readNow): a failure each tool reports in it as the app tells it now (a
+ *  result can carry one kept from before, as a job's or a ref's), and its message too where the app wrote it. */
+export function inputReadNow(input: RoundInput, fromApp: boolean): RoundInput {
+  const told = <T>(value: T): T => (fromApp ? wordedNow(value) : value);
+  const userText = told(input.user_text);
+  const extras = input.extra_texts?.map((text) => told(text));
+  const results = wordedNow(input.tool_results);
+  const same = (extras ?? []).every((text, i) => text === input.extra_texts?.[i]);
+  if (userText === input.user_text && same && results === input.tool_results) return input;
+  return {
+    ...input,
+    ...(userText === input.user_text ? {} : { user_text: userText }),
+    ...(same ? {} : { extra_texts: extras }),
+    ...(results === input.tool_results ? {} : { tool_results: results }),
+  };
 }

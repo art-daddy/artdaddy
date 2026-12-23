@@ -168,14 +168,33 @@ describe("subscribeUsage", () => {
   });
 
   it("publishes a changed pause reason even when the credit numbers do not change", async () => {
-    const { subscribeUsage, markOverLimit, getUsage } = await load();
+    const { subscribeUsage, markOverLimit, getUsage, refreshUsage } = await load();
     markOverLimit({ used: 100, limit: 100, scope: "user" });
     const changed = vi.fn();
     const unsubscribe = subscribeUsage(changed);
     markOverLimit({ used: 100, limit: 100, scope: "global" });
     expect(getUsage()).toMatchObject({ remaining: 0, over: true, globalPaused: true });
     expect(changed).toHaveBeenCalledTimes(1);
+    // A refusal for the account's own credits says nothing of the shared window, so the pause stands (#289)...
     markOverLimit({ used: 100, limit: 100, scope: "user" });
+    expect(getUsage()).toMatchObject({ over: true, globalPaused: true });
+    expect(changed).toHaveBeenCalledTimes(1);
+    // ...until a reading says the window is open.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          metered: true,
+          used: 100,
+          limit: 100,
+          remaining: 0,
+          over: true,
+          pause_scope: "user",
+        }),
+      ),
+    );
+    await refreshUsage();
+    expect(getUsage()).toMatchObject({ remaining: 0, over: true });
     expect(getUsage().globalPaused).toBeUndefined();
     expect(changed).toHaveBeenCalledTimes(2);
     unsubscribe();
@@ -730,6 +749,331 @@ describe("refreshUsage", () => {
   });
 });
 
+// art-daddy/backlog#1020: the server numbers each verdict on an account's credits (`balance_seq`, on a /usage reading and on
+// a refusal for credits) in the order it makes them, so of two verdicts for one account the larger number is the newer,
+// whatever order they reach the app in.
+describe("the server's number on its verdicts (art-daddy/backlog#1020)", () => {
+  /** What a verdict made while the account had used `used` of 100 shows: a reading and a refusal made then show the same. */
+  const balanceAt = (used: number) => ({
+    metered: true,
+    used,
+    limit: 100,
+    remaining: 100 - used,
+    over: used === 100,
+  });
+
+  /** A /usage request the server answers when the test says: its reply is made when the test makes it and read when it
+   *  lands. */
+  interface Asked {
+    make: (body: Record<string, unknown>) => void;
+    land: () => Promise<void>;
+  }
+
+  /** A server for `usage` where each /usage request takes the reply `ask` armed for it; anything else is answered with
+   *  nothing. */
+  function gatedServer(usage: UsageModule): () => Promise<Asked> {
+    const armed: { gate: Promise<void>; body: () => unknown; arrived: () => void }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string) => {
+        const usagePath = input.split("?")[0].endsWith("/usage");
+        const next = usagePath ? armed.shift() : undefined;
+        if (!next) return new Response(null, { status: usagePath ? 503 : 204 });
+        const response = jsonResponse({});
+        Object.defineProperty(response, "json", {
+          value: async () => {
+            await next.gate;
+            return next.body();
+          },
+        });
+        next.arrived();
+        return response;
+      }),
+    );
+    return async () => {
+      let open!: () => void;
+      let arrived!: () => void;
+      let body: unknown = null;
+      const gate = new Promise<void>((resolve) => (open = resolve));
+      const reached = new Promise<void>((resolve) => (arrived = resolve));
+      armed.push({ gate, body: () => body, arrived });
+      const request = usage.refreshUsage();
+      await reached;
+      return {
+        make: (made: Record<string, unknown>) => {
+          body = made;
+        },
+        land: async () => {
+          open();
+          await request;
+        },
+      };
+    };
+  }
+
+  it(
+    "shows the verdict the server numbered highest, whatever order readings and refusals reach the app in",
+    async () => {
+      const usage = await load();
+      const { identityEpoch } = await import("./identity");
+      const ask = gatedServer(usage);
+      const time = fc.integer({ min: 0, max: 99 });
+      const inOrder = <T extends number[]>(times: T): T => [...times].sort((x, y) => x - y) as T;
+      await fc.assert(
+        fc.asyncProperty(
+          fc.record({
+            start: fc.integer({ min: 0, max: 40 }),
+            used: fc.integer({ min: 0, max: 100 }),
+            readings: fc.array(fc.tuple(time, time, time).map(inOrder), {
+              minLength: 1,
+              maxLength: 4,
+            }),
+            refusals: fc.array(
+              fc.record({ at: fc.tuple(time, time).map(inOrder), live: fc.boolean() }),
+              { maxLength: 3 },
+            ),
+            writes: fc.array(fc.record({ at: time, used: fc.integer({ min: 0, max: 100 }) }), {
+              maxLength: 4,
+            }),
+          }),
+          async (script) => {
+            usage.clearUsage();
+            // The account's row on the server: every write raises its number.
+            const row = { seq: script.start, used: script.used };
+            const reading = () => ({ ...balanceAt(row.used), balance_seq: row.seq });
+            const refusal = () =>
+              row.used === 100
+                ? { scope: "user", used: 100, limit: 100, balance_seq: row.seq }
+                : {
+                    scope: "user",
+                    used: row.used,
+                    limit: 100,
+                    requested: 101 - row.used,
+                    remaining: 100 - row.used,
+                    balance_seq: row.seq,
+                  };
+            const first = await ask();
+            first.make(reading());
+            await first.land();
+            let newest = { ...row };
+            const heard = (made: { seq: number; used: number }) => {
+              if (made.seq > newest.seq) newest = made;
+              expect(usage.getUsage()).toMatchObject(balanceAt(newest.used));
+            };
+            // Each reading is sent, made and lands in that order; each refusal is made, then heard: live (for a call the app
+            // is waiting on) or late (for an order it took over). Writes happen on the server in between.
+            const events: { at: number; phase: number; run: () => unknown }[] = [];
+            for (const [sendAt, makeAt, landAt] of script.readings) {
+              let asked: Asked | null = null;
+              let made = { ...row };
+              events.push({
+                at: sendAt,
+                phase: 0,
+                run: async () => {
+                  asked = await ask();
+                },
+              });
+              events.push({
+                at: makeAt,
+                phase: 1,
+                run: () => {
+                  made = { ...row };
+                  asked!.make(reading());
+                },
+              });
+              events.push({
+                at: landAt,
+                phase: 2,
+                run: async () => {
+                  await asked!.land();
+                  heard(made);
+                },
+              });
+            }
+            for (const { at, live } of script.refusals) {
+              let made = { ...row };
+              let detail: unknown = null;
+              events.push({
+                at: at[0],
+                phase: 1,
+                run: () => {
+                  made = { ...row };
+                  detail = refusal();
+                },
+              });
+              events.push({
+                at: at[1],
+                phase: 2,
+                run: () => {
+                  if (live) usage.markOverLimit(detail);
+                  else usage.markIfNewer(detail, identityEpoch());
+                  heard(made);
+                },
+              });
+            }
+            for (const write of script.writes)
+              events.push({
+                at: write.at,
+                phase: 1,
+                run: () => {
+                  row.seq += 1;
+                  row.used = write.used;
+                },
+              });
+            events.sort((x, y) => x.at - y.at || x.phase - y.phase);
+            for (const event of events) await event.run();
+          },
+        ),
+        { numRuns: 100 },
+      );
+    },
+    HANG_TIMEOUT_MS,
+  );
+
+  it.each([
+    ["text", "99"],
+    ["a fraction", 1.5],
+    ["below zero", -1],
+    ["not a number", Number.NaN],
+    ["infinite", Number.POSITIVE_INFINITY],
+    ["past the whole numbers a double holds exactly", 2 ** 53],
+    ["null", null],
+    ["true", true],
+  ])("a number that is %s counts as none", async (_, value) => {
+    const usage = await load();
+    const { identityEpoch } = await import("./identity");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ ...balanceAt(40), balance_seq: 50 })),
+    );
+    await usage.refreshUsage();
+    const refusal = { scope: "user", used: 100, limit: 100, balance_seq: value };
+    // Heard late, it cannot be placed against the balance shown, so it writes nothing...
+    usage.markIfNewer(refusal, identityEpoch());
+    expect(usage.getUsage()).toMatchObject(balanceAt(40));
+    // ...and heard for a call the app is waiting on, it is written, as a refusal with no number always was.
+    usage.markOverLimit(refusal);
+    expect(usage.getUsage()).toMatchObject(balanceAt(100));
+  });
+
+  it("a refusal numbered below the balance shown writes nothing; a reading asked for after is read whatever its number", async () => {
+    const usage = await load();
+    const { identityEpoch } = await import("./identity");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ ...balanceAt(40), balance_seq: 50 })),
+    );
+    await usage.refreshUsage();
+    usage.markOverLimit({ scope: "user", used: 100, limit: 100, balance_seq: 49 });
+    expect(usage.getUsage()).toMatchObject(balanceAt(40));
+    // A server that numbers lower than before (its account restored from a copy) is still read when the app asks again.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ ...balanceAt(70), balance_seq: 3 })),
+    );
+    await usage.refreshUsage();
+    expect(usage.getUsage()).toMatchObject(balanceAt(70));
+    // Its number is the one the next verdict is placed against: a refusal numbered after it is written, even heard late.
+    usage.markIfNewer({ scope: "user", used: 100, limit: 100, balance_seq: 4 }, identityEpoch());
+    expect(usage.getUsage()).toMatchObject(balanceAt(100));
+  });
+
+  it("a reading asked before a change of identity with no sign-out between is read as before: only when nothing came after it, its number set aside", async () => {
+    const usage = await load();
+    const identity = await import("./identity");
+    const ask = gatedServer(usage);
+    const first = await ask();
+    first.make({ ...balanceAt(40), balance_seq: 50 });
+    await first.land();
+    const pending = await ask();
+    pending.make({ ...balanceAt(90), balance_seq: 51 });
+    // The app now acts for another account or server, with no sign-out in between, and asks nothing more.
+    identity.identityChanged();
+    await pending.land();
+    expect(usage.getUsage()).toMatchObject(balanceAt(90));
+    // Its number numbers the other identity's row: a refusal for the identity of now is not held to it.
+    usage.markOverLimit({ scope: "user", used: 100, limit: 100, balance_seq: 3 });
+    expect(usage.getUsage()).toMatchObject(balanceAt(100));
+    // One that lands after the app asked again writes nothing, whatever its number; the reading asked after it is read.
+    const stale = await ask();
+    stale.make({ ...balanceAt(20), balance_seq: 99 });
+    identity.identityChanged();
+    const fresh = await ask();
+    fresh.make({ ...balanceAt(60), balance_seq: 4 });
+    await stale.land();
+    expect(usage.getUsage()).toMatchObject(balanceAt(100));
+    await fresh.land();
+    expect(usage.getUsage()).toMatchObject(balanceAt(60));
+  });
+
+  it("a verdict for the identity the app acted for before writes nothing, whatever its number", async () => {
+    const usage = await load();
+    const identity = await import("./identity");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ ...balanceAt(40), balance_seq: 50 })),
+    );
+    await usage.refreshUsage();
+    const before = identity.identityEpoch();
+    identity.identityChanged();
+    usage.markIfNewer({ scope: "user", used: 100, limit: 100, balance_seq: 90 }, before);
+    usage.markOverLimit({ scope: "user", used: 100, limit: 100, balance_seq: 90 }, before);
+    expect(usage.getUsage()).toMatchObject(balanceAt(40));
+    // The identity the app acts for now is not held to the number of the one before.
+    usage.markOverLimit({ scope: "user", used: 100, limit: 100, balance_seq: 3 });
+    expect(usage.getUsage()).toMatchObject(balanceAt(100));
+  });
+
+  it.each(["a sign-out", "a reading for an account that is not metered"])(
+    "after %s no verdict is held to the number before",
+    async (what) => {
+      const usage = await load();
+      const { identityEpoch } = await import("./identity");
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => jsonResponse({ ...balanceAt(40), balance_seq: 50 })),
+      );
+      await usage.refreshUsage();
+      if (what === "a sign-out") usage.clearUsage();
+      else {
+        vi.stubGlobal(
+          "fetch",
+          vi.fn(async () => jsonResponse({ metered: false })),
+        );
+        await usage.refreshUsage();
+      }
+      // With no numbered verdict shown, a refusal heard late cannot be placed, so it writes nothing.
+      usage.markIfNewer({ scope: "user", used: 100, limit: 100, balance_seq: 51 }, identityEpoch());
+      expect(usage.getUsage()).toMatchObject({ metered: false, over: false });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => jsonResponse({ ...balanceAt(10), balance_seq: 2 })),
+      );
+      await usage.refreshUsage();
+      expect(usage.getUsage()).toMatchObject(balanceAt(10));
+      usage.markIfNewer({ scope: "user", used: 100, limit: 100, balance_seq: 1 }, identityEpoch());
+      expect(usage.getUsage()).toMatchObject(balanceAt(10));
+      usage.markIfNewer({ scope: "user", used: 100, limit: 100, balance_seq: 3 }, identityEpoch());
+      expect(usage.getUsage()).toMatchObject(balanceAt(100));
+    },
+  );
+
+  it("a refusal with no number is written as it always was, and a reading sent before it is not placed over it", async () => {
+    const usage = await load();
+    const ask = gatedServer(usage);
+    const first = await ask();
+    first.make({ ...balanceAt(40), balance_seq: 50 });
+    await first.land();
+    const pending = await ask();
+    pending.make({ ...balanceAt(45), balance_seq: 60 });
+    // An older server's refusal: nothing to place it by.
+    usage.markOverLimit({ scope: "user", used: 100, limit: 100 });
+    expect(usage.getUsage()).toMatchObject(balanceAt(100));
+    await pending.land();
+    expect(usage.getUsage()).toMatchObject(balanceAt(100));
+  });
+});
+
 describe("CreditLimitError", () => {
   it("describes an unaffordable request without saying all paid work is blocked", async () => {
     const { CreditLimitError } = await load();
@@ -1038,6 +1382,7 @@ describe("CreditLimitError", () => {
   describe("with paid plans open for the account", () => {
     const MORE = `Get more credits on the ${PLANS_SCREEN} page`;
     const UPGRADE = `Upgrade your plan or add credits on the ${PLANS_SCREEN} page`;
+    const OVERDUE = `Your plan's payment is overdue. Update your payment method or add credits on the ${PLANS_SCREEN} page`;
     const EXHAUSTED = `You've used all your credits. ${MORE}`;
     const PAUSED = `Free AI is paused for everyone right now. Paid plans still work. ${MORE}`;
     const NO_OTHER_WAY =
@@ -1105,11 +1450,12 @@ describe("CreditLimitError", () => {
         await usage.refreshUsage();
         expect(usage.getUsage().billing).toBe("test");
         const { creditWallFromBody } = await import("./creditWall");
+        const { identityEpoch } = await import("./identity");
         const { freeGrantMessage } = await import("../billing/messages");
         const { formatDate } = await import("../billing/format");
         const { isOutOfCredits, outOfCreditsHeadline } = await import("../lib/outOfCredits");
         const body = samples[`refused_402_no_free_credits_${reason}`].body;
-        const refused = creditWallFromBody(JSON.stringify(body));
+        const refused = creditWallFromBody(JSON.stringify(body), identityEpoch());
         const grant = usage.getUsage().freeGrant;
         expect(grant?.reason).toBe(reason);
         const why =
@@ -1263,28 +1609,39 @@ describe("CreditLimitError", () => {
     // then the agent should tell them to upgrade their subscription on that same page". An active subscription is exactly
     // one the server offers a top-up to (`can_topup`: a plan active or past due, on an account that is not blocked), read
     // when the refusal is made from the one billing state the app keeps (src/billing/store.ts), so the agent's words and the
-    // Credits page never disagree. Every account state the billing server produces, in every case; a state not read yet is
-    // no subscription, and still gets the words that are true for anyone.
-    it("tells an active subscriber to upgrade the plan or add credits, and anyone else to get more, on the Credits page", async () => {
-      const subscribed: Record<string, boolean> = {
-        state_new: false,
-        state_returning: false,
-        state_blocked: false,
-        state_subscribed: true,
-        state_past_due: true,
-        state_cancelling: true,
-        state_frozen: true,
-        state_with_topup: true,
-        state_pending_upgrade: true,
-        state_scheduled_downgrade: true,
-        state_after_cancelling_the_change: true,
+    // Credits page never disagree. A plan whose payment is overdue cannot be changed until the payment method is updated, so
+    // it is never told to upgrade: it is told the payment is overdue, and to update the payment method or add credits, on
+    // the same page (art-daddy/backlog#1007). Every account state the billing server produces, in every case; a state not
+    // read yet is no subscription, and still gets the words that are true for anyone, as does a plan on hold, which the
+    // server offers no top-up and no change of plan.
+    it("tells an active subscriber to upgrade the plan or add credits, one whose payment is overdue that it is, and anyone else to get more, on the Credits page", async () => {
+      const wayFor: Record<string, string> = {
+        state_new: MORE,
+        state_returning: MORE,
+        state_blocked: MORE,
+        state_subscribed: UPGRADE,
+        state_past_due: OVERDUE,
+        state_cancelling: UPGRADE,
+        state_frozen: UPGRADE,
+        state_with_topup: UPGRADE,
+        state_pending_upgrade: UPGRADE,
+        state_scheduled_downgrade: UPGRADE,
+        state_after_cancelling_the_change: UPGRADE,
       };
       const samples = serverFixtures.samples as unknown as Record<string, unknown>;
-      expect(Object.keys(subscribed).sort()).toEqual(
+      expect(Object.keys(wayFor).sort()).toEqual(
         Object.keys(samples)
           .filter((name) => name.startsWith("state_"))
           .sort(),
       );
+      // The billing server's samples have no plan on hold: it is the past-due sample once the server holds the plan, which
+      // then offers no top-up (its rule: a plan active or past due).
+      const pastDue = samples.state_past_due as { subscription: Record<string, unknown> };
+      const onHold = {
+        ...pastDue,
+        can_topup: false,
+        subscription: { ...pastDue.subscription, status: "on_hold" },
+      };
       const noFree = { state: "pending", reason: "device_claimed" };
       const cases: Array<[Record<string, unknown>, unknown, string]> = [
         [{}, { used: 500, limit: 500 }, "You've used all your credits."],
@@ -1305,25 +1662,34 @@ describe("CreditLimitError", () => {
         ],
       ];
       for (const [reply, detail, said] of cases) {
-        const { CreditLimitError } = await withBilling(reply);
+        const { CreditLimitError, wayToGetMore } = await withBilling(reply);
         const { useBilling } = await import("../billing/store");
         const { parseBillingState } = await import("../billing/parse");
-        for (const name of [null, ...Object.keys(subscribed)]) {
-          useBilling.setState({ state: name ? parseBillingState(samples[name]) : null });
-          const way = name && subscribed[name] ? UPGRADE : MORE;
+        const states: Array<[string, unknown, string]> = [["no state read yet", null, MORE]];
+        for (const [name, way] of Object.entries(wayFor)) states.push([name, samples[name], way]);
+        states.push(["a plan on hold", onHold, MORE]);
+        for (const [name, sample, way] of states) {
+          useBilling.setState({ state: sample === null ? null : parseBillingState(sample) });
           const why = `${name}: ${said}`;
+          // A saved refusal worded when it is read names the way a refusal made then names (art-daddy/backlog#1001).
+          expect(wayToGetMore(), why).toBe(way);
           for (const context of [undefined, "The requested video was not submitted"]) {
             const told = new CreditLimitError(detail, context).message;
             expect(/in these words or close to them: "([^"]+)"/.exec(told)?.[1], why).toBe(
               `${said} ${way}`,
             );
-            expect(told, why).not.toContain(way === UPGRADE ? MORE : UPGRADE);
+            for (const other of [MORE, UPGRADE, OVERDUE])
+              if (other !== way) expect(told, why).not.toContain(other);
+            if (way !== UPGRADE) expect(told, why).not.toMatch(/upgrade/i);
           }
         }
         // Once the state is emptied (a sign-out ends it), the next refusal is told as to anyone.
-        useBilling.setState({ state: parseBillingState(samples.state_subscribed) });
-        useBilling.getState().reset();
-        expect(new CreditLimitError(detail).message).toContain(`${said} ${MORE}"`);
+        for (const held of ["state_subscribed", "state_past_due"]) {
+          useBilling.setState({ state: parseBillingState(samples[held]) });
+          useBilling.getState().reset();
+          expect(wayToGetMore(), held).toBe(MORE);
+          expect(new CreditLimitError(detail).message, held).toContain(`${said} ${MORE}"`);
+        }
       }
     });
 
@@ -1397,12 +1763,14 @@ describe("CreditLimitError", () => {
       ]) {
         const usage = await withBilling(reply);
         const { creditWallFromBody } = await import("./creditWall");
+        const { identityEpoch } = await import("./identity");
         const { outOfCreditsHeadline } = await import("../lib/outOfCredits");
         const said = usage.getUsage().freeGrant;
         const refused = creditWallFromBody(
           JSON.stringify({
             detail: { error: "credit_limit_reached", scope: "user", used: 0, limit: 0 },
           }),
+          identityEpoch(),
         );
         const why = JSON.stringify(reply);
         expect(usage.getUsage().freeGrant, why).toEqual(said);
@@ -1426,6 +1794,7 @@ describe("CreditLimitError", () => {
         const grant = { state: "pending", reason: "grants_paused", resumes_at: resumesAt };
         await withBilling({ used: 0, limit: 0, free_grant: grant });
         const { creditWallFromBody } = await import("./creditWall");
+        const { identityEpoch } = await import("./identity");
         const { formatDate } = await import("../billing/format");
         const told = creditWallFromBody(
           JSON.stringify({
@@ -1437,6 +1806,7 @@ describe("CreditLimitError", () => {
               free_grant: grant,
             },
           }),
+          identityEpoch(),
         ).message;
         const why = String(resumesAt);
         expect(told, why).toContain("New free credits are paused for now");
@@ -1453,11 +1823,12 @@ describe("CreditLimitError", () => {
     it("tells a refusal at a limit of 0 out of credits until the balance shows paid credits spent", async () => {
       const usage = await withBilling({ used: 0, limit: 0, remaining: 0 });
       const { creditWallFromBody } = await import("./creditWall");
+      const { identityEpoch } = await import("./identity");
       const { outOfCreditsHeadline } = await import("../lib/outOfCredits");
       const body = JSON.stringify({
         detail: { error: "credit_limit_reached", scope: "user", used: 0, limit: 0 },
       });
-      const before = creditWallFromBody(body);
+      const before = creditWallFromBody(body, identityEpoch());
       expect(before.message).toMatch(/^\[credit_limit:out\] /);
       expect(before.message).toContain(quoted(`You're out of credits. ${MORE}`));
       expect(before.message).not.toMatch(/no free credits|never had|credit limit/i);
@@ -1477,7 +1848,7 @@ describe("CreditLimitError", () => {
         ),
       );
       await usage.refreshUsage();
-      const after = creditWallFromBody(body);
+      const after = creditWallFromBody(body, identityEpoch());
       expect(after.message).toMatch(/^\[credit_limit:limit\] /);
       expect(after.message).toContain(quoted(EXHAUSTED));
       expect(after.userMessage).toBe("Credit limit reached.");

@@ -75,14 +75,19 @@ export function describeApproval(
   };
 }
 
+/** "96 credits", "1 credit": a price as the approval bar says it. */
+export function creditsText(credits: number): string {
+  const price = formatCredits(credits);
+  return `${price} credit${price === "1" ? "" : "s"}`;
+}
+
 /** "Up to 96 credits · you have 120 left": what a generation may spend, and what the person has to spend it from. The
  *  balance already leaves out credits held for work in progress. It is left out for an account with no limit. */
 export function priceLine(
   credits: number,
   usage: Pick<UsageState, "metered" | "limit" | "remaining">,
 ): string {
-  const price = formatCredits(credits);
-  const upTo = `Up to ${price} credit${price === "1" ? "" : "s"}`;
+  const upTo = `Up to ${creditsText(credits)}`;
   return usage.metered && usage.limit > 0
     ? `${upTo} · you have ${formatCreditsLeft(Math.max(0, usage.remaining))} left`
     : upTo;

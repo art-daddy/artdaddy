@@ -8,6 +8,7 @@ import { ProjectStoreAccess, joinPath, type FsLike, type MediaProbe } from "./st
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
 import { resetImportBatches, withImportBatch } from "../store/importJobs";
 import { registerTestDocument, resetTestDocuments } from "../test/timelineKit";
+import { appleDoubleBytes } from "../test/appleDoubleFixture";
 import { doRedo, doUndo, loadTimeline, replaceTimeline } from "../timeline/engine";
 import { emptyTimeline, type Timeline } from "../timeline/model";
 import { validateTimeline } from "../timeline/validate";
@@ -1612,6 +1613,23 @@ describe("rescan", () => {
     expect(await fs.exists(joinPath(DIR, "library/raw.mp4"))).toBe(false);
     const cat = await readCat(fs);
     expect(cat.clips.map((c: Any) => c.id)).toEqual([id]);
+  });
+  // art-daddy/backlog#746: a project kept on a card or a shared drive and opened on a Mac gets a hidden `._` file
+  // beside each of its videos; the rescan took each for a new clip and renamed it to its hash, so its name no longer told.
+  it("leaves a Mac's hidden companion file in the library folder alone: no row, and not renamed", async () => {
+    const fs = new MockFs();
+    seed(fs, { clips: [] });
+    const bytes = new Uint8Array([10, 20, 30]);
+    fs.setBytes(joinPath(DIR, "library/raw.mp4"), bytes);
+    fs.setBytes(joinPath(DIR, "library/._raw.mp4"), appleDoubleBytes());
+    fs.setBytes(joinPath(DIR, "library/copied.mov"), appleDoubleBytes());
+    const id = await mediaId(bytes);
+    const r = await runLib(ctxWith(fs), { action: "rescan" });
+    expect(r.ok).toBe(true);
+    expect(r.added).toEqual([id]);
+    expect((await readCat(fs)).clips.map((c: Any) => c.id)).toEqual([id]);
+    expect(await fs.exists(joinPath(DIR, "library/._raw.mp4"))).toBe(true);
+    expect(await fs.exists(joinPath(DIR, "library/copied.mov"))).toBe(true);
   });
   it("removes a duplicate when the canonical file already exists", async () => {
     const fs = new MockFs();

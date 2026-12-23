@@ -18,14 +18,22 @@ import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { creditWallFromBody } from "../api/creditWall";
-import { clearUsage, CreditLimitError, getUsage, outsideTheApp, refreshUsage } from "../api/usage";
+import { identityEpoch } from "../api/identity";
+import {
+  clearUsage,
+  CreditLimitError,
+  getUsage,
+  outsideTheApp,
+  refreshUsage,
+  WAYS_TO_GET_MORE,
+} from "../api/usage";
 import { useBilling } from "../billing/store";
 import * as creditRefusals from "../eval/creditRefusals";
 import { CREDIT_SCENARIOS } from "../eval/scenarios/credits";
 import { sanitizeForMcp } from "../mcp/bridge";
 import * as mcpDoor from "../mcp/instructions";
 import { jobWakePrompt } from "../store/chat";
-import { samples, STATE_SUBSCRIBED } from "../test/billingKit";
+import { samples, STATE_SUBSCRIBED, stateOf } from "../test/billingKit";
 import { sentences, waysAround } from "../test/waysAround";
 import { failedPlacementMessage } from "../tools/refState";
 import { DISCORD_URL } from "./community";
@@ -326,12 +334,20 @@ function producersOf(
 }
 
 /** Every refusal for credits the app writes, for each reply /usage gives and each account state the billing server
- *  produces (none, and an active subscription), with and without what the caller knows; and each refusal the billing
- *  server sends, as the app reads it. Each with whether paid plans were open when it was written, and whether the server
- *  had said yet (`known`): before a /usage reply is taken in, a refusal cannot tell billing off from live
- *  (art-daddy/backlog#848). */
+ *  produces (none, an active subscription, and one whose payment is overdue), with and without what the caller knows; and
+ *  each refusal the billing server sends, as the app reads it. Each with whether paid plans were open when it was written,
+ *  and whether the server had said yet (`known`): before a /usage reply is taken in, a refusal cannot tell billing off
+ *  from live (art-daddy/backlog#848). And each as the MCP door answers with it then (`overMcp`): the door words a refusal
+ *  for the billing state when it answers (art-daddy/backlog#1001), so it is read here in the state it was written in. */
 async function refusals(): Promise<
-  Array<{ text: string; told: string; where: string; plansOpen: boolean; known: boolean }>
+  Array<{
+    text: string;
+    told: string;
+    where: string;
+    plansOpen: boolean;
+    known: boolean;
+    overMcp: unknown;
+  }>
 > {
   const details: ReadonlyArray<readonly [string, unknown]> = [
     ["used up", { used: 500, limit: 500 }],
@@ -339,6 +355,11 @@ async function refusals(): Promise<
     ["one request needs more", { used: 99, limit: 100, remaining: 1, requested: 3, scope: "user" }],
     ["out at a limit of 0", { scope: "user", used: 0, limit: 0 }],
   ];
+  const states = [
+    ["no subscription", null],
+    ["subscribed", STATE_SUBSCRIBED],
+    ["payment overdue", stateOf("state_past_due")],
+  ] as const;
   const named = (prefix: string) => Object.keys(samples).filter((name) => name.startsWith(prefix));
   const made: Array<{
     text: string;
@@ -346,11 +367,12 @@ async function refusals(): Promise<
     where: string;
     plansOpen: boolean;
     known: boolean;
+    overMcp: unknown;
   }> = [];
   // First with no reply taken in: a sign-out, then a /usage that fails.
   clearUsage();
   for (const usage of [null, ...named("usage_")])
-    for (const state of [null, STATE_SUBSCRIBED]) {
+    for (const [standing, state] of states) {
       vi.stubGlobal(
         "fetch",
         vi.fn(async () =>
@@ -366,7 +388,7 @@ async function refusals(): Promise<
       useBilling.setState({ state });
       const plansOpen = getUsage().billing !== undefined;
       const known = usage !== null;
-      const where = `${usage ?? "no /usage reply yet"}, ${state ? "subscribed" : "no subscription"}`;
+      const where = `${usage ?? "no /usage reply yet"}, ${standing}`;
       for (const context of [undefined, "The requested video was not submitted"])
         for (const [what, detail] of details) {
           const refused = new CreditLimitError(detail, context);
@@ -376,16 +398,18 @@ async function refusals(): Promise<
             where: `${where}: ${what}`,
             plansOpen,
             known,
+            overMcp: sanitizeForMcp({ ok: false, error: refused.message }),
           });
         }
       for (const wall of named("refused_402")) {
-        const refused = creditWallFromBody(JSON.stringify(samples[wall].body));
+        const refused = creditWallFromBody(JSON.stringify(samples[wall].body), identityEpoch());
         made.push({
           text: refused.message,
           told: refused.userMessage,
           where: `${where}: ${wall}`,
           plansOpen,
           known,
+          overMcp: sanitizeForMcp({ ok: false, error: refused.message }),
         });
       }
     }
@@ -394,10 +418,12 @@ async function refusals(): Promise<
 
 const count = (text: string, part: string): number => text.split(part).length - 1;
 const ADDRESS = /https?:\/\/\S+/g;
-/** How a refusal names the Credits screen in the app, for an account without a subscription and for one with it. */
+/** How a refusal names the Credits screen in the app, for an account without a subscription, for one with it, and for
+ *  one whose payment is overdue (art-daddy/backlog#1007). */
 const IN_THE_APP = [
   "Get more credits on the Credits page",
   "Upgrade your plan or add credits on the Credits page",
+  "Your plan's payment is overdue. Update your payment method or add credits on the Credits page",
 ];
 /** How the MCP door names it outside the app, where there is no screen to click. */
 const OPEN_CREDITS = "Open Credits in the ArtDaddy app";
@@ -431,7 +457,7 @@ describe("out of credits names one place, the Credits screen", () => {
       expect(gone, "listed, but no longer writes such words").toEqual([]);
       // A producer whose words name the Credits screen reaches it: by its name, or a button or way that opens it.
       const reachesCredits =
-        /^(?:PLANS_SCREEN|GET_MORE_CREDITS|MORE_ON_THE_CREDITS_PAGE|UPGRADE_ON_THE_CREDITS_PAGE|OPEN_CREDITS_IN_THE_APP)$/;
+        /^(?:PLANS_SCREEN|GET_MORE_CREDITS|MORE_ON_THE_CREDITS_PAGE|UPGRADE_ON_THE_CREDITS_PAGE|OVERDUE_ON_THE_CREDITS_PAGE|OPEN_CREDITS_IN_THE_APP)$/;
       for (const [file, { names }] of Object.entries(PRODUCERS)) {
         const written = files.get(file);
         if (!written) continue;
@@ -481,6 +507,8 @@ describe("out of credits names one place, the Credits screen", () => {
   );
 
   it("every refusal for credits names the Credits screen once in the app, and nothing else", async () => {
+    // The walk counts every way to get more the app can name: one added in src/api/usage.ts and not here fails.
+    expect([...IN_THE_APP].sort()).toEqual([...WAYS_TO_GET_MORE].sort());
     const made = await refusals();
     expect(made.filter((r) => r.plansOpen).length).toBeGreaterThan(20);
     expect(made.filter((r) => !r.plansOpen && r.known).length).toBeGreaterThan(5);
@@ -516,8 +544,8 @@ describe("out of credits names one place, the Credits screen", () => {
 
   it("over MCP every refusal says to open Credits in the ArtDaddy app, once, and no web page", async () => {
     const wrong: string[] = [];
-    for (const { text, where, plansOpen } of await refusals()) {
-      const sent = JSON.stringify(sanitizeForMcp({ ok: false, error: text }));
+    for (const { text, where, plansOpen, overMcp } of await refusals()) {
+      const sent = JSON.stringify(overMcp);
       const fail = (why: string) => wrong.push(`${where}: ${why}\n  ${sent}`);
       if (NEVER.test(sent)) fail("names the pricing webpage or Plans & credits");
       if (plansOpen) {
@@ -580,12 +608,13 @@ function stringsIn(value: unknown, at: string): Array<{ at: string; text: string
   return [];
 }
 
-/** The places the agent reads a refusal for credits: as the tool's answer, through the MCP door, in the wake that tells it a
- *  generation failed, and as the answer about the ref that generation was to fill. */
-function whereTheAgentReads(text: string): Array<readonly [string, string]> {
+/** The places the agent reads a refusal for credits: as the tool's answer, through the MCP door (`overMcp`, its answer in
+ *  the billing state the refusal was written in), in the wake that tells it a generation failed, and as the answer about
+ *  the ref that generation was to fill. */
+function whereTheAgentReads(text: string, overMcp: unknown): Array<readonly [string, string]> {
   return [
     ["in the app", text],
-    ["over MCP", (sanitizeForMcp({ ok: false, error: text }) as { error: string }).error],
+    ["over MCP", (overMcp as { error: string }).error],
     [
       "in the wake",
       jobWakePrompt([
@@ -631,8 +660,8 @@ describe("nothing the agent reads suggests a way around a credit limit", () => {
     const open = (await refusals()).filter((r) => r.plansOpen);
     expect(open.length).toBeGreaterThan(20);
     const wrong: string[] = [];
-    for (const { text, where } of open)
-      for (const [door, read] of whereTheAgentReads(text)) {
+    for (const { text, where, overMcp } of open)
+      for (const [door, read] of whereTheAgentReads(text, overMcp)) {
         for (const way of waysAround(read, { allAboutCredits: true }))
           wrong.push(`${where}, ${door}: ${way}`);
         if (count(read, NO_OTHER_WAY) !== 1)
@@ -645,8 +674,8 @@ describe("nothing the agent reads suggests a way around a credit limit", () => {
     const unknown = (await refusals()).filter((r) => !r.known);
     expect(unknown.length).toBeGreaterThan(5);
     const wrong: string[] = [];
-    for (const { text, where } of unknown)
-      for (const [door, read] of whereTheAgentReads(text)) {
+    for (const { text, where, overMcp } of unknown)
+      for (const [door, read] of whereTheAgentReads(text, overMcp)) {
         for (const way of waysAround(read, { allAboutCredits: true }))
           wrong.push(`${where}, ${door}: ${way}`);
         if (count(read, NO_OTHER_WAY) !== 1)
@@ -738,8 +767,8 @@ describe("nothing the agent reads suggests a way around a credit limit", () => {
         Object.keys(ONLY_A_PERSON_READS).filter((key) => !found.has(key)),
         "listed as read only by a person, but no longer written",
       ).toEqual([]);
-      const read = (await refusals()).flatMap(({ text }) =>
-        whereTheAgentReads(text).map(([, told]) => told.toLowerCase()),
+      const read = (await refusals()).flatMap(({ text, overMcp }) =>
+        whereTheAgentReads(text, overMcp).map(([, told]) => told.toLowerCase()),
       );
       for (const [key, { words }] of Object.entries(ONLY_A_PERSON_READS))
         expect(read.filter((told) => told.includes(words.toLowerCase())).length, key).toBe(0);

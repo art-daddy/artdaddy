@@ -29,6 +29,12 @@ export const MORE_ON_THE_CREDITS_PAGE = `${GET_MORE_CREDITS} on the ${PLANS_SCRE
 export const UPGRADE_OR_ADD_CREDITS = "Upgrade your plan or add credits";
 export const UPGRADE_ON_THE_CREDITS_PAGE = `${UPGRADE_OR_ADD_CREDITS} on the ${PLANS_SCREEN} page`;
 
+/** The same way out for a subscription whose payment is overdue (billing/subscription.ts): its plan cannot be changed
+ *  until the payment method is updated, so it is never told to upgrade. It is told the payment is overdue, and what the
+ *  same page offers it: to update the payment method, or to add credits (art-daddy/backlog#1007). */
+export const PAYMENT_OVERDUE = "Your plan's payment is overdue.";
+export const OVERDUE_ON_THE_CREDITS_PAGE = `${PAYMENT_OVERDUE} Update your payment method or add credits on the ${PLANS_SCREEN} page`;
+
 /** The same page, named outside the app (the MCP door, outsideTheApp in src/api/usage.ts), where there is no screen to
  *  click: the one place to get more credits is still in the app, never a web page (the owner, 19 Dec). */
 export const OPEN_CREDITS_IN_THE_APP = `Open ${PLANS_SCREEN} in the ArtDaddy app`;
