@@ -178,7 +178,8 @@ export function __resetPlainCallAsks(): void {
 /** A plain call (no `mode`, no `advanced`, the whole timeline: exportStart.ts `isPlainCall`) from an assistant starts where the Export window would open on this PC (exportStart.ts, the
  *  one rule for both): Fast for a project bigger than 1080p whose Quality export would take over a minute, and once, where Quality would take 5 minutes or more, nothing at all: the reply
  *  'choose' gives both times and sizes for the assistant to ask the person. Only with the choice on (`quick_route`) and never for the Export window's own call (it carries the window's
- *  slot and its settings). Any call for the project that names a setting ends its mark. Anything that cannot be read leaves the call as it came (Quality). */
+ *  slot and its settings). Any call for the project that names a setting ends its mark. A look at the estimates that fails leaves the size alone to decide, as in the window
+ *  (useExportEstimates); a project that cannot be read leaves the call as it came (Quality). */
 async function plainCallStart(
   call: Args,
   ctx: ClientToolContext | null,
@@ -192,7 +193,9 @@ async function plainCallStart(
   try {
     const workload = summarizeRenderWorkload(await loadTimeline(ctx.store));
     const facts = projectFacts(workload, workload.durationSeconds);
-    const estimates = await choiceEstimates(workload, useExportJob.getState().calibrations);
+    const estimates = await choiceEstimates(workload, useExportJob.getState().calibrations).catch(
+      () => null,
+    );
     const rule = startFor(facts, estimates);
     const now = Date.now();
     const decision = plainCallDecision(rule, askedOnce.recent(project, now));

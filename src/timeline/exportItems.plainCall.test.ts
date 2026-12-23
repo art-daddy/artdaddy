@@ -214,7 +214,7 @@ describe("a plain call starts where the Export window opens", () => {
     }
   });
 
-  it("leaves the window's own call, a call with the choice switched off and a call whose look fails as they came: Quality, never asked", async () => {
+  it("leaves the window's own call and a call with the choice switched off as they came: Quality, never asked", async () => {
     forced.estimates = { quality: 12 * 60, fast: 6 * 60 };
     const window = await world(UHD);
     expect(await window.call({}, { exportRoute: { route: "standard" } })).toMatchObject({
@@ -226,11 +226,14 @@ describe("a plain call starts where the Export window opens", () => {
     __setExportFlag("quick_route", false);
     const off = await world(UHD);
     expect(await off.call({})).toMatchObject({ ok: true, size: "3840x2160" });
-    __setExportFlag("quick_route", true);
+  });
 
+  it("starts a call whose look at the estimates fails by the size alone, as the window opens: Fast for 4K, Quality for 1080p, never asked", async () => {
     forced.fail = true;
-    const failed = await world(UHD);
-    expect(await failed.call({})).toMatchObject({ ok: true, mode: "quality", size: "3840x2160" });
+    const big = await world(UHD);
+    expect(await big.call({})).toMatchObject({ ok: true, mode: "fast", size: "1920x1080" });
+    const hd = await world(HD);
+    expect(await hd.call({})).toMatchObject({ ok: true, mode: "quality", size: "1920x1080" });
   });
 
   it("refuses the exporter's older names at the door, never asks about them", async () => {
