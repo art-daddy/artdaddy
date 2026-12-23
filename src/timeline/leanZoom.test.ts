@@ -61,7 +61,7 @@ const withProbe = (fmt?: string, zoom = true): LeanOptions => ({
   probed: new Map([[key, probed(fmt)]]),
 });
 
-/** The size the mask of the probe above was drawn for: the merge takes it only where the picture has this size (review of art-daddy/artdaddy#250). */
+/** The size the mask of the probe above was drawn for: the merge takes it only where the picture has this size (art-daddy/backlog#965). */
 const FITS = "eq(w,2304)*eq(h,1296)";
 /** Clip `i`'s mask taken out of a lean graph again: the split's branch that reads the picture's size, the mask stream, the scale that fits the mask to that
  *  size, the merge (and the darken a glow over grain or custom text merges through), and the `enable` that keeps today's aperture `geq` off at the mask's
@@ -373,7 +373,7 @@ describe("fix 1: the decision, one clip at a time", () => {
     expect(budget.boxes).toBe(mask!.boxes);
   });
 
-  it("names the size it drew the mask for, the one the merge checks each picture against (review of art-daddy/artdaddy#250)", () => {
+  it("names the size it drew the mask for, the one the merge checks each picture against (art-daddy/backlog#965)", () => {
     const { mask } = run(withProbe());
     expect(mask).toMatchObject({ width: 2304, height: 1296 });
     expect(mask!.text.startsWith(`color=c=white:s=${mask!.width}x${mask!.height}:`)).toBe(true);

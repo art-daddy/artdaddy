@@ -797,7 +797,7 @@ describe("the export tool: the retry builds 0.27.0's command", () => {
     const tried = await t.look(t.jobs.submitted[0]);
     expect(tried.lean?.ran).toContain("zoom");
     expect(tried.graph).toContain("alphamerge");
-    // today's aperture geq stays only where the picture is not the size the mask was drawn for (review of art-daddy/artdaddy#250)
+    // today's aperture geq stays only where the picture is not the size the mask was drawn for (art-daddy/backlog#965)
     expect(tried.graph).not.toMatch(/gte\(X,\(W-[^']*'(?!:enable='not\(eq\(w,)/);
     expect(t.probes).toHaveLength(1);
 

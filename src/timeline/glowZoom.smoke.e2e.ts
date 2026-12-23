@@ -20,8 +20,8 @@
 //   them), and the card's shape, and the card's shape with grain under its glow, cost under half the processor time.
 // - ROUTE CHECKS read the plans and render nothing: which clips took the mask in place of the geq, where, and why another did not. They
 //   catch a silent return to the geq, and prove nothing about pixels.
-// And a recording whose frame size changes mid-stream (a phone turned during a take; review of art-daddy/artdaddy#250): the probe measures its
-// first frame, so its mask is drawn at that size, and a merge with a picture of any other size made the whole export fail. Its guards export
+// And a recording whose frame size changes mid-stream (a phone turned during a take; art-daddy/backlog#965): the probe measures its first
+// frame, so its mask is drawn at that size, and a merge with a picture of any other size made the whole export fail. Its guards export
 // the file as the export tool does and read it back, against the plain recipe's file.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/glowZoom.smoke.e2e.ts
 import { promises as fsp } from "node:fs";
@@ -127,7 +127,7 @@ const MASK = /\[leanpic\d+\]\[leanfit\d+\]alphamerge/g;
 /** Where a mask stream starts in project time. */
 const MASK_START = /setpts=PTS\+\d+\[leanmask\d+\]/g;
 /** A clip that kept today's per-pixel aperture on every frame. A masked clip keeps it too, off while the picture is the size the mask was drawn
- *  for (`enable`), so a recording that changes its frame size mid-stream has an aperture at any other size (review of art-daddy/artdaddy#250). */
+ *  for (`enable`), so a recording that changes its frame size mid-stream has an aperture at any other size (art-daddy/backlog#965). */
 const APERTURE = /gte\(X,\(W-[^']*'(?!:enable='not\(eq\(w,)/g;
 /** A glow's bloom. */
 const BLOOM = /blend=c0_mode=screen/g;
@@ -549,8 +549,8 @@ const SHAPES: Shape[] = [
     written: true,
     route: (on) => {
       carries(on);
-      // the opacity's and the fade's geq, then the aperture's (off while the picture has the size the mask was drawn for: review of
-      // art-daddy/artdaddy#250), then the turn, run after the merge
+      // the opacity's and the fade's geq, then the aperture's (off while the picture has the size the mask was drawn for: art-daddy/backlog#965),
+      // then the turn, run after the merge
       const after = on.filterComplex.slice(on.filterComplex.indexOf("blend=c3_mode=darken"));
       expect(after.match(/geq=/g)).toHaveLength(3);
       expect(
@@ -894,12 +894,12 @@ describe("art-daddy/backlog#739: a glowing zoom takes no mask room a zoom withou
   }, 60_000);
 });
 
-/** Review of art-daddy/artdaddy#250, round 1: a recording whose frame size and shape change mid-stream, as a phone turned during a take
- *  writes it. The probe measures the file's first frame and the mask is drawn at that size, so a merge with a picture of another size (a trim
- *  past the change, or a change inside the trimmed range) failed the whole export: alphamerge could not configure its output, and no frame
- *  after the change was written. Staging's zooms without a glow failed so (Phase 3a), and art-daddy/artdaddy#228's glowing zooms with them.
- *  Each merge now runs only while the picture has the size its mask was drawn for, and today's aperture geq at any other size. The sizes of
- *  each source's sections, in order: */
+/** art-daddy/backlog#965: a recording whose frame size and shape change mid-stream, as a phone turned during a take writes it. The probe
+ *  measures the file's first frame and the mask is drawn at that size, so a merge with a picture of another size (a trim past the change, or
+ *  a change inside the trimmed range) failed the whole export: alphamerge could not configure its output, and no frame after the change was
+ *  written. Staging's zooms without a glow failed so (Phase 3a), and art-daddy/artdaddy#228's glowing zooms and the darken merge
+ *  (art-daddy/backlog#867) with them. Each merge now runs only while the picture has the size its mask was drawn for, and today's aperture geq
+ *  at any other size. The sizes of each source's sections, in order: */
 const TURNS = {
   l2p: ["160x90", "90x160"],
   p2l: ["90x160", "160x90"],
@@ -955,9 +955,13 @@ interface Turn {
   from: number;
   effects: object[];
 }
+/** Every route that merges a mask: grain or a custom effect under a glow (the darken merge, art-daddy/backlog#867), a glow alone
+ *  (art-daddy/artdaddy#228), no effect and grain (staging's). Grain without a glow only past the change: there the mask and the geq give other
+ *  pictures (noise grains the alpha plane, which the plain merge replaces), so such a clip matches the plain recipe only where no frame takes
+ *  the mask. */
 const TURN_CASES: Turn[] = [
   {
-    name: "the review's case: landscape to portrait, trimmed into the portrait section, with grain and a glow",
+    name: "the review's case (art-daddy/artdaddy#250, round 1): landscape to portrait, trimmed into the portrait section, with grain and a glow",
     source: "l2p",
     from: 21,
     effects: [GRAIN, GLOW],
@@ -987,16 +991,46 @@ const TURN_CASES: Turn[] = [
     effects: [TMIX, GLOW],
   },
   {
-    name: "landscape to portrait, trimmed into the portrait section, with a glow alone (art-daddy/artdaddy#228's merge)",
+    name: "landscape to portrait, trimmed into the portrait section, with a glow (art-daddy/artdaddy#228's merge)",
     source: "l2p",
     from: 21,
     effects: [GLOW],
   },
   {
-    name: "landscape to portrait, trimmed into the portrait section, with no glow (staging's merge)",
+    name: "portrait to landscape, trimmed into the landscape section, with a glow",
+    source: "p2l",
+    from: 21,
+    effects: [GLOW],
+  },
+  {
+    name: "landscape to portrait inside the trimmed range, with a glow",
+    source: "l2p",
+    from: 12,
+    effects: [GLOW],
+  },
+  {
+    name: "landscape to portrait, trimmed into the portrait section, with no effect (staging's merge)",
     source: "l2p",
     from: 21,
     effects: [],
+  },
+  {
+    name: "portrait to landscape inside the trimmed range, with no effect",
+    source: "p2l",
+    from: 12,
+    effects: [],
+  },
+  {
+    name: "landscape to portrait, trimmed into the portrait section, with grain (staging's merge)",
+    source: "l2p",
+    from: 21,
+    effects: [GRAIN],
+  },
+  {
+    name: "portrait to landscape, trimmed into the landscape section, with grain",
+    source: "p2l",
+    from: 21,
+    effects: [GRAIN],
   },
   {
     name: "landscape, portrait, landscape: both changes inside the trimmed range, with a glow",
@@ -1005,7 +1039,7 @@ const TURN_CASES: Turn[] = [
     effects: [GLOW],
   },
 ];
-/** The case's clip, as the review's replay drew it: 12 frames of the trim, fit cover, zooming in from 0.8 to 1.11 of the canvas. */
+/** The case's clip: 12 frames of the trim, fit cover, zooming in from 0.8 to 1.11 of the canvas. */
 const turnTimeline = (c: Turn, effects: object[] = c.effects): Timeline =>
   inFrames(96, 54, 30, [
     {
@@ -1085,7 +1119,7 @@ async function rgbFrames(file: string): Promise<Buffer[]> {
 }
 const meanOf = (values: number[]): number => values.reduce((a, b) => a + b, 0) / values.length;
 
-describe("review of art-daddy/artdaddy#250: a recording whose frame size changes mid-stream exports as the plain recipe exports it", () => {
+describe("art-daddy/backlog#965: a recording whose frame size changes mid-stream exports as the plain recipe exports it", () => {
   beforeAll(async () => {
     turned.l2p = await sections("l2p", TURNS.l2p, 0.6);
     turned.p2l = await sections("p2l", TURNS.p2l, 0.6);
@@ -1093,7 +1127,7 @@ describe("review of art-daddy/artdaddy#250: a recording whose frame size changes
   }, 60_000);
 
   it.each(TURN_CASES)(
-    "$name: the export delivers a file as long as the plain recipe's, every frame at its levels, its clear corners clear and its middle glowing",
+    "$name: the export delivers a file as long as the plain recipe's, every frame at its levels, its clear corners clear",
     async (c) => {
       const k = TURN_CASES.indexOf(c);
       const file = (arm: string) => joinPath(ROOT, `turn${k}-${arm}.mp4`);
@@ -1126,10 +1160,9 @@ describe("review of art-daddy/artdaddy#250: a recording whose frame size changes
       expect(frames).toHaveLength(got.frames);
       for (const corner of CLEAR)
         expect(level(frames[0], corner), `corner ${corner.join(",")}`).toBeLessThan(24);
-      // Every frame's tiles at the plain recipe's levels, not every sample: an encoded file can change from run to run (measured: one of three
-      // exports of one plan decoded to other pictures, and a frame sat 3 levels from plain's in the mean of its samples' differences while the
-      // pictures before the encoder were equal), which hardly moves a tile's mean. With the aperture dropped at another size (a mutant), a tile
-      // moved past 6 levels in seven of the eight cases; the next test, the pictures before the encoder bit for bit, caught all eight.
+      // Every frame's tiles at the plain recipe's levels, not every sample: an encoded file can change from run to run (one of three exports of
+      // one plan decoded to other pictures, and a frame sat 3 levels from plain's in the mean of its samples' differences while the pictures
+      // before the encoder were equal), which hardly moves a tile's mean. The next test compares the pictures before the encoder bit for bit.
       frames.forEach((frame, n) =>
         TILES.forEach((tile) =>
           expect(

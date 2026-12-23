@@ -866,7 +866,7 @@ describe("EVIDENCE (questions 5, 6, 8): the async boundary", () => {
     expect(plan.lean).toEqual({ ran: ["zoom"], kept: [] });
     expect(countOf(plan.filterComplex, "alphamerge")).toBe(2);
     expect(countOf(plan.filterComplex, "color=c=white:s=98x132:")).toBe(2);
-    // each merge takes its mask only at the size ffmpeg reported, and each aperture geq is off exactly there (review of art-daddy/artdaddy#250)
+    // each merge takes its mask only at the size ffmpeg reported, and each aperture geq is off exactly there (art-daddy/backlog#965)
     expect(countOf(plan.filterComplex, "alphamerge=enable='eq(w,98)*eq(h,132)'")).toBe(2);
     expect(countOf(plan.filterComplex, "gte(X,(W-")).toBe(2);
     expect(countOf(plan.filterComplex, ":enable='not(eq(w,98)*eq(h,132))'")).toBe(2);
@@ -1272,7 +1272,7 @@ describe("EVIDENCE (question 3): the alpha stage keeps 0.27.0's order, with the 
     const baseStage = alphaStage(base.filterComplex, "base");
     const leanStage = alphaStage(plan.filterComplex, "lean");
     // 0.27.0: opacity geq, crossfade geq, fade geq, APERTURE geq, zoom scale. lean: the same filters, the same text, after the mask: only the aperture geq
-    // carries an `enable` that keeps it off while the picture is the size the mask was drawn for (review of art-daddy/artdaddy#250)
+    // carries an `enable` that keeps it off while the picture is the size the mask was drawn for (art-daddy/backlog#965)
     expect(names(baseStage)).toEqual(["geq", "geq", "geq", "geq", "scale"]);
     expect(leanStage).toEqual(
       baseStage.map((f, k) => (k === 3 ? `${f}:enable='not(eq(w,96)*eq(h,130))'` : f)),

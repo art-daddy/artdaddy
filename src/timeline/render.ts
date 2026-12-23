@@ -3079,7 +3079,7 @@ function buildSingleRenderCommandOnce(
       // The mask was drawn for the size the probe read on the file's first frame; a recording that changes its frame size mid-stream reaches the merge
       // at another size where the export is trimmed past the change (or runs across it, where ffmpeg rebuilds the graph). The merge takes the mask only
       // while the picture has that size (timeline `w`/`h` are the picture link's); at any other size it passes the picture on and today's `geq`, in its
-      // place and off while the sizes match, cuts the aperture: the clip's alpha stage is then today's, filter for filter (review of art-daddy/artdaddy#250).
+      // place and off while the sizes match, cuts the aperture: the clip's alpha stage is then today's, filter for filter (art-daddy/backlog#965).
       alpha.push(leanMask ? `${aperture}:enable='not(${leanMask.fits})'` : aperture);
     }
     if (rotationFilter && !zoom) alpha.push(rotationFilter);
@@ -3137,7 +3137,7 @@ function buildSingleRenderCommandOnce(
       // The mask reaches the merge at the picture's size, whatever the picture's size turns out to be (alphamerge fails its whole export on two sizes): a
       // `scale` reads that size from the picture's first frame (one frame, so it never waits for the picture to reach the mask's first frame, which in a
       // streamed part comes later) and, at the size the mask was drawn for, passes each mask frame on as it is. At any other size the merge and the darken
-      // pass the picture on and the aperture `geq` cuts it (above; review of art-daddy/artdaddy#250).
+      // pass the picture on and the aperture `geq` cuts it (above; art-daddy/backlog#965).
       const carry = glow !== null && !r.preAlphaOpaque;
       chains.push(
         carry

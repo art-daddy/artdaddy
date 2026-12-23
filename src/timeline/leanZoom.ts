@@ -52,7 +52,7 @@ export type { LeanMaskBudget };
 
 /** A zooming clip's mask stream and the picture size it was drawn for: the size the probe read on the file's first frame. A recording can
  *  change its frame size mid-stream, and an export trimmed past the change decodes pictures of another size, so the builder merges the mask
- *  only where the picture arrives at this size and cuts the aperture with today's `geq` elsewhere (review of art-daddy/artdaddy#250). */
+ *  only where the picture arrives at this size and cuts the aperture with today's `geq` elsewhere (art-daddy/backlog#965). */
 export interface ZoomMask extends MaskStream {
   width: number;
   height: number;
