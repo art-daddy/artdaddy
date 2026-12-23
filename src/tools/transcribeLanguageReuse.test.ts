@@ -306,8 +306,15 @@ describe("a run with the language detected that is still going", () => {
     const away = new AbortController();
     const look = runWhisper(rig.ctx({ signal: away.signal }), src).catch((e: unknown) => e);
     await until(() => whisperJobs().length === 1);
-    const asked = watch(runWhisper(rig.ctx(), src, undefined, "en"));
+    // The background's request: a look's would queue behind this look in any case (looks run one at a time), so it could
+    // not show that it waits for the run going instead of starting one of its own.
+    const asked = watch(runWhisper(rig.ctx({ background: true }), src, undefined, "en"));
     await ticks();
+    expect(
+      whisperJobs(),
+      "the request waits for the run going: no run of its own yet",
+    ).toHaveLength(1);
+    expect(asked.done).toBe(false);
     away.abort();
     expect(String(await look)).toMatch(/transcription cancelled/);
     await until(() => whisperJobs().length === 2);
