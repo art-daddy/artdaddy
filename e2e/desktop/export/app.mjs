@@ -22,6 +22,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync,
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { noFileWatcher } from "../../../scripts/qa/exporterVite.mjs";
+
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const root = path.resolve(here, "..", "..", "..");
 
@@ -101,6 +103,7 @@ export async function startPage(apiBase) {
     configFile: path.join(PAGE_ROOT, "vite.config.ts"),
     mode: "development",
     logLevel: "warn",
+    plugins: [noFileWatcher()],
     server: { host: "127.0.0.1", port: PAGE_PORT, strictPort: true, hmr: false, ws: false },
   });
   await server.listen();

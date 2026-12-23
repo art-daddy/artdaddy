@@ -17,6 +17,7 @@ import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { noFileWatcher } from "../../../scripts/qa/exporterVite.mjs";
 import { connectOwnPage } from "../../../scripts/uisweep/lib/appOwner.mjs";
 import { Driver } from "../export/cdp.mjs";
 
@@ -107,7 +108,7 @@ export async function startPage(apiBase, { plugins = [] } = {}) {
     configFile: path.join(root, "vite.config.ts"),
     mode: "development",
     logLevel: "warn",
-    plugins,
+    plugins: [noFileWatcher(), ...plugins],
     server: { host: "127.0.0.1", port: PAGE_PORT, strictPort: true, hmr: false, ws: false },
   });
   await server.listen();

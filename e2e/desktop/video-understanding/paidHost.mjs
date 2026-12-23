@@ -17,6 +17,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { connectPage } from "../export/cdp.mjs";
+import { noFileWatcher } from "../../../scripts/qa/exporterVite.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..", "..", "..");
@@ -138,6 +139,7 @@ const page = await createServer({
   configFile: path.join(root, "vite.config.ts"),
   mode: "development",
   logLevel: "warn",
+  plugins: [noFileWatcher()],
   server: { host: "localhost", port: PAGE_PORT, strictPort: true, hmr: false, ws: false },
 });
 await page.listen();
