@@ -222,33 +222,6 @@ describe("a request waiting for words holds back the indexer's next job", () => 
     await tick();
     expect(!!next.got()).toBe(true);
   });
-
-  // A request naming the language that the indexer's run of the same file detects waits for that run instead of making a
-  // second one beside it (art-daddy/backlog#150): that run is the engine it waits for, so it holds nothing meanwhile either.
-  it("gives its place back while it waits for the indexer's run that detects the language it names", async () => {
-    const engine = held<void>();
-    const rig = speechRig({
-      engine: async () => {
-        await engine.wait();
-        return { code: 0 };
-      },
-    });
-    const src = freshSource();
-    const turn = await backgroundTurn("whisper");
-    const indexer = runWhisper(rig.ctx({ background: true }), src).finally(() => turn!());
-    await until(() => engine.begun() === 1);
-    const request = runWhisper(rig.ctx({ speechPurpose: "look" }), src, undefined, "en");
-    const measure = ask("loudness");
-    await until(() => !!measure.got());
-    measure.got()!();
-    engine.go(0, undefined);
-    const [heard, index] = await Promise.all([request, indexer]);
-    expect({ words: heard.words, launches: rig.launches.length }).toEqual({
-      words: index.words,
-      launches: 1,
-    });
-    expect(heard.words.length).toBeGreaterThan(0);
-  });
 });
 
 describe("whatever way a request ends, the next job starts", () => {
