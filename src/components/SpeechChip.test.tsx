@@ -372,7 +372,7 @@ describe("the popover", () => {
     const note = p.getByText(
       "Slow: this will take a while because speech is running on your processor (no graphics chip the app can use was found) and this PC has only 4 processor cores. Closing other programs helps a little.",
     );
-    expect(note).toHaveClass("text-amber-300");
+    expect(note).toHaveClass("for-person", "border-amber-400");
     expect(p.getByText(CANCEL_NOTE)).toBeInTheDocument();
     expect(p.getByText("48% · about 35 min left")).toBeInTheDocument();
     expect(p.getByText("0.3× (1 min of audio takes about 3 min)")).toBeInTheDocument();

@@ -139,6 +139,7 @@ const CHIP_CODEC: Record<ChipMaker, string> = {
   amd: "h264_amf",
   nvidia: "h264_nvenc",
   intel: "h264_qsv",
+  apple: "h264_videotoolbox",
 };
 
 const once = <T>(make: () => Promise<T>): (() => Promise<T>) => {

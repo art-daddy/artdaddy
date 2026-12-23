@@ -24,9 +24,10 @@ export const PICK_BUTTON =
 export const POPOVER =
   "absolute z-40 rounded-lg border border-edge bg-neutral-900 text-xs leading-4 text-neutral-300 shadow-2xl";
 
-/** The look of a tip beside a choice, or under a bar. */
+/** The look of a tip beside a choice, or under a bar. Its words bring their own size and colour: a sentence for the
+ *  person is for-person, a figure stays small. */
 export const TIP =
-  "pointer-events-none absolute z-[95] rounded-md border border-edge bg-surface text-[11px] leading-4 text-ink shadow-2xl";
+  "pointer-events-none absolute z-[95] rounded-md border border-edge bg-surface shadow-2xl";
 
 const TIP_WIDTH = 200;
 const TIP_GAP = 12;
@@ -242,7 +243,7 @@ export default function ChoiceMenu<T extends string>({
               role="tooltip"
               className={cn(
                 TIP,
-                "w-[200px] p-2.5",
+                "for-person w-[200px] p-2.5",
                 tipAt.above
                   ? "bottom-[calc(100%+6px)] left-0"
                   : "left-[calc(100%+12px)] -translate-y-1/2",

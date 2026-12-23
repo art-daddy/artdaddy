@@ -250,14 +250,14 @@ export default function ChipRow({
           })}
         </div>
       </div>
-      <p data-testid="chip-row-note" className="mt-0.5 pl-[5.75rem] leading-snug">
+      <p data-testid="chip-row-note" className="for-person mt-0.5 pl-[5.75rem] leading-snug">
         {link ? (
           <>
             {shownNote.slice(0, shownNote.length - TRY_AGAIN.length)}
             <button
               type="button"
               onClick={tryAgain}
-              className="underline underline-offset-2 hover:text-neutral-200"
+              className="underline underline-offset-2 hover:text-white"
             >
               {TRY_AGAIN}
             </button>
@@ -267,7 +267,7 @@ export default function ChipRow({
         )}
       </p>
       {hint && (
-        <p data-testid="chip-row-hint" className="mt-1 pl-[5.75rem] leading-snug text-neutral-300">
+        <p data-testid="chip-row-hint" className="for-person mt-1 pl-[5.75rem] leading-snug">
           {hint.text}
         </p>
       )}

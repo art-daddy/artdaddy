@@ -1,6 +1,8 @@
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { HANG_TIMEOUT_MS } from "../test/busyPc";
+
 // The PKCE/loopback exchange this app needs since Clerk's own SDK cannot run inside the Tauri
 // webview at all (its origin is neither the verified web domain nor a browser Clerk trusts):
 // the system browser completes a normal Clerk login on the real artdaddy.app/auth origin, then hands
@@ -1158,40 +1160,46 @@ describe("ensureFreshAccessToken", () => {
   // Only NUMERIC claims date a token. Anything else - a claim missing, written as text, null - must
   // read as "unknown, renew before use", never as a lifetime. `iat` without `exp` would compute NaN,
   // and NaN compares false with everything: that token would never have expired.
-  it("dates a token by its own claims only when both are numbers", async () => {
-    const near = fc.integer({ min: SERVER_NOW - 4000, max: SERVER_NOW + 4000 });
-    const claim = fc.oneof(
-      near,
-      near.map(String),
-      fc.constant(null),
-      fc.boolean(),
-      fc.constant(undefined),
-    );
-    const end = SERVER_NOW + TTL;
-    await fc.assert(
-      fc.asyncProperty(claim, claim, async (iat, exp) => {
-        const payload = Buffer.from(JSON.stringify({ sub: "u", iat, exp })).toString("base64url");
-        const mod = await withToken(`h.${payload}.s`, {});
+  it(
+    "dates a token by its own claims only when both are numbers",
+    async () => {
+      const near = fc.integer({ min: SERVER_NOW - 4000, max: SERVER_NOW + 4000 });
+      const claim = fc.oneof(
+        near,
+        near.map(String),
+        fc.constant(null),
+        fc.boolean(),
+        fc.constant(undefined),
+      );
+      const end = SERVER_NOW + TTL;
+      await fc.assert(
+        fc.asyncProperty(claim, claim, async (iat, exp) => {
+          const payload = Buffer.from(JSON.stringify({ sub: "u", iat, exp })).toString("base64url");
+          const mod = await withToken(`h.${payload}.s`, {});
 
-        await mod.ensureFreshAccessToken();
+          await mod.ensureFreshAccessToken();
 
-        const dated = typeof iat === "number" && typeof exp === "number";
-        const keeps = dated && (exp - iat) * 1000 > MIN;
-        expect(fetchMock.mock.calls.length, `iat ${iat}, exp ${exp}`).toBe(keeps ? 0 : 1);
-      }),
-      {
-        numRuns: 150,
-        examples: [
-          [SERVER_NOW, end],
-          [SERVER_NOW, undefined],
-          [String(SERVER_NOW), end],
-          [SERVER_NOW, String(end)],
-          [String(SERVER_NOW), String(end)],
-          [null, end],
-        ],
-      },
-    );
-  }, 30_000);
+          const dated = typeof iat === "number" && typeof exp === "number";
+          const keeps = dated && (exp - iat) * 1000 > MIN;
+          expect(fetchMock.mock.calls.length, `iat ${iat}, exp ${exp}`).toBe(keeps ? 0 : 1);
+        }),
+        {
+          numRuns: 150,
+          examples: [
+            [SERVER_NOW, end],
+            [SERVER_NOW, undefined],
+            [String(SERVER_NOW), end],
+            [SERVER_NOW, String(end)],
+            [String(SERVER_NOW), String(end)],
+            [null, end],
+          ],
+        },
+      );
+      // A fresh load of the module in every run: it ran past 30 s in the 0.32.0 release lane on a busy PC,
+      // and its last run then spent the next test's token (busyPc.ts).
+    },
+    HANG_TIMEOUT_MS,
+  );
 
   // The stored refresh token is one-time and rotates. Two simultaneous requests finding a spent
   // token must not both spend it: one rotation wins and the other would 401 a valid session.

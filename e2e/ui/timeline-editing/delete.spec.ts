@@ -1,7 +1,42 @@
 // Taking clips out: Delete leaves a gap, Shift+Delete and the menu's Ripple delete close it, a gap can
 // be clicked and deleted, a video's sound goes with it, and a ripple carries the sync-locked tracks
-// along while a released track stays put.
-import { onShippedEngineOnly, expect, onTrack, spans, test, timelineWait } from "./lib/timeline";
+// along while a released track stays put. Deleting the clip a crossfade comes from takes the crossfade
+// with it, and a Delete that is refused says why (art-daddy/backlog#748).
+import {
+  onShippedEngineOnly,
+  expect,
+  onTrack,
+  spans,
+  test,
+  timelineWait,
+  type TimelineRig,
+} from "./lib/timeline";
+
+/** The project notice bar when it is saying a Delete was refused. */
+const refusal = (tl: TimelineRig) =>
+  tl.page.getByRole("status").filter({ hasText: "Couldn't delete" });
+
+/** A picture of the window for the change's review, in the test's output folder. */
+async function picture(tl: TimelineRig, name: string): Promise<void> {
+  await tl.page.screenshot({ path: test.info().outputPath(`${name}.png`) });
+}
+
+/** A crossfade of `frames` into clip `id`, through the editor's own command (setup, not under test). */
+async function crossfadeInto(tl: TimelineRig, id: string, frames: number): Promise<void> {
+  await tl.page.evaluate(
+    async ([clipId, duration]) => {
+      const ed = (
+        window as unknown as {
+          __artdaddyTest: {
+            editor: { getState(): { setTransition(id: string, t: unknown): Promise<void> } };
+          };
+        }
+      ).__artdaddyTest.editor;
+      await ed.getState().setTransition(clipId, { kind: "crossfade", duration });
+    },
+    [id, frames] as const,
+  );
+}
 
 test.describe("timeline: deleting and ripple delete", () => {
   onShippedEngineOnly();
@@ -155,5 +190,101 @@ test.describe("timeline: deleting and ripple delete", () => {
     const after = await tl.changed(released);
     expect(spans(after, "v1")).toEqual([[0, 30]]);
     expect(spans(after, "a1"), "a released track keeps its place").toEqual([[40, 60]]);
+  });
+
+  test("deleting the clip a crossfade comes from removes the crossfade with it; one Undo brings both back", async ({
+    tl,
+  }) => {
+    await tl.start(["bars_2s.mp4"]);
+    const seeded = await tl.seed([
+      { media: "bars_2s.mp4", track: "v1", at: 0, len: 60 },
+      { media: "bars_2s.mp4", track: "v1", at: 60, len: 60 },
+    ]);
+    const [first, second] = onTrack(seeded, "v1");
+    await crossfadeInto(tl, second.id, 15);
+    const before = await tl.saved(
+      (d) => !!onTrack(d, "v1")[1]?.transition_in,
+      "the crossfade is saved on the second clip",
+    );
+    const widget = tl.page.getByRole("separator", { name: "transition resize end" });
+    await expect(widget).toBeVisible();
+    await picture(tl, "1-crossfade-before-delete");
+
+    await tl.clickClip(first.id);
+    await tl.press("Delete");
+    const after = await tl.changed(before);
+    expect(
+      onTrack(after, "v1").map((c) => [
+        c.id,
+        c.timeline_in,
+        c.timeline_out,
+        c.transition_in ?? null,
+      ]),
+    ).toEqual([[second.id, 60, 120, null]]);
+    await expect(tl.clip(first.id)).toHaveCount(0);
+    await expect(widget).toHaveCount(0);
+    await expect(refusal(tl)).toHaveCount(0);
+    await picture(tl, "2-crossfade-source-deleted");
+
+    await tl.press("Mod+z");
+    await tl.savedAs(before, "one Undo restores the clip and its crossfade");
+  });
+
+  test("Delete and Shift+Delete on a locked track are refused and say why; the clip stays selected", async ({
+    tl,
+  }) => {
+    await tl.start(["bars_2s.mp4"]);
+    await tl.seed([
+      { media: "bars_2s.mp4", track: "v1", at: 0, len: 30 },
+      { media: "bars_2s.mp4", track: "v1", at: 30, len: 30 },
+    ]);
+    const lock = await tl.trackButton("v1", "lock");
+    await lock.click();
+    const locked = await tl.saved((d) => d.tracks?.[0]?.locked === true, "the lock is saved");
+    const [first] = onTrack(locked, "v1");
+    await tl.clickClip(first.id);
+    await expect.poll(async () => (await tl.ui()).selectedIds).toEqual([first.id]);
+
+    await tl.press("Delete");
+    await expect(refusal(tl)).toContainText(
+      "Couldn't delete: track v1 is locked. Unlock it to delete its clips.",
+    );
+    await picture(tl, "3-delete-refused-locked-track");
+    expect((await tl.ui()).selectedIds).toEqual([first.id]);
+    await tl.savedAs(locked, "the refused Delete wrote nothing");
+    await expect(tl.clip(first.id)).toBeVisible();
+
+    await refusal(tl).getByRole("button", { name: "Dismiss" }).click();
+    await expect(refusal(tl)).toHaveCount(0);
+    await tl.press("Shift+Delete");
+    await expect(refusal(tl)).toContainText("Couldn't delete: track v1 is locked.");
+    await tl.savedAs(locked, "the refused Shift+Delete wrote nothing");
+  });
+
+  test("Delete on a gap that a sync-locked track can't close up around is refused and says why; the gap stays selected", async ({
+    tl,
+  }) => {
+    await tl.start(["bars_2s.mp4"]);
+    const v2 = await tl.addTrack("video");
+    // v2 follows ripple edits (sync lock, on by default): closing v1's gap would slide its second clip
+    // back onto its first.
+    const before = await tl.seed([
+      { media: "bars_2s.mp4", track: "v1", at: 0, len: 30 },
+      { media: "bars_2s.mp4", track: "v1", at: 50, len: 30 },
+      { media: "bars_2s.mp4", track: v2, at: 25, len: 30 },
+      { media: "bars_2s.mp4", track: v2, at: 60, len: 15 },
+    ]);
+    await tl.clickLane("v1", 40);
+    const gap = tl.page.getByTestId("gap-selection");
+    await expect(gap).toHaveAttribute("data-start", "30");
+    await expect(gap).toHaveAttribute("data-end", "50");
+
+    await tl.press("Delete");
+    await expect(refusal(tl)).toContainText(
+      `Couldn't delete: closing the gap would make clips overlap on track ${await tl.label(v2)}, which follows ripple edits (sync lock). Release its sync lock or make room on it first.`,
+    );
+    await picture(tl, "4-gap-delete-refused-sync-lock");
+    await expect(gap).toBeVisible();
+    await tl.savedAs(before, "the refused Delete wrote nothing");
   });
 });

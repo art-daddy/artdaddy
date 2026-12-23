@@ -32,6 +32,9 @@ export interface ToolRunOptions {
   trace?: ToolTrace;
   exportMode?: ClientToolContext["exportMode"];
   exportRoute?: ClientToolContext["exportRoute"];
+  /** Where an outside agent's call says how far it is (mcp/bridge.ts): it has no row in the chat, but the
+   *  bridge keeps the agent's wait alive while the call moves. An in-app call's progress goes to its row. */
+  progress?: ClientToolContext["progress"];
 }
 
 /** A tool runtime bound to ONE project. The agent runner captures the host for
@@ -154,7 +157,7 @@ class ProjectToolHost implements ToolHost {
     options: ToolRunOptions,
     trace: ToolTrace,
   ): Promise<unknown> {
-    const { signal, origin, exportMode, exportRoute, surface } = options;
+    const { signal, origin, exportMode, exportRoute, surface, progress } = options;
     await this.ready;
     if (!this.has(name)) return { ok: false, error: `unknown agent tool: ${name}` };
     this.currentOrigin = origin;
@@ -177,10 +180,20 @@ class ProjectToolHost implements ToolHost {
             exportMode,
             surface,
             exportRoute,
+            progress,
           ),
         );
       }
-      return await this.runTool(name, args, trace, signal, exportMode, surface, exportRoute);
+      return await this.runTool(
+        name,
+        args,
+        trace,
+        signal,
+        exportMode,
+        surface,
+        exportRoute,
+        progress,
+      );
     } catch (e) {
       // The job scope refused admission because the project began closing — report a clean tool
       // failure rather than reject the turn (the registry path already returns { ok:false } too).
@@ -201,18 +214,22 @@ class ProjectToolHost implements ToolHost {
     exportMode?: ClientToolContext["exportMode"],
     surface?: ToolRunOptions["surface"],
     exportRoute?: ClientToolContext["exportRoute"],
+    progress?: ToolRunOptions["progress"],
   ): Promise<unknown> {
     this.currentSignal = signal;
     this.currentExportMode = exportMode;
     this.currentExportRoute = exportRoute;
     this.currentSurface = surface;
     this.currentLook = (report) => recordLook(report, trace.callId ?? "", trace.context);
-    // Only the in-app chat shows a call's row; an outside agent's call has none to update.
+    // Only the in-app chat shows a call's row; an outside agent's call has none to update, and its progress
+    // goes only where the bridge asked (the wait for its answer, mcp/bridge.ts).
     const callId = trace.callId ?? "";
     this.currentProgress =
       surface === "app" && callId
-        ? (progress) => useLiveWait.getState().callProgress(callId, progress)
-        : undefined;
+        ? (told) => useLiveWait.getState().callProgress(callId, told)
+        : surface === "mcp"
+          ? progress
+          : undefined;
     this.currentCall = { tool: name, callId: trace.callId ?? "", labels: trace.context };
     try {
       return await this.registry.run(name, args, trace.context, trace);

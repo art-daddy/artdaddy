@@ -70,6 +70,15 @@ body {
 }
 
 @layer components {
+  /* A sentence written for the person (what happened to their work, its state, what to do next) is drawn in the
+     reply's normal white letters; small grey is only for text meant for the agent, internal or thinking (the
+     owner's rule of 19 Dec). Put no size, colour or opacity utility beside it: a utility wins over this layer, and
+     src/components/forPerson.guard.test.ts fails on any such combination. A failure or warning keeps its colour
+     on an edge (border-l-2 border-red-400 pl-2), never on the words. */
+  .for-person {
+    @apply text-sm text-neutral-200;
+  }
+
   /* Library thumbnails: 2 columns in a narrow pane, 3, then 4 once it is dragged wide —
      driven by the PANE's width, not the window's, so Tailwind's viewport breakpoints are
      the wrong tool. The track minimum reads outward: 96px normally; `min(…, 50% - 3px)`

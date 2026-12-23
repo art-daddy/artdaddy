@@ -65,7 +65,7 @@ adjacent entries cannot skip one and saved keys need not be enumerable object pr
 | `agent/` | The client side of the orchestrator turn loop (SSE stream, message compose, tool dispatch). |
 | `store/` | App/UI state stores (editor view state, projects, chat/session, indexing). |
 | `api/` | Typed cloud HTTP/SSE client (auth, ai, usage, feedback, config). |
-| `billing/` | The plans screen (plans, credits, top-ups, plan changes), its store and parsers, and the way back from a payment page. Mounted only while the server says billing is open for the account. |
+| `billing/` | The Credits screen (plans, credits, top-ups, plan changes), its store and parsers, and the way back from a payment page. Mounted only while the server says billing is open for the account. |
 | `components/` | React UI (shell, timeline editor, inspector, preview canvas, chat, menus). |
 | `lib/`, `platform/`, `observability/`, `types/`, `test/` | Desktop/file helpers, capability detection, Sentry, shared types, test fixtures. |
 
@@ -392,12 +392,14 @@ says exactly so, and each belonging to the server that said it and the account i
 sign-in starts or completes, the session is found gone, or the app is pointed at another server, and a
 reply sent under an older number opens nothing.
 
-`billing` (`live` or `test`) grants billing (`src/billing/session.ts`): the plans screen, the plans entry
-in the account menu and on the profile page, and the plans offer where credits run out. Billing work
-(a `/billing` request, the plans screen's state, a purchase's request id, a payment page opened, the
-reads a window focus or a timer starts, a request to bring the plans screen forward) captures the grant
+`billing` (`live` or `test`) grants billing (`src/billing/session.ts`): the Credits screen, its entry
+in the account menu and on the profile page, and the way to it where credits run out. The screen has one
+name, `PLANS_SCREEN` in `src/lib/outOfCredits.ts`: its title, its entries, the sentences that point at it
+and their tests all use that constant, never the words. Billing work
+(a `/billing` request, the Credits screen's state, a purchase's request id, a payment page opened, the
+reads a window focus or a timer starts, a request to bring the Credits screen forward) captures the grant
 when it starts and checks it again right before its side effect, after its last await; when the grant
-ends, the screen and its store empty at once and the app leaves the plans screen. Without the grant the
+ends, the screen and its store empty at once and the app leaves the Credits screen. Without the grant the
 app shows, asks, writes and opens nothing of billing, exactly as before billing existed: checked against
 a frozen record of the code before billing (`src/billing/billingOff.test.tsx` and
 `src/billing/__fixtures__/billingOff.baseline.json`, rewritten only by an explicit command for an
@@ -412,7 +414,7 @@ asked for the hash, and a read whose permission ends before it reaches the deskt
 hash is read again for each account and server that asks; neither side keeps it past a change. Payment pages open in the person's browser only for links the billing link rule
 allows (`src/billing/linkPolicy.ts`, the same rule `src-tauri/src/billing_links.rs` applies on the
 desktop, both run against one table of cases): the payment provider's hosted pages and four pages of
-our own site. While billing is open, `artdaddy://billing/return` brings the plans screen forward and
+our own site. While billing is open, `artdaddy://billing/return` brings the Credits screen forward and
 never reaches the sign-in handler; while it is off, the link goes where it always went.
 
 ---

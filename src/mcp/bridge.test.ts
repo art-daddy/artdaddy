@@ -3,6 +3,7 @@
 // The contract is the REAL bundled one, not a stand-in: what an external agent receives is the
 // committed catalog, and a substitute catalog would agree with itself while the shipped file was
 // empty or names-only — the exact regression bundling was meant to end.
+import fc from "fast-check";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { WITHDRAWN_TOOLS } from "../contract/withdrawn";
 
@@ -568,4 +569,153 @@ describe("MCP trace delivery", () => {
       ["unknown", "", "", "mcp"],
     ]);
   }, 15_000);
+});
+
+// Rust's wait for an outside agent's call runs from the call's last word of how far it is (src-tauri/src/mcp.rs), so a
+// folder import that keeps moving is waited on (backlog#747). What crosses is at most one report a second, none more than a
+// second behind the count, and the end of a count at once.
+describe("a call's progress on its way to Rust", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  const files = (done: number, total = 255) => ({ done, total, unit: "files" as const });
+
+  /** A sink over a fake clock, and what it sent, with when (ms from its start). `send` stands for the crossing itself. */
+  async function sink(send?: () => unknown) {
+    const { progressToRust, PROGRESS_EVERY_MS } = await import("./bridge");
+    vi.useFakeTimers();
+    const start = Date.now();
+    const sent: Array<{ at: number; done: number; total: number; unit: string; work?: number }> =
+      [];
+    const tell = progressToRust((p) => {
+      sent.push({ at: Date.now() - start, ...p });
+      return (send ? send() : Promise.resolve()) as Promise<unknown>;
+    });
+    return { tell, sent, every: PROGRESS_EVERY_MS };
+  }
+
+  it("sends a folder's first file at once, then the latest count each second, and its last file at once", async () => {
+    const { tell, sent, every } = await sink();
+    tell(files(0));
+    for (let done = 1; done <= 25; done++) {
+      await vi.advanceTimersByTimeAsync(100);
+      tell(files(done));
+    }
+    await vi.advanceTimersByTimeAsync(300);
+    tell(files(255));
+    await vi.advanceTimersByTimeAsync(5 * every);
+    expect(sent.map((s) => [s.at, s.done])).toEqual([
+      [0, 0],
+      [every, 9],
+      [2 * every, 19],
+      [2_800, 255],
+    ]);
+  });
+
+  it("sends nothing that is not a count, and whole numbers of what is", async () => {
+    const { tell, sent } = await sink();
+    for (const [done, total] of [
+      [0, 0],
+      [-1, 5],
+      [6, 5],
+      [Number.NaN, 5],
+      [1, Number.NaN],
+      [1, Number.POSITIVE_INFINITY],
+      [0.5, 0.9],
+    ])
+      tell(files(done, total));
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(sent).toEqual([]);
+    tell({ done: 2.7, total: 9.9, unit: "frames" });
+    expect(sent).toEqual([{ at: 5_000, done: 2, total: 9, unit: "frames" }]);
+  });
+
+  // review-230 F4: one film can hash for longer than Rust waits while the count of files stands still, so what the call
+  // has done inside a file (the bytes an import has hashed) crosses with the count.
+  it("sends the work done with the count, as a whole number, and no work that is not one", async () => {
+    const { tell, sent } = await sink();
+    tell({ ...files(1, 2), work: 1_048_576.7 });
+    for (const work of [-1, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 60]) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      tell({ ...files(1, 2), work });
+    }
+    expect(sent).toEqual([
+      { at: 0, done: 1, total: 2, unit: "files", work: 1_048_576 },
+      { at: 5_000, done: 1, total: 2, unit: "files" },
+      { at: 10_000, done: 1, total: 2, unit: "files" },
+      { at: 15_000, done: 1, total: 2, unit: "files" },
+      { at: 20_000, done: 1, total: 2, unit: "files" },
+    ]);
+    expect(sent.slice(1).some((s) => "work" in s)).toBe(false);
+  });
+
+  it("never throws into the call, whether sending throws or fails later", async () => {
+    for (const send of [
+      () => {
+        throw new Error("the window is gone");
+      },
+      () => Promise.reject(new Error("the call has ended")),
+    ]) {
+      const { tell, sent } = await sink(send);
+      expect(() => {
+        tell(files(0));
+        tell(files(1)); // held, and sent from the timer below
+        tell(files(2));
+      }).not.toThrow();
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(() => tell(files(255))).not.toThrow();
+      expect(sent.map((s) => s.done)).toEqual([0, 2, 255]);
+      vi.useRealTimers();
+    }
+  });
+
+  it("whatever the timing: one report a second at most but for the end, none more than a second behind, in order", async () => {
+    const { progressToRust, PROGRESS_EVERY_MS: every } = await import("./bridge");
+    const steps = fc.array(
+      fc.record({ gap: fc.integer({ min: 0, max: 2_500 }), more: fc.integer({ min: 0, max: 3 }) }),
+      { minLength: 1, maxLength: 40 },
+    );
+    await fc.assert(
+      fc.asyncProperty(steps, async (plan) => {
+        vi.useFakeTimers();
+        try {
+          const start = Date.now();
+          const total = 1 + plan.reduce((n, s) => n + s.more, 0);
+          const sent: Array<{ at: number; done: number }> = [];
+          const told: Array<{ at: number; done: number }> = [];
+          const tell = progressToRust(async (p) => {
+            sent.push({ at: Date.now() - start, done: p.done });
+          });
+          const say = (done: number) => {
+            told.push({ at: Date.now() - start, done });
+            tell({ done, total, unit: "files" });
+          };
+          let done = 0;
+          for (const { gap, more } of plan) {
+            await vi.advanceTimersByTimeAsync(gap);
+            done = Math.min(total - 1, done + more);
+            say(done);
+          }
+          await vi.advanceTimersByTimeAsync(every / 2);
+          say(total);
+          await vi.advanceTimersByTimeAsync(3 * every);
+
+          for (let i = 1; i < sent.length; i++) {
+            expect(sent[i].done).toBeGreaterThanOrEqual(sent[i - 1].done);
+            if (sent[i].done !== total)
+              expect(sent[i].at - sent[i - 1].at).toBeGreaterThanOrEqual(every);
+          }
+          for (const t of told)
+            expect(
+              sent.some((s) => s.at >= t.at && s.at <= t.at + every && s.done >= t.done),
+              JSON.stringify({ t, sent }),
+            ).toBe(true);
+          expect(sent.at(-1)).toEqual(told.at(-1));
+        } finally {
+          vi.useRealTimers();
+        }
+      }),
+      { numRuns: 150 },
+    );
+  });
 });

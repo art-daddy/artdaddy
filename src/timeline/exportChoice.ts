@@ -5,7 +5,6 @@
 // estimates for each way) and never lets a failing lookup fail an export.
 import type { GraphicsAdapter } from "../platform/host";
 import { exportFlag } from "../api/exportFlags";
-import type { ExportEncoderKind } from "../api/exportVocabulary";
 import {
   findChip,
   takeChipTestEvents,
@@ -14,17 +13,22 @@ import {
   type ChipVerdict,
 } from "./chipTest";
 import {
+  CHIP_MAKERS,
   chooseEncoder,
   sizeClassOf,
   type ChipMaker,
+  type EncoderChoice,
+  type EncoderKind,
   type ModeReason,
   type ModeRequest,
 } from "./exportEncoder";
 import {
   deliveredPicture,
   estimateForDialog,
+  extraThreadsSwitchedOn,
   promiseLineOf,
   promiseMultipleOf,
+  type DialogEstimate,
   type ExportCalibration,
   type ExportMode,
   type ExportQuality,
@@ -58,8 +62,9 @@ export interface ChoiceInput {
 
 /** What an export records about how its encoder was chosen: plain data, kept with the plan, the job and the report. */
 export interface ChoiceFacts {
-  /** The encoder that runs, in the report's own words. */
-  readonly encoder: ExportEncoderKind;
+  /** The encoder that runs, in the report's own words (a maker the server's report does not list yet is left out of the
+   *  report: exportQueue.ts). */
+  readonly encoder: EncoderKind;
   /** The chip that has proven itself at this picture size, whether or not this export uses it. */
   readonly chip?: ChipMaker;
   readonly reason: ModeReason;
@@ -90,6 +95,17 @@ export interface ExportEncoderDecision {
   readonly fullGuessed: boolean;
   readonly tests: readonly ChipTestEvent[];
   readonly facts: ChoiceFacts;
+  /** The choice the same rule makes on the threads the streamed final's x264 ran before art-daddy/backlog#596, which is what it makes while a
+   *  switch of the four threads is off (exportOptions.ts `extraThreadsSwitchedOn`): made only while they are on, and only where it is another
+   *  (the faster setting, the reason, or the estimate its facts record). An export the app moves to those threads after this choice takes it,
+   *  so it runs what an export started with the switch off runs: because a switch turned off (render.ts `rebuildSwitchedOff`), because the
+   *  planner does not keep the four threads for it (render.ts `planned`), or because it is built frugal, by the planner or for the app's own
+   *  restart after a memory stop (render.ts `choiceOnItsThreads`, where the choice made on four threads is x264's normal setting). */
+  readonly before?: {
+    readonly faster?: true;
+    readonly reason: ModeReason;
+    readonly facts: ChoiceFacts;
+  };
 }
 
 /** `task`, or `fallback` once `signal` fires or `ms` has passed. The task is left to finish: it is shared. */
@@ -149,29 +165,54 @@ export async function decideExportEncoder(
         chip: chip.maker,
       })
     : null;
-  const choice = chooseEncoder({
-    request: input.request,
-    chip: chip?.maker ?? null,
-    chipDefaultOn: exportFlag("chip_default"),
-    fasterX264On: exportFlag("faster_x264"),
-    fullSeconds: full.seconds,
-    fullMeasured: !full.guessed,
-    fastSeconds: fast?.seconds ?? null,
-    durationSeconds: input.workload.durationSeconds,
-    promiseMultiple: promiseMultipleOf(promiseLineOf(input.workload)),
-  });
-  const onChip =
-    choice.encoder === "amd" || choice.encoder === "nvidia" || choice.encoder === "intel";
+  const choose = (estimate: DialogEstimate) =>
+    chooseEncoder({
+      request: input.request,
+      chip: chip?.maker ?? null,
+      chipDefaultOn: exportFlag("chip_default"),
+      fasterX264On: exportFlag("faster_x264"),
+      fullSeconds: estimate.seconds,
+      fullMeasured: !estimate.guessed,
+      fastSeconds: fast?.seconds ?? null,
+      durationSeconds: input.workload.durationSeconds,
+      promiseMultiple: promiseMultipleOf(promiseLineOf(input.workload)),
+    });
+  const choice = choose(full);
+  const onChip = (CHIP_MAKERS as readonly string[]).includes(choice.encoder);
   const used = onChip && chip ? chip : null;
-  const facts: ChoiceFacts = {
-    encoder: choice.encoder,
+  const factsOf = (picked: EncoderChoice, estimate: DialogEstimate): ChoiceFacts => ({
+    encoder: picked.encoder,
     ...(chip ? { chip: chip.maker } : {}),
-    reason: choice.reason,
-    ...(full.seconds !== null ? { fullSeconds: full.seconds } : {}),
+    reason: picked.reason,
+    ...(estimate.seconds !== null ? { fullSeconds: estimate.seconds } : {}),
     ...(fast?.seconds != null ? { fastSeconds: fast.seconds } : {}),
     tests,
     ...(used ? { adapter: used.adapter } : {}),
-  };
+  });
+  const facts = factsOf(choice, full);
+  // The same rule on the threads before art-daddy/backlog#596, for an export the switches turn back to them after this choice. Whether the chip
+  // is used never reads the processor's estimate (`chooseEncoder`), so the two choices differ only on the processor: its preset and its facts.
+  const fullBefore =
+    !onChip && extraThreadsSwitchedOn()
+      ? estimateForDialog(input.workload, { ...settings, mode: "quality" }, input.history, {
+          threadsBefore: true,
+        })
+      : null;
+  const choiceBefore = fullBefore ? choose(fullBefore) : null;
+  const before =
+    fullBefore &&
+    choiceBefore &&
+    !(CHIP_MAKERS as readonly string[]).includes(choiceBefore.encoder) &&
+    (choiceBefore.encoder !== choice.encoder ||
+      choiceBefore.reason !== choice.reason ||
+      choiceBefore.preset !== choice.preset ||
+      fullBefore.seconds !== full.seconds)
+      ? {
+          ...(choiceBefore.preset === "veryfast" ? { faster: true as const } : {}),
+          reason: choiceBefore.reason,
+          facts: factsOf(choiceBefore, fullBefore),
+        }
+      : null;
   return {
     mode: used ? "fast" : "quality",
     ...(used ? { chip: used.maker } : {}),
@@ -184,5 +225,6 @@ export async function decideExportEncoder(
     fullGuessed: full.guessed,
     tests,
     facts,
+    ...(before ? { before } : {}),
   };
 }

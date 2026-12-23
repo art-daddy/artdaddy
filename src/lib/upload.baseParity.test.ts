@@ -53,7 +53,12 @@ function holding(bytes: number[]) {
     writeBytesAtomic: async () => {},
     readBytes: async () => new Uint8Array(bytes),
     exists: async (p: string) => catalog.has(p),
-    readText: async (p: string) => catalog.get(p) ?? "",
+    existsSure: async (p: string) => catalog.has(p),
+    readText: async (p: string) => {
+      const text = catalog.get(p);
+      if (text === undefined) throw new Error(`ENOENT ${p}`);
+      return text;
+    },
     writeText: async (p: string, c: string) => void catalog.set(p, c),
     writeTextAtomic: async (p: string, c: string) => {
       catalog.set(p, c);

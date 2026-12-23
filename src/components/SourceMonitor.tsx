@@ -155,13 +155,13 @@ export default function SourceMonitor({ mediaRef }: { mediaRef: string }) {
         {url === null ? (
           <p className="text-xs text-neutral-600">Loading…</p>
         ) : url === "" ? (
-          <p className="text-xs text-neutral-600">Couldn't resolve this file.</p>
+          <p className="for-person">Couldn't resolve this file.</p>
         ) : kind === "video" || kind === "audio" ? (
           <AVPlayer key={url} url={url} kind={kind} />
         ) : kind === "image" ? (
           <img key={url} src={url} alt={name} className="max-h-full max-w-full object-contain" />
         ) : (
-          <p className="text-xs text-neutral-600">No preview for this file type.</p>
+          <p className="for-person">No preview for this file type.</p>
         )}
       </div>
     </div>

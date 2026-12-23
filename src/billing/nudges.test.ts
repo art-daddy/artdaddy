@@ -50,6 +50,7 @@ const makePlan = (key: string, rank: number, credits: number, cents: number): Pl
   monthly_credits: credits,
   price_cents: cents,
   launch_price_cents: null,
+  includes: [],
 });
 
 const SMALL_TOPUP: TopupInfo = {
@@ -132,6 +133,7 @@ describe("breakEvenCredits", () => {
     monthly_credits: fc.integer({ min: 0, max: 100_000 }),
     price_cents: fc.integer({ min: 0, max: 100_000 }),
     launch_price_cents: fc.constant(null),
+    includes: fc.constant([]),
   });
 
   it("is above what the plan already includes and is the cost-parity point, for any prices and rate (property)", () => {

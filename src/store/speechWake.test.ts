@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
+import { HANG_TIMEOUT_MS } from "../test/busyPc";
 import type { TranscriptFailureReason } from "../tools/speechFailure";
 import {
   BATCH_DEADLINE_MS,
@@ -747,147 +748,153 @@ const livePairs = (model: Model): Array<[number, number]> =>
 const chatOf = (chat: string): number => CHATS.findIndex((c) => modelChat(c) === chat);
 
 describe("the registry against an independent statement of its rules", () => {
-  it("agrees on every release, count and view over random sequences of events", () => {
-    // The generator must actually reach the interesting states, or agreement proves nothing.
-    const reached = { releases: 0, withWords: 0, withExpired: 0, withFailed: 0 };
-    fc.assert(
-      fc.property(fc.array(step, { minLength: 5, maxLength: 80, size: "max" }), (steps) => {
-        const reg = new WakeRegistry();
-        const model = new Model(BATCH_DEADLINE_MS);
-        const unresolved: Array<{ id: string; chat: string; exec: number }> = [];
-        const lastExec = new Map<number, number>();
-        let now = 1_000;
-        let held = new Set<string>(); // batches released and not yet resolved, before this step
-        for (const s of steps) {
-          now += s.dt;
-          let got: Release[] = [];
-          let want: MRelease[] = [];
-          switch (s.op) {
-            case "begin": {
-              const ci = s.a % CHATS.length;
-              // Turns are numbered in the order they begin; now and then one is not (a reopened project restarts at 1).
-              const exec = s.b % 6 === 0 ? 1 + (s.c % 3) : (lastExec.get(ci) ?? 0) + 1;
-              lastExec.set(ci, exec);
-              reg.beginTurn(CHATS[ci], exec);
-              model.begin(CHATS[ci], exec);
-              break;
-            }
-            case "register": {
-              const live = livePairs(model);
-              const [ci, exec] =
-                live.length && s.b % 10 !== 0
-                  ? live[s.a % live.length]
-                  : [s.a % CHATS.length, 1 + (s.c % 3)];
-              const k = s.c % 4;
-              const f = Math.floor(s.c / 4) % 4;
-              const window = WINDOWS[(s.a + s.b) % WINDOWS.length];
-              got = reg.register(
-                {
-                  ...CHATS[ci],
-                  exec,
-                  key: `k${k}`,
-                  source: `f${f}`,
-                  ref: `ref-k${k}`,
-                  audioS: 10,
-                  window: span(window),
-                },
-                now,
-              );
-              want = model.register(CHATS[ci], exec, `k${k}`, `f${f}`, window, now);
-              break;
-            }
-            case "settle": {
-              const pending = model.entries.filter((e) => e.state === "pending");
-              const known =
-                pending.length > 0 && s.b % 10 !== 0 ? pending[s.a % pending.length] : null;
-              const ci = known ? chatOf(known.chat) : s.a % CHATS.length;
-              const key = known ? known.key : `k${s.c % 4}`;
-              const outcome =
-                s.kind === "failed"
-                  ? ({ kind: "failed", reason: s.reason } as const)
-                  : ({ kind: s.kind } as const);
-              got = reg.settle(CHATS[ci], key, outcome, now);
-              want = model.settle(CHATS[ci], key, s.kind, s.reason, now);
-              break;
-            }
-            case "fetched": {
-              const any =
-                model.entries.length > 0 && s.b % 5 !== 0
-                  ? model.entries[s.a % model.entries.length]
-                  : null;
-              const ci = any ? chatOf(any.chat) : s.a % CHATS.length;
-              const source = any ? any.source : `f${s.c % 4}`;
-              const read = WINDOWS[(s.b + s.c) % WINDOWS.length];
-              got = reg.fetched(CHATS[ci], source, now, span(read));
-              want = model.fetched(CHATS[ci], source, read, now);
-              break;
-            }
-            case "end": {
-              const live = livePairs(model);
-              const [ci, exec] =
-                live.length && s.b % 10 !== 0
-                  ? live[s.a % live.length]
-                  : [s.a % CHATS.length, 1 + (s.c % 3)];
-              got = reg.endTurn(CHATS[ci], exec, s.how, now);
-              want = model.end(CHATS[ci], exec, s.how, now);
-              break;
-            }
-            case "tick":
-              got = reg.tick(now);
-              want = model.tick(now);
-              break;
-            case "drop": {
-              const ci = s.a % CHATS.length;
-              const session = s.all ? undefined : CHATS[ci].session;
-              expect(reg.dropChat(CHATS[ci].dir, session)).toBe(
-                model.dropChat(CHATS[ci].dir, session),
-              );
-              break;
-            }
-            case "resolve": {
-              const next = unresolved.shift();
-              if (next) {
-                reg.resolve(next.id);
-                model.resolve(next.chat, next.exec);
+  it(
+    "agrees on every release, count and view over random sequences of events",
+    () => {
+      // The generator must actually reach the interesting states, or agreement proves nothing.
+      const reached = { releases: 0, withWords: 0, withExpired: 0, withFailed: 0 };
+      fc.assert(
+        fc.property(fc.array(step, { minLength: 5, maxLength: 80, size: "max" }), (steps) => {
+          const reg = new WakeRegistry();
+          const model = new Model(BATCH_DEADLINE_MS);
+          const unresolved: Array<{ id: string; chat: string; exec: number }> = [];
+          const lastExec = new Map<number, number>();
+          let now = 1_000;
+          let held = new Set<string>(); // batches released and not yet resolved, before this step
+          for (const s of steps) {
+            now += s.dt;
+            let got: Release[] = [];
+            let want: MRelease[] = [];
+            switch (s.op) {
+              case "begin": {
+                const ci = s.a % CHATS.length;
+                // Turns are numbered in the order they begin; now and then one is not (a reopened project restarts at 1).
+                const exec = s.b % 6 === 0 ? 1 + (s.c % 3) : (lastExec.get(ci) ?? 0) + 1;
+                lastExec.set(ci, exec);
+                reg.beginTurn(CHATS[ci], exec);
+                model.begin(CHATS[ci], exec);
+                break;
               }
-              break;
+              case "register": {
+                const live = livePairs(model);
+                const [ci, exec] =
+                  live.length && s.b % 10 !== 0
+                    ? live[s.a % live.length]
+                    : [s.a % CHATS.length, 1 + (s.c % 3)];
+                const k = s.c % 4;
+                const f = Math.floor(s.c / 4) % 4;
+                const window = WINDOWS[(s.a + s.b) % WINDOWS.length];
+                got = reg.register(
+                  {
+                    ...CHATS[ci],
+                    exec,
+                    key: `k${k}`,
+                    source: `f${f}`,
+                    ref: `ref-k${k}`,
+                    audioS: 10,
+                    window: span(window),
+                  },
+                  now,
+                );
+                want = model.register(CHATS[ci], exec, `k${k}`, `f${f}`, window, now);
+                break;
+              }
+              case "settle": {
+                const pending = model.entries.filter((e) => e.state === "pending");
+                const known =
+                  pending.length > 0 && s.b % 10 !== 0 ? pending[s.a % pending.length] : null;
+                const ci = known ? chatOf(known.chat) : s.a % CHATS.length;
+                const key = known ? known.key : `k${s.c % 4}`;
+                const outcome =
+                  s.kind === "failed"
+                    ? ({ kind: "failed", reason: s.reason } as const)
+                    : ({ kind: s.kind } as const);
+                got = reg.settle(CHATS[ci], key, outcome, now);
+                want = model.settle(CHATS[ci], key, s.kind, s.reason, now);
+                break;
+              }
+              case "fetched": {
+                const any =
+                  model.entries.length > 0 && s.b % 5 !== 0
+                    ? model.entries[s.a % model.entries.length]
+                    : null;
+                const ci = any ? chatOf(any.chat) : s.a % CHATS.length;
+                const source = any ? any.source : `f${s.c % 4}`;
+                const read = WINDOWS[(s.b + s.c) % WINDOWS.length];
+                got = reg.fetched(CHATS[ci], source, now, span(read));
+                want = model.fetched(CHATS[ci], source, read, now);
+                break;
+              }
+              case "end": {
+                const live = livePairs(model);
+                const [ci, exec] =
+                  live.length && s.b % 10 !== 0
+                    ? live[s.a % live.length]
+                    : [s.a % CHATS.length, 1 + (s.c % 3)];
+                got = reg.endTurn(CHATS[ci], exec, s.how, now);
+                want = model.end(CHATS[ci], exec, s.how, now);
+                break;
+              }
+              case "tick":
+                got = reg.tick(now);
+                want = model.tick(now);
+                break;
+              case "drop": {
+                const ci = s.a % CHATS.length;
+                const session = s.all ? undefined : CHATS[ci].session;
+                expect(reg.dropChat(CHATS[ci].dir, session)).toBe(
+                  model.dropChat(CHATS[ci].dir, session),
+                );
+                break;
+              }
+              case "resolve": {
+                const next = unresolved.shift();
+                if (next) {
+                  reg.resolve(next.id);
+                  model.resolve(next.chat, next.exec);
+                }
+                break;
+              }
             }
+            const byBatch = (a: MRelease, b: MRelease): number => (a.batch < b.batch ? -1 : 1);
+            expect(got.map(normalise).sort(byBatch)).toEqual([...want].sort(byBatch));
+            for (const g of got) {
+              // A batch is released once: nothing released again while it is still held.
+              expect(held.has(g.batchId)).toBe(false);
+              unresolved.push({ id: g.batchId, chat: modelChat(g), exec: g.exec });
+              reached.releases++;
+              if (g.landed.length) reached.withWords++;
+              if (g.expired) reached.withExpired++;
+              if (g.failed.length) reached.withFailed++;
+            }
+            held = new Set(
+              model.batches
+                .filter((b) => b.phase === "released")
+                .map(
+                  (b) => unresolved.find((u) => u.chat === b.chat && u.exec === b.exec)?.id ?? "",
+                )
+                .filter(Boolean),
+            );
+            for (const c of CHATS) {
+              const v = reg.view(c);
+              const m = model.view(c);
+              expect({
+                total: v.total,
+                done: v.done,
+                pending: v.pending.map((e) => e.key).sort(),
+                readyUnread: v.readyUnread,
+              }).toEqual(m);
+            }
+            expect(reg.size()).toBe(model.entries.length);
           }
-          const byBatch = (a: MRelease, b: MRelease): number => (a.batch < b.batch ? -1 : 1);
-          expect(got.map(normalise).sort(byBatch)).toEqual([...want].sort(byBatch));
-          for (const g of got) {
-            // A batch is released once: nothing released again while it is still held.
-            expect(held.has(g.batchId)).toBe(false);
-            unresolved.push({ id: g.batchId, chat: modelChat(g), exec: g.exec });
-            reached.releases++;
-            if (g.landed.length) reached.withWords++;
-            if (g.expired) reached.withExpired++;
-            if (g.failed.length) reached.withFailed++;
-          }
-          held = new Set(
-            model.batches
-              .filter((b) => b.phase === "released")
-              .map((b) => unresolved.find((u) => u.chat === b.chat && u.exec === b.exec)?.id ?? "")
-              .filter(Boolean),
-          );
-          for (const c of CHATS) {
-            const v = reg.view(c);
-            const m = model.view(c);
-            expect({
-              total: v.total,
-              done: v.done,
-              pending: v.pending.map((e) => e.key).sort(),
-              readyUnread: v.readyUnread,
-            }).toEqual(m);
-          }
-          expect(reg.size()).toBe(model.entries.length);
-        }
-      }),
-      { numRuns: 600 },
-    );
-    expect(reached.releases).toBeGreaterThan(100);
-    expect(reached.withWords).toBeGreaterThan(40);
-    expect(reached.withExpired).toBeGreaterThan(5);
-    expect(reached.withFailed).toBeGreaterThan(10);
-  });
+        }),
+        { numRuns: 600 },
+      );
+      expect(reached.releases).toBeGreaterThan(100);
+      expect(reached.withWords).toBeGreaterThan(40);
+      expect(reached.withExpired).toBeGreaterThan(5);
+      expect(reached.withFailed).toBeGreaterThan(10);
+    },
+    HANG_TIMEOUT_MS,
+  );
 });

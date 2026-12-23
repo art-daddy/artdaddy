@@ -79,6 +79,31 @@ export const MEMORY_SHORT =
   `native render resident: ${JSON.stringify({ sampled_peak: 1.2 * GIB, workers_at_peak: [] })}\n` +
   "native render failed: worker exited with exit code: 0xc0000017\n";
 
+/** The app process's own word on how an export's worker ended (src-tauri/src/jobs/stream.rs `encoder_diagnostics`), printed once
+ *  that worker has gone: what the one rule for a chip's failure reads when the encoder said nothing. `chip` says whether the worker
+ *  ran a graphics chip's encoder: on an export that runs on a chip, the worker that writes the file does (the default), a part of a
+ *  sequence does not, a segment does although it does not write the file, and the join that copies the segments does not. */
+export const encoderEnd = (
+  ended: string,
+  final = true,
+  status = "signal 11",
+  chip = final,
+): string => `native render encoder: ${JSON.stringify({ ended, final, chip, status })}\n`;
+
+/** A final encoder that dies printing nothing (a graphics chip's encoder can), as the app process reports the run on each engine:
+ *  the one worker's own exit, or on the streamed engine the part whose pipe found the encoder gone. Neither names the encoder; only
+ *  the app process's own word says that it faulted. */
+export const SILENT_CRASH: Readonly<Record<"file-sequence-v1" | "partition-pipes-v1", string>> = {
+  "file-sequence-v1":
+    resident(640 * 1024 * 1024) +
+    encoderEnd("faulted") +
+    "native render failed: worker exited with signal: 11 (SIGSEGV)\n",
+  "partition-pipes-v1":
+    resident(640 * 1024 * 1024) +
+    encoderEnd("faulted") +
+    "native streaming render failed: producer 1 failed: streaming pipe cancelled\n",
+};
+
 /** What ffmpeg prints as it goes: `frame` frames made, `ms` milliseconds of the project in. */
 export const progressBlock = (frame: number, ms: number): string =>
   `frame=${frame}\nfps=30\nout_time_us=${ms * 1000}\nspeed=1.0x\nprogress=continue\n`;
@@ -102,6 +127,30 @@ export const rungOf = (spec: { meta: Record<string, unknown> }): number =>
 export const story = (report: Any): string[] =>
   (report.trace as Any[]).map((e) => (e.v ? `${e.e}:${e.v}` : e.e));
 
+/** The exports whose finished file's picture the page's check finds broken ({@link failTheCheckOf}), for each app process. */
+const brokenPictures = new WeakMap<FakeJobs, Set<string>>();
+
+/** What the desktop runner hands back when the system refuses to start a program (tauri.ts `sidecar_run`): no exit code, nothing
+ *  printed, and the refusal in the runner's words. Windows refused the check's ffprobe so, with the file of a successful AMD export
+ *  waiting for it (review 187-r3, round 8). */
+export const START_REFUSED: CommandResult = {
+  code: -1,
+  stdout: "",
+  stderr: "spawn failed: Not enough quota is available to process this command. (os error 1816)",
+};
+
+/** The page's check of an export's finished file, made impossible at one of its runs of ffprobe ({@link stopTheCheckOf}). */
+interface UnmadeCheck {
+  at: "count" | "decode";
+  result: CommandResult;
+  answered: number;
+}
+const unmadeChecks = new WeakMap<FakeJobs, Map<string, UnmadeCheck>>();
+
+/** Which of the check's runs of ffprobe `args` is: the count of the frames reads every packet and decodes none; a decode counts both. */
+const checkRunOf = (args: readonly string[]): UnmadeCheck["at"] | null =>
+  args.includes("-count_frames") ? "decode" : args.includes("-count_packets") ? "count" : null;
+
 /** A project of one clip on a fake disk, the app process played by FakeJobs, and the export tool in front of it. */
 export async function setupExport() {
   const fs = new Fs();
@@ -113,6 +162,11 @@ export async function setupExport() {
     run: async (program, args): Promise<CommandResult> => {
       if (program === "ffprobe") {
         const spec = jobs?.submitted.find((submitted) => submitted.meta.stagePath === args.at(-1));
+        const unmade = jobs && spec ? unmadeChecks.get(jobs)?.get(spec.id) : undefined;
+        if (unmade && checkRunOf(args) === unmade.at) {
+          unmade.answered += 1;
+          return { ...unmade.result };
+        }
         const plan = spec?.meta.plan as
           | {
               duration: number;
@@ -122,6 +176,9 @@ export async function setupExport() {
           | undefined;
         const output = plan?.output ?? { width: 1920, height: 1080, fps: 30 };
         const duration = plan?.duration ?? 2;
+        const frames = Math.ceil(duration * output.fps);
+        // A file whose picture is broken holds every frame and decodes one picture short (failTheCheckOf).
+        const broken = !!jobs && !!spec && brokenPictures.get(jobs)?.has(spec.id) === true;
         return {
           code: 0,
           stdout: JSON.stringify({
@@ -131,8 +188,8 @@ export async function setupExport() {
                 width: output.width,
                 height: output.height,
                 avg_frame_rate: `${output.fps}/1`,
-                nb_read_frames: String(Math.ceil(duration * output.fps)),
-                nb_read_packets: String(Math.ceil(duration * output.fps)),
+                nb_read_frames: String(broken ? frames - 1 : frames),
+                nb_read_packets: String(frames),
                 duration: String(duration),
               },
               ...(plan?.audioExpected ? [{ codec_type: "audio", duration: String(duration) }] : []),
@@ -222,13 +279,45 @@ export function holdTheRestart(t: { jobs: FakeJobs }) {
   return { arm: () => (armed = true), release: () => open() };
 }
 
-/** Makes the delivery owner refuse the first export's check, as it does for a file that is not what the render promised. */
+/** Makes the page's own check of the finished file (render.ts `validateRendered`) find the picture of the first export broken: the file
+ *  holds every frame and one of them does not decode, as a chip's encoder can leave it. Its restart is a new job, and its file passes. */
 export function failTheCheckOf(t: { jobs: FakeJobs }, jobId: string): void {
+  const broken = brokenPictures.get(t.jobs) ?? new Set<string>();
+  broken.add(jobId);
+  brokenPictures.set(t.jobs, broken);
+}
+
+/** Makes the page's own check of the export's finished file one that cannot be made: its run of ffprobe `at` (the count of the frames,
+ *  or the decode) answers `result` instead of reading the file, a start the system refused unless told otherwise. Nothing is said of
+ *  the file's picture. `answered` is how many runs of the check it answered so. */
+export function stopTheCheckOf(
+  t: { jobs: FakeJobs },
+  jobId: string,
+  at: UnmadeCheck["at"] = "count",
+  result: CommandResult = START_REFUSED,
+): { readonly answered: number } {
+  const unmade: UnmadeCheck = { at, result, answered: 0 };
+  const stopped = unmadeChecks.get(t.jobs) ?? new Map<string, UnmadeCheck>();
+  stopped.set(jobId, unmade);
+  unmadeChecks.set(t.jobs, stopped);
+  return {
+    get answered() {
+      return unmade.answered;
+    },
+  };
+}
+
+/** Makes the delivery owner refuse the export's file with `message`, as it does for a file that is not the one rendered: a word of the
+ *  delivery about the file, not the page's check of its picture. */
+export function failTheDeliveryOf(
+  t: { jobs: FakeJobs },
+  jobId: string,
+  message = "export artifact failed verification: the file is not the one rendered",
+): void {
   const delivery = t.jobs.delivery!;
   const verify = delivery.verify.bind(delivery);
   delivery.verify = async (id) => {
-    if (id === jobId)
-      throw new Error("export artifact failed verification: the file is not the one rendered");
+    if (id === jobId) throw new Error(message);
     return verify(id);
   };
 }

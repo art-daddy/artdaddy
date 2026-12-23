@@ -26,11 +26,14 @@ const plan = (duration: number): ExportJobPlan => ({
   sources: [],
 });
 
-type Decode = { pictures: number | null; packets: number } | { code: number; stderr: string };
+type Decode =
+  { pictures: number | null; packets: number } | { code: number; stdout?: string; stderr: string };
 
 interface Script {
   /** The packets the count reads. */
   frames: number;
+  /** What the count's run answers instead of reading the file: a run that did not end well, or ended printing `stdout`. */
+  count?: { code: number; stdout?: string; stderr: string };
   /** The key frames' times the probe finds, or how it fails. */
   landings?: number[] | "fails" | "garbage";
   /** What the opening's decode reports: pictures made (null: ffprobe left them out) and packets read. */
@@ -71,13 +74,20 @@ async function check(duration: number, script: Script) {
           };
         const decode = args.includes("+showall") ? script.seeked : script.opening;
         if (!decode) throw new Error(`unexpected decode: ${args.join(" ")}`);
-        if ("code" in decode) return { code: decode.code, stdout: "", stderr: decode.stderr };
+        if ("code" in decode)
+          return { code: decode.code, stdout: decode.stdout ?? "", stderr: decode.stderr };
         return stream({
           ...(decode.pictures === null ? {} : { nb_read_frames: String(decode.pictures) }),
           nb_read_packets: String(decode.packets),
         });
       }
-      if (args.includes("-count_packets"))
+      if (args.includes("-count_packets")) {
+        if (script.count)
+          return {
+            code: script.count.code,
+            stdout: script.count.stdout ?? "",
+            stderr: script.count.stderr,
+          };
         return stream({
           width: 1920,
           height: 1080,
@@ -85,6 +95,7 @@ async function check(duration: number, script: Script) {
           nb_read_packets: String(script.frames),
           duration: String(script.frames / FPS),
         });
+      }
       if (args.includes("packet=pts_time")) {
         const landings = script.landings ?? KEYS(duration);
         if (landings === "fails") return { code: 1, stdout: "", stderr: "Invalid data" };
@@ -101,7 +112,7 @@ async function check(duration: number, script: Script) {
     { store: new ProjectStoreAccess("C:/proj", fs), runner },
     { plan: plan(duration), stagePath: STAGE },
     { code: 0, stdout: "", stderr: "" },
-  )) as { ok: boolean; error?: string };
+  )) as { ok: boolean; error?: string; checkFailed?: boolean };
   const decodes = calls.filter((args) => args.includes("-count_frames"));
   return {
     result,
@@ -272,5 +283,59 @@ describe("the finished-file check (render.ts validateRendered)", () => {
       expect(runs[1]).not.toContain("-threads");
       expect(intervalsOf(runs[1])).toBe(intervals);
     }
+  });
+
+  // Review 187-r3, round 8: the check says it saw the picture wrong (`checkFailed`, which the rule for a failure of the graphics chip
+  // reads, exportQueue.ts `chipFailureOf`) only when ffprobe ran to its end and printed what it found, and what it found is wrong. A
+  // run the system refused to start (the desktop runner answers it with an exit of -1 and nothing printed, tauri.ts `sidecar_run`), one
+  // that crashed or ended in an error, and one that printed nothing that reads as its list of the file's streams, refuse the file all
+  // the same and say nothing of its picture. Walked over each of the check's runs: the count, the opening's decode and the windows'.
+  it("says it saw the picture wrong only when ffprobe read it and found it wrong; a check that could not be made refuses the file and says nothing of the picture", async () => {
+    const unmade = {
+      "the system refused to start it": {
+        code: -1,
+        stdout: "",
+        stderr:
+          "spawn failed: Not enough quota is available to process this command. (os error 1816)",
+      },
+      "it crashed printing nothing": { code: -1073741502, stdout: "", stderr: "" },
+      "it ended in an error": { code: 1, stdout: "", stderr: "moov atom not found" },
+      "it printed nothing": { code: 0, stdout: "", stderr: "" },
+      "it printed what is not JSON": { code: 0, stdout: "{not json", stderr: "" },
+      "it printed no list of streams": { code: 0, stdout: "{}", stderr: "" },
+    };
+    const cases: Array<[string, Script, boolean]> = [["a good file", good, false]];
+    for (const [how, run] of Object.entries(unmade))
+      cases.push(
+        [`the count: ${how}`, { ...good, count: run }, false],
+        [`the opening's decode: ${how}`, { ...good, opening: run }, false],
+        [`the windows' decode: ${how}`, { ...good, seeked: run }, false],
+      );
+    cases.push(
+      ["a count a frame short", { ...good, frames: LONG * FPS - 1 }, true],
+      [
+        "a count with no picture in it",
+        { ...good, count: { code: 0, stdout: '{"streams":[]}', stderr: "" } },
+        true,
+      ],
+      ["an opening a picture short", { ...good, opening: { pictures: 79, packets: 80 } }, true],
+      [
+        "an opening with no picture made",
+        { ...good, opening: { pictures: null, packets: 80 } },
+        true,
+      ],
+      ["windows a picture short", { ...good, seeked: { pictures: 759, packets: 760 } }, true],
+      ["windows not read whole", { ...good, seeked: { pictures: 10, packets: 10 } }, true],
+    );
+    const answers: Record<string, { ok: boolean; sawThePicture: boolean }> = {};
+    for (const [name, script] of cases) {
+      const { result } = await check(LONG, script);
+      answers[name] = { ok: result.ok, sawThePicture: result.checkFailed === true };
+    }
+    expect(answers).toEqual(
+      Object.fromEntries(
+        cases.map(([name, , saw]) => [name, { ok: name === "a good file", sawThePicture: saw }]),
+      ),
+    );
   });
 });

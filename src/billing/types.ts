@@ -19,6 +19,20 @@ export interface PlanInfo {
   /** The introductory price, in US cents; null when there is none. Shown only when the state
    *  says `launch_eligible`, because a returning customer does not get it. */
   launch_price_cents: number | null;
+  /** What the plan includes, in the server's words and order; empty from a server that sends none. */
+  includes: readonly PlanLine[];
+}
+
+/** One line of what a plan includes. `text` is plain text, shown as it is, never as markup. */
+export interface PlanLine {
+  id: string;
+  text: string;
+}
+
+/** The free entry the plan lists show before the paid plans. It has no price and nothing to buy. */
+export interface FreeTier {
+  label: string;
+  includes: readonly PlanLine[];
 }
 
 export interface TopupInfo {
@@ -36,6 +50,8 @@ export interface PlansView {
   /** How many payments the introductory price lasts. */
   launch_cycles: number;
   upgrade_collection: string;
+  /** Null from a server that sends no free entry. */
+  free: FreeTier | null;
 }
 
 export interface SubscriptionView {

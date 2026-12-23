@@ -1,10 +1,12 @@
-// One-click MCP install links.
+// Every setup the Connect panel hands out, built here from one server name and one address, so no entry can point
+// somewhere the others do not.
 //
 // Cursor and VS Code both register a server from a URL, so the app can hand the OS a link and
-// let the editor write its own config. Claude Code and Codex have no such scheme — they are CLI
-// only, so those stay as a copyable command rather than a button that pretends to be one.
+// let the editor write its own config. Claude Code, Codex and the GitHub Copilot CLI have no such
+// scheme — they are CLI only, so those stay as a copyable command rather than a button that
+// pretends to be one.
 //
-// The two formats differ in a way that is easy to get backwards:
+// The two link formats differ in a way that is easy to get backwards:
 //   Cursor  — base64 of the INNER server object, with the name as a separate query param.
 //   VS Code — url-encoded JSON of the WHOLE entry, name included, after the scheme.
 import { BRAND } from "../brand";
@@ -13,6 +15,8 @@ import { MCP_PORT } from "./service";
 
 const endpoint = (): string => `http://127.0.0.1:${MCP_PORT}/mcp`;
 const serverName = (): string => BRAND.mcpServerName;
+/** A name or an address as a JSON string, so a value that needs escaping cannot break the file it is pasted into. */
+const quoted = (value: string): string => JSON.stringify(value);
 
 export function cursorServerConfig(): { url: string } {
   return { url: endpoint() };
@@ -29,6 +33,64 @@ export function cursorConfigJson(): string {
 
 export function claudeCodeCommand(): string {
   return `claude mcp add --scope user --transport http ${serverName()} ${endpoint()}`;
+}
+
+export function codexCommand(): string {
+  return `codex mcp add ${serverName()} --url ${endpoint()}`;
+}
+
+/** GitHub's "Adding MCP servers for GitHub Copilot CLI": this writes the user's ~/.copilot/mcp-config.json. The CLI reads
+ *  neither VS Code's file nor an install link. */
+export function copilotCliCommand(): string {
+  return `copilot mcp add --transport http ${serverName()} ${endpoint()}`;
+}
+
+/** The same server for pasting into ~/.copilot/mcp-config.json: its key is `mcpServers` (VS Code's is `servers`) and a remote
+ *  server is `{ type, url, tools }`, `["*"]` being every tool (the command's default too). */
+export function copilotCliConfigJson(): string {
+  return `{
+  "mcpServers": {
+    ${quoted(serverName())}: {
+      "type": "http",
+      "url": ${quoted(endpoint())},
+      "tools": ["*"]
+    }
+  }
+}`;
+}
+
+/** The oldest GitHub Copilot CLI whose `mcp add` keeps an entry already saved under the same name. The official Windows build of
+ *  1.0.108 exits 0 and replaces an invalid or incomplete one (a hand-typed `"type": "https"`, no `url`) with its own, losing that
+ *  entry's headers and tool list; 1.0.110 refuses and keeps it. Both keep every other entry (replayed on a throwaway profile,
+ *  22 Dec 2026). */
+export const COPILOT_CLI_KEEPS_ENTRIES_FROM = "1.0.110";
+
+/** Said next to the command, so a person reads what it needs before running it, and where to go with an older CLI. */
+export function copilotCliNeeds(): string {
+  return `Needs GitHub Copilot CLI ${COPILOT_CLI_KEEPS_ENTRIES_FROM} or newer (check with copilot --version). An older one can overwrite an existing ${serverName()} entry, so update it first or use the file below.`;
+}
+
+/** The words beside the file: pasted over a file that already exists, the whole block would drop every other server in it. */
+export function copilotCliFileNote(): string {
+  return `Or edit ~/.copilot/mcp-config.json yourself: if it exists, add the ${quoted(serverName())} entry inside its "mcpServers" and keep the rest (don't replace the file); if not, save this as that file.`;
+}
+
+/** For .vscode/mcp.json, whose key is `servers`; vscodeInstallUrl hands VS Code the same server. */
+export function vscodeConfigJson(): string {
+  return `{
+  "servers": {
+    ${quoted(serverName())}: { "type": "http", "url": ${quoted(endpoint())} }
+  }
+}`;
+}
+
+/** For ~/.gemini/config/mcp_config.json: Antigravity's key is `url` (`serverUrl` is the old spelling). */
+export function antigravityConfigJson(): string {
+  return `{
+  "mcpServers": {
+    ${quoted(serverName())}: { "url": ${quoted(endpoint())} }
+  }
+}`;
 }
 
 export function vscodeInstallUrl(insiders = false): string {

@@ -253,7 +253,7 @@ export default function RecordDialog({
           </p>
         )}
         {error && (
-          <p role="alert" className="mt-2 text-[11px] text-amber-400">
+          <p role="alert" className="for-person mt-2 border-l-2 border-amber-400 pl-2">
             {error}
           </p>
         )}

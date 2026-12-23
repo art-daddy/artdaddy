@@ -43,11 +43,7 @@ To keep you signed in, the app saves a sign-in token on your computer, in your s
 
 This computer
 
-New accounts get their free credits once per computer, so that they cannot be collected again and again by making new accounts. To tell computers apart, the app reads the ID your operating system keeps for the computer (MachineGuid on Windows, the hardware UUID on macOS, /etc/machine-id on Linux) and turns it into a fingerprint: a one-way code from which the ID cannot be worked out. The ID itself never leaves the app. While you are signed in, the app sends the fingerprint with its requests to our service, and to no one else. If the app cannot read an ID, it sends nothing.
-
-Our service never stores the fingerprint itself. When it decides whether an account gets the free credits, it keeps a second one-way code, made from the fingerprint with a secret key only we have, together with the account that received that computer's free credits, the date and how it was recorded. It keeps no IP address and no email address with it, and nothing else about the computer. An account made before this rule keeps its credits; its computer is recorded the first time the app sends the fingerprint, so that a new account on the same computer does not get the free credits again.
-
-So a computer that several people share gets one set of free credits, and a new account on a computer without a readable ID gets its free credits only if you ask us. The fingerprint is used for nothing else: not for advertising, not to follow you around, and it is not shared with anyone.
+To keep our service secure and to prevent misuse, the app makes a fingerprint of your computer: a one-way code made from an identifier your computer already has, from which that identifier cannot be worked out. The identifier itself never leaves the app. While you are signed in, the app sends the fingerprint with its requests to our service, and to no one else. Our service keeps the fingerprint with your account and the date, and nothing else about the computer: no IP address and no email address are kept with it. The fingerprint is used for nothing else: not for advertising, not to follow you around, and it is not shared with anyone.
 
 Paying for a plan or a top-up
 
@@ -126,7 +122,7 @@ This page will be updated when any of these change, not before.
 
 DELETING YOUR DATA
 
-Email support@artdaddy.app and we will delete your account, your credit balance and its history, and your stored prompts. Two records stay: our records of your payments, which we must keep for tax and accounting (they include which payment added which credits), and the record that your computer has had its free credits, with the account that received them, so that the computer cannot collect them again. Dodo Payments keeps its own records of your payments under its privacy policy. Your projects and media are on your own disk and were never ours to delete.
+Email support@artdaddy.app and we will delete your account, your credit balance and its history, and your stored prompts. Two records stay: our records of your payments, which we must keep for tax and accounting (they include which payment added which credits), and your computer's fingerprint with the account it was seen with, which we keep to protect our service from misuse. Dodo Payments keeps its own records of your payments under its privacy policy. Your projects and media are on your own disk and were never ours to delete.
 
 
 CHANGES

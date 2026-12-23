@@ -120,10 +120,21 @@ export function extraMemoryFits(
   freeBytes: number | null,
   rung: Rung,
 ): boolean {
-  const predicted = predictPeak(
+  return peaksFit(
     samples.filter((sample) => sample.settings === "extra_memory"),
+    freeBytes,
     rung,
   );
+}
+
+/** Whether the peaks given, whatever settings they were measured with, taken to `rung`, stay under the ceiling of the memory free now: the
+ *  reading of {@link extraMemoryFits} for every sample it is handed. Nothing usable measured, or a PC that cannot be measured: yes. */
+export function peaksFit(
+  samples: readonly PeakSample[],
+  freeBytes: number | null,
+  rung: Rung,
+): boolean {
+  const predicted = predictPeak(samples, rung);
   const free =
     freeBytes !== null && Number.isFinite(freeBytes) && freeBytes >= 0 ? freeBytes : null;
   return predicted === null || free === null || predicted < ceilingBytes(free);

@@ -79,14 +79,24 @@ const makeRunner = async () => runner as Any;
 const fakeStore = (
   clips: { path: string; status?: string; id?: string }[] = [],
   offline: Set<string> = new Set(),
-): Any => ({
-  projectDir: "C:/p",
-  listClips: vi.fn(async () => clips),
-  resolveRef: vi.fn(async (r: string) =>
-    offline.has(r) ? null : /^[A-Za-z]:\//.test(r) ? r : `C:/p/${r}`,
-  ),
-  offlineMedia: vi.fn(async (r: string) => (offline.has(r) ? { id: r, path: r } : null)),
-});
+): Any => {
+  const store: Any = {
+    projectDir: "C:/p",
+    listClips: vi.fn(async () => clips),
+    resolveRef: vi.fn(async (r: string) =>
+      offline.has(r) ? null : /^[A-Za-z]:\//.test(r) ? r : `C:/p/${r}`,
+    ),
+    // An offline row is always a linked one: copied media lives in the project (store.ts isOffline).
+    offlineMedia: vi.fn(async (r: string) =>
+      offline.has(r) ? { id: r, path: r, external: true } : null,
+    ),
+    // Every file is on disk but the ones a test takes offline.
+    exists: vi.fn(async (p: string) => !offline.has(p)),
+  };
+  // The sweep's strict read: the rows a test gives `listClips`, whenever it gives them.
+  store.readClips = vi.fn(() => store.listClips());
+  return store;
+};
 
 function tl(clips: { media_ref: string; kind?: string }[]): Timeline {
   return {
@@ -670,6 +680,142 @@ describe("IndexCoordinator", () => {
       await settle(() => transcribed().length > 1);
       expect(transcribed()).toEqual([GONE, GONE]);
     });
+
+    // review-230 r2, R2-4: a transcript no sweep queues (one asked for in a language, for a part, or of a film on no
+    // track) was let go when its file was offline, so once the file was back nothing made it.
+    it.each([
+      { asked: "in a language", language: "es", window: undefined },
+      { asked: "for a part", language: "", window: { start: 59, end: 91 } },
+      { asked: "whole, of a film on no track", language: "", window: undefined },
+    ])(
+      "makes a transcript asked for $asked once its file is back, at the next sweep",
+      async ({ language, window }) => {
+        const TALK = "D:/Downloads/charla.mp4";
+        const offline = new Set([TALK]);
+        const store = fakeStore([], offline);
+        const c = new IndexCoordinator(store, makeRunner, vi.fn(), vi.fn());
+        const ran = () =>
+          [...ensureTranscript.mock.calls, ...runWhisper.mock.calls].map((k) => {
+            const call = k as unknown[];
+            return [call[1], call[3], call[4]];
+          });
+        try {
+          expect(prioritizeTranscript("C:/p", TALK, language, window)).toBe(true);
+          await settle(() => store.offlineMedia.mock.calls.length > 0);
+          await c.sweep(tl([])); // still offline: kept, and nothing tried
+          await new Promise((r) => setTimeout(r, 30));
+          expect(ran()).toEqual([]);
+          expect(reportAppError).not.toHaveBeenCalled();
+
+          offline.delete(TALK);
+          await c.sweep(tl([]));
+          await settle(() => ran().length > 0);
+          expect(ran()).toEqual([[TALK, language || undefined, window]]);
+        } finally {
+          c.dispose();
+        }
+      },
+    );
+
+    // review-230 r3, finding 2: a job can find its file gone, and the drive come back, between two of the editor's
+    // checks of the linked files. No badge changed, so no sweep ran, and nothing queued the job again, ever.
+    it("queues what waited for a file once a check finds that file, with no sweep", async () => {
+      const TALK = "D:/Downloads/charla.mp4";
+      const OTHER = "D:/Downloads/otra.mp4";
+      const VIDEO = "D:/Downloads/hero.mp4";
+      const offline = new Set([TALK, OTHER, VIDEO]);
+      const store = fakeStore([{ id: "v1", path: VIDEO }], offline);
+      const c = new IndexCoordinator(store, makeRunner, vi.fn(), vi.fn());
+      const ran = () =>
+        [...ensureTranscript.mock.calls, ...runWhisper.mock.calls]
+          .map((k) => {
+            const call = k as unknown[];
+            return `${String(call[1])}|${String(call[3] ?? "")}`;
+          })
+          .sort();
+      const proxied = () => processImportedMedia.mock.calls.map((k) => (k as unknown[])[2]);
+      try {
+        await c.sweep(tl([{ media_ref: "v1", kind: "video" }]));
+        expect(prioritizeTranscript("C:/p", TALK, "es")).toBe(true);
+        expect(prioritizeTranscript("C:/p", OTHER, "es")).toBe(true);
+        await settle(() => store.offlineMedia.mock.calls.length >= 4);
+        await new Promise((r) => setTimeout(r, 50));
+        expect(ran()).toEqual([]);
+        expect(proxied()).toEqual([]);
+
+        // All three are back on disk; the check found two of them.
+        offline.clear();
+        c.filesBack([
+          { id: "media_talk", path: TALK, external: true },
+          { id: "v1", path: VIDEO, external: true },
+        ]);
+        await settle(() => ran().length > 1 && proxied().length > 0);
+        await new Promise((r) => setTimeout(r, 50));
+        // The film's own transcript and copy, and the one asked for in Spanish; not the other file's.
+        expect(ran()).toEqual([`${TALK}|es`, `${VIDEO}|`].sort());
+        expect(proxied()).toEqual([VIDEO]);
+        expect(reportAppError).not.toHaveBeenCalled();
+      } finally {
+        c.dispose();
+      }
+    });
+  });
+
+  // review-230 r2, R2-3: the library read as having no rows when it could not be read, and the indexer took that
+  // for the library: it forgot every film it knew, and the next job on one read the whole library to find its row.
+  it("forgets nothing it knew when the library cannot be read", async () => {
+    const HERO = "D:/films/hero.mp4";
+    const lib = [{ id: "media_1", path: HERO, external: true }];
+    let unreadable = false;
+    const store = fakeStore(lib);
+    // What each read answers while another program holds the file: none rows, or a failure.
+    store.listClips.mockImplementation(async () => (unreadable ? [] : lib));
+    store.readClips.mockImplementation(async () => {
+      if (unreadable) throw new Error("EBUSY: resource busy or locked");
+      return lib;
+    });
+    const c = new IndexCoordinator(store, makeRunner, vi.fn(), vi.fn());
+    try {
+      await c.sweep(tl([]));
+      await settle(() => transcribed().length > 0);
+      unreadable = true;
+      await c.sweep(tl([]));
+      expect(prioritizeTranscript("C:/p", HERO, "es")).toBe(true);
+      await settle(() => transcribed().length > 1);
+      expect(transcribed()).toEqual([HERO, HERO]);
+      // Each job asked about the one row it knew, never the whole library.
+      for (const call of store.offlineMedia.mock.calls)
+        expect((call as unknown[])[1]).toEqual([expect.objectContaining({ id: "media_1" })]);
+    } finally {
+      c.dispose();
+    }
+  });
+
+  // review-230 F2: two sweeps read the library at different times, and the older reading can land last (its read was
+  // slow). It must not replace what the newer one learned. Here the film was relinked from a slow share to a copy on a
+  // local disk (the share still holds the old file) and a second film was linked: the old file is no longer the film's,
+  // and nothing is built or transcribed from it.
+  it("a sweep that read the library before a newer one did changes nothing when it lands last", async () => {
+    const store = fakeStore();
+    let release!: (rows: unknown[]) => void;
+    store.listClips
+      .mockImplementationOnce(() => new Promise((r) => (release = r)))
+      .mockImplementation(async () => [
+        { id: "media_1", path: "E:/moved/hero.mp4" },
+        { id: "media_2", path: "E:/moved/broll.mp4" },
+      ]);
+    const c = new IndexCoordinator(store, makeRunner, vi.fn(), vi.fn());
+    const timeline = tl([{ media_ref: "media_1" }, { media_ref: "media_2" }]);
+    const older = c.sweep(timeline);
+    await c.sweep(timeline);
+    release([{ id: "media_1", path: "D:/share/hero.mp4" }]);
+    await older;
+    await settle(() => transcribed().length >= 2 && processImportedMedia.mock.calls.length >= 2);
+    await new Promise((r) => setTimeout(r, 30));
+
+    const films = ["E:/moved/broll.mp4", "E:/moved/hero.mp4"];
+    expect(processImportedMedia.mock.calls.map((k) => (k as unknown[])[2]).sort()).toEqual(films);
+    expect(transcribed().sort()).toEqual(films);
   });
 
   it("the engine-down report carries the END of the error, where the NTSTATUS is", async () => {

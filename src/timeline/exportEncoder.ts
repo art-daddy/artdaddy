@@ -5,11 +5,12 @@
 //
 // The graphics chip is the FINAL ENCODER only: the picture is still decoded and composed on the processor.
 
-export const CHIP_MAKERS = ["amd", "nvidia", "intel"] as const;
+export const CHIP_MAKERS = ["amd", "nvidia", "intel", "apple"] as const;
 export type ChipMaker = (typeof CHIP_MAKERS)[number];
 
-/** Which maker's chip is tried first when a PC has more than one (a laptop with an Intel chip and an NVIDIA card). */
-export const CHIP_PREFERENCE: readonly ChipMaker[] = ["nvidia", "amd", "intel"];
+/** Which maker's chip is tried first when a PC has more than one (a laptop with an Intel chip and an NVIDIA card). A Mac
+ *  reports only its own Apple chip, so where "apple" sits never decides between two. */
+export const CHIP_PREFERENCE: readonly ChipMaker[] = ["nvidia", "amd", "intel", "apple"];
 
 export type Tier = "high" | "medium" | "low";
 
@@ -18,29 +19,57 @@ export type Tier = "high" | "medium" | "low";
 export const ENCODER_IDS = [
   "x264-crf",
   "x264-crf-threads2",
+  "x264-crf-threads4",
   "x264-fast",
   "x264-fast-threads2",
   "chip-amd",
   "chip-nvidia",
   "chip-intel",
+  "chip-apple",
 ] as const;
 export type ExportEncoder = (typeof ENCODER_IDS)[number];
 
 export type EncoderKind = "x264" | "x264_fast" | ChipMaker;
 
-export function encoderIdFor(input: { kind: EncoderKind; twoThreads: boolean }): ExportEncoder {
-  if (input.kind === "x264") return input.twoThreads ? "x264-crf-threads2" : "x264-crf";
-  if (input.kind === "x264_fast") return input.twoThreads ? "x264-fast-threads2" : "x264-fast";
-  return `chip-${input.kind}`;
+/** The thread counts the streamed engine pins its final x264 to (exportOptions.ts `finalEncoderPolicy`); null is a count it does
+ *  not pin (the one-pass engine leaves it to ffmpeg). The faster setting runs one or two: four made it no faster where it was
+ *  measured (art-daddy/backlog#596), so no id names it on four. */
+export type X264Threads = 1 | 2 | 4;
+
+/** The id names x264's pinned thread count, so each count keeps its own measurements: four threads read a run at the count before them only
+ *  while they have no time of their own, and the leaner counts never read four's (exportOptions.ts `estimateExport`; art-daddy/backlog#596). */
+export function encoderIdFor(
+  input:
+    | { kind: "x264"; threads: X264Threads | null }
+    | { kind: "x264_fast"; threads: 1 | 2 | null }
+    | { kind: ChipMaker; threads: X264Threads | null },
+): ExportEncoder {
+  switch (input.kind) {
+    case "x264":
+      return input.threads === 4
+        ? "x264-crf-threads4"
+        : input.threads === 2
+          ? "x264-crf-threads2"
+          : "x264-crf";
+    case "x264_fast":
+      return input.threads === 2 ? "x264-fast-threads2" : "x264-fast";
+    default:
+      return `chip-${input.kind}`;
+  }
 }
 
 /** What each tier stands for on each maker's chip. AMD was measured against x264 CRF 18, 23 and 28 on real footage
  *  (VMAF within one point, files 40 to 46% larger; exporter document 19.7). The other makers could not be measured
  *  here: their numbers err towards higher quality, and the chip's own test refuses a chip that is worse than the
- *  processor by more than a small margin. */
+ *  processor by more than a small margin. Apple's (VideoToolbox's quality, 0 to 100, higher is better) were measured
+ *  the same way on GitHub's Apple silicon macOS runner, on six public test sequences upright at 1080 by 1920: each is
+ *  the lowest step of the scale that keeps every sequence within one VMAF point of x264, files 0.8, 1.4 and 1.7 times
+ *  x264's on average. The scale moved in steps of two there (68 and 69 made the same file), so each is the top of its
+ *  step (art-daddy/backlog#597). */
 const AMD_QP: Record<Tier, number> = { high: 18, medium: 24, low: 30 };
 const NVENC_CQ: Record<Tier, number> = { high: 17, medium: 21, low: 26 };
 const QSV_QUALITY: Record<Tier, number> = { high: 17, medium: 21, low: 26 };
+const VT_QUALITY: Record<Tier, number> = { high: 69, medium: 63, low: 54 };
 
 interface ChipSpec {
   readonly codec: string;
@@ -91,6 +120,14 @@ const CHIPS: Record<ChipMaker, ChipSpec> = {
     codec: "h264_qsv",
     pixFmt: "nv12",
     rate: (tier) => ["-global_quality", String(QSV_QUALITY[tier])],
+  },
+  // A key frame every 250 frames, as x264 and the other chips (ffmpeg leaves VideoToolbox at one every 12, which made
+  // files up to 80% larger at the same setting). No `-allow_sw`: a Mac without the media engine fails the encode, so
+  // its chip test refuses it and the processor encodes, rather than Apple's slower software encoder.
+  apple: {
+    codec: "h264_videotoolbox",
+    pixFmt: "nv12",
+    rate: (tier) => ["-q:v", String(VT_QUALITY[tier]), "-g", "250"],
   },
 };
 

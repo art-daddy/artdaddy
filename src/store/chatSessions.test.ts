@@ -63,11 +63,20 @@ vi.mock("../timeline/engine", async (importOriginal) => ({
 import { inferRoundStreaming } from "../agent/api";
 import { storeForProject } from "../lib/desktop";
 import { replaceTimeline } from "../timeline/engine";
+import { buildPlayheadMention } from "../timeline/mentions";
 import { chatDisk, CHAT_DIR } from "../test/chatDisk";
 import { joinPath } from "../tools/store";
-import { disposeChatStore, getChatStore, resetHistoryModeSupport, useChat } from "./chat";
+import {
+  activateChatProject,
+  deactivateChatProject,
+  disposeChatStore,
+  getChatStore,
+  resetHistoryModeSupport,
+  useChat,
+} from "./chat";
 import { effortsFor, PICKER_MODELS } from "./chatControls";
-import { chatFilePath } from "./chatFiles";
+import { chatFilePath, isChatId } from "./chatFiles";
+import { chatDraft, editChatDraft } from "./composer";
 import { useEditor } from "./editor";
 import { __resetJobNotes, notifyJobSettled, pendingJobNotes } from "./jobNotes";
 import { flushPendingSession, SESSION_REL } from "./transcriptFile";
@@ -1030,5 +1039,152 @@ describe("the assistant's controls", () => {
     expect(saved).toContain("make a reel"); // the chat really was written, so the two lines below mean something
     expect(saved).not.toContain("gpt-6.1-sol");
     expect(saved).not.toContain("xhigh");
+  });
+});
+
+// art-daddy/backlog#921: what the person typed and has not sent stays in the box until they send it or clear it, and each
+// chat of a project keeps its own. The box is the chat view's (components/ChatView.test.tsx); here is what the chats do
+// with it, and with the chips staged beside it.
+describe("what is typed and not sent, chat by chat", () => {
+  const chipA = buildPlayheadMention(10, 30);
+  const chipB = buildPlayheadMention(40, 30);
+  const box = () => chatDraft("p1");
+  const type = (text: string) => editChatDraft("p1", (d) => ({ ...d, text }));
+
+  async function twoChats() {
+    await say("first topic", tl("t1"));
+    const first = chatState().transcriptId!;
+    await chatState().newChat();
+    await say("second topic", tl("t2"));
+    return { first, second: chatState().transcriptId! };
+  }
+
+  it("gives each chat its own chips: the chat opened shows its own, and the one left has its own again on return", async () => {
+    const { first, second } = await twoChats();
+    chatState().addMention(chipB);
+
+    expect(await chatState().openChat(first)).toBe(true);
+    expect(chatState().pendingMentions).toEqual([]);
+    chatState().addMention(chipA);
+
+    expect(await chatState().openChat(second)).toBe(true);
+    expect(chatState().pendingMentions).toEqual([chipB]);
+    expect(await chatState().openChat(first)).toBe(true);
+    expect(chatState().pendingMentions).toEqual([chipA]);
+  });
+
+  it("gives each chat its own words: the chat opened shows its own, and the one left has its own again on return", async () => {
+    const { first, second } = await twoChats();
+    type("  a note for the second chat\n");
+
+    expect(await chatState().openChat(first)).toBe(true);
+    expect(box().text).toBe("");
+    type("a note for the first chat");
+
+    expect(await chatState().openChat(second)).toBe(true);
+    expect(box().text).toBe("  a note for the second chat\n");
+    expect(await chatState().openChat(first)).toBe(true);
+    expect(box().text).toBe("a note for the first chat");
+  });
+
+  it("keeps the words and chips when the project is closed and opened again (the profile, then Back)", async () => {
+    try {
+      await activateChatProject("p1");
+      chatState().addMention(chipA);
+      deactivateChatProject("p1");
+      await activateChatProject("p1");
+      expect(chatState().pendingMentions).toEqual([chipA]);
+
+      type("before the profile");
+      deactivateChatProject("p1");
+      await activateChatProject("p1");
+      expect(box()).toEqual({ text: "before the profile", attachments: [], mentions: [chipA] });
+      expect(chatState().pendingMentions).toEqual([chipA]);
+    } finally {
+      deactivateChatProject("p1");
+    }
+  });
+
+  it("New chat takes the box as typed, chips and all, and leaves no copy with the chat put away", async () => {
+    await say("first topic", tl("t1"));
+    const old = chatState().transcriptId!;
+    type("carry me");
+    chatState().addMention(chipA);
+
+    expect(await chatState().newChat()).toBe(true);
+    expect(box()).toEqual({ text: "carry me", attachments: [], mentions: [chipA] });
+    expect(chatState().pendingMentions).toEqual([chipA]);
+
+    // The new chat has no messages: opening the old one drops it, and the box goes with the person, once.
+    expect(await chatState().openChat(old)).toBe(true);
+    expect(box()).toEqual({ text: "carry me", attachments: [], mentions: [chipA] });
+  });
+
+  it("hands an empty chat's box to the chat opened in its place, after that chat's own", async () => {
+    const { first, second } = await twoChats();
+    type("the second chat's note");
+    chatState().addMention(chipB);
+    await chatState().openChat(first);
+    await chatState().newChat(); // the first chat is put away; an empty chat is open
+    type("typed in the empty chat");
+    chatState().addMention(chipA);
+
+    expect(await chatState().openChat(second)).toBe(true);
+    expect(box()).toEqual({
+      text: "the second chat's note\n\ntyped in the empty chat",
+      attachments: [],
+      mentions: [chipB, chipA],
+    });
+    expect(chatState().pendingMentions).toEqual([chipB, chipA]);
+  });
+
+  it("leaves the box and its chips as they were when a chat cannot be opened, or the one on screen cannot be put away", async () => {
+    const { first, second } = await twoChats();
+    type("keep me");
+    chatState().addMention(chipB);
+    const held = { text: "keep me", attachments: [], mentions: [chipB] };
+
+    const saved = disk.fs.files.get(chatFilePath(CHAT_DIR, first))!;
+    disk.fs.files.set(chatFilePath(CHAT_DIR, first), "{torn");
+    expect(await chatState().openChat(first)).toBe(false);
+    expect(box()).toEqual(held);
+    expect(chatState().pendingMentions).toEqual([chipB]);
+
+    disk.fs.files.set(chatFilePath(CHAT_DIR, first), saved);
+    disk.fs.failWrite = (p) => p.includes(`/chat/sessions/${second}`);
+    expect(await chatState().openChat(first)).toBe(false);
+    expect(box()).toEqual(held);
+    expect(chatState().pendingMentions).toEqual([chipB]);
+
+    // Once it can, the box stays with the chat it belongs to.
+    disk.fs.failWrite = null;
+    expect(await chatState().openChat(first)).toBe(true);
+    expect(box().text).toBe("");
+    expect(await chatState().openChat(second)).toBe(true);
+    expect(box()).toEqual(held);
+  });
+
+  it("keeps the words of a chat from an older build under the id it is put away with", async () => {
+    const { first } = await twoChats();
+    // The chat on screen came from an older build: its id cannot name a file, so it is put away under a new one.
+    useChat.setState({ transcriptId: "an older build's chat" });
+    type("a note in the older chat");
+
+    expect(await chatState().openChat(first)).toBe(true);
+    const [older] = await chatState().listChats();
+    expect(isChatId(older.id)).toBe(true);
+    expect(await chatState().openChat(older.id)).toBe(true);
+    expect(box().text).toBe("a note in the older chat");
+  });
+
+  it("does not bring back the chips that went with a message", async () => {
+    chatState().addMention(chipA);
+    await say("with a chip");
+    expect(chatState().turns.at(-1)?.mentions).toEqual([chipA]);
+    expect(chatState().pendingMentions).toEqual([]);
+    chatState().deactivate();
+    await chatState().load("p1");
+    expect(chatState().pendingMentions).toEqual([]);
+    expect(box().mentions).toEqual([]);
   });
 });

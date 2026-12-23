@@ -28,6 +28,7 @@ import { CHIP_ROW_NOTES, chipRowModel, type ChipRowInput } from "./chipRow";
 import { D2_WORDS, RESOLUTION_WORDS, QUALITY_WORDS } from "./exportChoiceWords";
 import { exportHelp, type HelpInput } from "./exportHelp";
 import { describeEncoder, describeModeLines, type ModeView } from "./exportWords";
+import { CHIP_MAKERS, type EncoderKind } from "./exportEncoder";
 import { describeLower } from "./lowerWords";
 import { quickAvailable } from "./quickAvailable";
 import {
@@ -1193,9 +1194,7 @@ describe("no claim that the picture differs is made anywhere in the shipped buil
     {
       name: "the chat card's line, for every encoder and every reason",
       texts: () =>
-        EXPORT_ENCODERS.flatMap((encoder) =>
-          REASONS.map((reason) => describeEncoder(encoder, reason)),
-        ),
+        ENCODERS.flatMap((encoder) => REASONS.map((reason) => describeEncoder(encoder, reason))),
       has: "Using light compression to save time",
     },
     {
@@ -1371,12 +1370,15 @@ describe("each gate a row names still holds", () => {
 // ---------------------------------------------------------------------------------------------------------------------
 
 const REASONS = ["over_minute", "person", "promise_line", "none", "chip_default"] as const;
+/** Every encoder an export records: the server's list, and a Mac's chip, which the report leaves out until the server lists it. */
+const ENCODERS: readonly EncoderKind[] = ["x264", "x264_fast", ...CHIP_MAKERS];
 
 describe("the words of the reachable surfaces carry none of the old names", () => {
   it("says what an export runs on in the owner's names, for every encoder and every reason the app records", () => {
     // The list above is every reason the report can carry: a word added to the vocabulary without its sentence checked here fails.
     expect([...REASONS].sort()).toEqual([...EXPORT_MODE_REASONS].sort());
-    for (const encoder of EXPORT_ENCODERS)
+    expect(ENCODERS).toEqual(expect.arrayContaining([...EXPORT_ENCODERS]));
+    for (const encoder of ENCODERS)
       for (const reason of REASONS) {
         const line = describeEncoder(encoder, reason);
         expect({ encoder, reason, old: retiredIn(line) }).toEqual({ encoder, reason, old: [] });

@@ -11,6 +11,7 @@ import {
   setSessionRenewer,
   verifyAccess,
 } from "./auth";
+import { HANG_TIMEOUT_MS, readAhead } from "../test/busyPc";
 
 const platformMock = vi.hoisted(() => ({ name: "tauri" as "tauri" | "web" }));
 vi.mock("../platform", () => ({ platform: platformMock }));
@@ -492,44 +493,56 @@ describe("the app's version on every request", () => {
 
 // One door: a request that carries a token anywhere else skips the renewal and the second try.
 describe("the authenticated door", () => {
-  it("is the only place a request gets an Authorization header", async () => {
-    const { readFileSync, readdirSync, statSync } = await import("node:fs");
-    const { join } = await import("node:path");
-    const src = join(__dirname, "..");
-    const walk = (dir: string, out: string[] = []): string[] => {
-      for (const name of readdirSync(dir)) {
-        const p = join(dir, name);
-        if (statSync(p).isDirectory()) walk(p, out);
-        else if (/\.(ts|tsx)$/.test(name) && !/\.test\.tsx?$|\.e2e\.ts$/.test(name)) out.push(p);
-      }
-      return out;
-    };
-    const carriesToken = /\bAuthorization\b\s*:|Bearer \$\{|authHeaders\(/;
-    const offenders = walk(src)
-      .map((f) => f.slice(src.length + 1).replace(/\\/g, "/"))
-      .filter((rel) => rel !== "api/auth.ts")
-      .filter((rel) => carriesToken.test(readFileSync(join(src, rel), "utf8")));
-    expect(offenders).toEqual([]);
-  }, 30_000);
+  it(
+    "is the only place a request gets an Authorization header",
+    async () => {
+      const { readdirSync, statSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      const src = join(__dirname, "..");
+      const walk = (dir: string, out: string[] = []): string[] => {
+        for (const name of readdirSync(dir)) {
+          const p = join(dir, name);
+          if (statSync(p).isDirectory()) walk(p, out);
+          else if (/\.(ts|tsx)$/.test(name) && !/\.test\.tsx?$|\.e2e\.ts$/.test(name)) out.push(p);
+        }
+        return out;
+      };
+      const carriesToken = /\bAuthorization\b\s*:|Bearer \$\{|authHeaders\(/;
+      const files = walk(src);
+      const read = await readAhead(files);
+      const offenders = files
+        .map((f) => f.slice(src.length + 1).replace(/\\/g, "/"))
+        .filter((rel) => rel !== "api/auth.ts")
+        .filter((rel) => carriesToken.test(read(join(src, rel))));
+      expect(offenders).toEqual([]);
+    },
+    HANG_TIMEOUT_MS,
+  );
 
-  it("is also the only place the app's version is added", async () => {
-    const { readFileSync, readdirSync, statSync } = await import("node:fs");
-    const { join } = await import("node:path");
-    const src = join(__dirname, "..");
-    const walk = (dir: string, out: string[] = []): string[] => {
-      for (const name of readdirSync(dir)) {
-        const p = join(dir, name);
-        if (statSync(p).isDirectory()) walk(p, out);
-        else if (/\.(ts|tsx)$/.test(name) && !/\.test\.tsx?$|\.e2e\.ts$/.test(name)) out.push(p);
-      }
-      return out;
-    };
-    const offenders = walk(src)
-      .map((f) => f.slice(src.length + 1).replace(/\\/g, "/"))
-      .filter((rel) => rel !== "api/auth.ts")
-      .filter((rel) => /x-client-version/i.test(readFileSync(join(src, rel), "utf8")));
-    expect(offenders).toEqual([]);
-  }, 30_000);
+  it(
+    "is also the only place the app's version is added",
+    async () => {
+      const { readdirSync, statSync } = await import("node:fs");
+      const { join } = await import("node:path");
+      const src = join(__dirname, "..");
+      const walk = (dir: string, out: string[] = []): string[] => {
+        for (const name of readdirSync(dir)) {
+          const p = join(dir, name);
+          if (statSync(p).isDirectory()) walk(p, out);
+          else if (/\.(ts|tsx)$/.test(name) && !/\.test\.tsx?$|\.e2e\.ts$/.test(name)) out.push(p);
+        }
+        return out;
+      };
+      const files = walk(src);
+      const read = await readAhead(files);
+      const offenders = files
+        .map((f) => f.slice(src.length + 1).replace(/\\/g, "/"))
+        .filter((rel) => rel !== "api/auth.ts")
+        .filter((rel) => /x-client-version/i.test(read(join(src, rel))));
+      expect(offenders).toEqual([]);
+    },
+    HANG_TIMEOUT_MS,
+  );
 });
 
 describe("auth failure listeners", () => {

@@ -1,0 +1,27 @@
+{
+  "_about": "An export whose two segments run at once on the graphics chip (its steps: the sound, two segments, the join; review 187-r3, round 5, its witness). The first segment warns at its start that AMD's encoder cannot read the chip's B-frame capability (FFmpeg's own words, src/test/failureTexts.ts AMF_B_FRAME_WARNING), encodes on and ends well; the second fails in its filters, not in its encoder, and the app process says it ran the chip's encoder and failed, so the export fails on it. `said` is what the app process's workers print, by step, in the order the supervisor hears them; `stderr` is the job's whole output once the export has failed, the first segment's warning in it, for the report; `failedStep` is the evidence of the step the supervisor says the export failed on, alone (jobs.rs `JobView::failed_step_stderr`): the one text the page reads a failure of the chip from (exportQueue.ts `chipFailureOf`). src-tauri/src/jobs/parallel_tests.rs makes the accounts and the cause in `said` with the app process's own code, drives the supervisor with it in both orders of the two exits and asserts its output is `stderr` and its failed step's evidence is `failedStep`; src/timeline/exportAutoRestart.test.ts hands both to the export queue and asserts the export fails once, is not started again and sets no chip aside; src/timeline/exportQueue.chipFailure.test.ts reads both at the rule. Change this file with both sides, never one.",
+  "said": [
+    {
+      "step": 1,
+      "chunk": "[h264_amf @ 0000028ecfad03c0] Unable to get H.264 B-frame capability.\n[h264_amf @ 0000028ecfad03c0] There will be no B-frame in bitstream.\n"
+    },
+    {
+      "step": 2,
+      "chunk": "[vist#0:0/h264 @ 000001f2a3b4c5d0] [dec:h264 @ 000001f2a3b4c6e0] Failed to inject frame into filter network: Invalid argument\nConversion failed!\n"
+    },
+    {
+      "step": 2,
+      "chunk": "native render encoder: {\"chip\":true,\"ended\":\"failed\",\"final\":false,\"status\":\"exit 1\"}\n"
+    },
+    {
+      "step": 2,
+      "chunk": "native render failed: worker exited with exit code: 1\n"
+    },
+    {
+      "step": 1,
+      "chunk": "native render encoder: {\"chip\":true,\"ended\":\"completed\",\"final\":false,\"status\":\"exit 0\"}\n"
+    }
+  ],
+  "stderr": "[h264_amf @ 0000028ecfad03c0] Unable to get H.264 B-frame capability.\n[h264_amf @ 0000028ecfad03c0] There will be no B-frame in bitstream.\n[vist#0:0/h264 @ 000001f2a3b4c5d0] [dec:h264 @ 000001f2a3b4c6e0] Failed to inject frame into filter network: Invalid argument\nConversion failed!\nnative render encoder: {\"chip\":true,\"ended\":\"failed\",\"final\":false,\"status\":\"exit 1\"}\nnative render failed: worker exited with exit code: 1\nnative render encoder: {\"chip\":true,\"ended\":\"completed\",\"final\":false,\"status\":\"exit 0\"}\nnative render encoder: {\"chip\":true,\"ended\":\"failed\",\"final\":false,\"status\":\"exit 1\"}\nnative render failed: worker exited with exit code: 1\n\nrender step 3 of 4 failed\n",
+  "failedStep": "[vist#0:0/h264 @ 000001f2a3b4c5d0] [dec:h264 @ 000001f2a3b4c6e0] Failed to inject frame into filter network: Invalid argument\nConversion failed!\nnative render encoder: {\"chip\":true,\"ended\":\"failed\",\"final\":false,\"status\":\"exit 1\"}\nnative render failed: worker exited with exit code: 1\n\nrender step 3 of 4 failed\n"
+}

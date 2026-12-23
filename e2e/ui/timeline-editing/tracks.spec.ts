@@ -91,6 +91,11 @@ test.describe("timeline: tracks", () => {
     await tl.setPlayheadFrame(25);
     await tl.press("Mod+k");
     await tl.press("Delete");
+    // The refused Delete says why (art-daddy/backlog#748). Dismissed, so the bar covers nothing the drag below needs.
+    const why = tl.page.getByRole("status").filter({ hasText: "Couldn't delete" });
+    await expect(why).toContainText("track v1 is locked");
+    await why.getByRole("button", { name: "Dismiss" }).click();
+    await expect(why).toHaveCount(0);
     // Nothing reached the clip. (An edit that is refused writes nothing; see the move tests for
     // the Undo list.)
     await expect.poll(async () => clipsOf(await tl.doc())).toEqual(clipsOf(locked));

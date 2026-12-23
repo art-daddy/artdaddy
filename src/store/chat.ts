@@ -37,7 +37,7 @@ import { noteContextBreakdown, type BreakdownMoment } from "../agent/contextTele
 import { toolsForSurface } from "../contract";
 import { composeModelText, TIMELINE_CHANGED_NOTE } from "../agent/compose";
 import { scrubAbsolutePaths } from "../agent/scrubPaths";
-import { importNote } from "../agent/importNote";
+import { importNote, notArrivedNote } from "../agent/importNote";
 import { importingFor, mergeImporting } from "../tools/importing";
 import { canReadState, readStateBlock, stateBlockForm } from "../agent/stateBlock";
 import { sameTimeline, TimelineAwareness, type DocReading } from "../agent/timelineAwareness";
@@ -72,7 +72,7 @@ import { agentEditsOfCalls, noteChatRedo, noteChatUndo, toolCallIds } from "../t
 import { withProjectLock } from "../tools/coordinator";
 import type { ProjectStoreAccess } from "../tools/store";
 import { openDocumentById } from "../project/openDocuments";
-import { mentionKey, type Mention } from "../timeline/mentions";
+import { mentionKey, mentionsNow, type Mention } from "../timeline/mentions";
 import type { Timeline } from "../timeline/model";
 import {
   archiveSession,
@@ -102,10 +102,23 @@ import {
   unansweredCalls,
 } from "./chatTranscript";
 import { isChatId } from "./chatFiles";
+import { closeReplaced } from "./replacedTurn";
+import { notRunAnswer } from "../lib/stopped";
+import {
+  approvalNote,
+  sealedNote,
+  shownNote,
+  withCallBack,
+  withoutCalls,
+  withPrice,
+  type ApprovalNote,
+} from "./approvalNote";
 import { DEFAULT_EFFORT, DEFAULT_MODEL } from "./chatControls";
 import { undoFlags, localSession } from "./chatSession";
+import { chatDraft, dropChatDraft, editChatDraft, switchChatDraft } from "./composer";
 import { projectConfig } from "./projectConfig";
 import { JOB_WAKE_LEAD, registerJobSink, unregisterJobSink, type SettledJob } from "./jobNotes";
+import { takeNotArrived } from "./notArrived";
 import type { ChatKey } from "./speechWake";
 import {
   admitWordsWake,
@@ -167,6 +180,21 @@ interface ChatState {
   /** Every gated call in the CURRENT round, surfaced together. `null` and `[]` both mean
    *  nothing is waiting; each entry is allowed or denied on its own. */
   pending: PendingApproval[] | null;
+  /** What the waiting card asked, as it asked it, kept with the chat while it waits and through a close
+   *  (store/approvalNote.ts). Only the chat that asked keeps it: a note read from disk is never written back.
+   *  For display only; nothing runs from it. */
+  approvalNote: ApprovalNote | null;
+  /** The note a reopen read from disk, shown on its turn only where approvalNote.ts shownNote proves it (the project's
+   *  own committed close sealed it, and no other open copy of the project is known). Never saved. */
+  waitedNote: ApprovalNote | null;
+  /** The card showed a price for one of its calls: the note keeps it. */
+  notePrice: (callId: string, credits: number) => void;
+  /** Whether another open copy of this project (another window or computer) holds it as this chat is reopened. */
+  noteHolders: (heldElsewhere: boolean) => void;
+  /** Save the chat for its project's close; true once it is on disk (saveProjectSessionNow). */
+  saveForClose: () => Promise<boolean>;
+  /** Seal the note of the card a committed close put down, and save it (sealChatProject); true once it is on disk. */
+  sealNote: () => Promise<boolean>;
   /** True when an autonomous run paused at the loop cap (Cursor-style) and the
    *  user can resume it with the Continue button. */
   canContinue: boolean;
@@ -203,6 +231,8 @@ interface ChatState {
   roundCredits: number | null;
   /** What has been noted once for this chat (agent/contextTelemetry.ts). Kept with the chat. */
   contextMarks: ChatMarks | null;
+  /** The strip above the message box: what no turn says, such as a chat that could not be opened. A failure that ended a
+   *  turn is said once, in that turn's reply with its way on (art-daddy/backlog#844), and here only when no turn took it. */
   error: string | null;
   model: string;
   effort: string;
@@ -390,6 +420,15 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
   }
   let currentRunner: ClientTurnRunner | null = null;
   let currentExec: TurnExecution | null = null;
+  // The calls whose entry in the waiting card's note may still be in the chat's saved file. An allowed call runs only
+  // once its entry is confirmed off the disk (clearNote, awaited by approve and runTool), so a crash cannot leave a note
+  // saying a call did not run when it did. Only the chat that asked fills it: a note read from disk is never saved again.
+  let noteOnDisk = new Set<string>();
+  // The note the last load read from disk, until the project's registry says whether another open copy holds it.
+  let loadedNote: ApprovalNote | null = null;
+  // The close under way saved the chat, as it now is, and that save is confirmed (saveForClose): only then may the close,
+  // once committed, seal the note it put down (sealNote). A Discard after a save that failed writes nothing more.
+  let closeSaved = false;
   // A compaction the person asked for while no turn was running ("Compact now"): Stop and a project switch end it. It
   // starts only while the chat is idle (no turn running, no approval waiting) and nothing starts or resumes a turn while
   // it runs, so two compactions never write at once and no answer is left queued behind it for a Stop to miss.
@@ -442,10 +481,14 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     return currentExec;
   }
   /** Re-arm the CURRENT turn for a resume (approve/deny/continue, or after Stop):
-   *  a fresh controller + cleared stop flag, SAME identity. */
+   *  a fresh controller + cleared stop flag, SAME identity. Not while an action of the turn still runs (an answer to a
+   *  second card while the first answer's calls run): those calls listen to the controller they started with, and a
+   *  fresh one would leave Stop unable to reach them. */
   function rearm(exec: TurnExecution): void {
-    exec.controller = new AbortController();
-    exec.stopped = false;
+    if (exec.inflight === 0) {
+      exec.controller = new AbortController();
+      exec.stopped = false;
+    }
     // A turn that ended by Stop or an error was dropped by the wake for words; taken up again, it is live once more.
     wakeResumeTurn(exec.wake, exec.token);
   }
@@ -623,22 +666,33 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         // attempt of it showed before it stopped part-way and was charged for, the text and its card: the attempt has
         // completed, so nothing of the turn is kept out of view any more.
         const answer = event === "text" || event === "tool_call";
-        set((s) => ({
-          ...(answer ? { setAside: null } : {}),
-          turns: withLast(s.turns, (t) => ({
-            ...t,
-            // Authoritative parts supersede everything streamed for this round: the round
-            // result is the record, the deltas were a preview of it. ALL partials go, not
-            // just this kind -- a tool-call round streams prose that never becomes a part.
-            // `kind` is written AFTER the payload: a tool result reporting its own `kind`
-            // (inspect_media, generate_video) otherwise renamed the part and it stopped being
-            // a tool_result in the transcript.
-            parts: [
-              ...t.parts.filter((p) => !p.partial && !(answer && isPaidPartial(p))),
-              { ...data, kind: event },
-            ],
-          })),
-        }));
+        // A call that starts running is asked about no more (Autopilot, switched on while its card waited, runs it): its
+        // card goes, so no Allow or Deny can be given for a call that is already running.
+        const started = event === "tool_call" ? String(data?.call_id ?? "") : null;
+        set((s) => {
+          const left =
+            started !== null && s.pending?.some((p) => p.call_id === started)
+              ? s.pending.filter((p) => p.call_id !== started)
+              : null;
+          return {
+            ...(answer ? { setAside: null } : {}),
+            ...(left ? { pending: left } : {}),
+            turns: withLast(s.turns, (t) => ({
+              ...t,
+              ...(left && !left.length ? { status: "streaming" as const } : {}),
+              // Authoritative parts supersede everything streamed for this round: the round
+              // result is the record, the deltas were a preview of it. ALL partials go, not
+              // just this kind -- a tool-call round streams prose that never becomes a part.
+              // `kind` is written AFTER the payload: a tool result reporting its own `kind`
+              // (inspect_media, generate_video) otherwise renamed the part and it stopped being
+              // a tool_result in the transcript.
+              parts: [
+                ...t.parts.filter((p) => !p.partial && !(answer && isPaidPartial(p))),
+                { ...data, kind: event },
+              ],
+            })),
+          };
+        });
         // A crash mid-turn used to leave only the user's message on disk: the transcript
         // was written when the turn STARTED and again when it ENDED, so every reasoning
         // block and tool call in between died with the process. Each event carries a whole
@@ -668,14 +722,25 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         persistCurrentSession();
         break;
       }
-      case "awaiting_approval":
-        set((s) => ({
-          pending: ((data as { calls?: PendingApproval[] })?.calls ?? [
-            data as PendingApproval,
-          ]) as PendingApproval[],
-          turns: withLast(s.turns, (t) => ({ ...t, status: "awaiting" })),
-        }));
+      case "awaiting_approval": {
+        const calls = ((data as { calls?: PendingApproval[] })?.calls ?? [
+          data as PendingApproval,
+        ]) as PendingApproval[];
+        // The note is kept only where this chat is saved (the open project's own folder).
+        const ed = useEditor.getState();
+        const kept = Boolean(ed.store) && ed.projectId === get().projectId;
+        set((s) => {
+          const turn = s.turns.at(-1);
+          return {
+            pending: calls,
+            turns: withLast(s.turns, (t) => ({ ...t, status: "awaiting" })),
+            approvalNote: kept && turn && calls.length ? approvalNote(turn.id, calls) : null,
+          };
+        });
+        noteOnDisk = new Set(get().approvalNote?.calls.map((c) => c.id) ?? []);
+        persistCurrentSession();
         break;
+      }
       // The provider refused pictures the app re-sends and the server found which (UJ-046). They are marked wherever the
       // conversation holds them, so no later round sends them, and the person is told once, on the running turn. Persisted with
       // the conversation: the mark must hold after a restart, or the same refusal comes back.
@@ -691,12 +756,29 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         if (count) persistCurrentSession();
         break;
       }
-      case "turn_paused":
-        set({
+      case "turn_paused": {
+        const canContinue = Boolean((data as Record<string, unknown>)?.can_continue);
+        // Paused at the step cap, nothing runs until the person presses Continue, so the turn is no longer streaming
+        // (no "working..." beside "continue to iterate?"). Continue sets it streaming again. Paused at an approval
+        // gate, the turn stays "awaiting": it waits for the person's OK.
+        set((s) => ({
           session: data as SessionState,
-          canContinue: Boolean((data as Record<string, unknown>)?.can_continue),
-        });
+          canContinue,
+          ...(canContinue
+            ? {
+                turns: withLast(s.turns, (t) =>
+                  t.status === "streaming" ? { ...t, status: "done" } : t,
+                ),
+              }
+            : {}),
+        }));
+        if (canContinue) {
+          // Where the turn has left the timeline so far, and saved as finished: a reload reads it as it was.
+          stampTimelineAfter();
+          persistCurrentSession();
+        }
         break;
+      }
       case "turn_done": {
         const providerSnapshot =
           ((data as Record<string, unknown>)?.provider_snapshot as
@@ -733,7 +815,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           );
         finishTurn(
           (s) => ({
-            error: tooLong ? null : String(data?.error ?? "error"),
+            // Said once, in the turn's reply below (art-daddy/backlog#844): the strip above the message box only when no
+            // turn takes it.
+            error: tooLong || s.turns.length > 0 ? null : String(data?.error ?? "error"),
             // An error round is worth sending again: the provider may have recovered, and a picture it
             // refused is already marked, so the round no longer carries it.
             canRetry: Boolean(currentRunner?.canRetry),
@@ -1212,6 +1296,18 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         // Core fix: a superseded/stopped turn NEVER runs a tool -> no hidden edits on
         // its old project after a switch. Bound to THIS turn's host + abort signal.
         if (halted()) return { ok: false, error: "turn cancelled" };
+        // A call the waiting card asked about runs only once it is off the card's note in the chat's file (clearNote):
+        // an answer clears it before it resumes the turn; this catches a call run without one (Autopilot switched on).
+        const callId = trace?.callId;
+        if (callId && noteOnDisk.has(callId)) {
+          const cleared = await clearNote([callId]);
+          if (halted()) return { ok: false, error: "turn cancelled" };
+          if (!cleared)
+            return {
+              ok: false,
+              error: "not run — the chat could not be saved before this tool call",
+            };
+        }
         if (!exec.host.has(name)) return { ok: false, error: `unknown tool: ${name}` };
         // A whole-timeline read shows the model every outside edit made before it began.
         const wholeRead =
@@ -1266,8 +1362,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
   async function runTurn(exec: TurnExecution, action: () => Promise<void>): Promise<void> {
     set({ streaming: true, error: null, canContinue: false, canRetry: false });
     // A fresh run starts from nothing waiting: a call the last run abandoned (one that ignored Stop)
-    // must not be shown as this run's wait.
-    if (exec.inflight === 0) useLiveWait.getState().clear();
+    // must not be shown as this run's wait. An answer that leaves another card up is not a fresh run: the reply still
+    // waits for the person, since the cards were shown (backlog#840: it said "working..." under the card still up).
+    if (exec.inflight === 0) {
+      const asked = useLiveWait.getState().approvalSince;
+      useLiveWait.getState().clear();
+      if (asked !== null && get().pending?.length) useLiveWait.getState().approvalAsked(asked);
+    }
     exec.inflight += 1;
     try {
       await action();
@@ -1301,9 +1402,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         finishTurn(
           (s) => ({
             streaming: false,
-            // A request too long for the window, refused before the model was asked, gets its card in the turn
-            // ("Too long for this chat"), not the banner: the same as the refusal that comes as a round.
-            error: code === CONTEXT_TOO_LONG ? null : message,
+            // Said once, in the turn's reply below with its way on (art-daddy/backlog#844): the strip above the message
+            // box only when no turn takes it. A request too long for the window, refused before the model was asked, gets
+            // its card in the turn ("Too long for this chat"): the same as the refusal that comes as a round.
+            error: code === CONTEXT_TOO_LONG || s.turns.length > 0 ? null : message,
             canRetry: failure.retryable && Boolean(currentRunner?.canRetry),
             turns: withLast(s.turns, (t) => ({
               ...t,
@@ -1340,6 +1442,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       ...(s.restored ? { restore: s.restored } : {}),
       ...(s.contextEstimate ? { estimate: s.contextEstimate } : {}),
       ...(s.contextMarks ? { marks: s.contextMarks } : {}),
+      ...(s.approvalNote ? { approvalNote: s.approvalNote } : {}),
     };
   }
 
@@ -1356,19 +1459,41 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     persistSessionSoon(ed.store, chatSnapshot());
   }
 
-  /** Put the open chat away, whole, in a file of its own. True once it is on disk. The open chat's own
-   *  file is brought up to date first, so a crash between the two writes leaves the same, newest chat
-   *  in both places rather than an older one in the open file. */
-  async function putAway(store: ProjectStoreAccess): Promise<boolean> {
+  /** Take answered calls off the waiting card's note, in the chat and in its saved file. True once no entry for any of
+   *  them can be left on the disk: the write that removed them is confirmed (or none was there). An allowed call runs
+   *  only after this (approve, runTool), so the chat never says a call did not run when it may have. */
+  async function clearNote(ids: readonly string[]): Promise<boolean> {
+    const todo = ids.filter((id) => noteOnDisk.has(id));
+    if (!todo.length) return true;
+    const note = get().approvalNote;
+    if (note) set({ approvalNote: withoutCalls(note, todo) });
+    const { projectId } = get();
+    const ed = useEditor.getState();
+    if (!projectId || !ed.store || ed.projectId !== projectId) return false;
+    let saved = false;
+    try {
+      // The same ordered queue as every other write of the chat, waited on until it has drained.
+      saved = (await persistSessionNow(ed.store, chatSnapshot())) === true;
+    } catch (e) {
+      captureError(e, { phase: "chat.approval_note" });
+    }
+    if (saved) for (const id of todo) noteOnDisk.delete(id);
+    return saved;
+  }
+
+  /** Put the open chat away, whole, in a file of its own. The id it was put away under once it is on disk, null when
+   *  it is not. The open chat's own file is brought up to date first, so a crash between the two writes leaves the
+   *  same, newest chat in both places rather than an older one in the open file. */
+  async function putAway(store: ProjectStoreAccess): Promise<string | null> {
     const snap = chatSnapshot();
     // An id that cannot be a file name (an older build's) gets a fresh one: only the file needs it.
     const id = isChatId(snap.transcriptId) ? snap.transcriptId : crypto.randomUUID();
     try {
-      if (!(await persistSessionNow(store, snap))) return false;
-      return await archiveSession(store, id, snap, new Date().toISOString());
+      if (!(await persistSessionNow(store, snap))) return null;
+      return (await archiveSession(store, id, snap, new Date().toISOString())) ? id : null;
     } catch (e) {
       captureError(e, { phase: "chat.put_away" });
-      return false;
+      return null;
     }
   }
 
@@ -1436,7 +1561,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     // finished must not re-stamp its redo target with the user's later edits.
     const last = get().turns.at(-1);
     const wasInFlight = last?.status === "streaming" || last?.status === "awaiting";
-    set(updater);
+    // The round ended, so a card it was waiting on is no longer waiting (only a close keeps its note).
+    set((s) => ({ approvalNote: null, ...updater(s) }));
     // A turn can end with nothing authoritative behind it (Stop mid-stream), which would
     // leave half a sentence on screen claiming to be the answer. An attempt of a round that ends here without an
     // answer also stops keeping out of view the paid answer it was replacing: the turn never lost it.
@@ -1451,6 +1577,29 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     queueMicrotask(syncJobSink);
   }
 
+  /** End the turn a new message replaces. A live one (waiting for the person's OK) ends "done", with the calls its runner
+   *  never ran answered as not run and its reply's note saying so; and, live or not, each call its runner handed to a
+   *  tool that never answered (Stop does not end a tool that ignores it) is answered as one that may have run, never as
+   *  not run (store/replacedTurn.ts). Returns the ids it answered as not run. The turn's telemetry and the wake for words
+   *  still hear "abandoned" from supersede(). */
+  function endReplacedTurn(): Set<string> {
+    const last = get().turns.at(-1);
+    const live = last?.status === "streaming" || last?.status === "awaiting";
+    const started = currentRunner?.startedCalls ?? [];
+    if (!live && !started.length) return new Set();
+    const unrun = live ? (currentRunner?.unrunCalls ?? []) : [];
+    let notRun: string[] = [];
+    finishTurn((s) => ({
+      pending: null,
+      turns: withLast(s.turns, (t) => {
+        const out = closeReplaced(t, unrun, started);
+        notRun = out.notRun;
+        return out.turn;
+      }),
+    }));
+    return new Set(notRun);
+  }
+
   return {
     projectId: null,
     transcriptId: null,
@@ -1460,6 +1609,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     providerSnapshot: null,
     streaming: false,
     pending: null,
+    approvalNote: null,
+    waitedNote: null,
     canContinue: false,
     closing: false,
     switching: false,
@@ -1497,6 +1648,47 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       if (p.model !== undefined) set({ compactBlocked: compactBlockedNow() });
     },
 
+    notePrice: (callId, credits) => {
+      const { approvalNote: note, pending, closing } = get();
+      if (!note || closing || !pending?.some((p) => p.call_id === callId)) return;
+      const next = withPrice(note, callId, credits);
+      if (next === note) return;
+      set({ approvalNote: next });
+      persistCurrentSession();
+    },
+
+    noteHolders: (heldElsewhere) => {
+      const note = loadedNote;
+      loadedNote = null;
+      if (note) set({ waitedNote: shownNote(note, { project: get().projectId, heldElsewhere }) });
+    },
+
+    saveForClose: async () => {
+      closeSaved = false;
+      const { projectId } = get();
+      const ed = useEditor.getState();
+      if (!projectId || !ed.store || ed.projectId !== projectId) return false;
+      // The SAME ordered queue as fire-and-forget writes (latest-wins), so a still-pending older snapshot can't clobber
+      // this final one; the boolean reports real disk durability.
+      const saved = await persistSessionNow(ed.store, chatSnapshot());
+      closeSaved = saved && get().closing;
+      return saved;
+    },
+
+    sealNote: async () => {
+      const { approvalNote: note, closing, projectId } = get();
+      const ed = useEditor.getState();
+      if (!note || !closing || !closeSaved || !projectId || !ed.store || ed.projectId !== projectId)
+        return false;
+      try {
+        const snapshot = { ...chatSnapshot(), approvalNote: sealedNote(note, projectId) };
+        return (await persistSessionNow(ed.store, snapshot)) === true;
+      } catch (e) {
+        captureError(e, { phase: "chat.approval_note" });
+        return false;
+      }
+    },
+
     deactivate: () => {
       // Retire the active turn + reset to idle WITHOUT opening another project.
       // loadChat's supersede() only fires once a NEW project opens, so leaving to no
@@ -1504,12 +1696,17 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // hidden turn running paid calls + tools against its old host (R7-3).
       quiesceTurn(); // retire the turn (+ pending load) so it can't repopulate after we reset (R8-7).
       awareness.reset();
+      noteOnDisk = new Set();
+      loadedNote = null;
+      closeSaved = false;
       set({
         projectId: null,
         transcriptId: null,
         turns: [],
         session: null,
         pending: null,
+        approvalNote: null,
+        waitedNote: null,
         canContinue: false,
         streaming: false,
         closing: false,
@@ -1532,10 +1729,14 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // stuck spinner AND the next message rebuilds context from the transcript instead of the mid-turn
       // response chain the abort invalidated (findings #2/#4). No new turn can start after this point.
       quiesceTurn();
+      closeSaved = false;
       finishTurn((s) => ({
         closing: true,
         streaming: false,
         pending: null,
+        // The card is put down with the chat: its note stays, so the reopened chat can say what was waiting once the close
+        // is committed (sealNote).
+        approvalNote: s.approvalNote,
         canContinue: false,
         providerSnapshot: null,
         turns: withLast(s.turns, (t) =>
@@ -1545,7 +1746,11 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     },
 
     resume: () => {
-      set({ closing: false });
+      // Keep editing: the close did not happen, so nothing may later say this reply was waiting when it did. The card
+      // it put down stays down, and its note goes with it, from the chat and from its file.
+      closeSaved = false;
+      noteOnDisk = new Set();
+      set({ closing: false, approvalNote: null });
       persistCurrentSession();
     },
     whenQuiescent: () => whenOpsIdle(), // close SAVE awaits already-admitted undo/redo/restore (finding #2)
@@ -1557,12 +1762,17 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // can't keep working and its late events/edits can't land here.
       supersede();
       awareness.reset();
+      noteOnDisk = new Set();
+      loadedNote = null;
+      closeSaved = false;
       set({
         projectId,
         transcriptId: null,
         turns: [],
         session: null,
         pending: null,
+        approvalNote: null,
+        waitedNote: null,
         canContinue: false,
         streaming: false,
         closing: false,
@@ -1575,11 +1785,16 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         contextMarks: null,
         error: null,
         providerSnapshot: null,
-        pendingMentions: [],
+        // The chips are kept with the project's box (store/composer.ts): a project opened again has them back.
+        pendingMentions: chatDraft(projectId).mentions,
       });
       const sess = await loadClientSession(projectId);
       if (loadSeq !== seq) return; // a newer switch superseded this load (even a same-id A->B->A, R6-3)
       const turns = mapRequests(sess.requests);
+      // What a card was waiting for when the chat was last saved is shown only where approvalNote.ts shownNote proves it,
+      // once the project's registry says whether another open copy holds it (noteHolders), and is never saved again from
+      // here: only the chat that asked keeps it.
+      loadedNote = sess.approvalNote ?? null;
       set({
         turns,
         transcriptId: sess.transcriptId ?? crypto.randomUUID(),
@@ -1595,9 +1810,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     },
 
     send: async (text, attachments = [], opts) => {
-      const { projectId, streaming, closing, switching, turns, pendingMentions } = get();
+      const { projectId, streaming, closing, switching, pendingMentions } = get();
       // closing = admission fence (finding #2); switching = a chat is being put away or opened
       if (!projectId || streaming || closing || switching || !text.trim()) return;
+      // The turn this message replaces (one waiting for the person's OK) ends here, before this one is added: nothing
+      // will run for it any more, and the calls it never ran are answered as not run.
+      const notRun = endReplacedTurn();
+      const { turns } = get();
       const ed = useEditor.getState();
       const clientOwned = Boolean(ed.store) && ed.projectId === projectId;
       const mentions = pendingMentions;
@@ -1612,9 +1831,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         checkpoint: clientOwned ? (ed.timeline ?? null) : null,
         undone: false,
       };
+      loadedNote = null;
       set((s) => ({
         turns: [...s.turns, turn],
         pending: null,
+        // The person moved on: a card that was waiting is not, and a reopened chat's note has been read.
+        approvalNote: null,
+        waitedNote: null,
         pendingMentions: [],
         streaming: true,
         error: null,
@@ -1635,7 +1858,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // below is rejected by the guard at the top of send() -- otherwise it would
       // slip through (streaming was previously only set inside runTurn) and orphan
       // THIS turn as an eternal "streaming" spinner (RF8).
-      carriedDebt = [...carriedDebt, ...(currentRunner?.takeUnsentResults() ?? [])];
+      // The calls the replaced turn never ran owe the answer its transcript now holds, so the two say the same.
+      carriedDebt = [
+        ...carriedDebt,
+        ...(currentRunner?.takeUnsentResults() ?? []).map((r) =>
+          notRun.has(r.call_id) ? { ...r, result: notRunAnswer() } : r,
+        ),
+      ];
       supersede();
       const host = openToolHost(projectId);
       // Publish THIS turn's execution BEFORE awaiting the host warm-up, so a project
@@ -1667,7 +1896,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           finishTurn(
             (s) => ({
               streaming: false,
-              error: msg,
+              // Said once (art-daddy/backlog#844): in the turn's reply while the turn still runs, and in the strip above
+              // the message box only when it does not (a Stop during the warm-up already ended it).
+              error: s.turns.at(-1)?.status === "streaming" ? null : msg,
               turns: withLast(s.turns, (t) =>
                 t.status === "streaming"
                   ? { ...t, status: "error", parts: [...t.parts, { kind: "error", error: msg }] }
@@ -1709,13 +1940,29 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         // The read began at `before`: it shows every outside edit made until then, and none after.
         if (stateBlock && before) awareness.sawWholeTimeline(before);
       }
+      // A mention names a clip, never a frame range (art-daddy/backlog#1044): its frames are where the clip was when it was mentioned, and the person may have
+      // moved, trimmed or deleted it before sending. So the mentions are read against the timeline as it is now and kept on the turn, like the state block: every
+      // later round and every reload shows the model the same words. A read that fails leaves them as they were mentioned.
+      let sentMentions = mentions;
+      if (mentions.some((m) => m.kind === "clip" || m.kind === "gap")) {
+        const projectStore = host.store();
+        const timelineNow = projectStore
+          ? await loadTimeline(projectStore).catch(() => null)
+          : null;
+        if (exec !== currentExec) return;
+        sentMentions = mentionsNow(mentions, timelineNow);
+      }
       // The model is told which of them are still coming in, so it never says the library is empty while they do. Read ONCE more here, after the last await before
       // the first round is composed, and kept on the turn like the state block: every later round and every reload rebuilds this message from the turn and must show the same words.
       // The app's own turns (a finished job) are not the person's message and go without one.
       const importingNote = opts?.system
         ? null
         : importNote(mergeImporting(importingBefore, importingFor(host.store())));
-      if (timelineChanged || stateBlock || importingNote) {
+      // And which files the person tried to attach or import since their last message did not come through, by name, so the agent never takes one already in the
+      // library for "the clip I just attached" (art-daddy/backlog#1043). Taken once, by the person's message, and kept on the turn the same way.
+      const notArrived = opts?.system ? null : notArrivedNote(takeNotArrived(projectId));
+      const mentionsMoved = sentMentions !== mentions;
+      if (timelineChanged || stateBlock || importingNote || notArrived || mentionsMoved) {
         set((s) => ({
           turns: s.turns.map((t) =>
             t.id === turn.id
@@ -1724,6 +1971,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
                   ...(timelineChanged ? { timelineChanged: true } : {}),
                   ...(stateBlock ? { stateBlock } : {}),
                   ...(importingNote ? { importNote: importingNote } : {}),
+                  ...(notArrived ? { notArrivedNote: notArrived } : {}),
+                  ...(mentionsMoved ? { mentions: sentMentions } : {}),
                 }
               : t,
           ),
@@ -1741,10 +1990,11 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       currentRunner = new ClientTurnRunner(buildLoopDeps(base, exec));
       await runTurn(exec, () =>
         currentRunner!.start(
-          composeModelText(text, attachments, mentions, {
+          composeModelText(text, attachments, sentMentions, {
             timelineChanged,
             stateBlock: stateBlock ?? undefined,
             importNote: importingNote ?? undefined,
+            notArrivedNote: notArrived ?? undefined,
           }),
           carried,
         ),
@@ -1764,15 +2014,38 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       const { projectId, pending, closing } = get();
       if (!projectId || !pending?.length || closing || !currentRunner || !currentExec) return;
       const id = callId ?? pending[0].call_id;
+      const asked = pending.find((p) => p.call_id === id);
+      if (!asked) return;
+      const exec = currentExec;
+      const runner = currentRunner;
+      const noteBefore = get().approvalNote;
       // Only THIS call leaves the bar; the rest stay up until they are answered too.
       const rest = pending.filter((p) => p.call_id !== id);
-      currentExec.telemetry.approvalDecided(id, "approved");
+      exec.telemetry.approvalDecided(id, "approved");
       set((s) => ({
         pending: rest,
         turns: rest.length ? s.turns : withLast(s.turns, (t) => ({ ...t, status: "streaming" })),
       }));
-      rearm(currentExec);
-      await runTurn(currentExec, () => currentRunner!.approve(id));
+      rearm(exec);
+      await runTurn(exec, async () => {
+        // The call runs only once the chat's file no longer says it is waiting. When that cannot be saved, it does not run
+        // and its card comes back, so the person can answer it again.
+        if (!(await clearNote([id]))) {
+          // Not when the call left the note another way since (it ran under Autopilot): its card does not come back.
+          if (exec !== currentExec || exec.stopped || get().closing || !noteOnDisk.has(id)) return;
+          set((s) => ({
+            pending: [...(s.pending ?? []).filter((p) => p.call_id !== id), asked],
+            turns: withLast(s.turns, (t) => ({ ...t, status: "awaiting" })),
+            approvalNote: noteBefore
+              ? withCallBack(s.approvalNote, noteBefore, id)
+              : s.approvalNote,
+            error: PUT_AWAY_FAILED,
+          }));
+          return;
+        }
+        if (exec.stopped || exec !== currentExec) return;
+        await runner.approve(id);
+      });
     },
 
     deny: async (reason = "user denied this tool call", callId) => {
@@ -1780,12 +2053,17 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       const { projectId, pending, closing } = get();
       if (!projectId || !pending?.length || closing || !currentRunner || !currentExec) return;
       const id = callId ?? pending[0].call_id;
+      // Only a call whose card is up takes a Deny: one that is running already (its card went) cannot be refused.
+      if (!pending.some((p) => p.call_id === id)) return;
       const rest = pending.filter((p) => p.call_id !== id);
       currentExec.telemetry.approvalDecided(id, "declined");
+      // A refused call never runs, so what the note says of it stays true: it leaves with the next write, not before.
       set((s) => ({
         pending: rest,
         turns: rest.length ? s.turns : withLast(s.turns, (t) => ({ ...t, status: "streaming" })),
+        approvalNote: s.approvalNote && withoutCalls(s.approvalNote, [id]),
       }));
+      persistCurrentSession();
       rearm(currentExec);
       await runTurn(currentExec, () => currentRunner!.deny(reason, id));
     },
@@ -2016,12 +2294,15 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           supersede();
           carriedDebt = []; // owed to the provider chain of the chat that was put away
           awareness.reset();
+          loadedNote = null;
           set({
             transcriptId: crypto.randomUUID(),
             turns: [],
             session: localSession([], get().mode),
             providerSnapshot: null,
             pending: null,
+            approvalNote: null,
+            waitedNote: null,
             canContinue: false,
             canRetry: false,
             error: null,
@@ -2070,7 +2351,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             return false;
           }
           // ...then put the chat on screen away. An empty one is simply dropped.
-          if (get().turns.length > 0 && !(await putAway(store))) {
+          const hadTurns = get().turns.length > 0;
+          const parkedAs = hadTurns ? await putAway(store) : null;
+          if (hadTurns && !parkedAs) {
             set({ error: PUT_AWAY_FAILED });
             return false;
           }
@@ -2080,6 +2363,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           supersede();
           carriedDebt = [];
           awareness.reset();
+          loadedNote = null;
+          // What is typed and not sent stays with the chat it was typed in, and the chat opened has its own back
+          // (store/composer.ts). The box of a chat that was dropped goes with the person.
+          const pendingMentions = switchChatDraft(projectId, parkedAs, id);
           set({
             transcriptId: id,
             turns,
@@ -2094,6 +2381,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             compactionNote: null,
             contextEstimate: target.estimate ?? null,
             contextMarks: target.marks ?? null,
+            // A put-away chat keeps no note of a card (archiveSession drops it): its turn says only that it was cut short.
+            approvalNote: null,
+            waitedNote: null,
+            pendingMentions,
           });
           // The put-away copy goes only once the open file holds the chat: a crash between the two
           // leaves it in both places, never in neither.
@@ -2118,7 +2409,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       const store = ed.store;
       return trackOp(async () => {
         try {
-          return await deleteArchivedSession(store, id);
+          const gone = await deleteArchivedSession(store, id);
+          if (gone) dropChatDraft(projectId, id); // what was typed in it goes with it
+          return gone;
         } catch (e) {
           captureError(e, { phase: "chat.delete" });
           return false;
@@ -2326,11 +2619,25 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
 // project; with none bound (unit tests) it is a standalone store = the old singleton.
 const chatStores = new Map<string, StoreApi<ChatState>>();
 
+/** The chips beside a project's box live here, where a turn sends them, and are kept with the box's words and files in
+ *  store/composer.ts, so a box made again (and the chat they were added in, opened again) has them back. A project's
+ *  instance mirrors each change of its own chips; one that leaves its project (deactivate) or loads another leaves
+ *  that project's box as it is. */
+function keepChipsWithBox(store: StoreApi<ChatState>): StoreApi<ChatState> {
+  store.subscribe((s, prev) => {
+    const { projectId, pendingMentions } = s;
+    if (pendingMentions === prev.pendingMentions || !projectId || projectId !== prev.projectId)
+      return;
+    editChatDraft(projectId, (d) => ({ ...d, mentions: pendingMentions }));
+  });
+  return store;
+}
+
 /** Get (or lazily create) the chat store instance bound to `projectId`. */
 export function getChatStore(projectId: string): StoreApi<ChatState> {
   let s = chatStores.get(projectId);
   if (!s) {
-    s = createStore<ChatState>(chatCreator);
+    s = keepChipsWithBox(createStore<ChatState>(chatCreator));
     chatStores.set(projectId, s);
   }
   return s;
@@ -2362,7 +2669,7 @@ export function isChatExecutionCurrent(projectId: string, origin: MutationOrigin
 // The tiny id store makes the resolution reactive; with no project active (unit tests)
 // reads fall back to a standalone empty store.
 const activeChatId = createStore<{ id: string | null }>(() => ({ id: null }));
-const defaultChatStore = createStore<ChatState>(chatCreator);
+const defaultChatStore = keepChipsWithBox(createStore<ChatState>(chatCreator));
 
 function activeChatStore(): StoreApi<ChatState> {
   const id = activeChatId.getState().id;
@@ -2425,6 +2732,22 @@ export function resumeChatProject(projectId: string): void {
   chatStores.get(projectId)?.getState().resume();
 }
 
+/** Tell project `projectId`'s chat, as the project opens, whether another open copy of it (another window or computer)
+ *  holds it (project/documentRegistry.ts reads the project's lock). While one does, a reopened turn does not say what its
+ *  card was waiting for even where its note is sealed (approvalNote.ts shownNote): the lock is never what proves it. */
+export function noteChatProjectHolders(projectId: string, heldElsewhere: boolean): void {
+  chatStores.get(projectId)?.getState().noteHolders(heldElsewhere);
+}
+
+/** Seal the note of the card project `projectId`'s close put down, once that close is committed (project/documentRegistry.ts
+ *  dispose, before the project's lock is let go): its turn was retired with the close, so the calls the note lists did not
+ *  run and never can, and the reopened turn may say so. Only after the close's own save of the chat was confirmed; true
+ *  once the sealed note is on disk, false when there is nothing to seal or it could not be saved (the reopened turn then
+ *  says only that it was cut short). */
+export function sealChatProject(projectId: string): Promise<boolean> {
+  return chatStores.get(projectId)?.getState().sealNote() ?? Promise.resolve(false);
+}
+
 /** Resolve once project `projectId`'s already-admitted non-turn ops (undo/redo/restore) have completed.
  *  The document close SAVE awaits this AFTER the fence is raised, so an in-flight op lands IN FULL
  *  before the final transcript snapshot (finding #2). Immediate when there's no instance / nothing in
@@ -2443,16 +2766,5 @@ export async function saveProjectSessionNow(projectId: string): Promise<boolean>
   const ed = useEditor.getState();
   if (!s) return true;
   if (!ed.store || ed.projectId !== projectId) return false;
-  const session = {
-    requests: buildRequests(s.turns),
-    providerSnapshot: s.providerSnapshot,
-    transcriptId: s.transcriptId ?? undefined,
-    session: s.session,
-    ...(s.restored ? { restore: s.restored } : {}),
-    ...(s.contextEstimate ? { estimate: s.contextEstimate } : {}),
-    ...(s.contextMarks ? { marks: s.contextMarks } : {}),
-  };
-  // Route through the SAME ordered queue as fire-and-forget writes (latest-wins), so a still-pending
-  // older snapshot can't clobber this final one; the returned boolean reports real disk durability.
-  return persistSessionNow(ed.store, session);
+  return s.saveForClose();
 }

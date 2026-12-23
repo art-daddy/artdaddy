@@ -189,6 +189,19 @@ describe("a decoded frame's size", () => {
       height: 1080,
       pixFmt: null,
     });
+    // Colour only as a name the probe gave: nothing else is kept, not even as a key.
+    expect(
+      frameFactsOf({
+        width: 1920,
+        height: 1080,
+        pixFmt: "yuv420p",
+        range: "pc",
+        space: "",
+        primaries: 1,
+        transfer: null,
+        chroma: "left",
+      }),
+    ).toStrictEqual({ width: 1920, height: 1080, pixFmt: "yuv420p", range: "pc", chroma: "left" });
     for (const junk of [
       null,
       undefined,

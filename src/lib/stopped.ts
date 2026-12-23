@@ -23,6 +23,59 @@ export function isStoppedAnswer(answer: unknown): boolean {
   );
 }
 
+/** The answer of a call that never ran because the person sent a new message while it waited for their OK. It reads
+ *  like a stopped call (the person's own action), and tells the model it was not run and may be asked for again. */
+export function notRunAnswer(): {
+  ok: false;
+  error: typeof STOPPED_ERROR;
+  not_run: true;
+  reason: string;
+} {
+  return {
+    ok: false,
+    error: STOPPED_ERROR,
+    not_run: true,
+    reason:
+      "the user sent a new message before this call ran; call it again if the new message still needs it",
+  };
+}
+
+/** Whether a call's answer says it never ran (see {@link notRunAnswer}). */
+export function isNotRunAnswer(answer: unknown): boolean {
+  return (
+    typeof answer === "object" &&
+    answer !== null &&
+    (answer as { not_run?: unknown }).not_run === true
+  );
+}
+
+/** The answer of a call that had been handed to its tool when its turn was replaced, and never answered: the person
+ *  pressed Stop, the tool did not end with it, and a new message came. It reads like a stopped call (the person's own
+ *  action), and tells the model the call may have run: never that it did not. */
+export function startedAnswer(): {
+  ok: false;
+  error: typeof STOPPED_ERROR;
+  may_have_run: true;
+  reason: string;
+} {
+  return {
+    ok: false,
+    error: STOPPED_ERROR,
+    may_have_run: true,
+    reason:
+      "this call had started when the turn ended and its result never came back: it may have run, taken effect and been charged; check before calling it again",
+  };
+}
+
+/** Whether a call's answer says it had started and may have run (see {@link startedAnswer}). */
+export function isStartedAnswer(answer: unknown): boolean {
+  return (
+    typeof answer === "object" &&
+    answer !== null &&
+    (answer as { may_have_run?: unknown }).may_have_run === true
+  );
+}
+
 /** Whether what a tool threw is what being aborted looks like: an AbortError, or words that say so
  *  ("signal is aborted without reason", "The user aborted a request", "encode failed: cancelled").
  *  Only meaningful together with the turn's Stop flag: an abort nobody asked for is a failure. */

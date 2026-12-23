@@ -1,7 +1,8 @@
 // The rungs of the exporter's plan (exportPlan.ts) change how many threads an export uses, never what it
 // makes. Two things are pinned here:
 //   1. FROZEN: the full command of the normal rung is exactly what it was before rungs existed (hashes taken
-//      from the code before the change; never regenerate them to make a test pass).
+//      from the code before the change; never regenerate them to make a test pass). The streamed engine's final
+//      x264 has run four threads since art-daddy/backlog#596: there its frugal build is the frozen command.
 //   2. What each gentler rung changes in a command, input by input.
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
@@ -90,6 +91,19 @@ const PROJECTS: Record<string, { timeline: () => Timeline; options: Any }> = {
     timeline: () => tl([video(0)]),
     options: { mode: "fast", chip: "intel", quality: "medium" },
   },
+  // A Mac's own encoder (art-daddy/backlog#597): new, so pinned by hand below like the other chips.
+  chip_apple_medium: {
+    timeline: () => tl([video(0)]),
+    options: { mode: "fast", chip: "apple", quality: "medium" },
+  },
+  chip_apple_high: {
+    timeline: () => tl([video(0)]),
+    options: { mode: "fast", chip: "apple", quality: "high" },
+  },
+  chip_apple_low: {
+    timeline: () => tl([video(0)]),
+    options: { mode: "fast", chip: "apple", quality: "low" },
+  },
   faster_x264: {
     timeline: () => tl([video(0)]),
     options: { faster: true, quality: "medium" },
@@ -111,6 +125,11 @@ const FROZEN: Record<string, string> = {
   presets: "09afe6cf424a82066cb7861744be4bd70c2329509578c71a1e871974c3e6ea8f",
 };
 
+// art-daddy/backlog#596: the streamed engine's final x264 runs four threads up to DCI 4K, where it ran one up to 1080p and two above. Its
+// frugal build (ExportOptions `frugal`, the start again after a stop at the memory cap) is today's command, so that is what stays frozen here,
+// and the normal build is pinned against it below: the final's thread count and nothing else.
+const FROZEN_AS_FRUGAL = new Set(["streamed_4k", "streamed_1080"]);
+
 describe("the normal rung is today's command, byte for byte", () => {
   for (const [name, project] of Object.entries(PROJECTS)) {
     if (!(name in FROZEN)) continue; // the chip's and the faster setting's commands are pinned below
@@ -120,10 +139,31 @@ describe("the normal rung is today's command, byte for byte", () => {
         ...project.options,
         rung: 0 as Rung,
       });
-      expect(sha(plain.args)).toBe(FROZEN[name]);
+      const today = FROZEN_AS_FRUGAL.has(name)
+        ? buildRenderCommand(project.timeline(), "/out.mp4", { ...project.options, frugal: true })
+        : plain;
+      expect(sha(today.args)).toBe(FROZEN[name]);
       expect(spelled.args).toEqual(plain.args);
     });
   }
+
+  it("streamed_4k and streamed_1080: today's command but for the final x264's four threads (art-daddy/backlog#596)", () => {
+    for (const name of FROZEN_AS_FRUGAL) {
+      const project = PROJECTS[name];
+      const plain = buildRenderCommand(project.timeline(), "/out.mp4", project.options);
+      const frugal = buildRenderCommand(project.timeline(), "/out.mp4", {
+        ...project.options,
+        frugal: true,
+      });
+      expect(encoderThreads(plain.args), name).toBe(4);
+      expect(encoderThreads(frugal.args), name).toBe(name === "streamed_4k" ? 2 : 1);
+      const count = plain.args.indexOf("-threads:v", plain.args.lastIndexOf("-c:v")) + 1;
+      expect(
+        frugal.args.map((arg, index) => (index === count ? "4" : arg)),
+        name,
+      ).toEqual(plain.args);
+    }
+  });
 });
 
 /** Everything from the encoder's name to the audio choice: what the encoder is asked to do. */
@@ -226,6 +266,44 @@ describe("the commands of the graphics chip and the faster setting", () => {
       "-global_quality",
       "21",
     ],
+    // VideoToolbox's constant quality (higher is better, unlike the qp and crf above), from a sweep of six public test
+    // sequences on GitHub's Apple silicon runners; one key frame every 250 frames, as the processor's encoder does.
+    chip_apple_medium: [
+      "-c:v",
+      "h264_videotoolbox",
+      "-pix_fmt",
+      "nv12",
+      "-r",
+      "30",
+      "-q:v",
+      "63",
+      "-g",
+      "250",
+    ],
+    chip_apple_high: [
+      "-c:v",
+      "h264_videotoolbox",
+      "-pix_fmt",
+      "nv12",
+      "-r",
+      "30",
+      "-q:v",
+      "69",
+      "-g",
+      "250",
+    ],
+    chip_apple_low: [
+      "-c:v",
+      "h264_videotoolbox",
+      "-pix_fmt",
+      "nv12",
+      "-r",
+      "30",
+      "-q:v",
+      "54",
+      "-g",
+      "250",
+    ],
     faster_x264: [
       "-c:v",
       "libx264",
@@ -268,8 +346,12 @@ describe("the commands of the graphics chip and the faster setting", () => {
     expect(encoderOf("chip_amd_medium")).toBe("chip-amd");
     expect(encoderOf("chip_nvidia_medium")).toBe("chip-nvidia");
     expect(encoderOf("chip_intel_medium")).toBe("chip-intel");
+    expect(encoderOf("chip_apple_medium")).toBe("chip-apple");
     expect(encoderOf("faster_x264")).toBe("x264-fast");
     expect(encoderOf("fast_without_a_chip")).toBe("x264-crf");
+    // The streamed engine's final x264 on four threads (art-daddy/backlog#596): an id of its own, which no earlier export was measured under.
+    expect(encoderOf("streamed_4k")).toBe("x264-crf-threads4");
+    expect(encoderOf("streamed_1080")).toBe("x264-crf-threads4");
   });
 
   it("is never reached by a chip that was not named, whatever else is asked", () => {
@@ -349,7 +431,7 @@ describe("what a gentler rung changes in a command", () => {
         );
   });
 
-  it("leaves the streamed engine alone: it already runs at its gentlest thread counts", () => {
+  it("leaves the streamed engine alone: it has one rung, and its frugal build is what runs fewer threads (art-daddy/backlog#596)", () => {
     for (const name of ["streamed_4k", "streamed_1080"])
       for (const rung of [1, 2] as const) expect(at(name, rung).args).toEqual(at(name, 0).args);
   });

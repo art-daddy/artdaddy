@@ -3,6 +3,7 @@
 // list_models has NO external call at all — it's a pure client-side catalog.
 import { callAiProxy, toB64 } from "../api/ai";
 import { RateLimitError } from "../api/http";
+import { RATE_LIMITED_TOLD } from "../lib/forThePerson";
 import type { ClientToolContext } from "./context";
 import {
   audioModelsInfo,
@@ -43,7 +44,7 @@ const extOfFile = (path: string): string => /\.[a-z0-9]+$/i.exec(path)?.[0].toLo
  *  rest of the session and the agent was never told (art-daddy/backlog#151). */
 function rateLimited(id: string, kind: "image" | "video"): RateLimitError {
   return new RateLimitError(
-    `${id} is rate-limited / out of quota right now (429). Do NOT retry the same model — either switch to a DIFFERENT ${kind} model (call list_models for options), or if none is available, tell the user it's rate-limited and to try again shortly.`,
+    `${id} ${RATE_LIMITED_TOLD}. Do NOT retry the same model — either switch to a DIFFERENT ${kind} model (call list_models for options), or if none is available, tell the user it's rate-limited and to try again shortly.`,
   );
 }
 

@@ -188,6 +188,41 @@ test.describe("when the port cannot be had", () => {
 });
 
 test.describe("an outside agent at work", () => {
+  test("it is told the server's shared instructions, then what only an outside agent needs (art-daddy/backlog#991)", async ({
+    qa,
+  }) => {
+    serverWorks(qa);
+    qa.native("mcp_set_instructions", () => null);
+    const refused: string[] = [];
+    qa.page.on("console", (m) => {
+      if (m.type() === "error" && m.location().url.startsWith(qa.server.origin))
+        refused.push(`${m.location().url}: ${m.text()}`);
+    });
+    const answered = qa.page.waitForResponse(
+      (r) => new URL(r.url()).pathname === "/contract/instructions",
+    );
+    await qa.openToMenu();
+    const response = await answered;
+    expect(response.status(), `${response.request().method()} ${response.url()}`).toBe(200);
+    // An outside agent's turn cannot be woken when a job lands, so the app asks for the wording that says so.
+    expect(new URL(response.url()).searchParams.get("host_notifies")).toBe("false");
+    const shared = ((await response.json()) as { instructions: string }).instructions.trim();
+    expect(shared).not.toBe("");
+    // What Rust answers `initialize` with: the shared text first, then the MCP-only sections (src/mcp/instructions.ts).
+    await expect
+      .poll(
+        () =>
+          qa
+            .callsOf("mcp_set_instructions")
+            .some((a) => String(a.text).startsWith(`${shared}\n\n# Projects\n`)),
+        {
+          message: "the instructions handed to the MCP server start with the server's shared text",
+        },
+      )
+      .toBe(true);
+    expect(refused, "errors the console logged for the server's answers").toEqual([]);
+  });
+
   test("the chat's chip follows it: connected, then has the tools, then used one; and it opens the panel", async ({
     qa,
   }) => {

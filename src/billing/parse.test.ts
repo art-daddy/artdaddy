@@ -1,6 +1,7 @@
 // The parsers against payloads CAPTURED from the real billing service (fixtures/server.json), never
 // against samples written here. Every field of every captured payload is walked, so a field the
 // parser stops reading, or starts trusting without checking, is caught wherever it is.
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
 import fixtures from "./fixtures/server.json";
@@ -38,7 +39,7 @@ describe("the captured payloads", () => {
   });
 
   it("parse without loss: nothing the server said is dropped or invented", () => {
-    for (const prefix of ["state_", "change_", "preview_"]) {
+    for (const prefix of ["state_", "change_", "preview_", "plans"]) {
       const parse = PARSERS.find((p) => p.prefix === prefix)!.parse;
       for (const [name, sample] of group(prefix)) {
         expect(parse(sample), name).toEqual(sample);
@@ -156,6 +157,101 @@ describe("a server and an app that ship separately", () => {
     expect(() => parseBillingState({ ...samples.state_new, launch_eligible: "yes" })).toThrow(
       BillingParseError,
     );
+  });
+
+  // art-daddy/backlog#855: what each plan includes, and the free entry. Today's production server
+  // sends neither.
+  const planSamples = () => samples.plans.plans as Sample[];
+  const olderPlans = () => {
+    const { free: _free, ...older } = samples.plans;
+    return { ...older, plans: planSamples().map(({ includes: _includes, ...plan }) => plan) };
+  };
+
+  it("an older server that sends no plan lists and no free entry: plans list nothing, there is no free entry, the rest reads as before", () => {
+    const older = olderPlans();
+    expect(parsePlans(older)).toEqual({
+      ...older,
+      plans: older.plans.map((plan) => ({ ...plan, includes: [] })),
+      free: null,
+    });
+  });
+
+  it("but a plan list or a free entry that is there and of the wrong shape is refused, not defaulted", () => {
+    const [first, ...rest] = planSamples();
+    const last = rest[rest.length - 1];
+    const lastLines = last.includes as Sample[];
+    const withFirst = (includes: unknown) => ({
+      ...samples.plans,
+      plans: [{ ...first, includes }, ...rest],
+    });
+    const withFree = (free: unknown) => ({ ...samples.plans, free });
+    const broken: [string, unknown][] = [
+      ["a plan's list is null", withFirst(null)],
+      ["a plan's list is text", withFirst("Remove watermark")],
+      [
+        "a plan's list is one line, not a list",
+        withFirst({ id: "branding_off", text: "Remove watermark" }),
+      ],
+      ["a line is text", withFirst(["Remove watermark"])],
+      ["a line is null", withFirst([null])],
+      ["a line has no text", withFirst([{ id: "branding_off" }])],
+      ["a line has no id", withFirst([{ text: "Remove watermark" }])],
+      ["a line's id is a number", withFirst([{ id: 4, text: "Remove watermark" }])],
+      ["a line's text is a list", withFirst([{ id: "branding_off", text: ["Remove watermark"] }])],
+      [
+        "the last line of the last plan is broken",
+        {
+          ...samples.plans,
+          plans: [
+            first,
+            ...rest.slice(0, -1),
+            { ...last, includes: [...lastLines.slice(0, -1), { id: "branding_off", text: 4 }] },
+          ],
+        },
+      ],
+      ["the free entry is null", withFree(null)],
+      ["the free entry is text", withFree("Free")],
+      ["the free entry is a list", withFree([])],
+      ["the free entry has no label", withFree({ includes: [] })],
+      ["the free entry's label is a number", withFree({ label: 0, includes: [] })],
+      ["the free entry has no list", withFree({ label: "Free" })],
+      ["the free entry's list is not a list", withFree({ label: "Free", includes: {} })],
+      ["a free line has no id", withFree({ label: "Free", includes: [{ text: "Transcription" }] })],
+    ];
+    for (const [what, reply] of broken) {
+      expect(() => parsePlans(reply), what).toThrow(BillingParseError);
+    }
+  });
+
+  it("shows every line as the server wrote it, in its order: none sorted, merged, trimmed or dropped", () => {
+    const [first, ...rest] = planSamples();
+    const line = fc.record({ id: fc.string(), text: fc.string() });
+    fc.assert(
+      fc.property(
+        fc.array(line, { maxLength: 6 }),
+        fc.array(line, { maxLength: 6 }),
+        (own, free) => {
+          const parsed = parsePlans({
+            ...samples.plans,
+            plans: [{ ...first, includes: own }, ...rest],
+            free: { label: "Free", includes: free },
+          });
+          expect(parsed.plans[0].includes).toEqual(own);
+          expect(parsed.free).toEqual({ label: "Free", includes: free });
+        },
+      ),
+    );
+  });
+
+  it("ignores a field of a line or of the free entry that the app does not know", () => {
+    const [first, ...rest] = planSamples();
+    const parsed = parsePlans({
+      ...samples.plans,
+      plans: [{ ...first, includes: [{ id: "topups", text: "Top up", icon: "plus" }] }, ...rest],
+      free: { label: "Free", includes: [], badge: { x: 1 } },
+    });
+    expect(parsed.plans[0].includes).toEqual([{ id: "topups", text: "Top up" }]);
+    expect(parsed.free).toEqual({ label: "Free", includes: [] });
   });
 });
 

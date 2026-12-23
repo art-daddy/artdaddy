@@ -24,6 +24,19 @@ export const FAILURE_TEXTS: Readonly<Partial<Record<ExportReasonCode, string>>> 
 /** The table as rows: the reason, and a text that means it. */
 export const FAILURE_TEXT_ROWS = Object.entries(FAILURE_TEXTS) as [ExportReasonCode, string][];
 
+/** What AMD's encoder warns at the start of an encode when it cannot read the chip's B-frame capability, and then encodes on without
+ *  B-frames to a good end: FFmpeg's libavcodec/amfenc_h264.c at e0c94b2d, lines 523-524 (review 187-r3). A warning with a word of
+ *  a failure in it, from an encode that did not fail. */
+export const AMF_B_FRAME_WARNING =
+  "[h264_amf @ 0000028ecfad03c0] Unable to get H.264 B-frame capability.\n" +
+  "[h264_amf @ 0000028ecfad03c0] There will be no B-frame in bitstream.\n";
+
+/** What FFmpeg's H.264 decoder warns, and decodes on, when a source has more slices in a picture than it was built for: FFmpeg's
+ *  libavcodec/h264_slice.c at e0c94b2d, lines 2023-2033 (review 187-r3, round 7). A warning from a step that ends well, whose
+ *  "artifacts" the rule for a reason reads as a check that failed. */
+export const H264_SLICES_WARNING =
+  "[h264 @ 000001f2a3b4c6e0] Possibly too many slices (32 >= 32), increase MAX_SLICES and recompile if there are artifacts\n";
+
 /** The reasons with no text in the table, which are the states an export is in rather than ways it stopped. */
 export const REASONS_WITHOUT_TEXT: readonly ExportReasonCode[] = ["none", "cancelled", "declined"];
 

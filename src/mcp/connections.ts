@@ -10,6 +10,7 @@
 import { create } from "zustand";
 
 import {
+  MCP_CLIENT_CHIP_NAMES,
   MCP_CLIENT_TITLES,
   mcpClientFacts,
   type McpClient,
@@ -169,6 +170,13 @@ export function programTitle(program: Pick<ConnectedProgram, "client" | "name">)
   return program.client === "other" && program.name
     ? program.name
     : MCP_CLIENT_TITLES[program.client];
+}
+
+/** What the chat's chip calls a program, where only a short name fits: its own name when it has no label of its own. */
+export function programChipName(program: Pick<ConnectedProgram, "client" | "name">): string {
+  return program.client === "other" && program.name
+    ? program.name
+    : MCP_CLIENT_CHIP_NAMES[program.client];
 }
 
 export const isActive = (program: ConnectedProgram, now: number): boolean =>

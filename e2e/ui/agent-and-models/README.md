@@ -17,9 +17,13 @@ npm run e2e:ui -- e2e/ui/agent-and-models
 Two stand-ins, both started fresh for every test by the fixture in `lib/qa.ts`:
 
 - **A fake ArtDaddy server** (`lib/fakeServer.ts`): a real HTTP server on `127.0.0.1` (a port the
-  system picks). It answers the routes the app calls at start (session renewal, `/auth/verify`,
-  `/usage`, `/client/compatibility`, telemetry) and answers each model round
-  (`POST /inference/stream`) with the next scripted reply, in the server's own SSE format. The app
+  system picks). It answers every route the app calls the way the server's `app.py` does (session
+  renewal, `/auth/verify`, `/usage`, `/client/compatibility`, `/contract/instructions`, telemetry,
+  feedback, the price quotes, the export policy and the branding files) and answers each model round
+  (`POST /inference/stream`) with the next scripted reply, in the server's own SSE format. A route it
+  does not model is answered 404 and fails the test, naming the route (`unmodelledError()`): a 404
+  that only reaches the console is how the app's `GET /contract/instructions` went unanswered while
+  the console guards had to stay loose (art-daddy/backlog#991). The app
   is pointed at it through its own runtime server setting (`artdaddy.api_base`). Because the socket
   is real, a slow first token, a connection cut mid-answer and the app hanging up on Stop behave as
   they do on a network. Every request is kept (`qa.server.seen`, `modelRounds()`, `requests(path)`),
@@ -27,12 +31,24 @@ Two stand-ins, both started fresh for every test by the fixture in `lib/qa.ts`:
   an extra round (a duplicate, a retry nobody asked for) cannot pass unnoticed.
 - **A QA shell** (`lib/qaShell.ts`): the desktop app's native side, installed as
   `window.__TAURI_INTERNALS__` before the app loads. Without it no project can be opened in a
-  browser. Files live in a real folder under the test's output folder (the app sees it as
-  `/qa-home/...`), `sidecar_run` runs the shipped ffprobe/ffmpeg from `src-tauri/binaries`, the OS
+  browser. Files live in a real folder with a short path, `test-results/h/<10 hex>` (`lib/qaHome.ts`;
+  the test's own output folder keeps a pointer to it, `qa-home.txt`), which the app sees as
+  `/qa-home/...`: Windows refuses a path longer than 259 characters, and ffmpeg's `ass` filter
+  broke at 260 under a long test name (art-daddy/backlog#858). The fixture fails a test at its start
+  when the deepest file the app makes there would not fit, and at its end when the app handed the
+  shell a longer path, naming it. `sidecar_run` runs the shipped ffprobe/ffmpeg from `src-tauri/binaries`, the OS
   file dialog answers what the test queued (`qa.shell.pickFiles`), the keychain holds a saved
   session, and the internet is cut off: every https request is refused and its address kept in
   `qa.shell.blocked` (`noInternet.spec.ts` holds the shell to it), so only the fake server answers.
   An unknown native command is refused and listed in the test's `qa-shell.json` attachment.
+
+`qa.open()` (and the sign-in rig's `open()` and `openToMenu()`) waits for the app itself to be up
+(`lib/appReady.ts`): its first screen drawn, or the editor with its menu bar, which the build check
+shows only once it lets the app through. A module of the app that fails to load ends the wait at
+once and names it, so does a build check that has settled on a screen only a person can leave, and
+a wait that runs out (the page's own load included, a restart late in a test given only the time
+the test has left) ends before the test's limit and says what the page showed, or that it did not
+answer, and what was still loading (art-daddy/backlog#906, `e2e/ui/appStart.spec.ts`).
 
 What the shell does not cover: the real Rust commands, WebView2 and WKWebView themselves, real OS
 dialogs and the MCP server. Those belong to `e2e/desktop`.

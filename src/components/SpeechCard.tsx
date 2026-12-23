@@ -22,7 +22,7 @@ export default function SpeechCard({
       className="mb-2 space-y-1 rounded-lg border border-edge bg-neutral-900/60 px-3 py-2 text-xs"
     >
       {view.lines.map((line, i) => (
-        <div key={i} className="tabular-nums text-neutral-200">
+        <div key={i} className="for-person tabular-nums">
           {line}
         </div>
       ))}
@@ -30,9 +30,9 @@ export default function SpeechCard({
         // The place as well as the id: two notes may share an id, and each is still shown.
         <div
           key={`${i}:${note.id}`}
-          className="flex items-start justify-between gap-2 text-amber-300"
+          className="flex items-start justify-between gap-2 border-l-2 border-amber-400 pl-2"
         >
-          <span className="min-w-0">{note.text}</span>
+          <span className="for-person min-w-0">{note.text}</span>
           <button
             type="button"
             aria-label="dismiss"

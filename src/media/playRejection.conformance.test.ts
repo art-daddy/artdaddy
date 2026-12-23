@@ -1,8 +1,10 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { readdirSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { Worker } from "node:worker_threads";
 
-import ts from "typescript";
 import { describe, expect, it } from "vitest";
+
+import { HANG_TIMEOUT_MS, readAhead } from "../test/busyPc";
 
 // HTMLMediaElement.play() returns a promise that REJECTS whenever playback is interrupted (a
 // pause, a new source, a hidden tab). `void el.play()` discards the value, not the rejection:
@@ -11,7 +13,8 @@ import { describe, expect, it } from "vitest";
 // evidence about that member only.
 //
 // Typed, not grepped: `audio.play(t)` / `transport.play()` are our own void methods and need no
-// handler, and only the checker can tell them from a media element's.
+// handler, and only the checker can tell them from a media element's. The checker runs on a
+// thread of its own (src/test/playRejectionScan.mjs says why).
 
 const ROOT = process.cwd();
 const SRC = join(ROOT, "src");
@@ -26,80 +29,35 @@ function sources(dir: string, out: string[] = []): string[] {
   return out;
 }
 
-/** True when the promise this call returns is handled: `.catch(...)`, a two-arg `.then`, or an
- *  `await` inside a `try`. */
-function handled(call: ts.CallExpression): boolean {
-  let node: ts.Node = call;
-  for (;;) {
-    const parent = node.parent;
-    if (!parent) return false;
-    if (ts.isParenthesizedExpression(parent)) {
-      node = parent;
-      continue;
-    }
-    if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
-      const name = parent.name.text;
-      const outer = parent.parent;
-      if (name === "catch" && outer && ts.isCallExpression(outer)) return true;
-      if (name === "then" && outer && ts.isCallExpression(outer) && outer.arguments.length >= 2)
-        return true;
-      return false;
-    }
-    if (ts.isAwaitExpression(parent)) {
-      for (let a: ts.Node | undefined = parent; a; a = a.parent)
-        if (ts.isTryStatement(a)) return true;
-      return false;
-    }
-    return false;
-  }
+/** Every media element play() call in `candidates` and those whose rejection nothing handles, as `file:line`. */
+function scan(candidates: string[]): Promise<{ mediaCalls: string[]; unhandled: string[] }> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(join(SRC, "test", "playRejectionScan.mjs"), {
+      workerData: { root: ROOT, candidates },
+    });
+    worker.once("message", resolve);
+    worker.once("error", reject);
+    worker.once("exit", (code) =>
+      reject(new Error(`the scan's thread ended (${code}) with no answer`)),
+    );
+  });
 }
 
 describe("every media element play() handles its rejection", () => {
-  it("has no unhandled HTMLMediaElement.play() anywhere in the app", () => {
-    const files = sources(SRC);
-    const candidates = files.filter((f) => /\.play\b/.test(readFileSync(f, "utf8")));
-    const program = ts.createProgram(candidates, {
-      target: ts.ScriptTarget.ES2022,
-      module: ts.ModuleKind.ESNext,
-      moduleResolution: ts.ModuleResolutionKind.Bundler,
-      jsx: ts.JsxEmit.ReactJSX,
-      lib: ["lib.es2022.d.ts", "lib.dom.d.ts"],
-      strict: true,
-      skipLibCheck: true,
-      noEmit: true,
-    });
-    const checker = program.getTypeChecker();
+  it(
+    "has no unhandled HTMLMediaElement.play() anywhere in the app",
+    async () => {
+      const files = sources(SRC);
+      const read = await readAhead(files);
+      const candidates = files.filter((f) => /\.play\b/.test(read(f)));
+      const { mediaCalls, unhandled } = await scan(candidates);
 
-    const mediaCalls: string[] = [];
-    const unhandled: string[] = [];
-    for (const file of candidates) {
-      const sf = program.getSourceFile(file);
-      if (!sf) continue;
-      const visit = (node: ts.Node): void => {
-        if (
-          ts.isCallExpression(node) &&
-          ts.isPropertyAccessExpression(node.expression) &&
-          node.expression.name.text === "play"
-        ) {
-          const recv = checker.getNonNullableType(
-            checker.getTypeAtLocation(node.expression.expression),
-          );
-          const names = (recv.isUnion() ? recv.types : [recv]).map((t) => checker.typeToString(t));
-          if (names.some((n) => /^HTML(Media|Video|Audio)Element$/.test(n))) {
-            const where = `${relative(ROOT, file)}:${sf.getLineAndCharacterOfPosition(node.getStart()).line + 1}`;
-            mediaCalls.push(where);
-            if (!handled(node)) unhandled.push(where);
-          }
-        }
-        ts.forEachChild(node, visit);
-      };
-      visit(sf);
-    }
-
-    // Guard the guard: if type resolution silently failed, NOTHING would match and this would
-    // pass on an empty list. The two call sites 99ebcab fixed must be found.
-    expect(mediaCalls.some((w) => w.includes("SourceMonitor"))).toBe(true);
-    expect(mediaCalls.some((w) => w.includes("StagePanel"))).toBe(true);
-    expect(unhandled, "play() rejections must be handled (see ignorePlayRejection)").toEqual([]);
-  }, 60_000);
+      // Guard the guard: if type resolution silently failed, NOTHING would match and this would
+      // pass on an empty list. The two call sites 99ebcab fixed must be found.
+      expect(mediaCalls.some((w) => w.includes("SourceMonitor"))).toBe(true);
+      expect(mediaCalls.some((w) => w.includes("StagePanel"))).toBe(true);
+      expect(unhandled, "play() rejections must be handled (see ignorePlayRejection)").toEqual([]);
+    },
+    HANG_TIMEOUT_MS,
+  );
 });

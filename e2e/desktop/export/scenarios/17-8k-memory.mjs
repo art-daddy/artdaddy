@@ -11,7 +11,7 @@
 //     chip cannot.
 //   - qa186-8k-short: two seconds of 8192 x 4096; the app keeps x264's normal setting (medium).
 //   - qa186-8k-line: ten seconds of 8192 x 4096; the app picks the faster setting (veryfast) by itself.
-//   - qa186-8k-cancel: the same line, Cancel at 40%: every ffmpeg of the app ends, nothing it made is left where it was saved or in its
+//   - qa186-8k-cancel: the same line, Cancel at 40%: every ffmpeg of the export ends, nothing it made is left where it was saved or in its
 //     scratch (a folder already there before it began, such as one a killed app left, is named in a note and not blamed on it).
 //   - qa186-8k-lever: the same line with the stored flag faster_x264:false, the only way to have medium on an export this long: the
 //     dialog draws no Mode row and an 8K picture has no graphics chip, so "Full" is not a person's choice at 8K.
@@ -24,12 +24,16 @@
 // memory, streamed), a build whose exportOptions.ts reads such a picture as `processor-large` draws a picture above 4096 x 4096 that x264
 // delivers in one command where the streamed engine would draw it with one producer: then every 8K scenario but the layers one is checked
 // as one command with no producer (x264 on one thread, lookahead 10 at medium), and the layers one as streamed.
+// Every ffmpeg of the export (its producers, its final and its sound, read from their command lines) must end within 30 s of its end;
+// the app's later work on the delivered file (its thumbnail, loudness and the audio for its transcription) is not the export's
+// (ownProcesses.mjs).
 // Each finished export must also have taught the app's estimate (its calibration list grew), unless the page's timers stood still 30 s
 // while it ran (a minimised or covered window): then the export's watch cannot vouch for its time and the estimate learns nothing, by
 // design, which is noted with the page's visibility.
 // Each export is watched from Save to its end: the dialog before Export, the live command line of every ffmpeg of the app, every
-// process's memory every 200 ms (with its own peaks), the native job's own peaks (stderr `native render ...`), the scratch folder's
-// files and size, and afterwards the file (size, length, frames, a full decode, SHA-256), the journal and what is left on disk.
+// process's memory every 200 ms (with its own peaks), the native job's own peaks (stderr `native render ...`), the files the export made in
+// the app's scratch and their size (a file already there as Export is pressed is counted apart, never judged: art-daddy/backlog#860), and
+// afterwards the file (size, length, frames, a full decode, SHA-256), the journal and what is left on disk.
 // Everything goes to <run>/<scenario>/qa186.json.
 //
 //   node --experimental-websocket e2e/desktop/export/run.mjs qa186
@@ -40,8 +44,10 @@ import os from "node:os";
 import path from "node:path";
 
 import { IDENTIFIER, journalDir } from "../app.mjs";
+import { arenaDir, arenaLook, idOf, madeSince, ownSince } from "../arena.mjs";
 import { canvas, dialogState, openExportDialog, pressInDialog, startExport } from "../journey.mjs";
 import { busyClip, decodesCleanly, endCardSeconds, ffmpeg, ffprobe, partialsIn, probe, sha256 } from "../media.mjs";
+import { childrenNamed, exportOwn, ownGone } from "../ownProcesses.mjs";
 import { near, outDir, projectWith } from "./01-dialog.mjs";
 import { addClips, importLinked, mcp } from "./14-streamed-read.mjs";
 
@@ -230,6 +236,8 @@ function processSampler(t, everyMs = 200) {
   });
   return {
     live: () => live.map((c) => ({ ...c, cmd: procs.get(c.pid)?.cmd ?? "" })),
+    /** Every ffmpeg of the app seen so far, each with its role. */
+    seen: () => [...procs.values()].map((p) => ({ pid: p.pid, role: p.role, cmd: p.cmd })),
     stop() {
       child.kill();
       const ours = ticks.filter((k) => k.n > 0);
@@ -264,13 +272,16 @@ function processSampler(t, everyMs = 200) {
   };
 }
 
-/** The app's scratch (app_cache_dir/work), looked at every second: its size, its largest files, any file big enough to hold raw 8K
- *  frames. Small files (the filter graphs and the list of parts) are copied to `copyTo` as they appear, to replay a producer by hand. */
-function scratchWatcher(copyTo) {
-  const root = path.join(process.env.LOCALAPPDATA ?? "", IDENTIFIER, "work");
+/** The app's scratch (app_cache_dir/work under `root`), looked at every second: the files the export made, their size, the largest, any
+ *  big enough to hold raw 8K frames. A file there at the first look (as Export is pressed) is not the export's: it is counted apart
+ *  (`alreadyThere`), never judged; one removed and made again after that look is the export's (by its identity, arena.mjs). Small files of
+ *  the export (the filter graphs and the list of parts) are copied to `copyTo` as they appear, to replay a producer by hand. */
+export function scratchWatcher(copyTo, root = path.join(process.env.LOCALAPPDATA ?? "", IDENTIFIER, "work")) {
   const seen = new Map();
   const big = new Map();
   const copied = new Set();
+  let before = null;
+  const already = { files: 0, bytes: 0 };
   let maxTotal = 0;
   let maxFiles = 0;
   const walk = (dir, out) => {
@@ -285,7 +296,8 @@ function scratchWatcher(copyTo) {
       if (e.isDirectory()) walk(full, out);
       else
         try {
-          out.push({ full, size: statSync(full).size });
+          const stats = statSync(full, { bigint: true });
+          out.push({ full, rel: path.relative(root, full), size: Number(stats.size), id: idOf(stats) });
         } catch {
           /* gone meanwhile */
         }
@@ -294,24 +306,29 @@ function scratchWatcher(copyTo) {
   const look = () => {
     const files = [];
     walk(root, files);
+    if (before === null) {
+      before = new Map(files.map((f) => [f.rel, f.id]));
+      already.files = files.length;
+      already.bytes = total(files, "size");
+    }
+    const own = files.filter((f) => madeSince(before, f.rel, f.id));
     let sum = 0;
-    for (const f of files) {
+    for (const f of own) {
       sum += f.size;
-      const rel = path.relative(root, f.full);
-      seen.set(rel, Math.max(seen.get(rel) ?? 0, f.size));
-      if (f.size >= BIG_FILE) big.set(rel, Math.max(big.get(rel) ?? 0, f.size));
-      if (copyTo && f.size <= 2 * MiB && !copied.has(rel))
+      seen.set(f.rel, Math.max(seen.get(f.rel) ?? 0, f.size));
+      if (f.size >= BIG_FILE) big.set(f.rel, Math.max(big.get(f.rel) ?? 0, f.size));
+      if (copyTo && f.size <= 2 * MiB && !copied.has(f.rel))
         try {
-          const dest = path.join(copyTo, rel);
+          const dest = path.join(copyTo, f.rel);
           mkdirSync(path.dirname(dest), { recursive: true });
           copyFileSync(f.full, dest);
-          copied.add(rel);
+          copied.add(f.rel);
         } catch {
           /* gone or still being written */
         }
     }
     maxTotal = Math.max(maxTotal, sum);
-    maxFiles = Math.max(maxFiles, files.length);
+    maxFiles = Math.max(maxFiles, own.length);
   };
   look();
   const timer = setInterval(look, 1000);
@@ -321,6 +338,7 @@ function scratchWatcher(copyTo) {
       look();
       return {
         root,
+        alreadyThere: { files: already.files, MiB: mib(already.bytes) },
         maxTotalMiB: mib(maxTotal),
         maxFiles,
         largest: [...seen].sort((a, b) => b[1] - a[1]).slice(0, 10).map(([rel, size]) => ({ rel, MiB: mib(size) })),
@@ -580,8 +598,7 @@ async function watchedExport(t, { label, file, width, height, seconds, cancelAt 
   const facts = { label, path: file, file: path.basename(file), width, height, seconds, change: await hasChange(t.d), onePass: await hasOnePass(t.d) };
   facts.idleBefore = await appIdle(t);
   if (!facts.idleBefore.idle) t.note(`${label}: the app still ran ${JSON.stringify(facts.idleBefore.running)} after 4 min; exporting anyway`);
-  const arenaDir = path.join(process.env.LOCALAPPDATA ?? "", IDENTIFIER, "work", "exports");
-  facts.arenaBefore = existsSync(arenaDir) ? readdirSync(arenaDir) : [];
+  facts.arenaBefore = arenaLook(arenaDir());
   await watchEndedJobs(t.d);
   const endedBefore = new Set(Object.keys((await endedJobs(t.d)) ?? {}));
   facts.machine = await t.machine();
@@ -666,13 +683,13 @@ async function watchedExport(t, { label, file, width, height, seconds, cancelAt 
     }
     facts.saveToEndMs = Math.round(performance.now() - savedAt);
     const g0 = performance.now();
-    while (performance.now() - g0 < 30_000) {
-      if (sidecars(t.pid).every((p) => !/ffmpeg/i.test(p.name))) {
-        goneAt = performance.now();
-        break;
-      }
-      await t.sleep(200);
-    }
+    // The export's own ffmpeg, as the sampler saw them up to its end, not the app's later work on the delivered file.
+    const own = exportOwn(sampler.seen());
+    const gone = await ownGone(own, { look: () => childrenNamed(t.pid), roleOf, sleep: (ms) => t.sleep(ms) });
+    if (gone.goneMs !== null) goneAt = g0 + gone.goneMs;
+    facts.exportProcesses = own.map((p) => ({ pid: p.pid, role: p.role }));
+    facts.exportProcessesLeft = gone.left.map((p) => ({ pid: p.pid, role: p.role }));
+    if (gone.error) facts.exportProcessesError = gone.error;
     facts.processesGoneAfterEndMs = goneAt === null ? null : Math.round(goneAt - g0);
     if (cancel) {
       cancel.toCancelledMs = Math.round(g0 - cancel.pressedAt);
@@ -708,8 +725,7 @@ async function watchedExport(t, { label, file, width, height, seconds, cancelAt 
   while (performance.now() - s0 < 15_000 && scratchDirs.some((d) => existsSync(d))) await t.sleep(500);
   facts.scratchLeft = scratchDirs.filter((d) => existsSync(d));
   facts.scratchNamed = scratchDirs;
-  const arena = path.join(facts.scratch.root, "exports");
-  facts.arenaAfter = existsSync(arena) ? readdirSync(arena) : [];
+  facts.arenaAfter = arenaLook(arenaDir());
   facts.partials = partialsIn(path.dirname(file));
   facts.journalAfter = journalStates();
   const ended = Object.values((await endedJobs(t.d)) ?? {}).filter((j) => !endedBefore.has(String(j.id)));
@@ -764,7 +780,7 @@ async function judge(t, f, { veryfast = false, bytes = false, streamed: keepsStr
     `${label}: build has #186: ${f.change}, its one command above 4096 x 4096: ${f.onePass}; Save to ${f.end?.status ?? "no end"} ${round1((f.saveToEndMs ?? 0) / 1000)} s; memory of the export's processes: ` +
       `sampled sum ${m.sumCommitMiB} MiB committed / ${m.sumResidentMiB} MiB resident (bound from each process's own peak: ${m.boundCommitMiB} / ` +
       `${m.boundResidentMiB}); native: ${JSON.stringify(f.native)}; least free memory ${m.minFreeMiB} MiB; scratch at most ${f.scratch.maxTotalMiB} MiB in ` +
-      `${f.scratch.maxFiles} files`,
+      `${f.scratch.maxFiles} files${f.scratch.alreadyThere?.files ? ` (not counting ${f.scratch.alreadyThere.files} file(s), ${f.scratch.alreadyThere.MiB} MiB, already there as Export was pressed)` : ""}`,
   );
   const fin = f.finals.at(-1) ?? null;
   t.check(`${label}: the export's final command was read while it ran`, fin !== null, `${f.finals.length} final(s), ${f.producers.length} producer(s), ${f.sound.length} sound`);
@@ -818,7 +834,16 @@ async function judge(t, f, { veryfast = false, bytes = false, streamed: keepsStr
     t.check(`${label}: the app did not have to start the export again (no memory retry)`, !f.restarted, JSON.stringify({ flashes: f.flashes, rows: f.rows }).slice(0, 600));
   else if (f.restarted) t.note(`${label}: the app started the export again: ${JSON.stringify({ flashes: f.flashes, rows: f.rows }).slice(0, 600)}`);
   t.check(`${label}: no scratch file of 40 MiB or more (raw 8K frames are 48 MiB each) while it ran`, f.scratch.big.length === 0, JSON.stringify(f.scratch.big));
-  t.check(`${label}: every ffmpeg of the app ended within 30 s of the end`, f.processesGoneAfterEndMs !== null, `${f.processesGoneAfterEndMs} ms`);
+  const named = (list) => (list ?? []).map((p) => `${p.role} ${p.pid}`).join(", ") || "none";
+  t.check(
+    `${label}: every ffmpeg of the export ended within 30 s of the end`,
+    f.processesGoneAfterEndMs !== null && (f.exportProcesses ?? []).length > 0,
+    !(f.exportProcesses ?? []).length
+      ? "the lane saw none of the export's processes, so none can be vouched for"
+      : f.processesGoneAfterEndMs !== null
+        ? `${f.processesGoneAfterEndMs} ms (the export's: ${named(f.exportProcesses)})`
+        : `still running at 30 s: ${named(f.exportProcessesLeft)}${f.exportProcessesError ? `; the last look failed: ${f.exportProcessesError}` : ""}`,
+  );
   t.check(`${label}: the scratch folder the final named is gone`, f.scratchNamed.length > 0 ? f.scratchLeft.length === 0 : true, f.scratchLeft.join(", ") || f.scratchNamed.join(", ") || "no scratch named (one pass)");
   t.check(`${label}: no partial is left beside the destination`, f.partials.length === 0, f.partials.join(", "));
   const open = f.journalAfter.filter((j) => j.dest === f.file && !["published", "failed", "cancelled"].includes(j.state));
@@ -1080,12 +1105,12 @@ const eightKs = [
       const f = await watchedExport(t, { label: "8k-cancel", file, width: 8192, height: 4096, seconds: 10, cancelAt: 40, waitForLight: true });
       t.check("Cancel was pressed while the final ran, at 40% or more", f.cancel !== null && f.cancel.live.some((p) => p.role === "final"), JSON.stringify(f.cancel));
       t.check("the dialog says Cancelled and names no saved file", f.end?.status === "Cancelled" && !f.end?.saved, f.end?.all?.slice(0, 300));
-      t.check("every ffmpeg of the app ended within 10 s of Cancel", f.cancel?.toProcessesGoneMs !== null && f.cancel?.toProcessesGoneMs < 10_000, `${f.cancel?.toProcessesGoneMs} ms (dialog Cancelled after ${f.cancel?.toCancelledMs} ms)`);
+      t.check("every ffmpeg of the export ended within 10 s of Cancel", f.cancel?.toProcessesGoneMs !== null && f.cancel?.toProcessesGoneMs < 10_000, `${f.cancel?.toProcessesGoneMs} ms (dialog Cancelled after ${f.cancel?.toCancelledMs} ms)`);
       t.check("no file is left where it was to be saved", !existsSync(file), file);
       // One command names no folder of parts; what it made in the app's export scratch is checked below.
       t.check("the scratch folder of the export, named at Cancel, is gone", f.cancel?.scratch ? !existsSync(f.cancel.scratch) : f.onePass === true, f.cancel?.scratch ?? "no scratch named");
-      const leftNew = f.arenaAfter.filter((name) => !f.arenaBefore.includes(name));
-      if (leftNew.length < f.arenaAfter.length) t.note(`8k-cancel: already in the export scratch before this export: ${f.arenaBefore.join(", ")}`);
+      const leftNew = ownSince(f.arenaBefore, f.arenaAfter).map(([name]) => name);
+      if (leftNew.length < f.arenaAfter.length) t.note(`8k-cancel: already in the export scratch before this export: ${f.arenaBefore.map(([name]) => name).join(", ")}`);
       t.check("nothing this export made is left in the app's export scratch", leftNew.length === 0, leftNew.join(", "));
       await judge(t, f, { veryfast: true });
       await pressInDialog(t.d, "Close").catch(() => {});

@@ -2,7 +2,8 @@
 // shaped like a billing reply must never reach a screen that shows money, so a wrong type or a
 // missing field throws instead of being patched with a default. Two kinds of drift are tolerated
 // because the server and the app ship separately: a field the app does not know is ignored, and a
-// field a newer app expects from an older server (`launch_eligible`) has a stated safe default.
+// field a newer app expects from an older server (`launch_eligible`, a plan's `includes`, the plans'
+// `free`) has a stated safe default.
 import { ArtDaddyError } from "../lib/errors";
 import type {
   AttemptState,
@@ -11,9 +12,11 @@ import type {
   CheckoutView,
   Collect,
   FreeGrant,
+  FreeTier,
   PendingChangeView,
   PlanChangeView,
   PlanInfo,
+  PlanLine,
   PlanPreviewView,
   PlansView,
   PortalView,
@@ -99,6 +102,14 @@ const ATTEMPT_STATES = [
 const COLLECTS = ["payment_link", "saved_method", "none"] as const satisfies readonly Collect[];
 const KINDS = ["upgrade", "downgrade"] as const;
 
+function planLines(value: unknown, where: string): PlanLine[] {
+  if (!Array.isArray(value)) throw new BillingParseError(`${where}.includes is not a list`);
+  return value.map((item) => {
+    const o = obj(item, `${where}.includes`);
+    return { id: str(o, "id", `${where}.includes`), text: str(o, "text", `${where}.includes`) };
+  });
+}
+
 function plan(value: unknown): PlanInfo {
   const o = obj(value, "plan");
   return {
@@ -108,7 +119,14 @@ function plan(value: unknown): PlanInfo {
     monthly_credits: num(o, "monthly_credits", "plan"),
     price_cents: num(o, "price_cents", "plan"),
     launch_price_cents: numOrNull(o, "launch_price_cents", "plan"),
+    // An older server sends no list: the plan then lists nothing, as it did before.
+    includes: o.includes === undefined ? [] : planLines(o.includes, "plan"),
   };
+}
+
+function freeTier(value: unknown): FreeTier {
+  const o = obj(value, "plans.free");
+  return { label: str(o, "label", "plans.free"), includes: planLines(o.includes, "plans.free") };
 }
 
 function topup(value: unknown): TopupInfo {
@@ -132,6 +150,8 @@ export function parsePlans(value: unknown): PlansView {
     topup: topup(o.topup),
     launch_cycles: num(o, "launch_cycles", "plans"),
     upgrade_collection: str(o, "upgrade_collection", "plans"),
+    // An older server sends no free entry, and the lists then show none. A null one is malformed.
+    free: o.free === undefined ? null : freeTier(o.free),
   };
 }
 

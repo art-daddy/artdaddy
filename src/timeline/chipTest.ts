@@ -609,6 +609,7 @@ const FLAG_OF: Record<ChipMaker, ExportFlagName> = {
   amd: "chip_amd",
   nvidia: "chip_nvidia",
   intel: "chip_intel",
+  apple: "chip_apple",
 };
 
 /** A chip that may be used for an export at `sizeClass`: the first, in order of preference, that is switched on, not under

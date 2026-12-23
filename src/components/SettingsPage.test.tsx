@@ -22,6 +22,7 @@ import { clearUsage, refreshUsage } from "../api/usage";
 import fixtures from "../billing/fixtures/server.json";
 import { __resetBillingRequests } from "../billing/returnLink";
 import { useBilling } from "../billing/store";
+import { PLANS_SCREEN } from "../lib/outOfCredits";
 import { useAuth } from "../store/auth";
 import { brandingSwitchesFor, useBrandingSwitches } from "../store/brandingSwitches";
 
@@ -164,7 +165,9 @@ describe("the Settings page", () => {
     ]);
     expect(within(page).getByText("Paid plans can turn these off.")).toBeInTheDocument();
     await user.click(within(page).getByRole("button", { name: "See plans" }));
-    expect(await screen.findByRole("heading", { name: "Plans & credits" })).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { level: 1, name: PLANS_SCREEN }),
+    ).toBeInTheDocument();
     expect(where()).toBe("/billing");
     expect(brandingSwitchesFor("user_a")).toEqual({ watermark: true, endCard: true });
   });

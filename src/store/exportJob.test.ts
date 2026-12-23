@@ -81,6 +81,15 @@ describe("local export calibration records", () => {
     ]);
   });
 
+  it("keeps the measurements of the streamed engine's final x264 on four threads under their own id (art-daddy/backlog#596)", () => {
+    useExportJob.getState().rememberCalibration(sample);
+    useExportJob.getState().rememberCalibration({ ...sample, encoder: "x264-crf-threads4" });
+    expect(useExportJob.getState().calibrations.map((entry) => entry.encoder)).toEqual([
+      "x264-crf",
+      "x264-crf-threads4",
+    ]);
+  });
+
   // The fault that lost a gentle run's rung (S3): a field the store did not know about was dropped without a word, and
   // nothing failed. Every way an export can be encoded must survive the store, or a chip's measurements would be
   // remembered as the processor's and the estimates of both would be wrong.

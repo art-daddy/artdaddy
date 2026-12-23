@@ -331,6 +331,221 @@ describe("Delete on a gap", () => {
   });
 });
 
+// art-daddy/backlog#748: deleting the clip a crossfade came from did nothing at all (the edit was refused for the
+// transition it left behind), and a hand Delete refused for any reason said nothing. A Delete now removes the clip and
+// the crossfade it breaks; one still refused says why in the project's notice bar, naming the track as its header does.
+describe("Delete next to a crossfade, and a Delete that is refused", () => {
+  const XFADE = { kind: "crossfade", duration: 15 };
+  const notice = () => useProjectNotice.getState().message;
+  const selected = () => ({ selection: ed().selection, selectedIds: ed().selectedIds });
+
+  it("deleting the clip a crossfade comes from deletes it and the crossfade, quietly, in one Ctrl+Z", async () => {
+    const opened = await open(
+      tl(
+        30,
+        track("v1", "video", [vid("a", 0, 60), vid("b", 60, 120, 0, { transition_in: XFADE })]),
+      ),
+    );
+    ed().select("a");
+    useProjectNotice.getState().clear();
+    await ed().deleteClips(["a"]);
+    expect(findClip(now(), "a")).toBeNull();
+    expect(at("b")).toEqual([60, 120]);
+    expect(clipOf("b").transition_in).toBeUndefined();
+    expect(ed().selectedIds).toEqual([]);
+    expect(notice()).toBeNull();
+    await ed().undo();
+    same(opened);
+  });
+
+  it("Shift+Delete on it closes the space, drops the crossfade and leaves nothing gone selected", async () => {
+    await open(
+      tl(
+        30,
+        track("v1", "video", [vid("a", 0, 60), vid("b", 60, 120, 0, { transition_in: XFADE })]),
+      ),
+    );
+    ed().select("a");
+    await ed().rippleDeleteClip("a");
+    expect(findClip(now(), "a")).toBeNull();
+    expect(at("b")).toEqual([0, 60]);
+    expect(clipOf("b").transition_in).toBeUndefined();
+    expect(selected()).toEqual({ selection: null, selectedIds: [] });
+  });
+
+  // Review R1 F1: a cut started every right-hand piece with a hard cut, so the two tails a Shift+Delete leaves of two
+  // crossfaded clips overlapped with nothing to blend them and the whole edit was refused. A crossfade that still fits
+  // after the edit stays; only one left with no clip before it goes (the next case).
+  it("Shift+Delete of a clip two crossfaded clips run past keeps both crossfades on what is left of them", async () => {
+    await open(
+      tl(
+        30,
+        track("v1", "video", [
+          vid("p", 0, 30),
+          vid("a", 30, 60),
+          vid("b", 60, 90),
+          vid("c", 90, 210),
+        ]),
+      ),
+      { "a.mp4": 8, "b.mp4": 8 },
+    );
+    await ed().setTransition("b", XFADE);
+    await ed().setTransition("c", XFADE);
+    await ed().trimClip("a", { timeline_out: 120 });
+    await ed().trimClip("b", { timeline_out: 180 });
+    expect(at("a")).toEqual([30, 120]);
+    expect(at("b")).toEqual([60, 180]);
+    expect(clipOf("b").transition_in).toEqual(XFADE);
+    expect(clipOf("c").transition_in).toEqual(XFADE);
+    const before = JSON.stringify(now());
+
+    ed().select("a");
+    useProjectNotice.getState().clear();
+    await ed().rippleDeleteClip("a");
+    expect(findClip(now(), "a") === null, notice() ?? "the selected clip was not deleted").toBe(
+      true,
+    );
+    expect(
+      now().tracks[0].clips?.map((c) => [
+        c.media_ref,
+        c.timeline_in,
+        c.timeline_out,
+        c.source_in,
+        c.transition_in ?? null,
+      ]),
+    ).toEqual([
+      ["p.mp4", 0, 30, 0, null],
+      ["b.mp4", 30, 90, 60, XFADE],
+      ["c.mp4", 30, 120, 30, XFADE],
+    ]);
+    expect(notice()).toBeNull();
+    await ed().undo();
+    same(before);
+  });
+
+  it("Shift+Delete that leaves a crossfaded clip's tail first on its track drops that crossfade, in one Ctrl+Z", async () => {
+    const opened = await open(
+      tl(
+        30,
+        track("v1", "video", [vid("a", 0, 60), vid("b", 30, 90, 0, { transition_in: XFADE })]),
+      ),
+    );
+    useProjectNotice.getState().clear();
+    await ed().rippleDeleteClip("a");
+    expect(findClip(now(), "a")).toBeNull();
+    expect(
+      now().tracks[0].clips?.map((c) => [
+        c.media_ref,
+        c.timeline_in,
+        c.timeline_out,
+        c.source_in,
+        c.transition_in ?? null,
+      ]),
+    ).toEqual([["b.mp4", 0, 30, 30, null]]);
+    expect(notice()).toBeNull();
+    await ed().undo();
+    same(opened);
+  });
+
+  it("Delete and Shift+Delete on a locked track say so, and change nothing", async () => {
+    // The track's id is not what its header shows: the second video track reads "v2" whatever its id.
+    const opened = await open(
+      tl(
+        30,
+        track("v1", "video", [vid("x", 0, 60)]),
+        track("main", "video", [vid("a", 0, 60)], { z: 1, locked: true }),
+      ),
+    );
+    ed().select("a");
+    const before = selected();
+    useProjectNotice.getState().clear();
+    await ed().deleteClips(["a"]);
+    expect(notice()).toBe("Couldn't delete: track v2 is locked. Unlock it to delete its clips.");
+    expect(selected()).toEqual(before);
+    useProjectNotice.getState().clear();
+    await ed().rippleDeleteClip("a");
+    expect(notice()).toBe("Couldn't delete: track v2 is locked. Unlock it to delete its clips.");
+    same(opened);
+  });
+
+  it("Delete on a gap that another track can't close up around says so, and keeps the gap selected", async () => {
+    // v2 follows ripple edits (sync lock, on by default): x stays and y would slide left onto it.
+    const opened = await open(
+      tl(
+        30,
+        track("v1", "video", [vid("a", 0, 60), vid("b", 100, 160)]),
+        track("v2", "video", [vid("x", 50, 110), vid("y", 120, 150)], { z: 1 }),
+      ),
+    );
+    ed().selectGap("v1", 80);
+    expect(ed().selectedGap).not.toBeNull(); // armed, or this proves nothing
+    useProjectNotice.getState().clear();
+    await ed().rippleDeleteGap();
+    expect(notice()).toBe(
+      "Couldn't delete: closing the gap would make clips overlap on track v2, which follows ripple edits (sync lock). Release its sync lock or make room on it first.",
+    );
+    expect(ed().selectedGap).not.toBeNull();
+    same(opened);
+  });
+
+  it("Delete or Shift+Delete of a clip that is no longer there says so, and it leaves the selection", async () => {
+    const opened = await open(tl(30, track("v1", "video", [vid("a", 0, 60)])));
+    for (const press of [() => ed().deleteClips(["gone"]), () => ed().rippleDeleteClip("gone")]) {
+      ed().select("gone");
+      useProjectNotice.getState().clear();
+      await press();
+      expect(notice()).toBe("Couldn't delete: that clip is no longer on the timeline.");
+      expect(selected()).toEqual({ selection: null, selectedIds: [] });
+    }
+    same(opened);
+  });
+
+  // Review R1 F2: a refused Delete kept the whole selection, so a clip that Undo had taken away stayed selected, and
+  // the next nudge or drag of the selection was refused whole for it. Refused or not, a Delete leaves only clips that
+  // are still on the timeline selected, and keeps those.
+  it("a refused Delete after Undo cannot block an Alt+Right on the next Ctrl-clicked clip", async () => {
+    const opened = await open(tl(30, track("v1", "video", [vid("a", 0, 60)])));
+    await ed().duplicateClip("a");
+    const duplicate = ed().selectedIds;
+    expect(duplicate).toHaveLength(1);
+    expect(duplicate[0]).not.toBe("a");
+    await ed().undo();
+    same(opened);
+
+    useProjectNotice.getState().clear();
+    await ed().deleteClips(ed().selectedIds);
+    expect(notice()).toBe("Couldn't delete: that clip is no longer on the timeline.");
+    ed().select("a", { additive: true });
+    await ed().nudgeClips(ed().selectedIds, 1);
+    expect(at("a"), "the only live selected clip did not move").toEqual([1, 61]);
+  });
+
+  it("a Delete refused for a locked track keeps the clip still there selected and drops the one Undo took away", async () => {
+    // The opposite order: the live clip joins the selection before Undo takes the duplicate away.
+    await open(
+      tl(
+        30,
+        track("v1", "video", [vid("a", 0, 60)]),
+        track("v2", "video", [vid("x", 0, 60)], { z: 1, locked: true }),
+      ),
+    );
+    await ed().duplicateClip("a");
+    const [copy] = ed().selectedIds;
+    ed().select("x", { additive: true });
+    expect(ed().selectedIds).toEqual([copy, "x"]);
+    await ed().undo();
+    expect(findClip(now(), copy)).toBeNull();
+
+    useProjectNotice.getState().clear();
+    await ed().deleteClips(ed().selectedIds);
+    expect(notice()).toBe("Couldn't delete: track v2 is locked. Unlock it to delete its clips.");
+    expect(selected()).toEqual({ selection: "x", selectedIds: ["x"] });
+    await ed().setTrack("v2", { locked: false });
+    await ed().nudgeClips(ed().selectedIds, 1);
+    expect(at("x")).toEqual([1, 61]);
+  });
+});
+
 describe("copy and paste", () => {
   const two = () =>
     tl(

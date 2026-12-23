@@ -31,35 +31,57 @@ public static class LooksProbe {
 "@
 $alive = @{}
 function Stamp { [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
-while ($true) {
-  if ($StopFile -and (Test-Path -LiteralPath $StopFile)) { break }
-  if (-not (Get-Process -Id $AppPid -ErrorAction SilentlyContinue)) { break }
-  $procs = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'artdaddy-%'" -Property ProcessId, ParentProcessId, Name, CommandLine -ErrorAction SilentlyContinue)
-  $tree = @{ $AppPid = $true }
-  $grew = $true
-  while ($grew) {
-    $grew = $false
-    foreach ($p in $procs) {
-      if (-not $tree.ContainsKey([int]$p.ProcessId) -and $tree.ContainsKey([int]$p.ParentProcessId)) { $tree[[int]$p.ProcessId] = $true; $grew = $true }
-    }
+# The lines go through one stream that shares the file: the lane reads it while the probe runs, and Add-Content shared
+# nothing, so a read during a write failed (EBUSY) and a line written during a read was lost (art-daddy/backlog#859).
+# Each line is one write of whole bytes; a reader that meets a cut last line skips it and reads it whole next time.
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+$writer = $null
+for ($try = 0; -not $writer; $try++) {
+  try {
+    $writer = New-Object System.IO.FileStream($Out, [IO.FileMode]::Append, [IO.FileAccess]::Write, [IO.FileShare]'ReadWrite, Delete', 4096)
+  } catch {
+    # Another process holds the file and shares nothing with us: wait for it, a bounded while.
+    if ($try -ge 100) { throw }
+    Start-Sleep -Milliseconds 50
   }
-  $now = @{}
-  foreach ($p in $procs) {
-    $id = [int]$p.ProcessId
-    if ($id -eq $AppPid -or -not $tree.ContainsKey($id)) { continue }
-    $now[$id] = $true
-    if ($alive.ContainsKey($id)) { continue }
-    $alive[$id] = $true
-    $facts = [LooksProbe]::Read($id)
-    $line = '{"ev":"seen","t":' + (Stamp) + ',"pid":' + $id + ',"ppid":' + [int]$p.ParentProcessId + ',"name":' + (ConvertTo-Json ([string]$p.Name) -Compress) + ',"cmd":' + (ConvertTo-Json ([string]$p.CommandLine) -Compress) + ',' + $facts + '}'
-    Add-Content -LiteralPath $Out -Value $line -Encoding UTF8
-  }
-  foreach ($id in @($alive.Keys)) {
-    if (-not $now.ContainsKey($id)) {
-      $alive.Remove($id)
-      Add-Content -LiteralPath $Out -Value ('{"ev":"gone","t":' + (Stamp) + ',"pid":' + $id + '}') -Encoding UTF8
-    }
-  }
-  Start-Sleep -Milliseconds $IntervalMs
 }
-Add-Content -LiteralPath $Out -Value ('{"ev":"end","t":' + (Stamp) + '}') -Encoding UTF8
+function Emit([string]$line) {
+  $bytes = $utf8.GetBytes($line + "`n")
+  $writer.Write($bytes, 0, $bytes.Length)
+  $writer.Flush()
+}
+try {
+  while ($true) {
+    if ($StopFile -and (Test-Path -LiteralPath $StopFile)) { break }
+    if (-not (Get-Process -Id $AppPid -ErrorAction SilentlyContinue)) { break }
+    $procs = @(Get-CimInstance Win32_Process -Filter "Name LIKE 'artdaddy-%'" -Property ProcessId, ParentProcessId, Name, CommandLine -ErrorAction SilentlyContinue)
+    $tree = @{ $AppPid = $true }
+    $grew = $true
+    while ($grew) {
+      $grew = $false
+      foreach ($p in $procs) {
+        if (-not $tree.ContainsKey([int]$p.ProcessId) -and $tree.ContainsKey([int]$p.ParentProcessId)) { $tree[[int]$p.ProcessId] = $true; $grew = $true }
+      }
+    }
+    $now = @{}
+    foreach ($p in $procs) {
+      $id = [int]$p.ProcessId
+      if ($id -eq $AppPid -or -not $tree.ContainsKey($id)) { continue }
+      $now[$id] = $true
+      if ($alive.ContainsKey($id)) { continue }
+      $alive[$id] = $true
+      $facts = [LooksProbe]::Read($id)
+      Emit ('{"ev":"seen","t":' + (Stamp) + ',"pid":' + $id + ',"ppid":' + [int]$p.ParentProcessId + ',"name":' + (ConvertTo-Json ([string]$p.Name) -Compress) + ',"cmd":' + (ConvertTo-Json ([string]$p.CommandLine) -Compress) + ',' + $facts + '}')
+    }
+    foreach ($id in @($alive.Keys)) {
+      if (-not $now.ContainsKey($id)) {
+        $alive.Remove($id)
+        Emit ('{"ev":"gone","t":' + (Stamp) + ',"pid":' + $id + '}')
+      }
+    }
+    Start-Sleep -Milliseconds $IntervalMs
+  }
+  Emit ('{"ev":"end","t":' + (Stamp) + '}')
+} finally {
+  $writer.Dispose()
+}

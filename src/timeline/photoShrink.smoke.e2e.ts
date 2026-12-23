@@ -7,7 +7,7 @@
 //   - the COPY: the one frame a held photo keeps, measured by ffmpeg running the plan's own chain up to its repeat: never bigger than the photo, and for a photo
 //     shown smaller than the frame the size it is shown at, never the frame's;
 //   - the GUARDS: a 4K project with a 48-megapixel photo that turns and zooms, and 20 of them in a row, under a peak-memory budget and with their first frame
-//     out of the graph within a time budget (art-daddy/backlog#220, rule 4).
+//     out of the graph early in the run (art-daddy/backlog#220, rule 4; FIRST_FRAME_SHARE).
 //
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/photoShrink.smoke.e2e.ts
 //
@@ -949,7 +949,6 @@ const GUARD_FRAMES = 30;
 
 interface Budget {
   peakMiB: number;
-  firstFrameMs: number;
 }
 /** Budgets with a margin over what was measured (art-daddy/backlog#220, rule 4: a CI runner's from its own runs, PR #85). The dialog's engine runs each part's
  *  graph on one thread and decodes each picture on one, so ffmpeg's memory is nearly the same on every machine; the times are not.
@@ -959,33 +958,27 @@ interface Budget {
  *    CI, two runs each: ubuntu-22.04 one 1639-1656 MiB, 2.6 and 3.4 s; twenty 5871-5885 MiB, 15.2 and 27.6 s.
  *                       windows-latest one 1627-1629 MiB, 3.4 and 2.6 s; twenty 5866-5869 MiB, 18.1 and 15.2 s.
  *                       macos-15 (arm64, 3 processors, 7 GB: twenty skipped), one run: one 1548 MiB, 4.2 s.
- *  The memory budgets sit between this change and the code before, on every machine: they are what fails the code before. The time budgets allow a CI
- *  runner's noise (another test file shares its four processors: twenty photos took 15 s and 28 s on the same Linux runner), so they catch a first frame that
- *  waits for frames made ahead (#68's bug: minutes), not the shrink's own gain (the code before took about 2.4 times as long). Any other machine gets the lab
- *  PC's. */
+ *  The memory budgets sit between this change and the code before, on every machine: they are what fails the code before. The first frame's time is
+ *  FIRST_FRAME_SHARE's. Any other machine gets the lab PC's. */
 const BUDGETS: Record<"lab" | "linux" | "win32" | "darwin", { one: Budget; twenty: Budget }> = {
-  lab: {
-    one: { peakMiB: 1900, firstFrameMs: 15_000 },
-    twenty: { peakMiB: 7000, firstFrameMs: 40_000 },
-  },
-  linux: {
-    one: { peakMiB: 1900, firstFrameMs: 10_000 },
-    twenty: { peakMiB: 7000, firstFrameMs: 55_000 },
-  },
-  win32: {
-    one: { peakMiB: 1900, firstFrameMs: 10_000 },
-    twenty: { peakMiB: 7000, firstFrameMs: 45_000 },
-  },
-  darwin: {
-    one: { peakMiB: 1900, firstFrameMs: 12_000 },
-    twenty: { peakMiB: 7000, firstFrameMs: 40_000 },
-  },
+  lab: { one: { peakMiB: 1900 }, twenty: { peakMiB: 7000 } },
+  linux: { one: { peakMiB: 1900 }, twenty: { peakMiB: 7000 } },
+  win32: { one: { peakMiB: 1900 }, twenty: { peakMiB: 7000 } },
+  darwin: { one: { peakMiB: 1900 }, twenty: { peakMiB: 7000 } },
 };
 const RUNNER =
   process.env.CI && process.platform in BUDGETS
     ? (process.platform as keyof typeof BUDGETS)
     : "lab";
 const BUDGET = BUDGETS[RUNNER];
+/** When the first frame leaves the graph, as a share of the whole run, both counted from when the build began. #68's bug made the first frame wait for
+ *  the frames made ahead (minutes): it left near the run's end, a share near 1. A share compares the run with itself, so a busy PC slows both ends of it:
+ *  the release lanes of 0.30.0 to 0.32.1, quiet and busy, measured one photo 0.03-0.06 and twenty 0.13-0.29, the 0.26 and 0.29 in the two 0.31.0 runs
+ *  that took 42.4 s and 46.6 s and failed the fixed 40 s budget this replaced (art-daddy/backlog#563). The shrink's own gain (the code before took about 2.4 times as
+ *  long) was never this rule's to catch: the memory budgets catch the code before. */
+const FIRST_FRAME_SHARE = 0.5;
+const firstFrameShare = (r: { buildMs: number; firstFrameMs: number; lastFrameMs: number }) =>
+  (r.buildMs + r.firstFrameMs) / (r.buildMs + r.lastFrameMs);
 /** The first part of the streamed export of 20 such photos opens five of them, several GB: a machine with less than this is not asked to (macOS CI has 7 GB). */
 const TWENTY_NEEDS_BYTES = 14 * 2 ** 30;
 
@@ -997,7 +990,9 @@ describe("art-daddy/backlog#315 guards: 4K, 48-megapixel photos that turn and zo
     console.log(`[backlog#315] guard one photo: ${JSON.stringify({ ...r, RUNNER })}`);
     expect(r.inputs).toBe(1);
     expect(r.peakMiB).toBeLessThan(BUDGET.one.peakMiB);
-    expect(r.buildMs + r.firstFrameMs).toBeLessThan(BUDGET.one.firstFrameMs);
+    expect(firstFrameShare(r), "the first frame's share of the run").toBeLessThan(
+      FIRST_FRAME_SHARE,
+    );
     expect(r.cap?.hit ?? false, "ffmpeg was refused memory by the cap").toBe(false);
   }, 1_200_000);
 
@@ -1017,7 +1012,9 @@ describe("art-daddy/backlog#315 guards: 4K, 48-megapixel photos that turn and zo
       expect(r.inputs).toBeGreaterThan(1);
       expect(r.inputs).toBeLessThan(20);
       expect(r.peakMiB).toBeLessThan(BUDGET.twenty.peakMiB);
-      expect(r.buildMs + r.firstFrameMs).toBeLessThan(BUDGET.twenty.firstFrameMs);
+      expect(firstFrameShare(r), "the first frame's share of the run").toBeLessThan(
+        FIRST_FRAME_SHARE,
+      );
       expect(r.cap?.hit ?? false, "ffmpeg was refused memory by the cap").toBe(false);
     },
     1_500_000,

@@ -392,7 +392,7 @@ const roadTrip = (): Timeline =>
     atrack("a1", 0, [aclip("music", "music.mp3", 0, 360)]),
   ]);
 
-const eightTakes = (): Timeline =>
+export const eightTakes = (): Timeline =>
   timeline([
     vtrack(
       "v1",

@@ -352,6 +352,8 @@ export class QaShell {
         const head = Array.from(bytes.subarray(0, Math.max(0, Number(a.headBytes) || 0)));
         return { id12: sha256.slice(0, 12), sha256, size: bytes.length, head };
       }
+      case "paths_exist":
+        return (Array.isArray(a.paths) ? a.paths : []).map((x) => existsSync(this.real(String(x))));
       case "allow_preview_path":
         return null;
       // ── the shipped sidecars, on the shell's real files ────────────────────
@@ -411,6 +413,7 @@ export class QaShell {
         return { holder: "none" };
       case "mcp_set_instructions":
       case "mcp_reply":
+      case "mcp_progress":
         return null;
       case "load_refresh_token":
         return this.refreshToken;

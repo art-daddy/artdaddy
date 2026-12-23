@@ -7,17 +7,18 @@ import {
   useState,
   useSyncExternalStore,
   type ReactElement,
-  type SyntheticEvent,
+  type ReactNode,
 } from "react";
 
 import { getUsage, subscribeUsage } from "../api/usage";
 import { requestBillingScreen } from "../billing/returnLink";
 import {
-  CREDIT_LIMIT_REACHED,
   FREE_AI_PAUSED,
   GET_MORE_CREDITS,
   isOutOfCredits,
-  pausedWithPlansOpen,
+  OUT_OF_CREDITS,
+  outOfCreditsHeadline,
+  wordsToSay,
 } from "../lib/outOfCredits";
 import { resolveSourceUrl } from "../preview/resolve";
 import { onMediaDerived } from "../preview/mediaDerived";
@@ -26,8 +27,8 @@ import { kindOf, needsPreviewProxy } from "../media/formats";
 import type { Clip } from "../timeline/model";
 import { joinWords } from "../timeline/wordJoin";
 import { INTERNAL_DIR, type ProjectStoreAccess } from "../tools/store";
-import { wordsForThePerson, wordsToSay } from "./jobNoteSummary";
-import { useNotEnoughCreditsOffer } from "./NotEnoughCreditsLink";
+import { wordsForThePerson } from "./jobNoteSummary";
+import { saysNotEnoughCredits } from "./NotEnoughCreditsLink";
 
 /** library/<id>.<ext> -> internals/cache/thumbnails/<id>.jpg (or null if the source
  *  isn't a library clip). Falls back to the generated poster when absent. */
@@ -53,7 +54,9 @@ function clipText(clip: Clip): string {
   return "";
 }
 
-const stop = (e: SyntheticEvent) => e.stopPropagation();
+/** A press or click with Ctrl or Cmd held, which on a clip is the clip's: an additive selection, or a volume key on
+ *  audio. */
+const modified = (e: { ctrlKey: boolean; metaKey: boolean }) => e.ctrlKey || e.metaKey;
 
 /** What a failed clip says of the case when it fits a clip a few seconds long, where the refusal is for one request
  *  that needs more credits than are left. The whole of what the job note says is the clip's tooltip. */
@@ -63,48 +66,85 @@ const NOT_ENOUGH_HEADLINE = "Not enough credits.";
  *  the whole sentence. */
 const PAUSED_HEADLINE = "Free AI paused.";
 
-/** A failed clip whose generation was refused for credits, where paid plans are open: the case in the words the other
- *  surfaces use (credit limit reached, free AI paused for everyone, or not enough credits for this request) and, under
- *  it, Get more credits. The whole of what the person is told is the tooltip over both, so a clip too short for the
- *  case still says it. It sits over the clip's name, which would otherwise be drawn across the words. Anything else
- *  (another failure, or paid plans closed) draws `otherwise`: the failed clip it always was. */
+/** Whether paid plans are open for the account, as /usage last said. */
+export function usePlansOpen(): boolean {
+  return useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
+}
+
+/** What a clip whose generation failed for `reason` says of a refusal for credits, where paid plans are open: the case in
+ *  the words the other surfaces use (`headline`), and the whole of what the person is told (`told`). The case is the one
+ *  the refusal was written for, as the job note and the tool card say it (credit limit reached, free AI paused for
+ *  everyone, out of credits), never the case of the moment; or not enough credits for this request. Null for any other
+ *  failure, or where paid plans are closed. */
+export function creditRefusal(
+  reason: string | undefined,
+  plansOpen: boolean,
+): { headline: string; told: string } | null {
+  if (!plansOpen || !reason) return null;
+  const words = wordsForThePerson(reason);
+  const notEnough = saysNotEnoughCredits(words);
+  if (!notEnough && !isOutOfCredits(reason)) return null;
+  const said = notEnough ? NOT_ENOUGH_HEADLINE : (outOfCreditsHeadline(reason) ?? OUT_OF_CREDITS);
+  return {
+    headline: said === FREE_AI_PAUSED ? PAUSED_HEADLINE : said,
+    told: notEnough ? words : (wordsToSay(reason) ?? said),
+  };
+}
+
+/** A failed clip whose generation was refused for credits, where paid plans are open (`creditRefusal`): the case and,
+ *  under it, Get more credits. The whole of what the person is told is the tooltip over both and the name of what the
+ *  clip says, so a clip too short for the case still says it. A backdrop, never a lid (art-daddy/backlog#892): the red is
+ *  drawn over the clip's picture and under the controls the clip keeps (`children`: an audio clip's volume line), which
+ *  are given the words to draw over themselves, so a press anywhere on the words reaches them. The words take no press
+ *  but a plain one on the offer; a Ctrl/Cmd press is the clip's there too (on an audio clip it adds a volume key).
+ *  Anything else (another failure, or paid plans closed) draws `otherwise` and the controls: the failed clip it always
+ *  was. */
 export function CreditRefusedClip({
   reason,
   otherwise = null,
+  children = (said) => said,
 }: {
-  reason: string;
+  reason: string | undefined;
   otherwise?: ReactElement | null;
+  /** The controls the clip keeps, given what the refusal says (null when it says nothing) to draw over themselves. */
+  children?: (said: ReactElement | null) => ReactNode;
 }) {
-  const plans = useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
-  const paused = useSyncExternalStore(subscribeUsage, () => pausedWithPlansOpen(getUsage()));
-  const words = wordsForThePerson(reason);
-  const notEnough = useNotEnoughCreditsOffer(words);
-  const outOfCredits = plans && isOutOfCredits(reason);
-  if (!notEnough && !outOfCredits) return otherwise;
-  // Said as the job note says it: the pause for everyone while it lasts, otherwise the credit limit.
-  const said = notEnough ? NOT_ENOUGH_HEADLINE : paused ? FREE_AI_PAUSED : CREDIT_LIMIT_REACHED;
-  const headline = said === FREE_AI_PAUSED ? PAUSED_HEADLINE : said;
-  return (
-    <span className="pointer-events-none absolute inset-0 z-[1] flex flex-col justify-center overflow-hidden bg-red-950 px-2 text-[11px] leading-[14px] text-red-200">
-      <span
-        className="pointer-events-auto flex min-w-0 flex-col items-start"
-        title={notEnough ? words : (wordsToSay(reason) ?? said)}
-      >
-        <span className="max-w-full truncate font-semibold">{headline}</span>
-        {/* The clip drags on pointer down and selects on click: a click on the offer opens plans and does neither. */}
+  const refusal = creditRefusal(reason, usePlansOpen());
+  if (!refusal)
+    return (
+      <>
+        {otherwise}
+        {children(null)}
+      </>
+    );
+  const said = (
+    <span className="pointer-events-none absolute inset-0 flex flex-col justify-center overflow-hidden px-2 text-[11px] leading-[14px] text-red-200">
+      <span role="group" className="flex min-w-0 flex-col items-start" title={refusal.told}>
+        <span className="max-w-full truncate font-semibold">{refusal.headline}</span>
+        {/* The clip drags on pointer down and selects on click: a plain click on the offer opens plans and does
+            neither. */}
         <button
           type="button"
-          onPointerDown={stop}
+          onPointerDown={(e) => {
+            if (!modified(e)) e.stopPropagation();
+          }}
           onClick={(e) => {
+            if (modified(e)) return;
             e.stopPropagation();
             requestBillingScreen("open");
           }}
-          className="max-w-full truncate font-medium underline underline-offset-2 hover:opacity-80"
+          className="pointer-events-auto max-w-full truncate font-medium underline underline-offset-2 hover:opacity-80"
         >
           {GET_MORE_CREDITS}
         </button>
       </span>
     </span>
+  );
+  return (
+    <>
+      <span aria-hidden className="pointer-events-none absolute inset-0 bg-red-950" />
+      {children(said)}
+    </>
   );
 }
 

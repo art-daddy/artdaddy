@@ -101,7 +101,9 @@ describe("a case that needs a paid tool gives the yes the agent waits for over M
     }
   });
 
-  for (const s of every.filter((x) => (x.paidTools ?? []).length > 0))
+  // An in-app-only case never runs over MCP: in the app a paid call waits for the person's click on its card, not a
+  // typed yes (the server's prompt, Role), so such a case needs no yes in its messages.
+  for (const s of every.filter((x) => (x.paidTools ?? []).length > 0 && !x.inAppOnly))
     it(s.id, () => {
       const followUps = s.followUps ?? [];
       if (!followUps.length) {

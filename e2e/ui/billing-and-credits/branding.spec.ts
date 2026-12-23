@@ -20,6 +20,7 @@ import { performance } from "node:perf_hooks";
 import type { Locator, Page, Route } from "@playwright/test";
 
 import { measure } from "../../lib/timing";
+import { PLANS_SCREEN } from "../../../src/lib/outOfCredits";
 import { expect, test as qaTest, type AgentRig } from "../agent-and-models/lib/qa";
 
 /** The account the fake server signs the app in as (its /me). */
@@ -308,7 +309,9 @@ async function openProfile(qa: AgentRig): Promise<void> {
   await forgetBrandingSeen(qa.page);
   await qa.page.locator('button[aria-haspopup="menu"]', { hasText: "QA" }).click();
   await qa.page.getByRole("menuitem", { name: "Profile", exact: true }).click();
-  await expect(qa.page.getByRole("heading", { name: "Credits", exact: true })).toBeVisible({
+  await expect(
+    qa.page.getByRole("heading", { level: 2, name: "Credits", exact: true }),
+  ).toBeVisible({
     timeout: 10_000,
   });
 }
@@ -334,7 +337,9 @@ async function openSettings(qa: AgentRig): Promise<void> {
 /** The Settings page's Go back, to the profile, and the profile's, to the open project. */
 async function leaveSettings(qa: AgentRig): Promise<void> {
   await goBack(qa).click();
-  await expect(qa.page.getByRole("heading", { name: "Credits", exact: true })).toBeVisible();
+  await expect(
+    qa.page.getByRole("heading", { level: 2, name: "Credits", exact: true }),
+  ).toBeVisible();
   await leaveProfile(qa);
 }
 
@@ -532,7 +537,7 @@ test.describe("export branding switches (art-daddy/backlog#12, art-daddy/backlog
     await test.step("See plans opens Plans & credits, and its Go back comes back to the Settings page", async () => {
       await sectionOf(qa).getByRole("button", { name: "See plans", exact: true }).click();
       await expect(
-        qa.page.getByRole("heading", { name: "Plans & credits", exact: true }),
+        qa.page.getByRole("heading", { level: 1, name: PLANS_SCREEN, exact: true }),
       ).toBeVisible();
       await expect(settingsHeading(qa)).toHaveCount(0);
       await goBack(qa).click();

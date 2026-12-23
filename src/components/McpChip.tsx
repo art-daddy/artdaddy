@@ -5,6 +5,7 @@ import {
   agoLabel,
   isActive,
   leadProgram,
+  programChipName,
   programState,
   programTitle,
   useMcpConnections,
@@ -20,7 +21,10 @@ import { useNow } from "./useNow";
  *  was to reopen the dialog. It says what the program has been SEEN to do and no more: "Connected" and
  *  "can edit this project" only after a tool call, because an agent can connect eleven times, be handed
  *  the tool list and never call a tool, and a chip that said "Connected" then sent the person to look for
- *  the fault in the wrong place. */
+ *  the fault in the wrong place. At the default chat width there is room for the program's name and
+ *  nothing beside it, so the chip shows the name (short where the panel's title is long) and the dot shows
+ *  how far it got: a ring until it has used a tool, filled after. The words stay in the button's accessible
+ *  name and the hover. */
 export default function McpChip() {
   const running = useMcpPanel((s) => s.running);
   const openPanel = useMcpPanel((s) => s.openPanel);
@@ -41,6 +45,7 @@ export default function McpChip() {
   const more = (state === "used" ? others.filter((p) => programState(p) === "used") : others)
     .length;
   const plus = more > 0 ? ` +${more}` : "";
+  // The chip in words, as its accessible name: on screen the state is the dot's and the name may be the short one.
   const label = !lead
     ? "Connect your own agent/MCP"
     : state === "used"
@@ -62,15 +67,24 @@ export default function McpChip() {
     <button
       onClick={openPanel}
       title={title}
+      aria-label={label}
       className={cn(
         "flex min-w-0 max-w-full items-center gap-1 rounded px-1.5 py-1 hover:bg-neutral-800",
         running ? "text-brand" : "text-neutral-400",
       )}
     >
       <span
-        className={cn("h-1.5 w-1.5 shrink-0 rounded-full", running ? "bg-brand" : "bg-neutral-600")}
+        className={cn(
+          "h-1.5 w-1.5 shrink-0 rounded-full",
+          !running
+            ? "bg-neutral-600"
+            : lead && state !== "used"
+              ? "border border-current"
+              : "bg-brand",
+        )}
       />
-      <span className="min-w-0 truncate">{label}</span>
+      <span className="min-w-0 truncate">{lead ? programChipName(lead) : label}</span>
+      {more > 0 && <span className="shrink-0">+{more}</span>}
     </button>
   );
 }

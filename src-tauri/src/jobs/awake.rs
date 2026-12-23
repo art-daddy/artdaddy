@@ -655,7 +655,8 @@ mod tests {
 
   fn view(id: &str, lane: &str, state: JobState) -> crate::jobs::JobView {
     crate::jobs::JobView { id: id.into(), lane: lane.into(), state, step: 0, code: None, killed: false, committed: false, meta: serde_json::Value::Null,
-      stdout_tail: String::new(), stderr_head: String::new(), stderr_elided: 0, stderr_tail: String::new(), queued_at: 0, started_at: None, ended_at: None }
+      stdout_tail: String::new(), stderr_head: String::new(), stderr_elided: 0, stderr_tail: String::new(), queued_at: 0, started_at: None, ended_at: None,
+      failed_step_stderr: None }
   }
 
   #[test]

@@ -46,7 +46,7 @@ export default function ExportStallQuestion({
       data-testid={long ? "export-long-run-question" : "export-stall-question"}
       className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/5 p-2"
     >
-      <div className="font-medium text-neutral-100">
+      <div className="for-person font-medium">
         {long ? describeLongRunQuestion() : describeNoProgressQuestion(feed, Date.now())}
       </div>
       <div className="mt-2 flex flex-wrap items-center gap-2">

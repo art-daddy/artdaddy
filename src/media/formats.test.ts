@@ -8,12 +8,13 @@
 // mediaKind.guard.test.ts already forbids a module CLASSIFYING by extension regex, but it
 // matched only regex literals, so `new Set([".mp4", ...])` walked straight past it. This
 // catches the list itself, in whatever shape it is written.
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 
 import { describe, expect, it } from "vitest";
 import fc from "fast-check";
 
+import { HANG_TIMEOUT_MS, readAhead } from "../test/busyPc";
 import {
   acceptedMediaSummary,
   AUDIO_EXTS,
@@ -118,56 +119,62 @@ describe("supported media formats", () => {
     expect(AUDIO_EXTS.every((e) => !needsPreviewProxy(`a.${e}`))).toBe(true);
   });
 
-  it("no other module keeps its own list of media extensions", () => {
-    // A LIST, in whatever syntax: three or more extensions each introduced by a quote or a
-    // dot and joined by `|` or `,` — which catches `/\.(mp4|mov|webm)$/`, `[".mp4", ".mov"]`
-    // and `["mp4","mov"]` alike, while leaving alone the prose, ffmpeg/yt-dlp argument
-    // strings and filename templates that merely happen to name a format.
-    const ext = [...VIDEO_EXTS, ...IMAGE_EXTS, ...AUDIO_EXTS].join("|");
-    const item = `["'.]\\.?(?:${ext})\\b["']?`;
-    const quotedList = `(?:${item}\\s*[|,]\\s*){2,}${item}`;
-    // ...and the bare regex form `(png|jpeg|gif)`, which has no quotes or dots to key on.
-    // ClipThumbnail carried one of these and the quoted-only pattern walked straight past it.
-    const bareAlternation = `(?:\\b(?:${ext})\\b\\|){2,}\\b(?:${ext})\\b`;
-    const listOfThree = new RegExp(`(?:${quotedList})|(?:${bareAlternation})`, "i");
-    // ...and the same list written ONE ENTRY PER LINE, which every pattern above reads a line at a
-    // time and so never sees. timeline/helpers.ts kept exactly that (`new Set([\n ".png",\n ...`),
-    // without .heic or .heif, and add_clips recorded every iPhone photo as a VIDEO clip.
-    const extLine = new RegExp(`^\\s*["']\\.?(?:${ext})["'],?\\s*$`, "i");
-    const offenders: string[] = [];
-    for (const file of walk(SRC)) {
-      const rel = file.slice(SRC.length + 1).replace(/\\/g, "/");
-      if (rel === OWNER) continue;
-      const lines = readFileSync(file, "utf8").split("\n");
-      for (const line of lines) {
-        if (NOT_EXTENSIONS.get(rel)?.test(line)) continue;
-        if (listOfThree.test(line)) offenders.push(`${rel}: ${line.trim().slice(0, 90)}`);
-      }
-      for (let i = 0; i < lines.length;) {
-        let j = i;
-        while (j < lines.length && extLine.test(lines[j])) j++;
-        if (j - i >= 3) {
-          // Judged by the declaration the run belongs to: the nearest line above it.
-          const head =
-            lines
-              .slice(0, i)
-              .reverse()
-              .find((l) => l.trim()) ?? "";
-          if (!NOT_EXTENSIONS.get(rel)?.test(head))
-            offenders.push(
-              `${rel}:${i + 1}: a ${j - i}-line list under '${head.trim().slice(0, 60)}'`,
-            );
+  it(
+    "no other module keeps its own list of media extensions",
+    async () => {
+      // A LIST, in whatever syntax: three or more extensions each introduced by a quote or a
+      // dot and joined by `|` or `,` — which catches `/\.(mp4|mov|webm)$/`, `[".mp4", ".mov"]`
+      // and `["mp4","mov"]` alike, while leaving alone the prose, ffmpeg/yt-dlp argument
+      // strings and filename templates that merely happen to name a format.
+      const ext = [...VIDEO_EXTS, ...IMAGE_EXTS, ...AUDIO_EXTS].join("|");
+      const item = `["'.]\\.?(?:${ext})\\b["']?`;
+      const quotedList = `(?:${item}\\s*[|,]\\s*){2,}${item}`;
+      // ...and the bare regex form `(png|jpeg|gif)`, which has no quotes or dots to key on.
+      // ClipThumbnail carried one of these and the quoted-only pattern walked straight past it.
+      const bareAlternation = `(?:\\b(?:${ext})\\b\\|){2,}\\b(?:${ext})\\b`;
+      const listOfThree = new RegExp(`(?:${quotedList})|(?:${bareAlternation})`, "i");
+      // ...and the same list written ONE ENTRY PER LINE, which every pattern above reads a line at a
+      // time and so never sees. timeline/helpers.ts kept exactly that (`new Set([\n ".png",\n ...`),
+      // without .heic or .heif, and add_clips recorded every iPhone photo as a VIDEO clip.
+      const extLine = new RegExp(`^\\s*["']\\.?(?:${ext})["'],?\\s*$`, "i");
+      const offenders: string[] = [];
+      const files = walk(SRC);
+      const read = await readAhead(files);
+      for (const file of files) {
+        const rel = file.slice(SRC.length + 1).replace(/\\/g, "/");
+        if (rel === OWNER) continue;
+        const lines = read(file).split("\n");
+        for (const line of lines) {
+          if (NOT_EXTENSIONS.get(rel)?.test(line)) continue;
+          if (listOfThree.test(line)) offenders.push(`${rel}: ${line.trim().slice(0, 90)}`);
         }
-        i = Math.max(j, i + 1);
+        for (let i = 0; i < lines.length;) {
+          let j = i;
+          while (j < lines.length && extLine.test(lines[j])) j++;
+          if (j - i >= 3) {
+            // Judged by the declaration the run belongs to: the nearest line above it.
+            const head =
+              lines
+                .slice(0, i)
+                .reverse()
+                .find((l) => l.trim()) ?? "";
+            if (!NOT_EXTENSIONS.get(rel)?.test(head))
+              offenders.push(
+                `${rel}:${i + 1}: a ${j - i}-line list under '${head.trim().slice(0, 60)}'`,
+              );
+          }
+          i = Math.max(j, i + 1);
+        }
       }
-    }
-    expect(
-      offenders,
-      `These enumerate media extensions themselves and will drift from ${OWNER}. ` +
-        `Import VIDEO_EXTS/IMAGE_EXTS/AUDIO_EXTS or call kindOf() instead.`,
-    ).toEqual([]);
-    // Reads every source file: ~0.1 s alone, over vitest's 5 s default under a full parallel run.
-  }, 30_000);
+      expect(
+        offenders,
+        `These enumerate media extensions themselves and will drift from ${OWNER}. ` +
+          `Import VIDEO_EXTS/IMAGE_EXTS/AUDIO_EXTS or call kindOf() instead.`,
+      ).toEqual([]);
+      // Reads every source file: ~0.1 s alone, and over 30 s in a release lane on a busy PC (busyPc.ts).
+    },
+    HANG_TIMEOUT_MS,
+  );
 });
 
 // What import_media tells a caller it cannot import. Agents asked for a colour LUT, an SVG, a markdown file and names

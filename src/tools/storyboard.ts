@@ -185,14 +185,11 @@ async function runPass(
       "-loglevel",
       PASS_LOGLEVEL,
       "-nostats",
-      "-ss",
-      plan.ss.toFixed(3),
-      "-bsf:v",
-      `noise=drop=${plan.drop}`,
+      ...plan.input,
       "-i",
       path,
       "-filter_complex",
-      `[0:v]trim=end=${plan.end},showinfo,scale=${tile.w}:${tile.h},setsar=1,split=2[t][q];[q]scale=8:8:flags=area,format=gray[g]`,
+      `[0:v]${plan.cut},showinfo,scale=${tile.w}:${tile.h},setsar=1,split=2[t][q];[q]scale=8:8:flags=area,format=gray[g]`,
       "-map",
       "[t]",
       "-fps_mode",
@@ -213,7 +210,8 @@ async function runPass(
     ctx.signal,
   );
   if (r.code !== 0) throw new Error(stderrExcerpt(r.stderr, 300));
-  const times = passFrameTimes(r.stderr, plan.ss);
+  // The pass keeps the file's own times (-copyts), so showinfo prints each frame's source time.
+  const times = passFrameTimes(r.stderr, 0);
   const grids = times.length ? await ctx.store.readBytes(gridFile) : new Uint8Array(0);
   return times
     .map((t, i) => ({
@@ -276,7 +274,9 @@ export async function makeStoryboard(
   opts: { onePass?: boolean } = {},
 ): Promise<Storyboard> {
   const size = (await ctx.store.byteSize(path).catch(() => null)) ?? 0;
-  const key = shortHash(`${path}|${size}|${start.toFixed(3)}|${end.toFixed(3)}|ov1`);
+  // The span as asked, every digit of it: spans a microsecond apart can hold different keyframes. ov3: the one pass's
+  // tiles of a 29.97 fps file, and of a span ending on a keyframe, changed (review of art-daddy/artdaddy#224, 18 Dec 2026).
+  const key = shortHash(`${path}|${size}|${start}|${end}|ov3`);
   const out = await ctx.store.prepareArtifact(`inspect/ov_${key}.jpg`);
   const meta = await ctx.store.prepareArtifact(`inspect/ov_${key}.json`);
   if ((await ctx.store.exists(out)) && (await ctx.store.exists(meta))) {

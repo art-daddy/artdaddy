@@ -52,6 +52,7 @@ import { signOutDesktop } from "../api/desktopAuth";
 import { __resetDeviceHash } from "../api/device";
 import { identityChanged, identityEpoch } from "../api/identity";
 import { clearUsage, getUsage, refreshUsage } from "../api/usage";
+import { PLANS_SCREEN } from "../lib/outOfCredits";
 import { useAuth } from "../store/auth";
 import BillingNavigator from "./BillingNavigator";
 import BillingPage from "./BillingPage";
@@ -297,7 +298,7 @@ describe("finding 1: billing switched off while its screen is open", () => {
     server(A).usage = { ...samples.usage_billing_off };
     await readUsage();
     await waitFor(() => expect(screen.getByTestId("where").textContent).toBe("/"));
-    expect(screen.queryByRole("heading", { name: "Plans & credits" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: PLANS_SCREEN })).toBeNull();
     expect(screen.queryByText(/aren't available right now/)).toBeNull();
     const mark = seen.length;
     fireEvent.focus(window);
@@ -308,7 +309,7 @@ describe("finding 1: billing switched off while its screen is open", () => {
   it("the look a started payment keeps taking stops: no timer reads billing after it closed", async () => {
     await readUsage();
     await showBillingPage(() => 20);
-    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Pro" }));
     expect(await screen.findByText(/Waiting for your payment/)).toBeInTheDocument();
     server(A).usage = { ...samples.usage_billing_off };
     await readUsage();
@@ -405,7 +406,7 @@ describe("finding 2: a change of server ends billing at once", () => {
   it("an open billing screen sends nothing to either server after the change, by focus or by timer", async () => {
     await readUsage();
     await showBillingPage(() => 20);
-    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Pro" }));
     expect(await screen.findByText(/Waiting for your payment/)).toBeInTheDocument();
     server(B).down = true;
     const mark = seen.length;

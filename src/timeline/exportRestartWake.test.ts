@@ -109,6 +109,10 @@ const longProject = async (...args: Parameters<typeof measuredProject>): Promise
   return t;
 };
 
+// Each test plays a whole export through the real queue, with real timers (the settling window of the chat's wake is one). Alone one takes 2 to
+// 4 s; on a PC with every core taken at a pre-push run one took 30 s. The limits name a hang, not a speed.
+vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 });
+
 beforeEach(() => {
   reported.length = 0;
   useAuth.setState({ profile: null });
@@ -123,9 +127,10 @@ afterEach(async () => {
   vi.useRealTimers();
   __setExportConfirmationForTests(null);
   await resetTestDocuments();
-  // A test that failed half way leaves exports running: they are cancelled, and the wait is bounded.
+  // A test that failed half way leaves exports running: they are cancelled, and the wait is bounded, long enough for a PC with every core
+  // taken (a wait cut short leaves a running export for the next test to meet).
   for (const open of listExports()) cancelExport(open.job_id, "app");
-  await Promise.race([whenExportsSettle(), new Promise((resolve) => setTimeout(resolve, 4_000))]);
+  await Promise.race([whenExportsSettle(), new Promise((resolve) => setTimeout(resolve, 60_000))]);
   __resetExportQueue();
   __resetProjectJobs();
   __resetJobSupervisor();
@@ -135,7 +140,8 @@ afterEach(async () => {
   for (const flag of [...RESTART_FLAGS, "faster_x264" as const]) __setExportFlag(flag, true);
 });
 
-const until = (check: () => void) => vi.waitFor(check, { timeout: 5_000, interval: 20 });
+// The condition is polled until it holds; the bound only ends a wait for something that will never come, so it is the test's limit's order.
+const until = (check: () => void) => vi.waitFor(check, { timeout: 120_000, interval: 20 });
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -216,7 +222,7 @@ const KINDS: readonly Kind[] = [
   {
     name: "the graphics chip fails the check of the finished file",
     phrase: "on the processor",
-    firstErrorHas: "failed verification",
+    firstErrorHas: "failed validation",
     fault: "at the check of the finished file",
   },
   {

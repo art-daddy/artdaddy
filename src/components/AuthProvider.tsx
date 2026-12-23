@@ -292,14 +292,14 @@ export default function AuthProvider({ children }: { children: React.ReactNode }
         <div className="flex h-full w-full items-center justify-center bg-bg p-6 text-center">
           <div>
             <div className="text-lg font-semibold text-neutral-100">Starting ArtDaddy…</div>
-            <div className="mt-2 text-sm text-neutral-400">
+            <div className="for-person mt-2">
               {explain
                 ? "ArtDaddy couldn't read your saved session."
                 : "Restoring your saved session."}
             </div>
             {waking ? <WakingLine line={waking} /> : null}
             {explain && hostInfo().os === "macos" ? (
-              <div className="mt-2 text-sm text-neutral-400">
+              <div className="for-person mt-2">
                 If macOS asks to use your saved sign-in, enter your Mac password and click Always
                 Allow. ArtDaddy then continues by itself.
               </div>
