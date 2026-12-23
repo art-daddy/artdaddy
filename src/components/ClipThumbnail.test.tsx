@@ -200,7 +200,9 @@ describe("ClipThumbnail when its generation was refused for credits", () => {
     said();
   });
 
-  it("a refusal made before paid plans opened says the case it was written for, out of credits, never what the agent was told", async () => {
+  // A saved refusal is read as a refusal made now would be (art-daddy/backlog#1001): the case stays the one it was written
+  // for, and its tooltip is what a refusal made now tells the person, with the way to get more there is now.
+  it("a refusal made before paid plans opened says the case it was written for, out of credits, and tells what one made now tells, never what the agent was told", async () => {
     const reason = await refusal(
       { used: 500, remaining: 0, over: true },
       { used: 500, limit: 500 },
@@ -209,9 +211,7 @@ describe("ClipThumbnail when its generation was refused for credits", () => {
     render(
       <ClipThumbnail store={store} clip={clip} kind="image" status="failed" reason={reason} />,
     );
-    expect(screen.getByTitle("Out of credits.")).toHaveTextContent(
-      "Out of credits.Get more credits",
-    );
+    expect(screen.getByTitle(LIMIT_WORDS)).toHaveTextContent("Out of credits.Get more credits");
     expect(noteSays(reason)).toBe("out of credits");
     expect(document.body.innerHTML).not.toMatch(/Discord|Do NOT|tell the user/i);
   });

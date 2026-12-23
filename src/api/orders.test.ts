@@ -281,6 +281,7 @@ describe("asking about an order", () => {
       { used: -1 },
       { used: "12" },
       { email: "a@b.c", error: "x" },
+      { balance_seq: 41 },
     ])("leave no detail at all when there is nothing usable in %j", async (detail) => {
       vi.stubGlobal("fetch", async () => failedWith(detail));
       const view = await getOrder(ID);
@@ -288,21 +289,26 @@ describe("asking about an order", () => {
       expect("detail" in (view.error ?? {})).toBe(false);
     });
 
-    it("are never anything but finite non-negative credit numbers and a known scope, whatever the server sends", async () => {
+    it("are never anything but finite non-negative credit numbers, a known scope and the server's whole number on the verdict, whatever the server sends", async () => {
       const responses: Response[] = [];
       await fc.assert(
         fc.asyncProperty(
           fc.jsonValue(),
-          fc.dictionary(fc.constantFrom(...allowed, "email", "x"), fc.jsonValue()),
+          fc.dictionary(fc.constantFrom(...allowed, "balance_seq", "email", "x"), fc.jsonValue()),
           async (junk, mixed) => {
             for (const detail of [junk, mixed]) {
               vi.stubGlobal("fetch", async () => failedWith(detail));
               const found = (await getOrder(ID)).error?.detail as
                 Record<string, unknown> | undefined;
               if (!found) continue;
-              expect(Object.keys(found).every((k) => allowed.has(k))).toBe(true);
+              expect(Object.keys(found).every((k) => allowed.has(k) || k === "balance_seq")).toBe(
+                true,
+              );
+              expect(Object.keys(found).some((k) => allowed.has(k))).toBe(true);
               for (const [key, value] of Object.entries(found)) {
                 if (key === "scope") expect(["user", "global"]).toContain(value);
+                else if (key === "balance_seq")
+                  expect(Number.isSafeInteger(value) && (value as number) >= 0).toBe(true);
                 else
                   expect(typeof value === "number" && Number.isFinite(value) && value >= 0).toBe(
                     true,
@@ -325,6 +331,7 @@ describe("asking about an order", () => {
             requested: fc.double({ min: 0, max: 1e6, noNaN: true }),
             remaining: fc.double({ min: 0, max: 1e6, noNaN: true }),
             scope: fc.constantFrom("user", "global"),
+            balance_seq: fc.integer({ min: 0, max: Number.MAX_SAFE_INTEGER }),
           }),
           async (detail) => {
             vi.stubGlobal("fetch", async () => failedWith(detail));
@@ -333,6 +340,14 @@ describe("asking about an order", () => {
         ),
         { numRuns: 60 },
       );
+    });
+
+    // art-daddy/backlog#1020: the server's number on a refusal for credits is how the app places it against the balance it
+    // shows, so it reaches the caller with the numbers, exactly as the server sends it.
+    it("keep the server's number on the verdict, as the server's order view carries it", async () => {
+      const failed = orderViews.failed_for_credit;
+      vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ order: failed })));
+      expect((await getOrder(failed.order_id)).error).toEqual(failed.error);
     });
 
     // The caller that sent the call and waits on it reads a refusal for credits itself, into the balance (./ai.ts): it is given

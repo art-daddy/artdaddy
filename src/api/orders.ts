@@ -17,7 +17,8 @@ import { authedFetch, notifyAuthFailure } from "./auth";
 import { apiBase } from "./config";
 import { creditWallWords } from "./creditWall";
 import { RateLimitError } from "./http";
-import { CreditLimitError } from "./usage";
+import { identityEpoch } from "./identity";
+import { balanceSeqOf, CreditLimitError } from "./usage";
 
 /** The numbers the server accepts: the same rule as its `ORDER_ID`. */
 export const ORDER_ID = /^[A-Za-z0-9_-]{16,64}$/;
@@ -33,13 +34,15 @@ export interface OrderResultLink {
 }
 
 /** What the server says about the balance when it refused an order for lack of credit: the credit amounts and which pool ran out,
- *  exactly as the live call's 402 carries them. Only finite, non-negative numbers and a known scope are ever kept. */
+ *  exactly as the live call's 402 carries them, with the server's number on that verdict (`balance_seq`, ./usage.ts). Only finite,
+ *  non-negative numbers and a known scope are ever kept. */
 export interface CreditRefusalDetail {
   scope?: "user" | "global";
   used?: number;
   limit?: number;
   requested?: number;
   remaining?: number;
+  balance_seq?: number;
 }
 
 export interface OrderFailure {
@@ -253,7 +256,8 @@ const isString = (v: unknown): v is string => typeof v === "string";
 
 const CREDIT_NUMBERS = ["used", "limit", "requested", "remaining"] as const;
 
-/** The numbers of a credit refusal, or nothing when there is nothing usable in what the server sent. */
+/** The numbers of a credit refusal, or nothing when there is nothing usable in what the server sent. The server's number on the
+ *  verdict is kept with them, never alone: by itself it says nothing about the balance. */
 function parseCreditDetail(raw: unknown): CreditRefusalDetail | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const r = raw as Record<string, unknown>;
@@ -263,7 +267,10 @@ function parseCreditDetail(raw: unknown): CreditRefusalDetail | undefined {
     if (isNumber(value) && value >= 0) detail[key] = value;
   }
   if (r.scope === "user" || r.scope === "global") detail.scope = r.scope;
-  return Object.keys(detail).length > 0 ? detail : undefined;
+  if (Object.keys(detail).length === 0) return undefined;
+  const seq = balanceSeqOf(r);
+  if (seq !== null) detail.balance_seq = seq;
+  return detail;
 }
 
 /** An order as the server says it, or an error when what came back is not one. */
@@ -437,13 +444,14 @@ export async function orderKnownToServer(orderId: string, signal?: AbortSignal):
 
 /** The error a failed order ends with. A refusal for credits heard for an order the app took over (after a restart, or from a
  *  call whose answer never came in time) or after its result was ready is the credit wall's words, so no caller can show the
- *  agent the server's bare words, which name no way to more credits (art-daddy/backlog#848); it writes nothing into the
- *  balance, as before (./creditWall.ts creditWallWords). Heard `live`, for the call this run sent and waits on, the
- *  server's failure is given as it is: that caller reads a refusal for credits itself, into the balance, as it always has
- *  (./ai.ts). A refusal with nothing usable in it, and any other failure, is the server's own. */
-function failedOrder(error: OrderFailure, live: boolean): Error {
+ *  agent the server's bare words, which name no way to more credits (art-daddy/backlog#848); the balance takes it only when the
+ *  server numbered it above the verdict shown, for the identity it was heard for (`heardUnder`; ./creditWall.ts
+ *  creditWallWords). Heard `live`, for the call this run sent and waits on, the server's failure is given as it is: that caller
+ *  reads a refusal for credits itself, into the balance, as it always has (./ai.ts). A refusal with nothing usable in it, and
+ *  any other failure, is the server's own. */
+function failedOrder(error: OrderFailure, live: boolean, heardUnder: number): Error {
   if (!live && error.code === "credit_limit_reached" && error.detail)
-    return creditWallWords(error.detail);
+    return creditWallWords(error.detail, heardUnder);
   return new OrderFailedError(error.message, error.code, error.retryable, error.detail);
 }
 
@@ -456,12 +464,13 @@ export async function waitForOrder(
 ): Promise<ReadyOrder> {
   const { signal, live = false } = opts;
   for (let answers = 0; ; answers += 1) {
+    const heardUnder = identityEpoch();
     const view = await askUntilAnswered(orderId, signal);
     switch (view.state) {
       case "ready":
         return view as ReadyOrder;
       case "failed":
-        throw failedOrder(view.error!, live);
+        throw failedOrder(view.error!, live, heardUnder);
       case "expired":
         throw new OrderExpiredError();
       case "collected":
@@ -551,11 +560,12 @@ export async function downloadOrderResult(
       if (refreshes > 1) await orderPolling.sleep(1000, signal);
     }
     // The server's answer decides whether this is still worth trying (a fresh link) or over (it says so).
+    const heardUnder = identityEpoch();
     const fresh = await askUntilAnswered(view.order_id, signal);
     if (fresh.state === "ready") view = fresh as ReadyOrder;
     else if (fresh.state === "collected") throw new OrderCollectedError();
     else if (fresh.state === "expired") throw new OrderExpiredError();
-    else if (fresh.state === "failed") throw failedOrder(fresh.error!, false);
+    else if (fresh.state === "failed") throw failedOrder(fresh.error!, false, heardUnder);
     // "running" cannot follow "ready"; were it to, the old link is simply tried again
   }
 }

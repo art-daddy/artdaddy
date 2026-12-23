@@ -15,7 +15,13 @@ import { probePath, shortHash } from "./media";
 import { encodeImageForGemini, encodeVideoForGemini } from "./geminiEncode";
 import type { ClientToolRegistry } from "./registry";
 import { unresolvedRefError, unresolvedRefMessage } from "./refState";
-import { normLanguage, peekTranscript, runWhisper, transcriptRunning } from "./transcribe";
+import {
+  askedNow,
+  normLanguage,
+  peekTranscript,
+  runWhisper,
+  transcriptRunning,
+} from "./transcribe";
 import { lookNoSpeech, SPEECH_NONE } from "./noSpeechReply";
 import { languageProblem } from "./whisperLanguages";
 import type { TranscriptFailureReason } from "./speechFailure";
@@ -23,7 +29,7 @@ import { failedTranscript, waitBoundMs, waitForRun } from "./transcriptWait";
 import { noteWordsFetched, wakeTargetOf } from "../store/speechWakeHost";
 import type { SpanWindow } from "../store/speechWake";
 import { clock, tooLongNotReady } from "./transcriptWords";
-import { prioritizeTranscript } from "./transcriptQueue";
+import { prioritizeTranscript, transcriptQueueStatus, type QueueStatus } from "./transcriptQueue";
 import { exportFlag, refreshExportFlags } from "../api/exportFlags";
 import { currentPaceModel, projectedS } from "./speechPace";
 import { CAP_S } from "./speechPlan";
@@ -236,8 +242,8 @@ const round3 = (n: number): number => Math.round(n * 1000) / 1000;
 
 /** The fixed limit 0.27.0 put on a span the assistant asks for (owner decision 2026-10-02, UJ-012),
  *  kept for one release behind the remote switch `speech_cpu_cap`: with it off a longer span still goes
- *  whole to the front of the background queue. On, the limit follows this PC's own speed
- *  ({@link refuseIfTooLong}) and nothing is queued. */
+ *  whole to the background queue, before every file nobody asked for. On, the limit follows this PC's own
+ *  speed ({@link refuseIfTooLong}) and nothing is queued. */
 const LEGACY_SPAN_LIMIT_S = 600;
 
 /** Does [from, to) cover all of a file `duration` long? Then it IS the whole file, and is asked for
@@ -271,8 +277,9 @@ async function refuseIfTooLong(
   return { status: "unavailable", reason: "too_long", note, would_take_s, fits_seconds };
 }
 
-/** 0.27.0's answer to a span past {@link LEGACY_SPAN_LIMIT_S}: the whole file goes to the front of the
- *  background queue and the look returns at once. */
+/** 0.27.0's answer to a span past {@link LEGACY_SPAN_LIMIT_S}: the whole file goes to the background queue,
+ *  before every file nobody asked for and after the requests already waiting, and the look returns at once,
+ *  saying where the file stands. */
 function queueWholeFile(
   ctx: ClientToolContext,
   path: string,
@@ -283,15 +290,26 @@ function queueWholeFile(
   if (to - from <= LEGACY_SPAN_LIMIT_S) return null;
   const queued = prioritizeTranscript(ctx.store.projectDir, path, normLanguage(language));
   const zoom = `Pass start_seconds/end_seconds covering up to ${LEGACY_SPAN_LIMIT_S / 60} minutes to transcribe that part now.`;
-  return queued
-    ? {
-        status: "in_progress",
-        note: `Not transcribed yet: ${clock(to - from)} of audio is too long to wait for, so the whole file is being transcribed in the background (one file at a time, this one next). Call inspect_media again later for it. ${zoom}`,
-      }
-    : {
-        status: "unavailable",
-        note: `Not transcribed: ${clock(to - from)} of audio is too long to wait for, and nothing is transcribing in the background for this project. ${zoom}`,
-      };
+  if (!queued)
+    return {
+      status: "unavailable",
+      note: `Not transcribed: ${clock(to - from)} of audio is too long to wait for, and nothing is transcribing in the background for this project. ${zoom}`,
+    };
+  const place = placeInQueue(
+    transcriptQueueStatus(ctx.store.projectDir, path, normLanguage(language)),
+  );
+  return {
+    status: "in_progress",
+    note: `Not transcribed yet: ${clock(to - from)} of audio is too long to wait for, so the whole file is being transcribed in the background (${place}). Call inspect_media again later for it. ${zoom}`,
+  };
+}
+
+/** Where a file handed to the background queue stands, as the note says it. */
+function placeInQueue(status: QueueStatus | null): string {
+  if (status?.state === "running") return "it has started";
+  if (status?.state !== "queued") return "one file at a time";
+  const ahead = status.ahead ?? 0;
+  return ahead > 0 ? `one file at a time, ${ahead} before it` : "one file at a time, this one next";
 }
 
 /** Transcribe `path` over [start, end] into a compact inspect_media transcript:
@@ -558,12 +576,14 @@ export async function inspectMediaTool(
   ctx: ClientToolContext | null,
 ): Promise<Result> {
   if (!ctx) return NOT_READY;
+  // A look's words carry when it was asked for: a Cancel of the speech model's download after it ends them (askedNow).
+  const asked = askedNow(ctx);
   // One report for the look, whichever way it ends (answer, error, Stop): the host tells the telemetry what it did.
   // The call's row in the chat hears how many of its frames are made as they are. Every process the look starts runs
   // through the look's own runner, which counts where its time went; its words and sound are not the look's processes.
   const look = new LookStats("inspect_media", undefined, ctx.progress);
   try {
-    return await inspectMedia(args, lookContext(ctx, look), look, ctx);
+    return await inspectMedia(args, lookContext(asked, look), look, asked);
   } finally {
     reportLook(ctx, look, ctx.signal);
   }

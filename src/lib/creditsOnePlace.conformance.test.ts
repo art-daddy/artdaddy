@@ -18,6 +18,7 @@ import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { creditWallFromBody } from "../api/creditWall";
+import { identityEpoch } from "../api/identity";
 import {
   clearUsage,
   CreditLimitError,
@@ -336,9 +337,17 @@ function producersOf(
  *  produces (none, an active subscription, and one whose payment is overdue), with and without what the caller knows; and
  *  each refusal the billing server sends, as the app reads it. Each with whether paid plans were open when it was written,
  *  and whether the server had said yet (`known`): before a /usage reply is taken in, a refusal cannot tell billing off
- *  from live (art-daddy/backlog#848). */
+ *  from live (art-daddy/backlog#848). And each as the MCP door answers with it then (`overMcp`): the door words a refusal
+ *  for the billing state when it answers (art-daddy/backlog#1001), so it is read here in the state it was written in. */
 async function refusals(): Promise<
-  Array<{ text: string; told: string; where: string; plansOpen: boolean; known: boolean }>
+  Array<{
+    text: string;
+    told: string;
+    where: string;
+    plansOpen: boolean;
+    known: boolean;
+    overMcp: unknown;
+  }>
 > {
   const details: ReadonlyArray<readonly [string, unknown]> = [
     ["used up", { used: 500, limit: 500 }],
@@ -358,6 +367,7 @@ async function refusals(): Promise<
     where: string;
     plansOpen: boolean;
     known: boolean;
+    overMcp: unknown;
   }> = [];
   // First with no reply taken in: a sign-out, then a /usage that fails.
   clearUsage();
@@ -388,16 +398,18 @@ async function refusals(): Promise<
             where: `${where}: ${what}`,
             plansOpen,
             known,
+            overMcp: sanitizeForMcp({ ok: false, error: refused.message }),
           });
         }
       for (const wall of named("refused_402")) {
-        const refused = creditWallFromBody(JSON.stringify(samples[wall].body));
+        const refused = creditWallFromBody(JSON.stringify(samples[wall].body), identityEpoch());
         made.push({
           text: refused.message,
           told: refused.userMessage,
           where: `${where}: ${wall}`,
           plansOpen,
           known,
+          overMcp: sanitizeForMcp({ ok: false, error: refused.message }),
         });
       }
     }
@@ -532,8 +544,8 @@ describe("out of credits names one place, the Credits screen", () => {
 
   it("over MCP every refusal says to open Credits in the ArtDaddy app, once, and no web page", async () => {
     const wrong: string[] = [];
-    for (const { text, where, plansOpen } of await refusals()) {
-      const sent = JSON.stringify(sanitizeForMcp({ ok: false, error: text }));
+    for (const { text, where, plansOpen, overMcp } of await refusals()) {
+      const sent = JSON.stringify(overMcp);
       const fail = (why: string) => wrong.push(`${where}: ${why}\n  ${sent}`);
       if (NEVER.test(sent)) fail("names the pricing webpage or Plans & credits");
       if (plansOpen) {
@@ -596,12 +608,13 @@ function stringsIn(value: unknown, at: string): Array<{ at: string; text: string
   return [];
 }
 
-/** The places the agent reads a refusal for credits: as the tool's answer, through the MCP door, in the wake that tells it a
- *  generation failed, and as the answer about the ref that generation was to fill. */
-function whereTheAgentReads(text: string): Array<readonly [string, string]> {
+/** The places the agent reads a refusal for credits: as the tool's answer, through the MCP door (`overMcp`, its answer in
+ *  the billing state the refusal was written in), in the wake that tells it a generation failed, and as the answer about
+ *  the ref that generation was to fill. */
+function whereTheAgentReads(text: string, overMcp: unknown): Array<readonly [string, string]> {
   return [
     ["in the app", text],
-    ["over MCP", (sanitizeForMcp({ ok: false, error: text }) as { error: string }).error],
+    ["over MCP", (overMcp as { error: string }).error],
     [
       "in the wake",
       jobWakePrompt([
@@ -647,8 +660,8 @@ describe("nothing the agent reads suggests a way around a credit limit", () => {
     const open = (await refusals()).filter((r) => r.plansOpen);
     expect(open.length).toBeGreaterThan(20);
     const wrong: string[] = [];
-    for (const { text, where } of open)
-      for (const [door, read] of whereTheAgentReads(text)) {
+    for (const { text, where, overMcp } of open)
+      for (const [door, read] of whereTheAgentReads(text, overMcp)) {
         for (const way of waysAround(read, { allAboutCredits: true }))
           wrong.push(`${where}, ${door}: ${way}`);
         if (count(read, NO_OTHER_WAY) !== 1)
@@ -661,8 +674,8 @@ describe("nothing the agent reads suggests a way around a credit limit", () => {
     const unknown = (await refusals()).filter((r) => !r.known);
     expect(unknown.length).toBeGreaterThan(5);
     const wrong: string[] = [];
-    for (const { text, where } of unknown)
-      for (const [door, read] of whereTheAgentReads(text)) {
+    for (const { text, where, overMcp } of unknown)
+      for (const [door, read] of whereTheAgentReads(text, overMcp)) {
         for (const way of waysAround(read, { allAboutCredits: true }))
           wrong.push(`${where}, ${door}: ${way}`);
         if (count(read, NO_OTHER_WAY) !== 1)
@@ -754,8 +767,8 @@ describe("nothing the agent reads suggests a way around a credit limit", () => {
         Object.keys(ONLY_A_PERSON_READS).filter((key) => !found.has(key)),
         "listed as read only by a person, but no longer written",
       ).toEqual([]);
-      const read = (await refusals()).flatMap(({ text }) =>
-        whereTheAgentReads(text).map(([, told]) => told.toLowerCase()),
+      const read = (await refusals()).flatMap(({ text, overMcp }) =>
+        whereTheAgentReads(text, overMcp).map(([, told]) => told.toLowerCase()),
       );
       for (const [key, { words }] of Object.entries(ONLY_A_PERSON_READS))
         expect(read.filter((told) => told.includes(words.toLowerCase())).length, key).toBe(0);

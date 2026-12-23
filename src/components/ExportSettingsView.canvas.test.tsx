@@ -163,7 +163,7 @@ describe("a canvas that is present but not readable, with a good snapshot of the
     },
   );
 
-  it("with the app's answer not in, Export sends Quality as the way and the plain size and rate", async () => {
+  it("with the app's answer not in, Export leaves the way to the app and sends the plain size and rate", async () => {
     vi.mocked(decideExportEncoder).mockImplementation(
       () => new Promise<ExportEncoderDecision>(() => undefined),
     );
@@ -175,7 +175,7 @@ describe("a canvas that is present but not readable, with a good snapshot of the
       resolution: "source",
       quality: "medium",
       fps: null,
-      mode: "quality",
+      mode: null,
     });
   });
 });

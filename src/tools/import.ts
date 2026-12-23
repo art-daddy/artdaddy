@@ -26,6 +26,12 @@ import {
 import { encodeVideoForGemini } from "./geminiEncode";
 import { undecodableImageReason } from "./imageDims";
 import { missingIndexReason } from "../media/mp4Index";
+import {
+  appleDoubleLeftOut,
+  appleDoubleText,
+  isAppleDoubleHead,
+  isAppleDoubleName,
+} from "../media/appleDouble";
 import { drawSvgBytes, stillPicturePath } from "../media/stillPicture";
 import type { DrawnSvg } from "../media/svgDraw";
 import {
@@ -725,6 +731,17 @@ async function registerLibraryClipInner(
   const raw = staged ? null : (bytes as Uint8Array);
   const head = staged ? staged.head : raw!;
   const size = staged ? staged.size : raw!.length;
+  // The hidden file a Mac makes beside each file it copies (`._clip.MOV`, media/appleDouble.ts) is never media, whichever
+  // producer brings it: told by the name it is given or linked from, or, under any name, by what it holds. Refused before
+  // anything is drawn, staged or published.
+  const hiddenName = [filename, externalPath ?? ""].find((n) => isAppleDoubleName(n));
+  if (hiddenName !== undefined || isAppleDoubleHead(head)) {
+    await staged?.discard();
+    throw new ImportRefusal(
+      "unsupported_type",
+      appleDoubleText(hiddenName ?? (filename || externalPath || "file")),
+    );
+  }
   // An SVG is never read as it is (media/svgPicture.ts): whether a file is one is decided HERE, from what is in it, and
   // its picture is drawn here, before it may enter the library, so one that cannot be drawn is refused with why and
   // every consumer finds the PNG already made.
@@ -1218,6 +1235,9 @@ async function importFromPath(
   if (!isDir) {
     const name = typeof args.name === "string" ? args.name.trim() : "";
     let filename = name || baseName(path);
+    // The hidden file a Mac makes beside each file it copies is never media: refused by its name, before a byte is read.
+    const hidden = [filename, path].find((n) => isAppleDoubleName(n));
+    if (hidden !== undefined) return { ok: false, error: appleDoubleText(hidden) };
     if (!extOf(filename) && mime && MIME_EXT[mime]) filename += MIME_EXT[mime];
     const explicitKind =
       args.kind === "video" || args.kind === "image" || args.kind === "audio" ? args.kind : null;
@@ -1283,16 +1303,23 @@ async function importFromPath(
     return { ok: false, error: `couldn't read '${path}' as a file or directory: ${String(e)}` };
   }
   const files = entries.filter((e) => !e.isDirectory);
-  const mediaFiles = files.filter((e) => kindOf(extOf(e.name)) !== null);
+  // A Mac leaves a hidden `._` file beside each file it copies (media/appleDouble.ts): never media, so never linked nor counted
+  // as a type ArtDaddy cannot use. The ones named like media are said, so a card of clips does not look half imported.
+  const visible = files.filter((e) => !isAppleDoubleName(e.name));
+  const hidden = files
+    .filter((e) => isAppleDoubleName(e.name) && kindOf(extOf(e.name)) !== null)
+    .map((e) => e.name);
+  const hiddenText = hidden.length ? appleDoubleLeftOut(hidden) : "";
+  const mediaFiles = visible.filter((e) => kindOf(extOf(e.name)) !== null);
   // What it skips is said in the words every door uses, so a folder of camera raw is not just "nothing supported".
-  const skipped = files
+  const skipped = visible
     .filter((e) => kindOf(extOf(e.name)) === null && typeExtOf(e.name) !== "")
     .map((e) => e.name);
   const skippedText = skipped.length ? unsupportedTypeText(skipped) : "";
   if (!mediaFiles.length) {
     return {
       ok: false,
-      error: `no supported media files in directory '${path}' (only the files directly inside it are looked at, not its subfolders).${skippedText ? ` ${skippedText}` : ""} ArtDaddy imports ${acceptedMediaSummary()}.`,
+      error: `no supported media files in directory '${path}' (only the files directly inside it are looked at, not its subfolders).${skippedText ? ` ${skippedText}` : ""}${hiddenText ? ` ${hiddenText}` : ""} ArtDaddy imports ${acceptedMediaSummary()}.`,
     };
   }
   const imported: Result[] = [];
@@ -1383,6 +1410,7 @@ async function importFromPath(
   const notes = [
     note,
     skipped.length ? `Not imported from this folder: ${filesInWords(skipped)}. ${skippedText}` : "",
+    hiddenText,
   ]
     .filter(Boolean)
     .join(" ");

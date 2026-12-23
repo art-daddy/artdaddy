@@ -82,6 +82,7 @@ import {
   type LaneFile,
   type LaneOutcome,
 } from "./exportAwaiting";
+import { __resetPreparations, exportsPreparing, stopPreparations } from "./exportPreparation";
 import {
   assessExport,
   estimateExport,
@@ -1605,6 +1606,40 @@ async function registerExportInLibrary(
     await Promise.allSettled([...inflight.values()].map((activity) => activity.task));
 }
 
+/** Whether quitting the app now would end an export (App.tsx asks first when it would): one queued or running, one between an attempt
+ *  and the app's own start of the next, one waiting on the person's yes, or one preparing, from the Save As or the tool's call on
+ *  (exportPreparation.ts). The export runs from the person's yes to its end, whichever of these it is in. */
+export function exportsInFlight(): boolean {
+  return (
+    listExports().length > 0 ||
+    exportsPreparing() > 0 ||
+    restartGaps.size > 0 ||
+    awaiting.isWaiting(null)
+  );
+}
+
+/** The quit's Cancel, for every export {@link exportsInFlight} counts: each preparing one stops (its signal), and every other is
+ *  cancelled as the person's Cancel would, by the app. Then, once the preparations have let go, whatever one of them had admitted
+ *  as it was stopped is cancelled too, and this resolves when every export has settled. Each export is cancelled once. */
+export async function stopExportsForQuit(): Promise<void> {
+  const cancelled = new Set<string>();
+  const cancel = (id: string): void => {
+    if (cancelled.has(id)) return;
+    cancelled.add(id);
+    cancelExport(id, "app");
+  };
+  const cancelAll = (): void => {
+    for (const id of [...restartGaps.keys()]) cancel(id);
+    for (const file of awaiting.views()) if (file.state === AWAITING_STATE) cancel(file.id);
+    for (const row of listExports()) cancel(row.job_id);
+  };
+  const prepared = stopPreparations();
+  cancelAll();
+  await prepared;
+  cancelAll();
+  await whenExportsSettle();
+}
+
 /** In-flight export metrics. Separate from `inflight` on purpose — see the call site. */
 const beacons = new Set<Promise<void>>();
 
@@ -1804,6 +1839,7 @@ export function __resetExportQueue(): void {
   queueTail = Promise.resolve();
   copyTail = Promise.resolve();
   batches.clear();
+  __resetPreparations();
 }
 
 /** Record the job, queue the encode, and return immediately. */

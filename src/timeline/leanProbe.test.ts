@@ -13,6 +13,8 @@ const noise = (instance: number): string[] => [
 // The shape of the log ffmpeg printed for a real 1920x1080 screen recording with the probe's filter text: BOTH filters report frame 0 and then frame 1 (the second frame gets through before
 // ffmpeg stops at -frames:v 1). The first version of the parser required exactly two lines and so never answered for a video clip.
 const VIDEO_LOG = [
+  "Stream mapping:",
+  "  Stream #0:0 -> #0:0 (h264 (native) -> wrapped_avframe (native))",
   "[Parsed_showinfo_1 @ 000001ff1b7ae080] config in time_base: 1/15360, frame_rate: 60/1",
   "[Parsed_showinfo_3 @ 000001ff1c55a180] config in time_base: 1/15360, frame_rate: 60/1",
   frameLine(1, 0, "yuv420p", "1920x1080"),
@@ -29,14 +31,72 @@ describe("the size probe's log reading (leanProbe)", () => {
       fmt: "yuv420p",
       source: [1920, 1080],
       scaled: [5462, 3072],
+      codec: "h264",
+      single: false,
     });
   });
 
   it("answers for a picture that gives one frame per filter, and carries the source's pixel format (an alpha format is the caller's refusal)", () => {
-    const log = [frameLine(1, 0, "rgba", "800x600"), frameLine(3, 0, "rgba", "2560x1920")].join(
-      "\n",
-    );
-    expect(probedFromLog(log)).toEqual({ fmt: "rgba", source: [800, 600], scaled: [2560, 1920] });
+    const log = [
+      "  Stream #0:0 -> #0:0 (png (native) -> wrapped_avframe (native))",
+      frameLine(1, 0, "rgba", "800x600"),
+      frameLine(3, 0, "rgba", "2560x1920"),
+    ].join("\n");
+    expect(probedFromLog(log)).toEqual({
+      fmt: "rgba",
+      source: [800, 600],
+      scaled: [2560, 1920],
+      codec: "png",
+      single: true,
+    });
+  });
+
+  // Review of art-daddy/artdaddy#296 (round 2): a PNG or ProRes file can turn see-through after an opaque first frame, so the masks also need the codec
+  // (whether the file can carry alpha at all) and whether the first frame is the only one.
+  it("names the codec only when ffmpeg's own decoder reads the stream and the log names exactly one", () => {
+    const frames = [frameLine(1, 0, "yuv420p", "1920x1080"), frameLine(3, 0, "yuv420p", "640x360")];
+    const codecOf = (...mapping: string[]) =>
+      probedFromLog([...mapping, ...frames].join("\n"))?.codec;
+    const native = (codec: string) =>
+      `  Stream #0:1 -> #0:0 (${codec} (native) -> wrapped_avframe (native))`;
+    expect(codecOf(native("hevc"))).toBe("hevc");
+    expect(codecOf(native("prores"))).toBe("prores");
+    expect(
+      codecOf("  Stream #0:0 -> #0:0 (av1 (libdav1d) -> wrapped_avframe (native))"),
+    ).toBeNull();
+    expect(codecOf()).toBeNull();
+    // a path echoed in the log can hold a line of its own: two names are no answer
+    expect(codecOf(native("h264"), native("prores"))).toBeNull();
+    expect(codecOf(`Input #0, mov, from 'x ${native("h264")}'`, native("prores"))).toBe("prores");
+  });
+
+  it("calls a file a single picture only when no filter saw a second frame", () => {
+    const first = [frameLine(1, 0, "yuv420p", "1920x1080"), frameLine(3, 0, "yuv420p", "640x360")];
+    expect(probedFromLog(first.join("\n"))?.single).toBe(true);
+    expect(
+      probedFromLog([...first, frameLine(1, 1, "yuv420p", "1920x1080")].join("\n"))?.single,
+    ).toBe(false);
+    expect(
+      probedFromLog([...first, frameLine(3, 1, "yuv420p", "640x360")].join("\n"))?.single,
+    ).toBe(false);
+  });
+
+  // Review of #296 (round 3): when a frame's format changes (RGB24, then RGBA), ffmpeg builds both filters again and their numbers restart, so a
+  // two-frame PNG movie says `n:0` twice in each filter. The real log of that file: 1:0:rgb24 / 3:0:rgb24 / 1:0:rgba / 3:0:rgba.
+  it("calls a file a single picture only when each filter printed one frame, whatever the frames' own numbers say", () => {
+    const png = "  Stream #0:0 -> #0:0 (png (native) -> wrapped_avframe (native))";
+    const picture = [png, frameLine(1, 0, "rgb24", "320x180"), frameLine(3, 0, "rgb24", "240x135")];
+    expect(probedFromLog(picture.join("\n"))).toMatchObject({ codec: "png", single: true });
+    const movie = [
+      ...picture,
+      frameLine(1, 0, "rgba", "320x180"),
+      frameLine(3, 0, "rgba", "240x135"),
+    ];
+    expect(probedFromLog(movie.join("\n"))).toMatchObject({
+      fmt: "rgb24",
+      codec: "png",
+      single: false,
+    });
   });
 
   it("gives no answer when it is not the two sizes of one first frame", () => {
@@ -107,6 +167,8 @@ describe("the size probe's log reading (leanProbe)", () => {
     expect(map).toBeGreaterThan(seen.indexOf("-i"));
     expect(seen[map + 1]).toBe("0:v:0");
     expect(map).toBeLessThan(seen.indexOf("-vf"));
+    // two frames: a file whose first filter saw only one is a single picture, and the masks trust its first frame for every frame
+    expect(seen[seen.indexOf("-frames:v") + 1]).toBe("2");
   });
 
   it("probeLean asks once per distinct key, leaves a failed probe out of the answers, and never throws", async () => {

@@ -19,6 +19,7 @@ import {
   waitForOrder,
 } from "./orders";
 import { creditWall, creditWallFromBody } from "./creditWall";
+import { identityEpoch } from "./identity";
 import {
   discardUploads,
   pauseUploads,
@@ -210,6 +211,8 @@ async function sendAiProxy<R = Record<string, unknown>>(
 ): Promise<AiProxyResult<R>> {
   const { onOrder, ...retry } = opts;
   const orderId = body.order_id;
+  // Who the call is made for: a refusal for credits heard after that changed is another account's (./creditWall.ts).
+  const askedUnder = identityEpoch();
   const payload = JSON.stringify({ ...body, ...correlationBody(), catalog_id: catalogIdentity() });
   const send = () =>
     authedFetch(
@@ -227,7 +230,7 @@ async function sendAiProxy<R = Record<string, unknown>>(
     res = payload.length > BIG_UPLOAD_BYTES ? await bigUploads.run(send, signal) : await send();
   } catch (e) {
     if (orderId && submitMayHaveArrived(e, signal))
-      return recoverLostSubmit<R>(orderId, e, signal, onOrder);
+      return recoverLostSubmit<R>(orderId, e, signal, onOrder, askedUnder);
     throw e;
   }
   if (!res.ok) {
@@ -242,7 +245,7 @@ async function sendAiProxy<R = Record<string, unknown>>(
         `${name} could not run: ${SESSION_EXPIRED_TOLD}. ` +
           `Do NOT retry this or any other paid call — say the sign-in is needed and stop.`,
       );
-    if (res.status === 402) throw creditWallFromBody(text);
+    if (res.status === 402) throw creditWallFromBody(text, askedUnder);
     // The server could not find an upload the call named: the caller sends those clips again (see callAiProxy).
     if (res.status === 400) {
       const gone = missingUploadKeys(text);
@@ -261,7 +264,7 @@ async function sendAiProxy<R = Record<string, unknown>>(
     const failure = new Error(`${res.status}: ${text || res.statusText}`);
     // A server error may have come AFTER the server made the order: ask rather than assume it did not.
     if (orderId && res.status >= 500)
-      return recoverLostSubmit<R>(orderId, failure, signal, onOrder);
+      return recoverLostSubmit<R>(orderId, failure, signal, onOrder, askedUnder);
     throw failure;
   }
   const answer =
@@ -272,7 +275,7 @@ async function sendAiProxy<R = Record<string, unknown>>(
   // read must not make a paid, running order look like a failed call).
   if (orderId && (res.status === 202 || isOrderAnswer(answer))) {
     await res.body?.cancel().catch(() => undefined);
-    return collectOrder<R>(orderId, signal, onOrder);
+    return collectOrder<R>(orderId, signal, onOrder, askedUnder);
   }
   return answer as AiProxyResult<R>;
 }
@@ -303,16 +306,18 @@ async function recoverLostSubmit<R>(
   cause: unknown,
   signal: AbortSignal | undefined,
   onOrder: ((orderId: string) => void) | undefined,
+  askedUnder: number,
 ): Promise<AiProxyResult<R>> {
   if (!(await orderKnownToServer(orderId, signal))) throw cause;
-  return collectOrder<R>(orderId, signal, onOrder);
+  return collectOrder<R>(orderId, signal, onOrder, askedUnder);
 }
 
-/** The server has the order: wait for it, then fetch the finished result. */
+/** The server has the order: wait for it, then fetch the finished result. `askedUnder` is the identity it was sent for. */
 async function collectOrder<R>(
   orderId: string,
   signal: AbortSignal | undefined,
   onOrder: ((orderId: string) => void) | undefined,
+  askedUnder: number,
 ): Promise<AiProxyResult<R>> {
   markOrderAccepted(orderId);
   onOrder?.(orderId);
@@ -324,7 +329,7 @@ async function collectOrder<R>(
     if (e instanceof OrderFailedError && e.code === "rate_limited")
       throw new RateLimitError(e.message);
     if (e instanceof OrderFailedError && e.code === "credit_limit_reached")
-      throw orderCreditWall(e);
+      throw orderCreditWall(e, askedUnder);
     throw e;
   }
   return (await downloadOrderResult(ready, signal)) as AiProxyResult<R>;
@@ -333,12 +338,12 @@ async function collectOrder<R>(
 /** The server took the order and then found the account unable to pay for it. A live call's 402 says so with the balance on it, and
  *  the balance display and the tools act on that; this says the same from the numbers the order carries. Without numbers the
  *  account is not claimed to be over (it may be one request that costs more than what is left): the real balance is asked for. */
-function orderCreditWall(e: OrderFailedError): Error {
+function orderCreditWall(e: OrderFailedError, askedUnder: number): Error {
   if (!e.detail) {
     void refreshUsage();
     return e;
   }
-  return creditWall(e.detail);
+  return creditWall(e.detail, askedUnder);
 }
 
 export function toB64(bytes: Uint8Array): string {

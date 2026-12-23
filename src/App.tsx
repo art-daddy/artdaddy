@@ -156,24 +156,26 @@ export default function App() {
         if (allow) return; // the guard already resolved — let the OS close the window
         // An export dies with the app, so a quit while one runs asks first (owner decision
         // 2026-10-05). Before anything else: an export does not belong to the open project, and
-        // No must leave everything exactly as it was. On Quit the exports are stopped cleanly (their
-        // partial files removed), then the close is raised again and the guard runs as usual.
+        // No must leave everything exactly as it was. An export runs from the moment it was asked for
+        // (the Save As, the tool's call) to its end, preparing before it is queued included: the queue
+        // says whether one does (exportQueue.ts `exportsInFlight`). On Quit the exports are stopped
+        // cleanly (a preparing one never starts, a running one's partial file is removed), then the
+        // close is raised again and the guard runs as usual.
         // That close does not ask again: an export that would not stop in time would otherwise
         // re-ask on every Quit and the app could never be left. It dies with the app, and the
         // partial file it leaves is cleaned up at the next start. The answer covers that one close.
         const answered = exportsAnswered;
         exportsAnswered = false;
         const exportQueue = await import("./timeline/exportQueue");
-        if (!answered && exportQueue.listExports().length) {
+        if (!answered && exportQueue.exportsInFlight()) {
           event.preventDefault();
           const { confirmDestructive } = await import("./lib/confirm");
           if (!(await confirmDestructive("An export is still running. Quit and stop it?"))) {
             useCloseCoordinator.getState().setExitIntent("quit"); // a later quit is an ordinary one
             return;
           }
-          for (const e of exportQueue.listExports()) exportQueue.cancelExport(e.job_id);
           await Promise.race([
-            exportQueue.whenExportsSettle(),
+            exportQueue.stopExportsForQuit(),
             new Promise((r) => setTimeout(r, 10_000)), // a stuck export must not stop the quit
           ]);
           exportsAnswered = true;

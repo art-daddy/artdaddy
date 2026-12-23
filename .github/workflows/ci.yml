@@ -290,6 +290,15 @@ jobs:
           name: exporter-smoke-${{ matrix.os }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
           path: reports/qa/exporter/**
           if-no-files-found: warn
+      # The read-shapes case keeps both files when an export run twice delivers two (intermediateReadShapes.smoke.e2e.ts), with its
+      # manifest of where they part; the first such Linux run kept neither, so nothing could say why (art-daddy/backlog#1080).
+      - name: Preserve the read-shapes manifest and both files of an export that differed
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: read-shapes-${{ matrix.os }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: reports/qa/read-shapes/**
+          if-no-files-found: ignore
 
   # The Rust shell's unit tests on the platforms the `desktop` job never runs. Some behaviour is
   # Unix-only (the open-file limit every sidecar inherits, UJ-020) and had no test anywhere. This

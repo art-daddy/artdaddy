@@ -2,7 +2,7 @@
 //
 //   node scripts/qa/timingBudgets.mjs compare <results.jsonl> [--budgets <file>] [--report-only] [--report <file>]
 //   node scripts/qa/timingBudgets.mjs run [--runs 3] [--lanes browser,desktop] [--results <file>] [--timeout-min 15]
-//                                         [--spec-limits <file>] [--packages-may-differ]
+//                                         [--spec-limits <file>] [--packages-may-differ] [--end-by <time>]
 //   node scripts/qa/timingBudgets.mjs calibrate [--runs 5] [--lanes browser,desktop] [--from <results.jsonl>]
 //   node scripts/qa/timingBudgets.mjs packages [--results <file>]
 //
@@ -41,6 +41,9 @@
 //   - The desktop lanes get --experimental-websocket under a Node older than 22, which has no WebSocket without it (their
 //     headers say to run them so). A lane that builds its own app (busy, art-daddy/backlog#523) rebuilds the dev build
 //     the other lanes share, so every round of the other lanes runs before any of its rounds.
+//   - --end-by (run and calibrate; a time with its offset, as nightlyTiming.ps1 gives it) is when the lanes must have
+//     ended, so that the night ends inside its task's time: a desktop run or a browser round not begun by then is not
+//     run, and one running then is stopped, each written into the runs file with the time.
 // The browser specs need @playwright/test installed (playwright.config.ts says how); the desktop lanes need what their
 // headers say (a dev build under the lanes' own identity, vite serving where it points, tauri-driver, msedgedriver).
 // scripts/qa/nightlyTiming.ps1 sets all of it up on the lab PC.
@@ -687,6 +690,8 @@ function runChild(command, args, { cwd, env, timeoutMs, stdio }) {
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const secondsBetween = (from, to) => Math.max(0, Math.round((to - from) / 100) / 10);
+/** A time as this PC's clock shows it, HH:mm. */
+const clockTime = (ms) => new Date(ms).toTimeString().slice(0, 5);
 
 const appendRecord = (runsFile, value) =>
   appendFileSync(
@@ -778,9 +783,20 @@ const RESTART_SETTLE_MS = 2000;
 
 /** One round of the browser lane: Playwright runs the specs in Chromium, and the spec clock (specClockReporter.cjs)
  *  says which spec is running. A spec over its limit is stopped and Playwright starts again with the specs not yet
- *  begun; past the lane's limit, or with no spec begun within the start limit, the round ends. Writes a test line per
- *  spec into the runs file and returns the round's outcome. */
-async function runBrowserRound({ root, browser, round, results, env, log, stdio, pollMs, record }) {
+ *  begun; past the lane's limit or the lanes' end time (endBy, ms), or with no spec begun within the start limit, the
+ *  round ends. Writes a test line per spec into the runs file and returns the round's outcome. */
+async function runBrowserRound({
+  root,
+  browser,
+  round,
+  results,
+  env,
+  log,
+  stdio,
+  pollMs,
+  record,
+  endBy,
+}) {
   const { cli, specs, limits } = browser;
   const rel = (file) => path.relative(root, path.resolve(root, file)).split(path.sep).join("/");
   const keyOf = (file) => (process.platform === "win32" ? rel(file).toLowerCase() : rel(file));
@@ -805,6 +821,12 @@ async function runBrowserRound({ root, browser, round, results, env, log, stdio,
   };
   for (const file of specs) track(file);
   const began = Date.now();
+  // The round ends at the lane's limit, or at the lanes' end time when that comes first.
+  const endFirst = endBy !== undefined && endBy < began + limits.lane * 60_000;
+  const laneEnd = endFirst ? endBy : began + limits.lane * 60_000;
+  const laneOver = endFirst
+    ? `the lanes reached their end time (${clockTime(endBy)})`
+    : `the lane reached its ${limits.lane}-minute limit`;
   const resultsOffset = sizeOf(results);
   let clockOffset = sizeOf(clock);
   let badClock = 0;
@@ -813,18 +835,14 @@ async function runBrowserRound({ root, browser, round, results, env, log, stdio,
   for (let spawns = 0; ; spawns += 1) {
     const pending = [...state.values()].filter((spec) => !spec.begun && !spec.verdict);
     if (!pending.length) break;
-    if (Date.now() - began >= limits.lane * 60_000) {
-      for (const spec of pending)
-        spec.verdict = {
-          ran: false,
-          ok: false,
-          why: `the lane reached its ${limits.lane}-minute limit`,
-        };
+    if (Date.now() >= laneEnd) {
+      for (const spec of pending) spec.verdict = { ran: false, ok: false, why: laneOver };
       break;
     }
     log(
       `--- Playwright${spawns ? " again" : ""}: ${pending.length} spec(s) in ${BROWSER_PROJECT}, ` +
-        `${Math.round(((Date.now() - began) / 60_000) * 10) / 10} of the lane's ${limits.lane} min used`,
+        `${Math.round(((Date.now() - began) / 60_000) * 10) / 10} of the lane's ${limits.lane} min used` +
+        (endFirst ? `, the lanes end at ${clockTime(endBy)}` : ""),
     );
     const args = [
       cli,
@@ -896,11 +914,11 @@ async function runBrowserRound({ root, browser, round, results, env, log, stdio,
             : `stopped at its ${spec.limit}-minute limit after its tests had ended: Playwright did not go on`,
           rest: null,
         };
-      } else if (now - began > limits.lane * 60_000) {
+      } else if (now > laneEnd) {
         stop = {
           spec: current?.spec ?? null,
-          why: `stopped when the lane reached its ${limits.lane}-minute limit`,
-          rest: `the lane reached its ${limits.lane}-minute limit`,
+          why: `stopped when ${laneOver}`,
+          rest: laneOver,
         };
       } else if (!sawBegin && now - spawned > limits.start * 60_000) {
         stop = {
@@ -1012,7 +1030,8 @@ async function runBrowserRound({ root, browser, round, results, env, log, stdio,
 
 /** Runs every timed test `runs` times, round by round, appending to `results`, and writes what ran and what did not
  *  into the runs file beside it (runsFileFor). Returns each step's outcome and the measurements it wrote, and the lanes
- *  that could not run. With `checkPackages`, no lane runs when node_modules is not what package-lock.json says. */
+ *  that could not run. With `checkPackages`, no lane runs when node_modules is not what package-lock.json says. From
+ *  `endBy` (ms) on, no step begins and the one running is stopped. */
 export async function runTimedTests({
   root = ROOT,
   runs = 3,
@@ -1024,6 +1043,7 @@ export async function runTimedTests({
   checkPackages = false,
   specLimits,
   pollMs = 500,
+  endBy,
 }) {
   mkdirSync(path.dirname(results), { recursive: true });
   const runsFile = runsFileFor(results);
@@ -1076,6 +1096,8 @@ export async function runTimedTests({
   }
   const env = { ...process.env, [TIMING_FILE_ENV]: results };
   const outcomes = [];
+  // Set when the end time stopped a desktop run: the steps after it are not begun, whatever the clock says just then.
+  let ended = false;
   for (const steps of [early, late]) {
     for (let round = 1; round <= runs; round += 1) {
       for (const step of steps) {
@@ -1091,6 +1113,7 @@ export async function runTimedTests({
             stdio,
             pollMs,
             record,
+            endBy,
           });
           outcomes.push(outcome);
           log(
@@ -1100,13 +1123,39 @@ export async function runTimedTests({
           continue;
         }
         log(`\n=== round ${round}/${runs}: ${step.name}`);
+        const left = endBy === undefined ? Infinity : endBy - Date.now();
+        if (ended || left <= 0) {
+          const why = `the lanes reached their end time (${clockTime(endBy)})`;
+          outcomes.push({ round, name: step.name, ok: false, why, seconds: 0, entries: [] });
+          record({
+            type: "test",
+            lane: "desktop",
+            round,
+            name: step.test,
+            ran: false,
+            ok: false,
+            why,
+          });
+          log(`=== NOT RUN: ${step.name}: ${why}`);
+          continue;
+        }
+        // A run going at the end time is stopped then, not at its own timeout.
+        const cut = left < timeoutMs;
         const offset = sizeOf(results);
-        const run = await runChild(step.command, step.args, { cwd: root, env, timeoutMs, stdio });
+        const run = await runChild(step.command, step.args, {
+          cwd: root,
+          env,
+          timeoutMs: cut ? left : timeoutMs,
+          stdio,
+        });
+        if (run.timedOut && cut) ended = true;
         const written = parseResults(textFrom(results, offset));
         const ok =
           run.code === 0 && !run.timedOut && written.entries.length > 0 && !written.problems.length;
         const why = run.timedOut
-          ? `timed out after ${timeoutMs / 60_000} min`
+          ? cut
+            ? `stopped when the lanes reached their end time (${clockTime(endBy)})`
+            : `timed out after ${timeoutMs / 60_000} min`
           : run.code !== 0
             ? `exit ${run.code}${run.error ? ` (${run.error})` : ""}`
             : !written.entries.length
@@ -1178,6 +1227,13 @@ const lanesOf = (value = "browser,desktop") => {
     throw new Error(`--lanes takes browser and/or desktop, not ${value}`);
   return lanes;
 };
+const endByOf = (value) => {
+  if (value === undefined) return undefined;
+  const ms = typeof value === "string" ? Date.parse(value) : NaN;
+  if (!Number.isFinite(ms))
+    throw new Error(`--end-by must be a time (ISO 8601, with its offset), not ${value}`);
+  return ms;
+};
 const freshResults = () =>
   path.join(
     os.tmpdir(),
@@ -1236,6 +1292,7 @@ const runOptions = (flags) => ({
   // CI has just run npm ci; elsewhere a time taken on other packages is not the candidate's time.
   checkPackages: !isCI(process.env) && flags["packages-may-differ"] !== true,
   specLimits: flags["spec-limits"] === undefined ? undefined : path.resolve(flags["spec-limits"]),
+  endBy: endByOf(flags["end-by"]),
 });
 
 async function runCommand(flags) {
