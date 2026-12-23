@@ -2,7 +2,15 @@
 // what they decide. The nightly run trusts both, so each test asserts an outcome a person would act on: the line in
 // the results file, the verdict, the exit code, the budget written.
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -1067,7 +1075,8 @@ describe("the browser lane's time limits", () => {
   // Playwright's cli.js as the lane sees it: it runs the specs named on its command line, in that order, and tells the
   // reporter given with --reporter=list,<file> what a real run would. A spec's "STANDIN: <what>" line says what it
   // does: pass (records a wait), fail, hang (begins and never ends), exit (Playwright dies in it) or starthang
-  // (Playwright never reaches its first test, as when its page server does not come up).
+  // (Playwright never reaches its first test, as when its page server does not come up). Like Playwright, it names each
+  // spec by its real path.
   const STANDIN = [
     `"use strict";`,
     `const fs = require("node:fs");`,
@@ -1078,7 +1087,7 @@ describe("the browser lane's time limits", () => {
     `const reporters = (args.find((a) => a.startsWith("--reporter=")) || "--reporter=").slice(11).split(",");`,
     `const Reporter = require(reporters.find((r) => r !== "list"));`,
     `const reporter = new Reporter();`,
-    `const files = specs.map((s) => path.resolve(s));`,
+    `const files = specs.map((s) => fs.realpathSync(path.resolve(s)));`,
     `const what = files.map((f) => (/STANDIN: (\\w+)/.exec(fs.readFileSync(f, "utf8")) || [])[1]);`,
     `const forever = () => new Promise(() => setInterval(() => {}, 1000));`,
     `const sleep = (ms) => new Promise((r) => setTimeout(r, ms));`,
@@ -1277,6 +1286,24 @@ describe("the browser lane's time limits", () => {
       ok: false,
       why: "Playwright exited 1 before it began this spec",
     });
+  }, 60_000);
+
+  it("knows its specs, and their limits, when the checkout is reached through a link", async () => {
+    const link = path.join(dir, "link");
+    symlinkSync(repo({ "a.spec.ts": "pass", "b.spec.ts": "hang" }), link, "junction");
+    const { runs, said } = await lane(link, {
+      default: 0.2,
+      start: 0.5,
+      lane: 0.2,
+      specs: { "e2e/ui/b.spec.ts": 0.02 },
+    });
+    expect(
+      runs.tests.map((test) => [test.name, test.ran, test.ok, test.why]),
+      said.join("\n"),
+    ).toEqual([
+      ["e2e/ui/a.spec.ts", true, true, undefined],
+      ["e2e/ui/b.spec.ts", true, false, "stopped at its 0.02-minute limit"],
+    ]);
   }, 60_000);
 
   it("does not run the lane on a malformed limits file, and says which limit is wrong", async () => {

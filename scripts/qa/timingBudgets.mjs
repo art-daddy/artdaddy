@@ -63,6 +63,7 @@ import {
   openSync,
   readSync,
   closeSync,
+  realpathSync,
 } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -798,7 +799,13 @@ async function runBrowserRound({
   endBy,
 }) {
   const { cli, specs, limits } = browser;
-  const rel = (file) => path.relative(root, path.resolve(root, file)).split(path.sep).join("/");
+  // Playwright names a spec by its real path, which is not under a `root` that holds a link.
+  const realRoot = realpathSync(root);
+  const rel = (file) => {
+    const full = path.resolve(root, file);
+    const from = path.relative(root, full).startsWith("..") ? realRoot : root;
+    return path.relative(from, full).split(path.sep).join("/");
+  };
   const keyOf = (file) => (process.platform === "win32" ? rel(file).toLowerCase() : rel(file));
   const clock = `${results.replace(/\.jsonl$/i, "")}.clock-r${round}.jsonl`;
   const state = new Map();
