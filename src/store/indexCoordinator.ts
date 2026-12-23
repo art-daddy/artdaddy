@@ -7,7 +7,10 @@
 //                  for stills, a stand-in the WebView can draw and, for an animated
 //                  one, the frames the preview animates it with;
 //   • transcript — on-device word-level transcript per audio/video asset, warming
-//                  get_transcript (and future search) so the first read is instant;
+//                  get_transcript (and future search) so the first read is instant; the
+//                  queue is taken in the order transcriptOrder.ts decides: what somebody
+//                  waits for first, then the open timeline's files and the shorter files
+//                  sooner, and no file is passed for ever;
 //   • loudness   — each audio/video asset measured whole (owner decision 2026-10-04), so a look
 //                  at a long file finds its loudness kept, plus the long spans looks ask for.
 // Each pass drains INDEPENDENTLY, so a poster the user is waiting on never queues behind a
@@ -77,11 +80,21 @@ import {
 import { exportFlag, refreshExportFlags } from "../api/exportFlags";
 import { useProxyJobs } from "./proxyJobs";
 import { focusRef, frameAt } from "./proxyOrder";
+import { orderTranscripts } from "./transcriptOrder";
 
 /** Names the entries this indexer shows the chip while an export holds its turn back. */
 let queuedSeq = 0;
 /** Tells one indexer's failures from another's, even of the same project reopened before the old one finished closing. */
 let ownerSeq = 0;
+
+/** The transcription queue's clock, in milliseconds that only move forward: when a file joined the queue (what its due
+ *  time counts from, transcriptOrder.ts) and when its length was read. */
+const queueNow = (): number =>
+  typeof performance !== "undefined" ? performance.now() : Date.now();
+/** How long a length read for the order may also choose a run, in milliseconds. What a run holds and how a whole
+ *  file is planned (runWhisper's boundary) go by lengths asked for at the pick: one the order read less than this
+ *  long ago stands for it, and an older one, or one that could not be told, is asked for again. */
+const LENGTH_FRESH_MS = 60_000;
 
 // Media imported BY REFERENCE lives wherever the user keeps it, so neither pass may require
 // a path inside the project. Requiring `library/` here is why an externally-referenced clip
@@ -104,12 +117,21 @@ interface TxJob {
   source: string;
   language: string;
   window?: TranscribeWindow | null;
-  /** A caller asked for it (prioritizeTranscript): it runs next and alone, never as part of a batch. */
+  /** A caller asked for it (prioritizeTranscript): it runs before every file nobody asked for, and alone, never as
+   *  part of a batch. */
   urgent?: boolean;
+  /** Its place in the order the files joined the queue, and when it joined (the queue's clock): what the order reads
+   *  (transcriptOrder.ts). A job that leaves the queue and comes back (left for later, offline, kept out by the
+   *  engine) keeps both. */
+  seq: number;
+  queuedAt: number;
+  /** The place of the first request for it (1, 2, ...): the requests run in the order they came. Null: nobody
+   *  asked for it. */
+  asked: number | null;
 }
 /** A transcript job's identity. A language other than the default is its own job: a Spanish
  *  transcript is not the default one. So is a window: it is not the whole file. */
-const txKey = (j: TxJob): string => {
+const txKey = (j: Pick<TxJob, "source" | "language" | "window">): string => {
   const base = j.language
     ? `transcript\u0000${j.source}\u0000${j.language}`
     : `transcript\u0000${j.source}`;
@@ -195,6 +217,20 @@ export class IndexCoordinator {
   private deferredSignature = "";
   /** The transcript jobs running now, by {@link txKey}: one, or the several that share a run of the engine. */
   private readonly txCurrent = new Set<string>();
+  /** How many files joined the transcription queue, and how many requests for one came: what each job's `seq` and
+   *  `asked` count from. */
+  private jobSeq = 0;
+  private askSeq = 0;
+  /** What each queued file measured, by its source: its length in seconds (null when it could not be told), which
+   *  the order reads, the path it was measured at and when (the queue's clock). Kept for the session: the order may
+   *  read an old length, and a run asks for it again ({@link lengthFor}). */
+  private readonly lengths = new Map<string, { abs: string; seconds: number | null; at: number }>();
+  /** The files the open timeline's clips use, by {@link absKey}, as the last sweep that read the library saw them:
+   *  the order takes them sooner than the rest of the library. */
+  private onTimeline = new Set<string>();
+  /** The chip's entry while an export holds the queue's turn back ({@link showWaiting}), and the file it names: the
+   *  one that comes first, which a request or a new file can change while it waits. */
+  private waitingChip: { id: string; label: string } | null = null;
   private readonly loudQ: LoudJob[] = [];
   /** The loudness job running now, by {@link loudKey}. */
   private loudCurrent: string | null = null;
@@ -303,6 +339,8 @@ export class IndexCoordinator {
       /* a row that is not one — fall back to the ref as given */
     }
     if (this.disposed || mine !== this.sweepSeq) return;
+    // Which files the open timeline uses, for the order: from this read of the library, or as the last read had it.
+    if (!unread) this.onTimeline = this.timelineFiles(timeline, byId);
     // What waited for its file to come back is tried again, as the default work just queued is.
     this.unpark();
     for (const tr of unread ? [] : (timeline?.tracks ?? [])) {
@@ -339,6 +377,21 @@ export class IndexCoordinator {
       }
     }
     this.focus(timeline, playheadSeconds);
+    this.relabelWaiting();
+  }
+
+  /** The files `timeline`'s clips use, by {@link absKey}: a clip names its media by the library id `byId` maps to
+   *  its path, or by the path itself. */
+  private timelineFiles(timeline: Timeline | null, byId: ReadonlyMap<string, string>): Set<string> {
+    const files = new Set<string>();
+    for (const tr of timeline?.tracks ?? []) {
+      for (const c of tr.clips ?? []) {
+        if (c.kind === "text") continue;
+        const ref = typeof c.media_ref === "string" ? c.media_ref : "";
+        if (ref) files.add(this.absKey(byId.get(ref) || ref));
+      }
+    }
+    return files;
   }
 
   /** What one row says: the path its id names, what the person calls its file, and which row its
@@ -355,10 +408,15 @@ export class IndexCoordinator {
 
   /** The row a job's source names, as the library last told this indexer. */
   private rowOf(source: string): LibraryClip | undefined {
+    if (!(source ?? "").trim()) return undefined;
+    return this.rowByAbs.get(this.absKey(source));
+  }
+
+  /** A source as one absolute path with forward slashes, the way the library's rows are keyed: a path in the project
+   *  and the same file named whole are one file. */
+  private absKey(source: string): string {
     const s = (source ?? "").trim();
-    if (!s) return undefined;
-    const abs = isAbsolutePath(s) ? s : joinPath(this.store.projectDir, s);
-    return this.rowByAbs.get(abs.replace(/\\/g, "/"));
+    return (isAbsolutePath(s) ? s : joinPath(this.store.projectDir, s)).replace(/\\/g, "/");
   }
 
   /** The copy of the clip the person is looking at (under the playhead, else the first on the timeline) is built NEXT, if it is still waiting. The queue is the
@@ -392,6 +450,7 @@ export class IndexCoordinator {
     if (isIndexable(s)) {
       this.enqueue("transcript", s);
       this.enqueue("loudness", s);
+      this.relabelWaiting();
     }
   }
 
@@ -401,6 +460,9 @@ export class IndexCoordinator {
     this.txQ.length = 0;
     this.deferredQ.length = 0;
     this.loudQ.length = 0;
+    this.lengths.clear();
+    this.onTimeline = new Set();
+    this.waitingChip = null;
     this.parked.clear();
     this.settleLooks({ error: "the project was closed before its loudness was measured" });
     this.unregister();
@@ -415,33 +477,43 @@ export class IndexCoordinator {
     this.rows.clear();
   }
 
-  /** Transcribe `source` (in `language`, "" = the default), the whole file or only `window`, NEXT:
-   *  a caller asked for it and is not waiting, so it goes to the front of the one-at-a-time queue,
-   *  even if the sweep transcribed it once already (its cache may have been swept). False when
-   *  nothing will transcribe it. */
+  /** Transcribe `source` (in `language`, "" = the default), the whole file or only `window`, before
+   *  every file nobody asked for: a caller asked for it and is not waiting. Requests are served in the
+   *  order they came, and asking again for one already queued keeps its place. Even if the sweep
+   *  transcribed it once already (its cache may have been swept). False when nothing will transcribe it. */
   prioritizeTranscript(
     source: string,
     language: string,
     window?: TranscribeWindow | null,
   ): boolean {
     if (this.disposed || this.engineDown) return false;
-    const job: TxJob = { source, language, window: window ?? null, urgent: true };
-    const key = txKey(job);
+    const key = txKey({ source, language, window: window ?? null });
     if (this.txCurrent.has(key)) return true;
     const at = this.txQ.findIndex((j) => txKey(j) === key);
-    if (at >= 0) this.txQ.splice(at, 1);
+    const queued = at >= 0 ? this.txQ.splice(at, 1)[0] : undefined;
     // A request for it, whole, is the person's or the assistant's own ask: it is no longer left for later.
     const held = this.deferredQ.findIndex((j) => txKey(j) === key);
-    if (held >= 0) this.deferredQ.splice(held, 1);
+    const left = held >= 0 ? this.deferredQ.splice(held, 1)[0] : undefined;
+    const before = queued ?? left;
     this.seen.add(key);
-    this.txQ.unshift(job);
+    this.txQ.push({
+      source,
+      language,
+      window: window ?? null,
+      urgent: true,
+      seq: before?.seq ?? ++this.jobSeq,
+      queuedAt: before?.queuedAt ?? queueNow(),
+      asked: before?.asked ?? ++this.askSeq,
+    });
+    this.relabelWaiting();
     if (!this.txRunning) void this.drainTranscripts();
     return true;
   }
 
   /** Where `source`'s transcription stands in this queue, for a tool to tell the assistant: running now, queued
-   *  behind how many (and held by an export, if one is), or left for the parts a request uses; unavailable when the
-   *  engine cannot start on this PC. Null when it is not here: not asked for, or already done. */
+   *  behind how many as the queue is ordered now (and held by an export, if one is), or left for the parts a
+   *  request uses; unavailable when the engine cannot start on this PC. Null when it is not here: not asked for,
+   *  or already done. */
   transcriptStatus(
     source: string,
     language: string,
@@ -450,7 +522,7 @@ export class IndexCoordinator {
     if (this.disposed) return null;
     const key = txKey({ source, language, window: window ?? null });
     if (this.txCurrent.has(key)) return { state: "running" };
-    const at = this.txQ.findIndex((j) => txKey(j) === key);
+    const at = this.ordered().findIndex((j) => txKey(j) === key);
     if (at >= 0) {
       const heldBy = exportsBusyNow() ? "export" : lookActiveNow() ? "look" : null;
       return {
@@ -505,7 +577,7 @@ export class IndexCoordinator {
       if (!this.loudRunning) void this.drainLoudness();
       return;
     }
-    this.txQ.push({ source, language: "" });
+    this.txQ.push({ source, language: "", seq: ++this.jobSeq, queuedAt: queueNow(), asked: null });
     if (!this.txRunning) void this.drainTranscripts();
   }
   /** A failed job is REPORTED, not swallowed, and retried a bounded number of times.
@@ -558,8 +630,8 @@ export class IndexCoordinator {
     const job = this.failedTx.get(failure.id);
     this.clearFailure(failure.id);
     if (!job) return;
-    // It was asked for by the person, so it goes first, as any request for it does. When nothing can transcribe it
-    // (the engine is down and this was pressed alone), the failure stays where it was.
+    // It was asked for by the person, so it goes before the files nobody asked for, as any request for it does. When
+    // nothing can transcribe it (the engine is down and this was pressed alone), the failure stays where it was.
     if (!this.prioritizeTranscript(job.source, job.language, job.window)) {
       this.failedTx.set(failure.id, job);
       useSpeechFailures.getState().record(failure);
@@ -580,7 +652,8 @@ export class IndexCoordinator {
     if (this.txQ.length > 0 && !this.txRunning) void this.drainTranscripts();
   }
 
-  /** Put back what the failure to start the speech engine kept from running, behind what is queued. */
+  /** Put back what the failure to start the speech engine kept from running, each in its place in the order (it
+   *  keeps when it was queued). */
   private requeueDroppedByEngine(): void {
     const queued = new Set(this.txQ.map(txKey));
     for (const job of this.droppedByEngine.splice(0)) {
@@ -588,6 +661,7 @@ export class IndexCoordinator {
       queued.add(txKey(job));
       this.txQ.push(job);
     }
+    this.relabelWaiting();
   }
 
   /** A linked file the user moved or deleted is OFFLINE, not failing (UJ-014): the library panel
@@ -660,10 +734,11 @@ export class IndexCoordinator {
       this.parked.delete(key);
       if (this.seen.has(key) || this.txCurrent.has(key)) continue;
       this.seen.add(key);
-      if (p.job.urgent) this.txQ.unshift(p.job);
-      else this.txQ.push(p.job);
+      // It keeps its place: when it was queued, and the request for it if there was one.
+      this.txQ.push(p.job);
       tx = true;
     }
+    this.relabelWaiting();
     if (tx && !this.txRunning) void this.drainTranscripts();
   }
 
@@ -836,6 +911,10 @@ export class IndexCoordinator {
         // The server's switches are asked for beside the work, never waited for: the answer can land while this
         // waits for its turn, so a batch is chosen by switches that are at most about ten minutes old.
         void refreshExportFlags();
+        // The order reads the files' lengths: the first ones not measured yet are, before the turn, so that what
+        // waits for it (the chip, a tool asking where a file stands) is told the order the turn will take.
+        await this.measureQueue(ctx, ready.mods);
+        if (this.disposed || this.engineDown) break;
         // One background whisper in the app at a time, and none starts while an export is queued
         // or running or a look's whisper runs. Closed while it waits: dropped with the queue.
         const waiting = this.showWaiting();
@@ -865,18 +944,21 @@ export class IndexCoordinator {
 
   /** While an EXPORT holds the turn back, tell the status-bar chip so: a transcription waiting for the export is
    *  not a slow one (S2-04). Only for that reason: a wait for a look, or for another transcription, is not
-   *  shown. Local, never sent. Returns how to take the entry away, which is also done when the export ends. */
+   *  shown. The entry names the file that comes first in the order, and is re-named while it waits when a request
+   *  or a new file comes before it ({@link relabelWaiting}). Local, never sent. Returns how to take the entry away,
+   *  which is also done when the export ends. */
   private showWaiting(): () => void {
     const nothing = (): void => undefined;
     try {
-      const head = this.txQ[0];
+      const head = this.ordered()[0];
       if (!head || !exportsBusyNow()) return nothing;
       const id = `queued-${++queuedSeq}`;
+      const label = fileNameOf(head.source);
       const cores = Number(globalThis.navigator?.hardwareConcurrency);
       useSpeechJobs.getState().add({
         id,
         purpose: "index",
-        label: head.source.replace(/\\/g, "/").split("/").pop() || head.source,
+        label,
         work: [],
         spanS: null,
         phase: "waiting",
@@ -897,7 +979,9 @@ export class IndexCoordinator {
           exportsBusy: true,
         },
       });
+      this.waitingChip = { id, label };
       const remove = (): void => {
+        if (this.waitingChip?.id === id) this.waitingChip = null;
         try {
           useSpeechJobs.getState().dismiss(id);
         } catch {
@@ -916,28 +1000,81 @@ export class IndexCoordinator {
     }
   }
 
-  /** The jobs of the next run: the one first in the queue, and the clips behind it that share its run of
-   *  the engine (transcribeBatch.ts). They leave the queue as they are taken. Never throws. */
+  /** The chip's waiting entry names the file that comes first now: a request, a new file or a clip placed on the
+   *  timeline can come before the one it named. */
+  private relabelWaiting(): void {
+    const chip = this.waitingChip;
+    if (!chip || this.disposed) return;
+    try {
+      const head = this.ordered()[0];
+      const label = head ? fileNameOf(head.source) : chip.label;
+      if (label === chip.label) return;
+      chip.label = label;
+      useSpeechJobs.getState().patch(chip.id, { label });
+    } catch {
+      /* the list is the chip's: nothing here depends on it */
+    }
+  }
+
+  /** The queue in the order it is taken (transcriptOrder.ts): the requests in the order they came, then every
+   *  other file by when it is due, which a clip on the open timeline and a short length bring sooner. */
+  private ordered(): TxJob[] {
+    return orderTranscripts(
+      this.txQ.map((job) => ({
+        key: txKey(job),
+        seq: job.seq,
+        queuedAt: job.queuedAt,
+        asked: job.asked,
+        onTimeline: this.onTimeline.has(this.absKey(job.source)),
+        seconds: this.lengths.get(job.source)?.seconds ?? null,
+        job,
+      })),
+    ).map((item) => item.job);
+  }
+
+  /** Measure the files that come first in the order and whose length is not known yet, at most BATCH_LOOKAHEAD of
+   *  them a run, so that the order can read their lengths. A request's own job (a window, or a file somebody waits
+   *  for) goes first and alone whatever its length, and a file the session keeps out does not run, so neither is
+   *  measured here. Never throws. */
+  private async measureQueue(ctx: ClientToolContext, mods: IndexModules): Promise<void> {
+    const todo = this.ordered()
+      .filter(
+        (job) =>
+          !job.urgent &&
+          !job.window &&
+          !this.lengths.has(job.source) &&
+          !this.keptOutThisSession(job),
+      )
+      .slice(0, BATCH_LOOKAHEAD);
+    if (todo.length === 0) return;
+    await Promise.all(todo.map((job) => this.lengthOf(ctx, mods, job)));
+  }
+
+  /** The jobs of the next run: the one that comes first in the order (transcriptOrder.ts), and the clips after it
+   *  that share its run of the engine (transcribeBatch.ts). They leave the queue as they are taken. Never throws. */
   private async takeBatch(ctx: ClientToolContext, mods: IndexModules): Promise<TxJob[]> {
     for (;;) {
-      const head = this.txQ[0];
+      const order = this.ordered();
+      const head = order[0];
       if (!head || this.disposed || this.engineDown) return [];
       // A file the person stopped, or the live check did, rides along in nobody's run: the head is checked
-      // below (and leaves the queue), and the clips behind it that are kept out are left where they are, to
+      // below (and leaves the queue), and the clips after it that are kept out are left where they are, to
       // be checked as the head when their turn comes. A batch would otherwise start them again (F2).
-      const ahead = this.txQ
+      const ahead = order
         .slice(0, BATCH_LOOKAHEAD)
         .filter((job, i) => i === 0 || !this.keptOutThisSession(job));
       const flags = ahead.map(flagsOf);
       // Only what could share the head's run is worth measuring; the rest stay where they are.
       const seconds = await Promise.all(
         ahead.map((job, i) =>
-          couldShare(flags[0], flags[i]) ? this.lengthOf(ctx, mods, job) : null,
+          couldShare(flags[0], flags[i]) ? this.lengthFor(ctx, mods, job) : null,
         ),
       );
       if (this.disposed || this.engineDown) return [];
-      // A clip somebody asked for while the lengths were being read goes first, and alone.
-      if (this.txQ[0] !== head) continue;
+      // A clip somebody asked for while the lengths were being read goes first, and alone; so does a file that a
+      // length just read brings first. A pass asks again only for a length that was old or could not be told, so
+      // this settles.
+      if (this.ordered()[0] !== head) continue;
       // A whole file that this PC would take longer than the cap for is not started by itself: it leaves the
       // queue (the next file is the head now) and is neither a failure nor a reason to wait.
       if (this.heldBack(head, seconds[0])) continue;
@@ -1006,25 +1143,43 @@ export class IndexCoordinator {
     if (this.deferredQ.length === 0 || this.disposed) return;
     const now = admissionSignature();
     if (now === this.deferredSignature) return;
-    this.txQ.unshift(...this.deferredQ.splice(0));
+    this.txQ.push(...this.deferredQ.splice(0));
   }
 
   /** A queued clip's length in seconds, or null when it cannot be told (it then runs alone). What is
-   *  measured is kept for the boundary of `runWhisper`, which plans a whole file by it and never probes. */
+   *  measured is kept for the boundary of `runWhisper`, which plans a whole file by it and never probes,
+   *  and for the order, which reads it ({@link ordered}). */
   private async lengthOf(
     ctx: ClientToolContext,
     mods: IndexModules,
     job: TxJob,
   ): Promise<number | null> {
+    let abs = job.source;
+    let known: number | null = null;
     try {
-      const abs = (await this.store.resolveRef(job.source)) ?? job.source;
+      abs = (await this.store.resolveRef(job.source)) ?? job.source;
       const seconds = await mods.sourceDurationSeconds(ctx.runner, abs);
-      const known = Number.isFinite(seconds) && seconds > 0 ? seconds : null;
+      known = Number.isFinite(seconds) && seconds > 0 ? seconds : null;
       noteAudioLength(abs, known);
-      return known;
     } catch {
-      return null;
+      known = null;
     }
+    if (!this.disposed) this.lengths.set(job.source, { abs, seconds: known, at: queueNow() });
+    return known;
+  }
+
+  /** A queued clip's length for the run being chosen: what was measured for the order when it was read moments ago,
+   *  told to the boundary of `runWhisper` again (it keeps only so many), or measured now. */
+  private lengthFor(
+    ctx: ClientToolContext,
+    mods: IndexModules,
+    job: TxJob,
+  ): Promise<number | null> {
+    const kept = this.lengths.get(job.source);
+    if (!kept?.seconds || queueNow() - kept.at > LENGTH_FRESH_MS)
+      return this.lengthOf(ctx, mods, job);
+    noteAudioLength(kept.abs, kept.seconds);
+    return Promise.resolve(kept.seconds);
   }
 
   /** Transcribe `batch`: one job as it always was, or several that share one run of the engine. What fails
