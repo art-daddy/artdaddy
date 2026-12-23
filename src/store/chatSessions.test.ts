@@ -16,7 +16,9 @@ const h = vi.hoisted(() => ({
   deps: { current: null as any },
 }));
 
-vi.mock("../agent/loop", () => ({
+// The rest of the module is its own: the approval card's wording reads its gate (components/approvalCopy.ts).
+vi.mock("../agent/loop", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../agent/loop")>()),
   ClientTurnRunner: class {
     pending: unknown = null;
     canRetry = true;
@@ -204,6 +206,9 @@ beforeEach(async () => {
     return true;
   });
   __resetJobNotes();
+  // Every test starts in Ask, the store's starting mode. The controls outlive a chat, and a test below switches to Auto,
+  // which sends a failed round again by itself instead of showing the failure (art-daddy/backlog#899).
+  useChat.setState({ mode: "default" });
   await openProject();
 });
 
