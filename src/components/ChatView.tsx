@@ -94,6 +94,7 @@ import { STARTER_PROMPTS } from "./starterPrompts";
 import { jobNoteSummary } from "./jobNoteSummary";
 import NotEnoughCreditsLink, { saysNotEnoughCredits } from "./NotEnoughCreditsLink";
 import { Button, cn } from "./ui";
+import { useRefusalWording } from "./useRefusalWording";
 import McpChip from "./McpChip";
 import { useProjectNotice } from "../store/projectNotice";
 import { attachmentsFromUploads, mediaKindFromName } from "./chatMedia";
@@ -226,6 +227,9 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     cancelRewind,
   } = useChat();
   const aiStatus = useAuth((s) => s.status);
+  // A job note and the offer under a reply refused for credits read saved refusals as made now (jobNoteSummary,
+  // saysNotEnoughCredits): the chat draws them again as the billing state arrives.
+  useRefusalWording();
   // The context window (art-daddy/backlog#229): a compaction running, what to say about one asked for, and its actions.
   const windowChat = useChat();
   const { compacting, compactionNote, undoCompaction, compactAndRetry, roundCredits, setAside } =
@@ -780,7 +784,9 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
                     {isContinuePrompt(turn.userText)
                       ? CONTINUED_NOTE
                       : jobNoteSummary(turn.userText)}
-                    {isOutOfCredits(turn.userText) && <DiscordCreditsCta className="block" />}
+                    {isOutOfCredits(turn.userText) && (
+                      <DiscordCreditsCta refusal={turn.userText} className="block" />
+                    )}
                     <NotEnoughCreditsLink text={turn.userText} className="block" />
                   </div>
                 </div>
@@ -962,7 +968,7 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
       {error && (
         <div className="border-t border-red-500/30 bg-red-500/10 px-5 py-2 text-xs text-red-300">
           {error}
-          {isOutOfCredits(error) && <DiscordCreditsCta className="mt-1 block" />}
+          {isOutOfCredits(error) && <DiscordCreditsCta refusal={error} className="mt-1 block" />}
         </div>
       )}
 
