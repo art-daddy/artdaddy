@@ -25,6 +25,7 @@ vi.mock("../lib/upload", async (importOriginal) => {
     MEDIA_RE: real.MEDIA_RE,
     acceptDroppedPaths: real.acceptDroppedPaths,
     acceptDroppedFiles: real.acceptDroppedFiles,
+    leaveOutAppleDouble: real.leaveOutAppleDouble,
   };
 });
 vi.mock("../lib/files", () => ({ listProjectFiles: () => Promise.resolve([]) }));
