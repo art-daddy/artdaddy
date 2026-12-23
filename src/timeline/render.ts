@@ -819,6 +819,36 @@ function parseGlow(glow: unknown): { sig: number; op: number } | null {
   return { sig, op };
 }
 
+/** The filters of a clip's grade and effects that keep a YUV picture in YUV (each takes 8-bit 4:2:0 YUV). */
+const KEEPS_YUV = new Set([
+  "eq",
+  "gblur",
+  "hqdn3d",
+  "unsharp",
+  "noise",
+  "vignette",
+  "tmix",
+  "chromakey",
+]);
+
+/**
+ * What a clip's glow runs before its split: a YUV format, or nothing (art-daddy/backlog#869). The bloom's threshold and
+ * its screen (`blend`'s first plane) act on luma, and ffmpeg runs the split and the blend in the format of the filters
+ * before them: after an RGB one (exposure, temperature, tint, vibrance, levels, the wheels, the curves, a LUT, or a custom
+ * effect's text) that was planar RGB, whose first plane is green, so the glow brightened green alone. A grade and effects
+ * of YUV filters alone keep the graph they always had; an allow-list, so a new filter is pinned until it is known to keep
+ * YUV. A picture with alpha keeps it (`yuva420p`), and the export is 4:2:0 in the end.
+ */
+function glowFormat(preAlpha: readonly string[]): string {
+  const yuv = preAlpha.every((filter) => {
+    const text = filter.trim();
+    const name = /^([A-Za-z0-9_]+)(?:=|$)/.exec(text)?.[1];
+    const unquoted = text.replace(/'[^']*'/g, "");
+    return name !== undefined && KEEPS_YUV.has(name) && !/[,;[\]]/.test(unquoted);
+  });
+  return yuv ? "" : "format=pix_fmts=yuv420p|yuva420p,";
+}
+
 const BLEND_TO_FFMPEG: Record<Exclude<BlendKind, "normal">, string> = {
   multiply: "multiply",
   screen: "screen",
@@ -3096,6 +3126,7 @@ function buildSingleRenderCommandOnce(
     };
     // Glow (soft bloom) is spliced between the texture stage and the alpha stage:
     // brighten highlights, blur, screen-blend back, then a contained clip's bars (art-daddy/backlog#771, above), then apply rotate/opacity.
+    // It blooms in YUV (glowFormat).
     // When the bars went in before it (`glowOnBars`), the blur is weighted by the alpha (premultiplied, blurred, divided again), so
     // the bloom is the picture's alone and does not fade at its edges; the screen keeps the clip's alpha, so the bars stay clear.
     // premultiply works only in 4:4:4 with alpha, and lutyuv's 200 and 16 are 8-bit values, so the bloom runs in yuva444p, and a
@@ -3106,7 +3137,7 @@ function buildSingleRenderCommandOnce(
       const highlights = `lutyuv=y='if(gt(val,200),val,16)':u=128:v=128`;
       const blur = `gblur=sigma=${(glow.sig * pxScale).toFixed(4)}`;
       chains.push(`${picture}[g${i}]`);
-      chains.push(`[g${i}]split=2[g${i}a][g${i}b]`);
+      chains.push(`[g${i}]${glowFormat(r.preAlpha)}split=2[g${i}a][g${i}b]`);
       chains.push(
         glowOnBars
           ? `[g${i}b]scale,format=pix_fmts=yuva444p,${highlights},premultiply=inplace=1,${blur},unpremultiply=inplace=1,scale[g${i}bl]`

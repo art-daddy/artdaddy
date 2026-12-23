@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 
-import { getUsage, subscribeUsage } from "../api/usage";
+import { getUsage, subscribeUsage, wordedNow } from "../api/usage";
 import { requestBillingScreen } from "../billing/returnLink";
 import { GET_MORE_CREDITS, isOutOfCredits } from "../lib/outOfCredits";
 
@@ -9,9 +9,10 @@ import { GET_MORE_CREDITS, isOutOfCredits } from "../lib/outOfCredits";
 const NOT_ENOUGH = "You don't have enough credits";
 
 /** Does `text` refuse a request for not enough credits (one that needs more than is left), and not also say credits ran
- *  out? Only a refusal made while paid plans are open says these words. */
+ *  out? Only a refusal made while paid plans are open says these words, and a saved one is read as a refusal made now
+ *  would be (wordedNow, art-daddy/backlog#1001). */
 export function saysNotEnoughCredits(text: string | undefined): boolean {
-  return !!text?.includes(NOT_ENOUGH) && !isOutOfCredits(text);
+  return !!text && wordedNow(text).includes(NOT_ENOUGH) && !isOutOfCredits(text);
 }
 
 /** Whether "Get more credits" is offered beside `text`: a refusal for not enough credits (a request that needs more than is

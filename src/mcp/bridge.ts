@@ -15,7 +15,7 @@ import { useMcpConnections } from "./connections";
 import { reportMcpEvent } from "../api/appEvents";
 import type { ToolTrace } from "../api/agentEvents";
 import type { CallProgress } from "../store/liveWait";
-import { outsideTheApp } from "../api/usage";
+import { isFailureKey, outsideTheApp, wordedNow } from "../api/usage";
 import { compatibilityAllowsWork } from "../update/compatibility";
 
 // Wire identifiers shared with Rust, not brand text: renaming one without the other
@@ -334,9 +334,11 @@ async function mcpImageBlocks(out: unknown): Promise<Array<Record<string, unknow
  *  skipping entirely: an external agent was handed the user's absolute directory paths, the
  *  internal `_attachments` field, and results of unbounded size. The paths are the sharp one â€”
  *  they are private, and they teach an agent to address media by path in a product whose whole
- *  rule is that it cannot. A refusal for credits is told as it is outside the app
- *  (art-daddy/backlog#847): open Credits in the ArtDaddy app, never a web page. Only where a reply
- *  reports a failure, its `error` at any depth (the reply's own, a failed job's, row's or clip's):
+ *  rule is that it cannot. A refusal for credits is told as a refusal made now would be, for the
+ *  billing state now (art-daddy/backlog#1001: a job's or a ref's can be kept from before), and as
+ *  it is told outside the app (art-daddy/backlog#847): open Credits in the ArtDaddy app, never a
+ *  web page. Only where a reply reports a failure, a string under `error` or a key ending `_error`
+ *  at any depth (the reply's own, a failed job's, row's or clip's, a reference's), or within one:
  *  what a tool read or a person wrote passes word for word, a refusal quoted in it included. */
 export function sanitizeForMcp(out: unknown): unknown {
   if (!out || typeof out !== "object" || Array.isArray(out)) return out;
@@ -344,22 +346,20 @@ export function sanitizeForMcp(out: unknown): unknown {
   // Attachments are model-facing parts the in-app loop drains into the next round; over MCP there
   // is nowhere to put them, and each carries an absolute path.
   delete rec._attachments;
-  return capToolResult(failuresToldOutsideTheApp(scrubAbsolutePaths(rec)));
+  return capToolResult(failuresToldOutsideTheApp(wordedNow(scrubAbsolutePaths(rec))));
 }
 
-/** A copy of `value` with each failure it reports, a string under a key named `error`, as it is
- *  told outside the app (outsideTheApp), and every other value as it is. */
-function failuresToldOutsideTheApp<T>(value: T, seen = new WeakSet<object>()): T {
+/** A copy of `value` with each failure it reports (a string under a key isFailureKey names, or
+ *  anywhere within one) as it is told outside the app (outsideTheApp), and all else as it is. */
+function failuresToldOutsideTheApp<T>(value: T, failure = false, seen = new WeakSet<object>()): T {
+  if (typeof value === "string") return (failure ? outsideTheApp(value) : value) as T;
   if (!value || typeof value !== "object" || seen.has(value)) return value;
   seen.add(value);
   if (Array.isArray(value))
-    return value.map((v: unknown) => failuresToldOutsideTheApp(v, seen)) as T;
+    return value.map((v: unknown) => failuresToldOutsideTheApp(v, failure, seen)) as T;
   const copy: Record<string, unknown> = {};
   for (const [key, v] of Object.entries(value))
-    copy[key] =
-      key === "error" && typeof v === "string"
-        ? outsideTheApp(v)
-        : failuresToldOutsideTheApp(v, seen);
+    copy[key] = failuresToldOutsideTheApp(v, failure || isFailureKey(key), seen);
   return copy as T;
 }
 

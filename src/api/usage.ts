@@ -370,10 +370,10 @@ export class CreditLimitError extends ArtDaddyError {
     // the MCP door says there to open the same screen in the ArtDaddy app (outsideTheApp).
     const global = isGlobal(detail);
     const reservation = unaffordableReservation(detail);
-    const plansOpen = state.billing !== undefined;
     // Billing is off only once the server said so for this account: until then a refusal cannot tell off from live, and
     // is worded for both (wayOutForTheModel).
-    const mode: BillingMode = plansOpen ? "open" : billingHeard ? "off" : "unknown";
+    const mode = billingMode();
+    const plansOpen = mode === "open";
     const outOfAll = plansOpen && !global && !reservation && outOfAllCredits(detail);
     // The one way to get more the words name, chosen with them from where the subscription stands then.
     const way = wayToGetMore(plansOpen);
@@ -384,12 +384,7 @@ export class CreditLimitError extends ArtDaddyError {
     super(
       reservation
         ? `${told}${reservationMessage(reservation)} ${REQUEST_NOT_SUBMITTED} ` +
-            (plansOpen
-              ? `Tell the user, in these words or close to them: "${notEnoughWords(reservation, way)}". ${NO_OTHER_WAY} ` +
-                "Then offer a smaller or cheaper request, and ask the user to approve it before substituting anything; "
-              : (mode === "unknown" ? `${NO_OTHER_WAY} ` : "") +
-                "Ask the user to approve a smaller or cheaper request before substituting anything; ") +
-            "other work that fits the remaining credit is not blocked."
+            reservationWayOut(mode, reservationNumbers(reservation), way)
         : markOutOfCredits(
             told +
               refusal(
@@ -433,6 +428,11 @@ interface ReservationRefusal {
  *  this account and server (`unknown`: no /usage reply taken in since, see billingHeard). */
 type BillingMode = "open" | "off" | "unknown";
 
+/** The billing mode as the app knows it now: what a refusal made now is worded for, and a saved one read now. */
+function billingMode(): BillingMode {
+  return state.billing !== undefined ? "open" : billingHeard ? "off" : "unknown";
+}
+
 /** What the model is told to tell the person, chosen when the refusal is made. Where the server says paid plans are open
  *  for the account, the words to say for each case, in quotes and in short sentences: the credits are used up, free AI is
  *  paused for everyone while paid plans still work, or the account is out of credits (`outWords`, see
@@ -465,9 +465,29 @@ function wayOutForTheModel(
 
 /** What the model is told to tell the person when one request needs more than is left, where paid plans are open: both
  *  numbers, and the one way to get more. Never that the credit limit is reached: other work that fits still runs. */
-function notEnoughWords(refusal: ReservationRefusal, way: string): string {
-  const { requested, remaining } = reservationNumbers(refusal);
+function notEnoughWords(
+  { requested, remaining }: { requested: string; remaining: string },
+  way: string,
+): string {
   return `${NOT_ENOUGH_CREDITS}. It needs up to ${requested} and you have ${remaining} left. ${way}`;
+}
+
+/** What the model is told after one request that needs more than is left was refused, for the billing mode: where paid
+ *  plans are open, the words to say with both numbers and the one way to get more, and to suggest no other; otherwise to
+ *  ask before anything smaller is made, with no way named, and where the server has not said, none to be suggested. */
+function reservationWayOut(
+  mode: BillingMode,
+  numbers: { requested: string; remaining: string },
+  way: string,
+): string {
+  return (
+    (mode === "open"
+      ? `Tell the user, in these words or close to them: "${notEnoughWords(numbers, way)}". ${NO_OTHER_WAY} ` +
+        "Then offer a smaller or cheaper request, and ask the user to approve it before substituting anything; "
+      : (mode === "unknown" ? `${NO_OTHER_WAY} ` : "") +
+        "Ask the user to approve a smaller or cheaper request before substituting anything; ") +
+    "other work that fits the remaining credit is not blocked."
+  );
 }
 
 /** The ways to get more a refusal names in the app, each with what it is told outside the app, where there is no screen
@@ -487,6 +507,159 @@ const OUTSIDE_THE_APP: ReadonlyArray<readonly [string, string]> = [
 export function outsideTheApp(text: string): string {
   if (!isCreditRefusal(text)) return text;
   return OUTSIDE_THE_APP.reduce((told, [inApp, outside]) => told.split(inApp).join(outside), text);
+}
+
+// A refusal for credits is kept as it was made: in a chat, on a ref, in a job's record. The agent reads it again with
+// each round, and over MCP when it asks, maybe after paid plans opened or closed, or the subscription changed. So it is
+// worded when it is read, as a refusal made then would be (art-daddy/backlog#1001): what it was made for as saved, and the
+// way out for the billing mode and the subscription now. What is saved is never changed.
+
+/** Whole patterns one after another, as one that finds every match in a text. Each piece is a pattern by itself: one
+ *  written in the code cannot hold half a group. */
+function inTurn(...parts: RegExp[]): RegExp {
+  return new RegExp(parts.map((part) => part.source).join(""), "g");
+}
+
+/** A refusal for credits (CreditLimitError) as every build wrote one. How it begins is kept as saved: the case it was made
+ *  for, its first letter as written, and never to retry. Then the way out it named: the words to say (`words`, where paid
+ *  plans were open), the Discord (billing off), or none (before the server said, and in the first builds). Then, where
+ *  it was given, the instruction to suggest no other way. */
+const savedRefusal = inTurn(
+  /(?<head>(?:(?<budget>ArtDaddy's shared AI budget is used up for now)|[Tt]he credit limit is reached|(?<outOfAll>[Tt]his account is out of credits)|(?<noGrant>[Tt]his account has no free credits)), so no paid call can succeed right now\. Do NOT retry this or any other paid tool — tell the user)/,
+  /(?:, in these words or close to them: "(?<words>[^"]*)", and stop\.| (?:they are out of credits|their credits are exhausted|(?<paused>AI generation is paused for everyone right now)), tell them they can [^\n]*?, and stop\.| (?:they are out of credits|their credits are exhausted|(?<pausedAlone>AI generation is paused for everyone right now)),? and stop\.)/,
+  /(?: Do not suggest any other app, service, tool or workaround, or any other way to get credits\.)?/,
+);
+
+interface SavedRefusalParts {
+  head: string;
+  budget?: string;
+  outOfAll?: string;
+  noGrant?: string;
+  words?: string;
+  paused?: string;
+  pausedAlone?: string;
+}
+
+/** A refusal of one request that needs more than is left, as every build wrote one. Both numbers and that nothing was
+ *  submitted are kept as saved. Then what the agent was told to say (`said`, where paid plans were open) and do, with or
+ *  without the instruction to suggest no other way. */
+const savedReservation = inTurn(
+  /(?<head>This request needs up to (?<need>\S+) credits?; (?<left>\S+) credits? remains?\. The request was not submitted and you were not charged\. Do NOT retry the same request\. )/,
+  /(?:Tell the user, in these words or close to them: "(?<said>[^"]*)"\. (?:Do not suggest any other app, service, tool or workaround, or any other way to get credits\. )?Then offer a smaller or cheaper request, and ask the user to approve it before substituting anything; |(?:Do not suggest any other app, service, tool or workaround, or any other way to get credits\. )?Ask the user to approve a smaller or cheaper request before substituting anything; )/,
+  /other work that fits the remaining credit is not blocked\./,
+);
+
+interface SavedReservationParts {
+  head: string;
+  need: string;
+  left: string;
+  said?: string;
+}
+
+/** The way to get more that words to say end with, where it is one a refusal names now (WAYS_TO_GET_MORE). */
+function wayIn(words: string): string | null {
+  return (
+    [...WAYS_TO_GET_MORE]
+      .sort((a, b) => b.length - a.length)
+      .find((way) => words === way || words.endsWith(` ${way}`)) ?? null
+  );
+}
+
+/** The words a saved refusal for the account's own credits gives to say before its way to get more, where paid plans are
+ *  open: those it was given, before a way named now (`named`) or before the one builds named until the Credits page, which
+ *  began "You can get more"; else those a refusal made now for its case is given (null: wayOutForTheModel's own). */
+function wordsBefore(parts: SavedRefusalParts, named: string | null): string | null {
+  const { words } = parts;
+  const given =
+    words === undefined
+      ? undefined
+      : named !== null
+        ? words.slice(0, words.length - named.length)
+        : /^(.*?) ?You can get more\b/.exec(words)?.[1];
+  if (given?.trim()) return given.trim();
+  if (parts.outOfAll !== undefined) return OUT_OF_CREDITS_WORDS;
+  return parts.noGrant !== undefined ? NO_FREE_CREDITS : null;
+}
+
+/** A saved refusal for credits worded for the billing mode now: how it begins as saved, then the way out a refusal made
+ *  now for the same case is given (wayOutForTheModel), with the words it was given to say before its way, where paid
+ *  plans are open. Before the server says whether they are, words to say that end with a way named now are kept (a
+ *  refusal made where paid plans are open, as the app's evals make them); any other way out, the Discord or a screen
+ *  or page no longer named, becomes none. */
+function refusalNow(
+  saved: string,
+  parts: SavedRefusalParts,
+  mode: BillingMode,
+  way: string,
+): string {
+  const global = [parts.budget, parts.paused, parts.pausedAlone].some(Boolean);
+  const named = parts.words === undefined ? null : wayIn(parts.words);
+  if (mode === "unknown" && named !== null) return saved;
+  const outWords = mode === "open" && !global ? wordsBefore(parts, named) : null;
+  return parts.head + wayOutForTheModel(global, mode, outWords, way);
+}
+
+/** A saved refusal of one request that needs more than is left, worded for the billing mode now: both numbers and that
+ *  nothing was submitted as saved, then what a refusal made now tells the agent (reservationWayOut). Before the server
+ *  says, words to say that end with a way named now are kept, as in refusalNow. */
+function reservationNow(
+  saved: string,
+  parts: SavedReservationParts,
+  mode: BillingMode,
+  way: string,
+): string {
+  if (mode === "unknown" && parts.said !== undefined && wayIn(parts.said) !== null) return saved;
+  const numbers = { requested: parts.need, remaining: parts.left };
+  return parts.head + reservationWayOut(mode, numbers, way);
+}
+
+/** A text with each refusal for credits in it worded for the billing mode now, and every other word as it is. */
+function wordedFor(text: string, mode: BillingMode, way: string): string {
+  if (!/Do NOT retry/.test(text)) return text;
+  return text
+    .replace(savedRefusal, (saved: string, ...rest: unknown[]) =>
+      refusalNow(saved, rest.at(-1) as SavedRefusalParts, mode, way),
+    )
+    .replace(savedReservation, (saved: string, ...rest: unknown[]) =>
+      reservationNow(saved, rest.at(-1) as SavedReservationParts, mode, way),
+    );
+}
+
+/** Whether a field of a reply reports a failure: `error`, or a name ending `_error` (inspect_color's `reference_error`). */
+export function isFailureKey(key: string): boolean {
+  return key === "error" || key.endsWith("_error");
+}
+
+/** A failure as the agent reads it now, in the app or outside it: each refusal for credits in it worded as a refusal made
+ *  now would be, for the billing mode and the subscription now (art-daddy/backlog#1001). A text is a failure the app
+ *  tells. In a reply, only what it reports as failed is read so (a field isFailureKey names, at any depth, and all within
+ *  it): what a tool read or a person wrote passes word for word, a refusal quoted in it included. Nothing given is
+ *  changed: a value with nothing worded otherwise is returned as it is, and any other as a copy. */
+export function wordedNow<T>(value: T): T {
+  const mode = billingMode();
+  const way = wayToGetMore(mode === "open");
+  const copies = [new Map<object, unknown>(), new Map<object, unknown>()];
+  const read = (item: unknown, failure: boolean): unknown => {
+    if (typeof item === "string") return failure ? wordedFor(item, mode, way) : item;
+    if (!item || typeof item !== "object") return item;
+    const copied = copies[failure ? 1 : 0];
+    if (copied.has(item)) return copied.get(item);
+    // A value met again inside itself is read as it is.
+    copied.set(item, item);
+    let copy: unknown = item;
+    if (Array.isArray(item)) {
+      const items = item.map((each: unknown) => read(each, failure));
+      if (items.some((each, i) => each !== item[i])) copy = items;
+    } else if ([Object.prototype, null].includes(Object.getPrototypeOf(item))) {
+      const fields = Object.entries(item);
+      const now = fields.map(([key, each]) => read(each, failure || isFailureKey(key)));
+      if (now.some((each, i) => each !== fields[i][1]))
+        copy = Object.fromEntries(fields.map(([key], i) => [key, now[i]]));
+    }
+    copied.set(item, copy);
+    return copy;
+  };
+  return read(value, typeof value === "string") as T;
 }
 
 /** Whether a refusal for the account's own credits is at a limit of 0 or less while the balance shows no paid credits on

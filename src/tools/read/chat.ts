@@ -2,7 +2,9 @@
 // `find` in it, including what a compaction summarised away (art-daddy/backlog#229). What is in it is
 // the chat's whole history as store/chatTranscript.ts chatHistory gives it: every message, reply,
 // call and result (each result whole, as the model first saw it, never the stub a compaction sends in
-// its place), and each summary where it was made, with the turns before it marked. Read from the live
+// its place, but for a failure it reported, which reads as the app tells it now, so a refusal for
+// credits names the way out for the billing state now: art-daddy/backlog#1001), and each summary
+// where it was made, with the turns before it marked. Read from the live
 // chat when the call comes from it (the newest turn may not be on disk yet), else from the chat file
 // on disk. Pictures and the model's encrypted reasoning are left out; tool results are laid out as
 // JSON so their ids can be found line by line.

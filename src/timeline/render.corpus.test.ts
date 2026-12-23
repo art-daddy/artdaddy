@@ -408,6 +408,9 @@ describe("render corpus (UJ-007: clips whose size does not animate)", () => {
                   "overlay=x=-192:y=-108:",
                   "overlay=x='round((-192.000000)+((2304)-overlay_w)/2)':y='round((-108.000000)+((1296)-overlay_h)/2)':",
                 )
+                // art-daddy/backlog#869: the temperature knob is an RGB filter, so its glow blooms in YUV (before, in
+                // planar RGB, it brightened green alone).
+                .replace("[g0]split=2", "[g0]format=pix_fmts=yuv420p|yuva420p,split=2")
             : legacy.replace(
                 "chromakey=0x00FF00:0.3000:0.1000",
                 "chromakey=0x00FF00:0.3000:0.1000:threads=1",
