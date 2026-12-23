@@ -29,6 +29,8 @@ import {
   visibleClips,
 } from "../tools/inspect";
 import { GRID_NOTE } from "../tools/inspectOverlay";
+import { isSafeProjectId } from "../tools/dataRoot";
+import { projectNotFound, projectRefProblem, refuseProjectRef } from "../tools/projectRef";
 import { slimMetadata } from "../tools/net";
 import { resolveRenderPlan } from "../timeline/renderPlan";
 import type { Timeline } from "../timeline/model";
@@ -342,6 +344,29 @@ function activeProject(state: StudioState): StudioProject {
   const all = projectsNow(state);
   const id = state.opened[state.opened.length - 1] ?? STUDIO_PROJECTS[0].id;
   return all.find((p) => p.id === id) ?? all[0];
+}
+
+/** The project a stand-in was given, named as the real tools take one (tools/projectRef.ts): by an id the list
+ *  holds, never a folder or a name, each other way refused in the real tool's words. */
+function studioProjectNamed(
+  state: StudioState,
+  tool: string,
+  ref: string,
+): StudioProject | { ok: false; error: string } {
+  const problem = projectRefProblem(ref, isSafeProjectId);
+  if (problem) return refuseProjectRef(tool, problem);
+  const project = projectsNow(state).find((p) => p.id === ref);
+  return project ?? refuseProjectRef(tool, projectNotFound(ref));
+}
+
+/** rename_project's and duplicate_project's: the project named, or the open one when none is. */
+function studioProjectOrOpen(
+  state: StudioState,
+  tool: string,
+  project: unknown,
+): StudioProject | { ok: false; error: string } {
+  if (project === undefined || project === null || project === "") return activeProject(state);
+  return studioProjectNamed(state, tool, String(project).trim());
 }
 
 /** manage_project, the tool the app answers itself over MCP (mcp/bridge.ts), over the stand-ins'
@@ -1308,19 +1333,13 @@ export function registerStudioStubs(
     };
   });
 
-  // As the real tool: a project by its id (or a folder path ending in it), and only one the list
-  // holds. It used to answer for any id, naming an unknown one "Current cut".
+  // As the real tool: a project by the id list_projects gives, never a folder, and only one the list
+  // holds, each refusal in the real tool's words. It used to answer for any id, naming an unknown one
+  // "Current cut", and later took a folder path ending in an id, which the real tool now refuses.
   registry.register("open_project", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
-    const ref = str(a.project).trim();
-    if (!ref) return { ok: false, error: "project id or path is required" };
-    const id =
-      ref
-        .replace(/[\\/]+$/, "")
-        .split(/[\\/]/)
-        .pop() ?? ref;
-    const project = projectsNow(state).find((p) => p.id === id);
-    if (!project) return { ok: false, error: `project not found: ${ref}` };
+    const project = studioProjectNamed(state, "open_project", str(a.project_id).trim());
+    if ("error" in project) return project;
     return {
       ok: true,
       id: project.id,
@@ -1332,17 +1351,27 @@ export function registerStudioStubs(
   registry.register("rename_project", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
     const name = str(a.name, "Renamed");
-    const id = activeProject(state).id;
-    state.projects.push({ id, name });
-    return { ok: true, id, name };
+    const project = studioProjectOrOpen(state, "rename_project", a.project_id);
+    if ("error" in project) return project;
+    state.projects.push({ id: project.id, name });
+    return { ok: true, id: project.id, name };
   });
 
   registry.register("duplicate_project", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
-    const name = str(a.name, "Current cut copy");
+    const source = studioProjectOrOpen(state, "duplicate_project", a.project_id);
+    if ("error" in source) return source;
+    const name = str(a.name, `${source.name} copy`);
     const id = `proj_${name.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`;
+    const current = activeProject(state).name;
     state.projects.push({ id, name });
-    return { ok: true, id, name, path: `projects/${id}` };
+    // The real tool's reply: no path, which no tool takes for a project.
+    return {
+      ok: true,
+      id,
+      name,
+      note: `Saved a copy of "${source.name}" as "${name}". You are still editing "${current}": your tools keep acting on it and the user's screen stays on it. The copy is a separate project in the user's project list.`,
+    };
   });
 
   // One library for the whole run, as the app keeps one catalog: a write changes what a later read
