@@ -112,13 +112,13 @@ export default function ProfilePage() {
                         : withoutFreeCredits(usage)
                           ? OUT_OF_CREDITS
                           : CREDIT_LIMIT_REACHED}{" "}
-                      <DiscordCreditsCta />
+                      <DiscordCreditsCta refusal={null} />
                     </>
                   ) : usage.globalPaused ? (
                     CREDITS_PAUSED
                   ) : (
                     <>
-                      {OUT_OF_CREDITS} <DiscordCreditsCta />
+                      {OUT_OF_CREDITS} <DiscordCreditsCta refusal={null} />
                     </>
                   )}
                 </p>

@@ -23,9 +23,21 @@ export function isStoppedAnswer(answer: unknown): boolean {
   );
 }
 
-/** The answer of a call that never ran because the person sent a new message while it waited for their OK. It reads
- *  like a stopped call (the person's own action), and tells the model it was not run and may be asked for again. */
-export function notRunAnswer(): {
+/** Why a call never ran: the person sent a new message while it waited for their OK, or went back to an earlier point in
+ *  the chat (a Restore Checkpoint or an undo took its turn back). */
+export type NotRunCause = "new_message" | "rewind";
+
+const NOT_RUN_REASON: Record<NotRunCause, string> = {
+  new_message:
+    "the user sent a new message before this call ran; call it again if the new message still needs it",
+  rewind:
+    "the user went back to an earlier point in the chat before this call ran; call it again if it is still needed",
+};
+
+/** The answer of a call that never ran because the person sent a new message, or went back, while it waited for their
+ *  OK. It reads like a stopped call (the person's own action), and tells the model it was not run, why, and that it
+ *  may be asked for again. */
+export function notRunAnswer(cause: NotRunCause = "new_message"): {
   ok: false;
   error: typeof STOPPED_ERROR;
   not_run: true;
@@ -35,8 +47,7 @@ export function notRunAnswer(): {
     ok: false,
     error: STOPPED_ERROR,
     not_run: true,
-    reason:
-      "the user sent a new message before this call ran; call it again if the new message still needs it",
+    reason: NOT_RUN_REASON[cause],
   };
 }
 

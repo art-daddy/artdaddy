@@ -99,6 +99,7 @@ vi.mock("../api/desktopAuth", () => ({ startDesktopSignIn }));
 import { uploadFiles, importPaths, importFootage, filesFromItems } from "../lib/upload";
 import { recordImport } from "../api/editorEvents";
 import { refusedNotice } from "../agent/refusedFrames";
+import { CONTINUE_PROMPT, CONTINUED_NOTE, CUT_LINE } from "../agent/cutReply";
 import { DISCORD_URL } from "../lib/community";
 import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLink";
 import { toUserMessage } from "../lib/errors";
@@ -160,6 +161,7 @@ function baseState() {
     clearMentions: vi.fn(),
     canContinue: false,
     continueRun: vi.fn(),
+    continueReply: vi.fn(),
     canRetry: false,
     retry: vi.fn(),
     setControls: vi.fn(),
@@ -602,6 +604,121 @@ describe("ChatView", () => {
     render(<ChatView />);
     fireEvent.click(screen.getByRole("button", { name: /Stop/ }));
     expect(state.stop).toHaveBeenCalled();
+  });
+
+  // art-daddy/backlog#70: "Continue" under a reply the server cut at its length limit asks the agent to carry on.
+  describe("Continue under a reply cut at its length limit", () => {
+    const capped = {
+      kind: "text",
+      text: "The plan: the hook, then",
+      finish_reason: "max_output_tokens",
+    };
+    const doneTurn = (id: string, parts: unknown[], extra: Record<string, unknown> = {}) => ({
+      id,
+      userText: "plan a reel",
+      attachments: [],
+      parts,
+      status: "done",
+      ...extra,
+    });
+    const continueButton = () => screen.queryByRole("button", { name: "Continue" });
+
+    it("is offered under the cut line and asks the agent to carry on, never sending words as the person's", () => {
+      state.turns = [doneTurn("t1", [capped])];
+      render(<ChatView />);
+      expect(screen.getByText(CUT_LINE)).toBeInTheDocument();
+      const button = continueButton();
+      expect(button).toBeEnabled();
+      fireEvent.click(button!);
+      expect(state.continueReply).toHaveBeenCalledTimes(1);
+      expect(state.send).not.toHaveBeenCalled();
+      expect(state.retry).not.toHaveBeenCalled();
+    });
+
+    it("is offered on the chat's newest reply only, and goes once anything else is sent", () => {
+      state.turns = [doneTurn("t1", [capped]), doneTurn("t2", [{ kind: "text", text: "Sure." }])];
+      const view = render(<ChatView />);
+      expect(screen.getByText(CUT_LINE)).toBeInTheDocument();
+      expect(continueButton()).toBeNull();
+      // The person's next message has just gone: no answer yet, and still no Continue on the cut reply above it.
+      state.streaming = true;
+      state.turns = [doneTurn("t1", [capped]), { ...doneTurn("t2", []), status: "streaming" }];
+      view.rerender(<ChatView />);
+      expect(continueButton()).toBeNull();
+      // The carried-on reply was cut again: Continue moves under it, one button only.
+      state.streaming = false;
+      state.turns = [
+        doneTurn("t1", [capped]),
+        doneTurn("t2", [capped], { system: true, userText: CONTINUE_PROMPT }),
+      ];
+      view.rerender(<ChatView />);
+      expect(screen.getAllByRole("button", { name: "Continue" })).toHaveLength(1);
+      expect(screen.getAllByText(CUT_LINE)).toHaveLength(2);
+    });
+
+    it.each([
+      ["a whole reply", doneTurn("t1", [{ kind: "text", text: "Done.", finish_reason: "stop" }])],
+      [
+        "the text a failed round kept",
+        {
+          ...doneTurn("t1", [
+            { kind: "text", text: "Here is the cut", cut: true },
+            { kind: "error", error: "The connection was lost before the answer came back." },
+          ]),
+          status: "error",
+        },
+      ],
+      [
+        "a reply still arriving",
+        { ...doneTurn("t1", [{ ...capped, partial: true }]), status: "streaming" },
+      ],
+    ])("is not offered under %s", (_what, turn) => {
+      state.turns = [turn];
+      render(<ChatView />);
+      expect(continueButton()).toBeNull();
+    });
+
+    it.each([
+      ["a turn or a compaction runs", () => void (state.streaming = true)],
+      ["the chat is closing", () => void (state.closing = true)],
+      ["the assistant is signed out", () => void (authState.status = "locked")],
+    ])("stays in place but cannot be pressed while %s", (_what, arrange) => {
+      state.turns = [doneTurn("t1", [capped])];
+      arrange();
+      render(<ChatView />);
+      const button = continueButton();
+      expect(button).toBeDisabled();
+      fireEvent.click(button!);
+      expect(state.continueReply).not.toHaveBeenCalled();
+    });
+
+    it("shows the message it sent as the app's short note, never as the person's words", () => {
+      state.turns = [
+        doneTurn("t1", [capped]),
+        doneTurn("t2", [{ kind: "text", text: "the music, then the end card." }], {
+          system: true,
+          userText: CONTINUE_PROMPT,
+        }),
+      ];
+      render(<ChatView />);
+      expect(screen.getByText(CONTINUED_NOTE)).toBeInTheDocument();
+      expect(screen.queryByText(CONTINUE_PROMPT)).toBeNull();
+      expect(screen.getByText("the music, then the end card.")).toBeInTheDocument();
+      expect(continueButton()).toBeNull();
+    });
+
+    it("comes back under the cut reply when the turn it started is restored away", () => {
+      state.turns = [
+        doneTurn("t1", [capped]),
+        doneTurn("t2", [{ kind: "text", text: "the music" }], {
+          system: true,
+          userText: CONTINUE_PROMPT,
+          undone: true,
+        }),
+      ];
+      render(<ChatView />);
+      expect(continueButton()).toBeEnabled();
+    });
   });
 
   describe("a turn that failed", () => {

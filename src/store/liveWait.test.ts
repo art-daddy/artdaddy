@@ -326,3 +326,39 @@ describe("the request of the live round", () => {
     expect(live().round).toEqual({ phase: "waiting", startedAt: 100, note: "busy" });
   });
 });
+
+// Auto tries a failed round again by itself (art-daddy/backlog#899).
+describe("Auto's retry of a failed round", () => {
+  it("is held from the wait before the retry through the retry's own round, until the round answers", () => {
+    live().retrying({ attempt: 1, of: 3, since: 100 });
+    expect(live().retry).toEqual({ attempt: 1, of: 3, since: 100 });
+    live().roundStarted(2_100);
+    live().roundSent();
+    live().roundWriting();
+    live().roundEnded();
+    expect(live().retry).toEqual({ attempt: 1, of: 3, since: 100 });
+    live().retryEnded();
+    expect(live().retry).toBeNull();
+  });
+
+  it("is a copy: changing what was passed in does not move the line", () => {
+    const passed = { attempt: 2, of: 3, since: 100 };
+    live().retrying(passed);
+    passed.attempt = 3;
+    expect(live().retry?.attempt).toBe(2);
+  });
+
+  it("is gone when the turn pauses for the person and on clear, and an end of none announces no change", () => {
+    live().retrying({ attempt: 1, of: 3, since: 100 });
+    live().pausedForInput();
+    expect(live().retry).toBeNull();
+    live().retrying({ attempt: 1, of: 3, since: 100 });
+    live().clear();
+    expect(live().retry).toBeNull();
+    let changes = 0;
+    const off = useLiveWait.subscribe(() => changes++);
+    live().retryEnded();
+    off();
+    expect(changes).toBe(0);
+  });
+});

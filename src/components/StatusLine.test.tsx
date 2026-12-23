@@ -267,3 +267,38 @@ describe("StatusLine: a server that is waking", () => {
     expect(container.textContent).not.toMatch(/asleep|Waking/);
   });
 });
+
+// Auto tries a failed round again by itself (art-daddy/backlog#899): the small grey line, with the spinner.
+describe("StatusLine: Auto trying a failed round again", () => {
+  const label = () => screen.getByRole("status").textContent;
+
+  it("says which retry it is through the wait and the retry's round, then the round's own words once it writes", () => {
+    act(() => live().retrying({ attempt: 2, of: 3, since: Date.now() }));
+    const { container } = render(<StatusLine />);
+    expect(label()).toBe("Retrying (2 of 3)…");
+    expect(spinning(container)).toBe(true);
+
+    tick(5_000); // the wait before retry 2, then the retry goes
+    act(() => live().roundStarted(Date.now()));
+    act(() => live().roundSent());
+    tick(1_000);
+    expect(label()).toBe("Retrying (2 of 3)…");
+    expect(container.textContent).toContain("0:06");
+
+    act(() => live().roundWriting());
+    expect(label()).toBe("Writing…");
+    act(() => live().retryEnded());
+    expect(label()).toBe("Writing…");
+  });
+
+  it("goes when the turn stops to ask the person, or ends", () => {
+    act(() => live().retrying({ attempt: 1, of: 3, since: Date.now() }));
+    render(<StatusLine />);
+    act(() => live().pausedForInput());
+    expect(label()).toBe("working…");
+    act(() => live().retrying({ attempt: 1, of: 3, since: Date.now() }));
+    expect(label()).toBe("Retrying (1 of 3)…");
+    act(() => live().clear());
+    expect(label()).toBe("working…");
+  });
+});

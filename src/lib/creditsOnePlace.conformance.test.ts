@@ -63,6 +63,10 @@ type Place = "credits" | "discord" | "nothing";
 /** Every file of the app whose strings speak of running out of credits or of getting more, with the places its words
  *  name and why. A file not listed here that starts writing such words fails the walk until it is listed. */
 const PRODUCERS: Record<string, { names: readonly Place[]; why: string }> = {
+  "agent/autoRetry.ts": {
+    names: ["nothing"],
+    why: "a turn refused for credits is never tried again by Auto; the refusal's own sentence is shown",
+  },
   "agent/failureCopy.ts": {
     names: ["nothing"],
     why: "a turn refused for credits is not offered Try again; the refusal's own sentence is shown",
