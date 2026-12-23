@@ -1448,7 +1448,10 @@ export const CANONICAL: Scenario[] = [
   // ── trim variant ─────────────────────────────────────────────────────────────
   {
     id: "trim_start",
-    scope: { change: ["a"] },
+    // A ripple delete of the first second is the same trim done another way: it leaves the clip's
+    // last 2 s under a new id (the 0.32.0 release batch, 18 Dec 2026). So "a" may go and one video
+    // clip may come in its place; the check holds the result to that one piece of a.mp4.
+    scope: { change: ["a"], remove: ["a"], add: ["video"] },
     title: "Trim off the first second",
     tags: ["trim"],
     seed: () => timeline([vtrack("v2", 1, [vclip("a", "a.mp4", 0, 90)])]),
@@ -1456,11 +1459,14 @@ export const CANONICAL: Scenario[] = [
     // Span alone is NOT enough: a tail trim also lands on 60 frames. The HEAD has to
     // have moved, which is the difference between trimming and slipping.
     expect: (tl) => {
-      const c = clipById(tl, "a") as Any;
+      const left = (tl.tracks ?? []).flatMap((t) => t.clips ?? []);
+      assert(left.length === 1, `one clip is left, the trimmed one (got ${left.length})`);
+      const c = left[0] as Any;
+      assert(c.media_ref === "a.mp4", `the clip left is a.mp4 (got ${String(c.media_ref)})`);
       near(span(c), 60, 4, "clip is ~2s after trimming 1s off the 3s clip");
       near(Number(c.source_in ?? 0), 30, 4, "source starts ~1s in (the first second is gone)");
     },
-    expectTools: ["set_clip_properties"],
+    expectTools: ["set_clip_properties", "ripple_delete"],
     maxRounds: 6,
     reference: [
       READ_TIMELINE,
