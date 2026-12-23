@@ -68,6 +68,8 @@ export const APP_CODE_RETRIES: Readonly<Record<string, number>> = {
   mutation_aborted: 0,
   op: 0,
   media_offline: 0,
+  library_unreadable: 0,
+  import_bytes_kept: 0,
   speech_deferred: 0,
   job_record_failed: 0,
   job_record_unreadable: 0,

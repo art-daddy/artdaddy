@@ -645,7 +645,8 @@ describe("a turn Auto cannot carry on by itself", () => {
       await wait(2_000);
       expect(rounds).toHaveLength(1);
       expect(chat()).toMatchObject({ streaming: false, canRetry: true });
-      expect(chat().error).not.toBeNull();
+      // Said once, in the turn's reply (art-daddy/backlog#844): the strip above the message box stays empty.
+      expect(chat().error).toBeNull();
       expect(lastTurn().status).toBe("error");
       expect(errorsShown()).toHaveLength(1);
       expect(retryLine()).toBeNull();
