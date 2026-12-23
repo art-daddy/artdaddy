@@ -13,7 +13,14 @@ import { conformWindow } from "./conformAudio";
 import { resolveSourceUrl } from "./resolve";
 import { useProjectNotice } from "../store/projectNotice";
 import { HANG_TIMEOUT_MS } from "../test/busyPc";
-import { DATA_OFFSET, MemDisk, ffmpegLike, serveDisk, wavSample } from "../test/conformDisk";
+import {
+  DATA_OFFSET,
+  MemDisk,
+  ffmpegLike,
+  readWindow,
+  serveDisk,
+  wavSample,
+} from "../test/conformDisk";
 import {
   type AssetRead,
   ignoringRanges,
@@ -547,8 +554,7 @@ describe("preview audio — conformed to the clip window", () => {
     expect(refs[0]).not.toContain("m.mp3");
     // ...and it asked ffmpeg for the clip's 2s window (source 60..120 frames @30fps), not the file.
     expect(ran).toHaveLength(1);
-    expect(ran[0][ran[0].indexOf("-ss") + 1]).toBe("2.000");
-    expect(ran[0][ran[0].indexOf("-t") + 1]).toBe("2.000");
+    expect(readWindow(ran[0])).toEqual({ from: 2, dur: 2 });
   });
 
   it("reuses one extract for two clips on the same window, and re-extracts for a different one", async () => {

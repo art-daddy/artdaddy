@@ -17,7 +17,14 @@ vi.mock("../preview/resolve", () => ({
 import { ClipWaveform } from "./ClipWaveform";
 import { conformWindow, setPreviewAudioRunner } from "../preview/conformAudio";
 import { computePeaks, peaksToPath } from "../preview/waveform";
-import { DATA_OFFSET, MemDisk, ffmpegLike, serveDisk, wavSample } from "../test/conformDisk";
+import {
+  DATA_OFFSET,
+  MemDisk,
+  ffmpegLike,
+  readWindow,
+  serveDisk,
+  wavSample,
+} from "../test/conformDisk";
 import { type AssetRead, ignoringRanges, serveLikeTauri, virtualWav } from "../test/wavAsset";
 import { ProjectStoreAccess } from "../tools/store";
 
@@ -87,8 +94,7 @@ describe("ClipWaveform — bounded by the clip, not the file", () => {
     expect(h.resolved[0]).toContain("/internals/cache/preview/audio_");
     expect(h.resolved[0]).not.toContain(SOURCE);
     // ...and it asked ffmpeg for exactly the clip's 3 seconds.
-    expect(ran[0][ran[0].indexOf("-ss") + 1]).toBe("2.000");
-    expect(ran[0][ran[0].indexOf("-t") + 1]).toBe("3.000");
+    expect(readWindow(ran[0])).toEqual({ from: 2, dur: 3 });
   });
 
   // The failure direction: with no ffmpeg the source WOULD be read whole, so an oversized one

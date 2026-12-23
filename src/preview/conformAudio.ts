@@ -37,7 +37,15 @@ import { resolveSourceUrl } from "./resolve";
 import { type Extract, HEAD_BYTES, WavReader, openExtract, wavFinished } from "./wavChunks";
 
 /** Bump when the extraction arguments change, so stale cached WAVs are not reused. */
-const CONFORM_REV = 1;
+const CONFORM_REV = 2;
+
+/** How far before a window's start its run starts decoding. A decoder that starts mid-file drops what
+ *  it decodes first (AAC: its first frame, 1024 samples), so a window decoded from its own start lost
+ *  those of its first samples that fell in that frame, and its sound played up to 21 ms early, by an
+ *  amount that changed with where the window started: a trim moved a clip's sound against its
+ *  picture. Decoded from a second before and cut at the start by the timestamps, every window holds
+ *  the source's sound at its own times, which a window read from a longer extract relies on. */
+const PRE_ROLL_MS = 1_000;
 
 /** A window of a source, in whole milliseconds: what an extract is made of, and what a clip asks for. */
 interface MsWindow {
@@ -322,19 +330,22 @@ async function extract(
       return deps.runner.run(program, args, ...rest);
     },
   };
+  // -ss BEFORE -i seeks by index instead of decoding up to the point, so the cost is the window, not
+  // the offset into a long recording. It lands PRE_ROLL_MS early (never at 0: a seek to the start
+  // drops the first frame too), and -ss after -i decodes that stretch and drops it, to the sample.
+  const seekMs = window.fromMs - PRE_ROLL_MS;
+  const intoMs = seekMs > 0 ? PRE_ROLL_MS : window.fromMs;
   const made = await transcode(
     deps.store,
     runner,
     wav,
     [
-      // -ss BEFORE -i seeks by index instead of decoding up to the point, so the cost is the
-      // window, not the offset into a long recording.
-      "-ss",
-      (window.fromMs / 1000).toFixed(3),
-      "-t",
-      (window.durMs / 1000).toFixed(3),
+      ...(seekMs > 0 ? ["-ss", (seekMs / 1000).toFixed(3)] : []),
       "-i",
       abs,
+      ...(intoMs > 0 ? ["-ss", (intoMs / 1000).toFixed(3)] : []),
+      "-t",
+      (window.durMs / 1000).toFixed(3),
       "-vn",
       "-ac",
       "2",

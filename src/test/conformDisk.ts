@@ -139,6 +139,17 @@ export class MemDisk implements FsLike {
 
 type Phase = "opened" | "half" | "samples" | "done";
 
+/** The window of its source, in seconds, that an ffmpeg run with `args` writes, read as ffmpeg reads
+ *  them: an `-ss` before `-i` seeks the input and makes that point 0, one after it drops that much
+ *  more, and `-t` is the length. */
+export function readWindow(args: string[]): { from: number; dur: number } {
+  let from = 0;
+  args.forEach((arg, i) => {
+    if (arg === "-ss") from += Number(args[i + 1]);
+  });
+  return { from: Math.round(from * 1000) / 1000, dur: Number(args[args.indexOf("-t") + 1]) };
+}
+
 /** ffmpeg as the conform runs it, writing into `disk`: run `n` (from 1) empties its output, writes the
  *  header with placeholder sizes and half the samples, then the rest, then the real sizes, with a
  *  pause after each step in which anything else may run. `before(n)` holds a run back before it
@@ -216,11 +227,9 @@ export function ffmpegLike(
         disk.writeAt(out, DATA_OFFSET - 4, whole.slice(DATA_OFFSET - 4, DATA_OFFSET));
         return { code: 0, stdout: "", stderr: "" };
       }
-      const asked = Math.round(Number(args[args.indexOf("-t") + 1]) * RATE);
-      const first =
-        opts.sourceFrames === undefined
-          ? 0
-          : Math.round(Number(args[args.indexOf("-ss") + 1]) * RATE);
+      const window = readWindow(args);
+      const asked = Math.round(window.dur * RATE);
+      const first = opts.sourceFrames === undefined ? 0 : Math.round(window.from * RATE);
       const frames =
         opts.sourceFrames === undefined
           ? asked
