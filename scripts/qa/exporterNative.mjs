@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createServer, normalizePath } from "vite";
 import { readLinuxMemoryCgroup, cgroupFits, sameCgroup, observeCappedEncoders } from "./exporterLinuxMemory.mjs";
-import { qaServerOptionsForRun } from "./exporterVite.mjs";
+import { listenOnFreePort, qaServerOptionsForRun } from "./exporterVite.mjs";
 import { startRecovery } from "./exporterRecovery.mjs";
 import { BASE_OUTCOME_BUDGET_MS, captionsFadedIn, describePhotoFailures, describePictureFailures, estimateFailures, judgePhotoPictures, judgeSourcePictures, outcomeBudgetMs, photoSamples, sha256OfFile, temporarySpaceFailures } from "./exporterQualification.mjs";
 
@@ -522,7 +522,7 @@ try {
     proof.inputSha256 = await fileHash(source);
     proof.nodeVersion = process.version;
     console.log(`Isolated native QA: ${root}; output: ${output}`);
-  await vite.listen();
+  await listenOnFreePort(vite, vite.config.server.port);
   const address = vite.httpServer.address();
   assert.equal(typeof address, "object");
   const url = `http://127.0.0.1:${address.port}`;

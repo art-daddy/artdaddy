@@ -17,7 +17,7 @@ import {
   photoSamples, sha256OfFile, temporarySpaceFailures,
 } from "./exporterQualification.mjs";
 import { coldStartFailure } from "./exporterColdStart.mjs";
-import { freeLoopbackPort, qaServerOptionsForRun } from "./exporterVite.mjs";
+import { freeLoopbackPort, listenOnFreePort, qaServerOptionsForRun } from "./exporterVite.mjs";
 import { startRecovery } from "./exporterRecovery.mjs";
 import { BLACK_TAIL_PHOTO_PICTURES, REAL_ALLOWANCE_BYTES, REAL_CAPTION_SAMPLES, REAL_COLD_MESSAGE, REAL_MEASURED_MESSAGE, REAL_PHONE_PICTURES, REAL_PHOTO_PICTURES,
   REAL_WEB_PICTURES, STILL_PHOTO_PICTURES } from "./exporterQualification.fixtures.mjs";
@@ -605,6 +605,7 @@ test("the native harness serves its page with those options and carries no priva
   const source = await readFile(new URL("./exporterNative.mjs", import.meta.url), "utf8");
   assert.match(source, /server: await qaServerOptionsForRun\(\),/);
   assert.doesNotMatch(source, /server: \{ host: "127\.0\.0\.1"/);
+  assert.doesNotMatch(source, /vite\.listen\(/, "the harness must listen through listenOnFreePort");
 });
 
 // Vite 5.4 reads a configured port of 0 as "not set" and serves on 5173, so every run once shared one page origin, and with it any
@@ -644,6 +645,50 @@ test("the free-port pick never returns a port that is already held", async () =>
     }
   } finally {
     for (const server of held) await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+// Windows keeps port ranges for itself, so a port that was free when it was picked can be refused when the server listens.
+test("a page server that is refused a port starts again on another one, and names the ports when none will do", async () => {
+  const refusing = (refusal) => {
+    const asked = [];
+    return { asked, listen: async (port) => { asked.push(port); const error = refusal(port, asked.length); if (error) throw error; } };
+  };
+  const denied = (port) => Object.assign(new Error(`listen EACCES: permission denied 127.0.0.1:${port}`), { code: "EACCES" });
+  // What Vite 5.4 throws for a taken port when strictPort is on: no code.
+  const taken = (port) => new Error(`Port ${port} is already in use`);
+
+  // A port already refused is not tried again, even when the pick returns it.
+  const picks = [40_000, 40_001, 40_001, 40_002];
+  const twice = refusing((port, attempt) => attempt === 1 ? denied(port) : attempt === 2 ? taken(port) : null);
+  assert.equal(await listenOnFreePort(twice, 40_000, async () => picks.shift()), 40_002);
+  assert.deepEqual(twice.asked, [40_000, 40_001, 40_002]);
+
+  let next = 50_000;
+  const always = refusing(denied);
+  await assert.rejects(listenOnFreePort(always, 50_000, async () => ++next), /refused: 50000, 50001, 50002, 50003, 50004, 50005 \(listen EACCES/);
+  assert.equal(always.asked.length, 6);
+
+  const broken = refusing(() => Object.assign(new Error("listen EINVAL"), { code: "EINVAL" }));
+  await assert.rejects(listenOnFreePort(broken, 40_000), /listen EINVAL/);
+  assert.deepEqual(broken.asked, [40_000]);
+});
+
+test("a real Vite server whose port is taken serves on another one", async () => {
+  const holder = net.createServer();
+  await new Promise((resolve) => holder.listen(0, "127.0.0.1", resolve));
+  const held = holder.address().port;
+  const root = await mkdtemp(path.join(os.tmpdir(), "exporter-vite-"));
+  await writeFile(path.join(root, "index.html"), "<!doctype html><title>qa</title>");
+  const server = await createServer({ root, configFile: false, logLevel: "silent", server: { ...(await qaServerOptionsForRun()), port: held } });
+  try {
+    const port = await listenOnFreePort(server, held);
+    assert.notEqual(port, held);
+    assert.equal(server.httpServer.address().port, port);
+  } finally {
+    await server.close();
+    await new Promise((resolve) => holder.close(resolve));
+    await rm(root, { recursive: true, force: true });
   }
 });
 
