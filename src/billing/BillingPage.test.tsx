@@ -270,22 +270,21 @@ describe("the screen exists only where billing does", () => {
   });
 });
 
-// Review of art-daddy/artdaddy#235: the page opens in place of the screen the person was typing on (a project's chat box,
-// or the prompt on Home), and that screen starts from its unsent draft after Back. Without billing the page shows
-// nothing, and nothing comes back.
+// art-daddy/backlog#921 (first asked in the review of art-daddy/artdaddy#235): the page opens in place of the screen the
+// person was typing on (a project's chat box, or the prompt on Home), and that screen's unsent draft is there after Back,
+// whether billing is open or not. The page itself neither keeps nor drops it.
 describe("the draft of the screen it opened in place of", () => {
   const draft = { text: "A trailer for the trip", footage: [], aspect: "9:16" };
   afterEach(__resetComposer);
 
-  it("comes back once the page has shown", async () => {
+  it("is still there after the page has shown", async () => {
     keepHomeDraft(draft);
-    expect(keptHomeDraft()).toBeNull();
     const page = await open();
     page.unmount();
     expect(keptHomeDraft()).toEqual(draft);
   });
 
-  it("does not come back from a page that showed nothing because billing is not open", async () => {
+  it("is still there after a page that showed nothing because billing is not open", async () => {
     keepHomeDraft(draft);
     mocks.usage = usageWith({ billing: undefined });
     const h = harness();
@@ -297,7 +296,7 @@ describe("the draft of the screen it opened in place of", () => {
     );
     await act(async () => {});
     page.unmount();
-    expect(keptHomeDraft()).toBeNull();
+    expect(keptHomeDraft()).toEqual(draft);
   });
 });
 

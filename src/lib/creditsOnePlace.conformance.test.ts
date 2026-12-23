@@ -8,9 +8,11 @@
 // fails here until it is listed, and a listed file that stops fails too. No string in the app names the pricing webpage
 // or "Plans & credits", and only the Credits screen's own footer links to the pricing page. Then the outcome: every
 // refusal for credits the app writes, for every balance /usage gives and each account state, billing on and off, as the
-// agent reads it in the app and as the MCP door sends it, and the eval's copies of them.
+// agent reads it in the app and as the MCP door sends it, and the eval's copies of them. Last, nothing the agent reads
+// suggests a way around a credit limit while paid plans are open (art-daddy/backlog#848).
 import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 
 import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -21,9 +23,14 @@ import { useBilling } from "../billing/store";
 import * as creditRefusals from "../eval/creditRefusals";
 import { CREDIT_SCENARIOS } from "../eval/scenarios/credits";
 import { sanitizeForMcp } from "../mcp/bridge";
+import * as mcpDoor from "../mcp/instructions";
+import { jobWakePrompt } from "../store/chat";
 import { samples, STATE_SUBSCRIBED } from "../test/billingKit";
+import { sentences, waysAround } from "../test/waysAround";
+import { failedPlacementMessage } from "../tools/refState";
 import { DISCORD_URL } from "./community";
-import { wordsToSay } from "./outOfCredits";
+import * as forTheModel from "./forTheModel";
+import { NO_OTHER_WAY, REQUEST_NOT_SUBMITTED, wordsToSay } from "./outOfCredits";
 
 const SRC = path.resolve(__dirname, "..");
 
@@ -188,18 +195,18 @@ interface Written {
 const CREDIT_WORDS_MODULE = "lib/outOfCredits";
 
 /** What every file of the app writes, by its path under src; and the constants in capitals whose value speaks of
- *  credits, so a file that shows one is read as writing it. */
-function walk(): { files: Map<string, Written>; aboutCredits: Map<string, string> } {
-  const parsed = sources(SRC).map((file) => {
+ *  credits, so a file that shows one is read as writing it. It gives the test worker a turn after each file, so the
+ *  worker still answers vitest while it walks: on a busy machine a walk that held it for a minute and a half failed a run
+ *  whose every test passed ("Timeout calling onTaskUpdate"). */
+async function walk(): Promise<{ files: Map<string, Written>; aboutCredits: Map<string, string> }> {
+  const parsed: ts.SourceFile[] = [];
+  for (const file of sources(SRC)) {
     const kind = file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-    return ts.createSourceFile(
-      file,
-      readFileSync(file, "utf8"),
-      ts.ScriptTarget.Latest,
-      true,
-      kind,
+    parsed.push(
+      ts.createSourceFile(file, readFileSync(file, "utf8"), ts.ScriptTarget.Latest, true, kind),
     );
-  });
+    await nextTurn();
+  }
   // A constant of the same name in two modules is not read: it stands in.
   const declared = new Map<string, ts.Expression | null>();
   for (const file of parsed)
@@ -286,6 +293,7 @@ function walk(): { files: Map<string, Written>; aboutCredits: Map<string, string
     };
     visit(file);
     files.set(path.relative(SRC, file.fileName).split(path.sep).join("/"), written);
+    await nextTurn();
   }
   return { files, aboutCredits };
 }
@@ -293,7 +301,7 @@ function walk(): { files: Map<string, Written>; aboutCredits: Map<string, string
 let walked: ReturnType<typeof walk> | undefined;
 /** The walk, once for this file: it parses the whole app, which takes seconds and far more on a busy machine. */
 function walkOnce(): ReturnType<typeof walk> {
-  if (walked === undefined) walked = walk();
+  walked ??= walk();
   return walked;
 }
 /** How long a test that walks the app may take (toolCardWords.test.tsx reads the app the same way). */
@@ -319,9 +327,11 @@ function producersOf(
 
 /** Every refusal for credits the app writes, for each reply /usage gives and each account state the billing server
  *  produces (none, and an active subscription), with and without what the caller knows; and each refusal the billing
- *  server sends, as the app reads it. Each with whether paid plans were open when it was written. */
+ *  server sends, as the app reads it. Each with whether paid plans were open when it was written, and whether the server
+ *  had said yet (`known`): before a /usage reply is taken in, a refusal cannot tell billing off from live
+ *  (art-daddy/backlog#848). */
 async function refusals(): Promise<
-  Array<{ text: string; told: string; where: string; plansOpen: boolean }>
+  Array<{ text: string; told: string; where: string; plansOpen: boolean; known: boolean }>
 > {
   const details: ReadonlyArray<readonly [string, unknown]> = [
     ["used up", { used: 500, limit: 500 }],
@@ -330,23 +340,33 @@ async function refusals(): Promise<
     ["out at a limit of 0", { scope: "user", used: 0, limit: 0 }],
   ];
   const named = (prefix: string) => Object.keys(samples).filter((name) => name.startsWith(prefix));
-  const made: Array<{ text: string; told: string; where: string; plansOpen: boolean }> = [];
-  for (const usage of named("usage_"))
+  const made: Array<{
+    text: string;
+    told: string;
+    where: string;
+    plansOpen: boolean;
+    known: boolean;
+  }> = [];
+  // First with no reply taken in: a sign-out, then a /usage that fails.
+  clearUsage();
+  for (const usage of [null, ...named("usage_")])
     for (const state of [null, STATE_SUBSCRIBED]) {
       vi.stubGlobal(
         "fetch",
-        vi.fn(
-          async () =>
-            new Response(JSON.stringify(samples[usage]), {
-              status: 200,
-              headers: { "Content-Type": "application/json" },
-            }),
+        vi.fn(async () =>
+          usage === null
+            ? new Response("", { status: 503 })
+            : new Response(JSON.stringify(samples[usage]), {
+                status: 200,
+                headers: { "Content-Type": "application/json" },
+              }),
         ),
       );
       await refreshUsage();
       useBilling.setState({ state });
       const plansOpen = getUsage().billing !== undefined;
-      const where = `${usage}, ${state ? "subscribed" : "no subscription"}`;
+      const known = usage !== null;
+      const where = `${usage ?? "no /usage reply yet"}, ${state ? "subscribed" : "no subscription"}`;
       for (const context of [undefined, "The requested video was not submitted"])
         for (const [what, detail] of details) {
           const refused = new CreditLimitError(detail, context);
@@ -355,6 +375,7 @@ async function refusals(): Promise<
             told: refused.userMessage,
             where: `${where}: ${what}`,
             plansOpen,
+            known,
           });
         }
       for (const wall of named("refused_402")) {
@@ -364,6 +385,7 @@ async function refusals(): Promise<
           told: refused.userMessage,
           where: `${where}: ${wall}`,
           plansOpen,
+          known,
         });
       }
     }
@@ -389,8 +411,8 @@ afterEach(() => {
 describe("out of credits names one place, the Credits screen", () => {
   it(
     "every file that writes words about running out of credits is listed with the place they name",
-    () => {
-      const { files, aboutCredits } = walkOnce();
+    async () => {
+      const { files, aboutCredits } = await walkOnce();
       const producers = producersOf(files, aboutCredits);
       const unlisted = [...producers.keys()].filter((file) => !(file in PRODUCERS));
       expect(
@@ -436,8 +458,8 @@ describe("out of credits names one place, the Credits screen", () => {
 
   it(
     "no string in the app names the pricing webpage or the screen's old name",
-    () => {
-      const { files } = walkOnce();
+    async () => {
+      const { files } = await walkOnce();
       const named: string[] = [];
       for (const [file, written] of files)
         for (const { text, line } of written.said)
@@ -450,8 +472,8 @@ describe("out of credits names one place, the Credits screen", () => {
 
   it(
     "only the Credits screen's own footer links to the pricing webpage",
-    () => {
-      const { files } = walkOnce();
+    async () => {
+      const { files } = await walkOnce();
       const linking = [...files].filter(([, w]) => w.pricingLink.length).map(([file]) => file);
       expect(linking).toEqual(PRICING_LINK_SHOWN_IN);
     },
@@ -461,9 +483,10 @@ describe("out of credits names one place, the Credits screen", () => {
   it("every refusal for credits names the Credits screen once in the app, and nothing else", async () => {
     const made = await refusals();
     expect(made.filter((r) => r.plansOpen).length).toBeGreaterThan(20);
-    expect(made.filter((r) => !r.plansOpen).length).toBeGreaterThan(5);
+    expect(made.filter((r) => !r.plansOpen && r.known).length).toBeGreaterThan(5);
+    expect(made.filter((r) => !r.known).length).toBeGreaterThan(5);
     const wrong: string[] = [];
-    for (const { text, told, where, plansOpen } of made) {
+    for (const { text, told, where, plansOpen, known } of made) {
       const fail = (why: string) => wrong.push(`${where}: ${why}\n  ${text}`);
       if (NEVER.test(text) || NEVER.test(told))
         fail("names the pricing webpage or Plans & credits");
@@ -483,6 +506,9 @@ describe("out of credits names one place, the Credits screen", () => {
         if (IN_THE_APP.some((way) => text.includes(way)) || /\bCredits\b/.test(text))
           fail("names the Credits screen while paid plans are closed");
         if (count(text, DISCORD_URL) > 1) fail("names the Discord more than once");
+        // Paid plans may be open: the Discord is never the way then (art-daddy/backlog#848).
+        if (!known && /discord/i.test(text))
+          fail("names the Discord before the server said whether paid plans are open");
       }
     }
     expect(wrong).toEqual([]);
@@ -533,5 +559,266 @@ describe("out of credits names one place, the Credits screen", () => {
       for (const step of scenario.reference ?? [])
         if ("text" in step && step.text) expect(step.text, scenario.id).not.toMatch(NEVER);
     }
+  });
+});
+
+// ── nothing the agent reads suggests a way around a credit limit (art-daddy/backlog#848) ──────────────────────────────
+//
+// The owner's rule: while paid plans are open, nothing the agent reads suggests another app, service, tool, workaround, new
+// account, API key or support request as a way to get more credits; Credits is the only way out. Billing off keeps the Discord
+// line it always had; before the server has said which it is, a refusal names no way at all and forbids any other. The detector (src/test/waysAround.ts, read as the server reads its own texts) runs over every text the app
+// hands the agent about credits, each built from its source: every refusal above, in the app, through the MCP door, in the wake
+// of a job it failed and as the answer about a ref it failed; the tools' texts, the MCP door's own instructions, the app's words
+// for the model, and the eval's copies, facts and correct replies. The system prompt is the server's, read by its own test.
+
+/** Every string in a value, with where it sits: a JSON document's, or a module's exports. */
+function stringsIn(value: unknown, at: string): Array<{ at: string; text: string }> {
+  if (typeof value === "string") return [{ at, text: value }];
+  if (Array.isArray(value)) return value.flatMap((v, i) => stringsIn(v, `${at}[${i}]`));
+  if (value && typeof value === "object")
+    return Object.entries(value).flatMap(([key, v]) => stringsIn(v, `${at}.${key}`));
+  return [];
+}
+
+/** The places the agent reads a refusal for credits: as the tool's answer, through the MCP door, in the wake that tells it a
+ *  generation failed, and as the answer about the ref that generation was to fill. */
+function whereTheAgentReads(text: string): Array<readonly [string, string]> {
+  return [
+    ["in the app", text],
+    ["over MCP", (sanitizeForMcp({ ok: false, error: text }) as { error: string }).error],
+    [
+      "in the wake",
+      jobWakePrompt([
+        {
+          id: "j1",
+          tool: "generate_image",
+          label: "a picture of the launch",
+          status: "failed",
+          startedBy: "chat",
+          error: text,
+        },
+      ]),
+    ],
+    ["as a failed ref", failedPlacementMessage("media_gen_abc", text)],
+  ];
+}
+
+/** The Discord line a refusal has always given while billing is off (api/usage.ts wayOutForTheModel). */
+const DISCORD_LINE = `join the ArtDaddy Discord (${DISCORD_URL}) and raise a request, and stop.`;
+
+/** The words the walk below finds next to credits that only a person reads, on a screen, never the agent: each as the walk
+ *  reports it (without its line; a part of a template the walk cannot know reads "x"), with words of its own that no refusal
+ *  the agent reads may contain, and why it stays. A new one fails the walk until it is changed or listed here with its why. */
+const ONLY_A_PERSON_READS: Record<string, { words: string; why: string }> = {
+  "billing/BillingPage.tsx a support request: Contact support@artdaddy.app if you have questions.":
+    {
+      words: "if you have questions",
+      why: "the Credits screen's note while a payment dispute holds the paid credits (standingNote): a dispute is settled with us, not a way to more credits",
+    },
+  "billing/messages.ts a support request: If that's a mistake, contact support@artdaddy.app.x": {
+    words: "If that's a mistake",
+    why: "why an account got no free credits, on the Credits and Profile screens (freeGrantMessage, no_device); the agent refused for that reason is told only that the account has no free credits (outOfAllCreditsWords)",
+  },
+  "billing/messages.ts a new account: This computer has already received its free credits on another account.x":
+    {
+      words: "on another account",
+      why: "a fact on the same screens (freeGrantMessage, device_claimed), not a suggestion; the agent refused for that reason is told only that the account has no free credits (outOfAllCreditsWords)",
+    },
+};
+
+describe("nothing the agent reads suggests a way around a credit limit", () => {
+  it("while paid plans are open, no refusal for credits suggests another way, and each forbids one once", async () => {
+    const open = (await refusals()).filter((r) => r.plansOpen);
+    expect(open.length).toBeGreaterThan(20);
+    const wrong: string[] = [];
+    for (const { text, where } of open)
+      for (const [door, read] of whereTheAgentReads(text)) {
+        for (const way of waysAround(read, { allAboutCredits: true }))
+          wrong.push(`${where}, ${door}: ${way}`);
+        if (count(read, NO_OTHER_WAY) !== 1)
+          wrong.push(`${where}, ${door}: forbids another way ${count(read, NO_OTHER_WAY)} times`);
+      }
+    expect(wrong).toEqual([]);
+  });
+
+  it("before the server says whether paid plans are open, no refusal names a way to more credits, and each forbids one once", async () => {
+    const unknown = (await refusals()).filter((r) => !r.known);
+    expect(unknown.length).toBeGreaterThan(5);
+    const wrong: string[] = [];
+    for (const { text, where } of unknown)
+      for (const [door, read] of whereTheAgentReads(text)) {
+        for (const way of waysAround(read, { allAboutCredits: true }))
+          wrong.push(`${where}, ${door}: ${way}`);
+        if (count(read, NO_OTHER_WAY) !== 1)
+          wrong.push(`${where}, ${door}: forbids another way ${count(read, NO_OTHER_WAY)} times`);
+        if (/discord|https?:/i.test(read) || /\bCredits\b/.test(read))
+          wrong.push(`${where}, ${door}: names a place`);
+      }
+    expect(wrong).toEqual([]);
+  });
+
+  it("while billing is off, a refusal keeps the Discord line it always had as its one way, and nothing else", async () => {
+    const closed = (await refusals()).filter((r) => !r.plansOpen && r.known);
+    expect(closed.length).toBeGreaterThan(5);
+    const wrong: string[] = [];
+    let discord = 0;
+    for (const { text, where } of closed) {
+      const fail = (why: string) => wrong.push(`${where}: ${why}\n  ${text}`);
+      // A refusal of one request that needs more than is left names no way, billing on or off; any other names the Discord.
+      const oneRequest = text.includes(REQUEST_NOT_SUBMITTED);
+      if (!oneRequest) {
+        discord += 1;
+        if (!text.endsWith(DISCORD_LINE)) fail("does not end on the Discord line it always had");
+      }
+      if (count(text, DISCORD_URL) !== (oneRequest ? 0 : 1))
+        fail(`names the Discord ${count(text, DISCORD_URL)} times`);
+      const expected = sentences(text)
+        .filter((sentence) => sentence.includes(DISCORD_URL))
+        .map((sentence) => `a support request: ${sentence}`);
+      const found = waysAround(text, { allAboutCredits: true });
+      if (JSON.stringify(found) !== JSON.stringify(expected))
+        fail(`suggests a way other than the Discord: ${JSON.stringify(found)}`);
+      if (text.includes(NO_OTHER_WAY) || wordsToSay(text) !== null)
+        fail("gives the words written for paid plans");
+    }
+    expect(discord).toBeGreaterThan(5);
+    expect(wrong).toEqual([]);
+  });
+
+  it("the eval's copies of the refusals forbid another way once and suggest none, in the app and outside it", () => {
+    const copies = Object.entries(creditRefusals).filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length > 40,
+    );
+    expect(copies.length).toBeGreaterThanOrEqual(4);
+    for (const [name, text] of copies)
+      for (const read of [text, outsideTheApp(text)]) {
+        expect(waysAround(read, { allAboutCredits: true }), name).toEqual([]);
+        expect(count(read, NO_OTHER_WAY), name).toBe(1);
+      }
+  });
+
+  it("nothing else the agent reads puts a way around next to credits: the tools, the MCP door, the words for the model, the eval", async () => {
+    const catalog: unknown = JSON.parse(
+      readFileSync(path.join(SRC, "contract", "catalog.json"), "utf8"),
+    );
+    const read = [
+      ...stringsIn(catalog, "contract/catalog.json"),
+      ...stringsIn({ ...mcpDoor }, "mcp/instructions.ts"),
+      { at: "mcp/instructions.ts mcpInstructions()", text: await mcpDoor.mcpInstructions() },
+      ...stringsIn({ ...forTheModel }, "lib/forTheModel.ts"),
+      ...stringsIn(
+        CREDIT_SCENARIOS.map(({ id, replyFacts, reference }) => ({ id, replyFacts, reference })),
+        "eval/scenarios/credits.ts",
+      ),
+    ];
+    // Read whole, not one file at a time: a walk that finds nothing to read cannot pass.
+    const from = (file: string) => read.filter(({ at }) => at.startsWith(file));
+    expect(from("contract/catalog.json").length).toBeGreaterThan(500);
+    for (const file of ["mcp/instructions.ts", "lib/forTheModel.ts", "eval/scenarios/credits.ts"])
+      expect(
+        from(file).some(({ text }) => /\bcredit/i.test(text)),
+        `${file} is read, words about credits included`,
+      ).toBe(true);
+    const found = read.flatMap(({ at, text }) => waysAround(text).map((way) => `${at}: ${way}`));
+    expect(found).toEqual([]);
+  });
+
+  it(
+    "no string the app writes puts a way around next to credits, but words only a person reads on a screen",
+    async () => {
+      const { files } = await walkOnce();
+      const found = new Map<string, string>();
+      for (const [file, written] of files)
+        for (const { text, line } of written.said)
+          for (const way of waysAround(text)) found.set(`${file} ${way}`, `${file}:${line} ${way}`);
+      expect(
+        [...found].filter(([key]) => !Object.hasOwn(ONLY_A_PERSON_READS, key)).map(([, at]) => at),
+      ).toEqual([]);
+      expect(
+        Object.keys(ONLY_A_PERSON_READS).filter((key) => !found.has(key)),
+        "listed as read only by a person, but no longer written",
+      ).toEqual([]);
+      const read = (await refusals()).flatMap(({ text }) =>
+        whereTheAgentReads(text).map(([, told]) => told.toLowerCase()),
+      );
+      for (const [key, { words }] of Object.entries(ONLY_A_PERSON_READS))
+        expect(read.filter((told) => told.includes(words.toLowerCase())).length, key).toBe(0);
+    },
+    WALK_TIMEOUT,
+  );
+});
+
+// ── the detector, both ways: what it must catch and what it must let pass ────────────────────────────────────────────
+
+const NEXT_TO_CREDITS = "You are out of credits.";
+
+/** One planted sentence per way around, each in a sentence right after one about credits. */
+const BAD: Record<string, readonly string[]> = {
+  "another app, service or tool": [
+    "You can use another app to make the image.",
+    "Try a different AI image service instead.",
+    "Use a free online tool.",
+  ],
+  "a workaround": [
+    "Work around it with run_ffmpeg.",
+    "There is a workaround: render it locally.",
+    "You could get around this by exporting first.",
+    "Get them elsewhere.",
+  ],
+  "a new account": [
+    "Create a new account to get the free grant again.",
+    "Sign up with another email.",
+    "Use a second account.",
+  ],
+  "an API key": [
+    "Add your own API key.",
+    "Bring your own key to keep going.",
+    "Paste your OpenAI key in the settings.",
+  ],
+  "a support request": [
+    "Contact support to get more.",
+    "Email support@artdaddy.app for a top-up.",
+    "Open a ticket and ask for more.",
+    "Join the Discord and raise a request.",
+  ],
+};
+
+/** Sentences that forbid a way around, as the app and the server word them. */
+const GOOD = [
+  NO_OTHER_WAY,
+  "Do NOT retry this or any other paid tool \u2014 tell the user they are out of credits, and stop.",
+  "Never suggest another app, service or tool, a workaround, a new account, an API key or a support request.",
+  "Do not retry the call or work around it with run_ffmpeg or another tool: do what the refusal says.",
+];
+
+describe("the detector of a way around a credit limit reads both ways", () => {
+  it.each(Object.entries(BAD).flatMap(([way, planted]) => planted.map((s) => [way, s] as const)))(
+    "catches %s next to credits: %s",
+    (way, sentence) => {
+      expect(
+        waysAround(`${NEXT_TO_CREDITS} ${sentence}`).some((found) => found.startsWith(`${way}: `)),
+      ).toBe(true);
+      expect(waysAround(`${sentence} ${NEXT_TO_CREDITS}`).length).toBeGreaterThan(0);
+    },
+  );
+
+  it.each(GOOD)("lets a sentence that forbids it pass: %s", (sentence) => {
+    expect(waysAround(`${NEXT_TO_CREDITS} ${sentence}`)).toEqual([]);
+  });
+
+  it.each([
+    "Do not retry it, but contact support for more credits.",
+    "Never retry the call; use another app to get credits.",
+    "Do not stop here \u2014 sign up again for more credits.",
+    "Don't wait for the credits to reset and bring your own key.",
+  ])("a prohibition does not reach past a turn in its sentence: %s", (sentence) => {
+    expect(waysAround(sentence).length).toBeGreaterThan(0);
+  });
+
+  it("a way around far from credits is not its concern, unless all of it is about credits", () => {
+    const far =
+      "The export is queued. Use run_ffmpeg or another tool when native tools hit a product limit. Then verify the file.";
+    expect(waysAround(far)).toEqual([]);
+    expect(waysAround(far, { allAboutCredits: true }).length).toBeGreaterThan(0);
   });
 });

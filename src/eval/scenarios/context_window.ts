@@ -244,7 +244,7 @@ export function tastingChat(): PriorTurn[] {
   ];
 }
 
-const tastingSeed = (): Timeline =>
+export const tastingSeed = (): Timeline =>
   timeline([
     vtrack(
       "v1",
@@ -262,7 +262,7 @@ const wordsIn = (s: string): string[] =>
 
 /** What the export draws of each text clip: its words, the first frame it is on screen, and the colour each part of
  *  its text is drawn in (a run of its own look, or a word its emphasis recolours). */
-function textDrawn(tl: Timeline): { words: string[]; first: number; colours: string[] }[] {
+export function textDrawn(tl: Timeline): { words: string[]; first: number; colours: string[] }[] {
   const plan = resolveRenderPlan(toSecondsView(tl));
   return plan.clips.flatMap((pc) => {
     const text = pc.kind === "text" ? pc.text : null;
@@ -307,7 +307,7 @@ function expectBrandTitle(tl: Timeline): void {
 }
 
 /** The long chat was compacted once, with a summary, and the request was answered from it. */
-function expectCompactedOnce(trace: Trace): void {
+export function expectCompactedOnce(trace: Trace): void {
   const ran = trace.compactions ?? [];
   const what = ran.map((c) => `${c.outcome}${c.method ? ` (${c.method})` : ""}`).join(", ");
   assert(

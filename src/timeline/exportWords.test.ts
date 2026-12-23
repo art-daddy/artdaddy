@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
 import { EXPORT_REASON_CODES, reasonOfError } from "../api/exportReason";
-import { EXPORT_CHIPS, EXPORT_MODE_REASONS } from "../api/exportVocabulary";
+import { EXPORT_MODE_REASONS } from "../api/exportVocabulary";
 import {
   ENCODER_FAILURE_LOG,
   ENCODER_FAILURE_PIECES,
@@ -10,6 +10,7 @@ import {
   FAILURE_TEXTS,
   REASONS_WITHOUT_TEXT,
 } from "../test/failureTexts";
+import { CHIP_MAKERS } from "./exportEncoder";
 import { totalExpectation, type Expectation } from "./exportOptions";
 import type { BusyPart } from "./exportActivity";
 import { NO_TIME_LEFT, type TimeLeft } from "./exportTimeLeft";
@@ -443,7 +444,7 @@ describe("the encoder an export runs on, in words", () => {
   // The rule over the whole vocabulary of reasons (the list the report is cleaned against), so a reason added later is held to it too: only a job that says the chip was chosen for a long export is told it saves time.
   it("says the graphics chip saves time for the reason over_minute alone: every reason of the vocabulary, every maker", () => {
     expect(EXPORT_MODE_REASONS).toContain("chip_default");
-    for (const chip of EXPORT_CHIPS)
+    for (const chip of CHIP_MAKERS)
       for (const reason of EXPORT_MODE_REASONS) {
         const line = describeEncoder(chip, reason);
         expect(line, `${chip} ${reason}`).toMatch(/^Using your graphics chip/);

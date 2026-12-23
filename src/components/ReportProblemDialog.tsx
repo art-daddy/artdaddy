@@ -68,7 +68,7 @@ export default function ReportProblemDialog({
         <h1 id="report-problem-title" className="text-lg font-semibold tracking-tight">
           Report a problem
         </h1>
-        <p className="mt-2 text-sm text-neutral-400">
+        <p className="for-person mt-2">
           Tell us what went wrong. We&apos;ll include this chat&apos;s transcript and your timeline
           (no media files) so we can reproduce it.
         </p>
@@ -84,7 +84,7 @@ export default function ReportProblemDialog({
           className="mt-4 w-full resize-y rounded-md border border-neutral-700 bg-neutral-950 px-3 py-2 text-sm text-neutral-100 placeholder:text-neutral-600 focus:border-accent focus:outline-none disabled:opacity-50"
         />
         {failed && (
-          <p role="alert" className="mt-2 text-xs text-red-300">
+          <p role="alert" className="for-person mt-2 border-l-2 border-red-400 pl-2">
             Couldn&apos;t reach the server. Your note is still here — try again.
           </p>
         )}

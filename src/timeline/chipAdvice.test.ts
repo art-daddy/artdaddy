@@ -242,9 +242,11 @@ describe("the two hints, over every combination of what the app reads", () => {
       .filter((a) => a.maker === "nvidia" && FAILED_IN_THE_ENCODER.includes(a.result))
       .map((a) => nvidiaDriverUnits(a.driver))
       .filter((units): units is number => units !== null && units < NVIDIA_MIN_DRIVER * 100);
+  // The line names the AMD or NVIDIA graphics the app sees, so a Mac's own chip alone gives none (a Mac never reads the processor's
+  // name either). Before the Mac's chip, "some adapter and none Intel" was the same rule.
   const intelWanted = (adapters: readonly Adapter[], processor: string | null) =>
     hasIntelGraphics(processor) &&
-    adapters.length > 0 &&
+    adapters.some((a) => a.maker === "amd" || a.maker === "nvidia") &&
     adapters.every((a) => a.maker !== "intel");
 
   it("shows the NVIDIA line exactly for an NVIDIA chip that failed its test in the encoder with a driver below 610, and no other line for it", () => {
@@ -336,6 +338,15 @@ describe("the two hints, over every combination of what the app reads", () => {
         expect(advice, label).toEqual({ kind: "intel_graphics", text: intelLine(seen) });
       }
     expect(shown).toBe(3 * 1); // one Intel processor with graphics, with an AMD, an NVIDIA or both seen
+  });
+
+  it("says nothing on a Mac: its own chip gives no line, whatever its test said and whatever the processor (art-daddy/backlog#597)", () => {
+    for (const result of RESULTS)
+      for (const processor of PROCESSORS)
+        expect(
+          chipAdvice({ adapters: [{ maker: "apple", driver: "15.7.3", result }], processor }),
+          `${result} / ${processor}`,
+        ).toBeNull();
   });
 
   it("shows the named rows and no others: i7-6700, i5-12400F, i7-13700KF, a Xeon and a Ryzen, next to an NVIDIA chip that passed", () => {

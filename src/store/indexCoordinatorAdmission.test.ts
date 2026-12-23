@@ -75,6 +75,7 @@ const makeRunner = async () => runner as Any;
 const store = (): Any => ({
   projectDir: "C:/p",
   listClips: vi.fn(async () => []),
+  readClips: vi.fn(async () => []),
   resolveRef: vi.fn(async (r: string) => (/^[A-Za-z]:\//.test(r) ? r : `C:/p/${r}`)),
   offlineMedia: vi.fn(async () => null),
 });
