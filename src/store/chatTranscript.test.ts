@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { CONTINUE_PROMPT } from "../agent/cutReply";
 import {
   buildRequests,
   isRestoreRecord,
@@ -482,6 +483,22 @@ describe("restoreOffer", () => {
         expect(restoreOffer(record, turns)).toBeNull();
         expect(restoreOffer(null, turns)).toBeNull();
       }
+    });
+
+    // "Continue" under a reply cut at its length limit is a message the app writes, but the person pressed it, and it
+    // carries on the reply the restore left last: brought back, the hidden turns would come between that reply and the
+    // rest of it. It ends the way back as the person's own message does.
+    it("ends at the Continue the person pressed, as at their own message; a restore made after one is still offered", () => {
+      const pressed = app("k", { userText: CONTINUE_PROMPT });
+      for (const turns of [
+        [shown("a"), hidden("b"), hidden("c"), pressed],
+        [shown("a"), hidden("b"), hidden("c"), app("j"), pressed],
+        [shown("a"), hidden("b"), hidden("c"), pressed, app("j")],
+      ]) {
+        expect(restoreOffer(record, turns)).toBeNull();
+        expect(restoreOffer(null, turns)).toBeNull();
+      }
+      expect(restoreOffer(record, [shown("a"), pressed, hidden("b"), hidden("c")])).toBe(record);
     });
 
     // A summary made in the app's turn was made without the hidden turns, and the model reads only what comes after the

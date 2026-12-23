@@ -68,6 +68,7 @@ vi.mock("../timeline/engine", async (importOriginal) => ({
 }));
 
 import { inferRoundStreaming } from "../agent/api";
+import { CONTINUE_PROMPT, turnToContinue } from "../agent/cutReply";
 import { storeForProject } from "../lib/desktop";
 import { replaceTimeline } from "../timeline/engine";
 import { buildPlayheadMention } from "../timeline/mentions";
@@ -1544,6 +1545,82 @@ describe("Undo restore", () => {
         expect(await chatState().undoRestore()).toBe(true);
         expect(liveTimeline()).toEqual(tl("t3"));
         expect(turnIds()).toEqual([...ids, job]);
+      });
+
+      // "Continue" under a reply cut at its length limit (art-daddy/artdaddy#247) is held the same way. It was pressed for
+      // the reply the restore left last; once Undo restore has brought the hidden turns back that reply is not the last
+      // any more, and a press taken during the wait would have put the rest of it after them.
+      describe("Continue under a reply cut at its length limit", () => {
+        /** "one" is cut at its length limit, "two" and "three" follow, the chat goes back to before "two", and Undo
+         *  restore starts and waits; Continue, pressed during the wait, is not taken. */
+        async function pressedDuringTheWait() {
+          await chatState().send("one");
+          useEditor.setState({ timeline: tl("t1") });
+          emit("text", { text: "The plan: the hook, then", finish_reason: "max_output_tokens" });
+          emit("turn_done", sessionState());
+          await flush();
+          await say("two", tl("t2"));
+          await say("three", tl("t3"));
+          const ids = turnIds();
+          await chatState().restoreTo(ids[1]);
+          expect(turnToContinue(chatState().turns)?.id).toBe(ids[0]);
+          let putBack!: (written: boolean) => void;
+          const outcome = new Promise<boolean>((resolve) => (putBack = resolve));
+          vi.mocked(replaceTimeline).mockImplementationOnce(async (_store, timeline) => {
+            const written = await outcome;
+            if (written) useEditor.setState({ timeline });
+            return written;
+          });
+          const undoing = chatState().undoRestore();
+          letGo.push(async () => {
+            putBack(false);
+            await undoing.catch(() => undefined);
+          });
+          expect(vi.mocked(replaceTimeline).mock.lastCall?.[1]).toEqual(tl("t3")); // it is waiting
+          h.runnerStart.mockClear();
+
+          await chatState().continueReply();
+          expect(h.runnerStart).not.toHaveBeenCalled();
+          expect(turnIds()).toEqual(ids);
+          return { ids, putBack, undoing };
+        }
+
+        it("is not taken during the wait; once the hidden turns are back it is not on offer", async () => {
+          const { ids, putBack, undoing } = await pressedDuringTheWait();
+          putBack(true);
+          expect(await undoing).toBe(true);
+          expect(liveTimeline()).toEqual(tl("t3"));
+          expect(turnIds()).toEqual(ids);
+          expect(chatState().turns.map((t) => Boolean(t.undone))).toEqual([false, false, false]);
+          // The cut reply is not the last any more: Continue is not on offer, and a press now sends nothing.
+          expect(turnToContinue(chatState().turns)).toBeNull();
+          await chatState().continueReply();
+          expect(h.runnerStart).not.toHaveBeenCalled();
+        });
+
+        it("is taken when pressed again after a wait that did not put the timeline back, and moves the chat on", async () => {
+          const { ids, putBack, undoing } = await pressedDuringTheWait();
+          putBack(false);
+          expect(await undoing).toBe(false);
+          expect(chatState().restored).toMatchObject({ turnId: ids[1] });
+          expect(turnToContinue(chatState().turns)?.id).toBe(ids[0]);
+
+          await chatState().continueReply();
+          expect(h.runnerStart).toHaveBeenCalledTimes(1);
+          expect(chatState().turns.at(-1)).toMatchObject({
+            system: true,
+            userText: CONTINUE_PROMPT,
+          });
+          emit("text", { text: "the music last." });
+          emit("turn_done", sessionState());
+          await flush();
+          // Pressed, it is the person's: the way back is gone, on screen and on disk.
+          expect(chatState().restored).toBeNull();
+          expect(openFile().restore).toBeUndefined();
+          expect(await chatState().undoRestore()).toBe(false);
+          const hidden = chatState().turns.filter((t) => t.undone);
+          expect(hidden.map((t) => t.id)).toEqual(ids.slice(1));
+        });
       });
     });
   });

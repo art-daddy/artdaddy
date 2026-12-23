@@ -78,7 +78,7 @@ import { buildPlayheadMention } from "../timeline/mentions";
 import { render } from "@testing-library/react";
 import { createElement } from "react";
 import { resetHistoryModeSupport, useChat } from "./chat";
-import type { Turn } from "./chatTranscript";
+import { restoreOffer, type Turn } from "./chatTranscript";
 import { useEditor } from "./editor";
 import { JOB_WAKE_LEAD } from "./jobNotes";
 import {
@@ -2153,6 +2153,43 @@ describe("Continue under a reply cut at its length limit", () => {
     expect(await useChat.getState().restoreTo(continued, { confirmed: true })).toBeNull();
     expect(useChat.getState().turns.find((t) => t.id === continued)?.undone).toBe(true);
     expect(turnToContinue(useChat.getState().turns)?.id).toBe(cutId);
+  });
+
+  // Where art-daddy/artdaddy#247 meets art-daddy/artdaddy#288: the app's own turns leave Undo restore on offer (a finished
+  // job's does), and Continue is a message the app writes. But the person pressed it, and it carries on the reply a
+  // restore left last: Undo restore would bring the hidden turns back between that reply and the rest of it. Continue
+  // moves the chat on past the restore as the person's own message does, and the chat reopened agrees.
+  it("ends Undo restore as the person's own message does, also in the chat reopened", async () => {
+    const cutId = await cutAfterATool();
+    script = [textRound("Sure, the music first.", 62_000)];
+    await useChat.getState().send("Do the music first.");
+    const music = lastTurn().id;
+    expect(await useChat.getState().restoreTo(music, { confirmed: true })).toMatchObject({
+      text: "Do the music first.",
+    });
+    const offered = () => restoreOffer(useChat.getState().restored, useChat.getState().turns);
+    const shownIds = () => {
+      const { turns } = useChat.getState();
+      return turns.filter((t) => !t.undone).map((t) => t.id);
+    };
+    expect(offered()).toMatchObject({ turnId: music });
+    expect(turnToContinue(useChat.getState().turns)?.id).toBe(cutId);
+
+    script = [textRound(REST, 63_000)];
+    await useChat.getState().continueReply();
+    const continued = lastTurn();
+    expect(continued).toMatchObject({ system: true, userText: CONTINUE_PROMPT, status: "done" });
+    expect(texts(continued.parts)).toEqual([REST]);
+    expect(offered()).toBeNull();
+    expect((writes().at(-1) as Any).restore).toBeUndefined();
+    expect(await useChat.getState().undoRestore()).toBe(false);
+    expect(shownIds().slice(-2)).toEqual([cutId, continued.id]);
+
+    await reopenLast();
+    expect(offered()).toBeNull();
+    expect(await useChat.getState().undoRestore()).toBe(false);
+    expect(shownIds().slice(-2)).toEqual([cutId, continued.id]);
+    expect(useChat.getState().turns.find((t) => t.id === music)?.undone).toBe(true);
   });
 
   // Review round 1 of art-daddy/artdaddy#247, F2: the person marks the playhead for the message they are writing, then

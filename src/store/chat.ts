@@ -99,6 +99,7 @@ import {
   buildRequests,
   inputReadNow,
   lastKeptTimeline,
+  leavesRestoreOpen,
   requestsForHistory,
   restoreOffer,
   transcriptForRound,
@@ -2063,10 +2064,11 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         error: null,
         compactionNote: null,
         // A message the person sends moves the chat on: what a Restore Checkpoint hid is gone for good, and so is the way
-        // back. The app's own turn (a background job that finished) does not: Undo restore still brings the hidden turns
-        // back, this turn after them (restoreOffer). A question about going back closes either way: it was asked about
-        // the timeline as it stood before this turn, which may change it.
-        restored: opts?.system ? s.restored : null,
+        // back. The app's own turn about a finished job does not: Undo restore still brings the hidden turns back, this
+        // turn after them (restoreOffer). "Continue" under a cut reply does, as the person's message: they pressed it
+        // (leavesRestoreOpen). A question about going back closes either way: it was asked about the timeline as it stood
+        // before this turn, which may change it.
+        restored: leavesRestoreOpen(turn) ? s.restored : null,
         rewind: null,
       }));
       // Persist BEFORE any tool can run. `checkpoint` is the timeline as it stands
@@ -2231,6 +2233,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     },
 
     continueReply: async () => {
+      // Not while an Undo restore puts the timeline back, as approve: the press was for the reply the restore left last,
+      // and the turns it brings back would come between that reply and the rest of it.
+      if (undoRestoreWaits) return;
       // The same way in as a finished job's wake: a message of the app's own, so the chat shows a note, never these
       // words as the person's. It carries what earlier turns still owe, as every message does, and runs no call again.
       if (get().pending?.length || !turnToContinue(get().turns)) return;

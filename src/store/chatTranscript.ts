@@ -12,6 +12,7 @@ import {
   isCutReply,
   type CompactionRequest,
 } from "../agent/compaction";
+import { isContinuePrompt } from "../agent/cutReply";
 import type { RoundInput, ToolResultItem } from "../agent/types";
 import type { Mention } from "../timeline/mentions";
 import type { Timeline } from "../timeline/model";
@@ -81,17 +82,25 @@ function summarizes(turn: Turn): boolean {
   });
 }
 
+/** Whether a turn leaves a Restore Checkpoint's way back open when it comes after the hidden turns: only the app's own
+ *  turn about a finished job does. The person's own message moves the chat on, and so does "Continue" under a reply cut
+ *  at its length limit, though the app writes its words: the person pressed it, and it carries on the reply the restore
+ *  left last, which the hidden turns, brought back, would come between. */
+export function leavesRestoreOpen(turn: Pick<Turn, "system" | "userText">): boolean {
+  return Boolean(turn.system) && !isContinuePrompt(turn.userText);
+}
+
 /** The turns hidden at the chat's end, from `start` up to (not including) `end`; `start` is -1 when there are none. Only
  *  those can come back. A message the person sends after a restore moves the chat on, and what it hid is then gone for
- *  good. The app's own turns after them (a background job that finished) are not the person's and do not: `end` is
- *  before them, and Undo restore brings the hidden turns back before them. An app's turn holding a summary in force
+ *  good. The app's own turns about a finished job after them are not the person's and do not (leavesRestoreOpen): `end`
+ *  is before them, and Undo restore brings the hidden turns back before them. An app's turn holding a summary in force
  *  ends the way back as a message does: the summary was made without the hidden turns, and the model reads only what
  *  comes after it. */
 function hiddenEnd(turns: readonly Turn[]): { start: number; end: number } {
   let end = turns.length;
   while (end > 0) {
     const t = turns[end - 1];
-    if (!t.system || t.undone || summarizes(t)) break;
+    if (!leavesRestoreOpen(t) || t.undone || summarizes(t)) break;
     end -= 1;
   }
   let start = -1;
@@ -108,8 +117,8 @@ function hiddenEnd(turns: readonly Turn[]): { start: number; end: number } {
  *  on top of (`prev`), and so on. With no such record, the first hidden turn on its own, with the timeline it ended on
  *  (or, when it never recorded an end, the one the next hidden turn began on): an older build's composer Undo hid turns
  *  one at a time and kept no record, and its Redo brought them back the same way. A turn that never replaced the
- *  timeline brings nothing back but itself. The app's own turns after the hidden ones stay where they are, after them
- *  (see hiddenEnd). */
+ *  timeline brings nothing back but itself. The app's own turns about a finished job after the hidden ones stay where they
+ *  are, after them (see hiddenEnd). */
 export function restoreOffer(
   record: RestoreRecord | null | undefined,
   turns: readonly Turn[],
