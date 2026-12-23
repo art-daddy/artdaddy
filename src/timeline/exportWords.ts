@@ -2,6 +2,7 @@
 // card, the assistant's export list and the tests all say the same thing, and a number that is not a
 // number never reaches a sentence.
 import { reasonOfError, type ExportReasonCode } from "../api/exportReason";
+import { CHIP_ROW_NOTES } from "./chipRow";
 import { CHIP_MAKERS, type ModeReason } from "./exportEncoder";
 import {
   describeExportSize,
@@ -436,6 +437,8 @@ export function describeDialogProgress(
     /** What the rule says of the job's own feed (exportTimeLeft.ts), read only where `own` is not there. */
     readonly timeLeft: TimeLeft;
     readonly speed: number;
+    /** The export waits for a test of this PC's graphics chip before it is queued (the job's own, store/exportJob.ts). */
+    readonly checkingChip?: boolean;
   },
   now: number,
 ): DialogProgress {
@@ -453,7 +456,9 @@ export function describeDialogProgress(
   const fraction = unitOrNull(view.fraction);
   return {
     status: !rendering
-      ? "Preparing…"
+      ? view.checkingChip
+        ? CHIP_ROW_NOTES.checking
+        : "Preparing…"
       : fraction === null
         ? "Starting…"
         : `${Math.round(fraction * 100)}%`,

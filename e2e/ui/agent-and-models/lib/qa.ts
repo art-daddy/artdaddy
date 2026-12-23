@@ -219,13 +219,17 @@ export class AgentRig {
     await expect(this.contextDetails).toHaveCount(0);
   }
 
-  /** The "⟲ Restore Checkpoint" above the message `text` in the chat (every message sent with a project
-   *  open has one). */
-  checkpointOf(text: string): Locator {
+  /** The turn of the message `text` in the chat: the message, its Restore Checkpoint and the reply under it (every
+   *  message sent with a project open has a checkpoint). */
+  turnOf(text: string): Locator {
     return this.pane
       .getByText(text, { exact: true })
-      .locator("xpath=ancestor::div[.//button[contains(., 'Restore Checkpoint')]][1]")
-      .getByRole("button", { name: "Restore Checkpoint" });
+      .locator("xpath=ancestor::div[.//button[contains(., 'Restore Checkpoint')]][1]");
+  }
+
+  /** The "⟲ Restore Checkpoint" above the message `text` in the chat. */
+  checkpointOf(text: string): Locator {
+    return this.turnOf(text).getByRole("button", { name: "Restore Checkpoint" });
   }
 
   /** "Undo restore", in the bar above the box from a Restore Checkpoint until the next message. */

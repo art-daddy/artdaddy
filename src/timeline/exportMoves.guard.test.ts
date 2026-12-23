@@ -79,7 +79,13 @@ describe("the one loop that starts an export again where the person chose", () =
     expect(start, "the registry's door is in exportItems.ts").toBeGreaterThanOrEqual(0);
     expect(end, "the loop's own tool follows it").toBeGreaterThan(start);
     const door = items.slice(start, end);
-    expect(door.match(/\bexportTool\(args, /g)).toHaveLength(2);
+    // An outside assistant's call is held as preparing by the door itself (exportPreparation.ts), so that branch runs the tool's
+    // body (`runExport`) under its own hold, and the tool holds every other call and runs the same body.
+    expect(door.match(/\bexportTool\(args, /g)).toHaveLength(1);
+    expect(door.match(/\brunExport\(args, /g)).toHaveLength(1);
+    const body = items.indexOf("async function runExport(");
+    expect(body, "the tool's body follows the tool").toBeGreaterThan(end);
+    expect(items.slice(end, body).match(/\brunExport\(args, /g)).toHaveLength(1);
     expect(door).not.toMatch(
       /\b(exportTimelineTool|exportItemsTool|submitExports?|runWithMoves)\b/,
     );

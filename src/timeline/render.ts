@@ -142,6 +142,7 @@ import {
   type LeanProbeRequest,
 } from "./leanOptions";
 import { PROBE_DEADLINE_MS, probeLean } from "./leanProbe";
+import { dipColourLayer, transitionMask, type TransitionMask } from "./leanTransitions";
 import {
   MAKE_DEADLINE_MS,
   READ_DEADLINE_MS,
@@ -445,9 +446,9 @@ function curveStr(v: unknown): string | null {
 /** Static colour grade -> ffmpeg filters (mirrors renderer.py::_parse_color for
  *  the common knobs). Values are used in ffmpeg's native ranges. Primaries, then
  *  levels, colour wheels, tone curves, and a LUT last (on top of the grade). Each
- *  one leaves an opaque alpha plane opaque, so a glowing zoom with a grade may take
- *  the lean mask (`VRec.preAlphaOpaque`; glowZoom.smoke.e2e.ts renders every knob
- *  against the `geq`). */
+ *  one leaves an opaque alpha plane opaque, so a glowing zoom with a grade takes
+ *  the lean mask's plain merge (`VRec.preAlphaOpaque`; glowZoom.smoke.e2e.ts renders
+ *  every knob against the `geq`). */
 function colorFilters(color: unknown): string[] {
   if (!color || typeof color !== "object") return [];
   const c = color as Record<string, unknown>;
@@ -539,7 +540,8 @@ function colorFilters(color: unknown): string[] {
  *  at its own size (FrameWindow `composite`) scales every size in pixels by: the blur's radius, the sharpen and clarity
  *  kernels (odd, 3 at the least) and denoise's spatial strengths (its temporal ones stay). 1, an export's, leaves every
  *  filter as it always was. `keepsOpaque`: every filter is one written here that leaves an opaque alpha plane opaque
- *  (glowZoom.smoke.e2e.ts renders each against the `geq`), so a glowing zoom may take the lean mask (art-daddy/backlog#739).
+ *  (glowZoom.smoke.e2e.ts renders each against the `geq`), so a glowing zoom's lean mask takes the plain merge (art-daddy/backlog#739);
+ *  otherwise it merges through a darken blend that keeps the alpha the bloom carries (art-daddy/backlog#867).
  *  Grain's `noise` grains the alpha plane, a chroma key writes it, and a custom effect is the agent's text, which can do
  *  either whatever filter it names. `customs` gets the index in `filters` of each `custom` effect's text. */
 function effectFilters(
@@ -1253,7 +1255,8 @@ interface VRec {
   posCenter: boolean;
   preAlpha: string[];
   /** Every filter of `preAlpha` is one the builder wrote and knows leaves an opaque alpha plane opaque (`colorFilters`, `effectFilters`): only then
-   *  may a glowing zoom take the lean mask, which replaces the alpha its bloom carries (art-daddy/backlog#739). */
+   *  does a glowing zoom's lean mask replace the alpha its bloom carries (art-daddy/backlog#739); otherwise a darken blend keeps that alpha inside
+   *  the aperture (art-daddy/backlog#867). */
   preAlphaOpaque: boolean;
   /** The index in `preAlpha` of each `custom` effect's filter text, in order: a contained clip's bars go in before the first (art-daddy/backlog#771, onTheBox). */
   customs: readonly number[];
@@ -2965,6 +2968,7 @@ function buildSingleRenderCommandOnce(
           (lean ? opacityEnable(lean, leanTally, curve, drawn.first, drawn.end, fps) : ""),
       );
     }
+    let crossMask: TransitionMask | null = null;
     if (cross) {
       // The incoming clip's alpha over the CENTERED window [tin-leadIn, tin+leadIn]. `p` is the
       // shared progress 0->1 (clip((T-start)/dur,0,1), start=tin-leadIn) — the SAME curve the preview
@@ -3027,6 +3031,30 @@ function buildSingleRenderCommandOnce(
               )
             : ""),
       );
+      // art-daddy/backlog#772: the window's factor worked out on one row and merged into the alpha plane (leanTransitions.ts), where the shape is proven.
+      crossMask = lean
+        ? transitionMask({
+            lean,
+            stage: alpha,
+            path: inp.path,
+            toBox: pixels,
+            width: w,
+            height: h,
+            fps,
+            first: anchor + rel,
+            unproven:
+              Math.abs(r.speed - 1) > 1e-6 ||
+              sizeAnim !== null ||
+              !preAlphaIsLeanSafe(r.preAlpha) ||
+              !r.preAlphaOpaque ||
+              (!!inp.loop?.graph && inp.leanStill !== true) ||
+              inp.frozenFrame !== undefined ||
+              margin > 0 ||
+              !!r.shift ||
+              (fit === "contain" && r.cropExpr !== null),
+          })
+        : null;
+      if (crossMask) alpha.pop();
     }
     if (fadeExpr !== null)
       // Visual fade: multiply the alpha plane by the fade envelope over [tin, tout].
@@ -3034,7 +3062,7 @@ function buildSingleRenderCommandOnce(
         `geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*(${fadeExpr})'` +
           (lean ? fadeEnable(lean, leanTally, r.tin, r.tout, r.fadeIn, r.fadeOut, fps) : ""),
       );
-    let leanMask: { text: string } | null = null;
+    let leanMask: { text: string; fits: string } | null = null;
     if (coverAperture) {
       const boxWidth = r.sizeW !== undefined ? compileAnim(r.sizeW, "T", r.tin) : String(w);
       const boxHeight = r.sizeH !== undefined ? compileAnim(r.sizeH, "T", r.tin) : String(h);
@@ -3043,11 +3071,15 @@ function buildSingleRenderCommandOnce(
       const coverScale = `max((${targetWidth})/W,(${targetHeight})/H)`;
       const apertureWidth = `((${targetWidth})/(${coverScale}))`;
       const apertureHeight = `((${targetHeight})/(${coverScale}))`;
+      const aperture =
+        `geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*` +
+        `gte(X,(W-(${apertureWidth}))/2)*lt(X,(W+(${apertureWidth}))/2)*` +
+        `gte(Y,(H-(${apertureHeight}))/2)*lt(Y,(H+(${apertureHeight}))/2)'`;
       // Fix 1 (Phase 3a): the aperture as an exact mask stream merged FIRST into the alpha plane (leanMasks.ts), where the lean path is on and
       // the shape is proven; every other clip keeps today's per-pixel `geq` below, byte for byte.
       if (lean && preScale !== null) {
         const visible = framesOf(r.span, fps);
-        leanMask = leanZoomMask({
+        const mask = leanZoomMask({
           lean,
           tally: leanTally,
           budget: leanBudget,
@@ -3059,14 +3091,13 @@ function buildSingleRenderCommandOnce(
           from: rng ? Math.max(visible.first, rng.from) : visible.first,
           to: rng ? Math.min(visible.end, rng.to) : visible.end,
           // A turn runs after the alpha stage, on the masked picture (turnAndFit), so it does not keep a clip off the mask. Nor does a glow
-          // (art-daddy/backlog#739) over filters this builder wrote and knows keep an opaque alpha plane opaque (`preAlphaOpaque`): its bloom
-          // runs before the alpha stage, on the opaque picture, and keeps its size, its timestamps and its alpha. Over grain, a chroma key or a
-          // custom effect the alpha can arrive written (`noise` grains it, a custom `tmix` can dim it), the bloom carries it through and
-          // `alphamerge` would replace it, so such a glowing clip keeps today's `geq`.
+          // (art-daddy/backlog#739): its bloom runs before the alpha stage and keeps the picture's size and timestamps. Over grain or a custom effect
+          // the alpha can arrive written (`noise` grains it, a custom `tmix` can dim it) and the bloom carries it, which a replaced alpha plane would
+          // lose; such a glowing clip's mask merges through a darken blend that keeps it (below, art-daddy/backlog#867). A chroma key or any filter
+          // off the allow-list keeps today's `geq`, glow or not.
           unproven:
             dimConst ||
             !preAlphaIsLeanSafe(r.preAlpha) ||
-            (parseGlow(r.glow) !== null && !r.preAlphaOpaque) ||
             Math.abs(r.speed - 1) > 1e-6 ||
             r.cropExpr !== null ||
             r.flipH ||
@@ -3076,13 +3107,13 @@ function buildSingleRenderCommandOnce(
             margin > 0,
           glow: parseGlow(r.glow) !== null,
         });
+        if (mask) leanMask = { text: mask.text, fits: `eq(w,${mask.width})*eq(h,${mask.height})` };
       }
-      if (!leanMask)
-        alpha.push(
-          `geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*` +
-            `gte(X,(W-(${apertureWidth}))/2)*lt(X,(W+(${apertureWidth}))/2)*` +
-            `gte(Y,(H-(${apertureHeight}))/2)*lt(Y,(H+(${apertureHeight}))/2)'`,
-        );
+      // The mask was drawn for the size the probe read on the file's first frame; a recording that changes its frame size mid-stream reaches the merge
+      // at another size where the export is trimmed past the change (or runs across it, where ffmpeg rebuilds the graph). The merge takes the mask only
+      // while the picture has that size (timeline `w`/`h` are the picture link's); at any other size it passes the picture on and today's `geq`, in its
+      // place and off while the sizes match, cuts the aperture: the clip's alpha stage is then today's, filter for filter (art-daddy/backlog#965).
+      alpha.push(leanMask ? `${aperture}:enable='not(${leanMask.fits})'` : aperture);
     }
     if (rotationFilter && !zoom) alpha.push(rotationFilter);
     if (zoom && !rotationFilter) alpha.push(zoom);
@@ -3132,9 +3163,37 @@ function buildSingleRenderCommandOnce(
       // (opacity, crossfade, fade) must come after it, where it multiplies the aperture exactly as it multiplied the geq's 0 or 1. A turn comes after them all.
       // No bars on this path: the mask is a zooming cover box's (`coverAperture`) and the bars a contained box's that does not zoom, so `barsAfterGlow` is
       // empty here and a glow's bloom is the plain one.
-      chains.push(`${picture}${glow ? "" : ","}${alpha[0]}[leanpic${i}]`);
+      // Under a glow the bloom carries an alpha a filter before it may have written (grain, custom text: `preAlphaOpaque` false), which a replaced plane would
+      // lose: the mask merges into a copy, and a darken blend keeps the lower alpha of the two, the carried one inside the aperture (the mask is 255 there) and
+      // 0 outside, the geq's alpha(X,Y) times 0 or 1; its other planes copy the picture's (normal at opacity 1). Before the mask's first frame alphamerge
+      // passes the picture on, and the lower of two equal planes is that plane (art-daddy/backlog#867; glowZoom.smoke.e2e.ts renders it against the geq).
+      // The mask reaches the merge at the picture's size, whatever the picture's size turns out to be (alphamerge fails its whole export on two sizes): a
+      // `scale` reads that size from the picture's first frame (one frame, so it never waits for the picture to reach the mask's first frame, which in a
+      // streamed part comes later) and, at the size the mask was drawn for, passes each mask frame on as it is. At any other size the merge and the darken
+      // pass the picture on and the aperture `geq` cuts it (above; art-daddy/backlog#965).
+      const carry = glow !== null && !r.preAlphaOpaque;
+      chains.push(
+        carry
+          ? `${picture}${alpha[0]},split=3[leanpic${i}][leankeep${i}][leanref${i}]`
+          : `${picture}${glow ? "" : ","}${alpha[0]},split=2[leanpic${i}][leanref${i}]`,
+      );
       chains.push(`${leanMask.text}[leanmask${i}]`);
-      chains.push(finish(`[leanpic${i}][leanmask${i}]alphamerge`, false, alpha.slice(1)));
+      chains.push(`[leanref${i}]trim=end_frame=1[leansize${i}]`);
+      chains.push(`[leanmask${i}][leansize${i}]scale=w=rw:h=rh[leanfit${i}]`);
+      const merge = `[leanpic${i}][leanfit${i}]alphamerge=enable='${leanMask.fits}'`;
+      if (carry) {
+        chains.push(`${merge}[leanmasked${i}]`);
+        chains.push(
+          finish(`[leankeep${i}][leanmasked${i}]blend=c3_mode=darken`, false, alpha.slice(1)),
+        );
+      } else chains.push(finish(merge, false, alpha.slice(1)));
+    } else if (crossMask) {
+      // The transition's mask in its `geq`'s place, after the bars a glow left for last (their alpha is 0, and the darken merge keeps it 0).
+      chains.push(
+        `${picture}${glow ? "" : ","}${[...barsAfterGlow, alpha[0]].join(",")}[xfpic${i}]`,
+      );
+      chains.push(`${crossMask.mask}[xfmask${i}]`);
+      chains.push(finish(`[xfpic${i}][xfmask${i}]${crossMask.merge}`, false, alpha.slice(1)));
     } else {
       chains.push(finish(picture, glow !== null, [...barsAfterGlow, ...alpha]));
     }
@@ -3200,10 +3259,11 @@ function buildSingleRenderCommandOnce(
           dip.kind === "layer"
             ? `color=c=black:s=${cw}x${ch}:r=${fps}:d=${((dip.to - dip.from - 0.5) / fps).toFixed(6)},setpts=PTS+${dip.from}`
             : src("c=black");
-        lines.push(
+        const layer =
           `${source},format=rgba,` +
-            `geq=r='${dipRGB}':g='${dipRGB}':b='${dipRGB}':a='255*clip(2*(T-${dipStart})/${cross.durSec.toFixed(6)},0,1)'[dip${i}${suffix}]`,
-        );
+          `geq=r='${dipRGB}':g='${dipRGB}':b='${dipRGB}':a='255*clip(2*(T-${dipStart})/${cross.durSec.toFixed(6)},0,1)'[dip${i}${suffix}]`;
+        // art-daddy/backlog#772: the short layer's ramp on one row (leanTransitions.ts).
+        lines.push(...((dip.kind === "layer" && dipColourLayer(lean, layer)) || [layer]));
         const dipGate = frameGate(gateFirst, gateEnd, fps);
         lines.push(
           `[${under}][dip${i}${suffix}]overlay=x=0:y=0:enable='${dipGate}':eof_action=pass[dipov${i}${suffix}]`,
@@ -5222,13 +5282,14 @@ export async function unresolvedMediaBlockers(
  *  timeline, branding. Split from the encode so a submitted export still fails IN THE TURN
  *  that asked for it — a preflight error the agent only learns a minute later is useless.
  *  `routing` is given by the `export` tool for a whole-timeline deliverable: Quality or Fast is decided after the project is read and before the plan is built
- *  (`processor` says this is a start again on the processor, after the graphics chip failed). */
+ *  (`processor` says this is a start again on the processor, after the graphics chip failed; `again` that it is a start again at all, the card's Try
+ *  again or the app's own restart, whose wait for the chip's test is not the dialog's to say). */
 async function prepareRender(
   ctx: ClientToolContext,
   outPath: string,
   kind: "deliverable" | "working",
   options: ExportOptions = {},
-  routing?: { args: Args; processor: boolean },
+  routing?: { args: Args; processor: boolean; again?: boolean },
 ): Promise<
   | { ok: false; result: Result }
   | {
@@ -5250,6 +5311,7 @@ async function prepareRender(
     options,
     kind,
     routed?.quick ?? undefined,
+    routing && !routing.again ? chipWaitSaid(ctx) : undefined,
   );
   const built: ExportOptions = {
     ...options,
@@ -5350,18 +5412,30 @@ function requestOf(mode: ExportMode | undefined): ModeRequest {
   return mode === "fast" ? "fast" : mode === "quality" ? "full" : "auto";
 }
 
+/** An export started from the Export dialog says there while it waits for a chip's test before it is queued (art-daddy/backlog#750): the dialog's own job follows
+ *  it then, and the store keeps the words to that moment (store/exportJob.ts `saysCheckingChip`). The chat and MCP have no such line. Only the dialog's own
+ *  export is told (prepareRender): a Try again or the app's own restart reads as the menu here, as it does for the Mode row below (its context is the detached
+ *  one, with no chat turn), but it is another export, and its wait must neither set nor clear the dialog's words. */
+function chipWaitSaid(ctx: ClientToolContext): ((waiting: boolean) => void) | undefined {
+  return exportVia(ctx) === "menu"
+    ? (waiting) => useExportJob.getState().setCheckingChip(waiting)
+    : undefined;
+}
+
 /** The encoder part of an export's options (exportChoice.ts), decided now that the project is loaded: what the person
  *  picked in the Export dialog if they picked, else the app's own rule, the same one for the menu, the chat and MCP. A
  *  working render is a frame source nobody watches and stays on the processor. Never refuses an export: a chip that
  *  cannot be used is the processor. For a Fast export (`quick`) the size, the rate and the quality are composed first, exactly
  *  as the person could have typed them and only where they were not set, and the encoder is then chosen for the picture that will
- *  really be delivered; the composed values are returned beside it, and only the ones that changed. */
+ *  really be delivered; the composed values are returned beside it, and only the ones that changed. `onWait` is told while the
+ *  export waits for the chip's test (exportChoice.ts `ChoiceInput.onWait`). */
 export async function encoderOptions(
   ctx: ClientToolContext,
   loaded: { seconds: Timeline; request: ModeRequest },
   options: ExportOptions,
   kind: "deliverable" | "working" = "deliverable",
   quick?: { explicit: ExplicitSettings },
+  onWait?: (waiting: boolean) => void,
 ): Promise<
   Pick<
     ExportOptions,
@@ -5382,6 +5456,7 @@ export async function encoderOptions(
   const quality = composed?.changedQuality ? composed.quality : options.quality;
   const decision = await decideExportEncoder({
     request: loaded.request,
+    ...(onWait ? { onWait } : {}),
     workload,
     settings: { resolution, quality, fps },
     history: useExportJob.getState().calibrations,
@@ -6488,7 +6563,7 @@ export async function exportTimelineTool(
       // today's streamed plan is built. On, nothing is added. The switch is read again as the export is handed over (`prepareRenderSubmission`, `replan`).
       ...(exportFlag("segments") && !retrying?.unsegmented ? {} : { segments: false }),
     },
-    { args, processor: retrying?.processor === true },
+    { args, processor: retrying?.processor === true, again: retrying !== undefined },
   );
   if (!prepared.ok) return prepared.result;
   // An export the app starts again by itself goes on with the project the first attempt was admitted on: an export is a

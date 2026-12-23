@@ -155,6 +155,194 @@ async function frameCount(file: string): Promise<number> {
   return Number(r.stdout.trim());
 }
 
+/** One stage of two files of the same export, as ffmpeg's framemd5 lists it: one line per frame or packet. */
+interface Stage {
+  same: boolean;
+  /** The first frame or packet, from 0, at which the two files part; the shorter list's length when one is the other's beginning. */
+  at: number | null;
+  counts: [number, number];
+  /** A hash of each file's whole list, so a stage can be told apart from another run's without the files. */
+  sha256: [string, string];
+  /** Each file's line at `at`: its timestamps, size and checksum (null past the file's end). */
+  lines: [string | null, string | null];
+}
+
+/** The stages two files of one export are compared at when their bytes differ (art-daddy/backlog#1080): the pictures and the sound as
+ *  they decode, then each encoder's packets as the file holds them. */
+const STAGES = {
+  pictures: ["-map", "0:v:0"],
+  sound: ["-map", "0:a:0?", "-c:a", "pcm_f32le"],
+  videoPackets: ["-map", "0:v:0", "-c", "copy"],
+  soundPackets: ["-map", "0:a:0?", "-c", "copy"],
+} as const;
+type Parted = Record<keyof typeof STAGES, Stage> & {
+  /** How like each other the two files' differing pictures are, when they differ at all (null when the pictures are the same). */
+  likeness: Likeness | null;
+  /** The same pictures, or the same pictures coded otherwise by the encoder: no picture is another, missing, moved or retimed. */
+  samePictures: boolean;
+  where: string;
+};
+
+/** The lowest PSNR at which two decodings still show the same picture coded otherwise. Two runs of x264 that were handed the same
+ *  pictures and coded 35 of them otherwise were 42.7 dB apart at worst (the three planes' average, what is compared here), and
+ *  neighbouring frames of vertical-40-sources at most 27.9 dB (art-daddy/backlog#1080). Another clip's picture is far below this; a
+ *  moved one is caught by the nearer-neighbour check, which in a still (neighbours alike) errs towards calling it a picture. */
+const SAME_PICTURE_DB = 30;
+
+/** How like each other two files' pictures are, frame by frame (PSNR in dB, inf when identical). */
+interface Likeness {
+  /** The frames compared, which is every frame of the shorter file. */
+  compared: number;
+  differing: number;
+  first: number | null;
+  last: number | null;
+  /** The differing frame least like the other file's same frame. */
+  lowest: { frame: number; db: number } | null;
+  /** The first differing frame as near the other file's previous or next frame as its own, or nearer: a moved picture, not a coding. */
+  moved: { frame: number; db: number; previous: number | null; next: number | null } | null;
+  error?: string;
+}
+
+/** Each frame of `a` against the same frame of `b` and against `b`'s previous and next, from ffmpeg's psnr statistics. */
+async function likenessOf(a: string, b: string): Promise<Likeness> {
+  const none: Likeness = {
+    compared: 0,
+    differing: 0,
+    first: null,
+    last: null,
+    lowest: null,
+    moved: null,
+  };
+  const dir = await fsp.mkdtemp(path.join(OUT, "likeness-"));
+  try {
+    const r = await nodeRunner.run(
+      "ffmpeg",
+      [
+        "-v", "error", "-nostdin", "-threads", "1", "-i", a, "-threads", "1", "-i", b, "-filter_complex",
+        "[0:v]setpts=N/TB,split=3[a0][a1][a2];[1:v]setpts=N/TB,split=3[b0][b1][b2];" +
+          "[b1]trim=start_frame=1,setpts=N/TB[bn];[a2]trim=start_frame=1,setpts=N/TB[an];" +
+          "[a0][b0]psnr=stats_file=same.log:shortest=1[s];[a1][bn]psnr=stats_file=next.log:shortest=1[n];" +
+          "[an][b2]psnr=stats_file=previous.log:shortest=1[p]",
+        "-map", "[s]", "-f", "null", "-", "-map", "[n]", "-f", "null", "-", "-map", "[p]", "-f", "null", "-",
+      ],
+      undefined,
+      dir,
+    ); // prettier-ignore
+    if (r.code !== 0)
+      return { ...none, error: `ffmpeg failed: ${r.stderr.trim().split(/\r?\n/).pop()}` };
+    // psnr counts frames from 1; "previous" pairs a's frame n + 1 with b's frame n, so it is a's frame n against b's frame n - 1.
+    const read = async (name: string, shift: number) => {
+      const db = new Map<number, number>();
+      for (const line of (await fsp.readFile(path.join(dir, name), "utf8")).split(/\r?\n/)) {
+        const m = /^n:(\d+) .*psnr_avg:(\S+)/.exec(line);
+        if (m) db.set(Number(m[1]) - 1 + shift, m[2] === "inf" ? Infinity : Number(m[2]));
+      }
+      return db;
+    };
+    const [same, next, previous] = await Promise.all([
+      read("same.log", 0),
+      read("next.log", 0),
+      read("previous.log", 1),
+    ]);
+    const got: Likeness = { ...none, compared: same.size };
+    for (const [frame, db] of [...same].sort((x, y) => x[0] - y[0])) {
+      if (db === Infinity) continue;
+      got.differing++;
+      got.first ??= frame;
+      got.last = frame;
+      if (!got.lowest || db < got.lowest.db) got.lowest = { frame, db };
+      const near = Math.max(previous.get(frame) ?? -Infinity, next.get(frame) ?? -Infinity);
+      if (!got.moved && !(db > near))
+        got.moved = {
+          frame,
+          db,
+          previous: previous.get(frame) ?? null,
+          next: next.get(frame) ?? null,
+        };
+    }
+    return got;
+  } catch (error) {
+    return { ...none, error: String(error) };
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+}
+
+async function stageLines(file: string, stage: readonly string[]): Promise<string[]> {
+  const r = await nodeRunner.run("ffmpeg", [
+    "-v", "error", "-nostdin", "-threads", "1", "-i", file, ...stage, "-f", "framemd5", "-",
+  ]); // prettier-ignore
+  if (r.code !== 0) return [`ffmpeg failed: ${r.stderr.trim().split(/\r?\n/).pop()}`];
+  return r.stdout.split(/\r?\n/).filter((line) => line && !line.startsWith("#"));
+}
+
+/** Where two files of one export stop being the same, stage by stage: a picture or the sound differs, or the encoder coded the same
+ *  pictures otherwise, or the same pictures and sound were encoded to other bytes, or the same packets were packed otherwise. `where`
+ *  says it in words for a failure's message. "The same pictures coded otherwise" is a judgement, not a proof: the two files have the
+ *  same frames at the same times, and each differing frame is over SAME_PICTURE_DB like its counterpart and more like it than either
+ *  of the other file's neighbours. A wrong picture that close to the right one (a caption a pixel off) would read as the encoder's. */
+async function whereFilesPart(a: string, b: string): Promise<Parted> {
+  const hash = (lines: string[]) => createHash("sha256").update(lines.join("\n")).digest("hex");
+  // A picture's line is its stream, timestamps, duration and size, then its checksum: all but the checksum must agree for the two
+  // files to hold the same pictures at the same times.
+  const timing = (line: string) => line.split(",").slice(0, -1).join(",");
+  let sameTimes = true;
+  const stages = {} as Record<keyof typeof STAGES, Stage>;
+  for (const [name, args] of Object.entries(STAGES) as [keyof typeof STAGES, readonly string[]][]) {
+    const [x, y] = await Promise.all([stageLines(a, args), stageLines(b, args)]);
+    let at: number | null = null;
+    for (let i = 0; i < Math.max(x.length, y.length) && at === null; i++) if (x[i] !== y[i]) at = i;
+    stages[name] = {
+      same: at === null,
+      at,
+      counts: [x.length, y.length],
+      sha256: [hash(x), hash(y)],
+      lines: at === null ? [null, null] : [x[at] ?? null, y[at] ?? null],
+    };
+    if (name === "pictures")
+      sameTimes = x.length === y.length && x.every((line, i) => timing(line) === timing(y[i]));
+  }
+  const { pictures, sound, videoPackets, soundPackets } = stages;
+  const step = (s: Stage, what: string) =>
+    `${what} ${s.at} (of ${s.counts[0]} and ${s.counts[1]}: ${s.lines[0]} | ${s.lines[1]})`;
+  const likeness = pictures.same ? null : await likenessOf(a, b);
+  const db = (v: number | null) => (v === null ? "none" : v === Infinity ? "inf" : v.toFixed(2));
+  // Why the differing pictures are not the same pictures coded otherwise, or null when they are; each check fails closed.
+  const why = !likeness
+    ? null
+    : !sameTimes
+      ? "they hold other frames or times"
+      : likeness.error !== undefined
+        ? `their likeness could not be read: ${likeness.error}`
+        : likeness.compared !== pictures.counts[0] || !likeness.lowest
+          ? `their likeness compared ${likeness.compared} of ${pictures.counts[0]} frames and found ${likeness.differing} differing`
+          : likeness.moved
+            ? `frame ${likeness.moved.frame} (${db(likeness.moved.db)} dB) is as near the other file's previous ` +
+              `(${db(likeness.moved.previous)} dB) or next (${db(likeness.moved.next)} dB) frame as its own`
+            : likeness.lowest.db < SAME_PICTURE_DB
+              ? `frame ${likeness.lowest.frame} is ${db(likeness.lowest.db)} dB PSNR from its own, under ${SAME_PICTURE_DB}`
+              : null;
+  const samePictures = pictures.same || why === null;
+  const looks = (l: Likeness | null) =>
+    l?.lowest
+      ? `; ${l.differing} pictures differ, frames ${l.first} to ${l.last}, the least alike frame ${l.lowest.frame} at ` +
+        `${db(l.lowest.db)} dB PSNR`
+      : "";
+  const where = !samePictures
+    ? `a picture (${why}): the pictures part at ${step(pictures, "frame")}${looks(likeness)}`
+    : !sound.same
+      ? `the sound: the same pictures, the sound parts at ${step(sound, "its frame")}`
+      : !pictures.same
+        ? `the video encoder's choices: the same pictures and sound, some pictures coded otherwise (each over ${SAME_PICTURE_DB} dB ` +
+          `PSNR and nearer its own than a neighbour); the video packets part at ${step(videoPackets, "packet")}${looks(likeness)}`
+        : !videoPackets.same
+          ? `the video encoder's bytes: the same pictures and sound, the video packets part at ${step(videoPackets, "packet")}`
+          : !soundPackets.same
+            ? `the sound encoder's bytes: the same pictures, sound and video packets, the sound packets part at ${step(soundPackets, "packet")}`
+            : "the packaging: the same packets, packed otherwise";
+  return { ...stages, likeness, samePictures, where };
+}
+
 /** Where the final names the intermediate it reads: the index of the decoder thread count before its concat input, or -1. */
 function readAt(args: readonly string[]): number {
   const at = args.findIndex((_, index) =>
@@ -562,9 +750,30 @@ async function judge(
     return;
   }
   expect(got.ran.reference?.code, got.ran.reference?.stderr).toBe(0);
-  // The same file, byte for byte: the frames handed to the encoder did not change with the read's threads.
+  // The same file, byte for byte: the frames handed to the encoder did not change with the read's threads. When the bytes differ the
+  // two files are compared stage by stage first, so a red run says where they part: a picture, the sound, the encoder's choices for
+  // the same pictures, an encoder's bytes of the same pictures and sound, or only the packaging (art-daddy/backlog#1080: one Linux run
+  // delivered another file, and nothing said which; it was x264 on four frame threads coding the same pictures otherwise). Both files
+  // are kept beside the manifest, which records the stages, and CI uploads that folder.
   expect(reference, `${label}: the one-thread read delivered a file`).not.toBeNull();
-  expect(built, `${label}: the file as built against the one-thread read's`).toBe(reference);
+  const parted =
+    built === reference ? null : await whereFilesPart(got.ran.reference!.file!, got.delivered);
+  if (parted) {
+    entry.parted = parted;
+    console.log(`[read shapes] ${label} parted: ${JSON.stringify(parted)}`);
+  }
+  const where = parted ? `; they part at ${parted.where}` : "";
+  expect(
+    parted?.samePictures ?? true,
+    `${label}: the pictures against the one-thread read's${where}`,
+  ).toBe(true);
+  expect(
+    parted?.sound.same ?? true,
+    `${label}: the sound against the one-thread read's${where}`,
+  ).toBe(true);
+  expect(built, `${label}: the file as built against the one-thread read's${where}`).toBe(
+    reference,
+  );
   // The read follows what the writers did when the graphics chip encodes: as many threads as the fewest slices any producer cut, one when
   // a part was not sliced. A final the processor (x264) encodes reads on one thread whatever the slices (art-daddy/backlog#474).
   const fewest = slices.length ? Math.min(...slices) : 0;
@@ -592,10 +801,21 @@ describe("the streamed final's read of its intermediate, over the shapes the str
         useExportJob.setState({ engine: "auto" });
         const one = await exportShape(automatic);
         await judge(automatic, automatic.name, one);
+        // Kept and compared stage by stage when they differ, as the judge's pair is (art-daddy/backlog#1080).
+        const [oneFile, streamedFile] = [await sha256(one.delivered), await sha256(got.delivered)];
+        const parted =
+          oneFile === streamedFile ? null : await whereFilesPart(got.delivered, one.delivered);
+        if (parted) {
+          const entry = manifest.find((e) => e.shape === automatic.name);
+          if (entry) entry.partedFromStreamed = parted;
+          console.log(`[read shapes] ${automatic.name} parted: ${JSON.stringify(parted)}`);
+          await fsp.copyFile(one.delivered, path.join(OUT, `${automatic.name}-one-command.mp4`));
+          await fsp.copyFile(got.delivered, path.join(OUT, `${automatic.name}-streamed.mp4`));
+        }
         expect(
-          await sha256(one.delivered),
-          `${automatic.name}: the one command's file against the streamed engine's`,
-        ).toBe(await sha256(got.delivered));
+          oneFile,
+          `${automatic.name}: the one command's file against the streamed engine's${parted ? `; they part at ${parted.where}` : ""}`,
+        ).toBe(streamedFile);
       },
       CASE_TIMEOUT_MS,
     );

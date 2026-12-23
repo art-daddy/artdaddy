@@ -4,6 +4,7 @@
     "billing_auth_unavailable",
     "billing_blocked",
     "billing_change_pending",
+    "billing_change_stale",
     "billing_change_unresolved",
     "billing_checkout_not_found",
     "billing_checkout_open",

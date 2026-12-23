@@ -166,7 +166,7 @@ describe("an opening starts afresh", () => {
       resolution: "source",
       quality: "medium",
       fps: null,
-      mode: "quality",
+      mode: null,
     });
   });
 
@@ -197,19 +197,19 @@ describe("an opening starts afresh", () => {
     await expectFreshBehindTheDoor(now);
   });
 
-  it("keeps the app's look to the opening too: an answer from the opening before is not taken for this one's", async () => {
+  it("leaves the encoder to the app in every opening, whether this opening's look has answered or not (art-daddy/backlog#750)", async () => {
     const before = mount(workloadOf(1080, 1920, 30));
     await settle();
     await before.user.click(exportButton());
     expect(before.onStart.mock.calls[0][0].mode).toBeNull(); // the app had answered
     before.unmount();
 
-    // this opening's look is still out: nobody has been offered anything yet
+    // this opening's look is still out: how early Export is pressed chooses nothing
     vi.mocked(decideExportEncoder).mockImplementation(() => new Promise(() => undefined));
     const now = mount(workloadOf(1080, 1920, 30));
     await settle();
     await now.user.click(exportButton());
-    expect(now.onStart.mock.calls[0][0].mode).toBe("quality");
+    expect(now.onStart.mock.calls[0][0].mode).toBeNull();
   });
 
   it("keeps the picks and the door through a draw of the same view: only a new opening resets", async () => {
@@ -227,7 +227,7 @@ describe("an opening starts afresh", () => {
       resolution: "720p",
       quality: "high",
       fps: 24,
-      mode: "quality",
+      mode: null,
     });
   });
 

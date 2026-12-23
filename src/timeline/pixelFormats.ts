@@ -12,3 +12,19 @@ export function pixFmtHasAlpha(pixFmt: unknown): boolean | null {
   if (NO_ALPHA.test(pixFmt)) return false;
   return null;
 }
+
+// Codecs whose ffmpeg decoder does not bring an alpha plane in partway through a stream (HEVC's alpha layer is declared in its parameter sets, so
+// the first frame shows it; a join that changes them is the residual). PNG, ProRes, QuickTime Animation, VP8/VP9, MJPEG, GIF and the rest can
+// turn see-through after an opaque first frame.
+const NEVER_ALPHA_CODEC = /^(h264|hevc|mpeg4|mpeg1video|mpeg2video)$/;
+
+/** Whether every frame a source gives the export is opaque, as ffmpeg's answer about its first frame shows it (leanProbe.ts): that frame has no
+ *  alpha plane, and either it is the file's only frame or the file's codec never brings one in later (art-daddy/backlog#772). */
+export function opaqueThroughout(probed: {
+  fmt: string;
+  codec: string | null;
+  single: boolean;
+}): boolean {
+  if (pixFmtHasAlpha(probed.fmt) !== false) return false;
+  return probed.single || (probed.codec !== null && NEVER_ALPHA_CODEC.test(probed.codec));
+}

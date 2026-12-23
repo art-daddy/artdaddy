@@ -76,6 +76,10 @@ test.describe("when the turn cannot happen", () => {
     if (browserName === "chromium") expect(said).toBe("lost connection");
     const sentence = qa.pane.getByText(said === "lost connection" ? CANT_REACH : UNKNOWN);
     await expect(sentence).toHaveCount(1);
+    // And that one is the reply's own, not the strip above the message box.
+    await expect(
+      qa.turnOf("Describe my project").getByText(said === "lost connection" ? CANT_REACH : UNKNOWN),
+    ).toHaveCount(1);
     await qa.idle();
     // The round had begun (in production its tokens were already spent): no silent second try.
     await qa.page.waitForTimeout(2500);

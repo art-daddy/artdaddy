@@ -18,6 +18,7 @@ import { apiBase, setApiBase } from "../api/config";
 import { identityEpoch } from "../api/identity";
 import { CreditLimitError, markOverLimit } from "../api/usage";
 import { inferRound, inferRoundStreaming, type InferBody } from "./api";
+import { shownTextOf } from "./cutReply";
 import { catalogIdentity } from "../contract";
 import { ClientUpdateRequiredError } from "../update/updater";
 
@@ -367,6 +368,81 @@ describe("inferRoundStreaming", () => {
 
     await expect(inferRoundStreaming(body, () => {})).rejects.toThrow(/without a result/);
     expect(f).toHaveBeenCalledTimes(1);
+  });
+
+  // art-daddy/backlog#899, review round 1, F1: the server settles a round before it sends the round's result frame. A
+  // connection that fails after that frame must not turn the answer into a failure: Auto and Try again send a failed
+  // round again, as a new paid round.
+  describe("a connection that fails after the round's result arrived", () => {
+    /** A stream that delivers `frames`, then fails once they are read: the connection drops, or the person presses
+     *  Stop (their signal aborts the request, as it does a real connection). */
+    function thenFails(frames: string[], failure: "drop" | AbortController) {
+      return vi.fn(async (_url: string, init?: RequestInit) => {
+        const stream = new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(new TextEncoder().encode(frames.join("")));
+            init?.signal?.addEventListener("abort", () =>
+              c.error(new DOMException("The operation was aborted.", "AbortError")),
+            );
+          },
+          // Asked for more once the frames were read: the failure comes there.
+          pull(c) {
+            if (failure === "drop") c.error(new TypeError("network connection reset"));
+            else failure.abort();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        });
+      });
+    }
+
+    it("returns the answer: the round is not reported as failed, so nothing sends it again", async () => {
+      const send = thenFails(
+        [frame("delta", { kind: "text", text: "hello" }), frame("result", dto)],
+        "drop",
+      );
+      vi.stubGlobal("fetch", send);
+      const seen: unknown[] = [];
+      await expect(inferRoundStreaming(body, (d) => seen.push(d))).resolves.toEqual(dto);
+      expect(seen).toEqual([{ kind: "text", text: "hello" }]);
+      expect(send).toHaveBeenCalledTimes(1);
+    });
+
+    it("keeps a credit refusal a credit refusal, with the words it showed", async () => {
+      vi.mocked(markOverLimit).mockClear();
+      const detail = { error: "credit_limit_reached", scope: "global", remaining: 0 };
+      const send = thenFails(
+        [
+          frame("result", {
+            kind: "error",
+            final_text: "The answer stopped here.",
+            credit_limit: detail,
+          }),
+        ],
+        "drop",
+      );
+      vi.stubGlobal("fetch", send);
+      const refusal = await inferRoundStreaming(body, () => {}).catch((e: unknown) => e);
+      expect(refusal).toBeInstanceOf(CreditLimitError);
+      expect(shownTextOf(refusal)).toBe("The answer stopped here.");
+      expect(markOverLimit).toHaveBeenCalledWith(detail, identityEpoch());
+      expect(send).toHaveBeenCalledTimes(1);
+    });
+
+    it("still fails when the connection drops before the result: the answer never arrived", async () => {
+      vi.stubGlobal("fetch", thenFails([frame("delta", { kind: "text", text: "hel" })], "drop"));
+      await expect(inferRoundStreaming(body, () => {})).rejects.toThrow("network connection reset");
+    });
+
+    it("still stops when the person presses Stop after the result arrived", async () => {
+      const stop = new AbortController();
+      vi.stubGlobal("fetch", thenFails([frame("result", dto)], stop));
+      await expect(inferRoundStreaming(body, () => {}, stop.signal)).rejects.toMatchObject({
+        name: "AbortError",
+      });
+    });
   });
 
   it("maps 402 to CreditLimitError just like the plain round", async () => {

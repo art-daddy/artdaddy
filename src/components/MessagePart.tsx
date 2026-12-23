@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { ReactNode } from "react";
 
 import type { TranscriptPart } from "../api/types";
+import { CUT_LINE, isCappedReply } from "../agent/cutReply";
 import { CREDIT_LIMIT } from "../lib/outOfCredits";
 import { NOT_RUN_NOTICE } from "../store/replacedTurn";
 import DiscordCreditsCta from "./DiscordCreditsCta";
@@ -26,7 +27,20 @@ export default function MessagePart({ part }: { part: TranscriptPart }) {
   if (kind === "text" || kind === "final") {
     const text = String(part.text ?? "");
     if (!text) return null;
-    return <div className="whitespace-pre-wrap break-words text-sm text-neutral-200">{text}</div>;
+    const body = (
+      <div className="whitespace-pre-wrap break-words text-sm text-neutral-200">{text}</div>
+    );
+    if (!isCappedReply(part)) return body;
+    // The server cut this reply at the length limit for one reply, after its own continuations: the person is told, in
+    // the reply's own type (text for the person is never the small grey of the app's notes).
+    return (
+      <div>
+        {body}
+        <p data-testid="cut-line" className="mt-2 text-sm text-neutral-200">
+          {CUT_LINE}
+        </p>
+      </div>
+    );
   }
   if (kind === "tool_call" || kind === "tool_result") {
     // ChatView folds these into a ToolCalls row (buildRows), which owns the summary and
@@ -36,7 +50,8 @@ export default function MessagePart({ part }: { part: TranscriptPart }) {
   if (kind === "notice") {
     const text = String(part.text ?? "");
     if (!text) return null;
-    // A call a new message stopped from running (backlog#840) is told to the person in the reply's own words and type.
+    // A call a new message, or going back to an earlier point, stopped from running (backlog#840) is told to the person
+    // in the reply's own words and type.
     if (part.code === NOT_RUN_NOTICE)
       return <div className="whitespace-pre-wrap break-words text-sm text-neutral-200">{text}</div>;
     // Something the app did on the person's behalf, said once (UJ-046). Not an error: nothing failed, and the answer follows.
@@ -52,7 +67,12 @@ export default function MessagePart({ part }: { part: TranscriptPart }) {
         ⚠ {String(part.error ?? "error")}
         {/* Keyed off the thrown error's stable `code`, not its prose — the sentence is free
             to change without silently dropping the only way out of this dead end. */}
-        {part.code === CREDIT_LIMIT && <DiscordCreditsCta className="mt-1 block" />}
+        {part.code === CREDIT_LIMIT && (
+          <DiscordCreditsCta
+            refusal={typeof part.error === "string" ? part.error : null}
+            className="mt-1 block"
+          />
+        )}
       </div>
     );
   }
