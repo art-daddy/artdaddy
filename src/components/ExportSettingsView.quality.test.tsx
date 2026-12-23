@@ -1,6 +1,8 @@
 // T2 of the D2 UI spec (section 5, invariant I2): Quality sends what 0.28.0 sends. The 0.28.0 dialog (`ExportDialog` rendered WITHOUT the prop `quickRoute`) is the frozen oracle: every scenario runs through it and
 // through the new settings view with the same PC, the same answer of the app, the same chip row and the same picks, Export is pressed in each, and what `onStart` received is compared (strictly: a `route` key, even an
 // undefined one, is a difference). The old Mode row is never drawn in the new view, so what the export job store says about it (`modeRowOnScreen`) differs on purpose in exactly the scenarios where 0.28.0 draws the row.
+// One change from 0.28.0, in both (art-daddy/backlog#750): an Export pressed before the app's look has answered, or where it never will, sends null like an answered one, so the export's own look
+// decides; how early Export was pressed never sends Full quality.
 // Mutants this file must kill: `mode` computed as if a Mode row were drawn; the chip row unmounted behind the closed door; `modeRowOnScreen` left unset or true; a pick not sent; a `route` key on the object;
 // an answer that counts after the history of this PC's exports changed under it (`answer.history === calibrations` dropped); one that counts after the person changed the Graphics chip switch (`chipEpoch` left out
 // of the question's key).
@@ -208,7 +210,7 @@ const SCENARIOS: Scenario[] = [
     look: answers(wantsRow),
     chipGate: true,
     presses: [
-      { sent: sent({ mode: "quality" }), legacyDrawsModeRow: false },
+      { sent: sent(), legacyDrawsModeRow: false },
       { sent: sent(), legacyDrawsModeRow: false },
     ],
   },
@@ -217,28 +219,28 @@ const SCENARIOS: Scenario[] = [
     workload: PROJECT,
     adapters: [],
     look: never,
-    presses: [{ sent: sent({ mode: "quality" }), legacyDrawsModeRow: false }],
+    presses: [{ sent: sent(), legacyDrawsModeRow: false }],
   },
   {
     name: "the look never answers although the chip row has",
     workload: PROJECT,
     adapters: [amd],
     look: never,
-    presses: [{ sent: sent({ mode: "quality" }), legacyDrawsModeRow: false }],
+    presses: [{ sent: sent(), legacyDrawsModeRow: false }],
   },
   {
     name: "the look fails",
     workload: PROJECT,
     adapters: [],
     look: () => Promise.reject(new Error("the app could not say")),
-    presses: [{ sent: sent({ mode: "quality" }), legacyDrawsModeRow: false }],
+    presses: [{ sent: sent(), legacyDrawsModeRow: false }],
   },
   {
     name: "no workload",
     workload: null,
     adapters: [amd],
     look: answers(wantsRow),
-    presses: [{ sent: sent({ mode: "quality" }), legacyDrawsModeRow: false }],
+    presses: [{ sent: sent(), legacyDrawsModeRow: false }],
   },
   {
     name: "the app will use its faster setting (a decision with the faster flag, no row)",
@@ -346,7 +348,7 @@ const SCENARIOS: Scenario[] = [
     adapters: [],
     look: never,
     picks: { size: "720p" },
-    presses: [{ sent: sent({ resolution: "720p", mode: "quality" }), legacyDrawsModeRow: false }],
+    presses: [{ sent: sent({ resolution: "720p" }), legacyDrawsModeRow: false }],
   },
   {
     name: "a size pick that moves the chip row from 4K at 60 (class uhd60) to 1080p at 60 (class hd) and the look wants a row",
@@ -371,7 +373,7 @@ const SCENARIOS: Scenario[] = [
     look: answers(decision),
     thenLook: never,
     between: "history",
-    presses: [{ sent: sent({ mode: "quality" }), legacyDrawsModeRow: false }],
+    presses: [{ sent: sent(), legacyDrawsModeRow: false }],
   },
   {
     name: "the person switches the Graphics chip Off after the app has answered, and Export is pressed before it answers again",
@@ -380,7 +382,7 @@ const SCENARIOS: Scenario[] = [
     look: answers(decision),
     thenLook: never,
     between: "chip-off",
-    presses: [{ sent: sent({ mode: "quality" }), legacyDrawsModeRow: false }],
+    presses: [{ sent: sent(), legacyDrawsModeRow: false }],
   },
 ];
 

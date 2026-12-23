@@ -1,9 +1,9 @@
 // T11 and K1 of the D2 UI spec (section 5 and risk K1 / finding F3): the Graphics chip row inside the closed door.
-// The chip row's FIRST look decides what Quality sends (`mode` is null once the row has answered, "quality" while it has not), so the row must be MOUNTED while the door is closed and only hidden. This file holds:
+// The chip row is MOUNTED while the door is closed and only hidden (its first look used to decide what Quality sends; since art-daddy/backlog#750 Quality sends null at every press, and the export's own look decides). This file holds:
 //  - the row is inside the region `export-advanced`, drawn and asked (the capability probe ran) before anybody opened the door, and not visible until the door opens; no chip found: no row; no project: no row, no test;
 //  - the row's note: the owner's sentence for "passed", the 0.28.0 words for the other four states (written out here, not read from chipRow.ts), and after a pass the Off note with the sentence about what Off costs;
 //  - Off is written to the per-PC switch (artdaddy.chipPref.v1), the row is still there in a view mounted again so that Off can be undone, and what Export sends is identical for Auto and Off;
-//  - the orderings of the chip row's first look and the app's look (either first, either never, no chip at all): what Export sends equals what the 0.28.0 dialog sends at every press.
+//  - the orderings of the chip row's first look and the app's look (either first, either never, no chip at all): what Export sends equals what the old dialog sends at every press, null at each.
 // Mutants this file must kill: the chip row rendered only while the door is open; the chip row unmounted and mounted again by the door; `mode` read from a chip row that is not mounted; Off changing the object; the 0.28.0
 // "passed" note shown; a chip row drawn without a chip or without a project.
 import { act, cleanup, configure, render, screen, waitFor, within } from "@testing-library/react";
@@ -450,7 +450,7 @@ const ORDERINGS: Ordering[] = [
     look: "now",
     chip: "late",
     steps: ["press", "chip", "press"],
-    modes: ["quality", null],
+    modes: [null, null],
   },
   {
     name: "the look answers after the chip row",
@@ -458,7 +458,7 @@ const ORDERINGS: Ordering[] = [
     look: "late",
     chip: "now",
     steps: ["press", "look", "press"],
-    modes: ["quality", null],
+    modes: [null, null],
   },
   {
     name: "the look answers first, then the chip row",
@@ -466,7 +466,7 @@ const ORDERINGS: Ordering[] = [
     look: "late",
     chip: "late",
     steps: ["press", "look", "press", "chip", "press"],
-    modes: ["quality", "quality", null],
+    modes: [null, null, null],
   },
   {
     name: "the chip row answers first, then the look",
@@ -474,7 +474,7 @@ const ORDERINGS: Ordering[] = [
     look: "late",
     chip: "late",
     steps: ["press", "chip", "press", "look", "press"],
-    modes: ["quality", "quality", null],
+    modes: [null, null, null],
   },
   {
     name: "both have answered",
@@ -490,7 +490,7 @@ const ORDERINGS: Ordering[] = [
     look: "never",
     chip: "now",
     steps: ["press"],
-    modes: ["quality"],
+    modes: [null],
   },
   {
     name: "a PC with no chip: the chip row has answered that there is nothing to draw, and the look wanted a row",
@@ -506,7 +506,7 @@ const ORDERINGS: Ordering[] = [
     look: "now",
     chip: "late",
     steps: ["press", "chip", "press"],
-    modes: ["quality", null],
+    modes: [null, null],
   },
 ];
 
@@ -560,7 +560,7 @@ async function runOrdering(side: Side, ordering: Ordering): Promise<ExportSettin
   return pressed;
 }
 
-describe("K1 / F3: the order in which the chip row's first look and the app's look answer decides `mode`, as in 0.28.0", () => {
+describe("K1 / F3: the order in which the chip row's first look and the app's look answer never decides `mode` (art-daddy/backlog#750)", () => {
   it.each(ORDERINGS)("$name", async (ordering) => {
     const legacy = await runOrdering("legacy", ordering);
     const view = await runOrdering("view", ordering);
@@ -580,7 +580,7 @@ describe("K1 / F3: the order in which the chip row's first look and the app's lo
     await user.click(door());
     await user.click(door());
     await user.click(exportButton());
-    expect(lastSent(onStart)).toStrictEqual(sent("quality"));
+    expect(lastSent(onStart)).toStrictEqual(sent(null));
     release();
     await settleAll();
     await user.click(exportButton());

@@ -198,34 +198,34 @@ describe("Export from the new view hands the host what the 0.28.0 dialog hands i
     expect(useExportJob.getState().modeRowOnScreen).toBe(false); // the old Mode row was never on screen
   });
 
-  it("before the app has answered, Full quality is what is asked for, as in 0.28.0", async () => {
+  it("before the app has answered, the encoder is still left to the app, in both views (art-daddy/backlog#750)", async () => {
     vi.mocked(decideExportEncoder).mockReturnValue(new Promise(() => undefined));
     expect(await exported({ quickRoute: false })).toEqual({
       resolution: "source",
       quality: "medium",
       fps: null,
-      mode: "quality",
+      mode: null,
     });
     expect(await exported({ quickRoute: true })).toEqual({
       resolution: "source",
       quality: "medium",
       fps: null,
-      mode: "quality",
+      mode: null,
     });
   });
 
-  it("when the app cannot say, Export still starts, as Full quality, in both views", async () => {
+  it("when the app cannot say, Export still starts, the encoder left to the app, in both views", async () => {
     vi.mocked(decideExportEncoder).mockRejectedValue(new Error("the supervisor is gone"));
     const legacy = await exported({ quickRoute: false });
     const quick = await exported({ quickRoute: true });
-    expect(legacy).toEqual({ resolution: "source", quality: "medium", fps: null, mode: "quality" });
+    expect(legacy).toEqual({ resolution: "source", quality: "medium", fps: null, mode: null });
     expect(quick).toEqual(legacy);
   });
 
-  it("with no project to look at, Full quality, and no Resolution or Frame rate row to change", async () => {
+  it("with no project to look at, the encoder left to the app, and no Resolution or Frame rate row to change", async () => {
     const legacy = await exported({ quickRoute: false, workload: null });
     const quick = await exported({ quickRoute: true, workload: null });
-    expect(legacy).toEqual({ resolution: "source", quality: "medium", fps: null, mode: "quality" });
+    expect(legacy).toEqual({ resolution: "source", quality: "medium", fps: null, mode: null });
     expect(quick).toEqual(legacy);
     expect(decideExportEncoder).not.toHaveBeenCalled();
   });
