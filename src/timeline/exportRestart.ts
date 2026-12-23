@@ -104,6 +104,9 @@ export interface RestartFacts {
     /** The export's final file reached the room the app left it, and the app ended it there (nativeDiagnostics.ts
      *  `outputCapReached`). Absent: it did not. */
     readonly outputCap?: boolean;
+    /** A write found the disk itself full, below any room the app left the export (nativeDiagnostics.ts `diskFullReached`): Windows'
+     *  errors 112 and 39, ENOSPC, EDQUOT. Absent: it did not. */
+    readonly diskFull?: boolean;
   };
   readonly attempt: {
     /** 1 for the first attempt of an export. */
@@ -378,6 +381,7 @@ function readFacts(raw: unknown): RestartFacts {
       stopSeconds: amount(failure.stopSeconds),
       chipCaused: failure.chipCaused === true,
       outputCap: failure.outputCap === true,
+      diskFull: failure.diskFull === true,
     },
     attempt: {
       number: count(attempt.number, 1, 1),

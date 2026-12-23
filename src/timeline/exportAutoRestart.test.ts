@@ -557,6 +557,7 @@ describe("the app starts an export again by itself when the PC ran short of memo
       stopSeconds: null,
       chipCaused: false,
       outputCap: false,
+      diskFull: false,
     });
 
     // The assistant holds the first id and sees one export, running, on its second attempt: not a failure and not two.
@@ -3667,11 +3668,11 @@ describe("a long export drawn in segments, when it stops", () => {
     expect(t.jobs.submitted).toHaveLength(1);
   });
 
-  // A failure no recipe can cause (a full drive, one that cannot be written, a source that is gone) is not the segments' doing, but segments write
+  // A failure no recipe can cause (a drive that cannot be written, a source that is gone) is not the segments' doing, but segments write
   // files of their own that today's command does not: the person's Try again is today's command all the same, never in segments, and so is the
   // Try again after the same failure again (art-daddy/artdaddy#171, review round 2, S2). A lean export keeps its recipe after such a failure, as
-  // before: exportRetryPlain.test.ts.
-  it.each(["storage_full", "storage_unavailable", "source_unavailable"] as const)(
+  // before: exportRetryPlain.test.ts. A full drive is the segments' doing when they sit on it beside the joined file: the next test.
+  it.each(["storage_unavailable", "source_unavailable"] as const)(
     "failed for %s, a failure no recipe can cause, the person's Try again is today's command, never in segments, and so is the one after it",
     async (reason) => {
       const { t, first } = await longEdit();
@@ -3708,6 +3709,37 @@ describe("a long export drawn in segments, when it stops", () => {
       await whenExportsSettle();
     },
   );
+
+  // The segments sit on the disk beside the joined file, so a full disk can be theirs below any room the app set aside (review of #257 round 1,
+  // F1): started again by itself once, in one piece. A full disk again in one piece stands, and the person's Try again is today's command.
+  it("found the disk full, it starts again by itself once in one piece; full again, it stands, and its Try again is today's command", async () => {
+    const { t, first } = await longEdit();
+    early(t, first);
+    const error = `native render failed: ${FAILURE_TEXTS.storage_full}\n`;
+    t.jobs.exit(first, -1, error);
+    await flush(40);
+    expect(restartDecisions().map((d) => d.record)).toEqual(["eligible"]);
+    expect(restartDecisions()[0].failure).toMatchObject({ guard: null, diskFull: true });
+    expect(t.jobs.submitted, "started again by itself").toHaveLength(2);
+    const again = t.jobs.submitted[1];
+    expect((again.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+    expect((again.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
+    t.jobs.exit(again.id, -1, error);
+    await flush(40);
+    expect(t.jobs.submitted, "one restart by itself, never two").toHaveLength(2);
+    const failed = listExportRecords()[0];
+    expect(failed).toMatchObject({ state: "failed", canRetry: true });
+    expect(failureOf(failed.error).code).toBe("storage_full");
+    await retryExport(first);
+    await flush(40);
+    expect(t.jobs.submitted).toHaveLength(3);
+    const third = t.jobs.submitted[2];
+    expect((third.meta.plan as Any).stepRoles, "not in segments").toBeUndefined();
+    expect((third.meta.plan as Any).transport, "streamed").toBe("partition-pipes-v1");
+    expect(handed(t, third)).toBe(STAGING_TRY_AGAIN);
+    t.jobs.exit(third.id, 0);
+    await whenExportsSettle();
+  });
 
   it("started again by itself after a memory stop, and failed again for another reason, its person's Try again is today's command, never in segments", async () => {
     const { t, first } = await longEdit();

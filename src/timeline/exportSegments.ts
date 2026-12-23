@@ -233,10 +233,12 @@ export function segmentBitsPerSecond(
 
 /** The scratch an export's files are counted at until its joined file is delivered, in bytes: its picture twice (the segments and the joined
  *  file), every frame's and every sound packet's share of the files' indexes, and its sound twice (today's lossless mix, and the joined
- *  file's AAC at its most). Infinity when there is no number to count it by (segmentBitsPerSecond) or no length. */
+ *  file's AAC at its most). Infinity when there is no number to count it by (segmentBitsPerSecond), no picture (a side that is not
+ *  positive, so two negative sides are no picture either) or no length. */
 export function segmentScratchBytes(
   facts: Pick<SegmentFacts, "maker" | "quality" | "frames" | "fps" | "width" | "height" | "sound">,
 ): number {
+  if (!(facts.width > 0 && facts.height > 0)) return Infinity;
   const bitsPerSecond = segmentBitsPerSecond(
     facts.maker,
     facts.quality,

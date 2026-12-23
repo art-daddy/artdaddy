@@ -153,6 +153,7 @@ import {
   waitingNoteForAssistant,
 } from "./exportWords";
 import {
+  diskFullReached,
   limitThatFired,
   mibBand,
   outputCapReached,
@@ -3249,6 +3250,7 @@ function startRestart(
       ...stopFactsOf(x.story?.stalledOut, BUSY_RUN_CEILING_SECONDS),
       chipCaused,
       outputCap: outputCapReached(`${error}\n${run.stderr}`),
+      diskFull: diskFullReached(`${error}\n${run.stderr}`),
     },
     attempt: {
       number: attempts.attemptNumber(x.jobId),

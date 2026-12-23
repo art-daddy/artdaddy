@@ -1101,6 +1101,10 @@ describe("facts that cannot be read", () => {
       ["failure", "outputCap"],
       [true, ...NOT_TRUE],
     ],
+    [
+      ["failure", "diskFull"],
+      [true, ...NOT_TRUE],
+    ],
   ];
 
   it("refuse with the word of the fact that cannot be read, and never throw", () => {
@@ -1726,6 +1730,7 @@ const factsOver: fc.Arbitrary<Over> = fc.record({
       { weight: 1, arbitrary: fc.constantFrom<ExportLimit | null>(...EXPORT_LIMITS, null) },
     ),
     outputCap: fc.constantFrom(false, false, false, true),
+    diskFull: fc.constantFrom(false, false, false, true),
   }),
   attempt: fc.record({
     rung: fc.constantFrom<Rung>(0, 0, 0, 1, 2),
@@ -1870,7 +1875,8 @@ describe("for any facts", () => {
           expect(given.attempt.segmented).toBe(true);
           expect(
             given.failure.guard === "scratch" ||
-              (given.failure.outputCap === true && given.failure.guard === null),
+              ((given.failure.outputCap === true || given.failure.diskFull === true) &&
+                given.failure.guard === null),
           ).toBe(true);
         } else if (row.reason !== "chip_failed") {
           const produced = given.progress.producedFraction;

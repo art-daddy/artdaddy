@@ -509,6 +509,9 @@ describe("the scratch segments are counted at", () => {
       { fps: -30 },
       { width: 0 },
       { height: Number.NaN },
+      // a picture of two negative sides has a positive area, and is still no picture (review of #257 round 1, gemini F1)
+      { width: -L10.width, height: -L10.height },
+      { width: -L10.width },
       { frames: Number.NaN },
       { frames: Infinity },
       { quality: "best" as unknown as ExportQuality },

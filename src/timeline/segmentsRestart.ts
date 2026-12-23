@@ -9,13 +9,18 @@ import type { AutoRestartReason, RestartFacts, RowVerdict } from "./exportRestar
 export const SEGMENTS_RESTART_REASON = "segments_scratch";
 
 /** Whether an export drawn in segments ended because what it wrote did not fit the space set aside for it: a segment's write was
- *  refused at that space's limit (the `scratch` limit), or the joined export reached the room the segments left it while no other
- *  limit fired (the app ends a final file that reaches its room, nativeDiagnostics.ts `outputCapReached`). The one claim of this row,
- *  read by the chip's row too (chipRestart.ts), so no failure is both rows'. */
+ *  refused at that space's limit (the `scratch` limit), the joined export reached the room the segments left it while no other
+ *  limit fired (the app ends a final file that reaches its room, nativeDiagnostics.ts `outputCapReached`), or a write found the disk
+ *  itself full while no other limit fired (Windows' errors 112 and 39, ENOSPC, EDQUOT: nativeDiagnostics.ts `diskFullReached`), which
+ *  the segments beside the joined file can cause below that room. The one claim of this row, read by the chip's row too
+ *  (chipRestart.ts), so no failure is both rows'. */
 export function segmentsDidNotFit(facts: RestartFacts): boolean {
   const { failure, attempt } = facts;
   if (attempt.segmented !== true) return false;
-  return failure.guard === "scratch" || (failure.outputCap === true && failure.guard === null);
+  return (
+    failure.guard === "scratch" ||
+    ((failure.outputCap === true || failure.diskFull === true) && failure.guard === null)
+  );
 }
 
 /** At any point of the export, since the segments are made one after the other and the join comes last: there is no "too late" (the
