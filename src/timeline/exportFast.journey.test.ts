@@ -240,6 +240,20 @@ const withoutPreset = (cmd: Cmd): Cmd => {
   };
   return { args: strip(cmd.args), steps: cmd.steps.map(strip) };
 };
+/** The command with the delivered file's encode set to `threads` (the last `-threads:v` of its last part, the one `after` reads), where it names a count. */
+const onThreads = (cmd: Cmd, threads: string | undefined): Cmd => {
+  const parts = [cmd.args, ...cmd.steps].map((part) => [...part]);
+  const last = parts.at(-1)!;
+  const at = last.lastIndexOf("-threads:v");
+  if (at >= 0 && threads !== undefined) last[at + 1] = threads;
+  return { args: parts[0], steps: parts.slice(1) };
+};
+/** The final x264's threads without a chip, Fast's then the one typed by hand: on the streamed engine the faster setting keeps one up to 1080p and
+ *  two above, where the normal setting runs four up to DCI 4K (art-daddy/backlog#596); the one-pass engine names no count. */
+const x264ThreadsOf = (engine: ExportEngine, picture: ReturnType<typeof pic>) =>
+  engine === "partition-pipes-v1"
+    ? [picture.width * picture.height > 1920 * 1080 ? "2" : "1", "4"]
+    : [undefined, undefined];
 const codecOf = (spec: JobSpec) => after(commandOf(spec), "-c:v");
 const shortOf = (output: ReturnType<typeof pic>) => Math.min(output.width, output.height);
 const keysOf = (value: object): string[] => Object.keys(value).sort();
@@ -416,7 +430,8 @@ describe.each(TWINS)(
           // Three artifacts: the command Fast handed the app process; the one the same tool hands it with no slot, the settings typed and the matching encoder door
           // (the chip: the dialog's Fast mode; the processor: the dialog's Quality mode, plain libx264, to which Fast adds the faster setting's `-preset veryfast`);
           // and that typed export of the small twin, the same project on a canvas of the size Fast delivers at the project's own rate. Fast draws the whole
-          // timeline at the size it delivers from the start (art-daddy/backlog#609), so it delivers the typed export's file and draws the twin's picture.
+          // timeline at the size it delivers from the start (art-daddy/backlog#609), so it delivers the typed export's file and draws the twin's picture. On the
+          // streamed engine the processor's Fast also keeps the faster setting's own count of the final x264's threads (art-daddy/backlog#596).
           const fast = await observe({ canvas, args, slot: fastSlot(setOf(set)), chip, engine });
           const byHand = await observe({ canvas, args: typed, mode, chip, engine });
           expect(fast.output, where).toEqual(byHand.output);
@@ -432,13 +447,26 @@ describe.each(TWINS)(
           });
           // Drawn smaller than the project, each fixed fit rounds to even pixels (drawnTwin.ts): the twin's command with its fits so rounded.
           const small = wantShort < Math.min(canvas.w, canvas.h) ? drawnTwin(typedTwin) : typedTwin;
+          // The final x264's threads without a chip, Fast's then the typed export's; with a chip the two name the same encoder.
+          const threads = x264ThreadsOf(engine, fast.output);
+          const onTyped = (cmd: Cmd): Cmd => (chip ? cmd : onThreads(cmd, threads[1]));
           expect(small.output, where).toEqual(fast.output);
           expect(fast.staged, where).toEqual(small.staged);
           if (chip) {
             expect(fast.command, where).toEqual(small.command);
             expect([fast.codec, small.codec], where).toEqual(["h264_amf", "h264_amf"]);
           } else {
-            expect(withoutPreset(fast.command), where).toEqual(small.command);
+            expect(
+              [
+                after(fast.command, "-threads:v"),
+                after(small.command, "-threads:v"),
+                after(byHand.command, "-threads:v"),
+              ],
+              where,
+            ).toEqual([...threads, threads[1]]);
+            expect(onThreads(withoutPreset(fast.command), threads[1]), where).toEqual(
+              small.command,
+            );
             expect(after(fast.command, "-preset"), where).toBe("veryfast");
             expect(after(small.command, "-preset"), where).toBeUndefined();
             expect([fast.codec, small.codec], where).toEqual(["libx264", "libx264"]);
@@ -454,7 +482,9 @@ describe.each(TWINS)(
             expect(textOf(fast.command, fast.staged), where).not.toMatch(own);
             expect(textOf(byHand.command, byHand.staged), where).toMatch(own);
           } else {
-            expect(withoutPreset(fast.command), where).toEqual(withoutPreset(byHand.command));
+            expect(onTyped(withoutPreset(fast.command)), where).toEqual(
+              withoutPreset(byHand.command),
+            );
             expect(fast.staged, where).toEqual(byHand.staged);
           }
         }

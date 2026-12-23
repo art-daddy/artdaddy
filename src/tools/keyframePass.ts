@@ -12,6 +12,10 @@
 /** Keyframes within this many seconds of a time asked are decoded, and the nearest is its frame: a file whose keyframes
  *  are further apart than twice this leaves a time without one, which is then seeked to as before. */
 export const NEAR_S = 10;
+/** Two distances from a time asked that differ by no more than this many seconds are a tie, which the earlier frame wins:
+ *  far above the rounding of a source time in a double (under 1e-11 s in a day-long file), far below the millisecond a
+ *  frame's time is counted in. */
+export const TIE_S = 1e-9;
 /** A span whose every frame takes no more than this many decodes is read whole, and each time gets its exact frame. */
 export const EXACT_MAX_FRAMES = 1200;
 /** How far before the first time an exact pass starts, so that time's frame is never the pass's first. */
@@ -91,36 +95,62 @@ export function framesPass(
 }
 
 export interface OverviewPass {
+  /** The pass's input options, before its `-i`: `-copyts -start_at_zero`, the seek and the packet filter. Every time the
+   *  pass reads is then the file's own, counted from the file's start as a seek counts it. Without `-copyts` ffmpeg
+   *  counted them from the seek point rounded to the file's time base: a seek to 10 s in 1001/30000 counted from 300
+   *  ticks (10.01 s), so a 29.97 fps AVI's frames all read 10 ms early and the pass took the frame after each one it
+   *  should and labelled it 10 ms early (review of art-daddy/artdaddy#224, 18 Dec 2026). */
+  input: string[];
+  /** Where the pass seeks to (`-ss`): the whole second at or before the span's start. Only where it starts to read: the
+   *  frames before it are dropped by ffmpeg's accurate seek, and the times stay the file's own. */
   ss: number;
-  end: number;
+  /** The head of the pass's filter graph: each frame's time counted in microseconds, and the pass ended at the first
+   *  frame at or past the span's end (`trim`, its end the first microsecond not before the span's end). */
+  cut: string;
+  /** What the input's bitstream filter drops (`-bsf:v noise=drop=<this>`, in `input`). */
   drop: string;
   /** The interval between the overview's candidates, seconds. */
   interval: number;
 }
 
+/** The first whole microsecond not before `end` seconds: a frame on microsecond n is before the end exactly when n / 1e6
+ *  is, both doubles. The end is rounded to its microsecond and compared back, never rounded up: 2.035 * 1e6 is
+ *  2035000.0000000002 in a double, and rounded up it let a keyframe on 2.035 s, the end itself, in (review of
+ *  art-daddy/artdaddy#224, 18 Dec 2026). */
+export function endMicrosecond(end: number): number {
+  const n = Math.round(end * 1e6);
+  return Math.max(0, n / 1e6 < end ? n + 1 : n);
+}
+
 /** The pass that makes an overview's tiles over [start, end) for a file with no seek index: of the keyframes it reads,
  *  only the first at or after each candidate (storyboard.ts `candidateTimes`: one per interval of max(1 s, span/120), at
- *  its middle) is decoded, so at most one per candidate. The choice is kept in the filter's own memory (`st`/`ld`): the
- *  candidate the last kept keyframe served, plus one. */
+ *  its middle) is decoded, so at most one per candidate, and every keyframe before the span's end can be one. The choice
+ *  is kept in the filter's own memory (`st`/`ld`): the candidate the last kept keyframe served, plus one. */
 export function overviewPass(start: number, end: number, candidates = 120): OverviewPass {
-  const ss = Math.max(0, start);
-  const span = Math.max(end - ss, 0.001);
+  const from = Math.max(0, start);
+  const ss = Math.floor(from);
+  const span = Math.max(end - from, 0.001);
   const interval = Math.max(1, span / candidates);
-  // To the microsecond: the candidates' bounds drift from storyboard.ts's by at most 120 of these.
-  const iv = interval.toFixed(6);
-  const slot = `floor(pts*tb/${iv}-0.5)+1`;
-  const stop = s3(span);
+  // The span's start and the candidates' interval written in full (a double's shortest form, which ffmpeg reads back to
+  // the same double): one written to 6 places drifted up to 60 us from storyboard.ts's over 120 candidates.
+  const slot = `floor((pts*tb-${from})/${interval}+0.5)`;
+  // A frame's time in microseconds is a whole number (settb=AVTB), so trim ends the pass at the first frame on or past
+  // the end's microsecond. The packet filter lets the first keyframe at or past it through, so the read ends there too.
+  const stopUs = endMicrosecond(end);
+  const stop = `${Math.floor(stopUs / 1e6)}.${String(stopUs % 1e6).padStart(6, "0")}`;
   const c = BSF_COMMA;
+  const drop = `if(not(key)${c}1${c}if(gte(pts*tb${c}${stop})${c}0${c}if(gte(ld(0)${c}${slot})${c}1${c}st(0${c}${slot})*0)))`;
   return {
+    input: ["-copyts", "-start_at_zero", "-ss", String(ss), "-bsf:v", `noise=drop=${drop}`],
     ss,
-    end: Number(stop),
+    cut: `settb=AVTB,trim=end=${stop}`,
     interval,
-    drop: `if(not(key)${c}1${c}if(gte(pts*tb${c}${stop})${c}0${c}if(gte(ld(0)${c}${slot})${c}1${c}st(0${c}${slot})*0)))`,
+    drop,
   };
 }
 
 /** The frames a pass made, in the order it wrote them: each one's time in source seconds (`ss` plus the time showinfo
- *  printed). */
+ *  printed; an overview pass's times are the file's own, so its `ss` here is 0). */
 export function passFrameTimes(stderr: string, ss: number): number[] {
   const out: number[] = [];
   for (const m of stderr.matchAll(
@@ -134,7 +164,8 @@ export function passFrameTimes(stderr: string, ss: number): number[] {
 }
 
 /** Which of the pass's frames (their times, in order) each time asked gets: the nearest keyframe within {@link NEAR_S}
- *  (an earlier one on a tie), or for an exact pass the first frame at or after it. Null where none qualifies. */
+ *  (an earlier one on a tie, {@link TIE_S}), or for an exact pass the first frame at or after it. Null where none
+ *  qualifies. */
 export function pickFrames(
   frames: readonly number[],
   times: readonly number[],
@@ -149,7 +180,7 @@ export function pickFrames(
       }
       const d = Math.abs(f - t);
       if (d > NEAR_S + 1e-3) return;
-      if (best === null || d < Math.abs(frames[best] - t) - 1e-9) best = i;
+      if (best === null || d < Math.abs(frames[best] - t) - TIE_S) best = i;
     });
     return best;
   });

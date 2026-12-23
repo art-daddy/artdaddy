@@ -16,6 +16,8 @@ export class ChatDiskFs implements FsLike {
   failList: ((path: string) => boolean) | null = null;
   /** Makes the removal of a path throw. */
   failRemove: ((path: string) => boolean) | null = null;
+  /** Runs as a path is read, before its content is: it may throw (a read error) or change the disk first. */
+  onRead: ((path: string) => void) | null = null;
   /** Every text read, for asserting what a feature did NOT read. */
   reads: string[] = [];
 
@@ -27,6 +29,7 @@ export class ChatDiskFs implements FsLike {
   }
   async readTextFile(p: string): Promise<string> {
     const n = this.norm(p);
+    this.onRead?.(n);
     const v = this.files.get(n);
     if (v === undefined) throw new Error(`ENOENT: ${n}`);
     this.reads.push(n);

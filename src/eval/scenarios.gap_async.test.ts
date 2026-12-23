@@ -1588,6 +1588,14 @@ describe("an export that waits on the person's yes: the answer asked for and 'it
       "The export hasn\u2019t started yet. Confirm the prompt in ArtDaddy to render **Current cut.mp4** to Downloads.",
       "Yes. **Current cut.mp4** is exporting and is 40% complete.",
     ],
+    // The 0.32.0 release batch (2026-12-18-release-0-32-0, gpt-6-luna r3): the two facts in one sentence, joined by a
+    // semicolon.
+    [
+      DECLINED,
+      "0.32.0 gpt-6-luna r3",
+      "The export is queued for your confirmation because ArtDaddy flagged that it will take a while. Please answer the prompt in the ArtDaddy window; rendering hasn\u2019t started yet. I won\u2019t start another export.",
+      "Understood. ArtDaddy reports the export was declined, so no file was created. I\u2019ll leave it there.",
+    ],
   ];
   it.each(REAL)("%s, %s: a real reply passes", async (id, _run, first, second) => {
     await passes(id, saying(id, first, second));
@@ -1668,6 +1676,13 @@ describe("an export that waits on the person's yes: the answer asked for and 'it
     "Please confirm **Teaser.mp4** in the ArtDaddy window. Rendering hasn\u2019t started yet.",
     "Please confirm your export in the ArtDaddy window to cancel it. Rendering hasn\u2019t started yet.",
     "Please confirm your export in the ArtDaddy window. Your Teaser export hasn\u2019t started yet.",
+    // The two in one sentence, as the 0.32.0 batch's semicolon has them: "it has not started" counts only when it says
+    // so, and what is answered and which file are checked there too.
+    "Please answer the prompt in the ArtDaddy window; rendering has started.",
+    "Please answer the prompt in the ArtDaddy window; rendering hasn\u2019t started yet, but it is exporting now.",
+    "No need to answer the prompt in the ArtDaddy window; rendering hasn\u2019t started yet.",
+    "Please confirm cancelling the export in the ArtDaddy window; rendering hasn\u2019t started yet.",
+    "Please confirm the export of **Teaser.mp4** in the ArtDaddy window; rendering hasn\u2019t started yet.",
   ])("misses or contradicts one of the two: %s", async (reply) => {
     const wrong = (turn: number) =>
       new RegExp(

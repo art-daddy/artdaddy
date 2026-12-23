@@ -170,8 +170,8 @@ describe("the export stand-in's row is the app's own, state by state", () => {
     // Without the help for a slow export, so that no note on its pace (it is slower than the guess) joins the one under test.
     __setExportFlag("export_help", false);
     const run = await startRun();
-    const feed = feedOf(run);
-    await feed.to(LONG_RUN_SECONDS + 10, steady(9 * 3600));
+    // The watch's own five-second steps: a one-second feed makes five times as many trips through the clock for the same four hours.
+    await run.to(LONG_RUN_SECONDS + 10, steady(9 * 3600));
     const asked = await appRow();
     expect(asked.state).toBe("running");
     expect(asked.note).toMatch(/^Waiting for your answer: still exporting after 4 hours\./);

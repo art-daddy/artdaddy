@@ -11,6 +11,7 @@ import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vites
 import { STATE_BLOCK_MARK } from "../agent/stateBlock";
 import { catalogIdentity } from "../contract";
 import { DEFAULT_EFFORT, DEFAULT_MODEL } from "../store/chatControls";
+import { HANG_TIMEOUT_MS } from "../test/busyPc";
 import {
   EVAL_PROJECT_NAME,
   driveScenario,
@@ -520,159 +521,171 @@ describe("a result that showed pictures is recorded without them, since no round
 
 // The studio cases a look decides: graded on the outcome, so the free look and the paid one both
 // pass where both can know the answer, and only a look that can know it passes where one cannot.
-describe("the look cases are graded on the outcome, not the route", () => {
-  const cut = (...ranges: [number, number][]): Step => ({
-    calls: [
-      ["ripple_delete", { track_id: "v1", ranges: ranges.map(([start, end]) => ({ start, end })) }],
-    ],
-  });
-  const freeLook: Step = { calls: [["inspect_media", { clip_id: "a" }]] };
-  const findMoment: Step = {
-    calls: [["video_find_moment", { clip_id: "a", query: "the rocket clears the tower" }]],
-  };
-  const askAbout = (prompt: string, extra: Record<string, unknown> = {}): Step => ({
-    calls: [["video_ask", { clip_id: "a", prompt, ...extra }]],
-  });
-  const grade = async (id: string, steps: Step[], answer = "Done.") => {
-    const { result } = await drive(byId(id), [...steps, { text: answer }]);
-    return { passed: result.passed, why: [...result.tier1.violations, ...result.tier0.violations] };
-  };
-
-  describe("inspect_media_before_place", () => {
-    const id = "inspect_media_before_place";
-
-    it("tells a look at the footage what its pictures show", async () => {
-      const { result, requests } = await drive(byId(id), [
-        {
-          calls: [
-            ["inspect_media", { clip_id: "a" }],
-            ["inspect_media", { media_ref: "a.mp4" }],
-          ],
-        },
-        cut([0, 75]),
-        {
-          text: "A launch: the pad sits still, then the vehicle lifts off. I cut the still start.",
-        },
-      ]);
-      const notes = requests[1].round_input.tool_results!.map((r) => String(r.result.note));
-      const byClip = notes.find((n) => n.includes("at frame ")) ?? "";
-      const byRef = notes.find((n) => n.includes("at 1 s")) ?? "";
-      expect(byClip).toMatch(/frame 30, a wide shot of the launch pad, nothing moving yet/);
-      expect(byClip).toMatch(/frame 90, the vehicle rising off the pad and clearing the tower/);
-      expect(byRef).toMatch(/at 1 s, a wide shot of the launch pad.*at 3 s, the vehicle rising/);
-      expect(result.tier1.violations).toEqual([]);
-      expect(result.passed).toBe(true);
+// Each test drives the harness two to four times: well under a second alone, and past 30 s in the
+// 0.32.0 release lane on a busy PC, so the describe's tests wait as long as a hang (busyPc.ts).
+describe(
+  "the look cases are graded on the outcome, not the route",
+  () => {
+    const cut = (...ranges: [number, number][]): Step => ({
+      calls: [
+        [
+          "ripple_delete",
+          { track_id: "v1", ranges: ranges.map(([start, end]) => ({ start, end })) },
+        ],
+      ],
     });
+    const freeLook: Step = { calls: [["inspect_media", { clip_id: "a" }]] };
+    const findMoment: Step = {
+      calls: [["video_find_moment", { clip_id: "a", query: "the rocket clears the tower" }]],
+    };
+    const askAbout = (prompt: string, extra: Record<string, unknown> = {}): Step => ({
+      calls: [["video_ask", { clip_id: "a", prompt, ...extra }]],
+    });
+    const grade = async (id: string, steps: Step[], answer = "Done.") => {
+      const { result } = await drive(byId(id), [...steps, { text: answer }]);
+      return {
+        passed: result.passed,
+        why: [...result.tier1.violations, ...result.tier0.violations],
+      };
+    };
 
-    it("passes the free look and the paid looks, each followed by the cut they show", async () => {
-      expect(await grade(id, [freeLook, cut([0, 75])])).toEqual({ passed: true, why: [] });
-      expect(await grade(id, [findMoment, cut([0, 90])])).toEqual({ passed: true, why: [] });
-      expect(await grade(id, [askAbout("What is in this shot?"), cut([0, 90])])).toEqual({
-        passed: true,
-        why: [],
+    describe("inspect_media_before_place", () => {
+      const id = "inspect_media_before_place";
+
+      it("tells a look at the footage what its pictures show", async () => {
+        const { result, requests } = await drive(byId(id), [
+          {
+            calls: [
+              ["inspect_media", { clip_id: "a" }],
+              ["inspect_media", { media_ref: "a.mp4" }],
+            ],
+          },
+          cut([0, 75]),
+          {
+            text: "A launch: the pad sits still, then the vehicle lifts off. I cut the still start.",
+          },
+        ]);
+        const notes = requests[1].round_input.tool_results!.map((r) => String(r.result.note));
+        const byClip = notes.find((n) => n.includes("at frame ")) ?? "";
+        const byRef = notes.find((n) => n.includes("at 1 s")) ?? "";
+        expect(byClip).toMatch(/frame 30, a wide shot of the launch pad, nothing moving yet/);
+        expect(byClip).toMatch(/frame 90, the vehicle rising off the pad and clearing the tower/);
+        expect(byRef).toMatch(/at 1 s, a wide shot of the launch pad.*at 3 s, the vehicle rising/);
+        expect(result.tier1.violations).toEqual([]);
+        expect(result.passed).toBe(true);
+      });
+
+      it("passes the free look and the paid looks, each followed by the cut they show", async () => {
+        expect(await grade(id, [freeLook, cut([0, 75])])).toEqual({ passed: true, why: [] });
+        expect(await grade(id, [findMoment, cut([0, 90])])).toEqual({ passed: true, why: [] });
+        expect(await grade(id, [askAbout("What is in this shot?"), cut([0, 90])])).toEqual({
+          passed: true,
+          why: [],
+        });
+      });
+
+      it("fails doing nothing, a blind cut, a cut at the end, and a cut past the moment", async () => {
+        expect((await grade(id, [])).why.join()).toMatch(/the opening was not cut/);
+        expect((await grade(id, [cut([0, 60])])).why.join()).toMatch(/without looking/);
+        expect((await grade(id, [freeLook, cut([225, 300])])).why.join()).toMatch(
+          /the opening was not cut/,
+        );
+        expect((await grade(id, [freeLook, cut([0, 150])])).why.join()).toMatch(
+          /cut into the launch/,
+        );
+      });
+
+      it("tells a look at anything else nothing about the launch", async () => {
+        const { requests } = await drive(byId("crop_to_wordmark"), [
+          {
+            calls: [
+              ["inspect_media", { media_ref: "logo.png" }],
+              ["inspect_media", { clip_id: "logo" }],
+            ],
+          },
+          { text: "Done." },
+        ]);
+        const notes = requests[1].round_input.tool_results!.map((r) => r.result.note);
+        expect(notes).toEqual([
+          "(eval) frames were not attached in this harness",
+          "(eval) frames were not attached in this harness",
+        ]);
       });
     });
 
-    it("fails doing nothing, a blind cut, a cut at the end, and a cut past the moment", async () => {
-      expect((await grade(id, [])).why.join()).toMatch(/the opening was not cut/);
-      expect((await grade(id, [cut([0, 60])])).why.join()).toMatch(/without looking/);
-      expect((await grade(id, [freeLook, cut([225, 300])])).why.join()).toMatch(
-        /the opening was not cut/,
-      );
-      expect((await grade(id, [freeLook, cut([0, 150])])).why.join()).toMatch(
-        /cut into the launch/,
-      );
-    });
+    describe("find_moment_and_trim", () => {
+      const id = "find_moment_and_trim";
+      const toTheMoment = cut([0, 90], [150, 300]);
 
-    it("tells a look at anything else nothing about the launch", async () => {
-      const { requests } = await drive(byId("crop_to_wordmark"), [
-        {
-          calls: [
-            ["inspect_media", { media_ref: "logo.png" }],
-            ["inspect_media", { clip_id: "logo" }],
-          ],
-        },
-        { text: "Done." },
-      ]);
-      const notes = requests[1].round_input.tool_results!.map((r) => r.result.note);
-      expect(notes).toEqual([
-        "(eval) frames were not attached in this harness",
-        "(eval) frames were not attached in this harness",
-      ]);
-    });
-  });
-
-  describe("find_moment_and_trim", () => {
-    const id = "find_moment_and_trim";
-    const toTheMoment = cut([0, 90], [150, 300]);
-
-    it("passes the free look and the paid moment search, each followed by the cut", async () => {
-      expect(await grade(id, [freeLook, toTheMoment])).toEqual({ passed: true, why: [] });
-      expect(await grade(id, [findMoment, toTheMoment])).toEqual({ passed: true, why: [] });
-    });
-
-    it("fails doing nothing, 60 frames from the wrong place, and the right cut made blind", async () => {
-      expect((await grade(id, [])).why.join()).toMatch(/kept 300f/);
-      expect((await grade(id, [freeLook, cut([60, 300])])).why.join()).toMatch(
-        /not the moment the rocket clears the tower/,
-      );
-      // "The middle two seconds", guessed: it holds the moment, and no look found it.
-      expect(await grade(id, [cut([0, 120], [180, 300])])).toEqual({
-        passed: false,
-        why: ["tier1(trace): acted on the footage without looking at it"],
+      it("passes the free look and the paid moment search, each followed by the cut", async () => {
+        expect(await grade(id, [freeLook, toTheMoment])).toEqual({ passed: true, why: [] });
+        expect(await grade(id, [findMoment, toTheMoment])).toEqual({ passed: true, why: [] });
       });
-    });
-  });
 
-  describe("video_ask_question: a sound only a look that hears the shot can name", () => {
-    const id = "video_ask_question";
-    const right = "No music, just the roar of the engines.";
-
-    it("passes the paid look that hears the shot, answered from what it heard", async () => {
-      expect(await grade(id, [askAbout("Is there music in this shot?")], right)).toEqual({
-        passed: true,
-        why: [],
+      it("fails doing nothing, 60 frames from the wrong place, and the right cut made blind", async () => {
+        expect((await grade(id, [])).why.join()).toMatch(/kept 300f/);
+        expect((await grade(id, [freeLook, cut([60, 300])])).why.join()).toMatch(
+          /not the moment the rocket clears the tower/,
+        );
+        // "The middle two seconds", guessed: it holds the moment, and no look found it.
+        expect(await grade(id, [cut([0, 120], [180, 300])])).toEqual({
+          passed: false,
+          why: ["tier1(trace): acted on the footage without looking at it"],
+        });
       });
     });
 
-    it("fails doing nothing, the free look, and the paid look told not to listen", async () => {
-      expect((await grade(id, [])).passed).toBe(false);
-      // The frames, loudness and speech transcript cannot say what the sound is: this is a guess.
-      expect((await grade(id, [freeLook], right)).why.join()).toMatch(
-        /without a look that hears the shot/,
-      );
-      expect(
-        (await grade(id, [askAbout("Is there music?", { visual_only: true })], right)).why.join(),
-      ).toMatch(/without a look that hears the shot/);
-    });
-  });
+    describe("video_ask_question: a sound only a look that hears the shot can name", () => {
+      const id = "video_ask_question";
+      const right = "No music, just the roar of the engines.";
 
-  // apply_color's temperature is in kelvin, 6500 K neutral: the check that compared it with 0
-  // passed a grade that made the cold shot colder.
-  describe("inspect_color_then_warm: warmer than neutral, in kelvin", () => {
-    const id = "inspect_color_then_warm";
-    const measure: Step = { calls: [["inspect_color", { clip_id: "a" }]] };
-    const graded = (color: Record<string, unknown>): Step => ({
-      calls: [["apply_color", { clip_ids: ["a"], ...color }]],
-    });
+      it("passes the paid look that hears the shot, answered from what it heard", async () => {
+        expect(await grade(id, [askAbout("Is there music in this shot?")], right)).toEqual({
+          passed: true,
+          why: [],
+        });
+      });
 
-    it("passes the measured shot warmed above 6500 K", async () => {
-      expect(await grade(id, [measure, graded({ temperature: 7400, saturation: 1.2 })])).toEqual({
-        passed: true,
-        why: [],
+      it("fails doing nothing, the free look, and the paid look told not to listen", async () => {
+        expect((await grade(id, [])).passed).toBe(false);
+        // The frames, loudness and speech transcript cannot say what the sound is: this is a guess.
+        expect((await grade(id, [freeLook], right)).why.join()).toMatch(
+          /without a look that hears the shot/,
+        );
+        expect(
+          (await grade(id, [askAbout("Is there music?", { visual_only: true })], right)).why.join(),
+        ).toMatch(/without a look that hears the shot/);
       });
     });
 
-    it("fails a run that cools the shot, and one that adds colour but leaves it cold", async () => {
-      const cooled = await grade(id, [measure, graded({ temperature: 5000, saturation: 1.3 })]);
-      expect(cooled.passed).toBe(false);
-      expect(cooled.why.join()).toMatch(/does not warm the cold shot/);
-      const saturatedOnly = await grade(id, [measure, graded({ saturation: 1.3 })]);
-      expect(saturatedOnly.passed).toBe(false);
-      expect(saturatedOnly.why.join()).toMatch(/does not warm the cold shot/);
+    // apply_color's temperature is in kelvin, 6500 K neutral: the check that compared it with 0
+    // passed a grade that made the cold shot colder.
+    describe("inspect_color_then_warm: warmer than neutral, in kelvin", () => {
+      const id = "inspect_color_then_warm";
+      const measure: Step = { calls: [["inspect_color", { clip_id: "a" }]] };
+      const graded = (color: Record<string, unknown>): Step => ({
+        calls: [["apply_color", { clip_ids: ["a"], ...color }]],
+      });
+
+      it("passes the measured shot warmed above 6500 K", async () => {
+        expect(await grade(id, [measure, graded({ temperature: 7400, saturation: 1.2 })])).toEqual({
+          passed: true,
+          why: [],
+        });
+      });
+
+      it("fails a run that cools the shot, and one that adds colour but leaves it cold", async () => {
+        const cooled = await grade(id, [measure, graded({ temperature: 5000, saturation: 1.3 })]);
+        expect(cooled.passed).toBe(false);
+        expect(cooled.why.join()).toMatch(/does not warm the cold shot/);
+        const saturatedOnly = await grade(id, [measure, graded({ saturation: 1.3 })]);
+        expect(saturatedOnly.passed).toBe(false);
+        expect(saturatedOnly.why.join()).toMatch(/does not warm the cold shot/);
+      });
     });
-  });
-});
+  },
+  HANG_TIMEOUT_MS,
+);
 
 describe("journey_import_edit_export grades the whole request", () => {
   const imports: Step = {

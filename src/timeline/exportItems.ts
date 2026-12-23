@@ -6,7 +6,9 @@
 // All or nothing in the turn: every item is checked, named and planned before the folder is made
 // or a job is queued, so one bad item never leaves a half-delivered folder. Then each file is its
 // own job in the export queue (progress, Cancel), and the call wakes the agent once, after its last
-// file settles.
+// file settles. A rendered clip that fails is started again on its own, as the whole timeline's
+// export is: by the card's Try again, and by the app itself, on the processor, when the graphics
+// chip failed it; the call's one wake waits for the attempt that ends it.
 import { exportFlag } from "../api/exportFlags";
 import type { ClientToolContext } from "../tools/context";
 import { anySignal } from "../tools/command";
@@ -25,6 +27,7 @@ import {
   isDestinationReserved,
   openExportLane,
   sealExportBatch,
+  submitExport,
   submitExports,
   type ExportSpec,
   type MovedTo,
@@ -51,6 +54,7 @@ import {
   loadForRender,
   offlineSources,
   prepareRenderSubmission,
+  retryOf,
   safeName,
   stagingPathFor,
   type RenderPlan,
@@ -181,19 +185,12 @@ function settleLane(lane: Lane, result: Result): void {
 
 /** The `export` tool: separate files when the call names any, else the whole timeline. `retrying` is the chat
  *  card's Try again (render.ts retryOf), never a tool argument; so is `placed`, the folder the person chose for it
- *  instead of the one the call named. */
+ *  instead of the one the call named. A Try again (or the app's own restart) of one clip of a call that delivered
+ *  several files names that clip (`retrying.clip`): it alone is started again. */
 export async function exportTool(
   args: Args,
   ctx: ClientToolContext | null,
-  retrying?: {
-    from: Rung;
-    minRung: Rung;
-    processor?: true;
-    plain?: true;
-    unsegmented?: true;
-    frugal?: true;
-    restart?: RestartLink;
-  },
+  retrying?: Retrying,
   placed?: MovedTo,
 ): Promise<Result> {
   let result: Result;
@@ -203,9 +200,11 @@ export async function exportTool(
   try {
     result = await runWithMoves(
       (moved) =>
-        args.media_refs !== undefined || args.clip_ids !== undefined
-          ? exportItemsTool(args, ctx)
-          : exportTimelineTool(args, ctx, retrying, moved),
+        retrying?.clip
+          ? exportClipAgain(args, ctx, { ...retrying, clip: retrying.clip }, moved)
+          : args.media_refs !== undefined || args.clip_ids !== undefined
+            ? exportItemsTool(args, ctx)
+            : exportTimelineTool(args, ctx, retrying, moved),
       placed,
     );
   } catch (error) {
@@ -255,6 +254,165 @@ type Planned =
       stage: string;
       plan: RenderPlan;
     };
+
+/** A clip of a call that delivered several files, as its Try again and the app's own restart start it again: that clip and
+ *  none of the call's other files, to the file it was to be. */
+export interface ClipAgain {
+  readonly clipId: string;
+  /** The folder the file was to go in, and its name there. */
+  readonly dir: string;
+  readonly filename: string;
+}
+
+/** How a failed export is started again (render.ts retryOf): the rung it failed at and the one to start at, the processor
+ *  after the graphics chip failed it, 0.27.0's recipe, without segments (an export that was drawn in them, exportQueue.ts
+ *  `startsUnsegmented`), the frugal command, the attempt it continues, and for one clip of a call, that clip. Never a tool
+ *  argument. */
+export interface Retrying {
+  from: Rung;
+  minRung: Rung;
+  processor?: true;
+  plain?: true;
+  unsegmented?: true;
+  frugal?: true;
+  restart?: RestartLink;
+  clip?: ClipAgain;
+}
+
+/** What one call's timeline was loaded as, for its clips' renders. */
+type Loaded = Pick<
+  Extract<Awaited<ReturnType<typeof loadForRender>>, { ok: true }>,
+  "seconds" | "branding" | "warnings" | "engine" | "request"
+>;
+
+/** A clip's own render, as a call plans it: the clip's own span of the timeline, the clip rule (the watermark, and no end card),
+ *  and the encoder the whole timeline's rule gives it, decided for the clip's own length and picture (the processor when the
+ *  load asked for Quality, as a start again after the graphics chip failed does). A clip on its own keeps 0.27.0's recipe (Phase
+ *  3a) apart from its pictures: the other lean render paths are for the Export dialog's whole-timeline exports only. */
+async function planClip(
+  ctx: ClientToolContext,
+  loaded: Loaded,
+  args: Args,
+  range: { from: number; to: number },
+  stage: string,
+  again?: Pick<Retrying, "plain" | "frugal">,
+): Promise<RenderPlan> {
+  // The owner's rule for a clip on its own: the watermark, and no end card.
+  const branding = loaded.branding
+    ? { ...loaded.branding, endcard: null, endcardDuration: 0 }
+    : undefined;
+  const clipOptions: ExportOptions = {
+    engine: loaded.engine,
+    resolution: args.resolution as ExportOptions["resolution"],
+    quality: args.quality as ExportOptions["quality"],
+    fps: typeof args.fps === "number" ? args.fps : undefined,
+    ...(args[CHIP_OFF_ARG] === "off" ? { chipOff: true } : {}),
+    branding,
+    range,
+    // Each picture is decoded once and fitted once here too (art-daddy/backlog#315), under the same switch as the whole timeline's.
+    ...(readLeanFlags().stills ? { holdPictures: true } : {}),
+    ...(again?.plain ? { lean: { plain: true } } : {}),
+    ...(again?.frugal ? { frugal: true } : {}),
+  };
+  const plan = buildRenderCommand(loaded.seconds, stage, {
+    ...clipOptions,
+    ...(await encoderOptions(
+      ctx,
+      { seconds: loaded.seconds, request: loaded.request },
+      clipOptions,
+    )),
+  });
+  plan.warnings.push(...loaded.warnings);
+  return plan;
+}
+
+/** One clip of a call, started again on its own: by the card's Try again (the project as it is now) or by the app itself (only
+ *  while the project is the one the first attempt was admitted on), planned as the call planned it, on the processor after the
+ *  graphics chip failed it, into the folder it was to go in (or the one the person chose instead) under the same name, or the
+ *  next free one if a file has taken it since. None of the call's other files is touched: each has its own attempts. */
+async function exportClipAgain(
+  args: Args,
+  ctx: ClientToolContext | null,
+  again: Retrying & { clip: ClipAgain },
+  moved: MovedTo | undefined,
+): Promise<Result> {
+  if (!ctx) return { ok: false, error: "client tool runtime not ready" };
+  if (!ctx.store.canRename)
+    return {
+      ok: false,
+      error: "export requires atomic destination-volume staging on this platform",
+    };
+  // A start again after the graphics chip failed asks for the processor, whatever the app would have chosen.
+  const loaded = await loadForRender(ctx, "deliverable", again.processor ? "quality" : undefined);
+  if (!loaded.ok) return loaded.result;
+  // An export the app starts again by itself goes on with the project the first attempt was admitted on (render.ts, the same rule).
+  if (again.restart?.kind === "auto" && again.restart.snapshot !== loaded.admission.snapshotSha256)
+    return {
+      ok: false,
+      error:
+        "the project was edited after this export began, so it was not started again by itself",
+    };
+  const fps = Math.trunc(canvasFps(loaded.seconds));
+  const clip = (loaded.seconds.tracks ?? [])
+    .flatMap((t) => t.clips ?? [])
+    .find((c) => c.id === again.clip.clipId);
+  if (!clip) return { ok: false, error: missingClip(again.clip.clipId).message };
+  const dir = moved?.dir ?? again.clip.dir;
+  const { filename, path } = await freeName(
+    ctx.store,
+    dir,
+    again.clip.filename.replace(/\.mp4$/i, ""),
+    ".mp4",
+    new Set(),
+    ctx.signal,
+  );
+  if (isDestinationReserved(path)) return busy(filename);
+  const stage = stagingPathFor(path);
+  const plan = await planClip(
+    ctx,
+    loaded,
+    args,
+    {
+      from: Math.round(Number(clip.timeline_in) * fps),
+      to: Math.round(Number(clip.timeline_out) * fps),
+    },
+    stage,
+    again,
+  );
+  const spec = await prepareRenderSubmission(
+    ctx,
+    {
+      plan,
+      admission: loaded.admission,
+      destPath: path,
+      stagePath: stage,
+      filename,
+      quality: String(args.quality ?? ""),
+      outputDirectory: dir,
+      minRung: again.minRung,
+      retry: { from: again.from, to: again.minRung },
+    },
+    {
+      ...(again.restart ? { restart: again.restart } : {}),
+      ...(moved ? { moved: true as const } : {}),
+      // Its own way to start again, to the file it is now: a Try again of this attempt starts the same clip again.
+      startAgain: retryOf(args, ctx, undefined, again.plain, undefined, {
+        clipId: again.clip.clipId,
+        dir,
+        filename,
+      }),
+    },
+  );
+  const sub = await submitExport(spec);
+  return {
+    ok: true,
+    status: sub.queue_position > 0 ? "queued" : "exporting",
+    job_id: sub.job_id,
+    clip_id: again.clip.clipId,
+    saved_to: filename,
+    queue_position: sub.queue_position,
+  };
+}
 
 async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promise<Result> {
   if (!ctx) return { ok: false, error: "client tool runtime not ready" };
@@ -399,32 +557,8 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
     );
     if (isDestinationReserved(path)) return busy(filename);
     const stage = stageOf(path);
-    // The owner's rule for a clip on its own: the watermark, and no end card.
-    const branding = loaded!.branding
-      ? { ...loaded!.branding, endcard: null, endcardDuration: 0 }
-      : undefined;
-    const clipOptions: ExportOptions = {
-      engine: loaded!.engine,
-      resolution: args.resolution as ExportOptions["resolution"],
-      quality: args.quality as ExportOptions["quality"],
-      fps: typeof args.fps === "number" ? args.fps : undefined,
-      ...(args[CHIP_OFF_ARG] === "off" ? { chipOff: true } : {}),
-      branding,
-      range: { from: c.from, to: c.to },
-      // Each picture is decoded once and fitted once here too (art-daddy/backlog#315), under the same switch as the whole timeline's.
-      ...(readLeanFlags().stills ? { holdPictures: true } : {}),
-    };
-    // The same rule as the whole timeline's, decided for this clip's own length and picture. A clip on its own keeps 0.27.0's recipe (Phase 3a) apart from its
-    // pictures: it has no Try again that could fall back to it, so the other lean render paths are for the Export dialog's whole-timeline exports only.
-    const plan = buildRenderCommand(loaded!.seconds, stage, {
-      ...clipOptions,
-      ...(await encoderOptions(
-        ctx,
-        { seconds: loaded!.seconds, request: loaded!.request },
-        clipOptions,
-      )),
-    });
-    plan.warnings.push(...loaded!.warnings);
+    // The same rule as the whole timeline's, decided for this clip's own length and picture.
+    const plan = await planClip(ctx, loaded!, args, { from: c.from, to: c.to }, stage);
     planned.push({
       kind: "clip",
       clipId: c.clipId,
@@ -461,7 +595,9 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
                 return { warnings: [] };
               },
             }
-          : await prepareRenderSubmission(ctx, {
+          : // Nothing carried: a clip on its own has no Try again for the app's own restart to run through, so its final x264 runs the
+            // threads it ran before art-daddy/backlog#596 (render.ts `planned`).
+            await prepareRenderSubmission(ctx, {
               plan: p.plan,
               admission: loaded!.admission,
               destPath: p.path,
@@ -474,6 +610,17 @@ async function exportItemsTool(args: Args, ctx: ClientToolContext | null): Promi
         ...request,
         ...(typeof args.output_dir === "string" && args.output_dir.trim()
           ? { outputDirectory: folder.dir }
+          : {}),
+        // A rendered clip can be started again on its own, as the whole timeline's export can: by the card's Try again, and by the
+        // app itself when the graphics chip fails it (the clip alone, on the processor, to the same file).
+        ...(p.kind === "clip"
+          ? {
+              startAgain: retryOf(args, ctx, undefined, undefined, undefined, {
+                clipId: p.clipId,
+                dir: folder.dir,
+                filename: p.filename,
+              }),
+            }
           : {}),
       });
     }

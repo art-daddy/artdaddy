@@ -11,6 +11,13 @@
 // Every request is kept in `seen`, in order, with what the app sent, so a test can check what the
 // app ASKED (the model it chose, that a broken round was not sent twice, that a denied paid tool
 // never reached the proxy) and not only what it showed.
+//
+// Each route is answered by method and path the way the server answers it (src/akaru/server/app.py
+// in the server's repository): its status and its body, so the app takes the path it takes in use.
+// A request no route here models is kept in `unmodelled` and answered 404, and the fixtures fail
+// the test on it (art-daddy/backlog#991): a route the app newly calls, or one this file dropped,
+// cannot pass as a quiet 404 in the console. Answer it here, or in the test with page.route.
+import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo, Socket } from "node:net";
 import { performance } from "node:perf_hooks";
@@ -20,6 +27,8 @@ import { KEEPALIVE_MS, type ReplySource, type Round, type Step } from "./reply";
 export interface Seen {
   method: string;
   path: string;
+  /** The query string as sent ("?host_notifies=false"), or "" with none. */
+  query?: string;
   /** The body as sent: parsed JSON when it was JSON. */
   body: unknown;
   /** performance.now() in the test process when the request arrived. */
@@ -51,11 +60,60 @@ function frame(event: string, data: unknown): string {
 
 const MODEL_ROUTES = new Set(["/inference/stream", "/inference"]);
 
+/** The event routes whose answer says the event was kept: `{"ok": true, "status": "ok"}`. */
+const EVENT_ROUTES = new Set([
+  "/telemetry/agent",
+  "/telemetry/app",
+  "/telemetry/editor",
+  "/telemetry/export",
+]);
+
+const ORDER = /^\/orders\/[^/]+$/;
+const ORDER_ACK = /^\/orders\/[^/]+\/ack$/;
+const UPLOAD = /^\/uploads\/[^/]+$/;
+const BRANDING_FILE = /^\/exports\/branding\/([^/]+)\/([^/]+)$/;
+
+/** The account the QA session is signed in to (what GET /me says). */
+const QA_USER = "qa_user";
+
+/** The branding the app bundles, whose files and manifest are the ones the server keeps and sends. */
+const BRAND_DIR = new URL("../../../../src-tauri/resources/brand/", import.meta.url);
+
+interface BrandManifest {
+  version: string;
+  assets: Record<string, { bytes: number; sha256: string }>;
+}
+
+/** A query parameter read as the server's bool (pydantic): absent is `fallback`; anything it cannot
+ *  read is the 422 the server answers. */
+function queryBool(
+  params: URLSearchParams,
+  name: string,
+  fallback: boolean,
+): { value: boolean } | { error: unknown } {
+  const all = params.getAll(name);
+  if (!all.length) return { value: fallback };
+  const raw = all[all.length - 1];
+  const word = raw.toLowerCase();
+  if (["1", "on", "t", "true", "y", "yes"].includes(word)) return { value: true };
+  if (["0", "off", "f", "false", "n", "no"].includes(word)) return { value: false };
+  return {
+    error: {
+      type: "bool_parsing",
+      loc: ["query", name],
+      msg: "Input should be a valid boolean, unable to interpret input",
+      input: raw,
+    },
+  };
+}
+
 export class FakeArtDaddy {
   /** Every request, in arrival order. */
   readonly seen: Seen[] = [];
   /** Model rounds that arrived with no reply scripted. A test that leaves any fails (qa.ts). */
   readonly unscripted: Seen[] = [];
+  /** Requests to a route this server does not model (answered 404). A test that leaves any fails. */
+  readonly unmodelled: Seen[] = [];
   /** What POST /client/compatibility says about this build. */
   supported = true;
   /** What GET /usage reports. */
@@ -66,11 +124,13 @@ export class FakeArtDaddy {
     remaining: 488,
     over: false,
   };
-  /** How the paid proxy (/ai/<name>) answers. It never calls anything: the default refuses. */
-  aiAnswer: (name: string, body: unknown) => { status: number; body: unknown } = () => ({
-    status: 503,
-    body: { detail: { error: "internal_error" } },
-  });
+  /** How the paid proxy (/ai/<name>) and its price question (/ai/<name>/quote, `name` ends in
+   *  "/quote") answer. It never calls anything: by default a price is not known, as the server says
+   *  for a call it cannot price, and a call is refused. */
+  aiAnswer: (name: string, body: unknown) => { status: number; body: unknown } = (name) =>
+    name.endsWith("/quote")
+      ? { status: 200, body: { priced: false } }
+      : { status: 503, body: { detail: { error: "internal_error" } } };
   /** How the billing routes (/billing/...) answer. The default is today's server, which has none. Nothing behind them
    *  reaches a payment provider. */
   billingAnswer: (
@@ -142,6 +202,17 @@ export class FakeArtDaddy {
     );
   }
 
+  /** The routes the app called that this server does not model, as the error a test fails with;
+   *  null when there were none. */
+  unmodelledError(): Error | null {
+    if (!this.unmodelled.length) return null;
+    const routes = [...new Set(this.unmodelled.map((s) => `${s.method} ${s.path}`))];
+    return new Error(
+      `the app called ${routes.length} route(s) the fake server does not model: ${routes.join(", ")}. ` +
+        "Answer each in fakeServer.ts the way the server does, or in the test with page.route",
+    );
+  }
+
   async stop(): Promise<void> {
     for (const socket of this.sockets) socket.destroy();
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
@@ -169,6 +240,7 @@ export class FakeArtDaddy {
     const seen: Seen = {
       method: req.method ?? "GET",
       path: url.pathname,
+      query: url.search,
       body,
       at: performance.now(),
       headers: Object.keys(req.headers).sort(),
@@ -184,10 +256,11 @@ export class FakeArtDaddy {
       res.writeHead(status, { ...CORS, "Content-Type": "application/json" });
       res.end(JSON.stringify(payload));
     };
+    const m = seen.method;
     const p = url.pathname;
-    if (p === "/health") return json(200, { ok: true });
-    if (p === "/auth/verify") return json(200, { ok: true });
-    if (p === "/auth/desktop/refresh") {
+    if (m === "GET" && p === "/health") return json(200, { ok: true });
+    if (m === "GET" && p === "/auth/verify") return json(200, { ok: true });
+    if (m === "POST" && p === "/auth/desktop/refresh") {
       // The QA shell's keychain holds a `qa-refresh-` token, renewed here at start. Any other token
       // is a real person's session (a real dev build pointed here by mistake reads the PC's own
       // keychain): it is answered "unavailable", which never rotates or clears it, and it is never
@@ -202,20 +275,20 @@ export class FakeArtDaddy {
         expires_in: 3600,
       });
     }
-    if (p === "/auth/desktop/revoke") {
+    if (m === "POST" && p === "/auth/desktop/revoke") {
       seen.body = "[refresh token not recorded]";
       return json(200, { ok: true });
     }
-    if (p === "/me")
+    if (m === "GET" && p === "/me")
       return json(200, {
-        user_id: "qa_user",
+        user_id: QA_USER,
         email: "",
         display_name: "QA",
         image_url: "",
         metered: true,
       });
-    if (p === "/usage") return json(200, this.usage);
-    if (p === "/client/compatibility") {
+    if (m === "GET" && p === "/usage") return json(200, this.usage);
+    if (m === "POST" && p === "/client/compatibility") {
       const id = (body as { catalog_id?: unknown } | null)?.catalog_id;
       return json(200, {
         catalog_id: id,
@@ -223,14 +296,59 @@ export class FakeArtDaddy {
         required_update: !this.supported,
       });
     }
-    if (p === "/client/export-flags") return json(200, {});
-    if (p.startsWith("/telemetry/") || p === "/e") {
+    if (m === "GET" && p === "/client/export-flags") return json(200, {});
+    if (m === "GET" && p === "/exports/policy") {
+      // An account no one let off the watermark: the full branding.
+      seen.status = 200;
+      res.writeHead(200, {
+        ...CORS,
+        "Content-Type": "application/json",
+        "Cache-Control": "no-store",
+      });
+      res.end(JSON.stringify({ user_id: QA_USER, watermark: true, end_card: true }));
+      return;
+    }
+    const brandFile = m === "GET" ? BRANDING_FILE.exec(p) : null;
+    if (brandFile) {
+      // A branding file the app could not find in its bundle (the QA shell has none), which it
+      // fetches again (src/timeline/brandRecovery.ts).
+      const manifest = JSON.parse(
+        readFileSync(new URL("manifest.json", BRAND_DIR), "utf8"),
+      ) as BrandManifest;
+      const asset = decodeURIComponent(brandFile[2]);
+      if (brandFile[1] !== manifest.version || !Object.hasOwn(manifest.assets, asset))
+        return json(404, { detail: "branding asset not found" });
+      seen.status = 200;
+      res.writeHead(200, {
+        ...CORS,
+        "Content-Type": asset.endsWith(".png") ? "image/png" : "video/mp4",
+        ETag: `"${manifest.assets[asset].sha256}"`,
+        "Cache-Control": "private, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+      });
+      res.end(readFileSync(new URL(asset, BRAND_DIR)));
+      return;
+    }
+    if (m === "GET" && p === "/contract/instructions") {
+      // The server's shared instructions, which the app hands to MCP clients. This stand-in is not
+      // them: a test checks that the app passes on whatever the server said.
+      const notifies = queryBool(url.searchParams, "host_notifies", true);
+      if ("error" in notifies) return json(422, { detail: [notifies.error] });
+      return json(200, {
+        instructions: `QA stand-in for the server's shared instructions (host_notifies=${notifies.value}).`,
+      });
+    }
+    if (m === "POST" && p === "/stop") return json(200, { ok: true });
+    if (m === "POST" && EVENT_ROUTES.has(p)) return json(200, { ok: true, status: "ok" });
+    if (m === "POST" && p === "/telemetry/feedback")
+      return json(200, { ok: true, id: `qa-feedback-${++this.requestSeq}` });
+    if (m === "POST" && p === "/e") {
       seen.status = 204;
       res.writeHead(204, CORS);
       res.end();
       return;
     }
-    if (p.startsWith("/ai/")) {
+    if (m === "POST" && p.startsWith("/ai/")) {
       const a = this.aiAnswer(p.slice("/ai/".length), body);
       return json(a.status, a.body);
     }
@@ -238,6 +356,14 @@ export class FakeArtDaddy {
       const a = this.billingAnswer(seen.method, p, body);
       return json(a.status, a.body);
     }
+    // No order is ever placed here (the paid proxies refuse unless a test answers them), so the
+    // server knows none of the ones the app asks after.
+    if ((m === "GET" && ORDER.test(p)) || (m === "POST" && ORDER_ACK.test(p)))
+      return json(404, { detail: { error: "order_not_found" } });
+    // A server with no bucket for direct uploads: the app sends its clips inline.
+    if ((m === "POST" && p === "/uploads") || (m === "DELETE" && UPLOAD.test(p)))
+      return json(501, { detail: { error: "uploads_off" } });
+    this.unmodelled.push(seen);
     return json(404, { detail: "Not Found" });
   }
 

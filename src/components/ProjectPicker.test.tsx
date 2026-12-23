@@ -24,7 +24,7 @@ vi.mock("../lib/upload", async (orig) => ({ ...(await orig<object>()), pickMedia
 
 import ProjectPicker from "./ProjectPicker";
 import { OS_DROP_EVENT } from "../lib/osDrop";
-import { __resetComposer, plansOpened } from "../store/composer";
+import { __resetComposer } from "../store/composer";
 import { peekFirstFootage, peekFirstPrompt, setFirstPrompt } from "../store/firstPrompt";
 
 afterEach(() => {
@@ -344,13 +344,13 @@ describe("footage chosen on the start screen", () => {
   });
 });
 
-// Review of art-daddy/artdaddy#235, round 2: Get more credits beside the profile button is on Home too, and Plans &
-// credits opens in place of Home. What the prompt held (the words, the footage, the shape) is there after Back. Home made
-// again any other way starts empty, as it always has, and a prompt that went into a project is not a draft any more.
-describe("the prompt across a visit to Plans & credits", () => {
+// art-daddy/backlog#921 (first asked in the review of art-daddy/artdaddy#235): what the prompt on Home holds (the words,
+// the footage, the shape) is there when Home is made again, whatever took its place in between: the Credits screen, the
+// profile, a project. A prompt that went into a project is not a draft any more.
+describe("the prompt when Home is made again", () => {
   const box = () => screen.getByLabelText(/Describe what you want/);
 
-  it("comes back after Back with its words, footage and shape, and starts the project they describe", async () => {
+  it("comes back with its words, footage and shape, and starts the project they describe", async () => {
     pickMediaPaths.mockResolvedValueOnce(["C:/v/a.mp4"]);
     const home = render(<ProjectPicker />);
     await userEvent.click(screen.getByRole("button", { name: /Add footage/ }));
@@ -358,7 +358,6 @@ describe("the prompt across a visit to Plans & credits", () => {
     await userEvent.selectOptions(screen.getByLabelText("Aspect"), "9:16");
     await userEvent.type(box(), "A trailer for the trip");
     home.unmount();
-    plansOpened();
 
     render(<ProjectPicker />);
     expect(box()).toHaveValue("A trailer for the trip");
@@ -372,9 +371,20 @@ describe("the prompt across a visit to Plans & credits", () => {
     ]);
   });
 
-  it("starts empty when Home is made again without a visit to Plans & credits", async () => {
+  it("keeps the words as typed, spaces and lines included, when nothing about paid plans was opened", async () => {
     const home = render(<ProjectPicker />);
-    await userEvent.type(box(), "A trailer for the trip");
+    await userEvent.type(box(), "  A trailer{Shift>}{Enter}{/Shift}for the trip ");
+    await userEvent.selectOptions(screen.getByLabelText("Aspect"), "1:1");
+    home.unmount();
+    render(<ProjectPicker />);
+    expect(box()).toHaveValue("  A trailer\nfor the trip ");
+    expect(screen.getByLabelText("Aspect")).toHaveValue("1:1");
+  });
+
+  it("starts empty once the person cleared it", async () => {
+    const home = render(<ProjectPicker />);
+    await userEvent.type(box(), "A trailer");
+    await userEvent.clear(box());
     home.unmount();
     render(<ProjectPicker />);
     expect(box()).toHaveValue("");
@@ -387,7 +397,6 @@ describe("the prompt across a visit to Plans & credits", () => {
     await userEvent.click(screen.getByRole("button", { name: "Start" }));
     await waitFor(() => expect(switchTo).toHaveBeenCalledWith("id-Make my reel"));
     started.unmount();
-    plansOpened();
     const after = render(<ProjectPicker />);
     expect(box()).toHaveValue("");
 
@@ -396,7 +405,6 @@ describe("the prompt across a visit to Plans & credits", () => {
     await userEvent.click(screen.getByRole("button", { name: "Start" }));
     expect(await screen.findByText("disk full")).toBeInTheDocument();
     after.unmount();
-    plansOpened();
     render(<ProjectPicker />);
     expect(box()).toHaveValue("Make my other reel");
   });

@@ -67,7 +67,8 @@ export default function ProjectPicker() {
   const openMcp = useMcpPanel((s) => s.openPanel);
   const [dialog, setDialog] = useState(false);
   const [showAll, setShowAll] = useState(false);
-  // What the prompt held when Plans & credits opened in place of Home (store/composer.ts): it starts there.
+  // What the prompt held when Home was last on screen (store/composer.ts): Home made again (the profile, the Credits
+  // screen, a project, and Back) starts there.
   const [kept] = useState(keptHomeDraft);
   const [text, setText] = useState(kept?.text ?? "");
   const [aspect, setAspect] = useState(kept?.aspect ?? AUTO_ASPECT);

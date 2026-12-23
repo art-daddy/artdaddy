@@ -29,6 +29,7 @@ import {
   commandOf,
   keysOf,
   observe,
+  onThreads,
   outputOf,
   pic,
   recordOf,
@@ -38,6 +39,7 @@ import {
   textOf,
   withoutPreset,
   world,
+  x264ThreadsOf,
   type Any,
   type Canvas,
   type Picture,
@@ -527,7 +529,14 @@ describe("A and B. the dialog's pick, through the real export tool, is the expor
             expect(viaDialog.command, where).toEqual(typed.command);
             expect([viaDialog.codec, typed.codec], where).toEqual(["h264_amf", "h264_amf"]);
           } else {
-            expect(withoutPreset(viaDialog.command), where).toEqual(typed.command);
+            const threads = x264ThreadsOf(engine, row.want);
+            expect(
+              [after(viaDialog.command, "-threads:v"), after(typed.command, "-threads:v")],
+              where,
+            ).toEqual(threads);
+            expect(onThreads(withoutPreset(viaDialog.command), threads[1]), where).toEqual(
+              typed.command,
+            );
             expect(after(viaDialog.command, "-preset"), where).toBe("veryfast");
             expect(after(typed.command, "-preset"), where).toBeUndefined();
             expect([viaDialog.codec, typed.codec], where).toEqual(["libx264", "libx264"]);

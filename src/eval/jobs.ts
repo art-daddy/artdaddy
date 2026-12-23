@@ -62,7 +62,7 @@ import {
 } from "./studio";
 import { EXPORT_RUNNING, exportFailure, LANDED_SECONDS, STUDIO_PROJECT_NAME } from "./jobWake";
 import { readStandInExport } from "./exportCall";
-import type { ExportLook, JobPlan } from "./types";
+import type { ExportLook, JobEnd, JobPlan } from "./types";
 import { heardVoice, voiceHeardOf } from "./voice";
 
 export { EXPORT_RUNNING, LANDED_SECONDS } from "./jobWake";
@@ -101,6 +101,9 @@ export interface JobBoard {
   /** User turn `turn` begins (0 is the request, 1.. each follow-up): every job due by then lands or fails. Call it before
    *  any tool call of that turn runs. Idempotent. */
   atTurn(turn: number): Promise<void>;
+  /** Every job that has landed or failed so far, in that order: the trace's `jobs` (a cancelled or declined export is not
+   *  there). */
+  ended(): JobEnd[];
 }
 
 const str = (v: unknown, fallback = ""): string => (typeof v === "string" && v ? v : fallback);
@@ -163,6 +166,8 @@ export function registerJobStubs(
   registerStudioStubs(studio, state, fps, env.timeline);
 
   const jobs: Job[] = [];
+  /** Each job as it landed or failed, in that order (JobBoard.ended). */
+  const ends: JobEnd[] = [];
   let turn = 0;
   /** Exports delivered so far: each is filed in the library under its own id. */
   let delivered = 0;
@@ -183,9 +188,21 @@ export function registerJobStubs(
     });
   }
 
+  /** `job` has just landed or failed, at the start of the current turn: recorded for the trace. */
+  function ended(job: Job, error?: string): void {
+    ends.push({
+      tool: job.tool,
+      refs: [...job.refs],
+      state: job.state === "failed" ? "failed" : "done",
+      ...(error ? { error } : {}),
+      turn,
+    });
+  }
+
   async function land(job: Job): Promise<void> {
     if (job.tool === "words") {
       job.state = "done";
+      ended(job);
       return;
     }
     if (job.tool === "export") {
@@ -202,12 +219,14 @@ export function registerJobStubs(
           path: `${EXPORT_DIR}/${job.filename}`,
           external: true,
         });
+      ended(job, job.failure_code);
       return;
     }
     const failure = plan.fail?.[job.tool];
     if (failure) {
       for (const ref of job.refs) await failPendingClip(store, ref, failure);
       job.state = "failed";
+      ended(job, failure);
       return;
     }
     // The bytes first, then the row, as the app lands a job whose row could not be flipped at once.
@@ -227,6 +246,7 @@ export function registerJobStubs(
         state.imported.push({ media_ref: abs, kind: job.kind ?? "video", duration_s: job.seconds });
     }
     job.state = "done";
+    ended(job);
   }
 
   async function start(
@@ -638,6 +658,7 @@ export function registerJobStubs(
       for (const job of jobs)
         if (open(job) && turn >= landsAtTurn && turn > job.startedTurn) await land(job);
     },
+    ended: () => ends.map((e) => ({ ...e, refs: [...e.refs] })),
   };
 }
 

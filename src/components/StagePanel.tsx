@@ -324,7 +324,7 @@ export default function StagePanel({ projectId }: { projectId: string }) {
               <div className="pointer-events-none absolute inset-x-0 top-2 flex justify-center px-2">
                 <span
                   role="status"
-                  className="max-w-full truncate rounded bg-red-600/90 px-2 py-1 text-[11px] font-medium text-white shadow"
+                  className="for-person max-w-full truncate rounded bg-red-600/90 px-2 py-1 font-medium shadow"
                 >
                   Media offline: {offlineHere.map((ref) => mediaNames[ref] || ref).join(", ")} —
                   relink it in the library.

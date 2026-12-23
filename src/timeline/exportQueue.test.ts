@@ -39,6 +39,7 @@ import { formatActivityMark } from "./exportActivity";
 import { EXPORT_SPEED_REVISION, type ExportCalibration } from "./exportOptions";
 import { roundTimeLeft } from "./exportTimeLeft";
 import * as options from "./exportOptions";
+import { attempts } from "./exportAttempts";
 import type { ExportQuestionKind } from "./exportQuestions";
 import { FakeJobs } from "../test/fakeJobs";
 import * as exportFlags from "../api/exportFlags";
@@ -156,9 +157,10 @@ afterEach(async () => {
 });
 
 describe("required export preflight", () => {
+  // The processor's streamed export of a 1080p picture, as a plan records it now: its final x264 on four threads (art-daddy/backlog#596).
   const calibration: Pick<
     ExportCalibration,
-    "workload" | "output" | "quality" | "engine" | "revision"
+    "workload" | "output" | "quality" | "engine" | "encoder" | "revision"
   > = {
     workload: {
       width: 1920,
@@ -174,6 +176,7 @@ describe("required export preflight", () => {
     output: { width: 1920, height: 1080, fps: 30 },
     quality: "medium",
     engine: "partition-pipes-v1",
+    encoder: "x264-crf-threads4",
     revision: EXPORT_SPEED_REVISION,
   };
 
@@ -1643,9 +1646,10 @@ describe("whose export it is reported as", () => {
 // report says.
 describe("the questions an export asks before it starts", () => {
   const GB = 1e9;
+  // The processor's streamed export of a 1080p picture, as a plan records it now: its final x264 on four threads (art-daddy/backlog#596).
   const calibration: Pick<
     ExportCalibration,
-    "workload" | "output" | "quality" | "engine" | "revision"
+    "workload" | "output" | "quality" | "engine" | "encoder" | "revision"
   > = {
     workload: {
       width: 1920,
@@ -1661,6 +1665,7 @@ describe("the questions an export asks before it starts", () => {
     output: { width: 1920, height: 1080, fps: 30 },
     quality: "medium",
     engine: "partition-pipes-v1",
+    encoder: "x264-crf-threads4",
     revision: EXPORT_SPEED_REVISION,
   };
   const roomy = {
@@ -1698,6 +1703,8 @@ describe("the questions an export asks before it starts", () => {
     movable?: boolean;
     /** Kinds of question the person already said Start anyway to, in a request this one is the restart of. */
     waived?: ExportQuestionKind[];
+    /** The app starts this request again by itself, as the next attempt of an export whose last attempt was started despite these. */
+    restartDespite?: ExportQuestionKind[];
   }) {
     const { fs, store } = make();
     await whenExportTelemetrySettles();
@@ -1708,6 +1715,10 @@ describe("the questions an export asks before it starts", () => {
       measured++;
       return pc;
     });
+    if (opts.restartDespite) {
+      attempts.begin("first-attempt", "elsewhere");
+      expect(attempts.registerPending("first-attempt", "auto")).toBe(true);
+    }
     useExportJob.setState({
       calibrations: opts.calibrations ?? [
         {
@@ -1736,6 +1747,16 @@ describe("the questions an export asks before it starts", () => {
         via: opts.via ?? ("chat" as const),
         ...(opts.movable ? { movable: true as const } : {}),
         ...(opts.waived ? { waived: opts.waived } : {}),
+        ...(opts.restartDespite
+          ? {
+              restart: {
+                kind: "auto" as const,
+                from: "first-attempt",
+                ...(opts.restartDespite.length ? { waived: opts.restartDespite } : {}),
+                meta: {},
+              },
+            }
+          : {}),
         ...(opts.signal ? { submissionSignal: opts.signal } : {}),
         meta: {
           duration_s: workload.durationSeconds,
@@ -1970,6 +1991,45 @@ describe("the questions an export asks before it starts", () => {
         "dialog_choice:browse",
       ]);
       expect(JSON.stringify(trace)).not.toMatch(/Elsewhere|E:|[\\/]/);
+    });
+
+    it("lets the app's own restart past what the attempt it continues was started despite, and past nothing else", async () => {
+      const short = { finalBytes: 1 * GB, temporaryBytes: 5 * GB };
+      // Short of working space, which the attempt it continues was started despite: it asks nothing and starts.
+      const working = await scene({
+        pc: { scratch_free_bytes: 2 * GB },
+        history: short,
+        restartDespite: ["working_space"],
+      });
+      expect(await working.pending).toBe("started");
+      await whenExportsSettle();
+      expect(working.ran()).toBe(1);
+      expect(shown()).toBeUndefined();
+      __resetExportQueue();
+      // Short of room for the file as well, which nobody went past: refused at the door, and nobody is asked.
+      const room = await scene({
+        pc: { scratch_free_bytes: 2 * GB, destination_free_bytes: 0.2 * GB },
+        history: short,
+        restartDespite: ["working_space"],
+      });
+      expect(((await room.pending) as ExportRequestError).status).toBe("declined");
+      expect(room.ran()).toBe(0);
+      expect(shown()).toBeUndefined();
+      leftNothing();
+      __resetExportQueue();
+      // Only the room was gone past: short of working space, it is refused as before, and so is a restart with nothing gone past.
+      for (const despite of [["output_space"], []] as ExportQuestionKind[][]) {
+        const other = await scene({
+          pc: { scratch_free_bytes: 2 * GB },
+          history: short,
+          restartDespite: despite,
+        });
+        expect(((await other.pending) as ExportRequestError).status).toBe("declined");
+        expect(other.ran()).toBe(0);
+        expect(shown()).toBeUndefined();
+        leftNothing();
+        __resetExportQueue();
+      }
     });
 
     it("measures again and starts when Continue was pressed with no pick, as it always did", async () => {
@@ -3200,6 +3260,8 @@ describe("what happened to an export, as its report tells it", () => {
     output: { width: 1080, height: 1920, fps: 30 },
     quality: "medium",
     engine,
+    // The processor's streamed export records its final x264's four threads (art-daddy/backlog#596); the one-pass export, x264's own count.
+    ...(engine === "partition-pipes-v1" ? { encoder: "x264-crf-threads4" as const } : {}),
     revision: EXPORT_SPEED_REVISION,
   });
   // What the app process prints at the end of a run, formatted as src-tauri/src/jobs/stream.rs does.

@@ -708,3 +708,43 @@ describe("project_list_and_open: the projects listed are the projects that open"
     );
   });
 });
+
+describe("trim_start: a ripple delete of the first second is the trim, done another way", () => {
+  // The 0.32.0 release batch (18 Dec 2026): ev.release-0-32-0.gpt-6-luna.medium.trim_start.r2 and
+  // two runs of the extra batch cut 0-30 with ripple_delete. The tool leaves the clip's last 2 s
+  // under a new id, a.mp4 at 0-60 from source 30-90 as asked, and the check read clip "a" as gone.
+  const read = calls(["get_timeline", {}]);
+  const cut = (start: number, end: number) =>
+    calls(["ripple_delete", { clip_id: "a", start, end }]);
+  const clipsIn = (tl: Timeline) => (tl.tracks ?? []).flatMap((t) => t.clips ?? []);
+
+  it("passes the head cut by ripple delete, as the release batch's runs made it", async () => {
+    const { result, final } = await drive("trim_start", [
+      read,
+      cut(0, 30),
+      { text: "Trimmed the first second off the clip." },
+    ]);
+    expect(why(result)).toEqual([]);
+    expect(result.passed).toBe(true);
+    // What made the runs fail: the piece left is a new clip, not "a".
+    expect(clipsIn(final).map((c) => c.id)).not.toContain("a");
+  });
+
+  it.each([
+    ["the last second cut instead", [cut(60, 90)]],
+    ["the whole clip cut", [cut(0, 90)]],
+    [
+      "the head cut, and the clip added again",
+      [
+        cut(0, 30),
+        calls(["add_clips", { entries: [{ media_ref: "a.mp4", track: "v2", timeline_in: 60 }] }]),
+      ],
+    ],
+  ] as [string, Step[]][])("still fails %s", async (_what, steps) => {
+    const { result } = await drive("trim_start", [read, ...steps, { text: "Done." }]);
+    // Failed by the case's own check, on calls that all worked.
+    expect(result.trace.toolCalls.filter((c) => !c.ok)).toEqual([]);
+    expect(result.tier1.violations).not.toEqual([]);
+    expect(result.passed).toBe(false);
+  });
+});

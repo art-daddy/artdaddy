@@ -6,6 +6,7 @@
 // picker offers media only, and a document dropped on the chat is turned away in the words every door uses, as before.
 import type { Attachment } from "../api/types";
 import { extOf } from "../media/formats";
+import { noteArrived, noteNotArrived } from "./notArrived";
 
 export type AttachedDocument = { ok: true; attachment: Attachment } | { ok: false; reason: string };
 
@@ -47,8 +48,21 @@ const isReference = (ref: unknown): ref is string =>
   typeof ref === "string" && ref.length > 0 && !/[\\/:]/.test(ref) && !ref.includes("..");
 
 /** Hand one document to the reader. What comes back is attached only when it is a document reference: an attachment
- *  that carries a path on this computer is refused, whatever the reader said (art-daddy/backlog#80). Never throws. */
+ *  that carries a path on this computer is refused, whatever the reader said (art-daddy/backlog#80). Never throws. One
+ *  that is not attached is told to the agent with the person's next message (store/notArrived.ts). */
 export async function attachDocument(
+  absolutePath: string,
+  projectId: string | null,
+): Promise<AttachedDocument> {
+  const got = await readDocument(absolutePath, projectId);
+  if (projectId) {
+    if (got.ok) noteArrived(projectId, [absolutePath]);
+    else noteNotArrived(projectId, [absolutePath]);
+  }
+  return got;
+}
+
+async function readDocument(
   absolutePath: string,
   projectId: string | null,
 ): Promise<AttachedDocument> {

@@ -94,7 +94,7 @@ export default function CloseFailedDialog() {
               : "Save changes before closing?"
             : "Couldn't save this project"}
         </h1>
-        <p className="mt-2 text-sm text-neutral-400">
+        <p className="for-person mt-2">
           {unsaved
             ? "This project has edits that haven't reached disk yet."
             : "The final save failed, so the project wasn't closed and your work is still here. Retry the save, discard the unsaved changes, or keep editing."}

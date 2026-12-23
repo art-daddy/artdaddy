@@ -122,10 +122,41 @@ const rowValue = (label: string) => screen.getByText(label).nextElementSibling?.
 // The plans stand side by side, a column each, headed by the plan's name.
 const columnOf = (name: string) =>
   screen.getByRole("heading", { name, level: 3 }).closest("li") as HTMLElement;
-// An answer to a billing question takes no press until a moment after it appears (./ConfirmButton.tsx).
+// An answer to a billing question takes no press until a moment after it appears (./ConfirmButton.tsx). That wait is the
+// test's to end, not the clock's: its timer is held until pastTheWait fires it, so how busy the PC is cannot move a press
+// out of the window or into it.
+let heldArms: Map<number, () => void>;
+let armTimerId = 0;
+beforeEach(() => {
+  heldArms = new Map();
+  const realSet = window.setTimeout.bind(window);
+  const realClear = window.clearTimeout.bind(window);
+  vi.spyOn(window, "setTimeout").mockImplementation(((
+    handler: TimerHandler,
+    ms?: number,
+    ...args: unknown[]
+  ) => {
+    if (ms !== CONFIRM_ARM_MS || typeof handler !== "function")
+      return realSet(handler, ms, ...args);
+    armTimerId += 1;
+    heldArms.set(armTimerId, () => handler(...args));
+    return -armTimerId;
+  }) as typeof window.setTimeout);
+  vi.spyOn(window, "clearTimeout").mockImplementation(((id?: number) => {
+    if (typeof id === "number" && heldArms.delete(-id)) return;
+    realClear(id);
+  }) as typeof window.clearTimeout);
+});
+afterEach(() => {
+  vi.mocked(window.setTimeout).mockRestore();
+  vi.mocked(window.clearTimeout).mockRestore();
+});
 const pastTheWait = () =>
   act(async () => {
-    await new Promise((resolve) => setTimeout(resolve, CONFIRM_ARM_MS + 100));
+    for (const [id, fire] of [...heldArms]) {
+      heldArms.delete(id);
+      fire();
+    }
   });
 
 describe("the screen exists only where billing does", () => {
@@ -239,22 +270,21 @@ describe("the screen exists only where billing does", () => {
   });
 });
 
-// Review of art-daddy/artdaddy#235: the page opens in place of the screen the person was typing on (a project's chat box,
-// or the prompt on Home), and that screen starts from its unsent draft after Back. Without billing the page shows
-// nothing, and nothing comes back.
+// art-daddy/backlog#921 (first asked in the review of art-daddy/artdaddy#235): the page opens in place of the screen the
+// person was typing on (a project's chat box, or the prompt on Home), and that screen's unsent draft is there after Back,
+// whether billing is open or not. The page itself neither keeps nor drops it.
 describe("the draft of the screen it opened in place of", () => {
   const draft = { text: "A trailer for the trip", footage: [], aspect: "9:16" };
   afterEach(__resetComposer);
 
-  it("comes back once the page has shown", async () => {
+  it("is still there after the page has shown", async () => {
     keepHomeDraft(draft);
-    expect(keptHomeDraft()).toBeNull();
     const page = await open();
     page.unmount();
     expect(keptHomeDraft()).toEqual(draft);
   });
 
-  it("does not come back from a page that showed nothing because billing is not open", async () => {
+  it("is still there after a page that showed nothing because billing is not open", async () => {
     keepHomeDraft(draft);
     mocks.usage = usageWith({ billing: undefined });
     const h = harness();
@@ -266,7 +296,7 @@ describe("the draft of the screen it opened in place of", () => {
     );
     await act(async () => {});
     page.unmount();
-    expect(keptHomeDraft()).toBeNull();
+    expect(keptHomeDraft()).toEqual(draft);
   });
 });
 
@@ -885,6 +915,12 @@ describe("the credits", () => {
     expect(rowValue("Plan credits")).toBe("6500");
     expect(rowValue("Top-up credits")).toBe("3500");
     expect(screen.queryByText("Credits from ArtDaddy")).toBeNull();
+  });
+
+  // art-daddy/backlog#799: what is left is never shown as more than it is, here as everywhere else it is shown.
+  it("never shows more available than there is: the figure is cut, not rounded up", async () => {
+    await open(stateOf("state_with_topup"), { usage: usageWith({ remaining: 1234.567 }) });
+    expect(rowValue("Available now")).toBe("1234.56");
   });
 
   it("shows credits we granted by hand only when there are some", async () => {

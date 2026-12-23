@@ -62,12 +62,22 @@
 // one command where the streamed engine would draw it with one producer, x264 with the streamed final's options (the same file, without the
 // producer and the raw frames between it and the final), so only the export door's calls of that kind move (section C).
 // `exportFullGuard.largepass.sha256.json` was printed from the tree after that change, derived from the large fixture (LARGEPASS_COMBINED), also
-// kept untouched. Last (21 Dec 2026, art-daddy/backlog#609, Quick export): the export tool's reply names the Export window's choice the export
-// runs as (`mode`) and the size of the file it makes (`size`), so every call of section C moves, by those two words alone: with them taken out,
-// the command handed to the app process, its chip lookups and the rest of the reply are the largepass fixture's, byte for byte, which a describe
-// checks for every call. `exportFullGuard.mode.sha256.json` was printed from the tree after that change, derived from the largepass fixture: it
-// is the one the four sections below compare with.
-// Thirteen describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
+// kept untouched. Then two changes were made side by side from that tree, each fixture printed without the other. The first (art-daddy/backlog#596,
+// made on 13 Dec 2026 beside the two changes above and printed again on top of them on 16 Dec): the streamed engine's final x264 runs four threads
+// up to DCI 4K (4096 x 2160) at the processor's normal setting where it ran one up to 1080p and two above, whatever the rung, and the encoder id
+// names the count (the faster setting and a frugal build keep the old counts): the plans and the submitted commands of such exports move (sections
+// A and C), and nothing else: until this PC has measured four threads for an export, its run of the same export at the old count speaks for their
+// time and sizes (four threads were never slower), so no answer of the encoder choice (B, D) moves, nor an export call that runs no such x264:
+// `exportFullGuard.threads.sha256.json` (THREADS_COMBINED). The second (21 Dec 2026, art-daddy/backlog#609, Quick export): the export tool's reply
+// names the Export window's choice the export runs as (`mode`) and the size of the file it makes (`size`), so every call of section C moves, by
+// those two words alone: with them taken out, the command handed to the app process, its chip lookups and the rest of the reply are the largepass
+// fixture's, byte for byte: `exportFullGuard.mode.sha256.json` (MODE_COMBINED). Both reach calls of section C (the threads the commands of some,
+// the two words every reply), so the tree with both is not the two fixtures side by side. Last (23 Dec 2026), that tree (staging 495cc387 with
+// Quick export merged in) was printed as it is into `exportFullGuard.mode-threads.sha256.json`, derived from the threads fixture: it is the one the
+// four sections below compare with, and a describe checks that it is the threads fixture with the reply's two words added and nothing else: every
+// key of A, B and D the threads fixture's, every call of section C, those two words taken out, the threads fixture's, byte for byte, and every key
+// the threads did not move the mode fixture's.
+// Fifteen describes after the guard read the files from disk and check that what differs between neighbours is what that change can reach and
 // nothing else.
 //
 // THE FRUGAL FIXTURES. `exportFullGuard.frugal.sha256.json` holds every plan of section A built frugal (render.ts `rebuildFrugal`, ExportOptions
@@ -165,6 +175,8 @@ import {
   encoderOptions,
   intermediateSlices,
   rebuildFrugal,
+  rebuildSwitchedOff,
+  rebuildThreadsBefore,
   rebuildWithin,
   spendsExtraMemory,
   type RenderPlan,
@@ -173,7 +185,9 @@ import {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
 
-const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.mode.sha256.json";
+const FIXTURE = "src/timeline/__fixtures__/exportFullGuard.mode-threads.sha256.json";
+const THREADS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.threads.sha256.json";
+const MODE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.mode.sha256.json";
 const LARGEPASS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.largepass.sha256.json";
 const LARGE_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.large.sha256.json";
 const MARK_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.mark.sha256.json";
@@ -190,11 +204,18 @@ const ALWAYS_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.always.sha256.
 const OLD_FIXTURE = "src/timeline/__fixtures__/exportFullGuard.sha256.json";
 const PRINT_TO = process.env.EXPORT_GUARD_PRINT;
 const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
+/** The combined hash of the fixture printed from the tree with both changes made side by side from the largepass fixture: the streamed engine's final
+ *  x264 on four threads up to DCI 4K (art-daddy/backlog#596) and the export tool's reply naming the Export window's choice the export runs as and
+ *  the size of the file it makes (art-daddy/backlog#609) (set once, when the fixture was printed on top of the threads fixture; see the header). */
+const PINNED_COMBINED = "8520d8e5d4b36640edd71162a742b59c4b4d2b67f00dde16b4bb06b7961480bd";
+/** The combined hash of the fixture printed after the streamed engine's final x264 began to run four threads up to DCI 4K (art-daddy/backlog#596),
+ *  without the reply's two words (kept as the record; see the header). */
+const THREADS_COMBINED = "aa13577fa0a8ed7c9753ad5d748a6e30d3833463d275726c4afa45110020aa41";
 /** The combined hash of the fixture printed after the export tool's reply began to name the Export window's choice the export runs as and the size
- *  of the file it makes (art-daddy/backlog#609; set once, when the fixture was made; see the header). */
-const PINNED_COMBINED = "fecbc9409707ff22cd2a109fde016504a1bd8b9ba397cea2c7f6372105066685";
+ *  of the file it makes (art-daddy/backlog#609), without the threads (kept as the record; see the header). */
+const MODE_COMBINED = "fecbc9409707ff22cd2a109fde016504a1bd8b9ba397cea2c7f6372105066685";
 /** The combined hash of the fixture printed after a picture above 4096 x 4096 that x264 delivers began to be drawn in one command where the streamed
- *  engine would draw it with one producer (art-daddy/backlog#599, finding 1 of its QA), before the reply named the window's choice (kept as the
+ *  engine would draw it with one producer (art-daddy/backlog#599, finding 1 of its QA), before the threads and the reply's two words (kept as the
  *  record; see the header). */
 const LARGEPASS_COMBINED = "1282d0bcd7c902587a5ebee845769b7ef91c6942c60b6495703ccf6a6fc6cbe3";
 /** The combined hash of the fixture printed after a streamed canvas above 4096 x 4096 began to be drawn within the memory a 16 GB PC gives an
@@ -1090,6 +1111,23 @@ function beforeTheBound(plan: RenderPlan): RenderPlan {
   return { ...plan, args, ...(steps ? { steps } : {}), ...(encoder ? { encoder } : {}) };
 }
 
+/** A plan as the builder made it before art-daddy/backlog#596: the final x264 of a streamed export on one thread up to 1920 x 1080, on two above
+ *  and on one again above 4096 x 4096 (the bound on large pictures; the counts a frugal build and the faster setting keep), under the encoder id that
+ *  names them. Any other plan is as it is. The describes of the changes before it reverse their own change on top of this, so what they say stays
+ *  true of the fixtures they compare. */
+function withThreadsBefore(plan: RenderPlan): RenderPlan {
+  const codec = plan.args.lastIndexOf("-c:v");
+  if (plan.transport !== "partition-pipes-v1" || plan.args[codec + 1] !== "libx264") return plan;
+  const at = plan.args.indexOf("-threads:v", codec);
+  if (at < 0 || !plan.encoder) throw new Error("a streamed final x264 without its threads or id");
+  const pixels = plan.output.width * plan.output.height;
+  const before = pixels > 1920 * 1080 && pixels <= LARGE_PICTURE ? 2 : 1;
+  const args = [...plan.args];
+  args[at + 1] = String(before);
+  const kind = plan.encoder.replace(/-threads\d$/, "");
+  return { ...plan, args, encoder: `${kind}${before === 2 ? "-threads2" : ""}` as ExportEncoder };
+}
+
 function tagsOfPlan(plan: RenderPlan): string[] {
   const tags = [`backend:${plan.selection?.backend}`, `reason:${plan.selection?.reason}`];
   tags.push(`encoder:${plan.encoder}`);
@@ -1519,6 +1557,7 @@ const MAKER_FLAG: Record<ChipMaker, ExportFlagName> = {
   amd: "chip_amd",
   nvidia: "chip_nvidia",
   intel: "chip_intel",
+  apple: "chip_apple",
 };
 const PRESENT: Record<ChipsId, readonly ChipMaker[]> = {
   none: [],
@@ -1582,13 +1621,18 @@ function applyFlags(flags: Flags): void {
     __setExportFlag(FLAG_NAMES[key], flags[key]);
 }
 
-async function runB(row: BRow): Promise<Digest> {
+/** `calibrate` changes this PC's measurements before the choice reads them (the describe of the threads records the old counts' runs under the new
+ *  id as well); absent, they are the row's. */
+async function runB(
+  row: BRow,
+  calibrate: (samples: ExportCalibration[]) => ExportCalibration[] = (samples) => samples,
+): Promise<Digest> {
   const o = row.opt;
   applyFlags(o.flags);
   chipsNow = o.chips;
   lookupLog = [];
   useExportJob.setState({
-    calibrations: calibrationsOf(o.history, o.canvas, o.layers),
+    calibrations: calibrate(calibrationsOf(o.history, o.canvas, o.layers)),
     modeRowOnScreen: o.row,
   });
   const options: ExportOptions = {
@@ -1716,7 +1760,11 @@ async function until(done: () => boolean): Promise<void> {
   if (!done()) throw new Error("the export was never handed to the app process");
 }
 
-async function runC(row: CRow): Promise<Digest> {
+/** `calibrate` as runB's. */
+async function runC(
+  row: CRow,
+  calibrate: (samples: ExportCalibration[]) => ExportCalibration[] = (samples) => samples,
+): Promise<Digest> {
   const o = row.opt;
   const t = await setupExport();
   try {
@@ -1728,7 +1776,9 @@ async function runC(row: CRow): Promise<Digest> {
     chipsNow = o.chip === "amd" ? "amd-found" : "none";
     lookupLog = [];
     useExportJob.setState({
-      calibrations: calibrationsOf(o.history === "slow" ? "slowchip" : "none", o.canvas, 1),
+      calibrations: calibrate(
+        calibrationsOf(o.history === "slow" ? "slowchip" : "none", o.canvas, 1),
+      ),
     });
     useExportJob.getState().setEngine(o.engine);
     const base: ClientToolContext = { store: t.store, runner: t.nextPage().runner };
@@ -2020,9 +2070,9 @@ describe("the full-quality guard", () => {
     expect(fixture.combined, "the fixture is not the one pinned in this file").toBe(
       PINNED_COMBINED,
     );
-    expect(fixture.derivedFrom, "the fixture is made from the largepass fixture").toEqual({
-      file: "exportFullGuard.largepass.sha256.json",
-      combined: LARGEPASS_COMBINED,
+    expect(fixture.derivedFrom, "the fixture is made from the threads fixture").toEqual({
+      file: "exportFullGuard.threads.sha256.json",
+      combined: THREADS_COMBINED,
     });
     // The base fixture is the tree with the two changes made side by side from the slices fixture, printed: the two fixtures' hashes, as
     // `currentFixture` puts them together, key for key.
@@ -2093,6 +2143,8 @@ const chipUsable = (key: string): boolean => {
     amd: field(key, "amd") === "1",
     nvidia: field(key, "nv") === "1",
     intel: field(key, "in") === "1",
+    // The fixtures were printed before a Mac's chip existed: no key's PC has one.
+    apple: false,
   };
   return PRESENT[field(key, "chips") as ChipsId].some((maker) => on[maker]);
 };
@@ -2786,10 +2838,11 @@ describe("what joining the spans moved: the fixture before it against the one pr
       try {
         // Built with the watermark read for every frame (ExportOptions `markEachFrame`), as every plan drew it when these fixtures were printed:
         // making the mark once moved the plans that draw it later (the describe of the mark). And as the builder made a picture above 4096 x 4096
-        // then (`beforeTheBound`): the bound on large pictures moved those later still (the describe of the bound).
+        // then (`beforeTheBound`): the bound on large pictures moved those later still (the describe of the bound). And with the final x264 on the
+        // threads it ran on then (`withThreadsBefore`): its four threads up to DCI 4K moved the streamed plans later still (the describe of the threads).
         const asPrinted = { extra: { markEachFrame: true } };
-        joined = beforeTheBound(buildA(row, asPrinted));
-        drawn = beforeTheBound(buildA(row, { ...asPrinted, spans: false }));
+        joined = beforeTheBound(withThreadsBefore(buildA(row, asPrinted)));
+        drawn = beforeTheBound(withThreadsBefore(buildA(row, { ...asPrinted, spans: false })));
       } catch (error) {
         // A refusal is behaviour too: the same refusal before and after.
         const refused = digest({ threw: error instanceof Error ? error.message : String(error) }, [
@@ -3004,10 +3057,13 @@ describe("what making the watermark once moved: the base fixture against the one
     const kinds = { streamed: 0, onePass: 0, onePassOnChip: 0, joined: 0, movedBefore: 0 };
     for (const row of aRows()) {
       // Reversing only this change gives back the base fixture, for every key: the plan with the mark read for every frame (and a picture above
-      // 4096 x 4096 drawn as it was then, `beforeTheBound`), or the same refusal.
+      // 4096 x 4096 drawn as it was then, `beforeTheBound`, with the final x264 on the threads it ran on then, `withThreadsBefore`), or the same
+      // refusal.
       let reversed: string;
       try {
-        reversed = hashOf(beforeTheBound(buildA(row, { extra: { markEachFrame: true } })));
+        reversed = hashOf(
+          beforeTheBound(withThreadsBefore(buildA(row, { extra: { markEachFrame: true } }))),
+        );
       } catch (error) {
         reversed = digest({ threw: error instanceof Error ? error.message : String(error) }, [
           "threw",
@@ -3119,10 +3175,12 @@ describe("what the bound on large pictures moved: the mark fixture against the o
         expect(before.hashes[row.key], `${row.key}: the same refusal`).toBe(refused);
         continue;
       }
-      // Reversing only this change gives back the mark fixture, for every key.
-      expect(hashOf(beforeTheBound(plan)), `${row.key}: the plan with the bound lifted`).toBe(
-        before.hashes[row.key],
-      );
+      // Reversing only this change gives back the mark fixture, for every key, with the final x264 on the threads it ran on then
+      // (`withThreadsBefore`: the describe of the threads moved streamed plans later).
+      expect(
+        hashOf(beforeTheBound(withThreadsBefore(plan))),
+        `${row.key}: the plan with the bound lifted`,
+      ).toBe(before.hashes[row.key]);
       // The producers draw the canvas; the final delivers the picture the export asked for.
       if (row.canvas.w * row.canvas.h <= LARGE_PICTURE) continue;
       if (plan.transport !== "partition-pipes-v1") {
@@ -3256,8 +3314,227 @@ describe("what drawing a large x264 picture in one command moved: the large fixt
 });
 
 // ---------------------------------------------------------------------------------------------------------------------
-// What naming the window's choice and the file's size in the reply moved (art-daddy/backlog#609, Quick export): the largepass fixture against the
-// one printed after it (both read from disk), and every call of section C, those two words taken out, against the largepass fixture
+// What the final x264's threads moved (art-daddy/backlog#596, 13 Dec 2026): the largepass fixture against the one printed after it (both read
+// from disk)
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** How many keys of each section differ between the two fixtures: the plans (A) and the submitted commands (C) of streamed exports the processor
+ *  encodes at its normal setting whose delivered picture is at most DCI 4K, and nothing else: until this PC has measured four threads for an
+ *  export, its run of the same export at the old count speaks for their time and sizes (four threads were never slower), so no answer of the
+ *  encoder choice (B, D) moves. A later change of the rule shows up as a change of these numbers. */
+const MOVED_BY_THE_THREADS: Record<SectionName, number> = { A: 209, B: 0, C: 447, D: 0 };
+
+/** The plans of section A that moved, by the count their final x264 ran before (one up to 1920 x 1080, two above), and how many of them were asked
+ *  for a gentler rung (whose cap never lowered those counts); and the streamed plans x264 encodes that did not move: at the faster setting, which
+ *  keeps the counts it had (`fasterKept`: four threads measured no faster at veryfast), and at the normal setting above DCI 4K, which keep two
+ *  threads, or one above 4096 x 4096, the bound on large pictures (`keptAbove`). */
+const THREADS_BY_KIND = {
+  fromOne: 126,
+  fromTwo: 83,
+  gentlerRung: 33,
+  keptAbove: 4,
+  fasterKept: 105,
+};
+
+/** The export calls of section C: those whose command runs a streamed final x264 on four threads (`command`: the processor's normal setting),
+ *  the only ones that moved; those that stream such a picture at the faster setting, whose command keeps its counts (`faster`); and those that
+ *  run no four-thread x264 but whose choice carries the Full quality time of the same picture, which the processor's streamed export would make
+ *  and this PC measured only at the old count (`measured`): that run speaks for four threads, so none of them moved. Eighteen calls are in both
+ *  of the last two: 3840 x 2160 at 60 frames a second with no chip, whose measured time is past the promise line, so they take the faster
+ *  setting as they did before. */
+const THREADS_C_BY_REACH = { command: 447, faster: 45, measured: 72 };
+
+/** The largest picture the streamed final x264 runs four threads for: DCI 4K. */
+const DCI_4K_PIXELS = 4096 * 2160;
+
+/** This PC's measurements, with every run of the streamed engine's final x264 at the count it had before art-daddy/backlog#596 recorded again under
+ *  the id of the count it runs since (four threads up to DCI 4K): what the history would say had the new count taken what the old one took. */
+function alsoUnderThreads4(samples: ExportCalibration[]): ExportCalibration[] {
+  const copies = samples.flatMap((sample) => {
+    const pixels = sample.output.width * sample.output.height;
+    if (sample.engine !== "partition-pipes-v1" || pixels > DCI_4K_PIXELS) return [];
+    const before: ExportEncoder = pixels > 1920 * 1080 ? "x264-crf-threads2" : "x264-crf";
+    return sample.encoder === before ? [{ ...sample, encoder: "x264-crf-threads4" as const }] : [];
+  });
+  return [...samples, ...copies];
+}
+
+describe("what the final x264's threads moved: the largepass fixture against the one printed after it", () => {
+  const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
+    const before = readFixture(LARGEPASS_FIXTURE);
+    const now = readFixture(THREADS_FIXTURE);
+    const moved = Object.keys(now.hashes)
+      .filter((key) => now.hashes[key] !== before.hashes[key])
+      .sort();
+    return { before, now, moved };
+  };
+
+  it("keeps the largepass fixture as the record, and the new one names it as its origin", () => {
+    const { before, now } = both();
+    expect(combinedOf(before.hashes), "the largepass fixture's own lines").toBe(LARGEPASS_COMBINED);
+    expect(before.combined).toBe(LARGEPASS_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.largepass.sha256.json",
+      combined: LARGEPASS_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /final x264 began to run four threads up to DCI 4K/,
+    );
+  });
+
+  it("has the same keys in both, each moved key listed in the new fixture", () => {
+    const { before, now, moved } = both();
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(before.hashes).sort());
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_THREADS,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("moved every streamed plan of section A whose final x264 runs the normal setting and delivers at most DCI 4K, now on four threads under the id that names them, and no other (the faster setting keeps its counts); with the final x264 on the threads it ran on before, every plan of A is the largepass fixture's, byte for byte", () => {
+    const { before, moved } = both();
+    const reach: string[] = [];
+    const kinds = { fromOne: 0, fromTwo: 0, gentlerRung: 0, keptAbove: 0, fasterKept: 0 };
+    for (const row of aRows()) {
+      let plan: RenderPlan;
+      try {
+        plan = buildA(row);
+      } catch (error) {
+        // A refusal is behaviour too: the same refusal before and after.
+        const refused = digest({ threw: error instanceof Error ? error.message : String(error) }, [
+          "threw",
+        ]).hash;
+        expect(before.hashes[row.key], `${row.key}: the same refusal`).toBe(refused);
+        continue;
+      }
+      // Reversing only this change gives back the largepass fixture, for every key.
+      expect(
+        hashOf(withThreadsBefore(plan)),
+        `${row.key}: the plan with the final x264 on the threads it ran on before`,
+      ).toBe(before.hashes[row.key]);
+      // And so does the builder's own build on those threads (ExportOptions `threadsBefore`, render.ts `rebuildThreadsBefore`), what the old
+      // count's runs of the export are filed under.
+      expect(
+        hashOf(rebuildThreadsBefore(plan)),
+        `${row.key}: the plan built on the threads before`,
+      ).toBe(before.hashes[row.key]);
+      // And the build that runs wherever the four threads are not kept (render.ts `rebuildSwitchedOff`), an export the app could not start again
+      // by itself included: with no choice of the encoder made on other history, the command before art-daddy/backlog#596, byte for byte (review
+      // of #190, B1 and round 6).
+      expect(
+        hashOf(rebuildSwitchedOff(plan)),
+        `${row.key}: the plan as the switches off build it`,
+      ).toBe(before.hashes[row.key]);
+      const codec = plan.args.lastIndexOf("-c:v");
+      if (plan.transport !== "partition-pipes-v1" || plan.args[codec + 1] !== "libx264") continue;
+      const threads = plan.args[plan.args.indexOf("-threads:v", codec) + 1];
+      const pixels = plan.output.width * plan.output.height;
+      const preset = plan.args.indexOf("-preset", codec);
+      if (preset >= 0 && plan.args[preset + 1] === "veryfast") {
+        // The faster setting (x264's veryfast) keeps the counts it ran on before, one again above 4096 x 4096 (the bound on large pictures).
+        const kept = pixels > 1920 * 1080 && pixels <= LARGE_PICTURE ? "2" : "1";
+        expect(threads, `${row.key}: the faster setting`).toBe(kept);
+        expect(plan.encoder, row.key).toBe(kept === "2" ? "x264-fast-threads2" : "x264-fast");
+        kinds.fasterKept++;
+        continue;
+      }
+      if (pixels > DCI_4K_PIXELS) {
+        // Above DCI 4K the normal setting keeps the count it had: two threads, and one above 4096 x 4096 (the bound on large pictures).
+        const kept = pixels > LARGE_PICTURE ? "1" : "2";
+        expect(threads, `${row.key}: above DCI 4K`).toBe(kept);
+        expect(plan.encoder, row.key).toBe(kept === "2" ? "x264-crf-threads2" : "x264-crf");
+        kinds.keptAbove++;
+        continue;
+      }
+      expect(threads, `${row.key}: up to DCI 4K`).toBe("4");
+      expect(plan.encoder, row.key).toBe("x264-crf-threads4");
+      reach.push(row.key);
+      if (pixels > 1920 * 1080) kinds.fromTwo++;
+      else kinds.fromOne++;
+      if ((row.opt.rung ?? 0) > 0) kinds.gentlerRung++;
+    }
+    expect(kinds, "the plans that moved, by kind").toEqual(THREADS_BY_KIND);
+    expect(movedIn(moved, "A")).toEqual(reach.sort());
+  });
+
+  it("moved no answer of the encoder choice (B, D): until this PC has measured four threads, its run of the same export at the old count speaks for them; with the old counts' runs recorded under the new id as well, every answer is still the largepass fixture's, byte for byte", async () => {
+    const { before, moved } = both();
+    expect([...movedIn(moved, "B"), ...movedIn(moved, "D")], "the answers that moved").toEqual([]);
+    for (const name of ["B", "D"] as const)
+      for (const row of bRows(name))
+        expect(
+          (await runB(row, alsoUnderThreads4)).hash,
+          `${row.key}: with the old counts' runs under the new id as well`,
+        ).toBe(before.hashes[row.key]);
+  }, 1_500_000);
+
+  it("moved every export call of section C that streams a picture of at most DCI 4K the processor encodes at its normal setting, and no other: a call whose choice carries a Full quality time this PC measured for that picture at the old count only is the largepass fixture's, with the old count's runs recorded under the new id as well and without", async () => {
+    const { before, now, moved } = both();
+    const rows = new Map(cRows().map((row) => [row.key, row]));
+    const command: string[] = [];
+    const faster: string[] = [];
+    const measured: string[] = [];
+    for (const key of Object.keys(now.hashes).filter((one) => one.startsWith("C|"))) {
+      const [size, rate] = key.split("|")[1].split("@");
+      const [w, h] = size.split("x").map(Number);
+      const args = field(key, "args") as CArgs;
+      const delivered = deliveredPicture(
+        { width: w, height: h, fps: Number(rate) },
+        C_SETTINGS[args],
+      );
+      const fourThreads = delivered.width * delivered.height <= DCI_4K_PIXELS;
+      // The door's project is one clip: under Automatic its picture alone sends it to the streamed engine. The chip encodes when one passed its
+      // test for the delivered picture's size class and the call did not ask for Quality.
+      const automaticStreams = exceedsFileSequencePicture({ width: w, height: h });
+      const streamed =
+        field(key, "eng") === "partition-pipes-v1" ||
+        (field(key, "eng") === "auto" && automaticStreams);
+      const onChip =
+        field(key, "chip") === "amd" &&
+        field(key, "who") !== "menu-quality" &&
+        sizeClassOf(delivered.width, delivered.height, delivered.fps) !== null;
+      if (streamed && !onChip && fourThreads) {
+        // Which setting the processor runs is the call's choice (Quick, or a time past the promise line, takes the faster one), so the call is
+        // run to read it from the command it submits: the faster setting keeps the counts it had.
+        if (!(await runC(rows.get(key)!)).text.includes(`"-preset","veryfast"`)) {
+          command.push(key);
+          continue;
+        }
+        faster.push(key);
+      }
+      // Every call's choice carries the Full quality time the dialog gives its picture, on the engine Automatic would choose, whatever engine
+      // and encoder the call runs (exportChoice.ts `decideExportEncoder`, exportOptions.ts `estimateForDialog`). This PC's measurement is a
+      // 60-second export of the canvas at the default quality (`sampleOf`): it speaks for a call that keeps the canvas's picture and quality.
+      const keepsPicture =
+        delivered.width === w &&
+        delivered.height === h &&
+        delivered.fps === Number(rate) &&
+        !("quality" in C_ARGS[args]);
+      if (field(key, "hist") === "slow" && automaticStreams && fourThreads && keepsPicture)
+        measured.push(key);
+    }
+    expect({
+      command: command.length,
+      faster: faster.length,
+      measured: measured.length,
+    }).toEqual(THREADS_C_BY_REACH);
+    expect(movedIn(moved, "C")).toEqual([...command].sort());
+    for (const key of measured) {
+      expect(now.hashes[key], `${key}: today`).toBe(before.hashes[key]);
+      // Built again: the replies of the largepass fixture did not yet name the window's choice and the file's size (art-daddy/backlog#609), so
+      // the call is compared with those two words taken out.
+      expect(
+        (await runC(rows.get(key)!, alsoUnderThreads4)).extra?.beforeModeAndSize,
+        `${key}: with the old count's runs under the new id as well, the reply's mode and size taken out`,
+      ).toBe(before.hashes[key]);
+    }
+  }, 1_500_000);
+});
+
+// ---------------------------------------------------------------------------------------------------------------------
+// What naming the window's choice and the file's size in the reply moved (art-daddy/backlog#609, Quick export), made beside the threads and without
+// them: the largepass fixture against the one printed after it (both read from disk). The calls are built again in the describe of the tree with both
 // ---------------------------------------------------------------------------------------------------------------------
 
 /** How many keys of each section differ between the two fixtures: every call of section C, each one admitted, whose reply now names the Export
@@ -3276,7 +3553,7 @@ async function sectionC(): Promise<Computed> {
 describe("what naming the window's choice and the file's size in the reply moved: the largepass fixture against the one printed after it", () => {
   const both = (): { before: Fixture; now: Fixture; moved: string[] } => {
     const before = readFixture(LARGEPASS_FIXTURE);
-    const now = readFixture(FIXTURE);
+    const now = readFixture(MODE_FIXTURE);
     const moved = Object.keys(now.hashes)
       .filter((key) => now.hashes[key] !== before.hashes[key])
       .sort();
@@ -3307,9 +3584,69 @@ describe("what naming the window's choice and the file's size in the reply moved
     expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
     expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
   });
+});
 
-  it("moved every call of section C by those two words alone: with them taken out, each call (the command handed to the app process, its chip lookups and the rest of the reply) is the largepass fixture's, byte for byte; each says quality (no call of the table picks the window's Fast) and the size of the file its command makes", async () => {
-    const { before, now } = both();
+// ---------------------------------------------------------------------------------------------------------------------
+// The tree with both changes (staging 495cc387 with Quick export merged in, 23 Dec 2026): the threads fixture against the one printed from it, the
+// mode fixture beside them (all read from disk), and every call of section C, the reply's two words taken out, against the threads fixture
+// ---------------------------------------------------------------------------------------------------------------------
+
+describe("what the reply's two words moved on top of the threads: the threads fixture against the one printed from the tree with both", () => {
+  const all = () => ({
+    largepass: readFixture(LARGEPASS_FIXTURE),
+    threads: readFixture(THREADS_FIXTURE),
+    mode: readFixture(MODE_FIXTURE),
+    now: readFixture(FIXTURE),
+  });
+  const movedFrom = (from: Fixture, to: Fixture): string[] =>
+    Object.keys(to.hashes)
+      .filter((key) => to.hashes[key] !== from.hashes[key])
+      .sort();
+
+  it("keeps the threads and mode fixtures as the record, and the new one names the threads fixture as its origin", () => {
+    const { threads, mode, now } = all();
+    expect(combinedOf(threads.hashes), "the threads fixture's own lines").toBe(THREADS_COMBINED);
+    expect(threads.combined).toBe(THREADS_COMBINED);
+    expect(combinedOf(mode.hashes), "the mode fixture's own lines").toBe(MODE_COMBINED);
+    expect(mode.combined).toBe(MODE_COMBINED);
+    expect(now.derivedFrom).toEqual({
+      file: "exportFullGuard.threads.sha256.json",
+      combined: THREADS_COMBINED,
+    });
+    expect(now.about, "the new fixture says why it exists").toMatch(
+      /printed from the tree with both/,
+    );
+  });
+
+  it("has the same keys as both, and only the export tool's calls (C) moved from the threads fixture, each listed in the new fixture", () => {
+    const { threads, mode, now } = all();
+    const moved = movedFrom(threads, now);
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(threads.hashes).sort());
+    expect(Object.keys(now.hashes).sort()).toEqual(Object.keys(mode.hashes).sort());
+    for (const name of ["A", "B", "D"] as const) expect(movedIn(moved, name)).toEqual([]);
+    expect(Object.fromEntries(SECTIONS.map((name) => [name, movedIn(moved, name).length]))).toEqual(
+      MOVED_BY_THE_MODE_IN_THE_REPLY,
+    );
+    expect(moved).toEqual([...(now.reachedKeys ?? [])].sort());
+    expect(new Set(now.reachedKeys).size, "a key is listed once").toBe(now.reachedKeys!.length);
+  });
+
+  it("is the two fixtures side by side wherever one change alone reached a key (the mode fixture's where only the reply's words moved it, else the threads fixture's), and the keys both reached are the calls of section C the threads moved", () => {
+    const { largepass, threads, mode, now } = all();
+    const reachedByBoth: string[] = [];
+    for (const key of Object.keys(now.hashes)) {
+      const byThreads = threads.hashes[key] !== largepass.hashes[key];
+      const byMode = mode.hashes[key] !== largepass.hashes[key];
+      if (byThreads && byMode) reachedByBoth.push(key);
+      else if (byMode) expect(now.hashes[key], `${key}: the mode fixture's`).toBe(mode.hashes[key]);
+      else expect(now.hashes[key], `${key}: the threads fixture's`).toBe(threads.hashes[key]);
+    }
+    expect(reachedByBoth.sort()).toEqual(movedIn(movedFrom(largepass, threads), "C"));
+    expect(reachedByBoth.length).toBe(MOVED_BY_THE_THREADS.C);
+  });
+
+  it("moved every call of section C by the reply's two words alone: with them taken out, each call (the command handed to the app process, its chip lookups and the rest of the reply) is the threads fixture's, byte for byte; each says quality (no call of the table picks the window's Fast) and the size of the file its command makes", async () => {
+    const { threads, now } = all();
     const calls = Object.keys(now.hashes)
       .filter((key) => key.startsWith("C|"))
       .sort();
@@ -3321,7 +3658,7 @@ describe("what naming the window's choice and the file's size in the reply moved
       expect(
         extra?.beforeModeAndSize,
         `${key}: the call with the reply's mode and size taken out`,
-      ).toBe(before.hashes[key]);
+      ).toBe(threads.hashes[key]);
       expect(extra?.mode, `${key}: the window's choice`).toBe("quality");
       expect(extra?.made, `${key}: the size of the file its command makes`).toMatch(/^\d+x\d+$/);
       expect(extra?.size, `${key}: the size the reply names`).toBe(extra?.made);

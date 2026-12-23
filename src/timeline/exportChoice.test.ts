@@ -327,6 +327,44 @@ describe("the encoder an export gets", () => {
     expect(full.faster).toBeUndefined();
   });
 
+  // Review of art-daddy/artdaddy#190, round 4 (B2): while a switch for restarts is off, a streamed export runs its final x264 on the threads it had
+  // before art-daddy/backlog#596, so the choice reads what this PC measured on those, as it did before #596. Ten seconds of 4K: 62 s on two threads
+  // is over the minute and over the promise, so the faster setting; the 58 s four threads took would keep the normal one.
+  it.each(["auto_restart", "memory_restart"] as const)(
+    "reads the threads the export will run while %s is off: the faster setting where the old count is over the line and four threads are not",
+    async (flag) => {
+      const w = workload({ width: 3840, height: 2160, durationSeconds: 10 });
+      expect(10 * promiseMultipleOf(promiseLineOf(w))).toBeLessThan(58);
+      const streamed = (encoder: ExportEncoder, elapsedSeconds: number): ExportCalibration => ({
+        ...sample(encoder, elapsedSeconds, w),
+        engine: "partition-pipes-v1",
+      });
+      const history = [streamed("x264-crf-threads2", 62), streamed("x264-crf-threads4", 58)];
+      const on = await decideExportEncoder(
+        input({ workload: w, history }),
+        lookupWith(null).lookup,
+      );
+      expect(on).toMatchObject({ mode: "quality", reason: "none", fullSeconds: 58 });
+      expect(on.faster, "four threads run: under the minute").toBeUndefined();
+      __setExportFlag(flag, false);
+      try {
+        const off = await decideExportEncoder(
+          input({ workload: w, history }),
+          lookupWith(null).lookup,
+        );
+        expect(off).toMatchObject({
+          mode: "quality",
+          faster: true,
+          reason: "promise_line",
+          fullSeconds: 62,
+        });
+        expect(off.facts.encoder).toBe("x264_fast");
+      } finally {
+        __setExportFlag(flag, true);
+      }
+    },
+  );
+
   it("follows the server's switches: a maker off is never used, no default keeps the row but not the selection, no faster setting", async () => {
     __setExportFlag("chip_default", false);
     const noDefault = await decideExportEncoder(input(), lookupWith(verdict("amd")).lookup);

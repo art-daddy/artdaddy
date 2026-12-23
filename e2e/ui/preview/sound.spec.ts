@@ -22,6 +22,7 @@ import {
   type AgentRig,
   type SavedTimeline,
 } from "../agent-and-models/lib/qa";
+import { qaHome } from "../agent-and-models/lib/qaHome";
 import { measure, record, startTimer } from "../../lib/timing";
 import {
   assetReadsOf,
@@ -1084,7 +1085,7 @@ test.describe("the preview's sound, long and slow", () => {
   // A 30-minute clip's sound file is 345 MB. Once the test has judged it, it is not kept with the test's other files,
   // which CI uploads.
   test.afterEach(async ({}, info) => {
-    for (const f of await bigFiles(info.outputPath("qa-home"), 50 * 1024 * 1024))
+    for (const f of await bigFiles(qaHome(info), 50 * 1024 * 1024))
       await fsp.rm(f, { force: true }).catch(() => undefined);
   });
 

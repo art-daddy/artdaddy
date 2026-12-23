@@ -710,7 +710,29 @@ describe("streaming caption preset conformance", () => {
   );
 });
 
+/** The effect and authored-animation catalogs render two or three times a case: with ffmpeg here, and once streamed through the native program, whose own
+ *  wait for a render to end (ARTDADDY_QA_RENDER_WAIT_MS, two minutes by default) is CATALOG_RENDER_WAIT_MS while they run. In the release lanes of 0.30.0
+ *  to 0.32.1 their cases took 6-111 s (7-42 s on average), and two ran past 180 s on a busy PC (0.30.0 'video'/'motion', 0.31.0 'scale'/''/'linear';
+ *  art-daddy/backlog#402). Both waits are the harness's, long enough that only a hang reaches them, and the native one ends first, so a hung render is
+ *  reported with the progress it reached. */
+const CATALOG_RENDER_WAIT_MS = 5 * 60_000;
+const CATALOG_CASE_MS = 2 * CATALOG_RENDER_WAIT_MS;
+
+/** Gives the native program CATALOG_RENDER_WAIT_MS while the describe that calls this runs (exportFast.smoke.e2e.ts sets its own the same way). */
+function catalogRenderWait(): void {
+  let before: string | undefined;
+  beforeAll(() => {
+    before = process.env.ARTDADDY_QA_RENDER_WAIT_MS;
+    process.env.ARTDADDY_QA_RENDER_WAIT_MS = String(CATALOG_RENDER_WAIT_MS);
+  });
+  afterAll(() => {
+    if (before === undefined) delete process.env.ARTDADDY_QA_RENDER_WAIT_MS;
+    else process.env.ARTDADDY_QA_RENDER_WAIT_MS = before;
+  });
+}
+
 describe("streaming effect catalog conformance", () => {
+  catalogRenderWait();
   const cases = (["video", "audio"] as const).flatMap((kind) =>
     typesFor(kind).map((type) => ({ kind, type })),
   );
@@ -862,7 +884,7 @@ describe("streaming effect catalog conformance", () => {
       if (kind === "video") expect(visualChange, `${type} emitted no changed pixels`).toBe(true);
       else expect(reference.pcm.equals(plain.pcm), `${type} emitted no changed sound`).toBe(false);
     },
-    180_000,
+    CATALOG_CASE_MS,
   );
 });
 
@@ -1343,6 +1365,7 @@ describe("streaming colour catalog conformance", () => {
 });
 
 describe("streaming authored animation conformance", () => {
+  catalogRenderWait();
   const schema = paramSchema("set_keyframes")!;
   const properties = (schema.properties!.property as { enum: string[] }).enum;
   const easings = (schema.properties!.keyframes.items!.properties!.ease as { enum: string[] }).enum;
@@ -1532,7 +1555,7 @@ describe("streaming authored animation conformance", () => {
         ).toBe(false);
       }
     },
-    180_000,
+    CATALOG_CASE_MS,
   );
 });
 

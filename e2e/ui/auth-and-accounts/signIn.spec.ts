@@ -167,8 +167,7 @@ test.describe("signing in", () => {
 test.describe("a saved session", () => {
   test("opens straight into the app with no browser", async ({ qa, signedOutApp }) => {
     const open = startTimer(`auth: start with a saved session to the menu [${browserName()}]`);
-    await qa.open(signedOutApp);
-    await expect(qa.menu("File")).toBeVisible({ timeout: 90_000 });
+    await qa.openToMenu(signedOutApp);
     open.stop();
     expect(qa.callsOf("open_desktop_auth")).toHaveLength(0);
     // The session was renewed at start (one renewal), and the keychain holds the renewed one, not the spent one.
@@ -194,8 +193,7 @@ test.describe("a saved session", () => {
     signedOutApp,
   }) => {
     // A build this computer has already verified (its first start was online), opened again with no connection.
-    await qa.open(signedOutApp);
-    await expect(qa.menu("File")).toBeVisible({ timeout: 90_000 });
+    await qa.openToMenu(signedOutApp);
     const saved = qa.shell.refreshToken;
     await qa.route("/auth/desktop/refresh", (route) => route.abort("internetdisconnected"));
     await qa.route("/me", (route) => route.abort("internetdisconnected"));
@@ -203,8 +201,7 @@ test.describe("a saved session", () => {
     const open = startTimer(
       `auth: start offline with a saved session to the menu [${browserName()}]`,
     );
-    await qa.open(signedOutApp);
-    await expect(qa.menu("File")).toBeVisible({ timeout: 90_000 });
+    await qa.openToMenu(signedOutApp);
     open.stop();
     await expect(
       qa.page.locator('button[aria-haspopup="menu"]').filter({ hasText: "Offline" }),
@@ -219,8 +216,7 @@ test.describe("a saved session", () => {
     qa,
     signedOutApp,
   }) => {
-    await qa.open(signedOutApp);
-    await expect(qa.menu("File")).toBeVisible({ timeout: 90_000 });
+    await qa.openToMenu(signedOutApp);
     await qa.newProject("sweep_qa_auth revoked");
     // Signed out from another device, or the account disabled: every token this app holds is refused now.
     await qa.route("/telemetry/feedback", (route) =>
@@ -243,8 +239,7 @@ test.describe("signing out", () => {
     qa,
     signedOutApp,
   }) => {
-    await qa.open(signedOutApp);
-    await expect(qa.menu("File")).toBeVisible({ timeout: 90_000 });
+    await qa.openToMenu(signedOutApp);
     const account = qa.page.locator('button[aria-haspopup="menu"]');
     await expect(account).toContainText("QA");
     await account.click();
@@ -261,8 +256,7 @@ test.describe("signing out", () => {
     qa,
     signedOutApp,
   }) => {
-    await qa.open(signedOutApp);
-    await expect(qa.menu("File")).toBeVisible({ timeout: 90_000 });
+    await qa.openToMenu(signedOutApp);
     await qa.page.locator('button[aria-haspopup="menu"]').click();
     await qa.page.getByRole("menuitem", { name: "Profile" }).click();
     await expect(qa.page.getByRole("heading", { name: "QA", exact: true })).toBeVisible();
@@ -279,8 +273,7 @@ test.describe("the test sign-in bypass (CI's real-app lanes)", () => {
   // shows, that must not hold the build check back. Every test build now has no saved sign-in of its own (#442).
   test("with the bypass and no saved sign-in, the app still opens", async ({ qa }) => {
     qa.shell.refreshToken = null;
-    await qa.open();
-    await expect(qa.menu("File")).toBeVisible({ timeout: 90_000 });
+    await qa.openToMenu();
     expect(qa.requests("/client/compatibility").length).toBeGreaterThan(0);
     expect(qa.requests("/auth/desktop/refresh")).toHaveLength(0);
   });
