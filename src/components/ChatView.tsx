@@ -93,6 +93,7 @@ import { STARTER_PROMPTS } from "./starterPrompts";
 import { jobNoteSummary } from "./jobNoteSummary";
 import NotEnoughCreditsLink, { saysNotEnoughCredits } from "./NotEnoughCreditsLink";
 import { Button, cn } from "./ui";
+import { useRefusalWording } from "./useRefusalWording";
 import McpChip from "./McpChip";
 import { useProjectNotice } from "../store/projectNotice";
 import { attachmentsFromUploads, mediaKindFromName } from "./chatMedia";
@@ -224,6 +225,9 @@ export default function ChatView({ onHide }: { onHide?: () => void } = {}) {
     cancelRewind,
   } = useChat();
   const aiStatus = useAuth((s) => s.status);
+  // A job note and the offer under a reply refused for credits read saved refusals as made now (jobNoteSummary,
+  // saysNotEnoughCredits): the chat draws them again as the billing state arrives.
+  useRefusalWording();
   // The context window (art-daddy/backlog#229): a compaction running, what to say about one asked for, and its actions.
   const windowChat = useChat();
   const { compacting, compactionNote, undoCompaction, compactAndRetry, roundCredits, setAside } =

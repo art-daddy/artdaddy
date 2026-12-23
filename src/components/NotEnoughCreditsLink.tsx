@@ -3,6 +3,7 @@ import { useSyncExternalStore } from "react";
 import { getUsage, subscribeUsage, wordedNow } from "../api/usage";
 import { requestBillingScreen } from "../billing/returnLink";
 import { GET_MORE_CREDITS, isOutOfCredits } from "../lib/outOfCredits";
+import { useRefusalWording } from "./useRefusalWording";
 
 // How the words a refusal for not enough credits gives the person begin (`notEnoughWords`, src/api/usage.ts). Only a
 // refusal made while paid plans are open says them.
@@ -20,6 +21,8 @@ export function saysNotEnoughCredits(text: string | undefined): boolean {
  *  (`DiscordCreditsCta`), so the way out is offered once. */
 export function useNotEnoughCreditsOffer(text: string | undefined): boolean {
   const plansOpen = useSyncExternalStore(subscribeUsage, () => getUsage().billing !== undefined);
+  // The text is read as a refusal made now (saysNotEnoughCredits): asked again as the billing state arrives.
+  useRefusalWording();
   return plansOpen && saysNotEnoughCredits(text);
 }
 

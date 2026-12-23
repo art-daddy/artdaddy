@@ -29,6 +29,7 @@ import { joinWords } from "../timeline/wordJoin";
 import { INTERNAL_DIR, type ProjectStoreAccess } from "../tools/store";
 import { wordsForThePerson } from "./jobNoteSummary";
 import { saysNotEnoughCredits } from "./NotEnoughCreditsLink";
+import { useRefusalWording } from "./useRefusalWording";
 
 /** library/<id>.<ext> -> internals/cache/thumbnails/<id>.jpg (or null if the source
  *  isn't a library clip). Falls back to the generated poster when absent. */
@@ -110,6 +111,8 @@ export function CreditRefusedClip({
   /** The controls the clip keeps, given what the refusal says (null when it says nothing) to draw over themselves. */
   children?: (said: ReactElement | null) => ReactNode;
 }) {
+  // What the person is told is worded for the billing state now, so the clip says it again as that arrives.
+  useRefusalWording();
   const refusal = creditRefusal(reason, usePlansOpen());
   if (!refusal)
     return (

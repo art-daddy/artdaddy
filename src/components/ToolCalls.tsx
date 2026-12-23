@@ -8,6 +8,7 @@ import NotEnoughCreditsLink from "./NotEnoughCreditsLink";
 import { useNow } from "./liveClock";
 import { rowSummary, type SummaryContext, type ToolCallView } from "./toolSummary";
 import { Spinner } from "./ui";
+import { useRefusalWording } from "./useRefusalWording";
 import { clockText, rowClock } from "./waitStatus";
 
 const NOTHING_LIVE: readonly LiveCall[] = [];
@@ -28,6 +29,9 @@ export default function ToolCalls({ calls, ctx }: { calls: ToolCallView[]; ctx: 
   // and only it reads the clock (the same clock as the line under the turn, so the two never disagree).
   const live = useLiveWait((s) => (running ? s.calls : NOTHING_LIVE));
   const now = useNow(running);
+  // A failure's words for the person are a refusal read now (forThePerson): the card says them again as the billing state
+  // arrives.
+  useRefusalWording();
   if (calls.length === 0) return null;
 
   const clock = running ? rowClock(runningIds, live, now) : null;

@@ -143,6 +143,9 @@ export function subscribeUsage(fn: () => void): () => void {
   };
 }
 
+/** Whether the balance shown was taken in after the server said whether paid plans are open (billingHeard). */
+let shownHeard = false;
+
 function set(next: Partial<UsageState>): void {
   const merged = { ...state, ...next };
   if (!merged.metered || !merged.over || merged.globalPaused !== true) delete merged.globalPaused;
@@ -157,7 +160,9 @@ function set(next: Partial<UsageState>): void {
   if (merged.freeGrant === undefined) delete merged.freeGrant;
   // The permission ends with what is shown, and before anyone is told: billing work never outlives the screen's word.
   if (merged.billing === undefined) setBillingGrant(null);
-  // Keep object identity stable when nothing changed (avoids useSyncExternalStore churn).
+  // Keep object identity stable when nothing changed (avoids useSyncExternalStore churn). Whether the server has said if
+  // paid plans are open is part of what is shown: a balance that changed only in that is a new one, and is told, as the
+  // words of a refusal read now change with it (refusalWording).
   if (
     merged.metered === state.metered &&
     merged.used === state.used &&
@@ -166,10 +171,12 @@ function set(next: Partial<UsageState>): void {
     merged.over === state.over &&
     merged.globalPaused === state.globalPaused &&
     merged.held === state.held &&
-    sameBilling(merged, state)
+    sameBilling(merged, state) &&
+    shownHeard === billingHeard
   ) {
     return;
   }
+  shownHeard = billingHeard;
   state = merged;
   for (const fn of [...listeners]) fn();
 }
@@ -322,13 +329,26 @@ export function clearUsage(): void {
   void import("./appEvents").then((m) => m.resetCreditsExhausted()).catch(() => undefined);
 }
 
-/** Where the account's subscription stands, as the app's billing state says (src/billing/store.ts gives the reader,
- *  src/billing/subscription.ts the rule; this module cannot import the store, which imports it). Until a reader is
- *  given, no account has one, and the words are those true for anyone. */
+/** Where the account's subscription stands, as the app's billing state says (src/billing/store.ts gives the reader and how
+ *  to watch what it reads, src/billing/subscription.ts the rule; this module cannot import the store, which imports it).
+ *  Until a reader is given, no account has one, and the words are those true for anyone. */
 let standing: () => SubscriptionStanding = () => "none";
+let unwatchStanding: () => void = () => undefined;
+/** Whoever shows the words of a refusal read now (subscribeRefusalWording), told when where the subscription stands may
+ *  have changed. */
+const wordingListeners = new Set<() => void>();
 
-export function readSubscriptionWith(read: () => SubscriptionStanding): void {
+/** `read` says where the subscription stands now; `watch` calls back whenever what it reads changes, and gives back how
+ *  to stop. */
+export function readSubscriptionWith(
+  read: () => SubscriptionStanding,
+  watch: (changed: () => void) => () => void,
+): void {
+  unwatchStanding();
   standing = read;
+  unwatchStanding = watch(() => {
+    for (const fn of [...wordingListeners]) fn();
+  });
 }
 
 /** The one way to get more the words name in the app, for where the account's subscription stands (the owner's words of
@@ -350,6 +370,27 @@ export const WAYS_TO_GET_MORE: ReadonlyArray<string> = Object.values(WAY_FOR);
  *  two never name different ways. */
 export function wayToGetMore(plansOpen = state.billing !== undefined): string {
   return WAY_FOR[plansOpen ? standing() : "none"];
+}
+
+/** What the words of a refusal for credits read now are chosen by (wordedNow, forThePerson): whether paid plans are open
+ *  (or the server has not said yet) and the one way to get more they name. It is the same while a saved refusal reads the
+ *  same, so a surface that shows one renders again exactly when its words change (src/components/useRefusalWording.ts;
+ *  art-daddy/backlog#1082). */
+export function refusalWording(): string {
+  const mode = billingMode();
+  return `${mode} ${wayToGetMore(mode === "open")}`;
+}
+
+/** Calls `fn` whenever the words of a refusal for credits read now may have changed (refusalWording): the balance, which
+ *  says whether paid plans are open and whether the server has said, or where the subscription stands. Gives back how to
+ *  stop. */
+export function subscribeRefusalWording(fn: () => void): () => void {
+  wordingListeners.add(fn);
+  const stop = subscribeUsage(fn);
+  return () => {
+    wordingListeners.delete(fn);
+    stop();
+  };
 }
 
 /** Thrown by the request wrappers on an HTTP 402 (credit limit reached). */
