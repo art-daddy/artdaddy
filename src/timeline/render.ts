@@ -5275,13 +5275,14 @@ export async function unresolvedMediaBlockers(
  *  timeline, branding. Split from the encode so a submitted export still fails IN THE TURN
  *  that asked for it — a preflight error the agent only learns a minute later is useless.
  *  `routing` is given by the `export` tool for a whole-timeline deliverable: Quality or Fast is decided after the project is read and before the plan is built
- *  (`processor` says this is a start again on the processor, after the graphics chip failed). */
+ *  (`processor` says this is a start again on the processor, after the graphics chip failed; `again` that it is a start again at all, the card's Try
+ *  again or the app's own restart, whose wait for the chip's test is not the dialog's to say). */
 async function prepareRender(
   ctx: ClientToolContext,
   outPath: string,
   kind: "deliverable" | "working",
   options: ExportOptions = {},
-  routing?: { args: Args; processor: boolean },
+  routing?: { args: Args; processor: boolean; again?: boolean },
 ): Promise<
   | { ok: false; result: Result }
   | {
@@ -5303,6 +5304,7 @@ async function prepareRender(
     options,
     kind,
     routed?.quick ?? undefined,
+    routing && !routing.again ? chipWaitSaid(ctx) : undefined,
   );
   const built: ExportOptions = {
     ...options,
@@ -5403,18 +5405,30 @@ function requestOf(mode: ExportMode | undefined): ModeRequest {
   return mode === "fast" ? "fast" : mode === "quality" ? "full" : "auto";
 }
 
+/** An export started from the Export dialog says there while it waits for a chip's test before it is queued (art-daddy/backlog#750): the dialog's own job follows
+ *  it then, and the store keeps the words to that moment (store/exportJob.ts `saysCheckingChip`). The chat and MCP have no such line. Only the dialog's own
+ *  export is told (prepareRender): a Try again or the app's own restart reads as the menu here, as it does for the Mode row below (its context is the detached
+ *  one, with no chat turn), but it is another export, and its wait must neither set nor clear the dialog's words. */
+function chipWaitSaid(ctx: ClientToolContext): ((waiting: boolean) => void) | undefined {
+  return exportVia(ctx) === "menu"
+    ? (waiting) => useExportJob.getState().setCheckingChip(waiting)
+    : undefined;
+}
+
 /** The encoder part of an export's options (exportChoice.ts), decided now that the project is loaded: what the person
  *  picked in the Export dialog if they picked, else the app's own rule, the same one for the menu, the chat and MCP. A
  *  working render is a frame source nobody watches and stays on the processor. Never refuses an export: a chip that
  *  cannot be used is the processor. For a Fast export (`quick`) the size, the rate and the quality are composed first, exactly
  *  as the person could have typed them and only where they were not set, and the encoder is then chosen for the picture that will
- *  really be delivered; the composed values are returned beside it, and only the ones that changed. */
+ *  really be delivered; the composed values are returned beside it, and only the ones that changed. `onWait` is told while the
+ *  export waits for the chip's test (exportChoice.ts `ChoiceInput.onWait`). */
 export async function encoderOptions(
   ctx: ClientToolContext,
   loaded: { seconds: Timeline; request: ModeRequest },
   options: ExportOptions,
   kind: "deliverable" | "working" = "deliverable",
   quick?: { explicit: ExplicitSettings },
+  onWait?: (waiting: boolean) => void,
 ): Promise<
   Pick<
     ExportOptions,
@@ -5435,6 +5449,7 @@ export async function encoderOptions(
   const quality = composed?.changedQuality ? composed.quality : options.quality;
   const decision = await decideExportEncoder({
     request: loaded.request,
+    ...(onWait ? { onWait } : {}),
     workload,
     settings: { resolution, quality, fps },
     history: useExportJob.getState().calibrations,
@@ -6541,7 +6556,7 @@ export async function exportTimelineTool(
       // today's streamed plan is built. On, nothing is added. The switch is read again as the export is handed over (`prepareRenderSubmission`, `replan`).
       ...(exportFlag("segments") && !retrying?.unsegmented ? {} : { segments: false }),
     },
-    { args, processor: retrying?.processor === true },
+    { args, processor: retrying?.processor === true, again: retrying !== undefined },
   );
   if (!prepared.ok) return prepared.result;
   // An export the app starts again by itself goes on with the project the first attempt was admitted on: an export is a

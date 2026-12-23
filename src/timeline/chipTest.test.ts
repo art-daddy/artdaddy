@@ -707,6 +707,49 @@ describe("finding a graphics chip that can be trusted", () => {
     expect((await findChip("hd", { allowRun: false }, h.deps)).chip?.maker).toBe("amd");
   });
 
+  it("tells a caller who waits for a test that runs now, and no one else: not a read, not a caller who has stopped waiting, not a remembered answer (art-daddy/backlog#750)", async () => {
+    const h = harness([amd]);
+    let open: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (open = resolve));
+    const slow: ChipDeps = {
+      ...h.deps,
+      probe: async (args, options) => {
+        if (options.kind === "chip-test-encode") await gate;
+        return h.deps.probe(args, options);
+      },
+    };
+    const told: string[] = [];
+    const as = (who: string) => () => void told.push(who);
+    // The dialog's look starts the test; the export pressed at once joins it. Both wait, and both are told.
+    const look = findChip("hd", { allowRun: true, onWait: as("look") }, slow);
+    const exported = findChip("hd", { allowRun: true, onWait: as("export") }, slow);
+    // A read that may not test waits for nothing; nor does a caller who stopped waiting before its turn came.
+    expect((await findChip("hd", { allowRun: false, onWait: as("read") }, slow)).chip).toBeNull();
+    const left = new AbortController();
+    const leaving: ChipDeps = {
+      ...slow,
+      adapters: async () => {
+        left.abort();
+        return [amd];
+      },
+    };
+    const gone = await findChip(
+      "hd",
+      { allowRun: true, signal: left.signal, onWait: as("gone") },
+      leaving,
+    );
+    expect(gone.chip).toBeNull();
+    await vi.waitFor(() => expect(told).toEqual(["look", "export"]));
+    open();
+    expect((await look).chip?.maker).toBe("amd");
+    expect((await exported).chip?.maker).toBe("amd");
+    // Remembered now: the answer is there at once, and nobody is told they wait for it.
+    const known = await findChip("hd", { allowRun: true, onWait: as("known") }, slow);
+    expect(known.chip?.maker).toBe("amd");
+    expect(told).toEqual(["look", "export"]);
+    expect(h.calls.filter((call) => call.kind === "chip-test-encode")).toHaveLength(1);
+  });
+
   it("does not go on to the next chip once the caller has stopped waiting", async () => {
     const h = harness([nvidia, amd], { chip: "fail" });
     const stopWaiting = new AbortController();
