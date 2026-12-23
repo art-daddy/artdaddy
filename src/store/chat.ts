@@ -207,6 +207,8 @@ interface ChatState {
   roundCredits: number | null;
   /** What has been noted once for this chat (agent/contextTelemetry.ts). Kept with the chat. */
   contextMarks: ChatMarks | null;
+  /** The strip above the message box: what no turn says, such as a chat that could not be opened. A failure that ended a
+   *  turn is said once, in that turn's reply with its way on (art-daddy/backlog#844), and here only when no turn took it. */
   error: string | null;
   model: string;
   effort: string;
@@ -754,7 +756,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           );
         finishTurn(
           (s) => ({
-            error: tooLong ? null : String(data?.error ?? "error"),
+            // Said once, in the turn's reply below (art-daddy/backlog#844): the strip above the message box only when no
+            // turn takes it.
+            error: tooLong || s.turns.length > 0 ? null : String(data?.error ?? "error"),
             // An error round is worth sending again: the provider may have recovered, and a picture it
             // refused is already marked, so the round no longer carries it.
             canRetry: Boolean(currentRunner?.canRetry),
@@ -1327,9 +1331,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         finishTurn(
           (s) => ({
             streaming: false,
-            // A request too long for the window, refused before the model was asked, gets its card in the turn
-            // ("Too long for this chat"), not the banner: the same as the refusal that comes as a round.
-            error: code === CONTEXT_TOO_LONG ? null : message,
+            // Said once, in the turn's reply below with its way on (art-daddy/backlog#844): the strip above the message
+            // box only when no turn takes it. A request too long for the window, refused before the model was asked, gets
+            // its card in the turn ("Too long for this chat"): the same as the refusal that comes as a round.
+            error: code === CONTEXT_TOO_LONG || s.turns.length > 0 ? null : message,
             canRetry: failure.retryable && Boolean(currentRunner?.canRetry),
             turns: withLast(s.turns, (t) => ({
               ...t,
@@ -1727,7 +1732,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
           finishTurn(
             (s) => ({
               streaming: false,
-              error: msg,
+              // Said once (art-daddy/backlog#844): in the turn's reply while the turn still runs, and in the strip above
+              // the message box only when it does not (a Stop during the warm-up already ended it).
+              error: s.turns.at(-1)?.status === "streaming" ? null : msg,
               turns: withLast(s.turns, (t) =>
                 t.status === "streaming"
                   ? { ...t, status: "error", parts: [...t.parts, { kind: "error", error: msg }] }

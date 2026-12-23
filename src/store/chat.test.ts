@@ -163,6 +163,16 @@ function setDesktop(pid: string) {
   });
 }
 
+/** What the person is told about the failure that ended the last turn: its reply's error, the one place it is said
+ *  (art-daddy/backlog#844). Null when it ended with none. */
+function failureShown(): string | null {
+  const part = useChat
+    .getState()
+    .turns.at(-1)
+    ?.parts.find((p) => p.kind === "error");
+  return part ? String(part.error) : null;
+}
+
 describe("isChatExecutionCurrent (origin fence source)", () => {
   it("preserves a waiting start request through a refused close and discards it on disposal", () => {
     const projectId = "first-prompt-close";
@@ -672,7 +682,8 @@ describe("useChat.send + event reducer", () => {
     useChat.setState({ projectId: "p1" });
     await useChat.getState().send("go");
     emit("error", { error: "boom" });
-    expect(useChat.getState().error).toBe("boom");
+    expect(failureShown()).toBe("boom");
+    expect(useChat.getState().error).toBeNull(); // said in the reply, not again in the strip
     expect(useChat.getState().turns[0].status).toBe("error");
   });
 
@@ -683,9 +694,10 @@ describe("useChat.send + event reducer", () => {
     await useChat.getState().send("go");
     expect(useChat.getState().streaming).toBe(false);
     // Presentation boundary: a human sees a clean sentence, never the raw "neterr".
-    const shown = useChat.getState().error ?? "";
+    const shown = failureShown() ?? "";
     expect(shown).not.toContain("neterr");
     expect(shown).toBeTruthy();
+    expect(useChat.getState().error).toBeNull();
     expect(useChat.getState().turns[0].status).toBe("error");
   });
 
@@ -694,9 +706,7 @@ describe("useChat.send + event reducer", () => {
     useChat.setState({ projectId: "p1" });
     runnerStart.mockRejectedValueOnce(new TypeError("Failed to fetch"));
     await useChat.getState().send("go");
-    expect(useChat.getState().error).toBe(
-      "Couldn't reach the server. Check your connection and try again.",
-    );
+    expect(failureShown()).toBe("Couldn't reach the server. Check your connection and try again.");
   });
 
   it("send is a no-op without a project, while streaming, or with blank text", async () => {
@@ -1325,9 +1335,10 @@ describe("useChat loop deps + remaining actions", () => {
     expect(useChat.getState().streaming).toBe(false); // not stuck on the spinner
     // The turn errors, but the raw host fault ("host boom") is NOT shown to the user — it
     // goes to Sentry; the human sees a clean, non-leaking sentence.
-    const shown = useChat.getState().error ?? "";
+    const shown = failureShown() ?? "";
     expect(shown).not.toContain("host boom");
     expect(shown).toBeTruthy();
+    expect(useChat.getState().error).toBeNull();
     expect(useChat.getState().turns[0].status).toBe("error");
     expect(runnerStart).not.toHaveBeenCalled();
   });
@@ -1434,9 +1445,10 @@ describe("useChat loop deps + remaining actions", () => {
         runnerStart.mockRejectedValueOnce(failure);
         await useChat.getState().send("do a thing");
         expect(useChat.getState().turns[0].status).toBe("error");
-        const message = useChat.getState().error;
+        const message = failureShown();
         expect(message).toBeTruthy();
         expect(message).not.toContain(failure.message);
+        expect(useChat.getState().error).toBeNull();
         const saved = lastPersisted();
         expect(saved.requests[0].response?.filter((part) => part.kind === "error")).toEqual([
           { kind: "error", error: message },
@@ -1499,8 +1511,9 @@ describe("useChat loop deps + remaining actions", () => {
             );
           }
           await useChat.getState().send("keep my original edit brief");
-          const message = useChat.getState().error;
+          const message = failureShown();
           expect(message).toBeTruthy();
+          expect(useChat.getState().error).toBeNull();
           await actual._persistIdle(store.projectDir);
           const saved = JSON.parse(files[joinPath(store.projectDir, actual.SESSION_REL)]);
           expect(
