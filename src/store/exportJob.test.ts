@@ -1136,3 +1136,30 @@ describe("the time left of the running export, as the store keeps it", () => {
     );
   });
 });
+
+describe("the dialog's export while it waits for the chip's test (art-daddy/backlog#750)", () => {
+  afterEach(() => useExportJob.getState().reset());
+
+  it("is said only of the dialog's own export while it prepares with no id, and a new export or a reset starts without it", () => {
+    const job = () => useExportJob.getState();
+    job().reset();
+    job().setCheckingChip(true);
+    expect(job().checkingChip).toBe(false); // no export, nothing waits
+    job().begin(null);
+    job().setCheckingChip(true);
+    expect(job().checkingChip).toBe(true);
+    job().setCheckingChip(false);
+    expect(job().checkingChip).toBe(false);
+    // Once the queue has given the job an id, word of a wait is about another export.
+    job().attach("j1");
+    job().setCheckingChip(true);
+    expect(job().checkingChip).toBe(false);
+    job().begin(null);
+    job().setCheckingChip(true);
+    job().begin(null);
+    expect(job().checkingChip).toBe(false);
+    job().setCheckingChip(true);
+    job().reset();
+    expect(job().checkingChip).toBe(false);
+  });
+});

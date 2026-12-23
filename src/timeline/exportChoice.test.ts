@@ -1,11 +1,12 @@
 import fc from "fast-check";
-import { beforeEach, describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __setExportFlag, type ExportFlagName } from "../api/exportFlags";
 import type { GraphicsAdapter } from "../platform/host";
 import {
   __resetChipTests,
   findChip,
+  type ChipDeps,
   type ChipLookup,
   type ChipTestEvent,
   type ChipVerdict,
@@ -572,5 +573,123 @@ describe("the rules, over every shape of PC, project and request", () => {
       ),
       { numRuns: 400 },
     );
+  });
+});
+
+describe("what an export says while it waits for the chip's test (art-daddy/backlog#750)", () => {
+  /** This PC's AMD chip, the real lookup over a scripted ffmpeg, with the chip's test held until `open()`. */
+  function heldPc() {
+    const h = harness([amdAdapter]);
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const deps: ChipDeps = {
+      ...h.deps,
+      probe: async (args, options) => {
+        if (options.kind === "chip-test-encode") await gate;
+        return h.deps.probe(args, options);
+      },
+    };
+    const real: typeof findChip = (cls, options) => findChip(cls, options, deps);
+    const tests = () => h.calls.filter((call) => call.kind === "chip-test-encode").length;
+    return { real, open: () => release(), tests };
+  }
+  const listen = () => {
+    const told: boolean[] = [];
+    return { told, onWait: (waiting: boolean) => void told.push(waiting) };
+  };
+
+  it("an export pressed while the dialog's look tests the chip says it waits, waits for that one test and takes the chip; the next one has nothing to wait for", async () => {
+    const pc = heldPc();
+    const look = decideExportEncoder(input({ preview: true, waitMs: Infinity }), pc.real);
+    const pressed = listen();
+    const started = decideExportEncoder(input({ onWait: pressed.onWait }), pc.real);
+    await vi.waitFor(() => expect(pressed.told).toEqual([true]));
+    pc.open();
+    expect(await started).toMatchObject({ mode: "fast", chip: "amd", reason: "chip_default" });
+    expect(pressed.told).toEqual([true, false]);
+    expect(await look).toMatchObject({ showRow: true, defaultMode: "fast" });
+    const later = listen();
+    const next = await decideExportEncoder(input({ onWait: later.onWait }), pc.real);
+    expect(next).toMatchObject({ mode: "fast", chip: "amd", reason: "chip_default" });
+    expect(later.told).toEqual([]);
+    expect(pc.tests()).toBe(1);
+  });
+
+  it.each(["the wait runs out", "the export is stopped"] as const)(
+    "says it has stopped waiting once %s, and nothing after, though the test goes on (4K tests 1080p first)",
+    async (end) => {
+      const uhd = workload({ width: 3840, height: 2160 });
+      const noChip = await decideExportEncoder(input({ workload: uhd }), lookupWith(null).lookup);
+      const pc = heldPc();
+      const lookups: Promise<ChipLookup>[] = [];
+      const watched: typeof findChip = (cls, options) => {
+        const asked = pc.real(cls, options);
+        lookups.push(asked);
+        return asked;
+      };
+      const stop = new AbortController();
+      const pressed = listen();
+      const started = decideExportEncoder(
+        input({
+          workload: uhd,
+          onWait: pressed.onWait,
+          ...(end === "the wait runs out" ? { waitMs: 30 } : { signal: stop.signal }),
+        }),
+        watched,
+      );
+      if (end === "the export is stopped") {
+        await vi.waitFor(() => expect(pressed.told).toEqual([true]));
+        stop.abort();
+      }
+      // What it does then is what it does on a PC with no chip: today's processor route.
+      const decision = await started;
+      expect(decision.mode).toBe("quality");
+      expect(decision.chip).toBeUndefined();
+      expect(decision.facts.encoder).toBe(noChip.facts.encoder);
+      expect(decision.reason).toBe(noChip.reason);
+      expect(pressed.told).toEqual([true, false]);
+      pc.open();
+      await Promise.all(lookups);
+      expect(pressed.told).toEqual([true, false]);
+    },
+  );
+
+  it("says nothing where nothing is waited for: a read that may not test, Full, a picture no chip serves, or an answer already known", async () => {
+    expect(sizeClassOf(7680, 4320, 30)).toBeNull();
+    const pc = heldPc();
+    const quiet = listen();
+    await decideExportEncoder(input({ onWait: quiet.onWait, allowRun: false }), pc.real);
+    await decideExportEncoder(input({ onWait: quiet.onWait, request: "full" }), pc.real);
+    await decideExportEncoder(
+      input({ onWait: quiet.onWait, workload: workload({ width: 7680, height: 4320 }) }),
+      pc.real,
+    );
+    expect(quiet.told).toEqual([]);
+    const first = listen();
+    const waited = decideExportEncoder(input({ onWait: first.onWait }), pc.real);
+    await vi.waitFor(() => expect(first.told).toEqual([true]));
+    pc.open();
+    await waited;
+    expect(first.told).toEqual([true, false]);
+    const known = listen();
+    await decideExportEncoder(input({ onWait: known.onWait }), pc.real);
+    expect(known.told).toEqual([]);
+    expect(pc.tests()).toBe(1);
+  });
+
+  it("takes the chip all the same when what listens throws: the words on screen are not the export", async () => {
+    const pc = heldPc();
+    pc.open();
+    const decision = await decideExportEncoder(
+      input({
+        onWait: () => {
+          throw new Error("the dialog is gone");
+        },
+      }),
+      pc.real,
+    );
+    expect(decision).toMatchObject({ mode: "fast", chip: "amd", reason: "chip_default" });
+    expect(decision.facts.encoder).toBe("amd");
+    expect(pc.tests()).toBe(1);
   });
 });

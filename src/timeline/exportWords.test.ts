@@ -1090,6 +1090,52 @@ describe("what the Export dialog says about its own export", () => {
     });
   });
 
+  it("says it is checking the graphics chip while its export waits for the chip's test, and nothing else says so (art-daddy/backlog#750)", () => {
+    const before = (checkingChip: boolean, over: { place?: number | null } = {}) =>
+      describeDialogProgress(
+        {
+          own: null,
+          place: over.place ?? null,
+          phase: "preparing",
+          fraction: null,
+          timeLeft: NO_TIME_LEFT,
+          speed: 0,
+          checkingChip,
+        },
+        T0,
+      );
+    expect(before(true)).toEqual({
+      status: "Checking this PC's graphics chip…",
+      fraction: null,
+      speed: null,
+      timeLeft: "",
+    });
+    expect(before(false).status).toBe("Preparing…");
+    // Its place in line and its own feed are newer news than the wait that came before them.
+    expect(before(true, { place: 2 }).status).toBe("Waiting · 2nd in line");
+    expect(
+      describeDialogProgress(
+        { own: own({ timeLeft: FOUR_MIN }), place: null, ...job, checkingChip: true },
+        T0 + 20_000,
+      ).status,
+    ).toBe("Rendering and encoding · 52%");
+    // A render under way is never said to be a check.
+    expect(
+      describeDialogProgress(
+        {
+          own: null,
+          place: null,
+          phase: "rendering",
+          fraction: 0.42,
+          timeLeft: NO_TIME_LEFT,
+          speed: 2,
+          checkingChip: true,
+        },
+        T0,
+      ).status,
+    ).toBe("42%");
+  });
+
   it("is never a half-made sentence, whatever the numbers are", () => {
     // What the job or the feed may hold: the rule's four answers, and what no rule would publish.
     const answers = [
