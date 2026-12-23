@@ -79,6 +79,7 @@ const makeRunner = async () => runner as Any;
 const fakeStore = (clips: { path: string; id?: string }[] = []): Any => ({
   projectDir: DIR,
   listClips: vi.fn(async () => clips),
+  readClips: vi.fn(async () => clips),
   resolveRef: vi.fn(async (r: string) => (/^[A-Za-z]:\//.test(r) ? r : `${DIR}/${r}`)),
   offlineMedia: vi.fn(async () => null),
 });

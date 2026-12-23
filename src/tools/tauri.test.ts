@@ -582,6 +582,15 @@ describe("TauriFs", () => {
     expect(fs.remove).not.toHaveBeenCalled();
   });
 
+  it("removeFile asks the command for a file only, so a folder under the name is refused, not removed", async () => {
+    await new TauriFs().removeFile("C:/proj/library/media_x.mp4");
+    expect(invoke).toHaveBeenCalledWith("remove_file", {
+      path: "C:/proj/library/media_x.mp4",
+      fileOnly: true,
+    });
+    expect(fs.remove).not.toHaveBeenCalled();
+  });
+
   it("a native source-lease refusal cannot fall back to unguarded removal", async () => {
     invoke.mockRejectedValueOnce(new Error("path is leased by an active export"));
     await expect(new TauriFs().remove("/p/source.mp4")).rejects.toThrow(
@@ -659,6 +668,81 @@ describe("TauriFs", () => {
     expect(fs.copyFile).toHaveBeenCalledWith("/a", "/b");
     expect(invoke).toHaveBeenCalledWith("commit_file", { from: "/a", to: "/b" });
     expect(fs.rename).not.toHaveBeenCalled();
+  });
+
+  // The plugin's `exists` is a sync command, run on the window's own thread; linking a folder asked it
+  // hundreds of times per file and the window stopped answering (backlog#740).
+  describe("whether files are there, asked off the window's thread", () => {
+    it("asks for a whole list in ONE native call and answers in the order asked", async () => {
+      invoke.mockResolvedValueOnce([true, false, true]);
+      await expect(new TauriFs().existsMany(["/a", "/gone", "/c"])).resolves.toEqual([
+        true,
+        false,
+        true,
+      ]);
+      expect(invoke.mock.calls).toEqual([["paths_exist", { paths: ["/a", "/gone", "/c"] }]]);
+      expect(fs.exists).not.toHaveBeenCalled();
+    });
+
+    it("asks the same way for one path, and believes a no", async () => {
+      invoke.mockResolvedValueOnce([false]);
+      await expect(new TauriFs().exists("/gone")).resolves.toBe(false);
+      expect(invoke).toHaveBeenCalledWith("paths_exist", { paths: ["/gone"] });
+      expect(fs.exists).not.toHaveBeenCalled();
+    });
+
+    it("asks nothing for an empty list", async () => {
+      await expect(new TauriFs().existsMany([])).resolves.toEqual([]);
+      expect(invoke).not.toHaveBeenCalled();
+      expect(fs.exists).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [
+        "refuses the command (an app without it)",
+        () => invoke.mockRejectedValueOnce(new Error("command paths_exist not found")),
+      ],
+      ["answers too few", () => invoke.mockResolvedValueOnce([true])],
+      [
+        "answers something that is not a yes or no",
+        () => invoke.mockResolvedValueOnce([true, "yes"]),
+      ],
+    ])("falls back to the plugin, path by path, when the app %s", async (_why, answer) => {
+      answer();
+      fs.exists.mockImplementation(async (...args: unknown[]) => args[0] === "/a");
+      try {
+        await expect(new TauriFs().existsMany(["/a", "/gone"])).resolves.toEqual([true, false]);
+        expect(fs.exists.mock.calls).toEqual([["/a"], ["/gone"]]);
+      } finally {
+        fs.exists.mockImplementation(async () => true);
+      }
+    });
+
+    // review-230 r3, finding 3: a folder the app may not read answered no, and a library behind it
+    // was taken for no library at all and shown empty.
+    it("tells a path the filesystem could not answer about from one that is not there", async () => {
+      invoke.mockResolvedValueOnce([null, false, true]);
+      await expect(new TauriFs().existsMany(["/denied", "/gone", "/c"])).resolves.toEqual([
+        false,
+        false,
+        true,
+      ]);
+      invoke.mockResolvedValueOnce([null]);
+      await expect(new TauriFs().existsSure("/denied/library.json")).rejects.toThrow(
+        /could not tell whether \/denied\/library.json is there/,
+      );
+      invoke.mockResolvedValueOnce([false]);
+      await expect(new TauriFs().existsSure("/gone")).resolves.toBe(false);
+      invoke.mockResolvedValueOnce([true]);
+      await expect(new TauriFs().existsSure("/c")).resolves.toBe(true);
+      expect(invoke.mock.calls.map((c) => c[1])).toEqual([
+        { paths: ["/denied", "/gone", "/c"] },
+        { paths: ["/denied/library.json"] },
+        { paths: ["/gone"] },
+        { paths: ["/c"] },
+      ]);
+      expect(fs.exists).not.toHaveBeenCalled();
+    });
   });
 });
 

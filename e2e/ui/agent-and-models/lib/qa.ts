@@ -13,12 +13,16 @@
 //
 // When a test ends, the requests the server saw and the commands the shell answered are attached
 // to its report, and a model round that came with no reply scripted fails it: an extra round the
-// app sent (a duplicate after a failure, a retry nobody asked for) cannot pass unnoticed.
+// app sent (a duplicate after a failure, a retry nobody asked for) cannot pass unnoticed. So does a
+// request to a route the fake server does not model (fakeServer.ts), and a path on the shell's disk
+// that Windows could not open (qaHome.ts).
 import { readFileSync } from "node:fs";
 
 import { test as base, expect, type Locator, type Page, type TestInfo } from "@playwright/test";
 
+import { openApp, testStarted } from "./appReady";
 import { FakeArtDaddy } from "./fakeServer";
+import { claimQaHome, watchPaths } from "./qaHome";
 import { QaShell } from "./qaShell";
 
 /** What a saved transcript (`internals/transcript.json`) holds, as far as these tests read it. */
@@ -257,12 +261,9 @@ export class AgentRig {
     return decodeURIComponent(m[1]);
   }
 
-  /** Start the app and wait until its chrome is up. A cold dev server transforms for a while. */
+  /** Start the app and wait until the editor is up (appReady.ts). A cold dev server transforms for a while. */
   async open(): Promise<void> {
-    await this.page.goto("/");
-    await expect(this.page.getByRole("button", { name: "File", exact: true })).toBeVisible({
-      timeout: 90_000,
-    });
+    await openApp(this.page, "/", "editor");
   }
 
   /** File > New Project, as a person does it, then wait for the new project's assistant to be ready. */
@@ -431,12 +432,22 @@ export class AgentRig {
   }
 }
 
-export const test = base.extend<{ qa: AgentRig }>({
+export const test = base.extend<{ qa: AgentRig; testClock: void }>({
+  // Before the other fixtures, the page among them: their setting up counts against the test's limit too (appReady.ts).
+  testClock: [
+    async ({}, use, info) => {
+      testStarted(info);
+      await use();
+    },
+    { auto: true },
+  ],
   qa: async ({ page }, use, info) => {
+    const home = claimQaHome(info);
     const server = await FakeArtDaddy.start();
-    const shell = await QaShell.create(info.outputPath("qa-home"));
+    const shell = await QaShell.create(home);
     await shell.install(page, server.origin, APP_VERSION);
     const rig = new AgentRig(page, server, shell, info);
+    const paths = watchPaths(shell);
     try {
       await use(rig);
     } finally {
@@ -475,16 +486,19 @@ export const test = base.extend<{ qa: AgentRig }>({
         );
       }
     }
-    const unscripted = server.unscripted.length
-      ? [
-          new Error(
+    const failures = [
+      server.unscripted.length
+        ? new Error(
             `the app sent ${server.unscripted.length} model round(s) no reply was scripted for: ` +
               "an extra round (a duplicate, an unasked retry) or a test that forgot to script one",
-          ),
-        ]
-      : [];
-    checkKnownBug(info, unscripted);
-    if (unscripted.length) throw unscripted[0];
+          )
+        : null,
+      server.unmodelledError(),
+      paths.error(),
+    ].filter((e): e is Error => e !== null);
+    checkKnownBug(info, failures);
+    if (failures.length > 1) throw new Error(failures.map((e) => e.message).join("\n"));
+    if (failures.length) throw failures[0];
   },
 });
 

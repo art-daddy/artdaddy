@@ -30,7 +30,9 @@ vi.mock("./openLink", async (importOriginal) => ({
   openBillingLink: (url: string) => mocks.openLink(url),
 }));
 
+import { PLANS_SCREEN } from "../lib/outOfCredits";
 import {
+  DOWNGRADE,
   PLANS,
   PREVIEW_DOWNGRADE,
   endBilling,
@@ -45,11 +47,14 @@ import {
   stateOf,
 } from "../test/billingKit";
 import BillingPage, { POLL_GIVE_UP_MS, pollDelayMs, standingNote } from "./BillingPage";
+import { CONFIRM_ARM_MS } from "./ConfirmButton";
 import { BillingError } from "./errors";
 import { formatDate, formatUsd } from "./format";
 import { __resetIntents } from "./intents";
 import { SUPPORT } from "./messages";
+import { parsePlans } from "./parse";
 import type { BillingState, CheckoutView, PlanInfo } from "./types";
+import { __resetComposer, keepHomeDraft, keptHomeDraft } from "../store/composer";
 
 const usageWith = (extra: Partial<UsageState> = {}): UsageState => ({
   metered: true,
@@ -88,10 +93,16 @@ afterEach(() => {
 
 async function open(
   state: BillingState = STATE_NEW,
-  options: { usage?: UsageState; pollDelay?: (n: number) => number; now?: number } = {},
+  options: {
+    usage?: UsageState;
+    pollDelay?: (n: number) => number;
+    now?: number;
+    plans?: typeof PLANS;
+  } = {},
 ) {
   mocks.usage = options.usage ?? usageWith();
   const h = harness();
+  if (options.plans) h.api.plans.mockResolvedValue(options.plans);
   h.api.state.mockResolvedValue(state);
   h.api.refresh.mockResolvedValue(state);
   const view = render(
@@ -103,11 +114,50 @@ async function open(
       />
     </MemoryRouter>,
   );
-  await screen.findByText("Credits");
+  await screen.findByText("Your credits");
   return { h, ...view };
 }
 
 const rowValue = (label: string) => screen.getByText(label).nextElementSibling?.textContent;
+// The plans stand side by side, a column each, headed by the plan's name.
+const columnOf = (name: string) =>
+  screen.getByRole("heading", { name, level: 3 }).closest("li") as HTMLElement;
+// An answer to a billing question takes no press until a moment after it appears (./ConfirmButton.tsx). That wait is the
+// test's to end, not the clock's: its timer is held until pastTheWait fires it, so how busy the PC is cannot move a press
+// out of the window or into it.
+let heldArms: Map<number, () => void>;
+let armTimerId = 0;
+beforeEach(() => {
+  heldArms = new Map();
+  const realSet = window.setTimeout.bind(window);
+  const realClear = window.clearTimeout.bind(window);
+  vi.spyOn(window, "setTimeout").mockImplementation(((
+    handler: TimerHandler,
+    ms?: number,
+    ...args: unknown[]
+  ) => {
+    if (ms !== CONFIRM_ARM_MS || typeof handler !== "function")
+      return realSet(handler, ms, ...args);
+    armTimerId += 1;
+    heldArms.set(armTimerId, () => handler(...args));
+    return -armTimerId;
+  }) as typeof window.setTimeout);
+  vi.spyOn(window, "clearTimeout").mockImplementation(((id?: number) => {
+    if (typeof id === "number" && heldArms.delete(-id)) return;
+    realClear(id);
+  }) as typeof window.clearTimeout);
+});
+afterEach(() => {
+  vi.mocked(window.setTimeout).mockRestore();
+  vi.mocked(window.clearTimeout).mockRestore();
+});
+const pastTheWait = () =>
+  act(async () => {
+    for (const [id, fire] of [...heldArms]) {
+      heldArms.delete(id);
+      fire();
+    }
+  });
 
 describe("the screen exists only where billing does", () => {
   it("shows nothing and asks the server nothing when billing is not open", async () => {
@@ -155,13 +205,20 @@ describe("the screen exists only where billing does", () => {
     endBilling();
     setUsage(usageWith({ billing: undefined }));
     expect(screen.queryByText("Your plan")).toBeNull();
-    expect(screen.queryByRole("heading", { name: "Plans & credits" })).toBeNull();
+    expect(screen.queryByRole("heading", { name: PLANS_SCREEN })).toBeNull();
     expect(h.s().state).toBeNull();
+  });
+
+  it("carries its name on its title alone, the name the account menu, the profile and the agent's words give it", async () => {
+    await open(STATE_SUBSCRIBED);
+    expect(screen.getAllByRole("heading", { name: PLANS_SCREEN })).toEqual([
+      screen.getByRole("heading", { level: 1 }),
+    ]);
   });
 
   it("stops listening for the window and stops the payment look-ups the moment billing goes away", async () => {
     const { h } = await open(STATE_NEW, { pollDelay: () => 10 });
-    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Pro" }));
     await screen.findByText(/Waiting for your payment/);
     endBilling();
     setUsage(usageWith({ billing: undefined }));
@@ -193,7 +250,7 @@ describe("the screen exists only where billing does", () => {
         </Routes>
       </MemoryRouter>,
     );
-    await screen.findByText("Credits");
+    await screen.findByText("Your credits");
     fireEvent.click(screen.getByRole("button", { name: "Go back" }));
     expect(await screen.findByText("the editor")).toBeInTheDocument();
   });
@@ -209,7 +266,37 @@ describe("the screen exists only where billing does", () => {
     );
     expect(await screen.findByRole("alert")).toHaveTextContent(/couldn't reach the server/);
     fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-    expect(await screen.findByText("Credits")).toBeInTheDocument();
+    expect(await screen.findByText("Your credits")).toBeInTheDocument();
+  });
+});
+
+// art-daddy/backlog#921 (first asked in the review of art-daddy/artdaddy#235): the page opens in place of the screen the
+// person was typing on (a project's chat box, or the prompt on Home), and that screen's unsent draft is there after Back,
+// whether billing is open or not. The page itself neither keeps nor drops it.
+describe("the draft of the screen it opened in place of", () => {
+  const draft = { text: "A trailer for the trip", footage: [], aspect: "9:16" };
+  afterEach(__resetComposer);
+
+  it("is still there after the page has shown", async () => {
+    keepHomeDraft(draft);
+    const page = await open();
+    page.unmount();
+    expect(keptHomeDraft()).toEqual(draft);
+  });
+
+  it("is still there after a page that showed nothing because billing is not open", async () => {
+    keepHomeDraft(draft);
+    mocks.usage = usageWith({ billing: undefined });
+    const h = harness();
+    endBilling();
+    const page = render(
+      <MemoryRouter>
+        <BillingPage store={h.store} />
+      </MemoryRouter>,
+    );
+    await act(async () => {});
+    page.unmount();
+    expect(keptHomeDraft()).toEqual(draft);
   });
 });
 
@@ -217,33 +304,30 @@ describe("choosing a plan", () => {
   it("lists every plan the server has with its price and credits", async () => {
     await open(STATE_NEW);
     for (const label of ["Starter", "Pro", "Max"]) {
-      expect(screen.getByRole("button", { name: `Choose ${label}` })).toBeEnabled();
+      expect(screen.getByRole("button", { name: `Upgrade to ${label}` })).toBeEnabled();
     }
     for (const credits of ["3000", "6500", "18000"]) {
       expect(screen.getByText(`${credits} credits each month`)).toBeInTheDocument();
     }
-    expect(
-      screen.getByText("$12/month for your first 3 months, then $15/month"),
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("$63/month for your first 3 months, then $79/month"),
-    ).toBeInTheDocument();
+    expect(columnOf("Starter")).toHaveTextContent("$12/month");
+    expect(columnOf("Starter")).toHaveTextContent("for your first 3 months, then $15/month");
+    expect(columnOf("Max")).toHaveTextContent("$63/month");
+    expect(columnOf("Max")).toHaveTextContent("for your first 3 months, then $79/month");
   });
 
   it("states the introductory price only where the server says it applies", async () => {
     const first = await open(STATE_NEW);
-    expect(
-      screen.getByText("$23/month for your first 3 months, then $29/month"),
-    ).toBeInTheDocument();
+    expect(columnOf("Pro")).toHaveTextContent("$23/month");
+    expect(columnOf("Pro")).toHaveTextContent("for your first 3 months, then $29/month");
     first.unmount();
     await open(stateOf("state_returning"));
     expect(screen.queryByText(/first 3 months/)).toBeNull();
-    expect(screen.getByText("$29/month")).toBeInTheDocument();
+    expect(columnOf("Pro")).toHaveTextContent("$29/month");
   });
 
   it("opens the payment page and says it is waiting for the payment", async () => {
     const { h } = await open(STATE_NEW);
-    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Pro" }));
     expect(await screen.findByText(/Waiting for your payment/)).toBeInTheDocument();
     expect(mocks.openLink).not.toHaveBeenCalledWith(expect.stringContaining("artdaddy.app"));
     expect(h.openLink).toHaveBeenCalledWith(READY.checkout_url, h.grant);
@@ -251,18 +335,21 @@ describe("choosing a plan", () => {
       h.grant,
       expect.objectContaining({ kind: "plan", plan: "pro" }),
     );
+    expect(h.api.previewChange).not.toHaveBeenCalled();
   });
 
   it("cannot be pressed twice while it is being made", async () => {
     const { h } = await open(STATE_NEW);
     const gate = deferred<CheckoutView>();
     h.api.createCheckout.mockReturnValueOnce(gate.promise);
-    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
-    await waitFor(() => expect(screen.getByRole("button", { name: "Choose Max" })).toBeDisabled());
-    for (const button of screen.getAllByRole("button", { name: /^Choose / })) {
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Pro" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Upgrade to Max" })).toBeDisabled(),
+    );
+    for (const button of screen.getAllByRole("button", { name: /^Upgrade to / })) {
       expect(button).toBeDisabled();
     }
-    fireEvent.click(screen.getByRole("button", { name: "Choose Max" }));
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Max" }));
     expect(h.api.createCheckout).toHaveBeenCalledTimes(1);
     await act(async () => gate.resolve(READY));
   });
@@ -272,7 +359,7 @@ describe("choosing a plan", () => {
     h.api.createCheckout.mockRejectedValueOnce(
       new BillingError(409, "billing_plan_exists", "has one"),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Pro" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(/already have a plan/);
     expect(screen.queryByText(/Waiting for your payment/)).toBeNull();
   });
@@ -280,7 +367,7 @@ describe("choosing a plan", () => {
   it("tells the person when the browser could not be opened, and does not wait for a payment", async () => {
     const { h } = await open(STATE_NEW);
     h.openLink.mockResolvedValue(false);
-    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Pro" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(/couldn't open your browser/);
     expect(screen.queryByText(/Waiting for your payment/)).toBeNull();
   });
@@ -294,10 +381,472 @@ describe("choosing a plan", () => {
   });
 });
 
+// art-daddy/backlog#855 and the owner's layout of 19 Dec 2026: the plans side by side like the website's pricing page,
+// Free first and always there, each with what it includes in the server's words and order. The plan the account is on
+// reads "Current plan" with nothing to press; a plan above it offers Upgrade, a plan below it Downgrade.
+describe("the plans, side by side", () => {
+  type Raw = Record<string, unknown>;
+  const section = (title: string) =>
+    screen.getByRole("heading", { name: title }).closest("section") as HTMLElement;
+  // The columns' names, left to right.
+  const namesIn = (title: string) =>
+    within(section(title))
+      .getAllByRole("heading", { level: 3 })
+      .map((heading) => heading.textContent);
+  // The lines a column lists, top to bottom, as a screen reader reads them: the tick beside each is decoration.
+  const linesIn = (column: HTMLElement) =>
+    within(column)
+      .queryAllByRole("listitem")
+      .map((item) =>
+        Array.from(item.childNodes)
+          .filter((node) => !(node instanceof Element && node.getAttribute("aria-hidden")))
+          .map((node) => node.textContent)
+          .join("")
+          .trim(),
+      );
+  const textsOf = (entry: { includes: readonly { text: string }[] }) =>
+    entry.includes.map((line) => line.text);
+  const BY_RANK = [...PLANS.plans].sort((a, b) => a.rank - b.rank);
+  const FREE = PLANS.free?.label ?? "Free";
+  const COLUMNS = [FREE, ...BY_RANK.map((plan) => plan.label)];
+  const keyOf = (label: string) => PLANS.plans.find((plan) => plan.label === label)!.key;
+  const onPlan = (key: string): BillingState => ({
+    ...STATE_SUBSCRIBED,
+    subscription: { ...STATE_SUBSCRIBED.subscription!, plan: key },
+  });
+  // What each column offers, left to right: "current" for the account's own plan, else the word on its one button,
+  // whose name for a screen reader says where it goes.
+  const offers = () =>
+    COLUMNS.map((name) => {
+      const column = columnOf(name);
+      const buttons = within(column).queryAllByRole("button");
+      if (buttons.length === 0) {
+        return within(column).queryByText("Current plan") ? "current" : "nothing";
+      }
+      expect(buttons, name).toHaveLength(1);
+      const word = buttons[0].textContent ?? "";
+      expect(buttons[0], name).toHaveAccessibleName(`${word} to ${name}`);
+      return word;
+    });
+
+  it("shows Free and every plan the server has, side by side: Free first, then the plans by rank", async () => {
+    expect(COLUMNS).toEqual(["Free", "Starter", "Pro", "Max"]);
+    const first = await open(STATE_NEW);
+    expect(namesIn("Choose a plan")).toEqual(COLUMNS);
+    first.unmount();
+    await open(STATE_SUBSCRIBED);
+    expect(namesIn("Change plan")).toEqual(COLUMNS);
+  });
+
+  it("marks the account's own plan, with nothing to press, and offers Upgrade above it and Downgrade below it", async () => {
+    const cases: Array<[string, BillingState, string[]]> = [
+      ["no plan", STATE_NEW, ["current", "Upgrade", "Upgrade", "Upgrade"]],
+      ["Starter", onPlan(keyOf("Starter")), ["Downgrade", "current", "Upgrade", "Upgrade"]],
+      ["Pro", onPlan(keyOf("Pro")), ["Downgrade", "Downgrade", "current", "Upgrade"]],
+      ["Max", onPlan(keyOf("Max")), ["Downgrade", "Downgrade", "Downgrade", "current"]],
+    ];
+    for (const [name, state, expected] of cases) {
+      const { unmount } = await open(state);
+      expect(offers(), name).toEqual(expected);
+      expect(screen.getAllByText("Current plan"), name).toHaveLength(1);
+      unmount();
+    }
+  });
+
+  // The owner, 19 Dec 2026: "when downgrading: show a dialog to the user telling them what all they will lose, and ask
+  // them to confirm again". Downgrade asks before anything is sent: the monthly credits before and after, the lines of
+  // the account's plan that the lower one does not list (the same lines the columns show), when the move takes effect
+  // and what becomes of the credits left. Keep, Escape and a click outside keep the plan.
+  describe("the downgrade dialog", () => {
+    type Harness = Awaited<ReturnType<typeof open>>["h"];
+    const PORTAL_URL = (samples.portal as { portal_url: string }).portal_url;
+    const dialogTo = (name: string) =>
+      screen.getByRole("dialog", { name: `Downgrade to ${name}?` });
+    // How many times each request the screen can send, and the browser, has been asked for.
+    const sent = (h: Harness) =>
+      Object.fromEntries(
+        [...Object.entries(h.api), ["openLink", h.openLink] as const].map(([name, fn]) => [
+          name,
+          fn.mock.calls.length,
+        ]),
+      );
+    // The lines the dialog says are lost, as a screen reader reads them; none when it lists none.
+    const lostIn = (dialog: HTMLElement) => {
+      const list = within(dialog).queryByRole("list", { name: "You'll lose:" });
+      return list === null ? [] : linesIn(list);
+    };
+    const line = (id: string): Raw => ({ id, text: `The ${id.replace(/_/g, " ")} line` });
+    // Lists that differ, as a server could send them: each plan lists more than the one below it, Starter has a line
+    // no other plan has, and Pro shares a line with Free (whose lines are the captured ones).
+    const VARIED = parsePlans({
+      ...samples.plans,
+      plans: (samples.plans.plans as Raw[]).map((plan) => ({
+        ...plan,
+        includes: {
+          starter: ["generation", "credits_renew", "topups", "starter_only"],
+          pro: ["generation", "credits_renew", "topups", "branding_off", "editor"],
+          max: [
+            "generation",
+            "credits_renew",
+            "topups",
+            "branding_off",
+            "priority",
+            "early_access",
+          ],
+        }[plan.key as string]!.map(line),
+      })),
+    });
+
+    it("lists exactly the lines the person loses and the credits each month before and after, for every move down", async () => {
+      expect(VARIED.free?.includes.map((l) => l.id)).toContain("editor");
+      // Written out by hand from the lists above, not worked out by the code under test.
+      const MOVES: Array<[from: string, to: string, credits: string, lost: string[]]> = [
+        ["Starter", "Free", "3000 → 0", ["generation", "credits_renew", "topups", "starter_only"]],
+        ["Pro", "Free", "6500 → 0", ["generation", "credits_renew", "topups", "branding_off"]],
+        ["Pro", "Starter", "6500 → 3000", ["branding_off", "editor"]],
+        [
+          "Max",
+          "Free",
+          "18000 → 0",
+          ["generation", "credits_renew", "topups", "branding_off", "priority", "early_access"],
+        ],
+        ["Max", "Starter", "18000 → 3000", ["branding_off", "priority", "early_access"]],
+        ["Max", "Pro", "18000 → 6500", ["priority", "early_access"]],
+      ];
+      // Every move from a paid plan to a column left of it, and only those: no pair is skipped.
+      const down = COLUMNS.flatMap((from, i) =>
+        i === 0 ? [] : COLUMNS.slice(0, i).map((to) => `${from} → ${to}`),
+      );
+      expect(MOVES.map(([from, to]) => `${from} → ${to}`).sort()).toEqual(down.sort());
+
+      for (const [from, to, credits, lost] of MOVES) {
+        const move = `${from} → ${to}`;
+        const { h, unmount } = await open(onPlan(keyOf(from)), { plans: VARIED });
+        const before = sent(h);
+        fireEvent.click(screen.getByRole("button", { name: `Downgrade to ${to}` }));
+        const dialog = dialogTo(to);
+        expect(lostIn(dialog), move).toEqual(lost.map((id) => line(id).text));
+        expect(dialog, move).toHaveTextContent(`Credits each month: ${credits}`);
+        fireEvent.click(within(dialog).getByRole("button", { name: `Keep ${from}` }));
+        expect(screen.queryByRole("dialog"), move).toBeNull();
+        expect(sent(h), move).toEqual(before);
+        unmount();
+      }
+    });
+
+    it("lists no lines when the lower plan lists every line of the account's plan, as the real plans do", async () => {
+      await open(onPlan(keyOf("Max")));
+      fireEvent.click(screen.getByRole("button", { name: "Downgrade to Pro" }));
+      const dialog = dialogTo("Pro");
+      expect(within(dialog).queryByRole("list")).toBeNull();
+      expect(dialog).toHaveTextContent("Credits each month: 18000 → 6500");
+    });
+
+    it("sends nothing before the confirm, and Keep, Escape or a click outside close it, keep the plan and send nothing", async () => {
+      for (const close of ["Keep", "Escape", "a click outside"]) {
+        const { h, unmount } = await open(onPlan(keyOf("Max")));
+        const before = sent(h);
+        const opener = screen.getByRole("button", { name: "Downgrade to Pro" });
+        act(() => opener.focus());
+        fireEvent.click(opener);
+        const dialog = dialogTo("Pro");
+        const scrim = dialog.parentElement!;
+        const keep = within(dialog).getByRole("button", { name: "Keep Max" });
+        expect(keep, "Keep is the default").toHaveFocus();
+        // A click inside is not a click outside, and nor is a press inside let go outside.
+        fireEvent.mouseDown(dialog);
+        fireEvent.click(dialog);
+        fireEvent.mouseDown(dialog);
+        fireEvent.click(scrim);
+        expect(dialogTo("Pro"), close).toBeInTheDocument();
+        expect(sent(h), close).toEqual(before);
+        if (close === "Keep") fireEvent.click(keep);
+        else if (close === "Escape") fireEvent.keyDown(keep, { key: "Escape" });
+        else {
+          fireEvent.mouseDown(scrim);
+          fireEvent.click(scrim);
+        }
+        expect(screen.queryByRole("dialog"), close).toBeNull();
+        expect(opener, "the keyboard goes back to where it was").toHaveFocus();
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 20));
+        });
+        expect(sent(h), close).toEqual(before);
+        expect(offers(), close).toEqual(["Downgrade", "Downgrade", "Downgrade", "current"]);
+        unmount();
+      }
+    });
+
+    it("keeps the keyboard in the question: Tab goes round its two buttons", async () => {
+      await open(onPlan(keyOf("Max")));
+      fireEvent.click(screen.getByRole("button", { name: "Downgrade to Pro" }));
+      const dialog = dialogTo("Pro");
+      const keep = within(dialog).getByRole("button", { name: "Keep Max" });
+      const downgrade = within(dialog).getByRole("button", { name: "Downgrade" });
+      fireEvent.keyDown(keep, { key: "Tab" });
+      expect(downgrade).toHaveFocus();
+      fireEvent.keyDown(downgrade, { key: "Tab", shiftKey: true });
+      expect(keep).toHaveFocus();
+    });
+
+    it("says when a move to a lower paid plan takes effect and what becomes of the credits left", async () => {
+      await open(onPlan(keyOf("Max")));
+      fireEvent.click(screen.getByRole("button", { name: "Downgrade to Pro" }));
+      const dialog = dialogTo("Pro");
+      expect(dialog).toHaveTextContent(
+        `The switch happens at your next renewal, on ${formatDate(RENEWS_AT)}.`,
+      );
+      expect(dialog).toHaveTextContent("Until then you keep Max and its credits.");
+      expect(dialog).toHaveTextContent(
+        "At the switch, Pro's 6500 credits replace your plan credits, and unused plan credits don't carry over.",
+      );
+      expect(dialog).toHaveTextContent("Your top-up credits stay as they are.");
+    });
+
+    it("says only 'at your next renewal' when the server gave no renewal date", async () => {
+      const state = onPlan(keyOf("Max"));
+      await open({ ...state, subscription: { ...state.subscription!, renews_at: null } });
+      fireEvent.click(screen.getByRole("button", { name: "Downgrade to Starter" }));
+      expect(dialogTo("Starter")).toHaveTextContent("The switch happens at your next renewal.");
+    });
+
+    it("says, for Free, what the code settles (the plan credits last to the end of the paid period) and not when the plan ends", async () => {
+      await open(onPlan(keyOf("Pro")));
+      fireEvent.click(screen.getByRole("button", { name: `Downgrade to ${FREE}` }));
+      const dialog = dialogTo(FREE);
+      expect(dialog).toHaveTextContent(
+        "Your plan credits stay usable until the end of the period you've paid for.",
+      );
+      expect(dialog).toHaveTextContent("Your top-up credits stay as they are.");
+      expect(dialog).toHaveTextContent(
+        "Downgrade opens Manage billing in your browser, where you cancel your plan.",
+      );
+      expect(dialog).not.toHaveTextContent(/renewal|switch happens/);
+      expect(dialog).not.toHaveTextContent(formatDate(RENEWS_AT));
+    });
+
+    it("moves to a lower paid plan only after the confirm: it asks the server what the move is, then makes it once", async () => {
+      const { h } = await open(onPlan(keyOf("Max")));
+      h.api.previewChange.mockResolvedValue({
+        ...PREVIEW_DOWNGRADE,
+        from_plan: keyOf("Max"),
+        to_plan: keyOf("Pro"),
+      });
+      h.api.changePlan.mockResolvedValue({
+        ...DOWNGRADE,
+        from_plan: keyOf("Max"),
+        to_plan: keyOf("Pro"),
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Downgrade to Pro" }));
+      await pastTheWait();
+      fireEvent.click(within(dialogTo("Pro")).getByRole("button", { name: "Downgrade" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(
+        await screen.findByText(
+          `Your plan will switch to Pro on ${formatDate(DOWNGRADE.effective_at!)}. You keep your current plan until then.`,
+        ),
+      ).toBeInTheDocument();
+      expect(h.api.previewChange).toHaveBeenCalledWith(h.grant, keyOf("Pro"));
+      expect(h.api.changePlan).toHaveBeenCalledTimes(1);
+      expect(h.api.changePlan.mock.calls[0][2]).toBe(keyOf("Pro"));
+      expect(h.api.previewChange.mock.invocationCallOrder[0]).toBeLessThan(
+        h.api.changePlan.mock.invocationCallOrder[0],
+      );
+      expect(h.openLink).not.toHaveBeenCalled();
+      expect(h.api.portal).not.toHaveBeenCalled();
+      expect(h.api.createCheckout).not.toHaveBeenCalled();
+    });
+
+    it("changes nothing when the server says the move costs money: it shows the server's price to confirm instead", async () => {
+      const { h } = await open(onPlan(keyOf("Max")));
+      h.api.previewChange.mockResolvedValue({
+        ...PREVIEW_UPGRADE,
+        from_plan: keyOf("Max"),
+        to_plan: keyOf("Pro"),
+        total_amount: 1200,
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Downgrade to Pro" }));
+      await pastTheWait();
+      fireEvent.click(within(dialogTo("Pro")).getByRole("button", { name: "Downgrade" }));
+      const panel = await screen.findByRole("group", { name: "Confirm plan change" });
+      expect(panel).toHaveTextContent(/12\.00/);
+      expect(h.api.changePlan).not.toHaveBeenCalled();
+      expect(h.openLink).not.toHaveBeenCalled();
+    });
+
+    it("sends Downgrade on Free, once confirmed, to Manage billing, where a plan is cancelled, and changes nothing itself", async () => {
+      const { h } = await open(onPlan(keyOf("Starter")));
+      const before = sent(h);
+      fireEvent.click(screen.getByRole("button", { name: `Downgrade to ${FREE}` }));
+      expect(sent(h)).toEqual(before);
+      await pastTheWait();
+      fireEvent.click(within(dialogTo(FREE)).getByRole("button", { name: "Downgrade" }));
+      await waitFor(() => expect(h.openLink).toHaveBeenCalledWith(PORTAL_URL, h.grant));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(h.api.portal).toHaveBeenCalledTimes(1);
+      expect(h.api.previewChange).not.toHaveBeenCalled();
+      expect(h.api.changePlan).not.toHaveBeenCalled();
+      expect(h.api.createCheckout).not.toHaveBeenCalled();
+    });
+
+    it("asks before Free even when the account's plan is not in the list, naming that plan and claiming no lines", async () => {
+      const { h } = await open(onPlan("a-plan-we-never-sold"));
+      fireEvent.click(screen.getByRole("button", { name: `Downgrade to ${FREE}` }));
+      const dialog = dialogTo(FREE);
+      expect(within(dialog).queryByRole("list")).toBeNull();
+      expect(dialog).not.toHaveTextContent(/Credits each month/);
+      fireEvent.click(within(dialog).getByRole("button", { name: "Keep A-plan-we-never-sold" }));
+      expect(h.api.portal).not.toHaveBeenCalled();
+      expect(h.openLink).not.toHaveBeenCalled();
+    });
+  });
+
+  it("offers a plain Change on every plan when the account's plan is not in the list, as it cannot say up or down", async () => {
+    await open(onPlan("a-plan-we-never-sold"));
+    expect(offers()).toEqual(["Downgrade", "Change", "Change", "Change"]);
+    expect(screen.queryByText("Current plan")).toBeNull();
+  });
+
+  it("shows Free's lines and $0, and no credits line: the server sends none for it", async () => {
+    await open(STATE_NEW);
+    const free = columnOf(FREE);
+    expect(linesIn(free)).toEqual(textsOf(PLANS.free!));
+    expect(free).toHaveTextContent("$0");
+    expect(within(free).queryByText(/credits each month/)).toBeNull();
+  });
+
+  it("lists under each plan the lines the server sent for it, in its order, below its credits", async () => {
+    await open(STATE_NEW);
+    for (const plan of PLANS.plans) {
+      const column = columnOf(plan.label);
+      expect(linesIn(column)).toEqual(textsOf(plan));
+      const credits = within(column).getByText(
+        `${formatCredits(plan.monthly_credits)} credits each month`,
+      );
+      const lines = within(column).getByRole("list");
+      expect(
+        credits.compareDocumentPosition(lines) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+    }
+  });
+
+  it("gives each plan its own lines when the plans' lists differ, and shows the words as plain text", async () => {
+    // The captured reply gives every paid plan the same four lines, which cannot tell one plan's list from another's.
+    const lines = ((samples.plans.plans as Raw[])[0].includes as Raw[]).slice();
+    const own = [
+      lines.slice(0, 1),
+      [...lines].reverse(),
+      [...lines.slice(2), { id: "markup", text: "Export <b>fast</b> & *more*" }],
+    ];
+    const varied = parsePlans({
+      ...samples.plans,
+      plans: (samples.plans.plans as Raw[]).map((plan, i) => ({ ...plan, includes: own[i] })),
+    });
+    await open(STATE_NEW, { plans: varied });
+    for (const plan of varied.plans) {
+      const column = columnOf(plan.label);
+      expect(linesIn(column)).toEqual(textsOf(plan));
+      expect(column.querySelector("b")).toBeNull();
+    }
+  });
+
+  it("shows a subscriber the same lines, Free's included", async () => {
+    await open(STATE_SUBSCRIBED);
+    expect(linesIn(columnOf(FREE))).toEqual(textsOf(PLANS.free!));
+    for (const plan of PLANS.plans) {
+      expect(linesIn(columnOf(plan.label)), plan.label).toEqual(textsOf(plan));
+    }
+  });
+
+  it("still shows Free first, named Free, beside an older server's plans, which come with no lines", async () => {
+    const { free: _free, ...older } = samples.plans;
+    const reply = parsePlans({
+      ...older,
+      plans: (older.plans as Raw[]).map(({ includes: _includes, ...plan }) => plan),
+    });
+    const first = await open(STATE_NEW, { plans: reply });
+    expect(namesIn("Choose a plan")).toEqual(["Free", "Starter", "Pro", "Max"]);
+    expect(offers()).toEqual(["current", "Upgrade", "Upgrade", "Upgrade"]);
+    for (const name of COLUMNS) {
+      expect(within(columnOf(name)).queryByRole("list"), name).toBeNull();
+    }
+    first.unmount();
+    await open(STATE_SUBSCRIBED, { plans: reply });
+    expect(namesIn("Change plan")).toEqual(["Free", "Starter", "Pro", "Max"]);
+    expect(offers()).toEqual(["Downgrade", "Downgrade", "current", "Upgrade"]);
+  });
+});
+
+// The owner, 19 Dec 2026: "show which plan has best value for money, mark it with a "i Best Value" tag at the top". The
+// tag goes to the paid plan with the most credits per dollar at the price its column shows (./bestValue.ts, whose
+// property tests pin the rule); here the screen is read as it renders the server's real plans.
+describe("Best Value", () => {
+  const COLUMNS = ["Free", "Starter", "Pro", "Max"];
+  const tagged = () =>
+    COLUMNS.filter((name) => within(columnOf(name)).queryByText("Best Value") !== null);
+
+  it("marks Max, and only Max, with the server's real plans at the launch prices and at the regular prices", async () => {
+    expect(STATE_NEW.launch_eligible).toBe(true);
+    const launch = await open(STATE_NEW);
+    expect(columnOf("Max")).toHaveTextContent("$63/month");
+    expect(tagged()).toEqual(["Max"]);
+    launch.unmount();
+
+    const regular = await open({ ...STATE_NEW, launch_eligible: false });
+    expect(columnOf("Max")).toHaveTextContent("$79/month");
+    expect(columnOf("Max")).not.toHaveTextContent(/for your first/);
+    expect(tagged()).toEqual(["Max"]);
+    regular.unmount();
+
+    await open(STATE_SUBSCRIBED);
+    expect(tagged()).toEqual(["Max"]);
+  });
+
+  it("follows the price each column shows: a launch price worth more credits per dollar takes the tag while it is shown", async () => {
+    const cheapStarter = parsePlans({
+      ...samples.plans,
+      plans: (samples.plans.plans as Array<Record<string, unknown>>).map((plan) =>
+        plan.key === "starter" ? { ...plan, launch_price_cents: 500 } : plan,
+      ),
+    });
+    const launch = await open(STATE_NEW, { plans: cheapStarter });
+    expect(columnOf("Starter")).toHaveTextContent("$5/month");
+    expect(tagged()).toEqual(["Starter"]);
+    launch.unmount();
+    await open({ ...STATE_NEW, launch_eligible: false }, { plans: cheapStarter });
+    expect(columnOf("Starter")).toHaveTextContent("$15/month");
+    expect(tagged()).toEqual(["Max"]);
+  });
+
+  it("explains itself: the (i) icon's name and its tooltip read 'Most credits per dollar', on hover and on focus", async () => {
+    await open(STATE_NEW);
+    const icon = within(columnOf("Max")).getByRole("img", { name: "Most credits per dollar" });
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    fireEvent.mouseEnter(icon);
+    expect(within(columnOf("Max")).getByRole("tooltip")).toHaveTextContent(
+      /^Most credits per dollar$/,
+    );
+    fireEvent.mouseLeave(icon);
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    act(() => icon.focus());
+    expect(icon).toHaveFocus();
+    expect(screen.getByRole("tooltip")).toHaveTextContent(/^Most credits per dollar$/);
+    fireEvent.keyDown(icon, { key: "Escape" });
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    act(() => icon.blur());
+    act(() => icon.focus());
+    expect(screen.getByRole("tooltip")).toBeInTheDocument();
+    act(() => icon.blur());
+    expect(screen.queryByRole("tooltip")).toBeNull();
+    // The icon only explains: each column still has its one button.
+    expect(within(columnOf("Max")).getAllByRole("button")).toHaveLength(1);
+  });
+});
+
 describe("a payment in progress", () => {
   it("keeps looking by itself, and stops, with a note, when the account changes", async () => {
     const { h } = await open(STATE_NEW, { pollDelay: () => 5 });
-    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Pro" }));
     await screen.findByText(/Waiting for your payment/);
     h.api.refresh.mockClear();
     await waitFor(() => expect(h.api.refresh.mock.calls.length).toBeGreaterThanOrEqual(2));
@@ -316,7 +865,7 @@ describe("a payment in progress", () => {
 
   it("lets the person look at once, or stop waiting", async () => {
     const { h } = await open(STATE_NEW, { pollDelay: () => 60_000 });
-    fireEvent.click(screen.getByRole("button", { name: "Choose Pro" }));
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Pro" }));
     await screen.findByText(/Waiting for your payment/);
     h.api.refresh.mockClear();
     fireEvent.click(screen.getByRole("button", { name: "Check now" }));
@@ -368,6 +917,12 @@ describe("the credits", () => {
     expect(screen.queryByText("Credits from ArtDaddy")).toBeNull();
   });
 
+  // art-daddy/backlog#799: what is left is never shown as more than it is, here as everywhere else it is shown.
+  it("never shows more available than there is: the figure is cut, not rounded up", async () => {
+    await open(stateOf("state_with_topup"), { usage: usageWith({ remaining: 1234.567 }) });
+    expect(rowValue("Available now")).toBe("1234.56");
+  });
+
   it("shows credits we granted by hand only when there are some", async () => {
     const state = stateOf("state_subscribed");
     await open({ ...state, wallet: { ...state.wallet!, operator: 120 } });
@@ -393,11 +948,16 @@ describe("the credits", () => {
 
 describe("changing plan", () => {
   it("offers a subscriber changes, never a second plan", async () => {
-    await open(STATE_SUBSCRIBED);
-    expect(screen.queryByRole("button", { name: /^Choose / })).toBeNull();
+    const { h } = await open(STATE_SUBSCRIBED);
+    expect(screen.queryByRole("heading", { name: "Choose a plan" })).toBeNull();
     expect(screen.getByRole("button", { name: "Upgrade to Max" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Downgrade to Starter" })).toBeInTheDocument();
     expect(screen.getByText("Current plan")).toBeInTheDocument();
+    // Upgrade, the word a person without a plan presses to buy one, here only changes the plan they have.
+    fireEvent.click(screen.getByRole("button", { name: "Upgrade to Max" }));
+    await screen.findByRole("group", { name: "Confirm plan change" });
+    expect(h.api.previewChange).toHaveBeenCalledWith(h.grant, "max");
+    expect(h.api.createCheckout).not.toHaveBeenCalled();
   });
 
   it("labels each button with what it does, in words that stand alone (the plan is named beside it)", async () => {
@@ -425,6 +985,7 @@ describe("changing plan", () => {
     expect(panel).toHaveTextContent(/tax included/);
     expect(panel).toHaveTextContent(/11500 credits/);
     expect(h.api.changePlan).not.toHaveBeenCalled();
+    await pastTheWait();
     fireEvent.click(within(panel).getByRole("button", { name: "Continue to payment" }));
     await waitFor(() => expect(h.openLink).toHaveBeenCalledWith(UPGRADE.payment_link, h.grant));
     expect(screen.queryByRole("group", { name: "Confirm plan change" })).toBeNull();
@@ -440,18 +1001,24 @@ describe("changing plan", () => {
   });
 
   it("says plainly when a downgrade takes effect, and that the current plan is kept until then", async () => {
-    const { h } = await open(STATE_SUBSCRIBED);
+    // A Change on a plan the screen cannot place (the account's plan is not in the list) previews first; when the
+    // server answers that it is a downgrade, this is what the person reads before anything changes.
+    const { h } = await open({
+      ...STATE_SUBSCRIBED,
+      subscription: { ...STATE_SUBSCRIBED.subscription!, plan: "legacy" },
+    });
     h.api.previewChange.mockResolvedValue({
       ...PREVIEW_DOWNGRADE,
-      from_plan: "pro",
+      from_plan: "legacy",
       to_plan: "starter",
     });
-    fireEvent.click(screen.getByRole("button", { name: "Downgrade to Starter" }));
+    fireEvent.click(screen.getByRole("button", { name: "Change to Starter" }));
     const panel = await screen.findByRole("group", { name: "Confirm plan change" });
     expect(panel).toHaveTextContent(/Your plan will switch to Starter on/);
     expect(panel).toHaveTextContent(/\$15\/month/);
-    expect(panel).toHaveTextContent(/You keep Pro and its credits until then/);
+    expect(panel).toHaveTextContent(/You keep Legacy and its credits until then/);
     expect(within(panel).getByRole("button", { name: "Switch plan" })).toBeInTheDocument();
+    expect(h.api.changePlan).not.toHaveBeenCalled();
   });
 
   it("charges a saved payment method only after saying so", async () => {
@@ -470,6 +1037,7 @@ describe("changing plan", () => {
   it("shows a scheduled switch and lets the person keep their plan", async () => {
     const { h } = await open(stateOf("state_scheduled_downgrade"));
     expect(screen.getByText(/Your plan switches to Starter on/)).toBeInTheDocument();
+    await pastTheWait();
     fireEvent.click(screen.getByRole("button", { name: "Keep my current plan" }));
     expect(await screen.findByText("Your plan will stay as it is.")).toBeInTheDocument();
     expect(h.api.cancelScheduledChange).toHaveBeenCalledTimes(1);
@@ -492,6 +1060,274 @@ describe("changing plan", () => {
     await open(stateOf("state_cancelling"));
     expect(screen.getByText("Ends on")).toBeInTheDocument();
     expect(screen.queryByText("Renews on")).toBeNull();
+  });
+});
+
+// The #243 review's F1 (20 Dec 2026): a double-click on "Downgrade to Pro" asked the question with its first click and
+// answered it with its second, as the question's Downgrade had appeared under the pointer, and the plan moved with
+// nobody agreeing to it. No part of the gesture that asks a billing question may answer it: not the rest of a
+// double-click, not a press begun before the answer was ready, not a key held from the asking. Every answer that changes
+// the plan or starts a payment is here (the top-up's and Keep my current plan's question is the screen they appear on);
+// the upgrade that charges a saved payment method at once costs the most.
+describe("a billing question is answered only on purpose", () => {
+  type Harness = Awaited<ReturnType<typeof open>>["h"];
+  const keyOf = (label: string) => PLANS.plans.find((plan) => plan.label === label)!.key;
+  const onPlan = (key: string): BillingState => ({
+    ...STATE_SUBSCRIBED,
+    subscription: { ...STATE_SUBSCRIBED.subscription!, plan: key },
+  });
+  const FREE = PLANS.free?.label ?? "Free";
+  // A press of the main mouse button as the browser reports it, in two halves; `count` is the click count the browser
+  // gives it, 2 for the second click of a double-click.
+  const pressDown = (el: HTMLElement, count = 1) => {
+    fireEvent.pointerDown(el, { button: 0 });
+    fireEvent.mouseDown(el, { button: 0, detail: count });
+  };
+  const letGo = (el: HTMLElement, count = 1) => {
+    fireEvent.pointerUp(el, { button: 0 });
+    fireEvent.mouseUp(el, { button: 0, detail: count });
+    fireEvent.click(el, { button: 0, detail: count });
+  };
+  const press = (el: HTMLElement, count = 1) => {
+    pressDown(el, count);
+    letGo(el, count);
+  };
+  // Enter on whatever has the keyboard, which the browser reports as a click with no count.
+  const key = (el: Element | null) => {
+    const target = el instanceof HTMLElement ? el : document.body;
+    fireEvent.keyDown(target, { key: "Enter" });
+    fireEvent.click(target);
+  };
+  // Everything an answer can set going: a preview or a change of plan, Manage billing, a checkout, the browser.
+  const going = (h: Harness) => ({
+    previewChange: h.api.previewChange.mock.calls.length,
+    changePlan: h.api.changePlan.mock.calls.length,
+    cancelScheduledChange: h.api.cancelScheduledChange.mock.calls.length,
+    portal: h.api.portal.mock.calls.length,
+    createCheckout: h.api.createCheckout.mock.calls.length,
+    openLink: h.openLink.mock.calls.length,
+  });
+  const settle = () =>
+    act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+  type Question = {
+    name: string;
+    state: BillingState;
+    /** The button whose press asks it; none for the top-up, which is asked as the screen opens. */
+    asker?: string;
+    replies?: (h: Harness) => void;
+    answer: () => Promise<HTMLElement>;
+    /** How many times the answer has been acted on. */
+    acted: (h: Harness) => number;
+  };
+  const inDialog = (to: string) => async () =>
+    within(await screen.findByRole("dialog", { name: `Downgrade to ${to}?` })).getByRole("button", {
+      name: "Downgrade",
+    });
+  const inPanel = (word: string) => async () =>
+    within(await screen.findByRole("group", { name: "Confirm plan change" })).getByRole("button", {
+      name: word,
+    });
+  const upgradeTo =
+    (to: string, collect: "payment_link" | "saved_method" | "none") => (h: Harness) => {
+      h.api.previewChange.mockResolvedValue({
+        ...PREVIEW_UPGRADE,
+        collect,
+        from_plan: keyOf("Pro"),
+        to_plan: keyOf(to),
+      });
+      h.api.changePlan.mockResolvedValue({
+        ...UPGRADE,
+        from_plan: keyOf("Pro"),
+        to_plan: keyOf(to),
+        payment_link: collect === "payment_link" ? UPGRADE.payment_link : null,
+      });
+    };
+  const changes = (h: Harness) => h.api.changePlan.mock.calls.length;
+  const QUESTIONS: Question[] = [
+    {
+      name: "Downgrade from Max to Pro",
+      state: onPlan(keyOf("Max")),
+      asker: "Downgrade to Pro",
+      replies: (h) => {
+        h.api.previewChange.mockResolvedValue({
+          ...PREVIEW_DOWNGRADE,
+          from_plan: keyOf("Max"),
+          to_plan: keyOf("Pro"),
+        });
+        h.api.changePlan.mockResolvedValue({
+          ...DOWNGRADE,
+          from_plan: keyOf("Max"),
+          to_plan: keyOf("Pro"),
+        });
+      },
+      answer: inDialog("Pro"),
+      acted: changes,
+    },
+    {
+      name: `Downgrade from Pro to ${FREE}, which opens Manage billing to end the plan`,
+      state: onPlan(keyOf("Pro")),
+      asker: `Downgrade to ${FREE}`,
+      answer: inDialog(FREE),
+      acted: (h) => h.api.portal.mock.calls.length,
+    },
+    {
+      name: "Upgrade now, charged to the saved payment method at once",
+      state: onPlan(keyOf("Pro")),
+      asker: "Upgrade to Max",
+      replies: upgradeTo("Max", "saved_method"),
+      answer: inPanel("Upgrade now"),
+      acted: changes,
+    },
+    {
+      name: "Upgrade now, with nothing to pay",
+      state: onPlan(keyOf("Pro")),
+      asker: "Upgrade to Max",
+      replies: upgradeTo("Max", "none"),
+      answer: inPanel("Upgrade now"),
+      acted: changes,
+    },
+    {
+      name: "Continue to payment",
+      state: onPlan(keyOf("Pro")),
+      asker: "Upgrade to Max",
+      replies: upgradeTo("Max", "payment_link"),
+      answer: inPanel("Continue to payment"),
+      acted: changes,
+    },
+    {
+      name: "Switch plan, where a move the screen cannot place is confirmed",
+      state: onPlan("a-plan-we-never-sold"),
+      asker: "Change to Starter",
+      replies: (h) => {
+        h.api.previewChange.mockResolvedValue({
+          ...PREVIEW_DOWNGRADE,
+          from_plan: "a-plan-we-never-sold",
+          to_plan: keyOf("Starter"),
+        });
+        h.api.changePlan.mockResolvedValue({
+          ...DOWNGRADE,
+          from_plan: "a-plan-we-never-sold",
+          to_plan: keyOf("Starter"),
+        });
+      },
+      answer: inPanel("Switch plan"),
+      acted: changes,
+    },
+    {
+      name: "Add credits",
+      state: onPlan(keyOf("Pro")),
+      answer: async () => screen.getByRole("button", { name: "Add credits" }),
+      acted: (h) => h.api.createCheckout.mock.calls.length,
+    },
+    {
+      name: "Keep my current plan, which appears once a downgrade is made",
+      state: stateOf("state_scheduled_downgrade"),
+      answer: async () => screen.getByRole("button", { name: "Keep my current plan" }),
+      acted: (h) => h.api.cancelScheduledChange.mock.calls.length,
+    },
+  ];
+
+  it.each(QUESTIONS.map((q): [string, Question] => [q.name, q]))(
+    "%s: the rest of the gesture that asked, a press begun before the answer was ready and a key answer nothing; a press after answers once",
+    async (_name, q) => {
+      const { h } = await open(q.state);
+      q.replies?.(h);
+      if (q.asker) press(screen.getByRole("button", { name: q.asker }));
+      const answer = await q.answer();
+      const asked = going(h);
+      // The second and third clicks of the gesture that asked, a click and a key, while the answer has just appeared.
+      press(answer, 2);
+      press(answer, 3);
+      press(answer);
+      key(answer);
+      await settle();
+      expect(going(h), "while the answer has just appeared").toEqual(asked);
+      expect(answer, "a screen reader hears it is not ready").toHaveAttribute(
+        "aria-disabled",
+        "true",
+      );
+      // A press begun then and let go once the answer is ready is still part of it.
+      pressDown(answer);
+      await pastTheWait();
+      letGo(answer);
+      await settle();
+      expect(going(h), "a press begun before the answer was ready").toEqual(asked);
+      expect(answer).toBeInTheDocument();
+      expect(answer).not.toHaveAttribute("aria-disabled");
+      // A press made once it is ready answers it, once.
+      press(answer);
+      await waitFor(() => expect(q.acted(h)).toBe(1));
+      await settle();
+      expect(q.acted(h)).toBe(1);
+    },
+  );
+
+  it("gives a key held from asking about a downgrade to Keep, which keeps the plan, before the wait and after it", async () => {
+    const { h } = await open(onPlan(keyOf("Max")));
+    const asker = screen.getByRole("button", { name: "Downgrade to Pro" });
+    act(() => asker.focus());
+    const before = going(h);
+    key(asker);
+    const dialog = screen.getByRole("dialog", { name: "Downgrade to Pro?" });
+    expect(within(dialog).getByRole("button", { name: "Keep Max" })).toHaveFocus();
+    key(document.activeElement);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(asker).toHaveFocus();
+    key(document.activeElement);
+    expect(screen.getByRole("dialog", { name: "Downgrade to Pro?" })).toBeInTheDocument();
+    await pastTheWait();
+    key(document.activeElement);
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await settle();
+    expect(going(h)).toEqual(before);
+  });
+
+  it("leaves the keyboard where it was when an upgrade's price is shown, so a key held from asking cannot buy it", async () => {
+    const { h } = await open(onPlan(keyOf("Pro")));
+    upgradeTo("Max", "saved_method")(h);
+    const asker = screen.getByRole("button", { name: "Upgrade to Max" });
+    act(() => asker.focus());
+    key(asker);
+    const buy = await inPanel("Upgrade now")();
+    expect(buy).not.toHaveFocus();
+    key(document.activeElement);
+    await pastTheWait();
+    expect(buy).not.toHaveFocus();
+    key(document.activeElement);
+    await settle();
+    expect(h.api.changePlan).not.toHaveBeenCalled();
+  });
+
+  it("waits again when the question changes in place: a press meant for one plan's price cannot buy another's", async () => {
+    const { h } = await open(onPlan(keyOf("Starter")));
+    h.api.previewChange.mockImplementation(async (_grant, plan) => ({
+      ...PREVIEW_UPGRADE,
+      collect: "saved_method",
+      from_plan: keyOf("Starter"),
+      to_plan: plan,
+    }));
+    h.api.changePlan.mockImplementation(async (_grant, _id, plan) => ({
+      ...UPGRADE,
+      payment_link: null,
+      from_plan: keyOf("Starter"),
+      to_plan: plan,
+    }));
+    press(screen.getByRole("button", { name: "Upgrade to Pro" }));
+    await screen.findByText(/to move from Starter to Pro\./);
+    await pastTheWait();
+    press(screen.getByRole("button", { name: "Upgrade to Max" }));
+    await screen.findByText(/to move from Starter to Max\./);
+    const buy = await inPanel("Upgrade now")();
+    press(buy);
+    await settle();
+    expect(h.api.changePlan).not.toHaveBeenCalled();
+    await pastTheWait();
+    press(buy);
+    await waitFor(() => expect(h.api.changePlan).toHaveBeenCalledTimes(1));
+    expect(h.api.changePlan.mock.calls[0][2]).toBe(keyOf("Max"));
   });
 });
 
@@ -548,6 +1384,12 @@ describe("a renewal that has not landed yet", () => {
     ...STATE_SUBSCRIBED,
     subscription: { ...STATE_SUBSCRIBED.subscription!, status },
   });
+  // The captured blocked account has no plan (losing a dispute cancels it), but its plan can still be
+  // running until that cancel goes through.
+  const BLOCKED_ON_PLAN: BillingState = {
+    ...stateOf("state_blocked"),
+    subscription: STATE_SUBSCRIBED.subscription,
+  };
 
   it("says 'renewal processing', calmly, once an active plan's renewal date has passed", async () => {
     await open(STATE_SUBSCRIBED, { now: afterRenewal(49) });
@@ -609,12 +1451,12 @@ describe("a renewal that has not landed yet", () => {
   });
 
   it("leaves the stronger notes in charge: a blocked or disputed account hears about that instead", async () => {
-    const cases: Array<[string, RegExp]> = [
-      ["state_blocked", /Buying is paused/],
-      ["state_frozen", /on hold while a payment dispute is open/],
+    const cases: Array<[string, BillingState, RegExp]> = [
+      ["blocked, its plan still running", BLOCKED_ON_PLAN, /Buying is paused/],
+      ["state_frozen", stateOf("state_frozen"), /on hold while a payment dispute is open/],
     ];
-    for (const [name, says] of cases) {
-      const { unmount } = await open(stateOf(name), { now: afterRenewal(49) });
+    for (const [name, state, says] of cases) {
+      const { unmount } = await open(state, { now: afterRenewal(49) });
       expect(screen.getByRole("status"), name).toHaveTextContent(says);
       expect(screen.getByRole("status"), name).not.toHaveTextContent(/Renewal processing/i);
       unmount();
@@ -649,7 +1491,7 @@ describe("a renewal that has not landed yet", () => {
           <BillingPage store={h.store} />
         </MemoryRouter>,
       );
-      await screen.findByText("Credits");
+      await screen.findByText("Your credits");
       expect(screen.getByRole("status")).toHaveTextContent(/Renewal processing/);
     } finally {
       clock.mockRestore();
@@ -657,11 +1499,15 @@ describe("a renewal that has not landed yet", () => {
   });
 
   it("only ever adds a note to an account that has none: a late renewal never replaces or hides another note", () => {
-    const names = Object.keys(samples).filter((n) => n.startsWith("state_"));
+    const states: Array<[string, BillingState]> = [
+      ...Object.keys(samples)
+        .filter((n) => n.startsWith("state_"))
+        .map((n): [string, BillingState] => [n, stateOf(n)]),
+      ["blocked, its plan still running", BLOCKED_ON_PLAN],
+    ];
     const times = [-7 * 24, 0, 1, 49, 73, 24 * 30].map((hours) => RENEWS_AT + hours * 3600);
     let added = 0;
-    for (const name of names) {
-      const state = stateOf(name);
+    for (const [name, state] of states) {
       const base = standingNote(state);
       for (const now of times) {
         const timed = standingNote(state, now);
@@ -691,6 +1537,7 @@ describe("adding credits", () => {
     fireEvent.change(input, { target: { value: "25" } });
     expect(screen.getByText("4375 credits")).toBeInTheDocument();
     h.api.createCheckout.mockResolvedValueOnce(READY);
+    await pastTheWait();
     fireEvent.click(screen.getByRole("button", { name: "Add credits" }));
     await waitFor(() =>
       expect(h.api.createCheckout).toHaveBeenCalledWith(
@@ -777,6 +1624,7 @@ describe("the next plan up, beside the top-up", () => {
     expect(hint()).not.toBeNull();
     const buy = screen.getByRole("button", { name: "Add credits" });
     expect(buy).toBeEnabled();
+    await pastTheWait();
     fireEvent.click(buy);
     await waitFor(() =>
       expect(h.api.createCheckout).toHaveBeenCalledWith(

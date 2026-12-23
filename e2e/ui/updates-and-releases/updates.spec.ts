@@ -148,8 +148,7 @@ test.describe("the update box", () => {
     qa.native("check_for_update", () => {
       throw new Error("error sending request for url (https://artdaddy.app/updates/latest.json)");
     });
-    await qa.open();
-    await expect(qa.menu("File")).toBeVisible({ timeout: 90_000 });
+    await qa.openToMenu();
     await expect.poll(() => qa.callsOf("check_for_update").length).toBeGreaterThanOrEqual(1);
     // Two frames after the check answered, the screen has taken its answer.
     await qa.page.evaluate(

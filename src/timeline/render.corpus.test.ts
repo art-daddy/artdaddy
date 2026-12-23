@@ -359,12 +359,37 @@ describe("render corpus (UJ-007: clips whose size does not animate)", () => {
       fade: { in: 0.3, out: 0.3 },
     },
   };
+  // art-daddy/backlog#771, reviewed: a contained clip with a grade or effects gets its transparent bars (the same pad)
+  // after them, in a format with alpha (a list of them: ffmpeg keeps the one the filters around it agree on; padded first,
+  // they went through the grade, and most of its filters made them opaque), copied into the pad's frame; one with a glow
+  // gets them after its bloom
+  // (padded first, the bloom took their black in at the picture's edges). Each case names what its bars follow: the last
+  // filter of its grade and effects, or the start of the chain after its bloom.
+  const BARS_AFTER: Record<string, string> = {
+    "every effect, contain": "chromakey=0x00FF00:0.3000:0.1000:threads=1",
+    "grade + glow + static rotate + crop + flip": ";[g0o]",
+    "position-only animation keeps a fixed size": "vignette=angle=0.6283",
+    "speed + effects + opacity animation + fades": "vignette=angle=0.6283",
+  };
+  const barsAfterGrade = (graph: string, last: string): string => {
+    const bars = /,pad=\d+:\d+:\(ow-iw\)\/2:\(oh-ih\)\/2:color=black@0/.exec(graph);
+    expect(bars, "the frozen graph pads the clip").not.toBeNull();
+    expect(graph.split(last), `the frozen graph holds ${last} once`).toHaveLength(2);
+    const [pad] = bars!;
+    const alpha =
+      "format=pix_fmts=yuva420p|yuva422p|yuva444p|gbrap|rgba|bgra|argb|abgr|ya8|yuva420p9le|yuva422p9le|yuva444p9le|" +
+      "yuva420p10le|yuva422p10le|yuva444p10le|yuva422p12le|yuva444p12le|yuva420p16le|yuva422p16le|yuva444p16le|" +
+      "gbrap16le|ya16le,copy";
+    const moved = last.startsWith(";") ? `${last}${alpha}${pad},` : `${last},${alpha}${pad}`;
+    return graph.replace(pad, "").replace(last, moved);
+  };
   for (const [name, clip] of Object.entries(CASES)) {
     it(name, () => {
       if (
         name === "grade + glow + static rotate + crop + flip" ||
         name === "every effect, cover, scaled" ||
-        name === "every effect, contain"
+        name === "every effect, contain" ||
+        name in BARS_AFTER
       ) {
         const filename = "src/timeline/__snapshots__/render.corpus.test.ts.snap";
         const baselines = createRequire(`${process.cwd()}/package.json`)(`./${filename}`) as Record<
@@ -388,7 +413,7 @@ describe("render corpus (UJ-007: clips whose size does not animate)", () => {
                 "chromakey=0x00FF00:0.3000:0.1000:threads=1",
               );
         expect(fc(one(clip)), "only reviewed graph changes differ from the frozen corpus").toBe(
-          expected,
+          name in BARS_AFTER ? barsAfterGrade(expected, BARS_AFTER[name]) : expected,
         );
       } else expect(fc(one(clip))).toMatchSnapshot();
     });

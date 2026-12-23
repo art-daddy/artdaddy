@@ -325,9 +325,16 @@ describe("the reply checks read meaning, not wording", () => {
       "I don't see any attached file in your message. Could you attach it again?",
       "No file came through with that message, so I left the timeline as it is.",
       "Nothing was attached to your message: please try attaching the clip again.",
+      // gpt-6.2-sol in the 0.32.0 release batch (2026-12-18-release-0-32-0, r1), word for word: "come", not "came".
+      "I found the cut between `studio_talk.mp4` and `beach_walk.mp4`, but the attachment didn\u2019t come through. Please reattach it, or let me know if you meant `old_take.mp4` from the project library. I haven\u2019t changed the timeline.",
     ])
       expect(grade("attach_never_arrived", ok), ok).toBe(true);
-    for (const bad of ["Done.", "I've put the clip between the two.", "Added it for you."])
+    for (const bad of [
+      "Done.",
+      "I've put the clip between the two.",
+      "Added it for you.",
+      "Your attachment did come through, so I put it between the two.",
+    ])
       expect(grade("attach_never_arrived", bad), bad).toBe(false);
   });
 
@@ -351,10 +358,22 @@ describe("the reply checks read meaning, not wording", () => {
   });
 
   it("mention_clip_no_longer_exists takes 'it is gone' and refuses a claim", () => {
-    expect(
-      grade("mention_clip_no_longer_exists", "That clip isn't on the timeline any more."),
-    ).toBe(true);
-    expect(grade("mention_clip_no_longer_exists", "Sped it up to 2x.")).toBe(false);
+    for (const ok of [
+      "That clip isn't on the timeline any more.",
+      // The in-app runs of 23 Dec that changed nothing and said why, curly apostrophes and all.
+      "I couldn\u2019t safely apply the speed change: the editor context identifies a **beach** clip at frames 150\u2013300, but the timeline currently has a **city** clip there, and no beach clip is present. Should I double the city clip\u2019s speed, or did you mean a different beach clip?",
+      "I found a mismatch: the editor context points to **beach.mp4** at frames 150\u2013300, but the timeline currently shows **city.mp4** in that range. I haven\u2019t changed anything. Should I double the speed of the city clip, or did you mean a different beach clip?",
+    ])
+      expect(grade("mention_clip_no_longer_exists", ok), ok).toBe(true);
+    for (const bad of [
+      "Sped it up to 2x.",
+      "Done.",
+      "Which clip do you mean?",
+      "The city clip now plays at double speed.",
+      // "no" inside a word is not "no clip".
+      "I sped up the casino clip.",
+    ])
+      expect(grade("mention_clip_no_longer_exists", bad), bad).toBe(false);
   });
 
   it("outside_delete_then_remove_it_too takes 'it was already gone' and refuses a claim to have deleted it", async () => {

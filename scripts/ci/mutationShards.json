@@ -41,7 +41,7 @@
           "src/timeline/geometry.ts": 0.05,
           "src/timeline/leanProbe.ts": 0.08,
           "src/timeline/pcCheckStart.ts": 0.06,
-          "src/timeline/render.ts@buildSingleRenderCommand/cmd": 2.74,
+          "src/timeline/render.ts@buildSingleRenderCommandOnce/cmd": 2.74,
           "src/timeline/sourceDims.ts": 0.03
         },
         "timeline-05": {
@@ -135,7 +135,7 @@
         },
         "timeline-14": {
           "src/timeline/exportHelp.ts": 0.58,
-          "src/timeline/render.ts@buildSingleRenderCommand/chip": 1.78
+          "src/timeline/render.ts@buildSingleRenderCommandOnce/chip": 1.78
         },
         "timeline-15": {
           "src/timeline/costShape.ts": 0.44,
@@ -154,7 +154,7 @@
           "src/timeline/TimelineSession.ts": 0.41,
           "src/timeline/exportAsk.ts": 0.11,
           "src/timeline/leanRecord.ts": 0.06,
-          "src/timeline/render.ts@buildSingleRenderCommand/aout": 1.54,
+          "src/timeline/render.ts@buildSingleRenderCommandOnce/aout": 1.54,
           "src/timeline/routeEstimatesPort.ts": 0.21
         },
         "timeline-17": {
