@@ -107,6 +107,9 @@ export const FOR_THE_MODEL: readonly string[] = [
   "Don't retry that folder: tell the user, and offer to put the files in their Downloads folder instead (leave output_dir out).",
   "wait for it, or check it with manage_exports.",
   "choose a folder and export again",
+  // timeline/exportToolArgs.ts
+  "Ask the user which they want.",
+  "Ask the user whether to export at Quality (leave mode out).",
   // timeline/exportQuestions.ts
   "choose Cancel, free up some space",
   // timeline/exportQueue.ts
