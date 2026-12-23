@@ -1932,6 +1932,134 @@ describe("round 2 reviewer replays", () => {
   );
 });
 
+// The reviewer's replays of round 1 (#289), in this file's words. The shared pause on free AI is not the account's own row:
+// the server's number on a verdict says which of two verdicts on the account's credits is newer, and nothing of the pause.
+// Of two readings that say how the pause stands, the one the app asked for last is the newer. And only a reading ends a
+// pause: a refusal for the account's own credits says nothing of the shared window.
+describe("the shared pause is its own fact (#289, round 1 replays)", () => {
+  const paused = {
+    ...billingFixtures.samples.usage_billing_off,
+    used: 400,
+    limit: 500,
+    remaining: 100,
+    over: true,
+    pause_scope: "global",
+  };
+  const open = { ...paused, over: false, pause_scope: null };
+  const continued = expect.objectContaining({ kind: "words", media_refs: ["media_interview"] });
+
+  /** A transcript the chat was told was not ready finishes while free AI is paused, so it is held for credits. */
+  async function heldForThePause() {
+    const chat = { dir: DIR, session: "t1" };
+    const delivered: SettledJob[] = [];
+    registerJobSink(DIR, {
+      isIdle: () => true,
+      admit: (job) => admitWordsWake(DIR, chat.session, job),
+      deliver: (jobs) => delivered.push(...jobs),
+    });
+    const target = wakeTargetOf(
+      {
+        store,
+        origin: { chatSessionId: chat.session, branchId: 0, executionId: 1 },
+      } as ClientToolContext,
+      "audio-source",
+      "media_interview",
+    );
+    if (!target) throw new Error("the speech wake must be on");
+    const settled = deferred<Settled>();
+    wakeBeginTurn(chat, 1, false);
+    registerPendingWords(target, "interview", 30, settled.promise);
+    wakeEndTurn(chat, 1, "done");
+    settled.resolve({ ok: true });
+    await vi.advanceTimersByTimeAsync(SETTLE_WINDOW_MS + 10);
+    expect(delivered).toEqual([]);
+    expect(wakeViewOf(chat).ready).toMatchObject({ held: "credits" });
+    return { chat, delivered };
+  }
+
+  afterEach(() => __resetWakeHost());
+
+  it.each([
+    ["it carries the same number (the account's row was not written in between)", 11],
+    ["it carries no number (a server that gives none)", undefined],
+  ])("the reading asked for last ends the pause when it says so, though %s", async (_, seq) => {
+    vi.useFakeTimers();
+    const asked = [deferred<void>(), deferred<void>()];
+    const answer = [deferred<Response>(), deferred<Response>()];
+    let reads = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      if (new URL(String(input)).pathname !== "/usage")
+        throw new Error(`nothing else is asked: ${String(input)}`);
+      const read = reads++;
+      if (read === 0) return Response.json({ ...paused, balance_seq: 10 });
+      asked[read - 1].resolve();
+      return answer[read - 1].promise;
+    });
+    await refreshUsage();
+    const { delivered } = await heldForThePause();
+    // Two readings out at once. The server answers the one asked for first after a write to the account: still paused.
+    // Then the window opens, and it answers the one asked for last: open.
+    const first = refreshUsage();
+    await asked[0].promise;
+    const last = refreshUsage();
+    await asked[1].promise;
+    answer[0].resolve(Response.json({ ...paused, balance_seq: 11 }));
+    await first;
+    expect(getUsage()).toMatchObject({ over: true, globalPaused: true });
+    answer[1].resolve(Response.json(seq === undefined ? open : { ...open, balance_seq: seq }));
+    await last;
+    expect(getUsage()).toMatchObject({ over: false, used: 400, remaining: 100 });
+    expect(getUsage().globalPaused).toBeUndefined();
+    expect(delivered).toEqual([continued]);
+  });
+
+  it("an order taken over and refused for more than is left keeps the pause until a reading ends it", async () => {
+    vi.useFakeTimers();
+    await closedMidGeneration("generate_image", { startedBy: "elsewhere" });
+    server.behaviour.failure = {
+      code: "credit_limit_reached",
+      message: "This needs up to 120 credits and you have 100 left. Nothing was charged.",
+      retryable: false,
+      detail: {
+        scope: "user",
+        used: 400,
+        limit: 500,
+        requested: 120,
+        remaining: 100,
+        balance_seq: 11,
+      },
+    };
+    server.seed(ID, "generate_image", "failed");
+    let windowOpen = false;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      if (new URL(String(input)).pathname === "/usage")
+        return Response.json(
+          windowOpen ? { ...open, balance_seq: 12 } : { ...paused, balance_seq: 10 },
+        );
+      return server.fetch(input, init);
+    });
+    await refreshUsage();
+    const { chat, delivered } = await heldForThePause();
+    await openProjectJobs(store);
+    await whenGenerationsSettle();
+    // Its refusal is numbered after the reading, so its figures are shown; it is for the account's own credits, so it says
+    // nothing of the shared window, and the transcript stays held.
+    expect(getUsage()).toMatchObject({
+      used: 400,
+      limit: 500,
+      remaining: 100,
+      over: true,
+      globalPaused: true,
+    });
+    expect(delivered).toEqual([]);
+    expect(wakeViewOf(chat).ready).toMatchObject({ held: "credits" });
+    windowOpen = true;
+    await refreshUsage();
+    expect(getUsage()).toMatchObject({ over: false, remaining: 100 });
+    expect(delivered).toEqual([continued]);
+  });
+});
+
 describe("a refusal for credits on an order the app takes over", () => {
   it("still delivers transcription from a healthy account after an old order was refused while credits were held", async () => {
     vi.useFakeTimers();

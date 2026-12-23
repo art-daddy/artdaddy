@@ -168,14 +168,33 @@ describe("subscribeUsage", () => {
   });
 
   it("publishes a changed pause reason even when the credit numbers do not change", async () => {
-    const { subscribeUsage, markOverLimit, getUsage } = await load();
+    const { subscribeUsage, markOverLimit, getUsage, refreshUsage } = await load();
     markOverLimit({ used: 100, limit: 100, scope: "user" });
     const changed = vi.fn();
     const unsubscribe = subscribeUsage(changed);
     markOverLimit({ used: 100, limit: 100, scope: "global" });
     expect(getUsage()).toMatchObject({ remaining: 0, over: true, globalPaused: true });
     expect(changed).toHaveBeenCalledTimes(1);
+    // A refusal for the account's own credits says nothing of the shared window, so the pause stands (#289)...
     markOverLimit({ used: 100, limit: 100, scope: "user" });
+    expect(getUsage()).toMatchObject({ over: true, globalPaused: true });
+    expect(changed).toHaveBeenCalledTimes(1);
+    // ...until a reading says the window is open.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          metered: true,
+          used: 100,
+          limit: 100,
+          remaining: 0,
+          over: true,
+          pause_scope: "user",
+        }),
+      ),
+    );
+    await refreshUsage();
+    expect(getUsage()).toMatchObject({ remaining: 0, over: true });
     expect(getUsage().globalPaused).toBeUndefined();
     expect(changed).toHaveBeenCalledTimes(2);
     unsubscribe();
@@ -939,6 +958,7 @@ describe("the server's number on its verdicts (art-daddy/backlog#1020)", () => {
 
   it("a refusal numbered below the balance shown writes nothing; a reading asked for after is read whatever its number", async () => {
     const usage = await load();
+    const { identityEpoch } = await import("./identity");
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => jsonResponse({ ...balanceAt(40), balance_seq: 50 })),
@@ -953,6 +973,37 @@ describe("the server's number on its verdicts (art-daddy/backlog#1020)", () => {
     );
     await usage.refreshUsage();
     expect(usage.getUsage()).toMatchObject(balanceAt(70));
+    // Its number is the one the next verdict is placed against: a refusal numbered after it is written, even heard late.
+    usage.markIfNewer({ scope: "user", used: 100, limit: 100, balance_seq: 4 }, identityEpoch());
+    expect(usage.getUsage()).toMatchObject(balanceAt(100));
+  });
+
+  it("a reading asked before a change of identity with no sign-out between is read as before: only when nothing came after it, its number set aside", async () => {
+    const usage = await load();
+    const identity = await import("./identity");
+    const ask = gatedServer(usage);
+    const first = await ask();
+    first.make({ ...balanceAt(40), balance_seq: 50 });
+    await first.land();
+    const pending = await ask();
+    pending.make({ ...balanceAt(90), balance_seq: 51 });
+    // The app now acts for another account or server, with no sign-out in between, and asks nothing more.
+    identity.identityChanged();
+    await pending.land();
+    expect(usage.getUsage()).toMatchObject(balanceAt(90));
+    // Its number numbers the other identity's row: a refusal for the identity of now is not held to it.
+    usage.markOverLimit({ scope: "user", used: 100, limit: 100, balance_seq: 3 });
+    expect(usage.getUsage()).toMatchObject(balanceAt(100));
+    // One that lands after the app asked again writes nothing, whatever its number; the reading asked after it is read.
+    const stale = await ask();
+    stale.make({ ...balanceAt(20), balance_seq: 99 });
+    identity.identityChanged();
+    const fresh = await ask();
+    fresh.make({ ...balanceAt(60), balance_seq: 4 });
+    await stale.land();
+    expect(usage.getUsage()).toMatchObject(balanceAt(100));
+    await fresh.land();
+    expect(usage.getUsage()).toMatchObject(balanceAt(60));
   });
 
   it("a verdict for the identity the app acted for before writes nothing, whatever its number", async () => {

@@ -661,6 +661,43 @@ function waitingForWords() {
 
 const NAMES = Object.keys(WRITERS);
 const SIGN_OUTS: readonly Kind[] = ["sign-out", "found signed out"];
+
+/** The app as it starts each case: no time passes, and every request goes to the server above. */
+function freshApp(): void {
+  vi.useFakeTimers();
+  localStorage.clear();
+  __resetWakeHost();
+  __resetJobNotes();
+  __resetExportFlags();
+  __resetComposer();
+  claims = [];
+  unexpected = [];
+  vi.stubGlobal("fetch", server);
+  // A session the server says is gone stays gone: nothing renews it here.
+  setSessionRenewer(null);
+  // An order still running is asked about again on the app's next turn: no time passes in this test.
+  orderPolling.sleep = () => new Promise<void>((done) => setTimeout(done, 0));
+  clearUsage();
+}
+
+async function tidyUp(): Promise<void> {
+  for (const c of claims) c.gate?.resolve();
+  await quiet();
+  __resetWakeHost();
+  __resetJobNotes();
+  clearUsage();
+  __resetOrderPolling();
+  resetUploads();
+  useAuth.setState({
+    status: "checking",
+    profile: null,
+    profileFor: null,
+    hasStoredSession: false,
+  });
+  vi.useRealTimers();
+  clearFacts();
+  localStorage.clear();
+}
 const CASES: [string, string, string, string][] = [];
 for (const a of NAMES)
   for (const b of NAMES)
@@ -678,20 +715,7 @@ for (const a of NAMES)
 
 describe("the balance is the server's newest verdict, whatever order the replies land in", () => {
   beforeEach(async () => {
-    vi.useFakeTimers();
-    localStorage.clear();
-    __resetWakeHost();
-    __resetJobNotes();
-    __resetExportFlags();
-    __resetComposer();
-    claims = [];
-    unexpected = [];
-    vi.stubGlobal("fetch", server);
-    // A session the server says is gone stays gone: nothing renews it here.
-    setSessionRenewer(null);
-    // An order still running is asked about again on the app's next turn: no time passes in this test.
-    orderPolling.sleep = () => new Promise<void>((done) => setTimeout(done, 0));
-    clearUsage();
+    freshApp();
     arm(
       "GET",
       "/usage",
@@ -702,24 +726,7 @@ describe("the balance is the server's newest verdict, whatever order the replies
     expect(getUsage()).toMatchObject(BASELINE);
   });
 
-  afterEach(async () => {
-    for (const c of claims) c.gate?.resolve();
-    await quiet();
-    __resetWakeHost();
-    __resetJobNotes();
-    clearUsage();
-    __resetOrderPolling();
-    resetUploads();
-    useAuth.setState({
-      status: "checking",
-      profile: null,
-      profileFor: null,
-      hasStoredSession: false,
-    });
-    vi.useRealTimers();
-    clearFacts();
-    localStorage.clear();
-  });
+  afterEach(tidyUp);
 
   it.each(CASES)("%s, then %s: %s, %s", async (a, b, order, numbering) => {
     const pair = [WRITERS[a], WRITERS[b]];
@@ -772,6 +779,253 @@ describe("the balance is the server's newest verdict, whatever order the replies
     // Held for credits only while the newest verdict says the account is over: held when the chat asked, the transcript
     // goes the moment a newer verdict shows credit (at most one verdict lands after the chat asked).
     const goes = !askedAt!.over || !shown.balance.over;
+    expect(words.delivered, JSON.stringify(wakeViewOf(CHAT).ready)).toEqual(
+      goes ? [expect.objectContaining({ kind: "words", media_refs: ["media_interview"] })] : [],
+    );
+    if (!goes) expect(wakeViewOf(CHAT).ready).toMatchObject({ held: "credits" });
+    for (const i of [0, 1]) {
+      const ended = await sent[i]!.ended;
+      if (pair[i].ends === null) expect(ended, names[i]).toBeNull();
+      else expect(ended, names[i]).toMatchObject({ code: pair[i].ends });
+    }
+    expect(
+      claims.filter((c) => !c.taken).map((c) => `${c.method} ${c.host ?? ""}${c.path}`),
+    ).toEqual([]);
+    expect(unexpected).toEqual([]);
+  });
+});
+
+// ── the shared pause ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+// The shared pause on free AI is not the account's own row, so the server's number on a verdict says nothing of it (#289).
+// What says how the pause stands is a reading, or a refusal for the shared window heard for a call this run sent, and of
+// those the newest in the app's own order stands: a reading as of when the app asked for it, a refusal as of when it was
+// heard. A refusal for the account's own credits says nothing of the shared window, and one heard late cannot be placed
+// against what was said of it, so neither starts or ends a pause. The account's own figures go by the server's number as
+// above; where the numbers cannot tell (the same, or one missing), by the same order, but one heard late never by it. Every
+// pair of these writers in which one can speak of the pause runs from a pause and from an open window, in the three
+// orders, numbered every way two verdicts can be: in the order sent, against it, the same, and one with no number. Two
+// verdicts with the same number were made from the same row; their figures differ here only so the test can tell which
+// one the balance shows.
+
+/** A verdict that may speak of the shared pause. */
+interface PauseWriter {
+  kind: "reading" | "refusal" | "late refusal";
+  /** What it says of the pause: on, off, or nothing. */
+  says: boolean | null;
+  /** Arm the server's answers and send. `seq` is the server's number on its verdict, null for none. */
+  send: (n: number, seq: number | null) => Sent;
+  /** The account's own balance once this verdict's figures are shown: `over` for the account's own credits alone. */
+  figures: (n: number) => Balance;
+  ends: string | null;
+}
+
+const withSeq = (body: Record<string, unknown>, seq: number | null) =>
+  seq === null ? body : { ...body, balance_seq: seq };
+/** A reading at `used` of 500 credits, with the shared window spent or open. */
+const windowAt = (used: number, spent: boolean) => ({
+  ...samples.usage_billing_off,
+  ...short(used, 500),
+  over: spent,
+  pause_scope: spent ? "global" : null,
+});
+/** The shared window is spent: the server checks it before the account's own credits. */
+const windowSpent = (used: number) => ({
+  error: "credit_limit_reached",
+  scope: "global",
+  used,
+  limit: 500,
+});
+
+const PAUSE_WRITERS: Record<string, PauseWriter> = {
+  "a reading, free AI paused": {
+    kind: "reading",
+    says: true,
+    send: (n, seq) =>
+      request(arm("GET", "/usage", read(withSeq(windowAt(400 + n, true), seq))), () =>
+        refreshUsage(),
+      ),
+    figures: (n) => short(400 + n, 500),
+    ends: null,
+  },
+  "a reading, free AI open": {
+    kind: "reading",
+    says: false,
+    send: (n, seq) =>
+      request(arm("GET", "/usage", read(withSeq(windowAt(400 + n, false), seq))), () =>
+        refreshUsage(),
+      ),
+    figures: (n) => short(400 + n, 500),
+    ends: null,
+  },
+  // The window is open, or the server would have said it was spent.
+  "a reading at the account's own limit": {
+    kind: "reading",
+    says: false,
+    send: (n, seq) =>
+      request(
+        arm(
+          "GET",
+          "/usage",
+          read(
+            withSeq({ ...samples.usage_billing_off, ...over(600 + n), pause_scope: "user" }, seq),
+          ),
+        ),
+        () => refreshUsage(),
+      ),
+    figures: (n) => over(600 + n),
+    ends: null,
+  },
+  "a paid call refused for the shared window": {
+    kind: "refusal",
+    says: true,
+    send: (n, seq) =>
+      request(arm("POST", "/ai/generate_image", refused(withSeq(windowSpent(400 + n), seq))), () =>
+        callAiProxy("generate_image", PICTURE),
+      ),
+    figures: (n) => short(400 + n, 500),
+    ends: CREDIT_LIMIT,
+  },
+  "a paid call refused, needing more than is left": {
+    kind: "refusal",
+    says: null,
+    send: (n, seq) =>
+      request(arm("POST", "/ai/generate_image", refused(withSeq(tooBig(400 + n, 500), seq))), () =>
+        callAiProxy("generate_image", PICTURE),
+      ),
+    figures: (n) => short(400 + n, 500),
+    ends: "credit_request_unaffordable",
+  },
+  "a paid call refused, the credits used up": {
+    kind: "refusal",
+    says: null,
+    send: (n, seq) =>
+      request(arm("POST", "/ai/generate_image", refused(withSeq(usedUp(610 + n), seq))), () =>
+        callAiProxy("generate_image", PICTURE),
+      ),
+    figures: (n) => over(610 + n),
+    ends: CREDIT_LIMIT,
+  },
+  "an order taken over, refused for the shared window": {
+    kind: "late refusal",
+    says: true,
+    send: (n, seq) => takenOver(() => [], withSeq(windowSpent(400 + n), seq)),
+    figures: (n) => short(400 + n, 500),
+    ends: CREDIT_LIMIT,
+  },
+  "an order taken over, refused for needing more than is left": {
+    kind: "late refusal",
+    says: null,
+    send: (n, seq) => takenOver(() => [], withSeq(tooBig(400 + n, 500), seq)),
+    figures: (n) => short(400 + n, 500),
+    ends: "credit_request_unaffordable",
+  },
+  "an order taken over, the credits used up": {
+    kind: "late refusal",
+    says: null,
+    send: (n, seq) => takenOver(() => [], withSeq(usedUp(660 + n), seq)),
+    figures: (n) => over(660 + n),
+    ends: CREDIT_LIMIT,
+  },
+};
+
+/** Whether a writer can start or end the pause: it says how the pause stands, and was not heard late. */
+const speaks = (w: PauseWriter) => w.says !== null && w.kind !== "late refusal";
+const STARTS: Record<string, boolean> = {
+  "from a pause": true,
+  "from an open window": false,
+};
+const PAUSE_NUMBERINGS: Record<string, readonly [number | null, number | null]> = {
+  ...NUMBERINGS,
+  "numbered the same": [11, 11],
+  "the first with no number": [null, 11],
+  "the second with no number": [11, null],
+};
+const PAUSE_CASES: [string, string, string, string, string][] = [];
+for (const start of Object.keys(STARTS))
+  for (const a of Object.keys(PAUSE_WRITERS))
+    for (const b of Object.keys(PAUSE_WRITERS)) {
+      // Neither can speak of the pause: the matrix above has their figures.
+      if (!speaks(PAUSE_WRITERS[a]) && !speaks(PAUSE_WRITERS[b])) continue;
+      for (const order of Object.keys(ORDERS))
+        for (const [numbering, [first, second]] of Object.entries(PAUSE_NUMBERINGS)) {
+          // As above: one asked for after the other landed was made after it, unless it is heard late.
+          const against = first !== null && second !== null && first > second;
+          if (against && order === SEQUENTIAL && PAUSE_WRITERS[b].kind !== "late refusal") continue;
+          PAUSE_CASES.push([a, b, start, order, numbering]);
+        }
+    }
+
+describe("the shared pause is its own fact, ordered by the app and never by the account's number", () => {
+  beforeEach(freshApp);
+  afterEach(tidyUp);
+
+  it.each(PAUSE_CASES)("%s, then %s, %s: %s, %s", async (a, b, start, order, numbering) => {
+    const pair = [PAUSE_WRITERS[a], PAUSE_WRITERS[b]];
+    const names = [a, b];
+    const seqs = PAUSE_NUMBERINGS[numbering];
+    arm("GET", "/usage", read({ ...windowAt(400, STARTS[start]), balance_seq: 10 }), false);
+    await until(refreshUsage(), "the first reading");
+    // The app's own order, one tick for each send and each landing; the first reading was asked at 0 and landed at 1.
+    let tick = 1;
+    /** The verdict whose figures are shown, and where it stands. */
+    let account = {
+      figures: short(400, 500),
+      seq: 10 as number | null,
+      at: 0,
+      landed: 1,
+    };
+    /** The newest word on the pause, and when it was said. */
+    let pause = { on: STARTS[start], at: 0 };
+    const shown = (): Balance => ({
+      ...account.figures,
+      over: account.figures.over === true || pause.on,
+    });
+    expect(getUsage()).toMatchObject(shown());
+    const sent: (Sent | null)[] = [null, null];
+    const askedAt = [0, 0];
+    const words = waitingForWords();
+    let heldWhenAsked: boolean | null = null;
+
+    for (const [what, i] of ORDERS[order]) {
+      const writer = pair[i];
+      if (what === "send") {
+        askedAt[i] = ++tick;
+        sent[i] = writer.send(i + 1, seqs[i]);
+        await until(sent[i]!.arrived, `${names[i]} reaching the server`);
+      } else {
+        sent[i]!.land();
+        await until(sent[i]!.ended, `${names[i]} ending`);
+        await quiet();
+        const landed = ++tick;
+        const late = writer.kind === "late refusal";
+        const reading = writer.kind === "reading";
+        // A reading speaks as of when the app asked for it; a refusal, as of when it was heard.
+        const at = reading ? askedAt[i] : landed;
+        if (speaks(writer) && at > pause.at) pause = { on: writer.says === true, at };
+        // The account's figures: a reading asked for after the verdict shown landed is newer, whatever its number; else
+        // the larger number where both have one and they differ; else the later in the app's order, unless heard late.
+        const seq = seqs[i];
+        const newer =
+          (reading && askedAt[i] > account.landed) ||
+          (seq !== null && account.seq !== null && seq !== account.seq
+            ? seq > account.seq
+            : !late && at > account.at);
+        if (newer) account = { figures: writer.figures(i + 1), seq, at, landed };
+        if (heldWhenAsked === null) {
+          // The transcript finishes now; once the settling window closes the chat asks whether it may carry on.
+          heldWhenAsked = shown().over === true;
+          words.finish();
+          await vi.advanceTimersByTimeAsync(SETTLE_WINDOW_MS + 10);
+          expect(words.delivered, "when the chat asked").toHaveLength(heldWhenAsked ? 0 : 1);
+        }
+      }
+      const where = `after the ${what} of ${names[i]}`;
+      expect(getUsage(), where).toMatchObject(shown());
+      expect(getUsage().globalPaused, where).toBe(pause.on ? true : undefined);
+    }
+
+    const goes = !heldWhenAsked || shown().over !== true;
     expect(words.delivered, JSON.stringify(wakeViewOf(CHAT).ready)).toEqual(
       goes ? [expect.objectContaining({ kind: "words", media_refs: ["media_interview"] })] : [],
     );
@@ -983,12 +1237,15 @@ describe("the matrix is every way a verdict reaches the balance", () => {
     for (const [path, heard] of paths) expect([...heard].sort(), path).toEqual([false, true]);
   });
 
-  // ./usage.ts writes the balance in six places: a reading, metered and not; a refusal for one request and for the account;
-  // a sign-out; and billing ending on a change of identity (billing only, never a verdict on the balance). Four of them note
-  // the server's number on what is shown: a reading, metered and not; a refusal; a sign-out.
+  // ./usage.ts writes the balance in seven places: a reading, metered and not; a refusal for one request and for the
+  // account; a sign-out; billing ending on a change of identity (billing only, never a verdict on the balance); and the
+  // shared pause alone, when a verdict newer on the pause is older for the account's figures. Three note the verdict whose
+  // figures are shown (a reading, a refusal, a sign-out) and two the newest word on the pause (a verdict that says how it
+  // stands, a sign-out).
   it("the balance's own writes are the ones the matrix drives", async () => {
     const text = await readFile(join(SRC, "api/usage.ts"), "utf8");
-    expect(text.match(/(?<![.\w])set\(\{/g)?.length ?? 0).toBe(6);
-    expect(text.match(/(?<![.\w])shownVerdict = /g)?.length ?? 0).toBe(4);
+    expect(text.match(/(?<![.\w])set\(\{/g)?.length ?? 0).toBe(7);
+    expect(text.match(/(?<![.\w])shownAccount = /g)?.length ?? 0).toBe(3);
+    expect(text.match(/(?<![.\w])shownPause = /g)?.length ?? 0).toBe(2);
   });
 });
