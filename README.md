@@ -23,7 +23,7 @@ This branch holds nothing but the bench and is deleted when the comparison is do
 | --- | --- |
 | J1 | P1 short vertical with captions: Q FT FN FN FT Q; P5 heavy edit: Q FT FN B B FN FT Q |
 | J2 | P2 10-minute talk with captions and zooms: Q FT FN B, then B FN FT Q |
-| J3 | P3 one-hour plain recording: Q FT FN |
+| J3 | P3 one-hour plain recording: Q FN FT |
 | J4 | P4 4K: Q FT FN FN FT Q; P6 photos with zooms and music: Q FT FN B B FN FT Q |
 
 No app, chat or model starts; no paid service is called and no secret is used.

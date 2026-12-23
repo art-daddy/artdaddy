@@ -3,8 +3,9 @@
 #   bash bench/run.sh <job> <segment>
 # Exports run one at a time, each in its own vitest process, in the tree its arm belongs to: Q and FT in $CMP_W/old (v0.32.1, c166dee9),
 # FN and B in $CMP_W/new (art-daddy/artdaddy#255 as merged locally, 282769b0). The first output of each arm is kept for scoring; every run's
-# row goes to results.jsonl. A run whose estimate (this arm's slowest earlier run of the project, else the project's slowest, plus 15%) would
-# end after CMP_DEADLINE is skipped and logged; a run still going at CMP_DEADLINE is stopped. Scoring must end by CMP_HARD, so the uploads run.
+# row goes to results.jsonl. A run whose estimate (this arm's slowest earlier run of the project, plus 15%) would end after CMP_DEADLINE is
+# skipped and logged; an arm with no earlier run is always started; a run still going at CMP_DEADLINE is stopped. Scoring must end by CMP_HARD,
+# so the uploads run.
 set -uo pipefail
 JOB="${1:?job}"
 SEG="${2:?segment}"
@@ -21,7 +22,7 @@ case "$JOB-$SEG" in
   J1-2) P=P5; ARMS="Q FT FN B B FN FT Q" ;;
   J2-1) P=P2; ARMS="Q FT FN B" ;;
   J2-2) P=P2; ARMS="B FN FT Q"; SCORE=0 ;;
-  J3-1) P=P3; ARMS="Q FT FN" ;;
+  J3-1) P=P3; ARMS="Q FN FT" ;;
   J4-1) P=P4; ARMS="Q FT FN FN FT Q" ;;
   J4-2) P=P6; ARMS="Q FT FN B B FN FT Q" ;;
   *) echo "nothing planned for $JOB segment $SEG"; exit 0 ;;
@@ -44,8 +45,10 @@ for ARM in $ARMS; do
   KEEP=0
   ls "$SAVE/$P-$ARM-"*.mp4 >/dev/null 2>&1 || KEEP=1
   NOW=$(date +%s)
-  EST=$(awk -v a="$ARM" 'BEGIN { m = 0; s = -1 } { if ($2 > m) m = $2; if ($1 == a && $2 > s) s = $2 } END { print int((s >= 0 ? s : m) * 1.15) }' "$TIMES")
-  if [ $((NOW + EST)) -gt "$DEADLINE" ]; then
+  # Only this arm's own earlier run can say it will not fit: another arm's time says nothing about a Fast run (a one-hour Quality run would
+  # skip a Fast run that takes a third of it). An arm with no time of its own is always started; the timeout stops it at the deadline.
+  EST=$(awk -v a="$ARM" 'BEGIN { s = -1 } { if ($1 == a && $2 > s) s = $2 } END { print (s >= 0 ? int(s * 1.15) : 0) }' "$TIMES")
+  if [ $((DEADLINE - NOW)) -lt 60 ] || [ $((NOW + EST)) -gt "$DEADLINE" ]; then
     echo "$(date -u +%H:%M:%S) SKIP $P $ARM $IDX: it needs about $EST s and $((DEADLINE - NOW)) s are left before the deadline" | tee -a "$OUT/skipped.txt"
     continue
   fi

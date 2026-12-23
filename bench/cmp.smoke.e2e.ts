@@ -6,7 +6,9 @@
 //   FT = the Fast people have today (v0.32.1: the window's Fast slot with nothing touched);
 //   FN = the new Fast (art-daddy/artdaddy#255 as merged locally, 282769b0: drawn at Fast's size from the start), called as its window calls it;
 //   B  = FN with option B's rule (drawn at the canvas whenever the project has a zoom), by the test switch cmpb adds: drawsAtCanvas answers true.
-// No graphics chip: findChip answers "no chip" (what the Graphics chip switch at Off gives), so the processor does every export.
+// The graphics chip: with CMP_CHIP unset (the Linux runner), findChip answers "no chip" (what the Graphics chip switch at Off gives), so the processor
+// does every export. CMP_CHIP = amd | nvidia | intel (the chip kit, on a PC with one): findChip answers this PC's chip as passed for a size class
+// when the chip encodes the app's own test picture at that size (chipEncodeArgs on the shipped ffmpeg; the test's picture score is not taken).
 // Every job the queue hands the app process runs in the app crate's native test program (jobs::tests::render_sequence_real_artifact) on the
 // shipped ffmpeg, started directly (CMP_NATIVE_EXE). CMP_DRY=1 builds the project and writes its layout without exporting (the local check).
 import { spawn } from "node:child_process";
@@ -55,7 +57,32 @@ vi.mock("@tauri-apps/api/path", async () => {
 });
 vi.mock("./chipTest", async (importOriginal) => {
   const real = await importOriginal<typeof import("./chipTest")>();
-  return { ...real, findChip: vi.fn(async () => ({ chip: null, events: [] })) };
+  type Maker = Parameters<typeof real.chipEncodeArgs>[0];
+  type Size = Parameters<typeof real.chipEncodeArgs>[1];
+  const maker = (process.env.CMP_CHIP ?? "").toLowerCase() as Maker;
+  if (!["amd", "nvidia", "intel"].includes(maker)) return { ...real, findChip: vi.fn(async () => ({ chip: null, events: [] })) };
+  const { spawnSync } = await import("node:child_process");
+  const { rmSync } = await import("node:fs");
+  const os = await import("node:os");
+  const p = await import("node:path");
+  const { shippedSidecar: sidecar } = await import("../test/sidecars");
+  const passed = new Map<Size, boolean>();
+  const adapter = { maker, device: process.env.CMP_CHIP_DEVICE ?? "", driver: process.env.CMP_CHIP_DRIVER ?? "" };
+  return {
+    ...real,
+    findChip: vi.fn(async (sizeClass: Size) => {
+      if (!passed.has(sizeClass)) {
+        const out = p.join(os.tmpdir(), `cmp-chip-${process.pid}-${sizeClass}.mp4`);
+        const r = spawnSync(sidecar("ffmpeg")!, ["-y", ...real.chipEncodeArgs(maker, sizeClass, out)], { stdio: "ignore", windowsHide: true });
+        rmSync(out, { force: true });
+        passed.set(sizeClass, r.status === 0);
+        console.log(`[cmp] chip ${maker} at size class ${sizeClass}: ${r.status === 0 ? "encodes" : `refused (exit ${String(r.status)})`}`);
+      }
+      return passed.get(sizeClass)
+        ? { chip: { maker, adapter, sizeClass, ok: true as const, result: "passed" as const, ssimMilli: 0, ms: 0 }, events: [] }
+        : { chip: null, events: [] };
+    }),
+  };
 });
 vi.mock("../api/exportEvents", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../api/exportEvents")>()),
@@ -618,6 +645,7 @@ async function exportOnce(): Promise<Rec> {
     tree: process.env.CMP_TREE ?? null,
     door: DOOR,
     cpu: process.env.CMP_CPU ?? null,
+    chip: process.env.CMP_CHIP || "none",
     call,
     canvas: p.layout.canvas,
     frames: p.layout.frames,
