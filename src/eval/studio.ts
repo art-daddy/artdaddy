@@ -22,6 +22,7 @@
 //   3. Its facts are FIXED and exported, so a grader asserts the model carried
 //      THIS bbox / THIS moment through, not merely that it called something.
 import type { ClientToolRegistry, ToolHandler } from "../tools/registry";
+import { missingClipMessage } from "../contract/params";
 import {
   mediaLookTimes,
   planTimelineLook,
@@ -1178,7 +1179,6 @@ export function registerStudioStubs(
   registry.register("inspect_color", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
     const subject = str(a.clip_id ?? a.media_ref, "?");
-    state.inspections.push({ tool: "inspect_color", subject });
     // The levels never change, so a look after a grade must not read as the grade doing nothing.
     const clip =
       isClipSubject(a) && timeline
@@ -1186,6 +1186,10 @@ export function registerStudioStubs(
             .flatMap((t) => t.clips ?? [])
             .find((c) => c.id === a.clip_id)
         : undefined;
+    // A clip id that is not on the timeline is refused, in the app's words (tools/inspect.ts), and is no look.
+    if (isClipSubject(a) && timeline && !clip)
+      return { ok: false, error: missingClipMessage("inspect_color", String(a.clip_id)) };
+    state.inspections.push({ tool: "inspect_color", subject });
     const graded = !!clip?.color && Object.keys(clip.color).length > 0;
     // A deliberately COLD, FLAT subject: a scenario can then ask the model to warm
     // it up and be graded on whether the grade it authored moves the right way.
