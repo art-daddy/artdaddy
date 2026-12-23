@@ -31,6 +31,8 @@ const BY_CODE: Record<string, string> = {
   billing_price_unexpected: `The price for this change isn't what we expected, so we stopped. Please contact ${SUPPORT} if this continues.`,
   billing_change_pending:
     "You have an upgrade waiting for payment. Finish it, or let it expire, before changing plan again.",
+  billing_change_stale:
+    "Your plan or its price changed after you saw this change, so nothing was changed. Look at it again.",
   billing_change_unresolved:
     "We couldn't confirm that change yet. Please check your plan again later; trying again now won't make a second change.",
   billing_no_scheduled_change: "There is no scheduled change to cancel.",
