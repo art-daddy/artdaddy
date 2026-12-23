@@ -90,7 +90,7 @@ export default function CompatibilityGate({ children }: { children: ReactNode })
           <h1 className="text-lg font-semibold">
             {required ? "ArtDaddy update required" : "Verifying ArtDaddy"}
           </h1>
-          <p className="max-w-md text-center text-neutral-300">
+          <p className="for-person max-w-md text-center">
             {required
               ? "This build can no longer be used. Update ArtDaddy to continue."
               : status === "checking"

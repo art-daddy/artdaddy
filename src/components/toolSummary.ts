@@ -494,7 +494,7 @@ export interface ToolCallView {
   /** Answered, but the work is still going in the background and the call can be repeated: neither
    *  done nor failed. */
   pending?: boolean;
-  /** The raw failure, kept for the expanded view rather than the summary line. */
+  /** The raw failure, as the tool replied: the card shows what of it is meant for the person (lib/forThePerson.ts). */
   error?: string;
 }
 

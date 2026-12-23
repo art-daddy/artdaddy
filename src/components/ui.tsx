@@ -8,7 +8,7 @@ export function cn(...parts: (string | false | null | undefined)[]): string {
 }
 
 type ButtonProps = ButtonHTMLAttributes<HTMLButtonElement> & {
-  variant?: "default" | "primary" | "ghost" | "danger";
+  variant?: "default" | "primary" | "ghost" | "danger" | "quiet";
 };
 
 export function Button({ variant = "default", className, ...props }: ButtonProps) {
@@ -19,6 +19,9 @@ export function Button({ variant = "default", className, ...props }: ButtonProps
     primary: "bg-accent hover:bg-indigo-500 text-white",
     ghost: "hover:bg-neutral-800 text-neutral-300",
     danger: "bg-red-600/80 hover:bg-red-600 text-white",
+    // The website's dark button: there to be found beside a primary one, never calling out. Its edge is a ring, not a
+    // border, so it stands exactly as tall as a primary button next to it.
+    quiet: "bg-raised text-ink ring-1 ring-inset ring-edge hover:ring-[#3A3A44]",
   };
   return <button className={cn(base, styles[variant], className)} {...props} />;
 }
@@ -69,7 +72,7 @@ export function Overlay({
 
 export function Empty({ children }: { children: ReactNode }) {
   return (
-    <div className="flex h-full items-center justify-center p-8 text-center text-sm text-neutral-500">
+    <div className="for-person flex h-full items-center justify-center p-8 text-center">
       {children}
     </div>
   );

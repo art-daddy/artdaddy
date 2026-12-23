@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 
 import { EXPORT_REASON_CODES, type ExportReasonCode } from "../api/exportReason";
 import { EXPORT_LIMITS, type ExportLimit } from "../api/exportVocabulary";
+import { ENCODER_IDS, type ExportEncoder } from "./exportEncoder";
 import { GIB, ceilingBytes, planRung, type Rung } from "./exportPlan";
 import {
   AUTO_RESTART_REASONS,
@@ -24,6 +25,7 @@ import {
   producedFraction,
   recordOf,
   restartRow,
+  restartSwitchedOn,
   routeRowProblems,
   stopFactsOf,
   wasCancelAsked,
@@ -52,6 +54,8 @@ import {
 
 const MIB = 1024 ** 2;
 const STREAMED = "partition-pipes-v1" as const;
+/** The id of the streamed final's x264 on four threads (art-daddy/backlog#596), written out: the one a frugal build never runs. */
+const FOUR_THREADS: ExportEncoder = "x264-crf-threads4";
 
 // The order the refusals are given in, written out here on purpose: the module's own list is not the oracle.
 const ORDER: readonly RestartRefusal[] = [
@@ -821,11 +825,12 @@ describe("a run that spent extra memory for speed (art-daddy/backlog#474)", () =
       });
   });
 
-  it("R6: for any facts, starts a run that spent extra memory again frugal exactly when it stopped for memory before a quarter and every shared check passes", () => {
+  it("R6: for any facts, starts a run that spent extra memory again frugal exactly when it stopped for memory before a quarter, or wherever its final x264 ran four threads, and every shared check passes", () => {
     let restarted = 0;
+    let late = 0;
     fc.assert(
-      fc.property(factsOver, (over) => {
-        const f = facts(merged([over, { attempt: { extraMemory: true } }]));
+      fc.property(factsOver, fc.constantFrom(...ENCODER_IDS), (over, encoder) => {
+        const f = facts(merged([over, { attempt: { extraMemory: true, encoder } }]));
         const produced = f.progress.producedFraction;
         const memoryStop =
           f.failure.code === "memory_limit" &&
@@ -841,16 +846,60 @@ describe("a run that spent extra memory for speed (art-daddy/backlog#474)", () =
           f.request.snapshotUnchanged;
         const decision = decideRestart(f, WITH_ALL);
         const frugal = decision.restart && decision.reason === "extra_memory";
-        expect(frugal).toBe(memoryStop && early && shared);
+        expect(frugal).toBe(memoryStop && (early || encoder === FOUR_THREADS) && shared);
         if (memoryStop) expect(decision.restart).toBe(frugal);
         if (frugal) {
           restarted++;
+          if (!early) late++;
           expect(decision).toEqual({ ...FRUGAL, failedRungN: f.attempt.rung });
         }
       }),
-      { numRuns: 800 },
+      { numRuns: 1600 },
     );
     expect(restarted).toBeGreaterThan(100);
+    expect(late, "late stops of four threads were drawn").toBeGreaterThan(5);
+  });
+
+  it("R7: a run whose final x264 ran four threads (art-daddy/backlog#596) is started again on the old count wherever its stop comes; every other run keeps the quarter (review of #190, B1)", () => {
+    // The review's boundary: a 2-core PC with 8 GiB, 3,200 MiB available at the start and no run of four threads on it yet. At 4K two threads
+    // peaked at 2,397 MiB on the Windows runner and four at 2,555: 803 MiB left against 645, under the 768 MiB the PC keeps (budget.rs), so the
+    // floor stops the four-thread run where the old count would have finished, after a quarter as easily as before it.
+    const boundary = (producedFraction: number, encoder: ExportEncoder = FOUR_THREADS) =>
+      facts({
+        failure: { guard: "pc_floor" },
+        attempt: { engine: STREAMED, ladder: [0], extraMemory: true, encoder },
+        progress: { producedFraction },
+        machine: { freeBytes: 3200 * MIB, failedPeakBytes: 2555 * MIB, limitBytes: 3584 * MIB },
+      });
+    for (const producedFraction of [0.05, FIRST_QUARTER, 0.6, 0.99, 1, Number.NaN])
+      expect(decideRestart(boundary(producedFraction)), `at ${producedFraction}`).toEqual(FRUGAL);
+    expect(decideRestart(boundary(0.6), WITH_ALL), "with every row").toEqual(FRUGAL);
+    // at its own ceiling as well as with the PC short
+    expect(
+      decideRestart(
+        extraFacts({ attempt: { encoder: FOUR_THREADS }, progress: { producedFraction: 0.8 } }),
+      ),
+    ).toEqual(FRUGAL);
+    // every other run that spent extra memory keeps the quarter: the old counts, the faster setting's, the chip
+    for (const encoder of ENCODER_IDS.filter((one) => one !== FOUR_THREADS)) {
+      expect(decideRestart(boundary(0.6, encoder)), encoder).toEqual({
+        restart: false,
+        why: "late",
+      });
+      expect(decideRestart(boundary(0.05, encoder)), `${encoder}, early`).toEqual(FRUGAL);
+    }
+    // and every check a restart shares still stands, in its order
+    const shared: Partial<Record<RestartRefusal, Over>> = {
+      not_memory: BREAKS.not_memory,
+      flag_off: BREAKS.flag_off,
+      cancelled: BREAKS.cancelled,
+      second: BREAKS.second,
+      no_closure: BREAKS.no_closure,
+      edited: BREAKS.edited,
+    };
+    expect(
+      walkOrder((over) => facts(merged([overOf(boundary(0.6)), over])), shared),
+    ).toBeGreaterThan(30);
   });
 });
 
@@ -1127,11 +1176,11 @@ function reasonProblems(row: AutoRestartReason): string[] {
 // memory rows, with facts a failure only a chip explains would have.
 const CHIP_FAILED = restartRow("chip_failed")!;
 
-/** A failed graphics-chip encode that arrived at the very end of the export. */
+/** A failed graphics-chip encode that arrived at the very end of the export, which the app's one rule holds against the chip. */
 function chipFacts(over: Over = {}): RestartFacts {
   return facts({
     ...over,
-    failure: { code: "verification_failed", guard: null, ...over.failure },
+    failure: { code: "verification_failed", guard: null, chipCaused: true, ...over.failure },
     attempt: { chipMaker: "amd", encoder: "chip-amd", ...over.attempt },
     progress: { producedFraction: 0.97, ...over.progress },
     flags: { chip_restart: true, ...over.flags },
@@ -1327,9 +1376,9 @@ describe("a second reason in the table", () => {
     expect(
       decideRestart(segmentsFacts({ failure: { guard: null, outputCap: true } }), WITH_ALL),
     ).toMatchObject({ restart: true, reason: "segments_scratch" });
-    // on a chip too, whatever its words name: the chip did not make the files bigger than the space, and the chip is kept
+    // on a chip too, whatever the chip's rule says of it: the chip did not make the files bigger than the space, and the chip is kept
     const onChip = segmentsFacts({
-      failure: { code: "verification_failed", namesChip: true },
+      failure: { code: "verification_failed", chipCaused: true },
       attempt: { chipMaker: "amd", encoder: "chip-amd" },
       flags: { chip_restart: true },
     });
@@ -1413,6 +1462,29 @@ describe("a second reason in the table", () => {
     }
   });
 
+  // The switches of a decided restart are read again as it is handed over (render.ts `handOverGate`, review 190-r4, round 8): that reading is the
+  // decision's own, for every row and every setting of the two switches, so a restart starts only while the decision would still make it.
+  it("reads a restart's switches as the decision does, for every row, and finds none on for a reason the table does not have", () => {
+    for (const row of ROWS)
+      for (const master of [true, false])
+        for (const own of [true, false]) {
+          const base = FAVORABLE[row.reason]();
+          const flags = { ...base.request.flags, auto_restart: master, [row.flag]: own };
+          const on = restartSwitchedOn(row.reason, (name) => flags[name]);
+          const named = `${row.reason}: auto_restart ${master}, ${row.flag} ${own}`;
+          expect(on, named).toBe(master && own);
+          expect(
+            decideRestart({ ...base, request: { ...base.request, flags } }, WITH_ALL).restart,
+            `${named}: the decision reads the same`,
+          ).toBe(on);
+        }
+    for (const reason of [undefined, "", "not_a_reason"])
+      expect(
+        restartSwitchedOn(reason, () => true),
+        String(reason),
+      ).toBe(false);
+  });
+
   it("never lets a second automatic restart start, whichever reason came first and whichever second", () => {
     for (const first of ROWS)
       for (const second of ROWS) {
@@ -1433,36 +1505,37 @@ describe("a second reason in the table", () => {
       }
   });
 
-  /** Every (code, limit, chip, extra memory, segments, joined export at its room) a failure can have, with facts every row would
-   *  restart on: how many rows accept it, and which rows accept anything at all. */
+  /** Every (code, limit, chip, the chip's rule, extra memory, segments, joined export at its room) a failure can have, with facts every
+   *  row would restart on: how many rows accept it, and which rows accept anything at all. */
   function exclusivity(rows: readonly AutoRestartReason[]) {
     const violations: string[] = [];
     const accepted = new Set<string>();
     for (const code of EXPORT_REASON_CODES)
       for (const guard of [...EXPORT_LIMITS, null])
         for (const chipMaker of [null, "amd"] as const)
-          for (const extraMemory of [false, true])
-            for (const segmented of [false, true])
-              for (const outputCap of [false, true]) {
-                const eligible = eligibleReasons(
-                  ceilingFacts({
-                    failure: { code, guard, outputCap },
-                    attempt: {
-                      chipMaker,
-                      encoder: chipMaker === null ? "x264-crf" : "chip-amd",
-                      extraMemory,
-                      segmented,
-                    },
-                    flags: { chip_restart: true, segments: true },
-                  }),
-                  { rows, table: TABLE },
-                );
-                for (const reason of eligible) accepted.add(reason);
-                if (eligible.length > 1)
-                  violations.push(
-                    `${code} / ${guard} / ${chipMaker} / ${extraMemory} / ${segmented} / ${outputCap}: ${eligible.join(" + ")}`,
+          for (const chipCaused of [false, true])
+            for (const extraMemory of [false, true])
+              for (const segmented of [false, true])
+                for (const outputCap of [false, true]) {
+                  const eligible = eligibleReasons(
+                    ceilingFacts({
+                      failure: { code, guard, chipCaused, outputCap },
+                      attempt: {
+                        chipMaker,
+                        encoder: chipMaker === null ? "x264-crf" : "chip-amd",
+                        extraMemory,
+                        segmented,
+                      },
+                      flags: { chip_restart: true, segments: true },
+                    }),
+                    { rows, table: TABLE },
                   );
-              }
+                  for (const reason of eligible) accepted.add(reason);
+                  if (eligible.length > 1)
+                    violations.push(
+                      `${code} / ${guard} / ${chipMaker} / ${chipCaused} / ${extraMemory} / ${segmented} / ${outputCap}: ${eligible.join(" + ")}`,
+                    );
+                }
     return { violations, accepted };
   }
 
@@ -1759,14 +1832,25 @@ const scenarios: fc.Arbitrary<{ given: RestartFacts; table: readonly RouteRow[] 
     given: facts(merged([over, { attempt: { extraMemory: true } }])),
     table,
   })),
+  // one whose final x264 ran four threads (art-daddy/backlog#596), stopped anywhere
+  fc.tuple(factsOver, tables, share(0, 1.2)).map(([over, table, producedFraction]) => ({
+    given: facts(
+      merged([
+        over,
+        { attempt: { extraMemory: true, encoder: FOUR_THREADS }, progress: { producedFraction } },
+      ]),
+    ),
+    table,
+  })),
 );
 
 const lightness = (decision: RestartDecision): number =>
   decision.restart ? (decision.override.engine ? 3 : (decision.override.rung ?? 0)) : -1;
 
 describe("for any facts", () => {
-  it("never restarts after the quarter, with a second restart, after an edit, a cancel or without a closure or a switch", () => {
+  it("never restarts after the quarter (but a run whose final x264 ran four threads, on the old count), with a second restart, after an edit, a cancel or without a closure or a switch", () => {
     let offered = 0;
+    let lateFour = 0;
     fc.assert(
       fc.property(scenarios, ({ given, table }) => {
         const decision = decideRestart(given, { table, rows: ROWS });
@@ -1790,13 +1874,19 @@ describe("for any facts", () => {
           ).toBe(true);
         } else if (row.reason !== "chip_failed") {
           const produced = given.progress.producedFraction;
-          expect(produced >= 0 && produced < FIRST_QUARTER, `produced ${produced}`).toBe(true);
           expect(given.failure.code).toBe("memory_limit");
+          if (row.reason === "extra_memory" && given.attempt.encoder === FOUR_THREADS) {
+            expect(decision.override).toEqual({ frugal: true });
+            if (!(produced >= 0 && produced < FIRST_QUARTER)) lateFour++;
+            return;
+          }
+          expect(produced >= 0 && produced < FIRST_QUARTER, `produced ${produced}`).toBe(true);
         }
       }),
       { numRuns: 1500 },
     );
     expect(offered).toBeGreaterThan(60); // the property was exercised on real restarts
+    expect(lateFour).toBeGreaterThan(5); // and on late stops of four threads
   });
 
   it("restarts exactly when the checks every reason shares all pass, on a stop that is otherwise a restart", () => {

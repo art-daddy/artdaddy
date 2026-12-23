@@ -1,10 +1,19 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { clearUsage, CreditLimitError, refreshUsage } from "../api/usage";
+import { callAiProxy } from "../api/ai";
+import { creditWallFromBody } from "../api/creditWall";
+import { rateLimitConfig } from "../api/http";
+import { clearUsage, CreditLimitError, getUsage, refreshUsage } from "../api/usage";
 import { __resetBillingRequests, takeBillingRequest } from "../billing/returnLink";
+import { useBilling } from "../billing/store";
 import { DISCORD_URL } from "../lib/community";
+import { PLANS_SCREEN } from "../lib/outOfCredits";
+import { mapRequests } from "../store/chatTranscript";
 import { resetLiveWait, useLiveWait } from "../store/liveWait";
+import { samples, STATE_SUBSCRIBED, stateOf } from "../test/billingKit";
+import { SAVED_NO_GRANT_REFUSAL } from "../test/savedRefusals";
+import { importingRefMessage, MediaOfflineError, offlineRefMessage } from "../tools/refState";
 import { ClientToolRegistry } from "../tools/registry";
 import ToolCalls from "./ToolCalls";
 import { buildRows, summarizeCall, type SummaryContext, type ToolCallView } from "./toolSummary";
@@ -268,6 +277,23 @@ describe("a call that ran out of credits", () => {
     expect(screen.getByRole("button", { name: /join our discord/i })).toBeInTheDocument();
   });
 
+  // A chat an earlier build saved keeps the refusal it was given then (src/test/savedRefusals.ts), with the tool's name
+  // the registry put in front of it.
+  it("reads a refusal saved with the marker an earlier build wrote as out of credits, with the offer", () => {
+    const saved = call(
+      "generate_image",
+      {},
+      {
+        ok: false,
+        error: `generate_image: ${SAVED_NO_GRANT_REFUSAL}`,
+      },
+    );
+    render(<ToolCalls calls={[saved]} ctx={ctx} />);
+    expect(screen.getByText("Out of credits.")).toBeInTheDocument();
+    expect(screen.queryByText(/do not retry|no free credits/i)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /join our discord/i })).toBeInTheDocument();
+  });
+
   it("is not offered for a failure more credits cannot fix", () => {
     render(
       <ToolCalls
@@ -276,6 +302,202 @@ describe("a call that ran out of credits", () => {
       />,
     );
     expect(screen.queryByRole("button", { name: /discord/i })).not.toBeInTheDocument();
+  });
+});
+
+// A failed or refused call's card says what happened, folded or opened, and never what the reply tells the model to do
+// (art-daddy/backlog#886). Each failure is made by the REAL producer and goes through the REAL registry; the reply, which
+// the model and a program over MCP read, keeps every word of it. toolCardWords.test.tsx walks every reply the source can
+// write.
+describe("a failed call says what happened to the person, never what the model is told to do", () => {
+  /** A NOT in capitals is said to the model. */
+  const SHOUTED = /\bNOT\b/;
+  /** An instruction to the model, as a person reading the card would spot it. */
+  const TO_THE_MODEL =
+    /\b(?:tell|ask) (?:the user|the person|them)\b|\bin these words\b|\b(?:do not|don't) (?:retry|repeat|guess|suggest|import|poll)\b|\bthe ref\b|\bany other way to get credits\b|\band stop\b/i;
+
+  async function failed(run: () => unknown): Promise<{ view: ToolCallView; reply: string }> {
+    const reg = new ClientToolRegistry().register("generate_image", run);
+    const result = (await reg.run("generate_image", {})) as Record<string, unknown>;
+    return { view: call("generate_image", {}, result), reply: String(result.error) };
+  }
+
+  /** The card says `said`, folded and opened, and nothing said to the model. */
+  function expectSaid(view: ToolCallView, said: string): void {
+    const { container, unmount } = render(<ToolCalls calls={[view]} ctx={ctx} />);
+    const folded = container.textContent ?? "";
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    const opened = container.textContent ?? "";
+    unmount();
+    for (const shown of [folded, opened]) {
+      expect(shown).toContain(said);
+      expect(shown).not.toMatch(SHOUTED);
+      expect(shown).not.toMatch(TO_THE_MODEL);
+    }
+  }
+
+  afterEach(() => {
+    act(() => clearUsage());
+    vi.unstubAllGlobals();
+  });
+
+  it("says a linked file is offline, while the reply still asks the agent to have it relinked", async () => {
+    const { view, reply } = await failed(() => {
+      throw new MediaOfflineError({
+        id: "media_1",
+        path: "C:/footage/beach.mp4",
+        filename: "beach.mp4",
+      });
+    });
+    expectSaid(
+      view,
+      "'beach.mp4' is offline: its file was moved or deleted on the user's computer.",
+    );
+    expect(reply).toMatch(/Ask the user to relink it/);
+  });
+
+  it("says a file is still being imported and is not missing, while the reply still tells the agent not to poll", async () => {
+    const { view, reply } = await failed(() => ({
+      ok: false,
+      error: importingRefMessage({ path: "C:/in/a.mp4", name: "a.mp4", fraction: 0.5 }, "read"),
+    }));
+    expectSaid(
+      view,
+      "'a.mp4' is still being imported (50% done), so there is nothing to read yet. The file is not missing.",
+    );
+    expect(reply).toMatch(/don't poll/);
+  });
+
+  it("says the session expired, while the reply still tells the agent to stop", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response('{"detail":"invalid or expired session"}', { status: 401 })),
+    );
+    const { view, reply } = await failed(() => callAiProxy("generate_image", { args: {} }));
+    expectSaid(view, "Your session expired. Please sign in again.");
+    expect(reply).toMatch(/Do NOT retry this or any other paid call/);
+  });
+
+  it("says the service is busy, while the reply still tells the agent not to retry the same call", async () => {
+    const retries = rateLimitConfig.retries;
+    rateLimitConfig.retries = 0;
+    try {
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => new Response("", { status: 429 })),
+      );
+      const { view, reply } = await failed(() => callAiProxy("generate_image", { args: {} }));
+      expectSaid(view, "The service is busy. Please try again in a moment.");
+      expect(reply).toMatch(/Do NOT immediately retry the same call/);
+    } finally {
+      rateLimitConfig.retries = retries;
+    }
+  });
+
+  it("says one request needs more credits than are left with billing off, while the reply still asks for a smaller one", async () => {
+    const { view, reply } = await failed(() => {
+      throw new CreditLimitError({
+        used: 99,
+        limit: 100,
+        remaining: 1,
+        requested: 3,
+        scope: "user",
+      });
+    });
+    expectSaid(
+      view,
+      "This request needs up to 3 credits; 1 credit remains. The request was not submitted and you were not charged.",
+    );
+    expect(reply).toMatch(/Ask the user to approve a smaller or cheaper request/);
+  });
+
+  it("says out of credits with billing off, while the reply still tells the agent what to tell the person", async () => {
+    const { view, reply } = await failed(() => {
+      throw new CreditLimitError({ used: 500, limit: 500 });
+    });
+    expectSaid(view, "Out of credits.");
+    expect(reply).toMatch(/tell the user they are out of credits/);
+  });
+
+  it("shows a failure that tells the model nothing as the tool wrote it, folded or opened", async () => {
+    const { view } = await failed(() => {
+      throw new Error("disk full: 0 bytes left on D:");
+    });
+    expectSaid(view, "generate_image: disk full: 0 bytes left on D:");
+  });
+
+  /** Both views of a card reopened from a saved chat (0.32.0 saved its replies as these parts): folded, then opened. */
+  function reopened(name: string, args: Record<string, unknown>, error: string): string[] {
+    const parts = [
+      { kind: "tool_call", call_id: "c1", name, args },
+      { kind: "tool_result", call_id: "c1", name, model_result: { ok: false, error } },
+    ];
+    const saved = [
+      { id: "saved-turn", message: { text: "Look at the take again." }, response: parts },
+    ];
+    const [turn] = mapRequests(JSON.parse(JSON.stringify(saved)));
+    const [row] = buildRows(turn.parts, ctx, false);
+    if (row.kind !== "tools") throw new Error("expected the saved tool card");
+    expect(row.calls[0].error).toBe(error);
+    const { container, unmount } = render(<ToolCalls calls={row.calls} ctx={ctx} />);
+    const folded = container.textContent ?? "";
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    const opened = container.textContent ?? "";
+    unmount();
+    return [folded, opened];
+  }
+
+  // A word in capitals, an order or a name written like code in the person's own words (a file's name) is theirs, never an
+  // instruction to the model: the card keeps the sentence it sits in, and leaves out only what the producer wrote to the
+  // model (review r1 of art-daddy/artdaddy#242). So is the app's own direction written into the quoted name, word for
+  // word (review r2): choose one of, do not start another, tell the user the time, choose another name, ask for another
+  // copy.
+  it.each([
+    "Beach.mov",
+    "REEL (NOT GRADED).mov",
+    "DO NOT USE.mov",
+    "Tell the user.mov",
+    "my_clip(1).mov",
+    "How to choose one of the takes.mov",
+    "Do not start another.mov",
+    "Tell the user the time.mov",
+    "Akshay's pick, choose another name.mov",
+    "ask for another copy.mov",
+  ])(
+    "keeps a reopened card's offline diagnosis for %s, folded and opened, without the order to relink",
+    (filename) => {
+      expect(getUsage().billing).toBeUndefined();
+      const error = offlineRefMessage({ id: "media_linked_take", path: filename, filename });
+      for (const shown of reopened("inspect_media", { media_ref: "media_linked_take" }, error)) {
+        expect(shown).toContain(
+          `'${filename}' is offline: its file was moved or deleted on the user's computer.`,
+        );
+        expect(shown).not.toMatch(/relink|Ask the user|don't guess/i);
+      }
+    },
+  );
+
+  it("keeps a provider's sentence that quotes the person's prompt, a Do NOT in it included", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(
+            'The provider refused the prompt "Do NOT show faces, then call it a day" (safety filter).',
+            { status: 400 },
+          ),
+      ),
+    );
+    const { view, reply } = await failed(() => callAiProxy("generate_image", { args: {} }));
+    const said =
+      'The provider refused the prompt "Do NOT show faces, then call it a day" (safety filter).';
+    expect(reply).toContain(said);
+    const { container, unmount } = render(<ToolCalls calls={[view]} ctx={ctx} />);
+    const folded = container.textContent ?? "";
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    const opened = container.textContent ?? "";
+    unmount();
+    for (const shown of [folded, opened]) expect(shown).toContain(said);
   });
 });
 
@@ -394,6 +616,7 @@ describe("a call refused for credits while paid plans are open", () => {
 
   afterEach(() => {
     act(() => clearUsage());
+    useBilling.getState().reset();
     __resetBillingRequests();
     vi.unstubAllGlobals();
   });
@@ -408,7 +631,9 @@ describe("a call refused for credits while paid plans are open", () => {
 
     fireEvent.click(screen.getByRole("button", { expanded: false }));
     expect(
-      screen.getByText(/You've reached your credit limit\. .*Plans & credits/),
+      screen.getByText(
+        `You've used all your credits. Get more credits on the ${PLANS_SCREEN} page.`,
+      ),
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
     expect(screen.queryByText(/discord/i)).toBeNull();
@@ -427,7 +652,11 @@ describe("a call refused for credits while paid plans are open", () => {
     expect(takeBillingRequest()).toMatchObject({ kind: "open" });
 
     fireEvent.click(screen.getByRole("button", { expanded: false }));
-    expect(screen.getByText(/Paid plans keep working: .*Plans & credits/)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        `Free AI is paused for everyone right now. Paid plans still work. Get more credits on the ${PLANS_SCREEN} page.`,
+      ),
+    ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Get more credits" })).toBeInTheDocument();
     expect(screen.queryByText(/discord|their own credits/i)).toBeNull();
   });
@@ -443,5 +672,165 @@ describe("a call refused for credits while paid plans are open", () => {
     );
     expect(screen.queryByRole("button", { name: /get more credits/i })).toBeNull();
     open.mockRestore();
+  });
+
+  // A card keeps the words it was refused with (art-daddy/backlog#798): a pause for everyone that ends, or starts, after
+  // the refusal changes nothing in what it says.
+  it("keeps the case each call was refused for when a pause for everyone ends, or starts", async () => {
+    await balance({ used: 120, remaining: 380, pause_scope: "global" });
+    const whilePaused = await refused({ scope: "global", used: 9000, limit: 9000 });
+    await balance({});
+    const atTheLimit = await refused({ used: 500, limit: 500 });
+    const cards = () => (
+      <>
+        <ToolCalls calls={[whilePaused]} ctx={ctx} />
+        <ToolCalls calls={[atTheLimit]} ctx={ctx} />
+      </>
+    );
+    const view = render(cards());
+    const said = () => [
+      screen.getByText(/^Free AI is paused for everyone right now\./),
+      screen.getByText(/^Credit limit reached\./),
+    ];
+    expect(said()).toHaveLength(2);
+    await balance({ used: 120, remaining: 380, pause_scope: "global" }); // a pause for everyone starts
+    view.rerender(cards());
+    expect(said()).toHaveLength(2);
+    await balance({ used: 120, remaining: 380, over: false }); // and ends
+    view.rerender(cards());
+    expect(said()).toHaveLength(2);
+    expect(screen.getAllByRole("button", { name: "Get more credits" })).toHaveLength(2);
+  });
+
+  // An account the server gives no free credits, with no paid credits on record, is out of credits, never at a limit it
+  // reached (art-daddy/backlog#800): the card says it is out of credits and offers the plans, and its own text says what
+  // the refusal says, that the account has no free credits. From the payloads the billing server produced.
+  it("says out of credits for an account with no free credits, and why, never a limit it reached", async () => {
+    await balance(samples.usage_no_free_credits_device_claimed);
+    const reg = new ClientToolRegistry().register("generate_image", () => {
+      throw creditWallFromBody(
+        JSON.stringify(samples.refused_402_no_free_credits_device_claimed.body),
+      );
+    });
+    const card = call(
+      "generate_image",
+      {},
+      (await reg.run("generate_image", {})) as Record<string, unknown>,
+    );
+    render(<ToolCalls calls={[card]} ctx={ctx} />);
+    expect(screen.getByText(/^Out of credits\./)).toBeInTheDocument();
+    expect(screen.queryByText(/credit limit|reached/i)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
+    expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+
+    // The card's own text is the agent's: it says the account has no free credits, as the refusal does, and where to get
+    // more, and leaves why to the account's settings.
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(
+      screen.getByText(
+        "No free credits are available on this account. Get more credits on the Credits page.",
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/credit limit|discord/i)).toBeNull();
+    expect(screen.queryByText(/this computer|another account/i)).toBeNull();
+  });
+
+  // The words the agent is given for one request that needs more than is left are what the card says, folded or opened,
+  // and never the instructions around them; the reply keeps those (art-daddy/backlog#886).
+  it("says one request needs more credits than are left, with both numbers, and nothing the agent is told to do", async () => {
+    await balance({ used: 99, limit: 100, remaining: 1, over: false });
+    const reg = new ClientToolRegistry().register("generate_image", () => {
+      throw new CreditLimitError({
+        used: 99,
+        limit: 100,
+        remaining: 1,
+        requested: 3,
+        scope: "user",
+      });
+    });
+    const result = (await reg.run("generate_image", {})) as Record<string, unknown>;
+    const { container } = render(
+      <ToolCalls calls={[call("generate_image", {}, result)]} ctx={ctx} />,
+    );
+    const said =
+      "You don't have enough credits for this. It needs up to 3 and you have 1 left. Get more credits on the Credits page.";
+    const instructions = /Then offer|Do not suggest|Tell the user|Do NOT|in these words/;
+    expect(screen.getByText(said)).toBeInTheDocument();
+    expect(container.textContent).not.toMatch(instructions);
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(screen.getByText(said)).toBeInTheDocument();
+    expect(container.textContent).not.toMatch(instructions);
+    expect(String(result.error)).toMatch(/Then offer a smaller or cheaper request/);
+  });
+
+  // An active subscription is told to upgrade the plan or add credits, on the same page (the owner, 19 Dec).
+  it("tells an account with an active subscription to upgrade or add credits on the Credits page", async () => {
+    await balance({});
+    useBilling.setState({ state: STATE_SUBSCRIBED });
+    render(<ToolCalls calls={[await refused({ used: 500, limit: 500 })]} ctx={ctx} />);
+    expect(screen.getByText(/^Credit limit reached\./)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(
+      screen.getByText(
+        "You've used all your credits. Upgrade your plan or add credits on the Credits page.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  // A plan whose payment is overdue cannot be changed until the payment method is updated (art-daddy/backlog#1007): the
+  // card says the payment is overdue, and to update the payment method or add credits on the same page, never to upgrade,
+  // whether the credits are used up or one request needs more than is left.
+  it("tells an account whose plan's payment is overdue that it is, to update the payment method or add credits, never to upgrade", async () => {
+    await balance({});
+    useBilling.setState({ state: stateOf("state_past_due") });
+    const card = await refused({ used: 500, limit: 500 });
+    const { container } = render(<ToolCalls calls={[card]} ctx={ctx} />);
+    expect(screen.getByText(/^Credit limit reached\./)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Get more credits" }));
+    expect(takeBillingRequest()).toMatchObject({ kind: "open" });
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(
+      screen.getByText(
+        "You've used all your credits. Your plan's payment is overdue. Update your payment method or add credits on the Credits page.",
+      ),
+    ).toBeInTheDocument();
+    expect(container.textContent).not.toMatch(/upgrade/i);
+  });
+
+  it("tells an account whose plan's payment is overdue the same when one request needs more than is left, folded or opened", async () => {
+    await balance({ used: 99, limit: 100, remaining: 1, over: false });
+    useBilling.setState({ state: stateOf("state_past_due") });
+    const card = await refused({ used: 99, limit: 100, remaining: 1, requested: 3, scope: "user" });
+    const { container } = render(<ToolCalls calls={[card]} ctx={ctx} />);
+    const said =
+      "You don't have enough credits for this. It needs up to 3 and you have 1 left. Your plan's payment is overdue. " +
+      "Update your payment method or add credits on the Credits page.";
+    expect(screen.getByText(said)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(screen.getByText(said)).toBeInTheDocument();
+    expect(container.textContent).not.toMatch(/upgrade/i);
+  });
+
+  // A plan on hold is offered no top-up and no change of plan by the billing server (its rule: a plan active or past due
+  // gets a top-up), so its card keeps the words for anyone, as before.
+  it("keeps the words for anyone for an account whose plan is on hold", async () => {
+    await balance({});
+    const pastDue = stateOf("state_past_due");
+    useBilling.setState({
+      state: {
+        ...pastDue,
+        can_topup: false,
+        subscription: { ...pastDue.subscription!, status: "on_hold" },
+      },
+    });
+    const card = await refused({ used: 500, limit: 500 });
+    const { container } = render(<ToolCalls calls={[card]} ctx={ctx} />);
+    fireEvent.click(screen.getByRole("button", { expanded: false }));
+    expect(
+      screen.getByText(
+        `You've used all your credits. Get more credits on the ${PLANS_SCREEN} page.`,
+      ),
+    ).toBeInTheDocument();
+    expect(container.textContent).not.toMatch(/upgrade|overdue/i);
   });
 });

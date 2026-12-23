@@ -371,24 +371,40 @@ describe("registerLibraryClip (close / session fence — reviewer blocker 1)", (
     expect(tele.calls).toEqual([]);
   });
 
-  it.each([
-    ["kept aside", "internals/library.json.corrupt-1700000000000"],
-    ["damaged in place", "internals/library.json"],
-  ])(
-    "KEEPS the staged bytes of an abandoned publish while the catalog is damaged (%s): it cannot say they are unnamed (art-daddy/backlog#26)",
-    async (_how, damaged) => {
-      const fs = new MockFs();
-      fs.files.set(joinPath(DIR, damaged), '{"version":1,"clips":[{"id":"media_');
-      const store = new ProjectStoreAccess(DIR, fs);
-      endProjectSession(DIR);
-      await expect(
-        registerLibraryClip(store, new Uint8Array([1, 2, 3, 4]), "clip.mp4", "video"),
-      ).rejects.toBeInstanceOf(ProjectClosingError);
-      expect((await fs.readDir(joinPath(DIR, "library"))).map((e) => e.name)).toEqual([
-        expect.stringMatching(/^media_[0-9a-f]{12}\.mp4$/),
-      ]);
-    },
-  );
+  it("KEEPS the staged bytes of an abandoned publish while the catalog is kept aside: it cannot say they are unnamed (art-daddy/backlog#26)", async () => {
+    const fs = new MockFs();
+    fs.files.set(
+      joinPath(DIR, "internals/library.json.corrupt-1700000000000"),
+      '{"version":1,"clips":[{"id":"media_',
+    );
+    const store = new ProjectStoreAccess(DIR, fs);
+    endProjectSession(DIR);
+    await expect(
+      registerLibraryClip(store, new Uint8Array([1, 2, 3, 4]), "clip.mp4", "video"),
+    ).rejects.toBeInstanceOf(ProjectClosingError);
+    expect((await fs.readDir(joinPath(DIR, "library"))).map((e) => e.name)).toEqual([
+      expect.stringMatching(/^media_[0-9a-f]{12}\.mp4$/),
+    ]);
+  });
+
+  // A catalog damaged in place was set aside and started again by the append, so the copy's bytes went in (review r3 of
+  // the 0.32.2 resolution, F1). It is refused now, before they do, and the catalog is left as it is.
+  it("refuses a copy before its bytes go in while the catalog is damaged in place, and sets nothing aside", async () => {
+    const fs = new MockFs();
+    const catalog = joinPath(DIR, "internals/library.json");
+    const damaged = '{"version":1,"clips":[{"id":"media_';
+    fs.files.set(catalog, damaged);
+    const store = new ProjectStoreAccess(DIR, fs);
+    endProjectSession(DIR);
+    await expect(
+      registerLibraryClip(store, new Uint8Array([1, 2, 3, 4]), "clip.mp4", "video"),
+    ).rejects.toMatchObject({ code: "library_unreadable" });
+    expect({
+      catalog: fs.files.get(catalog),
+      setAside: [...fs.files.keys()].filter((k) => k.includes(".corrupt-")),
+      library: await fs.readDir(joinPath(DIR, "library")).catch(() => []),
+    }).toEqual({ catalog: damaged, setAside: [], library: [] });
+  });
 
   it("REJECTS a catalog publish whose Stop signal aborted (open document) + cleans its staged bytes", async () => {
     // Full fence: an agent import Stopped mid-flight must not publish. With an OPEN document the gate's

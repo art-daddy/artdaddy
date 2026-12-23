@@ -21,8 +21,8 @@ import {
   encoderIdFor,
   sizeClassOf,
   type ChipMaker,
-  type EncoderKind,
   type ExportEncoder,
+  type X264Threads,
 } from "./exportEncoder";
 import { rungOf, type PeakSample, type Plan, type Rung } from "./exportPlan";
 import { STREAMED_PART_SECONDS, STREAMED_SOURCE_INPUTS } from "./exportParts";
@@ -35,22 +35,90 @@ import type { ExportResources } from "../platform/host";
  *  rungs made many exports faster and hungrier in other ways, so the times and peaks 0.27.0 stored (revision 1) no longer describe them. */
 export const EXPORT_SPEED_REVISION = 2;
 
+/** The largest picture whose streamed final x264 runs STREAMED_X264_THREADS threads: DCI 4K. Above it (6K, 8K) nothing was measured, and the
+ *  final keeps the count it had: two, and one above LARGE_PICTURE_PIXELS (`finalEncoderPolicy`). */
+export const STREAMED_X264_MAX_PIXELS = 4096 * 2160;
+
+/** The threads the streamed engine's final x264 runs up to STREAMED_X264_MAX_PIXELS at the normal setting (art-daddy/backlog#596, 13 Dec
+ *  2026). Measured in pairs on the public client's GitHub runners (4 processors on Windows and Linux, 3 on the Mac) on a ten-minute 1080 x 1920
+ *  export: 1.60 to 1.65 times as fast as one thread and 1.09 to 1.17 times as fast as two, its peak at most half a GiB above one thread's and far
+ *  under the least memory a worker is given (src-tauri/src/jobs/budget.rs); at 4K 1.06 to 1.07 times as fast as two. x264's own count (one and a
+ *  half per processor) gained at most a few percent more there and grows with the PC, as its memory does (what made the one-pass engine leave
+ *  4K: FILE_SEQUENCE_MAX_PIXELS), so the count is pinned and the file does not depend on the PC's processor count. The faster setting (x264
+ *  veryfast) was measured the same way and four threads gained it nothing (0.93 to 1.05 times at 1080 x 1920, 0.99 to 1.00 at 4K): it keeps
+ *  the counts it had. And only while the switches of the app's own restart are on ({@link extraThreadsSwitchedOn}): off, nothing runs it. */
+export const STREAMED_X264_THREADS = 4;
+
+/** What the STREAMED_X264_THREADS threads may add to an export's memory peak over the threads it ran before art-daddy/backlog#596, for the plan
+ *  that reads this PC's runs of the same export at the old count where it has none of its own at four (render.ts `planned`). The largest rise
+ *  any measured pair showed, rounded up: +699 MiB on the Mac runner at 720 x 1280 (13 Dec 2026, the peak of every ffmpeg of the export sampled
+ *  every 2 s); most pairs rose 50 to 410 MiB (Windows: +405 at 1080 x 1920, +158 at 4K). A prediction, never a guarantee: a stop the
+ *  four threads cause is started again on the old count wherever it comes (exportRestart.ts, the row `extra_memory`). */
+export const STREAMED_X264_EXTRA_BYTES = 768 * 1024 * 1024;
+
+/** Whether an encoder id is the streamed final's x264 on STREAMED_X264_THREADS: a count no frugal build runs (`finalEncoderPolicy` gives a
+ *  frugal build the threads before art-daddy/backlog#596), so a memory stop of it can always start again on fewer. The id names the count. */
+export function runsExtraThreads(encoder: ExportEncoder | null | undefined): boolean {
+  return encoder === encoderIdFor({ kind: "x264", threads: STREAMED_X264_THREADS });
+}
+
+/** Whether the server's switches let the streamed final's x264 run STREAMED_X264_THREADS (art-daddy/backlog#596): those of the app's own
+ *  restart after a memory stop, the net the four threads run on (exportRestart.ts, the row `extra_memory`). Read again at every build and
+ *  every choice (`finalEncoderPolicy`): with either off, an export is built, chosen and estimated as before #596, its encoder id and the
+ *  history its choice reads included, and one already built on four threads is built again before the app process is handed it
+ *  (render.ts `prepareRenderSubmission`, its `replan`). */
+export function extraThreadsSwitchedOn(): boolean {
+  return exportFlag("auto_restart") && exportFlag("memory_restart");
+}
+
 /** The encoder an export runs and is remembered under. The chip is used only when Fast was chosen AND a chip is named
- *  (exportEncoder.ts `chooseEncoder` decides that); the faster setting only for Full quality's processor path. Anything
- *  else is today's encoder, id for id. */
+ *  (exportEncoder.ts `chooseEncoder` decides that); the faster setting only for Full quality's processor path. The one-pass engine's
+ *  x264 is today's encoder, id for id. The streamed engine pins its final x264's threads, and the id names the count: at the normal
+ *  setting four up to STREAMED_X264_MAX_PIXELS and above it the count it had before art-daddy/backlog#596, two (one above
+ *  LARGE_PICTURE_PIXELS, art-daddy/backlog#599). Built frugal (render.ts ExportOptions `frugal`), or on the threads before
+ *  (ExportOptions `threadsBefore`, which render.ts passes here as `frugal`), or while the switches of the four threads are off
+ *  ({@link extraThreadsSwitchedOn}), it keeps the counts it had before art-daddy/backlog#596, one up to 1080p, two above and one above
+ *  LARGE_PICTURE_PIXELS (`streamedOnTwoThreads`), so a stop for memory starts again on the command that ran before, and with the switches
+ *  off every reader of this policy (the builder, the encoder's choice, the estimates) is as before #596; the faster setting keeps them too
+ *  (STREAMED_X264_THREADS). */
 export function finalEncoderPolicy(
   output: { width: number; height: number },
   engine: ExportEngine,
   mode: ExportMode = "quality",
-  route: { chip?: ChipMaker | null; faster?: boolean } = {},
-): { encoder: ExportEncoder; threads: 1 | 2 | null } {
+  route: { chip?: ChipMaker | null; faster?: boolean; frugal?: boolean } = {},
+): { encoder: ExportEncoder; threads: X264Threads | null } {
+  return encoderPolicy(output, engine, mode, route, extraThreadsSwitchedOn());
+}
+
+/** `finalEncoderPolicy` with the switches' answer given: `extraThreads` false is the policy before art-daddy/backlog#596. */
+function encoderPolicy(
+  output: { width: number; height: number },
+  engine: ExportEngine,
+  mode: ExportMode,
+  route: { chip?: ChipMaker | null; faster?: boolean; frugal?: boolean },
+  extraThreads: boolean,
+): { encoder: ExportEncoder; threads: X264Threads | null } {
   const chip = mode === "fast" ? (route.chip ?? null) : null;
-  const twoThreads = chip === null && streamedOnTwoThreads(output, engine);
-  const kind: EncoderKind = chip ?? (route.faster ? "x264_fast" : "x264");
-  return {
-    encoder: encoderIdFor({ kind, twoThreads }),
-    threads: engine === "partition-pipes-v1" ? (twoThreads ? 2 : 1) : null,
-  };
+  const streamed = engine === "partition-pipes-v1";
+  if (chip !== null)
+    return { encoder: encoderIdFor({ kind: chip, threads: null }), threads: streamed ? 1 : null };
+  if (!streamed)
+    return {
+      encoder: encoderIdFor({ kind: route.faster ? "x264_fast" : "x264", threads: null }),
+      threads: null,
+    };
+  const pixels = output.width * output.height;
+  // The counts the streamed final x264 ran before art-daddy/backlog#596 (one above LARGE_PICTURE_PIXELS since art-daddy/backlog#599).
+  const before = streamedOnTwoThreads(output, engine) ? 2 : 1;
+  if (route.faster)
+    return { encoder: encoderIdFor({ kind: "x264_fast", threads: before }), threads: before };
+  const threads: X264Threads =
+    route.frugal || !extraThreads
+      ? before
+      : pixels <= STREAMED_X264_MAX_PIXELS
+        ? STREAMED_X264_THREADS
+        : before;
+  return { encoder: encoderIdFor({ kind: "x264", threads }), threads };
 }
 
 /** A picture above this many pixels (6K and 8K; 4096 x 4096 holds every canvas up to 5K) is too large for the memory a 16 GB PC gives it
@@ -108,7 +176,8 @@ export function decoderThreads(engine: ExportEngine, videoInputs: number): numbe
 // The one-pass engine's software encoder keeps frame and lookahead buffers per thread, and its default thread count follows the processor
 // count (one and a half per processor), so its memory grows with the machine as well as the picture. At 4K with every default, one clip failed
 // outright on a 16-processor Windows machine (the 4 GiB job limit, x264 could not allocate a frame) and finished at 74 % of the resident cutoff on
-// 8; eight clips failed on 4, 8 and 16. The streamed engine, whose final encoder is pinned to two threads, finished the same projects at 2.1-2.7
+// 8; eight clips failed on 4, 8 and 16. The streamed engine, whose final encoder was pinned to two threads then (four up to DCI 4K since
+// art-daddy/backlog#596: STREAMED_X264_THREADS, a count that does not grow with the PC), finished the same projects at 2.1-2.7
 // GiB on 4, 8 and 16 processors. Pictures above this size therefore leave the one-pass engine under the Automatic policy when the processor (x264)
 // encodes, up to LARGE_PICTURE_PIXELS: above that x264 runs on one thread with a short lookahead on either engine, and such a picture is drawn as the
 // chip's is (`exceedsOnePass`). The graphics chip keeps no such buffers on the processor, so a picture the chip encodes stays in one pass (`exceedsOnePass`) where the
@@ -272,8 +341,8 @@ function ofKind(
 /** The earlier exports a measurement may speak for: the same picture, layers, rate, quality, engine and
  *  encoder, under the current speed revision. The ONE filter, so the estimate and the plan's peak
  *  prediction can never disagree about what matches. A stop ({@link ExportCalibration.stopped}) has no time and no file, so
- *  it is never one of them. */
-function matchingCalibrations(
+ *  it is never one of them. The native exporter QA counts a pass's history with it too (scripts/qa/exporterHistory.ts). */
+export function matchingCalibrations(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
   quality: string,
@@ -311,9 +380,11 @@ export function peakSamples(
   );
 }
 
-/** The peaks this PC reached on this shape with the settings that spend extra memory for speed, finished or stopped, each at its rung:
- *  what the plan reads to build an export frugal at once (render.ts `planned`). The one reader of a stop. */
-export function extraMemoryPeaks(
+/** The peaks this PC reached on this shape with an encoder, each at its rung: every finished run's, with the settings it ran with (the tag
+ *  `extra_memory` kept where it ran them), and every stop's, which is recorded only for a command that spends extra memory for speed and is
+ *  at least the limit it stopped at. What the plan reads of a count of threads that ran here, whatever else the run spent (render.ts
+ *  `fourThreadsKept`). */
+export function encoderPeaks(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
   quality: string,
@@ -321,9 +392,7 @@ export function extraMemoryPeaks(
   history: readonly ExportCalibration[],
   encoder: ExportEncoder = "x264-crf",
 ): PeakSample[] {
-  const finished = peakSamples(workload, output, quality, engine, history, encoder).filter(
-    (sample) => sample.settings === "extra_memory",
-  );
+  const finished = peakSamples(workload, output, quality, engine, history, encoder);
   const stops = history
     .filter(
       (sample) =>
@@ -337,6 +406,21 @@ export function extraMemoryPeaks(
       settings: "extra_memory" as const,
     }));
   return [...finished, ...stops];
+}
+
+/** The peaks this PC reached on this shape with the settings that spend extra memory for speed, finished or stopped, each at its rung:
+ *  what the plan reads to build an export frugal at once (render.ts `planned`). The one reader of a stop. */
+export function extraMemoryPeaks(
+  workload: RenderWorkload,
+  output: ExportCalibration["output"],
+  quality: string,
+  engine: CalibrationEngine,
+  history: readonly ExportCalibration[],
+  encoder: ExportEncoder = "x264-crf",
+): PeakSample[] {
+  return encoderPeaks(workload, output, quality, engine, history, encoder).filter(
+    (sample) => sample.settings === "extra_memory",
+  );
 }
 
 export function estimateExportFromHistory(
@@ -468,8 +552,12 @@ function encoderGain(encoder: ExportEncoder): number {
   return 1;
 }
 
-/** The processor's normal setting that an encoder is measured against: the same threading, so a streamed 4K export is
- *  compared with the two-thread processor run it would have been. */
+/** The processor's normal setting that an encoder is measured against: a run on the threads the encoder itself runs, or on the threads the
+ *  streamed engine gave x264 before art-daddy/backlog#596 (one up to 1080p, two above and one above LARGE_PICTURE_PIXELS). The faster setting:
+ *  the normal setting on its own threads, so a streamed export is compared with the processor run it would have been. The chip: the run the
+ *  estimate read before. A run on the four threads the normal setting gets since is faster, and the gain divided into it would promise the
+ *  faster setting or the chip more than it gives. Where no such run exists (the normal setting's new streamed exports are remembered on four
+ *  threads), the estimate is the guess from the size. */
 function processorEquivalent(
   encoder: ExportEncoder,
   engine: CalibrationEngine,
@@ -480,6 +568,21 @@ function processorEquivalent(
   if (encoder.startsWith("chip-"))
     return streamedOnTwoThreads(output, engine) ? "x264-crf-threads2" : "x264-crf";
   return encoder;
+}
+
+/** The encoder the same export runs built frugal (render.ts ExportOptions `frugal`), where that is another one: the normal setting on
+ *  the streamed engine's STREAMED_X264_THREADS threads runs the threads it had before art-daddy/backlog#596 (one up to 1080p, two above)
+ *  when it is built frugal. Null for every other encoder, the frugal build's own included: a run on fewer threads may speak for more (it
+ *  took 1.06 to 1.65 times as long in every pair measured), never the other way round. Whatever the switches say now: an id names its
+ *  count, and an export built on four threads before they were turned off is estimated as it runs. */
+function frugalEquivalent(
+  encoder: ExportEncoder,
+  engine: ExportEngine,
+  output: { width: number; height: number },
+): ExportEncoder | null {
+  if (encoderPolicy(output, engine, "quality", {}, true).encoder !== encoder) return null;
+  const frugal = encoderPolicy(output, engine, "quality", { frugal: true }, true).encoder;
+  return frugal === encoder ? null : frugal;
 }
 
 /** A rough time for an export no measurement on this device matches, from its size alone. */
@@ -523,7 +626,9 @@ export function guessExportSeconds(
  *  the time is inferred; sizes and memory are not claimed for an encoder that has not run on this PC. An export drawn in
  *  segments is read from segmented runs; until this PC has one of its kind, its time and file are those of the streamed
  *  export it replaces (the same project on today's path), and its memory is unknown: the segments read their clips on
- *  other threads, so no other population's peak speaks for theirs. */
+ *  other threads, so no other population's peak speaks for theirs. The normal setting on the streamed engine's four threads
+ *  (art-daddy/backlog#596), before they ran here, says what the same export built frugal measured ({@link frugalEquivalent}):
+ *  its time, which they never took longer than, and its sizes, which the thread count does not move, never its memory. */
 export function estimateExport(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
@@ -548,6 +653,19 @@ export function estimateExport(
       memoryBytes: measured.memoryBytes,
       temporaryBytes: measured.temporaryBytes,
     };
+  }
+  const frugal = frugalEquivalent(encoder, engine, output);
+  if (frugal !== null) {
+    const before = estimateExportFromHistory(workload, output, quality, engine, history, frugal);
+    // The file moved by under 0.05 % with the thread count where it was measured, and the parts do not depend on it. Four threads
+    // hold more frames than one or two, so the memory stays the one their own runs measured, if any.
+    if (before.seconds !== null)
+      return {
+        ...measured,
+        seconds: before.seconds,
+        finalBytes: measured.finalBytes ?? before.finalBytes,
+        temporaryBytes: measured.temporaryBytes ?? before.temporaryBytes,
+      };
   }
   const gain = encoderGain(encoder);
   if (gain > 1) {
@@ -721,8 +839,9 @@ export function estimateForDialog(
     mode: ExportMode;
   },
   history: readonly ExportCalibration[],
-  /** The chip Fast would run on, and whether the faster processor setting is meant: which encoder is estimated. */
-  route: { chip?: ChipMaker | null; faster?: boolean } = {},
+  /** The chip Fast would run on, and whether the faster processor setting is meant: which encoder is estimated. `threadsBefore`: the
+   *  streamed final's x264 on the threads before art-daddy/backlog#596, as the switches of the four threads being off build it. */
+  route: { chip?: ChipMaker | null; faster?: boolean; threadsBefore?: boolean } = {},
 ): DialogEstimate {
   const output = deliveredPicture(workload, settings);
   const population = dialogCalibrationEngine(
@@ -732,12 +851,11 @@ export function estimateForDialog(
     route,
     settings.quality,
   );
-  const { encoder } = finalEncoderPolicy(
-    output,
-    executionEngineOf(population),
-    settings.mode,
-    route,
-  );
+  const { encoder } = finalEncoderPolicy(output, executionEngineOf(population), settings.mode, {
+    chip: route.chip,
+    faster: route.faster,
+    frugal: route.threadsBefore,
+  });
   const estimate = estimateExport(workload, output, settings.quality, population, history, encoder);
   return {
     seconds: estimate.seconds,
@@ -989,7 +1107,12 @@ export interface ExportOptions {
    *  8 slices themselves, whichever encoder the final runs (ffv1 keeps buffers for every slice; a frugal build cuts today's
    *  lean 4, render.ts `LEAN_INTERMEDIATE_SLICES`), and the clips' decoder threads a memory ceiling gives a one-pass command
    *  the graphics chip encodes beyond today's count (`memoryCeiling`, decoderBudget.ts: 1.0 to 1.1 GB more on a 2-minute
-   *  edit of 14 HD clips). A frugal plan never changes what is made, only how, and it is held to what staging 0a8cffaf built,
+   *  edit of 14 HD clips), and the streamed final's x264 on four threads up to DCI 4K at the normal setting, where today's command
+   *  runs one up to 1080p and two above (`finalEncoderPolicy`, art-daddy/backlog#596: at most half a GiB more at the peak on the
+   *  runners it was measured on). A frugal plan never changes what is drawn, only how; the file differs only as x264's encode of it does
+   *  on another thread count (the same settings, its size within 0.05% where measured), and for an export whose encoder's choice made on four
+   *  threads at the normal setting is another on the threads it runs (the faster setting), as that other choice's encode does (`choiceBefore`,
+   *  render.ts `choiceOnItsThreads`: what an export started with the switches of the four threads off runs). It is held to what staging 0a8cffaf built,
    *  leaner only for a streamed picture above LARGE_PICTURE_PIXELS (the frugal fixtures of exportFullGuard.test.ts). Left out
    *  of a frugal build too, so that it stays today's command, though
    *  they spend less memory and so make no export one that spends extra memory: the spans fix 4 joins end to end (render.ts
@@ -1000,6 +1123,22 @@ export interface ExportOptions {
    *  A frugal build always draws it this way. In the app only render.ts `spendsExtraMemory` sets it, to compare a plan with its frugal build on the
    *  same mark: the mark made once holds one picture where this decodes one for every frame, so it is not a setting that spends extra memory. */
   markEachFrame?: boolean;
+  /** Build the streamed final's x264 on the threads it ran before art-daddy/backlog#596 (one up to 1080p, two above: a frugal build's count,
+   *  `finalEncoderPolicy`), and nothing else of a frugal build: the command before #596, byte for byte, its other settings that spend extra
+   *  memory for speed kept. Set by the export's planner (render.ts `planned`, through `rebuildSwitchedOff`, with `choiceBefore`):
+   *  for an export the app could not start again by itself after a memory stop (a clip exported on its own has no Try again to start it again
+   *  through, an attempt the app started again has used the one restart an export has, and the switches for restarts may be off), because the
+   *  four threads are safe only where such a stop is started again on the old count (exportRestart.ts, the row `extra_memory`, at whatever
+   *  point it comes); and for one whose runs at the old count on this PC say the four threads will not fit (STREAMED_X264_EXTRA_BYTES). And by
+   *  render.ts `rebuildThreadsBefore`, for the encoder id the old count's runs are filed under. Absent: the policy's count. */
+  threadsBefore?: boolean;
+  /** The encoder's choice on the threads before art-daddy/backlog#596 (exportChoice.ts, the decision's `before`), where it is another than
+   *  `faster` and `choice`: what the export is built with wherever it runs on those threads instead of four: once a switch of the four threads
+   *  turned off after its choice was made (render.ts `rebuildSwitchedOff`), where the planner does not keep the four threads (render.ts
+   *  `planned`), and in every build on those threads (frugal, or `threadsBefore`) of a choice made at x264's normal setting (render.ts
+   *  `choiceOnItsThreads`: the planner's frugal build and the app's own restart after a memory stop). So every run the app moves to the old
+   *  count runs what an export started with the switch off runs, its preset included. Kept beside the plan, never in it. */
+  choiceBefore?: { faster?: true; choice: ChoiceFacts };
   resolution?: ExportResolution;
   quality?: ExportQuality;
   fps?: number;

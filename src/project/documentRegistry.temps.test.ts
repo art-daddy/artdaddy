@@ -12,6 +12,14 @@ const notify = vi.fn();
 const captureErr = vi.fn();
 const store = { projectDir: "/root/projects/p1", fsForProjectRegistry: () => ({}) };
 const storeFor = vi.fn(async (): Promise<typeof store | null> => store);
+const holders = vi.fn((_id: string, _heldElsewhere: boolean) => undefined);
+/** The chat sealing its note of a card the close put down (store/chat.ts sealChatProject); records whether the project's
+ *  lock was still held when it did. */
+const lockHeldAtSeal: boolean[] = [];
+const seal = vi.fn(async (_id: string) => {
+  lockHeldAtSeal.push(releaseLock.mock.calls.length === 0);
+  return true;
+});
 
 vi.mock("../store/editor", () => ({
   activateEditorProject: async () => "loaded",
@@ -25,7 +33,9 @@ vi.mock("../store/chat", () => ({
   resumeChatProject: () => undefined,
   whenChatQuiescent: async () => undefined,
   isChatExecutionCurrent: () => true,
+  noteChatProjectHolders: (id: string, heldElsewhere: boolean) => holders(id, heldElsewhere),
   saveProjectSessionNow: async () => true,
+  sealChatProject: (id: string) => seal(id),
 }));
 vi.mock("../timeline/engine", () => ({
   rearmTimelinePersist: () => undefined,
@@ -146,5 +156,53 @@ describe("a project's temps are swept", () => {
     );
     await expect(makeProjectChildren(id).dispose(ctx())).resolves.toBeUndefined();
     sweepTemps.mockReset();
+  });
+});
+
+// store/chat.ts noteHolders: a reopened chat may say what its card was waiting for only when no other copy holds it.
+describe("the chat is told whether another copy holds the project", () => {
+  it("not when the lock reads free", async () => {
+    expect(await makeProjectChildren(id).open(ctx())).toBe("loaded");
+    expect(holders.mock.calls).toEqual([[id, false]]);
+  });
+
+  it("held while another machine's lock is live", async () => {
+    foreignLock.mockResolvedValueOnce({ instance: "another-machine", at: Date.now() });
+    expect(await makeProjectChildren(id).open(ctx())).toBe("loaded");
+    expect(holders.mock.calls).toEqual([[id, true]]);
+  });
+
+  it("held when the lock does not read, or there is no project folder to read it in", async () => {
+    foreignLock.mockRejectedValueOnce(new Error("unreadable"));
+    expect(await makeProjectChildren(id).open(ctx())).toBe("loaded");
+    storeFor.mockResolvedValueOnce(null);
+    expect(await makeProjectChildren(id).open(ctx())).toBe("loaded");
+    expect(holders.mock.calls).toEqual([
+      [id, true],
+      [id, true],
+    ]);
+  });
+});
+
+// store/chat.ts sealNote: the close, once committed, seals the chat's note of the card it put down; only a sealed note is said.
+describe("a committed close seals the chat's note of the card it put down", () => {
+  beforeEach(() => {
+    lockHeldAtSeal.length = 0;
+  });
+
+  it("while the project is still claimed, so it cannot land on a chat another copy has opened since", async () => {
+    await makeProjectChildren(id).dispose(ctx());
+    expect(seal.mock.calls).toEqual([[id]]);
+    expect(lockHeldAtSeal).toEqual([true]);
+    expect(releaseLock).toHaveBeenCalledTimes(1);
+  });
+
+  it("and a seal that fails never fails the close, which still lets the project go", async () => {
+    seal.mockRejectedValueOnce(new Error("disk went away"));
+    await expect(makeProjectChildren(id).dispose(ctx())).resolves.toBeUndefined();
+    expect(releaseLock).toHaveBeenCalledTimes(1);
+    expect(captureErr).toHaveBeenCalledWith(expect.any(Error), {
+      scope: "project.dispose.chat-note",
+    });
   });
 });

@@ -13,6 +13,7 @@ import {
   GIB,
   MEMORY_SHORT,
   amdChip,
+  codecOf,
   flush,
   holdTheRestart,
   longProject as measuredProject,
@@ -136,6 +137,22 @@ describe("the card says what the chip is doing and offers no way to switch it", 
     nothingSwitchesIt();
     for (const control of controls()) fireEvent.click(control);
     expect(localStorage.getItem(CHIP_PREF_KEY)).toBe("off");
+  });
+
+  it("says the same on a Mac's own chip, which the dialog's switch turns off like any other (art-daddy/backlog#597)", async () => {
+    const t = await longProject({
+      ...amdChip(),
+      maker: "apple",
+      adapter: { maker: "apple", device: "1b588bb3", driver: "15.7.3" },
+    });
+    await t.exportNow("long");
+    await flush();
+    expect(codecOf(t.jobs.submitted.at(-1)!)).toBe("h264_videotoolbox");
+    localStorage.setItem(CHIP_PREF_KEY, "off");
+    render(createElement(ExportCard));
+    expect(screen.getByText(CHIP_LINE)).toBeVisible();
+    expect(screen.getByTestId("export-card-chip-off")).toHaveTextContent(CHIP_TURNED_OFF_LINE);
+    nothingSwitchesIt();
   });
 
   it("is not there with the server's switch for Quick export off: the card says what it said, and the dialog's Off is not announced", async () => {

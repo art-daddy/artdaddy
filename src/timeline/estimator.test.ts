@@ -177,8 +177,9 @@ describe("estimate: the legacy path (estimate_v2 off)", () => {
   });
 
   it("takes the engine the caller names, as the admission door does", () => {
+    // The streamed engine's final x264 runs four threads at 1080p, and its measurement is remembered under that id (art-daddy/backlog#596).
     const history = [
-      sample({ engine: "partition-pipes-v1", encoder: "x264-crf", elapsedSeconds: 333 }),
+      sample({ engine: "partition-pipes-v1", encoder: "x264-crf-threads4", elapsedSeconds: 333 }),
     ];
     expect(estimate(request({ flags: off, history }))!.basis).toBe("guess");
     expect(estimate(request({ flags: off, history, engine: "partition-pipes-v1" }))).toMatchObject({
@@ -219,6 +220,53 @@ describe("estimate: where the number comes from", () => {
       const derived = estimate(request({ history: [processorRun], route: chip, shape }))!;
       expect(derived.basis, "derived from the processor's run").toBe("history");
       expect(derived.muchLonger, "derived from the processor's run").toBe(false);
+    }
+  });
+
+  it("the streamed engine's four threads read this PC's run of the same export on the threads it had before, until they have run here (art-daddy/backlog#596)", () => {
+    // A run on one thread is never faster than one on four, so its time stands for them: never a guess where the PC measured the export.
+    const streamed = { engine: "partition-pipes-v1" } as const;
+    const before = sample({ engine: "partition-pipes-v1", elapsedSeconds: 500 });
+    for (const flags of [V2, { estimate_v2: false, pc_check: false }]) {
+      expect(
+        estimate(request({ ...streamed, history: [before], flags })),
+        flags.estimate_v2 ? "v2" : "legacy",
+      ).toMatchObject({
+        basis: "history",
+        seconds: 500,
+      });
+    }
+    const own = sample({
+      engine: "partition-pipes-v1",
+      encoder: "x264-crf-threads4",
+      elapsedSeconds: 310,
+    });
+    expect(estimate(request({ ...streamed, history: [before, own] }))).toMatchObject({
+      basis: "history",
+      seconds: 310,
+    });
+  });
+
+  it("the faster setting and the chip on the streamed engine are derived from the processor's run on the threads it had before, never from its four-thread run, which is faster (art-daddy/backlog#596)", () => {
+    const streamed = { engine: "partition-pipes-v1" } as const;
+    const faster = { family: "processor", faster: true, chipMaker: null, quick: false } as const;
+    const amd = { family: "chip", faster: false, chipMaker: "amd", quick: false } as const;
+    const one = sample({ engine: "partition-pipes-v1", elapsedSeconds: 500 });
+    const four = sample({
+      engine: "partition-pipes-v1",
+      encoder: "x264-crf-threads4",
+      elapsedSeconds: 310,
+    });
+    for (const route of [faster, amd]) {
+      const fromOne = estimate(request({ ...streamed, route, history: [one] }))!;
+      expect(fromOne.basis, route.family).toBe("history");
+      expect(estimate(request({ ...streamed, route, history: [one, four] })), route.family).toEqual(
+        fromOne,
+      );
+      expect(
+        estimate(request({ ...streamed, route, history: [four] }))!.basis,
+        route.family,
+      ).not.toBe("history");
     }
   });
 

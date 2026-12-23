@@ -732,3 +732,42 @@ describe("a call that the person's Stop ends", () => {
     expect(seen.error).toEqual([]);
   });
 });
+
+// The review of art-daddy/artdaddy#238: a call that has started (it was handed to its tool and its answer has not come
+// back) has run as far as anyone knows. It is never among the calls still to run, and what the next message owes for it
+// never says it did not run: it may have taken effect, and been charged.
+describe("a call that has started", () => {
+  const saysNotRun = (r: Record<string, unknown>) =>
+    r.not_run === true || /^not run/i.test(String(r.error ?? ""));
+
+  it("is not among the calls still to run, and what is owed for it never says it did not run", async () => {
+    const h = harness(
+      [
+        rr({
+          kind: "tool_calls",
+          pending_calls: [
+            { call_id: "a", name: "add_track", arguments: {} },
+            { call_id: "b", name: "video_ask", arguments: {} },
+          ],
+        }),
+      ],
+      { mode: "autopilot" },
+    );
+    let answer!: (r: Record<string, unknown>) => void;
+    h.runTool.mockImplementationOnce(() => new Promise((r) => (answer = r)));
+    const run = h.runner.start("add a track, then look at the clip");
+    for (let i = 0; i < 20 && !h.runTool.mock.calls.length; i++)
+      await new Promise((r) => setTimeout(r, 0));
+    expect(h.runTool).toHaveBeenCalledTimes(1);
+    expect(h.runner.unrunCalls.map((c) => c.call_id)).toEqual(["b"]);
+
+    h.setStopped(true);
+    const owed = h.runner.takeUnsentResults();
+    expect(owed.map((o) => o.call_id)).toEqual(["a", "b"]);
+    expect(saysNotRun(owed[0].result)).toBe(false);
+    expect(saysNotRun(owed[1].result)).toBe(true);
+    answer({ ok: true, ran: "add_track" });
+    await run;
+    expect(h.runTool).toHaveBeenCalledTimes(1);
+  });
+});
