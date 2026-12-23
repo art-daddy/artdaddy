@@ -33,6 +33,7 @@ import {
   type SetAside,
   type WindowReading,
 } from "../agent/compaction";
+import { CONTINUE_PROMPT, isCappedReply, shownTextOf, turnToContinue } from "../agent/cutReply";
 import { noteContextBreakdown, type BreakdownMoment } from "../agent/contextTelemetry";
 import { toolsForSurface } from "../contract";
 import { composeModelText, TIMELINE_CHANGED_NOTE } from "../agent/compose";
@@ -57,6 +58,7 @@ import type {
 import { captureError, setCorrelation } from "../observability/sentry";
 import { isExpected } from "../lib/errors";
 import { describeTurnFailure } from "../agent/failureCopy";
+import { AUTO_RETRIES, autoRetryWait, type RoundFailure } from "../agent/autoRetry";
 import { noteTurnError, requestIdOf, turnErrorCode } from "../agent/turnError";
 import { buildReportContext } from "../observability/reportContext";
 import { submitFeedback, type FeedbackKind } from "../api/feedback";
@@ -262,12 +264,16 @@ interface ChatState {
   send: (text: string, attachments?: Attachment[], opts?: { system?: boolean }) => Promise<void>;
   /** Wake the agent for background work that finished while it was idle. */
   resumeForJobs: (jobs: SettledJob[]) => Promise<void>;
+  /** "Continue" under a reply cut at its length limit: the app asks the agent, in a message of its own, to carry on
+   *  where the reply stopped. A new round the server admits like any message; no call is sent again. Nothing happens
+   *  unless the chat's newest turn is such a reply and nothing runs. */
+  continueReply: () => Promise<void>;
   approve: (callId?: string) => Promise<void>;
   deny: (reason?: string, callId?: string) => Promise<void>;
   undo: (opts?: RewindOpts) => Promise<void>;
   redo: (opts?: RewindOpts) => Promise<void>;
   /** Resolves the prompt that was rolled back, so the composer can offer it again. Null when there was
-   *  nothing to restore, or the person has first to agree (see `rewind`). */
+   *  nothing to restore, the message was the app's own, or the person has first to agree (see `rewind`). */
   restoreTo: (turnId: string, opts?: RewindOpts) => Promise<RestoredPrompt | null>;
   /** Undo the last Restore Checkpoint: the timeline it replaced and the turns it hid come back. */
   undoRestore: (opts?: RewindOpts) => Promise<boolean>;
@@ -438,6 +444,14 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
   // job's) is held meanwhile: Allow, Deny, Continue and Try again are not taken, the card stays up to be answered once
   // the turns are back, so nothing of that turn runs, or lands, while the timeline is swapped under it.
   let undoRestoreWaits = 0;
+  // Auto's retries of a turn's failed round (art-daddy/backlog#899): the turn, how many it has sent in a row since its
+  // round last answered (a retry is counted when it goes, so one called off before it went is not), and the one waiting
+  // to go, with how to show the failure it holds back if it is called off.
+  let autoRetry: {
+    exec: TurnExecution;
+    count: number;
+    waiting: { timer: ReturnType<typeof setTimeout>; since: number; show: () => void } | null;
+  } | null = null;
   // Results a retired runner still owed the provider, held until a turn starts with them.
   // Taken BEFORE supersede() drops the runner: taking them after (as send() did) always got
   // nothing, and the chained provider refused the next request (UJ-008).
@@ -502,6 +516,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
    *  more. The retired exec stays referenced by its orphaned runner's deps, which
    *  now see `exec !== currentExec` and halt. */
   function supersede(): void {
+    // A retry waiting to go dies with its turn (a new message, another project, the window closing).
+    cancelAutoRetry();
+    autoRetry = null;
     if (currentExec) {
       // A turn left behind (a new message, another project, the window closing) ends here, if it has not already.
       currentExec.telemetry.end("abandoned");
@@ -676,8 +693,10 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       case "text": {
         // An answer of the round (its text, or a tool call) is the one thing that takes the place of what an earlier
         // attempt of it showed before it stopped part-way and was charged for, the text and its card: the attempt has
-        // completed, so nothing of the turn is kept out of view any more.
+        // completed, so nothing of the turn is kept out of view any more. A reply cut at its length limit is not a whole
+        // answer: it takes the place of nothing, and the turn holds both, as each was read and paid for.
         const answer = event === "text" || event === "tool_call";
+        const whole = answer && !isCappedReply({ kind: event, finish_reason: data?.finish_reason });
         // A call that starts running is asked about no more (Autopilot, switched on while its card waited, runs it): its
         // card goes, so no Allow or Deny can be given for a call that is already running.
         const started = event === "tool_call" ? String(data?.call_id ?? "") : null;
@@ -699,7 +718,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
               // (inspect_media, generate_video) otherwise renamed the part and it stopped being
               // a tool_result in the transcript.
               parts: [
-                ...t.parts.filter((p) => !p.partial && !(answer && isPaidPartial(p))),
+                ...t.parts.filter((p) => !p.partial && !(whole && isPaidPartial(p))),
                 { ...data, kind: event },
               ],
             })),
@@ -825,32 +844,42 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
             "refusal",
             typeof data?.input_tokens === "number" ? data.input_tokens : undefined,
           );
-        finishTurn(
-          (s) => ({
-            // Said once, in the turn's reply below (art-daddy/backlog#844): the strip above the message box only when no
-            // turn takes it.
-            error: tooLong || s.turns.length > 0 ? null : String(data?.error ?? "error"),
-            // An error round is worth sending again: the provider may have recovered, and a picture it
-            // refused is already marked, so the round no longer carries it.
-            canRetry: Boolean(currentRunner?.canRetry),
-            turns: withLast(s.turns, (t) => {
-              // A refusal that came after the round's model call ran (its reply cut at the reply reserve, the rest over
-              // the window) keeps what that call's stream showed: the person read it, and it was charged. The turn's
-              // end clears only what is still a preview. The card then says the answer stopped part-way.
-              const kept = tooLong ? keepStreamedText(t.parts) : null;
-              const ran = data?.ran === true || kept !== null;
-              return {
-                ...t,
-                status: "error",
-                parts: [
-                  ...(kept ?? t.parts),
-                  { kind: "error", ...data, ...(ran ? { ran: true } : {}) },
-                ],
-              };
+        const { final_text: shownText, ...error } = data ?? {};
+        // Shows the failure. `kept`: the text the round showed was already kept, by Auto, which held the failure back to
+        // try the round again and then called that off.
+        const show = (kept?: { text: boolean }): void =>
+          finishTurn(
+            (s) => ({
+              // Auto's held-back failure ends a turn no action is running any more.
+              ...(kept ? { streaming: false } : {}),
+              // Said once, in the turn's reply below (art-daddy/backlog#844): the strip above the message box only when
+              // no turn takes it.
+              error: tooLong || s.turns.length > 0 ? null : String(data?.error ?? "error"),
+              // An error round is worth sending again: the provider may have recovered, and a picture it
+              // refused is already marked, so the round no longer carries it.
+              canRetry: Boolean(currentRunner?.canRetry),
+              turns: withLast(s.turns, (t) => {
+                // A round that ended without an answer keeps the text its stream showed, whatever ended it: the person
+                // read it, and it was charged. The server's copy of it (`final_text`) is kept when longer: some of the
+                // stream never reached the app. The turn's end clears only what is still a preview. A refusal too long for
+                // the window that came after the round's model call ran (its reply cut at the reply reserve, the rest over
+                // the window) is charged: its card then says the answer stopped part-way.
+                const parts = kept ? null : keepStreamedText(t.parts, shownText);
+                const ran = data?.ran === true || (tooLong && (kept ? kept.text : parts !== null));
+                return {
+                  ...t,
+                  status: "error",
+                  parts: [
+                    ...(parts ?? t.parts),
+                    { kind: "error", ...error, ...(ran ? { ran: true } : {}) },
+                  ],
+                };
+              }),
             }),
-          }),
-          { outcome: "error", code: errorCode },
-        );
+            { outcome: "error", code: errorCode },
+          );
+        if (!retryByItself({ kind: "error_round", code: errorCode }, errorCode, shownText, show))
+          show();
         break;
       }
       default:
@@ -1232,6 +1261,11 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         historyModeSupport.set(modelKey, false);
       const ranHistory = dto.history_mode === "client";
       if (!superseded()) {
+        // The round answered: Auto's count of retries in a row starts again, and its line goes (art-daddy/backlog#899).
+        if (dto.kind !== "error" && autoRetry?.exec === exec) {
+          autoRetry = null;
+          useLiveWait.getState().retryEnded();
+        }
         set({
           providerSnapshot: ranHistory
             ? {}
@@ -1414,25 +1448,32 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         noteTurnError(code, requestIdOf(e));
         const failure = describeTurnFailure(e);
         const message = failure.message;
-        finishTurn(
-          (s) => ({
-            streaming: false,
-            // Said once, in the turn's reply below with its way on (art-daddy/backlog#844): the strip above the message
-            // box only when no turn takes it. A request too long for the window, refused before the model was asked, gets
-            // its card in the turn ("Too long for this chat"): the same as the refusal that comes as a round.
-            error: code === CONTEXT_TOO_LONG || s.turns.length > 0 ? null : message,
-            canRetry: failure.retryable && Boolean(currentRunner?.canRetry),
-            turns: withLast(s.turns, (t) => ({
-              ...t,
-              status: "error",
-              parts: [
-                ...t.parts,
-                { kind: "error", error: message, ...(isExpected(e) ? { code: e.code } : {}) },
-              ],
-            })),
-          }),
-          { outcome: "error", code },
-        );
+        // Shows the failure. `kept`: the text the round showed was already kept, by Auto, which held the failure back to
+        // try the round again and then called that off.
+        const show = (kept?: { text: boolean }): void =>
+          finishTurn(
+            (s) => ({
+              streaming: false,
+              // Said once, in the turn's reply below with its way on (art-daddy/backlog#844): the strip above the
+              // message box only when no turn takes it. A request too long for the window, refused before the model was
+              // asked, gets its card in the turn ("Too long for this chat"): the same as the refusal that comes as a
+              // round.
+              error: code === CONTEXT_TOO_LONG || s.turns.length > 0 ? null : message,
+              canRetry: failure.retryable && Boolean(currentRunner?.canRetry),
+              turns: withLast(s.turns, (t) => ({
+                ...t,
+                status: "error",
+                // What the round showed before it failed stays, as when a round ends in an error (apply): with the server's
+                // copy when the failure carries one (the credit wall part-way).
+                parts: [
+                  ...((kept ? null : keepStreamedText(t.parts, shownTextOf(e))) ?? t.parts),
+                  { kind: "error", error: message, ...(isExpected(e) ? { code: e.code } : {}) },
+                ],
+              })),
+            }),
+            { outcome: "error", code },
+          );
+        if (!retryByItself({ kind: "thrown", error: e }, code, shownTextOf(e), show)) show();
       }
       return;
     } finally {
@@ -1441,8 +1482,15 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     // Only the still-current turn owns the streaming flag (a superseded one must not), and only
     // its LAST running action may clear it: each approval answer is its own action, and only the
     // last answer resumes the batch. The first to finish used to clear the flag while the resumed
-    // turn was still running, which hid Stop and let a new message or a job wake in mid-turn.
-    if (get().streaming && exec === currentExec && exec.inflight === 0) set({ streaming: false });
+    // turn was still running, which hid Stop and let a new message or a job wake in mid-turn. A turn whose round Auto is
+    // waiting to try again is still running too (art-daddy/backlog#899).
+    if (
+      get().streaming &&
+      exec === currentExec &&
+      exec.inflight === 0 &&
+      !(autoRetry?.exec === exec && autoRetry.waiting)
+    )
+      set({ streaming: false });
   }
 
   /** The open chat as its file holds it: the turns, the provider chain, the id and the running totals,
@@ -1635,6 +1683,138 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     if (currentExec || currentRunner) supersede();
   }
 
+  /** Whether a failed round of the current turn may go again by itself now: Auto, and the turn the open chat is running
+   *  with nothing else to do but that round (no approval waiting, the turn not paused for one), and a round to send.
+   *  Read when a retry is held back and again when it would go (art-daddy/backlog#899). */
+  function runsByItself(): boolean {
+    const s = get();
+    return Boolean(
+      s.projectId &&
+      s.mode === "autopilot" &&
+      s.streaming &&
+      !s.closing &&
+      !s.switching &&
+      !s.pending?.length &&
+      s.turns.at(-1)?.status === "streaming" &&
+      currentRunner?.canRetry,
+    );
+  }
+
+  /** Auto tries the round that just failed again by itself (art-daddy/backlog#899) when the failure is one it tries
+   *  again and retries are left: the failure is held back (no sentence, no Try again), the turn keeps what the round
+   *  showed as the failure would and goes on running (Stop ends it), and after the wait the round goes out again as Try
+   *  again sends it. `show` shows the failure as it is shown today, on text already kept: it runs when the retry is
+   *  called off before it goes (Ask). Returns whether a retry is waiting; false leaves the failure to be shown now. */
+  function retryByItself(
+    failure: RoundFailure,
+    code: string,
+    serverText: unknown,
+    show: (kept: { text: boolean }) => void,
+  ): boolean {
+    // The newest failure takes the place of a wait still held (two rounds of a turn can be out at once).
+    cancelAutoRetry();
+    const exec = currentExec;
+    // A turn that is not running by itself (an approval still up beside a batch Auto ran, say) shows its failure now,
+    // as it always did: a retry held back there could never go, and the chat would wait for it forever.
+    if (!exec || exec.stopped || !runsByItself()) return false;
+    const count = autoRetry?.exec === exec ? autoRetry.count : 0;
+    const attempt = count + 1;
+    const wait = autoRetryWait(failure, attempt, get().mode);
+    if (wait === null) return false;
+    // The failed attempt's record ends here, as Try again's first does: the retry is a record of its own.
+    exec.telemetry.end("error", code);
+    const since = Date.now();
+    const live = useLiveWait.getState();
+    live.clear();
+    live.retrying({ attempt, of: AUTO_RETRIES, since });
+    // What the round showed before it failed stays, as the failure keeps it; only the failure's sentence is held back.
+    const kept = { text: false };
+    set((s) => ({
+      setAside: null,
+      turns: withLast(s.turns, (t) => {
+        const parts = keepStreamedText(t.parts, serverText);
+        kept.text = parts !== null;
+        return { ...t, parts: (parts ?? t.parts).filter((p) => !p.partial) };
+      }),
+    }));
+    persistCurrentSession();
+    // The wait's own timer is its name: only the wait still held when its timer fires may send.
+    const timer = setTimeout(() => fireAutoRetry(timer), wait);
+    autoRetry = { exec, count, waiting: { timer, since, show: () => show(kept) } };
+    return true;
+  }
+
+  /** Call off Auto's retry that is waiting to go, if there is one. Returns how to show the failure it held back. */
+  function cancelAutoRetry(): (() => void) | null {
+    const waiting = autoRetry?.waiting ?? null;
+    if (!waiting || !autoRetry) return null;
+    clearTimeout(waiting.timer);
+    autoRetry.waiting = null;
+    return waiting.show;
+  }
+
+  /** Auto's retry goes now, unless something called it off while it waited. The commit point: what changed during the
+   *  wait is read here, right before the round is sent again (sendPrepared's last check before the bytes leave follows),
+   *  and the cap is checked and the count raised by one in the same step as the send.
+   *  Each way out leaves the person a chat they can act on: what called the retry off ended the turn, or the failure is
+   *  shown with its Try again; a turn is never left running with nothing to come. */
+  function fireAutoRetry(timer: ReturnType<typeof setTimeout>): void {
+    const held = autoRetry;
+    // Called off (Stop, Ask, another chat or project, the app closing), and what called it off already ended the turn;
+    // or replaced by a newer failure's wait, or cleared when a round answered. Either way, nothing at all.
+    if (held?.waiting?.timer !== timer) return;
+    const { show, since } = held.waiting;
+    held.waiting = null;
+    const { exec } = held;
+    // Stopped, or put away: the turn is over, and its failure must never land on what the chat shows now.
+    if (exec !== currentExec || exec.stopped) return;
+    const { projectId } = get();
+    // Anything else that keeps the round from going by itself shows the failure as it would have shown at once.
+    if (!projectId || !runsByItself() || held.count >= AUTO_RETRIES) return show();
+    const attempt = ++held.count; // it goes: only now is it one of the turn's retries, and never a 4th
+    void sendRoundAgain(exec, projectId, () =>
+      useLiveWait.getState().retrying({ attempt, of: AUTO_RETRIES, since }),
+    ).catch((e) => captureError(e, { phase: "turn.auto_retry" }));
+  }
+
+  /** Send the round that failed again, exactly as it was, as a new attempt of its turn: Try again, and Auto's retry
+   *  (art-daddy/backlog#899). `starting` runs as the attempt starts. */
+  async function sendRoundAgain(
+    exec: TurnExecution,
+    projectId: string,
+    starting?: () => void,
+  ): Promise<void> {
+    // A second go at the same turn is its own record: the first ended in its failure.
+    const telemetry = new TurnTelemetry(exec.telemetry.turnId, turnLabels(projectId));
+    exec.telemetry = telemetry;
+    telemetry.start({
+      trigger: "retry",
+      mode: get().mode,
+      effort: get().effort,
+      attachments: 0,
+    });
+    // The failed attempt is replaced by the new one: its sentence is gone from the turn (the failure itself
+    // stays in the report context), so a success does not leave an error above it. An answer that stopped part-way and
+    // was paid for is the exception, its text and its card: they stay in the turn, and in its file, until the new
+    // attempt's answer takes their place (apply), and an attempt that ends without one leaves them where they were
+    // (finishTurn). Meanwhile they are out of view as before (setAside). The text is never part of what the model is
+    // sent (store/chatTranscript.ts).
+    set((s) => ({
+      canRetry: false,
+      setAside: s.turns.length ? { turnId: s.turns[s.turns.length - 1].id, text: false } : null,
+      turns: withLast(s.turns, (t) => ({
+        ...t,
+        status: "streaming",
+        parts: t.parts.filter((p) => p.kind !== "error" || isPaidPartial(p)),
+      })),
+    }));
+    rearm(exec);
+    await runTurn(exec, () => {
+      starting?.();
+      return currentRunner!.retry();
+    });
+  }
+
   return {
     projectId: null,
     transcriptId: null,
@@ -1681,6 +1861,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       set(p);
       // What the chat's server can do is known per model: a new model may answer from a server that can compact.
       if (p.model !== undefined) set({ compactBlocked: compactBlockedNow() });
+      // Ask tries nothing again by itself: a retry Auto is waiting to send is called off, and the failure it held back is
+      // shown as Ask shows it, with Try again (art-daddy/backlog#899).
+      if (p.mode !== undefined && p.mode !== "autopilot") cancelAutoRetry()?.();
     },
 
     notePrice: (callId, credits) => {
@@ -1854,7 +2037,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       const { turns } = get();
       const ed = useEditor.getState();
       const clientOwned = Boolean(ed.store) && ed.projectId === projectId;
-      const mentions = pendingMentions;
+      // The marks the person picked belong to the message they are writing. A message of the app's own (Continue, a
+      // finished job's wake) is not that message: it goes without them and leaves them with the draft.
+      const mentions = opts?.system ? [] : pendingMentions;
       const turn: Turn = {
         id: crypto.randomUUID(),
         userText: text,
@@ -1873,7 +2058,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         // The person moved on: a card that was waiting is not, and a reopened chat's note has been read.
         approvalNote: null,
         waitedNote: null,
-        pendingMentions: [],
+        ...(opts?.system ? {} : { pendingMentions: [] }),
         streaming: true,
         error: null,
         compactionNote: null,
@@ -2043,6 +2228,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       const { projectId, streaming, closing } = get();
       if (!projectId || streaming || closing || !jobs.length) return;
       await get().send(jobWakePrompt(jobs), [], { system: true });
+    },
+
+    continueReply: async () => {
+      // The same way in as a finished job's wake: a message of the app's own, so the chat shows a note, never these
+      // words as the person's. It carries what earlier turns still owe, as every message does, and runs no call again.
+      if (get().pending?.length || !turnToContinue(get().turns)) return;
+      await get().send(CONTINUE_PROMPT, [], { system: true });
     },
 
     approve: async (callId) => {
@@ -2244,6 +2436,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         awareness.reset();
         const store = ed.store;
         await withProjectLock(store.projectDir, () => persistSession(store, chatSnapshot()));
+        // A message of the app's own (a finished job's wake, "Continue") is never the person's to send again: its words
+        // are the agent's, and a composer must not offer them as theirs.
+        if (turns[i].system) return null;
         return { text: turns[i].userText, attachments: turns[i].attachments };
       });
     },
@@ -2479,6 +2674,9 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
     },
 
     stop: async () => {
+      // A retry Auto is waiting to send goes with the turn: nothing more is sent (art-daddy/backlog#899).
+      // Its count stays with the turn (only a round that answers starts it again): a Try again after Stop buys no 4th.
+      cancelAutoRetry();
       // Stop stops everything: a compaction asked for by hand, and the turn, running or waiting for an answer.
       const op = compactOp;
       op?.controller.abort();
@@ -2527,32 +2725,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       if (!projectId || streaming || closing || switching || !canRetry) return;
       if (!currentRunner || !currentExec) return;
       if (!currentRunner.canRetry) return;
-      // A second go at the same turn is its own record: the first ended in its failure.
-      const telemetry = new TurnTelemetry(currentExec.telemetry.turnId, turnLabels(projectId));
-      currentExec.telemetry = telemetry;
-      telemetry.start({
-        trigger: "retry",
-        mode: get().mode,
-        effort: get().effort,
-        attachments: 0,
-      });
-      // The failed attempt is replaced by the new one: its sentence is gone from the turn (the failure itself
-      // stays in the report context), so a success does not leave an error above it. An answer that stopped part-way and
-      // was paid for is the exception, its text and its card: they stay in the turn, and in its file, until the new
-      // attempt's answer takes their place (apply), and an attempt that ends without one leaves them where they were
-      // (finishTurn). Meanwhile they are out of view as before (setAside). The text is never part of what the model is
-      // sent (store/chatTranscript.ts).
-      set((s) => ({
-        canRetry: false,
-        setAside: s.turns.length ? { turnId: s.turns[s.turns.length - 1].id, text: false } : null,
-        turns: withLast(s.turns, (t) => ({
-          ...t,
-          status: "streaming",
-          parts: t.parts.filter((p) => p.kind !== "error" || isPaidPartial(p)),
-        })),
-      }));
-      rearm(currentExec);
-      await runTurn(currentExec, () => currentRunner!.retry());
+      await sendRoundAgain(currentExec, projectId);
     },
 
     compactNow: async (focus) => {

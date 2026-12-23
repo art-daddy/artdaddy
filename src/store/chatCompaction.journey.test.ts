@@ -17,7 +17,7 @@
 //     of round; the card when Stop is pressed or it is refused again; when a model call of it ran and was charged, no
 //     second request, the text shown stays and the card says what it cost.
 import fc from "fast-check";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Any = any;
@@ -70,9 +70,11 @@ import {
   utf8Length,
 } from "../agent/compaction";
 import { chatCredits } from "../agent/contextWindow";
+import { CONTINUE_PROMPT, turnToContinue } from "../agent/cutReply";
 import { RoundHttpError } from "../agent/failureCopy";
 import type { TranscriptPart } from "../api/types";
 import { TooLongNotice } from "../components/TooLongCard";
+import { buildPlayheadMention } from "../timeline/mentions";
 import { render } from "@testing-library/react";
 import { createElement } from "react";
 import { resetHistoryModeSupport, useChat } from "./chat";
@@ -228,10 +230,11 @@ beforeEach(() => {
       journey.log.push("round");
       const next = script.shift();
       if (!next) throw new Error("the script ran out of rounds");
-      // An answer the server refused as an HTTP error; or text it streamed before its result frame.
-      if (next.throws) throw next.throws;
-      const { deltas, ...answer } = next as { deltas?: string[] };
+      // Text the server streamed before its result frame; then that frame, or the error the stream throws instead (an
+      // HTTP refusal before anything was streamed, or a stream that broke after its words).
+      const { deltas, throws, ...answer } = next as { deltas?: string[]; throws?: unknown };
       for (const text of deltas ?? []) onDelta?.({ kind: "text", text });
+      if (throws) throw throws;
       return deltas ? answer : next;
     },
   );
@@ -253,6 +256,7 @@ beforeEach(() => {
     providerSnapshot: null,
     streaming: false,
     pending: null,
+    pendingMentions: [],
     closing: false,
     switching: false,
     error: null,
@@ -1405,6 +1409,8 @@ describe("on every kind of round", () => {
   });
 
   it("the round after Try again", async () => {
+    // Ask: the failure shows at once, with Try again (Auto sends it again by itself, art-daddy/backlog#899).
+    useChat.setState({ mode: "default" });
     await lastCounted77();
     script = [failedRound];
     await useChat.getState().send("Add a title that says Winter Blend.");
@@ -1487,34 +1493,40 @@ describe("a round refused as too long after its model call ran (charged)", () =>
 // dropped connection or an error then saved the chat with neither, and the reopened chat had neither. Only an answer of
 // a later attempt of the round (its text, or a tool call) may take their place. Until one arrives, every copy of the
 // chat written holds them, and an attempt that ends without one leaves them where they were.
+type Saved = { requests: Array<{ id: string; response?: TranscriptPart[] }> };
+
+/** Every copy of the open chat written to its file, oldest first: each replaces the one before, so whichever was last
+ *  when the app stopped is the chat a reopen finds. */
+function writes(): Saved[] {
+  return [persistSessionSoon, persistSession, persistSessionNow]
+    .flatMap((fn) => {
+      const mock = (fn as Any).mock;
+      return mock.calls.map((call: Any[], i: number) => ({
+        at: mock.invocationCallOrder[i] as number,
+        saved: call[1] as Saved,
+      }));
+    })
+    .sort((a: { at: number }, b: { at: number }) => a.at - b.at)
+    .map((w: { saved: Saved }) => JSON.parse(JSON.stringify(w.saved)) as Saved);
+}
+const savedTurn = (saved: Saved | undefined, id: string) =>
+  saved?.requests.find((r) => r.id === id)?.response ?? [];
+const turnNow = (id: string) => useChat.getState().turns.find((t) => t.id === id)?.parts ?? [];
+/** What the chat shows of a turn now (components/ChatView.tsx shows exactly this). */
+const onScreen = (id: string) => {
+  const turn = useChat.getState().turns.find((t) => t.id === id);
+  return turn ? shownParts(turn, useChat.getState().setAside) : [];
+};
+const texts = (parts: readonly TranscriptPart[]) =>
+  parts.filter((p) => p.kind === "text" && !p.partial).map((p) => p.text);
+
+/** Close the chat and open it again from the last copy written. */
+async function reopenLast(): Promise<void> {
+  (loadClientSession as Any).mockResolvedValue({ ...writes().at(-1), providerSnapshot: null });
+  await useChat.getState().load("p1");
+}
+
 describe("an answer that stopped part-way and was paid for, while the round is tried again", () => {
-  type Saved = { requests: Array<{ id: string; response?: TranscriptPart[] }> };
-
-  /** Every copy of the open chat written to its file, oldest first: each replaces the one before, so whichever was last
-   *  when the app stopped is the chat a reopen finds. */
-  function writes(): Saved[] {
-    return [persistSessionSoon, persistSession, persistSessionNow]
-      .flatMap((fn) => {
-        const mock = (fn as Any).mock;
-        return mock.calls.map((call: Any[], i: number) => ({
-          at: mock.invocationCallOrder[i] as number,
-          saved: call[1] as Saved,
-        }));
-      })
-      .sort((a: { at: number }, b: { at: number }) => a.at - b.at)
-      .map((w: { saved: Saved }) => JSON.parse(JSON.stringify(w.saved)) as Saved);
-  }
-  const savedTurn = (saved: Saved | undefined, id: string) =>
-    saved?.requests.find((r) => r.id === id)?.response ?? [];
-  const turnNow = (id: string) => useChat.getState().turns.find((t) => t.id === id)?.parts ?? [];
-  /** What the chat shows of a turn now (components/ChatView.tsx shows exactly this). */
-  const onScreen = (id: string) => {
-    const turn = useChat.getState().turns.find((t) => t.id === id);
-    return turn ? shownParts(turn, useChat.getState().setAside) : [];
-  };
-  const texts = (parts: readonly TranscriptPart[]) =>
-    parts.filter((p) => p.kind === "text" && !p.partial).map((p) => p.text);
-
   /** The answer the stream showed before its round stopped part-way, whole, and its card saying what it cost. */
   function holdsPaidAnswer(parts: readonly TranscriptPart[], where: string): void {
     expect(texts(parts), `${where}: the text that stopped part-way`).toContain(SHOWN.join(""));
@@ -1523,12 +1535,6 @@ describe("an answer that stopped part-way and was paid for, while the round is t
     const text = cardText(card);
     expect(text).toMatch(/stopped part-way/);
     expect(text).toMatch(/2\.35 credits/);
-  }
-
-  /** Close the chat and open it again from the last copy written. */
-  async function reopenLast(): Promise<void> {
-    (loadClientSession as Any).mockResolvedValue({ ...writes().at(-1), providerSnapshot: null });
-    await useChat.getState().load("p1");
   }
 
   /** The paid answer is in the chat and on screen, in every copy of the chat written from `from` on, and in the chat
@@ -1674,6 +1680,7 @@ describe("an answer that stopped part-way and was paid for, while the round is t
   });
 
   it("is still in the chat, its file and the reopened chat after the connection drops before the answer sent again ends", async () => {
+    useChat.setState({ mode: "default" }); // Ask: the failure shows at once (Auto would send it again, backlog#899)
     const { turnId, from } = await paidAnswer();
     sentAgain(REPLACEMENT.slice(0, 1), dropped());
     await useChat.getState().compactAndRetry();
@@ -1708,6 +1715,27 @@ describe("an answer that stopped part-way and was paid for, while the round is t
     await reopenLast();
     expect(texts(turnNow(turnId))).toEqual([answer]);
     expect(turnNow(turnId).some(isTooLongPart)).toBe(false);
+  });
+
+  // art-daddy/Akaru#70, review blocker 3: a reply cut at its length limit after the server's last continuation is not a
+  // whole answer, so it does not take the place of the paid one. The turn holds both: each was read and paid for.
+  it("is kept beside an answer sent again that was cut at its length limit: only a whole answer takes its place", async () => {
+    const { turnId, from } = await paidAnswer();
+    const CAPPED = ["The whole plan: the hook, ", "then three beats, each"];
+    sentAgain(CAPPED, {
+      ...textRound(CAPPED.join(""), 60_000),
+      finish_reason: "max_output_tokens",
+    });
+    await useChat.getState().compactAndRetry();
+
+    expect(lastTurn().status).toBe("done");
+    expect(texts(turnNow(turnId))).toEqual([SHOWN.join(""), CAPPED.join("")]);
+    await keptEverywhere(turnId, from);
+    expect(turnNow(turnId).at(-1)).toEqual({
+      kind: "text",
+      text: CAPPED.join(""),
+      finish_reason: "max_output_tokens",
+    });
   });
 
   it("is kept, and nothing is sent, when Stop ends the compaction of Compact and retry", async () => {
@@ -1764,10 +1792,41 @@ describe("an answer that stopped part-way and was paid for, while the round is t
   });
 
   it("is kept when the answer sent again ends in an error from the AI service", async () => {
+    useChat.setState({ mode: "default" }); // Ask: the failure shows at once (Auto would send it again, backlog#899)
     const { turnId, from } = await paidAnswer();
     sentAgain(REPLACEMENT.slice(0, 1), failedRound);
     await useChat.getState().compactAndRetry();
 
+    expect(lastTurn().status).toBe("error");
+    expect(lastTurn().parts.at(-1)).toMatchObject({
+      kind: "error",
+      error: "The AI service had a problem.",
+    });
+    await keptEverywhere(turnId, from);
+  });
+
+  // art-daddy/backlog#899: Auto sends the round again by itself, up to 3 times, 2, 5 and 10 s after each failure.
+  it("is kept, and back in view while Auto waits to send the answer again, when every attempt fails", async () => {
+    const { turnId, from } = await paidAnswer();
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      sentAgain(REPLACEMENT.slice(0, 1), failedRound);
+      script = [failedRound, failedRound, failedRound, textRound("never", 60_000)];
+      const sent = rounds.length;
+      await useChat.getState().compactAndRetry();
+      expect(rounds).toHaveLength(sent + 1);
+
+      // Waiting: no attempt runs, so the paid answer is in view again; the failure is not shown, and the turn still runs.
+      expect(lastTurn().status).toBe("streaming");
+      expect(lastTurn().parts.filter((p) => p.kind === "error" && !isTooLongPart(p))).toEqual([]);
+      holdsPaidAnswer(onScreen(turnId), "on screen while Auto waits");
+      for (const waited of [2_000, 5_000, 10_000]) await vi.advanceTimersByTimeAsync(waited);
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(rounds).toHaveLength(sent + 4);
+      expect(compactions()).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
     expect(lastTurn().status).toBe("error");
     expect(lastTurn().parts.at(-1)).toMatchObject({
       kind: "error",
@@ -1828,6 +1887,7 @@ describe("an answer that stopped part-way and was paid for, while the round is t
   });
 
   it("is kept by Undo after the answer sent again failed: Undo of the compaction, then Undo and Redo of the message", async () => {
+    useChat.setState({ mode: "default" }); // Ask: the failure shows at once (Auto would send it again, backlog#899)
     const { turnId, from } = await paidAnswer();
     sentAgain(REPLACEMENT.slice(0, 1), dropped());
     await useChat.getState().compactAndRetry();
@@ -1841,6 +1901,299 @@ describe("an answer that stopped part-way and was paid for, while the round is t
     expect(useChat.getState().turns.find((t) => t.id === turnId)?.undone).toBe(false);
     await keptEverywhere(turnId, from);
   });
+});
+
+// art-daddy/Akaru#70, review blockers 1 and 2 (art-daddy/backlog#628): a round that ends WITHOUT an answer keeps the text
+// its stream showed, whatever ended it, on screen, in every copy of the chat written and in the chat reopened. The
+// server's copy of that text (`final_text` of the frame that ended the round) is kept instead when it is longer: some of
+// what it streamed never reached the app. An older server's frame says "": the app keeps what it showed. And a reply cut
+// at its length limit after the server's last continuation (finish_reason "max_output_tokens", art-daddy/backlog#627)
+// stays the turn's answer, saying it was cut.
+describe("the text a round showed before it ended without a whole answer", () => {
+  const WORDS = ["Here is the cut: open on ", "her line about the launch"];
+  const SAID = WORDS.join("");
+
+  /** The frame that ends a round in an error, carrying the server's copy of the text shown (an older server's is ""). */
+  const errorFrame = (error_code: string, final_text: string) => ({
+    kind: "error",
+    pending_calls: [],
+    final_text,
+    error: "The AI service had a problem.",
+    ...(error_code ? { error_code } : {}),
+    finish_reason: "",
+    usage: {},
+    provider_snapshot: {},
+    history_mode: "client",
+  });
+
+  /** The turn ended in an error and holds `text` as what its round showed: in the chat, on screen, in the last copy
+   *  written and in the chat reopened from it. */
+  async function keeps(text: string): Promise<void> {
+    const id = lastTurn().id;
+    expect(lastTurn().status).toBe("error");
+    expect(lastTurn().parts.at(-1)?.kind).toBe("error");
+    expect(texts(turnNow(id)), "the chat").toEqual([text]);
+    expect(texts(onScreen(id)), "on screen").toEqual([text]);
+    expect(texts(savedTurn(writes().at(-1), id)), "the last copy written").toEqual([text]);
+    await reopenLast();
+    expect(lastTurn().status).toBe("error");
+    expect(texts(turnNow(id)), "the reopened chat").toEqual([text]);
+    expect(texts(onScreen(id)), "on screen in the reopened chat").toEqual([text]);
+  }
+
+  // Ask: a failure shows at once, as these check (Auto first sends the round again by itself, art-daddy/backlog#899;
+  // store/chatAutoRetry.test.ts).
+  beforeEach(() => {
+    useChat.setState({ mode: "default" });
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it.each([
+    ["provider_unavailable", "a failed continuation"],
+    ["provider_timeout", "a cut stream the server could not finish"],
+    ["provider_busy", "a busy provider"],
+    ["", "an unexpected server failure"],
+  ])("keeps it when the round ends in an error frame %s (%s)", async (code) => {
+    script = [{ ...errorFrame(code, SAID), deltas: WORDS }];
+    await useChat.getState().send("Cut the teaser.");
+    await keeps(SAID);
+  });
+
+  it("keeps the server's copy when it is longer than what reached the app", async () => {
+    const whole = `${SAID}, then the logo.`;
+    script = [{ ...errorFrame("provider_timeout", whole), deltas: WORDS.slice(0, 1) }];
+    await useChat.getState().send("Cut the teaser.");
+    await keeps(whole);
+  });
+
+  it.each([
+    ["shorter", WORDS[0]],
+    ["empty, as an older server sends it", ""],
+    ["longer but in other words", `Open on the logo, then ${SAID}`],
+  ])("keeps the app's own words when the server's copy is %s", async (_how, copy) => {
+    script = [{ ...errorFrame("provider_unavailable", copy), deltas: WORDS }];
+    await useChat.getState().send("Cut the teaser.");
+    await keeps(SAID);
+  });
+
+  it.each([
+    [
+      "the stream ends before its result frame",
+      () => new Error("the inference stream ended without a result"),
+    ],
+    ["the connection fails", () => new TypeError("Failed to fetch")],
+  ])("keeps it when %s", async (_how, failure) => {
+    script = [{ deltas: WORDS, throws: failure() }];
+    await useChat.getState().send("Cut the teaser.");
+    await keeps(SAID);
+  });
+
+  /** The next round is read by the REAL stream reader (agent/api.ts) from these frames, as `/inference/stream` sends
+   *  them. Every other request the app makes is answered with an empty body. */
+  async function streamedByServer(frames: Array<[string, unknown]>): Promise<void> {
+    const real = await vi.importActual<typeof import("../agent/api")>("../agent/api");
+    const body = frames.map(([e, d]) => `event: ${e}\ndata: ${JSON.stringify(d)}\n\n`).join("");
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: unknown) =>
+        String(url).endsWith("/inference/stream")
+          ? new Response(new TextEncoder().encode(body), {
+              status: 200,
+              headers: { "Content-Type": "text/event-stream" },
+            })
+          : new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } }),
+      ),
+    );
+    (inferRoundStreaming as Any).mockImplementationOnce(async (sent: Body, ...rest: Any[]) => {
+      rounds.push(JSON.parse(JSON.stringify(sent)));
+      journey.log.push("round");
+      return (real.inferRoundStreaming as Any)(sent, ...rest);
+    });
+  }
+
+  it.each([
+    ["the server's copy, longer than what reached the app", SAID, WORDS.slice(0, 1), SAID],
+    ["the app's own words, when an older server's copy is empty", "", WORDS.slice(0, 1), WORDS[0]],
+  ])(
+    "keeps it when the credit wall stops the round part-way: %s",
+    async (_what, copy, arrived, kept) => {
+      const detail = { error: "credit_limit_reached", scope: "user", used: 101, limit: 100 };
+      await streamedByServer([
+        ...arrived.map((text): [string, unknown] => ["delta", { kind: "text", text }]),
+        [
+          "result",
+          { ...errorFrame("", copy), error: "credit limit reached", credit_limit: detail },
+        ],
+      ]);
+      await useChat.getState().send("Cut the teaser.");
+      expect(lastTurn().parts.at(-1)).toMatchObject({ kind: "error", code: "credit_limit" });
+      await keeps(kept);
+    },
+  );
+
+  it("is left out of what Try again sends, and gives way to the answer that comes", async () => {
+    script = [{ ...errorFrame("provider_unavailable", SAID), deltas: WORDS }];
+    await useChat.getState().send("Cut the teaser.");
+    const id = lastTurn().id;
+    expect(useChat.getState().canRetry).toBe(true);
+    const answer = "The cut: her line about the launch, then the logo.";
+    script = [textRound(answer, 60_000)];
+    await useChat.getState().retry();
+
+    expect(JSON.stringify(rounds.at(-1)?.transcript.requests ?? [])).not.toContain(WORDS[1]);
+    expect(lastTurn().status).toBe("done");
+    expect(texts(turnNow(id))).toEqual([answer]);
+    expect(texts(savedTurn(writes().at(-1), id))).toEqual([answer]);
+  });
+
+  it("keeps a reply cut at its length limit as the turn's answer, saying so through a reopen, and sends it as the reply", async () => {
+    const capped = "The whole plan: the hook, then three beats, each";
+    script = [{ ...textRound(capped, 60_000), finish_reason: "max_output_tokens" }];
+    await useChat.getState().send("Plan the teaser.");
+    const id = lastTurn().id;
+    const cut = { kind: "text", text: capped, finish_reason: "max_output_tokens" };
+    expect(lastTurn().status).toBe("done");
+    expect(turnNow(id).at(-1)).toEqual(cut);
+    await reopenLast();
+    expect(lastTurn().status).toBe("done");
+    expect(turnNow(id).at(-1)).toEqual(cut);
+
+    script = [textRound("Here is the rest.", 60_000)];
+    await useChat.getState().send("Go on.");
+    const sent = rounds.at(-1)?.transcript.requests.find((r) => r.id === id);
+    expect(sent?.response).toContainEqual(expect.objectContaining({ kind: "text", text: capped }));
+  });
+
+  it.each([["stop"], [""], [undefined]])(
+    "takes a reply that does not say it was cut (finish_reason %j, as an older server sends) as the whole answer, as always",
+    async (finish_reason) => {
+      script = [{ ...textRound("Done.", 60_000), finish_reason }];
+      await useChat.getState().send("Plan the teaser.");
+      expect(lastTurn().status).toBe("done");
+      expect(lastTurn().parts.at(-1)).toEqual({ kind: "text", text: "Done." });
+    },
+  );
+});
+
+// art-daddy/backlog#70: "Continue" under a reply cut at its length limit. The app asks the agent, in a message of its own,
+// to carry on: one new round, which the server admits like any message, holding the cut reply; nothing already handed out
+// (a tool call that ran) is sent or run again (art-daddy/artdaddy#238), and the person's own words are never invented.
+describe("Continue under a reply cut at its length limit", () => {
+  const CAPPED = "The whole plan: the hook, then three beats, each";
+  const REST = " with its own title card, then the logo.";
+
+  /** A message whose first step adds a title and whose answer the server cut at its length limit. Its turn. */
+  async function cutAfterATool(): Promise<string> {
+    script = [
+      toolRound("c1", "add_text_clips", { text: "Winter Blend" }, 60_000),
+      { ...textRound(CAPPED, 61_000), finish_reason: "max_output_tokens" },
+    ];
+    await useChat.getState().send("Add the title, then plan the teaser.");
+    expect(journey.log.filter((e) => e === "tool add_text_clips")).toHaveLength(1);
+    expect(turnToContinue(useChat.getState().turns)?.id).toBe(lastTurn().id);
+    return lastTurn().id;
+  }
+
+  it("carries on in one new round that holds the cut reply, in the app's words, running nothing again", async () => {
+    const cutId = await cutAfterATool();
+    const mark = journey.log.length;
+    script = [textRound(REST, 62_000)];
+    await useChat.getState().continueReply();
+
+    expect(since(mark)).toEqual(["round"]);
+    const sent = rounds.at(-1)!;
+    expect(sent.round_input.user_text).toContain(CONTINUE_PROMPT);
+    expect(sent.round_input.tool_results ?? []).toEqual([]);
+    const cut = sent.transcript.requests.find((r) => r.id === cutId);
+    expect(cut?.response).toContainEqual(
+      expect.objectContaining({ kind: "text", text: CAPPED, finish_reason: "max_output_tokens" }),
+    );
+    // The chat shows the app's note and the rest of the reply; the file says the app wrote the message.
+    const turn = lastTurn();
+    expect(turn).toMatchObject({ system: true, userText: CONTINUE_PROMPT, status: "done" });
+    expect(texts(turn.parts)).toEqual([REST]);
+    const saved = writes().at(-1) as Any;
+    expect(saved.requests.at(-1).message).toMatchObject({ text: CONTINUE_PROMPT, from_app: true });
+    expect(turnToContinue(useChat.getState().turns)).toBeNull();
+    await reopenLast();
+    expect(lastTurn()).toMatchObject({ system: true, userText: CONTINUE_PROMPT });
+    expect(turnToContinue(useChat.getState().turns)).toBeNull();
+  });
+
+  it("sends one round for a second press while the first runs", async () => {
+    await cutAfterATool();
+    const mark = journey.log.length;
+    script = [textRound(REST, 62_000)];
+    await Promise.all([useChat.getState().continueReply(), useChat.getState().continueReply()]);
+    expect(since(mark)).toEqual(["round"]);
+    expect(useChat.getState().turns.filter((t) => t.userText === CONTINUE_PROMPT)).toHaveLength(1);
+  });
+
+  it("is offered again after a restart, and sends nothing when the newest reply is not a cut one", async () => {
+    await cutAfterATool();
+    await reopenLast();
+    expect(turnToContinue(useChat.getState().turns)?.id).toBe(lastTurn().id);
+    // The person wrote something else instead: the cut reply is no longer the newest, and Continue does nothing.
+    script = [textRound("Sure, the music first.", 62_000)];
+    await useChat.getState().send("Do the music first.");
+    const mark = journey.log.length;
+    const before = useChat.getState().turns.length;
+    await useChat.getState().continueReply();
+    expect(since(mark)).toEqual([]);
+    expect(useChat.getState().turns).toHaveLength(before);
+  });
+
+  it("hands nothing to the composer when the turn it started is restored away, and is offered again", async () => {
+    const cutId = await cutAfterATool();
+    script = [textRound(REST, 62_000)];
+    await useChat.getState().continueReply();
+    const continued = lastTurn().id;
+    expect(await useChat.getState().restoreTo(continued, { confirmed: true })).toBeNull();
+    expect(useChat.getState().turns.find((t) => t.id === continued)?.undone).toBe(true);
+    expect(turnToContinue(useChat.getState().turns)?.id).toBe(cutId);
+  });
+
+  // Review round 1 of art-daddy/artdaddy#247, F2: the person marks the playhead for the message they are writing, then
+  // presses Continue, or a job they started finishes and wakes the chat. The app's own message is not theirs: it goes
+  // without the mark, and the mark stays with their draft for the message they send next.
+  it.each([
+    ["Continue", () => useChat.getState().continueReply()],
+    [
+      "a finished job's wake",
+      () =>
+        useChat.getState().resumeForJobs([
+          {
+            id: "j1",
+            tool: "generate_voiceover",
+            label: "the voiceover",
+            status: "done",
+            startedBy: "chat",
+            media_refs: ["media_v2"],
+          },
+        ]),
+    ],
+  ])(
+    "%s leaves the marks the person picked with their draft, for the message they send next",
+    async (_what, appMessage) => {
+      await cutAfterATool();
+      const mark = buildPlayheadMention(120, 30);
+      useChat.getState().addMention(mark);
+      script = [textRound(REST, 62_000), textRound("Trimmed from the mark.", 63_000)];
+
+      await appMessage();
+      expect(rounds.at(-1)!.round_input.user_text).not.toContain(mark.timecode);
+      expect(lastTurn()).toMatchObject({ system: true, status: "done" });
+      expect(lastTurn().mentions).toBeUndefined();
+      expect(useChat.getState().pendingMentions).toEqual([mark]);
+
+      await useChat.getState().send("Trim from the marked frame.");
+      expect(rounds.at(-1)!.round_input.user_text).toContain(mark.timecode);
+      expect(lastTurn().mentions).toEqual([mark]);
+      expect(useChat.getState().pendingMentions).toEqual([]);
+    },
+  );
 });
 
 // The rule under every case above: whatever the server answers, one message costs at most one summary and two requests,
