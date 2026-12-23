@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from "react";
 
-import { getUsage, subscribeUsage } from "../api/usage";
+import { getUsage, subscribeUsage, wordedNow } from "../api/usage";
 import { requestBillingScreen } from "../billing/returnLink";
 import {
   FREE_AI_PAUSED,
@@ -74,7 +74,8 @@ export function usePlansOpen(): boolean {
 /** What a clip whose generation failed for `reason` says of a refusal for credits, where paid plans are open: the case in
  *  the words the other surfaces use (`headline`), and the whole of what the person is told (`told`). The case is the one
  *  the refusal was written for, as the job note and the tool card say it (credit limit reached, free AI paused for
- *  everyone, out of credits), never the case of the moment; or not enough credits for this request. Null for any other
+ *  everyone, out of credits), never the case of the moment; or not enough credits for this request. What the person is
+ *  told is what a refusal made now says, with the way to get more for now (art-daddy/backlog#1001). Null for any other
  *  failure, or where paid plans are closed. */
 export function creditRefusal(
   reason: string | undefined,
@@ -87,7 +88,7 @@ export function creditRefusal(
   const said = notEnough ? NOT_ENOUGH_HEADLINE : (outOfCreditsHeadline(reason) ?? OUT_OF_CREDITS);
   return {
     headline: said === FREE_AI_PAUSED ? PAUSED_HEADLINE : said,
-    told: notEnough ? words : (wordsToSay(reason) ?? said),
+    told: notEnough ? words : (wordsToSay(wordedNow(reason)) ?? said),
   };
 }
 
