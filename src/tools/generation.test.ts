@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { CommandRunner } from "./command";
 import type { ClientToolContext } from "./context";
 import { registerGenerationTools } from "./generation";
-import { AUDIO_MODELS, IMAGE_IDS, IMAGE_MODELS, VIDEO_IDS } from "./genModels";
+import { AUDIO_MODELS, DEFAULTS, IMAGE_IDS, IMAGE_MODELS, VIDEO_IDS } from "./genModels";
 import { ClientToolRegistry } from "./registry";
 import { ProjectStoreAccess, joinPath, type FsLike } from "./store";
 
@@ -165,8 +165,8 @@ describe("list_models", () => {
     const kinds = new Set((r.models as Any[]).map((m) => m.kind));
     expect(kinds).toEqual(new Set(["image", "video", "audio"]));
     expect(r.defaults).toEqual({
-      image: "nano-banana-pro",
-      video: "veo-3.1-fast",
+      image: "gpt-image-2.5-sunburst",
+      video: "gemini-omni-1.2-flash",
       tts: "gemini-3.8-flash-tts",
       music: "lyria",
     });
@@ -176,14 +176,20 @@ describe("list_models", () => {
   it("filters to image models when type=image", async () => {
     const r = await runTool("list_models", { type: "image" }, null);
     expect((r.models as Any[]).every((m) => m.kind === "image")).toBe(true);
-    // Derived from the catalog: adding a model shouldn't need this test edited.
-    expect((r.models as Any[]).map((m) => m.id)).toEqual(IMAGE_IDS);
+    // Derived from the catalog: adding a model shouldn't need this test edited. The default comes first.
+    expect((r.models as Any[]).map((m) => m.id)).toEqual([
+      DEFAULTS.image,
+      ...IMAGE_IDS.filter((id) => id !== DEFAULTS.image),
+    ]);
   });
 
   it("filters to video models when type=video", async () => {
     const r = await runTool("list_models", { type: "video" }, null);
     expect((r.models as Any[]).every((m) => m.kind === "video")).toBe(true);
-    expect((r.models as Any[]).map((m) => m.id)).toEqual(VIDEO_IDS);
+    expect((r.models as Any[]).map((m) => m.id)).toEqual([
+      DEFAULTS.video,
+      ...VIDEO_IDS.filter((id) => id !== DEFAULTS.video),
+    ]);
   });
 
   it("filters to audio models when type=audio (upper-cased + padded input)", async () => {
@@ -362,17 +368,66 @@ describe("generate_image — guards & validation", () => {
 
 // ── generate_image: model + param resolution ────────────────────────────────
 describe("generate_image — model & param resolution", () => {
-  it("uses the default model (nano-banana-pro / gemini) and 9:16 aspect", async () => {
+  it("uses the default model (GPT Image 2.5 Sunburst at high quality) and 9:16 with no project open", async () => {
     const r = await runTool("generate_image", { prompt: "a cat" }, ctxWith());
     expect(r.ok).toBe(true);
-    expect(r.model).toBe("nano-banana-pro");
+    expect(r.model).toBe("gpt-image-2.5-sunburst");
     const { name, body } = lastCall();
     expect(name).toBe("generate_image");
-    expect(body.args.provider).toBe("gemini");
-    expect(body.args.backend_id).toBe("gemini-3-pro-image");
+    expect(body.args.provider).toBe("gpt-image");
+    expect(body.args.backend_id).toBe("gpt-image-2.5-sunburst");
     expect(body.args.aspect_ratio).toBe("9:16");
     expect(body.args.count).toBe(1);
     expect(body.args.resolution).toBe("1K"); // defaulted to the model's first so the server enforces aspect (R11-1)
+    // Always sent: the vendor's own default is auto, which may pick its dearest quality.
+    expect(body.args.quality).toBe("high");
+  });
+
+  it("sends a call that names no aspect ratio in the shape nearest the open project's", async () => {
+    for (const [canvas, aspect] of [
+      [{ width: 1920, height: 1080 }, "16:9"],
+      [{ width: 1080, height: 1080 }, "1:1"],
+      [{ width: 1440, height: 1080 }, "16:9"],
+      [{ width: 1080, height: 1440 }, "9:16"],
+      [{ width: 1080, height: 1350 }, "1:1"],
+    ] as const) {
+      const fs = new MockFs();
+      fs.set(joinPath(DIR, "internals/timeline.json"), JSON.stringify({ canvas: { ...canvas, fps: 30 } }));
+      const r = await runTool("generate_image", { prompt: "a cat" }, ctxWith(fs));
+      expect(r.ok, JSON.stringify(canvas)).toBe(true);
+      expect(lastCall().body.args.aspect_ratio, JSON.stringify(canvas)).toBe(aspect);
+      // What was asked for wins over the project's shape.
+      await runTool("generate_image", { prompt: "a cat", aspect_ratio: "9:16" }, ctxWith(fs));
+      expect(lastCall().body.args.aspect_ratio).toBe("9:16");
+    }
+  });
+
+  it("refuses a negative prompt for a model that takes none before anything is spent, and sends one that takes it", async () => {
+    for (const model of ["gpt-image-2.5-sunburst", "gpt-image-1.5", "mai-image-2.7"]) {
+      proxy.mockClear();
+      const r = await runTool(
+        "generate_image",
+        { prompt: "a cat", model, negative_prompt: "text" },
+        ctxWith(),
+      );
+      expect(r.ok, model).toBe(false);
+      expect(String(r.error), model).toContain("say what to leave out in the prompt itself");
+      expect(proxy, model).not.toHaveBeenCalled();
+      // A blank one is no negative prompt.
+      const blank = await runTool(
+        "generate_image",
+        { prompt: "a cat", model, negative_prompt: "  " },
+        ctxWith(),
+      );
+      expect(blank.ok, model).toBe(true);
+      expect(lastCall().body.args.negative_prompt, model).toBeUndefined();
+    }
+    await runTool(
+      "generate_image",
+      { prompt: "a cat", model: "nano-banana-pro", negative_prompt: "text" },
+      ctxWith(),
+    );
+    expect(lastCall().body.args.negative_prompt).toBe("text");
   });
 
   it("passes a valid gemini resolution through as a resolution lever", async () => {
@@ -704,18 +759,45 @@ describe("generate_video — guards & validation", () => {
 
 // ── generate_video: model + param resolution ────────────────────────────────
 describe("generate_video — model & param resolution", () => {
-  it("uses the default model (veo-3.1-fast) with 8s duration + audio on", async () => {
+  it("uses the default model (Gemini Omni 1.2 Flash) with 8s duration + audio on, 9:16 with no project open", async () => {
     videoOk();
     const r = await runTool("generate_video", { prompt: "a dog" }, ctxWith());
     expect(r.ok).toBe(true);
-    expect(r.model).toBe("veo-3.1-fast");
+    expect(r.model).toBe("gemini-omni-1.2-flash");
     const { name, body } = lastCall();
     expect(name).toBe("generate_video");
     expect(body.args.provider).toBe("gemini");
-    expect(body.args.backend_id).toBe("veo-3.1-fast-generate-001");
+    expect(body.args.backend_id).toBe("gemini-omni-1.2-flash");
     expect(body.args.aspect_ratio).toBe("9:16");
     expect(body.args.duration).toBe(8);
     expect(body.args.generate_audio).toBe(true);
+  });
+
+  it("sends a clip that names no aspect ratio in a wide project's shape", async () => {
+    videoOk();
+    const fs = new MockFs();
+    fs.set(
+      joinPath(DIR, "internals/timeline.json"),
+      JSON.stringify({ canvas: { width: 1920, height: 1080, fps: 30 } }),
+    );
+    expect((await runTool("generate_video", { prompt: "a dog" }, ctxWith(fs))).ok).toBe(true);
+    expect(lastCall().body.args.aspect_ratio).toBe("16:9");
+  });
+
+  it("refuses more reference pictures than the model takes, and any on a model with none, before anything is spent", async () => {
+    for (const [model, refs] of [
+      ["veo-3.1", ["a.png", "b.png", "c.png", "d.png"]],
+      ["veo-3.1-lite", ["a.png"]],
+    ] as const) {
+      proxy.mockClear();
+      const r = await runTool(
+        "generate_video",
+        { prompt: "x", model, reference_images: [...refs] },
+        ctxWithFiles(...refs),
+      );
+      expect(r.ok, model).toBe(false);
+      expect(proxy, model).not.toHaveBeenCalled();
+    }
   });
 
   it("forwards resolution, seed, negative_prompt and generate_audio=false", async () => {
@@ -724,6 +806,7 @@ describe("generate_video — model & param resolution", () => {
       "generate_video",
       {
         prompt: "x",
+        model: "veo-3.1-fast",
         resolution: "1080p",
         seed: 7,
         negative_prompt: "shaky",
@@ -831,7 +914,7 @@ describe("generate_video — submission & proxy responses", () => {
     const r = await runTool("generate_video", { prompt: "x" }, ctxWith());
     expect(r.ok).toBe(true);
     expect(r.kind).toBe("video");
-    expect(r.model).toBe("veo-3.1-fast");
+    expect(r.model).toBe(DEFAULTS.video);
     expect(r.status).toBe("generating");
     expect(r.media_ref).toBe("media_gen_0");
     expect(r.path).toBeUndefined(); // the model gets a ref, never a path

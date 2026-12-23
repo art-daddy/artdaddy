@@ -19,14 +19,17 @@ import {
   callPrompt,
   callQuality,
   callResolution,
+  type CanvasShape,
   DEFAULTS,
   imageCount,
   imageReferences,
+  imageRefusal,
   resolveGenModel,
   resolveMusicModel,
   resolveTtsBackend,
   utf8Length,
   videoAudio,
+  videoReferenceRefusal,
   videoReferences,
   videoRefusal,
   videoSeconds,
@@ -82,8 +85,14 @@ function scriptLength(contents: string): number {
 }
 
 /** What the server needs to price this tool call, or null when the call has no price to show: not a generation tool, or one
- *  the tool itself would refuse for its model or its text (nothing would be sent). Never throws: it runs while drawing. */
-export function holdInputs(tool: string, raw: Record<string, unknown>): HoldInputs | null {
+ *  the tool itself would refuse for its model or its text (nothing would be sent). `canvas` is the open project's shape: an
+ *  image call that names no aspect ratio is sent with the one nearest it, which moves its price. Never throws: it runs while
+ *  drawing. */
+export function holdInputs(
+  tool: string,
+  raw: Record<string, unknown>,
+  canvas?: CanvasShape | null,
+): HoldInputs | null {
   if (!GENERATION_TOOLS.has(tool) || !raw || typeof raw !== "object" || Array.isArray(raw))
     return null;
   try {
@@ -104,10 +113,11 @@ export function holdInputs(tool: string, raw: Record<string, unknown>): HoldInpu
           references.length > (m.max_reference_images ?? 0)
         )
           return null;
-        // And a quality or an aspect ratio the model does not offer.
+        // And a quality or an aspect ratio the model does not offer, or a negative prompt it takes none of.
         const quality = callQuality(m, args.quality);
-        const aspect = callAspect(args.aspect_ratio);
+        const aspect = callAspect(m, args.aspect_ratio, canvas);
         if (quality === null || (aspect && !m.aspect_ratios.includes(aspect))) return null;
+        if (imageRefusal(m, args.negative_prompt)) return null;
         return {
           proxy: "generate_image",
           args: {
@@ -128,10 +138,10 @@ export function holdInputs(tool: string, raw: Record<string, unknown>): HoldInpu
         if (resolution === null) return null;
         // A silent clip from a model that always makes its sound, or a negative prompt for one that takes none: refused too.
         if (videoRefusal(m, args.generate_audio, args.negative_prompt)) return null;
-        const seconds = videoSeconds(
-          args.duration,
-          videoReferences(args.reference_images).length > 0,
-        );
+        // And references on a model that takes none, or more than it takes.
+        const references = videoReferences(args.reference_images);
+        if (videoReferenceRefusal(m, references.length)) return null;
+        const seconds = videoSeconds(args.duration, references.length > 0);
         return {
           proxy: "generate_video",
           args: {

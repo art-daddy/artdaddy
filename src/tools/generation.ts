@@ -4,32 +4,35 @@
 import { callAiProxy, toB64 } from "../api/ai";
 import { RateLimitError } from "../api/http";
 import { RATE_LIMITED_TOLD } from "../lib/forThePerson";
+import { openDocumentByDir } from "../project/openDocuments";
+import type { Timeline } from "../timeline/model";
 import type { ClientToolContext } from "./context";
 import {
-  audioModelsInfo,
   callAspect,
   callPrompt,
   callQuality,
   callResolution,
+  type CanvasShape,
   DEFAULTS,
   IMAGE_IDS,
-  IMAGE_MODELS,
   imageCount,
   imageReferences,
-  modelInfo,
+  imageRefusal,
+  listModelsReply,
   resolveGenModel,
   videoAudio,
+  videoReferenceRefusal,
   videoReferences,
   videoRefusal,
   videoSeconds,
   VIDEO_IDS,
-  VIDEO_MODELS,
 } from "./genModels";
 import { encodeImageForGemini } from "./geminiEncode";
 import { submitGeneration } from "./genJobs";
 import { decodeImages, decodeVideo, GeneratedResultError } from "./generationResults";
 import type { ClientToolRegistry } from "./registry";
 import { unresolvedRefError } from "./refState";
+import { INTERNAL_DIR, joinPath } from "./store";
 
 type Result = Record<string, unknown>;
 const NOT_READY: Result = { ok: false, error: "client tool runtime not ready" };
@@ -68,32 +71,34 @@ function withReferenceHint(error: string, provArgs: Record<string, unknown>): st
   );
 }
 
-/** List the available AI generation models + capabilities (ports list_models_tool). */
-function listModels(args: Record<string, unknown>): Result {
-  const kind = String(args.type ?? "")
-    .trim()
-    .toLowerCase();
-  const models: Record<string, unknown>[] = [];
-  if (kind === "" || kind === "image") models.push(...IMAGE_MODELS.map(modelInfo));
-  if (kind === "" || kind === "video") models.push(...VIDEO_MODELS.map(modelInfo));
-  if (kind === "" || kind === "audio") models.push(...audioModelsInfo());
-  return {
-    ok: true,
-    models,
-    defaults: {
-      image: DEFAULTS.image,
-      video: DEFAULTS.video,
-      tts: DEFAULTS.tts,
-      music: DEFAULTS.music,
-    },
-  };
+/** The open project's canvas shape, or null when there is none to read: from the open document when there is one, else from
+ *  timeline.json, read once. A default aspect ratio is not worth a wait, so a read that fails is no project. */
+export async function projectCanvas(ctx: ClientToolContext | null): Promise<CanvasShape | null> {
+  if (!ctx) return null;
+  try {
+    const live = openDocumentByDir(ctx.store.projectDir)?.timeline?.current().canvas;
+    const canvas =
+      live ??
+      (
+        JSON.parse(
+          await ctx.store.readText(joinPath(ctx.store.projectDir, INTERNAL_DIR, "timeline.json")),
+        ) as Partial<Timeline>
+      ).canvas;
+    const width = Number(canvas?.width);
+    const height = Number(canvas?.height);
+    return width > 0 && height > 0 ? { width, height } : null;
+  } catch {
+    return null;
+  }
 }
 
 export function registerGenerationTools(
   registry: ClientToolRegistry,
   getCtx: () => ClientToolContext | null,
 ): void {
-  registry.register("list_models", (args) => listModels(args));
+  registry.register("list_models", async (args) =>
+    listModelsReply(args, await projectCanvas(getCtx())),
+  );
   registry.register("generate_image", (args) => generateImage(getCtx(), args));
   registry.register("generate_video", (args) => generateVideo(getCtx(), args));
 }
@@ -127,9 +132,16 @@ async function generateImage(
     };
   // The approval bar's quote reads the same functions (holdInputs.ts), so the price shown is about the quality and size sent.
   const quality = callQuality(m, args.quality);
-  const aspect = callAspect(args.aspect_ratio);
   if (quality === null)
     return { ok: false, error: `${m.id} quality must be one of ${JSON.stringify(m.qualities)}` };
+  // Not asked: the shape nearest the open project's (the quote reads the editor's canvas, which is this project's).
+  const aspect = callAspect(
+    m,
+    args.aspect_ratio,
+    args.aspect_ratio == null ? await projectCanvas(ctx) : null,
+  );
+  const negativeRefused = imageRefusal(m, args.negative_prompt);
+  if (negativeRefused) return { ok: false, error: negativeRefused };
   // Defaults to the model's first resolution when it HAS a resolution lever and none was given, so the server always sets
   // Gemini's ImageConfig and the requested aspect_ratio is enforced at the API level, not merely as a prompt hint (R11-1).
   // The approval bar's quote reads the same function (holdInputs.ts), so the price shown is about the call sent.
@@ -175,7 +187,9 @@ async function generateImage(
     reference_images: refKeys,
   };
   if (args.seed != null) provArgs.seed = args.seed;
-  if (args.negative_prompt != null) provArgs.negative_prompt = String(args.negative_prompt);
+  // Only a model that takes one gets it: a negative prompt that says something was refused above for any other.
+  if (args.negative_prompt != null && m.supports_negative_prompt)
+    provArgs.negative_prompt = String(args.negative_prompt);
   // Send only the validated LEVERS the generation API accepts (aspect_ratio / resolution
   // / quality); the SERVER maps them to each vendor's native pixel size at the call
   // boundary (other NLEs' client/backend split). The client never computes raw pixels.
@@ -252,8 +266,9 @@ async function generateVideo(
     return { ok: false, error: `${m.id} does not support a start frame (image-to-video)` };
   if (endFrame && !m.supports_end_frame)
     return { ok: false, error: `${m.id} does not support an end frame (interpolation)` };
-  if (refRefs.length && !m.supports_reference_images)
-    return { ok: false, error: `${m.id} does not support reference images` };
+  // The quote refuses the same lists (holdInputs.ts): none on a model without references, none over its cap.
+  const referencesRefused = videoReferenceRefusal(m, refRefs.length);
+  if (referencesRefused) return { ok: false, error: referencesRefused };
   if (endFrame && !startFrame)
     return {
       ok: false,
@@ -273,7 +288,11 @@ async function generateVideo(
       ok: false,
       error: `${m.id} resolution must be one of ${JSON.stringify(m.resolutions)}`,
     };
-  const aspect = String(args.aspect_ratio ?? "9:16");
+  const aspect = callAspect(
+    m,
+    args.aspect_ratio,
+    args.aspect_ratio == null ? await projectCanvas(ctx) : null,
+  );
   if (aspect && !m.aspect_ratios.includes(aspect))
     return {
       ok: false,
@@ -307,7 +326,7 @@ async function generateVideo(
   if (resolution) provArgs.resolution = resolution;
   if (args.seed != null) provArgs.seed = args.seed;
   // A model that takes no negative prompt gets none: a blank one is no prompt, and any other was refused above.
-  if (args.negative_prompt != null && m.supports_negative_prompt !== false)
+  if (args.negative_prompt != null && m.supports_negative_prompt)
     provArgs.negative_prompt = String(args.negative_prompt);
   try {
     for (const { key, abs } of frames) {

@@ -200,7 +200,7 @@ describe.skipIf(skip)(
           "lengths the app offers that the server does not make",
         ).toEqual([]);
         const appRefuses = [
-          ...(m.audio_always ? ["silent"] : []),
+          ...(m.can_be_silent === false ? ["silent"] : []),
           ...(m.supports_negative_prompt === false ? ["negative_prompt"] : []),
         ];
         expect(

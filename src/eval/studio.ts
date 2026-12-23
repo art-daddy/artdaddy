@@ -40,16 +40,17 @@ import { isWebUrl } from "../../scripts/webUrl.mjs";
 import { registerJourneyStubs, type JourneyState } from "./journey";
 import { clipKind } from "../timeline/helpers";
 import {
-  audioModelsInfo,
+  callAspect,
   callResolution,
+  type CanvasShape,
   DEFAULTS,
   IMAGE_IDS,
-  IMAGE_MODELS,
   imageCount,
-  modelInfo,
+  imageRefusal,
+  listModelsReply,
   resolveGenModel,
   VIDEO_IDS,
-  VIDEO_MODELS,
+  videoReferenceRefusal,
   videoReferences,
   videoRefusal,
   videoSeconds,
@@ -606,25 +607,12 @@ async function looksAtFootage(
 // up a model or asks for a size or a list of references the app refuses is told what the app would tell it
 // (studio.generation.test.ts holds both to the app's tool).
 
-/** list_models as the app answers it (tools/generation.ts listModels). */
-export function studioListModels(args: Record<string, unknown>): Record<string, unknown> {
-  const kind = String(args.type ?? "")
-    .trim()
-    .toLowerCase();
-  const models: Record<string, unknown>[] = [];
-  if (kind === "" || kind === "image") models.push(...IMAGE_MODELS.map(modelInfo));
-  if (kind === "" || kind === "video") models.push(...VIDEO_MODELS.map(modelInfo));
-  if (kind === "" || kind === "audio") models.push(...audioModelsInfo());
-  return {
-    ok: true,
-    models,
-    defaults: {
-      image: DEFAULTS.image,
-      video: DEFAULTS.video,
-      tts: DEFAULTS.tts,
-      music: DEFAULTS.music,
-    },
-  };
+/** list_models as the app answers it (genModels.ts listModelsReply), for the case's project shape. */
+export function studioListModels(
+  args: Record<string, unknown>,
+  canvas: CanvasShape | null = null,
+): Record<string, unknown> {
+  return listModelsReply(args, canvas);
 }
 
 /** What the app's generate_image makes of a call before it spends anything (tools/generation.ts generateImage, in its
@@ -653,12 +641,15 @@ export function studioImageCall(
   const quality = args.quality != null ? String(args.quality) : undefined;
   if (quality && m.qualities?.length && !m.qualities.includes(quality))
     return { ok: false, error: `${m.id} quality must be one of ${JSON.stringify(m.qualities)}` };
+  const negativeRefused = imageRefusal(m, args.negative_prompt);
+  if (negativeRefused) return { ok: false, error: negativeRefused };
   if (callResolution(m, args.resolution, true) === null)
     return {
       ok: false,
       error: `${m.id} resolution must be one of ${JSON.stringify(m.resolutions)}`,
     };
-  const aspect = String(args.aspect_ratio ?? "9:16");
+  // A call that names no aspect ratio is sent with one the model makes, whatever the project's shape.
+  const aspect = callAspect(m, args.aspect_ratio);
   if (aspect && !m.aspect_ratios.includes(aspect))
     return {
       ok: false,
@@ -687,8 +678,8 @@ export function studioVideoCall(
     return { ok: false, error: `${m.id} does not support a start frame (image-to-video)` };
   if (endFrame && !m.supports_end_frame)
     return { ok: false, error: `${m.id} does not support an end frame (interpolation)` };
-  if (refs.length && !m.supports_reference_images)
-    return { ok: false, error: `${m.id} does not support reference images` };
+  const referencesRefused = videoReferenceRefusal(m, refs.length);
+  if (referencesRefused) return { ok: false, error: referencesRefused };
   if (endFrame && !startFrame)
     return {
       ok: false,
@@ -706,7 +697,7 @@ export function studioVideoCall(
       ok: false,
       error: `${m.id} resolution must be one of ${JSON.stringify(m.resolutions)}`,
     };
-  const aspect = String(args.aspect_ratio ?? "9:16");
+  const aspect = callAspect(m, args.aspect_ratio);
   if (aspect && !m.aspect_ratios.includes(aspect))
     return {
       ok: false,
@@ -1216,7 +1207,9 @@ export function registerStudioStubs(
   });
 
   // ── generation ────────────────────────────────────────────────────────────
-  registry.register("list_models", async (args) => studioListModels(args ?? {}));
+  registry.register("list_models", async (args) =>
+    studioListModels(args ?? {}, timeline ? (await timeline()).canvas : null),
+  );
 
   // What the studio's own generations made, as the app catalogs it from the moment a generation starts
   // (tools/import.ts registerPendingClip): the library below finds it by id and lists it, and it is in the run's

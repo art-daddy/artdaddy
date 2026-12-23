@@ -260,7 +260,7 @@ function rows(): Row[] {
             ...(resolution === undefined ? {} : { resolution }),
             ...(generate_audio === undefined ? {} : { generate_audio }),
           },
-          !(m.audio_always && generate_audio === false),
+          !(m.can_be_silent === false && generate_audio === false),
         );
       }
     }
@@ -413,12 +413,12 @@ describe("what an image's quote measures is what the server measures", () => {
 describe("a video call its model refuses is quoted as nothing", () => {
   it("a silent clip from a model that always makes its sound, or a negative prompt for one that takes none", async () => {
     const refusing = VIDEO_MODELS.filter(
-      (m) => m.audio_always || m.supports_negative_prompt === false,
+      (m) => m.can_be_silent === false || m.supports_negative_prompt === false,
     );
     expect(refusing.length).toBeGreaterThan(0);
     for (const m of refusing) {
       const refused = [
-        ...(m.audio_always ? [{ generate_audio: false }] : []),
+        ...(m.can_be_silent === false ? [{ generate_audio: false }] : []),
         ...(m.supports_negative_prompt === false ? [{ negative_prompt: "shaky" }] : []),
       ];
       for (const asked of refused) {

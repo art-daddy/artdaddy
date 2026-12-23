@@ -38,7 +38,8 @@ type Any = any;
 const DIR = "C:/proj";
 const LOOKS = ["look-0.png", "look-1.png", "look-2.png", "look-3.png", "look-4.png", "look-5.png"];
 
-/** A project folder holding the reference pictures, and the bytes the (mocked) encoder hands back. */
+/** A project folder holding the reference pictures and the project's timeline (the shape a call that names no aspect ratio
+ *  follows), and the bytes the (mocked) encoder hands back. */
 function projectFs(): FsLike {
   const files = new Set([
     ...LOOKS.map((n) => joinPath(DIR, n)),
@@ -46,7 +47,9 @@ function projectFs(): FsLike {
   ]);
   return {
     exists: async (p) => files.has(joinPath(p)),
-    readTextFile: async () => {
+    readTextFile: async (p) => {
+      if (joinPath(p) === joinPath(DIR, "internals/timeline.json"))
+        return JSON.stringify(timeline([]));
       throw new Error("ENOENT");
     },
     writeTextFile: async () => undefined,
@@ -99,7 +102,7 @@ describe("list_models answers from the app's catalog", () => {
 
   it("lists every image model the app offers, each with its sizes and reference limit", async () => {
     const listed = (await run(studioTools(), "list_models", { type: "image" })).models as Any[];
-    expect(listed.map((m) => m.id)).toEqual(IMAGE_MODELS.map((m) => m.id));
+    expect(listed.map((m) => m.id).sort()).toEqual(IMAGE_MODELS.map((m) => m.id).sort());
     expect(listed.find((m) => m.id === "mai-image-2.7-flash")).toMatchObject({
       resolutions: ["1K", "2K"],
       max_reference_images: 5,

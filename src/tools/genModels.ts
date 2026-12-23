@@ -14,16 +14,34 @@ export interface GenModel {
   durations?: number[];
   resolutions?: string[];
   qualities?: string[];
+  /** The quality a call sends when it asks for none. Only on a model whose server row names one: the server fills the same one
+   *  for an older app that sends none, so the picture and its price do not depend on which app asked. */
+  default_quality?: string;
   max_images?: number;
   supports_start_frame?: boolean;
   supports_end_frame?: boolean;
   supports_reference_images?: boolean;
   max_reference_images?: number;
-  /** A video model that always makes its sound: a call that asks for a silent clip is refused. */
-  audio_always?: boolean;
-  /** False for a video model that takes no negative prompt: a call that names one is refused. */
-  supports_negative_prompt?: boolean;
+  /** What a video model's reference pictures may show, where that is narrower than anything. */
+  reference_images_of?: string;
+  /** Said on every video model: false for one that always makes its sound, so a call that asks for a silent clip is refused.
+   *  Never left out on a video model, so a missing field never has to be read as a yes. */
+  can_be_silent?: boolean;
+  /** Whether the model takes a negative prompt. A call that names one for a model that takes none is refused before anything is
+   *  spent: the agent says what to leave out in the prompt itself. */
+  supports_negative_prompt: boolean;
+  /** What list_models says the model is better at than the others of its kind. */
+  good_for?: string;
+  /** A fact list_models says about the model that no other field carries. */
+  notes?: string;
 }
+
+/** The sizes of a GPT Image model's 4K tier, as the server asks for them (pricing_table.GPT2_SIZES). */
+const GPT_4K_NOTE = "4K is 3840x2160 or 2160x3840; a square is 2880x2880.";
+/** MAI makes a picture from reference pictures at a size of its own choosing. */
+const MAI_REFERENCE_NOTE = "With reference pictures the model picks the size.";
+/** Veo's reference pictures: what the model's reference mode is for. */
+const VEO_REFERENCES_OF = "one person, character or product";
 
 export const IMAGE_MODELS: (GenModel & { max_reference_images: number })[] = [
   {
@@ -36,6 +54,8 @@ export const IMAGE_MODELS: (GenModel & { max_reference_images: number })[] = [
     max_images: 4,
     supports_reference_images: true,
     max_reference_images: 3,
+    // The server writes it into the prompt as "Negative prompt: ...".
+    supports_negative_prompt: true,
   },
   {
     id: "nano-banana-pro",
@@ -48,6 +68,8 @@ export const IMAGE_MODELS: (GenModel & { max_reference_images: number })[] = [
     max_images: 4,
     supports_reference_images: true,
     max_reference_images: 14,
+    supports_negative_prompt: true,
+    good_for: "on-screen text and layout",
   },
   {
     id: "nano-banana-2",
@@ -60,6 +82,7 @@ export const IMAGE_MODELS: (GenModel & { max_reference_images: number })[] = [
     max_images: 4,
     supports_reference_images: true,
     max_reference_images: 14,
+    supports_negative_prompt: true,
   },
   {
     id: "nano-banana-2-lite",
@@ -74,7 +97,10 @@ export const IMAGE_MODELS: (GenModel & { max_reference_images: number })[] = [
     max_images: 4,
     supports_reference_images: true,
     max_reference_images: 1,
+    supports_negative_prompt: true,
+    good_for: "cheaper",
   },
+  // The GPT and MAI models take no negative prompt: the server drops one an older app sends, and refuses it for GPT Image 2.5.
   {
     id: "gpt-image-1.5",
     kind: "image",
@@ -86,6 +112,8 @@ export const IMAGE_MODELS: (GenModel & { max_reference_images: number })[] = [
     max_images: 4,
     supports_reference_images: true,
     max_reference_images: 16,
+    supports_negative_prompt: false,
+    good_for: "on-screen text and layout",
   },
   {
     id: "gpt-image-2",
@@ -99,6 +127,44 @@ export const IMAGE_MODELS: (GenModel & { max_reference_images: number })[] = [
     max_images: 4,
     supports_reference_images: true,
     max_reference_images: 16,
+    supports_negative_prompt: false,
+    good_for: "on-screen text and layout",
+    notes: GPT_4K_NOTE,
+  },
+  // GPT Image 2.5 (Azure, version 2026-09-08). Its quality defaults to high, as the server fills it for an app that sends none.
+  {
+    id: "gpt-image-2.5-sunburst",
+    kind: "image",
+    provider: "gpt-image",
+    backend_id: "gpt-image-2.5-sunburst",
+    label: "GPT Image 2.5 Sunburst",
+    aspect_ratios: ["9:16", "16:9", "1:1"],
+    resolutions: ["1K", "2K", "4K"],
+    qualities: ["low", "medium", "high", "xhigh", "max"],
+    default_quality: "high",
+    max_images: 4,
+    supports_reference_images: true,
+    max_reference_images: 16,
+    supports_negative_prompt: false,
+    good_for: "on-screen text and layout",
+    notes: GPT_4K_NOTE,
+  },
+  {
+    id: "gpt-image-2.5-flare",
+    kind: "image",
+    provider: "gpt-image",
+    backend_id: "gpt-image-2.5-flare",
+    label: "GPT Image 2.5 Flare",
+    aspect_ratios: ["9:16", "16:9", "1:1"],
+    resolutions: ["1K", "2K", "4K"],
+    qualities: ["low", "medium", "high", "xhigh", "max"],
+    default_quality: "high",
+    max_images: 4,
+    supports_reference_images: true,
+    max_reference_images: 16,
+    supports_negative_prompt: false,
+    good_for: "quick",
+    notes: GPT_4K_NOTE,
   },
   {
     id: "mai-image-2.7",
@@ -111,6 +177,8 @@ export const IMAGE_MODELS: (GenModel & { max_reference_images: number })[] = [
     max_images: 4,
     supports_reference_images: true,
     max_reference_images: 5,
+    supports_negative_prompt: false,
+    notes: MAI_REFERENCE_NOTE,
   },
   {
     id: "mai-image-2.7-flash",
@@ -123,6 +191,8 @@ export const IMAGE_MODELS: (GenModel & { max_reference_images: number })[] = [
     max_images: 4,
     supports_reference_images: true,
     max_reference_images: 5,
+    supports_negative_prompt: false,
+    notes: MAI_REFERENCE_NOTE,
   },
 ];
 
@@ -147,6 +217,11 @@ export const VIDEO_MODELS: GenModel[] = [
     supports_start_frame: true,
     supports_end_frame: true,
     supports_reference_images: true,
+    // Up to three pictures of one subject, as the generate_video text said before the limits moved here.
+    max_reference_images: 3,
+    reference_images_of: VEO_REFERENCES_OF,
+    can_be_silent: true,
+    supports_negative_prompt: true,
   },
   {
     id: "veo-3.1-fast",
@@ -160,6 +235,11 @@ export const VIDEO_MODELS: GenModel[] = [
     supports_start_frame: true,
     supports_end_frame: true,
     supports_reference_images: true,
+    max_reference_images: 3,
+    reference_images_of: VEO_REFERENCES_OF,
+    can_be_silent: true,
+    supports_negative_prompt: true,
+    good_for: "cheaper, quicker",
   },
   {
     id: "veo-3.1-lite",
@@ -172,7 +252,10 @@ export const VIDEO_MODELS: GenModel[] = [
     resolutions: ["720p", "1080p"],
     supports_start_frame: true,
     supports_end_frame: true,
-    supports_reference_images: true,
+    // Lite has no reference mode: reference pictures are for Veo 3.1 and 3.1 Fast only (card #816).
+    supports_reference_images: false,
+    can_be_silent: true,
+    supports_negative_prompt: true,
   },
   // Google's successor to Veo (art-daddy/backlog#937). It makes 3 to 15 seconds; the app offers the lengths the tool offers.
   {
@@ -187,7 +270,9 @@ export const VIDEO_MODELS: GenModel[] = [
     supports_start_frame: true,
     supports_end_frame: true,
     supports_reference_images: true,
-    audio_always: true,
+    // The server's own cap (ai_proxy's Omni check).
+    max_reference_images: 10,
+    can_be_silent: false,
     supports_negative_prompt: false,
   },
 ];
@@ -395,24 +480,45 @@ export const TTS_LANGUAGES: string[] = [
   "ur",
 ];
 export const DEFAULT_VOICE = "Charon";
+/** The model of each kind a call uses when it names none. The image default is GPT Image 2.5 Sunburst until 2.6 Sunburst is
+ *  deployed and priced (the scrum master, 23 Dec: one line of data); the video default is Gemini Omni 1.2 Flash. */
 export const DEFAULTS = {
-  image: "nano-banana-pro",
-  video: "veo-3.1-fast",
+  image: "gpt-image-2.5-sunburst",
+  video: "gemini-omni-1.2-flash",
   tts: "gemini-3.8-flash-tts",
   music: "lyria",
 };
 
-/** Per-model capability payload for list_models (ports generation.py _model_info). */
-export function modelInfo(m: GenModel): Record<string, unknown> {
+/** A canvas's shape: what the aspect ratio a call sends by default is chosen from. */
+export interface CanvasShape {
+  width: number;
+  height: number;
+}
+
+/** Per-model capability payload for list_models (ports generation.py _model_info). `canvas` is the open project's, or none:
+ *  the default aspect ratio it reports is the one a call that names none is sent with. */
+export function modelInfo(m: GenModel, canvas?: CanvasShape | null): Record<string, unknown> {
   const info: Record<string, unknown> = {
     id: m.id,
     kind: m.kind,
     label: m.label,
-    aspect_ratios: m.aspect_ratios,
   };
-  if (m.durations?.length) info.durations = m.durations;
-  if (m.resolutions?.length) info.resolutions = m.resolutions;
+  if (DEFAULTS[m.kind] === m.id) info.default = true;
+  if (m.good_for) info.good_for = m.good_for;
+  info.aspect_ratios = m.aspect_ratios;
+  info.default_aspect_ratio = callAspect(m, undefined, canvas);
+  if (m.durations?.length) {
+    info.durations = m.durations;
+    info.default_duration = videoSeconds(undefined, false);
+  }
+  if (m.resolutions?.length) {
+    info.resolutions = m.resolutions;
+    // An image is sent at its first resolution; a video is sent with none, which the provider (and the server's price) reads as
+    // the first.
+    info.default_resolution = m.resolutions[0];
+  }
   if (m.qualities?.length) info.qualities = m.qualities;
+  if (m.default_quality) info.default_quality = m.default_quality;
   if (m.kind === "image") {
     info.max_images = m.max_images;
     info.supports_reference_images = m.supports_reference_images;
@@ -420,11 +526,16 @@ export function modelInfo(m: GenModel): Record<string, unknown> {
   } else {
     info.supports_start_frame = m.supports_start_frame;
     info.supports_end_frame = m.supports_end_frame;
-    info.supports_reference_images = m.supports_reference_images;
-    // Said only by a model they apply to, so a Veo entry reads as it always has.
-    if (m.audio_always) info.audio_always = true;
-    if (m.supports_negative_prompt === false) info.supports_negative_prompt = false;
+    info.supports_reference_images = Boolean(m.supports_reference_images);
+    if (m.supports_reference_images) {
+      info.max_reference_images = m.max_reference_images;
+      if (m.reference_images_of) info.reference_images_of = m.reference_images_of;
+      info.reference_seconds = videoSeconds(undefined, true);
+    }
+    info.can_be_silent = m.can_be_silent !== false;
   }
+  info.supports_negative_prompt = m.supports_negative_prompt;
+  if (m.notes) info.notes = m.notes;
   return info;
 }
 
@@ -439,10 +550,10 @@ export function audioModelsInfo(category?: string): Record<string, unknown>[] {
       category: m.category,
       label: m.label,
     };
+    if (DEFAULTS[m.category as "tts" | "music"] === m.id) info.default = true;
     if (m.category === "tts") {
-      info.voicesSample = Object.keys(TTS_VOICES).sort().slice(0, 3);
-      info.voiceCount = Object.keys(TTS_VOICES).length;
-      info.defaultVoice = DEFAULT_VOICE;
+      info.default_voice = DEFAULT_VOICE;
+      info.voices = { ...TTS_VOICES };
       info.language_detection = "auto";
       info.languages = TTS_LANGUAGES;
     } else if (m.category === "music") {
@@ -453,6 +564,43 @@ export function audioModelsInfo(category?: string): Record<string, unknown>[] {
     out.push(info);
   }
   return out;
+}
+
+/** The models of one kind with its default first, so a caller reading from the top meets it first. */
+function defaultFirst<T extends { id: string }>(models: T[], defaultId: string): T[] {
+  return [
+    ...models.filter((m) => m.id === defaultId),
+    ...models.filter((m) => m.id !== defaultId),
+  ];
+}
+
+/** list_models' reply (ports list_models_tool), for the app's tool and the eval stand-in alike. `canvas` is the open
+ *  project's, or null: each model's default aspect ratio is the one a call that names none is sent with in this project. */
+export function listModelsReply(
+  args: Record<string, unknown>,
+  canvas: CanvasShape | null,
+): Record<string, unknown> {
+  const kind = String(args.type ?? "")
+    .trim()
+    .toLowerCase();
+  const models: Record<string, unknown>[] = [];
+  if (kind === "" || kind === "image")
+    models.push(...defaultFirst(IMAGE_MODELS, DEFAULTS.image).map((m) => modelInfo(m, canvas)));
+  if (kind === "" || kind === "video")
+    models.push(...defaultFirst(VIDEO_MODELS, DEFAULTS.video).map((m) => modelInfo(m, canvas)));
+  if (kind === "" || kind === "audio") models.push(...audioModelsInfo());
+  const shape = canvas ? projectAspectLabel(canvas) : null;
+  return {
+    ok: true,
+    ...(shape ? { project_aspect_ratio: shape } : {}),
+    defaults: {
+      image: DEFAULTS.image,
+      video: DEFAULTS.video,
+      tts: DEFAULTS.tts,
+      music: DEFAULTS.music,
+    },
+    models,
+  };
 }
 
 // ── What a generation call is made of ────────────────────────────────────────────────────────────────────────────
@@ -535,22 +683,90 @@ export function callResolution(
 }
 
 /** The quality a call sends for a model, from what was asked: a string to send, `undefined` to send none (the model has no
- *  quality lever, or none was asked and the vendor's own default applies), or `null` when the model does not offer the quality
- *  asked for, which the tool refuses. */
+ *  quality lever, or none was asked and the model has no default of its own, so the vendor's applies), or `null` when the model
+ *  does not offer the quality asked for, which the tool refuses. A model with a default quality is always sent one. */
 export function callQuality(m: GenModel, requested: unknown): string | undefined | null {
   const asked = requested != null ? String(requested) : undefined;
-  if (!asked || !m.qualities?.length) return undefined;
+  if (!m.qualities?.length) return undefined;
+  if (!asked) return m.default_quality;
   return m.qualities.includes(asked) ? asked : null;
 }
 
-/** The aspect ratio an image call sends: what was asked, else vertical. */
-export function callAspect(requested: unknown): string {
-  return String(requested ?? "9:16");
+/** The width-to-height ratio of an aspect ratio written "W:H" ("16:9", "2.4:1"), or null for anything else. */
+function ratioOf(label: string): number | null {
+  const parts = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(label.trim());
+  if (!parts) return null;
+  const ratio = Number(parts[1]) / Number(parts[2]);
+  return Number.isFinite(ratio) && ratio > 0 ? ratio : null;
+}
+
+/** -1 for a tall shape, 1 for a wide one, 0 for a square. */
+function orientationOf(ratio: number): number {
+  const log = Math.log(ratio);
+  return Math.abs(log) < 1e-9 ? 0 : Math.sign(log);
+}
+
+const TIE = 1e-9;
+
+/** The aspect ratio a generation call sends: what was asked, else the one of the model's nearest the open project's shape, so
+ *  what is made fills the project. "Nearest" compares ratios on a log scale, so twice as wide and twice as tall are equally far.
+ *  On a tie the one of the project's orientation wins (a 4:3 project gets 16:9 over 1:1); a square project on a model without
+ *  1:1, and a call with no project open, get vertical (9:16). */
+export function callAspect(m: GenModel, requested: unknown, canvas?: CanvasShape | null): string {
+  if (requested != null) return String(requested);
+  const vertical = m.aspect_ratios.includes("9:16") ? "9:16" : (m.aspect_ratios[0] ?? "9:16");
+  const project =
+    canvas && canvas.width > 0 && canvas.height > 0 ? canvas.width / canvas.height : null;
+  if (project === null || !Number.isFinite(project)) return vertical;
+  let nearest: string[] = [];
+  let best = Infinity;
+  for (const label of m.aspect_ratios) {
+    const ratio = ratioOf(label);
+    if (ratio === null) continue;
+    const distance = Math.abs(Math.log(project) - Math.log(ratio));
+    if (distance < best - TIE) {
+      nearest = [label];
+      best = distance;
+    } else if (distance <= best + TIE) nearest.push(label);
+  }
+  if (nearest.length <= 1) return nearest[0] ?? vertical;
+  const sameWay = nearest.find(
+    (label) => orientationOf(ratioOf(label) as number) === orientationOf(project),
+  );
+  return sameWay ?? (nearest.includes(vertical) ? vertical : nearest[0]);
+}
+
+/** Known shapes a project's aspect ratio is named by, within about 1%. */
+const PROJECT_SHAPES = ["16:9", "9:16", "1:1", "4:3", "3:4", "4:5", "2.4:1", "9:14", "21:9"];
+
+/** How list_models names the open project's shape: a known aspect ratio within about 1%, else its width-to-height ratio
+ *  ("1.85:1"). */
+export function projectAspectLabel(canvas: CanvasShape): string | null {
+  if (!(canvas.width > 0 && canvas.height > 0)) return null;
+  const ratio = canvas.width / canvas.height;
+  if (!Number.isFinite(ratio)) return null;
+  const known = PROJECT_SHAPES.find(
+    (label) => Math.abs(Math.log(ratio) - Math.log(ratioOf(label) as number)) < 0.01,
+  );
+  return known ?? `${ratio.toFixed(2)}:1`;
 }
 
 /** Whether a video call asks for sound: yes, unless it says no. Sound is a dearer rate, so the price follows it. */
 export function videoAudio(requested: unknown): boolean {
   return requested !== false;
+}
+
+/** Whether a call names a negative prompt: a blank one is none. */
+function namesNegativePrompt(negativePrompt: unknown): boolean {
+  return String(negativePrompt ?? "").trim() !== "";
+}
+
+/** Why a model refuses an image call's negative prompt, or null: it takes none, and the call names one. Refused before anything
+ *  is spent, so the agent says what to leave out in the prompt itself instead of a picture being made without it. */
+export function imageRefusal(m: GenModel, negativePrompt: unknown): string | null {
+  if (!m.supports_negative_prompt && namesNegativePrompt(negativePrompt))
+    return `${m.id} takes no negative_prompt: say what to leave out in the prompt itself`;
+  return null;
 }
 
 /** Why a model refuses a video call whatever else it asks, in the server's words, or null: a silent clip from a model that always
@@ -560,10 +776,20 @@ export function videoRefusal(
   generateAudio: unknown,
   negativePrompt: unknown,
 ): string | null {
-  if (m.audio_always && !videoAudio(generateAudio))
+  if (m.can_be_silent === false && !videoAudio(generateAudio))
     return `${m.id} always makes its audio: leave generate_audio on, or choose a Veo model`;
-  if (m.supports_negative_prompt === false && String(negativePrompt ?? "").trim())
+  if (!m.supports_negative_prompt && namesNegativePrompt(negativePrompt))
     return `${m.id} takes no negative_prompt: say what to leave out in the prompt itself`;
+  return null;
+}
+
+/** Why a model refuses a video call's reference pictures, or null: it takes none, or more than it takes. */
+export function videoReferenceRefusal(m: GenModel, count: number): string | null {
+  if (!count) return null;
+  if (!m.supports_reference_images) return `${m.id} does not support reference images`;
+  const most = m.max_reference_images ?? 0;
+  if (count > most)
+    return `${m.id} supports at most ${most} reference image(s) per ArtDaddy request; got ${count}. Choose another model from list_models or use fewer reference_images.`;
   return null;
 }
 
