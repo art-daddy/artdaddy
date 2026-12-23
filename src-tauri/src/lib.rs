@@ -678,6 +678,19 @@ pub fn run() {
   }));
 
   let builder = builder
+    // Release builds log too: a beta tester whose MCP server or export dies at boot has no
+    // console to read, and "it just didn't work" is the only report we would otherwise get.
+    // Registered here, first after single-instance, and not in `setup` below: Tauri sets plugins up
+    // in the order they are registered, all of them before `setup` runs, so whatever a plugin logs
+    // while it starts (the export journal: its recovery and its sweep of unused render folders) was
+    // lost while this was registered in `setup`.
+    .plugin(
+      tauri_plugin_log::Builder::default()
+        .level(log::LevelFilter::Info)
+        .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(3))
+        .max_file_size(2_000_000)
+        .build(),
+    )
     // The page learns whether this is the shipped app before any of its scripts run.
     .plugin(build_profile::plugin(profile))
     .plugin(tauri_plugin_shell::init())
@@ -782,15 +795,6 @@ pub fn run() {
 
   builder
     .setup(move |app| {
-      // Release builds log too: a beta tester whose MCP server or export dies at boot has no
-      // console to read, and "it just didn't work" is the only report we would otherwise get.
-      app.handle().plugin(
-        tauri_plugin_log::Builder::default()
-          .level(log::LevelFilter::Info)
-          .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepSome(3))
-          .max_file_size(2_000_000)
-          .build(),
-      )?;
       match open_files {
         Ok(Some((was, now))) => log::info!("open-file limit raised from {was} to {now}"),
         Ok(None) => {}
