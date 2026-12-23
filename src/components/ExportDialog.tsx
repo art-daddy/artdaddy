@@ -38,7 +38,7 @@ import { flags3cNow } from "../timeline/flags3c";
 import type { RenderWorkload } from "../timeline/renderPlan";
 import type { ExportRouteSlot } from "../tools/context";
 import { useEditor } from "../store/editor";
-import { liveFeedOf, useExportJob, type ExportPhase } from "../store/exportJob";
+import { liveFeedOf, saysCheckingChip, useExportJob, type ExportPhase } from "../store/exportJob";
 import ExportProgressBar from "./ExportProgressBar";
 import ExportQueuePane from "./ExportQueuePane";
 import ExportHelpBanner from "./ExportHelpBanner";
@@ -524,7 +524,8 @@ function Progress({
   const running = phase === "preparing" || phase === "rendering";
   const abort = useExportJob((s) => s.abort);
   // An export pressed before the graphics chip had answered waits for its test here before it is queued (art-daddy/backlog#750).
-  const checkingChip = useExportJob((s) => s.checkingChip);
+  // Only its own wait, while it prepares with no id: a word left over from a wait that ended late never shows on a later state.
+  const checkingChip = useExportJob(saysCheckingChip);
   // A clock, not the progress feed: a stage that drags on (checking a long file) reports nothing at all, and that is
   // exactly when the line has to keep changing.
   const [, redraw] = useReducer((n: number) => n + 1, 0);

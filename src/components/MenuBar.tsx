@@ -19,13 +19,14 @@ import { platform } from "../platform";
 import { useChat } from "../store/chat";
 import { useProjectSwitch, useCloseCoordinator } from "../store/closeCoordinator";
 import { useEditor } from "../store/editor";
-import { exportRunning, useExportJob } from "../store/exportJob";
+import { exportRunning, saysCheckingChip, useExportJob } from "../store/exportJob";
 import { useMcpPanel } from "../store/mcpPanel";
 import { usePanes, type PaneId } from "../store/panes";
 import { useProjectNotice } from "../store/projectNotice";
 import { withImportBatch, withImportJob } from "../store/importJobs";
 import { useProjects } from "../store/projects";
 import { CHIP_ROW_NOTES } from "../timeline/chipRow";
+import { holdExportPreparation } from "../timeline/exportPreparation";
 import { frameAtSeconds } from "../timeline/frames";
 import { summarizeRenderWorkload, type RenderWorkload } from "../timeline/renderPlan";
 import ExportDialog, { type ExportSettings } from "./ExportDialog";
@@ -209,6 +210,13 @@ export default function MenuBar() {
     let landedAt: string | null = null;
     const cancelQueued = (id: string) =>
       void import("../timeline/exportQueue").then((q) => q.cancelExport(id, "person_dialog"));
+    // From the Save As on, until the tool has answered, the export prepares (exportPreparation.ts): a quit asks first, and its Quit
+    // stops it here. One that got queued as it stopped is the quit's own to cancel (exportQueue.ts `stopExportsForQuit`), not the dialog's.
+    let quitting = false;
+    const release = holdExportPreparation(() => {
+      quitting = true;
+      controller.abort();
+    });
     job.begin(() => {
       controller.abort();
       if (jobId) cancelQueued(jobId);
@@ -241,11 +249,12 @@ export default function MenuBar() {
         warnings?: string[];
         declined?: boolean;
       } | null;
+      release();
       if (res?.job_id) {
         jobId = res.job_id;
         // The dialog now follows this export's own feed (its stage, its place in line), not whichever export is rendering.
         useExportJob.getState().attach(res.job_id);
-        if (controller.signal.aborted) cancelQueued(res.job_id); // cancelled while it was queuing
+        if (controller.signal.aborted && !quitting) cancelQueued(res.job_id); // cancelled while it was queuing
         // The person may have chosen another folder for it (the Save to box of the question about the room for the
         // file): that is where it goes, and where the next Save As should open, not the folder that had no room.
         landedAt =
@@ -286,6 +295,7 @@ export default function MenuBar() {
         }
       }
     } catch (e) {
+      release();
       useExportJob
         .getState()
         .finish({ phase: "failed", error: e instanceof Error ? e.message : String(e) });
@@ -732,7 +742,7 @@ export default function MenuBar() {
 function ExportBadge({ onClick }: { onClick: () => void }): JSX.Element | null {
   const phase = useExportJob((s) => s.phase);
   const fraction = useExportJob((s) => s.fraction);
-  const checkingChip = useExportJob((s) => s.checkingChip);
+  const checkingChip = useExportJob(saysCheckingChip);
   if (phase !== "preparing" && phase !== "rendering") return null;
   return (
     <button

@@ -345,7 +345,9 @@ export const useExportJob = create<ExportState>((set, get) => ({
           : s,
     ),
   attach: (jobId) =>
-    set((s) => (s.phase === "preparing" || s.phase === "rendering" ? { jobId } : s)),
+    set((s) =>
+      s.phase === "preparing" || s.phase === "rendering" ? { jobId, checkingChip: false } : s,
+    ),
   // Progress must never resurrect a job that already finished: ffmpeg's last blocks can arrive
   // after the process exits, and a bar that jumps back to 90% after saying "done" reads as a bug.
   update: (patch) =>
@@ -361,7 +363,7 @@ export const useExportJob = create<ExportState>((set, get) => ({
           : s;
       return live ? { ...moved, live } : moved;
     }),
-  finish: (patch) => set((s) => ({ ...s, ...patch, abort: null })),
+  finish: (patch) => set((s) => ({ ...s, ...patch, abort: null, checkingChip: false })),
   reset: () => set({ ...IDLE, abort: null }),
   beginLive: (jobId) => {
     const now = Date.now();
@@ -545,3 +547,8 @@ export function exportRunning(): boolean {
   const p = useExportJob.getState().phase;
   return p === "preparing" || p === "rendering";
 }
+
+/** Whether the dialog's own export says it waits for the chip's test (art-daddy/backlog#750): only while that job prepares and
+ *  has no id yet. A word left over from a wait that another export ended late never shows on a job that is past it. */
+export const saysCheckingChip = (s: ExportJob): boolean =>
+  s.phase === "preparing" && s.jobId === null && s.checkingChip;

@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { liveFeedOf, useExportJob } from "./exportJob";
+import { liveFeedOf, saysCheckingChip, useExportJob } from "./exportJob";
 import { COST_FEATURES } from "../timeline/costShape";
 import { ENCODER_IDS } from "../timeline/exportEncoder";
 import {
@@ -1161,5 +1161,34 @@ describe("the dialog's export while it waits for the chip's test (art-daddy/back
     job().setCheckingChip(true);
     job().reset();
     expect(job().checkingChip).toBe(false);
+  });
+
+  // Review round 1 of art-daddy/artdaddy#295: the words belong to one wait of one job. The queue's id or the job's end closes that wait, whatever was told
+  // of it, and the dialog and the top bar never say them of a job past it.
+  it("ends its wait when the queue gives the job its id", () => {
+    const job = () => useExportJob.getState();
+    job().begin(null);
+    job().setCheckingChip(true);
+    expect(saysCheckingChip(job())).toBe(true);
+    job().attach("j1");
+    expect(job().checkingChip).toBe(false);
+    expect(saysCheckingChip(job())).toBe(false);
+  });
+
+  it("ends its wait when the job ends", () => {
+    const job = () => useExportJob.getState();
+    job().begin(null);
+    job().setCheckingChip(true);
+    job().finish({ phase: "cancelled" });
+    expect(job().checkingChip).toBe(false);
+    expect(saysCheckingChip(job())).toBe(false);
+  });
+
+  it("is said only while the job prepares with no id yet, whatever the flag holds", () => {
+    const held = { ...useExportJob.getState(), checkingChip: true };
+    expect(saysCheckingChip({ ...held, phase: "preparing", jobId: "j2" })).toBe(false);
+    expect(saysCheckingChip({ ...held, phase: "rendering", jobId: null })).toBe(false);
+    expect(saysCheckingChip({ ...held, phase: "failed", jobId: null })).toBe(false);
+    expect(saysCheckingChip({ ...held, phase: "preparing", jobId: null })).toBe(true);
   });
 });

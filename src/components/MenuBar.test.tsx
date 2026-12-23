@@ -344,6 +344,32 @@ describe("MenuBar", () => {
 
       await waitFor(() => expect(useExportJob.getState().savedTo).toBe("D:/films/alpha.mp4"));
     });
+
+    // Between the Save As and the tool's answer the queue holds nothing, yet the export is under way: a quit asks first, and its Quit stops the
+    // export here (review round 1 of art-daddy/artdaddy#295). One the queue admitted as it stopped is the quit's to cancel, not the dialog's too.
+    it("holds the export as preparing until the tool answers, and a quit's stop reaches the tool's call", async () => {
+      const { exportsInFlight } = await import("../timeline/exportQueue");
+      const { stopPreparations } = await import("../timeline/exportPreparation");
+      cancelExport.mockClear();
+      let answer: (reply: ToolReply) => void = () => undefined;
+      let signal: AbortSignal | undefined;
+      runTool.mockImplementationOnce(
+        (_name: string, _args: Record<string, unknown>, ctx?: { signal?: AbortSignal }) => {
+          signal = ctx?.signal;
+          return new Promise<ToolReply>((resolve) => (answer = resolve));
+        },
+      );
+      await startExport();
+      await waitFor(() => expect(signal).toBeDefined());
+      expect(exportsInFlight()).toBe(true);
+      const stopped = stopPreparations();
+      expect(signal?.aborted).toBe(true);
+      answer({ ok: true, job_id: "j1", saved_to: "alpha.mp4" });
+      await stopped;
+      expect(exportsInFlight()).toBe(false);
+      await waitFor(() => expect(useExportJob.getState().phase).toBe("cancelled"));
+      expect(cancelExport).not.toHaveBeenCalled();
+    });
   });
 
   // An Export pressed before the app's look at the graphics chip has answered waits for that look (art-daddy/backlog#750). With the

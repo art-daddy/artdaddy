@@ -175,16 +175,20 @@ export async function decideExportEncoder(
   // A person's Full never needs a chip, so none is tested for it.
   let found: ChipLookup = { chip: null, events: [] };
   if (input.request !== "full" && sizeClass !== null) {
-    const asked = lookup(
-      sizeClass,
-      { allowRun: input.allowRun ?? true, signal: input.signal, onWait: told.start },
-      undefined,
-    ).catch((): ChipLookup => ({ chip: null, events: [] }));
-    found = await within(asked, input.waitMs ?? CHIP_WAIT_MS, input.signal, {
-      chip: null,
-      events: [],
-    } as ChipLookup);
-    told.end();
+    // The wait is said over however it ends, a lookup that throws included.
+    try {
+      const asked = lookup(
+        sizeClass,
+        { allowRun: input.allowRun ?? true, signal: input.signal, onWait: told.start },
+        undefined,
+      ).catch((): ChipLookup => ({ chip: null, events: [] }));
+      found = await within(asked, input.waitMs ?? CHIP_WAIT_MS, input.signal, {
+        chip: null,
+        events: [],
+      } as ChipLookup);
+    } finally {
+      told.end();
+    }
   }
   const chip: ChipVerdict | null = found.chip;
   const real = input.preview ? [] : takeChipTestEvents();

@@ -692,4 +692,16 @@ describe("what an export says while it waits for the chip's test (art-daddy/back
     expect(decision.facts.encoder).toBe("amd");
     expect(pc.tests()).toBe(1);
   });
+
+  it("says the wait is over however it ends, a lookup that throws after it began included", async () => {
+    const pressed = listen();
+    const throwing: typeof findChip = (_cls, options) => {
+      options.onWait?.();
+      throw new Error("the lookup fell over");
+    };
+    await expect(decideExportEncoder(input({ onWait: pressed.onWait }), throwing)).rejects.toThrow(
+      "the lookup fell over",
+    );
+    expect(pressed.told).toEqual([true, false]);
+  });
 });

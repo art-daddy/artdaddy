@@ -256,4 +256,43 @@ describe("an Export pressed before the dialog's look at the graphics chip has an
     },
     60_000,
   );
+
+  // A Try again (or the app's own restart) runs on a context that reads as the menu's, but it is another export: its wait neither sets nor clears the words of
+  // the dialog's own export (review round 1 of art-daddy/artdaddy#295).
+  it("a Try again that waits for the chip's first test does not say so in the dialog, whose own export is preparing", async () => {
+    const t = await world(HD30);
+    // No chip found yet: the first attempt runs on the processor.
+    vi.mocked(resolveExportResources).mockResolvedValue({
+      total_memory_bytes: null,
+      available_memory_bytes: null,
+      scratch_free_bytes: null,
+      destination_free_bytes: null,
+      budgets: { memoryBytes: null, temporaryBytes: null, executionSeconds: null },
+      adapters: [],
+    });
+    vi.mocked(processorName).mockResolvedValue(null);
+    const first = await t.call({}, undefined, { surface: "app" });
+    expect(after(commandOf(await t.handedOver(first.job_id)), "-c:v")).toBe("libx264");
+    t.jobs.exit(first.job_id, -1, GRAPH_REFUSED);
+    expect(await whenExportEnds(first.job_id)).toMatchObject({ state: "failed" });
+    const chip = chipUnderTest();
+    useExportJob.getState().begin(() => undefined);
+    render(<ExportDialog open onCancel={() => undefined} onStart={() => undefined} />);
+    expect(status()).toBe("Preparing…");
+    const again = retryExport(first.job_id);
+    try {
+      await vi.waitFor(() => expect(chip.running()).toBe(true), LONG);
+      await act(async () => undefined);
+      expect(useExportJob.getState().checkingChip).toBe(false);
+      expect(status()).toBe("Preparing…");
+      expect(t.jobs.submitted).toHaveLength(1);
+    } finally {
+      await act(async () => chip.open());
+      await again;
+    }
+    // It did wait for that test: it takes the chip.
+    await vi.waitFor(() => expect(t.jobs.submitted).toHaveLength(2), LONG);
+    expect(after(commandOf(t.jobs.submitted[1]), "-c:v")).toBe("h264_amf");
+    expect(status()).toBe("Preparing…");
+  }, 60_000);
 });
