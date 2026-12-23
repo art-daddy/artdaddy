@@ -139,11 +139,16 @@ function isMediaName(nameOrPath: string): boolean {
 
 /** `via` is how the file WOULD have come in: linked in place for a dropped path, copied for a file the browser handed over.
  *  `refused` holds each one's path or name as it was dropped. The person is told once, in one notice, of the types ArtDaddy
- *  knows it cannot use and of the hidden files named like media (a `._` beside a document is left out without a word). */
+ *  knows it cannot use and of the hidden files named like media (a `._` beside a document is left out without a word). The
+ *  agent is told of each refused file with the person's next message (store/notArrived.ts), but of no hidden `._` file, as
+ *  after a pick (leaveOutAppleDouble): it would ask the person to attach again a file that must not come. */
 function refuseUnsupported(refused: readonly string[], projectId: string, via: ImportDoor): void {
   if (!refused.length) return;
   recordRefusals(refused, projectId, via);
-  noteNotArrived(projectId, refused);
+  noteNotArrived(
+    projectId,
+    refused.filter((p) => !isAppleDoubleName(shownName(p))),
+  );
   const names = refused.map(shownName);
   const known = names.filter((n) => !isAppleDoubleName(n) && isKnownUnsupported(n));
   const hidden = names.filter((n) => isAppleDoubleName(n) && MEDIA_RE.test(n));

@@ -18,6 +18,8 @@ const openDialog = vi.fn();
 vi.mock("@tauri-apps/plugin-dialog", () => ({ open: (...a: unknown[]) => openDialog(...a) }));
 
 import {
+  acceptDroppedFiles,
+  acceptDroppedPaths,
   filesFromItems,
   importFile,
   importFileByReference,
@@ -33,6 +35,7 @@ import { appleDoubleLeftOut, appleDoubleText } from "../media/appleDouble";
 import { appleDoubleBytes } from "../test/appleDoubleFixture";
 import { importingRows, resetImportBatches } from "../store/importJobs";
 import { useProjectNotice } from "../store/projectNotice";
+import { resetNotArrived, takeNotArrived } from "../store/notArrived";
 
 const fakeFile = (name: string, bytes: number[] = [1]) =>
   ({ name, arrayBuffer: async () => new Uint8Array(bytes).buffer }) as unknown as File;
@@ -264,6 +267,28 @@ describe("pickMediaPaths", () => {
     expect(useProjectNotice.getState().message).toBe(
       appleDoubleLeftOut(["._C0001.MP4", "._C0002.MP4"]),
     );
+  });
+});
+
+// art-daddy/backlog#746: a drop leaves a Mac's hidden `._` file out, as the pick above does, and tells the person it is a
+// hidden file and not media. The agent is not told of it as a file that did not come through: it would ask the person to
+// attach again a file that must not come.
+describe("a drop tells the agent of no hidden companion file as one that did not come through", () => {
+  beforeEach(() => resetNotArrived());
+
+  it("a clip dropped with its hidden companion: the agent's note names neither", () => {
+    expect(acceptDroppedPaths(["D:/card/C1.MP4", "D:/card/._C1.MP4"], "card")).toEqual([
+      "D:/card/C1.MP4",
+    ]);
+    const files = acceptDroppedFiles([fakeFile("C1.MP4"), fakeFile("._C1.MP4")], "card");
+    expect(files.map((f) => f.name)).toEqual(["C1.MP4"]);
+    expect(takeNotArrived("card")).toEqual([]);
+  });
+
+  it("a file it cannot use dropped with a hidden companion: the agent's note names only the first", () => {
+    acceptDroppedPaths(["D:/card/A001_C001.braw", "D:/card/._A001_C001.braw"], "card");
+    acceptDroppedFiles([fakeFile("B002_C001.braw"), fakeFile("._B002_C001.braw")], "card");
+    expect(takeNotArrived("card")).toEqual(["A001_C001.braw", "B002_C001.braw"]);
   });
 });
 
