@@ -12,6 +12,7 @@ import type { CommandResult, CommandRunner } from "../tools/command";
 import { __resetSpeechSession } from "../tools/speechAdmission";
 import { holdCpuOnly } from "../tools/speechBackend";
 import { SPEECH_PACE_KEY } from "../tools/speechPace";
+import { __resetPlanLog, recentPlans } from "../tools/speechPlanLog";
 import type { ProjectStoreAccess } from "../tools/store";
 import { prioritizeTranscript, transcriptQueueStatus } from "../tools/transcriptQueue";
 import { __resetWorkGate, setExportsBusy } from "../tools/workGate";
@@ -110,6 +111,7 @@ beforeEach(() => {
   localStorage.clear();
   __resetExportFlags();
   __resetSpeechSession();
+  __resetPlanLog();
   __resetWorkGate();
   clearDurationCache();
   clearHasAudioCache();
@@ -190,8 +192,9 @@ describe("a length read only for the order never holds a file back", () => {
     for (const f of [asleep, a, b]) c.indexSource(f);
     await vi.waitFor(() => expect(h.runs.flat()).toHaveLength(3), { timeout: 3000 });
     expect(h.runs).toEqual([[a, b], [asleep]]);
-    // asked once, and that read was stopped at its limit, not left running
-    expect(probed(asleep).map((p) => p.signal?.aborted)).toEqual([true]);
+    // read at each pick it came first at (the drive could have woken), and each read was stopped at its limit, not
+    // left running
+    expect(probed(asleep).map((p) => p.signal?.aborted)).toEqual([true, true]);
   });
 
   it("runs the clips that share a run without the one whose length never comes, and that one after them, alone", async () => {
@@ -202,7 +205,8 @@ describe("a length read only for the order never holds a file back", () => {
     for (const f of clips) c.indexSource(f);
     await vi.waitFor(() => expect(h.runs.flat()).toHaveLength(4), { timeout: 3000 });
     expect(h.runs).toEqual([[clips[0], clips[2], clips[3]], [clips[1]]]);
-    expect(probed(clips[1]).map((p) => p.signal?.aborted)).toEqual([true]);
+    // once to share the first run, once when it came first itself
+    expect(probed(clips[1]).map((p) => p.signal?.aborted)).toEqual([true, true]);
   });
 
   it.each([
@@ -280,6 +284,67 @@ describe("what decides is the length of the file as it is when its run is chosen
       expect({ runs: h.runs, queue: status(linked) }).toEqual({ runs, queue });
     },
   );
+
+  it("transcribes a short recording restored over a long one with the same size and time written", async () => {
+    // 600 s of 8 kHz 8-bit mono and 25 s of 48 kHz 16-bit stereo are both 4,800,044 bytes, and a restore keeps the
+    // time written: nothing the store tells of the file changed, only its length.
+    const linked = "D:/linked/recording.wav";
+    const stamp = { size: 4_800_044, mtimeMs: Date.UTC(2026, 11, 23, 12) };
+    let seconds = "600";
+    const { c, probed } = open({ length: () => ok(seconds), stamp: async () => stamp });
+    __setExportFlag("speech_cpu_cap", true);
+    holdCpuOnly(-1073740791, Date.now());
+    setExportsBusy(true);
+    c.indexSource(linked);
+    await vi.waitFor(() => expect(probed(linked)).toHaveLength(1), { timeout: 3000 }); // read for the order: 600 s
+    await turn();
+    seconds = "25";
+    setExportsBusy(false);
+    await vi.waitFor(
+      () => expect(h.runs.length > 0 || status(linked)?.state === "left_for_later").toBe(true),
+      { timeout: 3000 },
+    );
+    expect({ runs: h.runs, words: h.words.get(linked) ?? [], queue: status(linked) }).toEqual({
+      runs: [[linked]],
+      words: ["local words"],
+      queue: null,
+    });
+  });
+
+  it("leaves a long file for later by the length read at its pick when the drive wakes after its read for the order timed out", async () => {
+    limitReads(100);
+    const linked = "D:/linked/recovered.wav";
+    let wake!: (result: CommandResult) => void;
+    const asleep = new Promise<CommandResult>((resolve) => (wake = resolve));
+    let awake = false;
+    const { c, probed } = open({ length: () => (awake ? ok("600") : asleep) });
+    __setExportFlag("speech_cpu_cap", true);
+    holdCpuOnly(-1073740791, Date.now());
+    setExportsBusy(true);
+    c.indexSource(linked);
+    try {
+      // read for the order while the export runs, and stopped at its limit: the drive is asleep
+      await vi.waitFor(() => expect(probed(linked)[0]?.signal?.aborted).toBe(true), {
+        timeout: 3000,
+      });
+      await turn();
+      awake = true;
+      setExportsBusy(false);
+      await vi.waitFor(
+        () => expect(h.runs.length > 0 || status(linked)?.state === "left_for_later").toBe(true),
+        { timeout: 3000 },
+      );
+      expect({
+        runs: h.runs,
+        queue: status(linked),
+        plans: recentPlans()
+          .filter((p) => p.file === "recovered.wav")
+          .map((p) => p.plan),
+      }).toEqual({ runs: [], queue: { state: "left_for_later" }, plans: ["ondemand"] });
+    } finally {
+      wake(ok("600"));
+    }
+  });
 
   it("chooses the clips that share a run in the order the lengths read for it make", async () => {
     pace();

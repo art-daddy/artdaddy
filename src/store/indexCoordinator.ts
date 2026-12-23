@@ -92,11 +92,11 @@ let ownerSeq = 0;
 const queueNow = (): number =>
   typeof performance !== "undefined" ? performance.now() : Date.now();
 
-/** How long ONE read of a file's length may take, in milliseconds: the path lookup, the file's size and time written,
- *  and ffprobe of its header, all within it. A read that has not answered by then counts as a length nobody could
- *  tell, which never keeps a file from running (art-daddy/backlog#1081). On the build PC at full load ffprobe answered
- *  in about 0.1 s, and 3.2 s for its first start; ten seconds is three times that, and a drive that has not answered
- *  by then (asleep, unplugged, a share that went away) is treated as not answering. */
+/** How long ONE read of a file's length may take, in milliseconds: the path lookup and ffprobe of its header, both
+ *  within it. A read that has not answered by then counts as a length nobody could tell, which never keeps a file from
+ *  running (art-daddy/backlog#1081). On the build PC at full load ffprobe answered in about 0.1 s, and 3.2 s for its
+ *  first start; ten seconds is three times that, and a drive that has not answered by then (asleep, unplugged, a share
+ *  that went away) is treated as not answering. */
 const LENGTH_READ_LIMIT_MS = 10_000;
 let lengthReadLimitMs = LENGTH_READ_LIMIT_MS;
 /** Test hook: the limit of one length read (null puts the real one back). */
@@ -105,8 +105,6 @@ export function __setLengthReadLimit(ms: number | null): void {
 }
 /** How many lengths are read for the order at once while the queue waits. */
 const HINT_READS_AT_ONCE = 2;
-/** How many measured lengths are kept, by the file's identity. */
-const MEASURED_KEEP = 2000;
 
 /** One read of a file's length: the path it was read at, its seconds (null when they cannot be told) and whether the
  *  read answered, did not answer within its limit (`late`), or was stopped because its project closed or its queue was
@@ -135,17 +133,6 @@ function within<T>(work: Promise<T> | T, signal: AbortSignal): Promise<T> {
       },
     );
   });
-}
-
-/** A file's identity for a length measured of it: its path, its size and when it was written. A file written over has
- *  another, so it is measured again. Null when the store cannot tell both (nothing measured of it is kept). */
-function identityOf(
-  abs: string,
-  stamp: { size: number; mtimeMs: number | null } | null,
-): string | null {
-  if (!stamp || !Number.isFinite(stamp.size) || stamp.mtimeMs === null) return null;
-  if (!Number.isFinite(stamp.mtimeMs)) return null;
-  return `${abs}\u0000${stamp.size}\u0000${stamp.mtimeMs}`;
 }
 
 // Media imported BY REFERENCE lives wherever the user keeps it, so neither pass may require
@@ -277,11 +264,8 @@ export class IndexCoordinator {
    *  the order reads ({@link ordered}). What a run holds, and whether a file is left for later, go by the length read
    *  when its run is chosen ({@link takeBatch}). */
   private readonly lengths = new Map<string, number | null>();
-  /** The lengths measured, by the file's identity ({@link identityOf}): a read at the pick takes one only of the file
-   *  as it is then. Newest last. */
-  private readonly measured = new Map<string, number>();
-  /** The sources whose read did not answer within its limit: not read again, for the order or at a pick; each runs as a
-   *  length nobody could tell. */
+  /** The sources whose last read did not answer within its limit: not read again for the order, nor to share the run of
+   *  another file; each is read again when it comes first at a pick ({@link takeBatch}). */
   private readonly slowReads = new Set<string>();
   /** The sources whose length is being read for the order now. */
   private readonly hinting = new Set<string>();
@@ -531,7 +515,6 @@ export class IndexCoordinator {
     this.deferredQ.length = 0;
     this.loudQ.length = 0;
     this.lengths.clear();
-    this.measured.clear();
     this.slowReads.clear();
     this.hinting.clear();
     this.hintsOn = false;
@@ -1162,9 +1145,11 @@ export class IndexCoordinator {
    *
    *  A file somebody waits for (or a part of one) is taken at once, and alone: no length is read before it. For any
    *  other, what decides (the cap that leaves a whole file for later, what shares its run) is the length of each file
-   *  as it is now, read here, after the turn, each read within its own limit; one that does not answer is a length
-   *  nobody could tell, which runs, alone, and is not read again. A file asked for while they are read stops the wait
-   *  and goes first. */
+   *  as it is now, read here, after the turn, each read within its own limit; a length read for the order never
+   *  decides it. The head is read at every pick, even when an earlier read of it did not answer: one that does not
+   *  answer now is a length nobody could tell, which runs, alone. A clip after it whose drive did not answer before is
+   *  not waited for to share the run: it is read when it comes first. A file asked for while they are read stops the
+   *  wait and goes first. */
   private async takeBatch(ctx: ClientToolContext, mods: IndexModules): Promise<TxJob[]> {
     // What this pick read, by job: each file is read once in it, so choosing again after a length moved the order
     // reads only what it had not read, and settles.
@@ -1179,13 +1164,15 @@ export class IndexCoordinator {
       // be checked as the head when their turn comes. A batch would otherwise start them again (F2).
       const ahead = this.followers(order);
       const flags = ahead.map(flagsOf);
-      // Only what could share the head's run is worth measuring, and not a file whose drive did not answer before:
-      // it runs as a length nobody could tell. A head the session keeps out leaves the queue whatever its length.
+      // Only what could share the head's run is worth measuring. The head is measured at every pick, whatever an
+      // earlier read of it said or did not say (a drive asleep then can answer now), unless the session keeps it out:
+      // then it leaves the queue whatever its length.
       const todo = ahead.filter(
         (job, i) =>
           !readOf.has(job) &&
-          !this.slowReads.has(job.source) &&
-          (i === 0 ? !this.keptOutThisSession(job) : couldShare(flags[0], flags[i])),
+          (i === 0
+            ? !this.keptOutThisSession(job)
+            : !this.slowReads.has(job.source) && couldShare(flags[0], flags[i])),
       );
       if (todo.length > 0) {
         const reads = todo.map((job) => this.readLength(ctx.runner, mods, job.source));
@@ -1303,11 +1290,11 @@ export class IndexCoordinator {
     this.txQ.push(...this.deferredQ.splice(0));
   }
 
-  /** One read of a file's length, the whole of it within one limit ({@link LENGTH_READ_LIMIT_MS}): its path, its
-   *  identity (path, size, time written) and ffprobe of its header. A length already measured of the same identity is
-   *  taken as it is; a file written over, or one the store cannot stamp, is measured again. A read that does not answer
-   *  in time is `late`, one stopped because the project closed or the queue was dropped is `stopped`, and a length that
-   *  cannot be told (ffprobe failed or said nothing) is an answered null. Never throws. */
+  /** One read of a file's length as it is now, the whole of it within one limit ({@link LENGTH_READ_LIMIT_MS}): its path,
+   *  then ffprobe of its header, never a length kept from an earlier read (a file written over keeps its path, and can
+   *  keep its size and time written too). A read that does not answer in time is `late`, one stopped because the project
+   *  closed or the queue was dropped is `stopped`, and a length that cannot be told (ffprobe failed or said nothing) is an
+   *  answered null. Never throws. */
   private async readLength(
     runner: CommandRunner,
     mods: IndexModules,
@@ -1322,29 +1309,11 @@ export class IndexCoordinator {
     let abs: string | null = null;
     try {
       abs = (await within(this.store.resolveRef(source), stop.signal)) ?? source;
-      const stamp =
-        typeof this.store.fileStamp === "function"
-          ? await within(
-              this.store.fileStamp(abs).catch(() => null),
-              stop.signal,
-            )
-          : null;
-      const id = identityOf(abs, stamp);
-      const kept = id === null ? undefined : this.measured.get(id);
-      if (kept !== undefined) return { abs, seconds: kept, state: "answered" };
       const seconds = await within(
         mods.sourceDurationSeconds(runner, abs, { fresh: true, signal: stop.signal }),
         stop.signal,
       );
       const known = Number.isFinite(seconds) && seconds > 0 ? seconds : null;
-      if (known !== null && id !== null && !this.disposed) {
-        this.measured.delete(id);
-        this.measured.set(id, known);
-        if (this.measured.size > MEASURED_KEEP) {
-          const oldest = this.measured.keys().next().value;
-          if (oldest !== undefined) this.measured.delete(oldest);
-        }
-      }
       return { abs, seconds: known, state: "answered" };
     } catch {
       if (!stop.signal.aborted) return { abs, seconds: null, state: "answered" };
