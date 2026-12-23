@@ -1,0 +1,222 @@
+// A process that opened the editor before its saved sign-in was confirmed (art-daddy/backlog#224) keeps that editor for
+// its whole life: the check settling does not build it again, a sign-in screen that has to come back takes its place
+// while it waits underneath, hidden and as it was, and nothing the person does reaches it meanwhile.
+import { act, fireEvent, render, screen } from "@testing-library/react";
+import { useEffect, useState } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { readSignInHint } from "../api/signInHint";
+import { useAuth } from "../store/auth";
+
+const mocks = vi.hoisted(() => ({
+  userId: null as string | null,
+  openedFor: "user_a" as string | null,
+  storedSessionKnown: vi.fn(() => null as boolean | null),
+  startDesktopSignIn: vi.fn(async () => ({ ok: true })),
+}));
+
+vi.mock("../platform", () => ({ platform: { name: "tauri" } }));
+vi.mock("../platform/host", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../platform/host")>()),
+  hostInfo: () => ({ os: "windows", arch: "" }),
+}));
+vi.mock("../api/auth", () => ({
+  setClerkTokenProvider: () => () => undefined,
+  setSessionRenewer: () => () => undefined,
+  onAuthFailure: () => () => undefined,
+  verifyAccess: vi.fn(async () => true),
+  fetchProfile: vi.fn(async () => null),
+}));
+// The renewal is out for the whole of each test: what it came to is set on the store by the test.
+vi.mock("../api/desktopAuth", () => ({
+  refreshDesktopSession: () => new Promise(() => undefined),
+  getUserId: () => mocks.userId,
+  getUserEmail: () => null,
+  storedSessionKnown: mocks.storedSessionKnown,
+  ensureFreshAccessToken: async () => null,
+  renewAfterRejection: async () => false,
+  handleDeepLinkCallback: async () => ({ ok: true }),
+  startDesktopSignIn: mocks.startDesktopSignIn,
+}));
+vi.mock("../api/earlyStart", () => ({ earlyAccount: () => mocks.openedFor }));
+vi.mock("@tauri-apps/plugin-deep-link", () => ({
+  getCurrent: async () => null,
+  onOpenUrl: async () => () => undefined,
+}));
+vi.mock("../observability/sentry", () => ({ identifyUser: vi.fn() }));
+vi.mock("../api/appEvents", () => ({ reportLaunchOnce: vi.fn() }));
+vi.mock("../update/updater", () => ({
+  checkForUpdate: vi.fn(async () => null),
+  downloadUpdate: vi.fn(),
+}));
+vi.mock("../api/authEvents", () => ({ reportAuthStep: vi.fn(), hasSignedInBefore: () => true }));
+vi.mock("../lib/attention", () => ({ askForAttention: vi.fn(async () => undefined) }));
+
+import AuthProvider from "./AuthProvider";
+import KeptUnderSignIn from "./KeptUnderSignIn";
+
+const heard = { editorKey: vi.fn(), editorClick: vi.fn(), shortcut: vi.fn(), answer: vi.fn() };
+let mounts = 0;
+
+/** Stands in for the editor: what was typed in it is its own state, lost only if it is built again. */
+function Editor() {
+  const [title, setTitle] = useState("");
+  useEffect(() => {
+    mounts += 1;
+  }, []);
+  return (
+    <div>
+      <input
+        aria-label="Title"
+        value={title}
+        onChange={(event) => setTitle(event.target.value)}
+        onKeyDown={heard.editorKey}
+      />
+      <button type="button" onClick={heard.editorClick}>
+        Split
+      </button>
+    </div>
+  );
+}
+
+/** The app as App.tsx builds it: the editor kept under the sign-in screen, an export's question outside it. */
+function app() {
+  return render(
+    <AuthProvider>
+      <KeptUnderSignIn>
+        <Editor />
+      </KeptUnderSignIn>
+      <div data-export-question>
+        <button type="button" onClick={heard.answer}>
+          Keep exporting
+        </button>
+      </div>
+    </AuthProvider>,
+  );
+}
+
+const confirmed = (account: string) =>
+  act(() => {
+    mocks.userId = account;
+    useAuth.setState({ status: "unlocked", hasStoredSession: true });
+  });
+const refused = () => act(() => useAuth.getState().markLocked());
+const title = () => screen.getByLabelText<HTMLInputElement>("Title");
+
+beforeEach(() => {
+  localStorage.clear();
+  mounts = 0;
+  mocks.userId = null;
+  mocks.openedFor = "user_a";
+  mocks.storedSessionKnown.mockReturnValue(null);
+  window.addEventListener("keydown", heard.shortcut);
+  useAuth.setState({
+    status: "checking",
+    early: true,
+    profile: null,
+    profileFor: null,
+    hasStoredSession: false,
+  });
+});
+afterEach(() => {
+  window.removeEventListener("keydown", heard.shortcut);
+  vi.useRealTimers();
+  vi.clearAllMocks();
+  useAuth.setState({ early: false });
+});
+
+describe("AuthProvider, an editor opened before the sign-in was confirmed", () => {
+  it("opens the editor at once and keeps it as it is when the sign-in is confirmed behind it", async () => {
+    app();
+    expect(screen.queryByText("Starting ArtDaddy…")).toBeNull();
+    fireEvent.change(title(), { target: { value: "My cut" } });
+    await confirmed("user_a");
+    expect(title()).toBeVisible();
+    expect(title().value).toBe("My cut");
+    expect(mounts).toBe(1);
+  });
+
+  it("puts the sign-in screen in its place when the session is refused, and gives it back as it was", async () => {
+    app();
+    fireEvent.change(title(), { target: { value: "My cut" } });
+    await refused();
+    expect(screen.getByRole("button", { name: "Log in or sign up" })).toBeVisible();
+    expect(screen.getByLabelText("Title", { selector: "input" })).not.toBeVisible();
+    expect(screen.getByRole("button", { name: "Keep exporting" })).toBeVisible();
+    await confirmed("user_a");
+    expect(screen.queryByRole("button", { name: "Log in or sign up" })).toBeNull();
+    expect(title()).toBeVisible();
+    expect(title().value).toBe("My cut");
+    expect(mounts).toBe(1);
+  });
+
+  it("lets nothing reach the hidden editor while the sign-in screen and the questions over it still answer", async () => {
+    app();
+    await refused();
+    expect(
+      screen.getByRole("button", { name: "Log in or sign up" }).closest("[data-sign-in-gate]"),
+    ).toContainElement(document.activeElement as HTMLElement);
+    fireEvent.keyDown(title(), { key: "a" });
+    fireEvent.keyDown(document.body, { key: " " });
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: " " });
+    fireEvent.click(screen.getByRole("button", { name: "Split", hidden: true }));
+    expect(heard.editorKey).not.toHaveBeenCalled();
+    expect(heard.shortcut).not.toHaveBeenCalled();
+    expect(heard.editorClick).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Keep exporting" }));
+    expect(heard.answer).toHaveBeenCalledOnce();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Log in or sign up" }));
+    });
+    expect(mocks.startDesktopSignIn).toHaveBeenCalledOnce();
+
+    await confirmed("user_a");
+    fireEvent.keyDown(title(), { key: "a" });
+    fireEvent.click(screen.getByRole("button", { name: "Split" }));
+    expect(heard.editorKey).toHaveBeenCalledOnce();
+    expect(heard.shortcut).toHaveBeenCalledOnce();
+    expect(heard.editorClick).toHaveBeenCalledOnce();
+  });
+
+  it("builds the editor afresh for another account, so nothing of the first one stays", async () => {
+    app();
+    fireEvent.change(title(), { target: { value: "My cut" } });
+    await refused();
+    await confirmed("user_b");
+    expect(title()).toBeVisible();
+    expect(title().value).toBe("");
+    expect(mounts).toBe(2);
+  });
+
+  it("says over the editor when the saved session cannot be read, with Retry and Sign in again", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    app();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_000);
+    });
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "ArtDaddy couldn't read your saved session. Editing works; AI starts once it is read.",
+    );
+    expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+    expect(title()).toBeVisible();
+    expect(screen.queryByText("Starting ArtDaddy…")).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Sign in again" }));
+    });
+    expect(screen.getByRole("button", { name: "Log in or sign up" })).toBeVisible();
+    expect(screen.getByLabelText("Title", { selector: "input" })).not.toBeVisible();
+  });
+});
+
+describe("AuthProvider, what the next start goes on", () => {
+  it("keeps who was signed in once the server says yes, and forgets it once it says no", async () => {
+    useAuth.setState({ early: false });
+    app();
+    expect(readSignInHint()).toBeNull();
+    await confirmed("user_a");
+    expect(readSignInHint()).toEqual({ account: "user_a" });
+    await refused();
+    expect(readSignInHint()).toBeNull();
+  });
+});
