@@ -10,7 +10,7 @@
 // another shape) is today's text again. Both masks ride the switch of the windows (`lean_fades`): off, or a plain retry, is today's text. Nothing
 // is counted: fix 2 counted the window when it wrote it, and a clip without the mask keeps that window. Never throws.
 import type { LeanOptions } from "./leanOptions";
-import { pixFmtHasAlpha } from "./pixelFormats";
+import { opaqueThroughout } from "./pixelFormats";
 
 /** The first filter of a clip's alpha stage (render.ts): when the source is opaque and nothing before it writes alpha, the picture enters it
  *  with an alpha of 255, and of 0 on a contained clip's bars. */
@@ -83,7 +83,8 @@ const side = (n: number): boolean => Number.isSafeInteger(n) && n > 0 && n <= MA
  * the window from being given the mask's frames (with the default, the blend repeats frames until the mask ends).
  *
  * The source's pixel format comes from ffmpeg (leanProbe.ts), as the zoom mask's does: the first build asks, the async boundary answers and
- * builds again, and a clip whose answer does not come, or whose source has alpha, keeps today's `geq`.
+ * builds again, and a clip whose answer does not come, or whose frames are not all shown to be opaque (pixelFormats.ts `opaqueThroughout`: a
+ * file can turn half see-through after an opaque first frame, and `min` is not today's product there), keeps today's `geq`.
  */
 export function transitionMask(req: TransitionMaskRequest): TransitionMask | null {
   try {
@@ -117,7 +118,7 @@ export function transitionMask(req: TransitionMaskRequest): TransitionMask | nul
         });
       return null;
     }
-    if (pixFmtHasAlpha(probed.fmt) !== false) return null;
+    if (!opaqueThroughout(probed)) return null;
     const shift = first === 0 ? "" : first > 0 ? `+${first}` : `${first}`;
     return {
       mask:

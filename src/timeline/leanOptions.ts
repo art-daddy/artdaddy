@@ -29,6 +29,10 @@ export interface LeanProbed {
   fmt: string;
   source: readonly [number, number];
   scaled: readonly [number, number];
+  /** The codec its stream mapping names when ffmpeg's own decoder reads it (`h264`, `png`, ...), else null. */
+  codec: string | null;
+  /** The file gave one frame only: a single picture, which is every frame the export reads of it. */
+  single: boolean;
 }
 
 /** What the lean masks have spent in one export so far (graph text and drawbox filters); one object is shared by every part of a streamed export.

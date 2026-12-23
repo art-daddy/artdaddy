@@ -50,15 +50,18 @@ const oneClip = (seconds = 2, extra: Record<string, unknown> = {}) =>
 
 const OUT = "/out.mp4";
 const PRESCALE = "scale=w=2304:h=1296:force_original_aspect_ratio=increase:force_divisible_by=2";
-const probed = (fmt = "yuv420p"): LeanProbed => ({
+const probed = (fmt = "yuv420p", more: Partial<LeanProbed> = {}): LeanProbed => ({
   fmt,
   source: [1920, 1080],
   scaled: [2304, 1296],
+  codec: "h264",
+  single: false,
+  ...more,
 });
 const key = `/a.mp4\n${PRESCALE}`;
-const withProbe = (fmt?: string, zoom = true): LeanOptions => ({
+const withProbe = (fmt?: string, zoom = true, more: Partial<LeanProbed> = {}): LeanOptions => ({
   zoom,
-  probed: new Map([[key, probed(fmt)]]),
+  probed: new Map([[key, probed(fmt, more)]]),
 });
 
 /** The size the mask of the probe above was drawn for: the merge takes it only where the picture has this size (art-daddy/backlog#965). */
@@ -187,6 +190,30 @@ describe("fix 1: the builder", () => {
     const palette = buildRenderCommand(oneClip(), OUT, { lean: withProbe("pal8") });
     expect(palette.filterComplex).toBe(base.filterComplex);
     expect(palette.lean).toEqual({ ran: [], kept: ["unknown_source"] });
+  });
+
+  // Review of art-daddy/artdaddy#296 (round 2): a PNG or ProRes join can turn half see-through after an opaque first frame, and `alphamerge` would put the
+  // aperture's 255 in place of that alpha. Only a file shown to be opaque throughout takes the mask: a single picture, or a codec that never brings alpha in.
+  it("a file whose codec can bring alpha in after an opaque first frame keeps today's graph, counted as unknown_source", () => {
+    const base = buildRenderCommand(oneClip(), OUT);
+    for (const more of [
+      { codec: "png" },
+      { codec: "prores" },
+      { codec: "qtrle" },
+      { codec: null },
+    ] as Partial<LeanProbed>[]) {
+      const plan = buildRenderCommand(oneClip(), OUT, { lean: withProbe("rgb24", true, more) });
+      expect(plan.filterComplex, String(more.codec)).toBe(base.filterComplex);
+      expect(plan.lean, String(more.codec)).toEqual({ ran: [], kept: ["unknown_source"] });
+    }
+    for (const [fmt, more] of [
+      ["yuv420p10le", { codec: "hevc" }],
+      ["rgb24", { codec: "png", single: true }],
+    ] as [string, Partial<LeanProbed>][])
+      expect(
+        buildRenderCommand(oneClip(), OUT, { lean: withProbe(fmt, true, more) }).lean,
+        JSON.stringify(more),
+      ).toEqual({ ran: ["zoom"], kept: [] });
   });
 
   it("shapes the proof does not cover keep today's graph, counted as not_proven", () => {

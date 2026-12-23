@@ -1014,7 +1014,13 @@ function optionsOf(o: AOpt): ExportOptions {
 function pretendProbe(c: Canvas): LeanProbed {
   const even = (n: number): number => Math.max(2, Math.round(n / 2) * 2);
   const cover = Math.max((c.w * 1.3) / 4000, (c.h * 1.3) / 3000);
-  return { fmt: "yuv420p", source: [4000, 3000], scaled: [even(4000 * cover), even(3000 * cover)] };
+  return {
+    fmt: "yuv420p",
+    source: [4000, 3000],
+    scaled: [even(4000 * cover), even(3000 * cover)],
+    codec: "mjpeg",
+    single: true,
+  };
 }
 
 /** A row's plan as the export's async boundary builds it: a first build, then, for a `probed` row that asked something, a second build with

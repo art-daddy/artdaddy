@@ -32,7 +32,14 @@ interface Case {
 /** A whip whose cut is at frame 60 of a 30 fps project, 16 frames long, the picture answered (or not) as opaque, in a 64 x 36 box: the clip's
  *  first frame (its first lead-in clone) is frame 52 and the window is open up to frame 68. */
 function whip(c: Case = {}, answered = true): TransitionMaskRequest {
-  const answer: LeanProbed = { fmt: "yuv420p", source: [64, 36], scaled: [64, 36], ...c.answer };
+  const answer: LeanProbed = {
+    fmt: "yuv420p",
+    source: [64, 36],
+    scaled: [64, 36],
+    codec: "h264",
+    single: false,
+    ...c.answer,
+  };
   return {
     lean: {
       fades: true,
@@ -98,6 +105,13 @@ const ANSWERS: [string, Case][] = [
   ["a source with an alpha plane", { answer: { fmt: "yuva420p" } }],
   ["a source in RGB with alpha", { answer: { fmt: "rgba" } }],
   ["a source of a format the table does not know", { answer: { fmt: "pal8" } }],
+  // Review of art-daddy/artdaddy#296 (round 2): a file whose first frame is opaque but whose codec can bring alpha in later (a PNG or ProRes join).
+  ["a PNG file with an opaque first frame", { answer: { fmt: "rgb24", codec: "png" } }],
+  ["a ProRes file with an opaque first frame", { answer: { fmt: "yuv422p10le", codec: "prores" } }],
+  ["a QuickTime Animation file", { answer: { fmt: "rgb24", codec: "qtrle" } }],
+  ["a VP9 file", { answer: { codec: "vp9" } }],
+  ["a file whose decoder the log did not name", { answer: { codec: null } }],
+  ["a single picture with alpha", { answer: { fmt: "rgba", codec: "png", single: true } }],
 ];
 
 describe("transitionMask", () => {
@@ -173,6 +187,20 @@ describe("transitionMask", () => {
 
   it.each([...SHAPES, ...ANSWERS])("keeps today's geq: %s", (_, c) => {
     expect(transitionMask(whip(c))).toBeNull();
+  });
+
+  it.each<[string, Partial<LeanProbed>]>([
+    ["H.264", { codec: "h264" }],
+    ["HEVC, 10-bit", { fmt: "yuv420p10le", codec: "hevc" }],
+    ["MPEG-4", { codec: "mpeg4" }],
+    ["MPEG-2", { codec: "mpeg2video" }],
+    [
+      "a single PNG picture (its first frame is every frame)",
+      { fmt: "rgb24", codec: "png", single: true },
+    ],
+    ["a single JPEG picture", { fmt: "yuvj420p", codec: "mjpeg", single: true }],
+  ])("takes the mask for a file shown to be opaque throughout: %s", (_, answer) => {
+    expect(transitionMask(whip({ answer }))).toEqual(transitionMask(whip()));
   });
 
   it("asks ffmpeg once what the picture is, only for a shape it can take, and keeps today's geq until it is answered", () => {
@@ -286,7 +314,14 @@ const answered = (
   probed: new Map([
     [
       `/b.mp4\n${box}`,
-      { fmt: "yuv420p", source: [1920, 1080], scaled: [1920, 1080], ...answer } as LeanProbed,
+      {
+        fmt: "yuv420p",
+        source: [1920, 1080],
+        scaled: [1920, 1080],
+        codec: "h264",
+        single: false,
+        ...answer,
+      } as LeanProbed,
     ],
   ]),
   ...lean,
@@ -418,6 +453,8 @@ describe("in the builder", () => {
     ],
     ["a speed", { speed: 1.5 }, {}],
     ["a source with alpha", {}, { fmt: "yuva420p" }],
+    ["a PNG file with an opaque first frame", {}, { fmt: "rgb24", codec: "png" }],
+    ["a ProRes file with an opaque first frame", {}, { fmt: "yuv422p10le", codec: "prores" }],
     [
       "a zoom",
       {

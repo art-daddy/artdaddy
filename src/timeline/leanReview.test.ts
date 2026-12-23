@@ -57,7 +57,8 @@ function answered(
   const asked: LeanOptions = { zoom: true, requests: [] };
   buildRenderCommand(t, OUT, { ...options, lean: asked } as Any);
   const probed = new Map<string, LeanProbed>();
-  for (const r of asked.requests ?? []) probed.set(r.key, { fmt, source: [1920, 1080], scaled });
+  for (const r of asked.requests ?? [])
+    probed.set(r.key, { fmt, source: [1920, 1080], scaled, codec: "h264", single: false });
   return { asked, lean: { zoom: true, probed } };
 }
 
@@ -816,6 +817,7 @@ describe("EVIDENCE (questions 5, 6, 8): the async boundary", () => {
     `[Parsed_showinfo_${instance} @ 000001ff1b7ae080] n:   ${n} pts:      0 pts_time:0       duration:    256 duration_time:0.0166667 fmt:${fmt} cl:left sar:1/1 s:${size} i:P iskey:1 type:I checksum:3D5BDD03 plane_checksum:[674E12E6 148E3791 D420928C] mean:[126 127 126] stdev:[55.9 79.5 83.8]`;
   const log = (fmt: string, scaled: string): string =>
     [
+      "  Stream #0:0 -> #0:0 (h264 (native) -> wrapped_avframe (native))",
       showinfo(1, 0, fmt, "1920x1080"),
       showinfo(3, 0, fmt, scaled),
       showinfo(1, 1, fmt, "1920x1080"),
@@ -1023,7 +1025,13 @@ describe("EVIDENCE (question 7): the record is two lists of distinct closed word
           const probed = new Map<string, LeanProbed>();
           if (fmt)
             for (const r of base.requests ?? [])
-              probed.set(r.key, { fmt, source: [640, 360], scaled: [2304, 1296] });
+              probed.set(r.key, {
+                fmt,
+                source: [640, 360],
+                scaled: [2304, 1296],
+                codec: "h264",
+                single: false,
+              });
           const plan = buildRenderCommand(t, OUT, {
             lean: { zoom, plain, probed },
             ...(streamed ? { engine: "partition-pipes-v1" } : {}),

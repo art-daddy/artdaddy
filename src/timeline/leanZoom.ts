@@ -4,7 +4,7 @@
 import { apertureRects, maskStream, type MaskStream } from "./leanMasks";
 import type { LeanMaskBudget, LeanOptions } from "./leanOptions";
 import type { LeanTally } from "./leanRecord";
-import { pixFmtHasAlpha } from "./pixelFormats";
+import { opaqueThroughout, pixFmtHasAlpha } from "./pixelFormats";
 
 /** Added graph text per command the lean masks may use (DESIGN-3a 2.1 item 6; the native staging cap is 32 MiB for the whole job). */
 export const LEAN_MAX_MASK_CHARS = 2 * 1024 * 1024;
@@ -163,8 +163,10 @@ export function leanZoomMask(req: ZoomMaskRequest): ZoomMask | null {
       tally.kept("unknown_source");
       return null;
     }
+    // A file that turns see-through after an opaque first frame (a PNG or ProRes join) would lose that alpha to `alphamerge`: only a source shown to be
+    // opaque throughout takes the mask (pixelFormats.ts `opaqueThroughout`, the transition mask's test, art-daddy/backlog#772).
     const alpha = pixFmtHasAlpha(probed.fmt);
-    if (alpha !== false) {
+    if (alpha !== false || !opaqueThroughout(probed)) {
       tally.kept(alpha === true ? "see_through" : "unknown_source");
       return null;
     }

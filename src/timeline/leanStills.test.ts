@@ -1,4 +1,4 @@
-﻿import fc from "fast-check";
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { LeanOptions, LeanProbed } from "./leanOptions";
 import { typesFor } from "./effectRegistry";
@@ -264,7 +264,7 @@ describe("the builder: a picture is read once and its fitted frame is repeated",
     const probed = new Map<string, LeanProbed>(
       (asked.requests ?? []).map((r) => [
         r.key,
-        { fmt: "yuvj420p", source: [4000, 3000], scaled: [288, 384] },
+        { fmt: "yuvj420p", source: [4000, 3000], scaled: [288, 384], codec: "mjpeg", single: true },
       ]),
     );
     const plan = buildRenderCommand(t, OUT, { lean: { zoom: true, stills: true, probed } } as Any);
@@ -318,7 +318,7 @@ describe("the builder: a picture is read once and its fitted frame is repeated",
     const probed = new Map<string, LeanProbed>(
       (asked.requests ?? []).map((r) => [
         r.key,
-        { fmt: "yuvj420p", source: [4000, 3000], scaled: [288, 384] },
+        { fmt: "yuvj420p", source: [4000, 3000], scaled: [288, 384], codec: "mjpeg", single: true },
       ]),
     );
     const inRange = buildRenderCommand(t, OUT, {

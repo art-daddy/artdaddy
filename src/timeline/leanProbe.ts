@@ -39,13 +39,17 @@ export function parseShowinfo(log: string): ShowInfo[] {
   return out;
 }
 
+/** The stream mapping's line for the probed stream when ffmpeg's own decoder reads it: `Stream #0:1 -> #0:0 (h264 (native) -> wrapped_avframe ...`. */
+const MAPPING = /^\s*Stream #0:\d+ -> #0:0 \(([\w-]+) \(native\) -> /;
+
 /**
- * What the probe's two `showinfo` filters say about the FIRST frame, or null when the answer is not the two sizes of one frame. A video input lets a second
- * frame through both filters before ffmpeg stops at `-frames:v 1` (seen on a screen recording), so each filter's frame number 0 is the one that counts.
+ * What the probe's two `showinfo` filters say about the FIRST frame, or null when the answer is not the two sizes of one frame. The probe lets two
+ * frames through (`-frames:v 2`; a video can even let a third reach the filters), so each filter's frame number 0 is the one that counts.
  */
 export function probedFromLog(log: string): LeanProbed | null {
+  const lines = parseShowinfo(log);
   const first = new Map<number, ShowInfo>();
-  for (const line of parseShowinfo(log)) {
+  for (const line of lines) {
     const seen = first.get(line.instance);
     if (!seen || line.frame < seen.frame) first.set(line.instance, line);
   }
@@ -54,10 +58,14 @@ export function probedFromLog(log: string): LeanProbed | null {
   if (before.frame !== 0 || after.frame !== 0) return null;
   const ok = (n: number): boolean => Number.isInteger(n) && n > 0 && n <= 32768;
   if (![before.width, before.height, after.width, after.height].every(ok)) return null;
+  // A path with a newline could echo another mapping line: two names are no answer.
+  const codecs = new Set(log.split(/\r?\n/).flatMap((line) => MAPPING.exec(line)?.[1] ?? []));
   return {
     fmt: before.fmt,
     source: [before.width, before.height],
     scaled: [after.width, after.height],
+    codec: codecs.size === 1 ? [...codecs][0] : null,
+    single: lines.every((line) => line.frame === 0),
   };
 }
 
@@ -86,8 +94,9 @@ async function probeOne(
         "0:v:0",
         "-vf",
         request.filters,
+        // two: a file that gives one frame only is a single picture (LeanProbed `single`)
         "-frames:v",
-        "1",
+        "2",
         "-f",
         "null",
         "-",
