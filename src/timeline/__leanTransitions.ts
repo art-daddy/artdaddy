@@ -4,7 +4,7 @@
 // It lives in its own module so importing it does not drag one lane's tests into the other's run.
 
 /** A clip that took the mask: its picture merged with its one-row mask stream. */
-export const CLIP_MASK = /\[xfpic\d+\]\[xfmask\d+\]alphamerge=enable=/g;
+export const CLIP_MASK = /\[xfpic\d+\]\[xfmask\d+\]blend=c3_mode=darken:enable=/g;
 /** A dip whose colour layer took the mask. */
 export const DIP_MASK = /format=gbrap\[dipc\w+\]/g;
 /** An expression worked out for every sample of a full frame: a clip's alpha `geq`, a dip's RGBA colour layer. */
@@ -17,7 +17,7 @@ export const count = (text: string, pattern: RegExp): number => text.match(patte
 export function todaysText(graph: string): string {
   return graph
     .replace(
-      /format=yuva420p\[xfpic(\d+)\];color=c=black:s=(\d+)x1:r=[^:]+:d=[\d.]+,setpts=PTS(?:[-+]\d+)?,format=gray,geq=lum='255\*([^']+)',scale=\2:\d+:flags=neighbor\[xfmask\1\];\[xfpic\1\]\[xfmask\1\]alphamerge=enable='(lt\(t,[-\d.]+\))':eof_action=pass/g,
+      /format=yuva420p\[xfpic(\d+)\];color=c=black:s=(\d+)x1:r=[^:]+:d=[\d.]+,setpts=PTS(?:[-+]\d+)?,format=yuva420p,geq=lum=0:a='255\*([^']+)',scale=\2:\d+:flags=neighbor\[xfmask\1\];\[xfpic\1\]\[xfmask\1\]blend=c3_mode=darken:enable='(lt\(t,[-\d.]+\))':eof_action=pass/g,
       (_, _i, _w, factor: string, window: string) =>
         `format=yuva420p,geq=lum='lum(X,Y)':cb='cb(X,Y)':cr='cr(X,Y)':a='alpha(X,Y)*${factor}':enable='${window}'`,
     )
@@ -30,9 +30,10 @@ export function todaysText(graph: string): string {
     );
 }
 
-/** Every mask stream one frame early (picture frame k merged with mask frame k + 1): the fault a mask cut at the wrong frame would make. */
+/** Every mask one frame early (picture frame k merged with the mask worked out for frame k + 1): the fault a mask stamped one frame off would
+ *  make. The shift comes after the row is worked out: before it, the row would follow its new time and only the mask's last frame would move. */
 export const masksEarly = (text: string): string =>
   text.replace(
-    /(:s=\d+x1:r=[^:]+:d=[\d.]+,setpts=PTS)([-+]\d+)?(,format=gray,)/g,
-    (_, head: string, shift: string | undefined, tail: string) => `${head}${shift ?? ""}-1${tail}`,
+    /(,scale=\d+:\d+:flags=neighbor)(\[(?:xfmask|dipm)\w+\])/g,
+    (_, scale: string, label: string) => `${scale},setpts=PTS-1${label}`,
   );

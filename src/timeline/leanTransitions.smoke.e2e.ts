@@ -1,8 +1,9 @@
 // art-daddy/backlog#772: on the lean path a transition's window ran a `geq` over the incoming clip's alpha plane, an expression worked out for every
 // sample of every frame of the window, and a dip drew its colour layer with another. At 1080p a whip's window cost about 34 processor seconds and a
 // crossfade's about 9, where a cut costs none. Each factor depends only on the frame's time and the column, so it is now worked out on one row a
-// frame, stretched down the frame (neighbour scaling repeats the row) and put in the alpha plane with `alphamerge`, wherever that plane is opaque:
-// the source has none, the stage before the `geq` is exactly `format=yuva420p` and the picture fills its box. Anything else keeps today's text.
+// frame, stretched down the frame (neighbour scaling repeats the row) and merged into the alpha plane with `blend`'s darken (the smaller of the two
+// alphas, so a contained clip's transparent bars stay transparent on any frame, whatever size the recording arrives at), wherever the source has no
+// alpha and the stage before the `geq` is exactly `format=yuva420p`. Anything else keeps today's text.
 //
 // Each shape below is planned by the export's own builder (buildLeanRenderCommand: the lean switches as they stand, ffmpeg's answers, the second
 // build). Today's text is the same plan with its masks read back into the `geq`s they replaced (__leanTransitions.ts; leanTransitions.test.ts
@@ -35,7 +36,19 @@ import { TRANSITION_KINDS, type TransitionKind } from "./transition";
 
 const ROOT = joinPath(os.tmpdir(), `artdaddy-lean-transitions-${Date.now()}`);
 const OUT = joinPath(ROOT, "out.mp4");
-const media = { a: "", b: "", b10: "", a2997: "", b2997: "", wideA: "", wideB: "" };
+const media = {
+  a: "",
+  b: "",
+  b10: "",
+  a2997: "",
+  b2997: "",
+  wideA: "",
+  wideB: "",
+  b43: "",
+  varying: "",
+  rotated: "",
+  alpha: "",
+};
 
 beforeAll(async () => {
   await fsp.mkdir(ROOT, { recursive: true });
@@ -69,6 +82,39 @@ beforeAll(async () => {
   await make("b2997", "b2997.mp4", "testsrc2=s=192x108:r=30000/1001:d=3,hue=h=120");
   await make("wideA", "wideA.mp4", "testsrc2=s=320x180:r=30:d=4");
   await make("wideB", "wideB.mp4", "testsrc2=s=320x180:r=30:d=4,hue=h=120");
+  // Bars on every frame: a 4:3 picture in the 16:9 box.
+  await make("b43", "b43.mp4", "testsrc2=s=144x108:r=30:d=3,hue=h=120");
+  // Review of art-daddy/artdaddy#296 (F1): a recording that changes its frame size mid-stream (16:9 for a second, then square), stream-copied
+  // into one file as a capture or a joined recording is. The probe reads its first frame, which fills the box; the square frames have bars.
+  await make("varying", "varying-wide.mp4", "testsrc2=s=192x108:r=30:d=1,hue=h=120");
+  const wide = media.varying;
+  await make("varying", "varying-square.mp4", "testsrc2=s=108x108:r=30:d=2,hue=h=240");
+  const list = joinPath(ROOT, "varying.ffconcat");
+  await fsp.writeFile(
+    list,
+    `ffconcat version 1.0\nfile '${wide.replace(/\\/g, "/")}'\nfile '${media.varying.replace(/\\/g, "/")}'\n`,
+  );
+  media.varying = joinPath(ROOT, "varying.mp4");
+  await ff(["-y", "-f", "concat", "-safe", "0", "-i", list, "-c", "copy", media.varying]);
+  // A phone recording: landscape pixels turned a quarter by the file's display matrix, on a 9:16 canvas.
+  await make("rotated", "rotated-pixels.mp4", "testsrc2=s=192x108:r=30:d=3,hue=h=120");
+  const pixels = media.rotated;
+  media.rotated = joinPath(ROOT, "rotated.mp4");
+  await ff(["-y", "-display_rotation", "90", "-i", pixels, "-c", "copy", media.rotated]);
+  // Its own alpha (a see-through ramp across the picture): the clip keeps today's geq.
+  media.alpha = joinPath(ROOT, "alpha.mov");
+  await ff([
+    "-y",
+    "-f",
+    "lavfi",
+    "-i",
+    "testsrc2=s=192x108:r=30:d=3,format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='64+X'",
+    "-c:v",
+    "qtrle",
+    "-pix_fmt",
+    "argb",
+    media.alpha,
+  ]);
 }, 60_000);
 afterAll(async () => {
   await fsp.rm(ROOT, { recursive: true, force: true }).catch(() => undefined);
@@ -98,6 +144,10 @@ interface Variant {
   b?: () => string;
   /** The frame the incoming clip starts on (30 unless said). */
   cut?: number;
+  /** The incoming clip's first source frame (6 unless said). */
+  sourceIn?: number;
+  /** The canvas (96x54 unless said). */
+  canvas?: [number, number];
   /** The clips sit on a second track over a full-length clip (a blend mode needs a picture under it). */
   over?: boolean;
   fps?: number;
@@ -121,6 +171,19 @@ const VARIANTS: Variant[] = [
   { name: "an opacity", extra: { opacity: 0.72 }, masked: () => false },
   { name: "a start before the transition's", cut: 4 },
   { name: "29.97 fps", fps: 29.97 },
+  { name: "bars on every frame (4:3 in 16:9)", b: () => media.b43 },
+  {
+    name: "a recording that changes size, trimmed past the change",
+    b: () => media.varying,
+    sourceIn: 36,
+  },
+  {
+    name: "a recording that changes size inside the window",
+    b: () => media.varying,
+    sourceIn: 27,
+  },
+  { name: "a rotated phone recording on a 9:16 canvas", b: () => media.rotated, canvas: [54, 96] },
+  { name: "its own alpha", b: () => media.alpha, masked: () => false },
 ];
 
 interface Shape {
@@ -137,14 +200,16 @@ interface Shape {
 function shapeOf(kind: TransitionKind, v: Variant): Shape {
   const fps = v.fps ?? 30;
   const cut = v.cut ?? 30;
-  const a = fps === 30 ? media : { ...media, a: media.a2997, b: media.b2997 };
+  const [width, height] = v.canvas ?? [96, 54];
   return {
     name: `${kind}, ${v.name}`,
     kind,
     clip: v.masked?.(kind) ?? true,
     dip: kind === "dip-to-black" || kind === "dip-to-white",
     timeline: () => {
-      const incoming = clip(v.b?.() ?? a.b, cut, 60, 6, {
+      // Read when the plan is made: the files are named in beforeAll, after the shapes are.
+      const a = fps === 30 ? media : { ...media, a: media.a2997, b: media.b2997 };
+      const incoming = clip(v.b?.() ?? a.b, cut, 60, v.sourceIn ?? 6, {
         transition_in: { kind, duration: 12 },
         ...v.extra,
       });
@@ -157,7 +222,7 @@ function shapeOf(kind: TransitionKind, v: Variant): Shape {
         : [{ id: "v0", kind: "video", z: 0, clips }];
       return {
         units: "frames",
-        canvas: { width: 96, height: 54, fps },
+        canvas: { width, height, fps },
         tracks,
       } as unknown as Timeline;
     },
@@ -303,10 +368,10 @@ describe("art-daddy/backlog#772 outcome guards: the pictures before the encoder,
     "$name: a mask one frame early gives other pictures, so the comparison can fail",
     async (shape) => {
       const plan = await planOf(shape);
-      expect(counted(plan, /,format=gray,geq=lum=/g)).toBe(
+      expect(counted(plan, /,format=(?:gray|yuva420p),geq=lum=/g)).toBe(
         counted(plan, CLIP_MASK) + counted(plan, DIP_MASK),
       );
-      expect(counted(plan, /-1,format=gray,/g, masksEarly)).toBe(
+      expect(counted(plan, /flags=neighbor,setpts=PTS-1\[/g, masksEarly)).toBe(
         counted(plan, CLIP_MASK) + counted(plan, DIP_MASK),
       );
       const moved = await pictures(shape, "early");

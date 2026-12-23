@@ -1,8 +1,9 @@
 // The transition window as a mask (art-daddy/backlog#772). Fix 2 (leanFades.ts) already runs a transition's `geq` only on the frames of its window,
 // but on those frames it is still an expression ffmpeg works out for every sample of the four planes, and the dip's colour layer is another one, for
 // every sample of a full-canvas RGBA picture. Both factors depend on the frame's time and, for a wipe or a whip, on the column alone, so the one row
-// of a frame holds all of it: the row is worked out once in a one-row gray picture, stretched down the frame (neighbour scaling repeats it) and put
-// in the alpha plane with `alphamerge`. Measured on the bundled ffmpeg, every frame is the same as the `geq` gives, whatever the kind.
+// of a frame holds all of it: the row is worked out once in a one-row picture, stretched down the frame (neighbour scaling repeats it) and merged
+// into the alpha plane, the clip's with `blend`'s darken (the smaller of the two alphas: a contained clip's bars stay 0), the dip's colour layer's
+// with `alphamerge`. Measured on the bundled ffmpeg, every frame is the same as the `geq` gives, whatever the kind.
 //
 // Pure: the builder (render.ts) hands in the text it wrote and takes back the lines that replace it, or null for today's text. It reads today's
 // text instead of a second copy of the rule that writes it, so a change there that this module does not know (another factor, a window of
@@ -11,8 +12,8 @@
 import type { LeanOptions } from "./leanOptions";
 import { pixFmtHasAlpha } from "./pixelFormats";
 
-/** The first filter of a clip's alpha stage (render.ts): the picture enters it opaque when its source is opaque, nothing before it writes
- *  alpha and it has no bars. */
+/** The first filter of a clip's alpha stage (render.ts): when the source is opaque and nothing before it writes alpha, the picture enters it
+ *  with an alpha of 255, and of 0 on a contained clip's bars. */
 const ALPHA_STAGE = "format=yuva420p";
 /** A transition's `geq` with fix 2's window, as render.ts writes it: the factor of the alpha, then the window's closing edge. */
 const TRANSITION_GEQ =
@@ -31,10 +32,10 @@ export interface TransitionMaskRequest {
   /** The clip's alpha stage so far: exactly `format=yuva420p` and the transition's `geq`, its window included. Anything else (an opacity
    *  before it) keeps today's text. */
   stage: readonly string[];
-  /** The clip's input file and the filters that bring its picture to its box (render.ts `pixels`). */
+  /** The clip's input file and the filters that bring its picture to its box (render.ts `pixels`; the probe reads its pixel format). */
   path: string;
   toBox: readonly string[];
-  /** The box: the size of every frame the alpha stage takes. */
+  /** The box: the size of every frame the alpha stage takes, bars included. */
   width: number;
   height: number;
   fps: number;
@@ -50,7 +51,7 @@ export interface TransitionMaskRequest {
 export interface TransitionMask {
   /** The mask's chain, from its source to its last filter; the builder labels it. */
   mask: string;
-  /** The filter that puts the mask in the picture's alpha plane on the window's frames and passes the picture through after them. */
+  /** The filter that merges the mask into the picture's alpha plane on the window's frames and passes the picture through after them. */
   merge: string;
 }
 
@@ -71,14 +72,18 @@ const side = (n: number): boolean => Number.isSafeInteger(n) && n > 0 && n <= MA
 /**
  * The mask for one clip's transition, or null: the clip keeps today's `geq`.
  *
- * The picture's alpha plane is 255 on every sample when it enters the alpha stage (the source decodes without one and nothing before the stage
- * writes one, `unproven`; the picture fills its box, so a contained clip has no bars), so today's `alpha(X,Y)*f` is `255*f`, the same number
- * ffmpeg rounds the same way, and the mask's row holds it. The mask has a frame for every frame from the clip's first to the window's last
- * (`first` up to the frame `lt(t,theta)` closes on); `enable` passes every later frame through as the window does, and `eof_action=pass` keeps a
- * picture that ends inside the window from being given the mask's frames (with the default, alphamerge repeats frames until the mask ends).
+ * The picture's alpha is 255 on every sample of its picture when it enters the alpha stage (the source decodes without one and nothing before
+ * the stage writes one, `unproven`) and 0 on a contained clip's bars, so today's `alpha(X,Y)*f` is `255*f` on the picture, the same number
+ * ffmpeg rounds the same way, which the mask's row holds, and 0 on the bars. The darken merge keeps the smaller of the two alphas, which is the
+ * mask's on the picture and the bars' 0 on the bars: today's frames, on any frame and whatever the size the picture arrives at. A recording can
+ * change its frame size mid-stream, so where the bars are (and whether there are any) is read on no frame (art-daddy/backlog#772, review of
+ * art-daddy/artdaddy#296: `alphamerge`, which put the mask in their place, made them opaque black). Outside the window the blend passes the
+ * picture through untouched. The mask has a frame for every frame from the clip's first to the window's last (`first` up to the frame
+ * `lt(t,theta)` closes on); `enable` passes every later frame through as the window does, and `eof_action=pass` keeps a picture that ends inside
+ * the window from being given the mask's frames (with the default, the blend repeats frames until the mask ends).
  *
- * The picture's size and pixel format come from ffmpeg (leanProbe.ts), as the zoom mask's do: the first build asks, the async boundary answers
- * and builds again, and a clip whose answer does not come keeps today's `geq`.
+ * The source's pixel format comes from ffmpeg (leanProbe.ts), as the zoom mask's does: the first build asks, the async boundary answers and
+ * builds again, and a clip whose answer does not come, or whose source has alpha, keeps today's `geq`.
  */
 export function transitionMask(req: TransitionMaskRequest): TransitionMask | null {
   try {
@@ -113,13 +118,12 @@ export function transitionMask(req: TransitionMaskRequest): TransitionMask | nul
       return null;
     }
     if (pixFmtHasAlpha(probed.fmt) !== false) return null;
-    if (probed.scaled[0] !== width || probed.scaled[1] !== height) return null;
     const shift = first === 0 ? "" : first > 0 ? `+${first}` : `${first}`;
     return {
       mask:
         `color=c=black:s=${width}x1:r=${fps}:d=${sixPlaces((frames - 0.5) / fps)},setpts=PTS${shift},` +
-        `format=gray,geq=lum='255*${factor}',scale=${width}:${height}:flags=neighbor`,
-      merge: `alphamerge=enable='lt(t,${theta})':eof_action=pass`,
+        `format=yuva420p,geq=lum=0:a='255*${factor}',scale=${width}:${height}:flags=neighbor`,
+      merge: `blend=c3_mode=darken:enable='lt(t,${theta})':eof_action=pass`,
     };
   } catch {
     return null;

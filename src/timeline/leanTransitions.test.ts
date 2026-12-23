@@ -29,8 +29,8 @@ interface Case {
   answer?: Partial<LeanProbed>;
 }
 
-/** A whip whose cut is at frame 60 of a 30 fps project, 16 frames long, the picture answered (or not) as opaque and filling its 64 x 36 box: the
- *  clip's first frame (its first lead-in clone) is frame 52 and the window is open up to frame 68. */
+/** A whip whose cut is at frame 60 of a 30 fps project, 16 frames long, the picture answered (or not) as opaque, in a 64 x 36 box: the clip's
+ *  first frame (its first lead-in clone) is frame 52 and the window is open up to frame 68. */
 function whip(c: Case = {}, answered = true): TransitionMaskRequest {
   const answer: LeanProbed = { fmt: "yuv420p", source: [64, 36], scaled: [64, 36], ...c.answer };
   return {
@@ -98,29 +98,41 @@ const ANSWERS: [string, Case][] = [
   ["a source with an alpha plane", { answer: { fmt: "yuva420p" } }],
   ["a source in RGB with alpha", { answer: { fmt: "rgba" } }],
   ["a source of a format the table does not know", { answer: { fmt: "pal8" } }],
-  ["a picture narrower than its box (bars)", { answer: { scaled: [48, 36] } }],
-  ["a picture shorter than its box (bars)", { answer: { scaled: [64, 34] } }],
 ];
 
 describe("transitionMask", () => {
   it("works the geq's own factor out on one row, from the clip's first frame to the window's last, and passes every later frame through", () => {
     expect(transitionMask(whip())).toEqual({
-      mask: `color=c=black:s=64x1:r=30:d=0.550000,setpts=PTS+52,format=gray,geq=lum='255*${WHIP}',scale=64:36:flags=neighbor`,
-      merge: "alphamerge=enable='lt(t,2.283333)':eof_action=pass",
+      mask: `color=c=black:s=64x1:r=30:d=0.550000,setpts=PTS+52,format=yuva420p,geq=lum=0:a='255*${WHIP}',scale=64:36:flags=neighbor`,
+      merge: "blend=c3_mode=darken:enable='lt(t,2.283333)':eof_action=pass",
     });
     // A clip whose lead-in the timeline's start cuts is stamped from before frame 0; one that starts on frame 0 is not moved.
     expect(
       transitionMask(whip({ req: { first: -4, stage: ["format=yuva420p", geq(P, "0.383333")] } }))
         ?.mask,
     ).toBe(
-      `color=c=black:s=64x1:r=30:d=0.516667,setpts=PTS-4,format=gray,geq=lum='255*${P}',scale=64:36:flags=neighbor`,
+      `color=c=black:s=64x1:r=30:d=0.516667,setpts=PTS-4,format=yuva420p,geq=lum=0:a='255*${P}',scale=64:36:flags=neighbor`,
     );
     expect(
       transitionMask(whip({ req: { first: 0, stage: ["format=yuva420p", geq(P, "0.383333")] } }))
         ?.mask,
     ).toBe(
-      `color=c=black:s=64x1:r=30:d=0.383333,setpts=PTS,format=gray,geq=lum='255*${P}',scale=64:36:flags=neighbor`,
+      `color=c=black:s=64x1:r=30:d=0.383333,setpts=PTS,format=yuva420p,geq=lum=0:a='255*${P}',scale=64:36:flags=neighbor`,
     );
+  });
+
+  // Review of art-daddy/artdaddy#296 (F1): a recording that changes its frame size mid-stream has bars on some frames only, so the size of the
+  // frame the probe read proves nothing about the others. The merge keeps the smaller alpha, never the mask's alone, and needs no size at all.
+  it.each<[string, [number, number]]>([
+    ["fills its box on the frame the probe read", [64, 36]],
+    ["is narrower than its box there (bars)", [48, 36]],
+    ["is shorter than its box there (bars)", [64, 34]],
+  ])("takes the mask whatever size the picture arrives at: it %s", (_, scaled) => {
+    const made = transitionMask(whip({ answer: { scaled } }));
+    expect(made).toEqual(transitionMask(whip()));
+    // Darken: the bars' alpha (0) is the smaller one, so they stay transparent; alphamerge put the mask in their place (opaque black).
+    expect(made?.merge).toMatch(/^blend=c3_mode=darken:/);
+    expect(made?.merge).not.toContain("alphamerge");
   });
 
   it("the mask has a frame for each frame the window is open on from the clip's first, and none after, at every rate", () => {
@@ -151,7 +163,7 @@ describe("transitionMask", () => {
             frames === open &&
             on(first + frames - 1) &&
             !on(first + frames) &&
-            made.merge === `alphamerge=enable='lt(t,${theta})':eof_action=pass`
+            made.merge === `blend=c3_mode=darken:enable='lt(t,${theta})':eof_action=pass`
           );
         },
       ),
@@ -345,6 +357,7 @@ describe("in the builder", () => {
     ["a blend mode", { blend: "screen" }, {}],
     ["a 10-bit source", {}, { fmt: "yuv420p10le" }],
     ["a cover fit", { fit: "cover" }, {}],
+    ["bars (a picture narrower than its box)", {}, { scaled: [1440, 1080] }],
   ])("a clip with %s takes the mask too", (_, extra, answer) => {
     const box =
       extra.fit === "cover"
@@ -366,7 +379,27 @@ describe("in the builder", () => {
       const t = pair(kind, {}, 4);
       const graph = graphOf(t, answered());
       expect(masks(graph), kind).toEqual({ clip: true, dip: DIPS.includes(kind) });
-      expect(graph, kind).toContain(",setpts=PTS-4,format=gray,");
+      expect(graph, kind).toContain(",setpts=PTS-4,format=yuva420p,geq=lum=0:a=");
+      expect(todaysText(graph), kind).toBe(todays(t));
+    }
+  });
+
+  // Review of art-daddy/artdaddy#296 (F1): a contained recording that changes its frame size mid-stream (16:9, then square) has transparent bars
+  // on the frames after the change only, wherever the export seeks. The graph cannot depend on the size ffmpeg read on one frame: the same text
+  // for every answer, its merge keeping the bars' alpha (darken) instead of putting the mask in their place (alphamerge). The frames are the
+  // smoke's (leanTransitions.smoke.e2e.ts, a recording that changes size before the seek and inside the window).
+  it("a contained clip takes the same mask whatever size its picture arrives at, and keeps the bars' alpha", () => {
+    for (const kind of TRANSITION_KINDS) {
+      const t = pair(kind);
+      const graph = graphOf(t, answered());
+      for (const scaled of [
+        [1440, 1080],
+        [1080, 1080],
+        [1920, 810],
+      ] as [number, number][])
+        expect(graphOf(t, answered({}, { scaled })), `${kind} ${scaled.join("x")}`).toBe(graph);
+      expect(count(graph, CLIP_MASK), kind).toBe(1);
+      expect(graph, kind).not.toMatch(/\[xfmask\d+\]alphamerge/);
       expect(todaysText(graph), kind).toBe(todays(t));
     }
   });
@@ -385,7 +418,6 @@ describe("in the builder", () => {
     ],
     ["a speed", { speed: 1.5 }, {}],
     ["a source with alpha", {}, { fmt: "yuva420p" }],
-    ["bars (a picture narrower than its box)", {}, { scaled: [1440, 1080] }],
     [
       "a zoom",
       {
