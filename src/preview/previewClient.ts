@@ -284,7 +284,7 @@ export function createPreviewClient(
     let bitmap: ImageBitmap | null = null;
     try {
       await loadBundledFonts(document.fonts);
-      bitmap = rasterizeText(layer);
+      bitmap = await rasterizeText(layer);
     } catch {
       /* fall through: the worker skips a layer it never receives a bitmap for */
     }

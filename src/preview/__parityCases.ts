@@ -283,6 +283,19 @@ export const PARITY_CASES: readonly ParityCase[] = [
   lookCase("sharpen", "sharpen (a shader unsharp against unsharp 5x5, row 5)", {
     effects: [{ type: "sharpen", params: { sharpness: 1.5 } }],
   }),
+  {
+    name: "alpha-png",
+    what: "a lower-third banner whose PNG is half transparent, at its own size",
+    frames: [15],
+    timeline: (ref) =>
+      timeline(
+        track("v1", "video", 0, [video("a", "clipA", ref, [0, 30])]),
+        // 640x120 across the bottom third: drawn 1:1, so no scaler stands between the two painters.
+        track("v2", "video", 1, [
+          image("l", "banner", ref, [0, 30], box(0.5, 300 / 360, 1, 120 / 360)),
+        ]),
+      ),
+  },
 ];
 
 /** The preview hub's "Known mismatches", each as the case that shows it. Their preview test is an
@@ -312,20 +325,6 @@ export const KNOWN_MISMATCH_CASES: readonly ParityCase[] = [
     { color: { brightness: 0.06, contrast: 1.2, saturation: 1.35 } },
     `${FOUND}: the preview grades in RGB, ffmpeg's eq in YUV; saturated colours come out stronger in the preview`,
   ),
-  {
-    name: "alpha-png",
-    what: "a lower-third banner whose PNG is half transparent, at its own size",
-    frames: [15],
-    known: `${FOUND}: the preview darkens a half-transparent pixel twice (its bitmap is premultiplied, the shader reads it as straight alpha)`,
-    timeline: (ref) =>
-      timeline(
-        track("v1", "video", 0, [video("a", "clipA", ref, [0, 30])]),
-        // 640x120 across the bottom third: drawn 1:1, so no scaler stands between the two painters.
-        track("v2", "video", 1, [
-          image("l", "banner", ref, [0, 30], box(0.5, 300 / 360, 1, 120 / 360)),
-        ]),
-      ),
-  },
   {
     name: "blend",
     what: "a photo blended with screen and a clip blended with multiply over a clip",

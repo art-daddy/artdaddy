@@ -1,7 +1,8 @@
-// WebGL2 compositor: draws a Scene's z-ordered layers into a canvas. Straight
-// (non-premultiplied) sRGB alpha-over — matching ffmpeg's default `overlay`
-// (non-linear space) so the preview and the ffmpeg export agree. No happy-dom
-// WebGL, so this is validated in a real browser (excluded from unit coverage).
+// WebGL2 compositor: draws a Scene's z-ordered layers into a canvas. sRGB alpha-over,
+// matching ffmpeg's default `overlay` (non-linear space) so the preview and the ffmpeg
+// export agree. Textures hold STRAIGHT colour (straightBitmap.ts); the shader multiplies
+// it by the alpha ONCE, as it writes the pixel, and every blend mode takes it from there.
+// No happy-dom WebGL, so this is validated in a real browser (excluded from unit coverage).
 import type { Scene } from "./scene";
 import { NEUTRAL_FX } from "./scene";
 import { KEY_GLSL } from "./chromaKey";
@@ -99,7 +100,7 @@ float hash21(vec2 p) {
 }
 
 void main() {
-  if (u_solid == 1) { frag = vec4(u_solidRGB, u_opacity); return; }
+  if (u_solid == 1) { frag = vec4(u_solidRGB * u_opacity, u_opacity); return; }
   float blurPx = u_fx1.x;
   float motionPx = u_fx3.x;
   float denoisePx = u_fx3.y;
@@ -177,7 +178,7 @@ void main() {
   if (u_transMode == 1) { if (v_quad.x > u_transP) discard; }             // wipe-l: reveal left p
   else if (u_transMode == 2) { if (v_quad.x < 1.0 - u_transP) discard; }  // wipe-r: reveal right p
   else if (u_transMode == 3) { a *= smoothstep(v_quad.x - 0.12, v_quad.x, u_transP); } // whip: soft left wipe
-  frag = vec4(rgb, a);
+  frag = vec4(rgb * a, a);
 }`;
 
 export class PreviewRenderer {
@@ -293,7 +294,8 @@ export class PreviewRenderer {
     return this.curve;
   }
 
-  /** Upload (or replace) a source's texture. Straight alpha, top-left origin. `orientation` is how
+  /** Upload (or replace) a source's texture. Straight colour, top-left origin: an ImageBitmap must come from
+   *  straightBitmap.ts, because the UNPACK settings below do nothing to one. `orientation` is how
    *  THESE pixels are stored relative to the picture they show: a decoded video frame passes its
    *  file's (VideoSource.orientation); anything already upright (images, posters, text) leaves it.
    *  `shown` is the size of the picture they are a smaller copy of, and is left out for the picture itself. */
@@ -334,7 +336,7 @@ export class PreviewRenderer {
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.enable(gl.BLEND);
-    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    this.setBlend("normal");
     gl.useProgram(this.program);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.quad);
     gl.enableVertexAttribArray(this.aPos);
@@ -407,17 +409,20 @@ export class PreviewRenderer {
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
     gl.disable(gl.SCISSOR_TEST);
-    gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    this.setBlend("normal");
   }
 
   /** Per-layer blend mode (best-effort: add/multiply/screen via fixed-function). Closed BlendKind
    *  dispatch — assertNever catches a new contract blend value at compile time. Fixed-function blend
-   *  can't express overlay, so normal+overlay share the straight-alpha default (unchanged behaviour). */
+   *  can't express overlay, so normal+overlay share one formula (unchanged behaviour).
+   *
+   *  The shader hands over colour already multiplied by its alpha `a` (the picture's own, times opacity, fade
+   *  and key), so each line below is the export's rule for a mode B: under·(1−a) + B(under, colour)·a. */
   private setBlend(mode: BlendKind): void {
     const gl = this.gl;
     switch (mode) {
       case "add":
-        gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE, gl.ONE, gl.ONE);
+        gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE);
         break;
       case "multiply":
         gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
@@ -427,7 +432,7 @@ export class PreviewRenderer {
         break;
       case "normal":
       case "overlay":
-        gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         break;
       default:
         assertNever(mode);

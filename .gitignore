@@ -94,6 +94,7 @@ preview-parity.html
 !preview-probe-rotation.html
 !preview-probe-stream.html
 !preview-probe-parity.html
+!preview-probe-alpha.html
 
 # Scratch output from local runs
 _*.txt
