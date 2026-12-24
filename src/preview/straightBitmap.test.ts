@@ -31,7 +31,9 @@ const multiplied = ([r, g, b, a]: RGBA): RGBA => [
   a,
 ];
 const divided = ([r, g, b, a]: RGBA): RGBA =>
-  a ? [Math.round((r * 255) / a), Math.round((g * 255) / a), Math.round((b * 255) / a), a] : [0, 0, 0, 0];
+  a
+    ? [Math.round((r * 255) / a), Math.round((g * 255) / a), Math.round((b * 255) / a), a]
+    : [0, 0, 0, 0];
 
 /** One colour's worth of a 2D canvas: what the last fillRect painted, stored multiplied. */
 class FakeCanvas {
@@ -116,9 +118,15 @@ async function frameOfAStill(): Promise<FakeBitmap> {
       dropTextures: () => {},
     } as unknown as PreviewRenderer;
     const timing = { den: 100, pts: [0], period: 100, passes: 1 };
-    const still = new AnimatedStill("gif", "asset://pack", timing, () => renderer, () => {
-      still.keyFor(30, { k: 0, len: 30, speed: 1 });
-    });
+    const still = new AnimatedStill(
+      "gif",
+      "asset://pack",
+      timing,
+      () => renderer,
+      () => {
+        still.keyFor(30, { k: 0, len: 30, speed: 1 });
+      },
+    );
   });
 }
 

@@ -160,25 +160,31 @@ describe("the picture before the one that is wanted", () => {
   it.each([
     ["the poster shows", POSTERS, "film.jpg"],
     ["nothing shows where there is no poster", {}, "nothing"],
-  ])("goes at once when it jumps to another clip of the same file: %s", async (_what, posters, instead) => {
-    await start(tracks([clip("one", 0, 10), clip("far", 10, 10, 50)]), 2, posters);
-    state.takes = 300;
-    seek(15);
-    expect(await during(16)).toEqual(["film.mp4 60", instead]);
-    expect(await during(400)).toEqual([instead, "film.mp4 1650"]);
-  });
+  ])(
+    "goes at once when it jumps to another clip of the same file: %s",
+    async (_what, posters, instead) => {
+      await start(tracks([clip("one", 0, 10), clip("far", 10, 10, 50)]), 2, posters);
+      state.takes = 300;
+      seek(15);
+      expect(await during(16)).toEqual(["film.mp4 60", instead]);
+      expect(await during(400)).toEqual([instead, "film.mp4 1650"]);
+    },
+  );
 
   // The film goes on from it there, and the poster would blink in at every cut inside one file.
   it.each([
     ["a cut", undefined],
     ["a dissolve", { kind: "crossfade", duration: 30 }],
-  ])("stays while %s inside one file is played over, until the next is there", async (_what, transition_in) => {
-    await start(tracks([clip("one", 0, 5), { ...clip("two", 5, 10, 50), transition_in }]), 4.3);
-    state.takes = 300;
-    const seen = await during(2000, (ms) => 4.3 + ms / 1000);
-    expect(seen.join()).not.toMatch(/jpg|nothing/);
-    expect(seen.at(-1)).toMatch(/^film.mp4 15\d\d$/);
-  });
+  ])(
+    "stays while %s inside one file is played over, until the next is there",
+    async (_what, transition_in) => {
+      await start(tracks([clip("one", 0, 5), { ...clip("two", 5, 10, 50), transition_in }]), 4.3);
+      state.takes = 300;
+      const seen = await during(2000, (ms) => 4.3 + ms / 1000);
+      expect(seen.join()).not.toMatch(/jpg|nothing/);
+      expect(seen.at(-1)).toMatch(/^film.mp4 15\d\d$/);
+    },
+  );
 
   it("stays over a cut for three seconds at most", async () => {
     await start(tracks([clip("one", 0, 5), clip("two", 5, 10, 50)]), 4.9);
@@ -199,16 +205,19 @@ describe("the picture before the one that is wanted", () => {
     expect(await during(200)).toEqual(["film.mp4 1590", "film.jpg"]);
   });
 
-  it.each([0, 300])("is never shown by a layer of its file that is at another moment (it takes %i ms)", async (takes) => {
-    await start(tracks([clip("one", 0, 10)], [clip("inset", 5, 5, 50)]), 4.9);
-    state.takes = takes;
-    const seen = await during(4000, (ms) => 4.9 + ms / 1000);
-    expect(seen.at(-1)).toContain(" + ");
-    for (const [below, inset = "film.jpg"] of seen.map((stage) => stage.split(" + "))) {
-      expect(below).toMatch(/^film.jpg$|^film.mp4 [12]\d\d$/);
-      expect(inset).toMatch(/^film.jpg$|^film.mp4 1[56]\d\d$/);
-    }
-  });
+  it.each([0, 300])(
+    "is never shown by a layer of its file that is at another moment (it takes %i ms)",
+    async (takes) => {
+      await start(tracks([clip("one", 0, 10)], [clip("inset", 5, 5, 50)]), 4.9);
+      state.takes = takes;
+      const seen = await during(4000, (ms) => 4.9 + ms / 1000);
+      expect(seen.at(-1)).toContain(" + ");
+      for (const [below, inset = "film.jpg"] of seen.map((stage) => stage.split(" + "))) {
+        expect(below).toMatch(/^film.jpg$|^film.mp4 [12]\d\d$/);
+        expect(inset).toMatch(/^film.jpg$|^film.mp4 1[56]\d\d$/);
+      }
+    },
+  );
 
   it("is shown by every layer that is at its moment", async () => {
     await start(tracks([clip("one", 0, 10)], [clip("copy", 0, 10)]), 2);

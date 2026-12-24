@@ -218,7 +218,9 @@ async function rest(source: VideoSource, at: number, turns = 125): Promise<boole
 describe("a paused playhead shows the picture it is on", () => {
   // 0, 2: what these files need. 4, 5, 9, 13, 16: what a level allows a decoder that is not told.
   // 18, 24: the same with a few pictures more in the decoder's threads.
-  it.each(shapes.flatMap((shape) => [0, 2, 4, 5, 9, 13, 16, 18, 24].map((n) => [shape, n] as const)))(
+  it.each(
+    shapes.flatMap((shape) => [0, 2, 4, 5, 9, 13, 16, 18, 24].map((n) => [shape, n] as const)),
+  )(
     "at every picture of %s, one after another, from a decoder that keeps %i back",
     async (shape, n) => {
       decoder.keeps = n;
@@ -269,7 +271,8 @@ describe("a paused playhead shows the picture it is on", () => {
       Object.assign(decoder, { keeps: 3, pumpsEach, countsQueue });
       const source = clip(shape);
       const missed: number[] = [];
-      for (let at = 0; at < 40; at++) if (!(await rest(source, at, 30 * pumpsEach))) missed.push(at);
+      for (let at = 0; at < 40; at++)
+        if (!(await rest(source, at, 30 * pumpsEach))) missed.push(at);
       expect(missed).toEqual([]);
       expect(source.decoderStarts).toBe(1);
       // One that does not say what waits looks like one that keeps pictures back: it is fed more, up to the bound.
@@ -383,15 +386,18 @@ describe("the pictures held open stay few, wherever the playhead goes meanwhile"
 
 // What it was handed may still come out of it, or make it fail, when the reader has long gone on to another.
 describe("a decoder that was let go", () => {
-  it.each(["idle", "close"] as const)("gives out one more picture after %s: it is closed", async (leave) => {
-    const source = clip("inOrder");
-    expect(await rest(source, 10)).toBe(true);
-    const [running] = live;
-    source[leave]();
-    running.output(stamp(10));
-    expect(open).toBe(0);
-    expect(source.nearestFrame(during(10))).toBeNull();
-  });
+  it.each(["idle", "close"] as const)(
+    "gives out one more picture after %s: it is closed",
+    async (leave) => {
+      const source = clip("inOrder");
+      expect(await rest(source, 10)).toBe(true);
+      const [running] = live;
+      source[leave]();
+      running.output(stamp(10));
+      expect(open).toBe(0);
+      expect(source.nearestFrame(during(10))).toBeNull();
+    },
+  );
 
   it("fails: the one after it goes on, and no failure is said", async () => {
     const said: string[] = [];
@@ -425,18 +431,21 @@ describe("a part of the file that cannot be read", () => {
   it.each([
     ["is refused", { refused: true }],
     ["ends too early", { upTo: 550 }],
-  ])("%s: it is asked for again, but seldom, said once, and shown once it is there", async (_what, broken) => {
-    const said: string[] = [];
-    const source = clip("inOrder", 100, (reason) => said.push(reason));
-    Object.assign(reads, broken);
-    expect(await seconds(source, 10, 10)).toBe(null);
-    expect(reads.asked).toBeGreaterThanOrEqual(4);
-    expect(reads.asked).toBeLessThanOrEqual(12);
-    await seconds(source, 10, 60);
-    expect(said).toEqual(["read_failed"]);
-    Object.assign(reads, READABLE);
-    expect(await seconds(source, 10, 9)).toBe(10);
-  });
+  ])(
+    "%s: it is asked for again, but seldom, said once, and shown once it is there",
+    async (_what, broken) => {
+      const said: string[] = [];
+      const source = clip("inOrder", 100, (reason) => said.push(reason));
+      Object.assign(reads, broken);
+      expect(await seconds(source, 10, 10)).toBe(null);
+      expect(reads.asked).toBeGreaterThanOrEqual(4);
+      expect(reads.asked).toBeLessThanOrEqual(12);
+      await seconds(source, 10, 60);
+      expect(said).toEqual(["read_failed"]);
+      Object.assign(reads, READABLE);
+      expect(await seconds(source, 10, 9)).toBe(10);
+    },
+  );
 
   it("does not keep the rest of the file waiting", async () => {
     const source = clip("inOrder");

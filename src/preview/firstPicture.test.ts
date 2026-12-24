@@ -121,7 +121,11 @@ describe("the wait for a first picture", () => {
       expect(pictures.late(next - 1)).toEqual([]);
       const [late, ...more] = pictures.late(next);
       expect(more).toEqual([]);
-      expect(late).toEqual({ ms: next - 500, on: "copy", waits: { look_up: 200, copy: next - 700 } });
+      expect(late).toEqual({
+        ms: next - 500,
+        on: "copy",
+        waits: { look_up: 200, copy: next - 700 },
+      });
       told.push(late.ms);
     }
     expect(told).toEqual([...LATE_AFTER_MS]);
@@ -187,7 +191,10 @@ describe("what the worker says of a picture under way", () => {
           picture.reached("a", step, run);
           expect(said.at(-1)).toBe(WORKER_WAITS[furthest]);
         }
-        expect(said.filter((step, i) => step === said[i - 1]), "said twice running").toEqual([]);
+        expect(
+          said.filter((step, i) => step === said[i - 1]),
+          "said twice running",
+        ).toEqual([]);
       }),
     );
   });
@@ -196,11 +203,17 @@ describe("what the worker says of a picture under way", () => {
 describe("what is told of the PC and the file", () => {
   // As WebGL names them: Chrome on Windows (through ANGLE), Safari, and Mesa on Linux.
   it.each([
-    ["ANGLE (Intel, Intel(R) UHD Graphics 620 (0x00005917) Direct3D11 vs_5_0 ps_5_0, D3D11)", "intel"],
+    [
+      "ANGLE (Intel, Intel(R) UHD Graphics 620 (0x00005917) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "intel",
+    ],
     ["Mesa Intel(R) UHD Graphics 620 (KBL GT2)", "intel"],
     ["ANGLE (AMD, AMD Radeon 780M Graphics (0x000015BF) Direct3D11 vs_5_0 ps_5_0, D3D11)", "amd"],
     ["AMD Radeon RX 6600 (radeonsi, navi23, LLVM 15.0.7, DRM 3.49, 6.1.0-13-amd64)", "amd"],
-    ["ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002503) Direct3D11 vs_5_0 ps_5_0, D3D11)", "nvidia"],
+    [
+      "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 (0x00002503) Direct3D11 vs_5_0 ps_5_0, D3D11)",
+      "nvidia",
+    ],
     ["NVIDIA GeForce GTX 1050/PCIe/SSE2", "nvidia"],
     ["ANGLE (Qualcomm, Qualcomm(R) Adreno(TM) X1-85 GPU (0x36334330) Direct3D11)", "qualcomm"],
     ["Apple GPU", "apple"],
@@ -238,6 +251,7 @@ describe("what is told of the PC and the file", () => {
       [4096, 2160, "4k"],
       [7680, 4320, "bigger"],
     ];
-    for (const [w, h, word] of sizes) expect([sizeWord(w, h), sizeWord(h, w)]).toEqual([word, word]);
+    for (const [w, h, word] of sizes)
+      expect([sizeWord(w, h), sizeWord(h, w)]).toEqual([word, word]);
   });
 });

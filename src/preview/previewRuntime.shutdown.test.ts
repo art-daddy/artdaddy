@@ -115,7 +115,8 @@ let send: (message: PreviewInbound) => void;
 let dispose: () => void;
 const show = (timeline: Timeline = TIMELINE): void =>
   send({ type: "render", timeline, time: 0.4, urls: { film: "film.mp4" } });
-const has = (type: PreviewOutbound["type"]): boolean => said.some((message) => message.type === type);
+const has = (type: PreviewOutbound["type"]): boolean =>
+  said.some((message) => message.type === type);
 const until = (there: () => boolean): Promise<void> =>
   vi.waitFor(() => expect(there()).toBe(true), { timeout: 10_000, interval: 5 });
 const later = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
@@ -136,7 +137,10 @@ beforeEach(() => {
       }
     },
   );
-  const scope: PreviewScope = { onmessage: null, postMessage: (message) => void said.push(message) };
+  const scope: PreviewScope = {
+    onmessage: null,
+    postMessage: (message) => void said.push(message),
+  };
   dispose = startPreviewRuntime(scope);
   send = (data) => scope.onmessage?.({ data } as MessageEvent<PreviewInbound>);
   send({ type: "init", canvas: {} as OffscreenCanvas });

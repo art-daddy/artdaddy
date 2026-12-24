@@ -69,13 +69,16 @@ const timelineOf = (...ids: string[]): Timeline => ({
   ],
 });
 
-const original = (id: string) => `http://asset.localhost/${encodeURIComponent(`${HOME}/${id}.mov`)}`;
+const original = (id: string) =>
+  `http://asset.localhost/${encodeURIComponent(`${HOME}/${id}.mov`)}`;
 const copyOf = (id: string) =>
   `http://asset.localhost/${encodeURIComponent(`${HOME}/one/${proxyRel(`library/${id}.mov`)}`)}`;
 const DRAWN: PictureFacts = { codec: "avc1", size: "1080p", decoder: "hardware", kept: 1 };
 
 const open: Array<{ dispose(): void }> = [];
-function setup(resolve: NonNullable<PreviewClientDeps["resolve"]> = async (_s, id) => original(id)) {
+function setup(
+  resolve: NonNullable<PreviewClientDeps["resolve"]> = async (_s, id) => original(id),
+) {
   const worker = new FakeWorker();
   const lines: string[] = [];
   const sent: PreviewFacts[] = [];
@@ -90,7 +93,8 @@ function setup(resolve: NonNullable<PreviewClientDeps["resolve"]> = async (_s, i
   });
   open.push(client);
   /** What a line says, without the words before it. */
-  const read = (line: string) => JSON.parse(line.slice(line.indexOf("{"))) as Record<string, unknown>;
+  const read = (line: string) =>
+    JSON.parse(line.slice(line.indexOf("{"))) as Record<string, unknown>;
   return { worker, client, lines, sent, read };
 }
 
@@ -288,7 +292,9 @@ describe("a first picture that does not come", () => {
     await settle();
     worker.emit({ type: "error", message: "context lost" });
     await wait(10_000);
-    expect(lines.map((line) => read(line))).toMatchObject([{ on: "start", failure: "worker_failed" }]);
+    expect(lines.map((line) => read(line))).toMatchObject([
+      { on: "start", failure: "worker_failed" },
+    ]);
   });
 
   it("is not told of once nobody waits: the playhead moved on, or the project was closed", async () => {
@@ -344,7 +350,9 @@ describe("a video the page has no address for", () => {
     drive.file = "there"; // it is back, and its copy has to be made again
     await again();
     await wait(5_000);
-    expect(lines.map((line) => read(line))).toMatchObject([{ on: "copy_turn", failure: "unresolved" }]);
+    expect(lines.map((line) => read(line))).toMatchObject([
+      { on: "copy_turn", failure: "unresolved" },
+    ]);
     expect(read(lines[0]).waits).toEqual({ read: 1_000, offline: 4_000, copy_turn: 5_000 });
   });
 
@@ -361,7 +369,9 @@ describe("a video the page has no address for", () => {
     await wait(3_000);
     found();
     await wait(7_000);
-    expect(lines.map((line) => read(line))).toMatchObject([{ on: "offline", waits: { offline: 10_000 } }]);
+    expect(lines.map((line) => read(line))).toMatchObject([
+      { on: "offline", waits: { offline: 10_000 } },
+    ]);
   });
 
   it("is only looked for where the drive does not answer: nobody can tell", async () => {
@@ -369,7 +379,9 @@ describe("a video the page has no address for", () => {
     drive.file = "silent";
     await again();
     await wait(10_000);
-    expect(lines.map((line) => read(line))).toMatchObject([{ on: "look_up", waits: { look_up: 10_000 } }]);
+    expect(lines.map((line) => read(line))).toMatchObject([
+      { on: "look_up", waits: { look_up: 10_000 } },
+    ]);
     expect(read(lines[0])).not.toHaveProperty("failure");
   });
 
@@ -396,7 +408,9 @@ describe("a video the page has no address for", () => {
     expect(owed.length).toBeGreaterThan(0);
     for (const answer of owed) answer();
     await wait(10_000);
-    expect(lines.map((line) => read(line))).toMatchObject([{ on: "read", waits: { read: 10_000 } }]);
+    expect(lines.map((line) => read(line))).toMatchObject([
+      { on: "read", waits: { read: 10_000 } },
+    ]);
   });
 });
 

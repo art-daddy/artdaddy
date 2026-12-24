@@ -70,7 +70,17 @@ function png([r, g, b]: RGB, alpha: number, size = 8): string {
   }
   const n = raw.length;
   // zlib: its header, one stored (uncompressed) block, the adler32 of the data.
-  const data = [0x78, 1, 1, n & 255, n >> 8, ~n & 255, (~n >> 8) & 255, ...raw, ...be32(s2 * 65536 + s1)];
+  const data = [
+    0x78,
+    1,
+    1,
+    n & 255,
+    n >> 8,
+    ~n & 255,
+    (~n >> 8) & 255,
+    ...raw,
+    ...be32(s2 * 65536 + s1),
+  ];
   const bytes = [
     ...[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
     ...chunk("IHDR", [...be32(size), ...be32(size), 8, 6, 0, 0, 0]),
@@ -122,7 +132,13 @@ async function draw(canvas: HTMLCanvasElement): Promise<AlphaProbe> {
 
   let arrived = (): void => {};
   const timing = { den: 100, pts: [0], period: 100, passes: 1 };
-  const still = new AnimatedStill("gif", png(PICTURE, 128), timing, () => renderer, () => arrived());
+  const still = new AnimatedStill(
+    "gif",
+    png(PICTURE, 128),
+    timing,
+    () => renderer,
+    () => arrived(),
+  );
   let frame: string | null = null;
   for (let tries = 0; !(frame = still.keyFor(30, { k: 0, len: 30, speed: 1 })); tries++) {
     if (tries > 50) throw new Error("the animated still never put a frame on the GPU");
@@ -201,7 +217,12 @@ async function draw(canvas: HTMLCanvasElement): Promise<AlphaProbe> {
   const scene = buildScene(timeline, 0, dims);
 
   /** What the scene draws without a clip of its own: a title, a dip's colour. */
-  const boxAt = ([x, y]: [number, number]) => ({ x: x - TILE / 2, y: y - TILE / 2, w: TILE, h: TILE });
+  const boxAt = ([x, y]: [number, number]) => ({
+    x: x - TILE / 2,
+    y: y - TILE / 2,
+    w: TILE,
+    h: TILE,
+  });
   const write = async (key: string, layer: TextLayer): Promise<void> => {
     const bitmap = await rasterizeText(layer);
     if (!bitmap) throw new Error("no 2D canvas to draw the title with");
@@ -241,7 +262,10 @@ async function draw(canvas: HTMLCanvasElement): Promise<AlphaProbe> {
   const letters: AlphaProbe["letters"] = [4 * TILE, 5 * TILE, 2 * TILE, TILE];
   await write(
     "letters",
-    title({ text: "Soft edges", box: { x: letters[0], y: letters[1], w: letters[2], h: letters[3] } }),
+    title({
+      text: "Soft edges",
+      box: { x: letters[0], y: letters[1], w: letters[2], h: letters[3] },
+    }),
   );
 
   renderer.render(scene);

@@ -73,6 +73,8 @@ test.describe("transparency on the GPU", () => {
         if (levels.every((level) => level > 250)) white++;
       }
     expect(white, "no letters were drawn").toBeGreaterThan(100);
-    expect(darkest, "a pixel of white text is darker than what it covers").toBeGreaterThanOrEqual(-2);
+    expect(darkest, "a pixel of white text is darker than what it covers").toBeGreaterThanOrEqual(
+      -2,
+    );
   });
 });

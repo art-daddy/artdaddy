@@ -104,13 +104,17 @@ describe("HeldBack: learning what the decoder keeps", () => {
 
   it("never takes what is inside after a keyframe for all the decoder keeps", () => {
     fc.assert(
-      fc.property(fc.nat(MAX_HELD), fc.array(fc.nat(MAX_HELD), { maxLength: 200 }), (keeps, seen) => {
-        const held = new HeldBack();
-        rest(held, 0, keeps, 1, 400);
-        for (const inside of seen) held.look(0, inside, true);
-        expect(held.count).toBeGreaterThanOrEqual(keeps);
-        expect(held.count).toBeLessThanOrEqual(Math.max(keeps, ...seen));
-      }),
+      fc.property(
+        fc.nat(MAX_HELD),
+        fc.array(fc.nat(MAX_HELD), { maxLength: 200 }),
+        (keeps, seen) => {
+          const held = new HeldBack();
+          rest(held, 0, keeps, 1, 400);
+          for (const inside of seen) held.look(0, inside, true);
+          expect(held.count).toBeGreaterThanOrEqual(keeps);
+          expect(held.count).toBeLessThanOrEqual(Math.max(keeps, ...seen));
+        },
+      ),
     );
   });
 

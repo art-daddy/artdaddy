@@ -98,7 +98,9 @@ function runtime() {
     send({ type: "render", timeline, time, urls });
   /** Of each video, in the order it was said. */
   const said = () =>
-    state.events.flatMap((e) => (e !== "on the stage" && e.type === "picture" ? [`${e.source} ${e.step}`] : []));
+    state.events.flatMap((e) =>
+      e !== "on the stage" && e.type === "picture" ? [`${e.source} ${e.step}`] : [],
+    );
   return { send, show, said };
 }
 
@@ -132,7 +134,9 @@ describe("what the worker says of a first picture", () => {
     video.picture = { timestamp: 33_333, format: "NV12" }; // it plays on: no first picture any more
     await draws();
     expect(said().slice(5)).toEqual(["a draw", "a drawn"]);
-    const drawn = state.events.findIndex((e) => e !== "on the stage" && e.type === "picture" && e.step === "drawn");
+    const drawn = state.events.findIndex(
+      (e) => e !== "on the stage" && e.type === "picture" && e.step === "drawn",
+    );
     expect(state.events[drawn - 1]).toBe("on the stage");
     expect(state.events[drawn]).toEqual({
       type: "picture",
@@ -217,7 +221,8 @@ describe("what the worker says of a first picture", () => {
 });
 
 describe("what the worker says of the graphics chip", () => {
-  const NAME = "ANGLE (Intel, Intel(R) UHD Graphics 620 (0x00005917) Direct3D11 vs_5_0 ps_5_0, D3D11)";
+  const NAME =
+    "ANGLE (Intel, Intel(R) UHD Graphics 620 (0x00005917) Direct3D11 vs_5_0 ps_5_0, D3D11)";
   it.each([
     ["is its maker, never its model", () => ({ UNMASKED_RENDERER_WEBGL: 37_446 }), "intel"],
     ["is `unknown` where the web view does not tell", () => null, "unknown"],
