@@ -128,9 +128,10 @@ export interface PreviewStalled {
   type: "stalled";
   stalled: boolean;
 }
-/** One-shot, the first time a DECODED video frame is uploaded. There was no way to tell how long
- *  the first picture takes -- the black at the start of playback was reported by a user and could
- *  only be guessed at -- and the worker owns the moment it happens. */
+/** A decoded picture of this video is on the stage and none of it was there before: the first time, and
+ *  again after its picture had to go. There was no way to tell how long the first picture takes -- the
+ *  black at the start of playback was reported by a user and could only be guessed at -- and the worker
+ *  owns the moment it happens. */
 export interface PreviewFirstFrame {
   type: "firstFrame";
   source: string;
