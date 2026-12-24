@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { ignorePlayRejection } from "../media/playRejection";
 import { beginSessionActivity } from "../observability/crashWatch";
+import { sourceFile } from "../preview/proxyPaths";
 import { onSourceUrlsChanged, resolvePreviewUrl } from "../preview/resolve";
 import { kindOf } from "../media/formats";
 import { useEditor } from "../store/editor";
@@ -119,9 +120,13 @@ export default function SourceMonitor({ mediaRef }: { mediaRef: string }) {
   // extension to classify. Resolve it to a real path and classify THAT.
   const [resolved, setResolved] = useState<string>("");
 
+  // News of another file's picture or copy changes nothing here, and a look at this one costs a read of the library.
   useEffect(() => {
-    return onSourceUrlsChanged(() => setAttempt((value) => value + 1));
-  }, []);
+    return onSourceUrlsChanged((what) => {
+      if (!what || what.refs.includes(ref) || what.file === sourceFile(resolved))
+        setAttempt((value) => value + 1);
+    });
+  }, [ref, resolved]);
 
   useEffect(() => {
     setUrl(null);

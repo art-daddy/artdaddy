@@ -1047,8 +1047,9 @@ describe("telling the UI that derived media arrived", () => {
   it("announces the poster BEFORE a long preview copy starts, and the copy when it lands", async () => {
     // Once, at the end of the job, kept a finished picture off the screen for as long as the copy took
     // (the poster was on disk 6 s after the drop and was shown 162 s later). Two announcements, in this order.
+    // Each names the film, by its file and by the library ids the caller knows: a view looks again only for its own.
     const log: string[] = [];
-    const off = onMediaDerived(() => log.push("announce"));
+    const off = onMediaDerived((news) => log.push(`announce ${news.source} ${news.refs}`));
     try {
       const fs = new MediaFs();
       await fs.writeTextFile("C:/proj/library/a.mp4", "media");
@@ -1069,11 +1070,14 @@ describe("telling the UI that derived media arrived", () => {
           return { code: 0, stdout: "", stderr: "" };
         },
       };
-      await processImportedMedia(store, runner, "library/a.mp4");
+      await processImportedMedia(store, runner, "library/a.mp4", undefined, undefined, {
+        refs: () => ["media_a"],
+      });
     } finally {
       off();
     }
-    expect(log).toEqual(["poster", "announce", "copy", "announce"]);
+    const announced = "announce library/a.mp4 media_a";
+    expect(log).toEqual(["poster", announced, "copy", announced]);
   });
 
   it("calls the caller's hook at the same moment, so what is on screen refreshes before the copy", async () => {

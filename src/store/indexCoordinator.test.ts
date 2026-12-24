@@ -2115,4 +2115,34 @@ describe("the copies being built are listed while they are built (UJ-091)", () =
     expect(onProxy).toHaveBeenCalledTimes(2); // and again when the copy lands
     c.dispose();
   });
+
+  // Forgetting every address at each finished picture made the preview ask the disk about all the films of the timeline
+  // (art-daddy/backlog#740).
+  it("a picture or a copy that lands has only its own film's address forgotten, by its file and its library ids", async () => {
+    const named: unknown[][] = [];
+    (processImportedMedia as Any).mockImplementation(
+      async (_s: Any, _r: Any, src: Any, _mark: Any, _sig: Any, hooks?: Any) => {
+        named.push([src, hooks.refs?.()]); // what its announcement carries (mediaProxy.ts)
+        hooks.onArtifacts();
+        return true;
+      },
+    );
+    const onProxy = vi.fn();
+    const clips = [
+      { id: "media_a", path: "library/a.mp4" },
+      { id: "media_b", path: "library/b.mp4" },
+    ];
+    const c = new IndexCoordinator(fakeStore(clips), makeRunner, onProxy, vi.fn());
+    await c.sweep(tl([{ media_ref: "media_a" }]));
+    await settle(() => onProxy.mock.calls.length > 3);
+    const films = [
+      ["library/a.mp4", ["media_a"]],
+      ["library/b.mp4", ["media_b"]],
+    ];
+    expect(named.sort()).toEqual(films);
+    expect([...clearSourceUrlCache.mock.calls].sort()).toEqual(
+      films.flatMap((film) => [film, film]),
+    );
+    c.dispose();
+  });
 });

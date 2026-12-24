@@ -423,12 +423,19 @@ async function existsEach(fs: FsLike, paths: string[]): Promise<boolean[]> {
   return fs.existsMany ? fs.existsMany(paths) : Promise.all(paths.map((p) => fs.exists(p)));
 }
 
+/** How many times each project's library was written, whichever store object wrote it: the editor and the assistant's
+ *  tools each hold their own over one folder. */
+const libraryWrites = new Map<string, number>();
+
 export class ProjectStoreAccess {
   /** The project's session generation captured when THIS store was built. The editor
    *  (makeProjectStore) and the agent tool-host (makeTauriContext) each build their own store
    *  over the same dir; both capture the live generation, so a commit is abandoned once its
    *  store's session is superseded by a close. */
   private readonly sessionGen: number;
+
+  /** The read of the library under way for {@link clipsForLookUp}, and the library's writes when it began. */
+  private lookUpRead: { clips: Promise<LibraryClip[]>; writes: number } | null = null;
 
   constructor(
     readonly projectDir: string,
@@ -488,6 +495,24 @@ export class ProjectStoreAccess {
     return data.clips as LibraryClip[];
   }
 
+  /** The library's rows for looking one ref up. Look-ups asked while the library is being read share that read: a library
+   *  panel looks all its tiles up at once, and read the whole library once per tile (art-daddy/backlog#740). Nothing is
+   *  kept after the read, and a read that began before the library was written is not shared after it.
+   *
+   *  A read that fails is made once more, then answers no rows as {@link listClips} does: where the file system cannot
+   *  rename, the library is written in place and a read can meet half of it, and a view looks its file up only once. */
+  private clipsForLookUp(): Promise<LibraryClip[]> {
+    const writes = libraryWrites.get(dirKey(this.projectDir)) ?? 0;
+    if (this.lookUpRead?.writes === writes) return this.lookUpRead.clips;
+    const read = { clips: this.readClips().catch(() => this.listClips()), writes };
+    this.lookUpRead = read;
+    const done = (): void => {
+      if (this.lookUpRead === read) this.lookUpRead = null;
+    };
+    void read.clips.then(done, done);
+    return read.clips;
+  }
+
   /**
    * Resolve a library id (`media_…`) / filename / alias / project-relative /
    * absolute reference to an absolute path on the shared filesystem, or null
@@ -517,7 +542,7 @@ export class ProjectStoreAccess {
       if (await this.fs.exists(direct)) return direct;
     }
 
-    const clips = await this.listClips();
+    const clips = await this.clipsForLookUp();
     const match = rowFor(clips, s);
     if (match) {
       const p = clipAbs(this.projectDir, match);
@@ -685,7 +710,7 @@ export class ProjectStoreAccess {
    *  besides the project's own folder that the preview may read, wherever they live (UJ-027). */
   async linksFile(abs: string): Promise<boolean> {
     const s = normSep(abs);
-    return (await this.listClips()).some(
+    return (await this.clipsForLookUp()).some(
       (c) => c.external === true && clipAbs(this.projectDir, c) === s,
     );
   }
@@ -759,7 +784,13 @@ export class ProjectStoreAccess {
    *  the fs has no rename (tests / older platforms). */
   writeTextAtomic(path: string, contents: string, guard?: () => boolean): Promise<boolean> {
     if (this.dead) return Promise.resolve(false); // deleted project: drop the write (RF4)
-    return atomicWriteText(this.fs, path, contents, guard);
+    const wrote = atomicWriteText(this.fs, path, contents, guard);
+    if (joinPath(path) !== this.catalogPath()) return wrote;
+    // Counted before the writer hears of it, and after a failed write too: what the file holds then is not known.
+    return wrote.finally(() => {
+      const dir = dirKey(this.projectDir);
+      libraryWrites.set(dir, (libraryWrites.get(dir) ?? 0) + 1);
+    });
   }
   /** Read raw bytes from an absolute path. Rejects if the fs has no binary read.
    *

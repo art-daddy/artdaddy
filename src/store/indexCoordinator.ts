@@ -466,6 +466,11 @@ export class IndexCoordinator {
     if (!this.rowByAbs.has(abs)) this.rowByAbs.set(abs, c);
   }
 
+  /** The library ids whose row holds `source`, as the library last told this indexer. */
+  private idsOf(source: string): string[] {
+    return [...this.pathById].filter(([, p]) => p === source).map(([id]) => id);
+  }
+
   /** The row a job's source names, as the library last told this indexer. */
   private rowOf(source: string): LibraryClip | undefined {
     if (!(source ?? "").trim()) return undefined;
@@ -908,9 +913,8 @@ export class IndexCoordinator {
     const begin = (): void => {
       if (this.disposed || this.rows.has(source)) return;
       this.rows.add(source);
-      const refs = [...this.pathById].filter(([, p]) => p === source).map(([id]) => id);
       const name = this.nameByPath.get(source) || source.split(/[\\/]/).pop() || source;
-      useProxyJobs.getState().begin(source, name, refs);
+      useProxyJobs.getState().begin(source, name, this.idsOf(source));
     };
     try {
       const changed = await mods.processImportedMedia(
@@ -920,11 +924,12 @@ export class IndexCoordinator {
         markImporting,
         this.ac.signal,
         {
+          refs: () => this.idsOf(source),
           onCopy: begin,
           // The poster is on disk and the copy is minutes away: show the picture now.
           onArtifacts: () => {
             if (this.disposed) return;
-            mods.clearSourceUrlCache();
+            mods.clearSourceUrlCache(source, this.idsOf(source));
             this.onProxyReady();
           },
           onProgress: (p) => {
@@ -933,7 +938,7 @@ export class IndexCoordinator {
         },
       );
       if (changed && !this.disposed) {
-        mods.clearSourceUrlCache();
+        mods.clearSourceUrlCache(source, this.idsOf(source));
         this.onProxyReady();
       }
     } finally {

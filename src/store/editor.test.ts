@@ -10,7 +10,7 @@ import {
   setAssetAccessGrant,
   setAssetUrlConverter,
 } from "../preview/resolve";
-import { announceMediaDerived } from "../preview/mediaDerived";
+import { announceMediaDerived, onMediaDerived } from "../preview/mediaDerived";
 import { proxyRel } from "../preview/proxyPaths";
 import { applyOp } from "../timeline/engine";
 import { findClip } from "../timeline/helpers";
@@ -1120,6 +1120,74 @@ describe("offline media", () => {
     fs.files.set(proxy, "normalized bytes");
     announceMediaDerived("E:/moved/hero.mp4");
     expect(await resolvePreviewUrl(store, "media_1")).toBe(`asset://${proxy}`);
+  });
+
+  // A tile looks its picture up once and then waits for news of its own film (art-daddy/backlog#740). A row that names
+  // another file now, or whose file is there only now, may have its picture on disk already, so nothing else would tell
+  // its tile. Nobody is told of the film beside it: every tile would look again at every change of the library.
+  it("tells the tiles of a film that was relinked, came back, was found again or is ready now, and of no other", async () => {
+    const { store, fs } = seedStore(P1, withClip());
+    const CATALOG = `${P1}/internals/library.json`;
+    const linked = (id: string, path: string) => ({
+      id,
+      path,
+      filename: path.split("/").pop(),
+      kind: "video",
+      external: true,
+    });
+    const beside = linked("media_2", "D:/Downloads/beside.mp4");
+    const change = (clips: unknown[]) => {
+      fs.files.set(CATALOG, lib([beside, ...clips]));
+      window.dispatchEvent(new CustomEvent("artdaddy:files-changed"));
+    };
+    const moved = "E:/moved/hero.mp4";
+    fs.files.set(beside.path, "bytes");
+    fs.files.set("D:/Downloads/hero.mp4", "bytes");
+    fs.files.set(moved, "bytes");
+    fs.files.set(CATALOG, lib([beside, linked("media_1", "D:/Downloads/hero.mp4")]));
+    let told: unknown[] = [];
+    const off = onMediaDerived((news) => told.push([news.source, news.refs]));
+    const toldOnce = (path: string, id: string) =>
+      waitFor(() => expect(told).toEqual([[path, [id]]]));
+    try {
+      setProjectStoreFactory(() => store);
+      await useEditor.getState().load("p1");
+      await waitFor(() => expect(useEditor.getState().mediaNames.media_1).toBe("hero.mp4"));
+      expect(told).toEqual([]);
+
+      await relinkMedia(store, "media_1", moved);
+      await toldOnce(moved, "media_1");
+
+      told = [];
+      change([]);
+      await waitFor(() =>
+        expect(useEditor.getState().mediaNames).toEqual({ media_2: "beside.mp4" }),
+      );
+      expect(told).toEqual([]);
+      change([linked("media_1", moved)]);
+      await toldOnce(moved, "media_1");
+
+      told = [];
+      fs.files.delete(moved);
+      window.dispatchEvent(new Event("focus"));
+      await waitFor(() => expect(useEditor.getState().mediaOffline).toEqual(["media_1"]));
+      expect(told).toEqual([]);
+      fs.files.set(moved, "bytes");
+      window.dispatchEvent(new Event("focus"));
+      await toldOnce(moved, "media_1");
+
+      // A generated picture's row names its file from the start, and nothing is made of a plain picture afterwards.
+      told = [];
+      const made = { id: "media_3", path: "library/media_3.png", filename: "sky.png" };
+      change([linked("media_1", moved), { ...made, status: "generating" }]);
+      await waitFor(() => expect(useEditor.getState().mediaStatus.media_3).toBe("generating"));
+      expect(told).toEqual([]);
+      fs.files.set(`${P1}/${made.path}`, "bytes");
+      change([linked("media_1", moved), made]);
+      await toldOnce(made.path, "media_3");
+    } finally {
+      off();
+    }
   });
 
   // The notice on open said the file was gone; once it is back the notice must not keep saying so.

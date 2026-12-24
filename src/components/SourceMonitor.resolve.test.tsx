@@ -116,6 +116,35 @@ describe("Source Monitor runtime normalization", () => {
     expect(await fs.readTextFile(joinPath(DIR, SOURCE))).toBe("original media");
   });
 
+  it("plays a film whose file was gone when it was opened, once the library says it is back", async () => {
+    const fs = await project();
+    fs.files.delete(joinPath(DIR, SOURCE));
+    const { container } = render(<SourceMonitor mediaRef="media_source" />);
+    await screen.findByText("Couldn't resolve this file.");
+
+    await fs.writeTextFile(joinPath(DIR, SOURCE), "original media");
+    await fs.writeTextFile(PROXY, "normalized media");
+    act(() => announceMediaDerived(SOURCE, ["media_source"]));
+    await waitFor(() =>
+      expect(container.querySelector("video")?.getAttribute("src")).toBe(`asset://${PROXY}`),
+    );
+  });
+
+  it("asks the disk nothing, and keeps playing, when another film's picture is made", async () => {
+    const fs = await project();
+    await fs.writeTextFile(PROXY, "normalized media");
+    const { container } = render(<SourceMonitor mediaRef="media_source" />);
+    await waitFor(() =>
+      expect(container.querySelector("video")?.getAttribute("src")).toBe(`asset://${PROXY}`),
+    );
+    const player = container.querySelector("video");
+    const asked = vi.spyOn(fs, "exists");
+    act(() => announceMediaDerived("library/other.mp4"));
+    await act(() => new Promise<void>((done) => setImmediate(done)));
+    expect(asked).not.toHaveBeenCalled();
+    expect(container.querySelector("video")).toBe(player);
+  });
+
   it("re-resolves an already-open source when its logical ref is relinked", async () => {
     const fs = await project();
     await fs.writeTextFile(PROXY, "normalized media");
