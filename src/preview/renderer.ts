@@ -1,7 +1,8 @@
 // WebGL2 compositor: draws a Scene's z-ordered layers into a canvas. sRGB alpha-over,
 // matching ffmpeg's default `overlay` (non-linear space) so the preview and the ffmpeg
 // export agree. Textures hold STRAIGHT colour (straightBitmap.ts); the shader multiplies
-// it by the alpha ONCE, as it writes the pixel, and every blend mode takes it from there.
+// it by the alpha ONCE, as it writes the pixel, and every blend mode takes it from there
+// (setBlend: the one rule for all of them).
 // No happy-dom WebGL, so this is validated in a real browser (excluded from unit coverage).
 import type { Scene } from "./scene";
 import { NEUTRAL_FX } from "./scene";
@@ -54,8 +55,16 @@ uniform sampler2D u_curve; // 256x1 tone ramp: rgb = per-channel, a = master
 uniform int u_hasCurve;
 uniform vec4 u_orient;   // how u_tex is stored relative to the shown picture (orientation.ts)
 uniform vec2 u_shown;    // the size of the picture u_tex is a smaller copy of; (0,0) = u_tex is the picture
+uniform int u_blend;     // a blend the GPU cannot do by itself: 1 add, 2 overlay; 0 = none of them
+uniform sampler2D u_below; // for those: the picture drawn so far, pixel for pixel
 out vec4 frag;
 const vec3 LUMA = vec3(0.299, 0.587, 0.114);
+
+// What add and overlay make of the layer's colour s over the picture below d, where the layer hides it wholly.
+vec3 blended(vec3 d, vec3 s) {
+  if (u_blend == 1) return min(d + s, 1.0);
+  return mix(1.0 - 2.0 * (1.0 - d) * (1.0 - s), 2.0 * d * s, vec3(lessThan(d, vec3(0.5))));
+}
 
 ${KEY_GLSL}
 
@@ -178,6 +187,7 @@ void main() {
   if (u_transMode == 1) { if (v_quad.x > u_transP) discard; }             // wipe-l: reveal left p
   else if (u_transMode == 2) { if (v_quad.x < 1.0 - u_transP) discard; }  // wipe-r: reveal right p
   else if (u_transMode == 3) { a *= smoothstep(v_quad.x - 0.12, v_quad.x, u_transP); } // whip: soft left wipe
+  if (u_blend != 0) rgb = blended(texelFetch(u_below, ivec2(gl_FragCoord.xy), 0).rgb, rgb);
   frag = vec4(rgb * a, a);
 }`;
 
@@ -237,6 +247,8 @@ export class PreviewRenderer {
       hasCurve: gl.getUniformLocation(this.program, "u_hasCurve"),
       orient: gl.getUniformLocation(this.program, "u_orient"),
       shown: gl.getUniformLocation(this.program, "u_shown"),
+      blend: gl.getUniformLocation(this.program, "u_blend"),
+      below: gl.getUniformLocation(this.program, "u_below"),
     };
   }
 
@@ -294,6 +306,28 @@ export class PreviewRenderer {
     return this.curve;
   }
 
+  /** Give the shader the picture drawn so far. */
+  private below: WebGLTexture | null = null;
+  private readBelow(): void {
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE2);
+    this.below ??= gl.createTexture() as WebGLTexture;
+    gl.bindTexture(gl.TEXTURE_2D, this.below);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); // no mipmaps: without it nothing can be read
+    gl.copyTexImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGB, // the canvas has no alpha to copy
+      0,
+      0,
+      gl.drawingBufferWidth,
+      gl.drawingBufferHeight,
+      0,
+    );
+    gl.uniform1i(this.loc.below, 2);
+    gl.activeTexture(gl.TEXTURE0);
+  }
+
   /** Upload (or replace) a source's texture. Straight colour, top-left origin: an ImageBitmap must come from
    *  straightBitmap.ts, because the UNPACK settings below do nothing to one. `orientation` is how
    *  THESE pixels are stored relative to the picture they show: a decoded video frame passes its
@@ -336,7 +370,6 @@ export class PreviewRenderer {
     gl.clearColor(0, 0, 0, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
     gl.enable(gl.BLEND);
-    this.setBlend("normal");
     gl.useProgram(this.program);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.quad);
     gl.enableVertexAttribArray(this.aPos);
@@ -409,34 +442,37 @@ export class PreviewRenderer {
       gl.drawArrays(gl.TRIANGLES, 0, 6);
     }
     gl.disable(gl.SCISSOR_TEST);
-    this.setBlend("normal");
   }
 
-  /** Per-layer blend mode (best-effort: add/multiply/screen via fixed-function). Closed BlendKind
-   *  dispatch — assertNever catches a new contract blend value at compile time. Fixed-function blend
-   *  can't express overlay, so normal+overlay share one formula (unchanged behaviour).
+  /** Set up a blend mode for the next draw. One rule for all five, the export's: below·(1−a) + B(below, colour)·a, where
+   *  `a` is the picture's own alpha times its opacity, fade and key, and B is what the mode makes of the two colours.
    *
-   *  The shader hands over colour already multiplied by its alpha `a` (the picture's own, times opacity, fade
-   *  and key), so each line below is the export's rule for a mode B: under·(1−a) + B(under, colour)·a. */
+   *  The shader hands over colour already multiplied by `a`. For normal, multiply and screen the GPU's own blending makes
+   *  exactly that rule of it. Not for add, which is cut at white BEFORE it is mixed in, nor for overlay, which goes by the
+   *  picture below: for those the shader works B out itself and the GPU mixes it in as it is.
+   *  Closed BlendKind dispatch: assertNever catches a new contract blend value at compile time. */
   private setBlend(mode: BlendKind): void {
     const gl = this.gl;
+    let inShader = 0;
     switch (mode) {
-      case "add":
-        gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE);
-        break;
       case "multiply":
         gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         break;
       case "screen":
         gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_COLOR, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
         break;
-      case "normal":
+      case "add":
       case "overlay":
+      case "normal":
         gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+        if (mode === "normal") break;
+        this.readBelow();
+        inShader = mode === "add" ? 1 : 2;
         break;
       default:
         assertNever(mode);
     }
+    gl.uniform1i(this.loc.blend, inShader);
   }
 
   dispose(): void {
@@ -445,6 +481,8 @@ export class PreviewRenderer {
     this.textures.clear();
     this.orientations.clear();
     this.shownSizes.clear();
+    gl.deleteTexture(this.curve);
+    gl.deleteTexture(this.below);
     gl.deleteBuffer(this.quad);
     gl.deleteProgram(this.program);
   }

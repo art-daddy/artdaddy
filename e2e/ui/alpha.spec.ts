@@ -5,12 +5,15 @@
 // preview than in the exported file: the browser had multiplied the colour by its alpha when it made
 // the bitmap, and the shader did it again. Every tile of the probe page is held to one formula, the
 // export's: a clip blends with what is below it, and that result covers what is below by the clip's
-// alpha. So a tile that is darker, or that shows colour hidden under alpha 0, is wrong by name.
+// alpha. So a tile that is darker, or that shows colour hidden under alpha 0, is wrong by name; and so
+// is a mode that mixes first and blends then (add at half opacity went to white at once), or one that
+// is drawn as another (overlay was drawn as normal).
 import { expect, test } from "@playwright/test";
 
 import type { AlphaProbe, AlphaTile } from "../../src/preview/__probeAlpha";
 
-/** What ffmpeg's `blend` filter makes of the picture below (d) and the clip (c), both 0..1. */
+/** What a mode makes of the picture below (d) and the clip (c), both 0..1, where the clip hides it wholly:
+ *  ffmpeg's `blend` filter in RGB, and the W3C's compositing. */
 const BLENDS: Record<AlphaTile["blend"], (d: number, c: number) => number> = {
   normal: (_d, c) => c,
   add: (d, c) => Math.min(1, d + c),
@@ -21,9 +24,10 @@ const BLENDS: Record<AlphaTile["blend"], (d: number, c: number) => number> = {
 
 const expected = (base: number[], tile: AlphaTile): number[] =>
   base.map((level, i) => {
-    const d = level / 255;
-    const blended = BLENDS[tile.blend](d, tile.colour[i] / 255);
-    return Math.round(255 * (d * (1 - tile.alpha) + blended * tile.alpha));
+    let d = level / 255;
+    for (let n = 0; n < tile.times; n++)
+      d = d * (1 - tile.alpha) + BLENDS[tile.blend](d, tile.colour[i] / 255) * tile.alpha;
+    return Math.round(255 * d);
   });
 
 test.describe("transparency on the GPU", () => {
@@ -53,7 +57,7 @@ test.describe("transparency on the GPU", () => {
     const off = probe.tiles
       .map((tile) => ({ name: tile.name, drawn: at(...tile.at), want: expected(probe.base, tile) }))
       .filter(({ drawn, want }) => drawn.some((level, i) => Math.abs(level - want[i]) > 3));
-    expect(probe.tiles.length).toBeGreaterThan(15);
+    expect(probe.tiles.length).toBeGreaterThan(25);
     expect(off).toEqual([]);
   });
 

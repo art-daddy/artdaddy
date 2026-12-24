@@ -429,7 +429,7 @@ export const KNOWN_MISMATCH_CASES: readonly ParityCase[] = [
     what: "a photo blended with overlay over a clip",
     frames: [15],
     known:
-      "row 6: fixed-function blending cannot express overlay, so the preview draws it as normal",
+      "row 6: the export blends overlay per YUV plane (colour casts); the preview follows the formula",
     timeline: (ref) =>
       timeline(
         track("v1", "video", 0, [video("a", "clipA", ref, [0, 30])]),

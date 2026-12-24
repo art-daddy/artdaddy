@@ -14,12 +14,14 @@ import { rasterizeText } from "./text";
 
 type RGB = [number, number, number];
 
-/** What one tile was made from: the picture's own colour, how much of it shows, and how it blends. */
+/** What one tile was made from: the picture's own colour, how much of it shows, how it blends, and how
+ *  many of it lie on each other. */
 export interface AlphaTile {
   name: string;
   blend: BlendKind;
   colour: RGB;
   alpha: number;
+  times: number;
   /** The tile's middle, in canvas px. */
   at: [number, number];
 }
@@ -32,10 +34,12 @@ export interface AlphaProbe {
 
 const TILE = 100;
 const COLUMNS = 6;
-const CANVAS = { width: 600, height: 400, fps: 30 };
+const CANVAS = { width: 600, height: 600, fps: 30 };
 const BASE: RGB = [96, 160, 224];
-/** Dark enough that adding it to the base saturates no channel: then every mode has one formula. */
+/** Added to the base it stays below white in every channel. */
 const PICTURE: RGB = [120, 60, 30];
+/** Added to the base it goes past white in two. */
+const LIGHT: RGB = [153, 153, 153];
 const WHITE: RGB = [255, 255, 255];
 const GREEN: RGB = [0, 255, 0];
 
@@ -110,6 +114,7 @@ async function draw(canvas: HTMLCanvasElement): Promise<AlphaProbe> {
   const base = await upload("base", BASE, 255);
   const half = await upload("half", PICTURE, 128);
   const full = await upload("full", PICTURE, 255);
+  const light = await upload("light", LIGHT, 255);
   const bright = await upload("bright", [200, 180, 160], 255);
   const green = await upload("green", GREEN, 255);
   // Colour hidden under alpha 0, as drawing programs leave it: it must never show.
@@ -139,10 +144,11 @@ async function draw(canvas: HTMLCanvasElement): Promise<AlphaProbe> {
     colour: RGB,
     alpha: number,
     extra: { blend?: BlendKind } & Record<string, unknown> = {},
+    times = 1,
   ): void => {
     const at = next();
-    tiles.push({ name, blend: extra.blend ?? "normal", colour, alpha, at });
-    clips.push({
+    tiles.push({ name, blend: extra.blend ?? "normal", colour, alpha, times, at });
+    const clip = {
       kind: "image",
       media_ref: source,
       timeline_in: 0,
@@ -153,7 +159,8 @@ async function draw(canvas: HTMLCanvasElement): Promise<AlphaProbe> {
         scale_y: TILE / CANVAS.height,
       },
       ...extra,
-    });
+    };
+    for (let n = 0; n < times; n++) clips.push(clip);
   };
   const HALF = 128 / 255;
   const keyed = [{ type: "chroma", params: { color: "#00FF00", similarity: 0.42, blend: 0 } }];
@@ -165,15 +172,19 @@ async function draw(canvas: HTMLCanvasElement): Promise<AlphaProbe> {
     opacity: 0.5,
     color: { exposure: 3 },
   });
-  for (const blend of ["add", "multiply", "screen"] as const) {
+  for (const blend of ["add", "multiply", "screen", "overlay"] as const) {
     tile(`${blend}: a half-transparent still`, half, PICTURE, HALF, { blend });
     tile(`${blend}: colour under alpha 0`, clear, WHITE, 0, { blend });
     tile(`${blend}: an opaque still at half opacity`, full, PICTURE, 0.5, { blend, opacity: 0.5 });
+    tile(`${blend}: a light still at half opacity`, light, LIGHT, 0.5, { blend, opacity: 0.5 });
     tile(`${blend}: what the chroma key removed`, green, GREEN, 0, { blend, effects: keyed });
   }
+  // Each of the three has the ones before it below it, not only the base.
+  for (const blend of ["add", "overlay"] as const)
+    tile(`${blend}: three on each other`, full, PICTURE, 0.5, { blend, opacity: 0.5 }, 3);
 
   const dims = new Map<string, AssetDims>(
-    [base, half, full, bright, green, clear, frame].map((key) => [key, { w: 8, h: 8 }]),
+    [base, half, full, light, bright, green, clear, frame].map((key) => [key, { w: 8, h: 8 }]),
   );
   const under = {
     kind: "image",
@@ -198,13 +209,27 @@ async function draw(canvas: HTMLCanvasElement): Promise<AlphaProbe> {
     scene.layers.push(textLayerToImageLayer(layer, key));
   };
   const boxed = next();
-  tiles.push({ name: "a title's box", blend: "normal", colour: PICTURE, alpha: 0.5, at: boxed });
+  tiles.push({
+    name: "a title's box",
+    blend: "normal",
+    colour: PICTURE,
+    alpha: 0.5,
+    times: 1,
+    at: boxed,
+  });
   await write(
     "box",
     title({ box: boxAt(boxed), bgBox: { color: "#783c1e", opacity: 0.5, paddingPx: 40 } }),
   );
   const dip = next();
-  tiles.push({ name: "a dip through white", blend: "normal", colour: WHITE, alpha: 0.5, at: dip });
+  tiles.push({
+    name: "a dip through white",
+    blend: "normal",
+    colour: WHITE,
+    alpha: 0.5,
+    times: 1,
+    at: dip,
+  });
   scene.layers.push({
     ...scene.layers[0],
     source: "",
@@ -213,7 +238,7 @@ async function draw(canvas: HTMLCanvasElement): Promise<AlphaProbe> {
     dst: boxAt(dip),
     clipBox: boxAt(dip),
   });
-  const letters: AlphaProbe["letters"] = [4 * TILE, 3 * TILE, 2 * TILE, TILE];
+  const letters: AlphaProbe["letters"] = [4 * TILE, 5 * TILE, 2 * TILE, TILE];
   await write(
     "letters",
     title({ text: "Soft edges", box: { x: letters[0], y: letters[1], w: letters[2], h: letters[3] } }),
