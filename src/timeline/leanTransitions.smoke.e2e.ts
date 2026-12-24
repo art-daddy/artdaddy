@@ -294,14 +294,38 @@ const CARD: Shape = {
     }) as unknown as Timeline,
 };
 
-const plans = new Map<Shape, Promise<RenderPlan>>();
-/** A shape's plan as the export makes it (buildLeanRenderCommand: the lean switches as they stand, ffmpeg's answers, the second build), made once. */
-function planOf(shape: Shape): Promise<RenderPlan> {
-  if (!plans.has(shape))
-    plans.set(
-      shape,
-      buildLeanRenderCommand({ runner: nodeRunner, signal: undefined }, shape.timeline(), OUT, {}),
+/** How often a plan is asked for. The export gives ffmpeg 10 s for its answer about a clip, and on a full PC a plan and its two films, 1 to 3 s
+ *  otherwise, have taken up to 63 s. */
+const ROUNDS = 6;
+/** A shape's plan as the export makes it (buildLeanRenderCommand: the lean switches as they stand, ffmpeg's answers, the second build). When an
+ *  answer does not come in time the export draws that clip in today's way, as it should, but the plan then says nothing about the masks: it is
+ *  asked for again. A plan that had its answers is taken as it is, with its mask or without. */
+async function askedFor(shape: Shape): Promise<RenderPlan> {
+  for (let round = 0; round < ROUNDS; round++) {
+    let unanswered = 0;
+    const runner: typeof nodeRunner = {
+      run: async (...args) => {
+        unanswered++;
+        const result = await nodeRunner.run(...args);
+        if (result.code === 0) unanswered--;
+        return result;
+      },
+    };
+    const plan = await buildLeanRenderCommand(
+      { runner, signal: undefined },
+      shape.timeline(),
+      OUT,
+      {},
     );
+    if (unanswered === 0) return plan;
+  }
+  throw new Error(`ffmpeg gave no answer in the export's time, ${ROUNDS} times in a row`);
+}
+
+const plans = new Map<Shape, Promise<RenderPlan>>();
+/** A shape's plan, made once. */
+function planOf(shape: Shape): Promise<RenderPlan> {
+  if (!plans.has(shape)) plans.set(shape, askedFor(shape));
   return plans.get(shape)!;
 }
 
@@ -515,6 +539,7 @@ describe("art-daddy/backlog#772 route checks: which graph the plan builds (nothi
       );
       expect(counted(plan, CLIP_MASK, todaysText) + counted(plan, DIP_MASK, todaysText)).toBe(0);
     },
-    60_000,
+    // More than a plan's six rounds take, so one that never had its answers fails with that reason.
+    90_000,
   );
 });
