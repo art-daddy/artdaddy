@@ -4,7 +4,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 
-import { HeldBack, MAX_HELD, feedUntil } from "./heldFrames";
+import { HeldBack, MAX_HELD, feedUntil, shownLater } from "./heldFrames";
 
 /** What a decoder that keeps `held` pictures back has given out after these samples. */
 function given(cts: readonly number[], held: number): number[] {
@@ -41,15 +41,13 @@ describe("feedUntil: how far to feed for one picture", () => {
         const held = depth(cts) + more;
         if (held > more) reordered++;
         const target = pick % cts.length;
-        const end = feedUntil(
-          cts.map((at) => ({ cts: at })),
-          target,
-          held,
-        );
+        const samples = cts.map((at) => ({ cts: at }));
+        const end = feedUntil(samples, target, held);
         const last = cts.length - 1;
         expect(end).toBeGreaterThanOrEqual(target);
         expect(end).toBeLessThanOrEqual(last);
         const later = cts.slice(0, end + 1).filter((at) => at > cts[target]).length;
+        expect(shownLater(samples, target, end)).toBe(later);
         // At the end of the file nothing follows to push the picture out: there the reader drains.
         if (later < held) expect(end).toBe(last);
         else expect(given(cts.slice(0, end + 1), held)).toContain(cts[target]);

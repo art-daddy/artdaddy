@@ -6,6 +6,7 @@
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { MOST_KEPT } from "./heldFrames";
 import { VideoSource } from "./videoSource";
 
 const FPS = 30;
@@ -39,9 +40,13 @@ const openGroups: Stored[] = groups(1, 81, 4, [2, 3, 1]).map(({ at }) => ({
   at,
   key: at % 20 === 0,
 }));
-const SHAPES = { inOrder, allKeys, twoB, pyramid, openGroups };
+/** One keyframe for 20 seconds, as a screen recording has. */
+const oneGroup: Stored[] = Array.from({ length: 600 }, (_, at) => ({ at, key: at === 0 }));
+const SHAPES = { inOrder, allKeys, twoB, pyramid, openGroups, oneGroup };
 type Shape = keyof typeof SHAPES;
-const shapes = Object.keys(SHAPES) as Shape[];
+const allShapes = Object.keys(SHAPES) as Shape[];
+/** Those short enough to be walked picture by picture. */
+const shapes = allShapes.filter((shape) => shape !== "oneGroup");
 
 /** How the stand-in behaves: how many it keeps back, the pumps it takes over one picture (0: all at
  *  once), whether it says what it has not started on (Chrome does, WebKit does not), whether a
@@ -50,17 +55,23 @@ const shapes = Object.keys(SHAPES) as Shape[];
 const USUAL = { keeps: 0, pumpsEach: 0, countsQueue: true, keyPushes: true, begun: true };
 const decoder = { ...USUAL };
 
+/** What the source asked to read, while a test answers by hand: one 1 MB read after another. */
+const reads = { byHand: false, waiting: [] as Array<() => void> };
+const ZEROS = new Uint8Array(1 << 20);
+
 let open = 0;
 let mostOpen = 0;
 const live = new Set<FakeDecoder>();
 
+/** A picture has one owner, which closes it once: a second close is as wrong as none. */
 function frame(timestamp: number) {
   let closed = false;
   mostOpen = Math.max(mostOpen, ++open);
   return {
     timestamp,
     close: () => {
-      if (!closed) open--;
+      if (closed) throw new Error(`the picture at ${timestamp} was closed twice`);
+      open--;
       closed = true;
     },
   };
@@ -89,6 +100,14 @@ class FakeDecoder {
     for (; this.work >= 1 && this.queue.length; this.work--) this.take();
     if (!this.queue.length) this.work = 0;
   }
+  /** Decode `count` pictures of what waits, and no more. */
+  decodeSome(count: number): void {
+    for (; count > 0 && this.queue.length; count--) this.take();
+  }
+  /** Give a picture out that is on nobody's list. */
+  output(timestamp: number): void {
+    this.on.output(frame(timestamp));
+  }
   private take(): void {
     const { type, timestamp } = this.queue.shift()!;
     if (type === "key" && decoder.keyPushes) this.give(0);
@@ -111,6 +130,8 @@ class FakeDecoder {
 
 beforeEach(() => {
   Object.assign(decoder, USUAL);
+  reads.byHand = false;
+  reads.waiting.length = 0;
   open = 0;
   mostOpen = 0;
   live.clear();
@@ -129,28 +150,27 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-/** A source over a made-up file: 100 bytes a picture, back to back, everything shown two pictures
+/** A source over a made-up file: `size` bytes a picture, back to back, everything shown two pictures
  *  late, as a muxer writes a file with B-frames. */
-function clip(shape: Shape): VideoSource {
+function clip(shape: Shape, size = 100): VideoSource {
   const stored = SHAPES[shape];
   decoder.keyPushes = shape !== "openGroups";
   const samples = stored.map(({ at, key }, i) => ({
     cts: (at + 2) * LASTS,
     duration: LASTS,
     isSync: key,
-    offset: i * 100,
-    size: 100,
+    offset: i * size,
+    size,
   }));
   const proto = VideoSource.prototype as unknown as {
     load: () => Promise<void>;
     readRange: (from: number, to: number) => Promise<unknown>;
   };
   vi.spyOn(proto, "load").mockResolvedValue();
-  vi.spyOn(proto, "readRange").mockImplementation(async (from, to) => ({
-    bytes: new Uint8Array(to - from + 1),
-    start: from,
-    total: samples.length * 100,
-  }));
+  vi.spyOn(proto, "readRange").mockImplementation(async (from, to) => {
+    if (reads.byHand) await new Promise<void>((answer) => reads.waiting.push(answer));
+    return { bytes: ZEROS.subarray(0, to - from + 1), start: from, total: samples.length * size };
+  });
   return Object.assign(new VideoSource("asset://clip.mp4"), {
     samples,
     config: { codec: "avc1.640028" },
@@ -160,14 +180,23 @@ function clip(shape: Shape): VideoSource {
   });
 }
 
+/** The middle of picture `at`, in seconds of the file. */
+const during = (at: number): number => (at + 0.5) / FPS;
+/** What the decoder calls picture `at`. */
+const stamp = (at: number): number => Math.round(((at + 2) * 1e6) / FPS);
+
+/** Let the reads that were answered reach the decoder. */
+async function settled(): Promise<void> {
+  for (let i = 0; i < 12; i++) await Promise.resolve();
+}
+
 /** One turn of the draw loop with the playhead on picture `at`: pump, let the read and the decoder
  *  work. Answers the picture there is to draw, by the place it belongs to (null: none yet). */
 async function turn(source: VideoSource, at: number): Promise<number | null> {
-  const seconds = (at + 0.5) / FPS;
-  source.pump(seconds);
-  for (let i = 0; i < 12; i++) await Promise.resolve();
+  source.pump(during(at));
+  await settled();
   for (const running of [...live]) running.tick();
-  const shown = source.nearestFrame(seconds);
+  const shown = source.nearestFrame(during(at));
   return shown ? Math.round((shown.timestamp * FPS) / 1e6) - 2 : null;
 }
 
@@ -240,6 +269,104 @@ describe("a paused playhead shows the picture it is on", () => {
   );
 });
 
+// An open picture is memory (12 MB at 4K), and the playhead does not wait for a read or a decoder: it can
+// be back at the start of a long group before the pictures it asked for at the far end have been read.
+describe("the pictures held open stay few, wherever the playhead goes meanwhile", () => {
+  it("back to the start before the read has come", async () => {
+    const source = clip("oneGroup");
+    reads.byHand = true;
+    await turn(source, 300);
+    await turn(source, 0);
+    reads.byHand = false;
+    for (const answer of reads.waiting.splice(0)) answer();
+    expect(await rest(source, 0)).toBe(true);
+    for (let i = 0; i < 400; i++) await turn(source, 0);
+    expect(mostOpen).toBeLessThanOrEqual(MOST_KEPT);
+    // What was not handed over then is asked for again when the playhead comes to it.
+    for (let at = 1; at < 60; at++) expect(await rest(source, at), `at ${at}`).toBe(true);
+    expect(await rest(source, 300)).toBe(true);
+    expect(source.decoderStarts).toBe(1);
+  });
+
+  it("back to the start before the decoder has begun on what it was handed", async () => {
+    const source = clip("oneGroup");
+    decoder.begun = false;
+    await turn(source, 300);
+    await turn(source, 0);
+    decoder.begun = true;
+    expect(await rest(source, 0)).toBe(true);
+    for (let i = 0; i < 400; i++) await turn(source, 0);
+    expect(mostOpen).toBeLessThanOrEqual(MOST_KEPT);
+  });
+
+  it("back from the end before its read has come: the run is not ended for a picture nobody waits for", async () => {
+    const source = clip("oneGroup");
+    reads.byHand = true;
+    await turn(source, 599);
+    await turn(source, 0);
+    reads.byHand = false;
+    for (const answer of reads.waiting.splice(0)) answer();
+    for (let at = 0; at < 40; at++) expect(await rest(source, at), `at ${at}`).toBe(true);
+    expect(source.decoderStarts).toBe(1);
+    expect(await rest(source, 599)).toBe(true);
+    expect(mostOpen).toBeLessThanOrEqual(MOST_KEPT);
+  });
+
+  it("whatever a decoder gives out, and the one on screen is among them", async () => {
+    const source = clip("oneGroup");
+    expect(await rest(source, 10)).toBe(true);
+    const [running] = live;
+    for (let at = 40; at < 200; at++) running.output(stamp(at));
+    expect(open).toBeLessThanOrEqual(MOST_KEPT);
+    expect(await turn(source, 10)).toBe(10);
+    for (const at of [11, 60, 199, 12]) expect(await rest(source, at), `at ${at}`).toBe(true);
+  });
+
+  it("in any order of seeks, reads and decoding", async () => {
+    const step = fc.oneof(
+      { weight: 3, arbitrary: fc.record({ go: fc.nat(1000) }) },
+      { weight: 1, arbitrary: fc.constant("turn" as const) },
+      { weight: 2, arbitrary: fc.constant("read" as const) },
+      { weight: 2, arbitrary: fc.record({ decode: fc.integer({ min: 1, max: 80 }) }) },
+    );
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom(...allShapes),
+        fc.nat(24),
+        fc.boolean(),
+        fc.constantFrom(100, 1 << 17), // all in one read, or eight pictures in each
+        fc.array(step, { minLength: 2, maxLength: 40 }),
+        async (shape, keeps, countsQueue, size, steps) => {
+          Object.assign(decoder, { keeps, countsQueue });
+          Object.assign(reads, { byHand: true, waiting: [] });
+          open = mostOpen = 0;
+          live.clear();
+          const source = clip(shape, size);
+          let at = 0;
+          for (const now of steps) {
+            if (now === "read") reads.waiting.shift()?.();
+            else if (now !== "turn" && "decode" in now)
+              for (const running of [...live]) running.decodeSome(now.decode);
+            else {
+              if (now !== "turn") at = now.go % SHAPES[shape].length;
+              source.pump(during(at));
+            }
+            await settled();
+          }
+          reads.byHand = false;
+          for (const answer of reads.waiting.splice(0)) answer();
+          expect(await rest(source, at, 300), `${shape}, ${keeps} kept back, at ${at}`).toBe(true);
+          // One more than are kept: a picture comes out before the reader can say no to it.
+          expect(mostOpen).toBeLessThanOrEqual(MOST_KEPT + 1);
+          source.close();
+          expect(open, "pictures left open after the clip closed").toBe(0);
+        },
+      ),
+      { numRuns: 300 },
+    );
+  });
+});
+
 describe("playback", () => {
   it.each(shapes.flatMap((shape) => [0, 2, 5, 9, 16].map((n) => [shape, n] as const)))(
     "%s keeps moving when the decoder keeps %i back",
@@ -272,7 +399,7 @@ describe("a picture that is not there yet", () => {
     Object.assign(source, { config: null });
     said.add(source.waitsFor);
     Object.assign(source, { config });
-    source.pump(10.5 / FPS);
+    source.pump(during(10));
     said.add(source.waitsFor);
     for (let i = 0; i < 20; i++) {
       await turn(source, 10);

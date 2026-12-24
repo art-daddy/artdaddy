@@ -16,6 +16,11 @@
 /** The most a decoder is believed to keep back: 16 pictures of reordering, all H.264 and HEVC allow,
  *  and a few for its threads. It bounds what is fed, and so the pictures open at once. */
 export const MAX_HELD = 24;
+/** Pictures wanted decoded past the one on screen, whatever the decoder keeps back. */
+export const LOOKAHEAD = 4;
+/** The most decoded pictures the reader ever holds open: the one on screen, and after it all that it is
+ *  fed for that one, which a keyframe or the end can push out at once. Six for a decoder that keeps one. */
+export const MOST_KEPT = 1 + MAX_HELD + LOOKAHEAD;
 /** How far back in decode order a picture that is shown later can sit: twice what those allow. */
 export const REORDER_WINDOW = 32;
 /** Looks (one a pump, 16 ms apart) without a picture less inside before that counts as kept back: at
@@ -37,6 +42,19 @@ export function feedUntil(
   let end = target;
   while (have < later && end < samples.length - 1) if (samples[++end].cts > cts) have++;
   return end;
+}
+
+/** How many of the samples up to `end` are shown after the picture of sample `target`. */
+export function shownLater(
+  samples: ReadonlyArray<{ cts: number }>,
+  target: number,
+  end: number,
+): number {
+  const { cts } = samples[target];
+  let count = 0;
+  for (let i = Math.max(0, target - REORDER_WINDOW); i <= end; i++)
+    if (samples[i].cts > cts) count++;
+  return count;
 }
 
 /** What the decoder of one file keeps back, learned by looking at it. */
