@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
 import { EXPORT_REASON_CODES, reasonOfError } from "./exportReason";
@@ -76,6 +78,20 @@ describe("reasonOfError", () => {
       "alloc: 3 frames",
     ])
       expect(reasonOfError(text)).not.toBe("memory_limit");
+  });
+
+  // The app process refuses a finished file that disagrees with its own list (art-daddy/backlog#545); what it says must stay
+  // a check that failed, never a missing source or a full disk.
+  it("files the refusal of a damaged finished file under the check, with the app process's own words", () => {
+    const rust = readFileSync("src-tauri/src/jobs/finished.rs", "utf8");
+    const opening = /const DAMAGED: &str = "([^"]+)"/.exec(rust)?.[1] ?? "";
+    const details = [...rust.matchAll(/damaged\((?:format_args!\()?"([^"]+)"/g)].map(
+      (said) => said[1],
+    );
+    expect(opening).not.toBe("");
+    expect(details.length).toBeGreaterThan(10);
+    for (const detail of details)
+      expect(reasonOfError(`${opening} (${detail})`), detail).toBe("verification_failed");
   });
 
   // The owner, 16 Dec 2026: "keep the message when export fails on memory". The app stops no export for memory any more; what ends one

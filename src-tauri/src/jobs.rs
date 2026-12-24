@@ -21,6 +21,7 @@ mod stream;
 mod awake;
 mod budget;
 mod fingerprints;
+mod finished;
 mod workspace;
 mod resources;
 mod adapters;
@@ -974,10 +975,17 @@ fn artifact_identity(path: &Path) -> Result<ArtifactIdentity, String> {
 }
 
 fn artifact_identity_checked(path: &Path, check: &dyn Fn() -> Result<(), String>) -> Result<ArtifactIdentity, String> {
+  finished_identity(path, false, check)
+}
+
+/// The identity of a finished export. `mp4` says that the app's own ffmpeg wrote the file as an MP4: the bytes read for the checksum
+/// are then held against the file's own list of pictures and sound on the way (finished.rs), and a file that disagrees is refused.
+fn finished_identity(path: &Path, mp4: bool, check: &dyn Fn() -> Result<(), String>) -> Result<ArtifactIdentity, String> {
   check()?;
   let mut file = std::fs::File::open(path).map_err(|error| error.to_string())?;
   let before = file.metadata().map_err(|error| error.to_string())?;
   if !before.is_file() || before.len() == 0 { return Err("export artifact is empty or not a file".into()); }
+  let mut walk = if mp4 { finished::Walk::open(&mut file, before.len(), &|error| error.to_string())? } else { None };
   let mut hash = Sha256::new();
   let mut buffer = vec![0u8; 1024 * 1024];
   let mut size = 0;
@@ -987,13 +995,23 @@ fn artifact_identity_checked(path: &Path, check: &dyn Fn() -> Result<(), String>
     if count == 0 { break; }
     size += count as u64;
     hash.update(&buffer[..count]);
+    if let Some(walk) = &mut walk { walk.feed(&buffer[..count])?; }
   }
   let after = file.metadata().map_err(|error| error.to_string())?;
   check()?;
   if size != before.len() || size != after.len() || before.modified().ok() != after.modified().ok() {
     return Err("export artifact changed while hashing".into());
   }
+  if let Some(walk) = walk { walk.finish()?; }
   Ok(ArtifactIdentity { sha256: format!("{:x}", hash.finalize()), size })
+}
+
+/// Whether the finished file is an MP4 the app's own ffmpeg wrote: a render's last command names the format of its output. A copy of a
+/// library file is held to that file's bytes instead, whatever it is.
+fn rendered_mp4(delivery: &ExportDelivery) -> bool {
+  let Some(spec) = delivery.render_job.as_ref().filter(|_| matches!(delivery.source, DeliverySource::Render { .. })) else { return false };
+  let last = spec.steps.last().unwrap_or(&spec.args);
+  last.iter().rposition(|arg| arg == "-f").and_then(|at| last.get(at + 1)).is_some_and(|format| format == "mp4")
 }
 
 const EXPORT_RECEIPT_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
@@ -2341,7 +2359,8 @@ impl Supervisor {
       if actual.sha256 != expected.sha256 || actual.size != expected.size { return Err("export dependency changed during rendering".into()); }
     }
     let mut next = delivery.clone();
-    next.identity = Some(artifact_identity_checked(Path::new(&delivery.stage_path), &check)?);
+    // An encoder that ended with 0 does not say that its bytes arrived (art-daddy/backlog#545): its MP4 is held against its own list.
+    next.identity = Some(finished_identity(Path::new(&delivery.stage_path), rendered_mp4(&delivery), &check)?);
     if matches!(delivery.source, DeliverySource::Copy { .. }) {
       let expected = delivery.sources.first().ok_or("copy export has no source identity")?;
       let actual = next.identity.as_ref().ok_or("copy stage has no identity")?;
@@ -2381,7 +2400,8 @@ impl Supervisor {
     self.require_completed_producer(&captured)?;
     let checked_stage = Path::new(&captured.stage_path).exists() && captured.state != "published";
     let checked_path = if checked_stage { &captured.stage_path } else { &captured.dest_path };
-    let actual = artifact_identity_checked(Path::new(checked_path), &|| {
+    // Held against its list here too: an older version may have verified it without that.
+    let actual = finished_identity(Path::new(checked_path), checked_stage && rendered_mp4(&captured), &|| {
       if checked_stage { captured.check_execution_clock(now_ms())?; }
       Ok(())
     })?;
@@ -2543,7 +2563,9 @@ impl Supervisor {
     let root = self.journal()?;
     let mut deliveries = self.deliveries.lock().map_err(|error| error.to_string())?;
     let Some(delivery) = deliveries.get_mut(id) else { return Ok(false) };
-    if delivery.state == "published" || delivery.state == "cancelled" || delivery.state == "publishing" { return Ok(false); }
+    // One whose file has not moved yet can still fail: nothing of it is at the destination.
+    let moved = delivery.state == "publishing" && !Path::new(&delivery.stage_path).exists();
+    if moved || delivery.state == "published" || delivery.state == "cancelled" { return Ok(false); }
     let mut next = delivery.clone();
     next.state = "failed".into();
     persist_delivery(root, &next)?;
@@ -3752,6 +3774,7 @@ pub async fn jobs_copy_export(jobs: tauri::State<'_, Supervisor>, id: String) ->
 
 #[cfg(test)]
 mod export_delivery_tests {
+  mod finished_file;
   #[cfg(windows)]
   mod windows_crash;
 
