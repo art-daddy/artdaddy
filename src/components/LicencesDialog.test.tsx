@@ -42,7 +42,9 @@ describe("Open-source licences", () => {
   it("lists what the installer carries, shows a licence's text and where its source is, and goes back", async () => {
     render(<LicencesDialog onClose={() => {}} />);
     fireEvent.click(await screen.findByRole("button", { name: /FFmpeg/ }));
-    const text = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: /Licence of FFmpeg/ });
+    const text = await screen.findByRole<HTMLTextAreaElement>("textbox", {
+      name: /Licence of FFmpeg/,
+    });
     expect(text.value).toContain("GNU GENERAL PUBLIC LICENSE");
     expect(screen.getByText(new RegExp(source))).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Back" }));

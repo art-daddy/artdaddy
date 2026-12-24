@@ -13,6 +13,8 @@ import { YT_DLP_PIN } from "./sidecarStaging.mjs";
 export const WHISPER_VERSION = "v1.9.2";
 /** The voice filter model's version; a test holds it equal to the pinned file name. */
 export const SILERO_VERSION = "v6.2.0";
+/** Its upstream tag, which leaves the patch zero out. */
+const SILERO_TAG = SILERO_VERSION.replace(/\.0$/, "");
 export const SPDX_VERSION = "v3.25.0";
 
 /** The standard texts used for a package or crate that ships no licence file of its own. */
@@ -70,7 +72,15 @@ export const COMPONENTS = [
     facts: "ffmpeg",
     note: "A separate program that ArtDaddy runs. Not changed by us.",
     covers: ["bin:artdaddy-ffmpeg", "bin:artdaddy-ffprobe"],
-    texts: [{ repo: "LICENSE" }],
+    // The GPL version the staged build says it is under (ffmpegFacts).
+    texts: [
+      { repo: "LICENSE", when: "GPL-3.0-or-later" },
+      {
+        when: "GPL-2.0-or-later",
+        file: "ffmpeg-GPL-2.0.txt",
+        url: raw("spdx/license-list-data", SPDX_VERSION, "text/GPL-2.0-or-later.txt"),
+      },
+    ],
   },
   {
     id: "yt-dlp",
@@ -124,9 +134,9 @@ export const COMPONENTS = [
     group: "program",
     licence: "MIT",
     version: SILERO_VERSION,
-    source: `https://github.com/snakers4/silero-vad/tree/${SILERO_VERSION}`,
+    source: `https://github.com/snakers4/silero-vad/tree/${SILERO_TAG}`,
     covers: ["resources/speech/ggml-silero-*.bin"],
-    texts: [{ file: "silero-vad-{version}-LICENSE.txt", url: raw("snakers4/silero-vad", "{version}", "LICENSE") }],
+    texts: [{ file: "silero-vad-{version}-LICENSE.txt", url: raw("snakers4/silero-vad", SILERO_TAG, "LICENSE") }],
   },
   {
     id: "node",

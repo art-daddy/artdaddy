@@ -1,11 +1,21 @@
-// @vitest-environment node
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, describe, expect, it } from "vitest";
 
 import { COMPONENTS, SILERO_VERSION, WHISPER_VERSION } from "./licenceComponents.mjs";
-import { bundleConfig, collect, fetchList, ffmpegFacts, matches, verifyBundle } from "./licenceStaging.mjs";
+import {
+  bundleConfig,
+  collect,
+  fetchList,
+  ffmpegFacts,
+  libraryEntry,
+  matches,
+  npmPackages,
+  unclaimed,
+  verifyBundle,
+  walk,
+} from "./licenceStaging.mjs";
 import { FFMPEG_PINS } from "./sidecarStaging.mjs";
 
 const repo = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -29,6 +39,21 @@ describe("what the installers carry, against the licence list", () => {
         entry,
       ).toBe(true);
     expect(resources).toContain(LICENCES);
+  });
+
+  it("covers every font and brand file in the repository", () => {
+    const files = ["fonts", "brand"].flatMap((folder) =>
+      walk(join(repo, "src-tauri", "resources", folder), `resources/${folder}`),
+    );
+    expect(files).toContain("resources/fonts/Anton-Regular.ttf");
+    expect(unclaimed(files)).toEqual([]);
+  });
+
+  it("has a licence text for every npm package the app ships", () => {
+    const problems = [];
+    const texts = npmPackages(repo).flatMap((pkg) => libraryEntry(repo, pkg, problems).texts);
+    expect(problems).toEqual([]);
+    expect(texts.map((t) => t.path).filter((path) => !existsSync(path) || !statSync(path).size)).toEqual([]);
   });
 
   it("is written by every installer build", () => {
@@ -178,6 +203,42 @@ describe("the collector", () => {
     expect(texts("linked-crate")).toEqual(["crate licence"]);
     expect(components.find((c) => c.name === "bare").note).toContain("Ann");
     expect(verifyBundle(resourceDir, externalBin)).toEqual([]);
+  });
+
+  it("takes Node's licence through a linked install, and from beside the staged binary, with no network", async () => {
+    const { root, put, options, resourceDir } = fixture();
+    options.fetchBytes = async () => {
+      throw new Error("no network");
+    };
+    const nodeText = async () => {
+      const { components } = await collect(options);
+      const [{ file }] = components.find((c) => c.name === "Node.js").texts;
+      return readFileSync(join(resourceDir, "resources/licences", file), "utf8");
+    };
+    // nvm and Homebrew run node through a link: the LICENSE is beside the real install, not beside the link.
+    put("node-home/bin/node", "bytes");
+    put("node-home/LICENSE", "Node.js is licensed (installed)");
+    symlinkSync(join(root, "node-home", "bin"), join(root, "linked"), "junction");
+    options.node = { version: "v99.0.0", execPath: join(root, "linked", "node") };
+    expect(await nodeText()).toBe("Node.js is licensed (installed)");
+    // The build runs another patch of Node than the one staged: the copy beside the staged binary.
+    put(`src-tauri/binaries/artdaddy-browser-${TRIPLE}.LICENSE`, "Node.js is licensed (staged)");
+    options.node = { version: "v99.0.1", execPath: join(root, "linked", "node") };
+    expect(await nodeText()).toBe("Node.js is licensed (staged)");
+  });
+
+  it("gives an ffmpeg built without version3 the GPL 2 text", async () => {
+    const { put, options, resourceDir } = fixture();
+    put("licences/texts/ffmpeg-GPL-2.0.txt", "GPL 2 text");
+    const { texts } = COMPONENTS.find((c) => c.id === "ffmpeg");
+    options.components = [{ ...FIXTURE[0], texts }, ...FIXTURE.slice(1)];
+    const run = options.run;
+    options.run = (path, args) => (args.includes("-buildconf") ? "configuration: --enable-gpl" : run(path, args));
+    const ffmpeg = (await collect(options)).components.find((c) => c.name === "FFmpeg");
+    expect(ffmpeg.licence).toBe("GPL-2.0-or-later");
+    expect(ffmpeg.texts.map((t) => readFileSync(join(resourceDir, "resources/licences", t.file), "utf8"))).toEqual([
+      "GPL 2 text",
+    ]);
   });
 
   it("finds a lost text and a bundled file nobody listed in an installed app", async () => {

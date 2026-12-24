@@ -23,7 +23,8 @@ export function LicencesDialog({ onClose }: { onClose: () => void }) {
     <Overlay title="Open-source licences" onClose={onClose} wide>
       {failed ? (
         <p className="text-sm text-ink">
-          The licence list could not be read. You can find the licences at github.com/art-daddy/artdaddy.
+          The licence list could not be read. You can find the licences at
+          github.com/art-daddy/artdaddy.
         </p>
       ) : open ? (
         <>
@@ -46,12 +47,13 @@ export function LicencesDialog({ onClose }: { onClose: () => void }) {
       ) : (
         <>
           <p className="text-sm text-ink">
-            {BRAND.displayName} is free software under the GNU General Public License, version 3 or later. It comes with
-            the programs, fonts and libraries below, each under its own licence.
+            {BRAND.displayName} is free software under the GNU General Public License, version 3 or
+            later. It comes with the programs, fonts and libraries below, each under its own
+            licence.
           </p>
           <p className="mt-2 select-text text-sm text-ink">
-            Each entry says where its source code is. If you cannot get the source of a GPL program there, ask us at
-            github.com/art-daddy/artdaddy/issues and we will give it to you.
+            Each entry says where its source code is. If you cannot get the source of a GPL program
+            there, ask us at github.com/art-daddy/artdaddy/issues and we will give it to you.
           </p>
           {entries ? (
             <ul className="mt-3 max-h-[50vh] overflow-y-auto">

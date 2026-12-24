@@ -11,7 +11,7 @@ import {
   SPDX_FALLBACKS,
   SPDX_VERSION,
 } from "./licenceComponents.mjs";
-import { ffmpegPin, isPinnedBuild } from "./sidecarStaging.mjs";
+import { ffmpegPin, isPinnedBuild, NODE_LICENCE, nodeLicenceBeside } from "./sidecarStaging.mjs";
 
 /** Where the list and its texts are written, inside src-tauri and inside an installed app's resource folder. */
 const OUT = "resources/licences/";
@@ -166,7 +166,7 @@ export function cargoPackages(metadata) {
 }
 
 /** One library's entry: its own licence files, or the standard texts of the licence it declares. */
-function libraryEntry(root, pkg, problems) {
+export function libraryEntry(root, pkg, problems) {
   const files = licenceFiles(pkg.dir);
   if (pkg.licenceFile && !files.includes(pkg.licenceFile)) files.push(pkg.licenceFile);
   const entry = {
@@ -214,15 +214,14 @@ export function fetchList(components = COMPONENTS) {
   ];
 }
 
-const NODE_LICENCE = /Node\.js is licensed/;
-
-/** The licence of exactly the Node.js that is bundled: the file in this machine's Node install when it is the
- *  same version, else upstream's at that tag. */
-async function nodeLicence(version, node, fetchBytes) {
+/** The licence of exactly the Node.js that is bundled: the copy fetch-sidecars staged beside it, else this machine's
+ *  Node install when it is the same version, else upstream's at that tag. */
+async function nodeLicence(version, binary, node, fetchBytes) {
+  const staged = `${binary}.LICENSE`;
+  if (nonEmpty(staged) && NODE_LICENCE.test(readFileSync(staged, "utf8"))) return readFileSync(staged);
   if (node.version === `v${version}`) {
-    const dir = dirname(node.execPath);
-    for (const path of [join(dir, "LICENSE"), join(dir, "..", "LICENSE")])
-      if (nonEmpty(path) && NODE_LICENCE.test(readFileSync(path, "utf8"))) return readFileSync(path);
+    const path = nodeLicenceBeside(node.execPath);
+    if (path) return readFileSync(path);
   }
   const url = `https://raw.githubusercontent.com/nodejs/node/v${version}/LICENSE`;
   const bytes = await fetchBytes(url);
@@ -288,9 +287,13 @@ export async function collect({ root, triple, run, node, cargoMetadata, fetchByt
     }
     const texts = [];
     for (const text of component.texts) {
+      if (text.when && text.when !== facts.licence) continue;
       if (text.node) {
         try {
-          texts.push({ title: "LICENSE", bytes: await nodeLicence(facts.version, node, fetchBytes) });
+          texts.push({
+            title: "LICENSE",
+            bytes: await nodeLicence(facts.version, binaries.get(component.covers[0]), node, fetchBytes),
+          });
         } catch (error) {
           problems.push(`${id}: ${error.message}`);
         }
