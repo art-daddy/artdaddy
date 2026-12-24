@@ -43,10 +43,12 @@ export function Overlay({
   children,
   onClose,
   title,
+  wide,
 }: {
   children: ReactNode;
   onClose: () => void;
   title: string;
+  wide?: boolean;
 }) {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
@@ -60,7 +62,7 @@ export function Overlay({
       onPointerDown={onClose}
     >
       <div
-        className="w-[380px] max-w-[92vw] rounded-lg border border-edge bg-panel p-4 shadow-2xl"
+        className={cn(wide ? "w-[640px]" : "w-[380px]", "max-w-[92vw] rounded-lg border border-edge bg-panel p-4 shadow-2xl")}
         onPointerDown={(e) => e.stopPropagation()}
       >
         <h2 className="mb-3 text-sm font-semibold">{title}</h2>

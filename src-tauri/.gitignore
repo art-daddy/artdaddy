@@ -12,3 +12,6 @@
 /resources/node_modules/
 /resources/whisper/
 /resources/speech/
+# Written by scripts/licences.mjs at build time; the README keeps the folder in cargo-only builds.
+/resources/licences/*
+!/resources/licences/README.txt

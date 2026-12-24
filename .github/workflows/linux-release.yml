@@ -342,6 +342,20 @@ jobs:
             exit 1
           }
           echo "voice filter model shipped: $SHIPPED_VF"
+          # Every program and resource has its licence text, in both packages.
+          rm -rf deb-root && dpkg-deb -x "$DEB" deb-root
+          for root in squashfs-root deb-root; do
+            INDEX="$(find "$root" -type f -path '*/resources/licences/index.json' | head -n1)"
+            test -n "$INDEX" || { echo "::error::no licence list in $root"; exit 1; }
+            node scripts/licences.mjs --verify "${INDEX%/resources/licences/index.json}"
+          done
+          # The AppImage also carries the runner's system libraries; say which of them came without a text.
+          find squashfs-root/usr/lib -maxdepth 3 -type f -name '*.so*' -printf '%f\n' | sort -u | while read -r lib; do
+            PKG="$(dpkg -S "*/$lib" 2>/dev/null | head -n1 | cut -d: -f1)"
+            if [ -n "$PKG" ] && [ ! -f "squashfs-root/usr/share/doc/$PKG/copyright" ]; then
+              echo "::warning::$lib (package $PKG) is in the AppImage without its copyright file"
+            fi
+          done
           BROWSER_RESULT="$("$NODE" "$SCRIPT" page --url https://example.com)"
           RESULT="$BROWSER_RESULT" node -e '
             const r = JSON.parse(process.env.RESULT);
