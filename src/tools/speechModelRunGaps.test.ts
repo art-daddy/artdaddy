@@ -124,6 +124,13 @@ const beamOf = (args: readonly string[]): number =>
   args.includes("-bs") ? Number(flagValues(args, "-bs")[0]) : DEFAULT_BEAM;
 const onProcessor = (args: readonly string[]): boolean => args.includes("-ng");
 
+/** What whisper-cli v1.9.2 prints of one file it was left to detect the language of (`__fixtures__/whisper/cpu.stderr.txt`):
+ *  the file as it was handed to it, and the language it detected there, sure of it. A language is remembered only from
+ *  these lines, so an engine that printed nothing would leave the guess where it was, whatever the clip was heard as. */
+const detectedIn = (wav: string, beam: number, language: string): string =>
+  `main: processing '${wav}' (171562 samples, 10.7 sec), 8 threads, 1 processors, ${beam} beams + best of ${beam}, lang = auto, task = transcribe, timestamps = 1 ...\r\n\r\n` +
+  `whisper_full_with_state: auto-detected language: ${language} (p = 0.990000)\r\n`;
+
 function rig(options: RigOptions = {}) {
   const files = new Set<string>();
   const texts = new Map<string, string>();
@@ -184,6 +191,8 @@ function rig(options: RigOptions = {}) {
       launches.push(args);
       if (!wasChecked(args)) lastCheck.unchecked.push(args);
       const outs = flagValues(args, "-of");
+      const detects = flagValues(args, "-l")[0] === "auto"; // told the language, the engine prints no detection
+      let printed = "";
       flagValues(args, "-f").forEach((wav, place) => {
         const source = wavSource.get(wav);
         if (!source) return;
@@ -191,8 +200,9 @@ function rig(options: RigOptions = {}) {
         const out = `${outs[place]}.json`;
         files.add(out);
         texts.set(out, json(said.language, said.text ?? `launch ${launch}`));
+        if (detects) printed += detectedIn(wav, beamOf(args), said.language);
       });
-      return { code: 0, stdout: "", stderr: "" };
+      return { code: 0, stdout: "", stderr: printed };
     },
   };
   const ctx = { store, runner, background: options.background } as unknown as ClientToolContext;
@@ -344,10 +354,14 @@ describe("the re-run after a refusal", () => {
     // The last language heard was English, so the smaller file at 1 beam is planned; the clip is Arabic, and the store
     // that would hold "ar" is full. The re-run must still be the full-size file, not another run of the smaller one.
     const memory = new Map<string, string>([[SPEECH_LANGUAGE_KEY, "en"]]);
+    const notStored: string[] = [];
     vi.stubGlobal("localStorage", {
       getItem: (key: string) => memory.get(key) ?? null,
       setItem: (key: string, value: string) => {
-        if (key === SPEECH_LANGUAGE_KEY) throw new Error("the quota has been exceeded");
+        if (key === SPEECH_LANGUAGE_KEY) {
+          notStored.push(value);
+          throw new Error("the quota has been exceeded");
+        }
         memory.set(key, String(value));
       },
       removeItem: (key: string) => void memory.delete(key),
@@ -363,6 +377,8 @@ describe("the re-run after a refusal", () => {
     });
     const src = fresh();
     const kept = await runWhisper(r.ctx, src, "small", "auto");
+    // Both runs heard Arabic and tried to remember it: the guess is still English because the store refused it.
+    expect(notStored).toEqual(["ar", "ar"]);
     expect(memory.get(SPEECH_LANGUAGE_KEY)).toBe("en");
     expect(r.launches.map(modelOf)).toEqual([pathOf(SMALL), pathOf(FULL)]);
     expect(kept.words.map((w) => w.word).join(" ")).toBe("full-size file");

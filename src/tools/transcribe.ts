@@ -3075,7 +3075,8 @@ interface TranscriptJobMeta {
   scratch: string;
   /** Where its clock starts on the file's, for a window cut out on its own. */
   shiftMs: number;
-  /** The 16 kHz extracts it reads. */
+  /** The 16 kHz extracts it holds. The LAST is the one the engine was handed (`-f`): a window's own comes after the whole
+   *  file's it is cut from, and one that starts where a late voice does (`decodedFromMs`) after the one it is cut from. */
   wavs: string[];
   /** The beam the engine was run with, and the model file it ran on. Absent on a job a page of an
    *  earlier version started: that ran at the engine's default, which is acceptable for everything. */
@@ -3260,11 +3261,11 @@ function detectedLanguage(data: WhisperCppJson, requested: string | undefined): 
 }
 
 /** What the engine said, on stderr, about the language it detected for this run's file: the file's own detection, or null
- *  when it said nothing that can be told to be this file's. `byPath`: only a detection printed for a path the file was
- *  handed as (`meta.wavs`, {@link samePath}) is its own, as a run over several files names each, and as the filter's own
- *  launch is read for one file as for many, since what it says decides the decode's language (art-daddy/backlog#325).
- *  Otherwise a run over one file that printed one detection is taken as that file's, whatever path it printed. One for
- *  another language than the output's is not this file's either. */
+ *  when it said nothing that can be told to be this file's. `byPath`: only a detection printed for the path the file was
+ *  handed as (the last of `meta.wavs`, {@link samePath}) is its own, as a run over several files names each, and as the
+ *  filter's own launch is read for one file as for many, since what it says decides the decode's language
+ *  (art-daddy/backlog#325). Otherwise a run over one file that printed one detection is taken as that file's, whatever
+ *  path it printed. One for another language than the output's is not this file's either. */
 function languageCallOf(
   stderr: string,
   meta: TranscriptJobMeta,
@@ -3275,7 +3276,7 @@ function languageCallOf(
   const mine =
     !byPath && calls.length === 1
       ? calls[0]
-      : calls.find((c) => meta.wavs.some((w) => samePath(w, c.file)));
+      : calls.find((c) => samePath(meta.wavs.at(-1) ?? "", c.file));
   return mine && whisperCode(mine.language) === detected ? mine : null;
 }
 
@@ -3295,7 +3296,7 @@ function knownSure(call: { readonly p: number } | null): boolean {
 }
 
 /** Whether a run may be decoded in the `language` its filter's own launch heard in the voice of every file with voice
- *  (art-daddy/backlog#325): only when that launch printed, for each of those files, a detection of its own (printed for a
+ *  (art-daddy/backlog#325): only when that launch printed, for each of those files, a detection of its own (printed for the
  *  path the file was handed as, in that language, {@link languageCallOf}), one file or many, that the engine was sure of
  *  ({@link knownSure}). One that is missing (the engine said nothing of the file, or the middle of what it printed was
  *  dropped), printed for another path, in another language than the file's output, or unsure leaves the language to the

@@ -1812,19 +1812,25 @@ describe("an unsure or unattributable language heard in the voice never decides 
     expect(lastSpeechLanguage()).toBe("en");
   });
 
-  it.each(["another file", "a file of the same name in another folder"] as const)(
-    "a sure guess printed for %s, by a launch over one file, leaves the language to the decode (review round 2, F1)",
+  const wholeOfWindow = "the whole file the window was cut from";
+  it.each(["another file", "a file of the same name in another folder", wholeOfWindow] as const)(
+    "a sure guess printed for %s, by a launch over one file, leaves the language to the decode (review rounds 2 and 3)",
     async (printedFor) => {
       const { speech } = fixture("spans-speech.json");
       const ordinary = fixture("plain-speech.json");
+      /** The extracts the run holds, as it names them: for a window, the whole file's and then the window's own. */
+      const held: string[] = [];
       const r = rig((_, a) => {
         const wav = argOf(a, "-f");
         if (a.includes("-dl")) {
           const other =
             printedFor === "another file"
               ? String.raw`C:\w\a.wav`
-              : wav.replace(/[^/\\]+(?=[/\\][^/\\]+$)/, "elsewhere");
+              : printedFor === wholeOfWindow
+                ? held[0]
+                : wav.replace(/[^/\\]+(?=[/\\][^/\\]+$)/, "elsewhere");
           expect(other).not.toBe(wav);
+          expect(held).toEqual(printedFor === wholeOfWindow ? [other, wav] : [wav]);
           return {
             outputs: [{ speech, result: { language: "hi" }, transcription: [] }],
             stderr: printedOf(other, "hi", 0.95),
@@ -1835,7 +1841,14 @@ describe("an unsure or unattributable language heard in the voice never decides 
           ? { outputs: [ordinary], stderr: printedOf(wav, "en", 0.996725) }
           : { outputs: [atTwoSeconds("hi", "namaste")] };
       });
-      const result = await runWhisper(r.ctx, freshSrc());
+      const prepare = r.ctx.store.prepareWork;
+      r.ctx.store.prepareWork = async (relative) => {
+        const prepared = await prepare(relative);
+        if (relative.endsWith(".wav")) held.push(prepared);
+        return prepared;
+      };
+      const span = printedFor === wholeOfWindow ? { start: 5, end: 65 } : null;
+      const result = await runWhisper(r.ctx, freshSrc(), undefined, undefined, span);
       expect(r.launches.map(kindOf)).toEqual(["language", "decode"]);
       expect(argOf(r.launches[1], "-l")).toBe("auto");
       expect({ language: result.language, vegetable: words(result).includes("vegetable") }).toEqual(
