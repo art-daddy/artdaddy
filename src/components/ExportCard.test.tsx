@@ -19,6 +19,7 @@ import {
 import { useEditor } from "../store/editor";
 import { useExportJob } from "../store/exportJob";
 import { __resetExportFlags, __setExportFlag } from "../api/exportFlags";
+import { SAVE_FAILED } from "../api/exportReason";
 import {
   __resetExportQueue,
   listExportRecords,
@@ -779,7 +780,12 @@ describe("ExportCard", () => {
       beforeEach(() => picker.pickFolder.mockReset());
 
       it("is offered after a failure about the place the file was going, with a line that says what it does", async () => {
-        for (const error of ["ENOSPC: no space left on device", "Permission denied"]) {
+        for (const error of [
+          "ENOSPC: no space left on device",
+          "Permission denied",
+          // the old one is open in a player on a German PC (art-daddy/backlog#85): what the queue says the file system answered
+          `${SAVE_FAILED}Der Prozess kann nicht auf die Datei zugreifen, da sie von einem anderen Prozess verwendet wird. (os error 32)`,
+        ]) {
           __resetExportQueue();
           const sub = await failing(error);
           offerExportRetry(sub.job_id, async () => ({ ok: true }));

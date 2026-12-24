@@ -41,6 +41,7 @@ import { roundTimeLeft } from "./exportTimeLeft";
 import * as options from "./exportOptions";
 import { attempts } from "./exportAttempts";
 import type { ExportQuestionKind } from "./exportQuestions";
+import { failureOf, plainFailure } from "./exportWords";
 import { FakeJobs } from "../test/fakeJobs";
 import * as exportFlags from "../api/exportFlags";
 import { __setExportFlag } from "../api/exportFlags";
@@ -971,6 +972,83 @@ describe("export queue", () => {
     expect(note.status).toBe("failed"); // and it is not reported as a success
     expect(note.error).toContain("another process");
   });
+
+  // art-daddy/backlog#85: the same failure, as the person and the assistant are told of it. The app process answers with the system's
+  // words alone, in the PC's own language, and they do not say which file they are about: it read "Something went wrong while exporting."
+  it.each([
+    [
+      "the old one is open in another program",
+      "The process cannot access the file because it is being used by another process. (os error 32)",
+      "storage_unavailable",
+    ],
+    [
+      "the old one is open in another program, on a German PC",
+      "Der Prozess kann nicht auf die Datei zugreifen, da sie von einem anderen Prozess verwendet wird. (os error 32)",
+      "storage_unavailable",
+    ],
+    [
+      "the drive is full, on a German PC",
+      "Es steht nicht genug Speicherplatz auf dem Datenträger zur Verfügung. (os error 112)",
+      "storage_full",
+    ],
+  ] as const)(
+    "says why the finished file could not be saved when %s",
+    async (_why, words, code) => {
+      const { fs, store } = make();
+      const realRename = fs.rename.bind(fs);
+      fs.rename = async (from: string, to: string) => {
+        // A command of the app process that fails rejects the page's call with a string, not with an Error.
+        if (joinPath(to) === joinPath(DEST)) throw words;
+        return realRename(from, to);
+      };
+      await submitExport({
+        store,
+        destPath: DEST,
+        stagePath: STAGE,
+        filename: "final.mp4",
+        run: async () => {
+          await fs.writeBytes(STAGE, new Uint8Array([1, 2, 3]));
+          return {};
+        },
+      });
+      await whenExportsSettle();
+
+      const [row] = ((await manageExportsTool({ action: "list" })) as Any).exports;
+      expect(row).toMatchObject({
+        state: "failed",
+        failure_code: code,
+        failure: plainFailure(code),
+      });
+      // The system's own words stay with the failure, for the report and the row's tooltip.
+      expect(listExportRecords()[0].error).toContain(words);
+    },
+  );
+
+  it.each(["made", "written in"] as const)(
+    "says it is the folder when the folder of a video cannot be %s, on a German PC",
+    async (what) => {
+      const { store } = make();
+      const words = "Das System kann den angegebenen Pfad nicht finden. (os error 3)";
+      const jobs = new FakeJobs();
+      jobs.delivery = localDeliveryPort(store);
+      if (what === "made") vi.spyOn(store, "ensureDir").mockRejectedValue(words);
+      else vi.spyOn(jobs.delivery, "prepare").mockRejectedValue(words);
+      const refusal = await submitExport({
+        store,
+        supervisor: jobs,
+        destPath: DEST,
+        outputDirectory: "C:/out",
+        stagePath: STAGE,
+        filename: "final.mp4",
+        run: async () => ({}),
+      }).then(
+        () => null,
+        (error: unknown) => error as Error,
+      );
+      expect(failureOf(refusal?.message).code).toBe("storage_unavailable");
+      expect(refusal?.message).toContain(words);
+    },
+  );
 
   it("lets the user retry to the same destination after a failed commit", async () => {
     // The reservation is released in a `finally`, so a failure must not permanently burn the

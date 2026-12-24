@@ -1,8 +1,10 @@
 // Why an export ended the way it did, as the report files it: a closed list of reasons, and the rule that
-// reads one off the text a failure arrives in. No imports on purpose, for the same reason as
-// exportVocabulary.ts: the report (exportEvents.ts) and the places that explain a failure to the person
-// (the chat card, the assistant's export list) share ONE rule, and the report is replaced wholesale in
-// tests that exercise the queue.
+// reads one off the text a failure arrives in. Its one import imports nothing, on purpose, for the same
+// reason as exportVocabulary.ts: the report (exportEvents.ts) and the places that explain a failure to the
+// person (the chat card, the assistant's export list) share ONE rule, and the report is replaced wholesale
+// in tests that exercise the queue.
+import { OS_ERROR } from "../lib/appControl";
+
 export const EXPORT_REASON_CODES = [
   "none",
   "source_unavailable",
@@ -52,22 +54,106 @@ export function causeOf(text: string): string {
   return at < 0 ? all : all.slice(at);
 }
 
-/** The reason a failure's text points at, read from its cause ({@link causeOf}). Only the first 32 KiB is read, so a runaway
- *  log cannot make the rule slow; the order is the order of confidence (a full disk is named before a render failed). */
+/** How much of a failure's text is read, so a runaway log cannot make the rule slow. */
+const READ_CHARS = 32_768;
+
+/** What the page puts in front of the system's words when the finished file cannot be put in its place, and when its folder
+ *  cannot be used (timeline/exportQueue.ts). The app process hands over the system's words alone: they are in the PC's own
+ *  language, and they do not say which file they are about. */
+export const SAVE_FAILED = "the finished file could not be saved: ";
+export const FOLDER_UNUSABLE = "the folder for the finished file could not be used: ";
+
+/** Every way a failure about the place the finished file was going opens: those two, the page's for a folder it could not make
+ *  (timeline/exportQueue.ts `FOLDER_REFUSAL`), and the app process's as it writes the file (src-tauri/src/jobs/stream/output). */
+const ABOUT_THE_SAVE = [
+  SAVE_FAILED,
+  FOLDER_UNUSABLE,
+  "could not make the folder ",
+  "native output write failed: ",
+  "native output flush failed: ",
+] as const;
+
+/** Windows' numbers for what its words say in the PC's own language, where the rule has only English words: a full drive; a file
+ *  or a folder that is not there; one that may not be written (refused, write protected, not ready, open in another program,
+ *  locked); and a paging file too small for the memory that was asked. */
+const FULL_NUMBERS: readonly number[] = [39, 112];
+const GONE_NUMBERS: readonly number[] = [2, 3];
+const REFUSED_NUMBERS: readonly number[] = [5, 19, 21, 32, 33];
+const PAGING_FILE_TOO_SMALL = 1455;
+
+const DISK_FULL = /no space left|enospc|disk.*full|not enough space on the disk/;
+const LEASED = /leased by an active export/;
+const SOURCE_GONE =
+  /no such file|(?:source|dependency).*(?:missing|unavailable)|enoent|\bis offline\b|\bmedia files? (?:are|is) offline\b|still (?:being )?generat(?:ing|ed)|failed to generate|is not in the library/;
+const NOT_WRITABLE =
+  /permission denied|access is denied|eacces|read.only|destination.*unavailable|destination is already reserved/;
+
+/** The page's own finding, last in the text of a run that failed: a clip's file that is not on the disk now (timeline/render.ts
+ *  `offlineInputs`). It looked after the failure, so this alone does not say why the run failed; and the line holds the file's name,
+ *  which can be any words at all. */
+const FOUND_GONE = /\bmedia offline: .*$/gm;
+/** ffmpeg could not open an input, or could not read on in it, for any reason but damaged data. */
+const INPUT_LOST = /\berror (?:opening input|during demuxing): (?!invalid data)/;
+/** Nothing but the page's own opening of a run that failed. */
+const SAID_NOTHING = /^\s*(?:ffmpeg render failed \(code=-?\d+\):?)?\s*$/;
+
+/** One of the app's own programs could not be started, or steps that run at once could not be given what they share, with the words
+ *  for it: the app process's (src-tauri/src/jobs.rs, jobs/parallel.rs, jobs/stream.rs) or the page's (tools/tauri.ts). An export
+ *  drawn in steps can print several; the last is the one it ended on. */
+const REFUSED_START =
+  /(?:^|: )(?:could not start [^\s:]+|producer \d+ could not start|could not open the shared memory control of the steps|spawn failed): (.*)$/gm;
+
+/** The system's error number in `words`, or NaN. */
+const systemNumber = (words: string): number => Number(OS_ERROR.exec(words)?.[1]);
+
+const firstLine = (words: string): string => words.split("\n", 1)[0];
+
+/** What a failure about the place the finished file was going says of it, from its own line alone, or null when it says none of
+ *  this: a full drive, a check of the finished file that failed, or, for any other number the system gave, a folder or a file
+ *  that would not take it. */
+function reasonOfSave(error: string): ExportReasonCode | null {
+  const opening = ABOUT_THE_SAVE.find((words) => error.includes(words));
+  if (opening === undefined) return null;
+  const words = firstLine(error.slice(error.indexOf(opening)));
+  const number = systemNumber(words);
+  if (DISK_FULL.test(words) || FULL_NUMBERS.includes(number)) return "storage_full";
+  if (!Number.isNaN(number) || LEASED.test(words)) return "storage_unavailable";
+  return /artifact|verif|identity/.test(words) ? "verification_failed" : null;
+}
+
+/** The reason a failure's text points at, read from its cause ({@link causeOf}). Only the first 32 KiB is read. The order is the
+ *  order of confidence: the place the file was going, then the words and numbers of the system and of ffmpeg (a full disk is named
+ *  before a render failed). A number is read from the cause's first line only: a later one can be about something else. A clip's
+ *  file found gone after the failure is the reason only where the failure itself was about an input or a file that is not there, or
+ *  said nothing. */
 export function reasonOfError(text: string): ExportReasonCode {
-  const error = causeOf(String(text ?? ""))
-    .slice(0, 32_768)
-    .toLowerCase();
-  if (/no space left|enospc|disk.*full/.test(error)) return "storage_full";
-  if (
-    /no such file|source.*(?:missing|unavailable)|enoent|\bis offline\b|\bmedia files? (?:are|is) offline\b|still (?:being )?generat(?:ing|ed)|failed to generate|is not in the library/.test(
-      error,
-    )
-  )
+  const all = String(text ?? "");
+  const read = causeOf(all).slice(0, READ_CHARS);
+  const cause = read.replace(FOUND_GONE, "");
+  const foundGone = cause !== read;
+  const refusedStart = [...cause.matchAll(REFUSED_START)].pop()?.[1];
+
+  const error = cause.toLowerCase();
+  const aboutTheSave = reasonOfSave(error);
+  if (aboutTheSave) return aboutTheSave;
+
+  const line = refusedStart ?? firstLine(error);
+  const number = systemNumber(line);
+  if (DISK_FULL.test(error) || FULL_NUMBERS.includes(number)) return "storage_full";
+  const gone = GONE_NUMBERS.includes(number) && !/no such process/.test(line);
+  if (foundGone && (gone || INPUT_LOST.test(error) || SAID_NOTHING.test(error)))
     return "source_unavailable";
-  if (/permission denied|access is denied|eacces|read.only|destination.*unavailable/.test(error))
-    return "storage_unavailable";
-  if (/memory.*(?:budget|limit|exceeded|floor)/.test(error) || MEMORY_REFUSED.test(error))
+  // A start that was refused is about the program, never about a file or a folder of the person's.
+  if (refusedStart === undefined) {
+    if (SOURCE_GONE.test(error) || (gone && causeAt(all) < 0)) return "source_unavailable";
+    const refused = REFUSED_NUMBERS.includes(number) && !/broken pipe/.test(line);
+    if (NOT_WRITABLE.test(error) || LEASED.test(error) || refused) return "storage_unavailable";
+  }
+  if (
+    /memory.*(?:budget|limit|exceeded|floor)/.test(error) ||
+    MEMORY_REFUSED.test(error) ||
+    number === PAGING_FILE_TOO_SMALL
+  )
     return "memory_limit";
   if (/deadline|execution.*expired|timed out|\bstalled\b/.test(error)) return "time_limit";
   if (/artifact|verification|frame.*count|duration.*mismatch/.test(error))

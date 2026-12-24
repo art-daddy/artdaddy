@@ -27,11 +27,6 @@ const SAYS = {
 const isRaw = (text) =>
   /os error|ffmpeg|stderr|exit code|errno/i.test(text) || /\\\\\?\\|[A-Z]:\\|\bE[A-Z]{3,}\b|\bat [\w.]+ \(|Error:/.test(text);
 
-/** Found by this lane on 26 Nov 2026: Windows' "being used by another process" (os error 32) is not among the
- *  texts src/api/exportReason.ts reads as a storage failure, so a file held open by another program is explained as
- *  "Something went wrong" and no Save somewhere else is offered. */
-const IN_USE_BUG = "A file open in another program is explained as 'Something went wrong while exporting'";
-
 /** Wait until the card above the chat says the export of `name` ended, and return what it shows. */
 async function cardSaysEnded(d, name, ms = 180_000) {
   const end = Date.now() + ms;
@@ -71,10 +66,10 @@ export const scenarios = [
         lock.release();
       }
       t.check("the dialog says Failed, and names no saved file", end.status === "Failed" && !end.saved, end.all);
-      t.knownBug(IN_USE_BUG, "the reason is the plain sentence about the folder (the file may be open in another program)", end.error === SAYS.storage, end.error ?? "");
+      t.check("the reason is the plain sentence about the folder (the file may be open in another program)", end.error === SAYS.storage, end.error ?? "");
       t.check("its face shows no raw error text", !isRaw(end.error ?? ""), end.error ?? "");
       t.check("the raw text is one click away, under Show details", (end.details ?? "").trim().length > 0, (end.details ?? "").slice(0, 200));
-      t.knownBug(IN_USE_BUG, "the queue row says the same sentence", end.queue.some((r) => r.name === name && r.text.includes(SAYS.storage)), JSON.stringify(end.queue.filter((r) => r.name === name)));
+      t.check("the queue row says the same sentence", end.queue.some((r) => r.name === name && r.text.includes(SAYS.storage)), JSON.stringify(end.queue.filter((r) => r.name === name)));
       await t.sleep(1500);
       t.check("the old file is untouched", (await sha256(file)) === oldHash);
       t.check("no partial is left beside it", partialsIn(out).length === 0, partialsIn(out).join(", "));
@@ -82,8 +77,9 @@ export const scenarios = [
       // The program lets go of the file; Try again on the card above the chat.
       await pressInDialog(t.d, "Close");
       const card = await cardState(t.d);
+      t.check("the card above the chat says the same sentence", !!card?.text.includes(SAYS.storage), card?.text ?? "no card");
       t.check("the card above the chat offers Try again for it", !!card?.tryAgain.includes(`try again ${name}`), card?.text ?? "no card");
-      t.knownBug(IN_USE_BUG, "and, since the folder is the problem, Save somewhere else", !!card?.elsewhere.includes(`save ${name} somewhere else`), card?.text ?? "no card");
+      t.check("and, since the folder is the problem, Save somewhere else", !!card?.elsewhere.includes(`save ${name} somewhere else`), card?.text ?? "no card");
       if (!card?.tryAgain.includes(`try again ${name}`)) return;
       const r0 = performance.now();
       await t.d.click(`button[aria-label="try again ${name}"]`);

@@ -159,7 +159,8 @@ import {
   parseNativeDiagnostics,
   type NativeRunFacts,
 } from "./nativeDiagnostics";
-import { causeAt, causeOf } from "../api/exportReason";
+import { causeAt, causeOf, FOLDER_UNUSABLE, SAVE_FAILED } from "../api/exportReason";
+import { OS_ERROR } from "../lib/appControl";
 import { CHIP_CAN_CAUSE } from "./chipRestart";
 import { attempts, type Restarted, type RestartLink } from "./exportAttempts";
 import { checkForExport } from "./exportReads";
@@ -1366,6 +1367,11 @@ export interface ExportSubmission {
  *  assistant what to do about it (exportItems.ts) recognises it by this. */
 export const FOLDER_REFUSAL = "could not make the folder ";
 
+/** A refusal of the app process that is about the finished file's own place, saying so (api/exportReason.ts): what the app process
+ *  hands over is the system's words alone, in the PC's own language, and they do not say which file they are about. */
+const refusedPlace = (what: string, error: unknown): Error =>
+  new Error(`${what}${error instanceof Error ? error.message : String(error)}`);
+
 export class ExportRequestError extends Error {
   result?: Record<string, unknown>;
   constructor(
@@ -2488,15 +2494,20 @@ async function admitExport(
           : null;
         if (copyOf && !copyPath) throw new Error("copy export source is unavailable");
         lease?.assertCanCommit();
-        await port.prepare(
-          jobId,
-          spec.store.projectDir,
-          spec.stagePath,
-          spec.destPath,
-          spec.copyOf
-            ? { kind: "copy", path: copyPath!, media_ref: spec.copyOf }
-            : { kind: "render", paths: [...spec.dependencies] },
-        );
+        try {
+          await port.prepare(
+            jobId,
+            spec.store.projectDir,
+            spec.stagePath,
+            spec.destPath,
+            spec.copyOf
+              ? { kind: "copy", path: copyPath!, media_ref: spec.copyOf }
+              : { kind: "render", paths: [...spec.dependencies] },
+          );
+        } catch (error) {
+          // A refusal in the app's own words says what it is about already.
+          throw OS_ERROR.test(String(error)) ? refusedPlace(FOLDER_UNUSABLE, error) : error;
+        }
         lease?.assertCanCommit();
         if (!spec.store.sessionLive() || spec.submissionSignal?.aborted)
           throw new Error("export cancelled during native preparation");
@@ -2948,8 +2959,10 @@ async function settle(x: Settle): Promise<void> {
       } catch (error) {
         const receipt = (await port.list()).find((intent) => intent.id === x.jobId);
         if (!receipt?.identity || (receipt.state !== "publishing" && receipt.state !== "published"))
-          throw error;
-        published = await port.publish(x.jobId);
+          throw refusedPlace(SAVE_FAILED, error);
+        published = await port.publish(x.jobId).catch((again: unknown) => {
+          throw refusedPlace(SAVE_FAILED, again);
+        });
       }
       publishedIdentity = published.identity;
       publicationPending = false;

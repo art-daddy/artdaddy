@@ -120,13 +120,6 @@ const CHIP_SET_ASIDE = "set aside for a day";
 const MEMORY_QUESTION = "Not enough free memory";
 /** The graphics chips' encoders (the app's CHIP_MAKERS): a final encoder of these that ends may be taken for the chip's failure. */
 const CHIP_ENCODER = /^h264_(?:amf|nvenc|qsv)\b/;
-/** Reported today when a clip's file goes missing part-way, on Windows: the reason and the person's words do not say that a clip could
- *  not be read. The app's account says "producer 2 could not start: The system cannot find the file specified. (os error 2)", and
- *  neither that nor the line the page adds after it ("media offline: clip ... is not on disk") is what exportReason.ts reads as a
- *  missing source. Seen with art-daddy/artdaddy#188 (2a48c374, 14 Dec) and without it (client staging 089060f9 on the QA machine,
- *  15 Dec: the same words and reason while the file was missing, and Show details naming it), so it is older than that change. */
-const SOURCE_GONE_BUG =
-  "Exports: a clip whose file goes missing during an export is reported as 'Something went wrong', not as clips that couldn't be read";
 const MiB = 2 ** 20;
 const GiB = 2 ** 30;
 
@@ -962,8 +955,7 @@ export const scenarios = [
       // The export goes on until the part that reads the missing file starts (a quarter of the way on the QA machine, where the
       // first part takes longest): no 60 s limit here.
       failedLikeThis(t, "a clip's file went missing", run, after, { withinMs: null });
-      t.knownBug(
-        SOURCE_GONE_BUG,
+      t.check(
         "the reason is the plain sentence about clips that couldn't be read",
         run.error === SAYS.source,
         run.error ?? "",
@@ -981,8 +973,7 @@ export const scenarios = [
         (run.details ?? "").slice(-400),
       );
       judgeNoKnockOn(t, "the app's account", run.account);
-      t.knownBug(
-        SOURCE_GONE_BUG,
+      t.check(
         "the report's reason is source_unavailable",
         after.report?.reason_code === "source_unavailable",
         after.report?.reason_code ?? "none",
@@ -994,8 +985,7 @@ export const scenarios = [
         ),
         after.report?.error ?? "none",
       );
-      t.knownBug(
-        SOURCE_GONE_BUG,
+      t.check(
         "the assistant is told the failure code source_unavailable",
         after.assistant?.failure_code === "source_unavailable",
         JSON.stringify(after.assistant ?? null).slice(0, 300),

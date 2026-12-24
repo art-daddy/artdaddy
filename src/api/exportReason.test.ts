@@ -1,12 +1,19 @@
 import { describe, expect, it } from "vitest";
 
-import { EXPORT_REASON_CODES, reasonOfError } from "./exportReason";
+import { ENCODER_FAILURE_LOG, FAILURE_TEXT_ROWS } from "../test/failureTexts";
+import {
+  EXPORT_REASON_CODES,
+  FOLDER_UNUSABLE,
+  reasonOfError,
+  SAVE_FAILED,
+  type ExportReasonCode,
+} from "./exportReason";
 
 // The words an export's failure arrives in (ffmpeg's own text, the app's own refusals) and the reason
 // they are filed under. These pairs are what the report has classified since it existed; the module
 // that holds the rule moved out of exportEvents.ts so the chat card and the assistant tool can use the
 // SAME rule without importing the report (which tests replace wholesale).
-const CASES: ReadonlyArray<[string, (typeof EXPORT_REASON_CODES)[number]]> = [
+const CASES: ReadonlyArray<[string, ExportReasonCode]> = [
   ["write failed: No space left on device", "storage_full"],
   ["ENOSPC: no space left on device, write", "storage_full"],
   ["the disk is full", "storage_full"],
@@ -141,5 +148,186 @@ describe("reasonOfError", () => {
       "[out#0/mp4 @ 0000021] Error writing trailer: No space left on device | Conversion failed!";
     expect(text.length).toBeGreaterThan(32_768);
     expect(reasonOfError(text)).toBe("storage_full");
+  });
+});
+
+/** Windows' words for what it refuses, as the app process hands them over: in the PC's own language, with the number that is the
+ *  same on every PC. */
+const WINDOWS = {
+  heldEn:
+    "The process cannot access the file because it is being used by another process. (os error 32)",
+  heldDe:
+    "Der Prozess kann nicht auf die Datei zugreifen, da sie von einem anderen Prozess verwendet wird. (os error 32)",
+  refusedDe: "Zugriff verweigert (os error 5)",
+  fileGoneEn: "The system cannot find the file specified. (os error 2)",
+  fileGoneDe: "Das System kann die angegebene Datei nicht finden. (os error 2)",
+  folderGoneDe: "Das System kann den angegebenen Pfad nicht finden. (os error 3)",
+  notReadyDe: "Das Gerät ist nicht bereit. (os error 21)",
+  fullEn: "There is not enough space on the disk. (os error 112)",
+  fullDe:
+    "Es steht nicht genug Speicherplatz auf dem Datenträger zur Verfügung. (os error 112)",
+  pagingDe:
+    "Die Auslagerungsdatei ist zu klein, um diesen Vorgang durchzuführen. (os error 1455)",
+} as const;
+
+// art-daddy/backlog#85: the finished film could not take the place of the old one, which was open in a player, and the person was
+// told "Something went wrong while exporting." The app process hands over Windows' words alone, and they do not say which file they
+// are about; the page knows what it was doing, and says it in front of them (timeline/exportQueue.ts).
+describe("a finished file that could not be put in its place", () => {
+  it.each<[string, string, ExportReasonCode]>([
+    ["the old one is open in another program", WINDOWS.heldEn, "storage_unavailable"],
+    ["the same, on a German PC", WINDOWS.heldDe, "storage_unavailable"],
+    ["the folder refuses it", WINDOWS.refusedDe, "storage_unavailable"],
+    ["the folder is gone", WINDOWS.folderGoneDe, "storage_unavailable"],
+    [
+      "another export is reading the old one",
+      "file is leased by an active export through another path",
+      "storage_unavailable",
+    ],
+    ["the drive is full", WINDOWS.fullDe, "storage_full"],
+    [
+      "it is not the file that was checked",
+      "export artifact identity differs at publication",
+      "verification_failed",
+    ],
+    [
+      "it changed after its check",
+      "staged export changed after verification",
+      "verification_failed",
+    ],
+    ["for a reason nobody has seen before", "unknown export intent", "unknown"],
+  ])("%s", (_what, words, code) => {
+    expect(reasonOfError(`${SAVE_FAILED}${words}`)).toBe(code);
+  });
+
+  it.each([
+    ["is gone", `${FOLDER_UNUSABLE}${WINDOWS.folderGoneDe}`],
+    ["is gone, and could not be made", `could not make the folder Z:\\Exports: ${WINDOWS.folderGoneDe}`],
+    ["refuses the export's own file", `${FOLDER_UNUSABLE}${WINDOWS.refusedDe}`],
+    ["is taking another export with that name", "export destination is already reserved"],
+  ])("a folder that %s", (_what, text) => {
+    expect(reasonOfError(text)).toBe("storage_unavailable");
+  });
+
+  it.each<[string, string, ExportReasonCode]>([
+    [
+      "the drive fills up",
+      `native streaming render failed: native output write failed: ${WINDOWS.fullDe}`,
+      "storage_full",
+    ],
+    [
+      "the drive fills up, told by the end of the file",
+      `native streaming render failed: native output write boundary refused completion: ${JSON.stringify(
+        {
+          limit: 274_877_906_944,
+          observed: 41_943_040,
+          producer_complete: false,
+          sink_error: `native output write failed: ${WINDOWS.fullDe}`,
+          cleaned: true,
+        },
+      )}`,
+      "storage_full",
+    ],
+    [
+      "the drive is taken out",
+      `native streaming render failed: native output write failed: ${WINDOWS.notReadyDe}`,
+      "storage_unavailable",
+    ],
+  ])("while it is being written, %s", (_what, text, code) => {
+    expect(reasonOfError(text)).toBe(code);
+  });
+});
+
+describe("the system's own words, told by their number where they are not in English", () => {
+  it.each<[string, ExportReasonCode]>([
+    [WINDOWS.heldEn, "storage_unavailable"],
+    [WINDOWS.heldDe, "storage_unavailable"],
+    [WINDOWS.refusedDe, "storage_unavailable"],
+    [WINDOWS.fullEn, "storage_full"],
+    [WINDOWS.fullDe, "storage_full"],
+    [WINDOWS.fileGoneEn, "source_unavailable"],
+    [WINDOWS.fileGoneDe, "source_unavailable"],
+    ["export dependency is unavailable at admission", "source_unavailable"],
+    [WINDOWS.pagingDe, "memory_limit"],
+  ])("files %j under %s", (text, code) => {
+    expect(reasonOfError(text)).toBe(code);
+  });
+
+  it("reads a program of the app's that could not start as the program's trouble, never as a file of the person's", () => {
+    const refused = (words: string): string[] => [
+      `ffmpeg render failed (code=-1): could not start ffmpeg: ${words}`,
+      `native streaming render failed: producer 2 could not start: ${words}`,
+      `ffmpeg render failed (code=-1): could not open the shared memory control of the steps: ${words}`,
+      `ffmpeg render failed (code=-1): spawn failed: ${words}`,
+    ];
+    for (const words of [WINDOWS.fileGoneEn, WINDOWS.fileGoneDe, WINDOWS.refusedDe, WINDOWS.heldEn])
+      for (const text of refused(words)) expect(reasonOfError(text), text).toBe("render_failed");
+    // The drive and the memory are the PC's, whichever program asked for them.
+    for (const text of refused(WINDOWS.fullDe)) expect(reasonOfError(text)).toBe("storage_full");
+    for (const text of refused(WINDOWS.pagingDe)) expect(reasonOfError(text)).toBe("memory_limit");
+    for (const text of refused("render execution deadline expired before worker start"))
+      expect(reasonOfError(text)).toBe("time_limit");
+  });
+
+  it("reads a number only where it is about a file: not a closed pipe, a missing process, or a later line", () => {
+    for (const text of [
+      "native streaming render failed: producer 3 failed: The pipe is being closed. (os error 232)",
+      "native streaming render failed: producer 3 failed: Broken pipe (os error 32)",
+      ENCODER_FAILURE_LOG,
+    ])
+      expect(reasonOfError(text), text).toBe("render_failed");
+    expect(reasonOfError("No such process (os error 3)")).toBe("unknown");
+  });
+});
+
+// The page looks for the clips' files after every run that failed, and ends the text with the ones that are not there
+// (timeline/render.ts `explainRenderExit`). A file that is gone by then is not always what stopped the run.
+describe("a failure after which the page found a clip's file gone", () => {
+  const found = (file = "gone.mp4") =>
+    `media offline: clip v1c uses '${file}', which is not on disk (moved, deleted, or still in the cloud). ` +
+    "Relink it in the library.";
+
+  it.each(FAILURE_TEXT_ROWS)("keeps the reason it names itself: %s", (code, text) => {
+    expect(reasonOfError(`${text}\n${found()}`)).toBe(code);
+  });
+
+  it.each([
+    ["the encoder's error", ENCODER_FAILURE_LOG],
+    ["a crash", "native render failed: worker exited with exit code: 0xc0000005"],
+    [
+      "a file that is damaged",
+      "ffmpeg render failed (code=-1094995529): [in#0 @ 0000021] Error opening input: Invalid data found when processing input | " +
+        "Error opening input file C:/media/b.mp4. | Error opening input files: Invalid data found when processing input",
+    ],
+  ])("does not blame that file for %s", (_what, text) => {
+    expect(reasonOfError(`${text}\n${found()}`)).toBe("render_failed");
+  });
+
+  it.each([
+    ["nothing was said of why it failed", "ffmpeg render failed (code=-5): "],
+    [
+      "an input could not be opened",
+      "ffmpeg render failed (code=-22): [in#3 @ 0000021] Error opening input: Invalid argument | " +
+        "Error opening input file E:/clips/gone.mp4. | Error opening input files: Invalid argument\n",
+    ],
+    [
+      "an input could not be read to its end",
+      "native streaming render failed: producer 2 failed: worker exited with exit code: 0xfffffffb; stderr: " +
+        "[in#3 @ 0000021] Error during demuxing: I/O error | Conversion failed!\n",
+    ],
+    [
+      "the system says that a file is not there",
+      `native streaming render failed: producer 2 could not start: ${WINDOWS.fileGoneDe}\n`,
+    ],
+  ])("is about that file when %s", (_when, text) => {
+    expect(reasonOfError(text + found())).toBe("source_unavailable");
+  });
+
+  it("never reads the file's name, which can be any words", () => {
+    for (const file of ["memory limit exceeded.mp4", "the disk is full.mp4", "the deadline.mov"])
+      expect(
+        reasonOfError(`native render failed: worker exited with exit code: 1\n${found(file)}`),
+        file,
+      ).toBe("render_failed");
   });
 });
