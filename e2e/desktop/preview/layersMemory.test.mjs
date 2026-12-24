@@ -4,7 +4,7 @@
 //   node --test e2e/desktop/preview/layersMemory.test.mjs
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { frameOf, parseCase, playing, summary, table } from "./layersMemory.mjs";
+import { frameOf, pairs, parseCase, playing, summary, table } from "./layersMemory.mjs";
 
 /** Two seconds of a stage drawing 60 pictures a second, `show(i, frame)` the frame number in tile i. */
 const stage = (layers, show) =>
@@ -19,6 +19,8 @@ test("layers that each show their own picture play whole and together", () => {
     4,
     0,
     2,
+    0,
+    2000,
   );
   assert.ok(got.shown >= 1, `shown ${got.shown}`);
   assert.equal(got.together, 1);
@@ -32,6 +34,8 @@ test("one picture in every tile is not playing together", () => {
     4,
     0,
     2,
+    0,
+    2000,
   );
   assert.equal(got.together, 0);
 });
@@ -42,21 +46,33 @@ test("one layer that stands still is found among three that play", () => {
     4,
     0,
     2,
+    0,
+    2000,
   );
   assert.ok(got.shown < 0.2, `shown ${got.shown}`);
   assert.ok(got.stillMs > 1500, `still ${got.stillMs}`);
 });
 
-test("tiles without a picture count as unread, not as together", () => {
+test("a preview that plays at half speed shows half of what is due", () => {
+  const half = stage(1, (i, frame) => frameOf(i, 0) + Math.floor(frame / 2));
+  const got = playing(half, 1, 0, 1, 0, 2000);
+  assert.ok(got.shown > 0.4 && got.shown < 0.6, `shown ${got.shown}`);
+  assert.equal(got.speed, 0.5);
+});
+
+test("tiles without a picture count as unread and as standing still, not as together", () => {
   const got = playing(
     stage(2, (i, frame) => (i === 1 ? null : frame)),
     2,
     0,
     2,
+    0,
+    2000,
   );
   assert.equal(got.together, null);
   assert.equal(got.unread, 1);
   assert.equal(got.shown, 0);
+  assert.equal(got.stillMs, 2000);
 });
 
 test("a case is judged by its worst moment, over the empty project before it", () => {
@@ -66,7 +82,7 @@ test("a case is judged by its worst moment, over the empty project before it", (
       gpuMB,
       kinds: { app: 100, browser: 90, renderer, gpu: 300, utility: 60, other: 700 },
     },
-    decoders: { made: 3, mostOpen: 2 },
+    decoders: { made: 3, starts: 5, mostOpen: 2 },
   });
   const c = {
     base: {
@@ -86,6 +102,7 @@ test("a case is judged by its worst moment, over the empty project before it", (
     gpuMB: 850,
     leftMB: 35,
     decodersMade: 9,
+    decoderStarts: 15,
     decodersAtOnce: 2,
     seekMs: 120,
     seekWorstMs: 300,
@@ -94,6 +111,26 @@ test("a case is judged by its worst moment, over the empty project before it", (
   const text = table([{ label: "before", cases: { 16: c } }]);
   assert.match(text, /\| 16 \| before \| 20200 \|/);
   assert.match(text, /stopped at 21000 MB/);
+});
+
+test("two builds are compared run by run, and by the middle of three pairs at the least", () => {
+  const run = (shown, stillMs) => ({ cases: { 3: { play: { pictures: 900, shown, stillMs } } } });
+  const said = (...runs) => pairs(runs.map((one) => run(...one)))[0];
+  const calm = [
+    [0.99, 60],
+    [0.98, 80],
+  ];
+  const noise = [
+    [0.99, 60],
+    [0.5, 900],
+  ];
+  assert.equal(said(...calm, ...calm).asSmooth, null);
+  assert.equal(said(...calm, ...noise, ...calm).asSmooth, true);
+  assert.equal(said(...noise, ...calm, ...noise).asSmooth, false);
+  const { fewer, longerMs, asSmooth } = said(...calm, [0.99, 60], [0.99, 300], [0.99, 60], [0.99, 300]);
+  assert.deepEqual({ fewer, longerMs, asSmooth }, { fewer: 0, longerMs: 240, asSmooth: false });
+  const [silent] = pairs([run(0.99, 60), { cases: { 3: { error: "ended" } } }]);
+  assert.deepEqual([silent.pairs, silent.asSmooth], [0, null]);
 });
 
 test("a case names its layers, its files and its size", () => {

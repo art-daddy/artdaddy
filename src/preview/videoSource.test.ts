@@ -586,6 +586,7 @@ describe("a file the preview cannot open says why, in a word", () => {
           static isConfigSupported = async () => ({ supported: true });
           state = "unconfigured";
           private from = -Infinity;
+          private run = 0;
           constructor(
             private readonly init: { output: (frame: unknown) => void; error: (e: Error) => void },
           ) {}
@@ -602,7 +603,14 @@ describe("a file the preview cannot open says why, in a word", () => {
               return;
             }
             const frame = { timestamp: chunk.timestamp, close() {} };
-            queueMicrotask(() => this.init.output(frame));
+            const { run } = this;
+            queueMicrotask(() => run === this.run && this.init.output(frame));
+          }
+          /** Emptied: no picture of what it was handed before comes any more. */
+          reset() {
+            this.state = "unconfigured";
+            this.from = -Infinity;
+            this.run += 1;
           }
           flush() {
             return Promise.resolve();

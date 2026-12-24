@@ -7,8 +7,9 @@
 //
 //   node --experimental-websocket e2e/desktop/preview/layersMemory.mjs --label after --dist <built page>
 //        --exe <staged shell>/artdaddy.exe --media <clips folder> --out <run folder>
-//        [--cases 1,2x1,4x1,4,9,16,16x16,1@4k,4@4k] [--play 30] [--seeks 20] [--stop-at 20000] [--most 3072] [--left 400]
+//        [--cases 1,3,6,2x1,4x1,4,9,16,16x16,1@4k,4@4k] [--play 30] [--seeks 20] [--stop-at 20000] [--most 3072] [--left 400]
 //   node e2e/desktop/preview/layersMemory.mjs --read <run>/layers-before.json,<run>/layers-after.json
+//   node e2e/desktop/preview/layersMemory.mjs --pairs <run 1>/layers-before.json,<run 1>/layers-after.json,<run 2>/...
 //
 // A case is <layers>[x<files>][@4k]: 16 is sixteen layers cut from three files (the card's project), 2x1 is two layers of
 // one file, the least that shows the fault, 16x16 is sixteen layers of sixteen files. README.md says how the page and the
@@ -44,7 +45,13 @@ const FPS = 30;
 const STEP = 0.5;
 const CLIP_SECONDS = 60;
 const LENGTH = 50;
-const PHASES = ["build", "open", "rest", "play", "seeks", "drag"];
+const PHASES = ["build", "open", "rest", "play", "seeks", "drag", "back"];
+/** Playing is as smooth as before when, over the pairs' middle, no more of the frames due are missing than this and no
+ *  layer stands still for longer than this beyond what it did: three frames of a project at 30 a second. */
+const FEWER = 0.03;
+const LONGER_MS = 100;
+/** Fewer pairs than this say nothing: what else the PC does makes as much of a difference. */
+const LEAST_PAIRS = 3;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 export function parseCase(text) {
@@ -67,12 +74,16 @@ export const frameOf = (i, seconds) => Math.round((i * STEP + seconds) * FPS);
 // ---- what the numbers mean (pure; layersMemory.test.mjs)
 
 /** Playback, from the stage's pictures: `frames` is one { t, n } for each picture the stage drew, n the frame number read
- *  in each tile (null: none), and the playhead went from `from` to `to` seconds.
- *  `shown`: the timeline's frames that reached the stage, of those due, for the worst layer; `still`: the longest time a
- *  layer stood on one picture, in ms; `together`: the share of pictures in which every layer was within one frame of the
- *  others; `unread`: the share in which a layer showed no picture that could be read. */
-export function playing(frames, layers, from, to) {
-  const due = Math.max(1, Math.round((to - from) * FPS));
+ *  in each tile (null: none). Play was pressed at `since` and pause at `until`, in ms by the page's clock, and the
+ *  playhead went from `from` to `to` seconds between them.
+ *  `shown`: the timeline's frames that reached the stage, of those due in that time, for the worst layer (a preview that
+ *  plays at half speed shows half of them); `speed`: how far the playhead went in a second; `still`: the longest time a
+ *  layer stood on one picture, in ms, the wait for its first one included; `together`: the share of pictures in which
+ *  every layer was within one frame of the others; `unread`: the share in which a layer showed no picture that could be
+ *  read. */
+export function playing(frames, layers, from, to, since, until) {
+  const seconds = (until - since) / 1000;
+  const due = Math.max(1, Math.round(seconds * FPS));
   const at = frames.map((f) => ({
     t: f.t,
     pos: f.n.slice(0, layers).map((n, i) => (n === null ? null : n - frameOf(i, 0))),
@@ -83,18 +94,19 @@ export function playing(frames, layers, from, to) {
   for (let i = 0; i < layers; i++) {
     const mine = at.filter((f) => f.pos[i] !== null);
     shown = Math.min(shown, new Set(mine.map((f) => f.pos[i])).size);
-    let since = mine[0]?.t ?? 0;
+    let last = since;
     for (let k = 1; k < mine.length; k++) {
       if (mine[k].pos[i] === mine[k - 1].pos[i]) continue;
-      still = Math.max(still, mine[k].t - since);
-      since = mine[k].t;
+      still = Math.max(still, mine[k].t - last);
+      last = mine[k].t;
     }
-    if (mine.length) still = Math.max(still, at[at.length - 1].t - since);
+    still = Math.max(still, until - last);
   }
   const share = (n) => (at.length ? +(n / at.length).toFixed(3) : null);
   return {
     pictures: at.length,
     shown: +(shown / due).toFixed(3),
+    speed: seconds > 0 ? +((to - from) / seconds).toFixed(3) : null,
     stillMs: Math.round(still),
     together: whole.length
       ? +(
@@ -123,11 +135,37 @@ export function summary(c) {
     gpuMB: Math.max(...seen.map((p) => p.memory.gpuMB)) - c.base.gpuMB,
     leftMB: c.close?.leftMB ?? null,
     decodersMade: seen.reduce((n, p) => n + (p.decoders?.made ?? 0), 0),
+    decoderStarts: seen.reduce((n, p) => n + (p.decoders?.starts ?? 0), 0),
     decodersAtOnce: Math.max(...seen.map((p) => p.decoders?.mostOpen ?? 0)),
     seekMs: median(waits),
     seekWorstMs: waits.length ? Math.max(...waits) : null,
     seeksMissed: (c.seeks?.waits ?? []).filter((w) => w === null).length,
   };
+}
+
+/** Playing in runs of two builds taken in turn: the reports are before, after, before, after and so on. For each case, over
+ *  the pairs' middle: how many fewer of the frames due the second build showed, how much longer its longest still was,
+ *  and whether that is as smooth as before (null: too few pairs in which both played). */
+export function pairs(reports) {
+  const names = new Set(reports.flatMap((r) => Object.keys(r.cases)));
+  return [...names].map((name) => {
+    const both = [];
+    for (let i = 0; i + 1 < reports.length; i += 2) {
+      const [before, after] = [reports[i], reports[i + 1]].map((r) => r.cases[name]?.play);
+      if (before?.pictures && after?.pictures)
+        both.push({ fewer: before.shown - after.shown, longer: after.stillMs - before.stillMs });
+    }
+    const fewer = median(both.map((p) => p.fewer));
+    const longerMs = median(both.map((p) => p.longer));
+    const asSmooth = both.length < LEAST_PAIRS ? null : fewer <= FEWER && longerMs <= LONGER_MS;
+    return {
+      name,
+      pairs: both.length,
+      fewer: fewer === null ? null : +fewer.toFixed(3),
+      longerMs,
+      asSmooth,
+    };
+  });
 }
 
 /** The reports side by side, one line per case and build, as a Markdown table. */
@@ -140,8 +178,9 @@ export function table(reports) {
     "by process (MB)",
     "graphics memory (MB)",
     "left after closing (MB)",
-    "decoders made / most at once",
-    "frames shown of those due",
+    "decoders made / starts / most at once",
+    "frames shown of those due by the clock",
+    "playhead, seconds in a second",
     "longest still (ms)",
     "layers together",
     "seek: median / worst (ms), missed",
@@ -162,8 +201,9 @@ export function table(reports) {
           by.join(", ") || null,
           s?.gpuMB,
           s?.leftMB,
-          s && `${s.decodersMade} / ${s.decodersAtOnce}`,
+          s && `${s.decodersMade} / ${s.decoderStarts} / ${s.decodersAtOnce}`,
           c.play?.shown,
+          c.play?.speed,
           c.play?.stillMs,
           c.play?.together,
           c.seeks && `${s?.seekMs} / ${s?.seekWorstMs}, ${s?.seeksMissed}`,
@@ -176,10 +216,11 @@ export function table(reports) {
 
 // ---- in the page and in its worker
 
-/** Counts the video decoders the preview makes, in its worker, before the worker's own code runs. */
+/** Counts the video decoders the preview makes, and how often one is started (one that runs can be emptied and started
+ *  again), in its worker, before the worker's own code runs. */
 const COUNT_DECODERS = String.raw`(() => {
   if (self.__qaDecoders || typeof VideoDecoder !== 'function') return;
-  const count = (self.__qaDecoders = { made: 0, open: 0, mostOpen: 0 });
+  const count = (self.__qaDecoders = { made: 0, starts: 0, open: 0, mostOpen: 0 });
   self.VideoDecoder = class VideoDecoder extends self.VideoDecoder {
     constructor(init) {
       let over = false;
@@ -190,11 +231,13 @@ const COUNT_DECODERS = String.raw`(() => {
       count.open += 1;
       count.mostOpen = Math.max(count.mostOpen, count.open);
     }
+    configure(config) { count.starts += 1; super.configure(config); }
     close() { this.qaEnd(); super.close(); }
   };
 })()`;
 const RESET_COUNT = `self.__qaDecoders
-  ? ((self.__qaDecoders.made = 0), (self.__qaDecoders.mostOpen = self.__qaDecoders.open), true) : null`;
+  ? ((self.__qaDecoders.made = self.__qaDecoders.starts = 0),
+     (self.__qaDecoders.mostOpen = self.__qaDecoders.open), true) : null`;
 const READ_COUNT = "self.__qaDecoders ? { ...self.__qaDecoders } : null";
 
 /** Reads the frame number in every tile of each picture the stage commits (stage.mjs reads one across the whole stage). */
@@ -261,17 +304,26 @@ async function main(argv) {
     const i = argv.indexOf(`--${k}`);
     return i >= 0 ? argv[i + 1] : d;
   };
-  const toRead = arg("read");
-  if (toRead) {
-    console.log(table(toRead.split(",").map((file) => JSON.parse(readFileSync(file, "utf8")))));
-    return 0;
+  const reports = (arg("read") ?? arg("pairs"))
+    ?.split(",")
+    .map((file) => JSON.parse(readFileSync(file, "utf8")));
+  if (reports) {
+    console.log(table(reports));
+    if (arg("read")) return 0;
+    const judged = pairs(reports);
+    for (const p of judged)
+      console.log(
+        `${p.name}: ${p.pairs} pairs, ${p.fewer} fewer of the frames due, longest still ${p.longerMs} ms longer: ` +
+          (p.asSmooth === null ? "too few pairs to say" : p.asSmooth ? "as smooth" : "LESS SMOOTH"),
+      );
+    return judged.every((p) => p.asSmooth) ? 0 : 1;
   }
   const [label, dist, exe, media, runDir] = ["label", "dist", "exe", "media", "out"].map((k) =>
     arg(k),
   );
   if (!label || !dist || !exe || !media || !runDir)
     throw new Error("--label, --dist, --exe, --media and --out are required");
-  const cases = arg("cases", "1,2x1,4x1,4,9,16,16x16,1@4k,4@4k").split(",").map(parseCase);
+  const cases = arg("cases", "1,3,6,2x1,4x1,4,9,16,16x16,1@4k,4@4k").split(",").map(parseCase);
   const playSeconds = Number(arg("play", "30"));
   if (!(playSeconds > 0) || playSeconds > LENGTH - 5)
     throw new Error(`--play is at most ${LENGTH - 5} seconds`);
@@ -459,6 +511,7 @@ async function main(argv) {
     out[name].decoders = counts.length
       ? {
           made: counts.reduce((n, k) => n + k.made, 0),
+          starts: counts.reduce((n, k) => n + k.starts, 0),
           mostOpen: Math.max(...counts.map((k) => k.mostOpen)),
         }
       : null;
@@ -497,9 +550,12 @@ async function main(argv) {
       await S.pressPlay(d);
       await sleep(playSeconds * 1000);
       await S.pressPause(d);
+      const until = await S.pageNow(d);
       const to = await S.playhead(d);
-      const frames = await d.eval(`window.__qaTiles.log.filter((f) => f.t >= ${since})`);
-      return { from, to, ...playing(frames, c.layers, from, to) };
+      const frames = await d.eval(
+        `window.__qaTiles.log.filter((f) => f.t >= ${since} && f.t <= ${until})`,
+      );
+      return { from, to, since, until, ...playing(frames, c.layers, from, to, since, until) };
     });
     await phase(out, "seeks", async () => {
       const waits = [];
@@ -507,13 +563,16 @@ async function main(argv) {
         waits.push(await seekTo(c, +(1 + ((i * 17.37) % (LENGTH - 2))).toFixed(2)));
       return { waits };
     });
-    await phase(out, "drag", async () => {
+    const drag = async (start, end) => {
       const from = await S.pageNow(d);
-      const at = await S.dragTransport(d, 5, 35, 3000, 60);
+      const at = await S.dragTransport(d, start, end, 3000, 60);
       const dragged = (await S.pageNow(d)) - from;
       const right = await shows(c, at, from);
       return { at, rightAfterMs: right === null ? null : Math.max(0, Math.round(right - dragged)) };
-    });
+    };
+    await phase(out, "drag", () => drag(5, 35));
+    // Backwards every step starts a decoder at a keyframe: whether that takes more memory each time shows here.
+    await phase(out, "back", () => drag(35, 5));
     await d.screenshot(path.join(runDir, `layers-${label}-${c.name.replace(/\W/g, "_")}.png`));
     await phase(out, "close", async () => {
       await openIt(empty);

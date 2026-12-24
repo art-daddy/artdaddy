@@ -89,17 +89,24 @@ report says `lab` READY.
 node --experimental-websocket e2e/desktop/preview/layersMemory.mjs --label after --dist <built page> \
   --exe <staged shell>/artdaddy.exe --media <clips> --out <run folder>
 node e2e/desktop/preview/layersMemory.mjs --read <run>/layers-before.json,<run>/layers-after.json
+node e2e/desktop/preview/layersMemory.mjs --pairs <run 1>/layers-before.json,<run 1>/layers-after.json,<run 2>/...
 ```
 
-- A case is `<layers>[x<files>][@4k]`. By default 1, 4, 9 and 16 layers cut from up to three HD files, two and four
+- A case is `<layers>[x<files>][@4k]`. By default 1, 3, 4, 6, 9 and 16 layers cut from up to three HD files, two and four
   layers of one file, sixteen of sixteen, and one and four in 4K. Every layer plays its own stretch of its file in its
   own tile of the stage (its clips, `ensureLayers` in `media.mjs`, are made at the first run).
-- Each case is built, opened, left alone for 10 s, played for 30 s, sought 20 times, scrubbed and closed. For every one
-  of these: the most memory the app's processes took over an empty project, by kind of process (web view page, graphics
-  process, ...), what Windows charges to the graphics chip, the video decoders made and the most at once.
+- Each case is built, opened, left alone for 10 s, played for 30 s, sought 20 times, dragged through forwards and
+  backwards, and closed. For every one of these: the most memory the app's processes took over an empty project, by kind
+  of process (web view page, graphics process, ...), what Windows charges to the graphics chip, the video decoders made,
+  how often one was started and the most at once.
 - It passes when every layer shows its own picture after opening and after every seek, the preview is still alive, no
   case takes more than `--most` MB (3072) over the empty project, and at most `--left` MB (400) are left after closing.
-  Playback is reported and not judged: compare the frames shown and the longest still with the build before.
+  Playback is reported and not judged by one run.
+- Whether it plays as smoothly as before is judged by pairs: `--cases 1,3,6` with the build before and the build after in
+  turn, three times at the least, and `--pairs` with the six reports in that order. The frames due are counted by the
+  clock from play to pause, not by how far the playhead came: at half speed only half of them are shown. The build after
+  is as smooth when, over the pairs' middle, it shows at most 3% fewer of them and its longest still is at most 100 ms
+  longer.
 - A build with the fault takes all the memory there is within seconds. At `--stop-at` MB (20000) the sampler ends the
   app, the report says so and the next case starts it again.
 
