@@ -23,6 +23,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { noFileWatcher } from "../../../scripts/qa/exporterVite.mjs";
+import { connectOwnPage, NotTheAppsPort } from "../../../scripts/uisweep/lib/appOwner.mjs";
+import { portListeners } from "../uisweep/standIn.mjs";
+import { driverOver } from "./cdp.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 export const root = path.resolve(here, "..", "..", "..");
@@ -143,10 +146,20 @@ export class App {
     return !!this.child && this.child.exitCode === null && this.child.signalCode === null;
   }
 
+  /** A driver of this copy's own page, reached within `ms`. Nothing is sent to the debugging port while anything but
+   *  this copy's web view holds it: that throws NotTheAppsPort (scripts/uisweep/lib/appOwner.mjs). */
+  connect(ms) {
+    return driverOver((onEvent) =>
+      connectOwnPage({ port: CDP_PORT, appPid: this.pid, ms, gone: () => !this.running(), onEvent }));
+  }
+
   /** Start the app and wait until its menu bar is on screen. Resolves with how long that took. The first start of a
    *  run waits longer: the page server compiles the app's modules on first request, which takes minutes on a busy PC. */
   async launch(label = "launch", { menuMs = this.launches.length ? 120_000 : 300_000 } = {}) {
     if (this.running()) throw new Error("the app is already running");
+    // The last copy's web view ends a moment after the copy itself, and holds the debugging port until it does.
+    for (const until = Date.now() + 30_000; this.child && portListeners(CDP_PORT).length && Date.now() < until; )
+      await sleep(250);
     const t0 = performance.now();
     const log = path.join(this.runDir, `app-${this.launches.length + 1}.log`);
     const child = spawn(exePath(), [], {
@@ -166,22 +179,25 @@ export class App {
     this.child = child;
     this.exitedAt = null;
     child.on("exit", () => (this.exitedAt = performance.now()));
-    const { connectPage } = await import("./cdp.mjs");
     // Kept before the menu shows, so a clean-up after a start that never finished can still reach the page.
-    this.d = await connectPage(CDP_PORT, 90_000, () => !this.running());
+    this.d = await this.connect(90_000);
     // Not Driver.waitFor, which stays on one connection: a call over 30 s closes it for good, so each look goes
     // through alive().
     const menu = `[...document.querySelectorAll('button')].some(b => (b.innerText ?? '').trim() === 'File')`;
     const end = Date.now() + menuMs;
     for (let last; ; await sleep(120)) {
+      let shown = false;
       try {
-        if (await (await this.alive()).eval(menu)) break;
+        shown = await (await this.alive(end)).eval(menu);
       } catch (e) {
+        if (e instanceof NotTheAppsPort) throw e;
         last = e;
       }
       const why = last ? ` (${last.message})` : "";
       if (!this.running()) throw new Error(`the app exited before its menu showed${why}`);
+      // Before the answer is taken: a menu seen after the deadline came too late.
       if (Date.now() > end) throw new Error(`timed out after ${menuMs} ms waiting for the menu${why}`);
+      if (shown) break;
     }
     const ms = Math.round(performance.now() - t0);
     this.launches.push({ label, pid: child.pid, ms, at: new Date().toISOString() });
@@ -189,8 +205,9 @@ export class App {
   }
 
   /** The page driver, connected again when the CDP transport has closed itself: scripts/cdp.mjs closes the connection
-   *  when one call takes over 30 s, which a busy PC can make a project list or removal take. */
-  async alive() {
+   *  when one call takes over 30 s, which a busy PC can make a project list or removal take. A new connection may take
+   *  60 s, or until `end` when the caller waits no longer than that. */
+  async alive(end = null) {
     try {
       await this.d.eval("1");
       return this.d;
@@ -203,8 +220,7 @@ export class App {
     } catch {
       /* already closed */
     }
-    const { connectPage } = await import("./cdp.mjs");
-    this.d = await connectPage(CDP_PORT, 60_000, () => !this.running());
+    this.d = await this.connect(end === null ? 60_000 : end - Date.now());
     this.reconnects = (this.reconnects ?? 0) + 1;
     return this.d;
   }

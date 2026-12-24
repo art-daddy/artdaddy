@@ -4,10 +4,11 @@
 // (--role own, started by the stand-in app, fakeApp.cjs) or another program that holds the port (--role foreign).
 //
 //   node cdpServer.mjs --port <port> --log <file> --role own|foreign [--menu true|false] [--ws-port <port>]
-//     [--drop-menu <n>]
+//     [--drop-menu <n>] [--menu-after <ms>] [--linger <ms>]
 //
 // --drop-menu: the first n menu questions close the connection instead of being answered, as the client's own 30 s limit
-// does to a busy page.
+// does to a busy page. --menu-after: a menu question is answered only after this long. --linger: how long the own web view
+// outlives its app (it ends when the pipe from the app does).
 //
 // --menu: whether the page answers that its File menu is there. --ws-port: the port the page list points its WebSocket at
 // (another program's, to play a page list that points elsewhere). The own web view prints EXIT when File > Exit is
@@ -26,6 +27,11 @@ const ROLE = arg("role", "foreign");
 const MENU = arg("menu", "true") === "true";
 const WS_PORT = Number(arg("ws-port", PORT));
 let drops = Number(arg("drop-menu", "0"));
+const MENU_AFTER = Number(arg("menu-after", "0"));
+if (ROLE === "own")
+  process.stdin
+    .on("end", () => setTimeout(() => process.exit(0), Number(arg("linger", "0"))))
+    .resume();
 const asksMenu = (e) => /querySelectorAll\('button'\)/.test(e) && /'File'/.test(e);
 const log = (line) =>
   appendFileSync(LOG, `${JSON.stringify({ at: Date.now(), role: ROLE, ...line })}\n`);
@@ -146,12 +152,16 @@ server.on("upgrade", (req, socket) => {
       if (f.opcode === 9) socket.write(frame(f.payload, 10));
       if (f.opcode !== 1) continue;
       const msg = JSON.parse(f.payload.toString("utf8"));
-      if (drops > 0 && asksMenu(String(msg.params?.expression ?? ""))) {
+      const menu = asksMenu(String(msg.params?.expression ?? ""));
+      if (drops > 0 && menu) {
         drops -= 1;
         socket.destroy();
         return;
       }
-      socket.write(frame(Buffer.from(JSON.stringify({ id: msg.id, result: answer(msg, conn) }))));
+      const reply = frame(Buffer.from(JSON.stringify({ id: msg.id, result: answer(msg, conn) })));
+      // At once otherwise: the app ends as soon as it is told of File > Exit, and its web view with it.
+      if (menu && MENU_AFTER) setTimeout(() => socket.write(reply), MENU_AFTER);
+      else socket.write(reply);
     }
   });
   socket.on("close", closing);
