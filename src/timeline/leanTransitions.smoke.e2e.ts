@@ -10,10 +10,12 @@
 // proves the read-back is the text staging builds). Two kinds of test, kept apart:
 // - OUTCOME GUARDS render. Each command's picture just before the encoder (its inputs and graph, its mapped video to framemd5; never the encoded
 //   file, which the encoder's threads change from run to run) goes through the shipped ffmpeg: the masks give today's pictures bit for bit, every
-//   frame is there and moves, a mask one frame early gives other pictures (so the comparison can fail), and a whip costs under half of today's
-//   processor time. One exception: a recording that changes size inside the window makes ffmpeg rebuild its graph at the change, and which of
-//   the window's earlier frames come out is then left to its threads, in today's way too (art-daddy/backlog#1100). Those frames are left out
-//   of the comparison, every other frame stays bit for bit, and a mask that replaces the alpha (#296's first fault) is shown to fail it.
+//   frame is there at its time and they move, a mask one frame early gives other pictures (so the comparison can fail), and a whip costs under
+//   half of today's processor time. A recording that changes size inside the window, on the clip's second frame, makes ffmpeg build its graph
+//   a second time: each frame of those films is also held against the one picture it must show, with the masks and in today's way, and one
+//   wrong picture, one lost frame and a mask that replaces the alpha (#296's first fault) are each shown to fail that. What ffmpeg does at such
+//   a change in today's way too is art-daddy/backlog#1100: the film runs a frame longer, which `faults` writes down as it is, and a change
+//   later in the window can leave ffmpeg waiting for ever, which no test here covers.
 // - ROUTE CHECKS read the plans and render nothing: which clips and dips took a mask, one for each full-frame geq it replaced. They catch a silent
 //   return to the `geq`, and prove nothing about pixels.
 //   npx vitest run --config vitest.smoke.config.ts src/timeline/leanTransitions.smoke.e2e.ts
@@ -48,6 +50,8 @@ const media = {
   wideB: "",
   b43: "",
   varying: "",
+  square: "",
+  still: "",
   rotated: "",
   alpha: "",
 };
@@ -60,6 +64,7 @@ beforeAll(async () => {
     file: string,
     source: string,
     pixFmt = "yuv420p",
+    encode = ["-g", "15"],
   ) => {
     media[name] = joinPath(ROOT, file);
     await ff([
@@ -72,8 +77,7 @@ beforeAll(async () => {
       "libx264",
       "-pix_fmt",
       pixFmt,
-      "-g",
-      "15",
+      ...encode,
       media[name],
     ]);
   };
@@ -86,11 +90,26 @@ beforeAll(async () => {
   await make("wideB", "wideB.mp4", "testsrc2=s=320x180:r=30:d=4,hue=h=120");
   // Bars on every frame: a 4:3 picture in the 16:9 box.
   await make("b43", "b43.mp4", "testsrc2=s=144x108:r=30:d=3,hue=h=120");
-  // Review of art-daddy/artdaddy#296 (F1): a recording that changes its frame size mid-stream (16:9 for a second, then square), stream-copied
+  // Review of art-daddy/artdaddy#296 (F1): a recording that changes its frame size mid-stream (16:9 for three seconds, then square), stream-copied
   // into one file as a capture or a joined recording is. The probe reads its first frame, which fills the box; the square frames have bars.
-  await make("varying", "varying-wide.mp4", "testsrc2=s=192x108:r=30:d=1,hue=h=120");
+  // Kept without loss (-qp 0), so a square picture is the same here and in `square`, the recording had it been square from its start (its first
+  // picture stands for those three seconds). The one key frame in them makes ffmpeg read all 90 wide frames before the first square one, which
+  // so comes long after the outgoing clip's first frame: were it there before, ffmpeg would build its graph for square frames only.
+  const exact = (name: keyof typeof media, file: string, source: string) =>
+    make(name, file, source, "yuv420p", ["-qp", "0", "-g", "90"]);
+  await exact(
+    "still",
+    "still.mp4",
+    "testsrc2=s=192x108:r=30,trim=end_frame=1,tpad=stop_mode=clone:stop_duration=3",
+  );
+  await exact(
+    "square",
+    "square.mp4",
+    "testsrc2=s=108x108:r=30:d=2,hue=h=240,tpad=start_mode=clone:start_duration=3",
+  );
+  await exact("varying", "varying-wide.mp4", "testsrc2=s=192x108:r=30:d=3,hue=h=120");
   const wide = media.varying;
-  await make("varying", "varying-square.mp4", "testsrc2=s=108x108:r=30:d=2,hue=h=240");
+  await exact("varying", "varying-square.mp4", "testsrc2=s=108x108:r=30:d=2,hue=h=240");
   const list = joinPath(ROOT, "varying.ffconcat");
   await fsp.writeFile(
     list,
@@ -142,15 +161,18 @@ interface Variant {
   name: string;
   /** The incoming clip's own settings. */
   extra?: Record<string, unknown>;
+  /** The outgoing clip's file, when not the plain 8-bit one. */
+  a?: () => string;
   /** The incoming clip's file, when not the plain 8-bit one. */
   b?: () => string;
   /** The frame the incoming clip starts on (30 unless said). */
   cut?: number;
   /** The incoming clip's first source frame (6 unless said). */
   sourceIn?: number;
-  /** The timeline frame where the incoming file first shows a new picture size. ffmpeg rebuilds its graph there, and the window's frames
-   *  before it come out as its threads happen to run, in today's way as much as with the masks (CI saw 4 of them change; art-daddy/backlog#1100). */
-  rebuildAt?: number;
+  /** The incoming recording's picture size changes on the second frame the clip shows (see `faults`). */
+  resized?: boolean;
+  /** How many frames the film has (the timeline's 60 unless said). */
+  frames?: number;
   /** The canvas (96x54 unless said). */
   canvas?: [number, number];
   /** The clips sit on a second track over a full-length clip (a blend mode needs a picture under it). */
@@ -175,19 +197,25 @@ const VARIANTS: Variant[] = [
   },
   { name: "an opacity", extra: { opacity: 0.72 }, masked: () => false },
   { name: "a start before the transition's", cut: 4 },
-  { name: "29.97 fps", fps: 29.97 },
+  // The renderer counts whole frames a second, 29 at 29.97: 59 of them start in the timeline's 2.002 s.
+  { name: "29.97 fps", fps: 29.97, frames: 59 },
   { name: "bars on every frame (4:3 in 16:9)", b: () => media.b43 },
   {
-    name: "a recording that changes size, trimmed past the change",
+    name: "resized past the trim",
     b: () => media.varying,
-    sourceIn: 36,
+    sourceIn: 96,
   },
   {
-    name: "a recording that changes size inside the window",
+    name: "resized in the window",
+    // A still picture: ffmpeg's second graph starts the outgoing clip over from whichever frame that clip had got to.
+    a: () => media.still,
     b: () => media.varying,
-    sourceIn: 27,
-    // its square frames start at source frame 30: timeline frame 30 + (30 - 27)
-    rebuildAt: 33,
+    // Source frame 90, the first square one, is the second frame the clip shows. ffmpeg gives out no frame of the window before it has read
+    // that one, so its second graph draws the whole window. Were the change later, its threads would decide how much of the window the first
+    // graph still draws, and it could wait for ever for more of the outgoing clip (art-daddy/backlog#1100).
+    sourceIn: 89,
+    resized: true,
+    frames: 61,
   },
   { name: "a rotated phone recording on a 9:16 canvas", b: () => media.rotated, canvas: [54, 96] },
   { name: "its own alpha", b: () => media.alpha, masked: () => false },
@@ -201,8 +229,9 @@ interface Shape {
   clip: boolean;
   /** The dip's colour layer took the mask. */
   dip: boolean;
-  /** Timeline frames [from, to) that two runs of the same text may give differently (Variant.rebuildAt); the comparisons leave them out. */
-  unsettled?: readonly [number, number];
+  /** As in Variant. */
+  resized?: boolean;
+  frames?: number;
 }
 
 /** Two clips on a 96x54 canvas, the second coming in over 12 frames, as the variant says. */
@@ -215,8 +244,8 @@ function shapeOf(kind: TransitionKind, v: Variant): Shape {
     kind,
     clip: v.masked?.(kind) ?? true,
     dip: kind === "dip-to-black" || kind === "dip-to-white",
-    // from the window's first frame (half of its 12 frames before the cut) to the rebuild
-    ...(v.rebuildAt === undefined ? {} : { unsettled: [cut - 6, v.rebuildAt] as const }),
+    resized: v.resized,
+    frames: v.frames,
     timeline: () => {
       // Read when the plan is made: the files are named in beforeAll, after the shapes are.
       const a = fps === 30 ? media : { ...media, a: media.a2997, b: media.b2997 };
@@ -224,7 +253,7 @@ function shapeOf(kind: TransitionKind, v: Variant): Shape {
         transition_in: { kind, duration: 12 },
         ...v.extra,
       });
-      const clips = [clip(a.a, 0, cut, 0), incoming];
+      const clips = [clip(v.a?.() ?? a.a, 0, cut, 0), incoming];
       const tracks = v.over
         ? [
             { id: "v0", kind: "video", z: 0, clips: [clip(a.a, 0, 60, 20)] },
@@ -285,15 +314,6 @@ const counted = (
   pattern: RegExp,
   edit: (text: string) => string = (text) => text,
 ): number => graphs(plan).reduce((n, graph) => n + count(edit(graph), pattern), 0);
-/** Each command's framemd5 lines without those whose time (the third field, in frames) falls in the shape's unsettled span. */
-const settled = (shape: Shape, frames: string[][]): string[][] =>
-  frames.map((lines) =>
-    lines.filter((line) => {
-      const [from, to] = shape.unsettled ?? [0, 0];
-      const pts = Number(line.split(",")[2]);
-      return !(pts >= from && pts < to);
-    }),
-  );
 
 interface Pictures {
   /** Each command's framemd5 lines. */
@@ -301,6 +321,12 @@ interface Pictures {
   /** ffmpeg's own `-benchmark` user plus system time over the commands: the sum over all of its threads, so a busy machine moves it little. */
   cpuS: number;
 }
+/** A film's frames as they came: each one's time (framemd5's third field, in frames) and picture (its last, a hash). */
+const framesOf = (film: Pictures): { at: number; picture: string }[] =>
+  film.frames.flat().map((line) => {
+    const fields = line.split(",");
+    return { at: Number(fields[2]), picture: fields[5].trim() };
+  });
 
 /** Each command's picture just before the encoder: its inputs and graph (read from a file when the command is long, as runRenderPlan stages it),
  *  its first mapped video to framemd5. `edit` changes the graphs' text first. */
@@ -332,7 +358,8 @@ async function render(
       if (head.includes(flag)) head[head.indexOf(flag) + 1] = "info";
     const out = joinPath(dir, `${k}.framemd5`);
     const argv = ["-y", "-benchmark", ...head, "-map", args[map + 1], "-f", "framemd5", out];
-    const result = await nodeRunner.run("ffmpeg", argv, undefined, dir);
+    // One that waits for ever (art-daddy/backlog#1100) is ended, so that it fails here and does not outlive the test.
+    const result = await nodeRunner.run("ffmpeg", argv, AbortSignal.timeout(90_000), dir);
     expect(result.code, result.stderr.slice(-800)).toBe(0);
     const bench = /bench: utime=([\d.]+)s stime=([\d.]+)s/.exec(result.stderr);
     pictures.cpuS += bench ? Number(bench[1]) + Number(bench[2]) : NaN;
@@ -346,11 +373,27 @@ async function render(
  *  plane) instead of taking the smaller of the two, so a see-through bar takes the mask's alpha. */
 const masksReplaceAlpha = (text: string): string =>
   text.replace(/(\[xfmask\d+\])blend=c3_mode=darken:/g, "$1blend=c3_mode=normal:c3_opacity=0:");
+/** Today's text over the recording as it is when square from its start (see `faults`). */
+const squareAllAlong = (text: string): string =>
+  text === media.varying ? media.square : todaysText(text);
+/** One wrong picture: the clip mask is turned round on the third frame of the window, frame 27 of a film that `faults` reads. */
+const oneTurned = (text: string): string =>
+  text.replace(/geq=lum=0:a='255\*([^']+)'/, "geq=lum=0:a='if(eq(N,2),255-255*$1,255*$1)'");
+/** One frame lost: that same frame is taken out where the film's frames are numbered, and the later ones keep their times. */
+const oneLost = (text: string): string =>
+  text.replace("setpts=N,", "setpts='N+gte(N,27)',select='not(eq(n,26))',");
 
 const renders = new Map<string, Promise<Pictures>>();
-const ARMS = { masked: undefined, today: todaysText, early: masksEarly, opaque: masksReplaceAlpha };
-/** A shape's pictures with its masks, with them read back into today's `geq`s, with every mask one frame early, or with masks that
- *  replace the alpha; each rendered once. */
+const ARMS = {
+  masked: undefined,
+  today: todaysText,
+  early: masksEarly,
+  opaque: masksReplaceAlpha,
+  square: squareAllAlong,
+  turned: oneTurned,
+  lost: oneLost,
+};
+/** A shape's pictures with its masks as they are, or with the text changed as the arm says; each rendered once. */
 function pictures(shape: Shape, arm: keyof typeof ARMS): Promise<Pictures> {
   const tag = `${shape === CARD ? "card" : SHAPES.indexOf(shape)}-${arm}`;
   if (!renders.has(tag))
@@ -359,6 +402,29 @@ function pictures(shape: Shape, arm: keyof typeof ARMS): Promise<Pictures> {
       planOf(shape).then((plan) => render(plan, tag, ARMS[arm])),
     );
   return renders.get(tag)!;
+}
+
+const RESIZED = SHAPES.filter((shape) => shape.resized);
+/** What is wrong with a film of a recording that changes size inside the window, frame by frame; empty when each frame has the one picture it
+ *  must have. ffmpeg builds its second graph for square frames only and fills the time before the clip with the first of them, so those
+ *  pictures are the ones of a film whose recording is square from its start. The second graph also starts its time again, so they come a frame
+ *  late, the film is a frame longer than the timeline, and the wide picture due before the change never shows. None of that is right, but
+ *  today's text gives the same (art-daddy/backlog#1100). Once it is repaired this fails: ask then for the timeline's 60 frames, each at its
+ *  own time, with the wide picture up to the change. */
+async function faults(shape: Shape, arm: keyof typeof ARMS): Promise<string[]> {
+  const square = framesOf(await pictures(shape, "square")).map((frame) => frame.picture);
+  const right = [square[0], ...square];
+  const film = framesOf(await pictures(shape, arm));
+  return [
+    ...right.flatMap((picture, at) => {
+      const shown = film.find((frame) => frame.at === at);
+      if (shown?.picture === picture) return [];
+      return `frame ${at}: ${shown ? "another picture" : "missing"}`;
+    }),
+    ...film
+      .filter((frame, k) => frame.at >= right.length || frame.at === film[k - 1]?.at)
+      .map((frame) => `frame ${frame.at}: one too many`),
+  ];
 }
 
 describe("art-daddy/backlog#772 outcome guards: the pictures before the encoder, rendered by the shipped ffmpeg", () => {
@@ -379,29 +445,41 @@ describe("art-daddy/backlog#772 outcome guards: the pictures before the encoder,
     "$name: the masks give today's pictures, bit for bit, every frame, and they move",
     async (shape) => {
       const masked = await pictures(shape, "masked");
-      const today = await pictures(shape, "today");
-      const lines = masked.frames.flat();
-      expect(lines.length).toBeGreaterThanOrEqual(59);
+      const film = framesOf(masked);
+      expect(film.map((frame) => frame.at)).toEqual([...Array(shape.frames ?? 60).keys()]);
       // ...and the frames move: the films are in them
-      expect(new Set(lines.map((line) => line.split(",").pop())).size).toBeGreaterThan(10);
-      // a size change inside the window: its frames before the change are left out (Variant.rebuildAt), and nothing else
-      const compared = settled(shape, masked.frames);
-      expect(compared.flat().length < lines.length).toBe(shape.unsettled !== undefined);
-      expect(compared).toEqual(settled(shape, today.frames));
+      expect(new Set(film.map((frame) => frame.picture)).size).toBeGreaterThan(10);
+      expect(masked.frames).toEqual((await pictures(shape, "today")).frames);
+    },
+    180_000,
+  );
+
+  it.each(RESIZED)(
+    "$name: every frame has the one picture it must have, with the masks and in today's way",
+    async (shape) => {
+      expect(await faults(shape, "masked")).toEqual([]);
+      expect(await faults(shape, "today")).toEqual([]);
+    },
+    180_000,
+  );
+
+  it.each(RESIZED)(
+    "$name: one wrong picture and one lost frame are each found, at frame 27",
+    async (shape) => {
+      expect(await faults(shape, "turned")).toEqual(["frame 27: another picture"]);
+      expect(await faults(shape, "lost")).toEqual(["frame 27: missing"]);
     },
     180_000,
   );
 
   // A dip to black is left out: its black covers the outgoing picture wherever the bars are, so the fault shows nothing there.
-  it.each(SHAPES.filter((s) => s.unsettled && s.clip && s.kind !== "dip-to-black"))(
-    "$name: a mask that replaces the alpha gives other pictures in the frames still compared",
+  it.each(RESIZED.filter((shape) => shape.kind !== "dip-to-black"))(
+    "$name: a mask that replaces the alpha gives other pictures",
     async (shape) => {
       const plan = await planOf(shape);
       const replaced = /\[xfmask\d+\]blend=c3_mode=normal:c3_opacity=0:enable=/g;
       expect(counted(plan, replaced, masksReplaceAlpha)).toBe(counted(plan, CLIP_MASK));
-      const opaque = await pictures(shape, "opaque");
-      const today = await pictures(shape, "today");
-      expect(settled(shape, opaque.frames)).not.toEqual(settled(shape, today.frames));
+      expect(await faults(shape, "opaque")).not.toEqual([]);
     },
     180_000,
   );
