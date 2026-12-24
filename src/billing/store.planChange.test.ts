@@ -536,12 +536,14 @@ describe("a renewal just as the change is made", () => {
     HAPPENINGS["a switch to Starter was set"](server);
     await s().previewChange("max");
     server.asItIsMade(() => renews(server));
+    const asked = server.clock;
     await yes();
     expect(server.made).toHaveLength(1);
     expect(server.account.plan).toBe("starter");
     expect(openLink).not.toHaveBeenCalled();
     expect(s().error).toBe(PENDING); // it is there with the account, to be paid or left
     expect(s().state?.pending_change?.payment_link).toBe(server.made[0].link);
+    expect(server.clock, "nothing can be asked while it waits, so nobody is kept").toBe(asked);
   });
 
   it("does not put it in the place of a switch that was set in that moment", async () => {
@@ -808,6 +810,10 @@ describe("a change that was made, and that the account does not bear out", () =>
     expect(s().notice).toBeNull();
     expect(s().error).toBe(UNSEEN);
     expect(s().preview).toBeNull();
+    // Nor is it read again by itself: the service could answer with the account from before, and that would be on screen.
+    const calls = server.requests.map((r) => r.call);
+    const change = `POST ${CHANGE}`;
+    expect(calls.slice(calls.lastIndexOf(change))).toEqual([change, `POST ${REFRESH}`]);
 
     await s().previewChange("pro");
     await yes();
@@ -830,6 +836,19 @@ describe("a change that was made, and that the account does not bear out", () =>
     expect(s()).toMatchObject({ error: null, unseen: false });
     expect(s().state?.pending_change?.payment_link).toBe(server.made[0].link);
     expect(server.made).toHaveLength(1);
+  });
+
+  it("is looked for again late enough to see what was done elsewhere a moment ago", async () => {
+    const { server, s, yes, switchOnScreen } = await open("max");
+    await s().previewChange("pro");
+    server.lose(REFRESH, "the request");
+    await yes();
+    expect(s().unseen).toBe(true);
+    server.fallBehind(); // the service's record has the switch to Pro
+    HAPPENINGS["a switch to Starter was set"](server);
+    await s().checkAgain();
+    expect(s().unseen).toBe(false);
+    expect(switchOnScreen()).toMatchObject({ plan: "max", scheduled_plan: "starter" });
   });
 });
 

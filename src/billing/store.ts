@@ -601,15 +601,11 @@ export function createBillingStore(deps: BillingDeps) {
         const listed = plans?.plans ?? [];
         const to = planLabel(plan, listed);
         // The day the account has for the switch, or the one the server answered with while the account does not show it.
-        // Only a server that is held to a day answers with the one Dodo set.
-        const held = seen.current_renews_at;
-        const day = made
-          ? (sub?.scheduled_at ?? null)
-          : held === undefined
-            ? null
-            : view.effective_at;
+        const day = made ? (sub?.scheduled_at ?? null) : view.effective_at;
         // The plan can renew just as the change is made. The switch then starts a period later than the person was shown,
-        // or from another plan, and that is said, with the way to undo it.
+        // or from another plan, and that is said, with the way to undo it. Only a server that is held to a day has one
+        // shown, and it answers with the day Dodo set.
+        const held = seen.current_renews_at;
         const otherDay =
           typeof held === "number" && day !== null && formatDate(day) !== formatDate(held);
         const otherPlan = made && sub !== null && sub.plan !== seen.from_plan;

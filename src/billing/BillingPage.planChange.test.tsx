@@ -158,16 +158,26 @@ function onScreen(): Asked | null {
   };
 }
 
-/** Say yes to the question on screen, once it has been there long enough to be read. */
+/** What is on screen has been there long enough to be read. */
+const read = () =>
+  act(() => {
+    vi.advanceTimersByTime(CONFIRM_ARM_MS);
+  });
+
+/** Say yes to the question on screen, once it has been read. */
 async function sayYes() {
   const box = (dialog() ?? panel())!;
   const [answer] = within(box)
     .getAllByRole("button")
     .filter((button) => !/^(Keep|Cancel)/.test(button.textContent ?? ""));
-  act(() => {
-    vi.advanceTimersByTime(CONFIRM_ARM_MS);
-  });
+  read();
   fireEvent.click(answer);
+  await settle();
+}
+
+/** Press the button that undoes the switch on screen, read or not. */
+async function pressKeep() {
+  fireEvent.click(screen.getByRole("button", { name: "Keep my current plan" }));
   await settle();
 }
 
@@ -332,24 +342,38 @@ it("says that a change could not be checked when the account cannot be read afte
 });
 
 it("keeps the plan from the switch on screen alone: one that was set since is shown, and left until it is asked about", async () => {
-  const keep = async () => {
-    act(() => {
-      vi.advanceTimersByTime(CONFIRM_ARM_MS);
-    });
-    fireEvent.click(screen.getByRole("button", { name: "Keep my current plan" }));
-    await settle();
-  };
   const { server, comeBack } = await open("max");
   HAPPENINGS["a switch to Pro was set"](server);
   await comeBack();
   HAPPENINGS["a switch to Starter was set"](server);
-  await keep();
+  read();
+  await pressKeep();
   expect(server.withdrawn).toEqual([]);
   expect(screen.getByRole("alert")).toHaveTextContent(STALE);
   expect(screen.getByText(/^Your plan switches to Starter on/)).toBeInTheDocument();
-  await keep();
+  read();
+  await pressKeep();
   expect(server.withdrawn).toMatchObject([{ plan: "max", scheduled_plan: "starter" }]);
   expect(screen.getByRole("status")).toHaveTextContent("Your plan will stay as it is.");
+});
+
+it("keeps the plan only once the switch on screen has been read, the same one on another day too", async () => {
+  const { server, comeBack } = await open("max");
+  HAPPENINGS["a switch to Pro was set"](server);
+  await comeBack();
+  read();
+  for (const what of [
+    "the switch was undone",
+    "the plan renewed",
+    "a switch to Pro was set",
+  ] as const)
+    HAPPENINGS[what](server);
+  await comeBack();
+  await pressKeep();
+  expect(server.withdrawn).toEqual([]);
+  read();
+  await pressKeep();
+  expect(server.withdrawn).toMatchObject([{ plan: "max", scheduled_plan: "pro" }]);
 });
 
 it("gives what the payment page will ask for as an estimate, and what is charged at once as it is", async () => {
