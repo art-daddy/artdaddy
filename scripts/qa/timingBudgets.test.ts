@@ -43,6 +43,7 @@ import {
   parseResults,
   parseRuns,
   parseSpecLimits,
+  specName,
   runTimedTests,
   runsFileFor,
   verdictOf,
@@ -1305,6 +1306,14 @@ describe("the browser lane's time limits", () => {
       ["e2e/ui/b.spec.ts", true, false, "stopped at its 0.02-minute limit"],
     ]);
   }, 60_000);
+
+  it("names a spec by its place in the checkout when the link to it is on another drive", () => {
+    const spec = "D:\\real\\e2e\\ui\\a.spec.ts";
+    expect(specName("C:\\link", "D:\\real", spec, path.win32)).toBe("e2e/ui/a.spec.ts");
+    expect(specName("C:\\link", "D:\\real", "e2e\\ui\\a.spec.ts", path.win32)).toBe(
+      "e2e/ui/a.spec.ts",
+    );
+  });
 
   it("does not run the lane on a malformed limits file, and says which limit is wrong", async () => {
     const root = repo({ "a.spec.ts": "pass" });
