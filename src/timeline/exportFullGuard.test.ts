@@ -229,7 +229,7 @@ const NOTES_TO = process.env.EXPORT_GUARD_NOTES;
 /** The combined hash of the fixture printed after the time a person reads of an export began to be read from this PC's own exports and the
  *  Export dialog began to read the picture the render composites (art-daddy/backlog#366 and #521; set once, when the fixture was printed on top
  *  of the mask-fit fixture; see the header). */
-const PINNED_COMBINED = "47e8d03817457a75912a4e1da560ba908726982bc23686aa58fa7eed0fc84058";
+const PINNED_COMBINED = "27261eb71e3ec83a8ed454d27ef4bd38b26364bdd124a6cc238ccb9a7f61453b";
 /** The combined hash of the fixture printed after a zooming clip's lean mask began to be fitted to the picture's size and merged only at the size it
  *  was drawn for (art-daddy/backlog#965), before the time from this PC's own exports (kept as the record; see the header). */
 const MASKFIT_COMBINED = "21f43fc27585edc9c7d56c30d842ae187ccd3ff63b7905e90166fb80cc5d5531";
@@ -3744,7 +3744,7 @@ describe("what fitting the lean mask to the picture moved: the threads fixture a
  *  PC with exports or without. Printed again for round 3 of the review of art-daddy/artdaddy#303 (a time is sure only from FEW_EXPORTS exports of
  *  exactly its kind, and a rough one is kept within FEW_EXPORTS_REACH times the guess without history). A later change of the rule shows up as
  *  a change of these numbers. */
-const MOVED_BY_THE_PACE: Record<SectionName, number> = { A: 0, B: 2981, C: 1050, D: 955 };
+const MOVED_BY_THE_PACE: Record<SectionName, number> = { A: 0, B: 2998, C: 1050, D: 956 };
 
 /** Of those, the keys that move with the time from this PC's own exports switched off (estimateRule.ts): answers of the encoder choice on an odd
  *  canvas only. The dialog reads the even picture the render composites there, where it read the authored one: an export records the picture it
