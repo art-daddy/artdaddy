@@ -289,11 +289,7 @@ describe("the step that failed, and the system's own number for it", () => {
     ],
     ["the app's own files are refused", refusedAt(OWN_FILES, WINDOWS.refusedDe), "unknown"],
     ["the app's own files find no room", refusedAt(OWN_FILES, WINDOWS.fullDe), "storage_full"],
-    [
-      "the app's own files find no memory",
-      refusedAt(OWN_FILES, WINDOWS.pagingDe),
-      "memory_limit",
-    ],
+    ["the app's own files find no memory", refusedAt(OWN_FILES, WINDOWS.pagingDe), "memory_limit"],
   ])("%s", (_what, text, code) => {
     expect(reasonOfError(text)).toBe(code);
   });
@@ -332,7 +328,10 @@ describe("the step that failed, and the system's own number for it", () => {
   it("knows every step the app process names, as it names it, and has none that nobody says", () => {
     const jobs = production(path.join(SHELL, "jobs.rs")).join("\n");
     const words = new Map(
-      [...jobs.matchAll(/^const (\w+): &str = "([^"]*)";$/gm)].map(([, name, said]) => [name, said]),
+      [...jobs.matchAll(/^const (\w+): &str = "([^"]*)";$/gm)].map(([, name, said]) => [
+        name,
+        said,
+      ]),
     );
     const named = [...jobs.matchAll(/\b(?:step_failed\(|identity_during\(Some\()([A-Z_]+)\b/g)].map(
       ([, name]) => words.get(name),
@@ -447,10 +446,13 @@ describe("a failure after which the page found a clip's file gone", () => {
 
 // A file or a folder can have any name. What the name says is not what happened to it.
 describe("a failure that names a file", () => {
-  it.each(TEXTS_WITH_A_NAME)("means the same whatever the file is called: %s", (_what, code, text) => {
-    for (const name of ["a.mp4", ...NAMES_LIKE_REASONS])
-      expect(reasonOfError(text(name)), text(name)).toBe(code);
-  });
+  it.each(TEXTS_WITH_A_NAME)(
+    "means the same whatever the file is called: %s",
+    (_what, code, text) => {
+      for (const name of ["a.mp4", ...NAMES_LIKE_REASONS])
+        expect(reasonOfError(text(name)), text(name)).toBe(code);
+    },
+  );
 });
 
 // art-daddy/backlog#792: Windows' app control would not let the app's own ffmpeg run, so no export could work, and the person was
@@ -605,10 +607,7 @@ describe("what the app itself found wrong", () => {
     ["unknown", "native job has a malformed execution deadline"],
     ["unknown", "export intent was cancelled or superseded during verification"],
     ["render_failed", "render execution deadline overflow"],
-    [
-      "render_failed",
-      `ffmpeg render failed (code=-1): ${H264_SLICES_WARNING}Conversion failed!`,
-    ],
+    ["render_failed", `ffmpeg render failed (code=-1): ${H264_SLICES_WARNING}Conversion failed!`],
     [
       "render_failed",
       `native render failed: worker exited with exit code: 1; stderr: ${H264_SLICES_WARNING}Conversion failed!`,

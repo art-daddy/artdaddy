@@ -3,7 +3,12 @@
 // same reason as exportVocabulary.ts: the report (exportEvents.ts) and the places that explain a failure to
 // the person (the chat card, the assistant's export list) share ONE rule, and the report is replaced
 // wholesale in tests that exercise the queue.
-import { BLOCKED_OPENING, endedByCodeIntegrity, OS_ERROR, refusedByPolicy } from "../lib/appControl";
+import {
+  BLOCKED_OPENING,
+  endedByCodeIntegrity,
+  OS_ERROR,
+  refusedByPolicy,
+} from "../lib/appControl";
 import { withoutFinding, withoutNames } from "./failureNames";
 
 /** The reasons the report files. The server refuses a whole report whose reason it does not know, and its own
@@ -202,7 +207,8 @@ const CHECK_FAILED =
   /\bartifact\b|\bverification failed\b|\b(?:failed|after) verification\b|destination identity|frame.*count|duration.*mismatch|failed validation|could not be validated/;
 /** A time limit that passed, and an app that closed under an export. The app process has a deadline and a restart in what it says of its
  *  own records too, which is neither. */
-const OUT_OF_TIME = /\bdeadline (?:passed|expired|exceeded)\b|execution.*expired|timed out|\bstalled\b/;
+const OUT_OF_TIME =
+  /\bdeadline (?:passed|expired|exceeded)\b|execution.*expired|timed out|\bstalled\b/;
 const APP_CLOSED = /\binterrupted\b|\bapp (?:was )?restarted\b|\bcrash/;
 
 /** The reason a failure's text points at: what failed, and the system's own number for why, never a word that stands in a file's name

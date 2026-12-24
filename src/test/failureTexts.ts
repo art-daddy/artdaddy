@@ -213,7 +213,8 @@ export const TEXTS_WITH_A_NAME: ReadonlyArray<
   [
     "an export with that name is under way",
     "unknown",
-    (name) => `an export to ${name} is already queued or running; wait for it or choose another name.`,
+    (name) =>
+      `an export to ${name} is already queued or running; wait for it or choose another name.`,
   ],
 ];
 

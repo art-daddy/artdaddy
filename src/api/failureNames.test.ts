@@ -66,7 +66,8 @@ describe("the names in a failure's words", () => {
 });
 
 describe("the page's finding of a clip's file gone", () => {
-  const ran = "ffmpeg render failed (code=-28): av_interleaved_write_frame(): No space left on device";
+  const ran =
+    "ffmpeg render failed (code=-28): av_interleaved_write_frame(): No space left on device";
 
   it("is taken out wherever it stands, one line or many, and nothing else is", () => {
     expect(withoutFinding(ran)).toBe(ran);

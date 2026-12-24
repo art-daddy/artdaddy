@@ -1372,7 +1372,6 @@ export interface ExportSubmission {
  *  assistant what to do about it (exportItems.ts) recognises it by this. */
 export const FOLDER_REFUSAL = "could not make the folder ";
 
-
 export class ExportRequestError extends Error {
   result?: Record<string, unknown>;
   constructor(
@@ -2037,7 +2036,8 @@ async function measurePreflight(
   // The drive the question is about: the first that is short, else the first file's.
   const asked = Math.max(0, shortDestination);
   const { scratch_volume: workingDrive, destination_volume: savingDrive } = snapshots[asked];
-  const apart = workingDrive !== undefined && savingDrive !== undefined && workingDrive !== savingDrive;
+  const apart =
+    workingDrive !== undefined && savingDrive !== undefined && workingDrive !== savingDrive;
   const seconds = checks.every((check) => check.estimates.seconds !== null)
     ? checks.reduce((total, check) => total + check.estimates.seconds!, 0)
     : null;
