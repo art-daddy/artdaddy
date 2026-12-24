@@ -1521,9 +1521,9 @@ describe("what the export dialog says before the click", () => {
     expect(estimateForDialog(big, settings, [{ ...bigSample, encoder: "x264-crf" }]).guessed).toBe(
       true,
     );
-    expect(
-      decisionForDialog(big, settings, [{ ...bigSample, encoder: "x264-crf" }]).guessed,
-    ).toBe(true);
+    expect(decisionForDialog(big, settings, [{ ...bigSample, encoder: "x264-crf" }]).guessed).toBe(
+      true,
+    );
   });
 
   it("assumes one pass for a picture above 1440p that the graphics chip encodes, and the streamed engine where the processor does (art-daddy/backlog#474)", () => {
@@ -1639,10 +1639,7 @@ describe("what the export dialog says before the click", () => {
     ).toMatchObject({ seconds: 80, guessed: false });
     // With no segmented run on this PC it reads the streamed export it replaces (its time; never one pass's measurement): the app as a
     // measurement, and the person as a rough guess, as it is another kind of export (review of art-daddy/artdaddy#303, round 2, B2).
-    const replaced = [
-      ...three({ ...streamed, workload: long }),
-      { ...onePass, workload: long },
-    ];
+    const replaced = [...three({ ...streamed, workload: long }), { ...onePass, workload: long }];
     expect(decisionForDialog(long, fast, replaced, { chip: "amd" })).toMatchObject({
       seconds: 110,
       guessed: false,

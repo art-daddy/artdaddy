@@ -22,6 +22,7 @@ import {
 } from "./exportEncoder";
 import {
   EXPORT_SPEED_REVISION,
+  FEW_EXPORTS,
   deliveredPicture,
   promiseLineOf,
   promiseMultipleOf,
@@ -87,6 +88,10 @@ const sample = (
   memoryBytes: 1_000_000_000,
   temporaryBytes: 0,
 });
+
+/** `count` exports of exactly one kind, each of one time: FEW_EXPORTS of them make that time sure (exportOptions.ts `sureOfKind`). */
+const samples = (encoder: ExportEncoder, elapsedSeconds: number, count: number = FEW_EXPORTS) =>
+  Array.from({ length: count }, () => sample(encoder, elapsedSeconds));
 
 const FLAGS: ExportFlagName[] = [
   "chip_amd",
@@ -263,7 +268,7 @@ describe("the encoder an export gets", () => {
   });
 
   it("uses the chip even where this PC's own history says it would not save a quarter of the time, and still words the estimate from that history", async () => {
-    const history = [sample("x264-crf", 600), sample("chip-amd", 560)];
+    const history = [...samples("x264-crf", 600), ...samples("chip-amd", 560)];
     const { lookup } = lookupWith(verdict("amd"));
     const decision = await decideExportEncoder(input({ history }), lookup);
     expect(decision).toMatchObject({
@@ -275,7 +280,7 @@ describe("the encoder an export gets", () => {
     // The estimate is what the dialog words; it decided nothing.
     expect(decision.fastSeconds).toBe(560);
     const quick = await decideExportEncoder(
-      input({ history: [sample("x264-crf", 600), sample("chip-amd", 200)] }),
+      input({ history: [...samples("x264-crf", 600), ...samples("chip-amd", 200)] }),
       lookup,
     );
     expect(quick).toMatchObject({
@@ -291,11 +296,14 @@ describe("the encoder an export gets", () => {
   it("estimates Fast from what the processor measured while the chip has not run here: a measured ten minutes is never seconds on the chip", async () => {
     const { lookup } = lookupWith(verdict("amd"));
     const decision = await decideExportEncoder(
-      input({ history: [sample("x264-crf", 600)] }),
+      input({ history: samples("x264-crf", 600) }),
       lookup,
     );
     expect(decision).toMatchObject({ fullSeconds: 600, fullGuessed: false, showRow: true });
     expect(decision.fastSeconds).toBe(400); // 600 over the cautious 1.5, not a fresh guess for the project's size
+    // One export of the kind says the same ten minutes, as a rough guess (art-daddy/backlog#366).
+    const once = await decideExportEncoder(input({ history: samples("x264-crf", 600, 1) }), lookup);
+    expect(once).toMatchObject({ fullSeconds: 600, fullGuessed: true, showRow: true });
   });
 
   it("gives a measured export that is over the promise the processor's faster setting, when no chip can be used", async () => {

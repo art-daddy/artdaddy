@@ -25,9 +25,12 @@ import type { RenderWorkload } from "./renderPlan";
 const SLICE = "src/timeline/__fixtures__/estimateReceipts.json";
 const SLICE_SHA256 = "04abd3f020fc4d0f13f35e32c2e3120382519cea6f6e6d2f3e7da6ba1ed88c12";
 
-// What the replay measured when the correction was written: of the 35 exports that had an earlier one on their PC to read, the rule before
-// was within 2x for BEFORE_WITHIN and the shown estimate for AFTER_WITHIN. The shown estimate may lose up to three points of that share (one
-// export of 35) to a later change, and must stay ahead of the rule before.
+// What the replay measured on 24 Dec 2026, with a time from one or two exports of a kind said as a rough guess (round 3 of the review of
+// art-daddy/artdaddy#303): of the 35 exports that had an earlier one on their PC to read, the guess without history was within 2x for 15, the
+// rule before for BEFORE_WITHIN and the shown estimate for AFTER_WITHIN. None of the 35 had three exports of exactly its kind before it, so
+// every one is shown as a rough guess; 11 of them are further from the time taken than the guess without history (3.4 times off at the most,
+// where that guess is 9.3 times off at its most). The shown estimate may lose up to three points of that share (one export of 35) to a later
+// change, and must stay ahead of the rule before.
 const SCORED = 35;
 const BEFORE_WITHIN = 21;
 const AFTER_WITHIN = 26;

@@ -204,9 +204,9 @@ const READERS: Record<string, { count: number; reads: Reads; why: string; proof?
     proof: QUESTION_SAYS_DECISION,
   },
   "src/timeline/exportQueue.ts estimateRead": {
-    count: 3,
+    count: 2,
     reads: "both",
-    why: "estimateOf takes its decision estimate; secondsSureOf, the words after the question's time, the new estimate's own flag where it is on; the admission takes `shown` for the record's `expected` and the decision for `decisionSeconds`",
+    why: "estimateOf takes its decision estimate and, from the same reading, whether the question may say its time as sure (sureOfKind; the new estimate's own flag where it is on); the admission takes `shown` for the record's `expected` and the decision for `decisionSeconds`",
     proof: QUESTION_SAYS_DECISION,
   },
   "src/timeline/exportQueue.ts shownEstimate": {

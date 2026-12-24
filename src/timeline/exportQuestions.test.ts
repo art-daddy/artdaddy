@@ -525,9 +525,7 @@ describe("the Node qualification controls read what the product prints", () => {
           expect(measured.provided).toBe(true);
           expect(measured.guessStated).toBe(false);
           // "under a minute" reads as 0; every other time is whole minutes. Neither is further from the time than its rounding.
-          expect(Math.abs((measured.minutes ?? Number.NaN) * 60 - seconds)).toBeLessThanOrEqual(
-            45,
-          );
+          expect(Math.abs((measured.minutes ?? Number.NaN) * 60 - seconds)).toBeLessThanOrEqual(45);
           const guessed = estimateFacts([
             { message: noticeText({ secondsGuessed: true, secondsSure, seconds }) },
           ]);

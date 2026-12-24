@@ -1960,28 +1960,29 @@ function estimateRead(spec: ExportSpec): {
  *  figure for its time: the hard warning that it cannot finish inside the PC's execution limit reads it as it always did
  *  (the honest one prices the gentler setting, or the slower encoder after a chip failure, it goes to). Its time raises
  *  no heads-up whatever the figure ({@link raisedFor}). Its card and the assistant still say the honest time (the record
- *  is made from {@link estimateRead}). */
-function estimateOf(spec: ExportSpec): ExportEstimates {
-  const { estimates, legacy } = estimateRead(spec);
-  return spec.restart?.kind === "auto" ? legacy : estimates;
-}
-
-/** Whether the time the check reads for an export ({@link estimateOf}) may be said without "a rough guess": it comes from enough
- *  of this PC's exports of exactly its kind, the one rule the Export dialog's line also says its time by (exportOptions.ts
- *  `sureOfKind`). The honest estimate, held off in this build, keeps its own meaning: its basis. */
-function secondsSureOf(spec: ExportSpec): boolean {
+ *  is made from {@link estimateRead}).
+ *  `sure`: whether that time may be said without "a rough guess": it comes from enough of this PC's exports of exactly its
+ *  kind, the one rule the Export dialog's line also says its time by (exportOptions.ts `sureOfKind`). The honest estimate,
+ *  held off in this build, keeps its own meaning: its basis. Both come from ONE reading of the estimate, so the check reads
+ *  it once per export, as it did before the words had a label (an estimate that fails to be worked out stops the check where
+ *  it always did, and the admission's own reading is the next one). */
+function estimateOf(spec: ExportSpec): { estimates: ExportEstimates; sure: boolean } {
+  const { estimates, legacy, read } = estimateRead(spec);
+  const auto = spec.restart?.kind === "auto";
   const descriptor = spec.meta?.calibration;
-  if (!descriptor) return false;
-  const { estimates, read } = estimateRead(spec);
-  if (spec.restart?.kind !== "auto" && read.v2) return estimates.secondsGuessed !== true;
-  return sureOfKind(
-    workloadOf(spec),
-    descriptor.output,
-    descriptor.quality,
-    descriptor.engine,
-    useExportJob.getState().calibrations,
-    descriptor.encoder,
-  );
+  const sure = !descriptor
+    ? false
+    : !auto && read.v2
+      ? estimates.secondsGuessed !== true
+      : sureOfKind(
+          workloadOf(spec),
+          descriptor.output,
+          descriptor.quality,
+          descriptor.engine,
+          useExportJob.getState().calibrations,
+          descriptor.encoder,
+        );
+  return { estimates: auto ? legacy : estimates, sure };
 }
 
 /** What the check found for one export, as far as it may be raised. A copy renders nothing: it has no size, rate or length to be outside what ArtDaddy was
@@ -2008,6 +2009,7 @@ async function measurePreflight(
 ): Promise<Preflight> {
   const checks: ExportAssessment[] = [];
   const snapshots: ExportResources[] = [];
+  const sure: boolean[] = [];
   for (const spec of specs) {
     if (spec.submissionSignal?.aborted || !spec.store.sessionLive()) return refuse("cancelled");
     const resources = await resolveExportResources(spec.destPath, spec.submissionSignal);
@@ -2015,7 +2017,9 @@ async function measurePreflight(
     spec.story?.noteMachine(resources);
     const workload = workloadOf(spec);
     const descriptor = spec.meta?.calibration;
-    const estimates = estimateOf(spec);
+    const judged = estimateOf(spec);
+    const estimates = judged.estimates;
+    sure.push(judged.sure);
     // The plan the check reads is the one of the rung the command was CAPTURED at (it cannot change now). It holds no export for
     // memory (the owner, 16 Dec 2026: "dont pause exports on low memory, let the pc handle it"); it says only whether this PC measured
     // anything like the export. A command that spends no extra memory for speed is read with what today's command measured (render.ts
@@ -2100,7 +2104,7 @@ async function measurePreflight(
       movable: specs.length === 1 && specs[0].movable === true,
       seconds,
       secondsGuessed: checks.some((check) => check.estimates.secondsGuessed === true),
-      secondsSure: specs.every(secondsSureOf),
+      secondsSure: sure.every(Boolean),
       executionLimitSeconds: least(snapshots.map((snapshot) => snapshot.budgets.executionSeconds)),
     },
   };

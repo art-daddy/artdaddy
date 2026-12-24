@@ -809,10 +809,7 @@ function pcCorrectedSeconds(
   if (!found) return null;
   const [basis, values] = found;
   const seconds = whole(
-    Math.min(
-      Math.max(upperMiddle(values), guess / FEW_EXPORTS_REACH),
-      guess * FEW_EXPORTS_REACH,
-    ),
+    Math.min(Math.max(upperMiddle(values), guess / FEW_EXPORTS_REACH), guess * FEW_EXPORTS_REACH),
   );
   return seconds === null ? null : { seconds, basis };
 }

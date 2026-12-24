@@ -519,7 +519,11 @@ describe("the exports 0.31.0 and 0.32.0 saved (art-daddy/backlog#366)", () => {
     // round 2, B2: the rule of round 2 called it the same kind, 343 s, for a segmented run that took 108 s).
     const old = await loaded([saved031]);
     expect(old).toHaveLength(1);
-    expect(read(l10, old)).toMatchObject({ seconds: 343, basis: "pc-scaled", secondsGuessed: true });
+    expect(read(l10, old)).toMatchObject({
+      seconds: 343,
+      basis: "pc-scaled",
+      secondsGuessed: true,
+    });
     // One segmented run of 0.32.0, of its kind: a rough guess, no further below the guess than a third of it.
     const newer = await loaded([saved0320]);
     expect(newer).toHaveLength(1);
