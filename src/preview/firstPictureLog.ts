@@ -4,7 +4,7 @@
 //
 //   first picture {"ms":1210,"waits":{"look_up":363,"start":12,"index":41,"read":9,"first_frame":781,"draw":4},...}
 //   no picture yet {"ms":60000,"on":"copy","waits":{"look_up":20,"copy_turn":310,"copy":59670},...}
-import { FirstPictures, type Chip, type FirstPicture } from "./firstPicture";
+import { FirstPictures, type Chip, type FirstPicture, type NoAddress } from "./firstPicture";
 import { type PreviewPicture, timelineSources } from "./protocol";
 import { buildScene } from "./scene";
 import { extOf, VIDEO_EXTS } from "../media/formats";
@@ -37,7 +37,7 @@ export class FirstPictureLog {
   private readonly pictures = new FirstPictures();
   /** Those the worker has an address for: its word counts from then on, not the page's. */
   private readonly addressed = new Set<string>();
-  /** Those whose smaller copy nobody has begun, as far as is known. */
+  /** Those whose file is there and that have no address: they wait for their smaller copy. */
   private readonly uncopied = new Set<string>();
   /** Those the worker has not come to yet: until then the page guesses which are under the playhead. */
   private readonly unheard = new Set<string>();
@@ -66,6 +66,7 @@ export class FirstPictureLog {
       if (this.addressed.has(source)) continue;
       this.pictures.add(source, { from: this.opened.has(source) ? "open" : "later" });
       this.pictures.waits(source, "look_up", this.now());
+      this.uncopied.delete(source);
       this.unheard.add(source);
     }
     this.moved(timeline, playhead);
@@ -93,6 +94,15 @@ export class FirstPictureLog {
       this.pictures.waits(source, waiting ? "checks" : "look_up", this.now());
   }
 
+  /** Within that look-up, or a moment after it: `source` has no address, and why. */
+  noAddress(source: string, why: NoAddress): void {
+    this.addressed.delete(source);
+    this.pictures.waits(source, why, this.now());
+    if (why !== "copy_turn") return;
+    this.uncopied.add(source);
+    this.copying(); // it may be in the making
+  }
+
   /** What the look-up found, as the worker is told it: `files` are the originals' paths. In `timeline`
    *  a still that was stored as a video is a still. */
   found(
@@ -111,17 +121,13 @@ export class FirstPictureLog {
       if (file) this.pictures.knows(source, { file: fileWord(file) });
       if (url) {
         this.pictures.knows(source, { copy: COPY.test(url) });
-        this.uncopied.delete(source);
         if (!this.addressed.has(source)) this.pictures.waits(source, "start", this.now());
         this.addressed.add(source);
-      } else {
-        this.addressed.delete(source);
-        this.uncopied.add(source);
-        this.pictures.waits(source, "copy_turn", this.now());
+      } else if (this.addressed.delete(source)) {
+        this.pictures.waits(source, "look_up", this.now()); // it had one: `noAddress` will say why no longer
       }
     }
     this.told = true;
-    this.copying();
   }
 
   /** The worker's word on a video under the playhead. */
@@ -134,7 +140,8 @@ export class FirstPictureLog {
       if (picture) this.line("first picture", picture);
     } else {
       this.pictures.wanted(source, at);
-      if (step !== "address") this.pictures.waits(source, step, at);
+      // What it says of an address that is gone by now comes too late.
+      if (step !== "address" && this.addressed.has(source)) this.pictures.waits(source, step, at);
     }
     this.arm();
   }
@@ -159,13 +166,11 @@ export class FirstPictureLog {
     this.unsubscribe();
   }
 
+  /** Which of the copies waited for are being made now. */
   private copying(): void {
     const { jobs } = useProxyJobs.getState();
-    for (const source of this.uncopied) {
-      if (!jobFor(jobs, source)) continue;
-      this.uncopied.delete(source);
-      this.pictures.waits(source, "copy", this.now());
-    }
+    for (const source of this.uncopied)
+      this.pictures.waits(source, jobFor(jobs, source) ? "copy" : "copy_turn", this.now());
   }
 
   /** Wake when the next picture has been waited for too long. */

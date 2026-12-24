@@ -307,12 +307,104 @@ describe("a first picture that does not come", () => {
   });
 });
 
+describe("a video the page has no address for", () => {
+  const FILE = `${HOME}/one/library/Trip to Goa a.mov`;
+  /** The drive its file is on, whether its smaller copy is there, and the answers the drive owes while it is `slow`. */
+  function onDrive() {
+    const drive = { file: "there" as "there" | "gone" | "silent", copied: false, slow: false };
+    const owed: Array<() => void> = [];
+    const { client, ...rest } = setup(async (_s, id) => (drive.copied ? copyOf(id) : null));
+    const store = storeOf("one");
+    store.resolveRef = async () => {
+      if (drive.slow) await new Promise<void>((answer) => owed.push(answer));
+      if (drive.file === "silent") throw new Error("the drive does not answer");
+      return drive.file === "there" ? FILE : null;
+    };
+    client.setStore(store);
+    /** The page draws the timeline again, as it does when something about its files has changed. */
+    const again = async () => {
+      client.render(timelineOf("a"), 0);
+      await settle();
+    };
+    return { ...rest, drive, owed, again };
+  }
+
+  it("waits for its file while that is not there, and for a copy only when it is", async () => {
+    const { worker, lines, read, drive, again } = onDrive();
+    drive.copied = true;
+    await again();
+    worker.says("a", "read");
+    await wait(1_000);
+    Object.assign(drive, { file: "gone", copied: false }); // the drive is pulled out
+    await again();
+    worker.says("a", "first_frame"); // said before the worker had heard of it
+    worker.says("a", "address");
+    await wait(4_000);
+    drive.file = "there"; // it is back, and its copy has to be made again
+    await again();
+    await wait(5_000);
+    expect(lines.map((line) => read(line))).toMatchObject([{ on: "copy_turn", failure: "unresolved" }]);
+    expect(read(lines[0]).waits).toEqual({ read: 1_000, offline: 4_000, copy_turn: 5_000 });
+  });
+
+  it("waits for its own file, however long another one is looked for", async () => {
+    let found!: () => void;
+    const { client, lines, read } = setup(async (_s, id) => {
+      if (id === "b") await new Promise<void>((done) => (found = done));
+      return id === "b" ? original(id) : null;
+    });
+    const store = storeOf("one");
+    store.resolveRef = async (id: string) => (id === "a" ? null : `${HOME}/one/library/${id}.mov`);
+    client.setStore(store);
+    client.render(timelineOf("a", "b"), 0);
+    await wait(3_000);
+    found();
+    await wait(7_000);
+    expect(lines.map((line) => read(line))).toMatchObject([{ on: "offline", waits: { offline: 10_000 } }]);
+  });
+
+  it("is only looked for where the drive does not answer: nobody can tell", async () => {
+    const { lines, read, drive, again } = onDrive();
+    drive.file = "silent";
+    await again();
+    await wait(10_000);
+    expect(lines.map((line) => read(line))).toMatchObject([{ on: "look_up", waits: { look_up: 10_000 } }]);
+    expect(read(lines[0])).not.toHaveProperty("failure");
+  });
+
+  it("no longer waits for a copy being made when making it has failed", async () => {
+    const { lines, read, again } = onDrive();
+    await again();
+    useProxyJobs.getState().begin(FILE, "Trip to Goa a", ["a"]);
+    await wait(3_000);
+    useProxyJobs.getState().finish(FILE); // there is none, so nothing makes the page look again
+    await wait(7_000);
+    expect(lines.map((line) => read(line))).toMatchObject([
+      { on: "copy_turn", waits: { copy: 3_000, copy_turn: 7_000 } },
+    ]);
+  });
+
+  it("has one after all: what the drive answers late about the time before is not heard", async () => {
+    const { worker, lines, read, drive, owed, again } = onDrive();
+    await again();
+    drive.slow = true;
+    await again();
+    drive.copied = true;
+    await again();
+    worker.says("a", "read");
+    expect(owed.length).toBeGreaterThan(0);
+    for (const answer of owed) answer();
+    await wait(10_000);
+    expect(lines.map((line) => read(line))).toMatchObject([{ on: "read", waits: { read: 10_000 } }]);
+  });
+});
+
 describe("what a line can hold", () => {
   // The words the privacy text lists, one by one (art-daddy/backlog#277). A new one is a new thing
   // written about a person's PC or files: it belongs in that list first.
   const WORDS: Record<string, "number" | "boolean" | RegExp> = {
     ms: "number",
-    on: /^(look_up|checks|copy_turn|copy|start|index|read|decoder|first_frame|this_frame|draw)$/,
+    on: /^(look_up|checks|offline|copy_turn|copy|start|index|read|decoder|first_frame|this_frame|draw)$/,
     from: /^(open|later)$/,
     file: /^(mp4|m4v|mov|webm|mkv|avi|other)$/,
     copy: "boolean",

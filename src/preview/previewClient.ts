@@ -333,16 +333,25 @@ export function createPreviewClient(
   /** A source with no URL is a failure only when its FILE is not there. Otherwise the preview is waiting for the smaller copy it
    *  needs (made right after an import, and the timeline is drawn again when it lands), and that wait is already part of the
    *  first picture's time. A copy that cannot be made is told by the media fact (`proxy: failed`), apart from a missing file.
-   *  Dropped when it cannot be told (the filesystem did not answer) or the project changed while it was asked. */
-  const sayIfGone = async (s: ProjectStoreAccess, src: string): Promise<void> => {
-    if (failuresSaid.has(`${src}\u0000unresolved`)) return;
-    let gone = false;
-    try {
-      gone = (await s.resolveRef(src)) === null;
-    } catch {
-      gone = false;
+   *  `file` is what `fileOf` found: a path may be of a file that is gone by now, so it is asked again. Dropped when it cannot be
+   *  told (the filesystem did not answer) or the project changed while it was asked. */
+  const sayWhyNoUrl = async (
+    s: ProjectStoreAccess,
+    src: string,
+    file: string | null | undefined,
+    lookUp: number,
+  ): Promise<void> => {
+    if (file !== null) {
+      try {
+        file = await s.resolveRef(src);
+      } catch {
+        return;
+      }
     }
-    if (gone && !disposed && !failed && store === s) failureOnce(src, "unresolved");
+    if (disposed || failed || store !== s) return;
+    // A look-up that began after this one asks for itself, and may have found the URL.
+    if (lookUp === token) first.noAddress(src, file === null ? "offline" : "copy_turn");
+    if (file === null) failureOnce(src, "unresolved");
   };
   let lastTimeline: Timeline | null = null;
   // The page's latest time: a render sent after its look-up must not undo a seek made during it.
@@ -351,17 +360,18 @@ export function createPreviewClient(
   // Where the FILE each ref names is (its type never changes), so a clip stored as "video" whose file
   // is a still is drawn as the still it is: the export's rule (helpers.withStillKinds).
   const filePaths = new Map<string, string>();
-  async function fileOf(s: ProjectStoreAccess, src: string): Promise<string | null> {
+  /** Its path; null when it is not there, and undefined when nobody can tell now. */
+  async function fileOf(s: ProjectStoreAccess, src: string): Promise<string | null | undefined> {
     const key = `${s.projectDir}\u0000${src}`;
-    let abs = filePaths.get(key) ?? null;
-    if (abs) return abs;
+    const known = filePaths.get(key);
+    if (known) return known;
     try {
-      abs = await s.resolveRef(src);
+      const abs = await s.resolveRef(src);
+      if (abs) filePaths.set(key, abs); // an unresolved ref is asked again once its file lands
+      return abs;
     } catch {
-      abs = null; // best-effort: the stored kind stands
+      return undefined; // best-effort: the stored kind stands
     }
-    if (abs) filePaths.set(key, abs); // an unresolved ref is asked again once its file lands
-    return abs;
   }
 
   /** Where a source's picture is decoded from: its file, or with the switch on the lighter copy of it (lighterCopy.ts),
@@ -417,7 +427,7 @@ export function createPreviewClient(
             if (u.shown) lighter[src] = u.shown;
           } else {
             console.warn(`[preview] timeline source did not resolve to a file: ${src}`);
-            void sayIfGone(s, src);
+            void sayWhyNoUrl(s, src, f, mine);
           }
           if (p) posters[src] = p;
           if (a) animations[src] = a;

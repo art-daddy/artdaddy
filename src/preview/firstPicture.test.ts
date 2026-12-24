@@ -169,6 +169,28 @@ describe("what the worker says of a picture under way", () => {
     picture.reached("b", "index");
     expect(said).toEqual(["a first_frame", "b read", "a left", "a read", "b index"]);
   });
+
+  // After a seek the decoder can have to begin again, and then the file is read again first.
+  it("is how far the decoder's run has got, whatever the run before it had come to", () => {
+    const way = fc.array(fc.tuple(fc.constantFrom(...WORKER_WAITS), fc.boolean()), {
+      minLength: 1,
+      maxLength: 40,
+    });
+    fc.assert(
+      fc.property(way, (seen) => {
+        const said: string[] = [];
+        const picture = new PictureSteps((_source, step) => said.push(step));
+        let [run, furthest] = [1, 0];
+        for (const [step, anew] of seen) {
+          if (anew) [run, furthest] = [run + 1, 0];
+          furthest = Math.max(furthest, WORKER_WAITS.indexOf(step));
+          picture.reached("a", step, run);
+          expect(said.at(-1)).toBe(WORKER_WAITS[furthest]);
+        }
+        expect(said.filter((step, i) => step === said[i - 1]), "said twice running").toEqual([]);
+      }),
+    );
+  });
 });
 
 describe("what is told of the PC and the file", () => {

@@ -6,6 +6,7 @@
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { WORKER_WAITS } from "./firstPicture";
 import { MOST_KEPT } from "./heldFrames";
 import { VideoSource } from "./videoSource";
 
@@ -351,6 +352,7 @@ describe("the pictures held open stay few, wherever the playhead goes meanwhile"
           live.clear();
           const source = clip(shape, size);
           let at = 0;
+          let before = { run: 0, wait: 0 };
           for (const now of steps) {
             if (now === "read") reads.waiting.shift()?.();
             else if (now !== "turn" && "decode" in now)
@@ -360,6 +362,10 @@ describe("the pictures held open stay few, wherever the playhead goes meanwhile"
               source.pump(during(at));
             }
             await settled();
+            // What a picture waits for goes back only with another run of the decoder: the app's log goes by that.
+            const [run, wait] = [source.decoderStarts, WORKER_WAITS.indexOf(source.waitsFor)];
+            if (run === before.run) expect(wait).toBeGreaterThanOrEqual(before.wait);
+            before = { run, wait };
           }
           reads.byHand = false;
           for (const answer of reads.waiting.splice(0)) answer();

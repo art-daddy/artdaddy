@@ -10,6 +10,7 @@ import type { PreviewInbound, PreviewOutbound } from "./protocol";
 import { emptyTimeline, type Timeline } from "../timeline/model";
 
 interface FakeVideo {
+  decoderStarts: number;
   waitsFor: WorkerWait;
   picture: { timestamp: number; format?: string | null } | null;
 }
@@ -45,6 +46,7 @@ vi.mock("./videoSource", () => ({
     end = 10;
     codecFamily = "avc1";
     keptBack = 2;
+    decoderStarts = 1;
     waitsFor: WorkerWait = "index";
     picture: FakeVideo["picture"] = null;
     whenReady = () => state.ready();
@@ -171,6 +173,23 @@ describe("what the worker says of a first picture", () => {
     show(0, { a: "its smaller copy" });
     await draws();
     expect(said().slice(1)).toEqual(["a first_frame", "a index"]);
+  });
+
+  // In a long group the playhead can go back before its picture has come: all of it is read and decoded again.
+  it("begins again when a seek in the same video makes its decoder begin again", async () => {
+    const { send, show, said } = runtime();
+    show(0, { a: "url" });
+    const video = state.videos.get("url")!;
+    for (const step of ["read", "first_frame", "this_frame"] as const) {
+      video.waitsFor = step;
+      await draws();
+    }
+    send({ type: "seek", time: 2 });
+    for (const step of ["read", "first_frame"] as const) {
+      Object.assign(video, { decoderStarts: 2, waitsFor: step });
+      await draws();
+    }
+    expect(said()).toEqual(["a read", "a first_frame", "a this_frame", "a read", "a first_frame"]);
   });
 
   it("ends when the playhead goes to another clip, and is told of that one from there", async () => {

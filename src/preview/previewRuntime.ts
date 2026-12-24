@@ -509,7 +509,7 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
       const frame = video.nearestFrame(layer.sourceTime ?? 0);
       films.push({ layer, clip, place, wanted: frame?.timestamp ?? video.wants });
       if (!uploaded.has(layer.source))
-        steps.reached(layer.source, frame ? "draw" : video.waitsFor);
+        steps.reached(layer.source, frame ? "draw" : video.waitsFor, video.decoderStarts);
       const last = uploaded.get(layer.source);
       if (frame && (!last || last.replaced || last.timestamp !== frame.timestamp)) {
         const shown = reads.get(video)?.shown;

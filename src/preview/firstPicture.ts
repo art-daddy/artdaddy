@@ -12,7 +12,8 @@ import { CHIP_MAKERS, type ChipMaker } from "../timeline/exportEncoder";
 export const PAGE_WAITS = [
   "look_up", // where the file is
   "checks", // which videos this PC plays rightly, found out once a session
-  "copy_turn", // its smaller copy, which nobody has begun: others are being made, or it is still looked at
+  "offline", // its file, which is not where the project has it
+  "copy_turn", // its smaller copy, which nobody makes now: others come first, it is looked at, or it failed
   "copy", // that copy being made
   "start", // the worker, which has its address and has said nothing of it yet
 ] as const;
@@ -27,6 +28,8 @@ export const WORKER_WAITS = [
 ] as const;
 export type WorkerWait = (typeof WORKER_WAITS)[number];
 export type Wait = (typeof PAGE_WAITS)[number] | WorkerWait;
+/** Why the worker has no address for a video. */
+export type NoAddress = Extract<Wait, "offline" | "copy_turn">;
 
 /** What the worker says of a video under the playhead: that it has no address for it (the page knows
  *  why), what it waits for, that it is drawn, or that the playhead has left it. */
@@ -176,17 +179,19 @@ export class FirstPictures {
 }
 
 /** The worker's half: how far the first picture of each video under the playhead has got, each step
- *  said once. It never goes back: a seek reads again, and the picture awaited is still the first. */
+ *  said once. After a seek the decoder can have to begin again: that is another `run`, which goes
+ *  through the steps from the start, and the picture awaited is still the first. */
 export class PictureSteps {
-  private readonly at = new Map<string, number>();
+  private readonly at = new Map<string, { place: number; run: number | undefined }>();
 
   constructor(private readonly say: (source: string, step: Step) => void) {}
 
-  reached(source: string, step: "address" | WorkerWait): void {
+  reached(source: string, step: "address" | WorkerWait, run?: number): void {
     const place = step === "address" ? -1 : WORKER_WAITS.indexOf(step);
-    if (place <= (this.at.get(source) ?? -2)) return;
-    this.at.set(source, place);
-    this.say(source, step);
+    const last = this.at.get(source);
+    if (last && last.run === run && place <= last.place) return;
+    this.at.set(source, { place, run });
+    if (place !== last?.place) this.say(source, step);
   }
 
   /** Only these are under the playhead now. */
