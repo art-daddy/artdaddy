@@ -130,7 +130,7 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
       post({ type: "capabilities", webgl2, chip });
     } else if (message.type === "init") {
       try {
-        renderer = new PreviewRenderer(message.canvas);
+        renderer = new PreviewRenderer(message.canvas, comeBack);
       } catch (error) {
         post({ type: "error", message: String(error) });
         return;
@@ -174,6 +174,19 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     } catch (error) {
       post({ type: "captured", requestId, error: String(error) });
     }
+  }
+
+  /** The web view took the graphics context away and has given it back. All that was on it is gone, and so may be the
+   *  pictures the decoders hold, which can sit in the same memory: every one of them is asked for again. */
+  function comeBack(): void {
+    if (disposed) return;
+    for (const video of videos.values()) video.idle();
+    for (const still of stills.values()) still.forget();
+    uploaded.clear();
+    posterShown.clear();
+    for (const source of [...prepared.keys()]) if (!videos.has(source)) prepared.delete(source);
+    dirty = true;
+    prepare();
   }
 
   function prepare(): void {
@@ -418,20 +431,20 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
         const shown = reads.get(video)?.shown;
         if (shown) renderer.setTexture(layer.source, frame, video.orientation, shown);
         else renderer.setTexture(layer.source, frame, video.orientation);
-        if (!uploaded.has(layer.source)) {
-          post({ type: "firstFrame", source: layer.source });
-          came.push({
-            source: layer.source,
-            facts: {
-              codec: video.codecFamily,
-              size: sizeWord(video.dims.w, video.dims.h),
-              decoder: decoderKind(frame.format, /Chrome\//.test(navigator.userAgent)),
-              kept: video.keptBack,
-            },
-          });
+        if (!renderer.lost) {
+          if (!uploaded.has(layer.source))
+            came.push({
+              source: layer.source,
+              facts: {
+                codec: video.codecFamily,
+                size: sizeWord(video.dims.w, video.dims.h),
+                decoder: decoderKind(frame.format, /Chrome\//.test(navigator.userAgent)),
+                kept: video.keptBack,
+              },
+            });
+          uploaded.set(layer.source, frame.timestamp);
+          changed = true;
         }
-        uploaded.set(layer.source, frame.timestamp);
-        changed = true;
       }
       if (!frame && !failed.has(layer.source)) starving = true;
     }
@@ -450,7 +463,7 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     const textLayers: Layer[] = [];
     for (const text of scene.textLayers) {
       const key = textKey(text);
-      if (!renderer.hasTexture(key) && !textPending.has(key)) {
+      if (!renderer.hasTexture(key) && !textPending.has(key) && !renderer.lost) {
         textPending.add(key);
         post({ type: "needText", key, layer: text });
       }
@@ -459,8 +472,11 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     if (!changed) return;
     const layers = [...scene.layers, ...textLayers].sort((left, right) => left.z - right.z);
     renderer.render({ ...scene, layers });
-    for (const { source, facts } of came)
+    if (renderer.lost) return; // nothing was drawn: what the page hears of is what is on the stage
+    for (const { source, facts } of came) {
       post({ type: "picture", source, step: "drawn", at: sharedNow(), facts });
+      post({ type: "firstFrame", source });
+    }
     post({ type: "rendered", time: at });
   }
 

@@ -247,7 +247,9 @@ constraint).
   LUT are **export-only**. `TextLayer` for captions.
 - **`renderer.ts`** — the WebGL draw of a `Scene`. `previewWorker.ts` /
   `previewClient.ts` / `protocol.ts` — the scene is built + drawn in a **worker**;
-  `protocol.ts` is the message contract.
+  `protocol.ts` is the message contract. When the web view takes the graphics context
+  away, nothing is drawn or reported as drawn until it is back; `previewRuntime.ts` then
+  gives the renderer every picture again.
 - **Playback**: `transport.ts` + `usePlayback.ts` (the clock / play-head),
   `audioEngine.ts` (WebAudio mix with per-clip volume/fade; the video clip's
   embedded track is muted to avoid double audio).

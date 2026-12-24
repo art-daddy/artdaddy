@@ -20,6 +20,8 @@ export default async function warmup(config: FullConfig): Promise<void> {
       "/preview-probe-rotation.html",
       "/preview-probe-stream.html",
       "/preview-probe-parity.html",
+      "/preview-probe-alpha.html",
+      "/preview-probe-lost.html",
     ])
       await page.goto(`${baseURL}${path}`, { waitUntil: "load", timeout: 300_000 });
   } finally {

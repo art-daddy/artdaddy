@@ -18,10 +18,21 @@ const state = vi.hoisted(() => ({
   ready: (async () => undefined) as () => Promise<void>,
   /** What the runtime said and what its renderer did, in the order it happened. */
   events: [] as Array<PreviewOutbound | "on the stage">,
+  /** The web view has taken the graphics context away, and what the renderer calls when it is back. */
+  lost: false,
+  back: (() => undefined) as () => void,
 }));
 vi.mock("./renderer", () => ({
   PreviewRenderer: class {
-    render = () => state.events.push("on the stage");
+    constructor(_canvas: unknown, back: () => void) {
+      state.back = back;
+    }
+    get lost() {
+      return state.lost;
+    }
+    render = () => {
+      if (!state.lost) state.events.push("on the stage");
+    };
     setTexture = () => undefined;
     hasTexture = () => false;
     dispose = () => undefined;
@@ -93,6 +104,7 @@ beforeEach(() => {
   vi.spyOn(console, "warn").mockImplementation(() => undefined);
   state.videos.clear();
   state.events.length = 0;
+  state.lost = false;
   state.ready = async () => undefined;
 });
 afterEach(() => {
@@ -126,6 +138,25 @@ describe("what the worker says of a first picture", () => {
       at: expect.any(Number),
       facts: { codec: "avc1", size: "1080p", decoder: "hardware", kept: 2 },
     });
+  });
+
+  // Every call to a lost graphics context does nothing and says nothing. That one is really lost, drawn on again and
+  // read back is e2e/ui/lostContext.spec.ts.
+  it("is that it waits to be drawn while the graphics context is lost, and drawn once that is back", async () => {
+    const { show, said } = runtime();
+    const heard = () => state.events.map((e) => (e === "on the stage" ? e : e.type));
+    state.lost = true;
+    show(0, { a: "url" });
+    state.videos.get("url")!.picture = { timestamp: 0 };
+    await draws();
+    expect(said()).toEqual(["a draw"]);
+    for (const claim of ["firstFrame", "rendered"]) expect(heard()).not.toContain(claim);
+
+    state.lost = false;
+    state.back();
+    await draws();
+    expect(said().slice(1)).toEqual(["a drawn"]);
+    for (const claim of ["firstFrame", "rendered"]) expect(heard()).toContain(claim);
   });
 
   it("begins with the address, and begins again when that changes", async () => {

@@ -193,8 +193,12 @@ void main() {
 
 export class PreviewRenderer {
   private readonly gl: WebGL2RenderingContext;
-  private readonly program: WebGLProgram;
-  private readonly quad: WebGLBuffer;
+  private readonly target: EventTarget;
+  /** What it draws with; null while the context has nothing on it: a lost one, or one that has only just come back. */
+  private program: WebGLProgram | null = null;
+  private quad: WebGLBuffer | null = null;
+  private loc: Record<string, WebGLUniformLocation | null> = {};
+  private aPos = -1;
   private readonly textures = new Map<string, WebGLTexture>();
   /** How each texture's pixels are stored, set by the SAME upload that put them there: a poster
    *  (already upright) and a decoded frame (maybe turned) share one source key, so the turn must
@@ -203,18 +207,58 @@ export class PreviewRenderer {
   /** The size of the picture a texture is a smaller copy of (a lighter copy's frame, lighterCopy.ts), set by the same
    *  upload too: the original's frames and the copy's share the source's key. */
   private readonly shownSizes = new Map<string, { w: number; h: number }>();
-  private readonly loc: Record<string, WebGLUniformLocation | null>;
-  private readonly aPos: number;
 
-  constructor(canvas: HTMLCanvasElement | OffscreenCanvas) {
+  /** `onBack` hears that a lost context has come back. It is empty then: whoever gave it pictures gives them again. */
+  constructor(
+    canvas: HTMLCanvasElement | OffscreenCanvas,
+    private readonly onBack: () => void = () => undefined,
+  ) {
     const gl = (canvas as HTMLCanvasElement).getContext("webgl2", {
       alpha: false,
       premultipliedAlpha: false,
     });
     if (!gl) throw new Error("WebGL2 is not available in this environment");
     this.gl = gl;
-    this.program = this.link(VERT, FRAG);
-    this.aPos = gl.getAttribLocation(this.program, "a_pos");
+    this.target = canvas;
+    this.target.addEventListener("webglcontextlost", this.contextLost);
+    this.target.addEventListener("webglcontextrestored", this.contextBack);
+    this.ready();
+  }
+
+  /** Whether the web view has taken the context away (the graphics driver restarted, the PC woke up). Every call to it
+   *  then does nothing and says nothing: what was uploaded and drawn since is nowhere. */
+  get lost(): boolean {
+    return this.gl.isContextLost();
+  }
+
+  private readonly contextLost = (event: Event): void => {
+    event.preventDefault(); // without this the web view never gives it back
+    console.warn("[preview] the graphics context was lost: nothing is drawn until it is back");
+    this.program = this.quad = this.curve = this.below = null;
+    this.textures.clear();
+    this.orientations.clear();
+    this.shownSizes.clear();
+  };
+
+  private readonly contextBack = (): void => this.onBack();
+
+  /** Whether there is something to draw with. After a loss it is made again here, by the first draw. */
+  private ready(): boolean {
+    if (this.lost) return false;
+    if (this.program) return true;
+    try {
+      this.build();
+    } catch (error) {
+      if (!this.lost) throw error;
+    }
+    return !this.lost;
+  }
+
+  private build(): void {
+    const gl = this.gl;
+    const program = this.link(VERT, FRAG);
+    const uniform = (name: string) => gl.getUniformLocation(program, name);
+    this.aPos = gl.getAttribLocation(program, "a_pos");
     this.quad = gl.createBuffer() as WebGLBuffer;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.quad);
     gl.bufferData(
@@ -223,33 +267,34 @@ export class PreviewRenderer {
       gl.STATIC_DRAW,
     );
     this.loc = {
-      canvas: gl.getUniformLocation(this.program, "u_canvas"),
-      dst: gl.getUniformLocation(this.program, "u_dst"),
-      src: gl.getUniformLocation(this.program, "u_src"),
-      rotate: gl.getUniformLocation(this.program, "u_rotate"),
-      opacity: gl.getUniformLocation(this.program, "u_opacity"),
-      eq: gl.getUniformLocation(this.program, "u_eq"),
-      exposure: gl.getUniformLocation(this.program, "u_exposure"),
-      wb: gl.getUniformLocation(this.program, "u_wb"),
-      levels: gl.getUniformLocation(this.program, "u_levels"),
-      hs: gl.getUniformLocation(this.program, "u_hs"),
-      tex: gl.getUniformLocation(this.program, "u_tex"),
-      transMode: gl.getUniformLocation(this.program, "u_transMode"),
-      transP: gl.getUniformLocation(this.program, "u_transP"),
-      solid: gl.getUniformLocation(this.program, "u_solid"),
-      solidRGB: gl.getUniformLocation(this.program, "u_solidRGB"),
-      fx1: gl.getUniformLocation(this.program, "u_fx1"),
-      fx2: gl.getUniformLocation(this.program, "u_fx2"),
-      fx3: gl.getUniformLocation(this.program, "u_fx3"),
-      key: gl.getUniformLocation(this.program, "u_key"),
-      time: gl.getUniformLocation(this.program, "u_time"),
-      curve: gl.getUniformLocation(this.program, "u_curve"),
-      hasCurve: gl.getUniformLocation(this.program, "u_hasCurve"),
-      orient: gl.getUniformLocation(this.program, "u_orient"),
-      shown: gl.getUniformLocation(this.program, "u_shown"),
-      blend: gl.getUniformLocation(this.program, "u_blend"),
-      below: gl.getUniformLocation(this.program, "u_below"),
+      canvas: uniform("u_canvas"),
+      dst: uniform("u_dst"),
+      src: uniform("u_src"),
+      rotate: uniform("u_rotate"),
+      opacity: uniform("u_opacity"),
+      eq: uniform("u_eq"),
+      exposure: uniform("u_exposure"),
+      wb: uniform("u_wb"),
+      levels: uniform("u_levels"),
+      hs: uniform("u_hs"),
+      tex: uniform("u_tex"),
+      transMode: uniform("u_transMode"),
+      transP: uniform("u_transP"),
+      solid: uniform("u_solid"),
+      solidRGB: uniform("u_solidRGB"),
+      fx1: uniform("u_fx1"),
+      fx2: uniform("u_fx2"),
+      fx3: uniform("u_fx3"),
+      key: uniform("u_key"),
+      time: uniform("u_time"),
+      curve: uniform("u_curve"),
+      hasCurve: uniform("u_hasCurve"),
+      orient: uniform("u_orient"),
+      shown: uniform("u_shown"),
+      blend: uniform("u_blend"),
+      below: uniform("u_below"),
     };
+    this.program = program;
   }
 
   private link(vs: string, fs: string): WebGLProgram {
@@ -339,6 +384,7 @@ export class PreviewRenderer {
     orientation: Orientation = UPRIGHT,
     shown?: { w: number; h: number },
   ): void {
+    if (this.lost) return;
     const gl = this.gl;
     let tex = this.textures.get(source);
     if (!tex) {
@@ -358,8 +404,10 @@ export class PreviewRenderer {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   }
 
-  /** Composite the scene: black canvas + each layer alpha-over by z. */
+  /** Composite the scene: black canvas + each layer alpha-over by z. Draws nothing while the context is lost: whoever
+   *  tells the page what is on the stage asks `lost` after this. */
   render(scene: Scene): void {
+    if (!this.ready()) return;
     const gl = this.gl;
     const canvas = gl.canvas as HTMLCanvasElement | OffscreenCanvas;
     if (canvas.width !== scene.width || canvas.height !== scene.height) {
@@ -477,6 +525,8 @@ export class PreviewRenderer {
 
   dispose(): void {
     const gl = this.gl;
+    this.target.removeEventListener("webglcontextlost", this.contextLost);
+    this.target.removeEventListener("webglcontextrestored", this.contextBack);
     for (const t of this.textures.values()) gl.deleteTexture(t);
     this.textures.clear();
     this.orientations.clear();
@@ -494,6 +544,7 @@ export class PreviewRenderer {
     const height = gl.drawingBufferHeight;
     const data = new Uint8Array(width * height * 4);
     gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, data);
+    if (this.lost) throw new Error("the graphics context was lost"); // what was read is black, not the picture
     return { data, width, height };
   }
 

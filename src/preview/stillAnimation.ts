@@ -106,6 +106,12 @@ export class AnimatedStill {
       });
   }
 
+  /** Its frames are not on the GPU any more (the context was lost and is a new one): each is decoded again when needed. */
+  forget(): void {
+    this.resident.clear();
+    this.lastKey = null;
+  }
+
   close(): void {
     this.dead = true;
     const r = this.renderer();
