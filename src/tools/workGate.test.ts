@@ -121,6 +121,31 @@ describe("the work gate (4i)", () => {
     expect(!!l2.got()).toBe(true);
   });
 
+  // Nobody waits for the lighter copy of a large video (store/lighterLane.ts), so it goes after both of the others; and as
+  // it can be stopped at any moment and takes minutes, neither of them waits for it.
+  it("starts a lighter copy only when neither a whisper nor a measurement runs, and lets both start beside it", async () => {
+    const w = ask("whisper");
+    const l = ask("loudness");
+    const copy = ask("lighter");
+    await tick();
+    w.got()!();
+    await tick();
+    expect(copy.settled(), "the measurement still runs").toBe(false);
+    l.got()!();
+    await tick();
+    expect(!!copy.got()).toBe(true);
+    const [w2, l2, copy2] = [ask("whisper"), ask("loudness"), ask("lighter")];
+    await tick();
+    expect([!!w2.got(), !!l2.got(), copy2.settled()]).toEqual([true, true, false]);
+    copy.got()!();
+    await tick();
+    expect(copy2.settled()).toBe(false);
+    w2.got()!();
+    l2.got()!();
+    await tick();
+    expect(!!copy2.got()).toBe(true);
+  });
+
   it("releases a turn once, however often the release is called", async () => {
     const w1 = ask("whisper");
     await tick();
@@ -222,7 +247,7 @@ describe("the work gate (4i)", () => {
       fc.record({ op: fc.constant("export" as const), on: fc.boolean() }),
       fc.record({
         op: fc.constant("ask" as const),
-        kind: fc.constantFrom<BackgroundKind>("whisper", "loudness"),
+        kind: fc.constantFrom<BackgroundKind>("whisper", "loudness", "lighter"),
       }),
       fc.record({ op: fc.constant("release" as const), pick: fc.nat() }),
       fc.record({ op: fc.constant("look" as const) }),
@@ -234,7 +259,7 @@ describe("the work gate (4i)", () => {
         let exporting = false;
         let looksActive = 0; // asked for and not yet finished running
         let looksRunning = 0;
-        const held: Record<BackgroundKind, number> = { whisper: 0, loudness: 0 };
+        const held: Record<BackgroundKind, number> = { whisper: 0, loudness: 0, lighter: 0 };
         const releases: Array<() => void> = [];
         const finishers: Array<() => void> = [];
         const lookStarts: number[] = [];
@@ -259,6 +284,8 @@ describe("the work gate (4i)", () => {
               if (exporting) violations.push(`${kind} started during an export`);
               if (looksActive > 0) violations.push(`${kind} started during a look`);
               if (held[kind] > 0) violations.push(`two ${kind} at once`);
+              if (kind === "lighter" && held.whisper + held.loudness > 0)
+                violations.push("a lighter copy started beside another job");
               held[kind]++;
               releases.push(() => {
                 held[kind]--;
@@ -421,7 +448,7 @@ describe("a request waiting for words", () => {
     const op = fc.oneof(
       fc.record({
         op: fc.constant("ask" as const),
-        kind: fc.constantFrom<BackgroundKind>("whisper", "loudness"),
+        kind: fc.constantFrom<BackgroundKind>("whisper", "loudness", "lighter"),
       }),
       fc.record({ op: fc.constant("release" as const), pick: fc.nat() }),
       fc.record({
@@ -447,7 +474,7 @@ describe("a request waiting for words", () => {
         const requests: Request[] = [];
         /** Each ride not over yet, by the request it was made for: every drop is taken back once (`riding`). */
         const rides: Request[] = [];
-        const held: Record<BackgroundKind, number> = { whisper: 0, loudness: 0 };
+        const held: Record<BackgroundKind, number> = { whisper: 0, loudness: 0, lighter: 0 };
         const releases: Array<() => void> = [];
         const violations: string[] = [];
         let asked = 0;
@@ -469,6 +496,8 @@ describe("a request waiting for words", () => {
               granted++;
               if (anyHolds()) violations.push(`${kind} started while a request waited for words`);
               if (held[kind] > 0) violations.push(`two ${kind} at once`);
+              if (kind === "lighter" && held.whisper + held.loudness > 0)
+                violations.push("a lighter copy started beside another job");
               held[kind]++;
               releases.push(() => {
                 held[kind]--;
@@ -501,7 +530,9 @@ describe("a request waiting for words", () => {
           }
           await settle();
           expect(lookActiveNow()).toBe(anyHolds());
-          expect(backgroundWorkActive()).toBe(anyHolds() || held.whisper + held.loudness > 0);
+          expect(backgroundWorkActive()).toBe(
+            anyHolds() || held.whisper + held.loudness + held.lighter > 0,
+          );
         }
         // Every request ends, in whatever state it is, and every ride is over: everything asked for then runs.
         for (const r of requests) {
@@ -527,7 +558,7 @@ describe("a request waiting for words", () => {
 describe("the background work the gate can be asked about", () => {
   it("is quiet until something takes a turn, and quiet again when it is given back, for each kind of work", async () => {
     expect(backgroundWorkActive()).toBe(false);
-    for (const kind of ["whisper", "loudness"] as const) {
+    for (const kind of ["whisper", "loudness", "lighter"] as const) {
       const turn = ask(kind);
       await tick();
       expect(backgroundWorkActive(), kind).toBe(true);
@@ -619,7 +650,7 @@ describe("the background work the gate can be asked about", () => {
     const op = fc.oneof(
       fc.record({
         op: fc.constant("ask" as const),
-        kind: fc.constantFrom<BackgroundKind>("whisper", "loudness"),
+        kind: fc.constantFrom<BackgroundKind>("whisper", "loudness", "lighter"),
       }),
       fc.record({ op: fc.constant("release" as const), pick: fc.nat() }),
       fc.record({ op: fc.constant("look" as const) }),

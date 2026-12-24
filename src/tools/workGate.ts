@@ -6,9 +6,11 @@
 // a time across every project, and none STARTS while an export is queued or running,
 // while a look's whisper runs or waits, or while a person or the agent waits for words (from the
 // moment they ask, not only once their engine runs: WordsWait). A job already running
-// is never stopped for one: the next simply does not start.
+// is never stopped for one: the next simply does not start. A lighter copy of a video
+// (store/lighterLane.ts) is the least of them: one at a time, and none starts beside a whisper or a
+// loudness measurement either.
 
-export type BackgroundKind = "whisper" | "loudness";
+export type BackgroundKind = "whisper" | "loudness" | "lighter";
 
 let exportsBusy = false;
 /** Looks whose whisper is running or waiting for the one before it. */
@@ -17,7 +19,7 @@ let looks = 0;
 let wanting = 0;
 let lookTail: Promise<unknown> = Promise.resolve();
 /** Background jobs of each kind holding a turn (more than one only after {@link adoptTurn}). */
-const running: Record<BackgroundKind, number> = { whisper: 0, loudness: 0 };
+const running: Record<BackgroundKind, number> = { whisper: 0, loudness: 0, lighter: 0 };
 let waiters: Array<() => void> = [];
 /** Bumped by the tests' reset: a turn or look taken before it gives nothing back after it. */
 let generation = 0;
@@ -25,7 +27,13 @@ const watchers = new Set<() => void>();
 
 /** Whether a look's whisper runs or waits, a request waits for words, or a background job holds a turn: the one read-only view of this heavy local work, for the PC check, which never runs beside it. */
 export function backgroundWorkActive(): boolean {
-  return looks > 0 || wanting > 0 || running.whisper > 0 || running.loudness > 0;
+  return (
+    looks > 0 ||
+    wanting > 0 ||
+    running.whisper > 0 ||
+    running.loudness > 0 ||
+    running.lighter > 0
+  );
 }
 
 /** Hears every change of {@link backgroundWorkActive}'s inputs. Returns the unsubscribe. A listener that throws is not heard of again by the gate and stops nothing. */
@@ -126,7 +134,7 @@ export async function backgroundTurn(
 ): Promise<(() => void) | null> {
   for (;;) {
     if (signal?.aborted) return null;
-    if (!exportsBusy && looks === 0 && wanting === 0 && running[kind] === 0) return hold(kind);
+    if (!exportsBusy && looks === 0 && wanting === 0 && mayStart(kind)) return hold(kind);
     await new Promise<void>((resolve) => {
       const onAbort = (): void => resolve();
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -136,6 +144,13 @@ export async function backgroundTurn(
       });
     });
   }
+}
+
+/** May a job of `kind` start beside the background jobs that run now: one of each kind, and a lighter copy only when
+ *  nothing else does. */
+function mayStart(kind: BackgroundKind): boolean {
+  if (running[kind] > 0) return false;
+  return kind !== "lighter" || (running.whisper === 0 && running.loudness === 0);
 }
 
 /** Take a turn now, whatever holds one: for a job already running that this page did not start
@@ -245,6 +260,7 @@ export function __resetWorkGate(): void {
   lookTail = Promise.resolve();
   running.whisper = 0;
   running.loudness = 0;
+  running.lighter = 0;
   busyListeners.clear();
   stirred();
   wake();

@@ -7,6 +7,7 @@
 import type { CommandResult, CommandRunner } from "./command";
 import type { AssFile } from "./assScratch";
 import { windowsBlocked } from "./helperBlocked";
+import { refuseNamedLighterCopy } from "../preview/lighterCopy";
 
 export type JobState = "queued" | "running" | "exited";
 
@@ -123,18 +124,25 @@ export function jobResult(job: JobView): CommandResult {
 }
 
 class TauriJobSupervisor implements JobSupervisor {
+  // A job's own command goes through `launchSpec` (tauri.ts), which refuses one that would read a lighter copy of a
+  // video (preview/lighterCopy.ts). What an export hands over beside it (its graph and lists, the files it is made of,
+  // the command of its sound) is held to the same rule here.
   readonly delivery: ExportDeliveryPort = {
     protocol: () => this.invoke<number>("jobs_export_protocol"),
-    stageScratch: (id, files, fonts) =>
-      this.invoke<string>("jobs_stage_render_scratch", { id, files, fonts }),
-    prepare: (id, projectDir, stagePath, destPath, source) =>
-      this.invoke<ExportDelivery>("jobs_prepare_export", {
+    stageScratch: async (id, files, fonts) => {
+      refuseNamedLighterCopy(...files.flatMap((f) => [f.name, f.content]), ...fonts);
+      return this.invoke<string>("jobs_stage_render_scratch", { id, files, fonts });
+    },
+    prepare: async (id, projectDir, stagePath, destPath, source) => {
+      refuseNamedLighterCopy(JSON.stringify([stagePath, destPath, source]));
+      return this.invoke<ExportDelivery>("jobs_prepare_export", {
         id,
         projectDir,
         stagePath,
         destPath,
         source,
-      }),
+      });
+    },
     verify: (id) => this.invoke<ExportDelivery>("jobs_verify_export", { id }),
     publish: (id) => this.invoke<ExportDelivery>("jobs_publish_export", { id }),
     cancel: (id) => this.invoke<boolean>("jobs_cancel_export", { id }),
@@ -164,6 +172,7 @@ class TauriJobSupervisor implements JobSupervisor {
     return this.listening;
   }
   async submit(spec: JobSpec, handOver?: () => boolean): Promise<number> {
+    refuseNamedLighterCopy(JSON.stringify(spec.meta));
     await this.listen(); // before the job exists, so its first change cannot be missed
     // Started by the app's rules for the program, as the page's own runner starts it: ffmpeg's, and
     // whisper-cli's DLL folder as its working directory, without which it never loads on Windows.

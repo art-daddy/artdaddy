@@ -26,6 +26,7 @@ import {
 import type { ClientToolContext } from "./context";
 import { ffmpegPolicy } from "./ffmpegPolicy";
 import { windowsBlocked } from "./helperBlocked";
+import { refuseLighterCopy } from "../preview/lighterCopy";
 import { BROWSER_BIN, packagedSidecarName, resolveSidecar } from "./sidecar";
 import { type DirEntry, type FsLike, ProjectStoreAccess } from "./store";
 
@@ -99,12 +100,14 @@ export class TauriCommandRunner implements CommandRunner {
 /** The app's rules for starting `program`, applied by both doors a process is started by: this
  *  runner, and a job of the app process (jobSupervisor.ts). Here and nowhere else, so no producer
  *  has to remember them: ffmpeg's (ffmpegPolicy.ts: no banner, and AAC is always encoded at
- *  48 kHz), and whisper-cli's working directory. */
+ *  48 kHz), whisper-cli's working directory, and that no command reads a lighter copy of a video,
+ *  which is a picture for the screen only (preview/lighterCopy.ts): such a command never starts. */
 export async function launchSpec(
   program: string,
   args: string[],
   cwd?: string | null,
 ): Promise<{ args: string[]; cwd: string | null }> {
+  refuseLighterCopy(program, args);
   return { args: ffmpegPolicy(program, args), cwd: await sidecarCwd(program, cwd) };
 }
 
@@ -375,6 +378,10 @@ export class TauriFs implements FsLike {
   async workDir(): Promise<string> {
     const { appWorkRoot } = await import("./dataRoot");
     return appWorkRoot();
+  }
+  async lighterDir(): Promise<string> {
+    const { appLighterRoot } = await import("./dataRoot");
+    return appLighterRoot();
   }
 }
 

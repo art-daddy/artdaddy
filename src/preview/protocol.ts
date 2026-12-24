@@ -34,6 +34,9 @@ export interface PreviewRenderMsg {
   /** source -> its frames, for an animated still whose frames have been made. Until then (and for
    *  every other still) the picture at `urls` is drawn unmoving. */
   animations?: Record<string, StillAnimation>;
+  /** The sources whose `urls` entry is a lighter copy (lighterCopy.ts) and not the file itself, each with the size its
+   *  file is shown at: the clip keeps the shape and the effects it has with the original. Absent when there is none. */
+  lighter?: Record<string, { w: number; h: number }>;
 }
 /** Lightweight time-only update (playback/scrub). Avoids re-cloning the whole
  *  timeline across the worker boundary every frame; the worker reuses the last
@@ -126,6 +129,13 @@ export interface PreviewFailureMsg {
   reason: PreviewFailure;
   codec: string;
 }
+/** The lighter copy at `url` could not be read or decoded. Not a failure of the source: its original is asked for and
+ *  plays. */
+export interface PreviewLighterFailed {
+  type: "lighterFailed";
+  source: string;
+  url: string;
+}
 export type PreviewOutbound =
   | PreviewCapabilities
   | PreviewRendered
@@ -135,7 +145,8 @@ export type PreviewOutbound =
   | PreviewDims
   | PreviewStalled
   | PreviewFirstFrame
-  | PreviewFailureMsg;
+  | PreviewFailureMsg
+  | PreviewLighterFailed;
 
 export interface PreviewEndpoint {
   postMessage(message: PreviewInbound, transfer?: Transferable[]): void;

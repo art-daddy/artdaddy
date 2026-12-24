@@ -18,12 +18,19 @@
 //    runs as a single instance).
 //  - Stale results: an entry that cannot be read is a miss; one that cannot be parsed is removed.
 //    Nothing here throws: a cache that cannot answer is a miss, and the caller does the work.
+//
+// The lighter copies of large videos (preview/lighterCopy.ts) are kept by the same class in a second folder beside it,
+// with a budget of their own ({@link lighterCacheFor}): ten gigabytes of pictures would push every transcript out of
+// this one.
 import { shortHash } from "./hash";
 import { atomicWriteText, type FsLike, joinPath } from "./store";
 import { isStale, isTempName } from "./tempNames";
 
 /** The owner's ceiling for the whole cache (2026-10-07). */
 export const APP_CACHE_BUDGET_BYTES = 1024 ** 3;
+/** The same for the lighter copies of large videos, a cache of their own ({@link lighterCacheFor}): files a hundred
+ *  times the size of a transcript. */
+export const LIGHTER_BUDGET_BYTES = 10 * 1024 ** 3;
 /** Eviction stops here, so one new entry does not trigger a sweep per write. */
 const AFTER_EVICTION = 0.9;
 const INDEX = "index.json";
@@ -108,6 +115,58 @@ export class AppCache {
     } catch {
       return false;
     }
+  }
+
+  // An entry can also be a whole FILE its maker writes by itself (a lighter copy of a video, preview/lighterMaker.ts):
+  // it asks where to write (placeFor), then has what it wrote counted (adopt) or taken away (discard). From then on it
+  // is an entry like any other, which its reader says it used (touch). None of these throws either.
+
+  /** Where the entry `rel` lies, whether or not it is there. */
+  pathOf(rel: string): string {
+    return joinPath(this.root, rel);
+  }
+
+  /** Where to write the entry `rel`, its folder made. Null when the folder cannot be. */
+  async placeFor(rel: string): Promise<string | null> {
+    try {
+      const path = this.pathOf(rel);
+      await this.fs.mkdir(path.slice(0, path.lastIndexOf("/")));
+      return path;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Count the file written at `rel`, and make room for it. Its size, or null when nothing is there, or when it is
+   *  larger than the whole budget and was not kept. */
+  async adopt(rel: string): Promise<number | null> {
+    try {
+      await this.load();
+      const bytes = (await this.fs.stat?.(this.pathOf(rel)))?.size;
+      if (bytes === undefined) return null;
+      this.account(rel, bytes);
+      if (this.total > this.budget) await this.serial(() => this.evict(rel));
+      this.scheduleFlush();
+      return this.usage?.has(rel) ? bytes : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The entry `rel` is used now. */
+  async touch(rel: string): Promise<void> {
+    await this.load().catch(() => undefined);
+    const u = this.usage?.get(rel);
+    if (!u) return;
+    u.used = this.now();
+    this.scheduleFlush();
+  }
+
+  /** Take the entry `rel` away. */
+  async discard(rel: string): Promise<void> {
+    await this.load().catch(() => undefined);
+    await this.drop(rel).catch(() => undefined);
+    this.scheduleFlush();
   }
 
   /** Persist the record of what was used when, now. */
@@ -252,15 +311,31 @@ export class AppCache {
 }
 
 const caches = new Map<string, AppCache>();
-const roots = new WeakMap<FsLike, Promise<string | null>>();
+const cacheRoots = new WeakMap<FsLike, Promise<string | null>>();
+const lighterRoots = new WeakMap<FsLike, Promise<string | null>>();
 
 /** The one cache for the folder `fs` names, or null when this filesystem has no app cache (some
  *  test fakes): then nothing is kept between calls, which is slower and never wrong. */
-export async function appCacheFor(fs: FsLike): Promise<AppCache | null> {
+export function appCacheFor(fs: FsLike): Promise<AppCache | null> {
+  return cacheIn(fs, cacheRoots, fs.cacheDir?.bind(fs), APP_CACHE_BUDGET_BYTES);
+}
+
+/** The one cache of the lighter copies of large videos (preview/lighterCopy.ts), in a folder and with a budget of its
+ *  own, or null when this filesystem has no place for them: then the preview plays the originals. */
+export function lighterCacheFor(fs: FsLike): Promise<AppCache | null> {
+  return cacheIn(fs, lighterRoots, fs.lighterDir?.bind(fs), LIGHTER_BUDGET_BYTES);
+}
+
+async function cacheIn(
+  fs: FsLike,
+  roots: WeakMap<FsLike, Promise<string | null>>,
+  folder: (() => Promise<string>) | undefined,
+  budget: number,
+): Promise<AppCache | null> {
   let root = roots.get(fs);
   if (!root) {
-    root = fs.cacheDir
-      ? fs.cacheDir().then(
+    root = folder
+      ? folder().then(
           (r) => (r ? r.replace(/\\/g, "/").replace(/\/+$/, "") : null),
           () => null,
         )
@@ -271,7 +346,7 @@ export async function appCacheFor(fs: FsLike): Promise<AppCache | null> {
   if (!dir) return null;
   let cache = caches.get(dir);
   if (!cache) {
-    cache = new AppCache(fs, dir);
+    cache = new AppCache(fs, dir, budget);
     caches.set(dir, cache);
   }
   return cache;

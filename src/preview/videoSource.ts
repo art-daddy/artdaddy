@@ -158,10 +158,13 @@ export class VideoSource {
   private keepTs = -1; // ts currently wanted on screen; protected from lookahead eviction
 
   /** `onFailure` hears a decoder that stopped with an error (the decoder reports it on its own, long after any call that
-   *  could have been given it). A failure to read the file is the rejection of `whenReady()`, with a typed reason. */
+   *  could have been given it). A failure to read the file is the rejection of `whenReady()`, with a typed reason.
+   *  `onUnreadable` hears a read of the frames that failed or came back short after that, for a caller with another file
+   *  to go on with (a lighter copy, whose original is there). Without it such a frame is not shown, and nothing said. */
   constructor(
     private readonly url: string,
     private readonly onFailure?: (reason: PreviewFailure) => void,
+    private readonly onUnreadable?: () => void,
   ) {
     this.ready = this.load();
   }
@@ -523,7 +526,10 @@ export class VideoSource {
           for (let k = i; k <= j; k++) {
             const s = this.samples[k];
             const at = s.offset - start;
-            if (at + s.size > buf.length) return; // short read: stop rather than decode garbage
+            if (at + s.size > buf.length) {
+              this.onUnreadable?.();
+              return; // short read: stop rather than decode garbage
+            }
             if (k > key && s.cts < keyCts) {
               this.fedIndex = k;
               continue;
@@ -541,7 +547,9 @@ export class VideoSource {
           i = j + 1;
         }
       })
-      .catch(() => undefined);
+      .catch(() => {
+        if (run === this.feedEpoch && this.decoder) this.onUnreadable?.();
+      });
   }
 
   private onOutput(frame: VideoFrame): void {
