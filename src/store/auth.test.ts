@@ -205,14 +205,18 @@ describe("the check's answer, in an editor opened before it", () => {
     expect(sessionHeld()).toBe(true);
   });
 
-  it("fails them when the saved session is found gone, or cannot be renewed for want of the server", async () => {
+  it.each([
+    ["found gone", () => useAuth.getState().markLocked(), SessionExpiredError],
+    [
+      "not renewed for want of the server",
+      () => useAuth.getState().markOffline(),
+      SessionRenewalUnavailableError,
+    ],
+  ])("fails them when the saved session is %s", async (_how, settle, error) => {
     holdUntilVerified();
-    const gone = whenSessionVerified();
-    useAuth.getState().markLocked();
-    expect(await outcome(gone)).toBeInstanceOf(SessionExpiredError);
-    const away = whenSessionVerified();
-    useAuth.getState().markOffline();
-    expect(await outcome(away)).toBeInstanceOf(SessionRenewalUnavailableError);
+    const held = whenSessionVerified();
+    settle();
+    expect(await outcome(held)).toBeInstanceOf(error);
   });
 });
 

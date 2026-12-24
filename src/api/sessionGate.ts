@@ -13,8 +13,8 @@
 // local/e2e bypass, a test that does not turn it on), nothing waits and nothing is refused.
 import { apiBase, sameServer } from "./config";
 import { isOurApi } from "./device";
-import { SessionExpiredError, SessionRenewalUnavailableError } from "./http";
 import { identityEpoch, onIdentityChange } from "./identity";
+import { SessionExpiredError, SessionRenewalUnavailableError } from "./sessionErrors";
 import { accountOf } from "./tokenClaims";
 
 /** Whose a request is. What someone asks for on the screen is theirs for as long as that sign-in lasts: its server and

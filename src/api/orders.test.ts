@@ -614,18 +614,27 @@ describe("an order and the account it belongs to", () => {
   /** Whose token each request about the order carried ("nobody" for the private link, which takes none). */
   let sentAs: string[];
 
-  /** `account` signs in, and the server confirms it. */
-  async function signIn(account: string): Promise<void> {
-    identityChanged();
+  function tokenOf(account: string): string {
     const claims = JSON.stringify({ sub: account, iat: 1, exp: 4_000_000_000 });
-    const token = `h.${Buffer.from(claims).toString("base64url")}.s`;
-    setClerkTokenProvider(async () => token);
+    return `h.${Buffer.from(claims).toString("base64url")}.s`;
+  }
+
+  /** The server confirms the session `account` holds on this PC. */
+  async function confirm(account: string): Promise<void> {
+    setClerkTokenProvider(async () => tokenOf(account));
     await verifyAccess();
     sessionSettled("verified");
   }
 
+  /** `account` signs in, and the server confirms it. */
+  async function signIn(account: string): Promise<void> {
+    identityChanged();
+    await confirm(account);
+  }
+
   beforeEach(() => {
     sentAs = [];
+    setClerkTokenProvider(async () => tokenOf(A)); // the saved session, not confirmed yet
     const orders = server.fetch;
     vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
       if (url.endsWith("/auth/verify")) return new Response('{"ok":true}');
@@ -653,7 +662,7 @@ describe("an order and the account it belongs to", () => {
     expect(server.calls).toEqual([]);
     expect(outcome).toBe("waiting");
 
-    await signIn(A);
+    await confirm(A);
     expect((await waiting).state).toBe("ready");
     expect(server.calls).toEqual([`GET /orders/${ID}`]);
     expect(sentAs).toEqual([A]);
@@ -661,10 +670,11 @@ describe("an order and the account it belongs to", () => {
 
   it("is left for its owner, unasked, when the server refuses the saved session", async () => {
     server.seed(ID, "generate_image", "ready");
-    const waiting = waitForOrder(ID, { work: OF_A }).catch((e: unknown) => e);
+    let ended: unknown = "waiting";
+    void waitForOrder(ID, { work: OF_A }).catch((e: unknown) => (ended = e));
     await turn();
     sessionSettled("refused");
-    const ended = await waiting;
+    await turn();
     expect(server.calls).toEqual([]);
     expect(ended).toBeInstanceOf(OrderOwnerAwayError);
   });

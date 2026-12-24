@@ -61,30 +61,31 @@ export const useAuth = create<AuthState>((set) => ({
     // Who /me names is the account of the server this check asks and of the sign-in it starts under: an answer that
     // lands after a sign-out, a sign-in or a change of server is about someone else by then, and is not kept.
     const asked: ProfileScope = { server: apiBase(), epoch: identityEpoch() };
-    // The same holds for the verdict itself: a check that was out while the person signed out (or in, or the server
-    // changed) says nothing about who is here now, and whatever changed the identity settles the status itself.
-    const stale = () => asked.server !== apiBase() || asked.epoch !== identityEpoch();
-    // A sign-in or a sign-out settles the status itself; a change of server does not, so a first check that was out
-    // when the app was pointed elsewhere is asked again of the new server rather than leaving the start unanswered.
-    const dropped = () => {
-      if (asked.server !== apiBase() && useAuth.getState().status === "checking")
-        void useAuth.getState().verify();
-    };
     // ONLY the gate check decides the status. A failure loading the profile or the balance is
     // cosmetic and must never read as "the server is unreachable" and lock the app.
-    let ok: boolean;
+    let ok: boolean | null; // null: the server could not be reached
     checksOut.add(asked);
     try {
       ok = await verifyAccess();
     } catch {
-      if (stale()) return dropped();
-      sessionSettled("unreachable");
-      set({ status: "offline" }); // server unreachable — local editing still works
-      return;
+      ok = null;
     } finally {
       checksOut.delete(asked);
     }
-    if (stale()) return dropped();
+    // The same holds for the verdict itself: a check that was out while the person signed out (or in, or the server
+    // changed) says nothing about who is here now. A sign-in or a sign-out settles the status itself; a change of
+    // server does not, so a first check that was out when the app was pointed elsewhere is asked again of the new
+    // server rather than leaving the start unanswered.
+    if (asked.server !== apiBase() || asked.epoch !== identityEpoch()) {
+      if (asked.server !== apiBase() && useAuth.getState().status === "checking")
+        void useAuth.getState().verify();
+      return;
+    }
+    if (ok === null) {
+      sessionSettled("unreachable");
+      set({ status: "offline" }); // server unreachable — local editing still works
+      return;
+    }
     // Requests held for the confirmation go first, so the profile and the balance read below are not queued behind it.
     sessionSettled(ok ? "verified" : "refused");
     set(ok ? { status: "unlocked", profileAsked: asked } : { status: "locked" });

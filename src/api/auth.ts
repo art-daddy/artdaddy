@@ -7,7 +7,7 @@ import { DEVICE_HEADER, deviceHash, devicePermit } from "./device";
 import { settledWithin } from "../lib/settledWithin";
 import { noteFailedRequest, noteFailedResponse } from "../observability/paidCallFailures";
 import { platform } from "../platform";
-import { SessionExpiredError } from "./http";
+import { SessionExpiredError } from "./sessionErrors";
 import {
   accountFetch,
   isSomeoneElses,
