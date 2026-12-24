@@ -10,6 +10,7 @@
 // The real ffmpeg runs (the QA shell's sidecars); the media is made by it (./lib/sound.ts, kept under reports/).
 //
 //   npm run e2e:ui -- e2e/ui/preview/sound.spec.ts
+import { createHash } from "node:crypto";
 import { promises as fsp, readFileSync } from "node:fs";
 import path from "node:path";
 
@@ -209,6 +210,12 @@ async function bigFiles(dir: string, bytes: number): Promise<string[]> {
     else if (e.isFile() && (await fsp.stat(p)).size > bytes) found.push(p);
   }
   return found;
+}
+
+/** What tells one writing of `file` from another: its length, when it was last written and a hash of its bytes. */
+async function identity(file: string): Promise<{ size: number; mtimeMs: number; sha1: string }> {
+  const { size, mtimeMs } = await fsp.stat(file);
+  return { size, mtimeMs, sha1: createHash("sha1").update(await fsp.readFile(file)).digest("hex") };
 }
 
 /** The long tests make a 345 MB sound file and play in real time for minutes: each system runs them once, on the engine
@@ -474,6 +481,21 @@ test.describe("the preview's sound", () => {
     const { id, doc } = await placed(qa, { "counting.mp4": steppedTone() });
     const fps = fpsOf(doc);
     const [video] = videoClips(doc);
+    // The placed clip's sound, extracted before the trim, as the timeline draws it: the trim must read this file and
+    // neither extract its own window nor write this one again (art-daddy/backlog#289, review F8).
+    const [placedSound] = audioClips(doc);
+    await expect
+      .poll(() => waveform(qa.page, String(placedSound.id)), { timeout: 30_000 })
+      .not.toBeNull();
+    await sidecarsDone(qa);
+    const extracted = await soundFilesOnDisk(qa, id);
+    expect(
+      extracted.map((f) => f.name),
+      "the placed clip's sound was not extracted once",
+    ).toHaveLength(1);
+    const [first] = extracted;
+    expect(Object.values(previewSoundRuns(qa))).toEqual([1]);
+    const before = await identity(first.path);
     // Trim the start to 3 s: select the clip, put the playhead at 3 s, press Q (the start to the playhead).
     await qa.page.locator(`[data-track-id] [data-clip-id="${video.id}"]`).click();
     await qa.page.evaluate(() =>
@@ -508,14 +530,18 @@ test.describe("the preview's sound", () => {
     await expect.poll(() => playhead(qa.page), { timeout: 40_000 }).toBeGreaterThan(clipIn + 12.6);
     await pauseButton(qa.page).click();
     const rec = await tapStop(qa.page);
-    // Drawn and played, and the trim made no sound file and ran no ffmpeg: one file, written by one run.
+    // Drawn and played, and the trim made no sound file and ran no ffmpeg: the placed clip's file, as it was, written by
+    // one run.
     const runs = previewSoundRuns(qa);
     expect(Object.values(runs), `the trim ran ffmpeg again: ${JSON.stringify(runs)}`).toEqual([1]);
     const files = await soundFilesOnDisk(qa, id);
     expect(
       files.map((f) => f.name),
       "the trim made a sound file of its own",
-    ).toHaveLength(1);
+    ).toEqual([first.name]);
+    expect(await identity(first.path), "the placed clip's sound file was written again").toEqual(
+      before,
+    );
     const [file] = files;
     const judged = await soundJudged(qa);
     expect(rec.errors, "the recording tap could not be set up").toEqual([]);
