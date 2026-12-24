@@ -256,9 +256,9 @@
         "aspect_ratio": "16:9",
         "name": "sweep_b4_mountains"
       },
-      "expect": "default model (nano-banana-pro) at its first resolution 1K; one 16:9 image lands",
+      "expect": "default model (gpt-image-2.5-sunburst) at quality high and its first resolution 1K; one 16:9 image lands",
       "save_as": "B4",
-      "timing": "generation: image default nano-banana-pro, call to landed (dev build, MCP)",
+      "timing": "generation: image default gpt-image-2.5-sunburst, call to landed (dev build, MCP)",
       "land_timeout_s": 300,
       "paid": true
     },

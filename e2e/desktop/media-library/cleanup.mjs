@@ -891,14 +891,14 @@ async function catalogGroup(app, created, mcp) {
     const since = new Date().toISOString();
     await openFromPicker(d, D.name, D.id);
     await waitNotice(d);
-    // An outside agent backs the project up (duplicate_project over MCP): the copy carries the damaged file aside too.
+    // An outside agent backs the project up (manage_project's duplicate over MCP): the copy carries the damaged file aside too.
     const dup = await mcp
-      .onProject(D.id, "duplicate_project", { name: `${PREFIX} damaged copy` })
+      .onProject(D.id, "manage_project", { action: "duplicate", name: `${PREFIX} damaged copy` })
       .catch((e) => ({ payload: { error: String(e.message ?? e) } }));
-    const copyId = dup.payload?.id;
+    const copyId = dup.payload?.created;
     if (typeof copyId === "string" && copyId.startsWith(ID_PREFIX)) created.push(copyId);
     check(
-      "damaged, copied: duplicate_project makes a copy",
+      "damaged, copied: manage_project's duplicate makes a copy",
       typeof copyId === "string" && existsSync(projectDir(copyId)),
       JSON.stringify(dup.payload),
     );

@@ -262,7 +262,10 @@ constraint).
 
 The tool contract is authored once in **`src/contract/catalog.json`**. It contains schemas,
 descriptions, app/MCP surfaces, withdrawal, lifecycle effects, provider variants and effect metadata.
-Handlers register against these definitions; MCP-only `manage_project` is part of the same source.
+Handlers register against these definitions. A tool merged into another stays named in `removed_tools`
+and `replaced_tools` (the five project tools became `manage_project`, offered in the app and over MCP):
+a call by its old name, from a saved chat or an older script, is refused with the catalog's reply,
+which names the tool and action to call instead.
 
 - **`npm run codegen`** derives `identity.json` and the sibling backend's trusted
   `src/akaru/turn/tools/generated/catalog.json` plus immutable hash-named snapshots. It never

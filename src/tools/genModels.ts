@@ -1,8 +1,9 @@
 // AI generation model catalog (client-side). Ported from the server's
 // generation.py (IMAGE_MODELS / VIDEO_MODELS) + audio.py (TTS/music + voices).
 // The client owns model selection + validation now; the thin /ai/generate/*
-// proxies just make the authed provider call. Keep in sync with the server's
-// spec-only enums in v4/tools/definitions.py (the tool schemas the model sees).
+// proxies just make the authed provider call. The agent reads these models from
+// list_models (the tool texts name none); the server prices and admits the same
+// ones (config/model_catalog.json there, genModels.server.conformance.test.ts here).
 
 export interface GenModel {
   id: string;
@@ -480,8 +481,8 @@ export const TTS_LANGUAGES: string[] = [
   "ur",
 ];
 export const DEFAULT_VOICE = "Charon";
-/** The model of each kind a call uses when it names none. The image default is GPT Image 2.5 Sunburst until 2.6 Sunburst is
- *  deployed and priced (the scrum master, 23 Dec: one line of data); the video default is Gemini Omni 1.2 Flash. */
+/** The model of each kind a call uses when it names none. The server has no default for a picture or a video: changing one
+ *  is this line, and it reaches people with an app release. */
 export const DEFAULTS = {
   image: "gpt-image-2.5-sunburst",
   video: "gemini-omni-1.2-flash",
@@ -568,10 +569,7 @@ export function audioModelsInfo(category?: string): Record<string, unknown>[] {
 
 /** The models of one kind with its default first, so a caller reading from the top meets it first. */
 function defaultFirst<T extends { id: string }>(models: T[], defaultId: string): T[] {
-  return [
-    ...models.filter((m) => m.id === defaultId),
-    ...models.filter((m) => m.id !== defaultId),
-  ];
+  return [...models.filter((m) => m.id === defaultId), ...models.filter((m) => m.id !== defaultId)];
 }
 
 /** list_models' reply (ports list_models_tool), for the app's tool and the eval stand-in alike. `canvas` is the open

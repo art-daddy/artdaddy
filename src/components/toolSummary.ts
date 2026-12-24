@@ -224,6 +224,7 @@ const PHRASES: Record<string, Phrase> = {
     ing: "Checking the project",
     done: (_a, r) => `Checked the project${s(r.name) ? ` ${quoted(r.name)}` : ""}`,
   },
+  // A chat saved before manage_project replaced it holds calls by this name.
   list_projects: {
     bare: "list projects",
     ing: "Listing projects",
@@ -385,6 +386,33 @@ const PHRASES: Record<string, Phrase> = {
   },
 
   // ── projects ──
+  manage_project: {
+    bare: "work on your projects",
+    ing: "Working on your projects",
+    // The app's replies carry `name`; over MCP a create says `created` and an open `opened`.
+    done: (a, r) => {
+      const named = quoted(r.name ?? a.name);
+      switch (a.action) {
+        case "list":
+          return `Listed ${plural(count(r, ["projects"]), "project")}`;
+        case "current":
+          return s(r.name)
+            ? `Checked the open project, ${quoted(r.name)}`
+            : "Checked the open project";
+        case "open":
+          return `Found ${quoted(r.name ?? a.project_id) || "the project"} in your projects`;
+        case "create":
+          return `Created ${named || "a project"}`;
+        case "rename":
+          return named ? `Renamed the project to ${named}` : "Renamed the project";
+        case "duplicate":
+          return named ? `Duplicated the project as ${named}` : "Duplicated the project";
+        default:
+          return "Worked on your projects";
+      }
+    },
+  },
+  // A chat saved before manage_project replaced them holds calls by these four names.
   new_project: {
     bare: "create a project",
     ing: "Creating a project",

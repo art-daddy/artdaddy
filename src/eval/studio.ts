@@ -34,6 +34,7 @@ import { isSafeProjectId } from "../tools/dataRoot";
 import { projectNotFound, projectRefProblem, refuseProjectRef } from "../tools/projectRef";
 import { slimMetadata } from "../tools/net";
 import { resolveRenderPlan } from "../timeline/renderPlan";
+import { newProjectCanvas } from "../timeline/canvas";
 import type { Timeline } from "../timeline/model";
 import { kindOf } from "../media/formats";
 import { isWebUrl } from "../../scripts/webUrl.mjs";
@@ -361,7 +362,7 @@ function studioProjectNamed(
   return project ?? refuseProjectRef(tool, projectNotFound(ref));
 }
 
-/** rename_project's and duplicate_project's: the project named, or the open one when none is. */
+/** rename's and duplicate's project: the one named, or the open one when none is. */
 function studioProjectOrOpen(
   state: StudioState,
   tool: string,
@@ -371,18 +372,29 @@ function studioProjectOrOpen(
   return studioProjectNamed(state, tool, String(project).trim());
 }
 
-/** manage_project, the tool the app answers itself over MCP (mcp/bridge.ts), over the stand-ins'
- *  projects, in the app's reply shapes. A runner that serves the studio cases over MCP answers
- *  `list`, `current`, `open` and `create` with this, so the door, list_projects and open_project tell one
- *  story: the host knew only the open project, and refused to open the Teaser that list_projects
- *  had just listed. Null for an action it does not have. A successful open switches the project `current` reports,
- *  and is recorded in `opened`; `create` makes a new project under an id of its own and opens it, as the app's does
- *  (the host used to refuse it: art-daddy/backlog#406). */
+/** An id of its own for a project the stand-ins make, as the store gives each new project one. */
+function newStudioProjectId(state: StudioState, name: string): string {
+  const taken = new Set(projectsNow(state).map((p) => p.id));
+  const base = `proj_${name.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`;
+  let id = base;
+  for (let n = 2; taken.has(id); n++) id = `${base}_${n}`;
+  return id;
+}
+
+/** manage_project as the app's MCP door answers it (mcp/bridge.ts manageProject), over the stand-ins' projects, in
+ *  the door's reply shapes and words. A runner that serves the studio cases over MCP answers the tool with this, so the
+ *  door and the stand-ins tell one story: the host once knew only the open project, and refused to open the Teaser the
+ *  list had just shown. As over MCP, `open` and `create` switch the project `current` reports (recorded in `opened`;
+ *  `create` used to be refused here: art-daddy/backlog#406), and `rename` and `duplicate` never switch. A project is
+ *  named by `project_id`, or by `id`, the name the door still takes from sessions written before. Null for an action
+ *  the door does not have. */
 export function studioManageProject(
   state: StudioState,
   args: Record<string, unknown>,
 ): { ok: boolean; reply: Record<string, unknown> | string } | null {
   const action = String(args.action ?? "");
+  const named = args.project_id ?? args.id;
+  const ref = named === undefined || named === null ? "" : String(named).trim();
   if (action === "list") {
     const all = projectsNow(state);
     const projects = all.map((p) => ({ id: p.id, name: p.name }));
@@ -395,21 +407,56 @@ export function studioManageProject(
   if (action === "create") {
     const name = String(args.name ?? "").trim();
     if (!name) return { ok: false, reply: "create requires 'name'" };
-    const taken = new Set(projectsNow(state).map((p) => p.id));
-    const base = `proj_${name.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`;
-    let id = base;
-    for (let n = 2; taken.has(id); n++) id = `${base}_${n}`;
+    const canvas = newProjectCanvas(args);
+    if ("error" in canvas) return { ok: false, reply: canvas.error };
+    const id = newStudioProjectId(state, name);
     state.projects.push({ id, name });
     state.opened.push(id);
     return { ok: true, reply: { created: id, name, ready: true } };
   }
+  if (action === "rename") {
+    const name = String(args.name ?? "").trim();
+    if (!name) return { ok: false, reply: "rename requires 'name'" };
+    const project = studioProjectOrOpen(state, "manage_project", ref);
+    if ("error" in project) return { ok: false, reply: project.error };
+    state.projects.push({ id: project.id, name });
+    return { ok: true, reply: { renamed: project.id, name } };
+  }
+  if (action === "duplicate") {
+    const source = studioProjectOrOpen(state, "manage_project", ref);
+    if ("error" in source) return { ok: false, reply: source.error };
+    const name = String(args.name ?? "").trim() || `${source.name} copy`;
+    const id = newStudioProjectId(state, name);
+    state.projects.push({ id, name });
+    return {
+      ok: true,
+      reply: {
+        created: id,
+        name,
+        copied_from: source.id,
+        note: `Saved a copy of "${source.name}" as "${name}", a separate project in the project list. Nothing switched: the open project is still "${activeProject(state).name}".`,
+      },
+    };
+  }
   if (action !== "open") return null;
-  const id = String(args.id ?? "");
-  if (!id) return { ok: false, reply: "open requires 'id' (from action='list')" };
-  if (!projectsNow(state).some((p) => p.id === id))
-    return { ok: false, reply: { opened: id, ready: false, reason: "no such project" } };
-  state.opened.push(id);
-  return { ok: true, reply: { opened: id, ready: true } };
+  if (!ref) return { ok: false, reply: "open requires 'project_id' (from action='list')" };
+  const problem = projectRefProblem(ref, isSafeProjectId);
+  if (problem) return { ok: false, reply: refuseProjectRef("manage_project", problem).error };
+  // The door does not look an id up before it switches: one no project has never finishes opening, and is told so.
+  if (!projectsNow(state).some((p) => p.id === ref))
+    return {
+      ok: false,
+      reply: {
+        opened: ref,
+        ready: false,
+        reason:
+          "the project did not finish opening, so it cannot be edited yet and the previously active project is still the one that will receive writes",
+        remedy:
+          "call manage_project action='current' to see what is actually active, then action='open' again. If the app shows 'already open somewhere else', close it there first.",
+      },
+    };
+  state.opened.push(ref);
+  return { ok: true, reply: { opened: ref, ready: true } };
 }
 
 /** The one URL the research stubs know about, and what they say about it. */
@@ -648,7 +695,8 @@ export function studioImageCall(
       ok: false,
       error: `${m.id} resolution must be one of ${JSON.stringify(m.resolutions)}`,
     };
-  // A call that names no aspect ratio is sent with one the model makes, whatever the project's shape.
+  // A call that names no aspect ratio is sent with the model's own nearest the project's, so only one the call names
+  // can be refused.
   const aspect = callAspect(m, args.aspect_ratio);
   if (aspect && !m.aspect_ratios.includes(aspect))
     return {
@@ -1310,65 +1358,83 @@ export function registerStudioStubs(
   });
 
   // ── project lifecycle ─────────────────────────────────────────────────────
-  registry.register("list_projects", async () => ({
-    ok: true,
-    active_project_id: activeProject(state).id,
-    projects: projectsNow(state),
-  }));
-
-  registry.register("new_project", async (args) => {
-    const a = (args ?? {}) as Record<string, unknown>;
-    const name = str(a.name, "Untitled");
-    const id = `proj_${name.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`;
-    state.projects.push({ id, name });
-    return {
+  // manage_project as the app answers it (tools/project.ts manageProjectTool): a chat runs inside its project, and no
+  // action switches it. Over MCP the door answers the tool itself, which is studioManageProject above.
+  const projectActions: Readonly<
+    Record<string, (a: Record<string, unknown>) => Record<string, unknown>>
+  > = {
+    list: () => ({
       ok: true,
-      id,
-      name,
-      canvas: { width: num(a.width, 1080), height: num(a.height, 1920), fps: num(a.fps, 30) },
-      note: `Created "${name}". This does NOT switch you or the user's screen: your tools keep acting on "${activeProject(state).name}". Tell the user the new project is in their project list. (Over MCP, manage_project {action:'open', id} switches.)`,
-    };
-  });
-
-  // As the real tool: a project by the id list_projects gives, never a folder, and only one the list
-  // holds, each refusal in the real tool's words. It used to answer for any id, naming an unknown one
-  // "Current cut", and later took a folder path ending in an id, which the real tool now refuses.
-  registry.register("open_project", async (args) => {
+      active_project_id: activeProject(state).id,
+      projects: projectsNow(state),
+    }),
+    current: () => {
+      const active = activeProject(state);
+      return { ok: true, project_id: active.id, name: active.name };
+    },
+    // As the real tool: a project by the id 'list' gives, never a folder, and only one the list holds, each refusal
+    // in the real tool's words. It used to answer for any id, naming an unknown one "Current cut", and later took a
+    // folder path ending in an id, which the real tool refuses.
+    open: (a) => {
+      const project = studioProjectNamed(state, "manage_project", str(a.project_id).trim());
+      if ("error" in project) return project;
+      return {
+        ok: true,
+        id: project.id,
+        name: project.name,
+        note: `"${project.name}" is in the user's project list (File > Open Project). This does NOT switch you or the user's screen: your tools keep acting on "${activeProject(state).name}". Tell the user to open it from their project list.`,
+      };
+    },
+    // The real tool's canvas (timeline/canvas.ts newProjectCanvas): the shape asked for, 9:16 when none is, and a
+    // shape it does not know refused. It used to make 1080x1920 whatever was asked.
+    create: (a) => {
+      const name = str(a.name).trim();
+      if (!name) return { ok: false, error: "name is required" };
+      const canvas = newProjectCanvas(a);
+      if ("error" in canvas) return { ok: false, error: canvas.error };
+      const id = newStudioProjectId(state, name);
+      state.projects.push({ id, name });
+      return {
+        ok: true,
+        id,
+        name,
+        canvas: { width: canvas.width, height: canvas.height, fps: canvas.fps },
+        note: `Created "${name}". This does NOT switch you or the user's screen: your tools keep acting on "${activeProject(state).name}". Tell the user the new project is in their project list.`,
+      };
+    },
+    rename: (a) => {
+      const name = str(a.name).trim();
+      if (!name) return { ok: false, error: "name is required" };
+      const project = studioProjectOrOpen(state, "manage_project", a.project_id);
+      if ("error" in project) return project;
+      state.projects.push({ id: project.id, name });
+      return { ok: true, id: project.id, name };
+    },
+    duplicate: (a) => {
+      const source = studioProjectOrOpen(state, "manage_project", a.project_id);
+      if ("error" in source) return source;
+      const name = str(a.name).trim() || `${source.name} copy`;
+      const id = newStudioProjectId(state, name);
+      const current = activeProject(state).name;
+      state.projects.push({ id, name });
+      // The real tool's reply: no path, which no tool takes for a project.
+      return {
+        ok: true,
+        id,
+        name,
+        note: `Saved a copy of "${source.name}" as "${name}". You are still editing "${current}": your tools keep acting on it and the user's screen stays on it. The copy is a separate project in the user's project list.`,
+      };
+    },
+  };
+  registry.register("manage_project", async (args) => {
     const a = (args ?? {}) as Record<string, unknown>;
-    const project = studioProjectNamed(state, "open_project", str(a.project_id).trim());
-    if ("error" in project) return project;
-    return {
-      ok: true,
-      id: project.id,
-      name: project.name,
-      note: `"${project.name}" is in the user's project list (File > Open Project). This does NOT switch you or the user's screen: your tools keep acting on "${activeProject(state).name}". (Over MCP, manage_project {action:'open', id} switches.)`,
-    };
-  });
-
-  registry.register("rename_project", async (args) => {
-    const a = (args ?? {}) as Record<string, unknown>;
-    const name = str(a.name, "Renamed");
-    const project = studioProjectOrOpen(state, "rename_project", a.project_id);
-    if ("error" in project) return project;
-    state.projects.push({ id: project.id, name });
-    return { ok: true, id: project.id, name };
-  });
-
-  registry.register("duplicate_project", async (args) => {
-    const a = (args ?? {}) as Record<string, unknown>;
-    const source = studioProjectOrOpen(state, "duplicate_project", a.project_id);
-    if ("error" in source) return source;
-    const name = str(a.name, `${source.name} copy`);
-    const id = `proj_${name.replace(/[^a-z0-9]+/gi, "_").toLowerCase()}`;
-    const current = activeProject(state).name;
-    state.projects.push({ id, name });
-    // The real tool's reply: no path, which no tool takes for a project.
-    return {
-      ok: true,
-      id,
-      name,
-      note: `Saved a copy of "${source.name}" as "${name}". You are still editing "${current}": your tools keep acting on it and the user's screen stays on it. The copy is a separate project in the user's project list.`,
-    };
+    const action = str(a.action);
+    if (!Object.hasOwn(projectActions, action))
+      return {
+        ok: false,
+        error: `unknown action '${action}': use one of ${Object.keys(projectActions).join(", ")}. Nothing was done.`,
+      };
+    return projectActions[action](a);
   });
 
   // One library for the whole run, as the app keeps one catalog: a write changes what a later read

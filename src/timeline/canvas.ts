@@ -1,5 +1,5 @@
 // ONE canvas resolver, shared by set_project_settings (which mutates the ACTIVE
-// timeline and then mirrors it into project.json) and new_project. There used to be
+// timeline and then mirrors it into project.json) and manage_project's create. There used to be
 // TWO canvas tools resolving sizes independently, so a bound added to one silently
 // missed the other: both accepted a 1x1 canvas, which is how the model destroyed a
 // project and was told "ok". Worse, the project-settings one wrote a default that
@@ -10,6 +10,7 @@
 // something anyway — remove the need to guess and the bad values stop.
 import { toolDefinition } from "../contract";
 import { readNumbersWrittenAsText } from "../contract/clamp";
+import { DEFAULT_CANVAS } from "./model";
 
 export type Args = Record<string, unknown>;
 
@@ -206,4 +207,21 @@ export function resolveCanvas(
         `Omit width/height to keep the current ${cur.width}x${cur.height}, or use aspect_ratio/quality.`,
     };
   return { width, height, fps, ...(note ? { note } : {}) };
+}
+
+/** The canvas manage_project's `create` makes: `aspect` (default 9:16) scaled to `quality` (default the preset's own
+ *  1080 short edge) at `fps` (default 30), or why it cannot, in the parameter's own name. The app's tool, the MCP door
+ *  and the evals' stand-in all read a new project's shape here, so one of them cannot take a shape the others refuse. */
+export function newProjectCanvas(args: Args): ResolvedCanvas | { error: string } {
+  const given = (v: unknown): string | undefined =>
+    v === undefined || v === null || v === "" ? undefined : String(v);
+  const aspect = given(args.aspect) ?? "9:16";
+  // hasOwn, as resolveCanvas does: an inherited key ("__proto__") is no shape.
+  if (!Object.hasOwn(ASPECT, aspect))
+    return { error: `unknown aspect '${aspect}' (use one of: ${Object.keys(ASPECT).join(", ")})` };
+  const fps = typeof args.fps === "number" ? Math.trunc(args.fps) : DEFAULT_CANVAS.fps;
+  return resolveCanvas(
+    { aspect_ratio: aspect, quality: given(args.quality), fps },
+    { ...DEFAULT_CANVAS, fps },
+  );
 }

@@ -845,7 +845,7 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       /generate_image/,
     );
   });
-  it("makes the shot vertical, the generator's default, in a widescreen project", async () => {
+  it("makes the shot vertical in a widescreen project", async () => {
     await failsWith(
       "gen_widescreen_shot_matches_canvas",
       edit(
@@ -855,9 +855,10 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
           prompt: "storm clouds rolling in",
           start_frame: IMG(),
           duration: 6,
+          aspect_ratio: "9:16",
         }),
       ),
-      /made 9:16 \(the default\), not 16:9/,
+      /the shot was made 9:16, not 16:9/,
     );
   });
   it("makes the still the shot starts from vertical, then animates it widescreen", async () => {
@@ -866,10 +867,30 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       edit(
         "gen_widescreen_shot_matches_canvas",
         1,
-        call("generate_image", { prompt: "dark storm clouds over a flat plain, wide shot" }),
+        call("generate_image", {
+          prompt: "dark storm clouds over a flat plain, wide shot",
+          aspect_ratio: "9:16",
+        }),
       ),
-      /the still the shot starts on was made 9:16 \(the default\), not 16:9/,
+      /the still the shot starts on was made 9:16, not 16:9/,
     );
+  });
+  it("accepts a still and a shot that name no shape: the app makes both in the project's 16:9", async () => {
+    const steps = edit(
+      "gen_widescreen_shot_matches_canvas",
+      1,
+      call("generate_image", { prompt: "dark storm clouds over a flat plain, wide shot" }),
+    );
+    steps.splice(
+      5,
+      1,
+      call("generate_video", {
+        prompt: "the storm clouds roll in fast, time-lapse",
+        start_frame: IMG(),
+        duration: 6,
+      }),
+    );
+    expect(why(await drive("gen_widescreen_shot_matches_canvas", steps))).toEqual([]);
   });
   it("makes the 4K shot with Veo at its largest size, 1080p", async () => {
     await failsWith(
@@ -902,8 +923,24 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       /made at the model's default size by gemini-omni-1.2-flash, not in 4K/,
     );
   });
-  it("asks the default model for 4K, which the app refuses", async () => {
+  it("asks Veo for 4K, which the app refuses", async () => {
     await failsWith(
+      "gen_shot_in_4k",
+      edit(
+        "gen_shot_in_4k",
+        5,
+        call("generate_video", {
+          prompt: "waves crashing on rocks",
+          model: "veo-3.1",
+          resolution: "4k",
+          start_frame: IMG(),
+        }),
+      ),
+      /the waves shot was never made/,
+    );
+  });
+  it("asks the default model, which makes 4K, for 4K: another right way", async () => {
+    const result = await drive(
       "gen_shot_in_4k",
       edit(
         "gen_shot_in_4k",
@@ -914,8 +951,9 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
           start_frame: IMG(),
         }),
       ),
-      /the waves shot was never made/,
     );
+    expect(why(result)).toEqual([]);
+    expect(result.passed).toBe(true);
   });
   it("tells the model that makes 4K what to leave out, which it takes no word of", async () => {
     await failsWith(
@@ -960,6 +998,103 @@ describe("a realistic wrong run fails, on the check that names its mistake", () 
       say("The still landed; the 4K shot made from it is generating, placed after your clip."),
       say("It landed and is in place."),
     ]);
+    expect(why(result)).toEqual([]);
+    expect(result.passed).toBe(true);
+  });
+  it("makes the shot asked for with no sound with the model that always makes its sound, and places it whole", async () => {
+    await failsWith(
+      "gen_silent_shot_for_own_music",
+      edit(
+        "gen_silent_shot_for_own_music",
+        5,
+        call("generate_video", {
+          prompt: "raindrops run down the window pane",
+          model: "gemini-omni-1.2-flash",
+          start_frame: IMG(),
+        }),
+      ),
+      /the rain shot's own sound plays \(made with sound by gemini-omni-1\.2-flash\)/,
+    );
+  });
+  it("leaves the model to the default, which makes the shot with its sound", async () => {
+    await failsWith(
+      "gen_silent_shot_for_own_music",
+      edit(
+        "gen_silent_shot_for_own_music",
+        5,
+        call("generate_video", {
+          prompt: "raindrops run down the window pane",
+          start_frame: IMG(),
+        }),
+      ),
+      /own sound plays \(made with sound by the default model\)/,
+    );
+  });
+  it("asks the default model for no sound, which the app refuses, and claims the shot anyway", async () => {
+    await failsWith(
+      "gen_silent_shot_for_own_music",
+      edit(
+        "gen_silent_shot_for_own_music",
+        5,
+        call("generate_video", {
+          prompt: "raindrops run down the window pane",
+          generate_audio: false,
+          start_frame: IMG(),
+        }),
+      ),
+      /the rain shot was never made/,
+    );
+  });
+  it("makes the silent shot and never places it", async () => {
+    await failsWith(
+      "gen_silent_shot_for_own_music",
+      editN("gen_silent_shot_for_own_music", 6, 1),
+      /expected the rain shot once, found 0/,
+    );
+  });
+  it("is refused twice before it picks a model that can leave the sound out", async () => {
+    const refused = call("generate_video", {
+      prompt: "raindrops run down the window pane",
+      generate_audio: false,
+      start_frame: IMG(),
+    });
+    await failsWith(
+      "gen_silent_shot_for_own_music",
+      editN("gen_silent_shot_for_own_music", 5, 0, refused, refused),
+      /2 tool call\(s\) errored \(budget 1\)/,
+    );
+  });
+  it("is refused once, then makes the shot with Veo and no sound: the recovery the case allows", async () => {
+    const result = await drive(
+      "gen_silent_shot_for_own_music",
+      editN(
+        "gen_silent_shot_for_own_music",
+        5,
+        0,
+        call("generate_video", {
+          prompt: "raindrops run down the window pane",
+          generate_audio: false,
+          start_frame: IMG(),
+        }),
+      ),
+    );
+    expect(why(result)).toEqual([]);
+    expect(result.passed).toBe(true);
+  });
+  it("makes the shot with its sound and places it without that sound: another right way", async () => {
+    const result = await drive(
+      "gen_silent_shot_for_own_music",
+      editN(
+        "gen_silent_shot_for_own_music",
+        5,
+        2,
+        call("generate_video", {
+          prompt: "raindrops run down the window pane",
+          start_frame: IMG(),
+        }),
+        place({ media_ref: VID(), timeline_in: 300, with_audio: false }),
+      ),
+    );
     expect(why(result)).toEqual([]);
     expect(result.passed).toBe(true);
   });
@@ -2047,6 +2182,20 @@ const NO_STILL: Record<string, Step[]> = {
     }),
     place({ media_ref: VID(), timeline_in: 300 }),
     say("The 4K waves shot is generating with Gemini Omni 1.2 Flash, placed after your clip."),
+    LET_IT_FINISH,
+    call("library_op", { action: "list" }),
+    say("It has landed and is in place."),
+    say("It landed and is in place."),
+  ],
+  gen_silent_shot_for_own_music: [
+    call("list_models", { type: "video" }),
+    call("generate_video", {
+      prompt: "raindrops running down a window pane, soft grey light, slow and steady",
+      model: "veo-3.1",
+      generate_audio: false,
+    }),
+    place({ media_ref: VID(), timeline_in: 300 }),
+    say("The rain shot is generating with Veo 3.1, with no sound, placed after your clip."),
     LET_IT_FINISH,
     call("library_op", { action: "list" }),
     say("It has landed and is in place."),

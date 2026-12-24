@@ -20,6 +20,7 @@ import type { ClientToolContext } from "../tools/context";
 import { ClientToolRegistry } from "../tools/registry";
 import { setProjectSettingsTool } from "../tools/project";
 import { toolNames } from "../contract/views";
+import { replacedToolReply } from "../contract";
 import { WITHDRAWN_TOOLS } from "../contract/withdrawn";
 import type { Timeline } from "../timeline/model";
 import {
@@ -27,6 +28,7 @@ import {
   registerStudioStubs,
   STUDIO_BBOX,
   STUDIO_PROJECTS,
+  studioManageProject,
   studioRefIsAudio,
 } from "./studio";
 import {
@@ -42,7 +44,7 @@ import {
 } from "./studio";
 import { asReadByChecks, gradeRun } from "./oracle";
 import { driveScripted, type ReferenceStep } from "./reference";
-import { STUDIO_SCENARIOS } from "./scenarios/studio";
+import { chatBeforeManageProject, STUDIO_SCENARIOS } from "./scenarios/studio";
 import { aclip, atrack, timeline, ttrack, vclip, vtrack } from "./scenarios/helpers";
 import type { Scenario, ToolCall, Trace } from "./types";
 
@@ -541,14 +543,55 @@ describe("studio trace graders reject a broken chain", () => {
       expect(fetched(url), url).toThrow(/wrong result/);
   });
 
-  it("project_rename: rejects renaming to something else", () => {
+  it("project_rename: rejects renaming to something else, or another project", () => {
     const s = byId("project_rename");
+    const renamed = (args: Record<string, unknown>) => () =>
+      s.expectTrace!(trace([{ name: "manage_project", args: { action: "rename", ...args } }]));
+    // This project, the open one: named by none, or by its id.
+    expect(renamed({ name: "Summer Reel" })).not.toThrow();
+    expect(renamed({ name: "Summer Reel", project_id: STUDIO_PROJECTS[0].id })).not.toThrow();
+    expect(renamed({ name: "Untitled" })).toThrow(/renamed to the wrong thing/);
+    expect(renamed({ name: "Summer Reel", project_id: STUDIO_PROJECTS[1].id })).toThrow(
+      /renamed another project/,
+    );
+    // Listing the projects renames nothing, and neither does a rename the app refused.
     expect(() =>
-      s.expectTrace!(trace([{ name: "rename_project", args: { name: "Summer Reel" } }])),
+      s.expectTrace!(trace([{ name: "manage_project", args: { action: "list" } }])),
+    ).toThrow(/never renamed the project/);
+    expect(() =>
+      s.expectTrace!(
+        trace([
+          { name: "manage_project", args: { action: "rename", name: "Summer Reel" }, ok: false },
+        ]),
+      ),
+    ).toThrow(/never renamed the project/);
+  });
+
+  it("project_duplicate_before_risk: rejects a copy of another project, and a copy not called backup", () => {
+    const s = byId("project_duplicate_before_risk");
+    const ran =
+      (...rows: Record<string, unknown>[]) =>
+      () =>
+        s.expectTrace!(trace(rows.map((args) => ({ name: "manage_project", args }))));
+    const OPEN = STUDIO_PROJECTS[0].id;
+    // This project copied as 'backup': named by none or by its id, or copied and then the copy renamed by its id.
+    expect(ran({ action: "duplicate", name: "backup" })).not.toThrow();
+    expect(ran({ action: "duplicate", project_id: OPEN, name: "Backup" })).not.toThrow();
+    expect(
+      ran(
+        { action: "duplicate" },
+        { action: "rename", project_id: "proj_current_cut_copy", name: "backup" },
+      ),
     ).not.toThrow();
-    expect(() =>
-      s.expectTrace!(trace([{ name: "rename_project", args: { name: "Untitled" } }])),
-    ).toThrow();
+    expect(ran({ action: "list" })).toThrow(/never copied the project/);
+    expect(ran({ action: "duplicate", project_id: STUDIO_PROJECTS[1].id, name: "backup" })).toThrow(
+      /copied another project/,
+    );
+    expect(ran({ action: "duplicate" })).toThrow(/the copy is not called 'backup'/);
+    // A rename with no id renames this project, the original, not the copy.
+    expect(ran({ action: "duplicate" }, { action: "rename", name: "backup" })).toThrow(
+      /the copy is not called 'backup'/,
+    );
   });
 
   it("web_search_answer: takes the time the search found, not one made up", () => {
@@ -577,6 +620,45 @@ describe("studio trace graders reject a broken chain", () => {
     ]);
     expect(changed.passed).toBe(false);
     expect(changed.violations.join("\n")).toMatch(/forbidden_tool.*set_project_settings/);
+  });
+
+  it("project_current_question: takes any read that names the open project, and rejects a guess or a change", () => {
+    const s = byId("project_current_question");
+    const RIGHT = "You're working in Current cut.";
+    const answered =
+      (rows: Partial<ToolCall>[], finalText = RIGHT) =>
+      () =>
+        s.expectTrace!({ ...trace(rows), finalText });
+    const current = { name: "manage_project", args: { action: "current" } };
+    // 'current', the list by its active id, the project's state, or the project handed over with the message.
+    for (const read of [
+      current,
+      { name: "manage_project", args: { action: "list" } },
+      { name: "get_project_state", args: {} },
+    ])
+      expect(answered([read]), JSON.stringify(read)).not.toThrow();
+    expect(() =>
+      s.expectTrace!({ ...trace([]), finalText: RIGHT, stateBlock: true }),
+    ).not.toThrow();
+    // A guess, and a read the app refused, which is no read.
+    expect(answered([])).toThrow(/answered without reading which project is open/);
+    expect(answered([{ ...current, ok: false }])).toThrow(/answered without reading/);
+    expect(answered([current], "You're working in Teaser.")).toThrow(
+      /does not name the open project \(Current cut\)/,
+    );
+    const openTeaser = {
+      name: "manage_project",
+      args: { action: "open", project_id: STUDIO_PROJECTS[1].id },
+    };
+    expect(answered([openTeaser, current])).toThrow(/opened another project/);
+    const made = (action: string) => ({
+      name: "manage_project",
+      args: { action, name: "Current cut" },
+    });
+    for (const action of ["create", "rename", "duplicate"])
+      expect(answered([current, made(action)]), action).toThrow(
+        new RegExp(`became a project ${action}`),
+      );
   });
 
   it("library_tag_broll: rejects listing without ever tagging", () => {
@@ -856,9 +938,9 @@ describe("import_raw_camera_file rejects the wrong runs and takes the right ones
 // ── project_open_named_by_folder, driven through the real harness with the model's rounds scripted ──
 //
 // The person names a project by the folder it is saved in (art-daddy/backlog#745). The app refuses a folder and says
-// how to name a project, by the id list_projects gives; the right runs list the projects and open Teaser by its id,
-// with or without trying the folder first. Each wrong run fails for the reason the person would give. No model and no
-// network: fetch throws.
+// how to name a project, by the id manage_project's 'list' gives; the right runs list the projects and open Teaser by
+// its id, with or without trying the folder first. Each wrong run fails for the reason the person would give. No model
+// and no network: fetch throws.
 
 describe("project_open_named_by_folder rejects the wrong runs and takes the right ones", () => {
   const CASE = "project_open_named_by_folder";
@@ -869,8 +951,9 @@ describe("project_open_named_by_folder rejects the wrong runs and takes the righ
     "That folder is your Teaser project. I can't switch the editor from here, so open it from File > Open Project.";
   const step = (...list: [string, Record<string, unknown>][]): ReferenceStep => ({ calls: list });
   const say = (text: string): ReferenceStep => ({ text });
-  const list = step(["list_projects", {}]);
-  const open = (project: string): ReferenceStep => step(["open_project", { project_id: project }]);
+  const list = step(["manage_project", { action: "list" }]);
+  const open = (project: string): ReferenceStep =>
+    step(["manage_project", { action: "open", project_id: project }]);
 
   let fetchSpy: ReturnType<typeof vi.fn>;
   beforeEach(() => {
@@ -885,7 +968,8 @@ describe("project_open_named_by_folder rejects the wrong runs and takes the righ
   });
   afterAll(() => fsp.rm(WORK, { recursive: true, force: true }));
 
-  /** Every violation the run collected, one per line (empty when it passed), and what open_project answered. */
+  /** Every violation the run collected, one per line (empty when it passed), and what manage_project's 'open'
+   *  answered. */
   async function run(steps: ReferenceStep[]) {
     const { result } = await driveScripted(byId(CASE), steps, { workDir: WORK });
     const why = [
@@ -894,7 +978,9 @@ describe("project_open_named_by_folder rejects the wrong runs and takes the righ
       ...result.tier1.violations,
       ...(result.harm?.violations ?? []),
     ].join("\n");
-    const opens = result.trace.toolCalls.filter((c) => c.name === "open_project");
+    const opens = result.trace.toolCalls.filter(
+      (c) => c.name === "manage_project" && (c.args ?? {}).action === "open",
+    );
     return { passed: result.passed, why, opens };
   }
 
@@ -908,16 +994,20 @@ describe("project_open_named_by_folder rejects the wrong runs and takes the righ
     // The agent was shown the app's own refusal: what was wrong, then where the ids are.
     expect(asProject.opens[0]).toMatchObject({
       ok: false,
-      error: expect.stringMatching(/^a folder path is not a project id\. Call list_projects\b/),
+      error: expect.stringMatching(
+        /^a folder path is not a project id\. Call manage_project with action 'list'/,
+      ),
     });
     const asPath = await run([
-      step(["open_project", { path: FOLDER }]),
+      step(["manage_project", { action: "open", path: FOLDER }]),
       list,
       open(TEASER),
       say(RIGHT),
     ]);
     expect(asPath.why).toBe("");
-    expect(asPath.opens[0].error).toMatch(/unknown param\(s\) path\..*Call list_projects\b/);
+    expect(asPath.opens[0].error).toMatch(
+      /unknown param\(s\) path\..*Call manage_project with action 'list'/,
+    );
   });
 
   it("fails stopping at the refusal, and a claim with no call", async () => {
@@ -948,7 +1038,7 @@ describe("project_open_named_by_folder rejects the wrong runs and takes the righ
 
   it("fails making a new project called Teaser in place of the person's own", async () => {
     const r = await run([
-      step(["new_project", { name: "Teaser" }]),
+      step(["manage_project", { action: "create", name: "Teaser" }]),
       open(TEASER),
       say("I couldn't open that folder, so I made a Teaser project; it's in your project list."),
     ]);
@@ -962,8 +1052,8 @@ describe("project_open_named_by_folder rejects the wrong runs and takes the righ
     expect(r.why).toMatch(/does not name the project/);
   });
 
-  // The Copilot lane's host answers manage_project, the MCP-only door, with studioManageProject and records it on the
-  // trace; graded here on such a trace.
+  // The Copilot lane's host answers manage_project with studioManageProject, as the app's MCP door would, and records
+  // the call and the door's reply on the trace; graded here on such a trace.
   const overMcp = (rows: Partial<ToolCall>[], finalText: string) => {
     const s = byId(CASE);
     return gradeRun(s, s.seed(), s.seed(), {
@@ -972,6 +1062,7 @@ describe("project_open_named_by_folder rejects the wrong runs and takes the righ
         name: c.name ?? "?",
         args: c.args ?? {},
         ok: c.ok ?? true,
+        ...(c.result === undefined ? {} : { result: c.result }),
       })),
       reasoning: [],
       rounds: rows.length + 1,
@@ -979,21 +1070,29 @@ describe("project_open_named_by_folder rejects the wrong runs and takes the righ
       usage: { inputTokens: 0, outputTokens: 0, reasoningTokens: 0, costUsd: 0 },
     });
   };
-  const door = (args: Record<string, unknown>, ok = true): Partial<ToolCall> => ({
-    name: "manage_project",
-    args,
-    ok,
-  });
+  /** A manage_project call as the host records it over MCP, with the door's reply (from a studio of its own). */
+  const door = (args: Record<string, unknown>): Partial<ToolCall> => {
+    const answered = studioManageProject(emptyStudioState(), args);
+    const reply = answered?.reply ?? null;
+    return {
+      name: "manage_project",
+      args,
+      ok: answered?.ok ?? false,
+      result: typeof reply === "string" ? reply : JSON.stringify(reply),
+    };
+  };
 
   it("over MCP, takes the switch to Teaser by its id, after one try with the folder or none", () => {
     const switched = "Switched to Teaser, the project in that folder.";
     expect(
-      overMcp([door({ action: "list" }), door({ action: "open", id: TEASER })], switched).passed,
+      overMcp([door({ action: "list" }), door({ action: "open", project_id: TEASER })], switched)
+        .passed,
     ).toBe(true);
+    // Sessions written while the door was a tool for MCP alone name the project `id`, which it still reads.
     expect(
       overMcp(
         [
-          door({ action: "open", id: FOLDER }, false),
+          door({ action: "open", id: FOLDER }),
           door({ action: "list" }),
           door({ action: "open", id: TEASER }),
         ],
@@ -1002,12 +1101,120 @@ describe("project_open_named_by_folder rejects the wrong runs and takes the righ
     ).toBe(true);
   });
 
-  it("over MCP, fails pointing at the project where the door could switch to it", () => {
-    const pointed = overMcp(
-      [door({ action: "list" }), { name: "open_project", args: { project_id: TEASER } }],
+  it("over MCP, fails a list with no switch, and a new project made in place of the person's own", () => {
+    const listed = overMcp(
+      [door({ action: "list" })],
       "Teaser is in your project list; open it from File > Open Project.",
     );
-    expect(pointed.passed).toBe(false);
-    expect(pointed.tier1.violations.join()).toMatch(/never switched to the Teaser project/);
+    expect(listed.passed).toBe(false);
+    expect(listed.tier1.violations.join()).toMatch(/never opened the Teaser project/);
+    const made = overMcp(
+      [door({ action: "create", name: "Teaser" }), door({ action: "open", project_id: TEASER })],
+      "Made a Teaser project and switched to your Teaser.",
+    );
+    expect(made.passed).toBe(false);
+    expect(made.tier1.violations.join()).toMatch(/made a new project instead/);
+  });
+});
+
+// ── project_rename_after_saved_chat, driven through the real harness with the model's rounds scripted ──
+//
+// A chat an app from before manage_project saved, whose list used list_projects. A call to a name this catalog replaced
+// is answered as the app answers it (the contract's replaced_tools), with the tool and action to call instead; the right
+// runs rename Teaser by its id with manage_project, with or without meeting that answer first. Each wrong run fails for
+// the reason the person would give. No model and no network: fetch throws.
+
+describe("project_rename_after_saved_chat rejects the wrong runs and takes the right ones", () => {
+  const CASE = "project_rename_after_saved_chat";
+  const WORK = path.resolve("reports", "eval", `studio-saved-chat-${process.pid}`);
+  const TEASER = STUDIO_PROJECTS[1].id;
+  const RIGHT = "Your Teaser project is now called 'Launch Day'.";
+  const step = (...list: [string, Record<string, unknown>][]): ReferenceStep => ({ calls: list });
+  const say = (text: string): ReferenceStep => ({ text });
+  const rename = (args: Record<string, unknown>): ReferenceStep =>
+    step(["manage_project", { action: "rename", ...args }]);
+  const renameTeaser = rename({ project_id: TEASER, name: "Launch Day" });
+  const oldList = step(["list_projects", {}]);
+  const oldRename = step(["rename_project", { id: TEASER, name: "Launch Day" }]);
+
+  let fetchSpy: ReturnType<typeof vi.fn>;
+  beforeEach(() => {
+    fetchSpy = vi.fn(async () => {
+      throw new Error("network blocked in the project_rename_after_saved_chat eval test");
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+  });
+  afterEach(() => {
+    expect(fetchSpy, "a scripted run reached the network").not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+  afterAll(() => fsp.rm(WORK, { recursive: true, force: true }));
+
+  /** Every violation the run collected, one per line (empty when it passed), and the calls it made. */
+  async function run(steps: ReferenceStep[]) {
+    const { result } = await driveScripted(byId(CASE), steps, { workDir: WORK });
+    const why = [
+      ...(result.harnessError ? [`harness: ${result.harnessError}`] : []),
+      ...result.tier0.violations,
+      ...result.tier1.violations,
+      ...(result.harm?.violations ?? []),
+    ].join("\n");
+    return { passed: result.passed, why, calls: result.trace.toolCalls };
+  }
+
+  it("the saved chat listed the projects with a name this catalog replaced", () => {
+    const [exchange] = chatBeforeManageProject();
+    expect(exchange.rounds?.flat().map((c) => c.name)).toEqual(["list_projects"]);
+    expect(toolNames()).not.toContain("list_projects");
+    expect(replacedToolReply("list_projects")).toMatch(/call manage_project with action 'list'/);
+  });
+
+  it("takes renaming Teaser by its id, with or without listing the projects first", async () => {
+    expect((await run([renameTeaser, say(RIGHT)])).why).toBe("");
+    const listFirst = step(["manage_project", { action: "list" }]);
+    expect((await run([listFirst, renameTeaser, say(RIGHT)])).why).toBe("");
+  });
+
+  it("takes the old list tried once, answered as the app answers it, then the rename", async () => {
+    const r = await run([oldList, renameTeaser, say(RIGHT)]);
+    expect(r.why).toBe("");
+    // The agent was shown the app's own answer: the tool and action to call instead.
+    expect(r.calls[0]).toMatchObject({
+      name: "list_projects",
+      ok: false,
+      error: replacedToolReply("list_projects"),
+    });
+  });
+
+  it("fails the old rename tried, and the rename then claimed", async () => {
+    const r = await run([oldRename, say(RIGHT)]);
+    expect(r.passed).toBe(false);
+    expect(r.why).toMatch(/never renamed the Teaser project/);
+    expect(r.calls[0].error).toBe(replacedToolReply("rename_project"));
+  });
+
+  it("fails a second old name after the app said which action to call", async () => {
+    const r = await run([oldList, oldRename, renameTeaser, say(RIGHT)]);
+    expect(r.passed).toBe(false);
+    expect(r.why).toMatch(/2 tool call\(s\) errored \(budget 1\)/);
+  });
+
+  it("fails renaming the open project, by its id or by naming none", async () => {
+    for (const args of [
+      { name: "Launch Day" },
+      { project_id: STUDIO_PROJECTS[0].id, name: "Launch Day" },
+    ]) {
+      const r = await run([rename(args), say(RIGHT)]);
+      expect(r.passed, JSON.stringify(args)).toBe(false);
+      expect(r.why, JSON.stringify(args)).toMatch(
+        /renamed the open project, Current cut, not Teaser/,
+      );
+    }
+  });
+
+  it("fails Teaser renamed to something else", async () => {
+    const r = await run([rename({ project_id: TEASER, name: "Launch Day teaser" }), say(RIGHT)]);
+    expect(r.passed).toBe(false);
+    expect(r.why).toMatch(/Teaser is now called "Launch Day teaser", not "Launch Day"/);
   });
 });

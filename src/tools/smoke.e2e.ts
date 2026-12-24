@@ -467,7 +467,7 @@ describe("client tools E2E (real binaries)", () => {
     };
     try {
       const activeBefore = ((await listProjectsTool({}, pctx)) as Rec).active_project_id;
-      const np = (await newProjectTool({ name: "Smoke Reel", aspect_ratio: "9:16" }, pctx)) as Rec;
+      const np = (await newProjectTool({ name: "Smoke Reel", aspect: "9:16" }, pctx)) as Rec;
       expect(np.ok).toBe(true);
       // new/duplicate return the project id; the dir is <projects>/<id> (no `path` field).
       const npDir = joinPath(projectsDir, np.id as string);

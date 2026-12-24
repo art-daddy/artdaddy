@@ -16,7 +16,7 @@ import { hasSession } from "../api/auth";
 export const PROJECT_NAVIGATION = `
 # Projects
 This session may start with NO project open, and every editing tool acts on the open one.
-Call manage_project with action='list' to see them, then action='open' with an id (or
+Call manage_project with action='list' to see them, then action='open' with its project_id (or
 action='create' with a name). action='current' reports what is open. Do this before reading a
 timeline or making any edit.`.trim();
 

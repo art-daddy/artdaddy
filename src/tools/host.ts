@@ -12,7 +12,7 @@ import type { ProjectStoreAccess } from "./store";
 import { ProjectClosingError, type MutationOrigin } from "../project/MutationGate";
 import { openDocumentById } from "../project/openDocuments";
 import { isJobEffect, toolEffect } from "../contract/effects";
-import { toolByName } from "../contract";
+import { replacedToolReply, toolByName } from "../contract";
 import {
   agentEventContext,
   createToolTrace,
@@ -159,7 +159,8 @@ class ProjectToolHost implements ToolHost {
   ): Promise<unknown> {
     const { signal, origin, exportMode, exportRoute, surface, progress } = options;
     await this.ready;
-    if (!this.has(name)) return { ok: false, error: `unknown agent tool: ${name}` };
+    if (!this.has(name))
+      return { ok: false, error: replacedToolReply(name) ?? `unknown agent tool: ${name}` };
     this.currentOrigin = origin;
     try {
       // Effect classification (single source of truth) decides the mandatory runtime boundary. A

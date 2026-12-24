@@ -31,7 +31,7 @@ interface ServerImageModel {
   max_reference_images: number;
 }
 /** A video model the server prices, and which of a few calls the app may send it the server refuses (`refused`, by name:
- *  `silent`, `negative_prompt`, `frames_<seconds>`, `references`), from the server's own request check. */
+ *  `silent`, `negative_prompt`, `frames_<seconds>`, `references_<count>`), from the server's own request check. */
 interface ServerVideoModel {
   provider: string;
   aspect_ratios: string[];
@@ -52,6 +52,9 @@ const SERVER = process.env.ARTDADDY_SERVER_DIR
   ? resolve(process.env.ARTDADDY_SERVER_DIR)
   : resolve(__dirname, "../../../Akaru");
 
+/** The most reference pictures the app sends with a video, on any model. */
+const MOST_REFERENCES = Math.max(...VIDEO_MODELS.map((m) => m.max_reference_images ?? 0));
+
 // Prints the server's own values; imports only the three modules, which call nothing outside this computer. A video call is
 // put through the server's own request check (ai_pricing.validate_and_clamp), the one that refuses it after the person approved.
 const READ_LIMITS = `
@@ -68,8 +71,9 @@ def refused(k, s):
     calls = {
         "silent": {"generate_audio": False},
         "negative_prompt": {"negative_prompt": "shaky"},
-        "references": {"reference_images": ["vref0", "vref1", "vref2", "vref3", "vref4"], "duration": 8},
     }
+    for n in range(1, ${MOST_REFERENCES} + 1):
+        calls["references_%d" % n] = {"reference_images": ["vref%d" % i for i in range(n)], "duration": 8}
     for d in s.durations:
         calls["frames_%d" % d] = {"start_frame": "start_frame", "end_frame": "end_frame", "duration": d}
     out = []
@@ -207,14 +211,16 @@ describe.skipIf(skip)(
           row.refused.filter((call) => REFUSED_BY_THE_APP.includes(call)).sort(),
           "what the server refuses that the app has to refuse first",
         ).toEqual(appRefuses.sort());
-        // A first and last frame at every length the app offers, and the five references the schema allows (always 8 s).
+        // A first and last frame at every length the app offers, and as many references as the app sends (always 8 s).
         if (m.supports_end_frame)
           for (const seconds of m.durations ?? [])
             expect(row.refused, `a first and last frame at ${seconds} s`).not.toContain(
               `frames_${seconds}`,
             );
         if (m.supports_reference_images)
-          expect(row.refused, "five reference images").not.toContain("references");
+          expect(row.refused, `${m.max_reference_images} reference images`).not.toContain(
+            `references_${m.max_reference_images}`,
+          );
       },
     );
   },

@@ -271,6 +271,33 @@ describe("openToolHost", () => {
     expect(admitted).not.toHaveBeenCalled();
   });
 
+  // manage_project replaced five project tools: a call by an old name (a saved chat, an outside agent's
+  // habit) gets the sentence naming the action to call instead, from either surface, and nothing runs.
+  const REPLACED = [
+    "list_projects",
+    "new_project",
+    "open_project",
+    "rename_project",
+    "duplicate_project",
+  ];
+  it.each(
+    REPLACED.flatMap((name) => [
+      { name, surface: "app" as const },
+      { name, surface: "mcp" as const },
+    ]),
+  )("answers a replaced $name from $surface with what replaced it", async ({ name, surface }) => {
+    const host = openToolHost("p1");
+    expect(host.has(name)).toBe(false);
+    const out = (await host.run(name, { project_id: "p2", name: "x" }, { surface })) as Any;
+    expect(out.ok).toBe(false);
+    expect(out.error).toMatch(
+      new RegExp(
+        `^${name} was replaced: call manage_project with action '[a-z]+'\\. .*Nothing was done\\.$`,
+      ),
+    );
+    expect(toolCtx).toBeNull();
+  });
+
   it("keeps an MCP tool under its bound project without inheriting the chat's labels", async () => {
     setAgentContext({
       surface: "app",

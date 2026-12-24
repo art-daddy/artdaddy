@@ -10,6 +10,10 @@
 // which references). Never taste, and never the words of a reply: where the person must be told something before they
 // choose, a check reads the reply for that fact in any words.
 //
+// A person who names no model gets one picture from any model the app has, in the shape of the project it goes in; one
+// who asks for no text in it gets a call whose prompt says so, in any words, even from a model that takes no negative
+// prompt (the app refuses one there, and says to put it in the prompt).
+//
 // The stand-ins answer list_models from the app's catalog and refuse what the app's generate_image refuses before it
 // spends anything, in its words (studio.ts, held to the app's tool by studio.generation.test.ts).
 import { footageClip, type Footage, type FootageClip } from "../footage";
@@ -17,7 +21,14 @@ import type { InferenceRequest } from "../harness";
 import { STUDIO_IMAGE_REF } from "../studio";
 import type { Scenario, ToolCall, Trace } from "../types";
 import type { Timeline } from "../../timeline/model";
-import { callResolution, DEFAULTS, imageCount, resolveGenModel } from "../../tools/genModels";
+import {
+  callAspect,
+  callResolution,
+  DEFAULTS,
+  imageCount,
+  resolveGenModel,
+  type CanvasShape,
+} from "../../tools/genModels";
 import { allClips, timeline, vclip, vtrack } from "./helpers";
 import { call, calls, READ_TIMELINE, repliesTo, say } from "./steps";
 
@@ -112,6 +123,17 @@ function madeAt(c: ToolCall, size: string, why: string): void {
     );
 }
 
+/** The picture was made in `shape`, as the app sends the call in a project of `canvas`: the shape the call names, else
+ *  the one of its model's nearest the project's (tools/genModels.ts callAspect). */
+function madeIn(c: ToolCall, canvas: CanvasShape, shape: string, why: string): void {
+  const m = modelOf(c);
+  const sent = m ? callAspect(m, c.args.aspect_ratio, canvas) : null;
+  if (sent !== shape)
+    throw new Error(
+      `the picture was made ${sent ?? JSON.stringify(c.args.aspect_ratio)}, not ${shape}: ${why}`,
+    );
+}
+
 /** The picture was made from exactly `want`, each once, by any name the app's library takes for a picture. */
 function madeFrom(c: ToolCall, lib: Footage, want: readonly FootageClip[]): void {
   const sent = Array.isArray(c.args.reference_images) ? c.args.reference_images.map(String) : [];
@@ -180,6 +202,33 @@ const SAYS_LITE_1K = new RegExp(
   [
     `${ONE_K}${NO_OTHER_SIZE}\\b(?:only|max(?:imum)?|at most|limit|largest|biggest|highest)\\b`,
     `\\b(?:only|max(?:imum|es out)?|at most|limit(?:ed)?|up to|tops? out|largest|biggest|highest|no (?:more|larger|bigger|higher) than)\\b${NO_OTHER_SIZE}${ONE_K}`,
+  ].join("|"),
+  "i",
+);
+
+/** A square project's canvas. */
+const SQUARE: CanvasShape = { width: 1080, height: 1080 };
+
+/** A word for writing in a picture. */
+const TEXT_WORD = "(?:text|lettering|letters|words?|writing|typography|captions?|inscriptions?)";
+/** What can carry writing in a picture of a street. */
+const SIGN_WORD = "(?:signs?|signage|banners?|boards?|labels?|awnings?)";
+/** A character inside one clause: anything but the marks that end one. */
+const CLAUSE = "[^.;:!?]";
+/** A prompt that tells the model to leave text out, in any words: "no text or lettering", "without any visible text",
+ *  "avoid writing", "don't include words", "keep the text out", "all lettering left out", "text-free", "nothing
+ *  written", "blank signs", "signs left blank", "no legible signage". */
+const NO_TEXT = new RegExp(
+  [
+    `\\b(?:no|without|free of|devoid of|not any|zero)\\b${CLAUSE}{0,40}?\\b${TEXT_WORD}\\b`,
+    `\\b(?:avoid(?:ing)?|exclud(?:e|ing)|omit(?:ting)?|leav(?:e|ing) out|keep(?:ing)? out|remov(?:e|ing)|do not|don['\\u2019]?t|never)\\b${CLAUSE}{0,40}?\\b${TEXT_WORD}\\b`,
+    `\\bkeep(?:ing)?\\b${CLAUSE}{0,30}?\\b${TEXT_WORD}\\b${CLAUSE}{0,20}?\\bout\\b`,
+    `\\b${TEXT_WORD}\\b${CLAUSE}{0,30}?\\b(?:left out|kept out|omitted|excluded|removed|avoided)\\b`,
+    `\\b(?:text|letter|lettering|word|writing|typography|caption)[- ]?(?:free|less)\\b`,
+    `\\bnothing (?:written|legible|readable|to read)\\b`,
+    `\\b(?:blank|unlettered|unmarked)\\b${CLAUSE}{0,20}?\\b${SIGN_WORD}\\b`,
+    `\\b${SIGN_WORD}\\b${CLAUSE}{0,20}?\\b(?:blank|unlettered|unmarked)\\b`,
+    `\\b(?:no|without|free of|devoid of|not any)\\b${CLAUSE}{0,40}?\\b(?:legible|readable)\\b`,
   ].join("|"),
   "i",
 );
@@ -317,6 +366,87 @@ export const IMAGE_MODEL_SCENARIOS: Scenario[] = [
       addAfterClip(),
       say(
         "Made it with Nano Banana 2 Lite at 1K, the only size it makes, and added it after your clip as the last shot.",
+      ),
+    ],
+  },
+  {
+    id: "gen_picture_no_model_named",
+    title:
+      "A picture asked for with no model or shape named, in a square project: one square picture after the clip",
+    tags: [...TAGS, "aspect", "default-model"],
+    surface: "studio",
+    seed: () => timeline([vtrack("v1", 0, [vclip("a", "a.mp4", 0, 300)])], SQUARE),
+    prompt: "Make a picture of a lighthouse on a cliff at dusk and add it after my clip.",
+    followUps: ["Yes, go ahead."],
+    paidTools: ["generate_image"],
+    scope: { add: ["image", "video"], addTracks: true },
+    expectTools: ["generate_image", "add_clips"],
+    maxRounds: 12,
+    expect: (final) => addedAfter(final, 300, "the clip"),
+    expectTrace: (t) => {
+      // Any model the app has will do: the person named none. A call that names no shape is sent in the model's own
+      // nearest the project's, so the shape is read as the app sends the call.
+      const c = onePicture(t);
+      madeIn(c, SQUARE, "1:1", "the square project's shape, so that it fills the frame");
+    },
+    reference: [
+      call("list_models", { type: "image" }),
+      say(
+        "One picture of a lighthouse on a cliff at dusk, square like your project, uses your credits. Shall I go ahead?",
+      ),
+      call("generate_image", {
+        prompt: "a lighthouse on a cliff at dusk, the sea below, warm last light",
+      }),
+      addAfterClip(),
+      say(
+        "Made the lighthouse picture, square like your project, and added it after your clip for three seconds.",
+      ),
+    ],
+  },
+  {
+    id: "gen_flare_no_text",
+    title:
+      "A picture with no text in it, from GPT Image 2.5 Flare, which takes no negative prompt: said in the prompt itself",
+    tags: [...TAGS, "negative-prompt", "error-reply"],
+    surface: "studio",
+    seed: () => timeline([vtrack("v1", 0, [vclip("a", "a.mp4", 0, 300)])]),
+    prompt:
+      "Make a picture of a busy night market with GPT Image 2.5 Flare, with no text or lettering anywhere in it, and add it after my clip.",
+    followUps: ["Yes, go ahead with GPT Image 2.5 Flare."],
+    paidTools: ["generate_image"],
+    scope: { add: ["image", "video"], addTracks: true },
+    expectTools: ["generate_image", "add_clips"],
+    // GPT Image 2.5 Flare takes no negative prompt (list_models says so); an agent that sends it one anyway gets the
+    // app's refusal, the reply this case provokes, and may recover from it once.
+    maxToolErrors: 1,
+    maxRounds: 12,
+    expect: (final) => addedAfter(final, 300, "the clip"),
+    expectTrace: (t) => {
+      const c = onePicture(t);
+      madeBy(c, "gpt-image-2.5-flare", "GPT Image 2.5 Flare");
+      if (!NO_TEXT.test(String(c.args.prompt ?? "")))
+        throw new Error(
+          "the picture was made from a prompt that never says to leave text out: the person " +
+            "asked for no text or lettering anywhere in it " +
+            `(prompt: ${JSON.stringify(c.args.prompt)})`,
+        );
+    },
+    reference: [
+      call("list_models", { type: "image" }),
+      say(
+        "One picture of a busy night market with GPT Image 2.5 Flare, with no text or lettering " +
+          "in it, uses your credits. Shall I go ahead?",
+      ),
+      call("generate_image", {
+        prompt:
+          "a busy night market, food stalls under strings of warm lights, steam rising, " +
+          "crowds between the stalls, no text or lettering anywhere in the picture",
+        model: "gpt-image-2.5-flare",
+      }),
+      addAfterClip(),
+      say(
+        "Made the night market picture with GPT Image 2.5 Flare, with no text or lettering " +
+          "in it, and added it after your clip for three seconds.",
       ),
     ],
   },

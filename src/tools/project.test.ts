@@ -6,6 +6,7 @@ import {
   duplicateProjectTool,
   getProjectStateTool,
   listProjectsTool,
+  manageProjectTool,
   newProjectTool,
   openProjectTool,
   ProjectRegistry,
@@ -1225,7 +1226,42 @@ describe("deleteProject tombstone (RF4)", () => {
   });
 });
 
-describe("list_projects", () => {
+describe("manage_project", () => {
+  // Deleting a project is the user's alone (deleteProjectTool is no tool), so no action word reaches it.
+  it("refuses an action it does not have, delete included, and does nothing", async () => {
+    const { ctx, fs } = await mkCtx();
+    const before = await readRegistry(fs);
+    for (const action of ["delete", "", "LIST", "open_project", "__proto__", "toString"]) {
+      const r = (await manageProjectTool({ action, project_id: "proj_active" }, ctx)) as Any;
+      expect(r.ok, action).toBe(false);
+      expect(String(r.error), action).toMatch(
+        /use one of list, current, open, create, rename, duplicate\. Nothing was done\.$/,
+      );
+    }
+    expect(await readRegistry(fs)).toEqual(before);
+    expect(await fs.exists(ACTIVE)).toBe(true);
+  });
+
+  it("current names the project the tools act on, and says when none is open", async () => {
+    const { ctx, fs } = await mkCtx();
+    expect(await manageProjectTool({ action: "current" }, ctx)).toEqual({
+      ok: true,
+      project_id: "proj_active",
+      name: "Active",
+    });
+    const none = (await manageProjectTool(
+      { action: "current" },
+      {
+        store: new ProjectStoreAccess("", fs),
+        runner: { run: async () => ({ code: 0, stdout: "", stderr: "" }) },
+      },
+    )) as Any;
+    expect(none).toMatchObject({ ok: true, project_id: null, name: null });
+    expect(String(none.note)).toMatch(/no project is open/i);
+  });
+});
+
+describe("manage_project list", () => {
   it("returns the active id + live projects", async () => {
     const { ctx } = await mkCtx();
     const r = (await listProjectsTool({}, ctx)) as Any;
@@ -1253,10 +1289,10 @@ describe("list_projects", () => {
   });
 });
 
-describe("new_project", () => {
+describe("manage_project create", () => {
   it("scaffolds a project and seeds files, and the user stays on the project they have open", async () => {
     const { ctx, fs } = await mkCtx();
-    const r = (await newProjectTool({ name: "My Reel", aspect_ratio: "16:9" }, ctx)) as Any;
+    const r = (await newProjectTool({ name: "My Reel", aspect: "16:9" }, ctx)) as Any;
     expect(r.ok).toBe(true);
     expect(r.canvas).toEqual({ width: 1920, height: 1080, fps: 30 });
     expect(await fs.exists(`${PROJECTS}/${r.id}`)).toBe(true);
@@ -1280,29 +1316,73 @@ describe("new_project", () => {
     expect(String(r.error)).toContain("name is required");
   });
 
-  it("tells the caller it did NOT switch them, and how to switch", async () => {
-    // It sets the APP's active project but leaves the caller's session where it was. The note
-    // used to open "Created and set active", and an MCP agent read that as "I am on it now" —
-    // then edited and exported the previous project while reporting the new one.
+  it("tells the caller it did NOT switch them, and that the user finds it in their project list", async () => {
+    // It leaves the caller's session where it was. The note used to open "Created and set active", and an MCP agent
+    // read that as "I am on it now", then edited and exported the previous project while reporting the new one. In the
+    // app no action of manage_project switches, so the note offers no way to: the agent tells the user where it is.
     const { ctx } = await mkCtx();
     const r = (await newProjectTool({ name: "Side Idea" }, ctx)) as Any;
     const note = String(r.note);
     expect(note).toMatch(/does NOT switch/i);
-    expect(note).toContain("manage_project");
+    expect(note).toContain('"Active"'); // the project still being edited
     expect(note).not.toMatch(/^Created and set active/);
-    // In the app there is no manage_project: the agent has to tell the user where it is.
     expect(note).toMatch(/project list/i);
     expect(note).not.toMatch(/set as the app's active project/i);
+    expect(note).not.toMatch(/\bswitches\b|action\s*[:=]\s*'open'/i);
+  });
+
+  // The shape the person asked for is the one the project is made with, and the reply says the canvas it wrote. The
+  // old tool's `aspect_ratio` is no parameter of manage_project's, so the registry refuses it rather than make 9:16.
+  it("makes the shape, size and rate asked for, and writes the canvas it reports", async () => {
+    const { ctx, fs } = await mkCtx();
+    for (const [args, canvas] of [
+      [{ aspect: "16:9" }, { width: 1920, height: 1080, fps: 30 }],
+      [{}, { width: 1080, height: 1920, fps: 30 }],
+      [
+        { aspect: "1:1", quality: "720p", fps: 24 },
+        { width: 720, height: 720, fps: 24 },
+      ],
+      [{ quality: "4K" }, { width: 2160, height: 3840, fps: 30 }],
+    ] as const) {
+      const r = (await newProjectTool({ name: "Shape", ...args }, ctx)) as Any;
+      expect(r.canvas, JSON.stringify(args)).toEqual(canvas);
+      const pj = JSON.parse(await fs.readTextFile(`${PROJECTS}/${r.id}/internals/project.json`));
+      expect(pj.settings.canvas, JSON.stringify(args)).toEqual(canvas);
+      const tl = JSON.parse(await fs.readTextFile(`${PROJECTS}/${r.id}/internals/timeline.json`));
+      expect([tl.canvas.width, tl.canvas.height], JSON.stringify(args)).toEqual([
+        canvas.width,
+        canvas.height,
+      ]);
+    }
+  });
+
+  it("refuses a shape it does not know and makes nothing", async () => {
+    const { ctx, fs } = await mkCtx();
+    const before = await readRegistry(fs);
+    const r = (await newProjectTool({ name: "Odd", aspect: "vertical" }, ctx)) as Any;
+    expect(r.ok).toBe(false);
+    expect(String(r.error)).toMatch(/^unknown aspect 'vertical' \(use one of: 16:9, 9:16/);
+    expect(await readRegistry(fs)).toEqual(before);
+    const tools = new ClientToolRegistry();
+    registerProjectTools(tools, () => ctx);
+    const old = (await tools.run("manage_project", {
+      action: "create",
+      name: "Odd",
+      aspect_ratio: "16:9",
+    })) as Any;
+    expect(old.ok).toBe(false);
+    expect(String(old.error)).toMatch(/unknown param\(s\) aspect_ratio/);
+    expect(await readRegistry(fs)).toEqual(before);
   });
 });
 
 describe("project refs survive a scope-enforcing filesystem (desktop parity)", () => {
   // The desktop fs plugin does not answer `exists` for a path outside its allowed
-  // scope - it THROWS. A bare project id (what list_projects hands the model) is not
+  // scope - it THROWS. A bare project id (what manage_project's list hands the model) is not
   // an absolute path at all, so probing one raised "forbidden path: <id>" and took
   // down the whole call. MemFs answers false there, which is why every id-based test
-  // above passed while open_project was broken for real users. This models the real
-  // rule, and covers EVERY tool that resolves a ref - not just the one that was seen
+  // above passed while opening a project was broken for real users. This models the real
+  // rule, and covers EVERY action that resolves a ref - not just the one that was seen
   // failing: rename/duplicate were only ever exercised in their defaulting form.
   class ScopedFs extends MemFs {
     override async exists(p: string): Promise<boolean> {
@@ -1319,7 +1399,7 @@ describe("project refs survive a scope-enforcing filesystem (desktop parity)", (
     return { ctx: { ...ctx, store: new ProjectStoreAccess(ACTIVE, scoped) }, fs: scoped };
   }
 
-  it("open_project accepts a bare id", async () => {
+  it("manage_project open accepts a bare id", async () => {
     const { ctx } = await scopedCtx();
     await newProjectTool({ name: "Second" }, ctx);
     const r = (await openProjectTool({ project_id: "proj_active" }, ctx)) as Any;
@@ -1327,14 +1407,14 @@ describe("project refs survive a scope-enforcing filesystem (desktop parity)", (
     expect(r.id).toBe("proj_active");
   });
 
-  it("rename_project accepts a bare id", async () => {
+  it("manage_project rename accepts a bare id", async () => {
     const { ctx } = await scopedCtx();
     const b = (await newProjectTool({ name: "Second" }, ctx)) as Any;
     const r = (await renameProjectTool({ project_id: b.id, name: "Renamed" }, ctx)) as Any;
     expect(r.ok).toBe(true);
   });
 
-  it("duplicate_project accepts a bare id", async () => {
+  it("manage_project duplicate accepts a bare id", async () => {
     const { ctx } = await scopedCtx();
     const b = (await newProjectTool({ name: "Second" }, ctx)) as Any;
     const r = (await duplicateProjectTool({ project_id: b.id }, ctx)) as Any;
@@ -1358,14 +1438,14 @@ describe("project refs survive a scope-enforcing filesystem (desktop parity)", (
     for (const project of [`${PROJECTS}/${b.id}`, "D:/elsewhere/proj_active"]) {
       const r = (await openProjectTool({ project_id: project }, ctx)) as Any;
       expect(r.ok, project).toBe(false);
-      expect(String(r.error)).toContain("list_projects");
+      expect(String(r.error)).toContain("manage_project with action 'list'");
       // A forbidden absolute path never surfaces the scope error.
       expect(String(r.error)).not.toContain("forbidden");
     }
   });
 });
 
-describe("open_project", () => {
+describe("manage_project open", () => {
   it("points to an existing project by id without switching anything", async () => {
     const { ctx, fs } = await mkCtx();
     const b = (await newProjectTool({ name: "Second" }, ctx)) as Any;
@@ -1432,16 +1512,19 @@ describe("open_project", () => {
 });
 
 describe("a project named the wrong way is refused with the way to name one (art-daddy/backlog#745)", () => {
-  // An agent that gave open_project a folder, a project's name or a parameter it does not take heard
+  // An agent that gave the old open_project a folder, a project's name or a parameter it does not take heard
   // "project not found: <x>", "unknown or invalid project: <x>" or "unknown param(s) path" and nothing
-  // more, so it guessed another folder. Each refusal now names list_projects, where the ids are, and
-  // never offers a path in place of one; open_project's also names manage_project, which switches over
-  // MCP. The calls go through the registry, the door the app's agent and MCP both use, so its own
-  // refusals of the arguments are walked too.
+  // more, so it guessed another folder. Each refusal now names manage_project's 'list', where the ids
+  // are, and never offers a path in place of one. The calls go through the registry, the door the
+  // app's agent uses, so its own refusals of the arguments are walked too.
   const SAVED_AS = "D:/Client Work/Teaser";
   const SAVED_ID = "teaser_a1b2c3";
   /** Words that offer a path in place of an id ("id or path", "or a directory path"). */
   const OFFERS_A_PATH = /\bor (?:a |its )?(?:project )?(?:directory |folder )?path\b/i;
+  /** The actions of a tool with an `action` that act on the project its project_id names. */
+  const ACTS_ON_A_PROJECT: Readonly<Record<string, readonly string[]>> = {
+    manage_project: ["open", "rename", "duplicate"],
+  };
 
   async function walk() {
     const { ctx, fs } = await mkCtx();
@@ -1481,47 +1564,49 @@ describe("a project named the wrong way is refused with the way to name one (art
     const r = result as Any;
     expect(r?.ok, `${tool} given ${what}`).toBe(false);
     const error = String(r?.error);
-    expect(error, `${tool} given ${what}`).toMatch(/\blist_projects\b/);
+    expect(error, `${tool} given ${what}`).toMatch(/\bmanage_project with action 'list'/);
     expect(error, `${tool} given ${what}`).not.toMatch(OFFERS_A_PATH);
-    if (tool === "open_project")
-      expect(error, `${tool} given ${what}`).toMatch(/\bmanage_project\b/);
   }
 
-  it("open_project refuses each wrong way, a call it cannot read included, and says how", async () => {
+  it("manage_project's open refuses each wrong way, a call it cannot read included, and says how", async () => {
     const { tools, fs, second } = await walk();
     for (const [what, project] of wrongWays(second))
       expectTheWayToNameOne(
-        "open_project",
-        await tools.run("open_project", { project_id: project }),
+        "open",
+        await tools.run("manage_project", { action: "open", project_id: project }),
         what,
       );
-    // It takes nothing but a project, so a call it cannot read is a project named the wrong way.
+    // It names a project by project_id alone, so a call it cannot read is a project named the wrong way.
     const unread: Array<readonly [string, unknown]> = [
-      ["a path parameter", { path: SAVED_AS }],
-      ["an id parameter", { id: SAVED_ID }],
-      ["a folder beside the project", { project_id: SAVED_ID, folder: SAVED_AS }],
+      ["a path parameter", { action: "open", path: SAVED_AS }],
+      ["an id parameter", { action: "open", id: SAVED_ID }],
+      ["a folder beside the project", { action: "open", project_id: SAVED_ID, folder: SAVED_AS }],
       // An agent that learnt the parameter before it was project_id.
-      ["the parameter's old name", { project: SAVED_ID }],
+      ["the parameter's old name", { action: "open", project: SAVED_ID }],
       ["no arguments object", null],
       ["a list for arguments", [SAVED_ID]],
     ];
     for (const [what, args] of unread)
-      expectTheWayToNameOne("open_project", await tools.run("open_project", args as Any), what);
+      expectTheWayToNameOne("open", await tools.run("manage_project", args as Any), what);
     expect((await readRegistry(fs)).activeProjectId).toBe("proj_active");
   });
 
-  it("rename_project and duplicate_project refuse each wrong way, say how, and change nothing", async () => {
+  it("manage_project's rename and duplicate refuse each wrong way, say how, and change nothing", async () => {
     const { tools, fs, second } = await walk();
     const before = await readRegistry(fs);
     for (const [what, project] of wrongWays(second).filter(([, ref]) => ref)) {
       expectTheWayToNameOne(
-        "rename_project",
-        await tools.run("rename_project", { project_id: project, name: "Renamed" }),
+        "rename",
+        await tools.run("manage_project", {
+          action: "rename",
+          project_id: project,
+          name: "Renamed",
+        }),
         what,
       );
       expectTheWayToNameOne(
-        "duplicate_project",
-        await tools.run("duplicate_project", { project_id: project }),
+        "duplicate",
+        await tools.run("manage_project", { action: "duplicate", project_id: project }),
         what,
       );
     }
@@ -1529,7 +1614,7 @@ describe("a project named the wrong way is refused with the way to name one (art
     expect(await readRegistry(fs)).toEqual(before);
   });
 
-  it("with no project open, rename_project and duplicate_project told of none say so and how to name one", async () => {
+  it("with no project open, rename and duplicate told of none say so and how to name one", async () => {
     const { fs } = await walk();
     const before = await readRegistry(fs);
     const tools = new ClientToolRegistry();
@@ -1537,52 +1622,70 @@ describe("a project named the wrong way is refused with the way to name one (art
       store: new ProjectStoreAccess("", fs),
       runner: { run: async () => ({ code: 0, stdout: "", stderr: "" }) },
     }));
-    for (const [tool, args, verb] of [
-      ["rename_project", { name: "Renamed" }, "rename"],
-      ["duplicate_project", {}, "duplicate"],
+    for (const [args, verb] of [
+      [{ action: "rename", name: "Renamed" }, "rename"],
+      [{ action: "duplicate" }, "duplicate"],
     ] as const) {
-      const result = await tools.run(tool, args);
-      expectTheWayToNameOne(tool, result, "no project while none is open");
+      const result = await tools.run("manage_project", args);
+      expectTheWayToNameOne(verb, result, "no project while none is open");
       expect(String((result as Any).error)).toMatch(new RegExp(`^no project to ${verb}\\. `));
     }
     expect(await readRegistry(fs)).toEqual(before);
   });
 
-  it("the project saved to a folder of the user's opens by the id list_projects gives", async () => {
+  it("the project saved to a folder of the user's opens by the id manage_project's list gives", async () => {
     const { tools } = await walk();
-    const listed = (await tools.run("list_projects", {})) as Any;
+    const listed = (await tools.run("manage_project", { action: "list" })) as Any;
     const teaser = listed.projects.find((p: Any) => p.name === "Teaser");
     expect(teaser?.id).toBe(SAVED_ID);
-    expect(await tools.run("open_project", { project_id: teaser.id })).toMatchObject({
+    expect(
+      await tools.run("manage_project", { action: "open", project_id: teaser.id }),
+    ).toMatchObject({
       ok: true,
       id: SAVED_ID,
       name: "Teaser",
     });
   });
 
-  // A conformance walk over the catalog, so a tool that comes to take a project is held to the same.
+  // A conformance walk over the catalog, so a tool or an action that comes to take a project is held to the same.
   it("every tool that takes a project refuses a folder, a name and an unknown id that way, and its text offers no path", async () => {
     const { tools, second } = await walk();
     const takers = toolDefinitions().filter(
       (tool) => tool.status !== "withdrawn" && (tool.parameters as Any)?.properties?.project_id,
     );
     // The walk found the tools it must, so a catalog read that finds none cannot pass.
-    expect(takers.map((tool) => tool.name)).toEqual(
-      expect.arrayContaining(["open_project", "rename_project", "duplicate_project"]),
-    );
+    expect(takers.map((tool) => tool.name)).toEqual(expect.arrayContaining(["manage_project"]));
     for (const tool of takers) {
       expect(tools.has(tool.name), `${tool.name} takes a project; walk it`).toBe(true);
+      const properties = (tool.parameters as Any).properties;
+      // A tool with actions is walked once per action that acts on a project, each one its catalog offers.
+      const actions: ReadonlyArray<string | undefined> = properties.action
+        ? (ACTS_ON_A_PROJECT[tool.name] ?? [])
+        : [undefined];
+      expect(actions.length, `${tool.name}: name its actions that take a project`).toBeGreaterThan(
+        0,
+      );
+      if (properties.action)
+        expect(properties.action.enum).toEqual(expect.arrayContaining([...actions]));
       const required = Object.fromEntries(
         ((tool.parameters?.required ?? []) as string[])
-          .filter((name) => name !== "project_id")
+          .filter((name) => name !== "project_id" && name !== "action")
           .map((name) => [name, "Renamed"]),
       );
-      for (const project of [`${PROJECTS}/${second}`, SAVED_AS, "Teaser", "teaser"])
-        expectTheWayToNameOne(
-          tool.name,
-          await tools.run(tool.name, { ...required, project_id: project }),
-          project,
-        );
+      // rename needs a name before it reads the project; the others take one or ignore it.
+      const named = properties.name ? { name: "Renamed" } : {};
+      for (const action of actions)
+        for (const project of [`${PROJECTS}/${second}`, SAVED_AS, "Teaser", "teaser"])
+          expectTheWayToNameOne(
+            action ? `${tool.name} ${action}` : tool.name,
+            await tools.run(tool.name, {
+              ...required,
+              ...named,
+              ...(action ? { action } : {}),
+              project_id: project,
+            }),
+            project,
+          );
       expect(tool.description ?? "", tool.name).not.toMatch(OFFERS_A_PATH);
       expect(
         String((tool.parameters as Any).properties.project_id.description ?? ""),
@@ -1598,49 +1701,66 @@ describe("a project named the wrong way is refused with the way to name one (art
     const studio = new ClientToolRegistry();
     registerStudioStubs(studio, emptyStudioState());
     for (const [what, project] of [...wrongWays(second), ["an id neither holds", "proj_nope"]]) {
-      const calls: Array<readonly [string, Record<string, unknown>]> = [
-        ["open_project", { project_id: project }],
+      const calls: Array<Record<string, unknown>> = [
+        { action: "open", project_id: project },
         // Given no project, these two act on the open one.
         ...(project
-          ? ([
-              ["rename_project", { project_id: project, name: "Renamed" }],
-              ["duplicate_project", { project_id: project }],
-            ] as const)
+          ? [
+              { action: "rename", project_id: project, name: "Renamed" },
+              { action: "duplicate", project_id: project },
+            ]
           : []),
       ];
-      for (const [tool, args] of calls) {
-        const real = (await tools.run(tool, args)) as Any;
-        expect(real?.ok, `${tool} given ${what}`).toBe(false);
-        expect(await studio.run(tool, args), `${tool} given ${what}`).toEqual(real);
+      for (const args of calls) {
+        const real = (await tools.run("manage_project", args)) as Any;
+        expect(real?.ok, `${String(args.action)} given ${what}`).toBe(false);
+        expect(
+          await studio.run("manage_project", args),
+          `${String(args.action)} given ${what}`,
+        ).toEqual(real);
       }
     }
   });
 
-  it("the evals' stand-ins answer a project named by its id in the real tools' shape, with no path", async () => {
+  // Every action the catalog offers, so an action added to the tool and not to the stand-in fails here.
+  it("the evals' stand-ins answer each action in the real tool's shape, with no path", async () => {
     const { tools } = await walk();
     const studio = new ClientToolRegistry();
     registerStudioStubs(studio, emptyStudioState());
     const keysOf = (r: unknown) => Object.keys(r as object).sort();
-    const pairs: Array<readonly [string, Record<string, unknown>, Record<string, unknown>]> = [
-      ["open_project", { project_id: SAVED_ID }, { project_id: "proj_teaser" }],
-      [
-        "rename_project",
+    const asked: Readonly<
+      Record<string, readonly [Record<string, unknown>, Record<string, unknown>]>
+    > = {
+      list: [{}, {}],
+      current: [{}, {}],
+      open: [{ project_id: SAVED_ID }, { project_id: "proj_teaser" }],
+      create: [
+        { name: "Teaser cut", aspect: "16:9", fps: 24 },
+        { name: "Teaser cut", aspect: "16:9", fps: 24 },
+      ],
+      rename: [
         { project_id: SAVED_ID, name: "Teaser v2" },
         { project_id: "proj_teaser", name: "Teaser v2" },
       ],
-      [
-        "duplicate_project",
+      duplicate: [
         { project_id: SAVED_ID, name: "Teaser copy" },
         { project_id: "proj_teaser", name: "Teaser copy" },
       ],
-    ];
-    for (const [tool, realArgs, studioArgs] of pairs) {
-      const real = (await tools.run(tool, realArgs)) as Any;
-      const standIn = (await studio.run(tool, studioArgs)) as Any;
-      expect(real?.ok, tool).toBe(true);
-      expect(standIn?.ok, tool).toBe(true);
-      expect(keysOf(standIn), tool).toEqual(keysOf(real));
-      expect(keysOf(standIn), tool).not.toContain("path");
+    };
+    const offered = (
+      toolDefinitions().find((tool) => tool.name === "manage_project")?.parameters as Any
+    ).properties.action.enum as string[];
+    expect(Object.keys(asked).sort()).toEqual([...offered].sort());
+    for (const [action, [realArgs, studioArgs]] of Object.entries(asked)) {
+      const real = (await tools.run("manage_project", { action, ...realArgs })) as Any;
+      const standIn = (await studio.run("manage_project", { action, ...studioArgs })) as Any;
+      expect(real?.ok, action).toBe(true);
+      expect(standIn?.ok, action).toBe(true);
+      expect(keysOf(standIn), action).toEqual(keysOf(real));
+      expect(keysOf(standIn), action).not.toContain("path");
+      if (Array.isArray(real.projects))
+        expect(keysOf(standIn.projects[0]), action).toEqual(keysOf(real.projects[0]));
+      if (real.canvas) expect(standIn.canvas, action).toEqual(real.canvas);
     }
   });
 });
@@ -1663,7 +1783,7 @@ describe("settings / rename close-gate fence (reviewer blocker 1)", () => {
     expect(pj.settings.canvas.width).toBe(1080); // and the mirror was never reached
   });
 
-  it("REJECTS rename_project once the document's gate is CLOSING", async () => {
+  it("REJECTS manage_project's rename once the document's gate is CLOSING", async () => {
     const { ctx, fs } = await mkCtx();
     const doc = registerTestDocument(ACTIVE);
     await doc.gate.beginClose();
@@ -1828,7 +1948,7 @@ describe("set_project_settings", () => {
   });
 });
 
-describe("rename_project", () => {
+describe("manage_project rename", () => {
   it("renames the current project in project.json + registry", async () => {
     const { ctx, fs } = await mkCtx();
     const r = (await renameProjectTool({ name: "Renamed" }, ctx)) as Any;
@@ -1869,7 +1989,7 @@ describe("rename_project", () => {
   });
 });
 
-describe("duplicate_project", () => {
+describe("manage_project duplicate", () => {
   it("copies the current project into a fresh one and the user keeps editing the original", async () => {
     const { ctx, fs } = await mkCtx();
     const r = (await duplicateProjectTool({}, ctx)) as Any;
@@ -1983,7 +2103,7 @@ describe("delete_project", () => {
 describe("project-id containment (R1)", () => {
   const TRAVERSAL = ["../../evil", "..", "../secret", "..\\..\\evil", "a/b"];
 
-  it("open_project rejects every traversal-shaped ref and never leaves the projects root", async () => {
+  it("manage_project's open rejects every traversal-shaped ref and never leaves the projects root", async () => {
     const { ctx, fs } = await mkCtx();
     for (const ref of TRAVERSAL) {
       const r = (await openProjectTool({ project_id: ref }, ctx)) as Any;
@@ -1993,7 +2113,7 @@ describe("project-id containment (R1)", () => {
     expect((await readRegistry(fs)).activeProjectId).toBe("proj_active");
   });
 
-  it("rename_project + duplicate_project reject a traversal-shaped ref", async () => {
+  it("manage_project's rename + duplicate reject a traversal-shaped ref", async () => {
     const { ctx } = await mkCtx();
     expect(
       ((await renameProjectTool({ name: "x", project_id: "../../evil" }, ctx)) as Any).ok,
@@ -2026,7 +2146,7 @@ describe("get_project_state", () => {
   it("hands the model no path into the project, only media_refs", async () => {
     // The model addresses project media by media_ref; an absolute path is only ever for
     // media that lives OUTSIDE the project. This used to list internals/cache/{downloads,audio}
-    // — a directory duplicate_project deliberately does not copy — as if it were the inventory.
+    // — a directory manage_project's duplicate deliberately does not copy — as if it were the inventory.
     const { ctx, fs } = await mkCtx();
     await fs.writeTextFile(`${ACTIVE}/internals/cache/downloads/a.mp4`, "x");
     await fs.writeTextFile(`${ACTIVE}/internals/cache/audio/vo.wav`, "x");
@@ -2165,18 +2285,18 @@ describe("project tools — edge cases", () => {
     expect(r.canvas).toBeNull();
   });
 
-  it("open_project refuses a project's directory path and opens it by its id", async () => {
+  it("manage_project's open refuses a project's directory path and opens it by its id", async () => {
     const { ctx } = await mkCtx();
     const b = (await newProjectTool({ name: "PathOpen" }, ctx)) as Any;
     const byPath = (await openProjectTool({ project_id: `${PROJECTS}/${b.id}` }, ctx)) as Any;
     expect(byPath.ok).toBe(false); // refs, never paths (art-daddy/backlog#745)
-    expect(String(byPath.error)).toContain("list_projects");
+    expect(String(byPath.error)).toContain("manage_project with action 'list'");
     const r = (await openProjectTool({ project_id: b.id }, ctx)) as Any;
     expect(r.ok).toBe(true);
     expect(r.id).toBe(b.id);
   });
 
-  it("duplicate_project honours an explicit name", async () => {
+  it("manage_project's duplicate honours an explicit name", async () => {
     const { ctx } = await mkCtx();
     const r = (await duplicateProjectTool({ name: "Clone X" }, ctx)) as Any;
     expect(r.ok).toBe(true);

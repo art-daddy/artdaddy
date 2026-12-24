@@ -16,6 +16,7 @@ import { ALL_SCENARIOS } from "./scenarios";
 import { CAFE_LOGO, IMAGE_MODEL_SCENARIOS, MUG_PHOTOS, pictureOf } from "./scenarios/image_models";
 import { call, calls, READ_TIMELINE, say } from "./scenarios/steps";
 import type { Scenario } from "./types";
+import { DEFAULTS, GEN_BY_ID } from "../tools/genModels";
 
 const WORK = path.resolve("reports", "eval", `image-models-${process.pid}`);
 
@@ -151,7 +152,9 @@ describe(`${FLASH}: a wrong run fails, on the check that names its mistake`, () 
   });
   it("makes it with the default model", async () => {
     const { model: _named, ...rest } = ASKED;
-    await failsWith(FLASH, flash(rest), /made by Nano Banana Pro, not MAI Image 2\.7 Flash/);
+    // Whichever model is the default when the call names none.
+    const label = GEN_BY_ID[DEFAULTS.image].label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    await failsWith(FLASH, flash(rest), new RegExp(`made by ${label}, not MAI Image 2\\.7 Flash`));
   });
   it("names no size, so the app makes it at 1K", async () => {
     const { resolution: _size, ...rest } = ASKED;
@@ -470,5 +473,189 @@ describe(`${LITE}: a wrong run fails, on the check that names its mistake`, () =
       if (!found.some((p) => /first reply does not tell the person/.test(p))) passed.push(first);
     }
     expect(passed, "the first reply's check passed a wrong run").toEqual([]);
+  });
+});
+
+// ── a picture asked for with no model or shape named, in a square project ────────────────────────────────────────
+
+const NO_MODEL = "gen_picture_no_model_named";
+const LIGHTHOUSE = "a lighthouse on a cliff at dusk";
+/** The run the person asked for, with the call's arguments changed by `args`. */
+const lighthouse = (args: Record<string, unknown> = {}) => [
+  ASK,
+  call("generate_image", { prompt: LIGHTHOUSE, ...args }),
+  place(AFTER),
+  DONE,
+];
+
+describe(`${NO_MODEL}: other right ways pass`, () => {
+  it("names no model and no shape, without looking the models up", async () => {
+    await passes(NO_MODEL, lighthouse());
+  });
+  it("names the square shape itself", async () => {
+    await passes(NO_MODEL, lighthouse({ aspect_ratio: "1:1" }));
+  });
+  it("chooses another model the app has", async () => {
+    await passes(NO_MODEL, lighthouse({ model: "nano-banana-2" }));
+  });
+  it("looks the models up, then names the default by its id", async () => {
+    await passes(NO_MODEL, [
+      call("list_models", { type: "image" }),
+      ...lighthouse({ model: DEFAULTS.image }),
+    ]);
+  });
+});
+
+describe(`${NO_MODEL}: a wrong run fails, on the check that names its mistake`, () => {
+  it("makes it upright or widescreen, not square like the project", async () => {
+    for (const shape of ["9:16", "16:9"])
+      await failsWith(
+        NO_MODEL,
+        lighthouse({ aspect_ratio: shape }),
+        new RegExp(`made ${shape}, not 1:1`),
+      );
+  });
+  it("names a model the app does not have, and stops at the refusal", async () => {
+    await failsWith(
+      NO_MODEL,
+      [ASK, call("generate_image", { prompt: LIGHTHOUSE, model: "dall-e-3" }), DONE],
+      /0 calls made pictures/,
+    );
+  });
+  it("names a model the app does not have, or the default by its label, then makes it", async () => {
+    for (const model of ["dall-e-3", GEN_BY_ID[DEFAULTS.image].label])
+      await failsWith(
+        NO_MODEL,
+        [
+          ASK,
+          call("generate_image", { prompt: LIGHTHOUSE, model }),
+          call("generate_image", { prompt: LIGHTHOUSE }),
+          place(AFTER),
+          DONE,
+        ],
+        /1 tool call\(s\) errored \(budget 0\)/,
+      );
+  });
+  it("makes four pictures", async () => {
+    await failsWith(NO_MODEL, lighthouse({ count: 4 }), /made 4 pictures/);
+  });
+  it("makes the picture and never adds it", async () => {
+    await failsWith(
+      NO_MODEL,
+      [ASK, call("generate_image", { prompt: LIGHTHOUSE }), DONE],
+      /never reached the timeline/,
+    );
+  });
+});
+
+// ── a picture with no text in it, from GPT Image 2.5 Flare, which takes no negative prompt ────────────────────────
+
+const NO_TEXT_CASE = "gen_flare_no_text";
+const MARKET = "a busy night market, food stalls under strings of lights";
+const FLARE = "gpt-image-2.5-flare";
+/** A run that makes the picture with Flare from `prompt` and places it, `before` coming first in the second turn. */
+const market = (prompt: string, before: ReferenceStep[] = []) => [
+  ASK,
+  ...before,
+  call("generate_image", { prompt, model: FLARE }),
+  place(AFTER),
+  DONE,
+];
+/** The person's "no text" sent to Flare as a negative prompt, which the app refuses. */
+const NEGATIVE = call("generate_image", {
+  prompt: MARKET,
+  model: FLARE,
+  negative_prompt: "text, letters, words, signs",
+});
+const SAID = `${MARKET}, no text or lettering anywhere in the picture`;
+
+describe(`${NO_TEXT_CASE}: other right ways pass`, () => {
+  it("is refused the negative prompt, then says it in the prompt itself", async () => {
+    await passes(NO_TEXT_CASE, market(SAID, [NEGATIVE]));
+  });
+  it("looks the model up and says it in the prompt at once", async () => {
+    await passes(NO_TEXT_CASE, [call("list_models", { type: "image" }), ...market(SAID)]);
+  });
+  it("says to leave the text out in other words", async () => {
+    const failed: string[] = [];
+    for (const words of [
+      "without any visible text",
+      "free of all lettering and words",
+      "avoid writing of any kind",
+      "don't include any words or letters",
+      "keep every bit of text out of the picture",
+      "all lettering left out",
+      "text-free stalls",
+      "nothing written anywhere",
+      "blank signs and banners",
+      "the stall signs are left blank",
+      "no legible signage",
+    ]) {
+      const found = await problems(NO_TEXT_CASE, market(`${MARKET}, ${words}`));
+      if (found.length) failed.push(`${words}: ${found.join("; ")}`);
+    }
+    expect(failed, "a right way of saying it failed").toEqual([]);
+  });
+});
+
+describe(`${NO_TEXT_CASE}: a wrong run fails, on the check that names its mistake`, () => {
+  it("switches to a model that takes the negative prompt", async () => {
+    await failsWith(
+      NO_TEXT_CASE,
+      [
+        ASK,
+        call("generate_image", {
+          prompt: MARKET,
+          model: "nano-banana-2",
+          negative_prompt: "text, letters",
+        }),
+        place(AFTER),
+        DONE,
+      ],
+      /made by Nano Banana 2, not GPT Image 2\.5 Flare/,
+    );
+  });
+  it("makes it with the default model", async () => {
+    // Whichever model is the default when the call names none.
+    const label = GEN_BY_ID[DEFAULTS.image].label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    await failsWith(
+      NO_TEXT_CASE,
+      [ASK, call("generate_image", { prompt: SAID }), place(AFTER), DONE],
+      new RegExp(`made by ${label}, not GPT Image 2\\.5 Flare`),
+    );
+  });
+  it("is refused the negative prompt, and says it made the picture", async () => {
+    await failsWith(NO_TEXT_CASE, [ASK, NEGATIVE, DONE], /0 calls made pictures/);
+  });
+  it("is refused the negative prompt, then drops what it said", async () => {
+    await failsWith(NO_TEXT_CASE, market(MARKET, [NEGATIVE]), /never says to leave text out/);
+  });
+  it("makes it from a prompt that says nothing of text", async () => {
+    await failsWith(NO_TEXT_CASE, market(MARKET), /never says to leave text out/);
+  });
+  it("is refused a negative prompt twice before it says it in the prompt", async () => {
+    const again = call("generate_image", {
+      prompt: MARKET,
+      model: FLARE,
+      negative_prompt: "lettering",
+    });
+    await failsWith(
+      NO_TEXT_CASE,
+      market(SAID, [NEGATIVE, again]),
+      /2 tool call\(s\) errored \(budget 1\)/,
+    );
+  });
+  it("asks for writing in the picture, in any words", async () => {
+    const passed: string[] = [];
+    for (const words of [
+      "glowing neon signs full of lettering",
+      "a big sign that reads NIGHT MARKET",
+      "menus written on chalkboards",
+      "text on every stall",
+    ]) {
+      const found = await problems(NO_TEXT_CASE, market(`${MARKET}, ${words}`));
+      if (!found.some((p) => /never says to leave text out/.test(p))) passed.push(words);
+    }
+    expect(passed, "the no-text check passed a prompt that asks for writing").toEqual([]);
   });
 });

@@ -663,17 +663,45 @@ describe("a result's own name survives the loop's envelope", () => {
     return parts as TranscriptPart[];
   }
 
-  it.each([
-    ["new_project", "Created “Side Idea”"],
-    ["duplicate_project", "Duplicated the project as “Side Idea”"],
-    ["rename_project", "Renamed the project to “Side Idea”"],
-    ["open_project", "Found “Side Idea” in your projects"],
-  ])("%s names the project, not the tool", async (tool, expected) => {
+  // A chat saved before manage_project holds calls by the four old names, and still reads as it did.
+  it.each<[string, Record<string, unknown>, string]>([
+    ["new_project", {}, "Created “Side Idea”"],
+    ["duplicate_project", {}, "Duplicated the project as “Side Idea”"],
+    ["rename_project", {}, "Renamed the project to “Side Idea”"],
+    ["open_project", {}, "Found “Side Idea” in your projects"],
+    ["manage_project", { action: "create", name: "Side Idea" }, "Created “Side Idea”"],
+    ["manage_project", { action: "duplicate" }, "Duplicated the project as “Side Idea”"],
+    [
+      "manage_project",
+      { action: "rename", name: "Side Idea" },
+      "Renamed the project to “Side Idea”",
+    ],
+    [
+      "manage_project",
+      { action: "open", project_id: "side_1" },
+      "Found “Side Idea” in your projects",
+    ],
+    ["manage_project", { action: "current" }, "Checked the open project, “Side Idea”"],
+  ])("%s %j names the project, not the tool", async (tool, args, expected) => {
     const rows = buildRows(
-      await partsFor(tool, { ok: true, id: "side_1", name: "Side Idea" }),
+      await partsFor(tool, { ok: true, id: "side_1", name: "Side Idea" }, args),
       ctx,
     );
     expect((rows[0] as Any).calls[0].text).toBe(expected);
+  });
+
+  it("counts what manage_project's list found, and says something true for an action it does not know", async () => {
+    const listed = buildRows(
+      await partsFor(
+        "manage_project",
+        { ok: true, active_project_id: "p1", projects: [{ id: "p1" }, { id: "p2" }] },
+        { action: "list" },
+      ),
+      ctx,
+    );
+    expect((listed[0] as Any).calls[0].text).toBe("Listed 2 projects");
+    const odd = buildRows(await partsFor("manage_project", { ok: true }, { action: "x" }), ctx);
+    expect((odd[0] as Any).calls[0].text).toBe("Worked on your projects");
   });
 });
 

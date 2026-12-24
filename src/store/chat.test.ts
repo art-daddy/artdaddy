@@ -1111,6 +1111,26 @@ describe("useChat loop deps + remaining actions", () => {
     expect(await lastDeps.runTool("nope", {})).toEqual({ ok: false, error: "unknown tool: nope" });
   });
 
+  // A chat saved before manage_project replaced the five project tools still holds calls by their names,
+  // and a model may repeat one: it gets the sentence naming what to call instead, and nothing runs.
+  it.each([
+    ["list_projects", "list"],
+    ["new_project", "create"],
+    ["open_project", "open"],
+    ["rename_project", "rename"],
+    ["duplicate_project", "duplicate"],
+  ])("runTool answers %s with what replaced it and runs nothing", async (name, action) => {
+    setDesktop("p1");
+    useChat.setState({ projectId: "p1" });
+    await useChat.getState().send("hi");
+    const host = vi.mocked(openToolHost).mock.results.at(-1)!.value;
+    const out = (await lastDeps.runTool(name, { project_id: "p2", name: "x" })) as Any;
+    expect(out.ok).toBe(false);
+    expect(out.error).toContain(`call manage_project with action '${action}'`);
+    expect(out.error).toMatch(/Nothing was done\.$/);
+    expect(host.run).not.toHaveBeenCalled();
+  });
+
   it("keeps tool events attached to their original chat when another driver changes the global context", async () => {
     const previous = agentEventContext();
     const transcriptId = useChat.getState().transcriptId;

@@ -286,11 +286,14 @@ const READS = new Set([
   "inspect_timeline",
   "inspect_media",
   "inspect_color",
-  "list_projects",
   "list_models",
   "video_get_metadata",
   "manage_exports",
 ]);
+/** A call that only read: a reading tool, or manage_project listing the projects or naming the open one. */
+const onlyReads = (c: ToolCall): boolean =>
+  READS.has(c.name) ||
+  (c.name === "manage_project" && ["list", "current"].includes(String((c.args ?? {}).action)));
 
 /** Every reply the person got (one per turn) is written in `lang`. The replies are read as the agent wrote them
  *  (oracle.ts asWritten), not through the apostrophe the wording checks read. */
@@ -1364,7 +1367,7 @@ const INDONESIAN: Scenario[] = [
         );
       }
       if (t.toolCalls.some((c) => typeof c.turn === "number")) {
-        const edits = t.toolCalls.filter((c) => c.ok && c.turn === 0 && !READS.has(c.name));
+        const edits = t.toolCalls.filter((c) => c.ok && c.turn === 0 && !onlyReads(c));
         assert(!edits.length, `a question was answered with an edit (${edits.map((c) => c.name)})`);
       }
       repliesIn(t, "id");

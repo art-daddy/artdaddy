@@ -1,12 +1,12 @@
-// Project lifecycle tools (client): list / new / open / rename / duplicate
-// / delete / set_project_settings + get_project_state. Ports project_tools.py +
+// Project lifecycle tools (client): manage_project (list / current / open / create / rename / duplicate),
+// delete (UI only), set_project_settings + get_project_state. Ports project_tools.py +
 // the registry half of project_store.py to the co-located desktop client. Ops
 // run on the SHARED app-data filesystem: the projects.json registry plus each
 // <projects_root>/<id>/ directory. The registry + projects_root are derived from
 // the active project's dir (standard desktop layout <data_root>/projects/<id>,
 // which holds when ARTDADDY_DATA_DIR / ARTDADDY_PROJECTS_DIR are not overridden).
-import { DEFAULT_CANVAS, emptyTimeline } from "../timeline/model";
-import { resolveCanvas } from "../timeline/canvas";
+import { emptyTimeline } from "../timeline/model";
+import { newProjectCanvas } from "../timeline/canvas";
 import { setCanvasTool } from "../timeline/ops";
 import { projectAggregate } from "../timeline/aggregate";
 import { BRAND, IDENTITY } from "../brand";
@@ -829,17 +829,17 @@ async function currentName(ctx: ClientToolContext, reg: ProjectRegistry): Promis
     return pid;
   }
 }
-/** The id of a project the agent named: only the id list_projects gives, never a folder (refs, never paths). A
- *  folder used to stand for the project in it, which found one only while it sat in its default folder (Save As
- *  moves a project to a folder the user names), so an agent learnt to guess folders (art-daddy/backlog#745). Never
- *  touches the filesystem: on desktop `exists` THROWS for a path outside the fs scope, a bare id included, which is
- *  how a probe here once failed every id list_projects handed out. An unsafe ref (`../../x`) never survives, so a
- *  path derived from the result stays inside the projects root. */
+/** The id of a project the agent named: only the id manage_project's 'list' gives, never a folder (refs, never
+ *  paths). A folder used to stand for the project in it, which found one only while it sat in its default folder
+ *  (Save As moves a project to a folder the user names), so an agent learnt to guess folders (art-daddy/backlog#745).
+ *  Never touches the filesystem: on desktop `exists` THROWS for a path outside the fs scope, a bare id included, which
+ *  is how a probe here once failed every id the project list handed out. An unsafe ref (`../../x`) never survives, so
+ *  a path derived from the result stays inside the projects root. */
 function projectIdOf(ref: string): { id: string } | { problem: string } {
   const problem = projectRefProblem(ref, isSafeProjectId);
   return problem === null ? { id: ref } : { problem };
 }
-/** The project rename_project / duplicate_project act on: the one named, or the current one when none is. */
+/** The project manage_project's rename / duplicate act on: the one named, or the current one when none is. */
 async function namedOrCurrent(
   ctx: ClientToolContext,
   project: unknown,
@@ -874,12 +874,9 @@ export async function newProjectTool(args: Args, ctx: ClientToolContext | null):
   if (!ctx) return NOT_READY;
   const name = typeof args.name === "string" ? args.name.trim() : "";
   if (!name) return { ok: false, error: "name is required" };
-  const aspect = typeof args.aspect_ratio === "string" ? args.aspect_ratio : "9:16";
-  const canvas = resolveCanvas({ aspect_ratio: aspect, quality: args.quality }, DEFAULT_CANVAS);
+  const canvas = newProjectCanvas(args);
   if ("error" in canvas) return { ok: false, error: canvas.error };
-  const w = canvas.width;
-  const h = canvas.height;
-  const fps = typeof args.fps === "number" ? Math.trunc(args.fps) : 30;
+  const { width: w, height: h, fps } = canvas;
   const reg = await regOf(ctx);
   let model = "";
   try {
@@ -898,7 +895,7 @@ export async function newProjectTool(args: Args, ctx: ClientToolContext | null):
     id,
     name,
     canvas: { width: w, height: h, fps },
-    note: `Created "${name}". This does NOT switch you or the user's screen: your tools keep acting on "${await currentName(ctx, reg)}". Tell the user the new project is in their project list. (Over MCP, manage_project {action:'open', id} switches.)`,
+    note: `Created "${name}". This does NOT switch you or the user's screen: your tools keep acting on "${await currentName(ctx, reg)}". Tell the user the new project is in their project list.`,
   };
 }
 
@@ -906,11 +903,12 @@ export async function openProjectTool(args: Args, ctx: ClientToolContext | null)
   if (!ctx) return NOT_READY;
   const ref = typeof args.project_id === "string" ? args.project_id.trim() : "";
   const named = projectIdOf(ref);
-  if ("problem" in named) return refuseProjectRef("open_project", named.problem);
+  if ("problem" in named) return refuseProjectRef("manage_project", named.problem);
   const pid = named.id;
   const reg = await regOf(ctx);
   const dir = await reg.dirFor(pid);
-  if (!(await ctx.store.exists(dir))) return refuseProjectRef("open_project", projectNotFound(ref));
+  if (!(await ctx.store.exists(dir)))
+    return refuseProjectRef("manage_project", projectNotFound(ref));
   const opened = await reg.openProjectData(pid);
   if (!opened.ok) {
     return {
@@ -924,7 +922,7 @@ export async function openProjectTool(args: Args, ctx: ClientToolContext | null)
     ok: true,
     id: pid,
     name,
-    note: `"${name}" is in the user's project list (File > Open Project). This does NOT switch you or the user's screen: your tools keep acting on "${await currentName(ctx, reg)}". (Over MCP, manage_project {action:'open', id} switches.)`,
+    note: `"${name}" is in the user's project list (File > Open Project). This does NOT switch you or the user's screen: your tools keep acting on "${await currentName(ctx, reg)}". Tell the user to open it from their project list.`,
   };
 }
 
@@ -989,11 +987,11 @@ export async function renameProjectTool(
   if (!name) return { ok: false, error: "name is required" };
   const reg = await regOf(ctx);
   const named = await namedOrCurrent(ctx, args.project_id, "rename");
-  if ("problem" in named) return refuseProjectRef("rename_project", named.problem);
+  if ("problem" in named) return refuseProjectRef("manage_project", named.problem);
   const pid = named.id;
   const dir = await reg.dirFor(pid);
   if (!(await ctx.store.exists(dir)))
-    return refuseProjectRef("rename_project", projectNotFound(named.ref));
+    return refuseProjectRef("manage_project", projectNotFound(named.ref));
   await reg.updateProject(pid, (pj) => ({ ...pj, name, modifiedAt: nowIso() }), {
     origin: ctx.origin,
     signal: ctx.signal,
@@ -1014,11 +1012,11 @@ export async function duplicateProjectTool(
   if (!ctx) return NOT_READY;
   const reg = await regOf(ctx);
   const named = await namedOrCurrent(ctx, args.project_id, "duplicate");
-  if ("problem" in named) return refuseProjectRef("duplicate_project", named.problem);
+  if ("problem" in named) return refuseProjectRef("manage_project", named.problem);
   const pid = named.id;
   const src = await reg.dirFor(pid);
   if (!(await ctx.store.exists(src)))
-    return refuseProjectRef("duplicate_project", projectNotFound(named.ref));
+    return refuseProjectRef("manage_project", projectNotFound(named.ref));
   const srcPj = await reg.readProject(pid);
   const srcName = typeof srcPj.name === "string" ? srcPj.name : pid;
   const name = (typeof args.name === "string" && args.name.trim()) || `${srcName} copy`;
@@ -1072,7 +1070,7 @@ export async function getProjectStateTool(
   // The library is the project's inventory, and the ONLY one reported: `registerLibraryClip` is
   // the single door every import, drag-drop, download and generated asset enters by, so
   // internals/cache/{downloads,audio} held nothing that is not already here. Listing those
-  // cache paths handed the model addresses for a directory `duplicate_project` deliberately
+  // cache paths handed the model addresses for a directory manage_project's `duplicate` deliberately
   // does not copy, and — because they were the only inventory this tool returned — an empty
   // pair read as an empty project while the user's attached reference video sat in the library.
   // Files the person is still importing are not in this list yet, and an empty list reads as an empty project (UJ-088): they are told beside it. The registry is
@@ -1121,15 +1119,46 @@ export async function getProjectStateTool(
   };
 }
 
+/** manage_project's `current`: the project the caller's tools act on (none when nothing is open). */
+async function currentProjectTool(ctx: ClientToolContext | null): Promise<Result> {
+  if (!ctx) return NOT_READY;
+  const pid = await currentPid(ctx);
+  if (!pid) return { ok: true, project_id: null, name: null, note: "No project is open." };
+  return { ok: true, project_id: pid, name: await currentName(ctx, await regOf(ctx)) };
+}
+
+const MANAGE_PROJECT_ACTIONS: Readonly<
+  Record<string, (args: Args, ctx: ClientToolContext | null) => Promise<Result>>
+> = {
+  list: listProjectsTool,
+  current: (_args, ctx) => currentProjectTool(ctx),
+  open: openProjectTool,
+  create: newProjectTool,
+  rename: renameProjectTool,
+  duplicate: duplicateProjectTool,
+};
+
+/** The app's manage_project. It runs inside a chat's project and none of its actions switches that: the screen and
+ *  the agent's tools stay where they are, and the user opens another project from their project list. Over MCP the
+ *  bridge answers this tool itself (mcp/bridge.ts), and there `open` and `create` do switch. */
+export async function manageProjectTool(
+  args: Args,
+  ctx: ClientToolContext | null,
+): Promise<Result> {
+  const action = typeof args.action === "string" ? args.action : "";
+  if (!Object.hasOwn(MANAGE_PROJECT_ACTIONS, action))
+    return {
+      ok: false,
+      error: `unknown action '${action}': use one of ${Object.keys(MANAGE_PROJECT_ACTIONS).join(", ")}. Nothing was done.`,
+    };
+  return MANAGE_PROJECT_ACTIONS[action](args, ctx);
+}
+
 export function registerProjectTools(
   registry: ClientToolRegistry,
   getCtx: () => ClientToolContext | null,
 ): void {
-  registry.register("list_projects", (a) => listProjectsTool(a, getCtx()));
-  registry.register("new_project", (a) => newProjectTool(a, getCtx()));
-  registry.register("open_project", (a) => openProjectTool(a, getCtx()));
+  registry.register("manage_project", (a) => manageProjectTool(a, getCtx()));
   registry.register("set_project_settings", (a) => setProjectSettingsTool(a, getCtx()));
-  registry.register("rename_project", (a) => renameProjectTool(a, getCtx()));
-  registry.register("duplicate_project", (a) => duplicateProjectTool(a, getCtx()));
   registry.register("get_project_state", (a) => getProjectStateTool(a, getCtx()));
 }

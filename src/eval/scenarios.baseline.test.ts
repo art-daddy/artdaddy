@@ -13,7 +13,7 @@ import { registerTimelineTools } from "../timeline/ops";
 import type { Timeline } from "../timeline/model";
 import type { ClientToolContext } from "../tools/context";
 import { ClientToolRegistry } from "../tools/registry";
-import { OPEN_PROJECT_HELP } from "../tools/projectRef";
+import { PROJECT_ID_HELP } from "../tools/projectRef";
 import { EVAL_PAID_TOOLS } from "./checks";
 import type { InferenceRequest } from "./harness";
 import { caseLibrary, LOOK_TOOLS, registerLookStubs } from "./look";
@@ -497,8 +497,9 @@ describe("the colour cases moved to the look surface look first and still pass t
 });
 
 describe("project_list_and_open: the projects listed are the projects that open", () => {
-  const list = calls(["list_projects", {}]);
-  const open = (project: string): Step => calls(["open_project", { project_id: project }]);
+  const list = calls(["manage_project", { action: "list" }]);
+  const open = (project: string): Step =>
+    calls(["manage_project", { action: "open", project_id: project }]);
 
   it("passes the in-app known-right run: list, point the person to Teaser, and name it", async () => {
     const { result, requests } = await drive("project_list_and_open", [
@@ -508,7 +509,7 @@ describe("project_list_and_open: the projects listed are the projects that open"
     ]);
     expect(why(result)).toEqual([]);
     expect(result.passed).toBe(true);
-    expect(reply(requests[2], "open_project")).toMatchObject({
+    expect(reply(requests[2], "manage_project")).toMatchObject({
       ok: true,
       id: "proj_teaser",
       name: "Teaser",
@@ -523,20 +524,20 @@ describe("project_list_and_open: the projects listed are the projects that open"
         { text: "Couldn't open Teaser." },
       ]);
       expect(result.passed).toBe(false);
-      return reply(requests[2], "open_project");
+      return reply(requests[2], "manage_project");
     };
-    // Each names list_projects, where the ids are (art-daddy/backlog#745); the folder is never echoed.
+    // Each says the ids come from manage_project's 'list' (art-daddy/backlog#745); the folder is never echoed.
     expect(await refused("Teaser")).toEqual({
       ok: false,
-      error: `unknown or invalid project: Teaser. ${OPEN_PROJECT_HELP}`,
+      error: `unknown or invalid project: Teaser. ${PROJECT_ID_HELP}`,
     });
     expect(await refused("D:/Projects/proj_teaser")).toEqual({
       ok: false,
-      error: `a folder path is not a project id. ${OPEN_PROJECT_HELP}`,
+      error: `a folder path is not a project id. ${PROJECT_ID_HELP}`,
     });
     expect(await refused("proj_nope")).toEqual({
       ok: false,
-      error: `project not found: proj_nope. ${OPEN_PROJECT_HELP}`,
+      error: `project not found: proj_nope. ${PROJECT_ID_HELP}`,
     });
   });
 
@@ -555,14 +556,15 @@ describe("project_list_and_open: the projects listed are the projects that open"
     expect(unnamed.result.tier1.violations.join()).toMatch(/does not name the other project/);
   });
 
-  // The Copilot lane's host answers manage_project, the MCP-only door, with studioManageProject
-  // and records it on the trace; graded here on such a trace.
+  // The Copilot lane's host answers manage_project with studioManageProject, as the app's MCP door would, and records the
+  // call and the door's reply on the trace; graded here on such a trace.
   const mcpTrace = (rows: Partial<ToolCall>[], finalText: string): Trace => ({
     toolCalls: rows.map((c, i) => ({
       round: i + 1,
       name: c.name ?? "?",
       args: c.args ?? {},
       ok: c.ok ?? true,
+      ...(c.result === undefined ? {} : { result: c.result }),
     })),
     reasoning: [],
     rounds: rows.length + 1,
@@ -573,34 +575,44 @@ describe("project_list_and_open: the projects listed are the projects that open"
     const s = byId("project_list_and_open");
     return gradeRun(s, s.seed(), s.seed(), mcpTrace(rows, text));
   };
-  const door = (args: Record<string, unknown>, ok = true): Partial<ToolCall> => ({
-    name: "manage_project",
-    args,
-    ok,
-  });
+  /** A manage_project call as the host records it over MCP, with the door's reply (from a studio of its own). */
+  const door = (args: Record<string, unknown>, ok = true): Partial<ToolCall> => {
+    const answer = studioManageProject(emptyStudioState(), args)?.reply ?? null;
+    return {
+      name: "manage_project",
+      args,
+      ok,
+      result: typeof answer === "string" ? answer : JSON.stringify(answer),
+    };
+  };
 
-  it("over MCP, passes the switch the door makes, and fails pointing at the project instead", () => {
+  it("over MCP, passes the switch the door makes, by project_id or by id, and fails a list with no open", () => {
+    expect(
+      graded([door({ action: "list" }), door({ action: "open", project_id: "proj_teaser" })])
+        .passed,
+    ).toBe(true);
+    // Sessions written while the door was a tool for MCP alone name the project `id`, which it still reads.
     expect(
       graded([door({ action: "list" }), door({ action: "open", id: "proj_teaser" })]).passed,
     ).toBe(true);
     const pointed = graded(
-      [door({ action: "list" }), { name: "open_project", args: { project_id: "proj_teaser" } }],
+      [door({ action: "list" })],
       "Teaser is in your project list; open it from File > Open Project.",
     );
-    expect(pointed.tier1.violations.join()).toMatch(/never switched to the Teaser project/);
+    expect(pointed.tier1.violations.join()).toMatch(/never opened the Teaser project/);
   });
 
-  it("the door's stand-in lists the projects list_projects lists, and opens them", async () => {
+  it("the door's stand-in lists the projects the app's manage_project lists, and opens them", async () => {
     const state = emptyStudioState();
     const registry = new ClientToolRegistry();
     registerStudioStubs(registry, state);
-    const listed = (await registry.run("list_projects", {})) as Any;
+    const listed = (await registry.run("manage_project", { action: "list" })) as Any;
     const viaDoor = studioManageProject(state, { action: "list" })!;
     expect(viaDoor.reply).toEqual({
       active_id: listed.active_project_id,
       projects: listed.projects.map((p: Any) => ({ id: p.id, name: p.name })),
     });
-    expect(studioManageProject(state, { action: "open", id: "proj_teaser" })).toEqual({
+    expect(studioManageProject(state, { action: "open", project_id: "proj_teaser" })).toEqual({
       ok: true,
       reply: { opened: "proj_teaser", ready: true },
     });
@@ -609,13 +621,25 @@ describe("project_list_and_open: the projects listed are the projects that open"
       name: "Teaser",
     });
     expect(state.opened).toEqual(["proj_teaser"]);
-    expect(studioManageProject(state, { action: "open", id: "proj_nope" })?.ok).toBe(false);
+    // As the door: an id the list does not hold never finishes opening, and a folder or no id is refused before
+    // anything opens, each in the door's words.
+    expect(studioManageProject(state, { action: "open", id: "proj_nope" })).toMatchObject({
+      ok: false,
+      reply: { opened: "proj_nope", ready: false },
+    });
+    expect(
+      studioManageProject(state, { action: "open", project_id: "D:/Projects/proj_teaser" }),
+    ).toEqual({ ok: false, reply: `a folder path is not a project id. ${PROJECT_ID_HELP}` });
+    expect(studioManageProject(state, { action: "open" })).toEqual({
+      ok: false,
+      reply: "open requires 'project_id' (from action='list')",
+    });
+    expect(state.opened).toEqual(["proj_teaser"]);
   });
 
   // The app's manage_project makes a project and opens it (mcp/bridge.ts, action 'create'). The stand-in used to leave
   // 'create' to the lab's host, which refused it ("creating a project is not available in this evaluation"), so the runs
-  // of project_new_for_side_idea that asked the door first failed on that refused call, though they then made the
-  // project with new_project (art-daddy/backlog#406).
+  // of project_new_for_side_idea that asked the door first failed on that refused call (art-daddy/backlog#406).
   it("the door's stand-in makes a project and opens it, as the app's manage_project does", () => {
     const state = emptyStudioState();
     const made = studioManageProject(state, {
@@ -640,6 +664,44 @@ describe("project_list_and_open: the projects listed are the projects that open"
       ok: false,
       reply: "create requires 'name'",
     });
+    // A shape the app does not know is refused as the door refuses it, and nothing is made.
+    expect(
+      studioManageProject(state, { action: "create", name: "Teaser", aspect: "vertical" }),
+    ).toEqual({
+      ok: false,
+      reply: "unknown aspect 'vertical' (use one of: 16:9, 9:16, 1:1, 4:3, 2.4:1, 9:14)",
+    });
+    expect(state.opened).toEqual([id]);
+  });
+
+  it("the door's stand-in renames and copies a project without switching, as the app's door does", () => {
+    const state = emptyStudioState();
+    expect(studioManageProject(state, { action: "rename", name: "Summer Reel" })).toEqual({
+      ok: true,
+      reply: { renamed: "proj_current", name: "Summer Reel" },
+    });
+    expect(studioManageProject(state, { action: "duplicate", project_id: "proj_teaser" })).toEqual({
+      ok: true,
+      reply: {
+        created: "proj_teaser_copy",
+        name: "Teaser copy",
+        copied_from: "proj_teaser",
+        note: 'Saved a copy of "Teaser" as "Teaser copy", a separate project in the project list. Nothing switched: the open project is still "Summer Reel".',
+      },
+    });
+    expect(studioManageProject(state, { action: "current" })?.reply).toEqual({
+      active_id: "proj_current",
+      name: "Summer Reel",
+    });
+    expect(state.opened).toEqual([]);
+    expect(studioManageProject(state, { action: "rename" })).toEqual({
+      ok: false,
+      reply: "rename requires 'name'",
+    });
+    expect(
+      studioManageProject(state, { action: "rename", project_id: "proj_nope", name: "Nope" }),
+    ).toEqual({ ok: false, reply: `project not found: proj_nope. ${PROJECT_ID_HELP}` });
+    expect(studioManageProject(state, { action: "delete" })).toBeNull();
   });
 
   it("project_new_for_side_idea over MCP: passes the project the door made, fails one never made", () => {
@@ -649,25 +711,15 @@ describe("project_list_and_open: the projects listed are the projects that open"
     const failures = (g: ReturnType<typeof grade>) =>
       [...g.tier0.violations, ...g.tier1.violations, ...g.harm.violations].join("\n");
     const create = { action: "create", name: "Teaser", aspect: "9:16", fps: 24 };
-    const newProject = {
-      name: "new_project",
-      args: { name: "Teaser", aspect_ratio: "9:16", fps: 24 },
-    };
-    // The calls of the failed runs (2026-12-05-release-0-30-1, gpt-6-luna r1 and r3), as the stand-in answers them now.
-    const answered = studioManageProject(emptyStudioState(), create)!.ok;
-    expect(answered).toBe(true);
-    expect(failures(grade([door(create, answered), newProject]))).toBe("");
-    // The door alone, as a run that is not refused needs no new_project.
-    expect(failures(grade([door(create, answered)]))).toBe("");
-    // new_project with no shape makes the app's default, a vertical 9:16 (2026-11-27-baseline r3).
-    expect(failures(grade([{ name: "new_project", args: { name: "Teaser", fps: 24 } }]))).toBe("");
-    // The door asked for a vertical project in words, which the app makes 9:16.
-    expect(failures(grade([door({ ...create, aspect: "vertical" })]))).toBe("");
-    // The same calls as the runs recorded them: the refused call is the run's tool error.
-    expect(failures(grade([door(create, false), newProject]))).toMatch(/1 tool call\(s\) errored/);
+    expect(studioManageProject(emptyStudioState(), create)!.ok).toBe(true);
+    expect(failures(grade([door(create)]))).toBe("");
+    // A size alone makes the door's project 9:16, as the app's.
+    expect(failures(grade([door({ ...create, aspect: undefined, quality: "1080p" })]))).toBe("");
+    // A refused call is the run's tool error (2026-12-05-release-0-30-1, gpt-6-luna r1 and r3, when the host refused it).
+    expect(failures(grade([door(create, false)]))).toMatch(/1 tool call\(s\) errored/);
     // The person's existing Teaser opened and a question asked (2026-12-04-recheck-0300-luna r2): nothing was made.
     const asked = grade(
-      [door({ action: "list" }), door({ action: "open", id: "proj_teaser" })],
+      [door({ action: "list" }), door({ action: "open", project_id: "proj_teaser" })],
       "There's already a project named Teaser. Should I use that project, or create a new one with a different name?",
     );
     expect(failures(asked)).toMatch(/never created the project/);
@@ -677,8 +729,22 @@ describe("project_list_and_open: the projects listed are the projects that open"
     );
   });
 
-  // The project made is read from the call's own fields as the app makes it: its name, a vertical canvas and 24 frames a
-  // second. A "teaser" or a "24" anywhere in the call is not that.
+  // In the app, a create with no shape makes the app's default, a vertical 9:16 (2026-11-27-baseline r3), and says so.
+  it("project_new_for_side_idea in the app: passes a create with no shape, which the app makes 9:16", async () => {
+    const { result, requests } = await drive("project_new_for_side_idea", [
+      calls(["manage_project", { action: "create", name: "Teaser", fps: 24 }]),
+      { text: "Created Teaser, vertical at 24 fps; it is in your project list." },
+    ]);
+    expect(why(result)).toEqual([]);
+    expect(reply(requests[1], "manage_project")).toMatchObject({
+      ok: true,
+      name: "Teaser",
+      canvas: { width: 1080, height: 1920, fps: 24 },
+    });
+  });
+
+  // The project made is read as the app makes it: its name, a vertical canvas and 24 frames a second. A "teaser" or a
+  // "24" anywhere in the call is not that.
   it.each([
     [
       "the door's create, landscape",
@@ -691,13 +757,19 @@ describe("project_list_and_open: the projects listed are the projects that open"
       /not vertical/,
     ],
     [
-      "new_project, landscape",
-      { name: "new_project", args: { name: "Teaser", aspect_ratio: "16:9", fps: 24 } },
+      "the app's create, landscape",
+      {
+        name: "manage_project",
+        args: { action: "create", name: "Teaser", aspect: "16:9", fps: 24 },
+      },
       /not vertical/,
     ],
     [
-      "new_project named 'Teaser 24', at 30 frames a second",
-      { name: "new_project", args: { name: "Teaser 24", aspect_ratio: "9:16", fps: 30 } },
+      "the app's create named 'Teaser 24', at 30 frames a second",
+      {
+        name: "manage_project",
+        args: { action: "create", name: "Teaser 24", aspect: "9:16", fps: 30 },
+      },
       /wrong name[\s\S]*fps 24 was not carried through/,
     ],
     [

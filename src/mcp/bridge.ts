@@ -17,6 +17,7 @@ import type { ToolTrace } from "../api/agentEvents";
 import type { CallProgress } from "../store/liveWait";
 import { isFailureKey, outsideTheApp, wordedNow } from "../api/usage";
 import { compatibilityAllowsWork } from "../update/compatibility";
+import { projectNotFound, projectRefProblem, refuseProjectRef } from "../tools/projectRef";
 
 // Wire identifiers shared with Rust, not brand text: renaming one without the other
 // silently drops every request.
@@ -116,8 +117,44 @@ async function listTools(): Promise<Record<string, unknown>> {
   return { tools: mcpTools() };
 }
 
-/** Project navigation, the one tool that exists only for MCP: an external session has no window
- *  to click in and may start with nothing open. */
+/** The id a call names a project by: `project_id`, or `id`, which is what manage_project called it while it was a tool
+ *  for MCP alone (sessions and scripts written then still send it). Empty when the call names none. */
+function projectIdArg(args: Record<string, unknown>): string {
+  const named = args.project_id ?? args.id;
+  return named === undefined || named === null ? "" : String(named).trim();
+}
+
+/** Why `ref` names no project, in the words the app's own tool uses (tools/projectRef.ts), or null for an id. */
+async function projectRefRefusal(ref: string): Promise<string | null> {
+  const { isSafeProjectId } = await import("../tools/dataRoot");
+  const problem = projectRefProblem(ref, isSafeProjectId);
+  return problem === null ? null : refuseProjectRef("manage_project", problem).error;
+}
+
+/** The project `rename` or `duplicate` acts on: the one named, which must be in the project list, or the open one. */
+async function projectToChange(
+  args: Record<string, unknown>,
+  verb: "rename" | "duplicate",
+): Promise<{ id: string } | { refused: string }> {
+  const useProjects = await projects();
+  const ref = projectIdArg(args);
+  if (!ref) {
+    const { activeId } = useProjects.getState();
+    return activeId
+      ? { id: activeId }
+      : { refused: refuseProjectRef("manage_project", `no project is open to ${verb}.`).error };
+  }
+  const refusal = await projectRefRefusal(ref);
+  if (refusal) return { refused: refusal };
+  await useProjects.getState().refresh();
+  return useProjects.getState().projects.some((p) => p.id === ref)
+    ? { id: ref }
+    : { refused: refuseProjectRef("manage_project", projectNotFound(ref)).error };
+}
+
+/** manage_project over MCP. The app's own (tools/project.ts) runs inside a chat's project and never switches it; an
+ *  external session may start with nothing open and has no window to click in, so here every action works from the
+ *  project list, and `open` and `create` switch the app to the project. */
 async function manageProject(args: Record<string, unknown>): Promise<Record<string, unknown>> {
   const useProjects = await projects();
   const store = useProjects.getState();
@@ -134,25 +171,31 @@ async function manageProject(args: Record<string, unknown>): Promise<Record<stri
       });
     }
     case "current": {
-      // On a cold start `activeId` is restored from the persisted preference while the project
-      // LIST is still empty, so looking the name up here found nothing and reported a project the
-      // user has open as nameless. `list` already refreshes for exactly this reason; do it here
-      // too, and only when the lookup actually misses so the usual call stays cheap.
-      let { activeId, active } = (await projects()).getState();
-      if (activeId && !active) {
+      // The store's `active` is the project last OPENED: there is none on a cold start, where `activeId` is restored
+      // from the persisted preference, and it is still the one before while a project just created has not opened. So
+      // the name is looked up by the id, there and in the project list, and the list is read again only when both miss.
+      const named = () => {
+        const { activeId, active, projects } = useProjects.getState();
+        const project = active?.id === activeId ? active : projects.find((p) => p.id === activeId);
+        return { activeId, name: project?.name ?? null };
+      };
+      let { activeId, name } = named();
+      if (activeId && name === null) {
         await store.refresh();
-        ({ activeId, active } = (await projects()).getState());
+        ({ activeId, name } = named());
       }
       return activeId
-        ? textResult({ active_id: activeId, name: active?.name ?? null })
+        ? textResult({ active_id: activeId, name })
         : textResult({
             active_id: null,
-            hint: "no project open â€” use action='open' or 'create'",
+            hint: "no project open: use action='open' with a project_id from action='list', or action='create'",
           });
     }
     case "open": {
-      const id = String(args.id ?? "");
-      if (!id) return nothingRan("open requires 'id' (from action='list')");
+      const id = projectIdArg(args);
+      if (!id) return nothingRan("open requires 'project_id' (from action='list')");
+      const refusal = await projectRefRefusal(id);
+      if (refusal) return nothingRan(refusal);
       const ready = await activateProject(id);
       const refused = compatibilityRefusal();
       if (refused) return refused;
@@ -187,29 +230,78 @@ async function manageProject(args: Record<string, unknown>): Promise<Record<stri
     case "create": {
       const name = String(args.name ?? "").trim();
       if (!name) return nothingRan("create requires 'name'");
-      const summary = await store.create(
-        name,
-        args.aspect ? String(args.aspect) : undefined,
-        typeof args.fps === "number" ? args.fps : undefined,
-      );
+      // The shape and size are read as the app's own create reads them (timeline/canvas.ts), so a shape it does not
+      // know is refused here before anything is made.
+      const sized = (await import("../timeline/canvas")).newProjectCanvas(args);
+      if ("error" in sized) return nothingRan(sized.error);
+      const aspect = args.aspect ? String(args.aspect) : undefined;
+      const quality = args.quality ? String(args.quality) : undefined;
+      const fps = typeof args.fps === "number" ? Math.trunc(args.fps) : undefined;
+      // A size scales a shape: 9:16 when none is named. With neither, the project is the one the app's New Project
+      // makes (its canvas follows the first clip).
+      const summary = quality
+        ? await store.create(name, aspect ?? "9:16", fps, undefined, quality)
+        : await store.create(name, aspect, fps);
       // `create` only registers it on disk; opening is a separate act, and every timeline tool
       // needs the open document (`applyOp` refuses a bare store).
       const ready = await activateProject(summary.id);
-      if (ready === "update-required")
-        return textResult(
-          {
-            created: summary.id,
-            name: summary.name,
-            ready: false,
-            reason:
-              "The project was created, but ArtDaddy requires an update before it can be opened.",
-          },
-          true,
-        );
-      return textResult({ created: summary.id, name: summary.name, ready });
+      if (ready === true) return textResult({ created: summary.id, name: summary.name, ready });
+      // A project that was made but did not open is an error that says what to do, as `open`'s is. Answered as a
+      // success (`ready: false` alone), it let an agent go on to edits that never reached the new project.
+      const update = ready === "update-required" || !compatibilityAllowsWork();
+      const reason = update
+        ? "The project was created, but ArtDaddy requires an update before it can be opened."
+        : ready === "signed-out"
+          ? "The project was created, but the app is showing its sign-in screen, so it could not be opened."
+          : "The project was created but did not finish opening, so it cannot be edited yet.";
+      return textResult(
+        {
+          created: summary.id,
+          name: summary.name,
+          ready: false,
+          reason,
+          ...(update
+            ? {}
+            : {
+                remedy:
+                  ready === "signed-out"
+                    ? `sign in in the ArtDaddy window, then call manage_project action='open' with project_id '${summary.id}'`
+                    : `call manage_project action='open' with project_id '${summary.id}' and check the reply's 'ready' is true before any edit. If that fails too, ask the user to look at the ArtDaddy window.`,
+              }),
+        },
+        true,
+      );
+    }
+    case "rename": {
+      const name = String(args.name ?? "").trim();
+      if (!name) return nothingRan("rename requires 'name'");
+      const target = await projectToChange(args, "rename");
+      if ("refused" in target) return nothingRan(target.refused);
+      await store.rename(target.id, name);
+      return textResult({ renamed: target.id, name });
+    }
+    case "duplicate": {
+      const source = await projectToChange(args, "duplicate");
+      if ("refused" in source) return nothingRan(source.refused);
+      const copyName = String(args.name ?? "").trim();
+      const copy = await store.duplicate(source.id, copyName || undefined);
+      // Nothing switches: the copy is only another project in the list (the store's duplicate never opens it).
+      const after = useProjects.getState();
+      const sourceName = after.projects.find((p) => p.id === source.id)?.name ?? source.id;
+      const openName = after.activeId
+        ? (after.projects.find((p) => p.id === after.activeId)?.name ?? after.activeId)
+        : null;
+      return textResult({
+        created: copy.id,
+        name: copy.name,
+        copied_from: source.id,
+        note: `Saved a copy of "${sourceName}" as "${copy.name}", a separate project in the project list. Nothing switched: ${openName === null ? "no project is open" : `the open project is still "${openName}"`}.`,
+      });
     }
     default:
-      return nothingRan(`unknown action '${action}' â€” use list, current, open, or create`);
+      return nothingRan(
+        `unknown action '${action}': use list, current, open, create, rename or duplicate`,
+      );
   }
 }
 
@@ -223,12 +315,28 @@ async function callTool(
   const args = (params.arguments ?? {}) as Record<string, unknown>;
 
   // manage_project never reaches the registry, so it reads a number written as text ("24" for its
-  // fps) here, by the same rule every other tool gets there.
-  if (name === "manage_project")
-    return manageProject((await import("../contract/clamp")).numbersFromText(name, args));
+  // fps) and keeps a number inside the range its schema declares here, by the same rules every
+  // other tool gets there.
+  if (name === "manage_project") {
+    const { clampArgs, numbersFromText } = await import("../contract/clamp");
+    return manageProject(clampArgs(name, numbersFromText(name, args)));
+  }
+
+  // A tool manage_project replaced (an older session's or script's habit): the sentence that names what to call
+  // instead, before anything else is looked at.
+  const replaced = (await contract()).replacedToolReply(name);
+  if (replaced) return nothingRan(replaced);
 
   const activeId = trace.context.project_id;
   if (!activeId) {
+    // The models are the app's, not a project's, so they are listed before one is open (art-daddy/backlog#369). The
+    // registry runs it, so its arguments are checked as they are with a project open.
+    if (name === "list_models") {
+      const gated = compatibilityRefusal();
+      if (gated) return gated;
+      const { createToolRegistry } = await import("../tools");
+      return toolReply(await createToolRegistry(() => null).run(name, args, trace.context, trace));
+    }
     return nothingRan(
       "No project is open. Call manage_project with action='list' then action='open' first.",
     );
@@ -269,8 +377,15 @@ async function callTool(
   // No `origin` is passed: an MCP call is not part of a chat execution, so the mutation gate's
   // supersede check does not apply to it. It still runs under the project lock like any edit.
   const out = await host.run(name, args, { surface: "mcp", signal, trace, progress });
+  return toolReply(out, await mcpImageBlocks(out));
+}
+
+/** A tool's answer as the program receives it: an error when the tool says it failed, without paths or internals. */
+function toolReply(
+  out: unknown,
+  images: Array<Record<string, unknown>> = [],
+): Record<string, unknown> {
   const failed = !!out && typeof out === "object" && (out as { ok?: boolean }).ok === false;
-  const images = await mcpImageBlocks(out);
   return textResult(sanitizeForMcp(out), failed, images);
 }
 

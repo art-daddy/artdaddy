@@ -42,7 +42,7 @@ test.describe("generating video and audio", () => {
     // Priced as sent: the default model, four seconds, sound on (the default), and no resolution
     // (none was asked for, so none is sent and the server prices the model's first).
     expect(gen.desk.quotes.map((q) => q.args)).toEqual([
-      { backend_id: "veo-3.1-fast-generate-001", duration: 4, generate_audio: true },
+      { backend_id: "gemini-omni-1.2-flash", duration: 4, generate_audio: true },
     ]);
     await gen.allowButton.click();
     await expect(qa.reply("The clip is being made.")).toBeVisible({ timeout: 20_000 });
@@ -53,7 +53,7 @@ test.describe("generating video and audio", () => {
       duration: 4,
       aspect_ratio: "16:9",
       generate_audio: true,
-      backend_id: "veo-3.1-fast-generate-001",
+      backend_id: "gemini-omni-1.2-flash",
     });
     const pending = await gen.placeholder(id);
     expect(pending).toMatchObject({ kind: "video", status: "generating", duration_s: 4 });

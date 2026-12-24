@@ -35,7 +35,7 @@ import {
 } from "../agent/compaction";
 import { CONTINUE_PROMPT, isCappedReply, shownTextOf, turnToContinue } from "../agent/cutReply";
 import { noteContextBreakdown, type BreakdownMoment } from "../agent/contextTelemetry";
-import { toolsForSurface } from "../contract";
+import { replacedToolReply, toolsForSurface } from "../contract";
 import { composeModelText, TIMELINE_CHANGED_NOTE } from "../agent/compose";
 import { scrubAbsolutePaths } from "../agent/scrubPaths";
 import { importNote, notArrivedNote } from "../agent/importNote";
@@ -1358,7 +1358,8 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
               error: "not run — the chat could not be saved before this tool call",
             };
         }
-        if (!exec.host.has(name)) return { ok: false, error: `unknown tool: ${name}` };
+        if (!exec.host.has(name))
+          return { ok: false, error: replacedToolReply(name) ?? `unknown tool: ${name}` };
         // A whole-timeline read shows the model every outside edit made before it began.
         const wholeRead =
           name === "get_timeline" && args.start_frame == null && args.end_frame == null

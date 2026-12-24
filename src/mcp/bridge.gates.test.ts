@@ -1,4 +1,5 @@
-// The door's own answers: what manage_project does (the one tool that exists only for MCP), and what happens when the app
+// The door's own answers: what manage_project does over MCP (the door answers it itself, and its `open` and `create`
+// switch the app, which the app's own tool never does), and what happens when the app
 // is signed out or must update WHILE a call is on its way in. A gate checked at the door and then not again lets a call that
 // started before the change run after it, so these change the state at the moment it can really change: while the tool host
 // starts, while a project is being created, or while it opens.
@@ -9,8 +10,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
   activeId: "p1" as string | null,
+  /** The project last opened, which is all the store's `active` is. */
+  openedId: "p1",
   projects: [{ id: "p1", name: "First cut" }] as Array<{ id: string; name: string }>,
   created: [] as unknown[][],
+  renamed: [] as unknown[][],
+  duplicated: [] as unknown[][],
   calls: [] as string[],
   /** Whether a project's document opens when the app is sent to it. */
   documentOpens: true,
@@ -40,15 +45,29 @@ vi.mock("../store/projects", () => ({
       once("whileReadingProjects");
       return {
         activeId: h.activeId,
-        active: h.projects.find((p) => p.id === h.activeId),
+        active: h.projects.find((p) => p.id === h.openedId) ?? null,
         projects: h.projects,
         refresh: async () => undefined,
+        // The store's own: a project it makes is the active one at once, before anything opens it.
         create: async (...args: unknown[]) => {
           h.created.push(args);
           once("whileCreating");
           const made = { id: "made_1", name: String(args[0]) };
           h.projects = [...h.projects, made];
+          h.activeId = made.id;
           return made;
+        },
+        // The store's own: rename changes the name in the list; duplicate adds the copy and never opens it.
+        rename: async (id: string, name: string) => {
+          h.renamed.push([id, name]);
+          h.projects = h.projects.map((p) => (p.id === id ? { ...p, name } : p));
+        },
+        duplicate: async (id: string, name?: string) => {
+          h.duplicated.push([id, name]);
+          const source = h.projects.find((p) => p.id === id);
+          const copy = { id: "copy_1", name: name ?? `${source?.name ?? id} copy` };
+          h.projects = [...h.projects, copy];
+          return copy;
         },
       };
     },
@@ -109,8 +128,11 @@ beforeEach(async () => {
   vi.resetModules();
   vi.useRealTimers();
   h.activeId = "p1";
+  h.openedId = "p1";
   h.projects = [{ id: "p1", name: "First cut" }];
   h.created.length = 0;
+  h.renamed.length = 0;
+  h.duplicated.length = 0;
   h.calls.length = 0;
   h.documentOpens = true;
   h.whileReadingProjects = null;
@@ -127,7 +149,13 @@ beforeEach(async () => {
   const { useCompatibility } = await import("../update/compatibility");
   useCompatibility.setState({ status: "allowed" });
   // Every module the door loads on its way, loaded now: a test on a fake clock then waits on nothing but that clock.
+  // In the app the project store brings timeline/canvas with it; the stand-in above does not.
   await call("manage_project", { action: "current" });
+  await Promise.all([
+    import("../timeline/canvas"),
+    import("../tools/dataRoot"),
+    import("../project/openDocuments"),
+  ]);
   h.routes.length = 0;
 });
 
@@ -224,13 +252,18 @@ describe("a gate that closes while a call is on its way in", () => {
     for (const args of [
       { action: "list" },
       { action: "open", id: "p1" },
+      { action: "open", project_id: "p1" },
       { action: "create", name: "X" },
+      { action: "rename", name: "X" },
+      { action: "duplicate" },
     ]) {
       const reply = await call("manage_project", args);
       expect(reply.isError, JSON.stringify(args)).toBe(true);
       expect(body(reply).ran, JSON.stringify(args)).toBe(false);
     }
     expect(h.created).toEqual([]);
+    expect(h.renamed).toEqual([]);
+    expect(h.duplicated).toEqual([]);
     expect(h.routes).toEqual([]);
   });
 });
@@ -313,19 +346,106 @@ describe("manage_project", () => {
   });
 
   it.each([
-    [{ action: "open" }, /open requires 'id'/],
-    [{ action: "open", id: "" }, /open requires 'id'/],
+    [{ action: "open" }, /open requires 'project_id'/],
+    [{ action: "open", id: "" }, /open requires 'project_id'/],
+    [
+      { action: "open", project_id: "C:\\Users\\me\\Videos\\Trip" },
+      /a folder path is not a project id/,
+    ],
     [{ action: "create" }, /create requires 'name'/],
     [{ action: "create", name: "   " }, /create requires 'name'/],
-    [{ action: "rename" }, /unknown action 'rename'/],
+    // A shape the app's own create does not know is refused, where it used to make a 9:16 project without a word.
+    [{ action: "create", name: "T", aspect: "vertical" }, /unknown aspect 'vertical'/],
+    [{ action: "create", name: "T", quality: "8K" }, /unknown quality '8K'/],
+    [{ action: "rename" }, /rename requires 'name'/],
+    [{ action: "rename", name: "X", project_id: "nope" }, /project not found: nope/],
+    [{ action: "duplicate", project_id: "nope" }, /project not found: nope/],
+    [{ action: "remove" }, /unknown action 'remove'/],
     [{}, /unknown action ''/],
-  ])("refuses %j without creating or opening anything", async (args, why) => {
+  ])("refuses %j without creating, changing or opening anything", async (args, why) => {
     window.history.replaceState({}, "", "/");
     const reply = await call("manage_project", args);
     expect(reply.isError).toBe(true);
     expect(reply.content[0].text).toMatch(why);
     expect(h.created).toEqual([]);
+    expect(h.renamed).toEqual([]);
+    expect(h.duplicated).toEqual([]);
     expect(window.location.pathname).toBe("/");
+  });
+
+  it("create: a size scales the shape asked for, or 9:16 when none is named; with neither the store makes its own", async () => {
+    await call("manage_project", { action: "create", name: "A", aspect: "1:1", quality: "720p" });
+    await call("manage_project", { action: "create", name: "B", quality: "4K" });
+    await call("manage_project", { action: "create", name: "C" });
+    expect(h.created).toEqual([
+      ["A", "1:1", undefined, undefined, "720p"],
+      ["B", "9:16", undefined, undefined, "4K"],
+      ["C", undefined, undefined],
+    ]);
+  });
+
+  it("create: a frame rate outside 1-120 is kept inside it, as set_project_settings keeps it (art-daddy/backlog#262)", async () => {
+    await call("manage_project", { action: "create", name: "T", fps: -24 });
+    await call("manage_project", { action: "create", name: "T", fps: 500 });
+    // Text is read as a number only when the parameter would take that number, so "-24" stays text, which no
+    // frame rate is: the project gets the default rate, never -24.
+    await call("manage_project", { action: "create", name: "T", fps: "-24" });
+    expect(h.created.map((args) => args[2])).toEqual([1, 120, undefined]);
+  });
+
+  it("open: a project named by project_id or, as scripts written before it still send, by id", async () => {
+    h.projects = [...h.projects, { id: "p2", name: "Second cut" }];
+    window.history.replaceState({}, "", "/");
+    expect(body(await call("manage_project", { action: "open", project_id: "p2" }))).toEqual({
+      opened: "p2",
+      ready: true,
+    });
+    // Both named: project_id is the one read.
+    expect(
+      body(await call("manage_project", { action: "open", project_id: "p1", id: "p2" })),
+    ).toEqual({ opened: "p1", ready: true });
+    expect(window.location.pathname).toBe("/p/p1");
+  });
+
+  it("rename: the open project when none is named, or the one named; the app stays where it is", async () => {
+    h.projects = [...h.projects, { id: "p2", name: "Second cut" }];
+    const first = await call("manage_project", { action: "rename", name: "  Final cut  " });
+    expect(first.isError).toBe(false);
+    expect(body(first)).toEqual({ renamed: "p1", name: "Final cut" });
+    const second = await call("manage_project", {
+      action: "rename",
+      project_id: "p2",
+      name: "B-roll",
+    });
+    expect(body(second)).toEqual({ renamed: "p2", name: "B-roll" });
+    expect(h.renamed).toEqual([
+      ["p1", "Final cut"],
+      ["p2", "B-roll"],
+    ]);
+    expect(h.routes, "a rename moved the app").toEqual([]);
+  });
+
+  it("rename and duplicate with nothing open and nothing named: refused, and nothing changes", async () => {
+    h.activeId = null;
+    for (const args of [{ action: "rename", name: "X" }, { action: "duplicate" }]) {
+      const reply = await call("manage_project", args);
+      expect(reply.isError, JSON.stringify(args)).toBe(true);
+      expect(reply.content[0].text, JSON.stringify(args)).toMatch(/no project is open/);
+    }
+    expect(h.renamed).toEqual([]);
+    expect(h.duplicated).toEqual([]);
+  });
+
+  it("duplicate: copies the open project as a new one in the list, and nothing switches", async () => {
+    const reply = await call("manage_project", { action: "duplicate", name: "Backup" });
+    expect(reply.isError).toBe(false);
+    expect(body(reply)).toMatchObject({ created: "copy_1", name: "Backup", copied_from: "p1" });
+    expect(String(body(reply).note)).toMatch(
+      /Nothing switched: the open project is still "First cut"/,
+    );
+    expect(h.duplicated).toEqual([["p1", "Backup"]]);
+    expect(h.routes, "a duplicate opened the copy").toEqual([]);
+    expect(window.location.pathname).toBe("/p/p1");
   });
 
   it("current: a project that is no longer in the list is reported with no name, not as a failure", async () => {
@@ -335,21 +455,61 @@ describe("manage_project", () => {
     expect(body(reply)).toEqual({ active_id: "gone", name: null });
   });
 
-  // KNOWN BUG, kept as an expected failure. `open` learned that "ready: false" travelling alone, as a success, made an agent
-  // carry on while every write went to the project that was still active, and now answers it as an error with what to do.
-  // `create` did not: a project that is created but does not open (still open in another window, a slow disk) is answered
-  // `{created, ready: false}` as a SUCCESS, so the agent goes on editing, and its edits land in the project the person had
-  // open before. When this passes, remove `.fails`.
-  it.fails(
-    "create: a project that was created but did not open is an error that says what to do",
-    async () => {
-      vi.useFakeTimers();
-      h.documentOpens = false;
-      const pending = call("manage_project", { action: "create", name: "Trailer" });
-      expect(await runClock(pending, 20_000)).toBe(true);
-      const reply = await pending;
-      expect(body(reply)).toMatchObject({ created: "made_1", ready: false });
-      expect(reply.isError, "a project that did not open was reported as a success").toBe(true);
+  it.each([
+    ["list_projects", "list"],
+    ["new_project", "create"],
+    ["open_project", "open"],
+    ["rename_project", "rename"],
+    ["duplicate_project", "duplicate"],
+  ])(
+    "a call by the replaced name %s is told to call manage_project action '%s', before the open project is asked for, and nothing runs",
+    async (old, action) => {
+      // No project open: the answer still names the tool to call, not "No project is open".
+      h.activeId = null;
+      window.history.replaceState({}, "", "/");
+      const reply = await call(old, { project_id: "p1", name: "X" });
+      expect(reply.isError).toBe(true);
+      expect(reply.content[0].text).toContain(`call manage_project with action '${action}'`);
+      expect(reply.content[0].text).toMatch(/Nothing was done\.$/);
+      expect(h.calls).toEqual([]);
+      expect(h.created).toEqual([]);
+      expect(h.renamed).toEqual([]);
+      expect(h.duplicated).toEqual([]);
+      expect(window.location.pathname).toBe("/");
     },
   );
+
+  // `open` learned that "ready: false" travelling alone, as a success, made an agent carry on while every write went to
+  // the project that was still active (art-daddy/backlog#108). `create` answered a project that was made but did not
+  // open (a slow disk, a project before it that could not be saved) the same way, so the agent went on to edits that
+  // never reached the new project. Now it is an error that says what to do.
+  it("create: a project that was created but did not open is an error that says what to do", async () => {
+    vi.useFakeTimers();
+    h.documentOpens = false;
+    const pending = call("manage_project", { action: "create", name: "Trailer" });
+    expect(await runClock(pending, 20_000)).toBe(true);
+    const reply = await pending;
+    expect(body(reply)).toMatchObject({ created: "made_1", ready: false });
+    expect(reply.isError, "a project that did not open was reported as a success").toBe(true);
+    expect(String(body(reply).reason)).toMatch(/did not finish opening/);
+    expect(String(body(reply).remedy)).toMatch(/action='open' with project_id 'made_1'/);
+    // It is the active project all the same, and `current` calls it by its own name, not by the one open before.
+    expect(body(await call("manage_project", { action: "current" }))).toEqual({
+      active_id: "made_1",
+      name: "Trailer",
+    });
+  });
+
+  it("create: a project made while the app shows its sign-in screen says to sign in, then open it", async () => {
+    const { useAuth } = await import("../store/auth");
+    h.whileCreating = () => useAuth.setState({ status: "locked", hasStoredSession: false });
+    const reply = await call("manage_project", { action: "create", name: "Trailer" });
+    expect(h.created).toHaveLength(1);
+    expect(reply.isError).toBe(true);
+    expect(body(reply)).toMatchObject({ created: "made_1", ready: false });
+    expect(String(body(reply).reason)).toMatch(/sign-in screen/);
+    expect(String(body(reply).remedy)).toMatch(
+      /^sign in in the ArtDaddy window, then call manage_project action='open'/,
+    );
+  });
 });

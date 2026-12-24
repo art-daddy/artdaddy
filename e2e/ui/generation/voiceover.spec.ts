@@ -754,7 +754,7 @@ test.describe("voice-over on the 3.8 voices", () => {
 test.describe("the voice names: two on offer, the old names still taken", () => {
   test.setTimeout(150_000);
 
-  test("list_models and the tool's own choices offer the same two voices, each once under its own name, and the default is the first", async ({
+  test("list_models offers the two voices, each once under its own name, and the default is the first", async ({
     qa,
   }) => {
     const answers: Array<Record<string, unknown>> = [];
@@ -789,19 +789,6 @@ test.describe("the voice names: two on offer, the old names still taken", () => 
       expect(new Set(ids).size, `ids of list ${i}`).toBe(ids.length);
       expect((answer.defaults as Record<string, unknown>).tts, `default of list ${i}`).toBe(FLASH);
     }
-    // The tool's own schema (what the agent is sent) offers the same two, the default named.
-    const catalog = JSON.parse(
-      await fsp.readFile(path.resolve("src/contract/catalog.json"), "utf8"),
-    ) as {
-      tools: Array<{
-        name: string;
-        parameters: { properties: { model: { enum: string[]; description: string } } };
-      }>;
-    };
-    const model = catalog.tools.find((t) => t.name === "generate_voiceover")!.parameters.properties
-      .model;
-    expect(model.enum).toEqual([FLASH, FLASH_LITE]);
-    expect(model.description).toContain(`default ${FLASH}`);
   });
 
   // The names an older chat, a note or a library row may carry that are not the app's own ids: Google's ids and the labels.

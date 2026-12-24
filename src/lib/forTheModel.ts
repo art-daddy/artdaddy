@@ -51,6 +51,7 @@ export const FOR_THE_MODEL: readonly string[] = [
   // mcp/bridge.ts
   "ask the user to finish the update/check in the app, then reconnect; do not retry tools now",
   "call manage_project action='open' again",
+  "call manage_project action='open' with project_id",
   "call manage_project action='current' to see what is actually active, then action='open' again.",
   "Call manage_project with action='list' then action='open' first.",
   "ask the user to sign in in the ArtDaddy window, then call this again",
@@ -217,9 +218,8 @@ export const FOR_THE_MODEL: readonly string[] = [
   "choose a folder for the project",
   "This does NOT switch you or the user's screen",
   "Tell the user the new project is in their project list.",
-  "manage_project {action:'open', id} switches.)",
-  // tools/projectRef.ts
-  "Call list_projects for each project's id",
+  // tools/projectRef.ts; contract/catalog.json's replies to a replaced tool's name say it too
+  "Call manage_project with action {}",
   // tools/read/folder.ts
   "Read a subfolder's path to look inside it, or use find.]",
   // tools/read/lines.ts
