@@ -72,6 +72,7 @@ import {
   type StudioState,
 } from "./studio";
 import { registerLookStubs } from "./look";
+import { carriesSound, registerLoudnessLook } from "./loudness";
 import { ProjectDocument } from "../project/ProjectDocument";
 import { setOpenDocumentResolver } from "../project/openDocuments";
 import { asProjectId } from "../project/types";
@@ -623,6 +624,10 @@ export async function driveScenario(
         { id: String(projectId), name: EVAL_PROJECT_NAME },
         () => loadTimeline(store),
       );
+    // The timeline-only surface answers one look: how loud a sound on the timeline is, which the app's rules ask for
+    // before a volume change (loudness.ts). The Copilot lane's host registers it the same way.
+    if ((scenario.surface ?? "timeline") === "timeline" && carriesSound(seeded))
+      registerLoudnessLook(registry, seeded, () => loadTimeline(store), HARNESS_MARK);
     // A failure the case stages on purpose (faults.ts), after every stand-in is in place.
     stageFaults(registry, scenario.faults);
 
