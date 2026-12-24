@@ -41,4 +41,17 @@ describe("timelineSources", () => {
     ]);
     expect(timelineSources(t)).toEqual(["clip.mov", "pic.png"]);
   });
+
+  it("names the videos alone where only they are asked for, a still stored as one not among them", () => {
+    const t = tl([
+      { media_ref: "pic.png" },
+      { media_ref: "logo", kind: "image" },
+      { media_ref: "clip.mov" },
+      { media_ref: "phone", kind: "video" },
+      { media_ref: "voice.mp3", kind: "audio" },
+      { kind: "text" },
+      { media_ref: "clip.mov" },
+    ]);
+    expect(timelineSources(t, "video")).toEqual(["clip.mov", "phone"]);
+  });
 });

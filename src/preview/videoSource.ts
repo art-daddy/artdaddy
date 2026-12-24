@@ -19,6 +19,7 @@ import MP4Box, { type MP4ArrayBuffer, type MP4Info } from "mp4box";
 import type { PreviewFailure } from "../api/editorEvents";
 import { codecFamily, PreviewFailureError } from "./previewFailure";
 import { provenToReader } from "./decodeKinds";
+import type { WorkerWait } from "./firstPicture";
 import { feedUntil, HeldBack, REORDER_WINDOW } from "./heldFrames";
 import { type Orientation, UPRIGHT, displaySize, mp4Orientation } from "./orientation";
 import { readRange } from "./rangeRead";
@@ -206,6 +207,21 @@ export class VideoSource {
 
   whenReady(): Promise<void> {
     return this.ready;
+  }
+
+  /** What a picture that is not there yet waits for (firstPicture.ts). Safari's decoder counts what it
+   *  has been handed as begun, so there `decoder` is never the answer. */
+  get waitsFor(): WorkerWait {
+    if (!this.config) return "index";
+    const given = this.fedIndex - this.runStart + 1;
+    if (!this.decoder || given <= 0) return "read";
+    if (this.maxOutputTs >= 0) return "this_frame";
+    return this.decoder.decodeQueueSize >= given ? "decoder" : "first_frame";
+  }
+
+  /** How many pictures this file's decoder keeps back, as far as was learned. */
+  get keptBack(): number {
+    return this.held.count;
   }
 
   private load(): Promise<void> {

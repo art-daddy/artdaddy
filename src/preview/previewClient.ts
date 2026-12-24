@@ -6,6 +6,8 @@
 // so we never re-clone a 300-clip timeline across the worker boundary per frame.
 import { loadBundledFonts } from "./fonts";
 import { setAssetDims } from "./assetDims";
+import { sharedNow } from "./firstPicture";
+import { FirstPictureLog } from "./firstPictureLog";
 import type {
   LighterShown,
   PreviewEndpoint,
@@ -27,7 +29,8 @@ import type { TextLayer } from "./scene";
 import { rasterizeText } from "./text";
 import { recordPreview, type PreviewFacts } from "../api/editorEvents";
 import { kindOf } from "../media/formats";
-import { clipKind, withStillKinds } from "../timeline/helpers";
+import { appLog } from "../platform/appLog";
+import { withStillKinds } from "../timeline/helpers";
 import type { Timeline } from "../timeline/model";
 import { projectIdOfDir } from "../tools/dataRoot";
 import type { ProjectStoreAccess } from "../tools/store";
@@ -49,7 +52,11 @@ export interface PreviewClientDeps {
   createWorker?: () => Worker;
   createFallback?: () => PreviewEndpoint | Promise<PreviewEndpoint>;
   /** Override source resolution (tests inject a fake). */
-  resolve?: (store: ProjectStoreAccess, source: string) => Promise<string | null>;
+  resolve?: (
+    store: ProjectStoreAccess,
+    source: string,
+    checking?: (waiting: boolean) => void,
+  ) => Promise<string | null>;
   /** Override the animated-still lookup (tests inject a fake). */
   resolveAnimation?: (store: ProjectStoreAccess, source: string) => Promise<StillAnimation | null>;
   /** Override the look-up of a video's lighter copy (tests inject a fake). */
@@ -62,6 +69,9 @@ export interface PreviewClientDeps {
   /** Where what the preview learns about itself goes: how long the first picture took, a stretch where the picture stood still,
    *  a video it could not show. Words and numbers only (api/editorEvents.ts). Tests inject a fake. */
   report?: (facts: PreviewFacts) => void;
+  /** Where the lines go that say what the first picture of each video waited for (firstPictureLog.ts): the app's own log, which
+   *  stays on this PC. Tests inject a fake. */
+  log?: (line: string) => void;
   /** The clock, in milliseconds, behind those times. Tests inject a fake. */
   now?: () => number;
 }
@@ -87,19 +97,6 @@ function mark(phase: string): void {
   } catch {
     /* the origin mark is missing (a seek before any render): timing is best-effort */
   }
-}
-
-/** Whether a timeline has a video clip on it (a still stored as video has already been turned into an image by the caller). */
-function hasVideo(timeline: Timeline): boolean {
-  return (timeline.tracks ?? []).some((track) =>
-    (track.clips ?? []).some(
-      (clip) =>
-        clip.kind !== "audio" &&
-        clip.kind !== "text" &&
-        typeof clip.media_ref === "string" &&
-        clipKind(clip) === "video",
-    ),
-  );
 }
 
 export function createPreviewClient(
@@ -141,11 +138,14 @@ export function createPreviewClient(
   let firstPictureSaid = false;
   // A stretch where a visible video layer had no picture to show, after the first one had come. The playhead holds meanwhile.
   let stoodStillSince: number | null = null;
+  // The same wait cut into what it was for, for every video, written to this PC's own log and never told to `say`.
+  const first = new FirstPictureLog(deps.log ?? appLog, deps.now ?? sharedNow);
   const failuresSaid = new Set<string>();
   const failureOnce = (source: string, reason: PreviewFacts["reason"], codec = ""): void => {
     const key = `${source}\u0000${reason}`;
     if (failuresSaid.has(key)) return;
     failuresSaid.add(key);
+    first.failed(source, reason);
     tell({ what: "failure", reason, codec });
   };
   const endStandStill = (): void => {
@@ -159,6 +159,7 @@ export function createPreviewClient(
     videoAskedAt = null;
     firstPictureSaid = false;
     failuresSaid.clear();
+    first.reset();
   };
   const queued: Array<{ message: PreviewInbound; transfer: Transferable[] }> = [];
   const post = (message: PreviewInbound, transfer: Transferable[] = []): void => {
@@ -201,6 +202,7 @@ export function createPreviewClient(
   const receive = (e: MessageEvent<PreviewOutbound>): void => {
     if (disposed || failed) return;
     if (e.data.type === "capabilities") {
+      first.graphics(e.data.chip ?? "unknown");
       if (ready || startingFallback) return;
       if (!e.data.webgl2) {
         void startFallback();
@@ -230,7 +232,9 @@ export function createPreviewClient(
         firstPictureSaid = true;
         tell({ what: "first_frame", ms: clock() - videoAskedAt });
       }
-    } else if (e.data.type === "failure") failureOnce(e.data.source, e.data.reason, e.data.codec);
+    } else if (e.data.type === "picture") first.heard(e.data);
+    else if (e.data.type === "rendered") first.drew();
+    else if (e.data.type === "failure") failureOnce(e.data.source, e.data.reason, e.data.codec);
     else if (e.data.type === "lighterFailed") lighterPictureFailed(e.data.url);
     else if (e.data.type === "needText") void answerText(e.data.key, e.data.layer);
     else if (e.data.type === "dims") setAssetDims(e.data.source, { w: e.data.w, h: e.data.h });
@@ -318,21 +322,20 @@ export function createPreviewClient(
   // The page's latest time: a render sent after its look-up must not undo a seek made during it.
   let playhead = 0;
   let token = 0; // guards against a slow resolve clobbering a newer timeline
-  // What kind of FILE each ref names (a ref's file never changes kind), so a clip stored as "video"
-  // whose file is a still is drawn as the still it is: the export's rule (helpers.withStillKinds).
-  const fileKinds = new Map<string, string | null>();
-  async function fileKindOf(s: ProjectStoreAccess, src: string): Promise<string | null> {
+  // Where the FILE each ref names is (its type never changes), so a clip stored as "video" whose file
+  // is a still is drawn as the still it is: the export's rule (helpers.withStillKinds).
+  const filePaths = new Map<string, string>();
+  async function fileOf(s: ProjectStoreAccess, src: string): Promise<string | null> {
     const key = `${s.projectDir}\u0000${src}`;
-    if (fileKinds.has(key)) return fileKinds.get(key)!;
-    let abs: string | null = null;
+    let abs = filePaths.get(key) ?? null;
+    if (abs) return abs;
     try {
       abs = await s.resolveRef(src);
     } catch {
       abs = null; // best-effort: the stored kind stands
     }
-    const kind = abs ? kindOf(abs) : null;
-    if (abs) fileKinds.set(key, kind); // an unresolved ref is asked again once its file lands
-    return kind;
+    if (abs) filePaths.set(key, abs); // an unresolved ref is asked again once its file lands
+    return abs;
   }
 
   /** Where a source's picture is decoded from: its file, or with the switch on the lighter copy of it (lighterCopy.ts),
@@ -341,7 +344,7 @@ export function createPreviewClient(
     s: ProjectStoreAccess,
     src: string,
   ): Promise<{ url: string | null; shown?: LighterShown }> {
-    const url = await resolve(s, src);
+    const url = await resolve(s, src, (waiting) => first.checks(src, waiting));
     if (!url || !lighterCopiesOn()) return { url };
     const find = deps.resolveLighter ?? resolveLighterPicture;
     const copy = await find(s, src, url).catch(() => null);
@@ -368,18 +371,19 @@ export function createPreviewClient(
     const posters: Record<string, string> = {};
     const animations: Record<string, StillAnimation> = {};
     const lighter: Record<string, LighterShown> = {};
-    const kinds = new Map<string, string | null>();
+    const files = new Map<string, string>();
     const s = store;
     if (s) {
+      first.lookUp(timeline, playhead);
       await Promise.all(
         timelineSources(timeline).map(async (src) => {
           // Concurrently: resolution is ~85% of the time to the first picture (measured in-app at
           // 363ms of 433ms), so awaiting the poster after the source would have added its IPC
           // round-trips to the critical path rather than alongside it.
-          const [u, p, k, a] = await Promise.all([
+          const [u, p, f, a] = await Promise.all([
             pictureOf(s, src),
             resolvePosterUrl(s, src).catch(() => null), // best-effort: no poster, old black start
-            fileKindOf(s, src),
+            fileOf(s, src),
             resolveAnimation(s, src).catch(() => null), // best-effort: the still draws unmoving
           ]);
           if (u.url) {
@@ -391,15 +395,16 @@ export function createPreviewClient(
           }
           if (p) posters[src] = p;
           if (a) animations[src] = a;
-          kinds.set(src, k);
+          if (f) files.set(src, f);
         }),
       );
     }
     mark("urls-resolved");
     if (mine !== token) return; // a newer timeline superseded this resolve
-    const drawn = withStillKinds(timeline, (ref) => kinds.get(ref) ?? null);
+    const drawn = withStillKinds(timeline, (ref) => kindOf(files.get(ref) ?? ""));
     // The clock for the first picture starts when video was first asked for, which is the render that carries it.
-    if (videoAskedAt === null && hasVideo(drawn)) videoAskedAt = asked;
+    if (videoAskedAt === null && timelineSources(drawn, "video").length) videoAskedAt = asked;
+    first.found(drawn, urls, files);
     checkLighter(!disposed && !failed && Object.keys(lighter).length > 0);
     post({
       type: "render",
@@ -441,6 +446,7 @@ export function createPreviewClient(
         lastTimeline = timeline;
         void resolveAndRender(timeline);
       } else {
+        first.moved(timeline, time);
         post({ type: "seek", time } satisfies PreviewInbound);
       }
     },
@@ -469,6 +475,7 @@ export function createPreviewClient(
     },
     dispose() {
       endStandStill();
+      first.dispose();
       disposed = true;
       unlisten();
       checkLighter(false);

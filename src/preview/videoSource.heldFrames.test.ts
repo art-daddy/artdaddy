@@ -44,9 +44,11 @@ type Shape = keyof typeof SHAPES;
 const shapes = Object.keys(SHAPES) as Shape[];
 
 /** How the stand-in behaves: how many it keeps back, the pumps it takes over one picture (0: all at
- *  once), whether it says what it has not started on (Chrome does, WebKit does not), and whether a
- *  keyframe pushes out everything before it (H.264's usual keyframe; not the one of an open group). */
-const decoder = { keeps: 0, pumpsEach: 0, countsQueue: true, keyPushes: true };
+ *  once), whether it says what it has not started on (Chrome does, WebKit does not), whether a
+ *  keyframe pushes out everything before it (H.264's usual keyframe; not the one of an open group),
+ *  and whether it has begun at all. */
+const USUAL = { keeps: 0, pumpsEach: 0, countsQueue: true, keyPushes: true, begun: true };
+const decoder = { ...USUAL };
 
 let open = 0;
 let mostOpen = 0;
@@ -71,7 +73,8 @@ class FakeDecoder {
   private work = 0;
   constructor(private readonly on: { output: (picture: unknown) => void }) {}
   get decodeQueueSize(): number {
-    return decoder.countsQueue ? Math.max(0, this.queue.length - 1) : 0;
+    const inHand = decoder.begun ? 1 : 0;
+    return decoder.countsQueue ? Math.max(0, this.queue.length - inHand) : 0;
   }
   configure(): void {
     this.state = "configured";
@@ -81,6 +84,7 @@ class FakeDecoder {
     this.queue.push(chunk);
   }
   tick(): void {
+    if (!decoder.begun) return;
     this.work += decoder.pumpsEach ? 1 / decoder.pumpsEach : this.queue.length;
     for (; this.work >= 1 && this.queue.length; this.work--) this.take();
     if (!this.queue.length) this.work = 0;
@@ -106,7 +110,7 @@ class FakeDecoder {
 }
 
 beforeEach(() => {
-  Object.assign(decoder, { keeps: 0, pumpsEach: 0, countsQueue: true, keyPushes: true });
+  Object.assign(decoder, USUAL);
   open = 0;
   mostOpen = 0;
   live.clear();
@@ -253,4 +257,34 @@ describe("playback", () => {
       expect(source.decoderStarts).toBe(1);
     },
   );
+});
+
+// For the app's own log, which tells people's long waits apart (firstPicture.ts, art-daddy/backlog#277).
+describe("a picture that is not there yet", () => {
+  it.each([
+    [true, ["index", "read", "decoder", "first_frame", "this_frame"]],
+    [false, ["index", "read", "first_frame", "this_frame"]], // WebKit: what it was handed counts as begun
+  ])("says what it waits for (the decoder says what waits: %s)", async (countsQueue, waits) => {
+    Object.assign(decoder, { keeps: 2, pumpsEach: 3, countsQueue, begun: false });
+    const source = clip("twoB");
+    const { config } = source as unknown as { config: unknown };
+    const said = new Set<string>();
+    Object.assign(source, { config: null });
+    said.add(source.waitsFor);
+    Object.assign(source, { config });
+    source.pump(10.5 / FPS);
+    said.add(source.waitsFor);
+    for (let i = 0; i < 20; i++) {
+      await turn(source, 10);
+      said.add(source.waitsFor);
+    }
+    decoder.begun = true;
+    let shown: number | null = null;
+    for (let i = 0; i < 300 && shown !== 10; i++) {
+      said.add(source.waitsFor);
+      shown = await turn(source, 10);
+    }
+    expect(shown).toBe(10);
+    expect([...said]).toEqual(waits);
+  });
 });

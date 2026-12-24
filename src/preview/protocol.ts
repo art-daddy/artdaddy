@@ -7,6 +7,7 @@ import { clipKind } from "../timeline/helpers";
 import type { Timeline } from "../timeline/model";
 import type { StillTiming } from "../media/stillFrames";
 import type { PreviewFailure } from "../api/editorEvents";
+import type { Chip, PictureFacts, Step } from "./firstPicture";
 import type { TextLayer } from "./scene";
 import type { PictureClock } from "./videoSource";
 
@@ -82,6 +83,8 @@ export interface PreviewRendered {
 export interface PreviewCapabilities {
   type: "capabilities";
   webgl2: boolean;
+  /** Who made the graphics chip behind it. */
+  chip?: Chip;
 }
 /** Caption text must be rasterized on the MAIN thread: a FontFace added to a
  *  worker's FontFaceSet loads fine but is NOT applied to OffscreenCanvas text
@@ -127,6 +130,16 @@ export interface PreviewFirstFrame {
   type: "firstFrame";
   source: string;
 }
+/** How far the picture of a video that has come under the playhead has got (firstPicture.ts), each
+ *  step once, for the app's own log on this PC. `at` is on the clock the page and its worker share;
+ *  `facts` come with the last step, `drawn`. */
+export interface PreviewPicture {
+  type: "picture";
+  source: string;
+  step: Step;
+  at: number;
+  facts?: PictureFacts;
+}
 /** A source the preview could not show: why, as a word of PREVIEW_FAILURES, and the codec family of what it was (`avc1`, `hev1`;
  *  empty when the file could not even be read far enough to say). `source` is the library id, used only to tell one source's
  *  failure from another's here; nothing of it is reported. */
@@ -152,6 +165,7 @@ export type PreviewOutbound =
   | PreviewDims
   | PreviewStalled
   | PreviewFirstFrame
+  | PreviewPicture
   | PreviewFailureMsg
   | PreviewLighterFailed;
 
@@ -162,8 +176,8 @@ export interface PreviewEndpoint {
 }
 
 /** Distinct image/video sources referenced by the timeline, in first-seen
- *  order (audio/text and non-media sources are skipped). */
-export function timelineSources(timeline: Timeline | null | undefined): string[] {
+ *  order (audio/text and non-media sources are skipped), or `only` its videos. */
+export function timelineSources(timeline: Timeline | null | undefined, only?: "video"): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const tr of timeline?.tracks ?? []) {
@@ -172,7 +186,7 @@ export function timelineSources(timeline: Timeline | null | undefined): string[]
       const src = typeof c.media_ref === "string" ? c.media_ref : "";
       if (!src || seen.has(src)) continue;
       const k = clipKind(c);
-      if (k === "image" || k === "video") {
+      if (k === "video" || (k === "image" && !only)) {
         seen.add(src);
         out.push(src);
       }

@@ -9,6 +9,15 @@ import type {
 } from "./protocol";
 import { previewFailureOf } from "./previewFailure";
 import type { PreviewFailure } from "../api/editorEvents";
+import {
+  type Chip,
+  chipMaker,
+  decoderKind,
+  type PictureFacts,
+  PictureSteps,
+  sharedNow,
+  sizeWord,
+} from "./firstPicture";
 import { PreviewRenderer } from "./renderer";
 import { type AssetDims, buildScene, type Layer, textLayerToImageLayer } from "./scene";
 import { AnimatedStill } from "./stillAnimation";
@@ -94,6 +103,10 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     failureSaid.add(key);
     post({ type: "failure", source, reason, codec });
   };
+  // How far each video that has come under the playhead has got to its first picture, for the page's log.
+  const steps = new PictureSteps((source, step) =>
+    post({ type: "picture", source, step, at: sharedNow() }),
+  );
   const current = (source: string, url: string): boolean =>
     !disposed && prepared.get(source) === url;
 
@@ -105,12 +118,16 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     }
     if (message.type === "probe") {
       let webgl2 = false;
+      let chip: Chip = "unknown";
       try {
         const context = new OffscreenCanvas(1, 1).getContext("webgl2");
         webgl2 = Boolean(context);
+        const names = context?.getExtension("WEBGL_debug_renderer_info");
+        if (context && names)
+          chip = chipMaker(String(context.getParameter(names.UNMASKED_RENDERER_WEBGL) ?? ""));
         context?.getExtension("WEBGL_lose_context")?.loseContext();
       } catch {}
-      post({ type: "capabilities", webgl2 });
+      post({ type: "capabilities", webgl2, chip });
     } else if (message.type === "init") {
       try {
         renderer = new PreviewRenderer(message.canvas);
@@ -197,6 +214,7 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
           dims.delete(source);
           uploaded.delete(source);
           failed.delete(source);
+          steps.again(source);
         }
         const kind = clipKind(clip);
         if (kind === "image") {
@@ -375,6 +393,7 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
       for (const [source, places] of moments) swap.onScreen(source, places);
     }
     const visible = new Set<string>();
+    const came: Array<{ source: string; facts: PictureFacts }> = []; // the first pictures in this draw
     let starving = false;
     const fps = canvasFps(drawn);
     for (const layer of scene.layers) {
@@ -388,20 +407,35 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
       const video = videos.get(layer.source);
       if (!video) {
         if (!failed.has(layer.source)) starving = true;
+        steps.reached(layer.source, "address");
         continue;
       }
       video.pump(layer.sourceTime ?? 0);
       const frame = video.nearestFrame(layer.sourceTime ?? 0);
+      if (!uploaded.has(layer.source))
+        steps.reached(layer.source, frame ? "draw" : video.waitsFor);
       if (frame && uploaded.get(layer.source) !== frame.timestamp) {
         const shown = reads.get(video)?.shown;
         if (shown) renderer.setTexture(layer.source, frame, video.orientation, shown);
         else renderer.setTexture(layer.source, frame, video.orientation);
-        if (!uploaded.has(layer.source)) post({ type: "firstFrame", source: layer.source });
+        if (!uploaded.has(layer.source)) {
+          post({ type: "firstFrame", source: layer.source });
+          came.push({
+            source: layer.source,
+            facts: {
+              codec: video.codecFamily,
+              size: sizeWord(video.dims.w, video.dims.h),
+              decoder: decoderKind(frame.format, /Chrome\//.test(navigator.userAgent)),
+              kept: video.keptBack,
+            },
+          });
+        }
         uploaded.set(layer.source, frame.timestamp);
         changed = true;
       }
       if (!frame && !failed.has(layer.source)) starving = true;
     }
+    steps.only(visible);
     if (starving !== stalled) {
       stalled = starving;
       post({ type: "stalled", stalled });
@@ -425,6 +459,8 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     if (!changed) return;
     const layers = [...scene.layers, ...textLayers].sort((left, right) => left.z - right.z);
     renderer.render({ ...scene, layers });
+    for (const { source, facts } of came)
+      post({ type: "picture", source, step: "drawn", at: sharedNow(), facts });
     post({ type: "rendered", time: at });
   }
 
