@@ -42,6 +42,7 @@ import {
   waitForOrder,
 } from "./orders";
 import { FakeOrderServer } from "../test/orderServer";
+import { __testing as gate, holdUntilVerified, sessionSettled } from "./sessionGate";
 
 let server: FakeOrderServer;
 let sleeps: number[];
@@ -597,6 +598,51 @@ describe("waiting for an order", () => {
     await Promise.resolve();
     expect(server.calls).toHaveLength(asked);
   });
+});
+
+// An editor that opened before its saved sign-in was confirmed holds every request that carries the account
+// (./sessionGate.ts), and the project it opens asks meanwhile about orders the last run left. Those are paid for: a check
+// that refuses the session or cannot reach the server fails the ask unsent, which says nothing about the order.
+describe("waiting for an order while the saved sign-in is still being checked (art-daddy/backlog#224)", () => {
+  const turn = () => new Promise((resolve) => setTimeout(resolve, 0));
+  afterEach(() => gate.reset());
+
+  it.each([
+    ["refuses the session", "refused"],
+    ["cannot reach the server", "unreachable"],
+  ] as const)(
+    "asks only once the session is confirmed, and goes on waiting through a check that %s",
+    async (_label, verdict) => {
+      server.seed(ID, "generate_image", "ready");
+      let token = "token-before-the-check";
+      setClerkTokenProvider(async () => token);
+      const sentWith: (string | undefined)[] = [];
+      const real = server.fetch;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        sentWith.push((init?.headers as Record<string, string> | undefined)?.Authorization);
+        return real(input, init);
+      });
+      holdUntilVerified();
+      const waiting = waitForOrder(ID);
+      let outcome: "waiting" | "ready" | "ended" = "waiting";
+      void waiting.then(
+        () => (outcome = "ready"),
+        () => (outcome = "ended"),
+      );
+      await turn();
+      sessionSettled(verdict);
+      await turn();
+      expect(outcome).toBe("waiting");
+      expect(server.calls).toEqual([]);
+      expect(sleeps).toHaveLength(1);
+
+      token = "token-the-check-confirmed";
+      sessionSettled("verified");
+      expect((await waiting).state).toBe("ready");
+      expect(server.calls).toEqual([`GET /orders/${ID}`]);
+      expect(sentWith).toEqual(["Bearer token-the-check-confirmed"]);
+    },
+  );
 });
 
 describe("whether the server has an order", () => {

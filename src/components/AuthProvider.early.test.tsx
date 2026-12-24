@@ -5,6 +5,10 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { verifyAccess } from "../api/auth";
+import type { DesktopSessionRefresh } from "../api/desktopAuth";
+import { SessionRenewalUnavailableError } from "../api/http";
+import { __testing as gate, holdUntilVerified, whenSessionVerified } from "../api/sessionGate";
 import { readSignInHint } from "../api/signInHint";
 import { useAuth } from "../store/auth";
 
@@ -13,6 +17,7 @@ const mocks = vi.hoisted(() => ({
   openedFor: "user_a" as string | null,
   storedSessionKnown: vi.fn(() => null as boolean | null),
   startDesktopSignIn: vi.fn(async () => ({ ok: true })),
+  refresh: vi.fn((): Promise<DesktopSessionRefresh> => new Promise(() => undefined)),
 }));
 
 vi.mock("../platform", () => ({ platform: { name: "tauri" } }));
@@ -27,9 +32,10 @@ vi.mock("../api/auth", () => ({
   verifyAccess: vi.fn(async () => true),
   fetchProfile: vi.fn(async () => null),
 }));
-// The renewal is out for the whole of each test: what it came to is set on the store by the test.
+// The renewal is out for the whole of each test, and what it came to is set on the store by the test, unless the test
+// says what the renewal answers (mocks.refresh).
 vi.mock("../api/desktopAuth", () => ({
-  refreshDesktopSession: () => new Promise(() => undefined),
+  refreshDesktopSession: () => mocks.refresh(),
   getUserId: () => mocks.userId,
   getUserEmail: () => null,
   storedSessionKnown: mocks.storedSessionKnown,
@@ -109,6 +115,7 @@ beforeEach(() => {
   mocks.userId = null;
   mocks.openedFor = "user_a";
   mocks.storedSessionKnown.mockReturnValue(null);
+  mocks.refresh.mockReset();
   window.addEventListener("keydown", heard.shortcut);
   useAuth.setState({
     status: "checking",
@@ -120,6 +127,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   window.removeEventListener("keydown", heard.shortcut);
+  gate.reset();
   vi.useRealTimers();
   vi.clearAllMocks();
   useAuth.setState({ early: false });
@@ -206,6 +214,60 @@ describe("AuthProvider, an editor opened before the sign-in was confirmed", () =
     });
     expect(screen.getByRole("button", { name: "Log in or sign up" })).toBeVisible();
     expect(screen.getByLabelText("Title", { selector: "input" })).not.toBeVisible();
+  });
+
+  it("keeps the editor through a sleep during the check, and sends nothing until the network is back and confirms it", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    mocks.storedSessionKnown.mockReturnValue(true);
+    let wake!: (result: DesktopSessionRefresh) => void;
+    const asleep = new Promise<DesktopSessionRefresh>((resolve) => (wake = resolve));
+    mocks.refresh
+      .mockImplementationOnce(() => asleep)
+      .mockImplementationOnce(async () => ({ status: "refreshed", hasStoredSession: true }));
+    holdUntilVerified();
+    app();
+    fireEvent.change(title(), { target: { value: "My cut" } });
+    const askedBefore = expect(whenSessionVerified()).rejects.toBeInstanceOf(
+      SessionRenewalUnavailableError,
+    );
+
+    // The PC sleeps an hour with the renewal out. On waking, every bound that came due fires in its order, and then the
+    // renewal gives up on a network that is not back yet.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+      wake({ status: "unavailable", hasStoredSession: true });
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    await askedBefore;
+    expect(useAuth.getState().status).toBe("offline");
+    expect(screen.queryByRole("button", { name: "Log in or sign up" })).toBeNull();
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(title()).toBeVisible();
+    expect(title().value).toBe("My cut");
+    expect(vi.mocked(verifyAccess)).not.toHaveBeenCalled();
+
+    // A server that could not be reached confirmed nothing: what is asked after waking still waits.
+    let askedAfter: "waiting" | "sent" | "failed" = "waiting";
+    void whenSessionVerified().then(
+      () => (askedAfter = "sent"),
+      () => (askedAfter = "failed"),
+    );
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(askedAfter).toBe("waiting");
+
+    mocks.userId = "user_a";
+    await act(async () => {
+      window.dispatchEvent(new Event("online"));
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(askedAfter).toBe("sent");
+    expect(useAuth.getState().status).toBe("unlocked");
+    expect(vi.mocked(verifyAccess)).toHaveBeenCalledOnce();
+    expect(title()).toBeVisible();
+    expect(title().value).toBe("My cut");
+    expect(mounts).toBe(1);
   });
 });
 

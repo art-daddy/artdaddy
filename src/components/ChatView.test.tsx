@@ -98,6 +98,7 @@ vi.mock("../api/desktopAuth", () => ({ startDesktopSignIn }));
 
 import { uploadFiles, importPaths, importFootage, filesFromItems } from "../lib/upload";
 import { recordImport } from "../api/editorEvents";
+import { identityChanged } from "../api/identity";
 import { refusedNotice } from "../agent/refusedFrames";
 import { CONTINUE_PROMPT, CONTINUED_NOTE, CUT_LINE } from "../agent/cutReply";
 import { DISCORD_URL } from "../lib/community";
@@ -272,6 +273,33 @@ describe("ChatView", () => {
     expect(state.send).toHaveBeenCalledWith("Make my reel", []);
     expect(state.send).toHaveBeenCalledTimes(1);
   });
+
+  // The editor can open before its saved sign-in is confirmed (art-daddy/backlog#224), so the start screen can make a
+  // project while the check is out. If the sign-in is refused instead, whoever signs in next may be someone else: the
+  // prompt waits in the box for them to send, and nothing goes out by itself under their account.
+  it.each([
+    ["while its chat waits for the sign-in", false],
+    ["before its chat is open", true],
+  ])(
+    "does not send the start-screen prompt by itself once the account changed %s; it waits in the box",
+    (_when, beforeTheChat) => {
+      __resetComposer();
+      setFirstPrompt("p1", "Make my reel");
+      authState.status = "checking";
+      if (beforeTheChat) act(() => identityChanged());
+      const view = render(<ChatView />);
+      if (!beforeTheChat) act(() => identityChanged());
+      authState.status = "locked";
+      view.rerender(<ChatView />);
+      authState.status = "unlocked";
+      view.rerender(<ChatView />);
+      expect(state.send).not.toHaveBeenCalled();
+      expect(screen.getByPlaceholderText(/Message the editor/)).toHaveValue("Make my reel");
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      expect(state.send).toHaveBeenCalledWith("Make my reel", []);
+      expect(state.send).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("never gives the queued first prompt to another project", () => {
     setFirstPrompt("created-project", "Make my reel");
