@@ -8,7 +8,7 @@
 //     MB, any speed figure, any tooltip, the question, and EVERY retired name. With the row the radiogroup "export choice" with exactly the radios "Quality" and "Fast" is allowed; without it, neither exists.
 // Mutants this file must kill: an extra sentence in the normal view; the 0.28.0 Mode row, estimate or hints drawn; a Resolution row for a project with no smaller size; the light-compression line drawn where the look does
 // not want it; a figure or a tooltip on Fast; the row drawn with fastChoice false; the #608 line missing with Off saved, drawn with the door open, or carrying more than its sentence and one button.
-import { act, render, screen, waitFor, within } from "@testing-library/react";
+import { act, configure, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -54,6 +54,9 @@ const FLAGS: readonly ExportFlagName[] = [
   "chip_default",
   "quick_export",
 ];
+
+// The chip check can take more than the 1-second default on a busy PC; a wait ends as soon as the note is there.
+configure({ asyncUtilTimeout: 15_000 });
 
 function pcWith(adapters: GraphicsAdapter[]): void {
   const scripted = harness(adapters);

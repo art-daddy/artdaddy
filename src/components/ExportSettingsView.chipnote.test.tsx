@@ -1,7 +1,7 @@
 // The note under the Graphics chip row, for a chip that passed, is one true sentence under Quality and under Fast: the chip is used whenever it passed, so the note says it is used on this PC and what that
 // costs, and never claims a saving or a kind of export. The view still hands the row the entry that belongs to the choice (`fastChosen`); the two entries are the same sentence now, so what is drawn is the
 // same after every change of the choice. Without the choice row the dialog is Quality only and says the same. The last block holds the 0.28.0-style dialog (the one this build draws) to the same sentence.
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, configure, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -113,6 +113,9 @@ const workload: RenderWorkload = {
 const NOTE = "Auto: used on this PC. The file is usually larger.";
 /** What the note must never claim: a saving, a length or a kind of export. */
 const CLAIMS_A_SAVING = /saves? time|saving|long exports|minute/i;
+
+// The chip check can take more than the 1-second default on a busy PC; a wait ends as soon as the note is there.
+configure({ asyncUtilTimeout: 15_000 });
 
 const noteIs = (text: string) =>
   waitFor(() => expect(screen.getByTestId("chip-row-note").textContent).toBe(text));

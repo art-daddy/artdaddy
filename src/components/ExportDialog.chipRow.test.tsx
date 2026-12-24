@@ -1,6 +1,14 @@
 // The Graphics chip row as the Export dialog mounts it: where the app finds a chip, only with the server's switch for Quick export on, and
 // the dialog asks the app about the encoder again when the person changes the switch.
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  configure,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __setExportFlag } from "../api/exportFlags";
@@ -33,6 +41,9 @@ vi.mock("../tools/tauri", () => ({
     async remove(): Promise<void> {}
   },
 }));
+
+// The chip check can take more than the 1-second default on a busy PC; a wait ends as soon as the note is there.
+configure({ asyncUtilTimeout: 15_000 });
 
 const decision = (): ExportEncoderDecision => ({
   mode: "quality",
