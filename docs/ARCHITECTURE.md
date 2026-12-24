@@ -248,14 +248,17 @@ constraint).
 - **`renderer.ts`** — the WebGL draw of a `Scene`. `previewWorker.ts` /
   `previewClient.ts` / `protocol.ts` — the scene is built + drawn in a **worker**;
   `protocol.ts` is the message contract.
-- **Memory**: the worker (`previewRuntime.ts`) has **one budget in bytes for all layers together**, a quarter of the
-  PC's memory between 1 and 4 GiB (`previewBudget.ts`, which also says what a picture, a texture and a decoder count).
+- **Memory**: the worker (`previewRuntime.ts`) has **one budget in bytes for everything the preview holds**, a quarter of the
+  PC's memory between 1 and 4 GiB (`previewBudget.ts`, which also says what the canvas, a picture, a texture and a decoder
+  count). **One account (`previewMemory.ts`) hears of each of them before it is decoded or uploaded, and it alone throws
+  things out**; what there is no room for is shown smaller, as its poster, or later. New code that needs a decoder, a
+  bitmap or a texture claims it there (`previewMemory.guard.test.ts`).
   A layer plays from a **place** of its own in its file: two layers of one file at different times have two decoders over
-  one index and two textures (`videoPlaces.ts`). When not all fit, the largest layer of the canvas goes first and a layer
-  without a decoder keeps its last picture, after a turn of its own for each new clip; restarts wait until closed
-  decoders have given their memory back.
-  Photos and captions off the canvas are dropped oldest first and read again when they come up (`stillPictures.ts`,
-  `textureShelf.ts`). Every texture and every decoder of the stage goes through these: `previewMemory.guard.test.ts`.
+  one index and two textures (`videoPlaces.ts`). When not all fit, the largest layer of the canvas plays and a layer
+  without a decoder keeps its last picture, after a turn of its own for each new clip. A seek empties the decoder that runs
+  and starts it again: the memory of a closed one is back only half a second later.
+  Photos and posters are read a few at a time, those on the canvas first, and as large as there is room for
+  (`stillPictures.ts`).
 - **Playback**: `transport.ts` + `usePlayback.ts` (the clock / play-head),
   `audioEngine.ts` (WebAudio mix with per-clip volume/fade; the video clip's
   embedded track is muted to avoid double audio).

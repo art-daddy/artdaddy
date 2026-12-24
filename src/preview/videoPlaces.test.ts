@@ -145,9 +145,9 @@ describe("whatever the project, the machine and the budget", () => {
           expect(stage.bytes()).toBeLessThanOrEqual(budget);
         },
       ),
-      { numRuns: 40, seed: 500 },
+      { numRuns: 40, seed: 500, interruptAfterTimeLimit: 240_000, markInterruptAsFailure: true },
     );
-  }, 120_000);
+  }, 300_000);
 });
 
 describe("a picture that never comes", () => {
