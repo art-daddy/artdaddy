@@ -511,6 +511,28 @@ export function ensureMany(dir, count = 20) {
   return folder;
 }
 
+/** `count` distinct H.264 clips of `seconds` for a timeline of layers, at 1080p or (`uhd`) 4K: each its own hue, so no two
+ *  files are alike, and like every clip each names its frames. No sound. Returns their paths. */
+export function ensureLayers(dir, count, { uhd = false, seconds = 60 } = {}) {
+  const size = uhd ? UHD : HD;
+  const folder = path.join(dir, `layers${size.h}_${seconds}s`);
+  mkdirSync(folder, { recursive: true });
+  return Array.from({ length: count }, (_, i) => {
+    const target = path.join(folder, `layer_${String(i + 1).padStart(2, "0")}.mp4`);
+    if (existsSync(target)) return target;
+    const bg = `${testsrc(size.w, size.h, 30, seconds, 4)},hue=h=${i * 22}`;
+    const args = x264({ ...size, d: seconds, bg, rate: uhd ? "40M" : "8M", audio: false });
+    const head = ["-hide_banner", "-loglevel", "error", "-y"];
+    run(
+      ffmpegPath(),
+      [...head, ...args, "-movflags", "+faststart", "-f", "mp4", `${target}.tmp`],
+      `make ${target}`,
+    );
+    renameSync(`${target}.tmp`, target);
+    return target;
+  });
+}
+
 /** The rotation fixtures this lane places (a subset of the repository's set, every turn and a flip). */
 export const ROTATIONS = [
   "h264_rot0.mp4",

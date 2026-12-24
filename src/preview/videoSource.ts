@@ -107,6 +107,39 @@ export function bytesOf(
   return held.every(Boolean) ? out : null;
 }
 
+/** A file's pictures in the order they are shown, and for each sample the keyframe it is decoded from. Both are asked for several
+ *  times on every turn of the draw loop by every layer, and a recording of an hour has 200,000 samples: looking through them
+ *  all took 16 layers half a billion steps a second (art-daddy/backlog#500). */
+interface Order {
+  shown: Uint32Array;
+  keyOf: Uint32Array;
+}
+const orders = new WeakMap<Sample[], Order>();
+function orderOf(samples: Sample[]): Order {
+  let order = orders.get(samples);
+  if (!order) {
+    const keyOf = new Uint32Array(samples.length);
+    let key = 0;
+    samples.forEach(({ isSync }, i) => {
+      if (isSync) key = i;
+      keyOf[i] = key;
+    });
+    const shown = [...samples.keys()]
+      .sort((a, b) => samples[a].cts - samples[b].cts || a - b)
+      .filter((i, at, all) => at === 0 || samples[i].cts !== samples[all[at - 1]].cts);
+    orders.set(samples, (order = { shown: Uint32Array.from(shown), keyOf }));
+  }
+  return order;
+}
+
+/** Whoever counts what all decoders of the preview hold together (videoPlaces.ts). */
+export interface DecoderLease {
+  /** Whether there is room for one more. Asked right before it is made, when the one it replaces has been closed. */
+  mayStart(): boolean;
+  started(): void;
+  stopped(): void;
+}
+
 interface Pending {
   ts: number;
   resolve: (frame: VideoFrame | null) => void;
@@ -117,6 +150,7 @@ const BUFFER_CAP = 8; // max decoded frames held open at once — MUST stay unde
 // WebCodecs decoder's output-frame pool, else it stalls (preview freezes mid-clip)
 const PUMP_MARGIN = 12; // samples fed past the target to flush the reorder buffer
 const LOOKAHEAD = 4; // frames kept decoded ahead of the on-screen frame during playback
+const RETRY_TURNS = 60; // pumps, about a second, before a run that did not give the picture it was started for is tried again
 const INDEX_CHUNK = 1 << 20; // bytes per read while hunting the moov (Tauri caps a range at ~1 MB)
 const INDEX_BUDGET = 64 << 20; // give up looking for an index after this much; a file whose
 // moov never appears is not decodable here anyway, and an unbounded hunt is the bug we are fixing
@@ -142,6 +176,7 @@ export class VideoSource {
    *  once the stream ends), so the preview must not either (UJ-033). */
   end = 0;
   decoderStarts = 0; // diagnostic: number of decoder (re)configurations
+  outputs = 0; // pictures any of its decoders gave so far
 
   // Persistent decode state: one running decoder + a bounded frame buffer.
   private decoder: VideoDecoder | null = null;
@@ -156,14 +191,54 @@ export class VideoSource {
   private pending: Pending | null = null;
   private maxOutputTs = -1; // highest presentation timestamp output in this run
   private keepTs = -1; // ts currently wanted on screen; protected from lookahead eviction
+  // The picture pump last started a run for, whether it came, and the pumps since that wanted a run for it again.
+  private run: { picture: number; came: boolean; turns: number } | null = null;
 
   /** `onFailure` hears a decoder that stopped with an error (the decoder reports it on its own, long after any call that
-   *  could have been given it). A failure to read the file is the rejection of `whenReady()`, with a typed reason. */
+   *  could have been given it). A failure to read the file is the rejection of `whenReady()`, with a typed reason.
+   *  `lease` is asked before each decoder is made. `opened` is a reader of the same file that has its index already. */
   constructor(
     private readonly url: string,
     private readonly onFailure?: (reason: PreviewFailure) => void,
+    private readonly lease?: DecoderLease,
+    opened?: VideoSource,
   ) {
-    this.ready = this.load();
+    if (opened) {
+      this.samples = opened.samples;
+      this.config = opened.config;
+      this.timescale = opened.timescale;
+      this.startCts = opened.startCts;
+      this.dims = opened.dims;
+      this.orientation = opened.orientation;
+      this.duration = opened.duration;
+      this.codecFamily = opened.codecFamily;
+      this.end = opened.end;
+    }
+    this.ready = opened ? opened.ready : this.load();
+  }
+
+  /** A second reader of the file, with a decoder of its own. Nothing is read for it: it shares the index. */
+  another(lease?: DecoderLease): VideoSource {
+    return new VideoSource(this.url, this.onFailure, lease, this);
+  }
+
+  /** Whether it has a decoder now. */
+  get running(): boolean {
+    return this.decoder !== null;
+  }
+
+  /** The time of the picture shown at `tSec`, as its frame carries it, or null until the index has been read. */
+  pictureAt(tSec: number): number | null {
+    if (!this.config || this.samples.length === 0) return null;
+    return this.toMicros(this.samples[this.targetIndex(tSec)].cts);
+  }
+
+  /** Whether it has the picture at `tSec`, or the decoder that runs now comes to it by itself. */
+  reaches(tSec: number): boolean {
+    if (!this.decoder || this.samples.length === 0) return false;
+    const ti = this.targetIndex(tSec);
+    const ts = this.toMicros(this.samples[ti].cts);
+    return this.buffer.has(ts) || !this.needsRestart(ti, ts, this.keyframeBefore(ti));
   }
 
   whenReady(): Promise<void> {
@@ -326,9 +401,7 @@ export class VideoSource {
     if (cached) return cached;
 
     const ki = this.keyframeBefore(ti);
-    if (this.needsRestart(ti, targetTs, ki)) {
-      this.restartAt(ki);
-    }
+    if (this.needsRestart(ti, targetTs, ki) && !this.restartAt(ki)) return null;
     return new Promise<VideoFrame | null>((resolve) => {
       const req: Pending = { ts: targetTs, resolve, timer: undefined };
       this.pending = req;
@@ -365,11 +438,19 @@ export class VideoSource {
     const end = Math.min(ti + LOOKAHEAD, this.samples.length - 1);
     if (this.buffer.has(this.keepTs) && this.fedIndex >= end) return; // target + lookahead ready
     const ki = this.keyframeBefore(ti);
-    if (this.needsRestart(ti, this.keepTs, ki)) {
-      this.restartAt(ki);
-    }
+    if (this.needsRestart(ti, this.keepTs, ki) && !this.restartFor(ki)) return;
     this.feedRange(this.fedIndex + 1, end);
     if (end === this.samples.length - 1) this.drainAtEnd();
+  }
+
+  /** Start the run that shows the picture wanted now. A run that was started for this very picture and is over without it would
+   *  end the same way: it is tried again after a while, not on the next turn. */
+  private restartFor(ki: number): boolean {
+    const { run } = this;
+    if (run?.picture === this.keepTs && !run.came && ++run.turns < RETRY_TURNS) return false;
+    if (!this.restartAt(ki)) return false;
+    this.run = { picture: this.keepTs, came: false, turns: 0 };
+    return true;
   }
 
   /** Once the stream's LAST sample is fed, drain the decoder. It holds the last frames back to put
@@ -412,6 +493,7 @@ export class VideoSource {
   /** Release the decoder + buffered frames but keep the demuxed samples, so an
    *  off-screen clip stops using memory yet can re-pump instantly. No-op if idle. */
   idle(): void {
+    this.run = null;
     if (this.decoder || this.buffer.size) this.disposeDecoder();
   }
 
@@ -425,27 +507,26 @@ export class VideoSource {
 
   private targetIndex(tSec: number): number {
     const targetCts = Math.max(0, tSec) * this.timescale + this.startCts;
-    // Samples are in DECODE order — cts is non-monotonic with B-frames — so scan
-    // all and pick the greatest cts <= target to display.
-    let ti = 0;
-    let best = -Infinity;
-    for (let i = 0; i < this.samples.length; i++) {
-      const c = this.samples[i].cts;
-      if (c <= targetCts && c > best) {
-        best = c;
-        ti = i;
-      }
+    // Samples are in DECODE order — cts is non-monotonic with B-frames — so the greatest cts <= target is looked for in
+    // the order they are shown.
+    const { shown } = orderOf(this.samples);
+    let from = 0;
+    let to = shown.length;
+    while (from < to) {
+      const mid = (from + to) >> 1;
+      if (this.samples[shown[mid]].cts <= targetCts) from = mid + 1;
+      else to = mid;
     }
-    return ti;
+    return from > 0 ? shown[from - 1] : 0;
   }
 
   /** The keyframe a run that must show sample `ti` starts from: the last one before it in decode order that is not
    *  shown after it. In an open GOP (x265's at a scene cut: a CRA keyframe) the pictures decoded just after a keyframe
    *  but shown before it lead it, and refer to the GOP before; one of those is decoded from the keyframe before. */
   private keyframeBefore(ti: number): number {
-    const cts = this.samples[ti].cts;
-    let ki = ti;
-    while (ki > 0 && !(this.samples[ki].isSync && this.samples[ki].cts <= cts)) ki--;
+    const { keyOf } = orderOf(this.samples);
+    let ki = keyOf[ti];
+    while (ki > 0 && this.samples[ki].cts > this.samples[ti].cts) ki = keyOf[ki - 1];
     return ki;
   }
 
@@ -460,6 +541,7 @@ export class VideoSource {
       },
     });
     this.decoder.configure(this.config as VideoDecoderConfig);
+    this.lease?.started();
     this.decoderStarts += 1;
     this.runStart = -1;
     this.fedIndex = -1;
@@ -477,14 +559,17 @@ export class VideoSource {
     );
   }
 
-  private restartAt(ki: number): void {
+  /** False, with no decoder left, when there is no room for one now. */
+  private restartAt(ki: number): boolean {
     this.disposeDecoder();
+    if (this.lease && !this.lease.mayStart()) return false;
     this.ensureDecoder();
     this.runStart = ki;
     this.fedIndex = ki - 1;
     this.requestedIndex = ki - 1;
     this.feedEpoch += 1; // strand any read still in flight for the previous run
     this.maxOutputTs = -1;
+    return true;
   }
 
   /** Fetch samples [from..to] and hand them to the decoder, in order. Serialised on one
@@ -545,6 +630,8 @@ export class VideoSource {
   }
 
   private onOutput(frame: VideoFrame): void {
+    this.outputs += 1;
+    if (this.run?.picture === frame.timestamp) this.run.came = true;
     if (frame.timestamp > this.maxOutputTs) this.maxOutputTs = frame.timestamp;
     if (frame.timestamp < this.keepTs && frame.timestamp !== this.pending?.ts) {
       frame.close();
@@ -604,6 +691,7 @@ export class VideoSource {
         /* already closed */
       }
     }
+    if (this.decoder) this.lease?.stopped();
     this.decoder = null;
     for (const f of this.buffer.values()) f.close();
     this.buffer.clear();

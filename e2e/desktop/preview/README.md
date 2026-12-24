@@ -81,6 +81,28 @@ Reporting record, so a dump needs ProcDump attached by process id at the first c
 Pairs: run the base build and the build under test one after the other, round after round, and keep only rounds whose
 report says `lab` READY.
 
+## Memory with many layers (art-daddy/backlog#500)
+
+`layersMemory.mjs` measures what a timeline of many layers costs the web view, under the same page, shell and slot:
+
+```
+node --experimental-websocket e2e/desktop/preview/layersMemory.mjs --label after --dist <built page> \
+  --exe <staged shell>/artdaddy.exe --media <clips> --out <run folder>
+node e2e/desktop/preview/layersMemory.mjs --read <run>/layers-before.json,<run>/layers-after.json
+```
+
+- A case is `<layers>[x<files>][@4k]`. By default 1, 4, 9 and 16 layers cut from up to three HD files, two and four
+  layers of one file, sixteen of sixteen, and one and four in 4K. Every layer plays its own stretch of its file in its
+  own tile of the stage (its clips, `ensureLayers` in `media.mjs`, are made at the first run).
+- Each case is built, opened, left alone for 10 s, played for 30 s, sought 20 times, scrubbed and closed. For every one
+  of these: the most memory the app's processes took over an empty project, by kind of process (web view page, graphics
+  process, ...), what Windows charges to the graphics chip, the video decoders made and the most at once.
+- It passes when every layer shows its own picture after opening and after every seek, the preview is still alive, no
+  case takes more than `--most` MB (3072) over the empty project, and at most `--left` MB (400) are left after closing.
+  Playback is reported and not judged: compare the frames shown and the longest still with the build before.
+- A build with the fault takes all the memory there is within seconds. At `--stop-at` MB (20000) the sampler ends the
+  app, the report says so and the next case starts it again.
+
 ## How it judges
 
 - The stage: `stage.mjs` taps the stage canvas (`captureStream`) and reads each committed frame's barcode, on the page's

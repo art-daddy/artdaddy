@@ -3,9 +3,13 @@ import type { PreviewEndpoint, PreviewInbound, PreviewOutbound, StillAnimation }
 import { previewFailureOf } from "./previewFailure";
 import type { PreviewFailure } from "../api/editorEvents";
 import { PreviewRenderer } from "./renderer";
+import { previewBudget, textureBytes } from "./previewBudget";
 import { type AssetDims, buildScene, type Layer, textLayerToImageLayer } from "./scene";
 import { AnimatedStill } from "./stillAnimation";
+import { comingUp, StillPictures } from "./stillPictures";
 import { textKey } from "./text";
+import { TextureShelf } from "./textureShelf";
+import { VideoPlaces } from "./videoPlaces";
 import { VideoSource } from "./videoSource";
 import { canvasFps } from "../timeline/frames";
 import { clipKind } from "../timeline/helpers";
@@ -15,6 +19,9 @@ export interface PreviewScope {
   postMessage(message: PreviewOutbound, transfer?: Transferable[]): void;
   onmessage: ((event: MessageEvent<PreviewInbound>) => void) | null;
 }
+
+/** How long before it comes on the canvas a photo is read, and a poster read again, in seconds of the timeline. */
+const SOON_S = 2;
 
 export function createMainThreadPreview(): PreviewEndpoint {
   let disposed = false;
@@ -45,14 +52,18 @@ export function createMainThreadPreview(): PreviewEndpoint {
   return endpoint;
 }
 
-export function startPreviewRuntime(scope: PreviewScope): () => void {
+export function startPreviewRuntime(
+  scope: PreviewScope,
+  /** What all layers, photos and captions may hold together (previewBudget.ts). */
+  budget = previewBudget(),
+): () => void {
   let renderer: PreviewRenderer | null = null;
   const dims = new Map<string, AssetDims>();
-  const videos = new Map<string, VideoSource>();
   const prepared = new Map<string, string>();
-  const uploaded = new Map<string, number>();
   /** Which poster was last stood in for a source, so one poster is loaded once however many render messages repeat it. */
   const posterShown = new Map<string, string>();
+  /** Posters dropped for want of room, read again when their video comes up. */
+  const postersLost = new Set<string>();
   /** The shape (pixels) of the poster standing in for a source, used as the source's shape until the decoder gives the real one. */
   const posterSize = new Map<string, { w: number; h: number }>();
   const failed = new Set<string>();
@@ -83,6 +94,37 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
   };
   const current = (source: string, url: string): boolean =>
     !disposed && prepared.get(source) === url;
+  const shelf: TextureShelf = new TextureShelf(
+    () => renderer,
+    budget,
+    () => places.heldBytes,
+    (key) => {
+      places.dropped(key);
+      for (const still of stills.values()) still.dropped(key);
+      if (posterShown.delete(key)) postersLost.add(key);
+    },
+  );
+  const places = new VideoPlaces(shelf, budget, {
+    firstFrame: (source) => post({ type: "firstFrame", source }),
+    failed: (source) => failed.has(source),
+  });
+  const pictures = new StillPictures(shelf, {
+    read(source, size, first) {
+      dims.set(source, size);
+      if (first) post({ type: "dims", source, w: size.w, h: size.h });
+      dirty = true;
+    },
+    failed(source, error) {
+      console.warn(`[preview] image load failed: ${source}`, error);
+      reportFailure(source, "image_failed");
+      prepared.delete(source);
+    },
+  });
+  /** Where an animated still puts its frames. */
+  const frames = {
+    setTexture: (key: string, image: TexImageSource) => shelf.put(key, image, "picture"),
+    dropTextures: (match: (key: string) => boolean) => shelf.drop(match),
+  };
 
   scope.onmessage = (event) => {
     const message = event.data;
@@ -124,7 +166,7 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
       textPending.delete(message.key);
       if (message.bitmap) {
         try {
-          renderer?.setTexture(message.key, message.bitmap);
+          shelf.put(message.key, message.bitmap, "caption");
           dirty = true;
         } finally {
           message.bitmap.close();
@@ -159,7 +201,7 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
           source,
           animation.url,
           animation.timing,
-          () => (disposed ? null : renderer),
+          () => (disposed || !renderer ? null : frames),
           () => {
             if (!disposed) dirty = true;
           },
@@ -176,41 +218,27 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
         const reloaded = prepared.has(source);
         prepared.set(source, url);
         if (reloaded) {
-          videos.get(source)?.close();
-          videos.delete(source);
+          places.remove(source);
+          pictures.remove(source);
           dims.delete(source);
-          uploaded.delete(source);
           failed.delete(source);
         }
         const kind = clipKind(clip);
-        if (kind === "image") {
-          void loadImage(url)
-            .then(({ bitmap, dims: size }) => {
-              try {
-                if (!current(source, url)) return;
-                renderer?.setTexture(source, bitmap);
-                dims.set(source, size);
-                post({ type: "dims", source, w: size.w, h: size.h });
-                dirty = true;
-              } finally {
-                bitmap.close();
-              }
-            })
-            .catch((error) => {
-              if (!current(source, url)) return;
-              console.warn(`[preview] image load failed: ${source}`, error);
-              reportFailure(source, "image_failed");
-              prepared.delete(source);
-            });
-        } else if (kind === "video") {
-          const video: VideoSource = new VideoSource(url, (reason) =>
-            reportFailure(source, reason, video.codecFamily),
+        if (kind === "image") pictures.add(source, url);
+        else if (kind === "video") {
+          const video: VideoSource = places.add(
+            source,
+            (lease) =>
+              new VideoSource(
+                url,
+                (reason) => reportFailure(source, reason, video.codecFamily),
+                lease,
+              ),
           );
-          videos.set(source, video);
           void video
             .whenReady()
             .then(() => {
-              if (!current(source, url) || videos.get(source) !== video) return;
+              if (!current(source, url) || places.reader(source) !== video) return;
               dims.set(source, { ...video.dims, end: video.end });
               post({ type: "dims", source, w: video.dims.w, h: video.dims.h });
               dirty = true;
@@ -227,6 +255,8 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
         }
       }
     }
+    if (timeline)
+      pictures.look(comingUp(timeline, time, 0).photos, comingUp(timeline, time, SOON_S).photos);
     standInPosters();
   }
 
@@ -239,41 +269,45 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
       for (const clip of track.clips ?? []) {
         if (clip.kind === "audio" || clip.kind === "text" || typeof clip.media_ref !== "string")
           continue;
-        const source = clip.media_ref;
-        const poster = posters[source];
-        if (!poster || clipKind(clip) !== "video") continue;
-        // A reload of the source's URL forgot the shape the poster was drawn with, and it is still what is on screen.
-        const shape = posterSize.get(source);
-        if (shape && !uploaded.has(source) && !dims.has(source)) dims.set(source, shape);
-        if (uploaded.has(source) || posterShown.get(source) === poster) continue;
-        posterShown.set(source, poster);
-        void loadImage(poster)
-          .then(({ bitmap, dims: size }) => {
-            try {
-              if (disposed || uploaded.has(source) || posters[source] !== poster) return;
-              if (!renderer) {
-                if (posterShown.get(source) === poster) posterShown.delete(source); // nothing to draw on yet: a later render tries again
-                return;
-              }
-              renderer.setTexture(source, bitmap);
-              // The picture's own shape stands for the source's until the decoder's index gives the real one (never posted to the page): without any,
-              // the scene stretches the poster over the whole clip box, whatever its aspect.
-              posterSize.set(source, { w: size.w, h: size.h });
-              if (!dims.has(source)) dims.set(source, { w: size.w, h: size.h });
-              dirty = true;
-            } finally {
-              bitmap.close();
-            }
-          })
-          .catch(() => {
-            if (posterShown.get(source) === poster) posterShown.delete(source); // a later render may try again
-          });
+        if (clipKind(clip) === "video") standIn(clip.media_ref);
       }
     }
   }
 
+  function standIn(source: string): void {
+    const poster = posters[source];
+    if (!poster || places.hasPicture(source)) return;
+    // A reload of the source's URL forgot the shape the poster was drawn with, and it is still what is on screen.
+    const shape = posterSize.get(source);
+    if (shape && !dims.has(source)) dims.set(source, shape);
+    if (posterShown.get(source) === poster) return;
+    posterShown.set(source, poster);
+    void loadImage(poster)
+      .then(({ bitmap, dims: size }) => {
+        try {
+          if (disposed || places.hasPicture(source) || posters[source] !== poster) return;
+          if (!renderer) {
+            if (posterShown.get(source) === poster) posterShown.delete(source); // nothing to draw on yet: a later render tries again
+            return;
+          }
+          shelf.put(source, bitmap, "picture");
+          // The picture's own shape stands for the source's until the decoder's index gives the real one (never posted to the page): without any,
+          // the scene stretches the poster over the whole clip box, whatever its aspect.
+          posterSize.set(source, { w: size.w, h: size.h });
+          if (!dims.has(source)) dims.set(source, { w: size.w, h: size.h });
+          dirty = true;
+        } finally {
+          bitmap.close();
+        }
+      })
+      .catch(() => {
+        if (posterShown.get(source) === poster) posterShown.delete(source); // a later render may try again
+      });
+  }
+
   function loop(): void {
     if (disposed) return;
+    places.turn();
     try {
       render();
     } catch (error) {
@@ -288,57 +322,55 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     if (disposed || !renderer || !timeline?.canvas) return;
     const drawn = timeline;
     const at = time;
-    let changed = dirty || at !== lastTime || drawn !== lastTimeline;
+    const changed = dirty || at !== lastTime || drawn !== lastTimeline;
     dirty = false;
     lastTime = at;
     lastTimeline = drawn;
     const scene = buildScene(drawn, at, dims);
-    const visible = new Set<string>();
-    let starving = false;
     const fps = canvasFps(drawn);
+    /** The key of every texture this turn draws, whether it is there yet or not. */
+    const onCanvas = new Set<string>();
+    const photos = new Set<string>();
+    const videoLayers: Layer[] = [];
     for (const layer of scene.layers) {
-      if (layer.kind === "image") {
-        const key = layer.still ? stills.get(layer.source)?.keyFor(fps, layer.still) : undefined;
-        if (key) layer.source = key;
+      if (layer.kind === "video") {
+        videoLayers.push(layer);
         continue;
       }
-      if (layer.kind !== "video") continue;
-      visible.add(layer.source);
-      const video = videos.get(layer.source);
-      if (!video) {
-        if (!failed.has(layer.source)) starving = true;
-        continue;
-      }
-      video.pump(layer.sourceTime ?? 0);
-      const frame = video.nearestFrame(layer.sourceTime ?? 0);
-      if (frame && uploaded.get(layer.source) !== frame.timestamp) {
-        renderer.setTexture(layer.source, frame, video.orientation);
-        if (!uploaded.has(layer.source)) post({ type: "firstFrame", source: layer.source });
-        uploaded.set(layer.source, frame.timestamp);
-        changed = true;
-      }
-      if (!frame && !failed.has(layer.source)) starving = true;
-    }
-    if (starving !== stalled) {
-      stalled = starving;
-      post({ type: "stalled", stalled });
-    }
-    for (const [source, video] of videos) {
-      if (!visible.has(source)) {
-        video.idle();
-        uploaded.delete(source);
-      }
+      const key = layer.still ? stills.get(layer.source)?.keyFor(fps, layer.still) : undefined;
+      if (key) layer.source = key;
+      else photos.add(layer.source);
+      onCanvas.add(layer.source);
     }
     const textLayers: Layer[] = [];
     for (const text of scene.textLayers) {
       const key = textKey(text);
+      onCanvas.add(key);
       if (!renderer.hasTexture(key) && !textPending.has(key)) {
         textPending.add(key);
         post({ type: "needText", key, layer: text });
       }
       if (renderer.hasTexture(key)) textLayers.push(textLayerToImageLayer(text, key));
     }
-    if (!changed) return;
+    const filmed = new Set(videoLayers.map(({ source }) => source));
+    for (const key of places.arrange(videoLayers, at)) onCanvas.add(key);
+    const soon = comingUp(drawn, at, SOON_S);
+    shelf.look(onCanvas, new Set([...soon.photos, ...soon.videos]));
+    pictures.look(photos, soon.photos);
+    for (const source of postersLost) {
+      if (shelf.has(source) || places.hasPicture(source)) continue;
+      const bytes = textureBytes(posterSize.get(source) ?? { w: 0, h: 0 });
+      if (!filmed.has(source) && !(soon.videos.has(source) && shelf.hasRoomFor(bytes, true)))
+        continue;
+      postersLost.delete(source);
+      standIn(source);
+    }
+    const { changed: moved, starving } = places.show({ w: scene.width, h: scene.height });
+    if (starving !== stalled) {
+      stalled = starving;
+      post({ type: "stalled", stalled });
+    }
+    if (!changed && !moved) return;
     const layers = [...scene.layers, ...textLayers].sort((left, right) => left.z - right.z);
     renderer.render({ ...scene, layers });
     post({ type: "rendered", time: at });
@@ -349,14 +381,13 @@ export function startPreviewRuntime(scope: PreviewScope): () => void {
     disposed = true;
     if (timer !== null) clearTimeout(timer);
     scope.onmessage = null;
-    for (const video of videos.values()) video.close();
+    places.closeAll();
+    pictures.close();
     for (const still of stills.values()) still.close();
     renderer?.dispose();
     renderer = null;
-    videos.clear();
     stills.clear();
     prepared.clear();
-    uploaded.clear();
     dims.clear();
     failed.clear();
     textPending.clear();

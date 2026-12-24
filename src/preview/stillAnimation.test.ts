@@ -117,6 +117,18 @@ describe("an animated still in the preview", () => {
     expect(await warm(24)).toBe(0); // a pass is 24 project frames: the loop comes round
   });
 
+  it("a frame taken off the GPU for want of room is decoded again, with the original picture in its place until then", async () => {
+    const { s, textures, drawn, warm } = await still();
+    expect(await warm(0)).toBe(0);
+    for (const key of [...textures.keys()]) {
+      textures.delete(key);
+      s.dropped(key);
+    }
+    expect(drawn(0)).toBeNull();
+    expect(await warm(0)).toBe(0);
+    expect(await warm(6)).toBe(2);
+  });
+
   it("never blanks a frame that is not decoded yet: the frame last drawn stands in", async () => {
     const { drawn, warm } = await still();
     expect(await warm(0)).toBe(0);

@@ -428,8 +428,10 @@ export class Mcp {
 }
 
 // ---- A second CDP connection to the page, in flatten mode, attached to its workers: the preview's video reads run in
-// its worker, so the worker's network requests (each byte range of a video) and console are seen here.
-export async function watchWorkers(port = CDP_PORT) {
+// its worker, so the worker's network requests (each byte range of a video) and console are seen here. `prepare` is an
+// expression to evaluate in each worker before its own code runs; `ask` evaluates one in every worker alive now and gives
+// their answers. `network: false` leaves the requests alone (a run that measures memory does not want them kept).
+export async function watchWorkers(port = CDP_PORT, { prepare = null, network = true } = {}) {
   const targets = await fetch(`http://127.0.0.1:${port}/json`).then((r) => r.json());
   const page = targets.find((t) => t.type === "page");
   if (!page) throw new Error("no page target");
@@ -440,6 +442,7 @@ export async function watchWorkers(port = CDP_PORT) {
   });
   let id = 0;
   const pending = new Map();
+  const workers = new Set();
   const requests = [];
   const workerConsole = [];
   const send = (method, params = {}, sessionId) =>
@@ -458,11 +461,15 @@ export async function watchWorkers(port = CDP_PORT) {
     }
     if (m.method === "Target.attachedToTarget") {
       const sid = m.params.sessionId;
+      if (m.params.targetInfo?.type === "worker") workers.add(sid);
       void (async () => {
-        await send("Network.enable", {}, sid).catch(() => {});
+        if (network) await send("Network.enable", {}, sid).catch(() => {});
         await send("Runtime.enable", {}, sid).catch(() => {});
+        if (prepare) await send("Runtime.evaluate", { expression: prepare }, sid).catch(() => {});
         await send("Runtime.runIfWaitingForDebugger", {}, sid).catch(() => {});
       })();
+    } else if (m.method === "Target.detachedFromTarget") {
+      workers.delete(m.params.sessionId);
     } else if (m.method === "Network.requestWillBeSent") {
       const r = m.params.request;
       requests.push({
@@ -489,18 +496,30 @@ export async function watchWorkers(port = CDP_PORT) {
       });
     }
   };
-  await send("Network.enable");
+  if (network) await send("Network.enable");
   await send("Target.setAutoAttach", {
     autoAttach: true,
     waitForDebuggerOnStart: true,
     flatten: true,
   });
-  return { requests, workerConsole, close: () => ws.close() };
+  const ask = async (expression) => {
+    const asked = [...workers].map((sid) =>
+      send("Runtime.evaluate", { expression, returnByValue: true }, sid).then(
+        (r) => r?.result?.value ?? null,
+        () => null,
+      ),
+    );
+    // A worker that ends while it is asked never answers.
+    const late = new Promise((r) => setTimeout(() => r(null), 5000));
+    return (await Promise.all(asked.map((a) => Promise.race([a, late])))).filter((v) => v !== null);
+  };
+  return { requests, workerConsole, ask, close: () => ws.close() };
 }
 
 // ---- Memory of the app and every process under it (its WebView2 browser, renderers, GPU process), sampled by
-// memSampler.ps1 into a JSON-lines file until the app ends or the sampler is stopped.
-export function startMemSampler(pid, out, intervalMs = 1000) {
+// memSampler.ps1 into a JSON-lines file until the app ends or the sampler is stopped. With `stopAtMB` the sampler ends the
+// app once its private bytes reach that many MB (a build that can take more memory than the PC has).
+export function startMemSampler(pid, out, intervalMs = 1000, stopAtMB = 0) {
   const child = spawn(
     "powershell",
     [
@@ -515,16 +534,25 @@ export function startMemSampler(pid, out, intervalMs = 1000) {
       out,
       "-IntervalMs",
       String(intervalMs),
+      "-StopAtMB",
+      String(stopAtMB),
     ],
     { stdio: "ignore", windowsHide: true },
   );
-  return { stop: () => spawnSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"]) };
+  return {
+    // A sampler that has ended by itself (the app ended, or it ended the app) must not be ended again: its pid may
+    // belong to another program by now.
+    stop: () => {
+      if (child.exitCode === null && child.signalCode === null)
+        spawnSync("taskkill.exe", ["/PID", String(child.pid), "/T", "/F"]);
+    },
+  };
 }
 
-/** Samples of the memory file between two Date.now() times: peak and mean of each measure. */
-export function memWindow(file, from, to) {
-  if (!existsSync(file)) return null;
-  const rows = readFileSync(file, "utf8")
+/** The samples of the memory file between two Date.now() times. */
+export function memRows(file, from, to) {
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8")
     .split(/\r?\n/)
     .filter(Boolean)
     .map((l) => {
@@ -535,6 +563,11 @@ export function memWindow(file, from, to) {
       }
     })
     .filter((r) => r && r.t >= from && r.t <= to);
+}
+
+/** The same samples summed up: peak and mean of each measure. */
+export function memWindow(file, from, to) {
+  const rows = memRows(file, from, to);
   if (!rows.length) return null;
   const stat = (k) => ({
     peak: Math.max(...rows.map((r) => r[k])),

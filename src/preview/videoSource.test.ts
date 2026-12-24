@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import path from "node:path";
+import fc from "fast-check";
 import MP4Box, { type MP4ArrayBuffer } from "mp4box";
 import { PreviewFailureError } from "./previewFailure";
 import { VideoSource, bytesOf, indexedVideoSamples } from "./videoSource";
@@ -666,6 +667,163 @@ describe("a file the preview cannot open says why, in a word", () => {
     expect(bytesOf([parts[0], { start: 15, bytes: Uint8Array.of(6) }], 10, 16), "a gap").toBeNull();
     expect(bytesOf([...parts, { start: 12, bytes: Uint8Array.of(3, 4, 5) }], 10, 16)).toEqual(
       Uint8Array.of(1, 2, 3, 4, 5, 6),
+    );
+  });
+});
+
+// art-daddy/backlog#500: each layer of the preview has a reader of its own, asked several times on every turn of the draw loop.
+describe("many readers at once", () => {
+  /** Decoders that give each picture as soon as they are handed it, and the bytes asked for so far. */
+  const decoding = () => {
+    const data = readFileSync(path.resolve("e2e/ui/fixtures/mac-recording-preview.mp4"));
+    const live = new Set<unknown>();
+    const reads: number[] = [];
+    vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
+      const range = new Headers(init.headers).get("Range")!.match(/bytes=(\d+)-(\d+)/)!;
+      const start = Number(range[1]);
+      const end = Math.min(Number(range[2]) + 1, data.length);
+      reads.push(start);
+      return new Response(new Uint8Array(data.subarray(start, end)), {
+        status: 206,
+        headers: { "Content-Range": `bytes ${start}-${end - 1}/${data.length}` },
+      });
+    });
+    vi.stubGlobal(
+      "EncodedVideoChunk",
+      class {
+        timestamp: number;
+        constructor(input: { timestamp: number }) {
+          this.timestamp = input.timestamp;
+        }
+      },
+    );
+    let fail: () => void = () => undefined;
+    vi.stubGlobal(
+      "VideoDecoder",
+      class {
+        state = "configured";
+        constructor(private to: { output: (frame: unknown) => void; error: () => void }) {
+          live.add(this);
+          fail = () => {
+            this.close();
+            to.error();
+          };
+        }
+        configure() {}
+        decode({ timestamp }: { timestamp: number }) {
+          this.to.output({ timestamp, close() {} });
+        }
+        flush() {
+          return Promise.resolve();
+        }
+        close() {
+          this.state = "closed";
+          live.delete(this);
+        }
+      },
+    );
+    return { live, reads, fail: () => fail() };
+  };
+  const shows = (source: VideoSource, seconds: number) =>
+    vi.waitFor(() => {
+      source.pump(seconds);
+      const frame = source.nearestFrame(seconds);
+      expect(frame?.timestamp).toBe(source.pictureAt(seconds));
+      return frame!.timestamp;
+    });
+
+  it("a second reader of a file reads no index, and neither disturbs the other", async () => {
+    const { reads } = decoding();
+    const one = new VideoSource("talk.mp4");
+    await one.whenReady();
+    const indexed = reads.length;
+    const two = one.another();
+    await two.whenReady();
+    expect(reads).toHaveLength(indexed);
+    expect({ dims: two.dims, end: two.end, codec: two.codecFamily }).toEqual({
+      dims: one.dims,
+      end: one.end,
+      codec: one.codecFamily,
+    });
+    try {
+      for (let n = 0; n < 10; n += 1)
+        expect(await shows(two, 1.5 + n / 30)).toBeGreaterThan(await shows(one, n / 30));
+      expect([one.decoderStarts, two.decoderStarts]).toEqual([1, 1]);
+      one.close();
+      expect(await shows(two, 2)).toBeGreaterThan(1.9e6);
+    } finally {
+      one.close();
+      two.close();
+    }
+  });
+
+  it("no decoder is made while there is no room for one, and every one made is given back", async () => {
+    const { live, fail } = decoding();
+    let room = false;
+    let held = 0;
+    const source = new VideoSource("talk.mp4", undefined, {
+      mayStart: () => room && held === 0,
+      started: () => (held += 1),
+      stopped: () => (held -= 1),
+    });
+    await source.whenReady();
+    for (let n = 0; n < 20; n += 1) source.pump(0.4);
+    expect(await source.frameAt(0.4)).toBeNull();
+    expect(live.size).toBe(0);
+    room = true;
+    const early = await shows(source, 0.4);
+    expect([held, live.size]).toEqual([1, 1]);
+    expect(await shows(source, 2)).toBeGreaterThan(early);
+    expect(await shows(source, 0.4)).toBe(early); // a restart: the old one was given back before the new one was asked for
+    expect([held, live.size]).toEqual([1, 1]);
+    for (const end of [fail, () => source.idle(), () => source.close()]) {
+      if (!live.size) await shows(source, 0.4);
+      end();
+      expect([held, live.size]).toEqual([0, 0]);
+    }
+  });
+
+  it("finds the picture of a moment, and the keyframe before it, as a look at every picture of the file does", async () => {
+    const reads: number[] = [];
+    decoding();
+    await fc.assert(
+      fc.asyncProperty(
+        // Any order of times: pictures decoded before others that are shown first, two at one time, pictures that lead a keyframe.
+        fc.array(fc.record({ cts: fc.integer({ min: 0, max: 40 }), isSync: fc.boolean() }), {
+          minLength: 1,
+          maxLength: 40,
+        }),
+        fc.integer({ min: 0, max: 45 }),
+        async (pictures, at) => {
+          const from = Math.min(...pictures.map(({ cts }) => cts));
+          let picture = 0;
+          let best = -Infinity;
+          for (const [n, { cts }] of pictures.entries())
+            if (cts <= from + at && cts > best) [picture, best] = [n, cts];
+          let key = picture;
+          while (key > 0 && !(pictures[key].isSync && pictures[key].cts <= best)) key -= 1;
+
+          reads.length = 0;
+          const source = Object.create(VideoSource.prototype) as VideoSource;
+          Object.assign(source, {
+            samples: pictures.map((one, n) => ({ ...one, duration: 1, offset: n, size: 1 })),
+            timescale: 1,
+            startCts: from,
+            config: { codec: "avc1.42001e" },
+            buffer: new Map(),
+            decoder: null,
+            feeding: Promise.resolve(),
+            readRange: async (start: number, end: number) => {
+              reads.push(start);
+              return { bytes: new Uint8Array(end - start + 1), start, total: pictures.length };
+            },
+          });
+          expect(source.pictureAt(at)).toBe(best * 1e6);
+          source.pump(at);
+          await new Promise((resolve) => setImmediate(resolve));
+          expect(reads[0]).toBe(key);
+        },
+      ),
     );
   });
 });

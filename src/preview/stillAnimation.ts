@@ -29,7 +29,7 @@ export class AnimatedStill {
     readonly source: string,
     readonly url: string,
     private readonly timing: StillTiming,
-    private readonly renderer: () => PreviewRenderer | null,
+    private readonly renderer: () => Pick<PreviewRenderer, "setTexture" | "dropTextures"> | null,
     /** Something new can be drawn: a frame decoded, or the frames arrived. */
     private readonly onChange: () => void,
   ) {
@@ -103,6 +103,12 @@ export class AnimatedStill {
         this.decoding.delete(idx);
         console.warn(`[preview] frame ${idx} of ${this.source} did not decode`, err);
       });
+  }
+
+  /** The frame under `key` was taken off the GPU for want of room: it is decoded again when it is needed. */
+  dropped(key: string): void {
+    for (const [idx, own] of this.resident) if (own === key) this.resident.delete(idx);
+    if (this.lastKey === key) this.lastKey = null;
   }
 
   close(): void {
