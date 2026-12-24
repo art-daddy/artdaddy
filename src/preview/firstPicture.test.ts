@@ -191,7 +191,11 @@ describe("what is told of the PC and the file", () => {
 
   it("whatever a chip is called, the answer is one of these words", () => {
     const words = ["amd", "nvidia", "intel", "apple", "qualcomm", "software", "other", "unknown"];
-    fc.assert(fc.property(fc.string(), (name) => expect(words).toContain(chipMaker(name))));
+    fc.assert(
+      fc.property(fc.string(), (name) => {
+        expect(words).toContain(chipMaker(name));
+      }),
+    );
   });
 
   it("a decoder is told by how its pictures are stored, and only where that says something", () => {

@@ -264,7 +264,8 @@ describe("a paused playhead shows the picture it is on", () => {
       for (let at = 0; at < 40; at++) if (!(await rest(source, at, 30 * pumpsEach))) missed.push(at);
       expect(missed).toEqual([]);
       expect(source.decoderStarts).toBe(1);
-      expect(mostOpen).toBeLessThanOrEqual(12);
+      // One that does not say what waits looks like one that keeps pictures back: it is fed more, up to the bound.
+      expect(mostOpen).toBeLessThanOrEqual(countsQueue ? 12 : MOST_KEPT);
     },
   );
 });
