@@ -2,24 +2,31 @@
 // Before an export runs, the app works out what it will take from the earlier exports on this PC: what it decides with (the pre-start
 // check and its questions) from the slowest earlier export of the same kind (exportOptions.ts estimateExport, the maximum of the
 // matches), and what a person reads (the card, the assistant) from the upper middle of what they say (shownEstimate, the pace of
-// art-daddy/backlog#366). So one export whose time was not the PC working makes every later estimate of that kind too long: on
+// art-daddy/backlog#366): a rough guess until FEW_EXPORTS runs of its kind have taught it, and never further than FEW_EXPORTS_REACH
+// times the guess from its size. So one export whose time was not the PC working makes every later estimate of that kind too long: on
 // the QA build of 3 Dec a project read "about 66 h 34 min (from earlier exports on this PC)" (art-daddy/backlog#366). Since #98 an
 // export that stands still asks the person and, when it moves again, finishes, so its minutes of standing still were learned as the
 // PC's pace. A run teaches the estimate only when a watch saw it working from its start to its end: not one that stood still long
 // enough for the no-progress rule (asked or not), not one past the four-hour question, not one the PC slept through (its file's check
 // and saving included). And the time of a measurement an older build saved stops counting once a later one of the same kind outruns
 // it many times over (what else it measured stays, for the plan), so one bad sample cannot hold every later estimate. Every test
-// reads what the next export of the same project is told it will take (the card and the assistant read that figure) and the
-// questions put before it starts.
+// reads what the next export of the same project is told it will take (the card and the assistant read that figure), what the app
+// decides with (`decision`, where a run learned that should not have been shows first: the slowest run of its kind) and the questions
+// put before it starts.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { __setExportFlag, __setHeldOffByBuild } from "../api/exportFlags";
 import { __setExportConfirmationForTests } from "../lib/confirm";
 import { liveFeedOf, useExportJob } from "../store/exportJob";
-import { fresh, metaOf, startRun, steady, useKit, type Report } from "../test/exportRunKit";
+import { WORKLOAD, fresh, metaOf, startRun, steady, useKit, type Report } from "../test/exportRunKit";
 import { __resetFacts3c } from "./exportFacts3c";
 import { keepGoingOnLongExport, listExportRecords } from "./exportQueue";
-import { EXPORT_SPEED_REVISION, type ExportCalibration } from "./exportOptions";
+import {
+  EXPORT_SPEED_REVISION,
+  FEW_EXPORTS_REACH,
+  guessExportSeconds,
+  type ExportCalibration,
+} from "./exportOptions";
 import { LONG_RUN_SECONDS, STALL_STOP_SECONDS, STANDSTILL_SECONDS } from "./exportTrace";
 import { PACE_LOG_KEY } from "./paceLog";
 
@@ -36,6 +43,8 @@ type Kit = Awaited<ReturnType<typeof fresh>>;
 
 /** The project renders in this many seconds on this PC when nothing gets in its way (the kit's video is 240 s long). */
 const WORK = 240;
+/** What the project is guessed to take from its size alone, with nothing learned: 274 s. */
+const GUESS = guessExportSeconds(WORKLOAD, metaOf().calibration.output)!;
 /** Half an hour standing still, as an export that hangs and then moves again does (the QA build's stalls). */
 const STALL = 30 * 60;
 const HOUR = 3600;
@@ -52,21 +61,25 @@ const stageOf = (id: string) => liveFeedOf(useExportJob.getState(), id)?.stage;
 const stateOf = (id: string) => listExportRecords().find((r) => r.job_id === id)?.state;
 
 let nextDest = 0;
-/** The next export of the same project, admitted now: what it is expected to take, as the app works it out before it runs, and the
- *  questions put before it starts. It then fails at once, so it teaches nothing itself. */
-async function nextExport(kit: Kit): Promise<{ seconds: number; guessed: boolean; asked: string }> {
+/** The next export of the same project, admitted now: what it is expected to take, as the app works it out before it runs (what a person
+ *  reads, `seconds` and `guessed`, and what the app decides with, `decision`), and the questions put before it starts. It then fails at
+ *  once, so it teaches nothing itself. */
+async function nextExport(
+  kit: Kit,
+): Promise<{ seconds: number; guessed: boolean; decision: number; asked: string }> {
   const asked: string[] = [];
   __setExportConfirmationForTests(async (message) => {
     asked.push(message);
     return "continue";
   });
   const next = await startRun({ kit, dest: `C:/out/next-${++nextDest}.mp4` });
-  const expected = listExportRecords().find((r) => r.job_id === next.id)?.expected;
+  const record = listExportRecords().find((r) => r.job_id === next.id);
   await next.end("fail");
   expect(stateOf(next.id)).toBe("failed");
   return {
-    seconds: expected?.seconds ?? Number.NaN,
-    guessed: expected?.guessed === true,
+    seconds: record?.expected?.seconds ?? Number.NaN,
+    guessed: record?.expected?.guessed === true,
+    decision: record?.decisionSeconds ?? Number.NaN,
     asked: asked.join("\n"),
   };
 }
@@ -99,6 +112,22 @@ async function stalledRun(kit: Kit): Promise<void> {
   expect(stateOf(run.id)).toBe("done");
 }
 
+/** Two runs of the project that share the PC, as a queue of exports does: the app process starts the second one's render as soon as the
+ *  first one's process is over, while the first one's file is still checked (a decode of the whole file) and saved. */
+async function sharedRuns(kit: Kit): Promise<void> {
+  const first = await startRun({ kit, dest: `C:/out/first-${++nextDest}.mp4` });
+  await first.to(WORK, steady(WORK));
+  const release = first.holdTheCheck();
+  const firstSettled = first.end("finish");
+  await vi.waitFor(() => expect(stageOf(first.id)).toBe("checking"));
+  const second = await startRun({ kit, dest: `C:/out/second-${++nextDest}.mp4` });
+  await second.to(WORK, steady(WORK));
+  release();
+  await Promise.all([firstSettled, second.end("finish")]);
+  expect(stateOf(first.id)).toBe("done");
+  expect(stateOf(second.id)).toBe("done");
+}
+
 /** Near the project's real pace: what a clean run of it takes, or the guess from the video's size where nothing taught it. */
 const nearRealPace = (seconds: number) => {
   expect(seconds).toBeGreaterThanOrEqual(WORK / 2);
@@ -114,10 +143,13 @@ describe("an export that stood still and then finished does not teach the estima
     nearRealPace(after.seconds);
     expect(after.asked).not.toMatch(/take a long time|many hours|take a while/);
 
-    // A clean run of the same project still teaches it: the estimate is then its own time, measured on this PC.
+    // A clean run of the same project still teaches it: the estimate is then its own time, measured on this PC. A person reads it as a
+    // rough guess: one run of its kind is too few to be sure (exportOptions.ts `FEW_EXPORTS`).
     await cleanRun(kit);
     const measured = await nextExport(kit);
-    expect(measured.guessed).toBe(false);
+    expect(measured.decision).toBeGreaterThanOrEqual(WORK);
+    expect(measured.decision).toBeLessThan(WORK * 1.1);
+    expect(measured.guessed).toBe(true);
     expect(measured.seconds).toBeGreaterThanOrEqual(WORK);
     expect(measured.seconds).toBeLessThan(WORK * 1.1);
   });
@@ -128,7 +160,7 @@ describe("an export that stood still and then finished does not teach the estima
     await stalledRun(kit);
 
     const after = await nextExport(kit);
-    expect(after.guessed).toBe(false);
+    expect(after.decision).toBeLessThan(WORK * 1.1);
     expect(after.seconds).toBeLessThan(WORK * 1.1);
   });
 
@@ -171,7 +203,7 @@ describe("an export that stood still and then finished does not teach the estima
     await run.end("finish");
 
     const after = await nextExport(kit);
-    expect(after.guessed).toBe(false);
+    expect(after.decision).toBeGreaterThanOrEqual(WORK + pause);
     expect(after.seconds).toBeGreaterThanOrEqual(WORK + pause);
   });
 });
@@ -184,7 +216,7 @@ describe("an export held before its first picture, under the rule, teaches nothi
     ["four minutes", 240],
     ["half a minute", 30],
   ])(
-    "held %s before its first picture: nothing asked, nothing learned, the project still expected at the 20 s it renders in",
+    "held %s before its first picture: nothing asked, nothing learned, the app still expecting the 20 s the project renders in",
     async (_name, held) => {
       const kit = await fresh();
       await fastRun(kit, 20); // this PC renders the project in 20 s
@@ -195,9 +227,11 @@ describe("an export held before its first picture, under the rule, teaches nothi
       await run.end("finish");
       expect(stateOf(run.id)).toBe("done");
 
+      // What the app decides with is the slowest run of its kind: the held run, learned, would be it. A person reads the one run's
+      // 20 s as a rough guess, no less than a third of the guess from the size (exportOptions.ts `FEW_EXPORTS_REACH`).
       const after = await nextExport(kit);
-      expect(after.guessed).toBe(false);
-      expect(after.seconds).toBeLessThan(25);
+      expect(after.decision).toBeLessThan(25);
+      expect(after.seconds).toBe(Math.ceil(GUESS / FEW_EXPORTS_REACH));
       expect(after.asked).not.toMatch(/many hours|take a long time/);
     },
   );
@@ -216,12 +250,11 @@ describe("a standstill the watch could not call waiting is disproved by a faster
       timing: "watched",
       standstillSeconds: expect.any(Number),
     });
-    expect((await nextExport(kit)).seconds).toBeGreaterThan(600); // until a faster run shows it wrong
+    expect((await nextExport(kit)).decision).toBeGreaterThan(600); // until a faster run shows it wrong
 
     await fastRun(kit, 20);
     const after = await nextExport(kit);
-    expect(after.guessed).toBe(false);
-    expect(after.seconds).toBeLessThan(30);
+    expect(after.decision).toBeLessThan(30);
     expect(useExportJob.getState().calibrations[0]).toMatchObject({ timing: "disproved" });
   });
 
@@ -293,8 +326,57 @@ describe("nor an export past the four-hour question, nor one the PC slept throug
     await finished;
 
     const after = await nextExport(kit);
-    expect(after.guessed).toBe(false);
+    expect(after.decision).toBeGreaterThanOrEqual(WORK + 60);
     expect(after.seconds).toBeGreaterThanOrEqual(WORK + 60);
+  });
+});
+
+// Round 2's review (art-daddy/backlog#366): the time learned was the wall clock's, so a clock set back two minutes during a three-minute
+// export taught one minute, a clock set forward by less than a sleep taught the jump with it, and an export whose file was still checked
+// when the next one's render began taught the time the two shared. What is learned is the span the monotonic clock measured, only when
+// the wall clock agrees with it (exportTrace.ts `agreedSpanMs`), and only from an export that had the PC to itself.
+describe("nor an export whose clock was set while it ran, nor two exports that shared the PC", () => {
+  it("a clock set back two minutes during a three-minute export teaches nothing: the wall clock alone says one minute", async () => {
+    const kit = await fresh();
+    const before = await nextExport(kit);
+    const run = await startRun({ kit, dest: `C:/out/set-back-${++nextDest}.mp4` });
+    await run.to(90, steady(180));
+    vi.setSystemTime(Date.now() - 120_000); // the PC's clock is corrected two minutes back
+    await run.to(180, steady(180));
+    await run.end("finish");
+    expect(stateOf(run.id)).toBe("done");
+
+    expect(useExportJob.getState().calibrations).toEqual([]);
+    const after = await nextExport(kit);
+    expect(after.decision).toBe(before.decision);
+    expect(after.seconds).toBe(before.seconds);
+  });
+
+  it("a clock set forward twenty seconds during an export: it is learned at its own time, which no setting of the clock moves", async () => {
+    const kit = await fresh();
+    const run = await startRun({ kit, dest: `C:/out/set-forward-${++nextDest}.mp4` });
+    await run.to(WORK / 2, steady(WORK));
+    vi.setSystemTime(Date.now() + 20_000); // less than the gap a watch reads as a sleep
+    await run.to(WORK, steady(WORK));
+    await run.end("finish");
+    expect(stateOf(run.id)).toBe("done");
+
+    const learned = useExportJob.getState().calibrations;
+    expect(learned).toHaveLength(1);
+    expect(learned[0].elapsedSeconds).toBeGreaterThanOrEqual(WORK);
+    expect(learned[0].elapsedSeconds).toBeLessThan(WORK + 5);
+    expect((await nextExport(kit)).decision).toBeLessThan(WORK + 20);
+  });
+
+  it("an export whose file was still checked when the next one's render began: neither is learned, the estimate stays where it was", async () => {
+    const kit = await fresh();
+    const before = await nextExport(kit);
+    await sharedRuns(kit);
+
+    expect(useExportJob.getState().calibrations).toEqual([]);
+    const after = await nextExport(kit);
+    expect(after.decision).toBe(before.decision);
+    expect(after.seconds).toBe(before.seconds);
   });
 });
 
@@ -313,11 +395,14 @@ describe("one bad sample cannot hold every later estimate", () => {
     const kit = await fresh();
     useExportJob.getState().rememberCalibration(learnedByAnOlderBuild);
     const before = await nextExport(kit);
-    expect(before.seconds).toBeGreaterThan(4 * HOUR); // what the old sample says, until a run shows it wrong
+    expect(before.decision).toBeGreaterThan(4 * HOUR); // what the old sample says, until a run shows it wrong
+    // A person reads one strange export as a rough guess, never further than FEW_EXPORTS_REACH times the guess from the size.
+    expect(before.guessed).toBe(true);
+    expect(before.seconds).toBeLessThanOrEqual(GUESS * FEW_EXPORTS_REACH);
 
     await cleanRun(kit);
     const after = await nextExport(kit);
-    expect(after.guessed).toBe(false);
+    expect(after.decision).toBeLessThan(WORK * 1.1);
     expect(after.seconds).toBeLessThan(WORK * 1.1);
     // Only its time stopped counting: what the plan reads of it (its memory peak) is still there.
     expect(useExportJob.getState().calibrations[0]).toMatchObject({
@@ -344,5 +429,26 @@ describe("the honest estimate, held off in this build, learns no stall either on
 
     await cleanRun(kit);
     expect((await nextExport(kit)).seconds).toBeLessThan(before.seconds);
+  });
+
+  it("a clock set back two minutes while the project rendered teaches the pace log nothing: the wall clock alone says two minutes for four", async () => {
+    const kit = await fresh();
+    const run = await startRun({ kit });
+    await run.to(WORK / 2, steady(WORK));
+    vi.setSystemTime(Date.now() - 120_000);
+    await run.to(WORK, steady(WORK));
+    await run.end("finish");
+    expect(stateOf(run.id)).toBe("done");
+
+    expect(localStorage.getItem(PACE_LOG_KEY)).toBeNull();
+  });
+
+  it("of two exports that shared the PC, the pace log learns the render that had it to itself and not the one that ran beside a check", async () => {
+    const kit = await fresh();
+    await sharedRuns(kit);
+
+    // The first one's render ran alone (the second began after it ended); the second one's ran while the first one's file was checked.
+    const log: unknown[] = JSON.parse(localStorage.getItem(PACE_LOG_KEY) ?? "[]");
+    expect(log).toHaveLength(1);
   });
 });

@@ -77,13 +77,16 @@
 // `exportFullGuard.maskfit.sha256.json` was printed from the tree after that change, derived from the threads fixture (MASKFIT_COMBINED), also kept
 // untouched. Last (24 Dec 2026, art-daddy/backlog#366 and #521), the time a person reads of an export (the Export dialog's, the card's, the
 // assistant's, and the one an export's record and its report carry) is read from this PC's own exports, where it was read from the one
-// export most like it: the guess from the export's size times this PC's pace, the upper middle of what its finished exports say (each one's time
-// times how many times its work the export's is), read from its exports of the same kind, else of the same encoder family and engine shape, else
-// all of them, kept within three times the time before while it rests on one or two exports of another kind, and a PC with none gets the guess as
-// before; and the Export dialog reads the even picture the render composites on an odd canvas (and an export records), where it read the authored
-// one. What the app does by itself (the encoder, its setting, the questions before a start, the queue's admission and its restarts) reads the time
-// before, unchanged. No plan (A) moves: the command builder reads no estimate. The answers of the encoder choice (B, D) and the export calls (C) of
-// a PC with exports of its own move by the times they carry, and nothing else: no encoder, reason, setting or submitted command moves; some
+// export most like it: the upper middle of what its finished exports say (each one's time times how many times its work the export's is). It is
+// sure from three exports of exactly its kind (FEW_EXPORTS); with fewer it is a rough guess and says so, read from its one or two exports of the
+// same kind, else from this PC's pace on its exports of the same encoder family and engine shape, else on all of them, and kept within three
+// times the guess from the export's size alone, either way; a PC with none gets that guess, as before. And the Export dialog reads the picture the
+// render delivers (and an export records): the even size it composites an odd canvas at and the whole rate it draws a canvas at, where it read
+// the authored ones (no canvas of this guard has a rate that is not whole, so the rate moves none of its keys). What the app does by itself (the
+// encoder, its setting, the questions before a start, the queue's admission and its restarts) reads the time before, unchanged. No plan (A)
+// moves: the command builder reads no estimate. The answers of the encoder choice (B, D) and the export calls (C) of a PC with exports of its own
+// move by the times they carry, and nothing else: no encoder, reason, setting or submitted command moves (an admitted call's reply no longer tells
+// the assistant a time its one export of that kind measured: that time is now a rough guess, which the assistant is never told); some
 // answers of the encoder choice on an odd canvas move too, because this guard's measurements name the authored picture. The switch
 // `PC_CORRECTED_ESTIMATE` (estimateRule.ts) keeps the time before for one release: with it off, every key is the mask-fit fixture's but those
 // answers on an odd canvas, and the describes that build the answers and the export calls of the largepass and threads fixtures again do so with
@@ -3735,9 +3738,12 @@ describe("what fitting the lean mask to the picture moved: the threads fixture a
 
 /** How many keys of each section differ between the two fixtures. No plan (A) moves: the command builder reads no estimate. The answers of the
  *  encoder choice (B, D) and the export calls (C) of a PC with exports of its own move by the times they carry, the ones a person reads (a call
- *  of section C whose PC has a measurement and that is admitted: its record and its choice carry the time; a refused one asks with the decision
- *  estimate's time, as before); and some answers of the encoder choice on an odd canvas, whose dialog reads the even picture the render
- *  composites (art-daddy/backlog#521), of a PC with exports or without. A later change of the rule shows up as a change of these numbers. */
+ *  of section C whose PC has a measurement and that is admitted: its record and its choice carry the time, and its reply no longer tells the
+ *  assistant the time of its one export of that kind, now a rough guess; a refused one asks with the decision estimate's time, as before); and
+ *  some answers of the encoder choice on an odd canvas, whose dialog reads the even picture the render composites (art-daddy/backlog#521), of a
+ *  PC with exports or without. Printed again for round 3 of the review of art-daddy/artdaddy#303 (a time is sure only from FEW_EXPORTS exports of
+ *  exactly its kind, and a rough one is kept within FEW_EXPORTS_REACH times the guess without history). A later change of the rule shows up as
+ *  a change of these numbers. */
 const MOVED_BY_THE_PACE: Record<SectionName, number> = { A: 0, B: 2981, C: 1050, D: 955 };
 
 /** Of those, the keys that move with the time from this PC's own exports switched off (estimateRule.ts): answers of the encoder choice on an odd

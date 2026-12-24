@@ -6,17 +6,19 @@
 // (review of art-daddy/artdaddy#303, F1 and F2). The file's hash is pinned: if it fails, do NOT regenerate the slice or move the pins to
 // make it pass; find out which export moved which estimate.
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, writeFileSync } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
 
 import type { ExportEncoder } from "./exportEncoder";
 import {
   EXPORT_SPEED_REVISION,
   estimateExport,
+  guessExportSeconds,
   shownEstimate,
   withLearned,
   type CalibrationEngine,
   type ExportCalibration,
+  type TimeBasis,
 } from "./exportOptions";
 import type { RenderWorkload } from "./renderPlan";
 
@@ -98,6 +100,7 @@ interface Replayed {
   receipt: Receipt;
   earlier: number;
   seconds: number | null;
+  basis: TimeBasis | undefined;
 }
 
 /** Every export estimated from its PC's earlier ones, the newest 24 kept as the app keeps them. */
@@ -105,7 +108,7 @@ function replay(rule: Rule): Replayed[] {
   const histories = new Map<string, ExportCalibration[]>();
   return receipts.map((receipt) => {
     const history = histories.get(receipt.pc) ?? [];
-    const { seconds } = rule(
+    const { seconds, basis } = rule(
       workloadOf(receipt),
       outputOf(receipt),
       receipt.quality,
@@ -114,12 +117,76 @@ function replay(rule: Rule): Replayed[] {
       receipt.enc,
     );
     histories.set(receipt.pc, withLearned(history, learned(receipt), 24));
-    return { receipt, earlier: history.length, seconds };
+    return { receipt, earlier: history.length, seconds, basis };
   });
 }
 
 const within2 = ({ receipt, seconds }: Replayed) =>
   seconds !== null && seconds / receipt.taken >= 0.5 && seconds / receipt.taken <= 2;
+
+/** The guess without history: what the export's size alone says (exportOptions.ts `guessExportSeconds`). */
+const guessOf = (r: Receipt): number | null =>
+  guessExportSeconds(workloadOf(r), outputOf(r), r.enc);
+
+/** How far an estimate is from the time taken, as a factor either way: 1 is exact, 2 is twice or half the time. */
+const factorOff = (seconds: number | null, taken: number): number =>
+  seconds === null ? Number.POSITIVE_INFINITY : Math.max(seconds / taken, taken / seconds);
+
+/** What the replay says, as the pull request shows it: the counts, then every export with the guess without history, the rule before (the
+ *  decision estimate), the shown estimate and how it was made, and the time it took. With EXPORT_REPLAY_PRINT set to a file, the test
+ *  writes it there. */
+function proofTable(before: readonly Replayed[], after: readonly Replayed[]): string {
+  const scored = after.flatMap((row, at) => (row.earlier > 0 ? [at] : []));
+  const taken = (at: number) => after[at].receipt.taken;
+  const near = (at: number, seconds: number | null) => factorOff(seconds, taken(at)) <= 2;
+  const count = (ats: readonly number[], seconds: (at: number) => number | null) =>
+    ats.filter((at) => near(at, seconds(at))).length;
+  const guess = (at: number) => guessOf(after[at].receipt);
+  const shown = (at: number) => after[at].seconds;
+  const sure = scored.filter((at) => after[at].basis === "same-kind");
+  const rough = scored.filter((at) => after[at].basis !== "same-kind");
+  const worse = rough.filter(
+    (at) => factorOff(shown(at), taken(at)) > factorOff(guess(at), taken(at)),
+  );
+  const whole = (seconds: number | null) => (seconds === null ? "none" : String(seconds));
+  const off = (seconds: number | null, at: number) => {
+    const factor = factorOff(seconds, taken(at));
+    return Number.isFinite(factor) ? factor.toFixed(2) : "none";
+  };
+  return [
+    `Exports a PC had run one before: ${scored.length}. Within 2x of the time taken: the guess without history ${count(scored, guess)}, ` +
+      `the rule before (the decision estimate) ${count(scored, (at) => before[at].seconds)}, the shown estimate ${count(scored, shown)}.`,
+    `Shown as sure: ${sure.length}, within 2x ${count(sure, shown)}. Shown as a rough guess: ${rough.length}, within 2x ${count(rough, shown)} ` +
+      `(the guess without history on the same exports: ${count(rough, guess)}); further from the time taken than the guess without ` +
+      `history: ${worse.length}.`,
+    "",
+    "| # | PC | encoder, engine | project | earlier | guess | rule before | shown | basis | taken | guess off | rule before off | shown off |",
+    "| ---: | --- | --- | --- | ---: | ---: | ---: | ---: | --- | ---: | ---: | ---: | ---: |",
+    ...after.map((row, at) => {
+      const r = row.receipt;
+      const resized = r.ow !== r.w || r.oh !== r.h || r.ofps !== r.fps;
+      const project =
+        `${r.w}x${r.h}@${r.fps}, ${r.dur} s, ${r.layers} layer${r.layers === 1 ? "" : "s"}` +
+        (resized ? `, to ${r.ow}x${r.oh}@${r.ofps}` : "");
+      const cells = [
+        String(at + 1),
+        r.pc,
+        `${r.enc}, ${r.engine === "one" ? "one pass" : "parts"}`,
+        project,
+        String(row.earlier),
+        whole(guess(at)),
+        whole(before[at].seconds),
+        whole(row.seconds),
+        row.basis ?? "none",
+        String(r.taken),
+        off(guess(at), at),
+        off(before[at].seconds, at),
+        off(row.seconds, at),
+      ];
+      return `| ${cells.join(" | ")} |`;
+    }),
+  ].join("\n");
+}
 
 describe("the export time estimate replayed on the exports our test computers finished (art-daddy/backlog#366)", () => {
   it("reads the slice it was measured on", () => {
@@ -136,14 +203,9 @@ describe("the export time estimate replayed on the exports our test computers fi
     const scored = (rows: Replayed[]) => rows.filter((row) => row.earlier > 0);
     const withinBefore = scored(before).filter(within2).length;
     const withinAfter = scored(after).filter(within2).length;
-    const table = [
-      `within 2x of ${scored(after).length}: before ${withinBefore}, after ${withinAfter}`,
-      ...after.map(
-        (row, at) =>
-          `${row.receipt.pc} ${row.receipt.enc} ${row.receipt.engine} ${row.receipt.w}x${row.receipt.h}@${row.receipt.fps} ` +
-          `${row.receipt.dur}s took ${row.receipt.taken} before ${before[at].seconds} after ${row.seconds}`,
-      ),
-    ].join("\n");
+    const table = proofTable(before, after);
+    const printTo = process.env.EXPORT_REPLAY_PRINT;
+    if (printTo) writeFileSync(printTo, `${table}\n`);
     // The first export of each PC has nothing to read: both rules say the guess from its size.
     const first = after.filter((row) => row.earlier === 0);
     expect(first).toHaveLength(7);

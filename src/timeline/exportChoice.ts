@@ -95,8 +95,10 @@ export interface ExportEncoderDecision {
   readonly defaultMode: ExportMode;
   readonly fullSeconds: number | null;
   readonly fastSeconds: number | null;
-  /** `fullSeconds` is a guess from the size of the export, not a measurement made on this PC. */
+  /** `fullSeconds` is a rough guess: not measured by enough exports of its kind on this PC (exportOptions.ts `sureOfKind`). */
   readonly fullGuessed: boolean;
+  /** `fastSeconds` is a rough guess, as `fullGuessed` says of `fullSeconds`. Absent with no Fast time. */
+  readonly fastGuessed?: boolean;
   readonly tests: readonly ChipTestEvent[];
   readonly facts: ChoiceFacts;
   /** The choice the same rule makes on the threads the streamed final's x264 ran before art-daddy/backlog#596, which is what it makes while a
@@ -267,6 +269,7 @@ export async function decideExportEncoder(
     fullSeconds: fullShown.seconds,
     fastSeconds: fastShown?.seconds ?? null,
     fullGuessed: fullShown.guessed,
+    ...(fastShown && fastShown.seconds !== null ? { fastGuessed: fastShown.guessed } : {}),
     tests,
     facts,
     ...(before ? { before } : {}),

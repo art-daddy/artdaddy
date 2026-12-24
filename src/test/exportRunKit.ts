@@ -240,6 +240,8 @@ export async function startRun(
     kit?: Awaited<ReturnType<typeof fresh>>;
     /** What the export's own record says beyond the defaults (metaOf): its project, the encoder it was given. */
     meta?: Record<string, unknown>;
+    /** The project it renders, where it is not the kit's {@link WORKLOAD}. */
+    workload?: RenderWorkload;
   } = {},
 ): Promise<Run> {
   const { fs, store, jobs } = over.kit ?? (await fresh());
@@ -256,6 +258,7 @@ export async function startRun(
       destPath: dest,
       stagePath: stage,
       ...(over.meta ? { meta: metaOf(over.meta) } : {}),
+      ...(over.workload ? { workload: over.workload } : {}),
     }),
     supervisor: jobs,
     via: "chat",

@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import { estimateFacts } from "../../scripts/qa/exporterQualification.mjs";
 import {
   REAL_COLD_MESSAGE,
+  REAL_FEW_MESSAGE,
   REAL_MEASURED_MESSAGE,
 } from "../../scripts/qa/exporterQualification.fixtures.mjs";
 import {
@@ -67,6 +68,7 @@ function picture(
     movable: false,
     seconds: 1500,
     secondsGuessed: false,
+    secondsSure: true,
     executionLimitSeconds: 28_800,
     ...over,
   };
@@ -296,6 +298,26 @@ describe("the numbers on the screen", () => {
     const [none] = planQuestions(picture(["long"], { seconds: null }));
     expect(none.facts).toEqual([]);
   });
+
+  it("calls a time from only one or two exports like it a rough guess, and a picture that does not say a rough guess too", () => {
+    // art-daddy/backlog#366: one or two records of the same kind are this PC's history, but too few to be sure of.
+    const [few] = planQuestions(
+      picture(["long"], { secondsGuessed: false, secondsSure: false, seconds: 6200 }),
+    );
+    expect(few.facts[0].value).toBe(
+      "about 1 h 43 min (a rough guess from earlier exports on this PC: too few like it to be sure)",
+    );
+    const { secondsSure: _dropped, ...unsaid } = picture(["long"], { seconds: 6200 });
+    const [absent] = planQuestions(unsaid);
+    expect(absent.facts[0].value).toBe(few.facts[0].value);
+    const [sure] = planQuestions(picture(["long"], { secondsSure: true, seconds: 6200 }));
+    expect(sure.facts[0].value).toBe("about 1 h 43 min (from earlier exports on this PC)");
+    // A guess without history stays a guess from the size of the video, whatever the picture says of sureness.
+    const [cold] = planQuestions(
+      picture(["long"], { secondsGuessed: true, secondsSure: true, seconds: 6200 }),
+    );
+    expect(cold.facts[0].value).toContain("a rough guess from the size of the video");
+  });
 });
 
 describe("the words", () => {
@@ -485,21 +507,33 @@ describe("the Node qualification controls read what the product prints", () => {
   it("keeps the recorded cold and measured confirmations equal to what the product prints for them", () => {
     expect(noticeText({ secondsGuessed: true, seconds: 1500 })).toBe(REAL_COLD_MESSAGE);
     expect(noticeText({ secondsGuessed: false, seconds: 1500 })).toBe(REAL_MEASURED_MESSAGE);
+    expect(noticeText({ secondsGuessed: false, secondsSure: false, seconds: 1500 })).toBe(
+      REAL_FEW_MESSAGE,
+    );
   });
 
   it("reads every time the product can print: a measurement as measured, a guess as a guess, to the rounding it prints", () => {
     fc.assert(
-      fc.property(fc.double({ min: 0, max: 5e6, noNaN: true }), (seconds) => {
-        const measured = estimateFacts([
-          { message: noticeText({ secondsGuessed: false, seconds }) },
-        ]);
-        expect(measured.provided).toBe(true);
-        expect(measured.guessStated).toBe(false);
-        // "under a minute" reads as 0; every other time is whole minutes. Neither is further from the time than its rounding.
-        expect(Math.abs((measured.minutes ?? Number.NaN) * 60 - seconds)).toBeLessThanOrEqual(45);
-        const guessed = estimateFacts([{ message: noticeText({ secondsGuessed: true, seconds }) }]);
-        expect(guessed).toEqual({ provided: false, minutes: null, guessStated: true });
-      }),
+      fc.property(
+        fc.double({ min: 0, max: 5e6, noNaN: true }),
+        fc.boolean(),
+        (seconds, secondsSure) => {
+          // A time from this PC's own exports is read as measured whether or not there were enough of them to be sure.
+          const measured = estimateFacts([
+            { message: noticeText({ secondsGuessed: false, secondsSure, seconds }) },
+          ]);
+          expect(measured.provided).toBe(true);
+          expect(measured.guessStated).toBe(false);
+          // "under a minute" reads as 0; every other time is whole minutes. Neither is further from the time than its rounding.
+          expect(Math.abs((measured.minutes ?? Number.NaN) * 60 - seconds)).toBeLessThanOrEqual(
+            45,
+          );
+          const guessed = estimateFacts([
+            { message: noticeText({ secondsGuessed: true, secondsSure, seconds }) },
+          ]);
+          expect(guessed).toEqual({ provided: false, minutes: null, guessStated: true });
+        },
+      ),
     );
     const silent = estimateFacts([{ message: noticeText({ seconds: null }) }]);
     expect(silent).toEqual({ provided: false, minutes: null, guessStated: false });
@@ -508,16 +542,17 @@ describe("the Node qualification controls read what the product prints", () => {
   it("reads a time in every question that prints one, and in none that does not", () => {
     let printed = 0;
     for (const secondsGuessed of [false, true])
-      for (const reasons of everySubset())
-        for (const via of VIAS)
-          for (const q of planQuestions(picture(reasons, { via, secondsGuessed }))) {
-            const facts = estimateFacts([questionAsText(q)]);
-            const prints = q.facts.some((fact) => fact.label === "Estimated time");
-            const where = `${via}: ${[...reasons].join(",")}`;
-            expect(facts.provided || facts.guessStated, where).toBe(prints);
-            if (prints) expect(facts.guessStated, where).toBe(secondsGuessed);
-            printed += prints ? 1 : 0;
-          }
+      for (const secondsSure of [true, false])
+        for (const reasons of everySubset())
+          for (const via of VIAS)
+            for (const q of planQuestions(picture(reasons, { via, secondsGuessed, secondsSure }))) {
+              const facts = estimateFacts([questionAsText(q)]);
+              const prints = q.facts.some((fact) => fact.label === "Estimated time");
+              const where = `${via}: ${[...reasons].join(",")}`;
+              expect(facts.provided || facts.guessStated, where).toBe(prints);
+              if (prints) expect(facts.guessStated, where).toBe(secondsGuessed);
+              printed += prints ? 1 : 0;
+            }
     // The walk must have met both kinds of time, or it proved nothing.
     expect(printed).toBeGreaterThan(1000);
   });

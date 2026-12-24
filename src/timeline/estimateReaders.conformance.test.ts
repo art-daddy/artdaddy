@@ -7,16 +7,50 @@
 //    the app's own restart). The correction reaching one of those changed the preset of an export nobody asked to change (F1) and held an
 //    MCP export for a person to answer (F2).
 // Every call of an estimate function and every read of a field that carries an estimate's time, in the app's source, is listed here by file
-// with its count and the estimate it gets. A new reader changes a count and fails until it has a row that says which estimate it reads and
-// why. A reader that acts by itself reads the decision estimate.
-import { readdirSync, readFileSync } from "node:fs";
+// with its count and the estimate it gets; so is every place that prints a time (`describeExportTime`). A new reader changes a count and
+// fails until it has a row that says which estimate it reads and why. A reader that acts by itself reads the decision estimate, and its row
+// names the test that checks the VALUE it decides with (its `proof`): a reader handed the other estimate under the same spelling
+// (`choose(fullShown)` for `choose(full)`) changes no count, so only that test can catch it (round 2 of the review, S2). The live time left
+// of a running export reads no estimate at all ({@link NO_ESTIMATE}).
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { describe, expect, it } from "vitest";
 
 type Reads = "decision" | "shown" | "both" | "not an estimate";
 
+/** The test that checks the value a reader decides with, by its file and its title as written; or why there is none. */
+type Proof = { file: string; title: string } | { none: string };
+
+/** The export's command and the encoder's settings are staging's when the shown estimate is longer (exportChoice.test.ts). */
+const COMMAND_IS_STAGINGS: Proof = {
+  file: "src/timeline/exportChoice.test.ts",
+  title:
+    "is staging's when this PC's other exports make the time a person reads longer (review of art-daddy/artdaddy#303, F1)",
+};
+/** An export the assistant asks for is admitted, unasked, as the rule before admitted it, and its record keeps the rule before's time. */
+const ADMITTED_AS_BEFORE: Proof = {
+  file: "src/timeline/exportQueue.decisionEstimate.test.ts",
+  title:
+    "is admitted with no question put before it starts, as the rule before admitted it, and is said to take this PC's time: %s",
+};
+/** The question before an export says the rule before's time, the one it was raised on, and calls it sure by sureOfKind. */
+const QUESTION_SAYS_DECISION: Proof = {
+  file: "src/timeline/exportQueue.decisionEstimate.test.ts",
+  title:
+    "says the time it was raised on, the rule before's, and calls it sure only from three exports of its kind: %s",
+};
+/** The decision estimate is the rule before, number for number, over every shape of history (property). */
+const DECISION_IS_RULE_BEFORE: Proof = {
+  file: "src/timeline/estimatePace.test.ts",
+  title:
+    "keeps the rule before's sizes and memory, says how its time was made, and leaves what the app decides with to the rule before, number for number (property)",
+};
+const HELD_OFF: Proof = {
+  none: "the new estimate (estimate_v2) is off in this build; where it is on, its time is both estimates",
+};
+
 /** `<file> <function>` for a call, `<file> .<field>` for a read of a field. */
-const READERS: Record<string, { count: number; reads: Reads; why: string }> = {
+const READERS: Record<string, { count: number; reads: Reads; why: string; proof?: Proof }> = {
   "src/components/ExportCard.tsx .expected": {
     count: 2,
     reads: "shown",
@@ -51,16 +85,24 @@ const READERS: Record<string, { count: number; reads: Reads; why: string }> = {
     count: 1,
     reads: "decision",
     why: "the new estimate's (estimate_v2, off in this build) copy of the rule before; where it is on, the time it holds is both estimates (exportQueue.ts estimateRead)",
+    proof: HELD_OFF,
   },
   "src/timeline/estimator.ts estimateExportFromHistory": {
     count: 2,
     reads: "decision",
     why: "the new estimate's measured range, from the rule before's matches",
+    proof: HELD_OFF,
+  },
+  "src/timeline/estimateWords.ts describeExportTime": {
+    count: 5,
+    reads: "shown",
+    why: "the new estimate's own lines (estimate_v2 and the PC check, off in this build), and the amber line before a heavy export, which nothing shows yet",
   },
   "src/timeline/exportChoice.ts decisionForDialog": {
     count: 3,
     reads: "decision",
     why: "the choice of the encoder and of the processor's faster setting (chooseEncoder), and whether the choice before the four threads differs (art-daddy/backlog#596)",
+    proof: COMMAND_IS_STAGINGS,
   },
   "src/timeline/exportChoice.ts estimateForDialog": {
     count: 3,
@@ -71,6 +113,7 @@ const READERS: Record<string, { count: number; reads: Reads; why: string }> = {
     count: 1,
     reads: "decision",
     why: "chooseEncoder: the faster setting and the chip by the promise line, given the decision estimate by exportChoice.ts",
+    proof: COMMAND_IS_STAGINGS,
   },
   "src/timeline/exportHelp.ts .expectedSeconds": {
     count: 1,
@@ -91,21 +134,24 @@ const READERS: Record<string, { count: number; reads: Reads; why: string }> = {
     count: 2,
     reads: "both",
     why: "the one reading of the dialog's settings, once with each estimate: estimateForDialog (shown), decisionForDialog (decision)",
+    proof: COMMAND_IS_STAGINGS,
   },
   "src/timeline/exportOptions.ts estimateExport": {
-    count: 1,
+    count: 2,
     reads: "shown",
-    why: "shownEstimate's base: its sizes and memory, the anchor of a correction read from few exports (FEW_EXPORTS), and all of it with the correction off",
+    why: "shownEstimate's base: its sizes and memory, and all of it with the correction off; and sureOfKind with the correction off, where the rule before's own flag says which times are sure, as it said",
   },
   "src/timeline/exportOptions.ts estimateExportFromHistory": {
     count: 4,
     reads: "decision",
     why: "the rule before (slowestEstimate, 3) and the learning rule that marks a time disproved (disproves, 1)",
+    proof: DECISION_IS_RULE_BEFORE,
   },
   "src/timeline/exportOptions.ts guessExportSeconds": {
-    count: 1,
-    reads: "decision",
-    why: "the rule before's guess from the size where the PC has no export of the kind (slowestEstimate)",
+    count: 3,
+    reads: "both",
+    why: "the rule before's guess from the size where the PC has no export of the kind (slowestEstimate: decision); the time a person reads with no history, and the anchor that holds a rough time within FEW_EXPORTS_REACH times it (shownEstimate, pcCorrectedSeconds: shown)",
+    proof: DECISION_IS_RULE_BEFORE,
   },
   "src/timeline/exportOptions.ts pcCorrectedSeconds": {
     count: 1,
@@ -116,11 +162,19 @@ const READERS: Record<string, { count: number; reads: Reads; why: string }> = {
     count: 2,
     reads: "decision",
     why: "estimateExport, and its own reading of the streamed export for a segmented one",
+    proof: DECISION_IS_RULE_BEFORE,
+  },
+  "src/timeline/exportQuestions.ts describeExportTime": {
+    count: 2,
+    reads: "decision",
+    why: "the time the question before an export says: the one it was raised on (exportQueue.ts measurePreflight's `seconds`, from estimateOf), called sure by sureOfKind; and the execution limit, a fixed figure",
+    proof: QUESTION_SAYS_DECISION,
   },
   "src/timeline/exportQueue.ts .decisionSeconds": {
     count: 1,
     reads: "decision",
     why: "the app's own restart: a route's length (exportRestart.ts `expectedSeconds`)",
+    proof: ADMITTED_AS_BEFORE,
   },
   "src/timeline/exportQueue.ts .expected": {
     count: 1,
@@ -141,16 +195,19 @@ const READERS: Record<string, { count: number; reads: Reads; why: string }> = {
     count: 1,
     reads: "decision",
     why: "estimateRead's `estimates` and `legacy`",
+    proof: QUESTION_SAYS_DECISION,
   },
   "src/timeline/exportQueue.ts estimateOf": {
     count: 1,
     reads: "decision",
     why: "the pre-start check: execution_limit, long and slow, the questions they raise and the queue's admission",
+    proof: QUESTION_SAYS_DECISION,
   },
   "src/timeline/exportQueue.ts estimateRead": {
-    count: 2,
+    count: 3,
     reads: "both",
-    why: "estimateOf takes its decision estimate; the admission takes `shown` for the record's `expected` and the decision for `decisionSeconds`",
+    why: "estimateOf takes its decision estimate; secondsSureOf, the words after the question's time, the new estimate's own flag where it is on; the admission takes `shown` for the record's `expected` and the decision for `decisionSeconds`",
+    proof: QUESTION_SAYS_DECISION,
   },
   "src/timeline/exportQueue.ts shownEstimate": {
     count: 1,
@@ -160,12 +217,16 @@ const READERS: Record<string, { count: number; reads: Reads; why: string }> = {
   "src/timeline/exportRestart.ts .expectedSeconds": {
     count: 2,
     reads: "decision",
-    why: "the app's own restart: a route judged on its length (the record's `decisionSeconds`)",
+    why: "the app's own restart: a route judged on its length (the record's `decisionSeconds`, whose one read this census holds)",
+    proof: ADMITTED_AS_BEFORE,
   },
   "src/timeline/exportRoute.ts .fullSeconds": {
     count: 1,
     reads: "decision",
     why: "routeQuestionDue, whether a question holds an export: no caller yet; the window of art-daddy/artdaddy#255 gives it the decision estimate",
+    proof: {
+      none: "no caller yet: the window of art-daddy/artdaddy#255 brings the first, with the test of its value",
+    },
   },
   "src/timeline/exportWords.ts .fullSeconds": {
     count: 1,
@@ -177,6 +238,11 @@ const READERS: Record<string, { count: number; reads: Reads; why: string }> = {
     reads: "shown",
     why: "the Mode row's words for Fast",
   },
+  "src/timeline/exportWords.ts describeExportTime": {
+    count: 4,
+    reads: "shown",
+    why: "the card's and the assistant's expected time (describeExpected, the record's `expected`), the Mode row's two times, and the live time left, which reads no estimate (exportTimeLeft.ts)",
+  },
   "src/timeline/render.ts .expected": {
     count: 1,
     reads: "shown",
@@ -186,6 +252,11 @@ const READERS: Record<string, { count: number; reads: Reads; why: string }> = {
     count: 1,
     reads: "shown",
     why: "the help banner's words",
+  },
+  "src/timeline/routeWords.ts describeExportTime": {
+    count: 1,
+    reads: "shown",
+    why: "timeOf: the help banner's words for the expected time",
   },
   "src/agent/failureCopy.ts .expected": {
     count: 1,
@@ -217,11 +288,14 @@ const READERS: Record<string, { count: number; reads: Reads; why: string }> = {
 // The repository's root: the tests run from it, as the fixtures' paths read elsewhere ("src/timeline/__fixtures__/...") assume.
 const ROOT = process.cwd();
 
-/** A call of one of the functions that make an estimate of an export's time (not its definition). */
+/** A call of one of the functions that make an estimate of an export's time, or print one (not its definition). */
 const CALLS =
-  /(?<!function )\b(estimateExport|shownEstimate|estimateForDialog|decisionForDialog|dialogEstimateBy|pcCorrectedSeconds|slowestEstimate|estimateExportFromHistory|guessExportSeconds|estimateRead|estimateOf)\(/g;
+  /(?<!function )\b(estimateExport|shownEstimate|estimateForDialog|decisionForDialog|dialogEstimateBy|pcCorrectedSeconds|slowestEstimate|estimateExportFromHistory|guessExportSeconds|estimateRead|estimateOf|describeExportTime)\(/g;
 /** A read of a field that carries an estimate's time on its way to a reader. */
 const FIELDS = /\.(expected|decisionSeconds|expectedSeconds|fullSeconds|fastSeconds)\b/g;
+
+/** What says a time about an export and reads no estimate: the live time left, from the pace of the export's own frames. */
+const NO_ESTIMATE = ["src/timeline/exportTimeLeft.ts"];
 
 /** Every call and every read in the app's source, counted by file. Tests and test helpers are not the app. */
 function readersInSource(): Record<string, number> {
@@ -252,5 +326,27 @@ describe("which estimate of an export's time each reader gets", () => {
     expect(readersInSource()).toEqual(
       Object.fromEntries(Object.entries(READERS).map(([key, r]) => [key, r.count])),
     );
+  });
+
+  it("every reader that acts by itself names the test of the value it decides with, and that test is there (round 2 of the review, S2)", () => {
+    const unproven = Object.entries(READERS).flatMap(([key, r]) => {
+      if (r.reads !== "decision" && r.reads !== "both") return [];
+      if (!r.proof) return [`${key}: no proof`];
+      if ("none" in r.proof) return r.proof.none.trim() ? [] : [`${key}: an empty reason`];
+      const path = join(ROOT, r.proof.file);
+      if (!existsSync(path)) return [`${key}: ${r.proof.file} is not there`];
+      return readFileSync(path, "utf8").includes(r.proof.title)
+        ? []
+        : [`${key}: no test "${r.proof.title}" in ${r.proof.file}`];
+    });
+    expect(unproven).toEqual([]);
+  });
+
+  it("the live time left of a running export reads no estimate", () => {
+    const readers = Object.keys(readersInSource());
+    for (const file of NO_ESTIMATE) {
+      expect(existsSync(join(ROOT, file)), file).toBe(true);
+      expect(readers.filter((key) => key.startsWith(`${file} `))).toEqual([]);
+    }
   });
 });

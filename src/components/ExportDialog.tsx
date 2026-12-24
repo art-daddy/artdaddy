@@ -154,6 +154,8 @@ export default function ExportDialog({
         faster: decision.faster === true,
         fullSeconds: decision.fullSeconds,
         fastSeconds: decision.fastSeconds,
+        fullGuessed: decision.fullGuessed,
+        fastGuessed: decision.fastGuessed === true,
       }
     : null;
   const lines = describeModeLines(view, picked);

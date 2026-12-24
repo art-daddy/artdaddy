@@ -206,7 +206,7 @@ export function streamedInOnePart(
   workload: Pick<RenderWorkload, "durationSeconds" | "fps">,
 ): boolean {
   const frames = Math.round(workload.durationSeconds * workload.fps);
-  return Number.isFinite(frames) && frames <= Math.trunc(workload.fps) * STREAMED_PART_SECONDS;
+  return Number.isFinite(frames) && frames <= renderedFps(workload.fps) * STREAMED_PART_SECONDS;
 }
 
 /** Whether the streamed engine counts an export's frames as its canvas does: at a whole frame rate. The render counts whole frames a second
@@ -239,9 +239,11 @@ export interface ExportEstimates {
   readonly basis?: TimeBasis;
 }
 
-/** How an estimate's time was made: `same-kind`, from this PC's exports of the same kind; `pc-scaled`, the guess from the export's size
- *  corrected by this PC's other exports; `guess`, the guess from the size alone. Only `same-kind` is not a guess. */
-export type TimeBasis = "same-kind" | "pc-scaled" | "guess";
+/** How an estimate's time was made: `same-kind`, from at least {@link FEW_EXPORTS} of this PC's exports of exactly its kind; `few-of-kind`,
+ *  from one or two of them; `pc-scaled`, the guess from the export's size corrected by this PC's other exports (a segmented export's streamed
+ *  ones and the four threads' frugal ones among them); `guess`, the guess from the size alone. Only `same-kind` is sure: every other time is
+ *  a rough guess, held near the guess without history ({@link FEW_EXPORTS_REACH}). */
+export type TimeBasis = "same-kind" | "few-of-kind" | "pc-scaled" | "guess";
 
 export interface ExportBudgets {
   readonly memoryBytes: number | null;
@@ -644,14 +646,16 @@ const PARTS_PACE = 2;
  *  no other encoder is promised four's speed (art-daddy/backlog#596: a run on fewer threads may speak for more, never the other way round). */
 const FOUR_THREADS_CARRY = 1.65;
 
-/** While fewer than this many of this PC's exports speak for an export of another kind, what they say is held near the decision estimate
- *  ({@link FEW_EXPORTS_REACH}). From this many, the upper middle already moves at most to a neighbour's time for one odd export. */
+/** How many of this PC's exports of exactly an export's kind make its time sure: from this many, the upper middle of what they say moves at
+ *  most to a neighbour's time for one odd export. With fewer, the time a person reads is a rough guess ({@link TimeBasis}). */
 export const FEW_EXPORTS = 3;
 
-/** How many times the decision estimate, or what fraction of it, one or two of this PC's exports of another kind may make an export's
- *  shown time: a one-second export that took two minutes would otherwise make a 30-minute export read nearly six hours (review of
- *  art-daddy/artdaddy#303, F5). The receipts of art-daddy/backlog#366 put a PC's pace between about a seventh of the guess (a quiet
- *  PC on its chip) and about three times it. */
+/** How many times the guess without history ({@link guessExportSeconds}), or what fraction of it, a rough time may be: one or two exports,
+ *  or exports of other kinds, can move the time a person reads at most this far from what the export's size alone says. A one-second
+ *  export that took two minutes would otherwise make a 30-minute export read hours (review of art-daddy/artdaddy#303, F5), and anchored to
+ *  the decision estimate, an estimate already far off moved further (its round 2, S1). A wider reach follows a PC far from the guess more
+ *  closely and lets a strange export move the time further: the receipts of art-daddy/backlog#366 and their replay (estimateReplay.test.ts)
+ *  say what this one gives. */
 export const FEW_EXPORTS_REACH = 3;
 
 const inParts = (engine: CalibrationEngine): boolean => engine !== "file-sequence-v1";
@@ -686,7 +690,8 @@ function upperMiddle(said: readonly number[]): number {
 }
 
 /** This PC's exports of the export's own kind whose time counts, as the rule before read them: a segmented export's streamed ones until it
- *  has its own, and for the normal setting on four threads that has not run here, the same export built frugal ({@link frugalEquivalent}). */
+ *  has its own, and for the normal setting on four threads that has not run here, the same export built frugal ({@link frugalEquivalent}).
+ *  Only exports of exactly its kind make a time sure ({@link sureOfKind}): what the others say is rough. */
 function ownKind(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
@@ -705,11 +710,58 @@ function ownKind(
     : matchingCalibrations(workload, output, quality, engine, history, frugal).filter(timeCounts);
 }
 
+/** What this PC's exports of exactly an export's kind ({@link matchingCalibrations}) say it takes ({@link saidBy}), one time for each
+ *  whose time the estimate reads. None where the export's sizes give no guess. */
+function saidByOwnKind(
+  workload: RenderWorkload,
+  output: ExportCalibration["output"],
+  quality: string,
+  engine: CalibrationEngine,
+  history: readonly ExportCalibration[],
+  encoder: ExportEncoder,
+): number[] {
+  const work = guessWork(workload, output);
+  if (work === null) return [];
+  return matchingCalibrations(workload, output, quality, engine, history, encoder).flatMap(
+    (sample) => {
+      const seconds = saidBy(sample, work, encoder);
+      return seconds === null ? [] : [seconds];
+    },
+  );
+}
+
+/** {@link sureOfKind} on what the exports of exactly the export's kind say ({@link saidByOwnKind}). */
+function sureFrom(exact: readonly number[]): boolean {
+  return exact.length >= FEW_EXPORTS;
+}
+
+/** Whether an export's time is sure: at least {@link FEW_EXPORTS} of this PC's exports of exactly its kind say what it takes. The ONE test,
+ *  so the time a person reads in the dialog, on the card and from the assistant (its `basis` `same-kind`) and the words a question puts
+ *  after the time it asks about (exportQueue.ts, exportQuestions.ts `secondsSure`) cannot disagree about which times are sure. Under the
+ *  rule before (estimateRule.ts off): any time the decision estimate measured, as that rule said it. */
+export function sureOfKind(
+  workload: RenderWorkload,
+  output: ExportCalibration["output"],
+  quality: string,
+  engine: CalibrationEngine,
+  history: readonly ExportCalibration[],
+  encoder: ExportEncoder = "x264-crf",
+): boolean {
+  if (!PC_CORRECTED_ESTIMATE)
+    return (
+      estimateExport(workload, output, quality, engine, history, encoder).secondsGuessed !== true
+    );
+  return sureFrom(saidByOwnKind(workload, output, quality, engine, history, encoder));
+}
+
 /** The time an export takes on this PC (art-daddy/backlog#366): the upper middle of what its finished exports say ({@link saidBy}), so the
- *  guess from its size times this PC's pace. Read from the first of: its exports of the same kind ({@link ownKind}); its other exports on
- *  the same encoder family (the chip or the processor) and the same engine shape (one pass or parts); all of its exports, what one in one
- *  pass says carried to parts by {@link PARTS_PACE} and back. Fewer than {@link FEW_EXPORTS} exports of another kind say a time within
- *  {@link FEW_EXPORTS_REACH} times `decisionSeconds` either way. Null when it has none or the export's size gives no guess. */
+ *  guess from its size times this PC's pace. Sure (`same-kind`) from {@link FEW_EXPORTS} or more of its exports of exactly its kind, as
+ *  they say it. Otherwise rough, read from the first of: its one or two exports of its kind (`few-of-kind`); the exports the rule before
+ *  read for it ({@link ownKind}: a segmented export's streamed ones, the four threads' frugal ones); its other exports on the same encoder
+ *  family (the chip or the processor) and the same engine shape (one pass or parts); all of its exports, what one in one pass says carried
+ *  to parts by {@link PARTS_PACE} and back (all three `pc-scaled`). A rough time stays within {@link FEW_EXPORTS_REACH} times the guess
+ *  without history either way, so few or strange exports never move it further than that. Null when it has none or the export's size gives
+ *  no guess. */
 function pcCorrectedSeconds(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
@@ -717,11 +769,10 @@ function pcCorrectedSeconds(
   engine: CalibrationEngine,
   history: readonly ExportCalibration[],
   encoder: ExportEncoder,
-  /** The decision estimate's time for the same export ({@link estimateExport}). */
-  decisionSeconds: number | null,
 ): { seconds: number; basis: Exclude<TimeBasis, "guess"> } | null {
   const work = guessWork(workload, output);
-  if (work === null) return null;
+  const guess = guessExportSeconds(workload, output, encoder);
+  if (work === null || guess === null) return null;
   const said = (samples: readonly ExportCalibration[], carried: boolean): number[] =>
     samples.flatMap((sample) => {
       const seconds = saidBy(sample, work, encoder);
@@ -729,8 +780,18 @@ function pcCorrectedSeconds(
       if (!carried || inParts(sample.engine) === inParts(engine)) return [seconds];
       return [inParts(engine) ? seconds * PARTS_PACE : seconds / PARTS_PACE];
     });
-  const levels: [Exclude<TimeBasis, "guess">, number[]][] = [
-    ["same-kind", said(ownKind(workload, output, quality, engine, history, encoder), false)],
+  const whole = (seconds: number) => {
+    const rounded = Math.max(1, Math.ceil(seconds));
+    return Number.isFinite(rounded) ? rounded : null;
+  };
+  const exact = saidByOwnKind(workload, output, quality, engine, history, encoder);
+  if (sureFrom(exact)) {
+    const seconds = whole(upperMiddle(exact));
+    return seconds === null ? null : { seconds, basis: "same-kind" };
+  }
+  const levels: [Exclude<TimeBasis, "guess" | "same-kind">, number[]][] = [
+    ["few-of-kind", exact],
+    ["pc-scaled", said(ownKind(workload, output, quality, engine, history, encoder), false)],
     [
       "pc-scaled",
       said(
@@ -747,20 +808,13 @@ function pcCorrectedSeconds(
   const found = levels.find(([, values]) => values.length > 0);
   if (!found) return null;
   const [basis, values] = found;
-  let middle = upperMiddle(values);
-  if (
-    basis === "pc-scaled" &&
-    values.length < FEW_EXPORTS &&
-    decisionSeconds !== null &&
-    Number.isFinite(decisionSeconds) &&
-    decisionSeconds > 0
-  )
-    middle = Math.min(
-      Math.max(middle, decisionSeconds / FEW_EXPORTS_REACH),
-      decisionSeconds * FEW_EXPORTS_REACH,
-    );
-  const seconds = Math.max(1, Math.ceil(middle));
-  return Number.isFinite(seconds) ? { seconds, basis } : null;
+  const seconds = whole(
+    Math.min(
+      Math.max(upperMiddle(values), guess / FEW_EXPORTS_REACH),
+      guess * FEW_EXPORTS_REACH,
+    ),
+  );
+  return seconds === null ? null : { seconds, basis };
 }
 
 /** The decision estimate: what the app decides with by itself (the encoder's setting, the questions that hold an export, its execution
@@ -780,8 +834,9 @@ export function estimateExport(
 
 /** The shown estimate: what a person reads (the dialog, the Mode row, the card, the assistant, the help banner). Its sizes and memory as
  *  {@link estimateExport} reads them, and its time corrected by this PC's own exports ({@link pcCorrectedSeconds}), or, with none, the
- *  guess from its size. Its time is a guess unless exports of its kind measured it. Under the rule before (estimateRule.ts off): the
- *  decision estimate, so the two are one. */
+ *  guess from its size. Its time is a rough guess unless enough exports of exactly its kind measured it ({@link sureOfKind}). An export
+ *  whose sizes give no guess (an empty timeline: nothing to draw) has no time, never zero (review of art-daddy/artdaddy#303, F7). Under the
+ *  rule before (estimateRule.ts off): the decision estimate, so the two are one. */
 export function shownEstimate(
   workload: RenderWorkload,
   output: ExportCalibration["output"],
@@ -792,24 +847,18 @@ export function shownEstimate(
 ): ExportEstimates {
   const decision = estimateExport(workload, output, quality, engine, history, encoder);
   if (!PC_CORRECTED_ESTIMATE) return decision;
-  const corrected = pcCorrectedSeconds(
-    workload,
-    output,
-    quality,
-    engine,
-    history,
-    encoder,
-    decision.seconds,
-  );
-  if (corrected === null)
-    return decision.seconds === null
-      ? decision
-      : { ...decision, basis: decision.secondsGuessed === true ? "guess" : "same-kind" };
-  const { seconds, basis } = corrected;
-  return {
+  const sizes = {
     memoryBytes: decision.memoryBytes,
     temporaryBytes: decision.temporaryBytes,
     finalBytes: decision.finalBytes,
+  };
+  const guess = guessExportSeconds(workload, output, encoder);
+  if (guess === null) return { ...sizes, seconds: null };
+  const corrected = pcCorrectedSeconds(workload, output, quality, engine, history, encoder);
+  if (corrected === null) return { ...sizes, seconds: guess, secondsGuessed: true, basis: "guess" };
+  const { seconds, basis } = corrected;
+  return {
+    ...sizes,
     seconds,
     ...(basis === "same-kind" ? {} : { secondsGuessed: true }),
     basis,
@@ -949,7 +998,8 @@ export function exceedsOnePass(
 
 export interface DialogEstimate {
   readonly seconds: number | null;
-  /** `seconds` is a guess: nothing of its kind has run on this PC yet (`basis` `pc-scaled` or `guess`). */
+  /** `seconds` is a rough guess: fewer than {@link FEW_EXPORTS} of this PC's exports of exactly its kind say it (`basis` anything but
+   *  `same-kind`). Of the decision estimate ({@link decisionForDialog}): nothing on this PC measured it, as the rule before said. */
   readonly guessed: boolean;
   readonly finalBytes: number | null;
   /** How `seconds` was made ({@link TimeBasis}): `estimateForDialog` always says it; what an export's record expected and a caller's own
@@ -968,9 +1018,10 @@ export function compositeSize(canvas: { width: number; height: number }): {
   return { width: even(canvas.width), height: even(canvas.height) };
 }
 
-/** The picture an export delivers: the project's size as the render composites it ({@link compositeSize}) and its rate, after the person's
- *  resolution and frame-rate choices. The ONE definition, so the estimate and the encoder choice (the chip is tested at this size) cannot
- *  disagree. A canvas with a side that is not a number above 0 is read as it is, as before: no export of it is a picture. */
+/** The picture an export delivers: the project's size as the render composites it ({@link compositeSize}) and the rate the render draws it at
+ *  ({@link renderedFps}), after the person's resolution and frame-rate choices. The ONE definition, so the estimate and the encoder choice (the
+ *  chip is tested at this size) cannot disagree, and both read the picture an export records (render.ts, its plan's output). A canvas with a
+ *  side that is not a number above 0 is read as it is, as before: no export of it is a picture. */
 export function deliveredPicture(
   workload: Pick<RenderWorkload, "width" | "height" | "fps">,
   settings: { resolution?: ExportResolution; fps?: number | null },
@@ -983,7 +1034,7 @@ export function deliveredPicture(
   return {
     width: resized?.w ?? composite.width,
     height: resized?.h ?? composite.height,
-    fps: outputFps(workload.fps, settings.fps ?? undefined),
+    fps: outputFps(renderedFps(workload.fps), settings.fps ?? undefined),
   };
 }
 
@@ -1009,7 +1060,7 @@ export function dialogCalibrationEngine(
   const byPicture = exceedsOnePass(workload, compositeSize(workload), encoder);
   const bySources = workload.visualClips + workload.audioClips > STREAMED_SOURCE_INPUTS;
   if (byPicture || bySources) {
-    const fps = Math.trunc(workload.fps);
+    const fps = renderedFps(workload.fps);
     const frames = Math.round(workload.durationSeconds * fps);
     const refusal = segmentRefusal({
       policy: "auto",
@@ -1108,7 +1159,8 @@ function dialogEstimateBy(
  *  that is not one (`expectationForAssistant`, exportWords.ts). */
 export interface Expectation {
   readonly seconds: number;
-  /** `seconds` is a guess from the size of the export: nothing like it has run on this PC yet. */
+  /** `seconds` is a rough guess: fewer than {@link FEW_EXPORTS} of this PC's exports of exactly its kind measured it, or none did and it is
+   *  a guess from the size of the export (art-daddy/backlog#366). */
   readonly guessed: boolean;
   readonly finalBytes: number | null;
 }
@@ -1482,6 +1534,14 @@ export function resolutionChoices(
 /** The `-crf` value, or null to leave libx264 on its own default. */
 export function crfFor(quality: ExportQuality | undefined): number | null {
   return quality ? CRF[quality] : null;
+}
+
+/** The frames a second the render draws a canvas at: its rate cut to a whole number (29 at 29.97, 59 at 59.94, 23 at 23.976). The ONE reading
+ *  of it: the render counts its frames at this rate and delivers it where no other rate is asked (render.ts), and the Export dialog reads the
+ *  picture it delivers at it ({@link deliveredPicture}), so an export of a canvas at a rate that is not whole is found again among this PC's
+ *  exports by the rate it recorded (art-daddy/artdaddy#303, F6). */
+export function renderedFps(canvasFps: number): number {
+  return Math.trunc(canvasFps);
 }
 
 /** The output frame rate: the requested one when it is usable, else the canvas rate. */
