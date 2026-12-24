@@ -116,14 +116,15 @@ art-daddy/backlog#320 and art-daddy/artdaddy#93: the call is answered at once wi
 confirmation in the ArtDaddy window."; the question stays open with no time limit whatever the outside program does
 with its call; the taskbar flashes; `manage_exports` follows it under that job id. The lane made the check ask by
 rewriting the PC's free memory on its way to the page (`../export/journey.mjs` `pcSays`). Since art-daddy/artdaddy#217
-the app never asks about, stops or refuses an export for the PC's free memory, and a space question needs a learned
-temporary-space figure this PC does not have (`../export/scenarios/07-prompts.mjs`, `NO_SPACE_QUESTION`), so the
-journey of a question has no way in: its rows are retired (art-daddy/backlog#795; the file's header names each and
-why), and `short-memory` checks that a PC short of memory is not asked about. The lane builds the app under its own
-identity (`com.artdaddy.qa.mcpconfirm`, window "ArtDaddy QA (test): MCP export confirm") and answers its API with the
-generation lane's stand-in (`../generation/standIn.mjs`, nothing reaches a model or a vendor). The outside agent is a
-plain JSON-RPC client in the file (its own request ids, its own give-up timer, `notifications/cancelled`), calling only
-`export` and `manage_exports`.
+the app never asks about, stops or refuses an export for the PC's free memory, and a space question then needed a
+learned temporary-space figure this PC does not have, so the journey of a question had no way in: its rows are retired
+(art-daddy/backlog#795; the file's header names each and why), and `short-memory` checks that a PC short of memory is
+not asked about. Since art-daddy/backlog#86 the learned size of the file is enough for a space question
+(`../export/scenarios/07-prompts.mjs` brings it on), so the retired rows could come back that way. The lane builds the
+app under its own identity (`com.artdaddy.qa.mcpconfirm`, window "ArtDaddy QA (test): MCP export confirm") and answers
+its API with the generation lane's stand-in (`../generation/standIn.mjs`, nothing reaches a model or a vendor). The
+outside agent is a plain JSON-RPC client in the file (its own request ids, its own give-up timer,
+`notifications/cancelled`), calling only `export` and `manage_exports`.
 
 ```
 python <wiki>/scripts/dispatch.py slot real-app --item <item> -- node --experimental-websocket e2e/desktop/mcp/exportConfirm.mjs [filter] [--label L]

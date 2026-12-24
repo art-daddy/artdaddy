@@ -1995,28 +1995,31 @@ async function measurePreflight(
   let spaceNeeded: number | null = null;
   let destinationShort = false;
   let scratchShort = false;
-  if (
-    checks.every(
-      (check) => check.estimates.temporaryBytes !== null && check.estimates.finalBytes !== null,
-    )
-  ) {
-    const temporary = checks.reduce((total, check) => total + check.estimates.temporaryBytes!, 0);
-    const final = checks.reduce((total, check) => total + check.estimates.finalBytes!, 0);
-    spaceNeeded = temporary + final;
+  // The files' own size is the least the request needs. Temporary space nothing has measured (most exports run as one command, which has
+  // no working files of its own) counts as nothing, so it never keeps the drive the video goes to from being compared with the video, and
+  // it blames neither the drive of the working files nor their limit (art-daddy/backlog#86).
+  if (checks.every((check) => check.estimates.finalBytes !== null)) {
+    const temporaryKnown = checks.every((check) => check.estimates.temporaryBytes !== null);
+    const needed = checks.reduce(
+      (total, check) => total + check.estimates.finalBytes! + (check.estimates.temporaryBytes ?? 0),
+      0,
+    );
+    spaceNeeded = needed;
     destinationShort = snapshots.some(
       (snapshot) =>
-        snapshot.destination_free_bytes !== null && spaceNeeded! > snapshot.destination_free_bytes,
+        snapshot.destination_free_bytes !== null && needed > snapshot.destination_free_bytes,
     );
-    scratchShort = snapshots.some(
-      (snapshot) =>
-        snapshot.scratch_free_bytes !== null && spaceNeeded! > snapshot.scratch_free_bytes,
-    );
+    scratchShort =
+      temporaryKnown &&
+      snapshots.some(
+        (snapshot) => snapshot.scratch_free_bytes !== null && needed > snapshot.scratch_free_bytes,
+      );
     if (destinationShort || scratchShort) reasons.add("disk_shortage");
     if (
+      temporaryKnown &&
       snapshots.some(
         (snapshot) =>
-          snapshot.budgets.temporaryBytes !== null &&
-          spaceNeeded! > snapshot.budgets.temporaryBytes,
+          snapshot.budgets.temporaryBytes !== null && needed > snapshot.budgets.temporaryBytes,
       )
     )
       reasons.add("temporary_limit");

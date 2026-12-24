@@ -1783,6 +1783,8 @@ describe("the questions an export asks before it starts", () => {
     waived?: ExportQuestionKind[];
     /** The app starts this request again by itself, as the next attempt of an export whose last attempt was started despite these. */
     restartDespite?: ExportQuestionKind[];
+    /** How long its render takes by the clock, in ms, in a test that fakes the date: a run that took no time teaches nothing. */
+    takes?: number;
   }) {
     const { fs, store } = make();
     await whenExportTelemetrySettles();
@@ -1848,6 +1850,7 @@ describe("the questions an export asks before it starts", () => {
         },
         run: async () => {
           ran++;
+          if (opts.takes) vi.setSystemTime(Date.now() + opts.takes);
           await fs.writeBytes(`${destPath}.part`, new Uint8Array([1, 2, 3]));
           return {};
         },
@@ -1976,6 +1979,100 @@ describe("the questions an export asks before it starts", () => {
     expect(shown()?.title).toBe("Not enough working space");
     answer("cancel");
     await work.pending;
+  });
+
+  // art-daddy/backlog#86. Most exports run as one command, which has no working files of its own, so a finished one teaches its file's size
+  // and no figure for its temporary files. The size alone can say that the file does not fit.
+  describe("of a kind whose temporary files were never measured", () => {
+    const sizeOnly = { finalBytes: 3.4 * GB, temporaryBytes: null };
+    /** The request got as far as it goes by itself: it asks, or its render has begun. */
+    const askedOrBegun = (run: { ran: () => number }) =>
+      vi.waitFor(() => expect(run.ran() > 0 || shown() !== undefined).toBe(true));
+
+    it("asks about the room for the file when the file alone is more than its drive has", async () => {
+      const run = await scene({ pc: { destination_free_bytes: 1.2 * GB }, history: sizeOnly });
+      await askedOrBegun(run);
+      expect(shown()?.kind).toBe("output_space");
+      expect(shown()?.title).toBe("Not enough space for the exported file");
+      expect(shown()?.facts).toEqual([
+        { label: "Needed", value: "about 3.4 GB" },
+        { label: "Free on C:", value: "about 1.2 GB" },
+      ]);
+      answer("cancel");
+      expect(((await run.pending) as ExportRequestError).status).toBe("declined");
+      expect(run.ran()).toBe(0);
+      leftNothing();
+    });
+
+    // The first export here is a real one of this queue, so what the second is judged on is what the app really learned of the first.
+    it("asks before the second export of an edit when the drive filled up after the first", async () => {
+      vi.useFakeTimers({ now: 5_000, toFake: ["Date"] });
+      try {
+        const first = await scene({ calibrations: [], takes: 10_000 });
+        expect(await first.pending).toBe("started");
+        await whenExportsSettle();
+        await whenExportTelemetrySettles();
+      } finally {
+        vi.useRealTimers();
+      }
+      const learned = [...useExportJob.getState().calibrations];
+      expect(learned).toHaveLength(1);
+      expect(learned[0]).toMatchObject({ finalBytes: 3, temporaryBytes: null });
+      __resetExportQueue();
+      const again = await scene({ calibrations: learned, pc: { destination_free_bytes: 1 } });
+      await askedOrBegun(again);
+      expect(shown()?.kind).toBe("output_space");
+      answer("cancel");
+      expect(((await again.pending) as ExportRequestError).status).toBe("declined");
+      expect(again.ran()).toBe(0);
+      leftNothing();
+    });
+
+    it("asks nothing when the file fits, and blames neither the drive of the working files nor their limit for what was never measured", async () => {
+      const run = await scene({
+        pc: {
+          destination_free_bytes: 5 * GB,
+          scratch_free_bytes: 0.1 * GB,
+          budgets: { ...roomy.budgets, temporaryBytes: 0.1 * GB },
+        },
+        history: sizeOnly,
+      });
+      await askedOrBegun(run);
+      expect(shown()).toBeUndefined();
+      expect(await run.pending).toBe("started");
+      await whenExportsSettle();
+      expect(run.ran()).toBe(1);
+    });
+
+    it("adds the files of a batch together, and asks once", async () => {
+      const run = await scene({
+        count: 3,
+        pc: { destination_free_bytes: 5 * GB },
+        history: { ...sizeOnly, finalBytes: 2 * GB },
+      });
+      await askedOrBegun(run);
+      expect(shown()?.kind).toBe("output_space");
+      expect(shown()?.facts[0].value).toBe("about 6.0 GB");
+      answer("cancel");
+      expect(((await run.pending) as ExportRequestError).status).toBe("declined");
+      expect(run.ran()).toBe(0);
+      leftNothing();
+    });
+
+    it("refuses the app's own restart of it when the file does not fit, unless the person started it despite that", async () => {
+      const short = { pc: { destination_free_bytes: 1.2 * GB }, history: sizeOnly };
+      const refused = await scene({ ...short, restartDespite: [] });
+      expect(((await refused.pending) as ExportRequestError).status).toBe("declined");
+      expect(refused.ran()).toBe(0);
+      expect(shown()).toBeUndefined();
+      leftNothing();
+      __resetExportQueue();
+      const despite = await scene({ ...short, restartDespite: ["output_space"] });
+      expect(await despite.pending).toBe("started");
+      await whenExportsSettle();
+      expect(despite.ran()).toBe(1);
+      expect(shown()).toBeUndefined();
+    });
   });
 
   it("asks the exported file's space first, then the working space, and a Start anyway on the first does not skip the second", async () => {

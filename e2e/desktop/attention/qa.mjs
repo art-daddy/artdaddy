@@ -39,8 +39,9 @@
 // Retired (art-daddy/backlog#795, 16 Dec 2026): the `question` group and the gone group's two rows for the export
 // check's question (answered elsewhere, gone with its request). Both made the PC report its free memory short
 // (../export/journey.mjs, pcSays) so the check asked "Not enough free memory"; since art-daddy/artdaddy#217 no export
-// asks about memory, and a space question cannot be brought on by hand (../export/scenarios/07-prompts.mjs,
-// NO_SPACE_QUESTION). The questions an export asks while it runs keep their rows (runask, runaskqa).
+// asks about memory, and a space question could not be brought on by hand until art-daddy/backlog#86
+// (../export/scenarios/07-prompts.mjs does it now). The questions an export asks while it runs keep their rows (runask,
+// runaskqa).
 //
 // The app is built from THIS worktree under its own identity (com.artdaddy.qa.attention-qa, its own link scheme, the
 // window titled "ArtDaddy QA (test)"), its page served by Vite with the API pointed at a stand-in server on 127.0.0.1

@@ -13,11 +13,20 @@ import { endCardSeconds, partialsIn, probe, sha256 } from "../media.mjs";
 import { near, outDir, projectWith } from "./01-dialog.mjs";
 
 const QUESTION = '[data-export-question] [role=dialog]';
-/** Found by this lane on 26 Nov: with the PC reporting 1 MB free where the file goes, the export started without
- *  asking. The space check (src/timeline/exportOptions.ts, assessExport) needs a measured size for this kind of
- *  export, temporary files included; without one it records "disk_unknown" and asks nothing, and the exports this
- *  PC learned from (chip-encoded HD) all lack the temporary-space figure, so it never has one. */
-const NO_SPACE_QUESTION = "No space question before an export when the destination drive is nearly full";
+
+/** Export the open edit once and put the dialog away, so the app has learned this kind of export on this PC (its time and
+ *  its size): the space check works from what it learned. The exports a PC learns from (one command, on the graphics chip)
+ *  measure no temporary space, and until art-daddy/backlog#86 (found by this lane on 26 Nov) that alone kept the question away. */
+async function learn(t, out) {
+  await openExportDialog(t.d);
+  await startExport(t.d, t.pid, path.join(out, "learn.mp4"));
+  const learnt = await waitForEnd(t.d, { ms: 300_000 });
+  await pressInDialog(t.d, "Close");
+  const samples = await t.d
+    .eval(`JSON.parse(localStorage.getItem('artdaddy-export-calibration-v4') ?? '[]').map((c) => ({ seconds: c.workload?.durationSeconds ?? null, finalBytes: c.finalBytes ?? null, temporaryBytes: c.temporaryBytes ?? null }))`)
+    .catch((e) => String(e));
+  t.note(`learned from a first export of this edit (${learnt.status}): ${JSON.stringify(samples)}`);
+}
 
 /** The export went ahead without asking: stop it the way a person would, and put the dialog away. */
 async function stopIt(t) {
@@ -73,32 +82,19 @@ export const scenarios = [
     async run(t) {
       await projectWith(t, "room", [{ file: t.fixtures.busy(12), at: 0 }]);
       const out = outDir(t);
-      // One export first, so the app has learned this kind of export on this PC (its time and its sizes): the space
-      // check works from what it learned.
-      await openExportDialog(t.d);
-      await startExport(t.d, t.pid, path.join(out, "learn.mp4"));
-      const learnt = await waitForEnd(t.d, { ms: 300_000 });
-      await pressInDialog(t.d, "Close");
-      const samples = await t.d
-        .eval(`JSON.parse(localStorage.getItem('artdaddy-export-calibration-v4') ?? '[]').map((c) => ({ seconds: c.workload?.durationSeconds ?? null, finalBytes: c.finalBytes ?? null, temporaryBytes: c.temporaryBytes ?? null }))`)
-        .catch((e) => String(e));
-      t.note(`learned from a first export of this edit (${learnt.status}): ${JSON.stringify(samples)}`);
+      await learn(t, out);
       const file = path.join(out, "room.mp4");
       const undo = await pcSays(t.d, { destination_free_bytes: 1_000_000, scratch_free_bytes: 900_000_000_000 });
       try {
         await openExportDialog(t.d);
         const { savedAt } = await startExport(t.d, t.pid, file);
         const q = await waitForQuestion(t.d, "Not enough space for the exported file", 8000);
+        const asks = "the app asks before it starts: not enough space for the exported file";
         if (!q) {
-          const s = await stopIt(t);
-          t.knownBug(NO_SPACE_QUESTION, "the app asks before it starts: not enough space for the exported file", false, `it started instead: ${s.status}`);
-          // Why (src/timeline/exportOptions.ts, assessExport): the space check needs the temporary space this kind of
-          // export uses, as learned from earlier exports; a sample without it leaves the check "unknown".
-          if (Array.isArray(samples) && samples.length && samples.every((x) => x.temporaryBytes === null))
-            t.note("every export the app learned from has no temporary-space figure, so its space check cannot decide");
+          t.check(asks, false, `it started instead: ${(await stopIt(t)).status}`);
           return;
         }
-        t.knownBug(NO_SPACE_QUESTION, "the app asks before it starts: not enough space for the exported file", true);
+        t.check(asks, true);
         t.time("export.prompt.space.save-to-question", performance.now() - savedAt);
         await t.shot("space-question");
         t.note(`it said: ${q.text}`);
@@ -139,25 +135,21 @@ export const scenarios = [
     async run(t) {
       await projectWith(t, "decline", [{ file: t.fixtures.blue(), at: 0 }]);
       const out = outDir(t);
+      await learn(t, out);
       const file = path.join(out, "keep me.mp4");
       copyFileSync(t.fixtures.red(), file);
       const oldHash = await sha256(file);
-      const undo = await pcSays(t.d, { destination_free_bytes: 1_000_000 });
+      // Next to nothing free: this edit's file (three seconds of one colour and the end card) may itself be under 1 MB.
+      const undo = await pcSays(t.d, { destination_free_bytes: 1_000 });
       try {
         await openExportDialog(t.d);
         await startExport(t.d, t.pid, file, { overwrite: true });
         const q = await waitForQuestion(t.d, "Not enough space for the exported file", 8000);
         if (!q) {
-          const s = await stopIt(t);
-          t.knownBug(NO_SPACE_QUESTION, "the app asks before it starts", false, `it started instead: ${s.status}`);
-          await t.sleep(1500);
-          // Without the question the export runs (here the disk is not really full, so it can finish and replace
-          // the file): what declining would have kept is part of the same bug.
-          t.knownBug(NO_SPACE_QUESTION, "the file already there is untouched", (await sha256(file)) === oldHash, `the export ${s.status === "Done" ? "finished before it could be stopped" : "was stopped"}`);
-          t.check("and no partial was left", partialsIn(out).length === 0, partialsIn(out).join(", "));
+          t.check("the app asks before it starts", false, `it started instead: ${(await stopIt(t)).status}`);
           return;
         }
-        t.knownBug(NO_SPACE_QUESTION, "the app asks before it starts", true);
+        t.check("the app asks before it starts", true);
         await answer(t.d, "Cancel");
         await t.d.waitFor(`!document.querySelector('${QUESTION}')`, 5000).catch(() => {});
         await t.sleep(1500);
