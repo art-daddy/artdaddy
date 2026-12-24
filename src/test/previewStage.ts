@@ -33,6 +33,8 @@ const CLOSING_MS = 300;
 const HELD_BACK = 2;
 /** What the canvas takes for each of its pixels, while it is drawn and on its way to the window. */
 const CANVAS_PIXEL = 28;
+/** Photos and posters nobody reads more of in one turn, when reading takes no time at all. */
+const MOST_READS = 1000;
 
 const data = readFileSync(path.resolve("e2e/ui/fixtures/mac-recording-preview.mp4"));
 
@@ -399,6 +401,7 @@ export async function loadStagePicture(
 ): Promise<{ bitmap: StagePicture; dims: Size }> {
   const mine = stage;
   mine.loads.push(name);
+  mine.checkReads(name);
   mine.loading += 1;
   mine.mostLoading = Math.max(mine.mostLoading, mine.loading);
   try {
@@ -441,6 +444,8 @@ export class Stage {
   frameReads = 0;
   loading = 0;
   mostLoading = 0;
+  private loadsBefore = 0;
+  private endless: Error | null = null;
   renderer: StageRenderer | null = null;
   /** The most that was held at any moment since the last `forgetPeak`. */
   peak = 0;
@@ -542,6 +547,13 @@ export class Stage {
     return timing;
   }
 
+  /** Pictures that push each other out and are read again at once would keep a turn from ever ending. */
+  checkReads(name: string): void {
+    if (this.loads.length - this.loadsBefore <= MOST_READS) return;
+    this.endless = new Error(`${name} and others are read over and over within one turn`);
+    throw this.endless;
+  }
+
   wait(ms: number): Promise<void> | void {
     if (ms > 0) return new Promise((resolve) => setTimeout(resolve, ms));
   }
@@ -574,6 +586,8 @@ export class Stage {
       }
       await vi.advanceTimersByTimeAsync(TURN_MS);
       await new Promise((resolve) => setImmediate(resolve));
+      if (this.endless) throw this.endless;
+      this.loadsBefore = this.loads.length;
       this.note();
       this.afterTurn();
     }

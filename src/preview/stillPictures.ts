@@ -17,13 +17,13 @@ import type { PreviewMemory, Want } from "./previewMemory";
 /** Pictures being read at one time. */
 const MAX_READS = 3;
 
-/** The files whose pictures come on the canvas within `seconds` of `time`. */
+/** The files whose pictures come on the canvas within `seconds` of `time`, the nearest first. */
 export function comingUp(
   timeline: Timeline,
   time: number,
   seconds: number,
 ): { photos: Set<string>; videos: Set<string> } {
-  const out = { photos: new Set<string>(), videos: new Set<string>() };
+  const near: Array<{ source: string; kind: string; start: number }> = [];
   const fps = canvasFps(timeline);
   const from = time * fps;
   const to = from + seconds * fps;
@@ -32,14 +32,15 @@ export function comingUp(
       if (clip.kind === "audio" || clip.kind === "text" || typeof clip.media_ref !== "string")
         continue;
       // A transition shows its clip before the clip's own start, by at most the time it takes.
-      const early = Number(clip.transition_in?.duration) || 0;
-      if ((clip.timeline_in ?? 0) - early > to || (clip.timeline_out ?? 0) <= from) continue;
-      const kind = clipKind(clip);
-      if (kind === "image") out.photos.add(clip.media_ref);
-      else if (kind === "video") out.videos.add(clip.media_ref);
+      const start = (clip.timeline_in ?? 0) - (Number(clip.transition_in?.duration) || 0);
+      if (start > to || (clip.timeline_out ?? 0) <= from) continue;
+      near.push({ source: clip.media_ref, kind: clipKind(clip), start });
     }
   }
-  return out;
+  near.sort((a, b) => a.start - b.start);
+  const of = (kind: string): Set<string> =>
+    new Set(near.filter((one) => one.kind === kind).map(({ source }) => source));
+  return { photos: of("image"), videos: of("video") };
 }
 
 /** One picture to read. It is also the owner of the room claimed for it, and what tells a read that is still wanted from one whose

@@ -196,6 +196,11 @@ export class PreviewMemory {
     this.throwOut(going);
   }
 
+  /** The project was changed, and what the next turn draws of it is not known yet: `comingUp` has that too, the nearest first. */
+  expect(comingUp: ReadonlySet<string>): void {
+    this.look(this.drawn, comingUp);
+  }
+
   /** What is left for the decoders of the layers whose textures are `own`, and for those textures, beside everything else that is
    *  on the canvas or on its way there: `most` at all, and `fair` when the next words and frames are to find room as well. */
   roomBeside(own: ReadonlySet<string>): { most: number; fair: number } {

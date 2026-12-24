@@ -321,6 +321,23 @@ describe("nothing is decoded or uploaded that there is no room for", () => {
     expect(stage.peak).toBeLessThanOrEqual(GIB);
   });
 
+  it("two photos that one edit brings, with room for one of them in full, do not push each other out", async () => {
+    const photo = 4000 * 3000 * 4;
+    const stage = open(budgetFor(DECODER_BYTES + TEXTURE_BYTES + 1.7 * photo));
+    stage.show(project([{ file: "talk.mp4" }]));
+    await stage.turns(60);
+    const photos: Tile[] = ["one.jpg", "two.jpg"].map((file) => ({
+      file,
+      kind: "image",
+      scale: 0.2,
+    }));
+    stage.show(project(photos));
+    await stage.turns(60);
+    expectEveryLayer(stage, photos, 0);
+    expect(stage.loads.length).toBeLessThanOrEqual(4);
+    expect(stage.peak).toBeLessThanOrEqual(stage.budget);
+  });
+
   it("the posters of 12 videos are read a few at a time, and closed", async () => {
     const stage = open(GIB);
     const tiles = layers(12, (n) => `talk-${n}.mp4`);

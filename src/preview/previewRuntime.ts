@@ -291,11 +291,14 @@ export function startPreviewRuntime(
     }
     posterFailed.clear();
     standInPosters();
-    if (timeline)
-      pictures.look(
-        atHand(comingUp(timeline, time, 0)),
-        new Set(atHand(comingUp(timeline, time, SOON_S))),
-      );
+    if (!timeline || !renderer) return;
+    // How large the next turn draws them is not known before that. Until then they all count as coming up.
+    const soon = new Set([
+      ...atHand(comingUp(timeline, time, 0)),
+      ...atHand(comingUp(timeline, time, SOON_S)),
+    ]);
+    memory.expect(soon);
+    pictures.look([], soon);
   }
 
   /** A video's poster stands in for its picture until its first real frame is uploaded. It is tried on EVERY render message, not only when the source is first prepared:
