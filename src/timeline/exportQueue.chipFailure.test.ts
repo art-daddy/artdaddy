@@ -39,6 +39,8 @@ const WORDS: Partial<Record<ExportReasonCode, string>> = {
   picture_unreadable: "render aborted: 'a.heic' could not be decoded into a picture",
   source_changed: "native render failed: export dependency changed during rendering",
   size_limit: "native render failed: export scratch budget exceeded before write",
+  not_at_destination: "the finished file is not at its destination",
+  destination_unread: "the destination could not be read [windows 21]: The device is not ready.",
 };
 const FAILURES = Object.entries(WORDS) as Array<[ExportReasonCode, string]>;
 /** What the page finds wrong by itself. It puts its words in front of the app process's account, so they count wherever they stand
@@ -75,7 +77,7 @@ const JOIN_REFUSED =
 const JOIN_NOT_TIED =
   account({ chip: false, ended: "unknown", final: true, status: "not started" }) +
   "could not start ffmpeg: could not tie the render worker to the export's job: " +
-  "Not enough quota is available to process this command. (os error 1816)\nrender step 4 of 4 failed\n";
+  "[windows 1816] Not enough quota is available to process this command. (os error 1816)\nrender step 4 of 4 failed\n";
 /** A segment that decoded a source holding more slices in a picture than FFmpeg's decoder was built for, warned so, and ended well on
  *  the chip. */
 const SEGMENT_WARNED = `${H264_SLICES_WARNING}${account({ chip: true, ended: "completed", final: false, status: "exit 0" })}`;
@@ -168,6 +170,16 @@ describe("the one rule for a failure the graphics chip can cause", () => {
     }
   });
 
+  // On a Mac a file's name can be the very words the app process opens its account of a failure with (second review of
+  // art-daddy/backlog#85). Here ffmpeg named such a file; the app process gave no account.
+  it("does not take a file's name for the start of the app process's own account", () => {
+    const error =
+      `ffmpeg render failed (code=-1): ${CHIP_WORDS}\n` +
+      "[in#0 @ 0x14f] /Users/mia/native render failed: h264_videotoolbox.mp4: Invalid data found when processing input";
+    expect(failureOf(error).code).toBe("render_failed");
+    expect(chipFailureOf(choiceOf("apple"), error, { step: null })).toBeNull();
+  });
+
   // Review 187-b, the step-11 merge with art-daddy/backlog#591: what the app process kept of a run is read for the encoder's words,
   // but never against what it says of the encoder's end, and never for the name alone.
   it("does not take the encoder's name for its failure: a warning at its start, a word of a worker stopped for a part", () => {
@@ -209,6 +221,8 @@ describe("the one rule for a failure the graphics chip can cause", () => {
       "picture_unreadable",
       "source_changed",
       "size_limit",
+      "not_at_destination",
+      "destination_unread",
     ] as const)
       expect(
         chipFailureOf(choiceOf("apple"), WORDS[code]!, {
@@ -243,7 +257,7 @@ describe("the one rule for a failure the graphics chip can cause", () => {
     });
     const refused =
       "could not start ffmpeg: could not tie the render worker to the export's job: " +
-      "Not enough quota is available to process this command. (os error 1816)";
+      "[windows 1816] Not enough quota is available to process this command. (os error 1816)";
     for (const [what, own] of [
       ["the join crashed", `${joinCrashed}${crash}`],
       ["the join never started", `${joinNeverStarted}${refused}`],

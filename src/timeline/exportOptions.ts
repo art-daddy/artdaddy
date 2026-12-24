@@ -1004,10 +1004,11 @@ export function promiseMultipleOf(line: PromiseLine): 2 | 4 {
 
 /** What each export of a request finds on the drives it writes to: everything the request puts on the drive its file goes to, and everything it
  *  puts on the drive the exporter keeps its temporary files on. The two add up only where they are one drive. A drive the PC could not name is
- *  taken to be the same one, so a question can come too early and never too late. Temporary space nothing has measured (null) counts as nothing. */
+ *  taken to be the same one, so a question can come too early and never too late. A size nothing has measured (null) counts as nothing: each
+ *  figure is the least the request needs there. */
 export function roomNeeded(
   exports: readonly {
-    readonly finalBytes: number;
+    readonly finalBytes: number | null;
     readonly temporaryBytes: number | null;
     readonly resources: Pick<ExportResources, "scratch_volume" | "destination_volume">;
   }[],
@@ -1018,7 +1019,7 @@ export function roomNeeded(
     exports.reduce(
       (total, { finalBytes, temporaryBytes, resources }) =>
         total +
-        (same(drive, resources.destination_volume) ? finalBytes : 0) +
+        (same(drive, resources.destination_volume) ? (finalBytes ?? 0) : 0) +
         (same(drive, resources.scratch_volume) ? (temporaryBytes ?? 0) : 0),
       0,
     );
@@ -1026,6 +1027,32 @@ export function roomNeeded(
     destination: putOn(resources.destination_volume),
     scratch: putOn(resources.scratch_volume),
   }));
+}
+
+/** The first export of a request whose file goes to a drive with less room than the request needs there, and the first whose temporary files do
+ *  (its place in the list, -1 for none). An export says so only where its own share of that drive is known: one that nothing is known of, as a
+ *  copy from the library, hides no shortage of the others and takes no blame for it (art-daddy/backlog#86). */
+export function drivesShort(
+  exports: readonly {
+    readonly finalBytes: number | null;
+    readonly temporaryBytes: number | null;
+    readonly resources: Pick<
+      ExportResources,
+      "scratch_volume" | "destination_volume" | "scratch_free_bytes" | "destination_free_bytes"
+    >;
+  }[],
+  needed = roomNeeded(exports),
+): { readonly destination: number; readonly scratch: number } {
+  const short = (own: number | null, need: number, free: number | null): boolean =>
+    own !== null && free !== null && need > free;
+  return {
+    destination: exports.findIndex(({ finalBytes, resources }, index) =>
+      short(finalBytes, needed[index].destination, resources.destination_free_bytes),
+    ),
+    scratch: exports.findIndex(({ temporaryBytes, resources }, index) =>
+      short(temporaryBytes, needed[index].scratch, resources.scratch_free_bytes),
+    ),
+  };
 }
 
 export function assessExport(
@@ -1072,12 +1099,8 @@ export function assessExport(
     reasons.push("disk_unknown");
   else {
     if (temporary + final > budgets.temporaryBytes) reasons.push("temporary_limit");
-    const [needed] = roomNeeded([{ finalBytes: final, temporaryBytes: temporary, resources }]);
-    if (
-      needed.scratch > resources.scratch_free_bytes ||
-      needed.destination > resources.destination_free_bytes
-    )
-      reasons.push("disk_shortage");
+    const short = drivesShort([{ finalBytes: final, temporaryBytes: temporary, resources }]);
+    if (short.destination >= 0 || short.scratch >= 0) reasons.push("disk_shortage");
   }
   if (estimates.seconds === null || !valid(budgets.executionSeconds)) reasons.push("time_unknown");
   else if (lowEndOf(estimates.seconds, measured.secondsLow) > budgets.executionSeconds)

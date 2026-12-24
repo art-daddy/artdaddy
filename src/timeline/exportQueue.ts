@@ -85,6 +85,7 @@ import {
 import { __resetPreparations, exportsPreparing, stopPreparations } from "./exportPreparation";
 import {
   assessExport,
+  drivesShort,
   estimateExport,
   expectationOf,
   peakSamples,
@@ -663,7 +664,7 @@ export function offerExportRetry(jobId: string, retry: ExportRetry): void {
   patch(jobId, { canRetry: true });
 }
 
-/** The failures no recipe can cause: the drive is full or cannot be written, a source file is gone or changed under the export, a picture cannot be made ready, or Windows will not let the app's own ffmpeg run. A Try again after one of them keeps the recipe the export had (a lean export is not made plain: 0.27.0's recipe would only be slower). */
+/** The failures no recipe can cause: the drive is full or cannot be written or read, the finished file is not where it was put, a source file is gone or changed under the export, a picture cannot be made ready, or Windows will not let the app's own ffmpeg run. A Try again after one of them keeps the recipe the export had (a lean export is not made plain: 0.27.0's recipe would only be slower). */
 const ENVIRONMENT_FAILURES: ReadonlySet<string> = new Set([
   "source_unavailable",
   "storage_unavailable",
@@ -671,6 +672,8 @@ const ENVIRONMENT_FAILURES: ReadonlySet<string> = new Set([
   "helper_blocked",
   "picture_unreadable",
   "source_changed",
+  "not_at_destination",
+  "destination_unread",
 ]);
 
 /** Whether starting a failed export again builds 0.27.0's recipe (`plain` of {@link ExportRetry}): it ran a lean render path or joined spans (fix 4), so that
@@ -1991,50 +1994,31 @@ async function measurePreflight(
   if (specs.some((spec) => spec.submissionSignal?.aborted || !spec.store.sessionLive()))
     return refuse("cancelled");
   const reasons = new Set(checks.flatMap((check, index) => raisedFor(specs[index], check.reasons)));
-  let room: ReturnType<typeof roomNeeded> | null = null;
-  let shortDestination = -1;
-  let scratchShort = false;
-  // The files' own size is the least the request needs. Temporary space nothing has measured (most exports run as one command, which has
-  // no working files of its own) counts as nothing, so it never keeps the drive the video goes to from being compared with the video, and
-  // it blames neither the drive of the working files nor their limit (art-daddy/backlog#86). Each drive is compared with what the request
-  // puts on that drive (`roomNeeded`).
-  if (checks.every((check) => check.estimates.finalBytes !== null)) {
-    const temporaryKnown = checks.every((check) => check.estimates.temporaryBytes !== null);
-    const needed = checks.reduce(
-      (total, check) => total + check.estimates.finalBytes! + (check.estimates.temporaryBytes ?? 0),
-      0,
-    );
-    const each = roomNeeded(
-      checks.map(({ estimates }, index) => ({
-        finalBytes: estimates.finalBytes!,
-        temporaryBytes: estimates.temporaryBytes,
-        resources: snapshots[index],
-      })),
-    );
-    room = each;
-    shortDestination = snapshots.findIndex(
-      ({ destination_free_bytes: free }, index) => free !== null && each[index].destination > free,
-    );
-    scratchShort =
-      temporaryKnown &&
-      snapshots.some(
-        ({ scratch_free_bytes: free }, index) => free !== null && each[index].scratch > free,
-      );
-    if (shortDestination >= 0 || scratchShort) reasons.add("disk_shortage");
-    if (
-      temporaryKnown &&
-      snapshots.some(
-        (snapshot) =>
-          snapshot.budgets.temporaryBytes !== null && needed > snapshot.budgets.temporaryBytes,
-      )
-    )
-      reasons.add("temporary_limit");
-  }
+  // What is known is the least the request needs, and each drive is compared with what the request puts on that drive. Most exports run as
+  // one command, which has no working files of its own, and a copy from the library has no size here: what nothing has measured counts as
+  // nothing, so it keeps no drive from being compared with the rest and takes no blame, for the working files' limit neither
+  // (art-daddy/backlog#86).
+  const exports = checks.map(({ estimates: { finalBytes, temporaryBytes } }, index) => ({
+    finalBytes,
+    temporaryBytes,
+    resources: snapshots[index],
+  }));
+  const needed = roomNeeded(exports);
+  const short = drivesShort(exports, needed);
+  if (short.destination >= 0 || short.scratch >= 0) reasons.add("disk_shortage");
+  const working = exports.reduce(
+    (total, { finalBytes, temporaryBytes }) =>
+      temporaryBytes === null ? total : total + (finalBytes ?? 0) + temporaryBytes,
+    0,
+  );
+  if (snapshots.some(({ budgets }) => working > (budgets.temporaryBytes ?? Infinity)))
+    reasons.add("temporary_limit");
   const storageReady = !["disk_unknown", "disk_shortage", "temporary_limit"].some((reason) =>
     reasons.has(reason as (typeof checks)[number]["reasons"][number]),
   );
-  // The drive the question is about: the first that is short, else the first file's.
-  const asked = Math.max(0, shortDestination);
+  // The export the question is about: the first whose file does not fit, else whose working files do not, else the first.
+  const asked = Math.max(0, short.destination < 0 ? short.scratch : short.destination);
+  const known = exports.some((one) => one.finalBytes !== null || one.temporaryBytes !== null);
   const { scratch_volume: workingDrive, destination_volume: savingDrive } = snapshots[asked];
   const apart =
     workingDrive !== undefined && savingDrive !== undefined && workingDrive !== savingDrive;
@@ -2047,15 +2031,15 @@ async function measurePreflight(
       via: specs[0].via ?? (specs[0].origin ? "chat" : "other"),
       count: specs.length,
       reasons,
-      spaceNeededBytes: room && room[asked].destination,
-      ...(room && apart ? { scratchNeededBytes: room[asked].scratch } : {}),
+      spaceNeededBytes: known ? needed[asked].destination : null,
+      ...(known && apart ? { scratchNeededBytes: needed[asked].scratch } : {}),
       destinationFreeBytes:
-        shortDestination < 0
+        short.destination < 0
           ? least(snapshots.map((snapshot) => snapshot.destination_free_bytes))
           : snapshots[asked].destination_free_bytes,
       scratchFreeBytes: least(snapshots.map((snapshot) => snapshot.scratch_free_bytes)),
-      destinationShort: shortDestination >= 0,
-      scratchShort,
+      destinationShort: short.destination >= 0,
+      scratchShort: short.scratch >= 0,
       drive: driveOf(specs[asked].destPath),
       movable: specs.length === 1 && specs[0].movable === true,
       seconds,

@@ -37,6 +37,8 @@ export const FAILURE_REASONS = [
   "picture_unreadable",
   "source_changed",
   "size_limit",
+  "not_at_destination",
+  "destination_unread",
 ] as const;
 export type ExportReasonCode = (typeof FAILURE_REASONS)[number];
 
@@ -49,6 +51,8 @@ const FILED_AS: Readonly<Record<AppOnlyReason, ReportedReasonCode>> = {
   picture_unreadable: "render_failed",
   source_changed: "render_failed",
   size_limit: "render_failed",
+  not_at_destination: "storage_unavailable",
+  destination_unread: "storage_unavailable",
 };
 
 /** The reason as the report files it: always one the server knows. */
@@ -67,17 +71,30 @@ export function reportedReason(code: ExportReasonCode): ReportedReasonCode {
 export const MEMORY_REFUSED =
   /cannot allocate memory|out of memory|not enough memory|\bmalloc of size \d+ failed|failed to allocate|could not allocate|\benomem\b|\bexit code: 0xc0000017\b|\bworker exited with signal: 9 \(sigkill\)/;
 
-/** How the app process starts its own account of why a native render failed (src-tauri/src/jobs/stream.rs). It prints it
- *  last, after every worker's log, and it names the failure that happened first, with that worker's last lines. */
-const NATIVE_CAUSE_MARKERS = [
-  "native streaming render failed: ",
-  "native render failed: ",
-] as const;
+/** How much of a failure's text is read, so a runaway log cannot make the rule slow. */
+const READ_CHARS = 32_768;
+/** That much of it, with the sign of a cut where it was cut short: a name can stand there (failureNames.ts). */
+const read = (text: string): string =>
+  text.length <= READ_CHARS ? text : `${text.slice(0, READ_CHARS)}...`;
 
-/** Where the app process's own account of a failure starts in `text` (the last one, when the text holds several), or -1. */
+/** How the app process starts its own account of why a native render failed (src-tauri/src/jobs/stream.rs): on a line of its own, or
+ *  behind the page's opening of a run that failed. It prints it last, after every worker's log, and it names the failure that
+ *  happened first, with that worker's last lines. */
+const OWN_ACCOUNT =
+  /^((?:Error: )?(?:ffmpeg render failed \(code=-?\d+\): )?)native (?:streaming )?render failed: /gm;
+/** The line that says where a long text was cut in its middle, right before the line that goes on behind the cut. */
+const CUT_BEFORE = /…\[\d+ (?:chars|bytes) elided\]…\r?\n$/;
+
+/** Where the app process's own account of a failure starts in `text` (the last one, when the text holds several), or -1. A file can
+ *  carry the same words as its name, so an account is one only where they are still there once the line's names are out. */
 export function causeAt(text: string): number {
   const all = String(text ?? "");
-  return Math.max(...NATIVE_CAUSE_MARKERS.map((marker) => all.lastIndexOf(marker)));
+  for (const found of [...all.matchAll(OWN_ACCOUNT)].reverse()) {
+    const cut = CUT_BEFORE.exec(all.slice(Math.max(0, found.index - 64), found.index))?.[0] ?? "";
+    const line = read(all.slice(found.index).split(/[\r\n]/, 1)[0]);
+    if (withoutNames(cut + line).startsWith(cut + found[0])) return found.index + found[1].length;
+  }
+  return -1;
 }
 
 /** The part of a failure's text that says why it failed: from the app process's own account on, or the whole text when it
@@ -89,16 +106,17 @@ export function causeOf(text: string): string {
   return at < 0 ? all : all.slice(at);
 }
 
-/** How much of a failure's text is read, so a runaway log cannot make the rule slow. */
-const READ_CHARS = 32_768;
-
 /** What the app was doing with a file of the person's when it failed, in the words that open such a failure (lower case), and the
  *  reason each one means. The app process says the step itself (src-tauri/src/jobs.rs `step_failed`), because the system's words are
  *  in the PC's own language and do not say which file they are about; then the page's words for a folder it could not make
- *  (timeline/exportQueue.ts `FOLDER_REFUSAL`), and the app process's as it writes the finished file (src-tauri/src/jobs/stream/output). */
+ *  (timeline/exportQueue.ts `FOLDER_REFUSAL`), and the app process's as it writes the finished file (src-tauri/src/jobs/stream/output).
+ *  The third and the fourth are what it finds at the destination when it cannot say the file was put there: nothing of the export's, or
+ *  no answer. Neither is a file that was not saved, and neither is one that was. */
 export const FAILED_STEPS: Readonly<Record<string, ExportReasonCode>> = {
   "the folder for the finished file could not be used": "storage_unavailable",
   "the finished file could not be saved": "storage_unavailable",
+  "the finished file is not at its destination": "not_at_destination",
+  "the destination could not be read": "destination_unread",
   "a source file could not be read": "source_unavailable",
   "the finished file could not be checked": "verification_failed",
   "the export's own files could not be written": "unknown",
@@ -106,32 +124,33 @@ export const FAILED_STEPS: Readonly<Record<string, ExportReasonCode>> = {
   "native output write failed": "storage_unavailable",
   "native output flush failed": "storage_unavailable",
 };
-/** Such an opening, with the system and its error number where the app process names them: `a source file could not be read
- *  [windows 32]: ...`. */
-const STEP = new RegExp(
-  `(?:^|: |")(${Object.keys(FAILED_STEPS).join("|")})(?: \\[(windows|linux|macos) (\\d+)\\])?`,
-  "m",
-);
+const STEP = new RegExp(`(?:^|: |")(${Object.keys(FAILED_STEPS).join("|")})`, "m");
+
+/** The system that refused something, and its error number, as the app process names them wherever it hands on the system's words
+ *  (src-tauri/src/jobs.rs `system_error`): `a source file could not be read [windows 32]: ...`. */
+const TAG = /\[(windows|linux|macos) (\d+)\]/;
 
 /** The numbers each system gives for a drive with no room left (or no room left for this person or this share), and for memory it
- *  could not give. A number means nothing without its system: 112 is a full drive on Windows and a host that is down on Linux. Where
- *  no system is named (`unnamed`), the number is read as Windows', which alone writes its words in the PC's own language, and only
- *  one that every other system says in other words ({@link NOT_WINDOWS}). */
-const NO_ROOM: Readonly<Record<string, readonly number[]>> = {
+ *  could not give. A number means nothing without its system: 112 is a full drive on Windows and a host that is down on Linux.
+ *  `unix` is either of the other two, where nothing says which: the numbers they share. */
+type System = "windows" | "linux" | "macos" | "unix";
+const NO_ROOM: Readonly<Record<System, readonly number[]>> = {
   windows: [39, 112, 1295],
   linux: [28, 122],
   macos: [28, 69],
-  unnamed: [39, 112],
+  unix: [28],
 };
-const NO_MEMORY: Readonly<Record<string, readonly number[]>> = {
+const NO_MEMORY: Readonly<Record<System, readonly number[]>> = {
   windows: [8, 14, 1455],
   linux: [12],
   macos: [12],
-  unnamed: [1455],
+  unix: [12],
 };
-/** What Linux and macOS say with those numbers, and a path of theirs (its root is all that is left of it). */
-const NOT_WINDOWS =
-  /host is down|directory not empty|destination address required|(?:^|[\s'"(=,[])\/(?=$|[:"'\s])/;
+/** The last number of Linux (macOS ends at 106): one past it is Windows'. */
+const LAST_OF_THE_OTHERS = 133;
+/** What is left of a path once the names are out of it (failureNames.ts): its root, which no other system writes that way. */
+const WINDOWS_ROOT = /(?:^|[\s'"(=,[])(?:[a-z]\\*:[\\/]|\\\\)/;
+const UNIX_ROOT = /(?:^|[\s'"(=,[])\/(?=$|[:"'\s])/;
 
 const DISK_FULL = /no space left|enospc|\bdisk (?:is )?full\b|not enough space on the disk/;
 const LEASED = /leased by an active export/;
@@ -156,15 +175,19 @@ const REFUSED_START =
 
 const firstLine = (words: string): string => words.split("\n", 1)[0];
 
-/** What the system's error number says of the failure `line` tells: no room, no memory, or nothing. `step` is the opening found in
- *  it, with the system and the number the app process named. */
-function toldByNumber(
-  line: string,
-  step: RegExpExecArray | null,
-): "storage_full" | "memory_limit" | null {
-  const system = step?.[2] ?? "unnamed";
-  if (system === "unnamed" && NOT_WINDOWS.test(line)) return null;
-  const number = Number(step?.[3] ?? OS_ERROR.exec(line)?.[1]);
+/** Whose error `number` is where the app process does not name the system (the page's own file system gives the number alone): told by
+ *  the number itself, or by the path beside it. Null where nothing says it: then the number means nothing. */
+function systemOf(number: number, line: string): System | null {
+  if (number > LAST_OF_THE_OTHERS || WINDOWS_ROOT.test(line)) return "windows";
+  return UNIX_ROOT.test(line) ? "unix" : null;
+}
+
+/** What the system's error number says of the failure `line` tells: no room, no memory, or nothing. */
+function toldByNumber(line: string): "storage_full" | "memory_limit" | null {
+  const tag = TAG.exec(line);
+  const number = Number(tag?.[2] ?? OS_ERROR.exec(line)?.[1]);
+  const system = tag ? (tag[1] as System) : systemOf(number, line);
+  if (system === null) return null;
   if (NO_ROOM[system].includes(number)) return "storage_full";
   return NO_MEMORY[system].includes(number) ? "memory_limit" : null;
 }
@@ -222,17 +245,17 @@ export function reasonOfError(text: string): ExportReasonCode {
   const all = String(text ?? "");
   const told = withoutFinding(all);
   const foundGone = told !== all;
-  const said = withoutNames(told.slice(0, READ_CHARS));
-  const error = withoutNames(causeOf(told).slice(0, READ_CHARS)).toLowerCase();
+  const said = withoutNames(read(told));
+  const error = withoutNames(read(causeOf(told))).toLowerCase();
   const refusedStart = [...error.matchAll(REFUSED_START)].pop()?.[1];
   if (blockedByWindows(said, error, refusedStart)) return "helper_blocked";
   if (TOO_MANY_CLIPS.test(said)) return "too_many_clips";
-  if (PICTURE_UNREADABLE.test(told)) return "picture_unreadable";
+  if (PICTURE_UNREADABLE.test(said)) return "picture_unreadable";
   if (SOURCE_CHANGED.test(error)) return "source_changed";
 
   const failure = refusedStart ?? error;
   const step = STEP.exec(failure);
-  const number = toldByNumber(firstLine(failure.slice(step?.index ?? 0)), step);
+  const number = toldByNumber(firstLine(failure.slice(step?.index ?? 0)));
   if (DISK_FULL.test(error) || number === "storage_full") return "storage_full";
   if (
     /memory.*(?:budget|limit|exceeded|floor)/.test(error) ||

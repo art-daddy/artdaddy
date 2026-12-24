@@ -20,8 +20,8 @@ impl OutputLimit {
     #[cfg(windows)]
     {
       let index = _args.len().checked_sub(1).ok_or("native output command has no target")?;
-      if Path::new(&_args[index]).canonicalize().map_err(|error| error.to_string())? !=
-        _path.canonicalize().map_err(|error| error.to_string())? {
+      let resolved = |path: &Path| path.canonicalize().map_err(|error| super::super::system_error(&error));
+      if resolved(Path::new(&_args[index]))? != resolved(_path)? {
         return Err("native output sink does not match its admitted command target".into());
       }
       let broker = broker::Broker::open(_path, bytes)?;

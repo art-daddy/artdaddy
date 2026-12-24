@@ -348,7 +348,7 @@ describe("the queue: Try again is plain exactly when the failed export ran a lea
     expect(afterGraph.call.options.plain).toBe(true);
   });
 
-  // A failure no recipe can cause (the drive is full or cannot be written, a source file is gone, changed or cannot be read, Windows blocks the app's program) keeps the lean recipe:
+  // A failure no recipe can cause (the drive is full or cannot be written or read, the finished file is not where it was put, a source file is gone, changed or cannot be read, Windows blocks the app's program) keeps the lean recipe:
   // 0.27.0's would only be slower. Every other failure the reason list has is plain after a lean export: a recipe could have caused it (a refused graph, a failed check, memory, time, a
   // command too long for one pass, an interruption of unknown cause).
   const ENVIRONMENT: Array<[string, string]> = [
@@ -358,6 +358,8 @@ describe("the queue: Try again is plain exactly when the failed export ran a lea
     ["helper_blocked", FAILURE_TEXTS.helper_blocked!],
     ["picture_unreadable", FAILURE_TEXTS.picture_unreadable!],
     ["source_changed", FAILURE_TEXTS.source_changed!],
+    ["not_at_destination", FAILURE_TEXTS.not_at_destination!],
+    ["destination_unread", FAILURE_TEXTS.destination_unread!],
   ];
   const RECIPE: Array<[string, string]> = [
     ["render_failed", GRAPH_REFUSED],
@@ -622,6 +624,8 @@ describe("the queue: the app's own restart on the processor asks for what Try ag
     ["helper_blocked", FAILURE_TEXTS.helper_blocked!],
     ["picture_unreadable", FAILURE_TEXTS.picture_unreadable!],
     ["source_changed", FAILURE_TEXTS.source_changed!],
+    ["not_at_destination", FAILURE_TEXTS.not_at_destination!],
+    ["destination_unread", FAILURE_TEXTS.destination_unread!],
   ])(
     "a lean export on a chip that failed for %s is not started again by the app, and the click is not plain",
     async (code, error) => {

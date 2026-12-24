@@ -313,9 +313,11 @@ describe("the export beacon", () => {
       "(os error 4551)";
     expect(await sentBody(blocked)).toMatchObject({ reason_code: "render_failed", error: blocked });
     const known: readonly string[] = EXPORT_REASON_CODES;
+    const aboutTheDestination: readonly string[] = ["not_at_destination", "destination_unread"];
     for (const code of FAILURE_REASONS) {
       const filed = (await sent({ status: "failed", reason_code: code })).reason_code;
-      expect(filed, code).toBe(known.includes(code) ? code : "render_failed");
+      const under = aboutTheDestination.includes(code) ? "storage_unavailable" : "render_failed";
+      expect(filed, code).toBe(known.includes(code) ? code : under);
       expect(composeBody({ status: "failed", reason_code: code })?.reason_code, code).toBe(filed);
     }
     for (const junk of ["a reason nobody has", "toString", {}, 5, null, undefined])

@@ -773,7 +773,12 @@ describe("Try again", () => {
 describe("Save somewhere else", () => {
   it("is offered after exactly the failures about the place the file was going, and no other", () => {
     const offered = FAILURE_REASONS.filter((code) => canSaveElsewhere(code));
-    expect(offered).toEqual(["storage_unavailable", "storage_full"]);
+    expect(offered).toEqual([
+      "storage_unavailable",
+      "storage_full",
+      "not_at_destination",
+      "destination_unread",
+    ]);
   });
 
   it("is said in plain words, with no code in them", () => {

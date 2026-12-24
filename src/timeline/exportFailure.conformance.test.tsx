@@ -20,7 +20,7 @@ import ExportCard from "../components/ExportCard";
 import { useEditor } from "../store/editor";
 import { useExportJob } from "../store/exportJob";
 import type { SettledJob } from "../store/jobNotes";
-import { FAILURE_TEXTS, REASONS_WITHOUT_TEXT } from "../test/failureTexts";
+import { FAILURE_TEXTS, lostOnAMac, REASONS_WITHOUT_TEXT } from "../test/failureTexts";
 import { production, rustFiles, SHELL, strings } from "../test/rustSource";
 import { ExportMemFs } from "../test/timelineKit";
 import { ProjectStoreAccess } from "../tools/store";
@@ -46,7 +46,12 @@ vi.mock("../lib/attention", () => ({ askForAttention: vi.fn(async () => undefine
 /** The two reasons that name nothing: the only ones the person may be told "Something went wrong" for. */
 const NAMES_NOTHING: readonly ExportReasonCode[] = ["render_failed", "unknown"];
 /** The reasons that are about the place the file was going, which another folder helps. */
-const ABOUT_THE_PLACE: readonly ExportReasonCode[] = ["storage_unavailable", "storage_full"];
+const ABOUT_THE_PLACE: readonly ExportReasonCode[] = [
+  "storage_unavailable",
+  "storage_full",
+  "not_at_destination",
+  "destination_unread",
+];
 
 describe("a failed export, whatever its reason", () => {
   beforeEach(() => {
@@ -142,8 +147,8 @@ const MEANS: Readonly<Partial<Record<ExportReasonCode, readonly string[]>>> = {
     "could not make the folder ",
     "export destination is already reserved",
     "file is leased by an active export through another path",
-    "native output flush failed: {error}",
-    "native output write failed: {error}",
+    "native output flush failed",
+    "native output write failed",
     "path is leased by an active export",
     "scratch is leased by an active export",
     "the finished file could not be saved",
@@ -399,6 +404,20 @@ describe("every text the app itself ends an export with", () => {
       [...due.keys()].filter((text) => !found.has(text)),
       "listed, but no longer said",
     ).toEqual([]);
+  });
+
+  // The person can name a file anything, and a Mac lets a name hold a colon, so also the very words the app process opens its account
+  // of a failure with. A name says nothing of what happened.
+  it("is no reason where it is the name of a file the export did not find", () => {
+    const named = Object.values(MEANS)
+      .flat()
+      .map((text) => text.split("\n", 1)[0].replaceAll("/", " "));
+    const texts = ["no space left on device", ...named]
+      .flatMap((name) => ["", "native render failed: ", "native streaming render failed: "].map((opening) => opening + name))
+      .map((name) => lostOnAMac(`${name}.mp4`));
+    expect(texts).toContain(lostOnAMac("native render failed: no space left on device.mp4"));
+    expect(texts.filter((text) => reasonOfError(text) !== "source_unavailable")).toEqual([]);
+    expect(texts.filter((text) => limitThatFired(text, {}) !== undefined)).toEqual([]);
   });
 
   it("tells the person the same limit as the report files", () => {

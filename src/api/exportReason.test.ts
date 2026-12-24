@@ -7,11 +7,15 @@ import {
   ENCODER_FAILURE_LOG,
   FAILURE_TEXT_ROWS,
   H264_SLICES_WARNING,
+  lostOnAMac,
   NAMES_LIKE_REASONS,
+  NAMES_ONLY_A_MAC_ALLOWS,
+  onAMac,
   TEXTS_WITH_A_NAME,
 } from "../test/failureTexts";
 import { production, rustFiles, SHELL } from "../test/rustSource";
 import {
+  causeAt,
   EXPORT_REASON_CODES,
   FAILED_STEPS,
   FAILURE_REASONS,
@@ -160,6 +164,53 @@ describe("reasonOfError", () => {
     expect(text.length).toBeGreaterThan(32_768);
     expect(reasonOfError(text)).toBe("storage_full");
   });
+
+  it("reads no reason in a file's name that the part it reads ends in", () => {
+    const line =
+      "[Parsed_lut3d_3 @ 0x14f] /Users/mia/warm: no space left on device.cube: No such file or directory";
+    const before = "a".repeat(32_768 - line.indexOf(" on device") - 1);
+    expect(reasonOfError(`${before}\n${line}`)).toBe("unknown");
+  });
+});
+
+// A worker's lines hold the names of the person's files, and on a Mac a name can be the very words the app process opens its account
+// with (second review of art-daddy/backlog#85).
+describe("where the app process's own account of a failure starts", () => {
+  it.each([
+    [
+      "the last of them, each on a line of its own",
+      "[h264 @ 0x14f] mmco: unref short failure\nnative render failed: exit 1\n",
+      "native streaming render failed: exit 2\n",
+    ],
+    [
+      "behind the page's opening of a run that failed",
+      "ffmpeg render failed (code=-1): ",
+      "native render failed: exit 1",
+    ],
+    [
+      "right behind the cut in the middle of a long text",
+      "frame=  120 fps= 30\n…[412 chars elided]…\n",
+      "native render failed: exit 1",
+    ],
+    [
+      "before the names of the files a worker did not find",
+      "",
+      lostOnAMac("native render failed: x.mp4"),
+    ],
+  ])("is %s", (_where, before, account) => {
+    expect(causeAt(before + account)).toBe(before.length);
+  });
+
+  it.each([
+    "Error opening input file /Users/mia/native render failed: x.mp4.",
+    "native render failed: x.mp4 is not in the library. media_refs take library ids (media_...); import a file first.",
+    "ffmpeg render failed (code=-1): 'native render failed: x.mp4' is offline: its file was moved or deleted on the user's " +
+      "computer. Ask the user to relink it.",
+    "the encoder exited",
+    "",
+  ])("is nowhere in %j", (text) => {
+    expect(causeAt(text)).toBe(-1);
+  });
 });
 
 /** Windows' words for what it refuses, as the app process hands them over: in the PC's own language, with the number that is the
@@ -183,6 +234,10 @@ const WINDOWS = {
  *  number, and the system's own words. */
 const refusedAt = (step: string, words: string, system = "windows"): string =>
   `${step} [${system} ${/os error (\d+)/.exec(words)![1]}]: ${words}`;
+/** The same where no step opens them (`system_error` there), as when a program could not be started. */
+const refused = (words: string, system = "windows"): string =>
+  `[${system} ${/os error (\d+)/.exec(words)![1]}] ${words}`;
+const WRITING = "native output write failed";
 const SAVING = "the finished file could not be saved";
 const FOLDER = "the folder for the finished file could not be used";
 const SOURCE = "a source file could not be read";
@@ -237,7 +292,7 @@ describe("a finished file that could not be put in its place", () => {
   it.each<[string, string, ExportReasonCode]>([
     [
       "the drive fills up",
-      `native streaming render failed: native output write failed: ${WINDOWS.fullDe}`,
+      `native streaming render failed: ${refusedAt(WRITING, WINDOWS.fullDe)}`,
       "storage_full",
     ],
     [
@@ -247,7 +302,7 @@ describe("a finished file that could not be put in its place", () => {
           limit: 274_877_906_944,
           observed: 41_943_040,
           producer_complete: false,
-          sink_error: `native output write failed: ${WINDOWS.fullDe}`,
+          sink_error: refusedAt(WRITING, WINDOWS.fullDe),
           cleaned: true,
         },
       )}`,
@@ -255,7 +310,7 @@ describe("a finished file that could not be put in its place", () => {
     ],
     [
       "the drive is taken out",
-      `native streaming render failed: native output write failed: ${WINDOWS.notReadyDe}`,
+      `native streaming render failed: ${refusedAt(WRITING, WINDOWS.notReadyDe)}`,
       "storage_unavailable",
     ],
   ])("while it is being written, %s", (_what, text, code) => {
@@ -314,16 +369,53 @@ describe("the step that failed, and the system's own number for it", () => {
       ).toBe(code);
   });
 
-  it("reads a number with no system beside it as Windows', and only where nothing says it is another's", () => {
-    const writing = (words: string) => `native output write failed: ${words}`;
-    expect(reasonOfError(writing(WINDOWS.fullDe))).toBe("storage_full");
-    for (const text of [
-      writing("Host is down (os error 112)"),
-      writing("Directory not empty (os error 39)"),
-      "could not make the folder /media/mia/Exports: Le répertoire n'est pas vide (os error 39)",
-    ])
-      expect(reasonOfError(text), text).toBe("storage_unavailable");
+  // The app process names the system. The page's own file system gives the number alone, with the path beside it.
+  it.each<[string, string, ExportReasonCode]>([
+    ["the path is a Windows one", `D:\\Exports: ${WINDOWS.fullDe}`, "storage_full"],
+    ["the path is on a Windows share", `\\\\nas\\films: ${WINDOWS.fullDe}`, "storage_full"],
+    [
+      "the path is a Mac's or a Linux PC's",
+      "/media/mia: Plus d'espace disponible (os error 28)",
+      "storage_full",
+    ],
+    [
+      "the same path, and a number that is a full drive on Windows alone",
+      "/media/mia: Le répertoire n'est pas vide (os error 39)",
+      "storage_unavailable",
+    ],
+    [
+      "the same path, and a host that is down",
+      "/Volumes/nas: Host is down (os error 112)",
+      "storage_unavailable",
+    ],
+    ["the number is one only Windows has", `Exports: ${WINDOWS.pagingDe}`, "memory_limit"],
+  ])("knows whose number it is where %s", (_what, words, code) => {
+    expect(reasonOfError(`could not make the folder ${words}`)).toBe(code);
   });
+
+  it("does not guess from a number that nothing says the system of", () => {
+    for (const words of [WINDOWS.fullDe, "Le répertoire n'est pas vide (os error 39)"]) {
+      expect(reasonOfError(`${WRITING}: ${words}`), words).toBe("storage_unavailable");
+      expect(reasonOfError(words), words).toBe("unknown");
+    }
+  });
+
+  it("reads the number of a temporary file's refusal by the path that is told with it", () => {
+    // The Rust crate that makes them hides the system's error behind its own words (`{error} at path {path:?}`).
+    const at = (words: string, file: string) =>
+      `${OWN_FILES}: ${words} at path ${JSON.stringify(file)}`;
+    expect(reasonOfError(at(WINDOWS.fullDe, "C:\\Users\\mia\\.tmpA1b2"))).toBe("storage_full");
+    expect(reasonOfError(at("Host is down (os error 112)", "/Volumes/nas/.tmpA1b2"))).toBe(
+      "unknown",
+    );
+  });
+
+  /** What the app process will say of a finished file it does not find at the destination (art-daddy/backlog#545): the page knows the
+   *  words first. */
+  const STILL_TO_COME = [
+    "the finished file is not at its destination",
+    "the destination could not be read",
+  ];
 
   it("knows every step the app process names, as it names it, and has none that nobody says", () => {
     const jobs = production(path.join(SHELL, "jobs.rs")).join("\n");
@@ -345,15 +437,17 @@ describe("the step that failed, and the system's own number for it", () => {
       ...rustFiles(path.join(SHELL, "jobs", "stream", "output")).flatMap(production),
       readFileSync(path.join(__dirname, "..", "timeline", "exportQueue.ts"), "utf8"),
     ].join("\n");
-    for (const step of Object.keys(FAILED_STEPS)) expect(said).toContain(`"${step}`);
+    const unsaid = Object.keys(FAILED_STEPS).filter((step) => !said.includes(`"${step}`));
+    expect(unsaid.filter((step) => !STILL_TO_COME.includes(step))).toEqual([]);
   });
 });
 
 describe("the system's own words, told by their number where they are not in English", () => {
   it.each<[string, ExportReasonCode]>([
     [WINDOWS.fullEn, "storage_full"],
-    [WINDOWS.fullDe, "storage_full"],
-    [WINDOWS.pagingDe, "memory_limit"],
+    [refused(WINDOWS.fullDe), "storage_full"],
+    [refused("Plus d'espace disponible sur le périphérique (os error 28)", "macos"), "storage_full"],
+    [refused(WINDOWS.pagingDe), "memory_limit"],
     ["export dependency is unavailable at admission", "source_unavailable"],
   ])("files %j under %s", (text, code) => {
     expect(reasonOfError(text)).toBe(code);
@@ -361,23 +455,30 @@ describe("the system's own words, told by their number where they are not in Eng
 
   it("does not guess which file is meant where no step says it", () => {
     for (const words of [WINDOWS.heldDe, WINDOWS.refusedDe, WINDOWS.fileGoneDe])
-      expect(reasonOfError(words), words).toBe("unknown");
+      for (const text of [words, refused(words)])
+        expect(reasonOfError(text), text).toBe("unknown");
   });
 
   it("reads a program of the app's that could not start as the program's trouble, never as a file of the person's", () => {
-    const refused = (words: string): string[] => [
+    const notStarted = (words: string): string[] => [
       `ffmpeg render failed (code=-1): could not start ffmpeg: ${words}`,
       `native streaming render failed: producer 2 could not start: ${words}`,
+      `native streaming render failed: continuous audio producer failed: could not start ffmpeg: ${words}`,
       `ffmpeg render failed (code=-1): could not open the shared memory control of the steps: ${words}`,
       `ffmpeg render failed (code=-1): spawn failed: ${words}`,
     ];
+    const reads = (words: string, code: ExportReasonCode) => {
+      for (const text of notStarted(words)) expect(reasonOfError(text), text).toBe(code);
+    };
     for (const words of [WINDOWS.fileGoneEn, WINDOWS.fileGoneDe, WINDOWS.refusedDe, WINDOWS.heldEn])
-      for (const text of refused(words)) expect(reasonOfError(text), text).toBe("render_failed");
+      reads(refused(words), "render_failed");
     // The drive and the memory are the PC's, whichever program asked for them.
-    for (const text of refused(WINDOWS.fullDe)) expect(reasonOfError(text)).toBe("storage_full");
-    for (const text of refused(WINDOWS.pagingDe)) expect(reasonOfError(text)).toBe("memory_limit");
-    for (const text of refused("render execution deadline expired before worker start"))
-      expect(reasonOfError(text)).toBe("time_limit");
+    reads(refused(WINDOWS.fullDe), "storage_full");
+    reads(refused("Cannot allocate (os error 12)", "linux"), "memory_limit");
+    reads(refused(WINDOWS.pagingDe), "memory_limit");
+    reads("render execution deadline expired before worker start", "time_limit");
+    // A number that nothing says the system of is no full drive.
+    reads(WINDOWS.fullDe, "render_failed");
   });
 
   it("reads a number only where it is about a file: not a closed pipe, a missing process, or a later line", () => {
@@ -407,8 +508,8 @@ describe("a failure after which the page found a clip's file gone", () => {
     ["a crash", "native render failed: worker exited with exit code: 0xc0000005"],
     [
       "a file that is damaged",
-      "ffmpeg render failed (code=-1094995529): [in#0 @ 0000021] Error opening input: Invalid data found when processing input | " +
-        "Error opening input file C:/media/b.mp4. | Error opening input files: Invalid data found when processing input",
+      "ffmpeg render failed (code=-1094995529): [in#0 @ 0000021] Error opening input: Invalid data found when processing input\n" +
+        "Error opening input file C:/media/b.mp4.\nError opening input files: Invalid data found when processing input",
     ],
   ])("does not blame that file for %s", (_what, text) => {
     expect(reasonOfError(`${text}\n${found()}`)).toBe("render_failed");
@@ -418,8 +519,8 @@ describe("a failure after which the page found a clip's file gone", () => {
     ["nothing was said of why it failed", "ffmpeg render failed (code=-5): "],
     [
       "an input could not be opened",
-      "ffmpeg render failed (code=-22): [in#3 @ 0000021] Error opening input: Invalid argument | " +
-        "Error opening input file E:/clips/gone.mp4. | Error opening input files: Invalid argument\n",
+      "ffmpeg render failed (code=-22): [in#3 @ 0000021] Error opening input: Invalid argument\n" +
+        "Error opening input file E:/clips/gone.mp4.\nError opening input files: Invalid argument\n",
     ],
     [
       "an input could not be read to its end",
@@ -449,8 +550,12 @@ describe("a failure that names a file", () => {
   it.each(TEXTS_WITH_A_NAME)(
     "means the same whatever the file is called: %s",
     (_what, code, text) => {
-      for (const name of ["a.mp4", ...NAMES_LIKE_REASONS])
-        expect(reasonOfError(text(name)), text(name)).toBe(code);
+      const names = ["a.mp4", ...NAMES_LIKE_REASONS];
+      for (const said of [
+        ...names.map(text),
+        ...[...names, ...NAMES_ONLY_A_MAC_ALLOWS].map((name) => onAMac(text, name)),
+      ])
+        expect(reasonOfError(said), said).toBe(code);
     },
   );
 });
@@ -459,9 +564,9 @@ describe("a failure that names a file", () => {
 // told to try again.
 describe("a helper of the app's that Windows would not let run", () => {
   const BLOCKED = {
-    en: "An Application Control policy has blocked this file. (os error 4551)",
-    de: "Eine Anwendungssteuerungsrichtlinie hat diese Datei blockiert. (os error 4551)",
-    hu: "Egy alkalmazásvezérlési házirend letiltotta ezt a fájlt. (os error 4551)",
+    en: refused("An Application Control policy has blocked this file. (os error 4551)"),
+    de: refused("Eine Anwendungssteuerungsrichtlinie hat diese Datei blockiert. (os error 4551)"),
+    hu: refused("Egy alkalmazásvezérlési házirend letiltotta ezt a fájlt. (os error 4551)"),
   };
 
   it.each([
@@ -478,6 +583,10 @@ describe("a helper of the app's that Windows would not let run", () => {
       [
         `the app process started it beside others (${lang})`,
         `native streaming render failed: producer 2 could not start: ${words}`,
+      ],
+      [
+        `the app process started it for the sound (${lang})`,
+        `native streaming render failed: continuous audio producer failed: could not start ffmpeg: ${words}`,
       ],
     ]),
     [
@@ -500,7 +609,7 @@ describe("a helper of the app's that Windows would not let run", () => {
 
   it("does not take another refusal, or another end of a program, for one", () => {
     for (const text of [
-      `ffmpeg render failed (code=-1): could not start ffmpeg: ${WINDOWS.refusedDe}`,
+      `ffmpeg render failed (code=-1): could not start ffmpeg: ${refused(WINDOWS.refusedDe)}`,
       "native render failed: worker exited with exit code: 0xc0000005",
       "native render failed: worker exited with exit code: 0xc0000135",
       "Error opening input file D:/clips/Smart App Control explained.mp4.",

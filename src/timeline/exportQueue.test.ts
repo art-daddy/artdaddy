@@ -1793,6 +1793,8 @@ describe("the questions an export asks before it starts", () => {
     duration?: number;
     signal?: AbortSignal;
     count?: number;
+    /** The request also holds a copy of a library file, before the exports or after them: the check knows no size of it. */
+    copy?: "before" | "after";
     /** The request owns its destination, so the person may send it to another folder. */
     movable?: boolean;
     /** Kinds of question the person already said Start anyway to, in a request this one is the restart of. */
@@ -1872,7 +1874,25 @@ describe("the questions an export asks before it starts", () => {
         },
       };
     });
-    const pending = submitExports(specs).then(
+    const copied = {
+      store,
+      dependencies: [],
+      destPath: "C:/out/copied.mp4",
+      stagePath: "C:/out/copied.mp4.part",
+      filename: "copied.mp4",
+      copyOf: "media_1",
+      via: opts.via ?? ("chat" as const),
+      run: async () => {
+        ran++;
+        return {};
+      },
+    };
+    const request = [
+      ...(opts.copy === "before" ? [copied] : []),
+      ...specs,
+      ...(opts.copy === "after" ? [copied] : []),
+    ];
+    const pending = submitExports(request).then(
       () => "started" as const,
       (error: unknown) => error as ExportRequestError | ExportMoveRequest,
     );
@@ -2137,6 +2157,46 @@ describe("the questions an export asks before it starts", () => {
         expect(await run.pending).toBe("started");
         await whenExportsSettle();
         expect(run.ran()).toBe(1);
+      },
+    );
+
+    // Second review of art-daddy/backlog#86: with a copy in the request the working files that did not fit were told as the video's drive
+    // having too little room, and exports that did not fit together were not asked about at all.
+    it.each([
+      [
+        "the drive of the working files",
+        { scratch_free_bytes: 2 * GB, destination_free_bytes: 10 * GB },
+        1,
+        ["working_space", "about 3.0 GB", "about 2.0 GB"],
+      ],
+      [
+        "the drive the video goes to",
+        { destination_free_bytes: 3.5 * GB },
+        1,
+        ["output_space", "about 4.0 GB", "about 3.5 GB"],
+      ],
+      [
+        "the drive two videos go to, each of which fits alone",
+        { scratch_free_bytes: 10 * GB, destination_free_bytes: 7 * GB },
+        2,
+        ["output_space", "about 8.0 GB", "about 7.0 GB"],
+      ],
+    ] as const)(
+      "asks about %s also when the request holds a copy from the library",
+      async (_which, free, count, asked) => {
+        for (const copy of ["before", "after"] as const) {
+          const run = await scene({ copy, count, pc: { ...apart, ...free }, history });
+          await askedOrBegun(run);
+          const question = shown();
+          expect([question?.kind, ...(question?.facts ?? []).map((fact) => fact.value)]).toEqual(
+            asked,
+          );
+          answer("cancel");
+          expect(((await run.pending) as ExportRequestError).status).toBe("declined");
+          expect(run.ran()).toBe(0);
+          leftNothing();
+          __resetExportQueue();
+        }
       },
     );
 

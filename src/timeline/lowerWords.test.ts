@@ -58,6 +58,8 @@ const ADVICE: Record<ExportReasonCode, "memory" | "time" | null> = {
   picture_unreadable: null,
   source_changed: null,
   size_limit: null,
+  not_at_destination: null,
+  destination_unread: null,
 };
 
 const MEMORY =

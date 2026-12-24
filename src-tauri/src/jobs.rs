@@ -200,6 +200,7 @@ struct Told {
 
 impl Told {
   fn push(&mut self, chunk: &str) { push_kept(&mut self.head, &mut self.elided, &mut self.tail, chunk); }
+  fn tell(&mut self, words: &str) { push_own(&mut self.head, &mut self.elided, &mut self.tail, words); }
   fn text(&self) -> String { kept_text(&self.head, self.elided, &self.tail) }
 }
 
@@ -276,6 +277,14 @@ fn push_kept(head: &mut String, elided: &mut u64, tail: &mut String, chunk: &str
   }
 }
 
+/// Keep the supervisor's own `words`, on a line of their own: a worker's last words can end in the middle of one, and a file's name can
+/// hold the same words, so the page takes them for the supervisor's only where a line starts (src/api/exportReason.ts `causeAt`).
+fn push_own(head: &mut String, elided: &mut u64, tail: &mut String, words: &str) {
+  let last = if tail.is_empty() { &*head } else { &*tail };
+  if !last.is_empty() && !last.ends_with('\n') && !words.starts_with('\n') { push_kept(head, elided, tail, "\n"); }
+  push_kept(head, elided, tail, words);
+}
+
 /// An error output kept so (`push_kept`), as a page reads it (src/tools/jobSupervisor.ts `jobStderr`): its head, then its tail,
 /// with what was dropped between them noted.
 fn kept_text(head: &str, elided: u64, tail: &str) -> String {
@@ -288,30 +297,39 @@ fn push_stderr(job: &mut Job, chunk: &str) {
   push_kept(&mut job.stderr_head, &mut job.stderr_elided, &mut job.stderr, chunk);
 }
 
+/// Keep the supervisor's own `words` in the job's error output (`push_own`).
+fn tell_job(job: &mut Job, words: &str) {
+  push_own(&mut job.stderr_head, &mut job.stderr_elided, &mut job.stderr, words);
+}
+
 /// Keep what step `step` of a job printed on its error stream: in the job's output, and as that step's own (`Told`), with, when
 /// it is the supervisor's own account of how the step's worker ended or of why the step failed (each printed as a chunk of its
 /// own), that account.
 fn push_step_stderr(job: &mut Job, step: usize, chunk: &str) {
-  push_stderr(job, chunk);
-  let told = job.told.entry(step).or_default();
-  told.push(chunk);
-  if chunk.starts_with(stream::ENCODER_ACCOUNT) {
-    told.account = Some(chunk.to_string());
-  } else if [stream::RENDER_FAILED, stream::STREAMING_RENDER_FAILED].iter().any(|marker| chunk.starts_with(marker)) {
-    told.cause = Some(chunk.to_string());
+  let account = chunk.starts_with(stream::ENCODER_ACCOUNT);
+  let cause = [stream::RENDER_FAILED, stream::STREAMING_RENDER_FAILED].iter().any(|marker| chunk.starts_with(marker));
+  if !account && !cause {
+    push_stderr(job, chunk);
+    job.told.entry(step).or_default().push(chunk);
+    return;
   }
+  tell_step(job, step, chunk);
+  let told = job.told.entry(step).or_default();
+  if account { told.account = Some(chunk.to_string()); } else { told.cause = Some(chunk.to_string()); }
 }
 
 /// Tell the supervisor's own word on how step `step` of a job ended: in the job's output, and in the step's own.
-fn tell_step(job: &mut Job, step: usize, chunk: &str) {
-  push_stderr(job, chunk);
-  job.told.entry(step).or_default().push(chunk);
+fn tell_step(job: &mut Job, step: usize, words: &str) {
+  tell_job(job, words);
+  job.told.entry(step).or_default().tell(words);
 }
 
-/// What a page reads as a failure's cause in `text`: from the last of the supervisor's accounts of why a render failed on, as
-/// src/api/exportReason.ts `causeOf` reads it, or None when the text has none.
+/// What a page reads as a failure's cause in `text`: from the last of the supervisor's accounts of why a render failed on, each of
+/// which starts a line (`push_own`), as src/api/exportReason.ts `causeAt` finds it, or None when the text has none.
 fn cause_in(text: &str) -> Option<&str> {
-  [stream::RENDER_FAILED, stream::STREAMING_RENDER_FAILED].iter().filter_map(|marker| text.rfind(marker)).max().map(|at| &text[at..])
+  let starts_a_line = |at: &usize| *at == 0 || text[..*at].ends_with('\n');
+  [stream::RENDER_FAILED, stream::STREAMING_RENDER_FAILED].iter()
+    .filter_map(|marker| text.rmatch_indices(*marker).map(|(at, _)| at).find(starts_a_line)).max().map(|at| &text[at..])
 }
 
 /// What a page reads as the account of how the worker of the step a run failed on ended: what follows the marker in the last
@@ -338,9 +356,9 @@ fn end_with_own_words(job: &mut Job, step: usize, error: Option<&str>) {
       let account_is_last = account_in(&kept) == account_in(account);
       let cause_is_last = cause.as_deref().is_none_or(|cause| cause_in(&kept) == cause_in(cause));
       if !(account_is_last && cause_is_last) {
-        push_stderr(job, account);
+        tell_job(job, account);
         if let Some(cause) = &cause {
-          push_stderr(job, cause);
+          tell_job(job, cause);
           cause_stands = true;
         }
       }
@@ -662,7 +680,7 @@ impl ExportJournal<'_> {
       let created = match builder.create(directory) {
         Ok(()) => { charge.retain(); Ok(()) }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => { drop(charge); Ok(()) }
-        Err(error) => { drop(charge); Err(format!("could not create admitted export infrastructure directory: {error}")) }
+        Err(error) => { drop(charge); Err(own_files_unwritten(error)) }
       };
       self.observe_result(created)?;
       self.workspace.require_metadata_fit()?;
@@ -740,13 +758,17 @@ fn resource_volume(path: &Path, disks: &sysinfo::Disks) -> Option<(u64, String)>
     .map(|(disk, mount)| (disk.available_space(), format!("{:x}", Sha256::digest(export_path_key(&mount).as_bytes()))[..16].to_string()))
 }
 
+/// The folder a finished file is put in. A file there is replaced, never followed: the export is written beside it and moved over it
+/// (`prepare_delivery`), so a link to a file on another drive says nothing of the room the export needs.
+fn delivery_folder(destination: &Path) -> &Path { destination.parent().unwrap_or(destination) }
+
 fn export_resources(destination: &Path, scratch: Option<&Path>, workspace: &Workspace) -> ExportResources {
   let (total_memory_bytes, available_memory_bytes) = resources::memory_figures();
   let memory_cgroup = resources::memory_cgroup();
   let memory_budget = resources::usable_memory(available_memory_bytes, memory_cgroup.as_ref().and_then(|group| group.memory_max()));
   let disks = sysinfo::Disks::new_with_refreshed_list();
   let (scratch_free_bytes, scratch_volume) = scratch.and_then(|path| resource_volume(path, &disks)).unzip();
-  let (destination_free_bytes, destination_volume) = resource_volume(destination, &disks).unzip();
+  let (destination_free_bytes, destination_volume) = resource_volume(delivery_folder(destination), &disks).unzip();
   ExportResources { total_memory_bytes, available_memory_bytes, scratch_free_bytes, destination_free_bytes, scratch_volume, destination_volume,
     budgets: ExportResourceBudgets { memory_bytes: memory_budget,
       temporary_bytes: workspace.available_bytes(), execution_seconds: EXPORT_EXECUTION_LIMIT_MS / 1000 },
@@ -999,6 +1021,24 @@ fn step_failed(step: &str, error: &std::io::Error) -> String {
   match error.raw_os_error() {
     Some(number) => format!("{step} [{} {number}]: {error}", std::env::consts::OS),
     None => format!("{step}: {error}"),
+  }
+}
+
+/// The system's own words where no step opens them, with the system and its error number in front for the same reason. Every start of a
+/// program that is refused, and every write that fails, is told through this or `step_failed`. What only looks at a file or clears up
+/// may hand on the system's words alone: the page then guesses nothing from the number in them.
+pub(crate) fn system_error(error: &std::io::Error) -> String {
+  match error.raw_os_error() {
+    Some(number) => format!("[{} {number}] {error}", std::env::consts::OS),
+    None => error.to_string(),
+  }
+}
+
+/// The words of a start the shell plugin refused, told the same way: the plugin's error holds the system's.
+pub(crate) fn shell_error(error: &tauri_plugin_shell::Error) -> String {
+  match error {
+    tauri_plugin_shell::Error::Io(error) => system_error(error),
+    other => other.to_string(),
   }
 }
 
@@ -3573,7 +3613,7 @@ impl<R: Runtime> Spawner for ShellSpawner<R> {
     if let Some(cwd) = spec.cwd.as_deref().filter(|c| !c.is_empty()) {
       cmd = cmd.current_dir(cwd);
     }
-    let (mut rx, child) = cmd.spawn().map_err(|e| e.to_string())?;
+    let (mut rx, child) = cmd.spawn().map_err(|e| shell_error(&e))?;
     let pid = child.pid();
     crate::background::lower_if(background, pid, &spec.program);
     let child_key = (spec.id.clone(), pid);
@@ -8393,6 +8433,15 @@ mod export_delivery_tests {
       format!("the finished file could not be saved [{system} {}]: {full}", full.raw_os_error().unwrap()));
     let early = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "an early end");
     assert_eq!(step_failed(SOURCE_UNREADABLE, &early), "a source file could not be read: an early end");
+
+    // A program's start that is refused has no step of its own in front, whoever starts it: the app or its shell plugin.
+    let blocked = || std::io::Error::from_raw_os_error(if cfg!(windows) { 4551 } else { 13 });
+    let said = format!("[{system} {}] {}", blocked().raw_os_error().unwrap(), blocked());
+    assert_eq!(system_error(&blocked()), said);
+    assert_eq!(shell_error(&tauri_plugin_shell::Error::Io(blocked())), said);
+    assert_eq!(system_error(&early), "an early end");
+    let unknown = tauri_plugin_shell::Error::UnknownProgramName("ffmpeg".into());
+    assert_eq!(shell_error(&unknown), unknown.to_string());
   }
 
   #[test]
@@ -8962,6 +9011,27 @@ mod tests {
     println!("native resource snapshot: {}", serde_json::to_string(&measured).unwrap());
   }
 
+  // The finished file is written in the folder a person chose and moved over what stands there, so a file there that is a link to
+  // one on another drive does not take the export's room to that drive.
+  #[test]
+  fn the_room_for_the_finished_file_is_the_chosen_folders_also_when_the_file_there_is_a_link() {
+    let root = tempfile::tempdir().unwrap();
+    let (chosen, elsewhere) = (root.path().join("chosen"), root.path().join("elsewhere"));
+    for folder in [&chosen, &elsewhere] { std::fs::create_dir(folder).unwrap(); }
+    let (film, link) = (elsewhere.join("film.mp4"), chosen.join("film.mp4"));
+    std::fs::write(&film, b"an older film").unwrap();
+    assert_eq!(existing_resource_directory(delivery_folder(&link)), Some(chosen.canonicalize().unwrap()), "with no file there");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&film, &link).unwrap();
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_file(&film, &link) {
+      assert_eq!(error.raw_os_error(), Some(1314), "only an account that may not make links goes without this: {error}");
+      return;
+    }
+    assert_eq!(existing_resource_directory(&link), Some(elsewhere.canonicalize().unwrap()), "the link leads to the other folder");
+    assert_eq!(existing_resource_directory(delivery_folder(&link)), Some(chosen.canonicalize().unwrap()));
+  }
+
   #[test]
   #[ignore = "invoked by exportRange.smoke.e2e.ts with a private real-ffmpeg fixture"]
   fn render_sequence_real_artifact() {
@@ -9244,6 +9314,39 @@ mod tests {
     assert!(a.stderr_tail.ends_with("the last line"));
     let total = 36 + 10 * 20_000 + 13;
     assert_eq!(a.stderr_head.len() + a.stderr_elided as usize + a.stderr_tail.len(), total);
+  }
+
+  // The page takes the supervisor's account of a failure for its own only where a line starts (src/api/exportReason.ts `causeAt`),
+  // because a file's name can hold the same words. A worker's last words can end in the middle of a line, also where the kept head
+  // is just full.
+  #[test]
+  fn the_supervisors_own_account_starts_a_line_whatever_the_worker_said_last() {
+    let account = "native render failed: exit 1; stderr: Invalid data found when processing input\n";
+    let (s, fake) = sup();
+    for (at, said) in ["", "a whole line\n", "an unfinished line", &"x".repeat(HEAD_BYTES - 1), &"x".repeat(HEAD_BYTES),
+      &"x".repeat(HEAD_BYTES + 1)].into_iter().enumerate() {
+      let id = format!("job{at}");
+      s.submit(JobSpec { lane: id.clone(), ..spec(&id) }).unwrap();
+      fake.emit(&id, ProcEvent::Stderr(said.into()));
+      fake.emit(&id, ProcEvent::Stderr(account.into()));
+      let ended = state(&s, &id);
+      let text = kept_text(&ended.stderr_head, ended.stderr_elided, &ended.stderr_tail);
+      let line_end = if said.is_empty() || said.ends_with('\n') { "" } else { "\n" };
+      assert!(text == format!("{said}{line_end}{account}"), "after {} bytes: {:?}", said.len(), text.get(said.len()..));
+      assert_eq!(cause_in(&text), Some(account), "after {} bytes", said.len());
+    }
+  }
+
+  #[test]
+  fn a_file_named_like_the_supervisors_account_is_no_account_of_a_failure() {
+    let named = "[in#0 @ 0x14f] Error opening input: No such file or directory\n\
+      Error opening input file /Users/mia/native render failed: no space left on device.mp4.\n";
+    assert_eq!(cause_in(named), None);
+    for account in ["native render failed: exit 1\n", "native streaming render failed: exit 1\n"] {
+      let failed = format!("{account}{named}");
+      assert_eq!(cause_in(&failed), Some(failed.as_str()));
+      assert_eq!(cause_in(&format!("{named}{account}")), Some(account));
+    }
   }
 
   #[test]

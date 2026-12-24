@@ -3499,7 +3499,7 @@ describe("a long export drawn in segments, when it stops", () => {
   const REFUSALS = [
     [
       "because its worker could not be tied to the export's job",
-      "could not start ffmpeg: could not tie the render worker to the export's job: Not enough quota is available to process this command. (os error 1816)",
+      "could not start ffmpeg: could not tie the render worker to the export's job: [windows 1816] Not enough quota is available to process this command. (os error 1816)",
       "render_failed",
     ],
     ["because a source changed", "export source changed; recovery refused", "source_changed"],

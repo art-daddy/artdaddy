@@ -289,7 +289,7 @@ fn start(
   }
   #[cfg(not(windows))]
   let _ = (owned_work, program);
-  let (rx, child) = make()?.spawn().map_err(|e| e.to_string())?;
+  let (rx, child) = make()?.spawn().map_err(|e| crate::jobs::shell_error(&e))?;
   Ok((rx, Started::Shell(child)))
 }
 

@@ -14,6 +14,7 @@ import {
   decoderThreads,
   describeExportSize,
   describeExportTime,
+  drivesShort,
   estimateExport,
   estimateExportFromHistory,
   estimateForDialog,
@@ -486,25 +487,32 @@ describe("export preflight assessment", () => {
 
 describe("what a request puts on each drive", () => {
   const drive = fc.constantFrom("a", "b", "c");
-  /** Up to six exports. `real` is where their files stand; `told` is that as the PC says it, which may leave a drive out. */
+  const bytes = fc.integer({ min: 0, max: 1e10 });
+  /** Up to six exports, each of a size that may not be known. `real` is where their files stand; `told` is that as the PC says it, which may
+   *  leave a drive out. */
   const requests = fc
-    .array(
-      fc.record({
-        finalBytes: fc.integer({ min: 0, max: 1e10 }),
-        temporaryBytes: fc.option(fc.integer({ min: 0, max: 1e10 })),
-        saving: fc.record({ on: drive, told: fc.boolean() }),
-        working: fc.record({ on: drive, told: fc.boolean() }),
-      }),
-      { minLength: 1, maxLength: 6 },
-    )
-    .map((exports) => {
+    .record({
+      exports: fc.array(
+        fc.record({
+          finalBytes: fc.option(bytes),
+          temporaryBytes: fc.option(bytes),
+          saving: fc.record({ on: drive, told: fc.boolean() }),
+          working: fc.record({ on: drive, told: fc.boolean() }),
+        }),
+        { minLength: 1, maxLength: 6 },
+      ),
+      free: fc.record({ a: bytes, b: bytes, c: bytes }),
+    })
+    .map(({ exports, free }) => {
       const as = (all: boolean) =>
         exports.map(({ finalBytes, temporaryBytes, saving, working }) => ({
           finalBytes,
           temporaryBytes,
           resources: {
             destination_volume: all || saving.told ? saving.on : undefined,
+            destination_free_bytes: free[saving.on],
             scratch_volume: all || working.told ? working.on : undefined,
+            scratch_free_bytes: free[working.on],
           },
         }));
       return { real: as(true), told: as(false) };
@@ -519,7 +527,7 @@ describe("what a request puts on each drive", () => {
           on.set(real[index].resources.scratch_volume, scratch);
         });
         expect([...on.values()].reduce((a, b) => a + b, 0)).toBe(
-          real.reduce((sum, one) => sum + one.finalBytes + (one.temporaryBytes ?? 0), 0),
+          real.reduce((sum, one) => sum + (one.finalBytes ?? 0) + (one.temporaryBytes ?? 0), 0),
         );
       }),
       { numRuns: 300 },
@@ -533,6 +541,45 @@ describe("what a request puts on each drive", () => {
         roomNeeded(told).forEach((needed, index) => {
           expect(needed.destination).toBeGreaterThanOrEqual(truth[index].destination);
           expect(needed.scratch).toBeGreaterThanOrEqual(truth[index].scratch);
+        });
+      }),
+      { numRuns: 300 },
+    );
+  });
+
+  // A copy from the library, whose size the check does not know, beside a clip whose temporary files did not fit: the person was asked about
+  // the drive the videos go to (second review of art-daddy/backlog#86).
+  it("stays the same, and the same drives stay too small, with an export nothing is known of anywhere among them", () => {
+    fc.assert(
+      fc.property(requests, fc.nat(), ({ told }, place) => {
+        const at = place % (told.length + 1);
+        const unknown = { ...told[place % told.length], finalBytes: null, temporaryBytes: null };
+        const mixed = [...told.slice(0, at), unknown, ...told.slice(at)];
+        expect(roomNeeded(mixed).filter((_needed, index) => index !== at)).toEqual(
+          roomNeeded(told),
+        );
+        const { destination, scratch } = drivesShort(told);
+        const moved = (index: number) => (index >= at ? index + 1 : index);
+        expect(drivesShort(mixed)).toEqual({
+          destination: moved(destination),
+          scratch: moved(scratch),
+        });
+      }),
+      { numRuns: 300 },
+    );
+  });
+
+  it("leaves a drive that is too small for one export alone too small for the request", () => {
+    fc.assert(
+      fc.property(requests, ({ told }) => {
+        const together = drivesShort(told);
+        told.forEach((one, index) => {
+          const alone = drivesShort([one]);
+          for (const which of ["destination", "scratch"] as const)
+            if (alone[which] === 0) {
+              expect(together[which]).toBeGreaterThanOrEqual(0);
+              expect(together[which]).toBeLessThanOrEqual(index);
+            }
         });
       }),
       { numRuns: 300 },

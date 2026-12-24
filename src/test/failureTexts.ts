@@ -30,6 +30,9 @@ export const FAILURE_TEXTS: Readonly<Partial<Record<ExportReasonCode, string>>> 
   source_changed: "ffmpeg render failed (code=-1): export source changed; recovery refused",
   size_limit:
     "ffmpeg render failed (code=-1): export workspace allocation budget exceeded before write",
+  not_at_destination: "the finished file is not at its destination",
+  destination_unread:
+    "the destination could not be read [windows 21]: Das Gerät ist nicht bereit. (os error 21)",
 };
 
 /** The table as rows: the reason, and a text that means it. */
@@ -54,7 +57,35 @@ export const NAMES_LIKE_REASONS: readonly string[] = [
   "take [windows 112].mp4",
   "mia's disk is full.mp4",
   "'the disk is full'.mp4",
+  "Veo failed to generate.mp4",
+  "the clip is offline.mp4",
+  "still being generated.mp4",
+  "is not in the library.mp4",
 ];
+
+/** The same, with the signs a file's name can only have on a Mac or on Linux: a colon, a bar and a quote. The first two open as the
+ *  app process's own accounts of a failure do (second review of art-daddy/backlog#85). */
+export const NAMES_ONLY_A_MAC_ALLOWS: readonly string[] = [
+  "native render failed: no space left on device.mp4",
+  "native streaming render failed: disk is full.mp4",
+  "take 2: disk is full.mp4",
+  "Talk | crash.mov",
+  "a | disk is full.mp4",
+  'the "disk is full".mp4',
+];
+
+/** A name as a worker's last words keep it: the app process joins a worker's lines with " | ", so it writes one inside a line as "|"
+ *  (src-tauri/src/jobs/stream.rs `Tail::keep`). */
+const asKept = (name: string): string =>
+  name
+    .split("|")
+    .map((part) => part.trim())
+    .join("|");
+
+/** What the app process says when a worker does not find an input, on a Mac. */
+export const lostOnAMac = (name: string): string =>
+  "native render failed: worker exited with exit status: 254; stderr: [in#0 @ 0x14f] Error opening input: No such file or directory | " +
+  `Error opening input file /Users/mia/${asKept(name)}. | Error opening input files: No such file or directory`;
 
 /** Every way a file's or a folder's name gets into a failure's text (ffmpeg's lines, the page's sentences, the system's words), and
  *  the reason the text means. The reason is what the words around the name say, whatever the name is. */
@@ -217,6 +248,15 @@ export const TEXTS_WITH_A_NAME: ReadonlyArray<
       `an export to ${name} is already queued or running; wait for it or choose another name.`,
   ],
 ];
+
+/** One of these texts as a Mac says it: its paths start at "/", and a full disk has the Mac's own number. */
+export function onAMac(text: (name: string) => string, name: string): string {
+  const said = text("\u0000")
+    .replace(/\b[A-Z]:[\\/]/g, "/Volumes/")
+    .replaceAll("\\", "/")
+    .replaceAll("(os error 112)", "(os error 28)");
+  return said.replaceAll("\u0000", () => (said.includes("; stderr: ") ? asKept(name) : name));
+}
 
 /** What AMD's encoder warns at the start of an encode when it cannot read the chip's B-frame capability, and then encodes on without
  *  B-frames to a good end: FFmpeg's libavcodec/amfenc_h264.c at e0c94b2d, lines 523-524 (review 187-r3). A warning with a word of

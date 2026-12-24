@@ -1,4 +1,4 @@
-use super::{JobSpec, ProcEvent};
+use super::{system_error, JobSpec, ProcEvent};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::Path;
@@ -30,14 +30,14 @@ impl ManifestScratch {
     let usage = super::measured_scratch_usage(cwd, Path::new(""))?;
     workspace.account_allocated(key, usage)?;
     let charge = workspace.reserve_in(key, 0, entries, usage.volume)?;
-    let directory = tempfile::Builder::new().prefix("native-stream-").tempdir_in(cwd).map_err(|error| error.to_string())?;
+    let directory = tempfile::Builder::new().prefix("native-stream-").tempdir_in(cwd).map_err(|error| system_error(&error))?;
     let transient = super::TransientEntry::own(directory.path());
     let scratch = Self { owned: Some((directory, charge)), _transient: transient };
     #[cfg(unix)]
     {
       use std::os::unix::fs::PermissionsExt;
       if let Err(error) = std::fs::set_permissions(scratch.path(), std::fs::Permissions::from_mode(0o700)) {
-        return Err(scratch.cleanup_error(error.to_string()));
+        return Err(scratch.cleanup_error(system_error(&error)));
       }
     }
     Ok(scratch)
@@ -185,6 +185,9 @@ impl Tail {
   fn keep(&mut self, line: &str) {
     let line = line.trim();
     if line.is_empty() || is_progress(line) { return; }
+    // The lines are told joined by " | ", and a file's name can hold one on a Mac: inside a line it is written "|", so what stands
+    // behind the sign is always the worker's next line (src/api/failureNames.ts).
+    let line = line.split('|').map(str::trim).collect::<Vec<_>>().join("|");
     let mut kept = line.chars().take(TAIL_LINE_CHARS).collect::<String>();
     if kept.len() < line.len() { kept.push_str("..."); }
     if self.lines.len() == TAIL_LINES { self.lines.pop_front(); }
@@ -254,8 +257,8 @@ impl FinalOutput {
     let Some(path) = spec.meta.get("_native_final_stage") else { return Ok(None) };
     let path = path.as_str().ok_or("native pending output has no stage path")?;
     let output = args.last().ok_or("native pending output command has no target")?;
-    if Path::new(output).canonicalize().map_err(|error| error.to_string())? !=
-      Path::new(path).canonicalize().map_err(|error| error.to_string())? {
+    if Path::new(output).canonicalize().map_err(|error| system_error(&error))? !=
+      Path::new(path).canonicalize().map_err(|error| system_error(&error))? {
       return Err("native pending output does not target its admitted stage".into());
     }
     let key = super::Supervisor::workspace_key(Path::new(path));
@@ -275,7 +278,7 @@ impl FinalOutput {
       None => Ok(()),
     };
     let Some(charge) = self.charge.take() else { return Ok(()) };
-    let measured = std::fs::symlink_metadata(&self.path).map_err(|error| error.to_string());
+    let measured = std::fs::symlink_metadata(&self.path).map_err(|error| system_error(&error));
     let metadata = match measured {
       Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => metadata,
       Ok(_) => { charge.retain(); return Err("native pending output is not a regular file".into()); }
@@ -287,7 +290,7 @@ impl FinalOutput {
     if discard {
       if let Err(error) = std::fs::remove_file(&self.path) {
         charge.retain();
-        return Err(format!("native incomplete output could not be cleaned: {error}"));
+        return Err(format!("native incomplete output could not be cleaned: {}", system_error(&error)));
       }
     }
     charge.retain();
@@ -443,8 +446,9 @@ impl EncoderWorker {
 /// How the supervisor's own account of how an export's worker ended starts (`encoder_diagnostics`), as the page reads it
 /// (src/timeline/nativeDiagnostics.ts).
 pub(super) const ENCODER_ACCOUNT: &str = "native render encoder: ";
-/// How the supervisor's own account of why a render failed starts: a step's, on its own or beside others, and the streamed
-/// engine's. The page reads a failure's cause from the last of them on (src/api/exportReason.ts `causeAt`).
+/// How the supervisor's own account of why a render failed starts, on a line of its own (jobs.rs `push_own`): a step's, on its own or
+/// beside others, and the streamed engine's. The page reads a failure's cause from the last of them on (src/api/exportReason.ts
+/// `causeAt`).
 pub(super) const RENDER_FAILED: &str = "native render failed: ";
 pub(super) const STREAMING_RENDER_FAILED: &str = "native streaming render failed: ";
 
@@ -531,7 +535,7 @@ impl Control {
   /// of their memory is for the report and the plan (budget.rs says why).
   fn new(deadline_ms: Option<u64>, final_output: Option<FinalOutput>) -> Result<Self, String> {
     let deadline = admitted_deadline(deadline_ms)?;
-    Ok(Self { state: Mutex::new(State { final_output, ..State::default() }), wake: pipe::Wake::new().map_err(|error| error.to_string())?,
+    Ok(Self { state: Mutex::new(State { final_output, ..State::default() }), wake: pipe::Wake::new().map_err(|error| system_error(&error))?,
       budget: super::budget::Budget::new()?, deadline, settled: Condvar::new(), consumer_end: Condvar::new() })
   }
 
@@ -811,7 +815,7 @@ impl TrackedChild {
   fn wait_exit(mut self) -> (Option<WorkerExit>, Result<(), Failure>) {
     let status = match self.child().wait() {
       Ok(status) => status,
-      Err(error) => return (None, Err(Failure::new(Weight::Cause, error.to_string()))),
+      Err(error) => return (None, Err(Failure::new(Weight::Cause, system_error(&error)))),
     };
     let pid = self.child().id();
     let marked = {
@@ -863,7 +867,7 @@ fn pump_audio(executable: &Path, cwd: Option<&str>, audio: AudioProducer, mut pi
     let result = (|| -> Result<(), Failure> {
       let args = super::captured_output_args(&audio.args).map_err(|error| control.failure(Weight::Cause, error))?;
       let producer = control.spawn(&executable, &args, cwd.as_deref(), false, WorkerRole::ContinuousAudio, &guard)
-        .map_err(|error| control.failure(Weight::Cause, error))?;
+        .map_err(|error| control.failure(Weight::Cause, format!("could not start ffmpeg: {error}")))?;
       let mut bytes = producer.child().take_stdout().ok_or_else(|| control.failure(Weight::Cause, "continuous audio producer has no output"))?;
       let errors = producer.child().take_stderr().ok_or_else(|| control.failure(Weight::Cause, "continuous audio producer has no diagnostics"))?;
       let tail = SharedTail::default();
@@ -875,7 +879,7 @@ fn pump_audio(executable: &Path, cwd: Option<&str>, audio: AudioProducer, mut pi
       };
       // A pipe the final encoder no longer reads is the final encoder's end, not the sound's.
       let copied = copied.map_err(|error| {
-        let failure = control.failure(Weight::Symptom, error.to_string());
+        let failure = control.failure(Weight::Symptom, system_error(&error));
         control.stop_after_copy(if error.kind() == std::io::ErrorKind::BrokenPipe { StopCause::Final } else { StopCause::Part });
         failure
       });
@@ -912,7 +916,7 @@ fn reader_with_tail(input: impl Read + Send + 'static, observer: Observer, contr
       let (count, failure) = match input.read(&mut buffer) {
         Ok(count) => (count, None),
         Err(error) => {
-          let failure = control.failure(Weight::Symptom, error.to_string());
+          let failure = control.failure(Weight::Symptom, system_error(&error));
           control.stop_for(StopCause::Reader);
           (0, Some(failure))
         }
@@ -979,7 +983,7 @@ pub(super) fn spawn_single(executable: &Path, spec: &JobSpec, observer: Observer
       let read = (|| -> Result<(), Failure> {
         let mut buffer = [0u8; 65536];
         loop {
-          let count = output.read(&mut buffer).map_err(|error| output_control.failure(Weight::Symptom, error.to_string()))?;
+          let count = output.read(&mut buffer).map_err(|error| output_control.failure(Weight::Symptom, system_error(&error)))?;
           if let Some(writer) = capture.as_mut() {
             if count != 0 { writer.write(&buffer[..count]).map_err(|error| output_control.failure(Weight::Cause, error))?; }
           }
@@ -1060,14 +1064,14 @@ pub(super) fn spawn(executable: &Path, spec: &JobSpec, observer: Observer,
     let mut pipes = Vec::new();
     let mut manifest_content = "ffconcat version 1.0\n".to_owned();
     for (index, duration) in durations.iter().enumerate() {
-      let pipe = pipe::Pipe::new(scratch_guard.path(), index).map_err(|error| error.to_string())?;
+      let pipe = pipe::Pipe::new(scratch_guard.path(), index).map_err(|error| system_error(&error))?;
       manifest_content.push_str(&format!("file '{}'\nduration {duration:.9}\n", pipe.path().replace('\'', "'\\''")));
       pipes.push(pipe);
     }
-    let audio_pipe = audio.as_ref().map(|_| pipe::Pipe::new(scratch_guard.path(), producers.len())).transpose().map_err(|error| error.to_string())?;
+    let audio_pipe = audio.as_ref().map(|_| pipe::Pipe::new(scratch_guard.path(), producers.len())).transpose().map_err(|error| system_error(&error))?;
     let mut final_args = consumer_args(final_args, &manifest, audio_pipe.as_ref().map(|pipe| pipe.path()))?;
     scratch_guard.admit_manifest(manifest_content.len() as u64)?;
-    std::fs::write(&manifest, manifest_content).map_err(|error| error.to_string())?;
+    std::fs::write(&manifest, manifest_content).map_err(|error| system_error(&error))?;
     let final_budget = FinalOutput::open(spec, &mut final_args, workspace.clone())?;
     let control = Arc::new(Control::new(deadline, final_budget)?);
     let consumer = control.spawn(executable, &final_args, spec.cwd.as_deref(), false, WorkerRole::FinalEncoder, &guard)?;
@@ -1137,7 +1141,7 @@ pub(super) fn spawn(executable: &Path, spec: &JobSpec, observer: Observer,
         // A pipe the final encoder no longer reads (it ended, or closed its input) is the final encoder's end: a part that
         // finds it gone has not failed on its own, whichever of the two the supervisor hears about first.
         let copied = copied.map_err(|error| {
-          let failure = control.failure(Weight::Symptom, error.to_string());
+          let failure = control.failure(Weight::Symptom, system_error(&error));
           let closed = matches!(error.kind(), std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::NotConnected);
           control.stop_after_copy(if closed { StopCause::Final } else { StopCause::Part });
           failure
@@ -2446,6 +2450,15 @@ mod tests {
     let mut short = Tail::default();
     short.push("", true);
     assert_eq!(short.summary(), "");
+  }
+
+  // What stands behind " | " is the worker's next line to the page, which leaves the names of files out line by line
+  // (src/api/failureNames.ts): a name that holds the sign ends no line of it.
+  #[test]
+  fn a_file_named_with_the_sign_between_a_workers_lines_ends_none_of_them() {
+    let mut tail = Tail::default();
+    tail.push("Error opening input file /Users/mia/a | no space left on device.mp4.\nConversion failed!", true);
+    assert_eq!(tail.summary(), "Error opening input file /Users/mia/a|no space left on device.mp4. | Conversion failed!");
   }
 
   #[test]

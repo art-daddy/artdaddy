@@ -10,6 +10,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use crate::jobs::{step_failed, system_error};
+
 const MAX_PEERS: usize = 8;
 const MAX_COMMANDS: u64 = 512;
 const MAX_LINE: usize = 4096;
@@ -183,7 +185,7 @@ impl Shared {
       .ok_or("native output file is closed")?
       .metadata()
       .map(|metadata| metadata.len())
-      .map_err(|error| error.to_string())
+      .map_err(|error| system_error(&error))
   }
 
   fn write_at(&self, bytes: &[u8], mut offset: u64) -> Result<(), String> {
@@ -201,7 +203,7 @@ impl Shared {
       }
       let written = file
         .seek_write(remaining, offset)
-        .map_err(|error| format!("native output write failed: {error}"))?;
+        .map_err(|error| step_failed("native output write failed", &error))?;
       if written == 0 {
         return Err("native output write made no progress".into());
       }
@@ -220,7 +222,7 @@ impl Shared {
       .as_ref()
       .ok_or("native output file is closed")?
       .seek_read(bytes, offset)
-      .map_err(|error| format!("native output readback failed: {error}"))
+      .map_err(|error| step_failed("native output readback failed", &error))
   }
 
   fn statistics(&self) -> Statistics {
@@ -604,7 +606,7 @@ fn start_transfer(
   if replies.send(150, "Opening bounded data channel")? == Delivery::Closed {
     return Err("native output control closed before data admission".into());
   }
-  let socket = peer.socket.try_clone().map_err(|error| error.to_string())?;
+  let socket = peer.socket.try_clone().map_err(|error| system_error(&error))?;
   let end = Arc::new(Mutex::new(End::default()));
   let abort = Arc::new(AtomicBool::new(false));
   let state = shared.clone();
@@ -638,7 +640,7 @@ fn start_transfer(
       end.terminal = true;
       sent.map(|_| ())
     })
-    .map_err(|error| format!("could not start native output data owner: {error}"))?;
+    .map_err(|error| step_failed("could not start native output data owner", &error))?;
   Ok(Transfer {
     kind,
     abort,
@@ -650,7 +652,7 @@ fn start_transfer(
 
 fn control(mut peer: Peer, shared: &Arc<Shared>, password: &str) -> Result<(), String> {
   let replies = Arc::new(Replies {
-    socket: Mutex::new(peer.socket.try_clone().map_err(|error| error.to_string())?),
+    socket: Mutex::new(peer.socket.try_clone().map_err(|error| system_error(&error))?),
   });
   if replies.send(220, "Native single-file output")? == Delivery::Closed {
     return Ok(());
@@ -732,7 +734,7 @@ fn control(mut peer: Peer, shared: &Arc<Shared>, password: &str) -> Result<(), S
           passive.take();
         }
         let listener =
-          TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| error.to_string())?;
+          TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| system_error(&error))?;
         listener
           .set_nonblocking(true)
           .map_err(|error| error.to_string())?;
@@ -846,8 +848,9 @@ fn run(listener: TcpListener, shared: Arc<Shared>, password: String) {
             }
           }) {
           Ok(worker) => workers.push(worker),
-          Err(error) => shared.fail(format!(
-            "could not start native output control owner: {error}"
+          Err(error) => shared.fail(step_failed(
+            "could not start native output control owner",
+            &error,
           )),
         }
       }
@@ -901,7 +904,7 @@ impl Broker {
       .map(|byte| format!("{byte:02x}"))
       .collect::<String>();
     let listener =
-      TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| error.to_string())?;
+      TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|error| system_error(&error))?;
     listener
       .set_nonblocking(true)
       .map_err(|error| error.to_string())?;
@@ -916,12 +919,12 @@ impl Broker {
       .share_mode(FILE_SHARE_READ)
       .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
       .open(path)
-      .map_err(|error| error.to_string())?;
-    let metadata = file.metadata().map_err(|error| error.to_string())?;
+      .map_err(|error| system_error(&error))?;
+    let metadata = file.metadata().map_err(|error| system_error(&error))?;
     if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
       return Err("native output sink requires an existing regular non-reparse file".into());
     }
-    file.set_len(0).map_err(|error| error.to_string())?;
+    file.set_len(0).map_err(|error| system_error(&error))?;
     let shared = Arc::new(Shared {
       file: Mutex::new(Some(file)),
       cap,
@@ -946,7 +949,7 @@ impl Broker {
     let worker = thread::Builder::new()
       .name("native-output-sink".into())
       .spawn(move || run(listener, state, credential))
-      .map_err(|error| format!("could not start native output owner: {error}"))?;
+      .map_err(|error| step_failed("could not start native output owner", &error))?;
     Ok(Self {
       shared,
       worker: Some(worker),
@@ -1008,7 +1011,7 @@ impl Broker {
         if let Err(error) = file.sync_all() {
           self
             .shared
-            .fail(format!("native output flush failed: {error}"));
+            .fail(step_failed("native output flush failed", &error));
         }
       }
       drop(file);

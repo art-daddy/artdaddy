@@ -597,8 +597,8 @@ export function describeWaiting(position: number): string {
 
 /** Which of the card's two ways on a failure offers, for every reason. Try again: the same export, as it is now, can end another
  *  way. Save somewhere else (choose another folder and the export starts again there): only after a failure about the place the
- *  file was going (a drive that filled up, a folder that would not take it), because no other failure is helped by a different
- *  folder. */
+ *  file was going (a drive that filled up, a folder that would not take it or can't be read, a file that is not where it was put),
+ *  because no other failure is helped by a different folder. */
 const OFFERS: Readonly<
   Record<ExportReasonCode, { readonly again: boolean; readonly elsewhere: boolean }>
 > = {
@@ -619,6 +619,8 @@ const OFFERS: Readonly<
   picture_unreadable: { again: true, elsewhere: false },
   source_changed: { again: true, elsewhere: false },
   size_limit: { again: true, elsewhere: false },
+  not_at_destination: { again: true, elsewhere: true },
+  destination_unread: { again: true, elsewhere: true },
 };
 
 /** Whether the card offers Try again after this failure. */
@@ -661,6 +663,10 @@ const PLAIN: Record<ExportReasonCode, string> = {
     "A file in this video changed while it was being exported, so the video wasn't saved. Try again when nothing is changing it.",
   size_limit:
     "This export needs more working space than ArtDaddy allows for one video. Lower the picture size, or export a shorter section.",
+  not_at_destination:
+    "The finished file is not at the place you chose. It may have been moved, renamed or replaced there. Try again to export it once more.",
+  destination_unread:
+    "The folder or drive you chose can't be read right now, so ArtDaddy can't tell whether the video is there. Connect the drive and look in the folder before you try again.",
 };
 
 export function plainFailure(code: ExportReasonCode): string {
