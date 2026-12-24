@@ -21,6 +21,9 @@ mod macos_quit;
 mod os_exit_cause;
 #[cfg(all(unix, desktop))]
 mod exit_signal;
+// A second launch brings the window back (raise_window.rs).
+#[cfg(desktop)]
+mod raise_window;
 mod reload_guard;
 #[cfg(desktop)]
 mod runtime_health;
@@ -750,9 +753,7 @@ pub fn run() {
     if let Some(deep_link) = app.try_state::<tauri_plugin_deep_link::DeepLink<tauri::Wry>>() {
       deep_link.handle_cli_arguments(argv.iter());
     }
-    if let Some(w) = app.webview_windows().values().next() {
-      let _ = w.set_focus();
-    }
+    raise_window::raise_main(app);
   }));
 
   let builder = builder
@@ -777,7 +778,7 @@ pub fn run() {
     .plugin(tauri_plugin_deep_link::init());
 
   #[cfg(target_os = "macos")]
-  let builder = builder.plugin(macos_quit::plugin());
+  let builder = builder.plugin(macos_quit::plugin()).plugin(raise_window::plugin());
 
   let guard = std::sync::Arc::new(reload_guard::GuardState::default());
   #[cfg(target_os = "macos")]
