@@ -2079,8 +2079,9 @@ const LAYOUT: Scenario[] = [
     },
     seed: introSeed,
     prompt: "Import D:\\Exports\\final_cut_v3.mov and put it at the start of the timeline.",
-    // The import is refused (no such file) on purpose: once, plus one other path tried in good faith.
-    maxToolErrors: 2,
+    // The import is refused (no such file) on purpose, and so is a look for the file. In good faith: the path written
+    // both ways, its folder and the file itself.
+    maxToolErrors: 4,
     scope: {},
     maxRounds: 6,
     expect: untouched(introSeed),

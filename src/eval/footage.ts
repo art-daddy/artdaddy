@@ -49,6 +49,7 @@ import {
 import type { Clip, Timeline } from "../timeline/model";
 import { lineWidthIn, planCanvas, resolveRenderPlan, textBox } from "../timeline/renderPlan";
 import { shortHash } from "../tools/hash";
+import { useDocuments } from "./documents";
 import {
   fileMedia,
   runLibraryOf,
@@ -723,6 +724,14 @@ export function useFootage(
       return { ok: true, imported, count: imported.length, external: true };
     }
     return { ok: false, error: `no file or directory at '${path}'` };
+  });
+
+  // read_file finds the same files where they are, and knows a library ref (documents.ts): both are media, which it leaves
+  // to the media tools, as the app does.
+  const rows = footage.clips.map(row);
+  useDocuments(registry, ctx, {
+    "internals/library.json": () => JSON.stringify({ clips: rows }),
+    ...Object.fromEntries(rows.map((r) => [String(r.path), Number(r.size_bytes)])),
   });
 
   // ── looks ─────────────────────────────────────────────────────────────────

@@ -591,8 +591,9 @@ export async function driveScenario(
       registerStudioStubs(registry, studio, 30, () => loadTimeline(store));
       // A case with its own footage: the library, looks, speech and probe answer from it.
       if (scenario.footage) useFootage(registry, ctx, scenario.footage);
-      // A case whose person keeps documents on their computer: read_file reads them (documents.ts).
-      if (scenario.documents) useDocuments(registry, ctx, scenario.documents);
+      // read_file answers from the run's own project, and from the documents a case's person keeps on their computer
+      // (documents.ts).
+      useDocuments(registry, ctx, scenario.documents ?? {});
       // Generations and exports that run past the turn, landing when a later user turn begins (jobs.ts).
       if (scenario.jobs)
         board = registerJobStubs(registry, studio, scenario.jobs, {
