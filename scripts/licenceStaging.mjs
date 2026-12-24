@@ -11,7 +11,7 @@ import {
   SPDX_FALLBACKS,
   SPDX_VERSION,
 } from "./licenceComponents.mjs";
-import { ffmpegPin, isPinnedBuild, NODE_LICENCE, nodeLicenceBeside } from "./sidecarStaging.mjs";
+import { ffmpegPin, isPinnedBuild, NODE_LICENCE, nodeLicenceBeside, stagedNodeLicence } from "./sidecarStaging.mjs";
 
 /** Where the list and its texts are written, inside src-tauri and inside an installed app's resource folder. */
 const OUT = "resources/licences/";
@@ -214,10 +214,9 @@ export function fetchList(components = COMPONENTS) {
   ];
 }
 
-/** The licence of exactly the Node.js that is bundled: the copy fetch-sidecars staged beside it, else this machine's
+/** The licence of exactly the Node.js that is bundled: the copy fetch-sidecars kept of it, else this machine's
  *  Node install when it is the same version, else upstream's at that tag. */
-async function nodeLicence(version, binary, node, fetchBytes) {
-  const staged = `${binary}.LICENSE`;
+async function nodeLicence(version, staged, node, fetchBytes) {
   if (nonEmpty(staged) && NODE_LICENCE.test(readFileSync(staged, "utf8"))) return readFileSync(staged);
   if (node.version === `v${version}`) {
     const path = nodeLicenceBeside(node.execPath);
@@ -292,7 +291,7 @@ export async function collect({ root, triple, run, node, cargoMetadata, fetchByt
         try {
           texts.push({
             title: "LICENSE",
-            bytes: await nodeLicence(facts.version, binaries.get(component.covers[0]), node, fetchBytes),
+            bytes: await nodeLicence(facts.version, stagedNodeLicence(tauriDir, triple), node, fetchBytes),
           });
         } catch (error) {
           problems.push(`${id}: ${error.message}`);

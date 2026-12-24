@@ -33,6 +33,7 @@ import {
   isPinnedBuild,
   matchesSha256,
   nodeLicenceBeside,
+  stagedNodeLicence,
   stalePaths,
   voiceFilterPin,
   voiceFilterUrl,
@@ -425,8 +426,12 @@ function fetchBrowserSidecar() {
   if (osName !== "win") chmodSync(dst, 0o755);
   // For scripts/licences.mjs, so a build needs no network for it, whatever Node runs the build.
   const licence = nodeLicenceBeside(process.execPath);
-  rmSync(`${dst}.LICENSE`, { force: true });
-  if (licence) copyFileSync(licence, `${dst}.LICENSE`);
+  const kept = stagedNodeLicence(join(here, "..", "src-tauri"), triple);
+  rmSync(kept, { force: true });
+  if (licence) {
+    mkdirSync(dirname(kept), { recursive: true });
+    copyFileSync(licence, kept);
+  }
   console.log(`  staged ${BROWSER_BIN} (node ${process.version}) -> ${dst}`);
 }
 

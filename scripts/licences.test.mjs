@@ -205,7 +205,7 @@ describe("the collector", () => {
     expect(verifyBundle(resourceDir, externalBin)).toEqual([]);
   });
 
-  it("takes Node's licence through a linked install, and from beside the staged binary, with no network", async () => {
+  it("takes Node's licence through a linked install, and from what fetch-sidecars kept, with no network", async () => {
     const { root, put, options, resourceDir } = fixture();
     options.fetchBytes = async () => {
       throw new Error("no network");
@@ -221,8 +221,8 @@ describe("the collector", () => {
     symlinkSync(join(root, "node-home", "bin"), join(root, "linked"), "junction");
     options.node = { version: "v99.0.0", execPath: join(root, "linked", "node") };
     expect(await nodeText()).toBe("Node.js is licensed (installed)");
-    // The build runs another patch of Node than the one staged: the copy beside the staged binary.
-    put(`src-tauri/binaries/artdaddy-browser-${TRIPLE}.LICENSE`, "Node.js is licensed (staged)");
+    // The build runs another patch of Node than the one staged: the copy fetch-sidecars kept of it.
+    put(`src-tauri/licence-staging/node-${TRIPLE}.LICENSE`, "Node.js is licensed (staged)");
     options.node = { version: "v99.0.1", execPath: join(root, "linked", "node") };
     expect(await nodeText()).toBe("Node.js is licensed (staged)");
   });

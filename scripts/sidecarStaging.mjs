@@ -339,6 +339,10 @@ export function describeGhFailure({ ghInstalled, stderr = "" }) {
 
 export const NODE_LICENCE = /Node\.js is licensed/;
 
+/** Where fetch-sidecars keeps the licence of the Node.js it stages, for licences.mjs. Not in binaries/: everything
+ *  there is a program, and the macOS release reads every file in it as one. */
+export const stagedNodeLicence = (tauriDir, triple) => join(tauriDir, "licence-staging", `node-${triple}.LICENSE`);
+
 /** The LICENSE of the Node.js install `execPath` belongs to, or null. The link is resolved first: nvm and Homebrew
  *  run `node` through one. */
 export function nodeLicenceBeside(execPath) {
