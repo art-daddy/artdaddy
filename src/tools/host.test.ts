@@ -138,6 +138,30 @@ describe("openToolHost", () => {
     expect(appContext.detach().surface).toBe("app");
   });
 
+  // What a paid tool sends is sent for the account that asked for it, however long the call waited and whoever is signed
+  // in by then (src/api/sessionGate.ts): that travels with each run too, and with the work the tool hands off.
+  it("gives each overlapping run the account that asked for it", async () => {
+    const host = openToolHost("owner-project");
+    await host.ready;
+    let release!: (value: unknown) => void;
+    toolGate = new Promise((resolve) => {
+      release = resolve;
+    });
+    const asked = ["user_a", "user_b"].map((account) => ({ server: "https://api.test", account }));
+    const contexts: Any[] = [];
+    const runs = [];
+    for (const work of asked) {
+      toolCtx = null;
+      runs.push(host.run("library_op", {}, { surface: "mcp", work }));
+      await vi.waitFor(() => expect(toolCtx).not.toBeNull());
+      contexts.push(toolCtx);
+    }
+    release({ ok: true });
+    await Promise.all(runs);
+    expect(contexts.map((ctx) => ctx.work)).toEqual(asked);
+    expect(contexts.map((ctx) => ctx.detach().work)).toEqual(asked);
+  });
+
   // An edit is the agent's, and whose, by the store it is committed through (tools/agentCall.ts): every run's store names
   // its own tool call, overlapping runs never see each other's, and work handed off to outlive the turn keeps it.
   it("names each overlapping run's own tool call on the store its edits go through", async () => {

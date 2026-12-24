@@ -4,13 +4,23 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { __testing as mcp, mcpInstructions } from "../mcp/instructions";
 import { useAuth } from "../store/auth";
+import { nameOn, tokenFor } from "../test/signInKit";
 import { useCompatibility } from "../update/compatibility";
 import { authedFetch, setClerkTokenProvider, setSessionRenewer, verifyAccess } from "./auth";
 import { apiBase } from "./config";
 import { __testing as earlyStart, decideEarlyStart } from "./earlyStart";
 import { fetchWithRetry, SessionExpiredError, SessionRenewalUnavailableError } from "./http";
 import { identityChanged } from "./identity";
-import { __testing, holdUntilVerified, sessionSettled, VERIFY_WAIT_MS } from "./sessionGate";
+import {
+  __testing,
+  holdUntilVerified,
+  owned,
+  resumedWork,
+  sessionSettled,
+  transferFetch,
+  VERIFY_WAIT_MS,
+  workNow,
+} from "./sessionGate";
 
 const platformMock = vi.hoisted(() => ({ name: "tauri" as "tauri" | "web" }));
 vi.mock("../platform", () => ({ platform: platformMock }));
@@ -19,11 +29,8 @@ const A = "user_a";
 const B = "user_b";
 const INFERENCE = `${apiBase()}/inference`;
 const USAGE = `${apiBase()}/usage`;
-
-/** A token as the server mints it for `account`; `nth` tells a renewed one from the first. Unsigned: nothing here
- *  verifies it. */
-const tokenFor = (account: string, nth = 1) =>
-  `h.${Buffer.from(JSON.stringify({ sub: account, iat: nth, exp: 4_000_000_000 })).toString("base64url")}.s`;
+/** A file of the account, at an address the server signed for it. */
+const SIGNED = "https://storage.test/bucket/clip?signature=1";
 
 const yes = () => new Response('{"ok":true}', { status: 200 });
 const refused = () => new Response("{}", { status: 401 });
@@ -31,9 +38,12 @@ const refused = () => new Response("{}", { status: 401 });
 /** Long enough for anything that was going to be sent to have been. */
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
 
+/** The session the app holds: its token, or none. */
+type Session = { token: string | null };
+
 /** The held session of `account`, and a server that answers yes to everything until a test says otherwise. */
 function signedInAs(account: string) {
-  const session = { token: tokenFor(account) };
+  const session: Session = { token: tokenFor(account) };
   setClerkTokenProvider(async () => session.token);
   const server = vi.fn(async (_url: string, _init?: RequestInit) => yes());
   vi.stubGlobal("fetch", server);
@@ -42,12 +52,7 @@ function signedInAs(account: string) {
 
 /** What the server received, in order: the path, and whom the token on it names. */
 function received(server: ReturnType<typeof signedInAs>["server"]): string[] {
-  return server.mock.calls.map(([url, init]) => {
-    const token = new Headers(init?.headers).get("Authorization")?.slice("Bearer ".length);
-    if (!token) return `${new URL(url).pathname} nobody`;
-    const { sub, iat } = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString());
-    return `${new URL(url).pathname} ${sub}${iat > 1 ? ` (token ${iat})` : ""}`;
-  });
+  return server.mock.calls.map(([url, init]) => `${new URL(url).pathname} ${nameOn(init)}`);
 }
 
 /** The server's check of the session held now, as the start asks for it, with the server's yes. */
@@ -57,9 +62,9 @@ async function confirm(): Promise<void> {
 }
 
 /** What a sign-in as `account` does while the app runs: the identity moves on, and its token is the one held. */
-function signIn(session: { token: string }, account: string): void {
+function signIn(session: Session, account: string, nth = 1): void {
   identityChanged();
-  session.token = tokenFor(account);
+  session.token = tokenFor(account, nth);
 }
 
 afterEach(() => {
@@ -70,6 +75,7 @@ afterEach(() => {
   setSessionRenewer(null);
   useAuth.setState({
     status: "checking",
+    account: null,
     profile: null,
     profileFor: null,
     profileAsked: null,
@@ -250,6 +256,20 @@ describe("once the session is confirmed", () => {
     ]);
   });
 
+  // A renewal the server refused leaves the app without a token before anything else has heard of it.
+  it("sends nothing of the account once its token is gone, not even without a name on it", async () => {
+    const { session, server } = signedInAs(A);
+    holdUntilVerified();
+    await confirm();
+    session.token = null;
+    const prompt = await authedFetch(INFERENCE, {
+      method: "POST",
+      body: '{"prompt":"cut the silences"}',
+    }).catch((e: unknown) => e);
+    expect(received(server)).toEqual(["/auth/verify user_a"]);
+    expect(prompt).toBeInstanceOf(SessionExpiredError);
+  });
+
   it("sends nothing more after the server refuses the session", async () => {
     const { server } = signedInAs(A);
     holdUntilVerified();
@@ -340,5 +360,106 @@ describe("once the session is confirmed", () => {
     const stray = await authedFetch("https://earlier.example.com/usage").catch((e: unknown) => e);
     expect(received(server)).toEqual(["/auth/verify user_a"]);
     expect(stray).toBeInstanceOf(SessionExpiredError);
+  });
+});
+
+describe("work that waited for its person before it goes on (an approval, Try again)", () => {
+  /** What the server receives when work A asked for is taken up again after `meanwhile`; null when it is not. */
+  async function takenUpAfter(meanwhile: (session: Session) => Promise<void> | void) {
+    const { session, server } = signedInAs(A);
+    holdUntilVerified();
+    await confirm();
+    const work = workNow();
+    await meanwhile(session);
+    server.mockClear();
+    const mine = resumedWork(work);
+    if (mine === null) return null;
+    await authedFetch(INFERENCE, owned(mine, { method: "POST" }));
+    return received(server);
+  }
+
+  it.each<[string, (session: Session) => Promise<void> | void, string[] | null]>([
+    ["goes on while the sign-in it was asked under lasts", () => {}, ["/inference user_a"]],
+    [
+      "goes on, with the token of now, when the same account signed in again",
+      (session) => {
+        signIn(session, A, 2);
+        return confirm();
+      },
+      ["/inference user_a (token 2)"],
+    ],
+    [
+      "is over when another account signed in",
+      (session) => {
+        signIn(session, B);
+        return confirm();
+      },
+      null,
+    ],
+  ])("%s", async (_, meanwhile, sent) => {
+    expect(await takenUpAfter(meanwhile)).toEqual(sent);
+  });
+
+  it("taken up while the next sign-in is still being checked, it never goes out as the other account", async () => {
+    const { session, server } = signedInAs(A);
+    holdUntilVerified();
+    await confirm();
+    const work = workNow();
+    signIn(session, B);
+    const mine = resumedWork(work);
+    if (mine === null) throw new Error("its own account may still be the one signing in");
+    const prompt = authedFetch(INFERENCE, owned(mine, { method: "POST" })).catch((e: unknown) => e);
+    await settle();
+    await confirm();
+    expect(await prompt).toBeInstanceOf(SessionExpiredError);
+    expect(received(server)).toEqual(["/auth/verify user_a", "/auth/verify user_b"]);
+  });
+
+  it("is over after any new sign-in when no check ever said whose it was", async () => {
+    const { session } = signedInAs(A);
+    holdUntilVerified();
+    const work = workNow();
+    signIn(session, A);
+    await confirm();
+    expect(resumedWork(work)).toBeNull();
+  });
+});
+
+describe("a file at an address the server signed for its account", () => {
+  it("travels for the account that is confirmed, and its token never goes with it", async () => {
+    const { server } = signedInAs(A);
+    holdUntilVerified();
+    await confirm();
+    const sent = await transferFetch(SIGNED, owned(workNow(), { method: "PUT", body: "clip" }));
+    expect(sent.status).toBe(200);
+    expect(received(server)).toEqual(["/auth/verify user_a", "/bucket/clip nobody"]);
+  });
+
+  it.each<[string, (session: Session) => Promise<RequestInit> | RequestInit]>([
+    ["its account is not confirmed yet", () => owned(workNow(), {})],
+    [
+      "another account signed in since it was asked for",
+      async (session) => {
+        await confirm();
+        const init = owned(workNow(), {});
+        signIn(session, B);
+        await confirm();
+        return init;
+      },
+    ],
+    ["nothing says whose it is", () => confirm().then(() => ({}))],
+    [
+      "the account's token is on it",
+      () =>
+        confirm().then(() =>
+          owned(workNow(), { headers: { Authorization: `Bearer ${tokenFor(A)}` } }),
+        ),
+    ],
+  ])("stays here when %s", async (_, asked) => {
+    const { session, server } = signedInAs(A);
+    holdUntilVerified();
+    const init = await asked(session);
+    await expect(transferFetch(SIGNED, init)).rejects.toThrow();
+    expect(received(server).filter((sent) => sent.startsWith("/bucket"))).toEqual([]);
   });
 });

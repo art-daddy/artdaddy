@@ -1101,13 +1101,13 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
 
   /** A compaction asked for while no turn runs ("Compact now", or "Compact and retry" on the "Too long for this chat"
    *  card), on the idle chat: Stop and a project switch end it, nothing starts or resumes a turn while it runs, and it
-   *  writes into the chat only while it is still current. Its outcome, or null when it could not start or was stopped
-   *  (then nothing was written, and nothing is said). */
+   *  writes into the chat only while it is still current. `work` is whose it is: the summary is paid for. Its outcome,
+   *  or null when it could not start or was stopped (then nothing was written, and nothing is said). */
   async function compactIdle(
     trigger: "manual" | "retry",
     focus: string | undefined,
+    work: Work | undefined,
   ): Promise<CompactionOutcome | null> {
-    const work = workNow();
     const s = get();
     if (!s.projectId || s.closing || s.switching || s.compacting || compactOp) return null;
     if (s.pending?.length) return null;
@@ -2847,7 +2847,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
         };
         return true;
       }
-      return (await compactIdle("manual", wanted))?.kind === "compacted";
+      return (await compactIdle("manual", wanted, workNow()))?.kind === "compacted";
     },
 
     undoCompaction: async () => {
@@ -2894,7 +2894,7 @@ const chatCreator: StateCreator<ChatState> = (set, get, store) => {
       // as it was, which the round's refusal stands for, so nothing is sent and the card stays, its note beside it. It is
       // paid for too, so whose round it is comes first; `retry` asks again for whoever signed in while it was made.
       if (!takeUp(currentExec)) return;
-      const outcome = await compactIdle("retry", undefined);
+      const outcome = await compactIdle("retry", undefined, currentExec.work);
       if (outcome?.kind === "compacted") {
         // A fresh go at the round, on the smaller chat: it may compact by itself again if it must.
         const exec = currentExec;

@@ -7,8 +7,7 @@
 // value, the body), every command sent to the desktop with its arguments, every report the app files (sign-in steps,
 // credits running out, a launch), and at named moments the screen, the page address and every value kept in storage.
 // The sessions are fake (made-up accounts, tokens and refresh tokens) and the clock is fixed, so all of it is
-// deterministic; the one thing normalised is React's own element ids, which count every element ever drawn, and the one
-// thing left out is an entry in storage that is newer than the record and not billing's (SIGN_IN_HINT below).
+// deterministic; the one thing normalised is React's own element ids, which count every element ever drawn.
 //
 // Two kinds of run:
 //  * Each place the billing work touches (profile, account menu, status bar, the out-of-credits offer, a chat error, a
@@ -337,16 +336,11 @@ function Where() {
 /** React numbers every element it ever drew; those numbers say nothing about the app. */
 const dom = () => (container?.innerHTML ?? "").replace(/:r[0-9a-z]+:/g, ":id:");
 
-/** Whom each server last confirmed as signed in here, kept so that the next start opens the editor at once
- *  (src/api/signInHint.ts, art-daddy/backlog#224). Known by its key and its whole value: anything more in it is seen. */
-const SIGN_IN_HINT = /^artdaddy\.signin-hint:\S+ \{"account":"\w+"\}$/;
-
 function storage(): Record<string, string> {
   const kept: Record<string, string> = {};
   for (let i = 0; i < localStorage.length; i++) {
     const key = localStorage.key(i)!;
-    const value = localStorage.getItem(key)!;
-    if (!SIGN_IN_HINT.test(`${key} ${value}`)) kept[key] = value;
+    kept[key] = localStorage.getItem(key)!;
   }
   return Object.fromEntries(Object.entries(kept).sort(([a], [b]) => a.localeCompare(b)));
 }

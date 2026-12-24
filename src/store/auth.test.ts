@@ -10,6 +10,7 @@ import { identityChanged, identityEpoch } from "../api/identity";
 import {
   __testing as sessionGate,
   holdUntilVerified,
+  sessionConfirmed,
   sessionHeld,
   whenSessionVerified,
 } from "../api/sessionGate";
@@ -21,9 +22,18 @@ const mockProfile = vi.mocked(fetchProfile);
 const mockRefresh = vi.mocked(refreshUsage);
 const mockClear = vi.mocked(clearUsage);
 
+const person = (user_id: string): Profile => ({
+  user_id,
+  email: `${user_id}@example.com`,
+  display_name: user_id,
+  image_url: "",
+  metered: true,
+});
+
 beforeEach(() => {
   useAuth.setState({
     status: "checking",
+    account: null,
     profile: null,
     profileFor: null,
     profileAsked: null,
@@ -104,14 +114,6 @@ describe("the credit balance follows the identity", () => {
 // an answer that left before a sign-out, a sign-in or a change of server is about someone else by the time it lands,
 // and is not kept. A purchase is kept for the account /me named under its own billing grant (src/billing/store.ts).
 describe("who /me says is signed in belongs to the server and the sign-in it was asked under", () => {
-  const person = (user_id: string): Profile => ({
-    user_id,
-    email: `${user_id}@example.com`,
-    display_name: user_id,
-    image_url: "",
-    metered: true,
-  });
-
   /** A check whose /me answer is out, held until the test lets it land. */
   async function checking(user_id: string) {
     let land!: () => void;
@@ -161,6 +163,60 @@ describe("who /me says is signed in belongs to the server and the sign-in it was
     await a.land();
     useAuth.getState().markLocked();
     expect(verifiedAccount(apiBase(), identityEpoch())).toBeNull();
+  });
+});
+
+// Someone else can sign in over an open editor (a sign-in link). Who is signed in is what the server's check says; /me only
+// puts a name to them, and it can fail (art-daddy/backlog#224).
+describe("a check that confirms another account than the one on the screen", () => {
+  /** The server confirms the session held now as `account`'s, and /me answers `me`. */
+  async function confirmed(account: string, me: Profile | null) {
+    mockVerify.mockImplementationOnce(async () => {
+      sessionConfirmed({ server: apiBase(), epoch: identityEpoch(), account });
+      return true;
+    });
+    mockProfile.mockResolvedValueOnce(me);
+    await useAuth.getState().verify();
+  }
+
+  beforeEach(async () => {
+    holdUntilVerified();
+    await confirmed("user_a", person("user_a"));
+    expect(useAuth.getState()).toMatchObject({ account: "user_a", profile: person("user_a") });
+    mockClear.mockClear();
+    mockRefresh.mockClear();
+  });
+
+  it.each([
+    ["does not answer", null],
+    ["still answers for the one before", person("user_a")],
+  ])("takes the name and the balance of the one before away when /me %s", async (_, me) => {
+    identityChanged();
+    await confirmed("user_b", me);
+    expect(useAuth.getState()).toMatchObject({ status: "unlocked", account: "user_b" });
+    expect(useAuth.getState().profile).toBeNull();
+    expect(mockClear).toHaveBeenCalledOnce();
+    expect(mockRefresh).toHaveBeenCalledOnce(); // the balance of the one signed in now is read
+  });
+
+  it("keeps the name and the balance when the same account is confirmed again and /me does not answer", async () => {
+    await confirmed("user_a", null);
+    expect(useAuth.getState().profile).toEqual(person("user_a"));
+    expect(mockClear).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "the server refuses the session",
+      async () => {
+        mockVerify.mockResolvedValueOnce(false);
+        await useAuth.getState().verify();
+      },
+    ],
+    ["the session is found gone", async () => useAuth.getState().markLocked()],
+  ])("names nobody once %s", async (_, gone) => {
+    await gone();
+    expect(useAuth.getState()).toMatchObject({ status: "locked", account: null, profile: null });
   });
 });
 

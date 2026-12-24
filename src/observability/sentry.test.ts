@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
+import { tokenFor } from "../test/signInKit";
 
 // Stable mock fns (the `mock` prefix lets the hoisted factory reference them and
 // keeps the same instances across vi.resetModules()).
@@ -276,7 +277,7 @@ describe("beforeSend", () => {
     ).not.toBeNull();
   });
 
-  it("expires unresolved startup errors and bounds the waiting queue", async () => {
+  it("lets startup errors that nobody was named for go after a minute without a person, and bounds the queue", async () => {
     vi.useFakeTimers();
     vi.stubEnv("VITE_SENTRY_DSN", "https://k@example.com/1");
     const sentry = await fresh();
@@ -288,7 +289,11 @@ describe("beforeSend", () => {
       Promise.resolve(beforeSend({ message: `startup ${index}` })),
     );
     await vi.advanceTimersByTimeAsync(60_000);
-    expect(await Promise.all(events)).toEqual(Array(60).fill(null));
+    const sent = await Promise.all(events);
+    expect(sent.slice(0, 50)).toEqual(
+      Array.from({ length: 50 }, (_, index) => ({ message: `startup ${index}` })),
+    );
+    expect(sent.slice(50)).toEqual(Array(10).fill(null));
     sentry.identifyUser("later_account");
   });
 
@@ -327,11 +332,12 @@ describe("beforeSend", () => {
 });
 
 // The renewal of the saved session already names an account, before the server has said that it is still signed in.
-describe("an error in an editor that opened before its sign-in was confirmed (art-daddy/backlog#224)", () => {
+describe("an error made before its sign-in was confirmed (art-daddy/backlog#224)", () => {
   const tick = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-  /** That editor, with an error in it. The server's answer to the check of the session is the test's to give. */
-  async function openedEarly() {
+  /** An app with an error in it, whose editor opened before the check (`early`) or waits for it. The server's answer to
+   *  the check of the session is the test's to give. */
+  async function started(early = true) {
     vi.stubEnv("VITE_SENTRY_DSN", "https://k@example.com/1");
     const sentry = await fresh();
     const { useAuth } = await import("../store/auth");
@@ -347,7 +353,7 @@ describe("an error in an editor that opened before its sign-in was confirmed (ar
         : Promise.resolve(new Response("{}", { status: 503 })),
     );
     holdUntilVerified();
-    useAuth.setState({ status: "checking", early: true });
+    useAuth.setState({ status: "checking", early });
     sentry.initSentry();
     mockSetUser.mockClear();
     const beforeSend = (mockInit.mock.calls[0][0] as Any).beforeSend;
@@ -362,9 +368,7 @@ describe("an error in an editor that opened before its sign-in was confirmed (ar
       sent: () => sent,
       /** The app holds `account`'s session and asks the server about it. */
       check(account: string): Promise<void> {
-        const claims = JSON.stringify({ sub: account, iat: 1, exp: 4_000_000_000 });
-        const token = `h.${Buffer.from(claims).toString("base64url")}.s`;
-        setClerkTokenProvider(async () => token);
+        setClerkTokenProvider(async () => tokenFor(account));
         const checked = useAuth.getState().verify();
         sentry.identifyUser(account, `${account}@example.com`);
         return checked;
@@ -377,7 +381,7 @@ describe("an error in an editor that opened before its sign-in was confirmed (ar
     ["is sent with their name once the server confirms them", 200],
     ["is never sent when the server refuses them", 401],
   ])("%s, and names nobody before that", async (_, status) => {
-    const editor = await openedEarly();
+    const editor = await started();
     const checked = editor.check("user_a");
     await tick();
     expect(editor.sent()).toBe("waiting");
@@ -395,18 +399,24 @@ describe("an error in an editor that opened before its sign-in was confirmed (ar
     }
   });
 
-  it("is not given to someone who signs in before its own account was named", async () => {
-    const editor = await openedEarly();
-    editor.identityChanged(); // the other person's sign-in link, while the renewal is still out
-    const checked = editor.check("user_b");
-    await tick();
-    editor.answer(200);
-    await checked;
-    expect(await editor.report).toBeNull();
-    expect(await editor.beforeSend({ message: "their own" })).toMatchObject({
-      user: { id: "user_b" },
-    });
-  });
+  it.each([
+    ["an editor that opened early", true],
+    ["a start that waited", false],
+  ])(
+    "in %s, is not given to someone who signs in before its own account was named: it goes out without a person",
+    async (_, early) => {
+      const editor = await started(early);
+      editor.identityChanged(); // the other person's sign-in link, while the renewal is still out
+      const checked = editor.check("user_b");
+      await tick();
+      editor.answer(200);
+      await checked;
+      expect(await editor.report).toEqual({ message: "start-up failure" });
+      expect(await editor.beforeSend({ message: "their own" })).toMatchObject({
+        user: { id: "user_b" },
+      });
+    },
+  );
 });
 
 // Five testers were using the app while every issue read "0 users affected", because

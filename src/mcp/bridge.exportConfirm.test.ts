@@ -12,6 +12,9 @@
 // the taskbar call and the report's network.
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { setClerkTokenProvider } from "../api/auth";
+import { __testing as gate } from "../api/sessionGate";
+import { signInAs } from "../test/signInKit";
 import type { ProjectStoreAccess } from "../tools/store";
 import type { CommandRunner } from "../tools/command";
 
@@ -348,6 +351,24 @@ describe("an export asked for over MCP that has to ask the person first", () => 
       cancelled: false,
       state: "declined",
     });
+  });
+
+  // The question can still be open when another account signs in (art-daddy/backlog#224).
+  it("is reported under the account it was asked for, also when another one is signed in by the answer", async () => {
+    await slowProject();
+    try {
+      await signInAs("user_a");
+      await answered(await askedOverMcp());
+      await signInAs("user_b");
+      questions.answerQuestion(question()!.id, "cancel", "dialog");
+      await until(() => h.reported.length > 0, "the refusal was reported");
+      expect(h.reported).toEqual([
+        expect.objectContaining({ status: "declined", operation: "render", owner: "user_a" }),
+      ]);
+    } finally {
+      gate.reset();
+      setClerkTokenProvider(null);
+    }
   });
 
   it("is listed by manage_exports as waiting for the person, and cancel stops it and puts the question away", async () => {

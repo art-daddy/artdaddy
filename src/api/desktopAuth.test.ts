@@ -758,6 +758,39 @@ describe("a renewal for an editor opened for one account", () => {
     expect(localStorage.getItem(HINT)).toBeNull();
   });
 
+  // The server's yes was given on the token that goes with the refusal, so it goes too (./sessionGate.ts): what is on its
+  // way with that token stays here, and so does what would go without any.
+  it("lets nothing more of the account leave once its saved session is refused", async () => {
+    keychain("rt-a");
+    fetchMock.mockResolvedValueOnce(renewedAs("user_a"));
+    const { refreshDesktopSession } = await importFresh();
+    const gate = await import("./sessionGate");
+    const { identityEpoch } = await import("./identity");
+    await refreshDesktopSession();
+    gate.holdUntilVerified();
+    gate.sessionConfirmed({
+      server: "https://api.example.com",
+      epoch: identityEpoch(),
+      account: "user_a",
+    });
+    const asked = gate.workNow();
+
+    fetchMock.mockResolvedValueOnce(jsonResponse(401, { error: "revoked" }));
+    await expect(refreshDesktopSession()).resolves.toMatchObject({ status: "invalid" });
+    fetchMock.mockClear();
+    const outcomes = await Promise.allSettled(
+      [{ Authorization: `Bearer ${tokenFor("user_a")}` }, undefined].map((headers) =>
+        gate.accountFetch(
+          "https://api.example.com/inference",
+          gate.owned(asked, { method: "POST", headers, body: "the prompt" }),
+        ),
+      ),
+    );
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(outcomes.map((o) => o.status)).toEqual(["rejected", "rejected"]);
+    expect(gate.isConfirmedAccount("user_a")).toBe(false);
+  });
+
   it("forgets the hint when the renewed session could not be saved, since the saved token was spent", async () => {
     const kc = keychain("rt-a");
     kc.writeFails = true;

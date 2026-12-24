@@ -5,10 +5,17 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { useEffect, useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { verifyAccess } from "../api/auth";
+import { fetchProfile, verifyAccess } from "../api/auth";
+import { apiBase } from "../api/config";
 import type { DesktopSessionRefresh } from "../api/desktopAuth";
 import { SessionRenewalUnavailableError } from "../api/http";
-import { __testing as gate, holdUntilVerified, whenSessionVerified } from "../api/sessionGate";
+import { identityChanged, identityEpoch } from "../api/identity";
+import {
+  __testing as gate,
+  holdUntilVerified,
+  sessionConfirmed,
+  whenSessionVerified,
+} from "../api/sessionGate";
 import { readSignInHint } from "../api/signInHint";
 import { useAuth } from "../store/auth";
 
@@ -18,6 +25,9 @@ const mocks = vi.hoisted(() => ({
   storedSessionKnown: vi.fn(() => null as boolean | null),
   startDesktopSignIn: vi.fn(async () => ({ ok: true })),
   refresh: vi.fn((): Promise<DesktopSessionRefresh> => new Promise(() => undefined)),
+  /** What the app does with a link that reaches it while it runs, and whom that link signs in. */
+  link: null as ((urls: string[]) => void) | null,
+  signsIn: () => {},
 }));
 
 vi.mock("../platform", () => ({ platform: { name: "tauri" } }));
@@ -41,13 +51,19 @@ vi.mock("../api/desktopAuth", () => ({
   storedSessionKnown: mocks.storedSessionKnown,
   ensureFreshAccessToken: async () => null,
   renewAfterRejection: async () => false,
-  handleDeepLinkCallback: async () => ({ ok: true }),
+  handleDeepLinkCallback: async () => {
+    mocks.signsIn();
+    return { ok: true };
+  },
   startDesktopSignIn: mocks.startDesktopSignIn,
 }));
 vi.mock("../api/earlyStart", () => ({ earlyAccount: () => mocks.openedFor }));
 vi.mock("@tauri-apps/plugin-deep-link", () => ({
   getCurrent: async () => null,
-  onOpenUrl: async () => () => undefined,
+  onOpenUrl: async (heard: (urls: string[]) => void) => {
+    mocks.link = heard;
+    return () => undefined;
+  },
 }));
 vi.mock("../observability/sentry", () => ({ identifyUser: vi.fn() }));
 vi.mock("../api/appEvents", () => ({ reportLaunchOnce: vi.fn() }));
@@ -120,6 +136,7 @@ beforeEach(() => {
   useAuth.setState({
     status: "checking",
     early: true,
+    account: null,
     profile: null,
     profileFor: null,
     hasStoredSession: false,
@@ -130,6 +147,7 @@ afterEach(() => {
   gate.reset();
   vi.useRealTimers();
   vi.clearAllMocks();
+  mocks.signsIn = () => {};
   useAuth.setState({ early: false });
 });
 
@@ -279,6 +297,52 @@ describe("AuthProvider, an editor opened before the sign-in was confirmed", () =
     expect(title()).toBeVisible();
     expect(title().value).toBe("My cut");
     expect(mounts).toBe(1);
+  });
+});
+
+// Whose editor this is follows the server's check, not /me, which only puts a name to them and can fail.
+describe("AuthProvider, a sign-in link of another account over an open editor", () => {
+  /** The next check says yes to whoever's session is held by then, as the app's own does (src/api/auth.ts). */
+  const nextCheckConfirms = () =>
+    vi.mocked(verifyAccess).mockImplementationOnce(async () => {
+      sessionConfirmed({ server: apiBase(), epoch: identityEpoch(), account: mocks.userId });
+      return true;
+    });
+
+  it.each([
+    ["an editor that opened early", true],
+    ["a start that waited", false],
+  ])("gives them an editor of their own in %s, also when /me does not answer", async (_, early) => {
+    mocks.openedFor = early ? "user_a" : null;
+    useAuth.setState({ early });
+    holdUntilVerified();
+    mocks.userId = "user_a";
+    mocks.refresh.mockResolvedValueOnce({ status: "refreshed", hasStoredSession: true });
+    nextCheckConfirms();
+    vi.mocked(fetchProfile).mockResolvedValueOnce({
+      user_id: "user_a",
+      email: "user_a@example.com",
+      display_name: "user_a",
+      image_url: "",
+      metered: true,
+    });
+    app();
+    await vi.waitFor(() => expect(useAuth.getState().profile?.user_id).toBe("user_a"));
+    fireEvent.change(title(), { target: { value: "My cut" } });
+
+    mocks.signsIn = () => {
+      identityChanged();
+      mocks.userId = "user_b";
+    };
+    nextCheckConfirms();
+    await act(async () => {
+      mocks.link!(["artdaddy://auth/callback?code=c&state=s"]);
+      await vi.waitFor(() => expect(verifyAccess).toHaveBeenCalledTimes(2));
+    });
+    expect(useAuth.getState()).toMatchObject({ status: "unlocked", profile: null });
+    expect(title()).toBeVisible();
+    expect(title().value).toBe("");
+    expect(mounts).toBe(2);
   });
 });
 

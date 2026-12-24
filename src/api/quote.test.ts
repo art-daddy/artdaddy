@@ -4,10 +4,12 @@
 import fc from "fast-check";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { nameOn, signInAs } from "../test/signInKit";
 import { setClerkTokenProvider } from "./auth";
 import { clearRecentFailures, recentFailures } from "../observability/recentFailures";
 import type { HoldInputs } from "../tools/holdInputs";
 import { quoteHold } from "./quote";
+import { __testing as gate, workNow } from "./sessionGate";
 
 const INPUTS: HoldInputs = {
   proxy: "generate_video",
@@ -46,6 +48,24 @@ describe("what the quote asks", () => {
       );
     } finally {
       off();
+    }
+  });
+
+  // The card can still be on the screen when someone else signs in: the price is for the account whose call it is.
+  it.each([
+    ["is still signed in", "user_a", ["user_a"]],
+    ["has gone, and another is signed in", "user_b", []],
+  ])("is asked for the account of the call when that one %s", async (_, signedIn, asked) => {
+    try {
+      await signInAs("user_a");
+      const call = workNow();
+      await signInAs(signedIn);
+      const f = serve(() => json({ priced: true, credits: 3 }));
+      await quoteHold(INPUTS, call);
+      expect(f.mock.calls.map(([, init]) => nameOn(init))).toEqual(asked);
+    } finally {
+      gate.reset();
+      setClerkTokenProvider(null);
     }
   });
 });

@@ -86,10 +86,42 @@ describe("allowFromReceipt", () => {
     expect(app.compatibilityAllowsWork()).toBe(false);
   });
 
-  it("leaves later checks as they were: the build is checked again before work goes on", async () => {
-    await startChecked(server, true);
+  // A start without a connection has its check fail before the server was asked: that is no answer.
+  it.each([
+    ["yes", true, "allowed"],
+    ["no", false, "required"],
+  ])(
+    "keeps the editor open through a check that got no answer and while the next one runs, until the server says %s",
+    async (_, supported, status) => {
+      await startChecked(server, true);
+      const app = await start(server);
+      app.allowFromReceipt();
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async () => {
+          throw new TypeError("Failed to fetch");
+        }),
+      );
+      await app.useCompatibility.getState().check();
+      expect(app.useCompatibility.getState().status).toBe("allowed");
+
+      let reply!: (response: Response) => void;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(() => new Promise<Response>((resolve) => (reply = resolve))),
+      );
+      const again = app.useCompatibility.getState().check();
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+      expect(app.useCompatibility.getState().status).toBe("allowed");
+      reply(answer(supported));
+      await again;
+      expect(app.useCompatibility.getState().status).toBe(status);
+      expect(app.compatibilityAllowsWork()).toBe(supported);
+    },
+  );
+
+  it("leaves a start that waited for its check as it was: each later check comes before the work", async () => {
     const app = await start(server);
-    app.allowFromReceipt();
     vi.stubGlobal(
       "fetch",
       vi.fn(async () => answer(true)),
