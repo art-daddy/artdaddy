@@ -1595,17 +1595,22 @@ describe("what the export dialog says before the click", () => {
       seconds: Math.ceil(700 / CHIP_CAUTIOUS_GAIN),
       guessed: true,
     });
-    // A measurement of the streamed engine is no measurement of it any more, nor one of the two-thread final it had before that: what it
-    // says is a guess, the guess from its size at the pace this PC kept (art-daddy/backlog#366), and it claims no file size.
+    // A measurement of the streamed engine is no measurement of it any more, nor one of the two-thread final it had before that: the app
+    // decides as if this PC had measured nothing, as before, and what a person reads is a guess, the guess from its size at the pace this
+    // PC kept (art-daddy/backlog#366), claiming no file size.
     for (const other of [
       { ...bigX264, engine: "partition-pipes-v1" as const },
       { ...bigX264, engine: "partition-pipes-v1" as const, encoder: "x264-crf-threads2" as const },
-    ])
+    ]) {
+      expect(decisionForDialog(big, fast, [other], { chip: "amd" })).toEqual(
+        decisionForDialog(big, fast, [], { chip: "amd" }),
+      );
       expect(estimateForDialog(big, fast, [other], { chip: "amd" })).toMatchObject({
         guessed: true,
         basis: "pc-scaled",
         finalBytes: null,
       });
+    }
     // Two minutes of it: the streamed engine draws it in two parts, so it keeps the streamed engine, and its one-thread final's measurement.
     const bigLong: RenderWorkload = { ...big, durationSeconds: 120 };
     expect(

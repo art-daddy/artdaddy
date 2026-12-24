@@ -258,11 +258,16 @@ describe("a standstill the watch could not call waiting is disproved by a faster
       timing: "watched",
       standstillSeconds: expect.any(Number),
     });
-    expect((await nextExport(kit)).decision).toBeGreaterThan(600); // until a faster run shows it wrong
+    const busy = await nextExport(kit);
+    expect(busy.decision).toBeGreaterThan(600); // until a faster run shows it wrong
+    expect(busy.seconds).toBeGreaterThan(600);
 
     await fastRun(kit, 20);
     const after = await nextExport(kit);
     expect(after.decision).toBeLessThan(30);
+    // Nor does it count for what a person reads: the one fast run's 20 s, a rough guess held at a third of the guess from the size
+    // (exportOptions.ts `FEW_EXPORTS_REACH`), where the busy run's time, still counted, would be the upper middle of the two.
+    expect(after.seconds).toBe(Math.ceil(GUESS / FEW_EXPORTS_REACH));
     expect(useExportJob.getState().calibrations[0]).toMatchObject({ timing: "disproved" });
   });
 
